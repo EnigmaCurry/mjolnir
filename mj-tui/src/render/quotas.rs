@@ -537,7 +537,7 @@ fn pool_bar(
     let suffix = format!(
         " {:>padding$}",
         percentage,
-        padding = 4 + usize::from(pool.missing > 0)
+        padding = "100% left".len() + usize::from(pool.missing > 0)
     );
     let suffix_width = suffix.len();
     let suffix = || {
