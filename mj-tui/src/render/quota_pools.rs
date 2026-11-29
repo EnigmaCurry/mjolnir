@@ -425,7 +425,8 @@ impl QuotaPool {
         // With every reading past its reset, nothing is known to remain.
         let known = self.reported_members().next().is_some();
         format!(
-            "{}{}%{}",
+            // "left": the figure is remaining headroom, not usage.
+            "{}{}% left{}",
             // `~` marks an unweighted average: plan sizes are unknown.
             if self.unweighted { "~" } else { "" },
             if known {
