@@ -14,11 +14,16 @@ pi -e contrib/pi-mj/mj.ts
 | `/mj attach [ref]` | Follows a session. `ref` is an id prefix or part of a title; without one, a menu opens. |
 | `/mj say TEXT` | Prompts the attached session. |
 | `/mj stop` | Interrupts the attached session's turn. |
+| `/mj resume [ref]` | Resumes a suspended session (`mj resume --session`) and follows it. |
 | `/mj detach` | Stops following. |
 
 While attached, anything typed that is not a `/command` or `!shell` line is a
 prompt for the attached session, not for pi. The footer says where input goes
-and how each session stands. Settled entries are written into pi's chat as
+and how each session stands.
+
+Attaching to a session that is not running asks whether to resume it, and
+typing to one does too: what you typed is sent once it is running. Prompts
+typed while a resume is under way wait for it the same way. Settled entries are written into pi's chat as
 TUI-only entries (never part of pi's model context); the entry still growing
 or a tool still running stays in a live panel above the editor.
 
@@ -45,5 +50,5 @@ check `web/src/api/types.ts` for changes to the shapes in `mj.ts`.
 ## Not done
 
 Answering an agent's structured questions (it shows the question and sends you
-to `mj` or the web viewer), creating, resuming or suspending sessions,
+to `mj` or the web viewer), creating or suspending sessions,
 choosing a model, and tools for pi's own model to drive sessions.

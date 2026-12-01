@@ -5,6 +5,7 @@
 //   /mj detach          stop following; typed input goes to pi again
 //   /mj say TEXT        prompt the attached session (the same as typing while attached)
 //   /mj stop            interrupt the attached session's turn
+//   /mj resume [ref]    resume a suspended session (attaching to one offers this too)
 //
 // It speaks the daemon's private viewer API, the same one the web viewer uses
 // (web/src/api/client.ts, web/src/api/events.ts):
@@ -224,6 +225,12 @@ interface Attached {
   wanted: number;
   fetching: boolean;
   first: boolean;
+  /** The session was live at the last frame: going live again starts a fetch. */
+  wasLive: boolean;
+  /** A resume this console started is under way. */
+  resuming: boolean;
+  /** Prompts typed while the session was not running, sent once it is. */
+  pending: string[];
   problem?: string;
 }
 
@@ -244,10 +251,16 @@ export default function (pi: ExtensionAPI) {
   function phase(row: Row | undefined): string {
     if (!row) return "gone";
     if (row.transitioning) return row.lifecycle ?? "moving";
+    // A stopped session's chat phase is stale: its lifecycle says what it is.
+    if (row.lifecycle && row.lifecycle !== "live") return row.lifecycle;
     if (row.attention === "needs_input") return "needs you";
     if (row.chat_phase === "running") return "working";
     if (row.chat_phase === "idle") return "idle";
     return row.lifecycle ?? row.state;
+  }
+
+  function isLive(row: Row | undefined): boolean {
+    return row?.lifecycle === "live" && !row.transitioning;
   }
 
   function toneColor(tone: string): string {
@@ -412,6 +425,10 @@ export default function (pi: ExtensionAPI) {
     }
     cursor = frame.cursor;
     if (attached) {
+      const a = attached;
+      const live = isLive(sessions.get(a.id));
+      if (live && !a.wasLive) wentLive(a);
+      a.wasLive = live;
       const version = frame.conversation_versions?.[attached.id];
       if (version && version.latest_seq > attached.wanted) {
         attached.wanted = version.latest_seq;
@@ -441,7 +458,7 @@ export default function (pi: ExtensionAPI) {
           a.problem = e instanceof HttpError && e.status === 409
             ? "the session is changing state; waiting for it"
             : e instanceof HttpError && e.status === 404
-              ? "no live conversation: the session is not running (resume it with `mj resume`)"
+              ? "the session is not running: /mj resume starts it, or type to it and say yes"
               : `could not read the conversation: ${(e as Error).message}`;
           break;
         }
@@ -545,7 +562,7 @@ export default function (pi: ExtensionAPI) {
     note(lines.length ? lines : ["no sessions"]);
   }
 
-  async function attach(ctx: ExtensionContext, ref: string): Promise<void> {
+  async function attach(ctx: ExtensionContext, ref: string, offer = true): Promise<void> {
     let row: Row | undefined;
     if (ref) {
       const hit = resolve(ref);
@@ -560,7 +577,7 @@ export default function (pi: ExtensionAPI) {
       row = rows[labels.indexOf(picked)];
     }
     release();
-    attached = {
+    const a: Attached = {
       id: row.id,
       title: row.title,
       entries: new Map(),
@@ -570,10 +587,87 @@ export default function (pi: ExtensionAPI) {
       wanted: 0,
       fetching: false,
       first: true,
+      wasLive: isLive(row),
+      resuming: false,
+      pending: [],
     };
+    attached = a;
     note([`attached to ${short(row.id)} ${row.title}: what you type now goes to it; /mj detach to stop`]);
     refresh();
-    await pump(attached);
+    if (a.wasLive || row.transitioning) {
+      // A session that is starting or moving is fetched when it goes live.
+      if (a.wasLive) await pump(a);
+      else a.problem = `the session is ${phase(row)}; following it`;
+      return refresh();
+    }
+    if (offer) await offerResume(ctx, a);
+  }
+
+  /**
+   * A session that is not running cannot show or take anything. Rather than
+   * leave the user there, offer to resume it; on no, say how to do it later.
+   */
+  async function offerResume(ctx: ExtensionContext, a: Attached, prompt?: string): Promise<void> {
+    if (a.resuming) {
+      if (prompt) {
+        a.pending.push(prompt);
+        ctx.ui.notify("queued: it is sent once the session is running", "info");
+      }
+      return;
+    }
+    const row = sessions.get(a.id);
+    const where = row ? ` on ${row.target_id}` : "";
+    const yes = ctx.hasUI
+      ? await ctx.ui.confirm(
+          `Resume "${a.title}"?`,
+          `It is ${phase(row)}. Resuming restores its checkpoint${where}` +
+            (prompt ? ", then sends what you typed." : "."),
+        )
+      : false;
+    if (attached !== a) return;
+    if (!yes) {
+      a.problem = "the session is not running: /mj resume starts it";
+      return refresh();
+    }
+    if (prompt) a.pending.push(prompt);
+    startResume(ctx, a);
+  }
+
+  function startResume(ctx: ExtensionContext, a: Attached): void {
+    if (a.resuming) return;
+    a.resuming = true;
+    a.problem = "resuming: restoring its checkpoint (this can take a few minutes)";
+    refresh();
+    const instance = process.env.MJ_PI_INSTANCE;
+    const args = [...(instance ? ["--instance", instance] : []), "resume", "--session", a.id];
+    // Runs beside pi; the event stream says when the session is live.
+    execFile("mj", args, (error, _stdout, stderr) => {
+      if (!error) return;
+      a.resuming = false;
+      const dropped = a.pending.length;
+      a.pending = [];
+      const why = (stderr || error.message).trim().split("\n").pop() ?? "";
+      a.problem = `resume failed: ${why}${dropped ? ` (${dropped} unsent prompt${dropped > 1 ? "s" : ""} dropped)` : ""}`;
+      if (attached === a) ctx.ui.notify(`mj: ${a.problem}`, "error");
+      refresh();
+    });
+  }
+
+  /** The attached session is running again: read it, and send what waited. */
+  function wentLive(a: Attached): void {
+    a.resuming = false;
+    a.problem = undefined;
+    void pump(a);
+    const waiting = a.pending;
+    a.pending = [];
+    for (const text of waiting) {
+      void daemon
+        .request("POST", "/actions", { action: "prompt", session_id: a.id, command_id: randomUUID(), text })
+        .catch((e) => {
+          a.problem = `a prompt typed while it was resuming was not sent: ${(e as Error).message}`;
+          refresh();
+        });
+    }
   }
 
   async function act(ctx: ExtensionContext, body: Record<string, unknown>): Promise<boolean> {
@@ -588,23 +682,29 @@ export default function (pi: ExtensionAPI) {
 
   async function say(ctx: ExtensionContext, text: string): Promise<void> {
     if (!attached) return ctx.ui.notify("attach to a session first: /mj attach", "warning");
+    const row = sessions.get(attached.id);
+    if (!isLive(row) && !row?.transitioning) return offerResume(ctx, attached, text);
+    if (!isLive(row)) {
+      attached.pending.push(text);
+      return ctx.ui.notify("queued: it is sent once the session is running", "info");
+    }
     await act(ctx, { action: "prompt", session_id: attached.id, command_id: randomUUID(), text });
   }
 
-  const SUBCOMMANDS = ["ls", "attach", "detach", "say", "stop"];
+  const SUBCOMMANDS = ["ls", "attach", "detach", "say", "stop", "resume"];
 
   pi.registerCommand("mj", {
-    description: "Mjolnir: /mj ls | attach [ref] | detach | say TEXT | stop",
+    description: "Mjolnir: /mj ls | attach [ref] | detach | say TEXT | stop | resume [ref]",
     getArgumentCompletions: (prefix: string) => {
       const [sub, ...rest] = prefix.split(" ");
       if (!rest.length) {
         const items = SUBCOMMANDS.filter((s) => s.startsWith(sub)).map((s) => ({ value: s, label: s }));
         return items.length ? items : null;
       }
-      if (sub !== "attach") return null;
+      if (sub !== "attach" && sub !== "resume") return null;
       const items = [...sessions.values()]
         .filter((r) => r.id.startsWith(rest.join(" ")) || r.title.toLowerCase().includes(rest.join(" ").toLowerCase()))
-        .map((r) => ({ value: `attach ${short(r.id)}`, label: `${short(r.id)} ${r.title}`, description: phase(r) }));
+        .map((r) => ({ value: `${sub} ${short(r.id)}`, label: `${short(r.id)} ${r.title}`, description: phase(r) }));
       return items.length ? items : null;
     },
     handler: async (args, ctx) => {
@@ -631,8 +731,18 @@ export default function (pi: ExtensionAPI) {
           if (!attached) return ctx.ui.notify("not attached", "warning");
           if (await act(ctx, { action: "interrupt-turn", session_id: attached.id })) ctx.ui.notify("interrupt sent", "info");
           return;
+        case "resume": {
+          if (rest.length) {
+            const hit = resolve(rest.join(" "));
+            if (typeof hit === "string") return ctx.ui.notify(hit, "warning");
+            if (hit.id !== attached?.id) await attach(ctx, hit.id, false);
+          }
+          if (!attached) return ctx.ui.notify("/mj resume REF, or attach first", "warning");
+          if (isLive(sessions.get(attached.id))) return ctx.ui.notify("it is already running", "info");
+          return startResume(ctx, attached);
+        }
         default:
-          return ctx.ui.notify(`unknown: /mj ${sub} (ls, attach, detach, say, stop)`, "warning");
+          return ctx.ui.notify(`unknown: /mj ${sub} (ls, attach, detach, say, stop, resume)`, "warning");
       }
     },
   });
