@@ -23,9 +23,11 @@ and how each session stands.
 
 Attaching to a session that is not running asks whether to resume it, and
 typing to one does too: what you typed is sent once it is running. Prompts
-typed while a resume is under way wait for it the same way. Settled entries are written into pi's chat as
-TUI-only entries (never part of pi's model context); the entry still growing
-or a tool still running stays in a live panel above the editor.
+typed while a resume is under way wait for it the same way.
+
+Settled entries are written into pi's chat as TUI-only entries (never part of
+pi's model context); the entry still growing or a tool still running stays in
+a live panel above the editor.
 
 ## How it talks to the daemon
 
