@@ -325,6 +325,33 @@ defaults when a stopped legacy session resumes, and the same absolute Git
 config include applies. Docker and Apple Container keep their existing
 image-user behavior.
 
+## Default mounts for every container
+
+To attach a directory to every Podman, Docker and Apple container session,
+list it under `[containers]` in `config.toml`:
+
+```toml
+[[containers.mounts]]
+source = "/home/me/mjolnir/away"       # a directory on the container host
+destination = "/etc/agent-face/away"   # where the container sees it
+access = "ro"                          # "ro" (default), "cow" or "rw"
+```
+
+Sources are absolute paths on the host that runs the container, so for an SSH
+target they are paths on that machine; `~` is not expanded. Access modes and
+filesystem downgrades work as for the wizard's attached directories.
+
+Default mounts are added each time a container is created: on launch, Resume
+of a suspended session, Move, and recovery of a removed container. A change to
+the list reaches existing sessions at their next new container; Restart agent
+keeps the running container as it is, and a container upgrade keeps the mounts
+the container already has. A session's own attached directory with the same
+destination replaces the default for that session. Default mounts are not
+copied into a session's attached directories, so **Container settings** shows
+only the session's own. When a source is not a directory on the container host,
+that container starts without it and the launch says so. Nitro sandboxes and
+EC2 instances do not receive default mounts.
+
 ## Build cache (mbx)
 
 Rust sessions on Podman and Docker container targets can share one

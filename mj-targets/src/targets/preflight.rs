@@ -1919,6 +1919,61 @@ done"#;
 ///
 /// The reply is positional, so the whole batch fails unless the host answered
 /// for every directory in order.
+/// Which of `sources` are directories on the host that runs `target`'s
+/// containers, in source order. `None` for a target that mounts no host
+/// directories.
+pub fn mount_sources_present(
+    target: &TargetTemplate,
+    sources: &[PathBuf],
+    executor: &impl CommandExecutor,
+) -> Result<Option<Vec<bool>>> {
+    let host = match target {
+        TargetTemplate::LocalPodman(_)
+        | TargetTemplate::LocalDocker(_)
+        | TargetTemplate::AppleContainer(_) => PodmanHost::Local,
+        TargetTemplate::SshPodman { ssh, .. }
+        | TargetTemplate::SshDocker { ssh, .. }
+        | TargetTemplate::SshAppleContainer { ssh, .. } => PodmanHost::Ssh(ssh),
+        TargetTemplate::LocalBare
+        | TargetTemplate::SshBare { .. }
+        | TargetTemplate::SshNitro { .. } => {
+            return Ok(None);
+        }
+    };
+    if sources.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let mut args = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        r#"for path; do if [ -d "$path" ]; then echo 1; else echo 0; fi; done"#.to_owned(),
+        "hel-mount-sources".to_owned(),
+    ];
+    args.extend(
+        sources
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned()),
+    );
+    let output = executor.execute(&host.command_owned(args, "probe default mount sources"))?;
+    ensure!(
+        output.status == 0,
+        "mount source probe failed with status {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let present = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| line.trim() == "1")
+        .collect::<Vec<_>>();
+    ensure!(
+        present.len() == sources.len(),
+        "mount source probe answered for {} of {} directories",
+        present.len(),
+        sources.len()
+    );
+    Ok(Some(present))
+}
+
 pub fn probe_filesystem_types(
     ssh: Option<&SshTarget>,
     paths: &[PathBuf],

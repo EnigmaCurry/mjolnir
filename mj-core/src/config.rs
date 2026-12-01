@@ -19,6 +19,7 @@
 //! * `secrets` -- environment entries that name a secret held elsewhere.
 
 mod aws;
+mod containers;
 mod daemon;
 mod document;
 mod dsh_credentials;
@@ -34,6 +35,7 @@ mod targets;
 mod ui;
 
 pub use aws::*;
+pub use containers::*;
 pub use daemon::*;
 pub use github::*;
 pub use harness::*;
@@ -1462,6 +1464,8 @@ pub struct Config {
     pub profiles: BTreeMap<String, HarnessProfile>,
     pub bundles: BTreeMap<String, ProjectBundle>,
     pub images: ImagesConfig,
+    /// Mounts every session container gets.
+    pub containers: ContainersConfig,
     /// The hosts runtimes run on. `local` is implied even when it is absent.
     pub machines: BTreeMap<MachineId, Machine>,
     pub targets: BTreeMap<String, TargetTemplate>,
@@ -1567,6 +1571,8 @@ struct StoredConfig {
     bundles: BTreeMap<String, ProjectBundle>,
     #[serde(default, skip_serializing_if = "ImagesConfig::is_default")]
     images: ImagesConfig,
+    #[serde(default, skip_serializing_if = "ContainersConfig::is_default")]
+    containers: ContainersConfig,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     machines: BTreeMap<MachineId, Machine>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1743,6 +1749,7 @@ impl TryFrom<StoredConfig> for Config {
             mut profiles,
             mut bundles,
             images,
+            containers,
             mut machines,
             targets,
         } = stored;
@@ -1836,6 +1843,7 @@ impl TryFrom<StoredConfig> for Config {
             profiles,
             bundles,
             images,
+            containers,
             machines,
             targets: resolved,
             default_targets: BTreeSet::new(),
@@ -1901,6 +1909,7 @@ impl From<Config> for StoredConfig {
             profiles: config.profiles,
             bundles: config.bundles,
             images: config.images,
+            containers: config.containers,
             machines,
             targets,
         }
@@ -1931,6 +1940,7 @@ impl Default for Config {
             profiles: BTreeMap::new(),
             bundles: BTreeMap::new(),
             images: ImagesConfig::default(),
+            containers: ContainersConfig::default(),
             machines: BTreeMap::new(),
             targets: BTreeMap::new(),
             default_targets: BTreeSet::new(),
@@ -2220,6 +2230,7 @@ impl Config {
             bundle.validate(id)?;
         }
         self.images.validate(&self.bundles)?;
+        self.containers.validate()?;
         machines::validate_machines(&self.machines)?;
         for (id, target) in &self.targets {
             target.validate(id)?;

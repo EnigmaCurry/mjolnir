@@ -860,6 +860,7 @@ fn sample_config() -> Config {
     Config {
         guardian: GuardianConfig::default(),
         images: ImagesConfig::default(),
+        containers: ContainersConfig::default(),
         version: CONFIG_VERSION,
         keys: Default::default(),
         sessions_side: Default::default(),
@@ -4060,4 +4061,58 @@ fn quota_provider_reads_harness_configuration() {
         };
         assert_eq!(profile.quota_provider(), expected);
     }
+}
+
+#[test]
+fn default_container_mounts_load_from_toml_and_round_trip() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.toml");
+    fs::write(
+        &path,
+        format!(
+            "version = {CONFIG_VERSION}\n\
+             [[containers.mounts]]\n\
+             source = \"/srv/away\"\n\
+             destination = \"/etc/agent-face/away\"\n\
+             [[containers.mounts]]\n\
+             source = \"/srv/scratch\"\n\
+             destination = \"/scratch\"\n\
+             access = \"rw\"\n"
+        ),
+    )
+    .unwrap();
+    let config = Config::load_from(&path).unwrap();
+    assert_eq!(
+        config.containers.default_mounts(),
+        vec![
+            crate::targets::AdditionalMount {
+                source: PathBuf::from("/srv/away"),
+                destination: PathBuf::from("/etc/agent-face/away"),
+                access: crate::targets::MountAccess::Ro,
+            },
+            crate::targets::AdditionalMount {
+                source: PathBuf::from("/srv/scratch"),
+                destination: PathBuf::from("/scratch"),
+                access: crate::targets::MountAccess::Rw,
+            },
+        ]
+    );
+    config.save_to(&path).unwrap();
+    assert_eq!(
+        Config::load_from(&path).unwrap().containers,
+        config.containers
+    );
+
+    fs::write(
+        &path,
+        format!(
+            "version = {CONFIG_VERSION}\n\
+             [[containers.mounts]]\n\
+             source = \"~/away\"\n\
+             destination = \"/etc/agent-face/away\"\n"
+        ),
+    )
+    .unwrap();
+    let error = format!("{:#}", Config::load_from(&path).unwrap_err());
+    assert!(error.contains("[containers] mounts"), "{error}");
 }

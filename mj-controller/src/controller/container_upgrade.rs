@@ -242,6 +242,29 @@ impl Controller {
         let mut mounts = mj_core::state::applied_container_settings(&record)
             .additional_mounts
             .to_vec();
+        // The removed container had the configured defaults beside the
+        // session's attachments; a new one gets today's, as provisioning does.
+        let mut defaults = Vec::new();
+        for notice in super::provisioning::add_default_container_mounts(
+            &self.config,
+            &target,
+            &mut defaults,
+            executor,
+        )
+        .into_iter()
+        .chain(super::provisioning::enforce_overlay_capable_mounts(
+            &target,
+            &mut defaults,
+            executor,
+        )) {
+            executor.notify_notice(&notice);
+        }
+        defaults.retain(|default| {
+            !mounts
+                .iter()
+                .any(|mount| mount.destination == default.destination)
+        });
+        mounts.extend(defaults);
         // Reattach recorded cache storage without discovery, allocation or
         // release. Historical applied settings contain only user attachments.
         let mut retain = |source: PathBuf, destination: PathBuf| -> Result<()> {

@@ -882,9 +882,12 @@ impl Controller {
             let nitro_cache = nitro_build_cache(template, session.project_bundle(&self.config))?;
             let mut runtime_mounts = session.additional_mounts.clone();
             // The mounts this container runs with, not the ones the session
-            // stores: a forced downgrade belongs to the host the container
-            // lands on, so it is decided here every time and never written
-            // over the user's choice.
+            // stores: configured defaults and a forced downgrade belong to the
+            // host the container lands on, so they are decided here every time
+            // and never written over the user's choice.
+            for notice in add_default_container_mounts(&self.config, &target, &mut runtime_mounts, executor) {
+                executor.notify_notice(&notice);
+            }
             for notice in enforce_overlay_capable_mounts(&target, &mut runtime_mounts, executor) {
                 executor.notify_notice(&notice);
             }
@@ -2013,6 +2016,60 @@ pub(super) fn nitro_build_cache<'a>(
 }
 
 /// Drop host directories from the runtime mounts for a Firecracker guest.
+/// Add `[containers] mounts` to the mounts a container is created with.
+///
+/// The session's own attachment at the same destination wins. A default whose
+/// source is not a directory on the container host is left out and reported,
+/// so one host without it cannot stop every launch there. A probe that cannot
+/// answer keeps the defaults, and the engine reports a missing source itself.
+pub(super) fn add_default_container_mounts(
+    config: &mj_core::config::Config,
+    target: &targets::TargetTemplate,
+    mounts: &mut Vec<targets::AdditionalMount>,
+    executor: &impl CommandExecutor,
+) -> Vec<String> {
+    let defaults = config
+        .containers
+        .default_mounts()
+        .into_iter()
+        .filter(|default| {
+            !mounts
+                .iter()
+                .any(|mount| mount.destination == default.destination)
+        })
+        .collect::<Vec<_>>();
+    if defaults.is_empty() {
+        return Vec::new();
+    }
+    let sources = defaults
+        .iter()
+        .map(|mount| mount.source.clone())
+        .collect::<Vec<_>>();
+    let present = match targets::mount_sources_present(target, &sources, executor) {
+        Ok(Some(present)) => present,
+        Ok(None) => return Vec::new(),
+        Err(error) => {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "could not check default container mount sources; mounting them as configured"
+            );
+            vec![true; defaults.len()]
+        }
+    };
+    let mut notices = Vec::new();
+    for (mount, present) in defaults.into_iter().zip(present) {
+        if present {
+            mounts.push(mount);
+        } else {
+            notices.push(format!(
+                "Default mount {} is not a directory on the container host, so this container starts without it.",
+                mount.source.display()
+            ));
+        }
+    }
+    notices
+}
+
 pub(super) fn drop_nitro_host_directories(
     target: &targets::TargetTemplate,
     mounts: &mut Vec<targets::AdditionalMount>,

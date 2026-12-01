@@ -700,6 +700,7 @@ fn deployment_capacity_groups_local_and_same_host_targets() {
     };
     let config = Config {
         images: Default::default(),
+        containers: Default::default(),
         keys: Default::default(),
         jev: Default::default(),
         quota: Default::default(),
