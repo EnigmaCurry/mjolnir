@@ -1,0 +1,673 @@
+// pi-mj: a minimal developer console for the Mjolnir daemon inside pi.
+//
+//   /mj [ls]            list sessions
+//   /mj attach [ref]    follow a session's conversation live; typed input goes to it
+//   /mj detach          stop following; typed input goes to pi again
+//   /mj say TEXT        prompt the attached session (the same as typing while attached)
+//   /mj stop            interrupt the attached session's turn
+//
+// It speaks the daemon's private viewer API, the same one the web viewer uses
+// (web/src/api/client.ts, web/src/api/events.ts):
+//
+//   GET  /api/v1/viewer/events?format=changes[&since=INC:SEQ]   SSE: snapshot, then deltas
+//   GET  /api/v1/conversations/{id}?after_seq=N&presentation_key=K
+//   POST /api/v1/actions   {action: "prompt" | "interrupt-turn", ...}
+//
+// The endpoint and bearer token come from `mj daemon endpoint --json --existing`
+// (set MJ_PI_INSTANCE to use `mj --instance NAME`). Nothing is started until
+// the first /mj command, and everything stops with the pi session.
+
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+
+// ---------------------------------------------------------------------------
+// Wire types (the subset this console reads; see web/src/api/types.ts)
+// ---------------------------------------------------------------------------
+
+interface Cursor {
+  incarnation: string;
+  sequence: number;
+}
+
+interface ConversationVersion {
+  latest_seq: number;
+  presentation_key: string;
+}
+
+interface Row {
+  id: string;
+  title: string;
+  workspace_id: string;
+  profile_id: string;
+  target_id: string;
+  state: string;
+  lifecycle?: string;
+  chat_phase?: "idle" | "running" | "closing" | "closed";
+  attention?: string;
+  transitioning?: boolean;
+  question_message?: string;
+  queued_prompt_count?: number;
+  subagent_parent_id?: string | null;
+  activity?: string;
+}
+
+interface Workspace {
+  id: string;
+  name: string;
+}
+
+type Frame =
+  | {
+      kind: "snapshot";
+      cursor: Cursor;
+      snapshot: { sessions: Row[]; workspaces?: Workspace[] };
+      conversation_versions?: Record<string, ConversationVersion>;
+    }
+  | {
+      kind: "delta";
+      from: Cursor;
+      cursor: Cursor;
+      metadata?: { workspaces?: Workspace[] };
+      sessions: [string, Row | null][];
+      conversation_versions?: Record<string, ConversationVersion>;
+    }
+  | { kind: "reset_required" };
+
+interface Entry {
+  id: number;
+  updated_seq: number;
+  role: string;
+  label: string;
+  lines: string[];
+  glyph: string;
+  tone: string;
+  tool_status?: string;
+}
+
+interface Transcript {
+  latest_seq: number;
+  presentation_key: string;
+  reset: boolean;
+  entries: Entry[];
+}
+
+// ---------------------------------------------------------------------------
+// Daemon access
+// ---------------------------------------------------------------------------
+
+class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+interface Endpoint {
+  base: string;
+  token: string;
+}
+
+const sleep = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+
+class Daemon {
+  private endpoint: Promise<Endpoint> | undefined;
+
+  /** Ask `mj` where the running daemon is. Never starts one. */
+  private discover(): Promise<Endpoint> {
+    const instance = process.env.MJ_PI_INSTANCE;
+    const args = [...(instance ? ["--instance", instance] : []), "daemon", "endpoint", "--json", "--existing"];
+    return new Promise((resolve, reject) => {
+      execFile("mj", args, { timeout: 30_000 }, (error, stdout, stderr) => {
+        if (error) {
+          reject(new Error(`mj daemon endpoint: ${(stderr || error.message).trim()}`));
+          return;
+        }
+        try {
+          const parsed = JSON.parse(stdout) as { api_address?: string; api_token?: string };
+          if (!parsed.api_address || !parsed.api_token) throw new Error("no api_address or api_token");
+          resolve({ base: `http://${parsed.api_address}/api/v1`, token: parsed.api_token });
+        } catch (e) {
+          reject(new Error(`mj daemon endpoint: ${(e as Error).message}`));
+        }
+      });
+    });
+  }
+
+  async current(): Promise<Endpoint> {
+    if (!this.endpoint) {
+      this.endpoint = this.discover();
+      this.endpoint.catch(() => (this.endpoint = undefined));
+    }
+    return this.endpoint;
+  }
+
+  /** The daemon moved or rotated its token: look it up again next time. */
+  forget(): void {
+    this.endpoint = undefined;
+  }
+
+  /**
+   * One request. A 503 marked `x-mj-upgrade: pending` means the daemon did not
+   * accept it during an upgrade handoff, so the identical request (same
+   * command_id) is sent again once the new daemon answers. Nothing else is
+   * retried: a lost answer does not make a mutation safe to replay.
+   */
+  async request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+    let delay = 250;
+    for (;;) {
+      const ep = await this.current();
+      let res: Response;
+      try {
+        res = await fetch(ep.base + path, {
+          method,
+          headers: {
+            Authorization: `Bearer ${ep.token}`,
+            ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+          },
+          body: body === undefined ? undefined : JSON.stringify(body),
+          signal,
+        });
+      } catch (e) {
+        this.forget();
+        throw e;
+      }
+      if (res.status === 503 && res.headers.get("x-mj-upgrade") === "pending") {
+        this.forget();
+        await sleep(delay, signal);
+        if (signal?.aborted) throw new Error("aborted");
+        delay = Math.min(delay * 2, 5_000);
+        continue;
+      }
+      const text = await res.text();
+      if (!res.ok) {
+        if (res.status === 401) this.forget();
+        let message = text || res.statusText;
+        try {
+          message = (JSON.parse(text) as { error?: string }).error ?? message;
+        } catch {
+          // not JSON: keep the text
+        }
+        throw new HttpError(res.status, message);
+      }
+      return (text ? JSON.parse(text) : undefined) as T;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The console
+// ---------------------------------------------------------------------------
+
+/** How many settled entries an attach brings into pi's chat as history. */
+const ATTACH_HISTORY = 30;
+
+interface Attached {
+  id: string;
+  title: string;
+  entries: Map<number, Entry>;
+  /** Highest entry id already written into pi's chat. */
+  committedThrough: number;
+  afterSeq: number | null;
+  presentationKey: string | null;
+  /** The newest version the feed announced; fetches run until they reach it. */
+  wanted: number;
+  fetching: boolean;
+  first: boolean;
+  problem?: string;
+}
+
+export default function (pi: ExtensionAPI) {
+  const daemon = new Daemon();
+  const sessions = new Map<string, Row>();
+  const workspaces = new Map<string, string>();
+  let cursor: Cursor | null = null;
+  let feed: AbortController | undefined;
+  let link = "connecting";
+  let ui: ExtensionContext | undefined;
+  let attached: Attached | undefined;
+
+  // ---- display -------------------------------------------------------------
+
+  const short = (id: string) => id.slice(0, 8);
+
+  function phase(row: Row | undefined): string {
+    if (!row) return "gone";
+    if (row.transitioning) return row.lifecycle ?? "moving";
+    if (row.attention === "needs_input") return "needs you";
+    if (row.chat_phase === "running") return "working";
+    if (row.chat_phase === "idle") return "idle";
+    return row.lifecycle ?? row.state;
+  }
+
+  function toneColor(tone: string): string {
+    switch (tone) {
+      case "user":
+        return "accent";
+      case "agent":
+        return "toolTitle";
+      case "done":
+        return "success";
+      case "error":
+      case "failed":
+        return "error";
+      case "running":
+      case "pending":
+        return "warning";
+      default:
+        return "muted";
+    }
+  }
+
+  function renderEntry(entry: Entry, theme: ExtensionContext["ui"]["theme"], title?: string, expanded = true): string {
+    const head = theme.fg(toneColor(entry.tone) as never, `${entry.glyph} ${entry.label}`) +
+      (title ? theme.fg("dim", ` · ${title}`) : "");
+    let lines = entry.lines;
+    if (entry.role === "tool" && !expanded && lines.length > 6) {
+      lines = [...lines.slice(0, 6), `… ${entry.lines.length - 6} more lines`];
+    }
+    const body = entry.role === "agent" || entry.role === "user"
+      ? lines
+      : lines.map((line) => theme.fg(entry.role === "tool" ? "muted" : "dim", line));
+    return [head, ...body.map((line) => `  ${line}`)].join("\n");
+  }
+
+  function note(lines: string[]): void {
+    pi.appendEntry("mj-note", { lines });
+  }
+
+  function refresh(): void {
+    if (!ui?.hasUI) return;
+    const needYou = [...sessions.values()].filter((r) => r.attention === "needs_input" && r.id !== attached?.id).length;
+    let status: string;
+    if (link !== "live") status = `mj: ${link}`;
+    else if (attached) status = `mj → ${attached.title} [${phase(sessions.get(attached.id))}]`;
+    else status = `mj: ${sessions.size} sessions`;
+    if (needYou) status += ` · ${needYou} need you`;
+    ui.ui.setStatus("mj", status);
+
+    if (!attached) {
+      ui.ui.setWidget("mj", undefined);
+      return;
+    }
+    const a = attached;
+    const row = sessions.get(a.id);
+    ui.ui.setWidget("mj", (tui, theme) => {
+      const out: string[] = [];
+      const pending = [...a.entries.values()].filter((e) => e.id > a.committedThrough).sort((x, y) => x.id - y.id);
+      for (const entry of pending) out.push(renderEntry(entry, theme));
+      if (row?.attention === "needs_input") {
+        out.push(theme.fg("warning", `? ${row.question_message ?? "the agent is waiting for you"} (answer it in mj or the web viewer)`));
+      }
+      if (a.problem) out.push(theme.fg("error", a.problem));
+      const header = theme.fg("accent", `◆ mj ${short(a.id)} ${a.title}`) +
+        theme.fg("dim", ` · ${phase(row)}${row?.activity && !/^\[?idle\]?$/i.test(row.activity) ? ` · ${row.activity}` : ""}` +
+          `${row?.queued_prompt_count ? ` · ${row.queued_prompt_count} queued` : ""} · input goes here · /mj detach`);
+      const rows = typeof tui?.terminal?.rows === "number" ? tui.terminal.rows : process.stdout.rows || 40;
+      const budget = Math.max(6, Math.floor(rows / 2));
+      const lines = out.join("\n").split("\n");
+      const tail = lines.length > budget ? [theme.fg("dim", `… ${lines.length - budget} lines above`), ...lines.slice(-budget)] : lines;
+      return new Text([header, ...tail].join("\n"), 0, 0);
+    });
+  }
+
+  // ---- the feed ------------------------------------------------------------
+
+  function ensureFeed(): void {
+    if (feed) return;
+    feed = new AbortController();
+    void runFeed(feed.signal);
+  }
+
+  async function runFeed(signal: AbortSignal): Promise<void> {
+    let delay = 250;
+    while (!signal.aborted) {
+      // One connection per pass: a frame that forces a reconnect closes it.
+      const conn = new AbortController();
+      const onAbort = () => conn.abort();
+      signal.addEventListener("abort", onAbort);
+      try {
+        const ep = await daemon.current();
+        const since = cursor ? `&since=${encodeURIComponent(`${cursor.incarnation}:${cursor.sequence}`)}` : "";
+        const res = await fetch(`${ep.base}/viewer/events?format=changes${since}`, {
+          headers: { Authorization: `Bearer ${ep.token}`, Accept: "text/event-stream" },
+          signal: conn.signal,
+        });
+        if (!res.ok || !res.body) {
+          if (res.status === 401 || res.status === 503) daemon.forget();
+          if (res.status === 400) cursor = null; // a cursor this daemon does not know
+          throw new Error(`events: HTTP ${res.status}`);
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let split: number;
+          while ((split = buffer.indexOf("\n\n")) >= 0) {
+            const block = buffer.slice(0, split);
+            buffer = buffer.slice(split + 2);
+            let event = "message";
+            const data: string[] = [];
+            for (const line of block.split("\n")) {
+              if (line.startsWith("event:")) event = line.slice(6).trim();
+              else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+            }
+            if (event !== "runtime" || !data.length) continue;
+            applyFrame(JSON.parse(data.join("\n")) as Frame);
+            if (link !== "live") {
+              link = "live";
+              delay = 250;
+              refresh();
+            }
+          }
+        }
+        throw new Error("events: the daemon closed the stream");
+      } catch (e) {
+        if (signal.aborted) return;
+        if (!(e instanceof Error && e.message.startsWith("events:"))) daemon.forget();
+        link = `reconnecting (${(e as Error).message})`;
+        refresh();
+      } finally {
+        conn.abort();
+        signal.removeEventListener("abort", onAbort);
+      }
+      await sleep(delay, signal);
+      delay = Math.min(delay * 2, 30_000);
+    }
+  }
+
+  function applyFrame(frame: Frame): void {
+    if (frame.kind === "reset_required") {
+      cursor = null;
+      throw new Error("events: reset required");
+    }
+    if (frame.kind === "snapshot") {
+      sessions.clear();
+      for (const row of frame.snapshot.sessions) sessions.set(row.id, row);
+      workspaces.clear();
+      for (const w of frame.snapshot.workspaces ?? []) workspaces.set(w.id, w.name);
+    } else {
+      if (cursor && (frame.from.incarnation !== cursor.incarnation || frame.from.sequence !== cursor.sequence)) {
+        cursor = null;
+        throw new Error("events: missed a change");
+      }
+      for (const [id, row] of frame.sessions) {
+        if (row) sessions.set(id, row);
+        else sessions.delete(id);
+      }
+      for (const w of frame.metadata?.workspaces ?? []) workspaces.set(w.id, w.name);
+    }
+    cursor = frame.cursor;
+    if (attached) {
+      const version = frame.conversation_versions?.[attached.id];
+      if (version && version.latest_seq > attached.wanted) {
+        attached.wanted = version.latest_seq;
+        void pump(attached);
+      } else {
+        settle(attached); // the turn may have ended without new entries
+      }
+    }
+    refresh();
+  }
+
+  // ---- the attached conversation --------------------------------------------
+
+  /** One fetch at a time per attachment; it keeps going until it has what the feed announced. */
+  async function pump(a: Attached): Promise<void> {
+    if (a.fetching) return;
+    a.fetching = true;
+    try {
+      do {
+        const query = a.afterSeq === null
+          ? ""
+          : `?after_seq=${a.afterSeq}&presentation_key=${encodeURIComponent(a.presentationKey ?? "")}`;
+        let t: Transcript;
+        try {
+          t = await daemon.request<Transcript>("GET", `/conversations/${a.id}${query}`, undefined, feed?.signal);
+        } catch (e) {
+          a.problem = e instanceof HttpError && e.status === 409
+            ? "the session is changing state; waiting for it"
+            : e instanceof HttpError && e.status === 404
+              ? "no live conversation: the session is not running (resume it with `mj resume`)"
+              : `could not read the conversation: ${(e as Error).message}`;
+          break;
+        }
+        if (attached !== a) return;
+        a.problem = undefined;
+        if (t.reset) a.entries.clear();
+        for (const entry of t.entries) a.entries.set(entry.id, entry);
+        a.afterSeq = t.latest_seq;
+        a.presentationKey = t.presentation_key;
+        if (a.wanted < t.latest_seq) a.wanted = t.latest_seq;
+        settle(a);
+      } while (attached === a && (a.afterSeq ?? 0) < a.wanted);
+    } finally {
+      a.fetching = false;
+      refresh();
+    }
+  }
+
+  /**
+   * Move entries that will not change any more into pi's chat, in order; the
+   * rest stay in the live widget.
+   *
+   * The transcript decides. An entry followed by another is final, unless it
+   * is a tool still waiting for its result. The last entry is final only once
+   * the turn is over and the transcript holds a record after its last change
+   * (the turn's end). The session row's phase alone is not enough: it travels
+   * on another path and can say the turn is over before the transcript has
+   * the reply's last words, which is how a reply was once cut off here.
+   */
+  function settle(a: Attached): void {
+    const running = sessions.get(a.id)?.chat_phase === "running";
+    const ids = [...a.entries.keys()].filter((id) => id > a.committedThrough).sort((x, y) => x - y);
+    const last = Math.max(...a.entries.keys());
+    const ready: Entry[] = [];
+    for (const id of ids) {
+      const entry = a.entries.get(id)!;
+      const toolOpen = entry.role === "tool" && /running|pending|started/.test(entry.tool_status ?? "");
+      if (running && toolOpen) break;
+      if (id === last && (running || (a.afterSeq ?? 0) <= entry.updated_seq)) break;
+      ready.push(entry);
+    }
+    if (!ready.length) return;
+    let shown = ready;
+    if (a.first && ready.length > ATTACH_HISTORY) {
+      shown = ready.slice(-ATTACH_HISTORY);
+      note([`… ${ready.length - ATTACH_HISTORY} earlier entries of ${a.title} not shown`]);
+    }
+    a.first = false;
+    commit(a, shown);
+    a.committedThrough = ready[ready.length - 1].id;
+  }
+
+  /** Leave the attached session, keeping what the widget showed in pi's chat. */
+  function release(): void {
+    const a = attached;
+    attached = undefined;
+    if (!a) return;
+    const rest = [...a.entries.values()].filter((e) => e.id > a.committedThrough).sort((x, y) => x.id - y.id);
+    commit(a, rest);
+    note([`detached from ${a.title}`]);
+  }
+
+  function commit(a: Attached, entries: Entry[]): void {
+    for (const entry of entries) pi.appendEntry("mj-entry", { title: a.title, entry });
+  }
+
+  // ---- commands --------------------------------------------------------------
+
+  function resolve(ref: string): Row | string {
+    const rows = [...sessions.values()];
+    const byId = rows.filter((r) => r.id.startsWith(ref));
+    if (byId.length === 1) return byId[0];
+    const needle = ref.toLowerCase();
+    const byTitle = rows.filter((r) => r.title.toLowerCase().includes(needle));
+    if (byTitle.length === 1) return byTitle[0];
+    const hits = byId.length ? byId : byTitle;
+    return hits.length
+      ? `"${ref}" matches ${hits.length} sessions: ${hits.map((r) => `${short(r.id)} ${r.title}`).join(", ")}`
+      : `no session matches "${ref}"`;
+  }
+
+  async function waitForSnapshot(): Promise<void> {
+    for (let i = 0; i < 100 && !cursor; i++) await sleep(100);
+    if (!cursor) throw new Error(`the daemon is not reached: ${link}`);
+  }
+
+  function list(): void {
+    const byWorkspace = new Map<string, Row[]>();
+    for (const row of sessions.values()) {
+      const name = workspaces.get(row.workspace_id) ?? short(row.workspace_id);
+      byWorkspace.set(name, [...(byWorkspace.get(name) ?? []), row]);
+    }
+    const lines: string[] = [];
+    for (const [name, rows] of [...byWorkspace].sort()) {
+      lines.push(`${name}`);
+      for (const r of rows.sort((x, y) => x.title.localeCompare(y.title))) {
+        const child = r.subagent_parent_id ? "  ↳" : "";
+        lines.push(`  ${short(r.id)}${child} ${phase(r).padEnd(10)} ${r.title}  (${r.profile_id}@${r.target_id})`);
+      }
+    }
+    note(lines.length ? lines : ["no sessions"]);
+  }
+
+  async function attach(ctx: ExtensionContext, ref: string): Promise<void> {
+    let row: Row | undefined;
+    if (ref) {
+      const hit = resolve(ref);
+      if (typeof hit === "string") return ctx.ui.notify(hit, "warning");
+      row = hit;
+    } else {
+      const rows = [...sessions.values()].sort((x, y) => x.title.localeCompare(y.title));
+      if (!rows.length) return ctx.ui.notify("no sessions", "warning");
+      const labels = rows.map((r) => `${short(r.id)}  ${phase(r).padEnd(10)} ${r.title}`);
+      const picked = await ctx.ui.select("Attach to which session?", labels);
+      if (!picked) return;
+      row = rows[labels.indexOf(picked)];
+    }
+    release();
+    attached = {
+      id: row.id,
+      title: row.title,
+      entries: new Map(),
+      committedThrough: 0,
+      afterSeq: null,
+      presentationKey: null,
+      wanted: 0,
+      fetching: false,
+      first: true,
+    };
+    note([`attached to ${short(row.id)} ${row.title}: what you type now goes to it; /mj detach to stop`]);
+    refresh();
+    await pump(attached);
+  }
+
+  async function act(ctx: ExtensionContext, body: Record<string, unknown>): Promise<boolean> {
+    try {
+      await daemon.request("POST", "/actions", body);
+      return true;
+    } catch (e) {
+      ctx.ui.notify(`mj: ${(e as Error).message}`, "error");
+      return false;
+    }
+  }
+
+  async function say(ctx: ExtensionContext, text: string): Promise<void> {
+    if (!attached) return ctx.ui.notify("attach to a session first: /mj attach", "warning");
+    await act(ctx, { action: "prompt", session_id: attached.id, command_id: randomUUID(), text });
+  }
+
+  const SUBCOMMANDS = ["ls", "attach", "detach", "say", "stop"];
+
+  pi.registerCommand("mj", {
+    description: "Mjolnir: /mj ls | attach [ref] | detach | say TEXT | stop",
+    getArgumentCompletions: (prefix: string) => {
+      const [sub, ...rest] = prefix.split(" ");
+      if (!rest.length) {
+        const items = SUBCOMMANDS.filter((s) => s.startsWith(sub)).map((s) => ({ value: s, label: s }));
+        return items.length ? items : null;
+      }
+      if (sub !== "attach") return null;
+      const items = [...sessions.values()]
+        .filter((r) => r.id.startsWith(rest.join(" ")) || r.title.toLowerCase().includes(rest.join(" ").toLowerCase()))
+        .map((r) => ({ value: `attach ${short(r.id)}`, label: `${short(r.id)} ${r.title}`, description: phase(r) }));
+      return items.length ? items : null;
+    },
+    handler: async (args, ctx) => {
+      ui = ctx;
+      ensureFeed();
+      const [sub = "ls", ...rest] = args.trim().split(/\s+/).filter(Boolean);
+      const arg = args.trim().slice(sub.length).trim();
+      try {
+        await waitForSnapshot();
+      } catch (e) {
+        return ctx.ui.notify(`mj: ${(e as Error).message}`, "error");
+      }
+      switch (sub) {
+        case "ls":
+          return list();
+        case "attach":
+          return attach(ctx, rest.join(" "));
+        case "detach":
+          release();
+          return refresh();
+        case "say":
+          return arg ? say(ctx, arg) : ctx.ui.notify("/mj say TEXT", "warning");
+        case "stop":
+          if (!attached) return ctx.ui.notify("not attached", "warning");
+          if (await act(ctx, { action: "interrupt-turn", session_id: attached.id })) ctx.ui.notify("interrupt sent", "info");
+          return;
+        default:
+          return ctx.ui.notify(`unknown: /mj ${sub} (ls, attach, detach, say, stop)`, "warning");
+      }
+    },
+  });
+
+  // While attached, plain typed input is a prompt for the attached session.
+  // Commands (/...) and shell lines (!...) still go to pi.
+  pi.on("input", async (event, ctx) => {
+    if (!attached || event.source !== "interactive") return { action: "continue" };
+    const text = event.text.trim();
+    if (!text || text.startsWith("/") || text.startsWith("!")) return { action: "continue" };
+    ui = ctx;
+    await say(ctx, event.text);
+    return { action: "handled" };
+  });
+
+  pi.registerEntryRenderer("mj-entry", (entry, { expanded }, theme) => {
+    const data = entry.data as { title: string; entry: Entry } | undefined;
+    if (!data) return new Text(theme.fg("warning", "[mj] missing entry"), 0, 0);
+    return new Text(renderEntry(data.entry, theme, data.title, expanded), 0, 0);
+  });
+
+  pi.registerEntryRenderer("mj-note", (entry, _options, theme) => {
+    const data = entry.data as { lines: string[] } | undefined;
+    return new Text(theme.fg("dim", (data?.lines ?? []).map((l, i) => (i ? l : `◆ ${l}`)).join("\n")), 0, 0);
+  });
+
+  pi.on("session_start", async (_event, ctx) => {
+    ui = ctx;
+  });
+
+  pi.on("session_shutdown", async () => {
+    feed?.abort();
+    feed = undefined;
+    attached = undefined;
+    cursor = null;
+    link = "connecting";
+  });
+}

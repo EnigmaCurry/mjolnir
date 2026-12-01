@@ -1,0 +1,49 @@
+# pi-mj
+
+A minimal developer console for the Mjolnir daemon inside
+[pi](https://pi.dev): list sessions, attach to one, prompt it, and watch its
+conversation stream in.
+
+```sh
+pi -e contrib/pi-mj/mj.ts
+```
+
+| Command | What it does |
+| --- | --- |
+| `/mj` or `/mj ls` | Lists sessions by workspace, with their state. |
+| `/mj attach [ref]` | Follows a session. `ref` is an id prefix or part of a title; without one, a menu opens. |
+| `/mj say TEXT` | Prompts the attached session. |
+| `/mj stop` | Interrupts the attached session's turn. |
+| `/mj detach` | Stops following. |
+
+While attached, anything typed that is not a `/command` or `!shell` line is a
+prompt for the attached session, not for pi. The footer says where input goes
+and how each session stands. Settled entries are written into pi's chat as
+TUI-only entries (never part of pi's model context); the entry still growing
+or a tool still running stays in a live panel above the editor.
+
+## How it talks to the daemon
+
+It uses the daemon's private viewer API, the one the web viewer uses
+(`web/src/api/client.ts`, `web/src/api/events.ts`), with the bearer token:
+
+- `GET /api/v1/viewer/events?format=changes[&since=INCARNATION:SEQ]`: SSE, a
+  snapshot of the session rows and then deltas, each with the conversations'
+  `latest_seq`;
+- `GET /api/v1/conversations/{id}?after_seq=N&presentation_key=K`: the
+  entries changed since `N`, or all of them with `reset: true`;
+- `POST /api/v1/actions` with `prompt` (with a fresh `command_id`) or
+  `interrupt-turn`.
+
+The address and token come from `mj daemon endpoint --json --existing`, which
+never starts a daemon. Set `MJ_PI_INSTANCE=NAME` to use `mj --instance NAME`.
+Nothing connects until the first `/mj` command.
+
+These routes are not the stable `/api/v1` contract: after updating Mjolnir,
+check `web/src/api/types.ts` for changes to the shapes in `mj.ts`.
+
+## Not done
+
+Answering an agent's structured questions (it shows the question and sends you
+to `mj` or the web viewer), creating, resuming or suspending sessions,
+choosing a model, and tools for pi's own model to drive sessions.
