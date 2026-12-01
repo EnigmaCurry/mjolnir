@@ -118,7 +118,9 @@ mj_build_executables() {
   cargo build --locked "${selection[@]}" "$@" --message-format=json-render-diagnostics |
   node --input-type=module -e '
     import { readFileSync } from "node:fs";
-    const artifacts = readFileSync(0, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
+    // Decode after reading: node 26'"'"'s readFileSync(0, "utf8") fast path
+    // (ReadFileUtf8) crashes in memcpy when stdin is a pipe that fills slowly.
+    const artifacts = readFileSync(0).toString("utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
     const lines = process.argv.slice(1).map(binary => {
       const paths = new Set(artifacts.filter(item => item.reason === "compiler-artifact" &&
         item.target?.name === binary && item.target.kind.includes("bin") && item.executable).map(item => item.executable));
