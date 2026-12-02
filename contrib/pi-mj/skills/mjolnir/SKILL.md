@@ -50,8 +50,13 @@ a session on such a folder, prepare it, then create the session:
 1. Not a Git repository: `git init` (the user's `init.defaultBranch` names
    the branch; do not choose one). Look at `git status` before the
    first commit: leave out build output and anything secret (`.env`, keys,
-   tokens); write a `.gitignore` for them. Then `git add -A` and
-   `git commit -m "Initial commit"`.
+   tokens); write a `.gitignore` for them. Ask the user how agents should
+   treat the default branch (unless they said): work on a branch per task and
+   push that branch while only they merge, or commit and push straight to
+   it. `~/.config/pi-mj/settings.json`'s `branchRule` (`branch` or `default`)
+   is their usual answer. Write it as a `## Git` section in `AGENTS.md`, and
+   make `CLAUDE.md` import it with a line `@AGENTS.md` (Claude Code reads
+   `CLAUDE.md`). Then `git add -A` and `git commit -m "Initial commit"`.
 2. No remote: if `forgejo-repo` is installed (`command -v forgejo-repo`),
    the user has their own Git forge (Forgejo). Publish the project there:
 

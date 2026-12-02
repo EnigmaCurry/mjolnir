@@ -58,6 +58,13 @@ offers to prepare it (`git init`, a first commit after showing its files, and
 a private repository on your Forgejo through `forgejo-repo`, with an optional
 description), to run on this machine instead, or to stop.
 
+Preparing a new project also asks how agents treat its default branch: work on
+a branch per task and push it while you merge, or commit and push straight to
+it. The answer becomes a `## Git` section in the project's `AGENTS.md` (with a
+`CLAUDE.md` that imports it), so every session's agent reads it. Your usual
+answer goes first: put it in `~/.config/pi-mj/settings.json` as
+`{"branchRule": "branch"}` or `{"branchRule": "default"}`.
+
 The attachment is kept in pi's session: after `/reload`, or when the pi
 session is resumed later, it attaches again and continues after the last
 entry already in the chat. `/mj detach` ends it for good.

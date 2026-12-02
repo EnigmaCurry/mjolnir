@@ -40,7 +40,8 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Text } from "@earendil-works/pi-tui";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
@@ -1229,6 +1230,9 @@ export default function (pi: ExtensionAPI) {
         appendFileSync(exclude, "\n# Mjolnir's working files\n.mj/\n");
       }
       if (!hasCommit) {
+        // How agents treat the default branch goes into the project, so every
+        // session's agent reads it; it appears in the first commit's list.
+        if (!(await writeBranchRule(ctx, cwd))) return false;
         const status = await git(cwd, ["status", "--porcelain", "--untracked-files=all"]);
         const files = status ? status.split("\n").map((line) => line.slice(3)) : [];
         if (files.length) {
@@ -1274,6 +1278,68 @@ export default function (pi: ExtensionAPI) {
       return fail(`could not publish to ${url}`, e);
     }
     note([`published ${name} to ${url} (private)${description ? `: ${description}` : ""}`]);
+    return true;
+  }
+
+  type BranchRule = "branch" | "default";
+
+  /** `branchRule` in ~/.config/pi-mj/settings.json: "branch", "default" or "ask". */
+  function defaultBranchRule(): BranchRule | "ask" {
+    try {
+      const path = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "pi-mj", "settings.json");
+      const rule = (JSON.parse(readFileSync(path, "utf8")) as { branchRule?: string }).branchRule;
+      return rule === "branch" || rule === "default" ? rule : "ask";
+    } catch {
+      return "ask";
+    }
+  }
+
+  function branchRuleText(rule: BranchRule, branch: string): string {
+    return rule === "branch"
+      ? [
+          "## Git",
+          "",
+          `- The default branch is \`${branch}\`. Do not commit to it or push it: only the`,
+          "  project's owner merges into it.",
+          "- Do each task on a branch of its own, named for the task (for example",
+          "  `fix-login-timeout`), with clear commit messages.",
+          "- Push that branch to `origin` when the work is ready or when asked, and say",
+          "  which branch it is.",
+          "",
+        ].join("\n")
+      : [
+          "## Git",
+          "",
+          `- Commit to the default branch \`${branch}\` with clear commit messages, and push`,
+          "  it to `origin` when the work is ready or when asked.",
+          "- Do not create other branches unless asked.",
+          "",
+        ].join("\n");
+  }
+
+  /**
+   * Ask how agents treat the default branch (the user's default first) and
+   * write it into AGENTS.md, with a CLAUDE.md that imports AGENTS.md since
+   * Claude Code reads CLAUDE.md. False when the user cancels.
+   */
+  async function writeBranchRule(ctx: ExtensionContext, cwd: string): Promise<boolean> {
+    const branch = (await git(cwd, ["symbolic-ref", "--short", "HEAD"]).catch(() => "")) || "main";
+    const BRANCH = `Agents work on a branch per task and push it; you merge into ${branch}`;
+    const DEFAULT = `Agents commit and push straight to ${branch}`;
+    const preferred = defaultBranchRule();
+    const choices = preferred === "default" ? [DEFAULT, BRANCH] : [BRANCH, DEFAULT];
+    const answer = await ctx.ui.select(
+      `How should agents treat ${branch}? This is written into AGENTS.md, which every session's agent reads.`,
+      [...choices, "Cancel"],
+    );
+    if (answer !== BRANCH && answer !== DEFAULT) return false;
+    const text = branchRuleText(answer === BRANCH ? "branch" : "default", branch);
+    const agents = join(cwd, "AGENTS.md");
+    if (!existsSync(agents)) writeFileSync(agents, `# ${basename(cwd)}\n\n${text}`);
+    else if (!/^## Git\s*$/m.test(readFileSync(agents, "utf8"))) appendFileSync(agents, `\n${text}`);
+    const claude = join(cwd, "CLAUDE.md");
+    if (!existsSync(claude)) writeFileSync(claude, "@AGENTS.md\n");
+    else if (!readFileSync(claude, "utf8").includes("@AGENTS.md")) appendFileSync(claude, "\n@AGENTS.md\n");
     return true;
   }
 
