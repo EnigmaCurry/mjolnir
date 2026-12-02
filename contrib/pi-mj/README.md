@@ -11,6 +11,7 @@ pi -e contrib/pi-mj/mj.ts
 | Command | What it does |
 | --- | --- |
 | `/mj` or `/mj ls` | Lists sessions by workspace, with their state. |
+| `/mj new [flags] [PROMPT]` | Creates a session on pi's folder with `mj new` and attaches to it. The flags `--target`, `--profile`, `--model`, `--effort`, `--title` and `--workspace` pass through; without them it uses the saved defaults, and the folder's workspace or a menu. |
 | `/mj attach [ref]` | Follows a session. `ref` is an id prefix or part of a title; without one, a menu opens. |
 | `/mj say TEXT` | Prompts the attached session. |
 | `/mj stop` | Interrupts the attached session's turn. |
@@ -52,5 +53,5 @@ check `web/src/api/types.ts` for changes to the shapes in `mj.ts`.
 ## Not done
 
 Answering an agent's structured questions (it shows the question and sends you
-to `mj` or the web viewer), creating or suspending sessions,
-choosing a model, and tools for pi's own model to drive sessions.
+to `mj` or the web viewer), suspending sessions,
+changing a running session's model, and tools for pi's own model to drive sessions.

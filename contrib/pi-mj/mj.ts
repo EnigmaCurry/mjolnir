@@ -6,6 +6,8 @@
 //   /mj say TEXT        prompt the attached session (the same as typing while attached)
 //   /mj stop            interrupt the attached session's turn
 //   /mj resume [ref]    resume a suspended session (attaching to one offers this too)
+//   /mj new [--target T] [--profile P] [--model M] [--effort E] [--title T] [--workspace W] [PROMPT]
+//                       create a session on pi's folder (`mj new`) and attach to it
 //
 // It speaks the daemon's private viewer API, the same one the web viewer uses
 // (web/src/api/client.ts, web/src/api/events.ts):
@@ -426,7 +428,9 @@ export default function (pi: ExtensionAPI) {
     cursor = frame.cursor;
     if (attached) {
       const a = attached;
-      const live = isLive(sessions.get(a.id));
+      const row = sessions.get(a.id);
+      if (row) a.title = row.title;
+      const live = isLive(row);
       if (live && !a.wasLive) wentLive(a);
       a.wasLive = live;
       const version = frame.conversation_versions?.[attached.id];
@@ -576,10 +580,16 @@ export default function (pi: ExtensionAPI) {
       if (!picked) return;
       row = rows[labels.indexOf(picked)];
     }
+    await follow(ctx, row.id, offer);
+  }
+
+  /** Follow one session by id; its row may not have reached the feed yet. */
+  async function follow(ctx: ExtensionContext, id: string, offer = true): Promise<void> {
+    const row = sessions.get(id);
     release();
     const a: Attached = {
-      id: row.id,
-      title: row.title,
+      id,
+      title: row?.title ?? "new session",
       entries: new Map(),
       committedThrough: 0,
       afterSeq: null,
@@ -592,12 +602,12 @@ export default function (pi: ExtensionAPI) {
       pending: [],
     };
     attached = a;
-    note([`attached to ${short(row.id)} ${row.title}: what you type now goes to it; /mj detach to stop`]);
+    note([`attached to ${short(id)} ${a.title}: what you type now goes to it; /mj detach to stop`]);
     refresh();
-    if (a.wasLive || row.transitioning) {
+    if (!row || a.wasLive || row.transitioning) {
       // A session that is starting or moving is fetched when it goes live.
       if (a.wasLive) await pump(a);
-      else a.problem = `the session is ${phase(row)}; following it`;
+      else a.problem = `the session is ${row ? phase(row) : "being created"}; following it`;
       return refresh();
     }
     if (offer) await offerResume(ctx, a);
@@ -670,6 +680,71 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
+  /** Flags of `mj new` that /mj new passes on; everything after them is the first prompt. */
+  const NEW_FLAGS = ["target", "profile", "model", "effort", "title", "workspace"];
+
+  function parseNew(arg: string): { flags: string[]; prompt: string; workspace: boolean } {
+    const flags: string[] = [];
+    let rest = arg.trim();
+    let workspace = false;
+    for (;;) {
+      const m = /^--([a-z]+)\s+("([^"]*)"|\S+)\s*/.exec(rest);
+      if (!m || !NEW_FLAGS.includes(m[1])) break;
+      flags.push(`--${m[1]}`, m[3] ?? m[2]);
+      if (m[1] === "workspace") workspace = true;
+      rest = rest.slice(m[0].length);
+    }
+    return { flags, prompt: rest, workspace };
+  }
+
+  function runNew(cwd: string, flags: string[], prompt: string): Promise<{ id: string; notice?: string }> {
+    const instance = process.env.MJ_PI_INSTANCE;
+    const args = [
+      ...(instance ? ["--instance", instance] : []),
+      "new", "--json", "--project-directory", cwd, ...flags, ...(prompt ? ["--", prompt] : []),
+    ];
+    return new Promise((resolve, reject) => {
+      execFile("mj", args, { cwd }, (error, stdout, stderr) => {
+        if (error) return reject(new Error((stderr || error.message).trim()));
+        try {
+          const r = JSON.parse(stdout) as { session_id: string; notice?: string };
+          resolve({ id: r.session_id, notice: r.notice });
+        } catch (e) {
+          reject(new Error(`mj new: ${(e as Error).message}`));
+        }
+      });
+    });
+  }
+
+  /**
+   * Create a session on pi's folder and attach to it. `mj new` picks the
+   * saved profile and target, and the workspace from the folder; when it
+   * cannot tell the workspace, it says so and the user picks one here.
+   */
+  async function create(ctx: ExtensionContext, arg: string): Promise<void> {
+    const { flags, prompt, workspace } = parseNew(arg);
+    ctx.ui.notify("mj: creating a session…", "info");
+    let made: { id: string; notice?: string };
+    try {
+      made = await runNew(ctx.cwd, flags, prompt);
+    } catch (e) {
+      const why = (e as Error).message;
+      const names = [...workspaces.values()].sort();
+      if (workspace || !/--workspace NAME/.test(why) || !names.length) {
+        return note(["mj new failed:", ...why.split("\n")]);
+      }
+      const picked = await ctx.ui.select("Create it in which workspace?", names);
+      if (!picked) return;
+      try {
+        made = await runNew(ctx.cwd, [...flags, "--workspace", picked], prompt);
+      } catch (e2) {
+        return note(["mj new failed:", ...(e2 as Error).message.split("\n")]);
+      }
+    }
+    if (made.notice) note([made.notice]);
+    await follow(ctx, made.id, false);
+  }
+
   async function act(ctx: ExtensionContext, body: Record<string, unknown>): Promise<boolean> {
     try {
       await daemon.request("POST", "/actions", body);
@@ -691,10 +766,10 @@ export default function (pi: ExtensionAPI) {
     await act(ctx, { action: "prompt", session_id: attached.id, command_id: randomUUID(), text });
   }
 
-  const SUBCOMMANDS = ["ls", "attach", "detach", "say", "stop", "resume"];
+  const SUBCOMMANDS = ["ls", "new", "attach", "detach", "say", "stop", "resume"];
 
   pi.registerCommand("mj", {
-    description: "Mjolnir: /mj ls | attach [ref] | detach | say TEXT | stop | resume [ref]",
+    description: "Mjolnir: /mj ls | new [--target T …] [PROMPT] | attach [ref] | detach | say TEXT | stop | resume [ref]",
     getArgumentCompletions: (prefix: string) => {
       const [sub, ...rest] = prefix.split(" ");
       if (!rest.length) {
@@ -720,6 +795,8 @@ export default function (pi: ExtensionAPI) {
       switch (sub) {
         case "ls":
           return list();
+        case "new":
+          return create(ctx, arg);
         case "attach":
           return attach(ctx, rest.join(" "));
         case "detach":
@@ -742,7 +819,7 @@ export default function (pi: ExtensionAPI) {
           return startResume(ctx, attached);
         }
         default:
-          return ctx.ui.notify(`unknown: /mj ${sub} (ls, attach, detach, say, stop, resume)`, "warning");
+          return ctx.ui.notify(`unknown: /mj ${sub} (ls, new, attach, detach, say, stop, resume)`, "warning");
       }
     },
   });
