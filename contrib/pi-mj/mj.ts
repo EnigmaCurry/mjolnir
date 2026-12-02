@@ -388,7 +388,8 @@ export default function (pi: ExtensionAPI) {
         out.push(theme.fg("warning", `? ${row.question_message ?? "the agent is waiting for you"} (answer it in mj or the web viewer)`));
       }
       if (a.problem) out.push(theme.fg("error", a.problem));
-      const header = theme.fg("accent", `◆ mj ${short(a.id)} ${a.title}`) +
+      const where = row ? ` · ${workspaces.get(row.workspace_id) ?? short(row.workspace_id)} on ${row.target_id}` : "";
+      const header = theme.fg("accent", `◆ mj ${short(a.id)} ${a.title}`) + theme.fg("dim", where) +
         theme.fg("dim", ` · ${phase(row)}${row?.activity && !/^\[?idle\]?$/i.test(row.activity) ? ` · ${row.activity}` : ""}` +
           `${row?.queued_prompt_count ? ` · ${row.queued_prompt_count} queued` : ""} · input goes here · /mj detach`);
       const rows = typeof tui?.terminal?.rows === "number" ? tui.terminal.rows : process.stdout.rows || 40;
@@ -649,12 +650,20 @@ export default function (pi: ExtensionAPI) {
       }
       return hit;
     }
-    const rows = [...sessions.values()].sort((x, y) => x.title.localeCompare(y.title));
+    const place = (r: Row) => workspaces.get(r.workspace_id) ?? "";
+    const rows = [...sessions.values()].sort(
+      (x, y) => place(x).localeCompare(place(y)) || x.title.localeCompare(y.title),
+    );
     if (!rows.length) {
       ctx.ui.notify("no sessions", "warning");
       return undefined;
     }
-    const labels = rows.map((r) => `${short(r.id)}  ${phase(r).padEnd(10)} ${r.title}`);
+    // The title is the agent's to change, so also say where the session is:
+    // its workspace (named after its folder by /mj new) and its target.
+    const labels = rows.map(
+      (r) =>
+        `${short(r.id)}  ${phase(r).padEnd(10)} ${r.title}  ·  ${workspaces.get(r.workspace_id) ?? short(r.workspace_id)} on ${r.target_id}`,
+    );
     const picked = await ctx.ui.select(question, labels);
     return picked ? rows[labels.indexOf(picked)] : undefined;
   }
