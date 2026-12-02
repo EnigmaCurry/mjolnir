@@ -3142,7 +3142,13 @@ fn aws_clone_receives_github_token_on_stdin_only() {
     let token = "ghs_secret-token";
     let mut repositories = bundle();
     repositories.repositories[0].url = Some("https://github.com/example/app.git".into());
-    let plan = provision_on_locator_plan(&locator, SESSION, &repositories, Some(token)).unwrap();
+    let plan = provision_on_locator_plan(
+        &locator,
+        SESSION,
+        &repositories,
+        CloneCredentials::github(Some(token)),
+    )
+    .unwrap();
     let clones = plan
         .commands
         .iter()
@@ -3157,7 +3163,8 @@ fn aws_clone_receives_github_token_on_stdin_only() {
         assert!(!format!("{command:?}").contains(token));
     }
 
-    let plan = provision_on_locator_plan(&locator, SESSION, &bundle(), None).unwrap();
+    let plan = provision_on_locator_plan(&locator, SESSION, &bundle(), CloneCredentials::default())
+        .unwrap();
     assert!(
         plan.commands
             .iter()
@@ -3212,9 +3219,12 @@ fn checkout_authentication_uses_real_git_without_persisting_the_token() {
     let mut bundle = bundle();
     bundle.repositories[0].url = Some("https://github.com/example/app.git".into());
     bundle.repositories[1].url = Some("https://example.invalid/non-github.git".into());
-    let commands = clone_commands(&bundle, "/workspace", Some(token), |args| {
-        CommandSpec::new(&args[0], args[1..].to_vec())
-    });
+    let commands = clone_commands(
+        &bundle,
+        "/workspace",
+        CloneCredentials::github(Some(token)),
+        |args| CommandSpec::new(&args[0], args[1..].to_vec()),
+    );
     let clone = |purpose: &str| {
         commands
             .iter()
@@ -3226,6 +3236,48 @@ fn checkout_authentication_uses_real_git_without_persisting_the_token() {
         Some(b"checkout-only-secret\n".as_slice())
     );
     assert!(clone("clone libs/lib").sensitive_stdin().is_none());
+
+    // A forge token reaches only the clone of a repository its entry covers,
+    // on stdin, never in argv; GitHub's repository keeps GitHub's token.
+    let forge = [mj_core::remote_git::TokenCredential {
+        url: "https://example.invalid/".into(),
+        username: "git".into(),
+        token: "forge-only-secret".into(),
+    }];
+    let other_forge = [mj_core::remote_git::TokenCredential {
+        url: "https://other.invalid/".into(),
+        username: "git".into(),
+        token: "other-forge-secret".into(),
+    }];
+    for (credentials, expected) in [
+        (&forge[..], Some(b"forge-only-secret\n".as_slice())),
+        (&other_forge[..], None),
+    ] {
+        let commands = clone_commands(
+            &bundle,
+            "/workspace",
+            CloneCredentials {
+                github_token: Some(token),
+                git: credentials,
+            },
+            |args| CommandSpec::new(&args[0], args[1..].to_vec()),
+        );
+        let clone = |purpose: &str| {
+            commands
+                .iter()
+                .find(|command| command.purpose == purpose)
+                .unwrap()
+        };
+        assert_eq!(clone("clone libs/lib").sensitive_stdin(), expected);
+        assert_eq!(
+            clone("clone app").sensitive_stdin(),
+            Some(b"checkout-only-secret\n".as_slice())
+        );
+        for command in &commands {
+            let argv = format!("{command:?}");
+            assert!(!argv.contains("forge-only-secret") && !argv.contains("other-forge-secret"));
+        }
+    }
 }
 
 fn cutoff_bundle(reference: Option<&str>) -> ProjectBundleSpec {
@@ -3241,9 +3293,12 @@ fn cutoff_bundle(reference: Option<&str>) -> ProjectBundleSpec {
 
 #[test]
 fn a_history_cutoff_initializes_and_fetches_by_object_id_instead_of_cloning() {
-    let commands = clone_commands(&cutoff_bundle(None), "/workspace", None, |args| {
-        CommandSpec::new(args[0].clone(), args[1..].to_vec())
-    });
+    let commands = clone_commands(
+        &cutoff_bundle(None),
+        "/workspace",
+        CloneCredentials::default(),
+        |args| CommandSpec::new(args[0].clone(), args[1..].to_vec()),
+    );
     let argv = commands
         .iter()
         .map(|command| {
@@ -3283,7 +3338,7 @@ fn a_history_cutoff_initializes_and_fetches_by_object_id_instead_of_cloning() {
     let commands = clone_commands(
         &cutoff_bundle(Some("/run/hel/git-cache/key.bundle")),
         "/workspace",
-        None,
+        CloneCredentials::default(),
         |args| CommandSpec::new(args[0].clone(), args[1..].to_vec()),
     );
     assert!(commands.iter().all(|command| {
@@ -3315,7 +3370,13 @@ fn aws_cutoff_fetch_receives_github_token_on_stdin_only() {
     let token = "ghs_secret-token";
     let mut repositories = cutoff_bundle(None);
     repositories.repositories[0].url = Some("https://github.com/example/app.git".into());
-    let plan = provision_on_locator_plan(&locator, SESSION, &repositories, Some(token)).unwrap();
+    let plan = provision_on_locator_plan(
+        &locator,
+        SESSION,
+        &repositories,
+        CloneCredentials::github(Some(token)),
+    )
+    .unwrap();
     let with_token = plan
         .commands
         .iter()

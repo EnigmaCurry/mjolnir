@@ -6,7 +6,7 @@ pub fn provision_on_locator_plan(
     locator: &TargetLocator,
     session_id: &str,
     bundle: &ProjectBundleSpec,
-    github_token: Option<&str>,
+    credentials: CloneCredentials<'_>,
 ) -> Result<CommandPlan> {
     bundle.validate()?;
     verify_locator(locator, session_id)?;
@@ -23,7 +23,7 @@ pub fn provision_on_locator_plan(
             .stage(ProvisionStage::Cloning),
     ];
     commands.extend(install_git_plan(ExecutionBoundary::Ssh(ssh)).commands);
-    commands.extend(clone_commands(bundle, workspace, github_token, |args| {
+    commands.extend(clone_commands(bundle, workspace, credentials, |args| {
         ssh_command_owned(SshTrafficClass::Bulk, ssh, args)
     }));
     Ok(CommandPlan {
@@ -38,7 +38,7 @@ pub fn recover_checkout_plan(
     session_id: &str,
     bundle: &ProjectBundleSpec,
     workspace: &str,
-    github_token: Option<&str>,
+    credentials: CloneCredentials<'_>,
     existing_repositories: &std::collections::BTreeSet<String>,
 ) -> Result<CommandPlan> {
     bundle.validate()?;
@@ -53,7 +53,7 @@ pub fn recover_checkout_plan(
         .retain(|repository| !existing_repositories.contains(&repository.destination));
     Ok(CommandPlan {
         description: "reconstruct missing checkout in staging".into(),
-        commands: clone_commands(&missing, workspace, github_token, |args| {
+        commands: clone_commands(&missing, workspace, credentials, |args| {
             locator_command(SshTrafficClass::Bulk, locator, args)
         }),
     })

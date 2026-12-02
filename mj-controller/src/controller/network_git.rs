@@ -1877,7 +1877,7 @@ mod tests {
             for command in targets::provision_local_bundle_plan(
                 &bundle,
                 &self.workspace.to_string_lossy(),
-                None,
+                targets::CloneCredentials::default(),
             )
             .unwrap()
             .commands

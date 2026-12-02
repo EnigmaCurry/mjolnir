@@ -1295,7 +1295,14 @@ impl Controller {
                     session_id,
                     &bundle,
                     &live_path(&recovery.restore.workspace_root).to_string_lossy(),
-                    github_token.as_deref(),
+                    targets::CloneCredentials {
+                        github_token: github_token.as_deref(),
+                        git: &self
+                            .config
+                            .git
+                            .read_tokens()
+                            .context("resolve [[git.credentials]] for the session's clone")?,
+                    },
                     &existing_repositories,
                 )?
                 .execute_concurrent(executor)?;

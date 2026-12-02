@@ -715,6 +715,7 @@ fn deployment_capacity_groups_local_and_same_host_targets() {
         phone: Default::default(),
         daemon: Default::default(),
         github: Default::default(),
+        git: Default::default(),
         guardian: Default::default(),
         review: Default::default(),
         sessionwiki: Default::default(),

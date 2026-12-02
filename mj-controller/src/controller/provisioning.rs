@@ -852,9 +852,16 @@ impl Controller {
             }
             let _timing = LaunchPhaseTimer::new(session_id, "plan managed checkout");
             let managed_checkout = self.plan_managed_raw_worktree(session_id, executor)?;
-            Ok(managed_checkout)
+            // Read now, so a missing or malformed token file fails before
+            // anything is created, under this provisioning's failure handling.
+            let git_credentials = self
+                .config
+                .git
+                .read_tokens()
+                .context("resolve [[git.credentials]] for the session's clone")?;
+            Ok((managed_checkout, git_credentials))
         })();
-        let managed_checkout = match preparation {
+        let (managed_checkout, git_credentials) = match preparation {
             Ok(created) => created,
             Err(error) if failure_disposition == ProvisioningFailureDisposition::Discard => {
                 return Err(self.rollback_unless_interrupted(session_id, error, interrupted)?);
@@ -1015,7 +1022,11 @@ impl Controller {
                     .and_then(|bundle| {
                         if matches!(target, targets::TargetTemplate::LocalBare) {
                             let (_, worker_root) = self.worker_placement(session_id)?;
-                            return targets::provision_local_bundle_plan(bundle, &worker_root, github_token);
+                            return targets::provision_local_bundle_plan(
+                                bundle,
+                                &worker_root,
+                                targets::CloneCredentials { github_token, git: &git_credentials },
+                            );
                         }
                         let identity = crate::database::ownership_identity()?;
                         targets::provision_plan_named(
@@ -1028,6 +1039,7 @@ impl Controller {
                             &resource_name,
                             targets::ProvisionOptions {
                                 github_token: session.no_github_credentials.then_some(github_token).flatten(),
+                                git_credentials: &git_credentials,
                                 nitro_mbx_remote: match &nitro_cache {
                                     NitroBuildCache::Remote(remote) => Some(remote),
                                     _ => None,
@@ -1178,7 +1190,7 @@ impl Controller {
                         bundle
                             .as_ref()
                             .context("AWS provisioning requires a project bundle")?,
-                        github_token,
+                        targets::CloneCredentials { github_token, git: &git_credentials },
                     )
                 } else {
                     Ok(remainder)

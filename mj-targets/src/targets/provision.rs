@@ -28,6 +28,9 @@ pub fn provision_plan(
 #[derive(Clone, Copy, Default)]
 pub struct ProvisionOptions<'a> {
     pub github_token: Option<&'a str>,
+    /// Tokens for other Git forges, used by the clone whatever the session's
+    /// GitHub credential choice: the session must be able to start.
+    pub git_credentials: &'a [mj_core::remote_git::TokenCredential],
     pub nitro_mbx_remote: Option<&'a NitroMbxRemote<'a>>,
 }
 
@@ -46,7 +49,10 @@ pub fn provision_plan_named(
     name: &str,
     options: ProvisionOptions<'_>,
 ) -> Result<CommandPlan> {
-    let github_token = options.github_token;
+    let credentials = CloneCredentials {
+        github_token: options.github_token,
+        git: options.git_credentials,
+    };
     ensure!(
         resource_name_belongs_to(name, session_id)?,
         "invalid target resource generation"
@@ -93,7 +99,7 @@ pub fn provision_plan_named(
                 })
                 .commands,
             );
-            commands.extend(clone_commands(bundle, &workspace, github_token, |args| {
+            commands.extend(clone_commands(bundle, &workspace, credentials, |args| {
                 container_exec("podman", name, args)
             }));
         }
@@ -142,7 +148,7 @@ pub fn provision_plan_named(
                 })
                 .commands,
             );
-            commands.extend(clone_commands(bundle, &workspace, github_token, |args| {
+            commands.extend(clone_commands(bundle, &workspace, credentials, |args| {
                 container_exec(engine, name, args)
             }));
             if let Some(ssh) = ssh {
@@ -165,7 +171,7 @@ pub fn provision_plan_named(
                     .creates_target(),
             );
             commands.extend(install_git_plan(ExecutionBoundary::Ssh(ssh)).commands);
-            commands.extend(clone_commands(bundle, &workspace, github_token, |args| {
+            commands.extend(clone_commands(bundle, &workspace, credentials, |args| {
                 ssh_command_owned(SshTrafficClass::Bulk, ssh, args)
             }));
         }
@@ -193,7 +199,7 @@ pub fn provision_plan_named(
                 })
                 .commands,
             );
-            commands.extend(clone_commands(bundle, &workspace, github_token, |args| {
+            commands.extend(clone_commands(bundle, &workspace, credentials, |args| {
                 command_over_ssh(
                     SshTrafficClass::Bulk,
                     container_exec(MICROVM_ENGINE, name, args),
@@ -222,7 +228,7 @@ pub fn provision_plan_named(
                 })
                 .commands,
             );
-            commands.extend(clone_commands(bundle, &workspace, github_token, |args| {
+            commands.extend(clone_commands(bundle, &workspace, credentials, |args| {
                 command_over_ssh(
                     SshTrafficClass::Bulk,
                     container_exec("podman", name, args),
@@ -242,12 +248,12 @@ pub fn provision_plan_named(
 pub fn provision_local_bundle_plan(
     bundle: &ProjectBundleSpec,
     worker_root: &str,
-    github_token: Option<&str>,
+    credentials: CloneCredentials<'_>,
 ) -> Result<CommandPlan> {
     bundle.validate()?;
     Ok(CommandPlan {
         description: "provision local bundle workspace".into(),
-        commands: clone_commands(bundle, worker_root, github_token, |args| {
+        commands: clone_commands(bundle, worker_root, credentials, |args| {
             CommandSpec::new(args[0].clone(), args[1..].to_vec())
         }),
     })

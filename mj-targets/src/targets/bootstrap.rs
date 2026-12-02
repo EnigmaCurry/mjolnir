@@ -180,12 +180,31 @@ pub fn install_git_plan(boundary: ExecutionBoundary<'_>) -> CommandPlan {
 /// [`CommandPlan`], so a single fixed marker never mixes batches across plans.
 pub(super) const BUNDLE_REPOSITORIES_PARALLEL_GROUP: u32 = 1;
 
+/// Credentials a session's clone may use: GitHub's token, and the tokens of
+/// other Git forges (`[[git.credentials]]`), each offered only to repository
+/// URLs its entry covers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CloneCredentials<'a> {
+    pub github_token: Option<&'a str>,
+    pub git: &'a [mj_core::remote_git::TokenCredential],
+}
+
+impl<'a> CloneCredentials<'a> {
+    pub fn github(github_token: Option<&'a str>) -> Self {
+        Self {
+            github_token,
+            git: &[],
+        }
+    }
+}
+
 pub fn clone_commands(
     bundle: &ProjectBundleSpec,
     workspace: &str,
-    github_token: Option<&str>,
+    credentials: CloneCredentials<'_>,
     wrap: impl Fn(Vec<String>) -> CommandSpec,
 ) -> Vec<CommandSpec> {
+    let github_token = credentials.github_token;
     let mut commands = vec![
         wrap(vec![
             "mkdir".to_owned(),
@@ -212,6 +231,12 @@ pub fn clone_commands(
                 && fetches_repository(&args)
             {
                 let (args, input) = clone_with_github_token(args, token);
+                wrap(args).with_sensitive_stdin(input)
+            } else if let Some(credential) =
+                mj_core::remote_git::token_credential_for(credentials.git, url)
+                && fetches_repository(&args)
+            {
+                let (args, input) = clone_with_forge_token(args, credential);
                 wrap(args).with_sensitive_stdin(input)
             } else {
                 wrap(args)
@@ -401,6 +426,35 @@ pub(super) fn clone_with_github_token(args: Vec<String>, token: &str) -> (Vec<St
     debug_assert_eq!(args.first().map(String::as_str), Some("git"));
     wrapped.extend(args.into_iter().skip(1));
     let mut input = token.as_bytes().to_vec();
+    input.push(b'\n');
+    (wrapped, input)
+}
+
+/// Run one checkout fetch with a forge token that only that process sees,
+/// the way [`clone_with_github_token`] does for GitHub: the token arrives on
+/// stdin, so it stays out of argv, the environment of other processes, and
+/// Git configuration, and the helper answers only for the forge's URL.
+pub(super) fn clone_with_forge_token(
+    args: Vec<String>,
+    credential: &mj_core::remote_git::TokenCredential,
+) -> (Vec<String>, Vec<u8>) {
+    let token_env = mj_core::remote_git::GIT_TOKEN_ENV;
+    let mut wrapped = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        format!(
+            "IFS= read -r {token_env} || exit 1; export {token_env} GIT_TERMINAL_PROMPT=0; exec \"$@\""
+        ),
+        "mj-git-token".to_owned(),
+        "git".to_owned(),
+    ];
+    wrapped.extend(mj_core::remote_git::token_credential_clone_config(
+        &credential.url,
+        &credential.username,
+    ));
+    debug_assert_eq!(args.first().map(String::as_str), Some("git"));
+    wrapped.extend(args.into_iter().skip(1));
+    let mut input = credential.token.as_bytes().to_vec();
     input.push(b'\n');
     (wrapped, input)
 }
