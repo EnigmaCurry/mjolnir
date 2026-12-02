@@ -357,7 +357,8 @@ type dashboardContext struct {
 	composerDaemonRequests map[string]chat.ChatDaemonSender
 	// draftSaveFailures are retained so quitting cannot erase their notice
 	// before it is read.
-	draftSaveFailures map[string]string
+	draftSaveFailures      map[string]string
+	pendingDraftRecoveries map[string][]pendingDraftRecovery
 	// openingChatSessions: session-manager attachment is asynchronous; an
 	// actor may need to answer from a worker or relay before a chat can be
 	// built. Each pane runs its own attach, so opening one conversation
@@ -881,20 +882,10 @@ func discardSessionComposer(dashboard *tui.DashboardState, chats map[string]*cha
 	panic("unported: mj-cli/src/dashboard.rs discard_session_composer")
 }
 
-// terminalDraftState queues a draft for a known session even after it
-// leaves the current feed. Receipt durability is owned separately by
-// readReceipts.
-type terminalDraftState struct {
-	clientID  string
-	sessionID string
-	revision  uint64
-	draft     core.DetachedSessionDraft
-}
-
-// recordTerminalDraftState starts the draft's save, or reports an unknown
-// session on the notice bar and answers nil.
-func recordTerminalDraftState(controller *controller.Controller, departed *core.SessionRecord, dashboard *tui.DashboardState, draft terminalDraftState, updates *core.Unbounded[dashboardIoUpdate], tracker client.CriticalOperationTracker) *core.JoinHandle[struct{}] {
-	panic("unported: mj-cli/src/dashboard.rs record_terminal_draft_state")
+// discardComposer discards the session's composer and fails the draft
+// recoveries still waiting for its save.
+func (c *dashboardContext) discardComposer(sessionID string) {
+	panic("unported: mj-cli/src/dashboard.rs DashboardContext::discard_composer")
 }
 
 // openingCancelEvent reports whether event is the Escape that cancels the

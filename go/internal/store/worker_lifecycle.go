@@ -150,6 +150,10 @@ func ObserveWorkerRestartOutcome(owner *WorkerPermit, target core.TargetLocator,
 		slog.Warn("ready worker did not reach replacement build; releasing failed intent",
 			"session_id", sessionID, "expected", intent.DesiredBuild, "actual", actual)
 	}
+	if !failed && !prepared &&
+		(intent.DesiredBuild == "" || (snapshot.WorkerBuild != nil && *snapshot.WorkerBuild == intent.DesiredBuild)) {
+		return ActivateWorkerRestart(ctx, sessionID, intent.OperationID)
+	}
 	return FinishWorkerRestart(ctx, sessionID, intent.OperationID)
 }
 
@@ -228,6 +232,12 @@ func WorkerPermitAcquire(ctx context.Context, sessionID string, holder core.Hold
 	if admission.SessionID() != sessionID {
 		admission.Release()
 		return nil, fmt.Errorf("worker admission belongs to another session: %s", sessionID)
+	}
+	// Work that shares the session (upgrade preparation) may not touch the
+	// worker; the gate owns which kinds those are.
+	if attempt, ok := admission.Background(); ok && !attempt.MayActOnWorker() {
+		admission.Release()
+		return nil, fmt.Errorf("work sharing the session cannot mutate the worker of %s", sessionID)
 	}
 	if owner := Current(ctx, sessionID); owner != nil {
 		admission.Release()

@@ -87,7 +87,18 @@ func PlanReviewKeepPlanning() ElicitationResponse {
 }
 
 func NormalizedPlanReview(id string, value any) ElicitationRequest {
-	plan, ok := NestedString(value, []string{"plan", "plan_content", "planContent"})
+	var plan string
+	var ok bool
+	if _, isPermission := agentJSONGet(value, "toolCall"); isPermission {
+		plan, ok = PermissionPlanText(value)
+	} else {
+		// Grok's native plan RPC carries the proposal directly in its params.
+		for _, key := range []string{"plan", "plan_content", "planContent"} {
+			if plan, ok = agentJSONString(value, key); ok {
+				break
+			}
+		}
+	}
 	if !ok {
 		plan = "The agent did not provide plan text in its review request."
 	}
@@ -126,35 +137,13 @@ func NormalizedPlanReview(id string, value any) ElicitationRequest {
 	}
 }
 
-// NestedString finds the first string under any of keys, searching value
-// depth first. value is a decoded JSON value (jsonvalue.Object or
-// map[string]any, []any, ...). A jsonvalue.Object is searched in member
-// order, as serde_json's preserve_order map is; a Go map has no order, so its
-// members are searched in sorted key order.
-func NestedString(value any, keys []string) (string, bool) {
-	if _, isObject := agentJSONMembers(value); isObject {
-		for _, key := range keys {
-			member, _ := agentJSONGet(value, key)
-			if found, ok := member.(string); ok {
-				return found, true
-			}
-		}
-		members, _ := agentJSONMembers(value)
-		for _, member := range members {
-			if found, ok := NestedString(member.Value, keys); ok {
-				return found, true
-			}
-		}
-		return "", false
-	}
-	if items, ok := value.([]any); ok {
-		for _, item := range items {
-			if found, ok := NestedString(item, keys); ok {
-				return found, true
-			}
-		}
-	}
-	return "", false
+// PermissionPlanText is the proposal a plan permission request carries in
+// its declared wire field, `toolCall.rawInput.plan`. request is a decoded
+// JSON value.
+func PermissionPlanText(request any) (string, bool) {
+	plan, _ := agentJSONPointer(request, "toolCall", "rawInput", "plan")
+	text, ok := plan.(string)
+	return text, ok
 }
 
 // agentJSONMembers lists the members of a decoded JSON object, in member
@@ -908,10 +897,18 @@ type RuntimeEventElicitationRequested struct {
 	Request ElicitationRequest `json:"request"`
 }
 
+type RuntimeEventGuardianReviewed struct {
+	Review PriorGuardianReview `json:"review"`
+}
+
 type RuntimeEventElicitationResolved struct {
 	ElicitationID string  `json:"elicitation_id"`
 	Action        string  `json:"action"`
 	Reply         *string `json:"reply,omitempty"`
+	// Answers is the person's submitted values; nil is none, as Rust's
+	// Option.
+	Answers            *[]TrustedUserAnswerField `json:"answers,omitempty"`
+	PermissionDecision *ManualPermissionDecision `json:"permission_decision,omitempty"`
 }
 
 type RuntimeEventPromptFinished struct {
@@ -1060,6 +1057,7 @@ func (RuntimeEventClaudeAsyncTaskControlChanged) isRuntimeEvent() {}
 func (RuntimeEventAirTaskChanged) isRuntimeEvent()                {}
 func (RuntimeEventClaudeTurnResult) isRuntimeEvent()              {}
 func (RuntimeEventElicitationRequested) isRuntimeEvent()          {}
+func (RuntimeEventGuardianReviewed) isRuntimeEvent()              {}
 func (RuntimeEventElicitationResolved) isRuntimeEvent()           {}
 func (RuntimeEventPromptFinished) isRuntimeEvent()                {}
 func (RuntimeEventNotice) isRuntimeEvent()                        {}
@@ -1165,6 +1163,11 @@ func (v RuntimeEventClaudeTurnResult) MarshalJSON() ([]byte, error) {
 func (v RuntimeEventElicitationRequested) MarshalJSON() ([]byte, error) {
 	type body RuntimeEventElicitationRequested
 	return agentTaggedJSON("type", "elicitation_requested", body(v))
+}
+
+func (v RuntimeEventGuardianReviewed) MarshalJSON() ([]byte, error) {
+	type body RuntimeEventGuardianReviewed
+	return agentTaggedJSON("type", "guardian_reviewed", body(v))
 }
 
 func (v RuntimeEventElicitationResolved) MarshalJSON() ([]byte, error) {
@@ -1337,6 +1340,8 @@ func UnmarshalRuntimeEvent(data []byte) (RuntimeEvent, error) {
 		return agentDecodeInto[RuntimeEventClaudeTurnResult, RuntimeEvent](data)
 	case "elicitation_requested":
 		return agentDecodeInto[RuntimeEventElicitationRequested, RuntimeEvent](data)
+	case "guardian_reviewed":
+		return agentDecodeInto[RuntimeEventGuardianReviewed, RuntimeEvent](data)
 	case "elicitation_resolved":
 		return agentDecodeInto[RuntimeEventElicitationResolved, RuntimeEvent](data)
 	case "prompt_finished":

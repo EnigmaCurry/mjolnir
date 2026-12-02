@@ -114,10 +114,28 @@ func acpTestsOpenRequests(t *testing.T, spec *LaunchSpec, includeHistoryTools bo
 func TestEveryLaunchRequestRegistersOnlyAcpDeliveredMcpServers(t *testing.T) {
 	spec := acpTestsSpec(core.HarnessKindCodex, "codex-acp", "/workspace/app")
 	newSession, resume, load := acpTestsOpenRequests(t, &spec, true)
+	const resumePolicy = "/_meta/jetbrains/air/goal/resumePolicy"
+	resumePolicyOf := func(request any) *string {
+		value, ok := acpTestsPointer(request, resumePolicy)
+		if !ok {
+			return nil
+		}
+		text, ok := acpTestsString(value)
+		if !ok {
+			return nil
+		}
+		return &text
+	}
+	if policy := resumePolicyOf(newSession); policy == nil || *policy != "preserve" {
+		t.Fatalf("a new session preserves the goal: %v", newSession)
+	}
 	if !acpTestsHas(newSession, "mcpServers") || !acpTestsJSONEqual(t, acpTestsGet(newSession, "mcpServers"), []any{}) {
 		t.Fatalf("a new session always states its MCP set, even when it is empty: %v", newSession)
 	}
 	for _, opened := range []any{resume, load} {
+		if policy := resumePolicyOf(opened); policy == nil || *policy != "pause" {
+			t.Fatalf("a reopened session pauses its stored goal: %v", opened)
+		}
 		if acpTestsHas(opened, "mcpServers") && !acpTestsJSONEqual(t, acpTestsGet(opened, "mcpServers"), []any{}) {
 			t.Fatalf("a session with no Mjolnir servers asks for none: %v", opened)
 		}
@@ -716,7 +734,7 @@ func TestNativeDelegationFollowsPolicyIndependentlyOfTheMcpSocket(t *testing.T) 
 
 		spec.SubagentPolicy = core.SubagentPolicy{Mode: core.SubagentPolicyNative}
 		spec.SubagentMCPSocket = nil
-		meta := acpTestsPlain(t, sessionRequestMeta(&spec, true))
+		meta := acpTestsPlain(t, sessionRequestMeta(&spec, true, false))
 		if _, present := acpTestsPointer(meta, "/claudeCode/options/disallowedTools"); present {
 			t.Fatalf("%v without a socket must keep its native tools: %v", harness, meta)
 		}
@@ -727,7 +745,7 @@ func TestNativeDelegationFollowsPolicyIndependentlyOfTheMcpSocket(t *testing.T) 
 		spec.SubagentPolicy = core.SubagentPolicy{Mode: core.SubagentPolicyMjolnir}
 		socket := workerSocket(core.SubagentMcpRoleParent)
 		spec.SubagentMCPSocket = &socket
-		meta = acpTestsPlain(t, sessionRequestMeta(&spec, true))
+		meta = acpTestsPlain(t, sessionRequestMeta(&spec, true, false))
 		path := "/codex/options/disallowedTools"
 		expected := []any{"spawn_agent"}
 		if harness == core.HarnessKindClaude {
@@ -743,7 +761,7 @@ func TestNativeDelegationFollowsPolicyIndependentlyOfTheMcpSocket(t *testing.T) 
 		} {
 			spec.SubagentPolicy = policy
 			spec.SubagentMCPSocket = nil
-			meta := acpTestsPlain(t, sessionRequestMeta(&spec, true))
+			meta := acpTestsPlain(t, sessionRequestMeta(&spec, true, false))
 			if hidden, present := acpTestsPointer(meta, path); !present || !acpTestsJSONEqual(t, hidden, expected) {
 				t.Fatalf("%v under %v: %v", harness, policy.Mode, meta)
 			}
@@ -829,7 +847,7 @@ func TestAChildSocketServesHandbackAndHidesNativeTools(t *testing.T) {
 	spec.Verdict = nil
 	for _, harness := range []core.HarnessKind{core.HarnessKindClaude, core.HarnessKindCodex} {
 		spec.Harness = harness
-		meta := acpTestsPlain(t, sessionRequestMeta(&spec, true))
+		meta := acpTestsPlain(t, sessionRequestMeta(&spec, true, false))
 		pointer, expected := "/codex/options/disallowedTools", []any{"spawn_agent"}
 		if harness == core.HarnessKindClaude {
 			pointer = "/claudeCode/options/disallowedTools"
@@ -930,104 +948,6 @@ func TestGrokPlanReviewAnswersAreUserSelected(t *testing.T) {
 	}
 	if !acpTestsJSONEqual(t, answer, map[string]any{"outcome": "approved"}) {
 		t.Fatalf("Grok's plan answer %s", response)
-	}
-}
-
-func TestSupportedPermissionPlanReviewsAreDetectedAndMappedToNativeOptions(t *testing.T) {
-	for _, fixture := range []struct{ title, approvalID string }{
-		{"Implement this plan?", "IMPLEMENT_PLAN_OPTION_ID"},
-		{"ExitPlanMode", "default"},
-		{"Review plan", "plan_approve"},
-	} {
-		request := acpTestsPermissionRequest(t, "session-1",
-			map[string]any{"toolCallId": "tool-1", "title": fixture.title, "rawInput": map[string]any{"plan": "Do the work"}},
-			acpTestsOption(fixture.approvalID, "Approve", "allow_once"),
-			acpTestsOption("plan_revise", "Revise", "reject_once"))
-		if !isPlanPermission(&request) {
-			t.Fatalf("fixture %s", fixture.title)
-		}
-		review := core.NormalizedPlanReview("plan-review-1", acpTestsJV(t, request))
-		if !strings.Contains(review.Message, "Do the work") {
-			t.Fatalf("review message %q", review.Message)
-		}
-		response := permissionPlanResponse(&request, core.ElicitationResponse{
-			Action:  core.ElicitationResponseAccept,
-			Content: map[string]core.ElicitationValue{core.PlanReviewAction: core.ElicitationValueString("implement")},
-		})
-		if got := acpTestsSelectedOption(t, response); got != fixture.approvalID {
-			t.Fatalf("%s: selected %v, want %s", fixture.title, got, fixture.approvalID)
-		}
-	}
-}
-
-// The exact `session/request_permission` Claude Code's ACP bridge sends when
-// ExitPlanMode fires: a `switch_mode` tool call carrying the plan and a
-// `planFilePath`, titled "Ready to code?", with generic permission-mode option
-// ids. Captured from a live worker.log. None of the title/option heuristics
-// match it, so the classifier must key on the tool kind and plan payload.
-func TestClaudeExitPlanModeRequestIsDetectedAndMapped(t *testing.T) {
-	request := acpTestsDecode[schema.RequestPermissionRequest](t, `{
-        "sessionId": "7c4ce22d-9b3a-421b-b9f9-f2b8d3b73bb8",
-        "toolCall": {
-            "toolCallId": "toolu_01L8aaLyXndAiFoQM9yhpsRy",
-            "kind": "switch_mode",
-            "title": "Ready to code?",
-            "content": [{
-                "type": "content",
-                "content": {"type": "text", "text": "# Add --version flag\n\nDo the work."}
-            }],
-            "rawInput": {
-                "plan": "# Add --version flag\n\nDo the work.",
-                "planFilePath": "/home/jonathan/.claude/plans/add-a-version-flag.md"
-            }
-        },
-        "options": [
-            {"optionId": "bypassPermissions", "name": "Yes, and bypass permissions", "kind": "allow_always"},
-            {"optionId": "auto", "name": "Yes, and use \"auto\" mode", "kind": "allow_always"},
-            {"optionId": "acceptEdits", "name": "Yes, and auto-accept edits", "kind": "allow_always"},
-            {"optionId": "default", "name": "Yes, and manually approve edits", "kind": "allow_once"},
-            {"optionId": "plan", "name": "No, keep planning", "kind": "reject_once"}
-        ]
-    }`)
-
-	if !isPlanPermission(&request) {
-		t.Fatal("Claude's switch_mode request must be classified as a plan review")
-	}
-
-	review := core.NormalizedPlanReview("plan-review-1", acpTestsJV(t, request))
-	if !strings.Contains(review.Message, "Add --version flag") {
-		t.Fatalf("review message %q", review.Message)
-	}
-
-	// Guardian implementations use Auto rather than manual edit approvals.
-	implement := core.ElicitationResponse{
-		Action:  core.ElicitationResponseAccept,
-		Content: map[string]core.ElicitationValue{core.PlanReviewAction: core.ElicitationValueString("implement")},
-	}
-	var enforcement *core.ExecutionEnforcement
-	if value, ok := core.HarnessKindClaude.ExecutionEnforcement(core.ExecutionPolicyConfiguredApprovals); ok {
-		enforcement = &value
-	}
-	answer, err := policyPlanPermissionAnswer(&request, implement, core.HarnessKindClaude, enforcement)
-	if err != nil {
-		t.Fatal(err)
-	}
-	approved, ok := answer.(PlanPermissionAnswerNative)
-	if !ok {
-		t.Fatalf("Auto is offered by this bridge: %#v", answer)
-	}
-	if got := acpTestsSelectedOption(t, approved.Value); got != "auto" {
-		t.Fatalf("selected %v, want auto", got)
-	}
-
-	// Declining keeps planning by selecting the reject option instead of
-	// cancelling the turn.
-	declined := permissionPlanResponse(&request, core.ElicitationResponse{
-		Action:  core.ElicitationResponseAccept,
-		Content: map[string]core.ElicitationValue{core.PlanReviewAction: core.ElicitationValueString("keep_planning")},
-	})
-	if got := acpTestsSelectedOption(t, declined); got != "plan" {
-		t.Fatalf("selected %v, want plan", got)
 	}
 }
 

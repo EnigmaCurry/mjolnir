@@ -531,11 +531,11 @@ func TestPodmanContainersReapZombiesAndAppleContainersKeepTheirDefaults(t *testi
 
 	apple := mustProvisionPlan(t, containerTarget(core.TargetsTargetTemplateAppleContainer,
 		containerTemplate("ubuntu:24.04", core.ImagePullPolicyAuto, nil, core.TargetsPodmanWorkspaceStorage{})), nil, nil)
-	if apple.Commands[1].Args[0] != "run" {
-		t.Fatalf("%q", apple.Commands[1].Args)
+	if apple.Commands[0].Args[0] != "run" {
+		t.Fatalf("%q", apple.Commands[0].Args)
 	}
-	if slices.Contains(apple.Commands[1].Args, "--init") {
-		t.Fatalf("%q", apple.Commands[1].Args)
+	if slices.Contains(apple.Commands[0].Args, "--init") {
+		t.Fatalf("%q", apple.Commands[0].Args)
 	}
 }
 
@@ -1003,8 +1003,13 @@ func TestAppleAdditionalMountsUseReadOnlyBindFallback(t *testing.T) {
 	plan := mustProvisionPlan(t, containerTarget(core.TargetsTargetTemplateAppleContainer,
 		containerTemplate("ubuntu:24.04", core.ImagePullPolicyAuto, nil, core.TargetsPodmanWorkspaceStorage{})), mounts, nil)
 
-	if !containsWindow(plan.Commands[1].Args, "--mount", "type=bind,source=/Users/me/assets,target=/mnt/assets,readonly") {
-		t.Fatalf("%q", plan.Commands[1].Args)
+	index := slices.IndexFunc(plan.Commands, func(command core.CommandSpec) bool { return command.CreatesTarget })
+	if index < 0 {
+		t.Fatal("no command creates the target")
+	}
+	run := plan.Commands[index]
+	if !containsWindow(run.Args, "--mount", "type=bind,source=/Users/me/assets,target=/mnt/assets,readonly") {
+		t.Fatalf("%q", run.Args)
 	}
 }
 
@@ -1136,7 +1141,7 @@ func TestRemotePodmanCleanupConfirmationUsesTheRecordedHelperResource(t *testing
 func TestSetupSmokeTestRemovesAContainerAfterAFailedExec(t *testing.T) {
 	executor := newFakeExecutor(1)
 
-	err := RunSetupSmokeTest(containerTarget(core.TargetsTargetTemplateAppleContainer,
+	_, err := RunSetupSmokeTest(containerTarget(core.TargetsTargetTemplateAppleContainer,
 		containerTemplate("ubuntu:24.04", core.ImagePullPolicyAuto, nil, core.TargetsPodmanWorkspaceStorage{})), "setup-123", executor)
 	if err == nil {
 		t.Fatal("the smoke test passed after a failed exec")

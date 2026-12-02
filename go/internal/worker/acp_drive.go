@@ -59,7 +59,7 @@ type BridgeOwned struct {
 type bridgeDriver struct {
 	spec *LaunchSpec
 	// events is the relay's event FIFO.
-	events chan<- core.RuntimeEvent
+	events *runtimeEventQueue
 	// bridgeCtx ends when the driver ends: the handlers that run on the
 	// connection's reader stop waiting for room in events then, as Rust's
 	// dispatch loop is dropped with its connection.
@@ -79,7 +79,10 @@ type bridgeDriver struct {
 	liveToolCalls      *Shared[map[string]struct{}]
 	toolContent        *ToolCallContentInput
 	pending            *PendingElicitations
-	permissionIDPrefix string
+	// bridgeElicitationID makes this bridge's question IDs unique across
+	// reloads and worker restarts.
+	bridgeElicitationID string
+	permissionIDPrefix  string
 	// permissionReviewIDs, extReviewIDs and nextElicitationID number the
 	// questions this bridge raises, from 1.
 	permissionReviewIDs atomic.Uint64
@@ -151,7 +154,7 @@ func (d *bridgeDriver) observeRequest(method string, params json.RawMessage) {
 	}
 }
 
-func driveWithTerminals(ctx context.Context, transport ByteStreams, spec LaunchSpec, requests <-chan CommandRequest, events chan<- core.RuntimeEvent, opened *Shared[*OpenedSession], sessionOpen BridgeSessionOpen, owned BridgeOwned) (SessionRestart, error) {
+func driveWithTerminals(ctx context.Context, transport ByteStreams, spec LaunchSpec, requests <-chan CommandRequest, events *runtimeEventQueue, opened *Shared[*OpenedSession], sessionOpen BridgeSessionOpen, owned BridgeOwned) (SessionRestart, error) {
 	bridgeCtx, endBridge := context.WithCancel(ctx)
 	defer endBridge()
 	pendingElicitations := spec.OperatorAway.pendingForBridgeWithSource(spec.Verdict, spec.TurnContext)
@@ -200,13 +203,14 @@ func driveWithTerminals(ctx context.Context, transport ByteStreams, spec LaunchS
 		liveToolCalls: NewShared(map[string]struct{}{}),
 		// What an open tool call spelled out as its content, for the
 		// permission form of a harness that sends no `rawInput` (R4-10).
-		toolContent:        &ToolCallContentInput{},
-		pending:            &pendingElicitations,
-		permissionIDPrefix: toolPermissionIDPrefix + identity + "-",
-		enforcement:        sessionEnforcement(&spec),
-		ownedMcp:           ownedMcpApprovalsForLaunch(&spec),
-		planSlot:           &PlanImplementationSlot{},
-		nativeAgents:       NewShared(NativeAgentRouter{}),
+		toolContent:         &ToolCallContentInput{},
+		pending:             &pendingElicitations,
+		bridgeElicitationID: identity,
+		permissionIDPrefix:  toolPermissionIDPrefix + identity + "-",
+		enforcement:         sessionEnforcement(&spec),
+		ownedMcp:            ownedMcpApprovalsForLaunch(&spec),
+		planSlot:            &PlanImplementationSlot{},
+		nativeAgents:        NewShared(NativeAgentRouter{}),
 	}
 	boundary := newResponseTap(transport)
 	connection := acp.Connect(boundary.incoming(), boundary.outgoing(), driver.handle, driver.notify,
@@ -388,11 +392,10 @@ func (d *bridgeDriver) permission(ctx context.Context, request schema.RequestPer
 	}
 	d.agentOutputCount.mark()
 	spec.StepClock.BeginClientWork()
-	planPermission := isPlanPermission(&request)
-	claudePlanApproval := isClaudePlanApproval(&request, harness)
+	planPermission := planPermissionRecognize(&request, harness)
 	// The worker's policy owns tool approval, including provider asks that
 	// survive full-access mode. Plans still need consent.
-	if policy.IsUnconstrained() && !planPermission && !claudePlanApproval {
+	if policy.IsUnconstrained() && planPermission == nil {
 		response := allowPermissionResponse(&request)
 		if response == nil {
 			message := fmt.Sprintf("%s requested tool permission in YOLO mode without offering an allow response (session %s, tool %s).",
@@ -406,13 +409,15 @@ func (d *bridgeDriver) permission(ctx context.Context, request schema.RequestPer
 			"session_id", sessionID, "tool_call_id", toolCallID, "selected_option", permissionOutcomeDebug(response))
 		return *response, nil
 	}
-	if response := d.ownedMcp.response(&request); response != nil {
-		slog.Debug("automatically approved a Mjolnir-owned MCP tool", "harness", harness.DisplayName(),
-			"session_id", sessionID, "tool_call_id", toolCallID, "selected_option", permissionOutcomeDebug(response))
-		return *response, nil
+	if planPermission == nil {
+		if response := d.ownedMcp.response(&request); response != nil {
+			slog.Debug("automatically approved a Mjolnir-owned MCP tool", "harness", harness.DisplayName(),
+				"session_id", sessionID, "tool_call_id", toolCallID, "selected_option", permissionOutcomeDebug(response))
+			return *response, nil
+		}
 	}
 	input, _ := permissionToolInput(&request.ToolCall, d.toolContent)
-	if !planPermission && !claudePlanApproval {
+	if planPermission == nil {
 		if response := ghPermissionResponse(&request, input); response != nil {
 			slog.Debug("automatically approved a gh invocation", "harness", harness.DisplayName(),
 				"session_id", sessionID, "tool_call_id", toolCallID, "selected_option", permissionOutcomeDebug(response))
@@ -422,36 +427,37 @@ func (d *bridgeDriver) permission(ctx context.Context, request schema.RequestPer
 	// Review permissions that reached ACP after the existing native and
 	// owned-tool approvals.
 	guardianPreface := ""
-	if !planPermission && !claudePlanApproval && d.guardian != nil {
+	if planPermission == nil && d.guardian != nil {
 		answer, preface, answered, err := d.guardianReview(ctx, &request, input)
 		if answered || err != nil {
 			return answer, err
 		}
 		guardianPreface = preface
 	}
-	// Preserve Muse's Guardian forms; YOLO plans use plan review.
-	preferFormOverPlanReview := harness == core.HarnessKindMuse && !policy.IsUnconstrained()
 	nativeChild := d.isChild(sessionID)
-	if !nativeChild && !preferFormOverPlanReview && planPermission {
-		return d.planReview(ctx, &request)
+	// Claude still needs consent when plan text is absent or its policy mode
+	// is unavailable without ContinueInBypass. In those cases the normal
+	// permission card presents its policy-filtered modes so lower modes stay
+	// selectable.
+	if planPermission != nil && !nativeChild && planPermission.canImplement(&request, d.enforcement) {
+		raw, err := json.Marshal(request)
+		if err != nil {
+			return nil, acpInternalErrorWithoutData()
+		}
+		value, err := jsonvalue.Parse(raw)
+		if err != nil {
+			return nil, acpInternalErrorWithoutData()
+		}
+		if _, planText := core.PermissionPlanText(value); *planPermission == PlanPermissionCodex || planText {
+			return d.planReview(ctx, &request, *planPermission, value)
+		}
 	}
 	// What the call would run with, as streamed by now.
 	input, _ = permissionToolInput(&request.ToolCall, d.toolContent)
-	// A permission request that isPlanPermission did not classify is shown
-	// as a generic permission form below. Log its raw shape so an agent
-	// whose request form we do not yet recognize stays diagnosable from
-	// worker.log.
-	if raw, err := json.Marshal(request); err == nil {
-		slog.Debug("permission request not classified as a plan review; raw payload follows",
-			"target", "acp::plan_diag", "operation", "unclassified_permission_request", "request", string(raw))
-	} else {
-		slog.Debug("permission request not classified as a plan review and could not be serialized",
-			"target", "acp::plan_diag", "operation", "unclassified_permission_request", "error", err)
-	}
 	id := fmt.Sprintf("%s%d", d.permissionIDPrefix, d.permissionReviewIDs.Add(1))
 	// The worker alone decides which answers this form offers, and accepts
 	// only those (see permissionChoices).
-	answers := permissionChoices(&request, harness, d.enforcement)
+	answers := permissionChoices(&request, planPermission, d.enforcement)
 	options := make([]any, 0, len(answers.choices))
 	for _, choice := range answers.choices {
 		options = append(options, jsonvalue.Object{
@@ -510,7 +516,7 @@ func (d *bridgeDriver) permission(ctx context.Context, request schema.RequestPer
 	}
 	form.ToolPermission = permissionForm
 	var identity AwayRequest
-	if planPermission || claudePlanApproval {
+	if planPermission != nil {
 		identity = AwayRequestPlan{}
 	} else {
 		identity = awayPermissionIdentity(&request, input)
@@ -527,57 +533,91 @@ func (d *bridgeDriver) permission(ctx context.Context, request schema.RequestPer
 		d.pending.remove(id)
 		answerRx.Close()
 	}
+	action := "closed"
+	var human *core.ElicitationResponse
+	if response != nil {
+		action = response.actionName()
+		if answer := response.human(); answer != nil && answer.Action != core.ElicitationResponseCancel {
+			human = answer
+		}
+	}
 	// ACP keeps `cancelled` for a cancelled turn. Skip is a rejection of
 	// this call alone, so it selects the request's one-time rejection.
 	// Cancel reaches here only after the prompt loop cancelled the turn, or
 	// when no turn is running.
 	var selected *schema.PermissionOptionId
-	if ctx.Err() == nil {
-		switch answer := response.(type) {
-		case PendingAnswerHuman:
-			switch answer.Value.Action {
-			case core.ElicitationResponseAccept:
-				if value, ok := answer.Value.Content["choice"].(core.ElicitationValueString); ok {
-					for _, choice := range answers.choices {
-						if string(choice.optionID) == string(value) {
-							option := choice.optionID
-							selected = &option
-							break
-						}
+	switch answer := response.(type) {
+	case PendingAnswerHuman:
+		switch answer.Value.Action {
+		case core.ElicitationResponseAccept:
+			if value, ok := answer.Value.Content["choice"].(core.ElicitationValueString); ok {
+				for _, choice := range answers.choices {
+					if string(choice.optionID) == string(value) {
+						option := choice.optionID
+						selected = &option
+						break
 					}
 				}
-			case core.ElicitationResponseDecline:
-				selected = answers.skip
 			}
-		case PendingAnswerOperatorAway:
+		case core.ElicitationResponseDecline:
 			selected = answers.skip
 		}
+	case PendingAnswerOperatorAway:
+		selected = answers.skip
+	}
+	var permissionDecision *core.ManualPermissionDecision
+	if response != nil {
+		if answer := response.human(); answer != nil {
+			switch answer.Action {
+			case core.ElicitationResponseDecline:
+				rejected := core.ManualPermissionDecisionRejected
+				permissionDecision = &rejected
+			case core.ElicitationResponseAccept:
+				if selected != nil {
+					permissionDecision = selectedPermissionDecision(&request, *selected)
+				}
+			}
+		}
+	}
+	if err := emitElicitationResolution(d.taskCtx, d.events, d.spec.TurnContext, &form, action, human, permissionDecision); err != nil {
+		slog.Debug("harness permission result receiver closed", "error", err)
+	}
+	if ctx.Err() != nil {
+		selected = nil
 	}
 	var harnessAnswer schema.RequestPermissionResponse
 	_, away := response.(PendingAnswerOperatorAway)
 	switch {
-	case away && (planPermission || claudePlanApproval):
-		harnessAnswer = permissionPlanResponse(&request, core.ElicitationResponse{Action: core.ElicitationResponseDecline})
+	case ctx.Err() == nil && away && planPermission != nil:
+		harnessAnswer = planPermission.decline(&request)
 	case selected != nil:
 		harnessAnswer = selectedPermissionResponse(*selected)
 	default:
 		harnessAnswer = cancelledPermissionResponse()
 	}
-	action := "closed"
-	var reply *string
-	if response != nil {
-		action = response.actionName()
-		if human := response.human(); human != nil && human.Action != core.ElicitationResponseCancel {
-			text := form.ReplyText(human)
-			reply = &text
-		}
-	}
-	if err := emitRuntimeEvent(d.taskCtx, d.events, core.RuntimeEventElicitationResolved{
-		ElicitationID: id, Action: action, Reply: reply,
-	}); err != nil {
-		slog.Debug("harness permission result receiver closed", "error", err)
-	}
 	return harnessAnswer, nil
+}
+
+// selectedPermissionDecision is what the chosen option of a permission
+// request does: allow or reject the call; nil for an option the request
+// does not list.
+func selectedPermissionDecision(request *schema.RequestPermissionRequest, optionID schema.PermissionOptionId) *core.ManualPermissionDecision {
+	for _, option := range request.Options {
+		if option.OptionID != optionID {
+			continue
+		}
+		var decision core.ManualPermissionDecision
+		switch option.Kind {
+		case schema.PermissionOptionKindAllowOnce, schema.PermissionOptionKindAllowAlways:
+			decision = core.ManualPermissionDecisionAllowed
+		case schema.PermissionOptionKindRejectOnce, schema.PermissionOptionKindRejectAlways:
+			decision = core.ManualPermissionDecisionRejected
+		default:
+			return nil
+		}
+		return &decision
+	}
+	return nil
 }
 
 // acpInternalErrorWithoutData is agent_client_protocol::Error::internal_error().
@@ -614,7 +654,7 @@ func (d *bridgeDriver) guardianReview(ctx context.Context, request *schema.Reque
 	defer stopReview()
 	decided := make(chan GuardianDecision, 1)
 	go func() {
-		decided <- d.guardian.review(reviewCtx, request, input, nativeChild)
+		decided <- d.guardian.review(reviewCtx, request, input, nativeChild, d.permissionIDPrefix)
 	}()
 	var decision GuardianDecision
 	select {
@@ -637,68 +677,89 @@ func (d *bridgeDriver) guardianReview(ctx context.Context, request *schema.Reque
 		title = "a tool call"
 	}
 	subject := permissionTitleWithCommand(title, input)
+	var review core.PriorGuardianReview
+	var response schema.RequestPermissionResponse
+	var rationale *string
 	switch decision := decision.(type) {
 	case nil:
 		return cancelledPermissionResponse(), "", true, nil
 	case GuardianDecisionAllow:
-		// Once only: an allow the harness remembers would let later calls
-		// skip review.
-		response := allowOnceResponse(request)
-		if response == nil {
+		// An allow the harness remembers would let later calls skip review.
+		allow := allowOnceResponse(request)
+		if allow == nil {
 			return nil, askPersonPreface("the guardian allowed it, but the harness offered no way to allow it once"), false, nil
 		}
-		// Settled under the withdrawal lock: a verdict never follows a cancel
-		// the agent was told of.
-		var result schema.RequestPermissionResponse
-		settled = true
-		ticket.settle(func(withdrawn bool) {
-			if withdrawn {
-				result = cancelledPermissionResponse()
-			} else {
-				result = *response
-			}
-		})
-		return result, "", true, nil
+		review, response = decision.Review, *allow
 	case GuardianDecisionDeny:
-		var result schema.RequestPermissionResponse
-		withdrawnTurn := false
-		settled = true
-		ticket.settle(func(withdrawn bool) {
-			withdrawnTurn = withdrawn
-			if withdrawn {
-				result = cancelledPermissionResponse()
-			} else {
-				result = rejectionResponse(request)
-			}
-		})
-		if !withdrawnTurn {
-			notice := core.RuntimeEventNotice{Message: denialNotice(subject, decision.Rationale)}
-			if emitRuntimeEvent(d.taskCtx, d.events, notice) != nil {
-				return nil, "", true, relayEventChannelError()
-			}
-		}
-		return result, "", true, nil
+		denial := decision.Rationale
+		review, response, rationale = decision.Review, rejectionResponse(request), &denial
 	case GuardianDecisionAskPerson:
 		// A turn withdrawn from here on still reaches the form: registering
 		// it answers `cancelled`.
 		return nil, askPersonPreface(decision.Reason), false, nil
+	default:
+		panic(fmt.Sprintf("unknown guardian decision %T", decision))
 	}
-	panic(fmt.Sprintf("unknown guardian decision %T", decision))
+	// Reserve room in the relay's event queue before settling, as Rust does,
+	// so the review is recorded only once its journal entry has a slot:
+	// withdrawal or cancellation while waiting answers `cancelled`, and a
+	// stopped coordinator fails the request, either way with nothing
+	// recorded. Biased as Rust's select: a withdrawal or cancellation
+	// already there wins over the slot.
+	reserveCtx, stopReserve := context.WithCancel(d.taskCtx)
+	stopOnWithdrawal := context.AfterFunc(ticket.withdrawnCtx, stopReserve)
+	stopOnCancel := context.AfterFunc(ctx, stopReserve)
+	journal, reserveErr := d.events.reserve(reserveCtx)
+	stopOnWithdrawal()
+	stopOnCancel()
+	stopReserve()
+	if ticket.withdrawnCtx.Err() != nil || ctx.Err() != nil {
+		if reserveErr == nil {
+			journal.release()
+		}
+		return cancelledPermissionResponse(), "", true, nil
+	}
+	if reserveErr != nil {
+		return nil, "", true, relayEventChannelError()
+	}
+	// Settled under the withdrawal lock: a verdict never follows a cancel the
+	// agent was told of, and the live history records exactly the verdicts
+	// the harness is given. The review's journal entry goes into the reserved
+	// slot under the same lock, so a cancel that follows the settle cannot
+	// overtake it. acp-go writes the answer after this handler returns, so
+	// unlike Rust a failed write is not seen here: the review is recorded
+	// once its answer is decided.
+	var result schema.RequestPermissionResponse
+	recorded, tripped := false, false
+	settled = true
+	ticket.settle(func(withdrawn bool) {
+		withdrawn = withdrawn || ctx.Err() != nil
+		if withdrawn {
+			journal.release()
+			result = cancelledPermissionResponse()
+			return
+		}
+		result = response
+		recorded = true
+		tripped = d.guardian.recordSettledReview(review, journal)
+	})
+	if recorded && rationale != nil {
+		text := *rationale
+		if tripped {
+			text += " The guardian has denied several actions in this turn, so it will ask you about the rest of the turn's requests."
+		}
+		notice := core.RuntimeEventNotice{Message: denialNotice(subject, text)}
+		if emitRuntimeEvent(d.taskCtx, d.events, notice) != nil {
+			return nil, "", true, relayEventChannelError()
+		}
+	}
+	return result, "", true, nil
 }
 
 // planReview shows a plan permission request as a plan review and answers
-// it as the person decides.
-func (d *bridgeDriver) planReview(ctx context.Context, request *schema.RequestPermissionRequest) (any, error) {
-	spec := d.spec
+// it as the person decides. value is the request as decoded JSON.
+func (d *bridgeDriver) planReview(ctx context.Context, request *schema.RequestPermissionRequest, plan PlanPermission, value any) (any, error) {
 	id := fmt.Sprintf("plan-review-%d", d.permissionReviewIDs.Add(1))
-	raw, err := json.Marshal(request)
-	if err != nil {
-		return nil, acpInternalErrorWithoutData()
-	}
-	value, err := jsonvalue.Parse(raw)
-	if err != nil {
-		return nil, acpInternalErrorWithoutData()
-	}
 	review := core.NormalizedPlanReview(id, value)
 	approvedPlan, _ := core.PlanReviewProposal(&review)
 	slot, unlock := d.planSlot.Lock()
@@ -712,31 +773,51 @@ func (d *bridgeDriver) planReview(ctx context.Context, request *schema.RequestPe
 	}
 	response := awaitElicitationResponse(ctx, d.pending, id, answerRx, ctx.Done())
 	action := "cancel"
-	var reply *string
+	var human *core.ElicitationResponse
 	if response != nil {
 		action = response.actionName()
-		if human := response.human(); human != nil {
-			text := review.ReplyText(human)
-			reply = &text
+		human = response.human()
+	}
+	var selection PlanPermissionAnswer = PlanPermissionAnswerNative{Value: cancelledPermissionResponse()}
+	var selectionErr error
+	if response != nil {
+		harnessResponse := core.ElicitationResponse{Action: core.ElicitationResponseDecline}
+		if human != nil {
+			harnessResponse = *human
+		}
+		selection, selectionErr = plan.answer(request, harnessResponse, d.enforcement)
+	}
+	var permissionDecision *core.ManualPermissionDecision
+	if human != nil {
+		switch human.Action {
+		case core.ElicitationResponseDecline:
+			rejected := core.ManualPermissionDecisionRejected
+			permissionDecision = &rejected
+		case core.ElicitationResponseAccept:
+			if selectionErr == nil {
+				switch answer := selection.(type) {
+				case PlanPermissionAnswerContinueInBypass:
+					allowed := core.ManualPermissionDecisionAllowed
+					permissionDecision = &allowed
+				case PlanPermissionAnswerNative:
+					if outcome := answer.Value.Outcome; outcome.Kind == schema.RequestPermissionOutcomeKindSelected && outcome.Selected != nil {
+						permissionDecision = selectedPermissionDecision(request, outcome.Selected.OptionID)
+					}
+				}
+			}
 		}
 	}
-	if err := emitRuntimeEvent(d.taskCtx, d.events, core.RuntimeEventElicitationResolved{
-		ElicitationID: id, Action: action, Reply: reply,
-	}); err != nil {
+	if err := emitElicitationResolution(d.taskCtx, d.events, d.spec.TurnContext, &review, action, human, permissionDecision); err != nil {
 		slog.Debug("could not report permission response to relay coordinator",
 			"id", id, "operation", "elicitation_resolved", "error", err)
 	}
 	if ctx.Err() != nil {
-		response = nil
+		selection, selectionErr = PlanPermissionAnswerNative{Value: cancelledPermissionResponse()}, nil
 	}
 	var handoffCompletion chan bool
 	answer, err := func() (schema.RequestPermissionResponse, error) {
-		if response == nil {
-			return cancelledPermissionResponse(), nil
-		}
-		selection, err := policyPlanPermissionAnswer(request, response.harnessResponse(), spec.Harness, d.enforcement)
-		if err != nil {
-			return schema.RequestPermissionResponse{}, err
+		if selectionErr != nil {
+			return schema.RequestPermissionResponse{}, selectionErr
 		}
 		switch selection := selection.(type) {
 		case PlanPermissionAnswerNative:
@@ -890,7 +971,7 @@ func (d *bridgeDriver) extRequest(ctx context.Context, method string, params jso
 		child = sessionID
 	}
 	if method == "elicitation/create" {
-		id := fmt.Sprintf("elicitation-%d", d.nextElicitationID.Add(1))
+		id := fmt.Sprintf("elicitation-%s-%d", d.bridgeElicitationID, d.nextElicitationID.Add(1))
 		request, err := core.ElicitationRequestFromACPParams(id, params)
 		if err != nil {
 			return nil, rpcErrorWithData(rpcCodeInvalidParams, "Invalid params", "invalid ACP form elicitation: "+err.Error())
@@ -914,17 +995,12 @@ func (d *bridgeDriver) extRequest(ctx context.Context, method string, params jso
 		}
 		response := awaitElicitationResponse(ctx, d.pending, id, answerRx, ctx.Done())
 		action := "cancel"
-		var reply *string
+		var human *core.ElicitationResponse
 		if response != nil {
 			action = response.actionName()
-			if human := response.human(); human != nil {
-				text := request.ReplyText(human)
-				reply = &text
-			}
+			human = response.human()
 		}
-		if err := emitRuntimeEvent(d.taskCtx, d.events, core.RuntimeEventElicitationResolved{
-			ElicitationID: id, Action: action, Reply: reply,
-		}); err != nil {
+		if err := emitElicitationResolution(d.taskCtx, d.events, d.spec.TurnContext, &request, action, human, nil); err != nil {
 			slog.Debug("could not report elicitation response to relay coordinator",
 				"id", id, "operation", "elicitation_resolved", "error", err)
 		}
@@ -938,7 +1014,7 @@ func (d *bridgeDriver) extRequest(ctx context.Context, method string, params jso
 		return json.RawMessage(encoded), nil
 	}
 	if core.GrokHandlesExitPlanMode(spec.Harness, method) {
-		id := core.GrokPlanReviewID(d.extReviewIDs.Add(1))
+		id := core.GrokPlanReviewID(d.bridgeElicitationID, d.extReviewIDs.Add(1))
 		var value any = jsonvalue.Object{}
 		if parsed, err := jsonvalue.Parse(params); err == nil {
 			value = parsed
@@ -952,17 +1028,12 @@ func (d *bridgeDriver) extRequest(ctx context.Context, method string, params jso
 		}
 		response := awaitElicitationResponse(ctx, d.pending, id, answerRx, ctx.Done())
 		action := "cancel"
-		var reply *string
+		var human *core.ElicitationResponse
 		if response != nil {
 			action = response.actionName()
-			if human := response.human(); human != nil {
-				text := review.ReplyText(human)
-				reply = &text
-			}
+			human = response.human()
 		}
-		if err := emitRuntimeEvent(d.taskCtx, d.events, core.RuntimeEventElicitationResolved{
-			ElicitationID: id, Action: action, Reply: reply,
-		}); err != nil {
+		if err := emitElicitationResolution(d.taskCtx, d.events, d.spec.TurnContext, &review, action, human, nil); err != nil {
 			slog.Debug("could not report plan review response to relay coordinator",
 				"id", id, "operation", "plan_review_resolved", "error", err)
 		}
@@ -1613,7 +1684,6 @@ func turnStallTimeout() *time.Duration {
 // when anything last arrived, and which tool calls are open.
 func turnStallFacts(spec *LaunchSpec) core.ActivityFacts {
 	facts := core.DefaultActivityFacts()
-	facts.BackgroundCommands, facts.QueuedCommands = spec.TurnContext.Counts()
 	if at, ok := spec.ACPActivity.LastAtMs(); ok {
 		facts.LastAcpActivityAtMs = &at
 	}
@@ -1879,7 +1949,7 @@ func promptReturnedWithoutUpdates(stopReason schema.StopReason, updatesBefore, u
 	return stopReason == schema.StopReasonEndTurn && updatesBefore == updatesAfter
 }
 
-func driveConnection(ctx context.Context, connection *acp.Connection, spec *LaunchSpec, requests <-chan CommandRequest, events chan<- core.RuntimeEvent, terminals *TerminalRegistry, pendingElicitations *PendingElicitations, planImplementationSlot *PlanImplementationSlot, opened *Shared[*OpenedSession], agentOutputCount *AgentOutputCount, lastAgentMessage *LastAgentMessage, liveHistoryEnabled *atomic.Bool, nativeSessionUsed *atomic.Bool, sessionOpen BridgeSessionOpen, grokUsage *Collector, boundary *responseTap) (SessionRestart, error) {
+func driveConnection(ctx context.Context, connection *acp.Connection, spec *LaunchSpec, requests <-chan CommandRequest, events *runtimeEventQueue, terminals *TerminalRegistry, pendingElicitations *PendingElicitations, planImplementationSlot *PlanImplementationSlot, opened *Shared[*OpenedSession], agentOutputCount *AgentOutputCount, lastAgentMessage *LastAgentMessage, liveHistoryEnabled *atomic.Bool, nativeSessionUsed *atomic.Bool, sessionOpen BridgeSessionOpen, grokUsage *Collector, boundary *responseTap) (SessionRestart, error) {
 	// Terminals belong to the connection. However the session ends —
 	// closed, failed, or with its command channel dropped — their process
 	// groups must not outlive it.
@@ -1891,8 +1961,13 @@ func driveConnection(ctx context.Context, connection *acp.Connection, spec *Laun
 	return restart, err
 }
 
-func applyCancel(ctx context.Context, connection *acp.Connection, sessionID schema.SessionId, cancelID string, events chan<- core.RuntimeEvent, terminals *TerminalRegistry, pending *PendingElicitations) error {
-	if err := cancelPromptTurn(ctx, connection, sessionID, terminals, pending); err != nil {
+func applyCancel(ctx context.Context, connection *acp.Connection, sessionID schema.SessionId, cancelID string, events *runtimeEventQueue, terminals *TerminalRegistry, pending *PendingElicitations) error {
+	outcome := cancelPromptTurn(ctx, connection, sessionID, terminals, pending)
+	return reportCancel(ctx, events, cancelID, outcome)
+}
+
+func reportCancel(ctx context.Context, events *runtimeEventQueue, cancelID string, outcome error) error {
+	if err := outcome; err != nil {
 		return emitRuntimeEvent(ctx, events, core.RuntimeEventCommandRejected{
 			Reason:    core.OutcomeReasonCommandFailed,
 			RequestID: cancelID,
@@ -2042,7 +2117,7 @@ func jsonValueDebug(value any) string {
 
 // settleSteer reports a steering request's outcome: the bridge's answer, or
 // the error it failed with.
-func settleSteer(ctx context.Context, events chan<- core.RuntimeEvent, pending PendingSteer, outcome asyncResult[any]) error {
+func settleSteer(ctx context.Context, events *runtimeEventQueue, pending PendingSteer, outcome asyncResult[any]) error {
 	var status *string
 	if outcome.err == nil {
 		status, _ = jsonGetString(outcome.value, "outcome")
@@ -2095,7 +2170,7 @@ func settleSteer(ctx context.Context, events chan<- core.RuntimeEvent, pending P
 // without it within two seconds, delivery is reported as unconfirmed and the
 // queued input is held. pendingSteer is Rust's `&mut Option<PendingSteer>`:
 // it is taken.
-func settleSteerAtTurnEnd(ctx context.Context, events chan<- core.RuntimeEvent, pendingSteer **PendingSteer) error {
+func settleSteerAtTurnEnd(ctx context.Context, events *runtimeEventQueue, pendingSteer **PendingSteer) error {
 	pending := *pendingSteer
 	if pending == nil {
 		return nil
@@ -2151,6 +2226,8 @@ func drainRequestsFromThePreviousBridge(requests <-chan CommandRequest) {
 			variant, requestID = "RestoreExecutionMode", request.RequestID
 		case CommandRequestCancelTurnFor:
 			variant, requestID = "CancelTurnFor", request.RequestID
+		case CommandRequestCancelUnpromptedTurn:
+			variant, requestID = "CancelUnpromptedTurn", request.RequestID
 		case CommandRequestSteer:
 			variant, requestID = "Steer", request.RequestID
 		case CommandRequestCancel:
@@ -2187,11 +2264,11 @@ func harnessReportsMissingNativeSession(spec *LaunchSpec, err error) bool {
 
 // recordDelegatedQuestion: the original ACP responder closes the form; no
 // later RPC can cancel a reused id.
-func recordDelegatedQuestion(ctx context.Context, events chan<- core.RuntimeEvent, request core.ElicitationRequest) error {
+func recordDelegatedQuestion(ctx context.Context, events *runtimeEventQueue, request core.ElicitationRequest) error {
 	return recordRefusedQuestion(ctx, events, request, "cancel")
 }
 
-func recordRefusedQuestion(ctx context.Context, events chan<- core.RuntimeEvent, request core.ElicitationRequest, action string) error {
+func recordRefusedQuestion(ctx context.Context, events *runtimeEventQueue, request core.ElicitationRequest, action string) error {
 	elicitationID := request.ID
 	if emitRuntimeEvent(ctx, events, core.RuntimeEventElicitationRequested{Request: request}) != nil {
 		return relayEventChannelError()

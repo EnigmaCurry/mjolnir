@@ -97,6 +97,9 @@ type apiClient struct {
 	// stderr outside tests.
 	waitNotice func(line string)
 	http       *http.Client
+	// sshLease keeps an SSH daemon's forward alive while this client is
+	// reachable.
+	sshLease *client.SshLease
 }
 
 // apiRequest is one request to send, as a reqwest RequestBuilder holds it.
@@ -171,10 +174,6 @@ func (r *apiRequest) fullURL() string {
 	if len(r.query) == 0 {
 		return r.url
 	}
-	encoded := make([]string, len(r.query))
-	for index, pair := range r.query {
-		encoded[index] = formURLEncode(pair[0]) + "=" + formURLEncode(pair[1])
-	}
 	separator := "?"
 	if strings.Contains(r.url, "?") {
 		separator = "&"
@@ -182,24 +181,7 @@ func (r *apiRequest) fullURL() string {
 			separator = ""
 		}
 	}
-	return r.url + separator + strings.Join(encoded, "&")
-}
-
-// formURLEncode is form_urlencoded::byte_serialize, as reqwest's `query`
-// writes each name and value.
-func formURLEncode(text string) string {
-	var encoded strings.Builder
-	for index := 0; index < len(text); index++ {
-		switch b := text[index]; {
-		case 'a' <= b && b <= 'z', 'A' <= b && b <= 'Z', '0' <= b && b <= '9', b == '*', b == '-', b == '.', b == '_':
-			encoded.WriteByte(b)
-		case b == ' ':
-			encoded.WriteByte('+')
-		default:
-			fmt.Fprintf(&encoded, "%%%02X", b)
-		}
-	}
-	return encoded.String()
+	return r.url + separator + core.FormURLEncodePairs(r.query)
 }
 
 // apiClientConnect resolves the daemon's viewer URL and the bearer token,
@@ -225,7 +207,7 @@ func apiClientConnect(ctx context.Context) (*apiClient, error) {
 		}
 		instanceID := identity.InstanceID
 		daemonReady := time.Since(started)
-		connected, err := apiClientConnectTo(ctx, daemon)
+		connected, err := apiClientConnectTo(ctx, daemon, &identity)
 		daemon.Close()
 		if err == nil {
 			// A slow command after a handoff has to say whether it waited
@@ -282,10 +264,33 @@ func apiClientConnectRunning(ctx context.Context) (*apiClient, error) {
 		return nil, err
 	}
 	defer daemon.Close()
-	return apiClientConnectTo(ctx, daemon)
+	identity, err := daemon.Identity(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return apiClientConnectTo(ctx, daemon, &identity)
 }
 
-func apiClientConnectTo(ctx context.Context, daemon *client.DaemonClient) (*apiClient, error) {
+func apiClientConnectTo(ctx context.Context, daemon *client.DaemonClient, identity *client.DaemonIdentity) (*apiClient, error) {
+	baseURL, token, direct, err := daemon.DirectAPIEndpoint(identity)
+	if err != nil {
+		return nil, err
+	}
+	if direct {
+		http, err := httpClient(nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		if err := probeAPI(ctx, http, baseURL); err != nil {
+			return nil, err
+		}
+		api := apiClientWithHTTP(baseURL, token, http)
+		api.onClientFilesystem = daemon.SharesClientFilesystem(*identity)
+		instance := identity.InstanceID
+		api.instance = &instance
+		api.sshLease = daemon.SSHLease()
+		return api, nil
+	}
 	access, err := WaitForWebAccess(ctx, daemon)
 	if err != nil {
 		return nil, err
@@ -316,16 +321,12 @@ func apiClientConnectTo(ctx context.Context, daemon *client.DaemonClient) (*apiC
 	if err := probeAPI(ctx, http, viewerURL); err != nil {
 		return nil, err
 	}
-	token, err := daemon.APICredential(ctx)
+	credential, err := daemon.APICredential(ctx)
 	if err != nil {
 		return nil, err
 	}
-	api := apiClientWithHTTP(viewerURL, token, http)
-	identity, err := daemon.Identity(ctx)
-	if err != nil {
-		return nil, err
-	}
-	api.onClientFilesystem = daemon.SharesClientFilesystem(identity)
+	api := apiClientWithHTTP(viewerURL, credential, http)
+	api.onClientFilesystem = daemon.SharesClientFilesystem(*identity)
 	instance := identity.InstanceID
 	api.instance = &instance
 	return api, nil
@@ -895,13 +896,16 @@ func (c *apiClient) usageReport(ctx context.Context, query *core.SessionUsageQue
 	return apiDecode[core.SessionUsageReport](response)
 }
 
-func (c *apiClient) diff(ctx context.Context, sessionID string, base *string, asJSON bool) (string, error) {
+func (c *apiClient) diff(ctx context.Context, sessionID string, base *string, paths []string, asJSON bool) (string, error) {
 	request := newAPIRequest(http.MethodGet, c.url("/sessions/"+sessionID+"/diff"))
 	if base != nil {
 		request.withQuery([2]string{"base", *base})
 	}
 	if asJSON {
 		request.withQuery([2]string{"json", "true"})
+	}
+	for _, path := range paths {
+		request.withQuery([2]string{"path", path})
 	}
 	response, err := c.send(ctx, request.withTimeout(exportTimeout))
 	if err != nil {

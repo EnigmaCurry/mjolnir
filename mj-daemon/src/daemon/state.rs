@@ -59,6 +59,7 @@ impl RuntimeState {
             .role_sync_task
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(task);
+        state.reload_preferred_profiles_from_store();
         state.committed = mj_controller::database::database_writer_installed().then(|| {
             mj_controller::database::subscribe_committed_state().expect("installed database writer")
         });
@@ -192,8 +193,101 @@ impl RuntimeState {
                 mj_core::clock::epoch_seconds(),
             ),
             quota_telemetry: mj_controller::quota_telemetry::QuotaTelemetryStore::new(),
+            preferred_profile_lock: Mutex::new(()),
             quota_reserve_refresh,
         }
+    }
+
+    pub(crate) fn set_preferred_profile_sync(
+        &self,
+        profile_id: &str,
+        preferred: bool,
+    ) -> Result<()> {
+        {
+            let _guard = self
+                .preferred_profile_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if mj_controller::database::database_writer_installed() {
+                mj_controller::database::set_preferred_profile(profile_id, preferred)?;
+            }
+            self.quota_telemetry
+                .set_preferred_profile(profile_id, preferred);
+        }
+        self.publish_quota_projections();
+        Ok(())
+    }
+
+    pub(crate) async fn set_preferred_profile(
+        self: &Arc<Self>,
+        profile_id: String,
+        preferred: bool,
+    ) -> Result<()> {
+        let state = self.clone();
+        super::terminal_operations::terminal_blocking(move || {
+            state.set_preferred_profile_sync(&profile_id, preferred)
+        })
+        .await
+    }
+
+    pub(crate) fn surfaced_weekly_at_floor(&self, profile_id: &str) -> bool {
+        let now_seconds = i64::try_from(mj_core::clock::epoch_seconds()).unwrap_or(i64::MAX);
+        let quota = self.quota.lock().unwrap_or_else(PoisonError::into_inner);
+        quota
+            .snapshot
+            .reports
+            .get(profile_id)
+            .is_some_and(|report| {
+                report.error.is_none()
+                    && mj_controller::profile_scheduler::primary_weekly_at_floor(
+                        report,
+                        now_seconds,
+                    )
+            })
+    }
+
+    /// Expire `profile_id`'s preference only if it is still preferred and its
+    /// currently published surfaced report is still clean and at or below the
+    /// weekly reserve floor. Serialized with manual toggles under
+    /// `preferred_profile_lock` so a delayed expiry never clears a pin restored
+    /// after a weekly reset.
+    pub(crate) fn expire_preferred_profile_sync(&self, profile_id: &str) -> Result<bool> {
+        let changed = {
+            let _guard = self
+                .preferred_profile_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !self.quota_telemetry.is_preferred(profile_id)
+                || !self.surfaced_weekly_at_floor(profile_id)
+            {
+                return Ok(false);
+            }
+            if mj_controller::database::database_writer_installed() {
+                mj_controller::database::set_preferred_profile(profile_id, false)?;
+            }
+            self.quota_telemetry
+                .set_preferred_profile(profile_id, false)
+        };
+        if changed {
+            self.publish_quota_projections();
+        }
+        Ok(changed)
+    }
+
+    pub(crate) fn reload_preferred_profiles_from_store(&self) {
+        {
+            let _guard = self
+                .preferred_profile_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if mj_controller::database::database_writer_installed() {
+                match mj_controller::database::load_preferred_profiles() {
+                    Ok(profiles) => self.quota_telemetry.replace_preferred_profiles(profiles),
+                    Err(error) => tracing::warn!(%error, "could not load preferred quota profiles"),
+                }
+            }
+        }
+        self.publish_quota_projections();
     }
 
     pub(crate) fn projects(&self) -> Arc<mj_controller::project_catalog::Catalog> {

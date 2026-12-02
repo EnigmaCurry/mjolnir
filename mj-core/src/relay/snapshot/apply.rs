@@ -1589,8 +1589,22 @@ pub fn apply_relay_event(snapshot: &mut RelaySnapshot, event: &RelayEvent) -> Re
                     snapshot.execution = RelayExecutionState::Idle;
                 }
                 (
+                    RelayCommand::RecordLocalHandback { handback },
+                    RelayCommandOutcome::NoticeRecorded,
+                ) => {
+                    settle_handback_quota(snapshot, &handback);
+                }
+                (
+                    RelayCommand::RecordLocalHandback { handback },
+                    RelayCommandOutcome::QueueChanged {
+                        removed_command_ids,
+                    },
+                ) => {
+                    terminalize_removed_prompts(snapshot, removed_command_ids, event.ordinal)?;
+                    settle_handback_quota(snapshot, &handback);
+                }
+                (
                     RelayCommand::SetReviewOpen { .. }
-                    | RelayCommand::RecordLocalHandback { .. }
                     | RelayCommand::RecordLocalFinish { .. }
                     | RelayCommand::RecordNotice { .. }
                     | RelayCommand::SetQuotaRecovery { .. }
@@ -2570,6 +2584,19 @@ fn terminalize_removed_prompts(
             .any(|command_id| command_id == &queued.command_id)
     });
     Ok(())
+}
+
+fn settle_handback_quota(
+    snapshot: &mut RelaySnapshot,
+    handback: &crate::subagent::SubagentHandback,
+) {
+    if let Some(recovery) = snapshot.continuation.quota_recovery.as_mut()
+        && recovery.retry_at_ms.is_some()
+        && handback.answers(&recovery.completed_command_id)
+    {
+        recovery.reset_at_ms = None;
+        recovery.retry_at_ms = None;
+    }
 }
 
 pub fn validate_relay_snapshot_frontiers(snapshot: &RelaySnapshot) -> Result<()> {

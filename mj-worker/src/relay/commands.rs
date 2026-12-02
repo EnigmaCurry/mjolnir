@@ -1703,18 +1703,40 @@ impl DurableRelay {
                 None,
             )));
         }
-        if self.snapshot.managed_subagent
-            && matches!(command, RelayCommand::Prompt { .. })
-            && let Some(ordinal) =
-                mj_core::continuation::GeneratedPrompt::QuotaRetry.retry_ordinal(command_id)
-        {
+        if self.snapshot.managed_subagent && matches!(command, RelayCommand::Prompt { .. }) {
+            let producer = mj_core::continuation::GeneratedPrompt::QuotaRetry;
+            let ordinal_retry = producer.retry_ordinal(command_id);
+            let active_move_retry = insert_at_front
+                && self
+                    .snapshot
+                    .in_place_move_hold
+                    .as_ref()
+                    .is_some_and(|hold| producer.command_id(&hold.operation_id) == command_id);
             let continuation = &self.snapshot.continuation;
-            if !self.snapshot.assessment.as_ref().is_some_and(|assessment| {
-                assessment.completed_ordinal == ordinal
-                    && continuation.user_command_id.as_ref().is_some_and(|user| {
-                        self.quota_recovery_admissible(user, &assessment.turn_id)
-                    })
-            }) {
+            let ordinal_invalid = ordinal_retry.is_some_and(|ordinal| {
+                !self.snapshot.assessment.as_ref().is_some_and(|assessment| {
+                    assessment.completed_ordinal == ordinal
+                        && !self.turn_handed_back(&assessment.turn_id)
+                        && continuation.user_command_id.as_ref().is_some_and(|user| {
+                            self.quota_recovery_admissible_with_queue(
+                                user,
+                                &assessment.turn_id,
+                                insert_at_front && self.snapshot.in_place_move_hold.is_some(),
+                            )
+                        })
+                })
+            });
+            let move_handed_back = active_move_retry
+                && (self
+                    .snapshot
+                    .assessment
+                    .as_ref()
+                    .is_some_and(|assessment| self.turn_handed_back(&assessment.turn_id))
+                    || continuation
+                        .completed_command_id
+                        .as_deref()
+                        .is_some_and(|completed| self.turn_handed_back(completed)));
+            if ordinal_invalid || move_handed_back {
                 return Ok(Err(relay_protocol_error(
                     RelayErrorCode::InvalidRequest,
                     "the child quota continuation no longer matches its completed turn",
@@ -1728,6 +1750,8 @@ impl DurableRelay {
                 && expected.digest == self.snapshot.latest_digest
                 && recovery.as_ref().is_none_or(|r| {
                     self.quota_recovery_admissible(&r.user_command_id, &r.completed_command_id)
+                        && (r.retry_at_ms.is_none()
+                            || !self.turn_handed_back(&r.completed_command_id))
                         && !r.submitted
                         && r.notice.len() <= 4096
                         && !r.profile_id.is_empty()
@@ -1760,6 +1784,7 @@ impl DurableRelay {
                     .as_ref()
                     .is_some_and(|r| {
                         !r.submitted
+                            && !self.turn_handed_back(&r.completed_command_id)
                             && r.retry_at_ms
                                 .is_some_and(|deadline| deadline <= epoch_millis())
                             && self.quota_recovery_admissible(
@@ -1790,6 +1815,7 @@ impl DurableRelay {
                     .as_ref()
                     .is_some_and(|r| {
                         !r.submitted
+                            && !self.turn_handed_back(completed_command_id)
                             && r.completed_command_id == *completed_command_id
                             && r.retry_at_ms
                                 .is_some_and(|deadline| deadline <= epoch_millis())
@@ -2087,6 +2113,29 @@ impl DurableRelay {
         }
 
         let removed_command_ids = match &command {
+            RelayCommand::RecordLocalHandback { handback } => {
+                if let Some(assessment) = self.snapshot.assessment.as_ref()
+                    && handback.answers(&assessment.turn_id)
+                {
+                    let move_retry = self.snapshot.in_place_move_hold.as_ref().map(|hold| {
+                        mj_core::continuation::GeneratedPrompt::QuotaRetry
+                            .command_id(&hold.operation_id)
+                    });
+                    self.snapshot
+                        .queued_prompts
+                        .iter()
+                        .filter(|queued| {
+                            mj_core::continuation::GeneratedPrompt::QuotaRetry
+                                .retry_ordinal(&queued.command_id)
+                                == Some(assessment.completed_ordinal)
+                                || move_retry.as_deref() == Some(queued.command_id.as_str())
+                        })
+                        .map(|queued| queued.command_id.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
             RelayCommand::RemoveQueuedPrompt { queued_command_id } => {
                 if self
                     .snapshot
@@ -2111,6 +2160,11 @@ impl DurableRelay {
             RelayCommand::CompleteCheckpoint { .. } => RelayCommandOutcome::CheckpointCompleted,
             RelayCommand::ReleaseCheckpoint { .. } => RelayCommandOutcome::CheckpointReleased,
             RelayCommand::AdvanceRecoveryFloor { .. } => RelayCommandOutcome::RecoveryFloorAdvanced,
+            RelayCommand::RecordLocalHandback { .. } if !removed_command_ids.is_empty() => {
+                RelayCommandOutcome::QueueChanged {
+                    removed_command_ids,
+                }
+            }
             RelayCommand::SetReviewOpen { .. }
             | RelayCommand::RecordLocalHandback { .. }
             | RelayCommand::RecordLocalFinish { .. }
@@ -2226,11 +2280,11 @@ impl DurableRelay {
         // Mailbox and user input share the same serialized steering decision.
         // Claim the events into the durable queue before dispatch, so a hook,
         // retry, restart or idle wake cannot also deliver them.
-        if self.snapshot.in_place_move_hold.is_none()
-            && (self.steering_delivery_mode == SteeringDeliveryMode::AcpWithMailbox
-                || self.codex_parent_steering())
-            && self.snapshot.queued_prompts.is_empty()
-            && self.automatic_steer_active_prompt().is_some()
+        if (self.acp_can_steer_mailbox_wake() && self.snapshot.mailbox_hook_lease.is_none())
+            || (self.snapshot.in_place_move_hold.is_none()
+                && self.codex_parent_steering()
+                && self.snapshot.queued_prompts.is_empty()
+                && self.automatic_steer_active_prompt().is_some())
         {
             self.enqueue_mailbox_wake(self.is_codex().then_some(true))?;
         }
@@ -2464,8 +2518,23 @@ impl DurableRelay {
         }
     }
 
+    fn acp_can_steer_mailbox_wake(&self) -> bool {
+        self.steering_delivery_mode == SteeringDeliveryMode::AcpWithMailbox
+            && self.snapshot.in_place_move_hold.is_none()
+            && self.snapshot.queued_prompts.is_empty()
+            && self.automatic_steer_active_prompt().is_some()
+    }
+
     fn automatic_steer_active_prompt(&self) -> Option<&str> {
         if !self.automatic_steering || self.checkpoint_only || self.has_held_claude_turn() {
+            return None;
+        }
+        // A manual steer remains available: the ACP driver reports the
+        // harness's definite refusal without consuming the queued prompt.
+        if (self.harness_turns == HarnessTurnPolicy::Antigravity
+            || self.verdict_harness == Some(mj_core::config::HarnessKind::Antigravity))
+            && !self.snapshot.pending_elicitations.is_empty()
+        {
             return None;
         }
         if self.steering_delivery_mode == SteeringDeliveryMode::HookTurnEnd {
@@ -2786,10 +2855,26 @@ impl DurableRelay {
             .min_by_key(|(_, accepted)| *accepted)
     }
 
+    fn turn_handed_back(&self, completed: &str) -> bool {
+        self.snapshot
+            .recorded_handbacks
+            .iter()
+            .any(|handback| handback.answers(completed))
+    }
+
     /// Whether a quota recovery for this completion may be recorded. A turn,
     /// background work, a goal or plan mode does not prevent that, since none
     /// gets past the limit; resuming also needs `can_submit`.
     fn quota_recovery_admissible(&self, user: &str, completed: &str) -> bool {
+        self.quota_recovery_admissible_with_queue(user, completed, false)
+    }
+
+    fn quota_recovery_admissible_with_queue(
+        &self,
+        user: &str,
+        completed: &str,
+        allow_queued: bool,
+    ) -> bool {
         let c = &self.snapshot.continuation;
         !c.quota_suppressed
             && self.snapshot.assessment.as_ref().is_none_or(|a| {
@@ -2799,7 +2884,7 @@ impl DurableRelay {
             && !self.snapshot.goal.budget_limited()
             && c.user_command_id.as_deref() == Some(user)
             && c.completed_command_id.as_deref() == Some(completed)
-            && self.snapshot.queued_prompts.is_empty()
+            && (allow_queued || self.snapshot.queued_prompts.is_empty())
             && self.pending_close_barrier_id().is_none()
     }
 
@@ -3410,10 +3495,12 @@ impl DurableRelay {
     }
 
     fn mailbox_wake_is_allowed(&self) -> bool {
-        self.snapshot
-            .pending_mailbox_events
-            .iter()
-            .any(|event| event.wake)
+        self.snapshot.mailbox_hook_lease.is_none()
+            && self
+                .snapshot
+                .pending_mailbox_events
+                .iter()
+                .any(|event| event.wake)
             && mj_core::activity::can_submit(&self.activity_facts())
             && !self.turn_cancellation_pending()
     }
@@ -3586,6 +3673,20 @@ impl DurableRelay {
         }
         if self.harness_turns == HarnessTurnPolicy::Antigravity && hook_event == "PostToolBatch" {
             self.antigravity_pre_invocation(conversation_id, initial_num_steps)?;
+        }
+        if self.acp_can_steer_mailbox_wake()
+            && self
+                .snapshot
+                .pending_mailbox_events
+                .iter()
+                .any(|event| event.wake)
+        {
+            return Ok(RelayResponsePayload::MailboxDrained {
+                lease_id: None,
+                text: None,
+                count: 0,
+                contexts: Vec::new(),
+            });
         }
         if hook_event == "PostToolUse"
             && self.mailbox_delivery_mode

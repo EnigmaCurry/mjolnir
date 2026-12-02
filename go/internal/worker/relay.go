@@ -27,7 +27,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"maps"
 	"math"
@@ -672,7 +671,7 @@ func (r *DurableRelay) LiveSessionBaseline() (core.LiveSessionBaseline, error) {
 	for _, initial := range r.initialCommands {
 		if _, prompt := initial.Command.(core.RelayCommandPrompt); !prompt ||
 			!relaySortedSetContains(r.snapshot.InitialCommandIDs, initial.CommandID) ||
-			slices.ContainsFunc(r.snapshot.QueuedPrompts, func(queued core.StoredQueuedRelayCommand) bool {
+			slices.ContainsFunc(r.snapshot.QueuedPrompts, func(queued core.QueuedRelayPrompt) bool {
 				return queued.CommandID == initial.CommandID
 			}) {
 			continue
@@ -809,21 +808,11 @@ func durableRelayDiscardQueuedPromptsBeforeStart(root, sessionID, commandID stri
 	return nil
 }
 
-// readLegacyRelaySnapshot reads relay-state.json. Legacy snapshots stored
-// pretty JSON and duplicated terminal bodies, so the read is bounded
-// independently of the compact write budget.
-func readLegacyRelaySnapshot(statePath string) (core.RelaySnapshot, error) {
-	file, err := os.Open(statePath)
-	if err != nil {
-		return core.RelaySnapshot{}, err
-	}
-	defer file.Close()
-	bytes, err := io.ReadAll(io.LimitReader(file, int64(core.RelaySnapshotByteBudget*4+1)))
+// readRelaySnapshot reads relay-state.json.
+func readRelaySnapshot(statePath string) (core.RelaySnapshot, error) {
+	bytes, err := os.ReadFile(statePath)
 	if err != nil {
 		return core.RelaySnapshot{}, fmt.Errorf("read %s: %w", statePath, err)
-	}
-	if err := core.EnsureByteBudget(len(bytes), core.RelaySnapshotByteBudget*4, "legacy relay snapshot"); err != nil {
-		return core.RelaySnapshot{}, err
 	}
 	var snapshot core.RelaySnapshot
 	if err := json.Unmarshal(bytes, &snapshot); err != nil {
@@ -895,11 +884,9 @@ func restoredRelaySnapshot(root, sessionID string) (core.RelaySnapshot, error) {
 		if _, duplicate := snapshot.HandledCommands[queued.CommandID]; duplicate {
 			return snapshot, fmt.Errorf("restored canonical session contains duplicate queued command %s", queued.CommandID)
 		}
-		var payload core.StoredQueuedRelayPayload
 		var command core.RelayCommand
 		switch queued.Kind.Kind {
 		case core.CanonicalQueuedCommandKindSetConfig:
-			payload = core.StoredQueuedRelayPayloadSetConfig{Key: queued.Kind.Key, Value: queued.Kind.Value}
 			command = core.RelayCommandSetConfig{Key: queued.Kind.Key, Value: queued.Kind.Value}
 		default:
 			prompt := make([]acpschema.ContentBlock, 0, len(queued.Content))
@@ -910,20 +897,17 @@ func restoredRelaySnapshot(root, sessionID string) (core.RelaySnapshot, error) {
 				}
 				prompt = append(prompt, block)
 			}
-			payload = core.StoredQueuedRelayPayloadPrompt{Prompt: prompt}
-			command = core.RelayCommandPrompt{Prompt: slices.Clone(prompt)}
+			command = core.RelayCommandPrompt{Prompt: prompt}
 		}
 		snapshot.HandledCommands[queued.CommandID] = core.HandledRelayCommand{
-			Command:         command,
 			AcceptedOrdinal: restored.EventFrontier,
 		}
 		snapshot.Dispatches[queued.CommandID] = core.RelayDispatchRecord{
 			Command: command,
 			State:   core.RelayDispatchStateQueued,
 		}
-		snapshot.QueuedPrompts = append(snapshot.QueuedPrompts, core.StoredQueuedRelayCommand{
+		snapshot.QueuedPrompts = append(snapshot.QueuedPrompts, core.QueuedRelayPrompt{
 			CommandID:   queued.CommandID,
-			Payload:     payload,
 			CreatedAtMs: queued.QueuedAtMs,
 		})
 	}
@@ -941,8 +925,9 @@ func restoredRelaySnapshot(root, sessionID string) (core.RelaySnapshot, error) {
 // upgradeRelaySnapshot upgrades an older snapshot in place. The stored
 // frontier digests stay valid: each is recomputed with the formula matching
 // the record's format. Newly owned state is seeded before the schema marker
-// advances; the next persist writes the current version.
-func upgradeRelaySnapshot(snapshot *core.RelaySnapshot) {
+// advances; the next persist writes the current version. The answer says
+// whether the stored format was older, so the open persists the upgrade.
+func upgradeRelaySnapshot(snapshot *core.RelaySnapshot) bool {
 	if snapshot.FormatVersion < 23 {
 		seedLegacyOpenRequest(snapshot)
 	}
@@ -966,6 +951,7 @@ func upgradeRelaySnapshot(snapshot *core.RelaySnapshot) {
 		snapshot.LegacyCommandRetention = true
 	}
 	seedMissingNotificationTime(snapshot)
+	upgraded := snapshot.FormatVersion < core.RelayStateVersion
 	snapshot.FormatVersion = core.RelayStateVersion
 	// Older snapshots can still identify a live turn, even though they did
 	// not retain its start through subsequent background work.
@@ -977,6 +963,7 @@ func upgradeRelaySnapshot(snapshot *core.RelaySnapshot) {
 		started := snapshot.HarnessTurn.StartedAtMs
 		snapshot.ActivityTurnStartedAtMs = &started
 	}
+	return upgraded
 }
 
 // relayPromptText is the text a prompt command carries, its text blocks
@@ -1006,17 +993,18 @@ func durableRelayOpenWithHarness(root, sessionID, relayVersion string, checkpoin
 	statePath := filepath.Join(root, core.RelayStateFile)
 	_, statErr := os.Stat(statePath)
 	stateExisted := statErr == nil
+	upgradedState := false
 	var snapshot core.RelaySnapshot
 	if stateExisted {
 		var err error
-		snapshot, err = readLegacyRelaySnapshot(statePath)
+		snapshot, err = readRelaySnapshot(statePath)
 		if err != nil {
 			return nil, err
 		}
 		if snapshot.FormatVersion > core.RelayStateVersion {
 			return nil, fmt.Errorf("relay state schema %d is newer than supported schema %d", snapshot.FormatVersion, core.RelayStateVersion)
 		}
-		upgradeRelaySnapshot(&snapshot)
+		upgradedState = upgradeRelaySnapshot(&snapshot)
 		if snapshot.SessionID != sessionID {
 			return nil, fmt.Errorf("relay state belongs to session %s, not %s", snapshot.SessionID, sessionID)
 		}
@@ -1160,6 +1148,9 @@ func durableRelayOpenWithHarness(root, sessionID, relayVersion string, checkpoin
 		relay.restoreTurnContext()
 	}
 	relay.turnContext.SetAuthorizationContext(relay.snapshot.AuthorizationContext())
+	relay.turnContext.SetTrustedUserInputs(relay.snapshot.TrustedUserInputsClone())
+	relay.turnContext.SetDelegatedParentInstructions(&relay.snapshot)
+	relay.turnContext.SetPriorGuardianReviews(relay.snapshot.PriorGuardianReviewsClone())
 	// Live-only work cannot be reconstructed on reopen. Nor can replay prove
 	// an idle transition that was not yet saved with the snapshot.
 	replayed := relay.snapshot.LatestOrdinal > snapshotOrdinal
@@ -1172,7 +1163,7 @@ func durableRelayOpenWithHarness(root, sessionID, relayVersion string, checkpoin
 		relay.snapshot.ActivityTurnStartedAtMs = nil
 	}
 	_, statErr = os.Stat(statePath)
-	if statErr != nil || replayed || assignedStoreID || recoveredNativeHistory || recoveredQuestions ||
+	if statErr != nil || upgradedState || replayed || assignedStoreID || recoveredNativeHistory || recoveredQuestions ||
 		migratedAssessment || compactedTerminalCommands || registeredStartupOwners {
 		if err := relay.persistSnapshot(); err != nil {
 			if recoveredQuestions {
@@ -1367,8 +1358,12 @@ func (r *DurableRelay) ensureInitialCommandsSucceeded() error {
 		}
 		receipt, ok := r.snapshot.HandledCommands[initial.CommandID]
 		if ok && receipt.Failure != nil {
-			return fmt.Errorf("initial worker command %s (%s) failed: %s",
-				initial.CommandID, relayCommandKindDebug(core.RelayCommandKindOf(initial.Command)), *receipt.Failure)
+			// A typed startup failure: the worker exits with it in
+			// worker-exit.json before the brief is released.
+			return core.WorkerHarnessStartupFailure{
+				Message: fmt.Sprintf("initial worker command %s (%s) failed: %s",
+					initial.CommandID, relayCommandKindDebug(core.RelayCommandKindOf(initial.Command)), *receipt.Failure),
+			}
 		}
 	}
 	return nil
@@ -1393,14 +1388,14 @@ func relayCommandKindDebug(kind core.RelayCommandKind) string {
 func (r *DurableRelay) adoptUnqueuedQueueCommands() error {
 	type acceptedQueued struct {
 		accepted uint64
-		queued   core.StoredQueuedRelayCommand
+		queued   core.QueuedRelayPrompt
 	}
 	var adopted []acceptedQueued
 	for _, commandID := range slices.Sorted(maps.Keys(r.snapshot.Dispatches)) {
 		dispatch := r.snapshot.Dispatches[commandID]
 		if dispatch.State != core.RelayDispatchStateQueued ||
 			!core.RelayCommandIsQueueEntry(dispatch.Command) ||
-			slices.ContainsFunc(r.snapshot.QueuedPrompts, func(queued core.StoredQueuedRelayCommand) bool {
+			slices.ContainsFunc(r.snapshot.QueuedPrompts, func(queued core.QueuedRelayPrompt) bool {
 				return queued.CommandID == commandID
 			}) {
 			continue
@@ -1409,22 +1404,10 @@ func (r *DurableRelay) adoptUnqueuedQueueCommands() error {
 		if !ok {
 			continue
 		}
-		var payload core.StoredQueuedRelayPayload
-		switch command := dispatch.Command.(type) {
-		case core.RelayCommandPrompt, core.RelayCommandHandbackReminder, core.RelayCommandHoldFollowUp,
-			core.RelayCommandMailboxWake, core.RelayCommandContinueAuthorizedWork, core.RelayCommandResumeAfterQuota:
-			prompt, _ := core.RelayCommandPromptBlocks(command)
-			payload = core.StoredQueuedRelayPayloadPrompt{Prompt: slices.Clone(prompt)}
-		case core.RelayCommandSetConfig:
-			payload = core.StoredQueuedRelayPayloadSetConfig{Key: command.Key, Value: command.Value}
-		default:
-			continue
-		}
 		adopted = append(adopted, acceptedQueued{
 			accepted: handled.AcceptedOrdinal,
-			queued: core.StoredQueuedRelayCommand{
+			queued: core.QueuedRelayPrompt{
 				CommandID:   commandID,
-				Payload:     payload,
 				CreatedAtMs: core.EpochMillis(),
 			},
 		})
@@ -1444,7 +1427,7 @@ func (r *DurableRelay) adoptUnqueuedQueueCommands() error {
 	slices.SortStableFunc(ordered, func(a, b acceptedQueued) int {
 		return cmp.Compare(a.accepted, b.accepted)
 	})
-	queue := make([]core.StoredQueuedRelayCommand, 0, len(ordered))
+	queue := make([]core.QueuedRelayPrompt, 0, len(ordered))
 	for _, entry := range ordered {
 		queue = append(queue, entry.queued)
 	}
@@ -1477,18 +1460,12 @@ func (r *DurableRelay) OperationalState() core.RelayOperationalState {
 		mode := *r.mailboxDeliveryMode
 		state.MailboxDelivery = &mode
 	}
-	// Harness-initiated turns have no owned prompt ID. Keep their existing
-	// explicit interrupt surface; queue steering always needs an owned turn.
-	if r.snapshot.ActivePrompt != nil || r.snapshot.HarnessTurn == nil {
-		controls := r.turnControls()
-		state.TurnControls = &controls
-	}
+	controls := r.turnControls()
+	state.TurnControls = &controls
 	if at, ok := r.acpActivity.LastAtMs(); ok {
 		state.LastACPActivityAtMs = &at
 	}
 	state.CurrentStepStartedAtMs = r.stepClock.StartedAtMs()
-	state.ToolsInFlight = r.foregroundTools.Snapshot()
-	state.ForegroundToolStartedAtMs = r.foregroundTools.NewestStartedAtMs()
 	terminals := make([]core.ActiveAgentTerminal, 0, len(r.activeAgentTerminals))
 	for _, id := range slices.Sorted(maps.Keys(r.activeAgentTerminals)) {
 		terminals = append(terminals, r.activeAgentTerminals[id])
@@ -1509,6 +1486,11 @@ func (r *DurableRelay) OperationalState() core.RelayOperationalState {
 	state.TaskSettledAtMs = facts.TaskSettledAtMs
 	state.BackgroundNeeded = facts.BackgroundNeeded
 	state.Activity = core.Classify(&facts)
+	if count := len(facts.ToolsInFlight); count > 0 {
+		started := facts.ToolsInFlight[count-1].StartedAtMs
+		state.ForegroundToolStartedAtMs = &started
+	}
+	state.ToolsInFlight = facts.ToolsInFlight
 	// The worker alone decides whether it still owes a retry of a failed
 	// turn (the durable intent, apart from its submit gate); the daemon only
 	// reads the answer. authentication_retry_waiting is retired.
@@ -2050,9 +2032,6 @@ func (r *DurableRelay) RecordObservation(observation core.RelayObservation) (uin
 		acpReady, sessionSetup = &notReady, &ready
 	case core.RelayObservationSessionRestarted, core.RelayObservationClosing, core.RelayObservationClosed:
 		acpReady, sessionSetup = &notReady, &notReady
-		// A restart or a close ends the harness process that owned whatever
-		// it had left running, so nothing it reported is still alive.
-		r.forgetHarnessProcesses()
 	case core.RelayObservationSessionOpened:
 		sessionSetup = &notReady
 	}
@@ -2176,15 +2155,6 @@ func (r *DurableRelay) RecordSessionUpdate(update acpschema.SessionUpdate) (uint
 		if err := r.openHarnessTurnIfAllowed(); err != nil {
 			return 0, err
 		}
-	}
-	started := core.EpochMillis()
-	if step := r.stepClock.StartedAtMs(); step != nil {
-		started = *step
-	}
-	r.foregroundTools.ObserveWithStart(&update, started)
-	if r.backgroundWork == BackgroundWorkPolicyKimiTasks {
-		r.trackAgentTerminalToolCall(&update)
-		r.trackKimiBackgroundAgent(&update)
 	}
 	ordinal, err := r.RecordObservation(core.RelayObservationSessionUpdate{Update: update})
 	if err != nil {
@@ -2385,14 +2355,6 @@ func (r *DurableRelay) settleHarnessTurn(origin *string, stopReason string) erro
 			entry.state.TurnOrdinal = nil
 		}
 	}
-	return r.finishTurnActivity()
-}
-
-// finishTurnActivity forgets provisional tool statuses at a boundary the
-// harness itself has confirmed. Independently tracked background work
-// survives into idle.
-func (r *DurableRelay) finishTurnActivity() error {
-	r.foregroundTools.Clear()
 	return r.persistActivityTransition()
 }
 
@@ -2436,10 +2398,12 @@ func (r *DurableRelay) opensHarnessTurn(update *acpschema.SessionUpdate) bool {
 	// 0.94.0 dist/tool-calls/renderer.js (unfinished) on 2026-10-23; the file
 	// is unchanged in 0.97.0. Our terminal inventory/card is not evidence of
 	// a parent model cycle: a child may request it while the parent remains
-	// idle.
+	// idle. Reannouncing a retired call also cannot establish a new cycle.
 	return isAgentOutput(update) &&
 		update.Kind != acpschema.SessionUpdateKindToolCallUpdate &&
-		!(update.Kind == acpschema.SessionUpdateKindToolCall && core.IsFallbackTerminalToolCall(update.ToolCall)) &&
+		!(update.Kind == acpschema.SessionUpdateKindToolCall &&
+			(core.IsFallbackTerminalToolCall(update.ToolCall) ||
+				r.foregroundTools.IsRetired(string(update.ToolCall.ToolCallID)))) &&
 		r.canOpenHarnessTurn()
 }
 

@@ -8,9 +8,12 @@ package accounts
 import (
 	"cmp"
 	"fmt"
+	"log/slog"
+	"maps"
 	"math"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -32,6 +35,13 @@ const velocityWindowSeconds int64 = 60 * 60
 // so the first clean reading before the 60-minute boundary is included.
 const HistoryLookbackSeconds uint64 = 90 * 60
 
+// RatioLookbackSeconds: ratio history spans seven days. Re-logins that
+// change the cache identity isolate immediately. Plan-tier changes with the
+// same identity blend until the older readings age out.
+const RatioLookbackSeconds uint64 = 7 * 24 * 60 * 60
+
+const ratioRehydrateIntervalSeconds int64 = 60 * 60
+
 // singleReadingReservationLookbackSeconds is the default reservation
 // lookback when only a single clean reading exists.
 const singleReadingReservationLookbackSeconds int64 = 10 * 60
@@ -44,6 +54,10 @@ const LocalCategorySwitchoverMinSamples = 200
 // LocalCategoryMaxSamples is the maximum recent completed sessions
 // inspected per category during the hourly background refresh.
 const LocalCategoryMaxSamples = 1000
+
+// LocalCellMaxSamples is the maximum priced terminal sessions retained per
+// category, model and effort.
+const LocalCellMaxSamples = 500
 
 // WindowKind is a quota window's length class. Short5h orders before Long.
 type WindowKind int
@@ -117,6 +131,8 @@ type WindowTelemetry struct {
 
 type RecentPlacement struct {
 	Category              string
+	Model                 *string
+	Effort                *string
 	CreatedAtEpochSeconds int64
 }
 
@@ -148,25 +164,38 @@ func DefaultCategoryBurnStats(category string) CategoryBurnStats {
 	return CategoryBurnStats{MeanAPIUsd: 0.50, RunwayDurationHours: 1.0}
 }
 
-// MeanBurnWeeklyPct converts `mean_api_usd` into weekly percentage points
-// using `weekly_budget_usd` from PowerRankingSnapshot scaled by
-// `p_eff / plan_usd_per_month`.
-func MeanBurnWeeklyPct(meanAPIUsd float64, weeklyBudgetUsd *float64, pEff float64, planUsdPerMonth *float64) float64 {
+// EffectiveWeeklyBudgetUsd scales the benchmark weekly budget to the
+// profile's monthly plan price.
+func EffectiveWeeklyBudgetUsd(weeklyBudgetUsd *float64, pEff float64, planUsdPerMonth *float64) *float64 {
 	usable := func(value *float64) bool {
 		return value != nil && !math.IsInf(*value, 0) && !math.IsNaN(*value) && *value > 0
 	}
 	if !usable(weeklyBudgetUsd) {
-		return 0
+		return nil
+	}
+	planPrice := 200.0
+	if usable(planUsdPerMonth) {
+		planPrice = *planUsdPerMonth
 	}
 	scale := 1.0
-	if usable(planUsdPerMonth) && usable(&pEff) {
-		scale = pEff / *planUsdPerMonth
+	if usable(&pEff) {
+		scale = pEff / planPrice
 	}
 	effectiveBudget := *weeklyBudgetUsd * scale
 	if !usable(&effectiveBudget) {
+		return nil
+	}
+	return &effectiveBudget
+}
+
+// MeanBurnWeeklyPct converts a task's USD cost into weekly quota percentage
+// points.
+func MeanBurnWeeklyPct(meanAPIUsd float64, weeklyBudgetUsd *float64, pEff float64, planUsdPerMonth *float64) float64 {
+	budget := EffectiveWeeklyBudgetUsd(weeklyBudgetUsd, pEff, planUsdPerMonth)
+	if budget == nil {
 		return 0
 	}
-	return max(100*meanAPIUsd/effectiveBudget, 0)
+	return schedulerMax(100*meanAPIUsd / *budget, 0)
 }
 
 // MeanBurnForWindowPct converts a weekly percentage burn into a 5-hour
@@ -188,6 +217,7 @@ type QuotaTelemetrySnapshot struct {
 	Windows          map[WindowKey]WindowTelemetry
 	RecentPlacements map[string][]RecentPlacement
 	CategoryStats    map[string]CategoryBurnStats
+	CellCosts        map[store.CellCostKey]store.CellCostObservation
 }
 
 // CategoryStatsFor is the category's local statistics, else its defaults
@@ -198,6 +228,47 @@ func (s *QuotaTelemetrySnapshot) CategoryStatsFor(category string) CategoryBurnS
 		return stats
 	}
 	return DefaultCategoryBurnStats(category)
+}
+
+// CellCostObservation sums the observed cells of a category and model. With
+// an effort it adds the cell with that effort to the cell with no recorded
+// effort; without one it adds every effort's cell.
+func (s *QuotaTelemetrySnapshot) CellCostObservation(category, model string, effort *string) *store.CellCostObservation {
+	canonical, ok := store.CanonicalObservedCategory(category)
+	if !ok {
+		canonical = category
+	}
+	key := store.NewCellCostKey(canonical, core.UsagePricingNormalizeModel(strings.TrimSpace(model)), nil)
+	var total store.CellCostObservation
+	add := func(observation store.CellCostObservation) {
+		total.TotalAPIUsd += observation.TotalAPIUsd
+		total.SampleCount += observation.SampleCount
+	}
+	if normalized := normalizedCellEffort(effort); normalized != nil {
+		if observation, ok := s.CellCosts[key]; ok {
+			add(observation)
+		}
+		key = store.NewCellCostKey(key.Category, key.Model, normalized)
+		if observation, ok := s.CellCosts[key]; ok {
+			add(observation)
+		}
+	} else {
+		// Rust's BTreeMap range: every effort of the cell, in key order.
+		var cells []store.CellCostKey
+		for cell := range s.CellCosts {
+			if cell.Category == key.Category && cell.Model == key.Model {
+				cells = append(cells, cell)
+			}
+		}
+		slices.SortFunc(cells, store.CellCostKey.Compare)
+		for _, cell := range cells {
+			add(s.CellCosts[cell])
+		}
+	}
+	if total.SampleCount == 0 {
+		return nil
+	}
+	return &total
 }
 
 // WindowTelemetry is the telemetry of one window. With a cache identity
@@ -235,23 +306,51 @@ func (s *QuotaTelemetrySnapshot) WindowTelemetry(profileID string, cacheIdentity
 	return &telemetry
 }
 
+// QualifyingPlacements is the placements on profileID created strictly
+// after secondToLastCleanTs (or all recent placements if
+// secondToLastCleanTs is nil).
+func (s *QuotaTelemetrySnapshot) QualifyingPlacements(profileID string, secondToLastCleanTs *int64) []*RecentPlacement {
+	placements := s.RecentPlacements[profileID]
+	qualifying := make([]*RecentPlacement, 0, len(placements))
+	for index := range placements {
+		if secondToLastCleanTs != nil && placements[index].CreatedAtEpochSeconds <= *secondToLastCleanTs {
+			continue
+		}
+		qualifying = append(qualifying, &placements[index])
+	}
+	return qualifying
+}
+
 // ReservedPct sums `mean_burn_pct(placement.category, window_kind)` over
 // placements on profileID created strictly after secondToLastCleanTs (or
 // all recent placements if secondToLastCleanTs is nil).
 func (s *QuotaTelemetrySnapshot) ReservedPct(profileID string, windowKind WindowKind, secondToLastCleanTs *int64, weeklyBudgetUsd *float64, pEff float64, planUsdPerMonth *float64, fiveHourToWeeklyRatio *float64) float64 {
-	placements, ok := s.RecentPlacements[profileID]
-	if !ok {
-		return 0
-	}
 	sum := 0.0
-	for _, placement := range placements {
-		if secondToLastCleanTs != nil && placement.CreatedAtEpochSeconds <= *secondToLastCleanTs {
-			continue
-		}
+	for _, placement := range s.QualifyingPlacements(profileID, secondToLastCleanTs) {
 		stats := s.CategoryStatsFor(placement.Category)
 		sum += MeanBurnForWindowPct(stats.MeanAPIUsd, windowKind, weeklyBudgetUsd, pEff, planUsdPerMonth, fiveHourToWeeklyRatio)
 	}
 	return sum
+}
+
+// telemetryDebugOption is Rust's Debug of an `Option<String>`.
+func telemetryDebugOption(value *string) string {
+	if value == nil {
+		return "None"
+	}
+	return fmt.Sprintf("Some(%q)", *value)
+}
+
+func normalizedCellEffort(effort *string) *string {
+	if effort == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(*effort)
+	if trimmed == "" {
+		return nil
+	}
+	normalized := quotaASCIILower(trimmed)
+	return &normalized
 }
 
 // windowUsedPct extracts usage percentage in `[0.0, 100.0]` from a
@@ -277,21 +376,7 @@ type samplePoint struct {
 // `(profile_id, cache_identity)` from raw `quota_history` rows (in any
 // order).
 func ComputeWindowTelemetry(profileID, cacheIdentity string, history []client.ProfileQuota, nowSeconds int64) map[WindowKey]WindowTelemetry {
-	clean := []*client.ProfileQuota{}
-	for index := range history {
-		if history[index].Error == nil && len(history[index].Windows) > 0 {
-			clean = append(clean, &history[index])
-		}
-	}
-	sort.SliceStable(clean, func(left, right int) bool {
-		return clean[left].RefreshedAtEpochSeconds < clean[right].RefreshedAtEpochSeconds
-	})
-	timestamp := func(row *client.ProfileQuota) int64 {
-		if row.RefreshedAtEpochSeconds > math.MaxInt64 {
-			return math.MaxInt64
-		}
-		return int64(row.RefreshedAtEpochSeconds)
-	}
+	clean := cleanHistory(history)
 
 	cutoff := telemetrySaturatingSub(nowSeconds, velocityWindowSeconds)
 
@@ -303,7 +388,7 @@ func ComputeWindowTelemetry(profileID, cacheIdentity string, history []client.Pr
 	series := map[seriesKey][]samplePoint{}
 	seriesOrder := []seriesKey{}
 	for _, row := range clean {
-		ts := timestamp(row)
+		ts := quotaRowTimestamp(row)
 		for index := range row.Windows {
 			window := &row.Windows[index]
 			usedPct, ok := windowUsedPct(window)
@@ -318,68 +403,8 @@ func ComputeWindowTelemetry(profileID, cacheIdentity string, history []client.Pr
 		}
 	}
 
-	// Compute paired 5h-to-weekly ratio per model_scope (and unscoped
-	// fallback) across consecutive clean rows that carry both a valid 5h and
-	// Long delta.
-	ratioByScope := map[telemetryScope][2]float64{}
-	for pairIndex := 0; pairIndex+1 < len(clean); pairIndex++ {
-		prev, cur := clean[pairIndex], clean[pairIndex+1]
-		prevTs, curTs := timestamp(prev), timestamp(cur)
-		if curTs <= prevTs {
-			continue
-		}
-		// Match windows by (kind, model_scope) between prev and cur.
-		shortDeltas := map[telemetryScope]float64{}
-		longDeltas := map[telemetryScope]float64{}
-		for curIndex := range cur.Windows {
-			curWindow := &cur.Windows[curIndex]
-			curUsed, ok := windowUsedPct(curWindow)
-			if !ok {
-				continue
-			}
-			kind := WindowKindFromWindow(curWindow)
-			curScope := telemetryScopeOf(curWindow.ModelScope)
-			var prevWindow *client.QuotaWindow
-			for prevIndex := range prev.Windows {
-				candidate := &prev.Windows[prevIndex]
-				if WindowKindFromWindow(candidate) == kind && telemetryScopeOf(candidate.ModelScope) == curScope {
-					prevWindow = candidate
-					break
-				}
-			}
-			if prevWindow == nil {
-				continue
-			}
-			prevUsed, ok := windowUsedPct(prevWindow)
-			if !ok {
-				continue
-			}
-			if isCorruptedInterval(prevTs, curTs, prevUsed, curUsed, prevWindow.ResetsAtEpochSeconds, curWindow.ResetsAtEpochSeconds) {
-				continue
-			}
-			delta := curUsed - prevUsed
-			if delta > 0 {
-				switch kind {
-				case WindowKindShort5h:
-					shortDeltas[curScope] = delta
-				case WindowKindLong:
-					longDeltas[curScope] = delta
-				}
-			}
-		}
-		for scope, delta5h := range shortDeltas {
-			deltaLong, ok := longDeltas[scope]
-			if !ok {
-				deltaLong, ok = longDeltas[telemetryScope{}]
-			}
-			if ok && deltaLong > 0 {
-				entry := ratioByScope[scope]
-				entry[0] += delta5h
-				entry[1] += deltaLong
-				ratioByScope[scope] = entry
-			}
-		}
-	}
+	sumsByScope := ratioSums{}
+	accumulateRatioDeltas(clean, nil, sumsByScope)
 
 	out := map[WindowKey]WindowTelemetry{}
 	for _, key := range seriesOrder {
@@ -414,15 +439,7 @@ func ComputeWindowTelemetry(profileID, cacheIdentity string, history []client.Pr
 			trailing = max(sumDeltaUsed/sumDeltaHours, 0)
 		}
 
-		var fiveHourToWeeklyRatio *float64
-		ratio, ok := ratioByScope[key.scope]
-		if !ok {
-			ratio, ok = ratioByScope[telemetryScope{}]
-		}
-		if ok && ratio[1] > 0 && ratio[0] > 0 {
-			value := ratio[0] / ratio[1]
-			fiveHourToWeeklyRatio = &value
-		}
+		fiveHourToWeeklyRatio := ratioForScope(sumsByScope, key.scope)
 
 		out[NewWindowKey(profileID, cacheIdentity, key.kind, key.scope.pointer())] = WindowTelemetry{
 			Trailing60mPctPerHour: trailing,
@@ -431,6 +448,109 @@ func ComputeWindowTelemetry(profileID, cacheIdentity string, history []client.Pr
 		}
 	}
 	return out
+}
+
+func cleanHistory(history []client.ProfileQuota) []*client.ProfileQuota {
+	clean := []*client.ProfileQuota{}
+	for index := range history {
+		if history[index].Error == nil && len(history[index].Windows) > 0 {
+			clean = append(clean, &history[index])
+		}
+	}
+	sort.SliceStable(clean, func(left, right int) bool {
+		return clean[left].RefreshedAtEpochSeconds < clean[right].RefreshedAtEpochSeconds
+	})
+	return clean
+}
+
+// quotaRowTimestamp is a row's refresh time as i64, saturating.
+func quotaRowTimestamp(row *client.ProfileQuota) int64 {
+	if row.RefreshedAtEpochSeconds > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(row.RefreshedAtEpochSeconds)
+}
+
+// ratioSums holds the summed (5h delta, long delta) per model scope.
+type ratioSums = map[telemetryScope][2]float64
+
+// accumulateRatioDeltas adds the paired 5h and long deltas of consecutive
+// clean rows to sumsByScope, skipping pairs that end at or before
+// minCurTsExclusive. It returns the latest clean row's timestamp.
+func accumulateRatioDeltas(clean []*client.ProfileQuota, minCurTsExclusive *int64, sumsByScope ratioSums) *int64 {
+	for pairIndex := 0; pairIndex+1 < len(clean); pairIndex++ {
+		prev, cur := clean[pairIndex], clean[pairIndex+1]
+		prevTs, curTs := quotaRowTimestamp(prev), quotaRowTimestamp(cur)
+		if curTs <= prevTs || (minCurTsExclusive != nil && curTs <= *minCurTsExclusive) {
+			continue
+		}
+		// Match windows by (kind, model_scope) between prev and cur.
+		shortDeltas := map[telemetryScope]float64{}
+		longDeltas := map[telemetryScope]float64{}
+		for curIndex := range cur.Windows {
+			curWindow := &cur.Windows[curIndex]
+			curUsed, ok := windowUsedPct(curWindow)
+			if !ok {
+				continue
+			}
+			kind := WindowKindFromWindow(curWindow)
+			curScope := telemetryScopeOf(curWindow.ModelScope)
+			var prevWindow *client.QuotaWindow
+			for prevIndex := range prev.Windows {
+				candidate := &prev.Windows[prevIndex]
+				if WindowKindFromWindow(candidate) == kind && telemetryScopeOf(candidate.ModelScope) == curScope {
+					prevWindow = candidate
+					break
+				}
+			}
+			if prevWindow == nil {
+				continue
+			}
+			prevUsed, ok := windowUsedPct(prevWindow)
+			if !ok {
+				continue
+			}
+			if isCorruptedInterval(prevTs, curTs, prevUsed, curUsed, prevWindow.ResetsAtEpochSeconds, curWindow.ResetsAtEpochSeconds) {
+				continue
+			}
+			delta := curUsed - prevUsed
+			switch kind {
+			case WindowKindShort5h:
+				shortDeltas[curScope] = delta
+			case WindowKindLong:
+				longDeltas[curScope] = delta
+			}
+		}
+		for scope, delta5h := range shortDeltas {
+			deltaLong, ok := longDeltas[scope]
+			if !ok {
+				deltaLong, ok = longDeltas[telemetryScope{}]
+			}
+			if ok && (delta5h > 0 || deltaLong > 0) {
+				entry := sumsByScope[scope]
+				entry[0] += delta5h
+				entry[1] += deltaLong
+				sumsByScope[scope] = entry
+			}
+		}
+	}
+	if len(clean) == 0 {
+		return nil
+	}
+	last := quotaRowTimestamp(clean[len(clean)-1])
+	return &last
+}
+
+func ratioForScope(sumsByScope ratioSums, scope telemetryScope) *float64 {
+	sums, ok := sumsByScope[scope]
+	if !ok {
+		sums, ok = sumsByScope[telemetryScope{}]
+	}
+	if !ok || !(sums[1] > 0 && sums[0] > 0) {
+		return nil
+	}
+	ratio := sums[0] / sums[1]
+	return &ratio
 }
 
 // telemetryScope is an optional model scope usable as a map key; the zero
@@ -493,10 +613,38 @@ type committedPlacementKey struct {
 	profileID string
 }
 
+type ratioLedger struct {
+	sumsByScope ratioSums
+	lastCleanTs *int64
+	hydratedAt  int64
+}
+
+func (l *ratioLedger) accumulate(history []client.ProfileQuota) {
+	if l.sumsByScope == nil {
+		l.sumsByScope = ratioSums{}
+	}
+	observedMaxTs := accumulateRatioDeltas(cleanHistory(history), l.lastCleanTs, l.sumsByScope)
+	// Option::max: any reading beats none.
+	if observedMaxTs != nil && (l.lastCleanTs == nil || *observedMaxTs > *l.lastCleanTs) {
+		l.lastCleanTs = observedMaxTs
+	}
+}
+
+func (l *ratioLedger) ratioForScope(scope telemetryScope) *float64 {
+	return ratioForScope(l.sumsByScope, scope)
+}
+
+// clone is Rust's derived Clone: the sums are copied, not shared.
+func (l *ratioLedger) clone() ratioLedger {
+	return ratioLedger{sumsByScope: maps.Clone(l.sumsByScope), lastCleanTs: l.lastCleanTs, hydratedAt: l.hydratedAt}
+}
+
 type quotaTelemetryStoreInner struct {
 	windows           map[WindowKey]WindowTelemetry
+	ratioLedgers      map[[2]string]ratioLedger
 	durablePlacements map[string][]RecentPlacement
 	categoryStats     map[string]CategoryBurnStats
+	cellCosts         map[store.CellCostKey]store.CellCostObservation
 	nextReservationID uint64
 	inFlight          map[uint64]profilePlacement
 	committedPending  map[committedPlacementKey]profilePlacement
@@ -541,6 +689,7 @@ func (i *quotaTelemetryStoreInner) buildSnapshot() QuotaTelemetrySnapshot {
 		Windows:          windows,
 		RecentPlacements: recentPlacements,
 		CategoryStats:    categoryStats,
+		CellCosts:        maps.Clone(i.cellCosts),
 	}
 }
 
@@ -604,8 +753,10 @@ type QuotaTelemetryStore struct {
 func NewQuotaTelemetryStore() *QuotaTelemetryStore {
 	return &QuotaTelemetryStore{inner: quotaTelemetryStoreInner{
 		windows:           map[WindowKey]WindowTelemetry{},
+		ratioLedgers:      map[[2]string]ratioLedger{},
 		durablePlacements: map[string][]RecentPlacement{},
 		categoryStats:     map[string]CategoryBurnStats{},
+		cellCosts:         map[store.CellCostKey]store.CellCostObservation{},
 		inFlight:          map[uint64]profilePlacement{},
 		committedPending:  map[committedPlacementKey]profilePlacement{},
 	}}
@@ -656,7 +807,12 @@ func DrawAndReserve[T ScheduledCandidateRef](s *QuotaTelemetryStore, candidates 
 	}
 	s.inner.inFlight[reservationID] = profilePlacement{
 		profileID: first.ProfileID,
-		placement: RecentPlacement{Category: recordedCategory, CreatedAtEpochSeconds: nowSeconds},
+		placement: RecentPlacement{
+			Category:              recordedCategory,
+			Model:                 cloneOptionalString(&first.Model),
+			Effort:                cloneOptionalString(first.Effort),
+			CreatedAtEpochSeconds: nowSeconds,
+		},
 	}
 	return &PlacementReservation{store: s, reservationID: reservationID}, nil
 }
@@ -702,6 +858,12 @@ func (s *QuotaTelemetryStore) RecordCommittedPlacement(sessionID, profileID, cat
 	}
 }
 
+func (s *QuotaTelemetryStore) ReplaceCellCosts(cellCosts map[store.CellCostKey]store.CellCostObservation) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.inner.cellCosts = cellCosts
+}
+
 func (s *QuotaTelemetryStore) ReplaceCategoryStats(stats map[string]CategoryBurnStats) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -717,36 +879,110 @@ func (s *QuotaTelemetryStore) ReplaceCategoryStats(stats map[string]CategoryBurn
 // the loaded SQLite rows so a placement committed concurrently with a
 // refresh is never double-counted.
 func (s *QuotaTelemetryStore) RefreshFromStore(profiles [][2]string, nowSeconds int64) error {
-	since := uint64(0)
+	return s.refreshFromStoreWithLoaders(profiles, nowSeconds, store.LoadQuotaHistorySince, store.LoadRecentPlacementsSince)
+}
+
+func (s *QuotaTelemetryStore) refreshFromStoreWithLoaders(
+	profiles [][2]string,
+	nowSeconds int64,
+	loadHistory func(cacheIdentity, profileID string, since uint64) ([]client.ProfileQuota, error),
+	loadPlacements func(since int64) ([]store.RecentPlacementRow, error),
+) error {
+	// Rust's BTreeMap plan: each profile once, in key order, with a copy of
+	// its ledger when that ledger is still fresh enough to extend.
+	type plannedRefresh struct {
+		key         [2]string
+		incremental *ratioLedger
+	}
+	var refreshPlan []plannedRefresh
+	func() {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		keys := slices.Clone(profiles)
+		slices.SortFunc(keys, func(left, right [2]string) int {
+			return cmp.Or(cmp.Compare(left[0], right[0]), cmp.Compare(left[1], right[1]))
+		})
+		keys = slices.Compact(keys)
+		for _, key := range keys {
+			planned := plannedRefresh{key: key}
+			if ledger, ok := s.inner.ratioLedgers[key]; ok && nowSeconds >= ledger.hydratedAt &&
+				telemetrySaturatingSub(nowSeconds, ledger.hydratedAt) < ratioRehydrateIntervalSeconds {
+				incremental := ledger.clone()
+				planned.incremental = &incremental
+			}
+			refreshPlan = append(refreshPlan, planned)
+		}
+	}()
+
+	now := uint64(0)
 	if nowSeconds > 0 {
-		since = uint64(nowSeconds)
+		now = uint64(nowSeconds)
 	}
-	if since > HistoryLookbackSeconds {
-		since -= HistoryLookbackSeconds
-	} else {
-		since = 0
+	saturatingSub := func(a, b uint64) uint64 {
+		if a < b {
+			return 0
+		}
+		return a - b
 	}
+	since90m := saturatingSub(now, HistoryLookbackSeconds)
+	since7d := saturatingSub(now, RatioLookbackSeconds)
 	allWindows := map[WindowKey]WindowTelemetry{}
-	for _, profile := range profiles {
-		profileID, cacheIdentity := profile[0], profile[1]
-		history, err := store.LoadQuotaHistorySince(cacheIdentity, profileID, since)
-		if err != nil {
-			return err
+	ratioLedgers := map[[2]string]ratioLedger{}
+	for _, planned := range refreshPlan {
+		profileID, cacheIdentity := planned.key[0], planned.key[1]
+		var ledger ratioLedger
+		var history90m []client.ProfileQuota
+		if planned.incremental != nil {
+			ledger = *planned.incremental
+			history, err := loadHistory(cacheIdentity, profileID, since90m)
+			if err != nil {
+				return err
+			}
+			ledger.accumulate(history)
+			history90m = history
+		} else {
+			history, err := loadHistory(cacheIdentity, profileID, since7d)
+			if err != nil {
+				return err
+			}
+			ledger = ratioLedger{sumsByScope: ratioSums{}, hydratedAt: nowSeconds}
+			ledger.accumulate(history)
+			history90m = slices.DeleteFunc(history, func(row client.ProfileQuota) bool {
+				return row.RefreshedAtEpochSeconds < since90m
+			})
 		}
-		for key, value := range ComputeWindowTelemetry(profileID, cacheIdentity, history, nowSeconds) {
-			allWindows[key] = value
+		computed := ComputeWindowTelemetry(profileID, cacheIdentity, history90m, nowSeconds)
+		for key, telemetry := range computed {
+			telemetry.FiveHourToWeeklyRatio = ledger.ratioForScope(telemetryScopeOf(key.Scope()))
+			computed[key] = telemetry
 		}
+		for scope := range ledger.sumsByScope {
+			if ratio := ledger.ratioForScope(scope); ratio != nil {
+				key := NewWindowKey(profileID, cacheIdentity, WindowKindShort5h, scope.pointer())
+				if _, ok := computed[key]; !ok {
+					computed[key] = WindowTelemetry{FiveHourToWeeklyRatio: ratio}
+				}
+			}
+		}
+		maps.Copy(allWindows, computed)
+		ratioLedgers[planned.key] = ledger
 	}
 	placementsSince := telemetrySaturatingSub(nowSeconds, int64(HistoryLookbackSeconds))
-	rows, err := store.LoadRecentPlacementsSince(placementsSince)
+	rows, err := loadPlacements(placementsSince)
 	if err != nil {
 		return err
 	}
-	s.ApplyStoreRefresh(allWindows, rows, placementsSince)
+	s.publishStoreRefresh(allWindows, rows, placementsSince, ratioLedgers)
 	return nil
 }
 
 func (s *QuotaTelemetryStore) ApplyStoreRefresh(allWindows map[WindowKey]WindowTelemetry, rows []store.RecentPlacementRow, placementsSince int64) {
+	s.publishStoreRefresh(allWindows, rows, placementsSince, nil)
+}
+
+// publishStoreRefresh replaces the ratio ledgers only when ratioLedgers is
+// non-nil (Rust's Some).
+func (s *QuotaTelemetryStore) publishStoreRefresh(allWindows map[WindowKey]WindowTelemetry, rows []store.RecentPlacementRow, placementsSince int64, ratioLedgers map[[2]string]ratioLedger) {
 	seen := map[committedPlacementKey]int64{}
 	durablePlacements := map[string][]RecentPlacement{}
 	for _, row := range rows {
@@ -756,6 +992,8 @@ func (s *QuotaTelemetryStore) ApplyStoreRefresh(allWindows map[WindowKey]WindowT
 		}
 		durablePlacements[row.ProfileID] = append(durablePlacements[row.ProfileID], RecentPlacement{
 			Category:              row.Category,
+			Model:                 row.Model,
+			Effort:                row.Effort,
 			CreatedAtEpochSeconds: row.CreatedAtEpochSeconds,
 		})
 	}
@@ -771,6 +1009,9 @@ func (s *QuotaTelemetryStore) ApplyStoreRefresh(allWindows map[WindowKey]WindowT
 	}
 	s.inner.windows = allWindows
 	s.inner.durablePlacements = durablePlacements
+	if ratioLedgers != nil {
+		s.inner.ratioLedgers = ratioLedgers
+	}
 }
 
 // RefreshCategoryStatsFromStore lazily refreshes local category burn
@@ -789,6 +1030,73 @@ func (s *QuotaTelemetryStore) RefreshCategoryStatsFromStore() error {
 			LocalSampleCount:    observation.SampleCount,
 		}
 	}
-	s.ReplaceCategoryStats(stats)
+	cellCosts, err := store.LoadCellCostObservations(LocalCellMaxSamples)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.inner.categoryStats = stats
+	s.inner.cellCosts = cellCosts
 	return nil
+}
+
+func (s *QuotaTelemetryStore) LogCellCostEstimates(powerRanking *PowerRankingSnapshot) {
+	var (
+		cellCosts     map[store.CellCostKey]store.CellCostObservation
+		categoryStats map[string]CategoryBurnStats
+	)
+	func() {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		cellCosts, categoryStats = maps.Clone(s.inner.cellCosts), maps.Clone(s.inner.categoryStats)
+	}()
+	type loggedCell struct {
+		key         store.CellCostKey
+		observation store.CellCostObservation
+		bench       *float64
+	}
+	categories := map[string][]loggedCell{}
+	for _, key := range slices.SortedFunc(maps.Keys(cellCosts), store.CellCostKey.Compare) {
+		observation := cellCosts[key]
+		if observation.SampleCount == 0 {
+			continue
+		}
+		// Stored cells have no harness. Find a benchmark through the normal
+		// lookup, including its fallback to untagged rows.
+		var bench *float64
+		for _, harness := range core.HarnessKindAll {
+			if lookup := powerRanking.Lookup(key.Model, key.EffortOption(), harness); lookup != nil {
+				if bench = benchmarkTaskUsd(lookup); bench != nil {
+					break
+				}
+			}
+		}
+		categories[key.Category] = append(categories[key.Category], loggedCell{key: key, observation: observation, bench: bench})
+	}
+	for _, category := range slices.Sorted(maps.Keys(categories)) {
+		cells := categories[category]
+		defaultUsd := DefaultCategoryBurnStats(category).MeanAPIUsd
+		if stats, ok := categoryStats[category]; ok {
+			defaultUsd = stats.MeanAPIUsd
+		}
+		var benched []priorCell
+		for _, cell := range cells {
+			if cell.bench != nil {
+				benched = append(benched, priorCell{bench: *cell.bench, observation: &cell.observation})
+			}
+		}
+		priorScale := calibratedPriorScale(defaultUsd, benched)
+		for _, cell := range cells {
+			priorUsd := cellPriorUsd(cell.bench, priorScale, defaultUsd)
+			slog.Debug("local empirical cell cost",
+				"category", category,
+				"model", cell.key.Model,
+				"effort", telemetryDebugOption(cell.key.EffortOption()),
+				"n", cell.observation.SampleCount,
+				"observed_mean_usd", cell.observation.TotalAPIUsd/float64(cell.observation.SampleCount),
+				"prior_usd", priorUsd,
+				"estimate_usd", shrinkCellCostUsd(&cell.observation, priorUsd))
+		}
+	}
 }

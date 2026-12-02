@@ -9,12 +9,17 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
+	"maps"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
+	"weak"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/harnessinstall"
@@ -42,22 +47,23 @@ func managedResourceIdentityArgs(kind managedResourceKind, sessionID string) []s
 	panic(fmt.Sprintf("unknown managed resource kind %d", kind))
 }
 
-// PodmanPreflight is what a passing rootless Podman preflight found.
-type PodmanPreflight struct {
+// ContainerPreflight is what a passing container engine preflight found.
+type ContainerPreflight struct {
 	Version string
 	// Warnings are non-fatal host configuration problems that can make
 	// sessions fragile.
-	Warnings []PodmanPreflightWarning
+	Warnings []ContainerPreflightWarning
+	Cgroups  CgroupCapabilities
 }
 
-// PodmanPreflightWarning is one non-fatal host configuration problem.
-type PodmanPreflightWarning struct {
+// ContainerPreflightWarning is one non-fatal host configuration problem.
+type ContainerPreflightWarning struct {
 	Detail      string
 	Remediation string
 }
 
 // Notice is the warning as one notice line.
-func (w PodmanPreflightWarning) Notice() string {
+func (w ContainerPreflightWarning) Notice() string {
 	return w.Detail + " " + w.Remediation
 }
 
@@ -104,13 +110,11 @@ func (h podmanHost) command(args []string, purpose string) core.CommandSpec {
 //
 // This intentionally never pulls an image. Image availability is verified by
 // `mj doctor --smoke` and by the subsequent target creation command.
-func VerifyLocalPodman(executor core.CommandExecutor) (PodmanPreflight, error) {
+func VerifyLocalPodman(executor core.CommandExecutor) (ContainerPreflight, error) {
+	if runtime.GOOS == "darwin" {
+		return ContainerPreflight{}, PodmanUnsupportedOnMacos{}
+	}
 	return verifyPodman(podmanHost{}, executor)
-}
-
-// DockerPreflight is what a passing Docker preflight found.
-type DockerPreflight struct {
-	Version string
 }
 
 // VerifyLocalDocker verifies that the Docker CLI can reach a Linux Docker
@@ -118,20 +122,67 @@ type DockerPreflight struct {
 //
 // Image and OverlayFS support are exercised by `mj doctor --smoke`; this fast
 // probe runs before every launch and never pulls an image.
-func VerifyLocalDocker(executor core.CommandExecutor) (DockerPreflight, error) {
+func VerifyLocalDocker(executor core.CommandExecutor) (ContainerPreflight, error) {
 	return verifyDocker(nil, executor)
 }
 
-var appleContainerEnsure sync.Mutex
+var localAppleContainerEnsure sync.Mutex
 
-// appleContainerRuntimeGate is the single gate shared by startup, launch
-// readiness, and image refresh. Tests hold it to stand in for a concurrent
-// caller.
-func appleContainerRuntimeGate() *sync.Mutex {
-	return &appleContainerEnsure
+// sshAppleContainerRuntimeGates holds one gate per SSH destination while any
+// caller holds it (Rust: a map of Weak references).
+var sshAppleContainerRuntimeGates struct {
+	sync.Mutex
+	gates map[string]weak.Pointer[sync.Mutex]
 }
 
-// AppleContainerRuntime is what ensuring Apple's local runtime did.
+func sshAppleContainerRuntimeGate(destination string) *sync.Mutex {
+	sshAppleContainerRuntimeGates.Lock()
+	defer sshAppleContainerRuntimeGates.Unlock()
+	if sshAppleContainerRuntimeGates.gates == nil {
+		sshAppleContainerRuntimeGates.gates = map[string]weak.Pointer[sync.Mutex]{}
+	}
+	gates := sshAppleContainerRuntimeGates.gates
+	maps.DeleteFunc(gates, func(_ string, gate weak.Pointer[sync.Mutex]) bool { return gate.Value() == nil })
+	if gate, ok := gates[destination]; ok {
+		if held := gate.Value(); held != nil {
+			return held
+		}
+	}
+	gate := &sync.Mutex{}
+	gates[destination] = weak.Make(gate)
+	return gate
+}
+
+// appleContainerRuntimeGate is the local gate. Tests hold it to stand in for
+// a concurrent caller.
+func appleContainerRuntimeGate() *sync.Mutex {
+	return &localAppleContainerEnsure
+}
+
+// appleContainerCommand builds the same probe locally or on the SSH host.
+func appleContainerCommand(ssh *core.SshTarget, args []string, purpose string) core.CommandSpec {
+	var command core.CommandSpec
+	if ssh != nil {
+		command = core.SSHValidationCommand(ssh, slices.Clone(args), purpose)
+	} else {
+		command = core.NewCommandSpec(args[0], args[1:]).WithPurpose(purpose)
+	}
+	return command.WithStage(core.ProvisionStage{Kind: core.ProvisionStageProvisioning})
+}
+
+func runAppleContainerCommand(ssh *core.SshTarget, args []string, purpose string, executor core.CommandExecutor) (core.CommandOutput, error) {
+	command := appleContainerCommand(ssh, args, purpose)
+	output, err := executor.Execute(&command)
+	if err != nil {
+		return core.CommandOutput{}, err
+	}
+	if ssh != nil && output.Status == 255 {
+		return core.CommandOutput{}, fmt.Errorf("SSH failed on %s while trying to %s: %s", ssh.Destination, purpose, appleContainerOutput(&output))
+	}
+	return output, nil
+}
+
+// AppleContainerRuntime is what ensuring Apple's runtime did.
 type AppleContainerRuntime int
 
 const (
@@ -143,46 +194,44 @@ const (
 	AppleContainerRuntimeStarted
 )
 
-// EnsureAppleContainerRuntime ensures Apple's local container service is
-// running.
-//
-// Several launch surfaces can ask at once. One process-wide gate makes the
-// check and start one decision, so two callers cannot both try to register
-// the same launchd service. `--disable-kernel-install` keeps this unattended
-// path from prompting for, or silently downloading, Apple's default kernel;
-// the manual command documented for first-time setup remains interactive.
-func EnsureAppleContainerRuntime(executor core.CommandExecutor) (AppleContainerRuntime, error) {
-	// A launch can own this gate through the unbounded ProcessExecutor used by
-	// the options API. Daemon shutdown joins the cancellable startup and image
-	// refresh callers, so they must be able to leave while waiting for it.
+// EnsureAppleContainerRuntime serializes the check and start per host so
+// concurrent launches cannot both register the same service. The start flag
+// installs the default kernel if needed without prompting.
+func EnsureAppleContainerRuntime(ssh *core.SshTarget, executor core.CommandExecutor) (AppleContainerRuntime, error) {
+	gate := &localAppleContainerEnsure
+	if ssh != nil {
+		gate = sshAppleContainerRuntimeGate(ssh.Destination)
+	}
+	// Daemon shutdown can cancel a waiter even when a launch owns the gate.
 	backoff := time.Millisecond
 	for {
 		if executor.CancellationRequested() {
 			return 0, errors.New("operation cancelled while waiting to check Apple container runtime")
 		}
-		if appleContainerEnsure.TryLock() {
+		if gate.TryLock() {
 			break
 		}
 		time.Sleep(backoff)
 		backoff = min(backoff*2, 50*time.Millisecond)
 	}
-	defer appleContainerEnsure.Unlock()
+	defer gate.Unlock()
 	if executor.CancellationRequested() {
 		return 0, errors.New("operation cancelled while checking Apple container runtime")
 	}
 
-	status, err := AppleContainerRuntimeStatus(executor)
+	status, err := AppleContainerRuntimeStatus(ssh, executor)
 	if err != nil {
 		return 0, err
 	}
-	if status.Kind == AppleContainerStatusRunning {
+	switch status.Kind {
+	case AppleContainerStatusRunning:
 		return AppleContainerRuntimeRunning, nil
+	case AppleContainerStatusBroken:
+		return 0, fmt.Errorf("container system status failed with status %d: %s", status.Status, status.Detail)
 	}
 
-	start := core.NewCommandSpec("container", []string{"system", "start", "--disable-kernel-install"}).
-		WithPurpose("start Apple container runtime").
-		WithStage(core.ProvisionStage{Kind: core.ProvisionStageProvisioning})
-	output, err := executor.Execute(&start)
+	output, err := runAppleContainerCommand(ssh, []string{"container", "system", "start", "--enable-kernel-install"},
+		"start Apple container runtime", executor)
 	if err != nil {
 		return 0, err
 	}
@@ -190,77 +239,88 @@ func EnsureAppleContainerRuntime(executor core.CommandExecutor) (AppleContainerR
 		return 0, fmt.Errorf("container system start failed with status %d: %s", output.Status, appleContainerOutput(&output))
 	}
 
-	status, err = AppleContainerRuntimeStatus(executor)
+	status, err = AppleContainerRuntimeStatus(ssh, executor)
 	if err != nil {
 		return 0, err
 	}
-	if status.Kind == AppleContainerStatusRunning {
+	switch status.Kind {
+	case AppleContainerStatusRunning:
 		return AppleContainerRuntimeStarted, nil
+	case AppleContainerStatusStopped:
+		return 0, fmt.Errorf("Apple container service is still stopped after start: %s", status.Detail)
 	}
-	return 0, fmt.Errorf("container system status still failed after start with status %d: %s", status.Status, status.Detail)
+	return 0, fmt.Errorf("container system status failed after start with status %d: %s", status.Status, status.Detail)
 }
 
 // AppleContainerStatusKind names an AppleContainerStatus variant.
 type AppleContainerStatusKind int
 
 const (
-	// AppleContainerStatusRunning: the command exited with status 0.
 	AppleContainerStatusRunning AppleContainerStatusKind = iota
-	// AppleContainerStatusStopped: the command ran and exited nonzero, which
-	// is how it reports a stopped service.
 	AppleContainerStatusStopped
+	AppleContainerStatusBroken
 )
 
-// AppleContainerStatus is what `container system status` says about Apple's
-// local container service. One struct with a kind field: Status and Detail
-// are set for Stopped, Detail being whatever the command printed.
+// AppleContainerStatus is what `container system status --format json`
+// reports about the service. One struct with a kind field: Detail is set for
+// Stopped and Broken, Status only for Broken.
 type AppleContainerStatus struct {
 	Kind   AppleContainerStatusKind
 	Status int
 	Detail string
 }
 
-// AppleContainerRuntimeStatus asks whether Apple's local container service is
-// running, without changing anything.
-//
-// This is the one owner of that question. Callers that only need to know (the
-// launch options and the image refresher) use it alone; only
-// EnsureAppleContainerRuntime goes on to start the service. An error means
-// the answer is unknown: the command could not run, timed out, or was
-// cancelled.
-func AppleContainerRuntimeStatus(executor core.CommandExecutor) (AppleContainerStatus, error) {
-	status := core.NewCommandSpec("container", AppleContainerStatusProbe[1:]).
-		WithPurpose("check Apple container runtime").
-		WithStage(core.ProvisionStage{Kind: core.ProvisionStageProvisioning})
-	output, err := executor.Execute(&status)
+// AppleContainerRuntimeStatus observes the service without changing it. An
+// error means the service could not be queried, for example because SSH
+// failed or the probe timed out.
+func AppleContainerRuntimeStatus(ssh *core.SshTarget, executor core.CommandExecutor) (AppleContainerStatus, error) {
+	output, err := runAppleContainerCommand(ssh, AppleContainerStatusProbe[:], "check Apple container runtime", executor)
 	if err != nil {
 		return AppleContainerStatus{}, err
 	}
-	if output.Status == 0 {
-		return AppleContainerStatus{Kind: AppleContainerStatusRunning}, nil
+	// serde_json's Value indexing: any value but an object with a string
+	// `status` reads as no state.
+	var state *string
+	var report any
+	if json.Unmarshal(output.Stdout, &report) == nil {
+		if object, ok := report.(map[string]any); ok {
+			if text, ok := object["status"].(string); ok {
+				state = &text
+			}
+		}
 	}
-	return AppleContainerStatus{Kind: AppleContainerStatusStopped, Status: output.Status, Detail: appleContainerOutput(&output)}, nil
+	switch {
+	case output.Status == 0 && state != nil && *state == "running":
+		return AppleContainerStatus{Kind: AppleContainerStatusRunning}, nil
+	case output.Status != 0 && state != nil && (*state == "unregistered" || *state == "stopped"):
+		return AppleContainerStatus{Kind: AppleContainerStatusStopped, Detail: appleContainerOutput(&output)}, nil
+	}
+	return AppleContainerStatus{Kind: AppleContainerStatusBroken, Status: output.Status, Detail: appleContainerOutput(&output)}, nil
 }
 
 func appleContainerOutput(output *core.CommandOutput) string {
+	stdout, stderr := preflightLossy(output.Stdout), preflightLossy(output.Stderr)
 	var messages []string
-	for _, message := range []string{strings.TrimSpace(preflightLossy(output.Stdout)), strings.TrimSpace(preflightLossy(output.Stderr))} {
+	for _, message := range []string{strings.TrimSpace(stdout), strings.TrimSpace(stderr)} {
 		if message != "" {
 			messages = append(messages, message)
 		}
+	}
+	if len(messages) == 0 {
+		return stdout + stderr
 	}
 	return strings.Join(messages, "\n")
 }
 
 // VerifySSHDocker verifies that the Docker CLI on an SSH host can reach a
 // Linux Docker daemon.
-func VerifySSHDocker(ssh *core.SshTarget, executor core.CommandExecutor) (DockerPreflight, error) {
+func VerifySSHDocker(ssh *core.SshTarget, executor core.CommandExecutor) (ContainerPreflight, error) {
 	if err := core.ValidateSSH(ssh); err != nil {
-		return DockerPreflight{}, err
+		return ContainerPreflight{}, err
 	}
 	preflight, err := verifyDocker(ssh, executor)
 	if err != nil {
-		return DockerPreflight{}, fmt.Errorf("Docker preflight on %s failed; run docker info on that SSH host: %w", ssh.Destination, err)
+		return ContainerPreflight{}, fmt.Errorf("Docker preflight on %s failed; run docker info on that SSH host: %w", ssh.Destination, err)
 	}
 	return preflight, nil
 }
@@ -271,106 +331,196 @@ var (
 	PreflightPlatformProbe     = [2]string{"uname", "-sm"}
 	AppleContainerMacosProbe   = [2]string{"sw_vers", "-productVersion"}
 	AppleContainerVersionProbe = [2]string{"container", "--version"}
-	AppleContainerStatusProbe  = [3]string{"container", "system", "status"}
+	AppleContainerStatusProbe  = [5]string{"container", "system", "status", "--format", "json"}
 )
 
-// AppleContainerPreflight is what a reachable Apple container host reported
-// about itself.
-type AppleContainerPreflight struct {
-	// MacosVersion is the macOS release, as `sw_vers -productVersion` prints
-	// it.
-	MacosVersion string
-	// Version is what `container --version` prints, when the CLI answers it.
-	Version string
+// ApplePlatformKind names an ApplePlatform variant.
+type ApplePlatformKind int
+
+const (
+	ApplePlatformLinux ApplePlatformKind = iota
+	ApplePlatformMacos
+	ApplePlatformOther
+)
+
+// ApplePlatform is the platform a host runs. One struct with a kind field:
+// Architecture and MajorVersion are set for Macos, Other for Other.
+type ApplePlatform struct {
+	Kind         ApplePlatformKind
+	Architecture string
+	MajorVersion uint32
+	Other        string
 }
 
-// VerifySSHAppleContainer verifies that an SSH host can run Apple
-// containers.
-//
-// Apple's `container` CLI drives a per-host VM disk image, so a session's
-// workspace lives on the SSH host exactly as a local one lives on this Mac.
-// There is no daemon socket to reach over a tunnel, which is why this target
-// exists as its own kind instead of a tunnel to a local runtime.
-//
-// Platform support comes first: a Linux host has no `container` command and
-// no reason to be told to install one.
-func VerifySSHAppleContainer(ssh *core.SshTarget, executor core.CommandExecutor) (AppleContainerPreflight, error) {
+func CurrentApplePlatform(executor core.CommandExecutor) ApplePlatform {
+	switch runtime.GOOS {
+	case "linux":
+		return ApplePlatform{Kind: ApplePlatformLinux}
+	case "darwin":
+	default:
+		// Rust's std::env::consts::OS, which spells every other platform as
+		// Go does.
+		return ApplePlatform{Kind: ApplePlatformOther, Other: runtime.GOOS}
+	}
+	var majorVersion uint32
+	command := appleContainerCommand(nil, AppleContainerMacosProbe[:], "detect macOS version")
+	if output, err := executor.Execute(&command); err == nil && output.Status == 0 {
+		if major, ok := macosMajorVersion(output.Stdout); ok {
+			majorVersion = major
+		}
+	}
+	return ApplePlatform{Kind: ApplePlatformMacos, Architecture: preflightRustArch(), MajorVersion: majorVersion}
+}
+
+// preflightRustArch is Rust's std::env::consts::ARCH.
+func preflightRustArch() string {
+	switch runtime.GOARCH {
+	case "amd64":
+		return "x86_64"
+	case "arm64":
+		return "aarch64"
+	case "386":
+		return "x86"
+	}
+	return runtime.GOARCH
+}
+
+func macosMajorVersion(output []byte) (uint32, bool) {
+	if !utf8.Valid(output) {
+		return 0, false
+	}
+	major, _, _ := strings.Cut(strings.TrimSpace(string(output)), ".")
+	return preflightParseU32(major)
+}
+
+// AppleContainerObservationKind names an AppleContainerObservation variant.
+type AppleContainerObservationKind int
+
+const (
+	AppleContainerObservationUnsupportedPlatform AppleContainerObservationKind = iota
+	AppleContainerObservationNotInstalled
+	AppleContainerObservationRunning
+	AppleContainerObservationStopped
+	AppleContainerObservationBroken
+)
+
+// AppleContainerObservation is what a host's Apple container installation
+// looks like. One struct with a kind field: Detail is set for
+// UnsupportedPlatform, NotInstalled and Broken, Version for Running, Status
+// for Broken.
+type AppleContainerObservation struct {
+	Kind    AppleContainerObservationKind
+	Detail  string
+	Version string
+	Status  int
+}
+
+func ObserveAppleContainer(platform *ApplePlatform, executor core.CommandExecutor) (AppleContainerObservation, error) {
+	return observeAppleContainerOnHost(platform, nil, executor)
+}
+
+func ObserveSSHAppleContainer(ssh *core.SshTarget, executor core.CommandExecutor) (AppleContainerObservation, error) {
 	if err := core.ValidateSSH(ssh); err != nil {
-		return AppleContainerPreflight{}, err
+		return AppleContainerObservation{}, err
 	}
-	destination := ssh.Destination
-	probe := func(args [2]string, purpose string) core.CommandSpec {
-		return core.SSHValidationCommand(ssh, []string{args[0], args[1]}, purpose).
-			WithStage(core.ProvisionStage{Kind: core.ProvisionStageProvisioning})
-	}
-	reported := func(command core.CommandSpec) (string, error) {
-		output, err := executor.Execute(&command)
-		if err != nil {
-			return "", fmt.Errorf("Apple container preflight on %s could not run `%s`: %w", destination, command.Purpose, err)
-		}
-		if output.Status != 0 {
-			return "", fmt.Errorf("Apple container preflight failed on %s: `%s` exited with status %d: %s",
-				destination, command.Purpose, output.Status, strings.TrimSpace(preflightLossy(output.Stderr)))
-		}
-		return strings.TrimSpace(preflightLossy(output.Stdout)), nil
-	}
-
-	uname, err := reported(probe(PreflightPlatformProbe, "detect the Apple container host platform"))
+	output, err := runAppleContainerCommand(ssh, PreflightPlatformProbe[:], "detect the Apple container host platform", executor)
 	if err != nil {
-		return AppleContainerPreflight{}, err
-	}
-	platform, err := TargetPlatformParse(uname)
-	if err != nil {
-		return AppleContainerPreflight{}, fmt.Errorf("Apple container preflight failed on %s: the host reported %s: %w",
-			destination, core.RustDebugString(uname), err)
-	}
-	if platform.Os != TargetOsDarwin {
-		return AppleContainerPreflight{}, fmt.Errorf("Apple container preflight failed on %s: Apple container runs only on macOS, and this host reports %s.",
-			destination, core.RustDebugString(uname))
-	}
-	if platform.Architecture != "aarch64" {
-		return AppleContainerPreflight{}, fmt.Errorf("Apple container preflight failed on %s: Apple container requires Apple silicon, and this host reports %s.",
-			destination, core.RustDebugString(uname))
-	}
-
-	macosVersion, err := reported(probe(AppleContainerMacosProbe, "detect the remote macOS release"))
-	if err != nil {
-		return AppleContainerPreflight{}, err
-	}
-	majorText, _, _ := strings.Cut(macosVersion, ".")
-	major, ok := preflightParseU32(majorText)
-	if !ok {
-		return AppleContainerPreflight{}, fmt.Errorf("Apple container preflight failed on %s: `sw_vers -productVersion` printed %s",
-			destination, core.RustDebugString(macosVersion))
-	}
-	if major < AppleContainerMinimumMacos {
-		return AppleContainerPreflight{}, fmt.Errorf("Apple container preflight failed on %s: Apple container requires macOS %d or newer, and this host runs %s.",
-			destination, AppleContainerMinimumMacos, macosVersion)
-	}
-
-	version, err := reported(probe(AppleContainerVersionProbe, "check the remote Apple container installation"))
-	if err != nil {
-		return AppleContainerPreflight{}, err
-	}
-	// `container system status` exits nonzero while the daemon is stopped, so
-	// it is checked for its status rather than its words.
-	status := core.SSHValidationCommand(ssh, AppleContainerStatusProbe[:], "check the remote Apple container daemon").
-		WithStage(core.ProvisionStage{Kind: core.ProvisionStageProvisioning})
-	output, err := executor.Execute(&status)
-	if err != nil {
-		return AppleContainerPreflight{}, fmt.Errorf("Apple container preflight on %s could not query the daemon: %w", destination, err)
+		return AppleContainerObservation{}, err
 	}
 	if output.Status != 0 {
-		var messages []string
-		for _, message := range []string{strings.TrimSpace(preflightLossy(output.Stdout)), strings.TrimSpace(preflightLossy(output.Stderr))} {
-			if message != "" {
-				messages = append(messages, message)
-			}
-		}
-		return AppleContainerPreflight{}, fmt.Errorf("Apple container preflight failed on %s: the Apple container daemon is not running (%s). Start it there with `container system start`.",
-			destination, strings.Join(messages, " "))
+		return AppleContainerObservation{}, fmt.Errorf("uname -sm failed with status %d: %s", output.Status, appleContainerOutput(&output))
 	}
-	return AppleContainerPreflight{MacosVersion: macosVersion, Version: version}, nil
+	uname := preflightLossy(output.Stdout)
+	platform, err := TargetPlatformParse(uname)
+	if err != nil {
+		return AppleContainerObservation{
+			Kind:   AppleContainerObservationUnsupportedPlatform,
+			Detail: fmt.Sprintf("%s reported %s: %v", ssh.Destination, core.RustDebugString(strings.TrimSpace(uname)), err),
+		}, nil
+	}
+	return ObserveSSHAppleContainerOnPlatform(ssh, platform, executor)
+}
+
+// ObserveSSHAppleContainerOnPlatform observes an SSH host whose platform the
+// caller has already probed.
+func ObserveSSHAppleContainerOnPlatform(ssh *core.SshTarget, platform TargetPlatform, executor core.CommandExecutor) (AppleContainerObservation, error) {
+	var host ApplePlatform
+	switch platform.Os {
+	case TargetOsLinux:
+		host = ApplePlatform{Kind: ApplePlatformLinux}
+	case TargetOsDarwin:
+		var majorVersion uint32
+		if platform.Architecture == "aarch64" {
+			output, err := runAppleContainerCommand(ssh, AppleContainerMacosProbe[:], "detect the remote macOS release", executor)
+			if err != nil {
+				return AppleContainerObservation{}, err
+			}
+			if output.Status != 0 {
+				return AppleContainerObservation{}, fmt.Errorf("sw_vers failed with status %d: %s", output.Status, appleContainerOutput(&output))
+			}
+			major, ok := macosMajorVersion(output.Stdout)
+			if !ok {
+				return AppleContainerObservation{}, fmt.Errorf("sw_vers printed an invalid macOS release: %s", appleContainerOutput(&output))
+			}
+			majorVersion = major
+		}
+		host = ApplePlatform{Kind: ApplePlatformMacos, Architecture: platform.Architecture, MajorVersion: majorVersion}
+	}
+	return observeAppleContainerOnHost(&host, ssh, executor)
+}
+
+func observeAppleContainerOnHost(platform *ApplePlatform, ssh *core.SshTarget, executor core.CommandExecutor) (AppleContainerObservation, error) {
+	var unsupported string
+	switch platform.Kind {
+	case ApplePlatformLinux:
+		unsupported = "macOS only"
+	case ApplePlatformOther:
+		unsupported = fmt.Sprintf("macOS only (current platform: %s)", platform.Other)
+	case ApplePlatformMacos:
+		if architecture, err := NormalizeArchitecture(platform.Architecture); err != nil || architecture != "aarch64" {
+			unsupported = "Apple container requires Apple silicon; Intel Macs are unsupported."
+		} else if platform.MajorVersion < AppleContainerMinimumMacos {
+			unsupported = fmt.Sprintf("Apple container requires macOS %d or newer (found %d).", AppleContainerMinimumMacos, platform.MajorVersion)
+		}
+	}
+	if unsupported != "" {
+		return AppleContainerObservation{Kind: AppleContainerObservationUnsupportedPlatform, Detail: unsupported}, nil
+	}
+
+	output, err := runAppleContainerCommand(ssh, AppleContainerVersionProbe[:], "check Apple container installation", executor)
+	switch {
+	case err != nil && ssh == nil && IsMissingCommand(err):
+		return AppleContainerObservation{Kind: AppleContainerObservationNotInstalled, Detail: preflightRootCause(err).Error()}, nil
+	case err != nil:
+		return AppleContainerObservation{}, err
+	case ssh != nil && output.Status == 127:
+		return AppleContainerObservation{Kind: AppleContainerObservationNotInstalled, Detail: appleContainerOutput(&output)}, nil
+	case output.Status != 0:
+		return AppleContainerObservation{Kind: AppleContainerObservationBroken, Status: output.Status, Detail: appleContainerOutput(&output)}, nil
+	}
+	version := strings.TrimSpace(preflightLossy(output.Stdout))
+	status, err := AppleContainerRuntimeStatus(ssh, executor)
+	if err != nil {
+		return AppleContainerObservation{}, err
+	}
+	switch status.Kind {
+	case AppleContainerStatusRunning:
+		return AppleContainerObservation{Kind: AppleContainerObservationRunning, Version: version}, nil
+	case AppleContainerStatusStopped:
+		return AppleContainerObservation{Kind: AppleContainerObservationStopped}, nil
+	}
+	return AppleContainerObservation{Kind: AppleContainerObservationBroken, Status: status.Status, Detail: status.Detail}, nil
+}
+
+// preflightRootCause is anyhow's root_cause: the innermost wrapped error.
+func preflightRootCause(err error) error {
+	for {
+		next := errors.Unwrap(err)
+		if next == nil {
+			return err
+		}
+		err = next
+	}
 }
 
 // preflightParseU32 is Rust's `str::parse::<u32>`: decimal digits with an
@@ -391,35 +541,124 @@ func preflightParseU32(text string) (uint32, bool) {
 // signed `container` package supports.
 const AppleContainerMinimumMacos uint32 = 26
 
-// LocalDockerVMShare is why the local Docker daemon cannot overlay host
-// directories, or false when it runs on this Linux host and sees them
-// directly.
-//
-// On macOS every Docker daemon (Docker Desktop, Colima, OrbStack) runs in a
-// Linux VM, as Docker Desktop also does on Linux. The VM reaches host
-// directories through a file share (virtiofs, gRPC FUSE, sshfs, 9p) that
-// cannot back an overlay lower layer, and the local volume driver may not see
-// them at their host path at all (#1152). Bind mounts are translated through
-// the share, so these daemons still get read-only attachments.
-func LocalDockerVMShare(executor core.CommandExecutor) (string, bool, error) {
-	const reason = "Docker runs in a VM that reaches host directories through a file share"
-	if runtime.GOOS != "linux" {
-		return reason, true, nil
+// DockerAttachmentMode is the attachment mode verified by the Docker smoke
+// test and used at launch: the copy-on-write overlay, or read-only
+// attachments for Reason.
+type DockerAttachmentMode struct {
+	ReadOnly bool
+	Reason   string
+}
+
+const dockerVMShareReason = "Docker runs in a VM that reaches host directories through a file share, which cannot back the copy-on-write overlay"
+
+const appleOverlayReason = "Apple container does not support copy-on-write directory overlays"
+
+// dockerAttachmentMode identifies how the daemon reaches its host
+// directories. The Darwin flag selects a smoke source under the host's home
+// directory, shared into the VM.
+func dockerAttachmentMode(ssh *core.SshTarget, executor core.CommandExecutor) (DockerAttachmentMode, bool, error) {
+	readOnly := DockerAttachmentMode{ReadOnly: true, Reason: dockerVMShareReason}
+	var command core.CommandSpec
+	switch {
+	case ssh != nil:
+		command = core.SSHValidationCommand(ssh, []string{
+			"sh",
+			"-c",
+			`os=$(uname -s) || exit; printf '%s\n' "$os"
+if [ "$os" = Linux ]; then docker version --format '{{.Server.Platform.Name}}'; fi`,
+		}, "identify the SSH Docker host and daemon platform")
+	case runtime.GOOS != "linux":
+		return readOnly, runtime.GOOS == "darwin", nil
+	default:
+		command = core.NewCommandSpec("docker", []string{"version", "--format", "{{.Server.Platform.Name}}"}).
+			WithPurpose("identify the Docker daemon platform").
+			WithStage(core.ProvisionStage{Kind: core.ProvisionStageProvisioning})
 	}
-	command := core.NewCommandSpec("docker", []string{"version", "--format", "{{.Server.Platform.Name}}"}).
-		WithPurpose("identify the Docker daemon platform").
-		WithStage(core.ProvisionStage{Kind: core.ProvisionStageProvisioning})
 	output, err := executor.Execute(&command)
 	if err != nil {
-		return "", false, err
+		return DockerAttachmentMode{}, false, err
 	}
 	if output.Status != 0 {
-		return "", false, fmt.Errorf("%s failed with status %d: %s", command.Purpose, output.Status, strings.TrimSpace(preflightLossy(output.Stderr)))
+		return DockerAttachmentMode{}, false, fmt.Errorf("%s failed with status %d: %s", command.Purpose, output.Status, strings.TrimSpace(preflightLossy(output.Stderr)))
 	}
-	if strings.HasPrefix(strings.TrimSpace(preflightLossy(output.Stdout)), "Docker Desktop") {
-		return reason, true, nil
+	stdout := preflightLossy(output.Stdout)
+	platform := stdout
+	if ssh != nil {
+		hostOS, rest, found := strings.Cut(strings.TrimSpace(stdout), "\n")
+		if !found {
+			hostOS, rest = strings.TrimSpace(stdout), ""
+		}
+		hostOS = strings.TrimSpace(hostOS)
+		if hostOS == "" {
+			return DockerAttachmentMode{}, false, errors.New("SSH Docker host did not report its operating system")
+		}
+		if hostOS != "Linux" {
+			return readOnly, hostOS == "Darwin", nil
+		}
+		platform = rest
 	}
-	return "", false, nil
+	if strings.HasPrefix(strings.TrimSpace(platform), "Docker Desktop") {
+		return readOnly, false, nil
+	}
+	return DockerAttachmentMode{}, false, nil
+}
+
+// OverlayReadOnlyReasons is the reasons to mount copy-on-write sources
+// read-only, in source order (false for none). Native engines can use
+// OverlayFS only over supported lower filesystems.
+func OverlayReadOnlyReasons(target *core.TargetsTargetTemplate, sources []string, executor core.CommandExecutor) ([]*string, error) {
+	if len(sources) == 0 {
+		return []*string{}, nil
+	}
+	same := func(reason *string) []*string {
+		reasons := make([]*string, len(sources))
+		for i := range reasons {
+			if reason != nil {
+				text := *reason
+				reasons[i] = &text
+			}
+		}
+		return reasons
+	}
+	var ssh *core.SshTarget
+	docker := false
+	switch target.Kind {
+	case core.TargetsTargetTemplateAppleContainer, core.TargetsTargetTemplateSshAppleContainer:
+		reason := appleOverlayReason
+		return same(&reason), nil
+	case core.TargetsTargetTemplateLocalDocker:
+		docker = true
+	case core.TargetsTargetTemplateSshDocker:
+		ssh, docker = target.SSH, true
+	case core.TargetsTargetTemplateLocalPodman:
+	case core.TargetsTargetTemplateSshPodman:
+		ssh = target.SSH
+	default:
+		return same(nil), nil
+	}
+	if docker {
+		mode, _, err := dockerAttachmentMode(ssh, executor)
+		if err != nil {
+			return nil, err
+		}
+		if mode.ReadOnly {
+			return same(&mode.Reason), nil
+		}
+	}
+	filesystems, err := ProbeFilesystemTypes(ssh, sources, executor)
+	if err != nil {
+		return nil, err
+	}
+	reasons := make([]*string, 0, len(filesystems))
+	for _, filesystem := range filesystems {
+		var reason *string
+		if unsupported, ok := core.OverlayUnsupportedFilesystem(filesystem); ok {
+			text := fmt.Sprintf("the overlay is unreliable on %s (%s)", filesystem, unsupported)
+			reason = &text
+		}
+		reasons = append(reasons, reason)
+	}
+	return reasons, nil
 }
 
 // EngineNotInstalled is how the launch options, the session wizard, doctor
@@ -540,11 +779,11 @@ func (d DockerUnavailable) Error() string {
 	case DockerUnavailableNotRunning:
 		message := "Docker is installed, but its daemon is not running."
 		if d.Reported != "" {
-			message += " `docker version` said: " + d.Reported
+			message += " `docker info` said: " + d.Reported
 		}
 		return message
 	default:
-		message := fmt.Sprintf("Docker did not answer its check on this host: `docker version` exited with status %d", d.Status)
+		message := fmt.Sprintf("Docker did not answer its check on this host: `docker info` exited with status %d", d.Status)
 		if d.Reported != "" {
 			message += ": " + d.Reported
 		}
@@ -565,21 +804,16 @@ func isMissingProgram(err error) bool {
 	return errors.Is(err, exec.ErrNotFound) || errors.Is(err, fs.ErrNotExist)
 }
 
-// DockerServerVersion is the command the Docker check runs: it answers only
-// when a daemon does.
-var DockerServerVersion = [4]string{
-	"docker",
-	"version",
-	"--format",
-	"{{.Server.Version}} {{.Server.Os}}",
-}
+// DockerServerInfo is the command the Docker check runs: it answers only when
+// a daemon does.
+var DockerServerInfo = [4]string{"docker", "info", "--format", "{{json .}}"}
 
-func verifyDocker(ssh *core.SshTarget, executor core.CommandExecutor) (DockerPreflight, error) {
-	command := core.NewCommandSpec(DockerServerVersion[0], DockerServerVersion[1:]).
+func verifyDocker(ssh *core.SshTarget, executor core.CommandExecutor) (ContainerPreflight, error) {
+	command := core.NewCommandSpec(DockerServerInfo[0], DockerServerInfo[1:]).
 		WithPurpose("check Docker daemon").
 		WithStage(core.ProvisionStage{Kind: core.ProvisionStageProvisioning})
 	if ssh != nil {
-		command = commandOverSSH(core.SshTrafficClassControl, command, ssh)
+		command = core.CommandOverSSH(core.SshTrafficClassControl, command, ssh)
 	}
 	output, err := executor.Execute(&command)
 	if err != nil {
@@ -587,35 +821,71 @@ func verifyDocker(ssh *core.SshTarget, executor core.CommandExecutor) (DockerPre
 		// checks report; only a local one means Docker is not installed.
 		// The cause stays in the chain for callers that classify it.
 		if ssh == nil && isMissingProgram(err) {
-			return DockerPreflight{}, DockerUnavailable{Kind: DockerUnavailableNotInstalled, source: err}
+			return ContainerPreflight{}, DockerUnavailable{Kind: DockerUnavailableNotInstalled, source: err}
 		}
-		return DockerPreflight{}, fmt.Errorf("Docker preflight failed: run `docker info` as the user running Mjolnir: %w", err)
+		return ContainerPreflight{}, fmt.Errorf("Docker preflight failed: run `docker info` as the user running Mjolnir: %w", err)
 	}
 	if output.Status != 0 {
 		reported := strings.TrimSpace(preflightLossy(output.Stderr))
 		if ssh == nil {
 			if dockerDaemonNotRunning(reported) {
-				return DockerPreflight{}, DockerUnavailable{Kind: DockerUnavailableNotRunning, Reported: reported}
+				return ContainerPreflight{}, DockerUnavailable{Kind: DockerUnavailableNotRunning, Reported: reported}
 			}
-			return DockerPreflight{}, DockerUnavailable{Kind: DockerUnavailableNotAnswering, Status: output.Status, Reported: reported}
+			return ContainerPreflight{}, DockerUnavailable{Kind: DockerUnavailableNotAnswering, Status: output.Status, Reported: reported}
 		}
-		return DockerPreflight{}, fmt.Errorf("Docker preflight failed: `docker version` exited with status %d: %s. Run `docker info` as the user running Mjolnir. See %s.",
+		return ContainerPreflight{}, fmt.Errorf("Docker preflight failed: `docker info` exited with status %d: %s. Run `docker info` as the user running Mjolnir. See %s.",
 			output.Status, reported, DockerDocumentationURL)
 	}
-	reported := preflightLossy(output.Stdout)
-	fields := strings.Fields(reported)
-	var version, os string
-	if len(fields) > 0 {
-		version = fields[0]
+	info, err := preflightDecodeJSON(output.Stdout)
+	if err != nil {
+		return ContainerPreflight{}, fmt.Errorf("Docker preflight failed: `docker info` returned unparsable JSON: %w", err)
 	}
-	if len(fields) > 1 {
-		os = fields[1]
+	version, _ := preflightPointer(info, "ServerVersion").(string)
+	if os, _ := preflightPointer(info, "OSType").(string); version == "" || os != "linux" {
+		return ContainerPreflight{}, fmt.Errorf("Docker preflight failed: expected a Linux Docker daemon, got version %s and OS %s. See %s.",
+			core.RustDebugString(version), preflightDisplayJSON(preflightPointer(info, "OSType")), DockerDocumentationURL)
 	}
-	if version == "" || os != "linux" {
-		return DockerPreflight{}, fmt.Errorf("Docker preflight failed: expected a Linux Docker daemon, got %s. See %s.",
-			core.RustDebugString(strings.TrimSpace(reported)), DockerDocumentationURL)
+	driver, _ := preflightPointer(info, "CgroupDriver").(string)
+	noDriver := driver == "none"
+	rootless := noDriver
+	if options, ok := preflightPointer(info, "SecurityOptions").([]any); ok && !rootless {
+		for _, option := range options {
+			if name, ok := option.(string); ok && name == "name=rootless" {
+				rootless = true
+				break
+			}
+		}
 	}
-	return DockerPreflight{Version: version}, nil
+	cgroupVersion, _ := preflightPointer(info, "CgroupVersion").(string)
+	var cgroups CgroupCapabilities
+	if rootless && (cgroupVersion == "2" || noDriver) {
+		unsupported := func(field string) bool {
+			supported, ok := preflightPointer(info, field).(bool)
+			return ok && !supported
+		}
+		if unsupported("CpuCfsQuota") || unsupported("CpuCfsPeriod") {
+			cgroups.UnenforceableLimits = append(cgroups.UnenforceableLimits, CgroupLimitCPU)
+		}
+		if unsupported("MemoryLimit") {
+			cgroups.UnenforceableLimits = append(cgroups.UnenforceableLimits, CgroupLimitMemory)
+		}
+		cgroups.needsCgroupV2 = cgroupVersion == "1"
+	}
+	var warnings []ContainerPreflightWarning
+	if warning := cgroups.warning("Docker", ssh); warning != nil {
+		warnings = append(warnings, *warning)
+	}
+	return ContainerPreflight{Version: version, Warnings: warnings, Cgroups: cgroups}, nil
+}
+
+// preflightDisplayJSON is serde_json::Value's Display: compact JSON, `null`
+// for an absent member.
+func preflightDisplayJSON(value any) string {
+	encoded, err := core.SerdeJSON(value)
+	if err != nil {
+		panic(fmt.Sprintf("a decoded JSON value serializes: %v", err))
+	}
+	return string(encoded)
 }
 
 // VerifySSHPodman verifies the same rootless Podman preconditions on an SSH
@@ -623,21 +893,29 @@ func verifyDocker(ssh *core.SshTarget, executor core.CommandExecutor) (DockerPre
 //
 // The probes run through the noninteractive SSH options, so an unreachable
 // host fails fast instead of blocking doctor or session preflight.
-func VerifySSHPodman(ssh *core.SshTarget, executor core.CommandExecutor) (PodmanPreflight, error) {
+func VerifySSHPodman(ssh *core.SshTarget, executor core.CommandExecutor) (ContainerPreflight, error) {
 	host := podmanHost{ssh: ssh}
 	if err := core.ValidateSSH(ssh); err != nil {
-		return PodmanPreflight{}, fmt.Errorf("%s: the configured SSH destination is unusable (%s). Set a valid `host` (and optional `user`) for this ssh-podman target. See %s.",
+		return ContainerPreflight{}, fmt.Errorf("%s: the configured SSH destination is unusable (%s). Set a valid `host` (and optional `user`) for this ssh-podman target. See %s.",
 			host.failure(), err, PodmanDocumentationURL)
 	}
 	// One SSH round trip carries every probe; a remote shell runs them in
 	// sequence and frames each result so the checks below stay unchanged.
 	probes, err := runSSHPodmanProbes(host, executor)
 	if err != nil {
-		return PodmanPreflight{}, err
+		return ContainerPreflight{}, err
 	}
-	platform, ok := probes[platformProbeKey]
-	macosHost := ok && platform.Status == 0 && string(preflightTrimASCII(platform.Stdout)) == "Darwin"
-	preflight, err := verifyPodmanProbes(host, macosHost, func(probe PodmanProbe) (core.CommandOutput, error) {
+	if platform, ok := probes[platformProbeKey]; ok {
+		switch reported := string(preflightTrimASCII(platform.Stdout)); {
+		case platform.Status == 0 && reported == "Darwin":
+			return ContainerPreflight{}, PodmanUnsupportedOnMacos{}
+		case platform.Status == 0 && reported == "Linux":
+		default:
+			return ContainerPreflight{}, fmt.Errorf("%s: Podman requires a Linux host; uname reported %s.",
+				host.failure(), core.RustDebugString(strings.TrimSpace(preflightLossy(platform.Stdout))))
+		}
+	}
+	preflight, err := verifyPodmanProbes(host, func(probe PodmanProbe) (core.CommandOutput, error) {
 		output, ok := probes[probe.Key()]
 		if !ok {
 			message, _ := sshTransportFailure(host, fmt.Sprintf("the preflight output ended before the %s probe", probe.Key()))
@@ -646,18 +924,14 @@ func VerifySSHPodman(ssh *core.SshTarget, executor core.CommandExecutor) (Podman
 		return checkPodmanProbeStatus(host, probe, output)
 	})
 	if err != nil {
-		return PodmanPreflight{}, err
+		return ContainerPreflight{}, err
 	}
-	// Lingering is systemd's: a Mac has no `loginctl`, and its engine is the
-	// Podman machine rather than a user service.
-	if !macosHost {
-		var linger *core.CommandOutput
-		if output, ok := probes[lingerProbeKey]; ok {
-			linger = &output
-		}
-		if warning := sshPodmanLingerWarning(ssh, linger); warning != nil {
-			preflight.Warnings = append(preflight.Warnings, *warning)
-		}
+	var linger *core.CommandOutput
+	if output, ok := probes[lingerProbeKey]; ok {
+		linger = &output
+	}
+	if warning := sshPodmanLingerWarning(ssh, linger); warning != nil {
+		preflight.Warnings = append(preflight.Warnings, *warning)
 	}
 	return preflight, nil
 }
@@ -686,11 +960,16 @@ const (
 	PodmanPostconditionUIDMap
 )
 
+// PodmanUnsupportedOnMacosMessage is Rust's PODMAN_UNSUPPORTED_ON_MACOS.
+const PodmanUnsupportedOnMacosMessage = "Podman is supported on Linux hosts only; on macOS use Apple container or Docker."
+
+// PodmanUnsupportedOnMacos refuses a Podman target on a macOS host, local or
+// over SSH.
+type PodmanUnsupportedOnMacos struct{}
+
+func (PodmanUnsupportedOnMacos) Error() string { return PodmanUnsupportedOnMacosMessage }
+
 // PodmanProbe is one Podman command whose result is checked.
-//
-// `podman info` works through a remote client, unlike `podman unshare`. That
-// matters on macOS, where Podman always talks to a `podman machine` VM and
-// the client is remote by design.
 type PodmanProbe int
 
 const (
@@ -812,20 +1091,20 @@ func (c PodmanPostcondition) statement() string {
 func (c PodmanPostcondition) Remediation() string {
 	switch c {
 	case PodmanPostconditionVersion:
-		return "Install or upgrade Podman: on macOS `brew install podman` then `podman machine init --now`; Debian/Ubuntu `sudo apt update && sudo apt install -y podman uidmap`; Fedora `sudo dnf install -y podman shadow-utils`."
+		return "Install or upgrade Podman: Debian/Ubuntu `sudo apt update && sudo apt install -y podman uidmap`; Fedora `sudo dnf install -y podman shadow-utils`."
 	case PodmanPostconditionRootless:
-		return "Run Mjolnir as the ordinary user without `sudo`, and use a rootless Podman. On macOS run `podman machine set --rootful=false` and restart the machine; on Linux do not run Podman as root and unset `CONTAINER_HOST` if a remote connection is selected."
+		return "Run Mjolnir as the ordinary user without `sudo`, and use a rootless Podman. Unset `CONTAINER_HOST` if a remote connection is selected."
 	case PodmanPostconditionRemote:
-		return "Unset `CONTAINER_HOST` and `CONTAINER_CONNECTION`, then select the local rootless Podman connection. On macOS the Podman machine connection is the supported local client; a manually configured remote connection is not."
+		return "Unset `CONTAINER_HOST` and `CONTAINER_CONNECTION`, then select the local rootless Podman connection."
 	case PodmanPostconditionInfo:
-		return "Make sure `podman info` succeeds as the user running Mjolnir. On macOS start the Podman machine with `podman machine start`, creating it with `podman machine init --now` if none exists; on Linux install the UID-map helpers (`sudo apt install -y uidmap` on Debian/Ubuntu or `sudo dnf install -y shadow-utils` on Fedora) if Podman reports one is missing."
+		return "Make sure `podman info` succeeds as the user running Mjolnir. Install the UID-map helpers (`sudo apt install -y uidmap` on Debian/Ubuntu or `sudo dnf install -y shadow-utils` on Fedora) if Podman reports one is missing."
 	default:
-		return "Install UID-map helpers (`sudo apt install -y uidmap` on Debian/Ubuntu or `sudo dnf install -y shadow-utils` on Fedora), then add subordinate ranges with `sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 \"$USER\"` and start a fresh login session. On macOS, update Podman and recreate the machine if its rootless UID map does not cover container IDs 0 and 1."
+		return "Install UID-map helpers (`sudo apt install -y uidmap` on Debian/Ubuntu or `sudo dnf install -y shadow-utils` on Fedora), then add subordinate ranges with `sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 \"$USER\"` and start a fresh login session."
 	}
 }
 
-func verifyPodman(host podmanHost, executor core.CommandExecutor) (PodmanPreflight, error) {
-	return verifyPodmanProbes(host, runtime.GOOS == "darwin", func(probe PodmanProbe) (core.CommandOutput, error) {
+func verifyPodman(host podmanHost, executor core.CommandExecutor) (ContainerPreflight, error) {
+	return verifyPodmanProbes(host, func(probe PodmanProbe) (core.CommandOutput, error) {
 		return executePodmanProbe(executor, host, probe)
 	})
 }
@@ -833,64 +1112,55 @@ func verifyPodman(host podmanHost, executor core.CommandExecutor) (PodmanPreflig
 // verifyPodmanProbes applies the rootless Podman postconditions to probe
 // results, however they were obtained: one command each locally, one
 // batched command over SSH.
-//
-// macosHost says the host running `podman` is a Mac, whose engine is always
-// its Podman machine.
-func verifyPodmanProbes(host podmanHost, macosHost bool, probeOutput func(PodmanProbe) (core.CommandOutput, error)) (PodmanPreflight, error) {
+func verifyPodmanProbes(host podmanHost, probeOutput func(PodmanProbe) (core.CommandOutput, error)) (ContainerPreflight, error) {
 	versionOutput, err := probeOutput(PodmanProbeVersion)
 	if err != nil {
-		return PodmanPreflight{}, err
+		return ContainerPreflight{}, err
 	}
 	version, err := parsePodmanVersion(host, versionOutput.Stdout)
 	if err != nil {
-		return PodmanPreflight{}, err
+		return ContainerPreflight{}, err
 	}
 
 	infoOutput, err := probeOutput(PodmanProbeInfo)
 	if err != nil {
-		return PodmanPreflight{}, err
+		return ContainerPreflight{}, err
 	}
 	info, err := parsePodmanInfo(host, infoOutput.Stdout)
 	if err != nil {
-		return PodmanPreflight{}, err
+		return ContainerPreflight{}, err
 	}
 
 	if !info.rootless {
-		return PodmanPreflight{}, probeFailure(host, PodmanPostconditionRootless, fmt.Sprintf(
+		return ContainerPreflight{}, probeFailure(host, PodmanPostconditionRootless, fmt.Sprintf(
 			"%s: %s was not met. `podman info` reports rootful mode.",
 			host.failure(), PodmanPostconditionRootless.statement()))
 	}
 
-	// A remote client is expected only on a Mac, whose Podman machine is
-	// that host's engine whether Mjolnir runs there or reaches it over SSH.
-	// On Linux, `serviceIsRemote` means CONTAINER_HOST or a selected
-	// connection points this target at another host's engine, whose paths and
-	// containers are not the ones Mjolnir records.
-	if info.serviceIsRemote && !macosHost {
-		return PodmanPreflight{}, probeFailure(host, PodmanPostconditionRemote, fmt.Sprintf(
+	// A remote engine owns different paths and containers than this host.
+	if info.serviceIsRemote {
+		return ContainerPreflight{}, probeFailure(host, PodmanPostconditionRemote, fmt.Sprintf(
 			"%s: %s was not met. `podman info` reports serviceIsRemote=true.",
 			host.failure(), PodmanPostconditionRemote.statement()))
 	}
 
 	for _, containerID := range []uint64{0, 1} {
 		if !info.coversUID(containerID) {
-			return PodmanPreflight{}, probeFailure(host, PodmanPostconditionUIDMap, fmt.Sprintf(
+			return ContainerPreflight{}, probeFailure(host, PodmanPostconditionUIDMap, fmt.Sprintf(
 				"%s: %s was not met. `podman info` reports UID map %s.",
 				host.failure(), PodmanPostconditionUIDMap.statement(), info.uidMapDescription()))
 		}
 	}
 
-	var warnings []PodmanPreflightWarning
-	if len(info.unenforceableLimits) != 0 {
-		warnings = append(warnings, PodmanPreflightWarning{
-			Detail:      UnenforceableLimitsDetail(info.unenforceableLimits),
-			Remediation: host.remediationScope() + CgroupDelegationRemediation,
-		})
+	var warnings []ContainerPreflightWarning
+	cgroups := CgroupCapabilities{UnenforceableLimits: info.unenforceableLimits}
+	if warning := cgroups.warning("Podman", host.ssh); warning != nil {
+		warnings = append(warnings, *warning)
 	}
-	return PodmanPreflight{Version: version, Warnings: warnings}, nil
+	return ContainerPreflight{Version: version, Warnings: warnings, Cgroups: cgroups}, nil
 }
 
-// CgroupLimit is a session container limit that rootless Podman applies
+// CgroupLimit is a session container limit that a rootless engine applies
 // through a cgroup v2 controller, which systemd must delegate to the user's
 // session.
 type CgroupLimit int
@@ -912,8 +1182,7 @@ func (l CgroupLimit) controller() string {
 	}
 }
 
-// RunFlagPrefix is the `podman run` flag, as `backend_container` writes it,
-// `--cpus=4`.
+// RunFlagPrefix is the run flag prefix used by `backend_container`.
 func (l CgroupLimit) RunFlagPrefix() string {
 	switch l {
 	case CgroupLimitCPU:
@@ -923,25 +1192,91 @@ func (l CgroupLimit) RunFlagPrefix() string {
 	}
 }
 
-// CgroupDelegationRemediation: openSUSE and SLE ship `Delegate=` for
+// cgroupDelegationRemediation: openSUSE and SLE ship `Delegate=` for
 // `user@.service`, so their rootless Podman runs with only the pids
 // controller. runc then fails every container that sets `--cpus` or
 // `--memory`, naming a missing `cpu.max` or `memory.swap.max`.
-const CgroupDelegationRemediation = "To enforce them, have systemd delegate the controllers to user sessions: create `/etc/systemd/system/user@.service.d/80-delegate.conf` containing `[Service]` and `Delegate=pids memory cpu`, run `sudo systemctl daemon-reload`, then log in again."
+const cgroupDelegationRemediation = "Have systemd delegate the controllers to user sessions: create `/etc/systemd/system/user@.service.d/80-delegate.conf` containing `[Service]` and `Delegate=pids memory cpu`, run `sudo systemctl daemon-reload`, then log in again."
 
-// UnenforceableLimitsDetail says which session limits rootless Podman cannot
-// enforce, and why.
-func UnenforceableLimitsDetail(limits []CgroupLimit) string {
-	names := make([]string, len(limits))
-	for i, limit := range limits {
+// CgroupCapabilities is what an engine's preflight learned about the cgroup
+// limits it can enforce.
+type CgroupCapabilities struct {
+	UnenforceableLimits []CgroupLimit
+	needsCgroupV2       bool
+}
+
+// warning is the preflight warning for the limits engine cannot enforce, or
+// nil when it enforces them all. A nil ssh is this host.
+func (c *CgroupCapabilities) warning(engine string, ssh *core.SshTarget) *ContainerPreflightWarning {
+	if len(c.UnenforceableLimits) == 0 {
+		return nil
+	}
+	names := make([]string, len(c.UnenforceableLimits))
+	for i, limit := range c.UnenforceableLimits {
 		names[i] = limit.controller()
 	}
 	controllers := strings.Join(names, " and ")
-	noun := "controllers"
-	if len(limits) == 1 {
-		noun = "controller"
+	scope := ""
+	if ssh != nil {
+		scope = fmt.Sprintf("On %s: ", ssh.Destination)
 	}
-	return fmt.Sprintf("Rootless Podman cannot enforce session %s limits because systemd does not delegate the %s cgroup %s to this user, so sessions start without them.", controllers, controllers, noun)
+	upgrade := ""
+	if c.needsCgroupV2 {
+		upgrade = "Enable cgroup v2, then configure delegation. "
+	}
+	restart := ""
+	if engine == "Docker" {
+		restart = " Restart the user Docker service after changing delegation."
+	}
+	return &ContainerPreflightWarning{
+		Detail:      fmt.Sprintf("Rootless %s cannot enforce session %s limits with its current cgroup configuration, so sessions start without them.", engine, controllers),
+		Remediation: scope + upgrade + cgroupDelegationRemediation + restart,
+	}
+}
+
+// UnenforceableContainerLimits identifies and reports requested limits the
+// destination engine cannot enforce. Reuse capabilities from launch preflight
+// when the engine was just checked; a nil preflight asks the engine.
+func UnenforceableContainerLimits(host *core.ImageHost, preflight *CgroupCapabilities, requested func(CgroupLimit) bool, executor core.CommandExecutor) []CgroupLimit {
+	var engine string
+	var ssh *core.SshTarget
+	switch host.Kind {
+	case core.ImageHostLocalPodman:
+		engine = "Podman"
+	case core.ImageHostSshPodman:
+		engine, ssh = "Podman", host.SSH
+	case core.ImageHostLocalDocker:
+		engine = "Docker"
+	case core.ImageHostSshDocker:
+		engine, ssh = "Docker", host.SSH
+	default:
+		return nil
+	}
+	if !slices.ContainsFunc(CgroupLimitAll[:], requested) {
+		return nil
+	}
+	var cgroups CgroupCapabilities
+	if preflight != nil {
+		cgroups = CgroupCapabilities{
+			UnenforceableLimits: slices.Clone(preflight.UnenforceableLimits),
+			needsCgroupV2:       preflight.needsCgroupV2,
+		}
+	} else {
+		probed, err := probeContainerUnenforceableLimits(host, executor)
+		if err != nil {
+			slog.Warn("could not read cgroup capabilities; keeping container limits", "host", host.Label(), "error", err.Error())
+			executor.NotifyNotice(fmt.Sprintf("Could not read cgroup capabilities for %s, so the session keeps its CPU and memory limits: %s", host.Label(), err))
+			return nil
+		}
+		cgroups = probed
+	}
+	cgroups.UnenforceableLimits = slices.DeleteFunc(cgroups.UnenforceableLimits, func(limit CgroupLimit) bool {
+		return !requested(limit)
+	})
+	if warning := cgroups.warning(engine, ssh); warning != nil {
+		executor.NotifyNotice(warning.Notice())
+	}
+	return cgroups.UnenforceableLimits
 }
 
 // unenforceableLimits is the limits Podman cannot enforce, read from the
@@ -973,22 +1308,42 @@ func unenforceableLimits(host any) []CgroupLimit {
 	return limits
 }
 
-// ProbePodmanUnenforceableLimits asks the Podman that will run a container
-// which limits it cannot enforce. A nil ssh asks this host's Podman.
-func ProbePodmanUnenforceableLimits(ssh *core.SshTarget, executor core.CommandExecutor) ([]CgroupLimit, error) {
-	command := podmanHost{ssh: ssh}.command([]string{"podman", "info", "--format", "{{json .Host}}"}, "check Podman cgroup controllers")
+// probeContainerUnenforceableLimits asks the engine that will run the
+// container which limits it can enforce.
+func probeContainerUnenforceableLimits(host *core.ImageHost, executor core.CommandExecutor) (CgroupCapabilities, error) {
+	var podman podmanHost
+	switch host.Kind {
+	case core.ImageHostLocalPodman:
+	case core.ImageHostSshPodman:
+		podman = podmanHost{ssh: host.SSH}
+	case core.ImageHostLocalDocker:
+		preflight, err := verifyDocker(nil, executor)
+		if err != nil {
+			return CgroupCapabilities{}, err
+		}
+		return preflight.Cgroups, nil
+	case core.ImageHostSshDocker:
+		preflight, err := verifyDocker(host.SSH, executor)
+		if err != nil {
+			return CgroupCapabilities{}, err
+		}
+		return preflight.Cgroups, nil
+	default:
+		return CgroupCapabilities{}, nil
+	}
+	command := podman.command([]string{"podman", "info", "--format", "{{json .Host}}"}, "check Podman cgroup controllers")
 	output, err := executor.Execute(&command)
 	if err != nil {
-		return nil, err
+		return CgroupCapabilities{}, err
 	}
 	if output.Status != 0 {
-		return nil, fmt.Errorf("`podman info` failed with status %d: %s", output.Status, strings.TrimSpace(preflightLossy(output.Stderr)))
+		return CgroupCapabilities{}, fmt.Errorf("`podman info` failed with status %d: %s", output.Status, strings.TrimSpace(preflightLossy(output.Stderr)))
 	}
-	var host any
-	if err := json.Unmarshal(output.Stdout, &host); err != nil {
-		return nil, fmt.Errorf("`podman info --format '{{json .Host}}'` returned unparsable output: %w", err)
+	var info any
+	if err := json.Unmarshal(output.Stdout, &info); err != nil {
+		return CgroupCapabilities{}, fmt.Errorf("`podman info --format '{{json .Host}}'` returned unparsable output: %w", err)
 	}
-	return unenforceableLimits(host), nil
+	return CgroupCapabilities{UnenforceableLimits: unenforceableLimits(info)}, nil
 }
 
 // podmanInfo is the parts of `podman info` the preflight checks.
@@ -1118,7 +1473,7 @@ func podmanInfoFailure(host podmanHost, observation string) error {
 // sshPodmanLingerWarning reports either an explicitly unsafe systemd setting
 // or an unavailable durability check. Neither condition makes an otherwise
 // usable target fail. A nil output means the probe's result was missing.
-func sshPodmanLingerWarning(ssh *core.SshTarget, output *core.CommandOutput) *PodmanPreflightWarning {
+func sshPodmanLingerWarning(ssh *core.SshTarget, output *core.CommandOutput) *ContainerPreflightWarning {
 	if output == nil {
 		warning := lingerUnavailableWarning(ssh, "the probe could not run: the preflight output did not include it")
 		return &warning
@@ -1129,7 +1484,7 @@ func sshPodmanLingerWarning(ssh *core.SshTarget, output *core.CommandOutput) *Po
 	case output.Status == 0 && value == "yes":
 		return nil
 	case output.Status == 0 && value == "no":
-		return &PodmanPreflightWarning{
+		return &ContainerPreflightWarning{
 			Detail:      fmt.Sprintf("Remote user lingering is disabled on %s; SSH-Podman sessions may be terminated when the last SSH connection closes.", ssh.Destination),
 			Remediation: fmt.Sprintf("On %s, run `sudo loginctl enable-linger \"$(id -un)\"`.", ssh.Destination),
 		}
@@ -1160,8 +1515,8 @@ func preflightASCIILower(text string) string {
 	return string(lowered)
 }
 
-func lingerUnavailableWarning(ssh *core.SshTarget, reason string) PodmanPreflightWarning {
-	return PodmanPreflightWarning{
+func lingerUnavailableWarning(ssh *core.SshTarget, reason string) ContainerPreflightWarning {
+	return ContainerPreflightWarning{
 		Detail:      fmt.Sprintf("Remote user-manager durability check is unavailable on %s because %s. Mjolnir cannot verify whether rootless Podman sessions survive logout.", ssh.Destination, reason),
 		Remediation: fmt.Sprintf("Configure %s's service manager to keep the user and rootless Podman services running after logout; if it uses systemd, make `loginctl` available and enable lingering.", ssh.Destination),
 	}
@@ -1265,8 +1620,9 @@ probe() {
     printf '__mj_probe_status__ %s %s\n' "$name" "$status"
     return "$status"
 }
+probe platform uname -s || exit 0
+[ "$out" = Linux ] || exit 0
 probe version podman --version || exit 0
-probe platform uname -s
 probe info podman info --format json
 probe linger sh -c 'loginctl show-user "$(id -u)" --property=Linger --value'
 exit 0
@@ -1284,7 +1640,9 @@ func runSSHPodmanProbes(host podmanHost, executor core.CommandExecutor) (map[str
 		}
 	}
 	probes := parsePodmanProbeOutput(output.Stdout)
-	if _, ok := probes[PodmanProbeVersion.Key()]; !ok {
+	_, version := probes[PodmanProbeVersion.Key()]
+	_, platform := probes[platformProbeKey]
+	if !version && !platform {
 		return nil, podmanProbeRunFailure(host, PodmanProbeVersion, fmt.Sprintf(
 			"the preflight probes returned unparsable output (status %d): %s",
 			output.Status, strings.TrimSpace(preflightLossy(output.Stderr))))

@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	acpschema "github.com/BrokkAi/acp-go/schema"
+
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/review"
@@ -1135,4 +1137,297 @@ func TestLoadToolCallDetailJoinsSpilledReferencedStandaloneTerminal(t *testing.T
 	dtEqual(t, body.TerminalOutputs[0].TerminalID, "term-1")
 	dtEqual(t, body.TerminalOutputs[0].Output.Text(), fullTerminalOutput)
 	dtEqual(t, body.TerminalOutputs[0].ExitCode, dtPtr(uint32(0)))
+}
+
+func TestWriterStartupSweepsToolDetailsForDeletedSessionsOnly(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "controller.sqlite")
+	liveSessions(t, path, [][2]string{{"kept", "project"}, {"deleted", "project"}})
+	body := string(dtMust(json.Marshal(core.TranscriptBody(core.TranscriptBodySystem{Text: "details"}))))
+	frame := dtMust(AppendToolDetail(directory, "kept", "item", body))
+	dtMust(AppendToolDetail(directory, "deleted", "item", body))
+	// Model a crash immediately after SQL commit, before the file is unlinked.
+	connection := dtMust(open(path))
+	dtExec(t, connection, "DELETE FROM sessions WHERE session_id='deleted'")
+	dtOK(t, connection.Close())
+	owner := dtMust(startDatabaseWriterAt(path, false))
+	if _, err := os.Stat(filepath.Join(directory, "tool-details/deleted.mjtd")); err == nil {
+		t.Fatal("the deleted session's tool details survived the startup sweep")
+	}
+	kept := dtMust(ReadToolDetail(directory, "kept", "item", frame.Offset, frame.Len))
+	dtEqual(t, string(dtMust(json.Marshal(kept))), body)
+	dtOK(t, owner.Shutdown())
+}
+
+func TestSuspendSettlementRollsBackTranscriptDeletesAndTemporaryClosePreservesThem(t *testing.T) {
+	const child = "MJ_TEST_SUSPEND_BORROWED_TRANSCRIPT_ROLLBACK"
+	if _, ok := os.LookupEnv(child); !ok {
+		directory := t.TempDir()
+		targets.NewIsolatedTest(targets.TestName(
+			"mj_store::database::tests",
+			"TestSuspendSettlementRollsBackTranscriptDeletesAndTemporaryClosePreservesThem",
+		)).
+			Env(child, "1").
+			IsolatedStore(directory).
+			Run()
+		return
+	}
+	writer := InstallIsolatedTestWriter()
+	defer writer.Shutdown()
+	parent := session("parent", "project")
+	parent.State = core.SessionStateRunning
+	dtOK(t, SaveSession(&parent))
+	childRecord := session("child", "project")
+	childRecord.State = core.SessionStateStopped
+	relation := testSubagent("parent", "child")
+	dtOK(t, SaveSubagentSession(&childRecord, &relation))
+	dataDir := core.DataDir()
+	detail := filepath.Join(dataDir, "tool-details/child.mjtd")
+	dtMust(AppendToolDetail(dataDir, "child", "detail", "{}"))
+	exists := func(path string) bool {
+		_, err := os.Stat(path)
+		return err == nil
+	}
+
+	parent.State = core.SessionStateStopped
+	dtOK(t, SaveTemporaryClose(&parent))
+	if dtMust(LoadSessionRecord("child")) == nil || !exists(detail) {
+		t.Fatal("a temporary close must keep the closed child and its details")
+	}
+	parent.State = core.SessionStateDestroying
+	dtOK(t, SaveLifecycleSession(&parent))
+
+	connection := dtMust(open(DatabasePath()))
+	defer connection.Close()
+	dtMust(connection.Exec(`CREATE TRIGGER reject_child_delete BEFORE DELETE ON sessions
+        WHEN OLD.session_id='child' BEGIN SELECT RAISE(ABORT, 'injected child delete failure'); END;`))
+	parent.State = core.SessionStateStopped
+	err := SaveClosedSession(&parent)
+	if err == nil || !strings.Contains(err.Error(), "injected child delete failure") {
+		t.Fatalf("closing error = %v", err)
+	}
+	dtEqual(t, dtMust(LoadSessionRecord("parent")).State, core.SessionStateDestroying)
+	if dtMust(LoadSessionRecord("child")) == nil || !exists(detail) {
+		t.Fatal("a failed purge must keep the child and its details")
+	}
+
+	dtMust(connection.Exec("DROP TRIGGER reject_child_delete"))
+	dtOK(t, SaveClosedSession(&parent))
+	dtEqual(t, dtMust(LoadSessionRecord("parent")).State, core.SessionStateStopped)
+	if dtMust(LoadSessionRecord("child")) != nil || exists(detail) {
+		t.Fatal("suspend must purge the closed child and its details")
+	}
+}
+
+func seedLegacyDetachedDraft(path, workspaceID string, sessionID *string, source string, ownerPid *uint32, text string) (*string, error) {
+	if text == "" {
+		return nil, nil
+	}
+	connection, err := open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer connection.Close()
+	id, err := core.NewWorkspaceID()
+	if err != nil {
+		return nil, err
+	}
+	var pid any
+	if ownerPid != nil {
+		pid = int64(*ownerPid)
+	}
+	if _, err := connection.Exec(`INSERT INTO detached_drafts(
+             draft_id, workspace_id, session_id, source, owner_pid, saved_at, text
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`, id, workspaceID, sessionID, source, pid, workspacesNow(), text); err != nil {
+		return nil, err
+	}
+	return &id, nil
+}
+
+func TestDetachedDraftDiscardRetiresRevisionedRowsAndDeletesLegacyRows(t *testing.T) {
+	path := dtDatabase(t, "mj.sqlite3")
+	workspace := dtMust(CreateWorkspaceAt(path, "Drafts"))
+	other := dtMust(CreateWorkspaceAt(path, "Other"))
+	record := session("session-1", "project-1")
+	record.WorkspaceID = workspace.ID
+	dtOK(t, SaveSessionTo(path, &record))
+	conn := dtMust(open(path))
+	defer conn.Close()
+	save := func(revision int64, text string) {
+		t.Helper()
+		dtOK(t, saveTerminalDraftIn(conn, record.ID, "terminal", 42, revision, &core.DetachedSessionDraft{Text: text}))
+	}
+	save(4, "revisioned")
+	id := dtMust(listDetachedDraftsAt(path, workspace.ID))[0].ID
+	_, err := discardDetachedDraftsAt(path, other.ID, &id)
+	dtTrue(t, err != nil)
+	dtEqual(t, dtMust(discardDetachedDraftsAt(path, workspace.ID, &id)), 1)
+	_, err = discardDetachedDraftsAt(path, workspace.ID, &id)
+	dtTrue(t, err != nil)
+	save(3, "stale")
+	var revision int64
+	var retired bool
+	dtOK(t, conn.QueryRow("SELECT revision, recovered_at IS NOT NULL FROM detached_drafts WHERE draft_id = ?1", id).Scan(&revision, &retired))
+	dtEqual(t, revision, int64(4))
+	dtEqual(t, retired, true)
+	dtEqual(t, len(dtMust(listDetachedDraftsAt(path, workspace.ID))), 0)
+
+	save(5, "new edit")
+	legacy := dtMust(seedLegacyDetachedDraft(path, workspace.ID, nil, "legacy", nil, "copy"))
+	dtTrue(t, legacy != nil)
+	dtMust(seedLegacyDetachedDraft(path, other.ID, nil, "legacy", nil, "keep"))
+	dtEqual(t, dtMust(discardDetachedDraftsAt(path, workspace.ID, nil)), 2)
+	dtEqual(t, len(dtMust(listDetachedDraftsAt(path, workspace.ID))), 0)
+	dtEqual(t, len(dtMust(listDetachedDraftsAt(path, other.ID))), 1)
+	var exists bool
+	dtOK(t, conn.QueryRow("SELECT EXISTS(SELECT 1 FROM detached_drafts WHERE draft_id = ?1)", *legacy).Scan(&exists))
+	dtTrue(t, !exists)
+}
+
+func TestTerminalDraftTransferRetiresSourcesOnlyWithACommittedNewRevision(t *testing.T) {
+	path := dtDatabase(t, "mj.sqlite3")
+	workspace := dtMust(CreateWorkspaceAt(path, "Draft transfer"))
+	record := session("session-1", "project-1")
+	record.WorkspaceID = workspace.ID
+	dtOK(t, SaveSessionTo(path, &record))
+	connection := dtMust(open(path))
+	defer connection.Close()
+	save := func(connection *Connection, source string, revision int64, text string, retiredDrafts []core.RetiredDetachedDraft) error {
+		return saveTerminalDraftIn(connection, record.ID, source, 42, revision, &core.DetachedSessionDraft{
+			Text:           text,
+			RetiredDrafts:  retiredDrafts,
+			InheritedInput: nil,
+		})
+	}
+	dtOK(t, save(connection, "original", 2, "revisioned", nil))
+	dtOK(t, save(connection, "destination", 3, "old composer", nil))
+	var revisioned string
+	found := false
+	for _, draft := range dtMust(listDetachedDraftsAt(path, workspace.ID)) {
+		if draft.Source == "original" {
+			revisioned, found = draft.ID, true
+			break
+		}
+	}
+	dtTrue(t, found, "the original draft is listed")
+	legacyID := dtMust(seedLegacyDetachedDraft(path, workspace.ID, &record.ID, "legacy", nil, "legacy copy"))
+	dtTrue(t, legacyID != nil)
+	legacy := *legacyID
+	var sources []core.RetiredDetachedDraft
+	for _, id := range []string{revisioned, legacy} {
+		sources = append(sources, core.RetiredDetachedDraft{
+			DraftID:  id,
+			Revision: dtMust(readDetachedDraftAt(path, id)).Revision,
+		})
+	}
+
+	dtOK(t, save(connection, "destination", 3, "merged", slices.Clone(sources)))
+	for _, source := range sources {
+		_, err := readDetachedDraftAt(path, source.DraftID)
+		dtOK(t, err)
+	}
+
+	_, err := connection.Exec(`CREATE TEMP TRIGGER refuse_legacy_retirement BEFORE DELETE ON detached_drafts
+         WHEN OLD.revision IS NULL BEGIN SELECT RAISE(ABORT, 'retirement failed'); END;`)
+	dtOK(t, err)
+	dtTrue(t, save(connection, "destination", 4, "merged", slices.Clone(sources)) != nil)
+	for _, source := range sources {
+		_, err := readDetachedDraftAt(path, source.DraftID)
+		dtOK(t, err)
+	}
+	dtTrue(t, slices.ContainsFunc(dtMust(listDetachedDraftsAt(path, workspace.ID)), func(draft core.DetachedDraft) bool {
+		return draft.Source == "destination" && draft.Text == "old composer"
+	}))
+
+	_, err = connection.Exec("DROP TRIGGER refuse_legacy_retirement")
+	dtOK(t, err)
+	otherTerminal := dtMust(open(path))
+	defer otherTerminal.Close()
+	dtOK(t, save(otherTerminal, "original", 3, "newer source edit", nil))
+	dtOK(t, save(connection, "destination", 4, "merged", sources))
+
+	updatedSource := dtMust(readDetachedDraftAt(path, revisioned))
+	dtEqual(t, updatedSource.Revision, dtPtr(int64(3)))
+	dtEqual(t, updatedSource.Text, "newer source edit")
+	visible := dtMust(listDetachedDraftsAt(path, workspace.ID))
+	dtEqual(t, len(visible), 2)
+	dtTrue(t, slices.ContainsFunc(visible, func(draft core.DetachedDraft) bool {
+		return draft.Source == "destination" && draft.Text == "merged"
+	}))
+	_, err = readDetachedDraftAt(path, legacy)
+	dtTrue(t, err != nil)
+
+	dtOK(t, save(connection, "destination", 5, "merged with newer edit", []core.RetiredDetachedDraft{{
+		DraftID:  revisioned,
+		Revision: updatedSource.Revision,
+	}}))
+	visible = dtMust(listDetachedDraftsAt(path, workspace.ID))
+	dtEqual(t, len(visible), 1)
+	dtEqual(t, visible[0].Text, "merged with newer edit")
+	var revision int64
+	dtOK(t, connection.QueryRow("SELECT revision FROM detached_drafts WHERE draft_id = ?1 AND recovered_at IS NOT NULL", revisioned).Scan(&revision))
+	dtEqual(t, revision, int64(3))
+	var exists bool
+	dtOK(t, connection.QueryRow("SELECT EXISTS(SELECT 1 FROM detached_drafts WHERE draft_id = ?1)", legacy).Scan(&exists))
+	dtTrue(t, !exists)
+}
+
+func TestMaterializedForegroundToolSettlesAfterActorReload(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "mj.sqlite3")
+	const sessionID = "tool-settlement"
+	record := session(sessionID, "project-1")
+	dtOK(t, SaveSessionTo(path, &record))
+	empty := core.MaterializedSessionEmpty(sessionID)
+	dtOK(t, SaveMaterializedSessionTo(path, &empty))
+
+	apply := func(observation core.RelayObservation) {
+		t.Helper()
+		current, _, err := loadMaterializedActorProjectionFrom(path, sessionID)
+		dtOK(t, err)
+		if current == nil {
+			t.Fatal("the session has no materialized projection")
+		}
+		event := core.RelayEvent{
+			Format:         core.RelayEventFormatV2,
+			Ordinal:        current.AppliedEventOrdinal + 1,
+			PreviousDigest: "",
+			Digest:         "",
+			RecordedAtMs:   100 + int64(current.AppliedEventOrdinal),
+			CommandID:      nil,
+			Observation:    observation,
+		}
+		event.Digest = dtMust(core.RelayEventDigest(&event))
+		projected := dtMust(transcript.ProjectRelayEvent(current, &event))
+		mutation := projected.Mutation
+		_, err = applyProjectionPageTo(path, sessionID, func(page *ProjectionPage) (core.ProjectionApplyOutcome, error) {
+			return page.Apply(event.Ordinal, event.PreviousDigest, event.Digest, &mutation)
+		})
+		dtOK(t, err)
+	}
+	apply(core.RelayObservationHarnessTurnStarted{StartedAtMs: 99})
+	inProgress := acpschema.ToolCallStatusInProgress
+	active := acpschema.ToolCall{ToolCallID: "active", Title: "Build", Status: &inProgress}
+	apply(core.RelayObservationSessionUpdate{Update: acpschema.SessionUpdate{Kind: acpschema.SessionUpdateKindToolCall, ToolCall: &active}})
+	detached := core.FallbackTerminalToolCall("detached", "Build")
+	apply(core.RelayObservationSessionUpdate{Update: acpschema.SessionUpdate{Kind: acpschema.SessionUpdateKindToolCall, ToolCall: &detached}})
+	type row struct {
+		settled bool
+		status  string
+	}
+	stored := func(stableID string) row {
+		t.Helper()
+		connection := dtRaw(t, path)
+		var stored row
+		dtOK(t, connection.QueryRow(
+			`SELECT settled, json_extract(body_json, '$.call.status')
+                 FROM materialized_transcript_items WHERE session_id=?1 AND stable_id=?2`,
+			sessionID, stableID,
+		).Scan(&stored.settled, &stored.status))
+		return stored
+	}
+	dtEqual(t, stored("tool:active"), row{false, "in_progress"})
+	apply(core.RelayObservationSessionRestarted{})
+	dtEqual(t, stored("tool:active"), row{true, "failed"})
+	dtEqual(t, stored("tool:hel-terminal:detached"), row{false, "in_progress"})
 }

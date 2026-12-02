@@ -188,7 +188,15 @@ func newWizardProfileRows(dashboard *DashboardState, wizard *NewWizard) []Picker
 				arrow = ">"
 			}
 			headingStyle := chat.Style{}.Foreground(providerAccent(item.Provider)).Bold()
-			profileCell, weekly, fiveHour := predictedCells(dashboard.predictedProviderProfile(item.Provider))
+			var profileID string
+			var predicted bool
+			if !expanded && wizard.effectiveFocusedProvider(dashboard) == nil &&
+				newWizardProviderForProfile(dashboard, wizard.profile) == item.Provider {
+				profileID, predicted = dashboard.newWizardProfileID(wizard.profile)
+			} else {
+				profileID, predicted = dashboard.predictedProviderProfile(item.Provider)
+			}
+			profileCell, weekly, fiveHour := predictedCells(profileID, predicted)
 			rows = append(rows, pickerChoiceTable([]PickerCell{
 				pickerCellBlank(),
 				pickerCellStyled(arrow+" "+strings.ToUpper(item.Provider.DisplayName()), headingStyle),
@@ -1349,7 +1357,7 @@ func renderMountWizard(frame *chat.Frame, area uv.Rectangle, dashboard *Dashboar
 	var protection string
 	switch target.(type) {
 	case core.TargetTemplateAppleContainer, core.TargetTemplateSshAppleContainer:
-		protection = "Apple Container has no :O overlay mode; each extra bind is read-only."
+		protection = "Apple container mounts copy-on-write attachments read-only. Read-write is available."
 	case core.TargetTemplateLocalPodman, core.TargetTemplateSshPodman:
 		protection = "Podman uses :O copy-on-write overlays; read-only skips the overlay."
 	case core.TargetTemplateLocalDocker, core.TargetTemplateSshDocker:
@@ -1362,6 +1370,9 @@ func renderMountWizard(frame *chat.Frame, area uv.Rectangle, dashboard *Dashboar
 		protection = "Nitro sandboxes cannot attach host directories; these are dropped when the session starts."
 	default:
 		panic("bare targets do not attach resources")
+	}
+	if reason, ok := mounts.overlayUnavailable(); ok {
+		protection = reason
 	}
 	lines := []chat.Line{
 		chat.RawLine(fmt.Sprintf("Target: %s (%s)", targetID, targetLabel(target))),

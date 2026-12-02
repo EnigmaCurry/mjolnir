@@ -158,8 +158,16 @@ type ClientSessionState struct {
 // it originally inherited. The inherited value is retired on detach, never
 // replaced by client-local text.
 type DetachedSessionDraft struct {
-	Text           string  `json:"text"`
-	InheritedInput *string `json:"inherited_input"`
+	Text           string                 `json:"text"`
+	InheritedInput *string                `json:"inherited_input"`
+	RetiredDrafts  []RetiredDetachedDraft `json:"retired_drafts,omitempty"`
+}
+
+// RetiredDetachedDraft is the source snapshot read before a terminal saves
+// its recovered copy.
+type RetiredDetachedDraft struct {
+	DraftID  string `json:"draft_id"`
+	Revision *int64 `json:"revision,omitempty"`
 }
 
 // TurnSummary is what one turn produced, without loading the transcript
@@ -604,6 +612,12 @@ type UsageCoverage struct {
 	ProviderCostTurns  uint64 `json:"provider_cost_turns"`
 	EstimatedCostTurns uint64 `json:"estimated_cost_turns"`
 	MissingCostTurns   uint64 `json:"missing_cost_turns"`
+}
+
+// IsPartial: whole-turn totals omit turns with incomplete or missing
+// reports.
+func (c *UsageCoverage) IsPartial() bool {
+	return c.FullTurnReports < c.RecordedTurns || c.UnfinishedTurns > 0
 }
 
 type UsageCounterTotal struct {

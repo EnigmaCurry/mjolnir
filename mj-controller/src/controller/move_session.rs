@@ -696,6 +696,10 @@ pub fn quota_move_fingerprint(
             && operational.assessment.as_ref().is_some_and(|assessment| {
                 assessment.current()
                     && assessment.action == Some(mj_core::assessment::Action::RecoverQuota)
+                    && !operational
+                        .recorded_handbacks
+                        .iter()
+                        .any(|handback| handback.answers(&assessment.turn_id))
                     && continuation.completed_command_id.as_ref() == Some(&assessment.turn_id)
                     && !continuation
                         .quota_recovery
@@ -712,6 +716,27 @@ pub fn quota_move_fingerprint(
         &operational.continuation.user_command_id,
         &operational.continuation.completed_command_id,
     ))
+}
+
+fn set_child_quota_move_command(
+    operation: &mut MoveOperation,
+    child: bool,
+    continuation: mj_core::state::QuotaMoveContinuation,
+    ordinal: Option<u64>,
+    relay_protocol_version: Option<u32>,
+) -> Result<()> {
+    if child
+        && matches!(continuation, mj_core::state::QuotaMoveContinuation::Prompt)
+        && relay_protocol_version
+            .is_some_and(|version| version >= mj_core::relay::RELAY_HELD_QUOTA_RETRY_PROTOCOL)
+        && operation.in_place_continuation_command_id.is_none()
+    {
+        operation.in_place_continuation_command_id = Some(
+            mj_core::continuation::GeneratedPrompt::QuotaRetry
+                .command_id(ordinal.context("quota Move completed turn unavailable")?),
+        );
+    }
+    Ok(())
 }
 
 pub(in crate::controller) fn quota_move_recovery(
@@ -2315,6 +2340,8 @@ impl Controller {
         let started = std::time::Instant::now();
         executor.notify_notice("Checking destination");
         let mut source_relay = MoveSourceRelay::default();
+        let mut quota_completed_ordinal = None;
+        let mut quota_relay_protocol_version = None;
         let mut checked = {
             let _checking_destination =
                 ProvisionStageGuard::new(executor, ProvisionStage::Verifying);
@@ -2380,7 +2407,10 @@ impl Controller {
                 checked.queued_commands = queue;
                 checked.fingerprint = if quota_move.is_some() {
                     let operational = &snapshot.as_ref().context("quota Move source unavailable")?.operational;
-                    quota_move_fingerprint(&id, &fingerprint, operational)?
+                    let fingerprint = quota_move_fingerprint(&id, &fingerprint, operational)?;
+                    quota_completed_ordinal = operational.assessment.as_ref().map(|a| a.completed_ordinal);
+                    quota_relay_protocol_version = operational.relay_protocol_version;
+                    fingerprint
                 } else { fingerprint };
             }
             checked
@@ -2516,6 +2546,7 @@ impl Controller {
         if let Some((reason, continuation)) = quota_move {
             operation.quota_stop_reason = Some(reason);
             operation.quota_continuation = Some(continuation);
+            set_child_quota_move_command(&mut operation, self.state.subagents.contains_key(&id), continuation, quota_completed_ordinal, quota_relay_protocol_version)?;
         }
         operation.capture_container_settings(&source);
         operation.accepted_preparation = Some(Box::new(checked.clone()));
@@ -4717,14 +4748,20 @@ impl Controller {
                         ResumeQueueDisposition::Start => {
                             if operation.quota_stop_reason.is_some() {
                                 let (cmd_id, cmd) = quota_move_continuation_command(operation)?;
-                                conn.client
+                                if let Err(error) = conn.client
                                     .submit_front(
                                         &operation.operation_id,
                                         &expected_store_id,
                                         cmd_id,
                                         cmd,
                                     )
-                                    .await?;
+                                    .await
+                                {
+                                    if !is_superseded_child_quota_continuation(self.state.subagents.contains_key(&id), &error) {
+                                        return Err(error);
+                                    }
+                                    tracing::info!(session_id = %id, %error, "worker rejected superseded child quota continuation");
+                                }
                             }
                         }
                     }
@@ -5202,41 +5239,31 @@ impl Controller {
         {
             let _starting_queue = ProvisionStageGuard::new(executor, ProvisionStage::Starting);
             executor.notify_notice("Starting queued work");
+            let mut retained = operation.queue_command_ids_from_prompts(queued_prompts);
+            if let Some(command_id) = &operation.in_place_continuation_command_id {
+                retained.insert(command_id.clone());
+            }
             relay
-                .update_command_retention(
-                    Some(operation.operation_id.clone()),
-                    operation.queue_command_ids_from_prompts(queued_prompts),
-                    false,
-                )
+                .update_command_retention(Some(operation.operation_id.clone()), retained, false)
                 .await?;
             if operation.quota_stop_reason.is_some() && !operation.queue_admission_finished {
                 ensure!(
                     !executor.cancellation_requested(),
                     "move cancelled during queue admission; destination retained"
                 );
-                use mj_core::state::QuotaMoveContinuation;
-                let continuation = operation
-                    .quota_continuation
-                    .context("quota Move has no saved continuation action")?;
-                let command = match continuation {
-                    // Move owns the lifecycle, so use ordinary Resume semantics.
-                    QuotaMoveContinuation::ResumeGoal => RelayCommand::GoalControl {
-                        action: mj_core::goal::GoalControlAction::Resume,
-                    },
-                    QuotaMoveContinuation::Prompt => RelayCommand::Prompt {
-                        prompt: mj_core::continuation::prompt_blocks(),
-                    },
-                };
+                let (command_id, command) = quota_move_continuation_command(operation)?;
                 // The destination store is pinned above before any submission.
                 // Its durable ledger deduplicates this operation across retries,
                 // including a crash after acceptance but before our next save.
-                relay
-                    .submit_accepted(
-                        mj_core::continuation::GeneratedPrompt::QuotaRetry
-                            .command_id(&operation.operation_id),
-                        command,
-                    )
-                    .await?;
+                if let Err(error) = relay.submit_accepted(command_id, command).await {
+                    if !is_superseded_child_quota_continuation(
+                        self.state.subagents.contains_key(id),
+                        &error,
+                    ) {
+                        return Err(error);
+                    }
+                    tracing::info!(session_id = %id, %error, "worker rejected superseded child quota continuation");
+                }
             }
             for queued in queued_prompts {
                 ensure!(
@@ -6118,6 +6145,15 @@ fn quota_move_continuation_command(
         },
     };
     Ok((command_id, command))
+}
+
+fn is_superseded_child_quota_continuation(child: bool, error: &anyhow::Error) -> bool {
+    child
+        && error
+            .downcast_ref::<crate::worker_client::RelayRejected>()
+            .is_some_and(|rejection| {
+                rejection.0.code == mj_core::relay::RelayErrorCode::InvalidRequest
+            })
 }
 
 fn move_destination_has_parent_role(

@@ -15,7 +15,7 @@ const TOOL_SUMMARY_MAX_NESTING: usize = 16;
 /// Stands for a command whose name is an expansion, such as `$E cargo test`.
 const UNNAMED_COMMAND_SUMMARY: &str = "…";
 /// Parser-rule version stored with cached tool summaries.
-pub const TOOL_SUMMARY_VERSION: u8 = 12;
+pub const TOOL_SUMMARY_VERSION: u8 = 13;
 
 const ERROR_LINE_BYTES: usize = 256;
 const EDIT_SNIPPET_BYTES: usize = 512;
@@ -407,9 +407,36 @@ fn command_source(raw: Option<&Value>) -> Option<ToolSummarySource> {
     }
 }
 
+fn executable_basename(executable: &str) -> &str {
+    if executable.contains('/') {
+        let trimmed = executable.trim_end_matches('/');
+        return trimmed
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(executable);
+    }
+    let has_windows_separator = executable
+        .as_bytes()
+        .windows(2)
+        .any(|pair| pair[0] == b'\\' && !pair[1].is_ascii_whitespace());
+    if has_windows_separator {
+        let trimmed = executable.trim_end_matches('\\');
+        return trimmed
+            .rsplit('\\')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(executable);
+    }
+    executable
+}
+
+fn is_shell_interpreter_name(basename: &str) -> bool {
+    matches!(basename, "sh" | "bash" | "dash" | "zsh")
+}
+
 fn is_shell_interpreter(value: &str) -> bool {
-    let executable = value.rsplit('/').next().unwrap_or(value);
-    matches!(executable, "sh" | "bash" | "dash" | "zsh")
+    is_shell_interpreter_name(executable_basename(value))
 }
 
 fn shell_script_argument<'a>(arguments: &'a [&'a str]) -> Option<&'a str> {
@@ -990,16 +1017,12 @@ fn summarize_invocation_with_literals(
     // Reuse the invocation rules at each wrapper, consuming arguments rather
     // than growing the call stack for long chains of nested commands.
     'invocations: loop {
-        let basename = executable
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(&executable)
-            .to_owned();
-        if is_shell_interpreter(&basename) {
+        let basename = executable_basename(&executable).to_owned();
+        if is_shell_interpreter_name(&basename) {
             words.push(summarize_shell_invocation(&basename, arguments, nesting));
             break;
         }
-        words.push(executable);
+        words.push(basename.clone());
         if !is_summary_executable(&basename) {
             break;
         }
@@ -1106,7 +1129,7 @@ fn summarize_invocation_with_literals(
             {
                 // `uv run` is followed by a program, which may be given as a path.
                 if basename == "uv" && first_verb == "run" {
-                    let name = argument.value.rsplit('/').next().unwrap_or(&argument.value);
+                    let name = executable_basename(&argument.value);
                     let Some(inner) = normalize_command_name(name) else {
                         break;
                     };
@@ -2446,8 +2469,70 @@ mod tests {
 
         assert_eq!(
             tool_call_presentation(&call).summary,
-            "cd && set ; rm ; mkdir ; nice ./bin/bifrost ; echo ; python3"
+            "cd && set ; rm ; mkdir ; nice bifrost ; echo ; python3"
         );
+    }
+
+    #[test]
+    fn shell_summary_uses_executable_basename() {
+        for (command, expected) in [
+            (
+                json!("/home/jonathan/Projects/i2m-simple/.venv/bin/python script.py"),
+                "python",
+            ),
+            (
+                json!([
+                    "/home/jonathan/Projects/i2m-simple/.venv/bin/python",
+                    "-m",
+                    "pytest"
+                ]),
+                "python",
+            ),
+            (json!("./.venv/bin/python script.py"), "python"),
+            (json!("/usr/local/bin/git -C repo status"), "git status"),
+            (
+                json!("/bin/bash -lc '/home/jonathan/Projects/i2m-simple/.venv/bin/python a.py'"),
+                "python",
+            ),
+            (
+                json!(r"'C:\Users\dev\.venv\Scripts\python.exe' script.py"),
+                "python.exe",
+            ),
+            (
+                json!(r"'/tmp/tools/report\python' script.py"),
+                r"report\python",
+            ),
+            (json!(r"'/tmp/tools/my\bash' -c 'echo hi'"), r"my\bash"),
+            (json!(r"/opt/bin/my\ script arg"), r"my\ script"),
+            (json!(r"my\ script arg"), r"my\ script"),
+            (json!("/foo/bar/ arg"), "bar"),
+            (json!("/ arg"), "/"),
+        ] {
+            let call = ToolCall::new("basename", "Bash")
+                .kind(ToolKind::Execute)
+                .raw_input(json!({ "command": command }));
+            assert_eq!(
+                tool_call_presentation(&call).summary,
+                expected,
+                "command: {command}"
+            );
+        }
+
+        let source = "/home/jonathan/Projects/i2m-simple/.venv/bin/python script.py";
+        let call = ToolCall::new("cached-path", "Bash")
+            .kind(ToolKind::Execute)
+            .raw_input(json!({ "command": source }));
+        let stale = ToolCallPresentation {
+            summary: "/home/jonathan/Projects/i2m-simple/.venv/bin/python".into(),
+            source: source.into(),
+            source_kind: ToolSummarySourceKind::RawInput,
+            tool_kind: ToolKind::Execute,
+            summary_version: 12,
+            ..Default::default()
+        };
+        let repaired = materialized_tool_call_presentation(Some(&stale), &call);
+        assert_eq!(repaired.summary, "python");
+        assert_eq!(repaired.summary_version, TOOL_SUMMARY_VERSION);
     }
 
     #[test]

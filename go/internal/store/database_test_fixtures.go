@@ -118,6 +118,24 @@ func MaterializedSession(sessionID string) core.MaterializedSession {
 	}
 }
 
+// RetireTestHarness gives a session fixture a harness this build does not
+// support, as an earlier release could have written it.
+func RetireTestHarness(sessionID string) error {
+	_, err := submitDatabaseWrite("install retired harness fixture", func(connection *Connection) (unitResult, error) {
+		result, err := connection.Exec("UPDATE sessions SET harness_kind='legacy-test-harness' WHERE session_id=?1", sessionID)
+		if err != nil {
+			return unitResult{}, err
+		}
+		if changed, err := result.RowsAffected(); err != nil {
+			return unitResult{}, err
+		} else if changed != 1 {
+			return unitResult{}, fmt.Errorf("missing session fixture %s", sessionID)
+		}
+		return unitResult{}, nil
+	})
+	return err
+}
+
 // CheckpointTestSession is a running Podman session with no target or
 // checkpoint yet.
 func CheckpointTestSession(sessionID string) core.SessionRecord {
@@ -296,4 +314,30 @@ func WorkerTestRunBlocking[T any](ctx context.Context, id string, reason string,
 		return outcome{value, err}
 	})
 	return result.value, result.err
+}
+
+// SeedSessionDraftInput simulates a newer edit to the legacy seed before
+// exercising a compare-clear.
+func SeedSessionDraftInput(sessionID string, draft string) error {
+	_, err := submitDatabaseWrite("seed_session_draft_input", func(*Connection) (unitResult, error) {
+		return unitResult{}, setSessionDraftInputAt(DatabasePath(), sessionID, draft)
+	})
+	return err
+}
+
+func setSessionDraftInputAt(path string, sessionID string, draft string) error {
+	connection, err := open(path)
+	if err != nil {
+		return err
+	}
+	defer connection.Close()
+	tx, err := connection.BeginWith(TransactionImmediate)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := updateOneSession(tx, sessionID, "UPDATE sessions SET draft_input = ?2 WHERE session_id = ?1", sessionID, draft); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

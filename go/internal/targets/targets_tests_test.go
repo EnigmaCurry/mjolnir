@@ -258,6 +258,74 @@ func podmanOutput(stdout string) core.CommandOutput {
 	return core.CommandOutput{Status: 0, Stdout: []byte(stdout), Stderr: []byte{}}
 }
 
+func TestAppleContainerStatusAndStartFollowTheCliExitAndJSONContract(t *testing.T) {
+	const running = `{"client":{"appName":"container","build":"release","commit":"unspecified","version":"1.7.0"},"host":{"architecture":"arm64","cpus":8,"operatingSystem":"Version 27.0.1 (Build 26A434)"},"paths":{"appRoot":"/Users/jonathan/Library/Application Support/com.apple.container/","installRoot":"/opt/homebrew/Cellar/container/1.7.0/"},"resources":{"containersRunning":0,"containersTotal":0,"images":2},"server":{"appName":"container-apiserver","build":"release","commit":"unspecified","version":"1.7.0"},"status":"running"}`
+	stopped := core.CommandOutput{Status: 1, Stdout: []byte(`{"status":"unregistered"}`), Stderr: []byte{}}
+	broken := core.CommandOutput{Status: 64, Stdout: []byte{}, Stderr: []byte("Error: Unknown option --format")}
+	remote := testSSH()
+	for _, host := range []*core.SshTarget{nil, &remote} {
+		commands := func(executor *podmanPreflightExecutor) []string {
+			var lines []string
+			for _, command := range executor.seen {
+				if host != nil {
+					if command.Program != "ssh" {
+						t.Fatalf("program %q", command.Program)
+					}
+					if got := command.Args[len(command.Args)-2]; got != host.Destination {
+						t.Fatalf("destination %q", got)
+					}
+					lines = append(lines, strings.ReplaceAll(UnwrappedRemoteLine(command.Args[len(command.Args)-1]), "'", ""))
+				} else {
+					lines = append(lines, command.Program+" "+strings.Join(command.Args, " "))
+				}
+			}
+			return lines
+		}
+		observe := newPodmanPreflightExecutor(stopped, broken)
+		status, err := AppleContainerRuntimeStatus(host, observe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status.Kind != AppleContainerStatusStopped {
+			t.Fatalf("status = %+v", status)
+		}
+		status, err = AppleContainerRuntimeStatus(host, observe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := (AppleContainerStatus{Kind: AppleContainerStatusBroken, Status: 64, Detail: "Error: Unknown option --format"}); status != want {
+			t.Fatalf("status = %+v", status)
+		}
+		brokenInstall := newPodmanPreflightExecutor(broken)
+		if _, err := EnsureAppleContainerRuntime(host, brokenInstall); err == nil || !strings.Contains(err.Error(), "status 64") {
+			t.Fatalf("ensure on a broken install: %v", err)
+		}
+		if got := commands(brokenInstall); !slices.Equal(got, []string{"container system status --format json"}) {
+			t.Fatalf("commands = %q", got)
+		}
+
+		start := newPodmanPreflightExecutor(stopped, podmanOutput(""), podmanOutput(running))
+		runtime, err := EnsureAppleContainerRuntime(host, start)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if runtime != AppleContainerRuntimeStarted {
+			t.Fatalf("runtime = %v", runtime)
+		}
+		if got := commands(start); !slices.Equal(got, []string{
+			"container system status --format json",
+			"container system start --enable-kernel-install",
+			"container system status --format json",
+		}) {
+			t.Fatalf("commands = %q", got)
+		}
+	}
+	unreachable := newPodmanPreflightExecutor(core.CommandOutput{Status: 255, Stdout: []byte{}, Stderr: []byte("ssh: Connection closed")})
+	if _, err := AppleContainerRuntimeStatus(&remote, unreachable); err == nil {
+		t.Fatal("an unreachable SSH host answered the status probe")
+	}
+}
+
 func TestAWaiterForTheAppleContainerGateStopsWhenCancelled(t *testing.T) {
 	var cancelled atomic.Bool
 	checked := make(chan struct{}, 1)
@@ -278,7 +346,7 @@ func TestAWaiterForTheAppleContainerGateStopsWhenCancelled(t *testing.T) {
 	waiter := make(chan struct{})
 	go func() {
 		defer close(waiter)
-		_, err := EnsureAppleContainerRuntime(executor)
+		_, err := EnsureAppleContainerRuntime(nil, executor)
 		result <- err
 	}()
 
@@ -379,7 +447,7 @@ func missingProgramExecutor() *testExecutor {
 // words, which command could not run, what it would have checked, and why.
 // Hard-won: eea74e3f: Setup and doctor hid why a missing Podman check could not run.
 func TestAMissingPodmanIsReportedAsACommandThatCouldNotRun(t *testing.T) {
-	_, err := VerifyLocalPodman(missingProgramExecutor())
+	_, err := verifyPodman(podmanHost{}, missingProgramExecutor())
 	if err == nil {
 		t.Fatal("verification succeeded without podman")
 	}
@@ -401,22 +469,17 @@ func TestAMissingPodmanIsReportedAsACommandThatCouldNotRun(t *testing.T) {
 	}
 }
 
-func TestPodmanPreflightAcceptsARemoteRootlessPodmanMachine(t *testing.T) {
+func TestLocalPodmanPreflightRefusesMacosWithoutRunningPodman(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("macOS only")
 	}
-	executor := newPodmanPreflightExecutor(
-		podmanOutput("podman version 5.4.2\n"),
-		podmanOutput(rootlessMachineInfo()),
-	)
-
-	preflight, err := VerifyLocalPodman(executor)
-	if err != nil {
-		t.Fatalf("macOS Podman machine is supported: %v", err)
+	executor := newPodmanPreflightExecutor()
+	_, err := VerifyLocalPodman(executor)
+	if !errors.As(err, new(PodmanUnsupportedOnMacos)) {
+		t.Fatalf("%v", err)
 	}
-
-	if preflight.Version != "5.4.2" {
-		t.Fatal(preflight.Version)
+	if len(executor.seen) != 0 {
+		t.Fatalf("%v", executor.seen)
 	}
 }
 
@@ -426,7 +489,7 @@ func TestPodmanPreflightReportsARootfulPodmanAsNotRootless(t *testing.T) {
 		podmanOutput(rootfulPodmanInfo()),
 	)
 
-	_, err := VerifyLocalPodman(executor)
+	_, err := verifyPodman(podmanHost{}, executor)
 
 	if postcondition, ok := FailedPodmanPostcondition(err); !ok || postcondition != PodmanPostconditionRootless {
 		t.Fatalf("%v", err)
@@ -438,7 +501,7 @@ func TestPodmanPreflightReportsARootfulPodmanAsNotRootless(t *testing.T) {
 	if !strings.Contains(message, "reports rootful mode") {
 		t.Fatal(message)
 	}
-	if !strings.Contains(message, "podman machine set --rootful=false") {
+	if !strings.Contains(message, "Run Mjolnir as the ordinary user") {
 		t.Fatal(message)
 	}
 	if strings.Contains(message, "Podman on macOS always uses a Linux VM") {
@@ -452,7 +515,7 @@ func TestPodmanPreflightReportsAnIncompleteUIDMap(t *testing.T) {
 		podmanOutput(podmanInfoJSON(true, false, []uidMapping{{0, 1000, 1}})),
 	)
 
-	_, err := VerifyLocalPodman(executor)
+	_, err := verifyPodman(podmanHost{}, executor)
 
 	if postcondition, ok := FailedPodmanPostcondition(err); !ok || postcondition != PodmanPostconditionUIDMap {
 		t.Fatalf("%v", err)
@@ -475,7 +538,7 @@ func TestPodmanPreflightRejectsARemoteClientOnALinuxHost(t *testing.T) {
 		podmanOutput(rootlessMachineInfo()),
 	)
 
-	_, err := VerifyLocalPodman(executor)
+	_, err := verifyPodman(podmanHost{}, executor)
 
 	if postcondition, ok := FailedPodmanPostcondition(err); !ok || postcondition != PodmanPostconditionRemote {
 		t.Fatalf("%v", err)
@@ -491,7 +554,7 @@ func TestPodmanPreflightReportsUnparsableInfo(t *testing.T) {
 		podmanOutput("not json\n"),
 	)
 
-	_, err := VerifyLocalPodman(executor)
+	_, err := verifyPodman(podmanHost{}, executor)
 
 	if postcondition, ok := FailedPodmanPostcondition(err); !ok || postcondition != PodmanPostconditionInfo {
 		t.Fatalf("%v", err)
@@ -519,9 +582,17 @@ func TestDockerPreflightSaysInOneSentenceWhyDockerCannotRunSessions(t *testing.T
 
 	stopped := newPodmanPreflightExecutor(core.CommandOutput{
 		Status: 1,
+		Stdout: []byte(`{"ServerVersion":"","OSType":"","MemoryLimit":false}`),
 		Stderr: []byte("Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n"),
 	})
 	_, err = VerifyLocalDocker(stopped)
+	if err == nil {
+		t.Fatal("a stopped daemon passed the Docker preflight")
+	}
+	unavailable = DockerUnavailable{}
+	if !errors.As(err, &unavailable) || unavailable.Kind != DockerUnavailableNotRunning {
+		t.Fatalf("%#v", err)
+	}
 	message := err.Error()
 	if !strings.HasPrefix(message, "Docker is installed, but its daemon is not running.") {
 		t.Fatal(message)
@@ -532,19 +603,86 @@ func TestDockerPreflightSaysInOneSentenceWhyDockerCannotRunSessions(t *testing.T
 
 	refused := newPodmanPreflightExecutor(core.CommandOutput{
 		Status: 1,
+		Stdout: []byte(`{"ServerVersion":"","OSType":"","MemoryLimit":false}`),
 		Stderr: []byte("permission denied while trying to connect to the Docker daemon socket\n"),
 	})
 	_, err = VerifyLocalDocker(refused)
+	if err == nil {
+		t.Fatal("a refused socket passed the Docker preflight")
+	}
+	unavailable = DockerUnavailable{}
+	if !errors.As(err, &unavailable) || unavailable.Kind != DockerUnavailableNotAnswering || unavailable.Status != 1 {
+		t.Fatalf("%#v", err)
+	}
 	message = err.Error()
-	if !strings.HasPrefix(message, "Docker did not answer its check on this host: `docker version` exited with status 1: permission denied") {
+	if !strings.HasPrefix(message, "Docker did not answer its check on this host: `docker info` exited with status 1: permission denied") {
 		t.Fatal(message)
+	}
+}
+
+func TestDockerPreflightDistinguishesUnenforceableLimitsFromUnknownCapabilities(t *testing.T) {
+	cpu, memory := CgroupLimitCPU, CgroupLimitMemory
+	for _, testCase := range []struct {
+		driver       string
+		version      string
+		rootless     bool
+		capabilities string
+		expected     []CgroupLimit
+	}{
+		{"systemd", "2", true, `{"CpuCfsQuota":false,"CpuCfsPeriod":true,"MemoryLimit":true}`, []CgroupLimit{cpu}},
+		{"systemd", "2", true, `{"CpuCfsQuota":true,"CpuCfsPeriod":true,"MemoryLimit":false}`, []CgroupLimit{memory}},
+		{"systemd", "2", true, `{"CpuCfsPeriod":false,"MemoryLimit":false}`, []CgroupLimit{cpu, memory}},
+		{"none", "2", false, `{"CpuCfsQuota":false,"CpuCfsPeriod":false,"MemoryLimit":false}`, []CgroupLimit{cpu, memory}},
+		{"none", "1", false, `{"CpuCfsQuota":false,"CpuCfsPeriod":false,"MemoryLimit":false}`, []CgroupLimit{cpu, memory}},
+		{"none", "2", false, "{}", []CgroupLimit{}},
+		{"systemd", "2", true, `{"CpuCfsQuota":"false","MemoryLimit":null}`, []CgroupLimit{}},
+		{"systemd", "2", false, `{"CpuCfsQuota":false,"MemoryLimit":false}`, []CgroupLimit{}},
+		{"cgroupfs", "1", true, `{"CpuCfsQuota":false,"MemoryLimit":false}`, []CgroupLimit{}},
+	} {
+		var info map[string]any
+		if err := json.Unmarshal([]byte(testCase.capabilities), &info); err != nil {
+			t.Fatal(err)
+		}
+		info["ServerVersion"] = "27.5.1"
+		info["OSType"] = "linux"
+		info["CgroupDriver"] = testCase.driver
+		info["CgroupVersion"] = testCase.version
+		if testCase.rootless {
+			info["SecurityOptions"] = []string{"name=seccomp,profile=builtin", "name=rootless"}
+		}
+		encoded, err := json.Marshal(info)
+		if err != nil {
+			t.Fatal(err)
+		}
+		executor := newPodmanPreflightExecutor(podmanOutput(string(encoded)))
+		preflight, err := VerifyLocalDocker(executor)
+		if err != nil {
+			t.Fatalf("%s: %v", encoded, err)
+		}
+		if !slices.Equal(preflight.Cgroups.UnenforceableLimits, testCase.expected) {
+			t.Fatalf("%s: limits %v, want %v", encoded, preflight.Cgroups.UnenforceableLimits, testCase.expected)
+		}
+		if (len(preflight.Warnings) == 0) != (len(testCase.expected) == 0) {
+			t.Fatalf("%s: warnings %v", encoded, preflight.Warnings)
+		}
+		for _, warning := range preflight.Warnings {
+			if !strings.HasPrefix(warning.Detail, "Rootless Docker") {
+				t.Fatal(warning.Detail)
+			}
+			if strings.Contains(warning.Remediation, "Enable cgroup v2") != (testCase.version == "1") {
+				t.Fatal(warning.Remediation)
+			}
+			if !strings.Contains(warning.Remediation, "Delegate=pids memory cpu") {
+				t.Fatal(warning.Remediation)
+			}
+		}
 	}
 }
 
 func TestPodmanPreflightRejectsUnsupportedVersionWithUpgradeRemediation(t *testing.T) {
 	executor := newPodmanPreflightExecutor(podmanOutput("podman version 3.4.7\n"))
 
-	_, err := VerifyLocalPodman(executor)
+	_, err := verifyPodman(podmanHost{}, executor)
 	message := err.Error()
 	if !strings.Contains(message, "Podman 4.0.0 or newer") {
 		t.Fatal(message)
@@ -565,7 +703,7 @@ func TestPodmanPreflightAcceptsSupportedFourSeriesReleases(t *testing.T) {
 			podmanOutput(fmt.Sprintf("podman version %s\n", version)),
 			podmanOutput(rootlessPodmanInfo()),
 		)
-		preflight, err := VerifyLocalPodman(executor)
+		preflight, err := verifyPodman(podmanHost{}, executor)
 		if err != nil {
 			t.Fatalf("Podman %s: %v", version, err)
 		}
@@ -685,34 +823,22 @@ func TestSSHPodmanPreflightWarnsWhenLingerCheckIsUnavailable(t *testing.T) {
 	}
 }
 
-// A Mac reached over SSH runs Podman through its Podman machine, which
-// `podman info` reports as a remote service, and has no `loginctl`. A Linux
-// host that reports a remote service still points at another host's engine.
-// Hard-won: 2096c275d: an SSH Mac's Podman machine was refused as a remote engine.
-func TestSSHPodmanPreflightAcceptsThePodmanMachineOfAMacHostOnly(t *testing.T) {
-	machineOn := func(platform string) *podmanPreflightExecutor {
-		return newPodmanPreflightExecutor(batchedSSHProbes(
-			ProbeFixture{"version", 0, "podman version 6.1.4\n", ""},
-			ProbeFixture{"platform", 0, platform, ""},
-			ProbeFixture{"info", 0, rootlessMachineInfo(), ""},
-			ProbeFixture{"linger", 127, "", "sh: loginctl: command not found\n"},
-		))
-	}
-
+func TestSSHPodmanPreflightRefusesDarwinAndRemoteLinuxEngines(t *testing.T) {
 	ssh := testSSH()
-	preflight, err := VerifySSHPodman(&ssh, machineOn("Darwin\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if preflight.Version != "6.1.4" {
-		t.Fatal(preflight.Version)
-	}
-	if len(preflight.Warnings) != 0 {
-		t.Fatalf("%v", preflight.Warnings)
+	mac := newPodmanPreflightExecutor(batchedSSHProbes(
+		ProbeFixture{"platform", 0, "Darwin\n", ""},
+	))
+	if _, err := VerifySSHPodman(&ssh, mac); !errors.As(err, new(PodmanUnsupportedOnMacos)) {
+		t.Fatalf("%v", err)
 	}
 
-	_, err = VerifySSHPodman(&ssh, machineOn("Linux\n"))
-	if err == nil || !strings.Contains(err.Error(), "serviceIsRemote=true") {
+	linux := newPodmanPreflightExecutor(batchedSSHProbes(
+		ProbeFixture{"platform", 0, "Linux\n", ""},
+		ProbeFixture{"version", 0, "podman version 6.1.4\n", ""},
+		ProbeFixture{"info", 0, rootlessMachineInfo(), ""},
+	))
+	_, err := VerifySSHPodman(&ssh, linux)
+	if postcondition, ok := FailedPodmanPostcondition(err); !ok || postcondition != PodmanPostconditionRemote {
 		t.Fatalf("%v", err)
 	}
 }

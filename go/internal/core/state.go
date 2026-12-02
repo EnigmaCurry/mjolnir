@@ -2566,7 +2566,10 @@ type SessionRecord struct {
 	Title       string      `json:"title"`
 	HarnessKind HarnessKind `json:"harness_kind"`
 	LastProfile string      `json:"last_profile"`
-	BundleID    string      `json:"bundle_id"`
+	// StagedAwsProfile is the AWS profile selected when this worker's AWS
+	// configuration was staged.
+	StagedAwsProfile *string `json:"staged_aws_profile,omitempty"`
+	BundleID         string  `json:"bundle_id"`
 	// Project is the accepted bundle for every target, including a raw
 	// directory's bundle of one.
 	Project *ProjectBundleSnapshot `json:"project,omitempty"`
@@ -2814,6 +2817,14 @@ func CountedContainerAllocation(session *SessionRecord) SessionResourceAllocatio
 	return AppliedContainerSettingsOf(session).ResourceAllocation
 }
 
+// RetainedContainerAllocation is one container owner for
+// ComputeHostContainerCapacity: its target and the size it is charged at
+// (nil when unknown). Rust passes these as (target id, allocation) pairs.
+type RetainedContainerAllocation struct {
+	TargetID   string
+	Allocation SessionResourceAllocation
+}
+
 // ComputeHostContainerCapacity is state.rs host_container_capacity (renamed:
 // the function and its result type share a name). It sums the owning
 // container allocations for one physical host.
@@ -2821,8 +2832,9 @@ func CountedContainerAllocation(session *SessionRecord) SessionResourceAllocatio
 // A new or resuming owner has no target locator while provisioning, so
 // those states reserve their requested size. Once a target exists, a
 // container child whose locator names a parent is skipped because it
-// already consumes the parent's allocation.
-func ComputeHostContainerCapacity(total HostContainerSize, memoryIsPool bool, targetIDs []string, sessions []*SessionRecord) HostContainerCapacity {
+// already consumes the parent's allocation. Retained allocations account
+// for physical owners that have no typed session record.
+func ComputeHostContainerCapacity(total HostContainerSize, memoryIsPool bool, targetIDs []string, sessions []*SessionRecord, retained []RetainedContainerAllocation) HostContainerCapacity {
 	// A pool set aside at boot is already net of the host's own needs.
 	reserved := HostContainerSize{}
 	if !memoryIsPool {
@@ -2846,11 +2858,17 @@ func ComputeHostContainerCapacity(total HostContainerSize, memoryIsPool bool, ta
 	}
 	var committed HostContainerSize
 	complete := true
+	active := make([]RetainedContainerAllocation, 0, len(sessions)+len(retained))
 	for _, session := range sessions {
-		if !slices.Contains(targetIDs, session.TargetTemplateID) || !SessionOwnsContainer(session) {
+		if SessionOwnsContainer(session) {
+			active = append(active, RetainedContainerAllocation{session.TargetTemplateID, CountedContainerAllocation(session)})
+		}
+	}
+	for _, owner := range append(active, retained...) {
+		if !slices.Contains(targetIDs, owner.TargetID) {
 			continue
 		}
-		container, ok := CountedContainerAllocation(session).(SessionResourceAllocationContainer)
+		container, ok := owner.Allocation.(SessionResourceAllocationContainer)
 		if !ok {
 			complete = false
 			continue
@@ -2886,7 +2904,7 @@ func (c *HostContainerCapacity) Refuses(allocation SessionResourceAllocation, me
 }
 
 // RefusalMessage is why Refuses refused, for the person.
-func (c *HostContainerCapacity) RefusalMessage(allocation SessionResourceAllocation) string {
+func (c *HostContainerCapacity) RefusalMessage(allocation SessionResourceAllocation, reason string) string {
 	if !c.Complete {
 		return "a live container on this host has no recorded RAM size, so Mjolnir cannot work out the RAM left safely"
 	}
@@ -2894,8 +2912,8 @@ func (c *HostContainerCapacity) RefusalMessage(allocation SessionResourceAllocat
 	if container, ok := allocation.(SessionResourceAllocationContainer); ok {
 		requested = container.MemoryBytes
 	}
-	return fmt.Sprintf("this session asks for %s GiB of RAM, but this host has %s GiB left after its reserve and live containers. RAM is a hard limit on this host, so Mjolnir does not overcommit it: Apple containers do not give freed memory back to macOS, and Nitro sandboxes take theirs from the memory pool the host reserved at boot. Suspend or stop a session on this host, or choose less RAM. Mjolnir does not stop sessions automatically",
-		FloorGibTenths(requested), FloorGibTenths(c.Remaining.MemoryBytes))
+	return fmt.Sprintf("this session asks for %s GiB of RAM, but this host has %s GiB left after its reserve and live containers. Mjolnir enforces this host's RAM budget because %s. Suspend or stop a session on this host, or choose less RAM. Mjolnir does not stop sessions automatically",
+		FloorGibTenths(requested), FloorGibTenths(c.Remaining.MemoryBytes), reason)
 }
 
 // OvercommitWarning is the one-sentence warning a launch surface shows when

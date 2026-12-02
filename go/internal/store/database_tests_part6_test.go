@@ -259,7 +259,7 @@ func TestWorkspaceCrudPreservesHistoryAndBlocksActiveSessionsAndDrafts(t *testin
 	dtTrue(t, strings.Contains(err.Error(), "1 active sessions, 0 drafts"), err)
 
 	draftWorkspace := dtMust(CreateWorkspaceAt(database, "Drafts"))
-	dtMust(saveDetachedDraftAt(database, draftWorkspace.ID, nil, "terminal", dtPtr(uint32(42)), "unfinished"))
+	dtMust(seedLegacyDetachedDraft(database, draftWorkspace.ID, nil, "terminal", dtPtr(uint32(42)), "unfinished"))
 	err = dtErr(t, DeleteWorkspaceAt(database, draftWorkspace.ID))
 	dtTrue(t, strings.Contains(err.Error(), "0 active sessions, 1 drafts"), err)
 
@@ -279,7 +279,7 @@ func TestCloseWorkspaceDropsDraftsAndPreservesStoppedHistories(t *testing.T) {
 	materialized := MaterializedSession("session-1")
 	dtOK(t, SaveMaterializedSessionTo(database, &materialized))
 	dtOK(t, recordPromptTo(database, "session-1", "project-1", 1, dtPtr("2026-09-03T00:00:00Z"), "remember this prompt"))
-	dtMust(saveDetachedDraftAt(database, workspace.ID, nil, "terminal", dtPtr(uint32(42)), "unfinished"))
+	dtMust(seedLegacyDetachedDraft(database, workspace.ID, nil, "terminal", dtPtr(uint32(42)), "unfinished"))
 
 	dtOK(t, CloseWorkspaceAt(database, workspace.ID))
 
@@ -299,7 +299,7 @@ func TestCloseWorkspaceRefusesRemainingActiveSessions(t *testing.T) {
 	active.WorkspaceID = workspace.ID
 	active.State = core.SessionStateRunning
 	dtOK(t, SaveSessionTo(database, &active))
-	dtMust(saveDetachedDraftAt(database, workspace.ID, nil, "terminal", dtPtr(uint32(42)), "unfinished"))
+	dtMust(seedLegacyDetachedDraft(database, workspace.ID, nil, "terminal", dtPtr(uint32(42)), "unfinished"))
 
 	err := dtErr(t, CloseWorkspaceAt(database, workspace.ID))
 	dtTrue(t, strings.Contains(err.Error(), "1 active sessions remain"), err)
@@ -455,8 +455,10 @@ func TestDetachingRetiresInheritedInputEvenAfterTheComposerIsCleared(t *testing.
 			dtEqual(t, drafts[0].Source, "tui-client-a")
 			dtEqual(t, drafts[0].OwnerPid, dtPtr(uint32(1234)))
 			// Explicit recovery is still supported after retiring the seed.
-			dtMust(recoverDetachedDraftAt(database, drafts[0].ID))
-			dtEqual(t, dtSessionOf(dtMust(LoadStateFrom(database)), record.ID).DraftInput, current)
+			recovered := dtMust(readDetachedDraftAt(database, drafts[0].ID))
+			dtEqual(t, recovered.SessionID, record.ID)
+			dtEqual(t, recovered.Text, current)
+			dtTrue(t, dtSessionOf(dtMust(LoadStateFrom(database)), record.ID).DraftInput == "")
 		}
 	}
 }
@@ -596,34 +598,44 @@ func TestTerminalDraftRevisionsKeepOneRowAndIgnoreLateClearedWrites(t *testing.T
 	dtEqual(t, len(visible), 2)
 }
 
-func TestTerminalDraftRecoverySurvivesIdenticalSaveButNewTextReopensIt(t *testing.T) {
+func TestTerminalDraftRecoveryMakesAnIdenticalSelfTransferVisible(t *testing.T) {
 	database := dtDatabase(t, "hel.sqlite3")
 	workspace := dtMust(CreateWorkspaceAt(database, "Drafts"))
 	record := session("session-1", "project-1")
 	record.WorkspaceID = workspace.ID
 	record.DraftInput = "seed"
 	dtOK(t, SaveSessionTo(database, &record))
-	save := func(revision int64, text string) error {
+	save := func(revision int64, text string, retiredDrafts []core.RetiredDetachedDraft) error {
 		return dtSaveTerminalDraft(database, record.ID, "terminal-a", 1234, revision, core.DetachedSessionDraft{
 			Text:           text,
 			InheritedInput: dtPtr("seed"),
+			RetiredDrafts:  retiredDrafts,
 		})
 	}
-	dtOK(t, save(1, "seed"))
+	dtOK(t, save(1, "seed", nil))
 	draftID := dtMust(listDetachedDraftsAt(database, workspace.ID))[0].ID
-	dtMust(recoverDetachedDraftAt(database, draftID))
+	recovered := dtMust(readDetachedDraftAt(database, draftID))
+	dtEqual(t, recovered.SessionID, record.ID)
+	dtEqual(t, recovered.Text, "seed")
 
-	// Lost ACK retry after recovery must not compare-clear the recovered seed.
-	dtOK(t, save(1, "seed"))
-	dtOK(t, save(2, "seed"))
-	dtEqual(t, dtSessionOf(dtMust(LoadStateFrom(database)), record.ID).DraftInput, "seed")
+	dtEqual(t, dtMust(readDetachedDraftAt(database, draftID)), recovered)
+	dtMust(discardDetachedDraftsAt(database, workspace.ID, &draftID))
+
+	// A retry or identical newer save must leave the recovered source hidden.
+	dtOK(t, save(1, "seed", nil))
+	dtOK(t, save(2, "seed", nil))
+	dtEqual(t, dtSessionOf(dtMust(LoadStateFrom(database)), record.ID).DraftInput, "")
 	dtEqual(t, len(dtMust(listDetachedDraftsAt(database, workspace.ID))), 0)
-	dtOK(t, save(3, "new unsent edit"))
-	dtEqual(t, dtSessionOf(dtMust(LoadStateFrom(database)), record.ID).DraftInput, "seed")
+	// An explicit transfer back into this same terminal makes the row visible.
+	dtOK(t, save(3, "seed", []core.RetiredDetachedDraft{{
+		DraftID:  draftID,
+		Revision: recovered.Revision,
+	}}))
+	dtEqual(t, dtSessionOf(dtMust(LoadStateFrom(database)), record.ID).DraftInput, "")
 	visible := dtMust(listDetachedDraftsAt(database, workspace.ID))
 	dtEqual(t, len(visible), 1)
 	dtEqual(t, visible[0].ID, draftID)
-	dtEqual(t, visible[0].Text, "new unsent edit")
+	dtEqual(t, visible[0].Text, "seed")
 }
 
 func TestDetachedDraftsKeepSourcePidAndWorkspaceWithoutOverwritingEachOther(t *testing.T) {
@@ -633,8 +645,8 @@ func TestDetachedDraftsKeepSourcePidAndWorkspaceWithoutOverwritingEachOther(t *t
 	record.WorkspaceID = workspace.ID
 	dtOK(t, SaveSessionTo(database, &record))
 
-	dtMust(saveDetachedDraftAt(database, workspace.ID, dtPtr("session-1"), "tui-client-a", dtPtr(uint32(1234)), "first unfinished thought"))
-	dtMust(saveDetachedDraftAt(database, workspace.ID, dtPtr("session-1"), "tui-client-b", dtPtr(uint32(5678)), "second unfinished thought"))
+	dtMust(seedLegacyDetachedDraft(database, workspace.ID, dtPtr("session-1"), "tui-client-a", dtPtr(uint32(1234)), "first unfinished thought"))
+	dtMust(seedLegacyDetachedDraft(database, workspace.ID, dtPtr("session-1"), "tui-client-b", dtPtr(uint32(5678)), "second unfinished thought"))
 
 	drafts := dtMust(listDetachedDraftsAt(database, workspace.ID))
 	dtEqual(t, len(drafts), 2)

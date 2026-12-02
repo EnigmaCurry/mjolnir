@@ -48,6 +48,31 @@ func refused(argv ...string) bool {
 
 func stringPointer(value string) *string { return &value }
 
+func TestNewSessionFastPathUsesSSHDaemonPathSemantics(t *testing.T) {
+	project := "/srv/project"
+	if !newSessionProjectPathIsAbsolute(project, true) {
+		t.Fatal("a POSIX root path is absolute on an SSH daemon")
+	}
+	if newSessionProjectPathIsAbsolute("srv/project", true) {
+		t.Fatal("a relative path is not absolute on an SSH daemon")
+	}
+	if got := newSessionProjectPathIsAbsolute(project, false); got != filepath.IsAbs(project) {
+		t.Fatalf("local judgement %v", got)
+	}
+	if runtime.GOOS == "windows" {
+		if newSessionProjectPathIsAbsolute(project, false) {
+			t.Fatal("a rootless drive path is not absolute on Windows")
+		}
+		drivePath := `C:\srv\project`
+		if !newSessionProjectPathIsAbsolute(drivePath, false) {
+			t.Fatal("a drive path is absolute on Windows")
+		}
+		if newSessionProjectPathIsAbsolute(drivePath, true) {
+			t.Fatal("a drive path is not absolute on an SSH daemon")
+		}
+	}
+}
+
 func TestFetchLsRendersARealDirectoryListing(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the Rust test is #[cfg(unix)]")
@@ -1570,12 +1595,15 @@ func TestTheSessionDrivingSubcommandsParseTheirSelectors(t *testing.T) {
 		t.Errorf("resume = %+v", resume.args)
 	}
 
-	diff, ok := mustParse(t, "diff", "--session", "s1", "--base", "HEAD~2", "--json").(commandDiff)
+	diff, ok := mustParse(t, "diff", "--session", "s1", "--base", "HEAD~2", "--json", "--", "-name", "docs/path with spaces.md").(commandDiff)
 	if !ok {
 		t.Fatal("expected the diff subcommand")
 	}
 	if diff.args.base == nil || *diff.args.base != "HEAD~2" || !diff.args.json {
 		t.Errorf("diff = %+v", diff.args)
+	}
+	if !slices.Equal(diff.args.paths, []string{"-name", "docs/path with spaces.md"}) {
+		t.Errorf("diff paths = %q", diff.args.paths)
 	}
 
 	for _, entry := range []struct {
@@ -1692,12 +1720,33 @@ func TestUsageTextKeepsTheCoverageBesideTheTotals(t *testing.T) {
 	}
 	lines := usageLines(&page)
 	want := []string{
-		"totals from the 2 of 3 turns that reported a whole turn:",
+		"lower bound: totals from the 2 of 3 turns that reported a whole turn:",
 		"  input_tokens  1200  (2 turns)",
 		"not in the totals: 1 reported only their last request (turns)",
 	}
 	if len(lines) < 3 || !slices.Equal(lines[:3], want) {
 		t.Errorf("lines = %q", lines)
+	}
+
+	page.Coverage.FullTurnReports = 3
+	page.Coverage.LastRequestReports = 0
+	inputTokens, ok := page.Totals["input_tokens"]
+	if !ok {
+		t.Fatal("no input_tokens total")
+	}
+	inputTokens.ReportedTurns = 3
+	page.Totals["input_tokens"] = inputTokens
+	if got := usageLines(&page)[0]; got != "totals from the 3 of 3 turns that reported a whole turn:" {
+		t.Errorf("first line = %q", got)
+	}
+
+	page.Coverage.UnfinishedTurns = 1
+	lines = usageLines(&page)
+	if got := lines[0]; got != "lower bound: totals from the 3 of 3 turns that reported a whole turn (1 started turn without a completion report):" {
+		t.Errorf("first line = %q", got)
+	}
+	if got := lines[len(lines)-2]; got != "1 started turns without a completion report" {
+		t.Errorf("second-to-last line = %q", got)
 	}
 }
 

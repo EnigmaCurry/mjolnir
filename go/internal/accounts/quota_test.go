@@ -3,6 +3,7 @@
 package accounts
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -30,6 +31,42 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/store"
 	"github.com/BrokkAi/mjolnir/go/internal/targets"
 )
+
+// RefreshProfiles and Probe are the two QuotaManager methods
+// mj-accounts/src/quota.rs compiles only under cfg(test).
+
+// RefreshProfiles refreshes each profile independently so one slow harness
+// cannot delay the others. onReport runs per profile in completion order, so
+// fast harnesses report without waiting for the slowest one in the batch.
+// The batch is the whole configured set: profiles outside it are dropped.
+// The daemon's poller runs each check as its own task instead (#1595).
+func (m *QuotaManager) RefreshProfiles(ctx context.Context, requests []QuotaRefreshRequest, onReport func(QuotaRefreshOutcome)) {
+	batch := make(map[string]struct{}, len(requests))
+	for _, request := range requests {
+		batch[request.ProfileID] = struct{}{}
+	}
+	for profileID := range m.reports {
+		if _, kept := batch[profileID]; !kept {
+			delete(m.reports, profileID)
+		}
+	}
+	m.Probe(ctx, requests, onReport)
+	m.stopClientsOutsideBatch(ctx, batch)
+}
+
+// Probe probes exactly these profiles and leaves every other report alone.
+// A check that panics takes the test down, as Rust's `expect` on its task
+// does.
+func (m *QuotaManager) Probe(ctx context.Context, requests []QuotaRefreshRequest, onReport func(QuotaRefreshOutcome)) {
+	results := make(chan ProbeResult, len(requests))
+	for _, request := range requests {
+		check := m.StartProbe(request)
+		go func() { results <- check(ctx) }()
+	}
+	for range requests {
+		onReport(m.FinishProbe(<-results))
+	}
+}
 
 func quotaZaiProfile(t *testing.T, home, baseURL string) core.HarnessProfile {
 	t.Helper()
@@ -97,7 +134,7 @@ func TestAProviderWithoutAReadableKeyNeverReadsTheChatgptQuota(t *testing.T) {
 			t.Fatalf("%s: a ChatGPT report stored for this profile must not be reused", profile.id)
 		}
 		// A ChatGPT probe would start a Codex app-server here and fail.
-		outcome, _ := refreshProfileWithCacheRoot(t.Context(), request, nil, nil)
+		outcome, _ := refreshProfileWithCacheRoot(t.Context(), slog.Default(), request, nil, nil)
 		if !outcome.Report.IsUsagePriced() {
 			t.Fatalf("%s: %#v", profile.id, outcome.Report)
 		}
@@ -109,7 +146,7 @@ func TestAProviderWithoutAQuotaEndpointReportsUsagePricing(t *testing.T) {
 	home := t.TempDir()
 	profile := quotaZaiProfile(t, home, "https://example.invalid/v1")
 	request := QuotaRefreshRequestForProfile("other", &profile, home)
-	outcome, _ := refreshProfileWithCacheRoot(t.Context(), request, nil, nil)
+	outcome, _ := refreshProfileWithCacheRoot(t.Context(), slog.Default(), request, nil, nil)
 	if outcome.Report.Error != nil {
 		t.Fatalf("error = %q", *outcome.Report.Error)
 	}
@@ -143,7 +180,7 @@ func TestBedrockClaudeReportsUsagePricingWithoutAnOauthLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	request := QuotaRefreshRequestForProfile("aws-model", &profile, home)
-	outcome, codexClient := refreshProfileWithCacheRoot(t.Context(), request, nil, nil)
+	outcome, codexClient := refreshProfileWithCacheRoot(t.Context(), slog.Default(), request, nil, nil)
 
 	report := outcome.Report
 	if report.ProfileID != "aws-model" || report.Harness != core.HarnessKindClaude {
@@ -442,7 +479,7 @@ func idleMuseQuotaCarriesTheWeekAcrossContinuousProbes(t *testing.T) {
 		}
 	}
 	probe := func(profileID string) client.ProfileQuota {
-		outcome, _ := refreshProfileWithCacheRoot(t.Context(), request(profileID), nil, nil)
+		outcome, _ := refreshProfileWithCacheRoot(t.Context(), slog.Default(), request(profileID), nil, nil)
 		return outcome.Report
 	}
 	weekReset := int64(now) + 3*86_400
@@ -762,7 +799,7 @@ func TestExpiredClaudeCredentialsReportLoginExpired(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(directory, ".credentials.json"), credentials, 0o666); err != nil {
 		t.Fatal(err)
 	}
-	outcome, _ := refreshProfileWithCacheRoot(t.Context(), QuotaRefreshRequest{
+	outcome, _ := refreshProfileWithCacheRoot(t.Context(), slog.Default(), QuotaRefreshRequest{
 		ProfileID:   "claude2",
 		Harness:     core.HarnessKindClaude,
 		AuthScheme:  core.AuthSchemeNativeLogin{},
@@ -986,7 +1023,7 @@ func TestOnlyTheProcessWithTheDatabaseWriterKeepsQuotaResetTimes(t *testing.T) {
 	log := core.NewCapturedLog()
 	previous := slog.Default()
 	slog.SetDefault(slog.New(log))
-	outcome, _ := refreshProfileWithCacheRoot(t.Context(), request, nil, nil)
+	outcome, _ := refreshProfileWithCacheRoot(t.Context(), slog.Default(), request, nil, nil)
 	slog.SetDefault(previous)
 	if outcome.Report.Error != nil {
 		t.Fatalf("error = %q", *outcome.Report.Error)
@@ -1008,7 +1045,7 @@ func TestOnlyTheProcessWithTheDatabaseWriterKeepsQuotaResetTimes(t *testing.T) {
 	if cached, err := store.LoadQuotaCache(identity); err != nil || cached != nil {
 		t.Fatalf("cache before the daemon's refresh = %#v, %v", cached, err)
 	}
-	outcome, _ = refreshProfileWithCacheRoot(t.Context(), request, nil, nil)
+	outcome, _ = refreshProfileWithCacheRoot(t.Context(), slog.Default(), request, nil, nil)
 	if outcome.Report.Error != nil {
 		t.Fatalf("error = %q", *outcome.Report.Error)
 	}
@@ -1065,7 +1102,7 @@ func TestOpencodeReportsAPIForAProfileSignedInOnlyWithAStoredAPIKey(t *testing.T
 	if !request.OpencodeUsagePriced {
 		t.Fatal("a stored login that is itself a plain API key is still billed by usage")
 	}
-	outcome, _ := refreshProfileWithCacheRoot(t.Context(), request, nil, nil)
+	outcome, _ := refreshProfileWithCacheRoot(t.Context(), slog.Default(), request, nil, nil)
 	if outcome.Report.Extra == nil || *outcome.Report.Extra != APILabel {
 		t.Fatalf("extra = %v", outcome.Report.Extra)
 	}
@@ -1081,7 +1118,7 @@ func TestOpencodeStaysUnreportedWhenAStoredLoginIsOauth(t *testing.T) {
 	if request.OpencodeUsagePriced {
 		t.Fatal("an OAuth login leaves billing unknown even beside an environment key for another provider")
 	}
-	outcome, _ := refreshProfileWithCacheRoot(t.Context(), request, nil, nil)
+	outcome, _ := refreshProfileWithCacheRoot(t.Context(), slog.Default(), request, nil, nil)
 	if outcome.Report.Extra == nil || *outcome.Report.Extra != NotReportedLabel {
 		t.Fatalf("extra = %v", outcome.Report.Extra)
 	}

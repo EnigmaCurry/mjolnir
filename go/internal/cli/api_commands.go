@@ -712,10 +712,14 @@ func turnCostUSD(ticks uint64) string {
 // usageTreeLines is what `mj usage --parent` prints without `--json`.
 func usageTreeLines(tree *core.UsageTree) []string {
 	coverage := tree.Summary.Coverage
+	prefix := "totals"
+	if coverage.IsPartial() {
+		prefix = "lower bound: totals"
+	}
 	lines := []string{
 		fmt.Sprintf("usage tree %s: %d sessions", tree.ParentSessionID, len(tree.Sessions)),
-		fmt.Sprintf("totals from the %d of %d turns that reported a whole turn; %d started turns without a completion report",
-			coverage.FullTurnReports, coverage.RecordedTurns, coverage.UnfinishedTurns),
+		fmt.Sprintf("%s from the %d of %d turns that reported a whole turn; %d started turns without a completion report",
+			prefix, coverage.FullTurnReports, coverage.RecordedTurns, coverage.UnfinishedTurns),
 	}
 	lines = append(lines, modelUsageLines(tree.Summary.ByModel)...)
 	lines = append(lines,
@@ -754,7 +758,20 @@ func usageTreeLines(tree *core.UsageTree) []string {
 // partial count read as the whole session's.
 func usageLines(page *core.UsagePage) []string {
 	coverage := page.Coverage
-	lines := []string{fmt.Sprintf("totals from the %d of %d turns that reported a whole turn:", coverage.FullTurnReports, coverage.RecordedTurns)}
+	prefix := "totals"
+	if coverage.IsPartial() {
+		prefix = "lower bound: totals"
+	}
+	var unfinished string
+	switch coverage.UnfinishedTurns {
+	case 0:
+	case 1:
+		unfinished = " (1 started turn without a completion report)"
+	default:
+		unfinished = fmt.Sprintf(" (%d started turns without a completion report)", coverage.UnfinishedTurns)
+	}
+	lines := []string{fmt.Sprintf("%s from the %d of %d turns that reported a whole turn%s:",
+		prefix, coverage.FullTurnReports, coverage.RecordedTurns, unfinished)}
 	if len(page.Totals) == 0 {
 		lines = append(lines, "  no counters")
 	}
@@ -939,6 +956,10 @@ type diffArgs struct {
 	base *string
 	// json prints the response as JSON instead of text.
 	json bool
+	// paths: without paths, print a diffstat and list untracked files. With
+	// paths, print a unified diff of the selected tracked files relative to
+	// the checkout root. Use `mj fetch` to read untracked files.
+	paths []string
 }
 
 // bind declares the diff options on cmd.
@@ -947,6 +968,8 @@ func (args *diffArgs) bind(cmd *cobra.Command, run func() error) {
 	meta.option("session", sessionIDHelp, storeString(&args.session), required())
 	meta.option("base", "Compare against this Git commit or revision instead of the launch base", storeOptional(&args.base))
 	meta.flag(&args.json, "json", jsonHelp)
+	meta.positional("paths", "Without paths, print a diffstat and list untracked files. With paths, print a unified diff of the selected tracked files relative to the checkout root. Use `mj fetch` to read untracked files",
+		appendString(&args.paths), multiple(), withValueName("PATH"))
 	leaf(cmd, run)
 }
 
@@ -1763,16 +1786,19 @@ func inferNewSessionInputs(ctx context.Context, args *newArgs, requestedWorkspac
 		}
 		chosenWorkspace = &id
 	}
-	absoluteOrBundle := args.bundle != nil
-	if args.projectDirectory != nil {
-		absoluteOrBundle = filepath.IsAbs(*args.projectDirectory)
-	}
-	if chosenWorkspace != nil && args.target != nil && (args.profile != nil || args.model != nil) && absoluteOrBundle {
-		connected, err := apiClientConnect(ctx)
+	if chosenWorkspace != nil && args.target != nil && (args.profile != nil || args.model != nil) &&
+		(args.projectDirectory != nil || args.bundle != nil) {
+		connector, err := client.DaemonConnectorShared(ctx)
 		if err != nil {
 			return nil, "", nil, nil, nil, err
 		}
-		return connected, *chosenWorkspace, args.target, args.projectDirectory, nil, nil
+		if args.projectDirectory == nil || newSessionProjectPathIsAbsolute(*args.projectDirectory, connector.IsSSH()) {
+			connected, err := apiClientConnect(ctx)
+			if err != nil {
+				return nil, "", nil, nil, nil, err
+			}
+			return connected, *chosenWorkspace, args.target, args.projectDirectory, nil, nil
+		}
 	}
 	var listed []core.WorkspaceRecord
 	listedOK := false
@@ -1944,6 +1970,16 @@ func inferNewSessionInputs(ctx context.Context, args *newArgs, requestedWorkspac
 		return nil, "", nil, nil, nil, errors.New("no workspace was selected")
 	}
 	return connected, *chosenWorkspace, pinnedTarget, chosenDirectory, launch, nil
+}
+
+// newSessionProjectPathIsAbsolute judges a project path as the daemon will:
+// with target POSIX semantics for an SSH daemon, with this machine's
+// otherwise.
+func newSessionProjectPathIsAbsolute(path string, daemonIsSSH bool) bool {
+	if daemonIsSSH {
+		return core.IsAbsolute(path)
+	}
+	return filepath.IsAbs(path)
 }
 
 // writeStartNotice writes a start notice the daemon sent, with terminal
@@ -2480,7 +2516,7 @@ func diff(ctx context.Context, args diffArgs) error {
 	}
 	// The metadata form is always requested: the plain form prints only the
 	// patch, but the divergence warning comes from the same answer.
-	body, err := api.diff(ctx, args.session, args.base, true)
+	body, err := api.diff(ctx, args.session, args.base, args.paths, true)
 	if err != nil {
 		return err
 	}
@@ -3534,11 +3570,6 @@ func apiToken(ctx context.Context) error {
 		return err
 	}
 	defer daemon.Close()
-	// The daemon sets the credential before it publishes viewer readiness;
-	// a daemon this command just started may not have reached that point.
-	if _, err := WaitForWebAccess(ctx, daemon); err != nil {
-		return err
-	}
 	credential, err := daemon.APICredential(ctx)
 	if err != nil {
 		return err

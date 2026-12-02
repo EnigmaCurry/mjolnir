@@ -68,24 +68,25 @@ func RemoveRevokedMoveGrantedKeys(sessionID string, revoked []core.GrantedMoveKe
 			return struct{}{}, err
 		}
 		defer tx.Rollback()
-		current, err := loadMoveOperationWith(tx, sessionID)
+		current, err := loadMoveGrantedKeysWith(tx, sessionID)
 		if err != nil || current == nil {
 			return struct{}{}, err
 		}
-		before := len(current.GrantedKeys)
-		current.GrantedKeys = slices.DeleteFunc(slices.Clone(current.GrantedKeys), func(key core.GrantedMoveKey) bool {
+		before := len(current.Keys)
+		current.Keys = slices.DeleteFunc(slices.Clone(current.Keys), func(key core.GrantedMoveKey) bool {
 			return slices.ContainsFunc(revoked, func(candidate core.GrantedMoveKey) bool {
 				return reflect.DeepEqual(candidate, key)
 			})
 		})
-		if len(current.GrantedKeys) != before {
-			current.UpdatedAt = updatedAt
-			encoded, err := databaseMarshalJSON(current)
+		if len(current.Keys) != before {
+			encoded, err := databaseMarshalJSON(current.Keys)
 			if err != nil {
 				return struct{}{}, err
 			}
-			if _, err := tx.Exec("UPDATE session_moves SET operation_json=?2 WHERE session_id=?1 AND operation_id=?3",
-				sessionID, string(encoded), current.OperationID); err != nil {
+			if _, err := tx.Exec(`UPDATE session_moves
+                 SET operation_json=json_set(operation_json, '$.granted_keys', json(?2), '$.updated_at', ?3)
+                 WHERE session_id=?1 AND operation_id=?4`,
+				sessionID, string(encoded), updatedAt, current.OperationID); err != nil {
 				return struct{}{}, err
 			}
 		}
@@ -267,6 +268,45 @@ func LoadMoveOperation(sessionID string) (*core.MoveOperation, error) {
 	}
 	defer connection.Close()
 	return loadMoveOperationWith(connection, sessionID)
+}
+
+// MoveGrantedKeys is a Move's operation id and the credentials it granted
+// (Rust returns these as an (operation id, keys) pair).
+type MoveGrantedKeys struct {
+	OperationID string
+	Keys        []core.GrantedMoveKey
+}
+
+// LoadMoveGrantedKeys reads credential ownership even when a Move's recovery
+// snapshot names an unsupported harness. Legacy rows without grants have no
+// credentials here. Nil when the session has no Move.
+func LoadMoveGrantedKeys(sessionID string) (*MoveGrantedKeys, error) {
+	connection, err := openReader(DatabasePath())
+	if err != nil {
+		return nil, err
+	}
+	defer connection.Close()
+	return loadMoveGrantedKeysWith(connection, sessionID)
+}
+
+func loadMoveGrantedKeysWith(connection Queryer, sessionID string) (*MoveGrantedKeys, error) {
+	var operationID string
+	var grants *string
+	err := connection.QueryRow(`SELECT operation_id, json_extract(operation_json, '$.granted_keys')
+             FROM session_moves WHERE session_id=?1`, sessionID).Scan(&operationID, &grants)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	keys := []core.GrantedMoveKey{}
+	if grants != nil {
+		if err := json.Unmarshal([]byte(*grants), &keys); err != nil {
+			return nil, err
+		}
+	}
+	return &MoveGrantedKeys{OperationID: operationID, Keys: keys}, nil
 }
 
 // HasActiveInPlaceMove reports whether a durable in-place Move currently owns
@@ -540,7 +580,22 @@ func CommitMoveDestinationOwns(operation *core.MoveOperation, destinationSession
 		if err := saveMoveOperationWith(tx, operation); err != nil {
 			return struct{}{}, err
 		}
-		return struct{}{}, tx.Commit()
+		var purged []string
+		if !operation.InPlace {
+			var destinationEnvironment string
+			if err := tx.QueryRow("SELECT environment_id FROM environment_bindings WHERE session_id=?1",
+				destinationSession.ID).Scan(&destinationEnvironment); err != nil {
+				return struct{}{}, err
+			}
+			if purged, err = purgeBorrowedDescendantsInTx(tx, destinationSession.ID, &destinationEnvironment); err != nil {
+				return struct{}{}, err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return struct{}{}, err
+		}
+		unlinkDeletedSessions(DatabasePath(), purged)
+		return struct{}{}, nil
 	})
 	return err
 }

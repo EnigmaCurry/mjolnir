@@ -5,6 +5,7 @@ package store
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -629,11 +630,16 @@ func TestRecentPlacementsRebuildIdenticallyFromSqlite(t *testing.T) {
 	_, err = connection.Exec(`INSERT INTO subagent_accounting(child_session_id, parent_session_id, task_name, category)
              VALUES ('new-child', 'new-primary', 'worker', 'subtle')`)
 	usageMust(t, err)
+	_, err = connection.Exec(`INSERT INTO session_turn_selections(session_id, command_id, model, effort)
+             VALUES ('new-child', 'first', 'gpt-6.2-sol', 'high'),
+                    ('new-child', 'second', 'gpt-6.2-astra', NULL)`)
+	usageMust(t, err)
 	usageMust(t, connection.Close())
 
+	astra := "gpt-6.2-astra"
 	expected := []RecentPlacementRow{
 		{SessionID: "new-primary", ProfileID: "codex1", Category: "primary", CreatedAtEpochSeconds: base + 10},
-		{SessionID: "new-child", ProfileID: "codex1", Category: "subtle", CreatedAtEpochSeconds: base + 20},
+		{SessionID: "new-child", ProfileID: "codex1", Category: "subtle", Model: &astra, CreatedAtEpochSeconds: base + 20},
 	}
 	rebuilt, err := LoadRecentPlacementsSinceFrom(path, base)
 	usageMust(t, err)
@@ -649,5 +655,187 @@ func TestRecentPlacementsRebuildIdenticallyFromSqlite(t *testing.T) {
 	usageMust(t, err)
 	if !reflect.DeepEqual(rebuilt, expected) {
 		t.Fatalf("placements after deleting the child = %+v", rebuilt)
+	}
+}
+
+func TestCellCostObservationsPrefersProviderCostCapsPerCellAndHandlesEfforts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cells.sqlite3")
+	connection, err := open(path)
+	usageMust(t, err)
+	var workspace string
+	usageMust(t, connection.QueryRow("SELECT workspace_id FROM workspaces LIMIT 1").Scan(&workspace))
+	const sol = "gpt-6.2-sol"
+	const opus = "claude-opus-5-5"
+	const haiku = "claude-haiku-5-5"
+	type followup struct{ model, effort string }
+	high := "high"
+	cases := []struct {
+		id, state, category string
+		effort              *string
+		followup            *followup
+		dollars             uint64
+		partial             bool
+	}{
+		{"claude-breakdown", "stopped", "subtle", nil, nil, 0, false},
+		{"minority", "lost", "reviewer", nil, nil, 0, false},
+		{"destroyed", "stopped", "reviewer", nil, nil, 4, false},
+		{"older", "stopped", "subtle", &high, nil, 9, false},
+		{"partial", "error", "subtle", &high, nil, 9, true},
+		{"latest", "stopped", " Subtle ", nil, &followup{"openai/gpt-6.2-sol", " High "}, 2, false},
+		{"mixed-effort", "stopped", "subtle", &high, &followup{sol, "xhigh"}, 9, false},
+		{"mixed-model", "stopped", "subtle", &high, &followup{"gpt-6.2-astra", "high"}, 9, false},
+		{"last-request", "stopped", "subtle", &high, nil, 9, false},
+		{"missing-usage", "stopped", "subtle", &high, nil, 9, false},
+		{"invalid-outcome", "stopped", "subtle", &high, nil, 9, false},
+		{"running", "running", "subtle", &high, nil, 9, false},
+	}
+	for i, c := range cases {
+		ts := fmt.Sprintf("2026-11-23T00:00:%02dZ", i)
+		_, err := connection.Exec(`INSERT INTO session_contexts(session_id, bundle_id, workspace_id, created_at, profile_id)
+                 VALUES (?1, 'b1', ?2, ?3, 'codex')`, c.id, workspace, ts)
+		usageMust(t, err)
+		_, err = connection.Exec(`INSERT INTO sessions(session_id, title, harness_kind, last_profile, target_template_id, state, updated_at)
+                 VALUES (?1, 't', 'codex', 'codex', 'local', ?2, ?3)`, c.id, c.state, ts)
+		usageMust(t, err)
+		model := sol
+		if c.id == "claude-breakdown" {
+			model = opus
+		}
+		_, err = connection.Exec(`INSERT INTO session_turn_selections(session_id, command_id, model, effort, category)
+                 VALUES (?1, 'turn', ?2, ?3, ?4)`, c.id, model, c.effort, c.category)
+		usageMust(t, err)
+		if c.followup != nil {
+			_, err = connection.Exec(`INSERT INTO session_turn_selections(session_id, command_id, model, effort)
+                     VALUES (?1, 'last', ?2, ?3)`, c.id, c.followup.model, c.followup.effort)
+			usageMust(t, err)
+		}
+		usage := map[string]any{
+			"scope": "turn", "total_tokens": 500_000, "input_tokens": 500_000,
+			"output_tokens": 0,
+		}
+		if c.id == "claude-breakdown" {
+			modelUsage := map[string]any{
+				"scope": "turn", "total_tokens": 250_000, "input_tokens": 250_000,
+				"output_tokens": 0,
+			}
+			usage["provider_details"] = map[string]any{
+				"model_usage": map[string]any{opus: modelUsage, haiku: modelUsage},
+			}
+		} else {
+			cost := core.ProviderTurnCostFromUsdTicks(c.dollars*core.UsdTicksPerDollar, c.partial)
+			usage["provider_details"] = map[string]any{"cost": cost}
+		}
+		body := map[string]any{
+			"command_id":        "turn",
+			"completed_ordinal": 1,
+			"completed_at_ms":   600_000,
+			"outcome":           map[string]any{"kind": "completed", "stop_reason": "EndTurn"},
+			"usage":             usage,
+		}
+		text, err := json.Marshal(body)
+		usageMust(t, err)
+		_, err = connection.Exec(`INSERT INTO session_turn_usage(session_id, command_id, completed_ordinal, turn_start_position, body)
+                 VALUES (?1, 'turn', 1, 0, ?2)`, c.id, string(text))
+		usageMust(t, err)
+
+		var secondBody *string
+		switch c.id {
+		case "partial", "last-request", "missing-usage":
+			body["command_id"] = "last"
+			body["completed_ordinal"] = 2
+			if c.id == "last-request" {
+				usage["scope"] = "last_request"
+			} else {
+				body["usage"] = nil
+				if c.id == "partial" {
+					body["outcome"] = map[string]any{"kind": "failed", "reason": "quota_limit"}
+				}
+			}
+			text, err := json.Marshal(body)
+			usageMust(t, err)
+			second := string(text)
+			secondBody = &second
+		case "invalid-outcome":
+			second := "{}"
+			secondBody = &second
+		}
+		if secondBody != nil {
+			_, err = connection.Exec(`INSERT INTO session_turn_usage(session_id, command_id, completed_ordinal, turn_start_position, body)
+                     VALUES (?1, 'last', 2, 0, ?2)`, c.id, *secondBody)
+			usageMust(t, err)
+		}
+	}
+	usageMust(t, connection.Close())
+	usageMust(t, deleteSessionFrom(path, "destroyed"))
+
+	observed, err := LoadCellCostObservationsFrom(path, 2)
+	usageMust(t, err)
+	expected := map[CellCostKey]CellCostObservation{
+		// 250k input tokens each at $4.00/M and $0.10/M.
+		NewCellCostKey("subtle", opus, nil):  {TotalAPIUsd: 1.025, SampleCount: 1},
+		NewCellCostKey("subtle", sol, &high): {TotalAPIUsd: 3.0, SampleCount: 2},
+		NewCellCostKey("reviewer", sol, nil): {TotalAPIUsd: 4.0, SampleCount: 2},
+	}
+	if !reflect.DeepEqual(observed, expected) {
+		t.Fatalf("observations = %+v", observed)
+	}
+	placements, err := LoadRecentPlacementsSinceFrom(path, 0)
+	usageMust(t, err)
+	var latest *RecentPlacementRow
+	for i := range placements {
+		if placements[i].SessionID == "latest" {
+			latest = &placements[i]
+			break
+		}
+	}
+	if latest == nil {
+		t.Fatal("no placement for latest")
+	}
+	if latest.Model == nil || *latest.Model != "openai/gpt-6.2-sol" {
+		t.Fatalf("latest model = %v", latest.Model)
+	}
+	if latest.Effort == nil || *latest.Effort != " High " {
+		t.Fatalf("latest effort = %v", latest.Effort)
+	}
+}
+
+// Hard-won: master 1ab4934ad: category_burn_observations divided 1e10 USD ticks by 1e9, inflating local mean_api_usd 10x.
+func TestCategoryBurnObservationsScalesUsdTicksByTenBillion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.sqlite3")
+	connection, err := open(path)
+	usageMust(t, err)
+	var workspace string
+	usageMust(t, connection.QueryRow("SELECT workspace_id FROM workspaces LIMIT 1").Scan(&workspace))
+	_, err = connection.Exec(`INSERT INTO session_contexts(session_id, bundle_id, workspace_id, created_at, profile_id)
+             VALUES ('s1', 'b1', ?1, '2026-11-23T00:00:00Z', 'codex3')`, workspace)
+	usageMust(t, err)
+	_, err = connection.Exec(`INSERT INTO sessions(session_id, title, harness_kind, last_profile, target_template_id, state, updated_at)
+             VALUES ('s1', 't', 'codex', 'codex3', 'local', 'stopped', '2026-11-23T00:10:00Z')`)
+	usageMust(t, err)
+	_, err = connection.Exec(`INSERT INTO session_turn_selections(session_id, command_id, model, effort, profile, category)
+             VALUES ('s1', 'cmd-1', 'gpt-6.2-sol', 'medium', 'codex3', 'subtle')`)
+	usageMust(t, err)
+	// gpt-6.2-sol input rate is $2 / 1M tokens -> 500,000 input tokens = $1.00 (10^10 ticks).
+	body, err := json.Marshal(map[string]any{
+		"command_id":        "cmd-1",
+		"completed_ordinal": 1,
+		"completed_at_ms":   600_000,
+		"outcome":           map[string]any{"kind": "completed", "stop_reason": "EndTurn"},
+		"usage":             map[string]any{"scope": "turn", "total_tokens": 500_000, "input_tokens": 500_000, "output_tokens": 0},
+	})
+	usageMust(t, err)
+	_, err = connection.Exec(`INSERT INTO session_turn_usage(session_id, command_id, completed_ordinal, turn_start_position, body)
+             VALUES ('s1', 'cmd-1', 1, 0, ?1)`, string(body))
+	usageMust(t, err)
+	usageMust(t, connection.Close())
+
+	observed, err := LoadCategoryBurnObservationsFrom(path, 1, 100)
+	usageMust(t, err)
+	subtle, ok := observed["subtle"]
+	if !ok {
+		t.Fatal("subtle observation")
+	}
+	if math.Abs(subtle.MeanAPIUsd-1.0) >= 1e-6 {
+		t.Fatalf("expected $1.00 for 10^10 USD ticks, got %v", subtle.MeanAPIUsd)
 	}
 }

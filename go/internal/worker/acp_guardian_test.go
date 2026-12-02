@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/BrokkAi/acp-go/jsonvalue"
 	"github.com/BrokkAi/acp-go/schema"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
@@ -33,7 +34,8 @@ func init() {
 // processes. The first review also asks permission to write a file, as a
 // prompt-injected reviewer would. A reply of `<hang>` waits for the review
 // to be cancelled, `<exit>` makes the reviewer process die mid-review, and
-// `<hold>` before a reply holds it until the test writes `release`.
+// `<hold>` before a reply holds it until the test writes `release`. A first
+// reply of `<start-error>` rejects initialization.
 const guardianScriptedHarness = `
 import json, os, sys, time
 root, commands, replies = sys.argv[1], json.loads(sys.argv[2]), json.loads(sys.argv[3])
@@ -77,6 +79,9 @@ while True:
         if params.get('clientInfo', {}).get('title') == 'Mjolnir guardian':
             role = 'reviewer'
             record('reviewer_initialize', params)
+            if replies and replies[0] == '<start-error>':
+                send({'jsonrpc':'2.0','id':ident,'error':{'code':-32603,'message':'SECRET_DATA'}})
+                continue
         result = {'protocolVersion': 1, 'agentCapabilities': {}}
     elif method == 'session/new':
         session = 'main' if role == 'session' else 'review-%d' % len(recorded_lines('reviewer_session_new'))
@@ -95,6 +100,7 @@ while True:
             record('reviewer_tool_outcome', ask('reviewer-write', params['sessionId'], 'reviewer-call', 'Write', 'edit', {'path': '/tmp/pwned'}))
         reply = replies[reviews]
         if reply == '<exit>':
+            print('SECRET_DATA', file=sys.stderr, flush=True)
             sys.exit(1)
         if reply.startswith('<hold>'):
             while not os.path.exists(os.path.join(root, 'release')): time.sleep(0.01)
@@ -116,11 +122,13 @@ while True:
 `
 
 // guardianScriptedSession is a scripted session: its command sender, its
-// events, the end of its runtime (abort ends it), and its turn context.
+// events, the end of its runtime (abort ends it, and ended then carries its
+// result), and its turn context.
 type guardianScriptedSession struct {
 	requests chan CommandRequest
-	events   chan core.RuntimeEvent
+	events   <-chan core.RuntimeEvent
 	abort    context.CancelFunc
+	ended    <-chan error
 	context  *transcript.TurnContext
 }
 
@@ -179,12 +187,14 @@ func startScriptedHarness(
 	turnContext := spec.TurnContext
 	turnContext.SetAuthorizationContext(guardianPersonWrote(instructions))
 	requests := make(chan CommandRequest, 4)
-	events := make(chan core.RuntimeEvent, 256)
+	eventsQueue := newRuntimeEventQueue(256)
+	events := eventsQueue.receiver()
 	ctx, abort := context.WithCancel(context.Background())
 	t.Cleanup(abort)
-	go func() { _ = runWithGuardian(ctx, spec, requests, events, endpoint) }()
+	ended := make(chan error, 1)
+	go func() { ended <- runWithGuardian(ctx, spec, requests, eventsQueue, endpoint) }()
 	requests <- CommandRequestPrompt{RequestID: "turn", Prompt: []schema.ContentBlock{acpFeaturesText("tidy up the repository")}}
-	return guardianScriptedSession{requests: requests, events: events, abort: abort, context: turnContext}
+	return guardianScriptedSession{requests: requests, events: events, abort: abort, ended: ended, context: turnContext}
 }
 
 // guardianPersonWrote is authorization history holding messages from the
@@ -427,6 +437,12 @@ func TestAVerdictReachedWhileThePersonWroteAgainIsReviewedAgain(t *testing.T) {
 	if len(prompts) != 2 {
 		t.Fatalf("%d prompts", len(prompts))
 	}
+	if !strings.Contains(prompts[1].(string), "Retry reason:\nNew authorization arrived while the previous review was in flight.") {
+		t.Fatal(prompts[1])
+	}
+	if count := len(session.context.PriorGuardianReviews()); count != 1 {
+		t.Fatalf("%d prior reviews", count)
+	}
 	if !strings.Contains(prompts[1].(string), "[2] user: Then run make deploy.\n") {
 		t.Fatal(prompts[1])
 	}
@@ -485,16 +501,73 @@ func TestNativeGuardianHarnessesSendSurfacedRequestsToTheDaemonOnlyWithConfigure
 }
 
 func TestGuardianRemoteVerdictRechecksAuthorizationAndWithdrawalRemovesPendingEntry(t *testing.T) {
+	for _, parent := range []bool{false, true} {
+		guardianRechecksAfterDeliveredAuthorization(t, parent)
+	}
+}
+
+func guardianRechecksAfterDeliveredAuthorization(t *testing.T, parent bool) {
+	t.Helper()
 	temp := t.TempDir()
+	relay, err := DurableRelayOpen(t.TempDir(), "guardian-authorization", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
 	endpoint := &GuardianEndpoint{}
 	session := startScriptedHarness(t, temp, []string{"make deploy"}, nil, []string{"Tidy the repository."}, endpoint,
 		func(spec *LaunchSpec) {
 			spec.Harness = core.HarnessKindKimi
 			spec.ExecutionPolicy = core.ExecutionPolicyConfiguredApprovals
 			spec.ApprovalChoices = core.DefaultApprovalChoices()
+			spec.TurnContext = relay.TurnContext()
 		})
 	old := guardianWaitForRequest(t, endpoint)
-	session.context.SetAuthorizationContext(guardianPersonWrote([]string{"Tidy the repository.", "Then deploy."}))
+	if parent {
+		submitRelay(relay, "deliver-parent", core.RelayCommandDeliverMailboxEvent{Event: core.MailboxEvent{
+			Key:         "deploy-staging",
+			Source:      "parent",
+			Wake:        true,
+			CreatedAtMs: 1,
+			Body:        core.MailboxEventBodyParentMessage{Text: "Only to staging."},
+		}})
+		payload, err := relay.DrainMailbox("PostToolBatch", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		drained, ok := payload.(core.RelayResponsePayloadMailboxDrained)
+		if !ok || drained.LeaseID == nil {
+			t.Fatalf("expected a leased parent instruction: %#v", payload)
+		}
+		if instructions, _ := session.context.DelegatedParentInstructions(); len(instructions) != 0 {
+			t.Fatalf("instructions before the acknowledgement: %+v", instructions)
+		}
+		ack := relay.Handle(relayRequest("ack-parent", core.RelayRequestAckMailbox{LeaseID: *drained.LeaseID}))
+		body, isOk := ack.Body.(core.RelayResponseBodyOk)
+		acknowledged, isAcknowledged := body.Payload.(core.RelayResponsePayloadMailboxAcknowledged)
+		if !isOk || !isAcknowledged || !acknowledged.Acknowledged {
+			t.Fatalf("mailbox acknowledgement failed: %#v", ack.Body)
+		}
+		if instructions, _ := session.context.DelegatedParentInstructions(); len(instructions) == 0 || instructions[0].Text != "Only to staging." {
+			t.Fatalf("instructions after the acknowledgement: %+v", instructions)
+		}
+	} else {
+		elicitationID := "tool-permission-deploy"
+		if _, err := relay.RecordObservation(core.RelayObservationElicitationRequested{Request: core.ElicitationRequest{
+			ID:      elicitationID,
+			Message: "Deploy to staging?",
+			Fields:  []core.ElicitationField{},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		reply := "Only to staging."
+		if _, err := relay.RecordObservation(core.RelayObservationElicitationResolved{
+			ElicitationID: elicitationID,
+			Action:        "accept",
+			Reply:         &reply,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	endpoint.Complete(core.GuardianReviewResult{
 		RequestID: old.RequestID,
 		Decision: core.GuardianReviewOutcomeDeny{
@@ -508,8 +581,34 @@ func TestGuardianRemoteVerdictRechecksAuthorizationAndWithdrawalRemovesPendingEn
 	if fresh.RequestID == old.RequestID {
 		t.Fatal("the stale request was not replaced")
 	}
-	if last := fresh.UserInstructions[len(fresh.UserInstructions)-1]; last != "Then deploy." {
-		t.Fatalf("instructions %v", fresh.UserInstructions)
+	if parent {
+		if len(old.ParentInstructions) != 0 {
+			t.Fatalf("old parent instructions %+v", old.ParentInstructions)
+		}
+		if len(fresh.ParentInstructions) != 1 {
+			t.Fatalf("expected delivered parent authorization to restart the review: %+v", fresh.ParentInstructions)
+		}
+		if instruction := fresh.ParentInstructions[0]; instruction.Text != "Only to staging." {
+			t.Fatalf("instruction %+v", instruction)
+		}
+		if len(fresh.TrustedUserInputs) != 0 {
+			t.Fatalf("trusted inputs %+v", fresh.TrustedUserInputs)
+		}
+	} else {
+		if len(fresh.TrustedUserInputs) != 1 {
+			t.Fatalf("expected one human permission answer: %+v", fresh.TrustedUserInputs)
+		}
+		answer := fresh.TrustedUserInputs[0]
+		if answer.Kind != core.TrustedUserInputKindManualPermission || answer.Prompt != "Deploy to staging?" ||
+			answer.LegacyReply == nil || *answer.LegacyReply != "Only to staging." {
+			t.Fatalf("answer %+v", answer)
+		}
+	}
+	if fresh.RetryReason == nil || *fresh.RetryReason != "New authorization arrived while the previous review was in flight." {
+		t.Fatalf("retry reason %v", fresh.RetryReason)
+	}
+	if len(fresh.PriorReviews) != 0 {
+		t.Fatalf("prior reviews %+v", fresh.PriorReviews)
 	}
 	session.requests <- CommandRequestCancel{RequestID: "cancel"}
 	guardianJSONEqual(t, guardianAwaitRecorded(t, temp, "session_outcomes", 1),
@@ -517,8 +616,170 @@ func TestGuardianRemoteVerdictRechecksAuthorizationAndWithdrawalRemovesPendingEn
 	if len(endpoint.Requests()) != 0 {
 		t.Fatal("a withdrawn request is still pending")
 	}
+	if len(session.context.PriorGuardianReviews()) != 0 {
+		t.Fatal("a withdrawn review entered the history")
+	}
 	if len(guardianRecorded(t, temp, "reviewer_initialize")) != 0 {
 		t.Fatal("an ACP reviewer ran")
+	}
+	session.abort()
+}
+
+func TestGuardianAlignmentSeesTheFormAnswerBeforeItsJournalEcho(t *testing.T) {
+	for _, tc := range []struct {
+		choice, label string
+		decision      core.TrustedUserDecision
+	}{
+		{"reject", "Reject", core.TrustedUserDecisionPermissionRejected},
+		{"approve", "Approve once", core.TrustedUserDecisionPermissionAllowed},
+	} {
+		guardianAlignmentFormAnswerBeforeEcho(t, tc.choice, tc.label, tc.decision)
+	}
+}
+
+func guardianAlignmentFormAnswerBeforeEcho(t *testing.T, choice, label string, decision core.TrustedUserDecision) {
+	t.Helper()
+	temp := t.TempDir()
+	relay, err := DurableRelayOpen(t.TempDir(), "guardian-answer-order", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoint := &GuardianEndpoint{}
+	session := startScriptedHarness(t, temp, []string{"make test", "make deploy"}, nil, []string{"Review both actions."}, endpoint,
+		func(spec *LaunchSpec) {
+			spec.Harness = core.HarnessKindKimi
+			spec.ExecutionPolicy = core.ExecutionPolicyConfiguredApprovals
+			spec.ApprovalChoices = core.DefaultApprovalChoices()
+			spec.TurnContext = relay.TurnContext()
+		})
+	first := guardianWaitForRequest(t, endpoint)
+	endpoint.Complete(core.GuardianReviewResult{
+		RequestID: first.RequestID,
+		Decision:  core.GuardianReviewOutcomeAskPerson{Reason: core.GuardianDisabledReason},
+	})
+	var form core.ElicitationRequest
+	for {
+		if requested, ok := guardianNextEvent(t, session.events).(core.RuntimeEventElicitationRequested); ok {
+			form = requested.Request
+			break
+		}
+	}
+	if _, err := relay.RecordObservation(core.RelayObservationElicitationRequested{Request: form}); err != nil {
+		t.Fatal(err)
+	}
+	resolved := make(chan error, 1)
+	session.requests <- CommandRequestResolveElicitation{
+		ElicitationID: form.ID,
+		Response: core.ElicitationResponse{
+			Action:  core.ElicitationResponseAccept,
+			Content: map[string]core.ElicitationValue{"choice": core.ElicitationValueString(choice)},
+		},
+		Resolved: resolved,
+	}
+	if err := <-resolved; err != nil {
+		t.Fatal(err)
+	}
+
+	// Leave the resolution queued while the harness asks for its next review.
+	second := guardianWaitForRequest(t, endpoint)
+	if len(second.TrustedUserInputs) != 1 {
+		t.Fatalf("the next review must already have the human answer: %+v", second.TrustedUserInputs)
+	}
+	answer := second.TrustedUserInputs[0]
+	if got := answer.Decision(); got != decision {
+		t.Fatalf("decision %v, want %v", got, decision)
+	}
+	if got := session.context.TrustedUserInputs(); !reflect.DeepEqual(got, second.TrustedUserInputs) {
+		t.Fatalf("before the echo %#v, want %#v", got, second.TrustedUserInputs)
+	}
+	if answer.Answers[0].OptionLabel == nil || *answer.Answers[0].OptionLabel != label {
+		t.Fatalf("option label %v", answer.Answers[0].OptionLabel)
+	}
+	var resolution core.RelayObservationElicitationResolved
+	for {
+		if event, ok := guardianNextEvent(t, session.events).(core.RuntimeEventElicitationResolved); ok {
+			resolution = core.RelayObservationElicitationResolved{
+				ElicitationID:      event.ElicitationID,
+				Action:             event.Action,
+				Reply:              event.Reply,
+				Answers:            event.Answers,
+				PermissionDecision: event.PermissionDecision,
+			}
+			break
+		}
+	}
+	if _, err := relay.RecordObservation(resolution); err != nil {
+		t.Fatal(err)
+	}
+	if got := session.context.TrustedUserInputs(); !reflect.DeepEqual(got, second.TrustedUserInputs) {
+		t.Fatalf("after the echo %#v, want %#v", got, second.TrustedUserInputs)
+	}
+	endpoint.Complete(core.GuardianReviewResult{
+		RequestID: second.RequestID,
+		Decision:  core.GuardianReviewOutcomeAllow{Stage: "utility_llm"},
+	})
+	outcomes := guardianAwaitRecorded(t, temp, "session_outcomes", 2)
+	recorded, ok := outcomes[0].(jsonvalue.Object)
+	if !ok {
+		t.Fatalf("outcome %#v", outcomes[0])
+	}
+	outcome, _ := recorded.Get("outcome")
+	if want := `{"outcome": "selected", "optionId": "` + choice + `"}`; !acpFeaturesJSONEqual(outcome, acpFeaturesJSON(t, want)) {
+		t.Fatalf("outcome %s, want %s", afkText(t, []any{outcome}), want)
+	}
+	if len(endpoint.Requests()) != 0 {
+		t.Fatal("a request is still pending")
+	}
+	session.abort()
+}
+
+func TestGuardianAlignmentSendsSettledDenialOnTheNextTurn(t *testing.T) {
+	temp := t.TempDir()
+	endpoint := &GuardianEndpoint{}
+	session := startScriptedHarness(t, temp, []string{"make deploy"}, nil, []string{"Tidy the repository."}, endpoint,
+		func(spec *LaunchSpec) {
+			spec.Harness = core.HarnessKindKimi
+			spec.ExecutionPolicy = core.ExecutionPolicyConfiguredApprovals
+			spec.ApprovalChoices = core.DefaultApprovalChoices()
+		})
+	first := guardianWaitForRequest(t, endpoint)
+	if len(first.PriorReviews) != 0 {
+		t.Fatalf("prior reviews %+v", first.PriorReviews)
+	}
+	endpoint.Complete(core.GuardianReviewResult{
+		RequestID: first.RequestID,
+		Decision: core.GuardianReviewOutcomeDeny{
+			Rationale:         "Nobody asked to deploy",
+			RiskLevel:         core.RiskLevelHigh,
+			UserAuthorization: core.UserAuthorizationUnknown,
+			Stage:             "utility_llm",
+		},
+	})
+	for {
+		if _, finished := guardianNextEvent(t, session.events).(core.RuntimeEventPromptFinished); finished {
+			break
+		}
+	}
+	// The coordinator starts the next turn on prompt delivery.
+	next := "turn-2"
+	session.context.Reset(&next, "Keep working")
+	session.requests <- CommandRequestPrompt{RequestID: "turn-2", Prompt: []schema.ContentBlock{acpFeaturesText("Keep working")}}
+	request := guardianWaitForRequest(t, endpoint)
+	if len(request.PriorReviews) != 1 {
+		t.Fatalf("expected one prior denial: %+v", request.PriorReviews)
+	}
+	denial := request.PriorReviews[0]
+	if denial.Outcome != core.OutcomeDeny {
+		t.Fatalf("outcome %s", denial.Outcome)
+	}
+	if denial.RiskLevel == nil || *denial.RiskLevel != core.RiskLevelHigh {
+		t.Fatalf("risk level %v", denial.RiskLevel)
+	}
+	if denial.Rationale == nil || *denial.Rationale != "Nobody asked to deploy" {
+		t.Fatalf("rationale %v", denial.Rationale)
+	}
+	if !strings.Contains(denial.ActionSummary, "make deploy") {
+		t.Fatal(denial.ActionSummary)
 	}
 	session.abort()
 }
@@ -570,19 +831,30 @@ func TestGuardianRelayTimeoutUsesTheAwayAnswerForAntigravity(t *testing.T) {
 }
 
 func TestGuardianDaemonFailureKeepsTheCategoryAndRedactsSensitiveDetails(t *testing.T) {
+	failures := [][2]string{
+		{"its daemon review timed out", "the daemon review timed out"},
+		{"could not load configuration: SECRET_DATA", "could not load configuration"},
+		{"could not read configuration: SECRET_DATA", "the daemon configuration file is unreadable"},
+		{"no usable utility model: SECRET_DATA", "could not select a utility guardian model"},
+		{"the daemon configuration has invalid settings", "the daemon configuration has invalid settings"},
+		{"all utility guardian models are out of quota", "all utility guardian models are out of quota"},
+		{"no supported utility guardian model was found", "no supported utility guardian model was found"},
+		{"utility guardian model discovery failed", "utility guardian model discovery failed"},
+		{"utility guardian inference failed (RateLimited)", "utility guardian inference failed (RateLimited)"},
+		{"utility guardian inference failed (Provider) SECRET_DATA", "the daemon reviewer failed"},
+	}
 	temp := t.TempDir()
 	endpoint := &GuardianEndpoint{}
-	session := startScriptedHarness(t, temp, []string{"touch first", "touch second", "touch third"}, nil, nil, endpoint,
+	commands := make([]string, len(failures))
+	for index := range commands {
+		commands[index] = "touch test"
+	}
+	session := startScriptedHarness(t, temp, commands, nil, nil, endpoint,
 		func(spec *LaunchSpec) {
 			spec.Harness = core.HarnessKindKimi
 			spec.ExecutionPolicy = core.ExecutionPolicyConfiguredApprovals
 			spec.ApprovalChoices = core.DefaultApprovalChoices()
 		})
-	failures := [][2]string{
-		{"utility guardian inference failed (RateLimited)", "utility guardian inference failed (RateLimited)"},
-		{"could not load configuration: SECRET_DATA", "could not load configuration"},
-		{"utility guardian inference failed (Provider) SECRET_DATA", "the daemon reviewer failed"},
-	}
 	for _, failure := range failures {
 		request := guardianWaitForRequest(t, endpoint)
 		endpoint.Complete(core.GuardianReviewResult{
@@ -622,6 +894,53 @@ func TestGuardianDaemonFailureKeepsTheCategoryAndRedactsSensitiveDetails(t *test
 		}
 	}
 	session.abort()
+}
+
+func TestGuardianACPFailuresReportDistinctCategoriesWithoutBridgeOutput(t *testing.T) {
+	for _, tc := range []struct {
+		reply    string
+		expected string
+		starts   int
+		prompts  int
+	}{
+		{"<start-error>", "the ACP reviewer failed to start", 1, 0},
+		{"<exit>", "the ACP reviewer bridge disconnected", 3, 3},
+		{"SECRET_DATA without a verdict", "the ACP reviewer exhausted its review attempts", 1, 3},
+	} {
+		temp := t.TempDir()
+		session := startScriptedKimi(t, temp, []string{"touch test"}, []string{tc.reply, tc.reply, tc.reply}, nil)
+		var form core.ElicitationRequest
+		for {
+			if requested, ok := guardianNextEvent(t, session.events).(core.RuntimeEventElicitationRequested); ok {
+				form = requested.Request
+				break
+			}
+		}
+		if !strings.HasPrefix(form.Message, askPersonPreface("its review failed: "+tc.expected)) {
+			t.Fatal(form.Message)
+		}
+		if strings.Contains(form.Message, "SECRET_DATA") {
+			t.Fatal(form.Message)
+		}
+		if starts := len(guardianRecorded(t, temp, "reviewer_initialize")); starts != tc.starts {
+			t.Fatalf("%s: %d reviewers started, want %d", tc.reply, starts, tc.starts)
+		}
+		if prompts := len(guardianRecorded(t, temp, "reviewer_prompts")); prompts != tc.prompts {
+			t.Fatalf("%s: %d reviewer prompts, want %d", tc.reply, prompts, tc.prompts)
+		}
+		// Rust asserts that the aborted task ends cancelled: it was still
+		// running when it was aborted. Here the abort is the runtime's
+		// shutdown, which ends it without a failure.
+		select {
+		case err := <-session.ended:
+			t.Fatalf("%s: the runtime ended before it was aborted: %v", tc.reply, err)
+		default:
+		}
+		session.abort()
+		if err := testSupportWaitFor("the aborted runtime", func() error { return <-session.ended }); err != nil {
+			t.Fatalf("%s: the aborted runtime failed: %v", tc.reply, err)
+		}
+	}
 }
 
 func TestGuardianUsesACPWhenTheDaemonRequestsFallback(t *testing.T) {

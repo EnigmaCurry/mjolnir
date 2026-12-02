@@ -50,7 +50,7 @@ const clientName = "brokk-mj-worker"
 
 // recordPromptUse records possible native history only when the prompt is
 // ready to be sent.
-func recordPromptUse(ctx context.Context, opened *Shared[*OpenedSession], events chan<- core.RuntimeEvent) error {
+func recordPromptUse(ctx context.Context, opened *Shared[*OpenedSession], events *runtimeEventQueue) error {
 	// Mark before sending: even a failed reply cannot prove the agent did
 	// not receive and persist this prompt.
 	firstUse := false
@@ -89,7 +89,7 @@ func acceptLiveHistory(liveHistoryEnabled *atomic.Bool) {
 // callback is its only writer for `session/load`. A failed load decides
 // nothing: the caller owns that error path. boundary is the connection's
 // transport tap, which runs the callback in that order (responseTap).
-func loadAtReplayBoundary(ctx context.Context, connection *acp.Connection, request schema.LoadSessionRequest, events chan<- core.RuntimeEvent, nativeChildren bool, liveHistoryEnabled *atomic.Bool, boundary *responseTap) (schema.LoadSessionResponse, error) {
+func loadAtReplayBoundary(ctx context.Context, connection *acp.Connection, request schema.LoadSessionRequest, events *runtimeEventQueue, nativeChildren bool, liveHistoryEnabled *atomic.Bool, boundary *responseTap) (schema.LoadSessionResponse, error) {
 	decided := make(chan error, 1)
 	boundary.expect("session/load", func(success bool) {
 		if success {
@@ -245,7 +245,7 @@ type servedSession struct {
 	connection         *acp.Connection
 	spec               *LaunchSpec
 	requests           <-chan CommandRequest
-	events             chan<- core.RuntimeEvent
+	events             *runtimeEventQueue
 	terminals          *TerminalRegistry
 	pending            *PendingElicitations
 	planSlot           *PlanImplementationSlot
@@ -256,7 +256,6 @@ type servedSession struct {
 	sessionID          schema.SessionId
 	configOptions      []schema.SessionConfigOption
 	modes              *schema.SessionModeState
-	grokModels         *core.GrokModelState
 	enforcement        *core.ExecutionEnforcement
 	steeringSupported  bool
 	opencodeWholeTurns bool
@@ -285,7 +284,7 @@ func (s *servedSession) sessionModesConfigured() error {
 	return s.emit(core.RuntimeEventSessionModesConfigured{Modes: cloneModes(s.modes)})
 }
 
-func serveSession(ctx context.Context, connection *acp.Connection, spec *LaunchSpec, requests <-chan CommandRequest, events chan<- core.RuntimeEvent, terminals *TerminalRegistry, pendingElicitations *PendingElicitations, planImplementationSlot *PlanImplementationSlot, opened *Shared[*OpenedSession], agentOutputCount *AgentOutputCount, lastAgentMessage *LastAgentMessage, liveHistoryEnabled *atomic.Bool, nativeSessionUsed *atomic.Bool, sessionOpen BridgeSessionOpen, grokUsage *Collector, boundary *responseTap) (SessionRestart, error) {
+func serveSession(ctx context.Context, connection *acp.Connection, spec *LaunchSpec, requests <-chan CommandRequest, events *runtimeEventQueue, terminals *TerminalRegistry, pendingElicitations *PendingElicitations, planImplementationSlot *PlanImplementationSlot, opened *Shared[*OpenedSession], agentOutputCount *AgentOutputCount, lastAgentMessage *LastAgentMessage, liveHistoryEnabled *atomic.Bool, nativeSessionUsed *atomic.Bool, sessionOpen BridgeSessionOpen, grokUsage *Collector, boundary *responseTap) (SessionRestart, error) {
 	emit := func(event core.RuntimeEvent) error { return emitRuntimeEvent(ctx, events, event) }
 	harness := spec.Harness
 	meta := jsonvalue.Object{
@@ -350,11 +349,6 @@ func serveSession(ctx context.Context, connection *acp.Connection, spec *LaunchS
 	opencodeWholeTurns := harness == core.HarnessKindOpenCode && ReportsWholeTurns(agentVersion)
 	antigravityWholeTurns := harness == core.HarnessKindAntigravity && AntigravityUsageReportsWholeTurns(agentVersion)
 
-	// Grok Build publishes its catalogue here rather than as `configOptions`.
-	var grokModels *core.GrokModelState
-	if harness == core.HarnessKindGrok {
-		grokModels = core.GrokModelStateOf(initialized.Meta)
-	}
 	connected := core.RuntimeEventConnected{
 		ProtocolVersion:   &initialized.ProtocolVersion,
 		Capabilities:      agentCapabilities,
@@ -419,17 +413,23 @@ func serveSession(ctx context.Context, connection *acp.Connection, spec *LaunchS
 			capability = &decoded
 		}
 	}
-	goalRecoverySupported := capability != nil &&
-		capability.Supports(core.GoalControlActionPause) && capability.Supports(core.GoalControlActionResume) &&
+	goalPauseSupported := capability != nil &&
+		capability.Supports(core.GoalControlActionPause) &&
 		jsonArrayContains(jsonPath(airGoal, "resumePolicies"), "pause")
-	if capability != nil && capability.Supports(core.GoalControlActionResume) {
-		goal, unlock := spec.GoalRecovery.Lock()
-		asking := goal.Asking()
-		unlock()
-		if asking && !goalRecoverySupported {
-			return nil, errors.New("the installed adapter cannot pause a goal before explicit resume; update the adapter")
-		}
+	goalResumeSupported := capability != nil && capability.Supports(core.GoalControlActionResume)
+	reopeningCodex := spec.Harness == core.HarnessKindCodex &&
+		spec.ResumeSession != nil &&
+		!sessionOpen.replaceUnusedCodexThread
+	recovery, unlock := spec.GoalRecovery.Lock()
+	askingGoalRecovery := recovery.Asking()
+	hasActiveGoal := recovery.State.Snapshot != nil && recovery.State.Snapshot.Active()
+	unlock()
+	needsGoalPause := (reopeningCodex && capability != nil && hasActiveGoal) ||
+		(goalResumeSupported && askingGoalRecovery)
+	if needsGoalPause && !goalPauseSupported {
+		return nil, errors.New("the installed adapter cannot pause a stored goal before reopening; update the adapter")
 	}
+	goalRecoverySupported := goalPauseSupported && goalResumeSupported
 	var capabilityValue any
 	if capability != nil {
 		encoded, err := json.Marshal(capability)
@@ -545,11 +545,6 @@ func serveSession(ctx context.Context, connection *acp.Connection, spec *LaunchS
 		} else {
 			// The replay boundary, including its `ReplayCommit`, was already
 			// decided where the load response arrived.
-			if grokModels != nil {
-				if fresh := core.GrokModelStateOf(reloadedMeta); fresh != nil {
-					*grokModels = *fresh
-				}
-			}
 			if capability != nil && reloadedMeta != nil {
 				if err := publish(ctx, spec, events, reloadedMeta); err != nil {
 					return nil, err
@@ -581,13 +576,6 @@ func serveSession(ctx context.Context, connection *acp.Connection, spec *LaunchS
 		if capability != nil && created.Meta != nil {
 			if err := publish(ctx, spec, events, created.Meta); err != nil {
 				return nil, err
-			}
-		}
-		// A session may open on a different model than the agent-wide
-		// default, so a fresher catalogue on the session wins.
-		if grokModels != nil {
-			if fresh := core.GrokModelStateOf(created.Meta); fresh != nil {
-				*grokModels = *fresh
 			}
 		}
 		sessionID, configOptions, modes = created.SessionID, created.ConfigOptions, created.Modes
@@ -639,12 +627,6 @@ func serveSession(ctx context.Context, connection *acp.Connection, spec *LaunchS
 	if configOptions == nil {
 		configOptions = []schema.SessionConfigOption{}
 	}
-	// Grok Build publishes model selection through its legacy catalogue.
-	// Keep any standard selectors it also returns while projecting
-	// model/effort into the shape the rest of Hel reads.
-	if grokModels != nil {
-		core.GrokMergeConfigOptions(&configOptions, grokModels)
-	}
 	// Model selection can replace the effort catalogue. Both must be restored
 	// before SessionConfigured releases queued prompts. They are restored
 	// before the execution mode, because a harness judges a mode against the
@@ -668,7 +650,7 @@ func serveSession(ctx context.Context, connection *acp.Connection, spec *LaunchS
 				continue
 			}
 			key, value := selector.key, *selector.value
-			applied, err := applySessionSelector(ctx, connection, sessionID, &configOptions, grokModels, harness, key, value)
+			applied, err := applySessionSelector(ctx, connection, sessionID, &configOptions, harness, key, value)
 			if err == nil && applied != value {
 				normalizedSelectors = append(normalizedSelectors, sessionConfigSelector{key: key, value: applied})
 			}
@@ -693,7 +675,7 @@ func serveSession(ctx context.Context, connection *acp.Connection, spec *LaunchS
 	if reset != nil {
 		for _, selector := range reset.Selectors {
 			key, value := selector[0], selector[1]
-			_, err := applySessionSelector(ctx, connection, sessionID, &configOptions, grokModels, harness, key, value)
+			_, err := applySessionSelector(ctx, connection, sessionID, &configOptions, harness, key, value)
 			if err == nil {
 				continue
 			}
@@ -859,7 +841,6 @@ func serveSession(ctx context.Context, connection *acp.Connection, spec *LaunchS
 		sessionID:             sessionID,
 		configOptions:         configOptions,
 		modes:                 modes,
-		grokModels:            grokModels,
 		enforcement:           enforcement,
 		steeringSupported:     steeringSupported,
 		opencodeWholeTurns:    opencodeWholeTurns,
@@ -1078,6 +1059,30 @@ func (s *servedSession) command(request CommandRequest) (restart SessionRestart,
 		return nil, false, s.setSessionMode(request)
 	case CommandRequestCancelTurnFor:
 		return nil, false, s.reject(core.OutcomeReasonAdmissionRejected, request.RequestID, "The requested turn is no longer running")
+	case CommandRequestCancelUnpromptedTurn:
+		var outcome error
+		owned := false
+		if s.spec.TerminalOwner != nil {
+			if owner := s.spec.TerminalOwner.Value(); owner != nil {
+				relay := owner.Lock()
+				// Keep the relay's turn identity pinned until the ACP
+				// notification is sent. The coordinator may settle this turn
+				// while the request is waiting in the ACP inbox.
+				if relay.OwnsUnpromptedInterrupt(request.Target) {
+					owned = true
+					outcome = cancelPromptTurn(ctx, connection, s.sessionID, s.terminals, s.pending)
+				}
+				relay.Unlock()
+			}
+		}
+		if !owned {
+			return nil, false, s.reject(core.OutcomeReasonAdmissionRejected, request.RequestID, "The requested turn is no longer running")
+		}
+		s.pending.endWithdrawal()
+		if err := reportCancel(ctx, s.events, request.RequestID, outcome); err != nil {
+			return nil, true, err
+		}
+		return nil, false, nil
 	case CommandRequestSteer:
 		return nil, false, s.reject(core.OutcomeReasonAdmissionRejected, request.RequestID, "The requested turn is no longer running")
 	case CommandRequestCancel:
@@ -1141,7 +1146,7 @@ func (s *servedSession) resolveIdle(request CommandRequestResolveElicitation) (e
 	}
 	previousModel, hadModel := sessionModel(s.configOptions)
 	answer, handled, err = resolveSessionConfigRecovery(s.ctx, s.connection, s.sessionID, spec, s.events,
-		&s.configOptions, s.grokModels, &s.configRecovery, true, request.ElicitationID, &request.Response)
+		&s.configOptions, &s.configRecovery, true, request.ElicitationID, &request.Response)
 	if err != nil {
 		return nil, err
 	}
@@ -1173,13 +1178,12 @@ func (s *servedSession) setConfig(request CommandRequestSetConfig) error {
 		return s.reject(core.OutcomeReasonCommandFailed, request.RequestID, policyOwnedMode)
 	}
 	previousModel, hadModel := sessionModel(s.configOptions)
-	grokModelChange := s.grokModels != nil && core.GrokHandlesConfigKey(key)
 	// A model change, even one the bridge then refuses and rolls back, can
 	// move the bridge's mode, so the policy follows it.
 	option := core.FindSessionConfigOption(s.configOptions, key)
 	modelChange := (option != nil && option.Category != nil && *option.Category == schema.SessionConfigOptionCategoryModel) ||
 		key == "model"
-	applied, err := applySessionSelector(s.ctx, s.connection, s.sessionID, &s.configOptions, s.grokModels, spec.Harness, key, value)
+	applied, err := applySessionSelector(s.ctx, s.connection, s.sessionID, &s.configOptions, spec.Harness, key, value)
 	if err == nil {
 		model, hasModel := sessionModel(s.configOptions)
 		if modelChange || model != previousModel || hasModel != hadModel {
@@ -1194,9 +1198,6 @@ func (s *servedSession) setConfig(request CommandRequestSetConfig) error {
 		return s.emit(core.RuntimeEventConfigApplied{
 			RequestID: request.RequestID, Key: key, Value: applied, ConfigOptions: cloneConfigOptions(s.configOptions),
 		})
-	}
-	if grokModelChange && core.GrokResponseWasLost(err) {
-		return fmt.Errorf("Grok model change response was lost; reload the session to reconcile its model state: %w", err)
 	}
 	if modelChange {
 		if err := reconcileExecutionPolicy(s.ctx, s.connection, s.sessionID, spec.Harness, s.enforcement,
@@ -1634,6 +1635,11 @@ func (s *servedSession) prompt(requestID string, prompt []schema.ContentBlock) (
 					return nil, true, err
 				}
 				cancelDeadline = time.NewTimer(cancelAckTimeout)
+			case CommandRequestCancelUnpromptedTurn:
+				if err := s.reject(core.OutcomeReasonAdmissionRejected, command.RequestID,
+					"The requested turn is no longer running"); err != nil {
+					return nil, true, err
+				}
 			case CommandRequestSteer:
 				if command.ActivePromptID != requestID || !promptRunning || cancelDeadline != nil || pendingSteer != nil || !s.steeringSupported {
 					message := "The requested turn is no longer available for steering"
@@ -1829,7 +1835,7 @@ func (s *servedSession) resolveRunning(request CommandRequestResolveElicitation)
 		return answer, nil
 	}
 	answer, handled, err = resolveSessionConfigRecovery(s.ctx, s.connection, s.sessionID, s.spec, s.events,
-		&s.configOptions, s.grokModels, &s.configRecovery, false, request.ElicitationID, &request.Response)
+		&s.configOptions, &s.configRecovery, false, request.ElicitationID, &request.Response)
 	if err != nil {
 		return nil, err
 	}

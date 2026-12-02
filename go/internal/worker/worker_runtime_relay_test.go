@@ -45,6 +45,7 @@ import (
 
 	"github.com/BrokkAi/mjolnir/go/internal/checkpoint"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/harnessinstall"
 	"github.com/BrokkAi/mjolnir/go/internal/transcript"
 	"github.com/BrokkAi/mjolnir/go/internal/workerreview"
 )
@@ -542,25 +543,36 @@ func TestOversizedLegacyDelegationHistoryReplaysOnlyCompletionReceipts(t *testin
 // TestRuntimeEventSender sends runtime events without waiting for room, as
 // Rust's try_send does.
 type TestRuntimeEventSender struct {
-	sender chan<- core.RuntimeEvent
+	sender *runtimeEventQueue
 }
 
 func (s TestRuntimeEventSender) send(event core.RuntimeEvent) error {
-	select {
-	case s.sender <- event:
-		return nil
-	default:
-		return errors.New("the runtime event channel is full")
-	}
+	return s.sender.trySend(event)
 }
 
 // close is Rust's drop of the last sender: the coordinator sees the event
 // stream end.
-func (s TestRuntimeEventSender) close() { close(s.sender) }
+func (s TestRuntimeEventSender) close() { s.sender.closeSenders() }
 
 func runtimeEventChannel() (TestRuntimeEventSender, <-chan core.RuntimeEvent) {
-	events := make(chan core.RuntimeEvent, acpEventChannelCapacity)
-	return TestRuntimeEventSender{sender: events}, events
+	events := newRuntimeEventQueue(acpEventChannelCapacity)
+	return TestRuntimeEventSender{sender: events}, events.receiver()
+}
+
+// closeSenders is Rust's drop of the last sender: the receiver sees the
+// stream end once it has taken what is queued. No permit may be outstanding.
+func (c *boundedChannel[T]) closeSenders() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	close(c.out)
+}
+
+// sendTestEvent sends event, waiting for room (Rust:
+// `events.send(event).await.unwrap()`).
+func sendTestEvent(events *runtimeEventQueue, event core.RuntimeEvent) {
+	if err := events.send(context.Background(), event); err != nil {
+		panic(err)
+	}
 }
 
 // runtimeRelayTestsRunRelayCoordinator runs the relay coordinator for a
@@ -573,8 +585,8 @@ func runtimeRelayTestsRunRelayCoordinator(ctx context.Context, relay *RelayCell,
 	if err != nil {
 		return err
 	}
-	shellEvents := make(chan core.RuntimeEvent, 1)
-	shells := NewUserShellRegistry(cwd, map[string]string{}, shellEvents)
+	shellEventsQueue := newRuntimeEventQueue(1)
+	shells := NewUserShellRegistry(cwd, map[string]string{}, shellEventsQueue)
 	return runRelayCoordinatorWithVerdict(ctx, relay, events, wakes, commands, shells, nil, nil, nil)
 }
 
@@ -707,6 +719,36 @@ func stubRuntimeBridge(t *testing.T, root string) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestHarnessLaunchRecordsTheProfileTempDirRelativeToItsWorkspace(t *testing.T) {
+	temp := t.TempDir()
+	root := filepath.Join(temp, "worker")
+	workspace := filepath.Join(temp, "workspace")
+	relative := fmt.Sprintf("harness-temp-%s ", filepath.Base(temp))
+	expected := core.Join(workspace, relative)
+	runtimeRelayMust(t, os.MkdirAll(expected, 0o755))
+	login, err := harnessinstall.Resolve(context.Background())
+	runtimeRelayMust(t, err)
+	if value, ok := login["TMPDIR"]; ok && value == relative {
+		t.Fatalf("the login environment already names %q", relative)
+	}
+
+	config := launchConfig(filepath.Join(temp, "profile"))
+	config.Cwd = workspace
+	config.BridgeCommand = stubRuntimeBridge(t, temp)
+	config.HarnessRuntime = core.HarnessRuntimePolicyImage
+	config.Environment["TMPDIR"] = relative
+	expectDaemonLaunchFailure(t, root, config)
+
+	if !filepath.IsAbs(expected) {
+		t.Fatalf("%q is not absolute", expected)
+	}
+	recorded, err := os.ReadFile(filepath.Join(root, "session-temp-dir"))
+	runtimeRelayMust(t, err)
+	if string(recorded) != expected {
+		t.Fatalf("recorded %q, want %q", recorded, expected)
+	}
 }
 
 // gitRepository creates `repository` under temp with one commit on main.
@@ -3175,8 +3217,8 @@ func TestOutOfBandSendsCannotStealReservedDispatchCapacity(t *testing.T) {
 	temp := t.TempDir()
 	relay := runtimeRelayCell(t, temp, "1.0.0")
 	commands := newCommandChannel(commandCapacity)
-	shellEvents := make(chan core.RuntimeEvent, 1)
-	userShells := NewUserShellRegistry(temp, map[string]string{}, shellEvents)
+	shellEventsQueue := newRuntimeEventQueue(1)
+	userShells := NewUserShellRegistry(temp, map[string]string{}, shellEventsQueue)
 
 	// Lock before starting dispatch itself. The coordinator also takes this
 	// lock before dispatch, so racing its event loop can stall the test before
@@ -3217,7 +3259,7 @@ func TestOutOfBandSendsCannotStealReservedDispatchCapacity(t *testing.T) {
 	runtimeRelayJoinOk(t, dispatch, "dispatch")
 
 	for _, attempt := range outOfBandAttempts {
-		if !errors.Is(attempt, errCommandChannelFull) {
+		if !errors.Is(attempt, errChannelFull) {
 			t.Fatalf("dispatch must reserve transport capacity before it claims durable work: %v", outOfBandAttempts)
 		}
 	}
@@ -4227,7 +4269,7 @@ func TestHarnessExitDuringATurnReleasesHeldPromptAfterWorkerRecovery(t *testing.
 	runtimeRelayJoinOk(t, coordinator, "recovered relay coordinator")
 }
 
-// Esc's non-targeted cancellation interrupts a Claude cycle with no active
+// Esc's exact cancellation interrupts a Claude cycle with no active
 // prompt; the queued user prompt starts once that cycle reports its result.
 // Hard-won: #1225: adapter cancellation could discard a prompt Hel had already shown as active.
 func TestCancelTurnDuringAClaudeHarnessTurnDispatchesQueuedPromptOnce(t *testing.T) {
@@ -4256,11 +4298,28 @@ func TestCancelTurnDuringAClaudeHarnessTurnDispatchesQueuedPromptOnce(t *testing
 		t.Fatalf("Esc's prompt remains owned by the relay until cancellation settles: %#v", queued)
 	}
 
-	runtimeRelaySubmitLocked(t, relay, "stop-harness-turn", core.RelayCommandCancelTurn{})
+	var startOrdinal uint64
+	{
+		state := relay.Lock()
+		interrupt := state.OperationalState().TurnControls.Interrupt
+		exact, ok := interrupt.(core.RelayCommandCancelTurnTarget)
+		autonomous, isAutonomous := exact.Target.(core.TurnInterruptTargetAutonomous)
+		if !ok || !isAutonomous {
+			state.Unlock()
+			t.Fatalf("Claude must publish its autonomous turn ordinal: %#v", interrupt)
+		}
+		runtimeRelayTestsSubmit(t, state.DurableRelay, "stop-harness-turn", interrupt)
+		state.Unlock()
+		startOrdinal = autonomous.StartOrdinal
+	}
 	runtimeRelayMust(t, wakes.trySend())
-	cancel, ok := nextCommand(t, commands.receiver()).(CommandRequestCancel)
-	if !ok || cancel.SteeringPrompt != nil {
-		t.Fatal("CancelTurn must reach session/cancel without adapter-queued text")
+	cancel, ok := nextCommand(t, commands.receiver()).(CommandRequestCancelUnpromptedTurn)
+	dispatched, isAutonomous := cancel.Target.(core.TurnInterruptTargetAutonomous)
+	if !ok || !isAutonomous {
+		t.Fatal("the autonomous target must reach the ACP command loop")
+	}
+	if dispatched.StartOrdinal != startOrdinal {
+		t.Fatalf("dispatched ordinal %d, want %d", dispatched.StartOrdinal, startOrdinal)
 	}
 	if cancel.RequestID != "stop-harness-turn" {
 		t.Fatalf("cancel = %q", cancel.RequestID)
@@ -6072,9 +6131,13 @@ func TestOversizedResponseIsRejectedBeforeWriting(t *testing.T) {
 // "operation_ids":null, which the Rust daemon refused, so no session started.
 // The frames were recorded from the Rust worker at 3dde0c11b (a fresh OpenCode
 // session's control socket); a fresh Go relay must answer each request with
-// the same bytes.
+// the same bytes. The recording carries the protocol of the worker that
+// made it (85); a relay serves only its own protocol, so the frames are read
+// at the current one, whose answers to these requests are unchanged.
 func TestAFreshRelayAnswersAsTheRustWorkerDid(t *testing.T) {
 	recorded := runtimeRelayReadFile(t, filepath.Join("testdata", "rust_worker_exchange", "fresh_relay_frames.txt"))
+	recorded = []byte(strings.ReplaceAll(string(recorded), `"protocol_version":85,`,
+		fmt.Sprintf(`"protocol_version":%d,`, core.RelayProtocolVersion)))
 	frames := strings.Split(strings.TrimSuffix(string(recorded), "\n"), "\n")
 	if len(frames) == 0 || len(frames)%2 != 0 {
 		t.Fatalf("the recording holds %d frames, not request and response pairs", len(frames))
@@ -8018,17 +8081,17 @@ func TestAHarnessThatCannotBePreparedEndsTheWorkerWithATypedFailure(t *testing.T
 // coordinatorBehindAReadyBarrier starts a coordinator whose session has a
 // ready checkpoint barrier, fed by a runtime event channel of capacity.
 // Returns the cut the barrier holds.
-func coordinatorBehindAReadyBarrier(t *testing.T, temp string, capacity int) (*RelayCell, chan<- core.RuntimeEvent, *dispatchWakeChannel, *core.JoinHandle[error], core.RelayCursor) {
+func coordinatorBehindAReadyBarrier(t *testing.T, temp string, capacity int) (*RelayCell, *runtimeEventQueue, *dispatchWakeChannel, *core.JoinHandle[error], core.RelayCursor) {
 	t.Helper()
 	durable := runtimeRelayOpen(t, temp, "1.0.0")
 	runtimeRelayTestsSubmit(t, durable, "checkpoint-barrier", core.RelayCommandBeginCheckpoint{Reason: nil})
 	relay := NewRelayCell(durable)
-	events := make(chan core.RuntimeEvent, capacity)
+	events := newRuntimeEventQueue(capacity)
 	wakes := newDispatchWakeChannel()
 	commands := newCommandChannel(4)
-	coordinator, stop := runtimeRelaySpawnCoordinator(relay, events, wakes, commands)
+	coordinator, stop := runtimeRelaySpawnCoordinator(relay, events.receiver(), wakes, commands)
 	t.Cleanup(stop)
-	events <- core.RuntimeEventSessionConfigured{ConfigOptions: []acpschema.SessionConfigOption{}}
+	sendTestEvent(events, core.RuntimeEventSessionConfigured{ConfigOptions: []acpschema.SessionConfigOption{}})
 	waitUntil(t, func() bool { return runtimeRelayOperationalState(relay).CheckpointReady != nil },
 		"the checkpoint barrier never became ready")
 	cut := *runtimeRelayOperationalState(relay).CheckpointReady
@@ -8067,9 +8130,10 @@ func TestAReadyBarrierKeepsDrainingRuntimeEventsPastTheChannelCapacity(t *testin
 		sent = append(sent, fmt.Sprintf("held notice %d", index))
 	}
 	for _, message := range sent {
-		select {
-		case events <- core.RuntimeEventNotice{Message: message}:
-		case <-time.After(5 * time.Second):
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := events.send(ctx, core.RuntimeEventNotice{Message: message})
+		cancel()
+		if err != nil {
 			t.Fatal("the coordinator stopped draining runtime events behind the barrier")
 		}
 	}
@@ -8079,7 +8143,7 @@ func TestAReadyBarrierKeepsDrainingRuntimeEventsPastTheChannelCapacity(t *testin
 	// first and takes the relay after, so here wait for the relay to hold
 	// all of them too.
 	waitUntil(t, func() bool {
-		if len(events) != 0 {
+		if len(events.receiver()) != 0 {
 			return false
 		}
 		observed := relay.Observe()
@@ -8098,7 +8162,7 @@ func TestAReadyBarrierKeepsDrainingRuntimeEventsPastTheChannelCapacity(t *testin
 		t.Fatalf("notices = %q, want %q", notices, sent)
 	}
 
-	close(events)
+	events.closeSenders()
 	runtimeRelayJoinOk(t, coordinator, "relay coordinator")
 }
 
@@ -8109,15 +8173,15 @@ func TestAReadyBarrierKeepsDrainingRuntimeEventsPastTheChannelCapacity(t *testin
 func TestAQuestionDuringAReadyBarrierIsJournaledAtOnce(t *testing.T) {
 	temp := t.TempDir()
 	relay, events, _, coordinator, cut := coordinatorBehindAReadyBarrier(t, temp, 16)
-	events <- core.RuntimeEventNotice{Message: "before the question"}
-	events <- core.RuntimeEventElicitationRequested{Request: core.ElicitationRequest{
+	sendTestEvent(events, core.RuntimeEventNotice{Message: "before the question"})
+	sendTestEvent(events, core.RuntimeEventElicitationRequested{Request: core.ElicitationRequest{
 		ID:             "question-1",
 		Message:        "May I continue?",
 		Title:          nil,
 		Description:    nil,
 		Fields:         []core.ElicitationField{},
 		ToolPermission: nil,
-	}}
+	}})
 	asked := func() (uint64, bool) {
 		for _, event := range runtimeRelayLockedEvents(t, relay) {
 			if requested, ok := event.Observation.(core.RelayObservationElicitationRequested); ok && requested.Request.ID == "question-1" {
@@ -8143,7 +8207,7 @@ func TestAQuestionDuringAReadyBarrierIsJournaledAtOnce(t *testing.T) {
 		t.Fatal("the question left the worker's writes held")
 	}
 
-	close(events)
+	events.closeSenders()
 	runtimeRelayJoinOk(t, coordinator, "relay coordinator")
 }
 
@@ -8294,8 +8358,8 @@ func runCapturingCoordinator(ctx context.Context, relay *RelayCell, events <-cha
 	if err != nil {
 		return err
 	}
-	shellEvents := make(chan core.RuntimeEvent, 1)
-	shells := NewUserShellRegistry(cwd, map[string]string{}, shellEvents)
+	shellEventsQueue := newRuntimeEventQueue(1)
+	shells := NewUserShellRegistry(cwd, map[string]string{}, shellEventsQueue)
 	return runRelayCoordinatorWithVerdict(ctx, relay, events, wakes, commands, shells, nil, nil, &observer)
 }
 

@@ -60,19 +60,41 @@ func (systemCoordinatorClock) at(deadline time.Time) (<-chan time.Time, func()) 
 type harnessStartup struct {
 	// deadline is zero when no startup is pending.
 	deadline time.Time
+	phase    startupPhase
 	clock    coordinatorClock
 }
+
+// startupPhase is how far the harness has come opening its session; the
+// phases are ordered.
+type startupPhase int
+
+const (
+	startupPhaseLaunching startupPhase = iota
+	startupPhaseInitialized
+	startupPhaseOpened
+)
 
 func newHarnessStartup() harnessStartup {
 	return newHarnessStartupOn(systemCoordinatorClock{})
 }
 
 func newHarnessStartupOn(clock coordinatorClock) harnessStartup {
-	return harnessStartup{deadline: clock.now().Add(core.NativeSessionStartupTimeout), clock: clock}
+	return harnessStartup{
+		deadline: clock.now().Add(core.NativeSessionStartupTimeout),
+		phase:    startupPhaseLaunching,
+		clock:    clock,
+	}
 }
 
-func (s *harnessStartup) observeEvent(restarting, ready bool) {
+// observeEvent takes one recorded event: a restart, the startup milestone
+// it reached (nil for none), and whether the session is now ready.
+func (s *harnessStartup) observeEvent(restarting bool, phase *startupPhase, ready bool) {
+	// The ACP runtime serializes bridge retirement, restart, and milestones
+	// on one event stream. A restart begins the next launch's sequence.
 	if restarting {
+		*s = newHarnessStartupOn(s.clock)
+	} else if !s.deadline.IsZero() && phase != nil && *phase > s.phase {
+		s.phase = *phase
 		s.deadline = s.clock.now().Add(core.NativeSessionStartupTimeout)
 	}
 	if ready {
@@ -506,7 +528,7 @@ func runRelayCoordinator(ctx context.Context, relay *RelayCell, events <-chan co
 				}
 				return false, dispatch()
 			}
-			cause := fmt.Sprintf("the harness did not open its session within %ds; use Restart agent to retry in the existing environment",
+			cause := fmt.Sprintf("the harness made no session startup progress for %ds; use Restart agent to retry in the existing environment",
 				int64(core.NativeSessionStartupTimeout/time.Second))
 			guard := relay.Lock()
 			// A control request may have acquired a cut since cutHeld was
@@ -1042,6 +1064,17 @@ func recordRuntimeEventWithStartup(relay *RelayCell, inFlight map[string]core.Re
 	case core.RuntimeEventSessionConfigured:
 		configured = true
 	}
+	var milestone *startupPhase
+	switch event := event.(type) {
+	case core.RuntimeEventConnected:
+		if event.ProtocolVersion != nil && event.Capabilities != nil {
+			initialized := startupPhaseInitialized
+			milestone = &initialized
+		}
+	case core.RuntimeEventSessionStarted, core.RuntimeEventContextCleared:
+		opened := startupPhaseOpened
+		milestone = &opened
+	}
 	var failure error
 	if fault, ok := event.(core.RuntimeEventSessionFault); ok && startup != nil && *sessionConfiguration == sessionConfigurationOpening {
 		cause, diagnostics, _ := strings.Cut(fault.Message, "\n")
@@ -1083,7 +1116,7 @@ func recordRuntimeEventWithStartup(relay *RelayCell, inFlight map[string]core.Re
 			guard.Unlock()
 			ready = state.NativeSessionIsReady()
 		}
-		startup.observeEvent(restarting, ready)
+		startup.observeEvent(restarting, milestone, ready)
 	}
 	return stopped, nil
 }
@@ -1254,11 +1287,15 @@ func recordRuntimeEventLocked(relay *RelayGuard, inFlight map[string]core.RelayC
 		return relay.ClaudeTurnResult(&event.ClaudeTurnResult)
 	case core.RuntimeEventElicitationRequested:
 		return observe(core.RelayObservationElicitationRequested{Request: event.Request})
+	case core.RuntimeEventGuardianReviewed:
+		return observe(core.RelayObservationGuardianReviewed{Review: event.Review})
 	case core.RuntimeEventElicitationResolved:
 		return observe(core.RelayObservationElicitationResolved{
-			ElicitationID: event.ElicitationID,
-			Action:        event.Action,
-			Reply:         event.Reply,
+			ElicitationID:      event.ElicitationID,
+			Action:             event.Action,
+			Reply:              event.Reply,
+			Answers:            event.Answers,
+			PermissionDecision: event.PermissionDecision,
 		})
 	case core.RuntimeEventPromptFinished:
 		delete(inFlight, event.RequestID)
@@ -1508,9 +1545,7 @@ func dispatchPending(relay *RelayCell, commands *commandChannel, inFlight map[st
 	if err := dispatchUserShells(relay, userShells); err != nil {
 		return err
 	}
-	guard := relay.Lock()
-	pending, err := guard.ClaimPendingCommandsUpTo(sessionConfigured, len(permits))
-	guard.Unlock()
+	pending, err := claimPendingForDispatch(relay, sessionConfigured, len(permits))
 	if err != nil {
 		return err
 	}
@@ -1527,12 +1562,7 @@ func dispatchPending(relay *RelayCell, commands *commandChannel, inFlight map[st
 	}
 	for _, claimed := range pending {
 		if _, checkpoint := claimed.Command.(core.RelayCommandBeginCheckpoint); checkpoint {
-			guard := relay.Lock()
-			_, err := guard.RecordCheckpointReady(claimed.CommandID)
-			guard.Unlock()
-			if err != nil {
-				return err
-			}
+			// Ready since the hold that claimed it: claimPendingForDispatch.
 			continue
 		}
 		command := acpCommand(&claimed)
@@ -1576,6 +1606,40 @@ func dispatchPending(relay *RelayCell, commands *commandChannel, inFlight map[st
 		inFlight[claimed.CommandID] = claimed.Command
 	}
 	return nil
+}
+
+// claimPendingForDispatch claims the commands dispatchPending hands on and,
+// under the same hold of the relay, records the readiness of a checkpoint
+// barrier the claim admitted. A barrier never leaves the relay: it is ready
+// as soon as it is admitted.
+//
+// Rust's dispatch_pending takes the relay twice for this, once to claim and
+// once for record_checkpoint_ready, with no await point between the two, so
+// no task on the coordinator's thread runs in between; on the current-thread
+// runtime of its tests that is every task. A goroutine can take the relay
+// between any two holds. It would find the barrier admitted but not ready,
+// and a dropped connection cancelling the barrier there
+// (releaseCheckpointBarriers) would make the readiness record fail and stop
+// the coordinator. One hold leaves no such state to find.
+//
+// An admitted barrier is the sole claimable command
+// (ClaimPendingCommandsUpTo), so no other command of the claim is reordered
+// around the readiness record.
+func claimPendingForDispatch(relay *RelayCell, sessionConfigured bool, maximum int) ([]core.ClaimedRelayCommand, error) {
+	guard := relay.Lock()
+	defer guard.Unlock()
+	pending, err := guard.ClaimPendingCommandsUpTo(sessionConfigured, maximum)
+	if err != nil {
+		return nil, err
+	}
+	for i := range pending {
+		if _, checkpoint := pending[i].Command.(core.RelayCommandBeginCheckpoint); checkpoint {
+			if _, err := guard.RecordCheckpointReady(pending[i].CommandID); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return pending, nil
 }
 
 // dispatchPromptHasReferences is core.HasReferences for a stable-schema
@@ -1683,6 +1747,18 @@ func acpCommand(claimed *core.ClaimedRelayCommand) CommandRequest {
 		}
 	case core.RelayCommandCancelTurnFor:
 		return CommandRequestCancelTurnFor{RequestID: requestID, ActivePromptID: command.ActivePromptID}
+	case core.RelayCommandCancelTurnTarget:
+		switch target := command.Target.(type) {
+		case core.TurnInterruptTargetActivePrompt:
+			return CommandRequestCancelTurnFor{RequestID: requestID, ActivePromptID: target.CommandID}
+		case core.TurnInterruptTargetQueuedRestart:
+			return CommandRequestCancelTurnFor{RequestID: requestID, ActivePromptID: target.CommandID}
+		case core.TurnInterruptTargetCapacityRetry:
+			return CommandRequestCancelTurnFor{RequestID: requestID, ActivePromptID: target.CommandID}
+		case core.TurnInterruptTargetAutonomous, core.TurnInterruptTargetGoalResume:
+			return CommandRequestCancelUnpromptedTurn{RequestID: requestID, Target: target}
+		}
+		return nil
 	case core.RelayCommandApplyQueuedFor:
 		return CommandRequestCancelTurnFor{RequestID: requestID, ActivePromptID: command.ActivePromptID}
 	case core.RelayCommandCancelTurn:

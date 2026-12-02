@@ -39,7 +39,7 @@ func ObservationChangesState(observation RelayObservation) bool {
 		// A restart ends any turn the harness started on its own, so it now
 		// moves durable state instead of only the frontier.
 		RelayObservationSessionRestarted, RelayObservationHarnessTurnStarted, RelayObservationHarnessTurnSettled,
-		RelayObservationElicitationRequested, RelayObservationElicitationResolved,
+		RelayObservationGuardianReviewed, RelayObservationElicitationRequested, RelayObservationElicitationResolved,
 		RelayObservationElicitationsCleared, RelayObservationClosing, RelayObservationClosed:
 		return true
 	case RelayObservationSessionUpdate:
@@ -213,14 +213,18 @@ func hookSteeringPrompt(snapshot *RelaySnapshot, steering *MailboxHookSteering) 
 	if queued.CommandID != steering.QueuedPromptID {
 		return nil, errors.New("hook steer prompt is not at the queue head")
 	}
-	prompt, isPrompt := queued.Payload.(StoredQueuedRelayPayloadPrompt)
+	var prompt []acpschema.ContentBlock
+	isPrompt := false
+	if target, ok := snapshot.Dispatches[queued.CommandID]; ok {
+		prompt, isPrompt = RelayCommandPromptBlocks(target.Command)
+	}
 	if !isPrompt {
 		return nil, errors.New("hook steer target is not a prompt")
 	}
-	if _, ok := SteeringTextContext(prompt.Prompt); !ok {
+	if _, ok := SteeringTextContext(prompt); !ok {
 		return nil, errors.New("hook steer prompt cannot be represented as text context")
 	}
-	return slices.Clone(prompt.Prompt), nil
+	return slices.Clone(prompt), nil
 }
 
 // setDispatchState updates one dispatch record, which a Go map holds by
@@ -303,7 +307,7 @@ func ApplyRelayEvent(snapshot *RelaySnapshot, event *RelayEvent) error {
 	}
 	if steering := snapshot.Steering; steering != nil &&
 		(steering.HoldsQueue() || steering.Status == SteeringStatusFailed) &&
-		!slices.ContainsFunc(snapshot.QueuedPrompts, func(queued StoredQueuedRelayCommand) bool {
+		!slices.ContainsFunc(snapshot.QueuedPrompts, func(queued QueuedRelayPrompt) bool {
 			return queued.CommandID == steering.QueuedPromptID
 		}) {
 		resolved := *steering
@@ -315,7 +319,13 @@ func ApplyRelayEvent(snapshot *RelaySnapshot, event *RelayEvent) error {
 		recoveryCancelPending := false
 		if IsRestartContinuation(*id) {
 			for _, dispatch := range snapshot.Dispatches {
-				if _, cancelTurn := dispatch.Command.(RelayCommandCancelTurn); cancelTurn {
+				_, cancelTurn := dispatch.Command.(RelayCommandCancelTurn)
+				if exact, ok := dispatch.Command.(RelayCommandCancelTurnTarget); ok {
+					if target, ok := exact.Target.(TurnInterruptTargetQueuedRestart); ok && target.CommandID == *id {
+						cancelTurn = true
+					}
+				}
+				if cancelTurn {
 					switch dispatch.State {
 					case RelayDispatchStateQueued, RelayDispatchStatePending, RelayDispatchStateInFlight:
 						recoveryCancelPending = true
@@ -424,14 +434,16 @@ func applyObservation(snapshot *RelaySnapshot, event *RelayEvent) error {
 		if !ok {
 			return fmt.Errorf("retry assessment for unknown command %s", observation.CommandID)
 		}
-		if !(handled.Command != nil && RelayCommandKindOf(handled.Command) == RelayCommandKindPrompt) &&
+		dispatch, live := snapshot.Dispatches[observation.CommandID]
+		if !(live && RelayCommandKindOf(dispatch.Command) == RelayCommandKindPrompt) &&
 			!(handled.TerminalIdentity != nil && handled.TerminalIdentity.Prompt) {
 			return errors.New("retry assessment requires a prompt command")
 		}
 		superseded := false
-		for _, other := range snapshot.HandledCommands {
+		for id, other := range snapshot.HandledCommands {
+			otherDispatch, otherLive := snapshot.Dispatches[id]
 			if other.AcceptedOrdinal > handled.AcceptedOrdinal &&
-				((other.Command != nil && cancelsCapacityRetry(other.Command)) ||
+				((otherLive && cancelsCapacityRetry(otherDispatch.Command)) ||
 					(other.TerminalIdentity != nil && other.TerminalIdentity.CancelsCapacityRetry)) {
 				superseded = true
 			}
@@ -556,6 +568,16 @@ func applyObservation(snapshot *RelaySnapshot, event *RelayEvent) error {
 		}
 	case RelayObservationNativeAgent:
 		applyNativeAgentEvent(snapshot, observation.Event)
+	case RelayObservationGuardianReviewed:
+		review := observation.Review
+		known := review.ReviewID != nil && slices.ContainsFunc(snapshot.PriorGuardianReviews, func(entry PriorGuardianReview) bool {
+			return entry.ReviewID != nil && *entry.ReviewID == *review.ReviewID
+		})
+		if !known {
+			reviews := append(snapshot.PriorGuardianReviews, DeepClone(review))
+			excess := max(len(reviews)-MaxPriorGuardianReviews, 0)
+			snapshot.PriorGuardianReviews = slices.Clone(reviews[excess:])
+		}
 	case RelayObservationPermissionAutoApproved, RelayObservationElicitationRequested,
 		RelayObservationElicitationResolved, RelayObservationElicitationsCleared, RelayObservationSessionFault,
 		RelayObservationWarning, RelayObservationUserShellOutput, RelayObservationTerminalOutput,
@@ -580,15 +602,26 @@ func applyObservation(snapshot *RelaySnapshot, event *RelayEvent) error {
 		if len(uniqueKeys) != len(lease.Events) {
 			return errors.New("mailbox hook lease repeats an event key")
 		}
-		if !mailboxEventsEqual(snapshot.PendingMailboxEvents, lease.Events) {
-			return errors.New("mailbox hook lease does not claim all pending events in order")
+		pending := snapshot.PendingMailboxEvents
+		if !mailboxEventsEqual(pending, lease.Events) &&
+			!(lease.HookEvent == "PostToolUse" &&
+				mailboxEventsEqual(slices.DeleteFunc(slices.Clone(pending), func(event MailboxEvent) bool {
+					return event.IsParentMessage()
+				}), lease.Events)) {
+			return errors.New("mailbox hook lease does not claim its pending partition in order")
 		}
 		if lease.Steering != nil {
 			if _, err := hookSteeringPrompt(snapshot, lease.Steering); err != nil {
 				return err
 			}
 		}
-		snapshot.PendingMailboxEvents = nil
+		remaining := slices.DeleteFunc(slices.Clone(snapshot.PendingMailboxEvents), func(event MailboxEvent) bool {
+			return uniqueKeys[event.Key]
+		})
+		if len(remaining) == 0 {
+			remaining = nil
+		}
+		snapshot.PendingMailboxEvents = remaining
 		snapshot.MailboxHookLease = &lease
 	case RelayObservationMailboxHookLeaseReturned:
 		lease := snapshot.MailboxHookLease
@@ -761,7 +794,7 @@ func applyCommandQueued(snapshot *RelaySnapshot, event *RelayEvent, queued *Rela
 	if err := snapshot.ValidateNotificationCommand(command); err != nil {
 		return err
 	}
-	prompt, isPrompt := RelayCommandPromptBlocks(command)
+	_, isPrompt := RelayCommandPromptBlocks(command)
 	if isPrompt {
 		snapshot.LatestPromptAcceptedOrdinal = &ordinal
 	}
@@ -796,6 +829,25 @@ func applyCommandQueued(snapshot *RelaySnapshot, event *RelayEvent, queued *Rela
 	case RelayCommandApplyQueuedFor:
 		id := command.ActivePromptID
 		snapshot.CancellingPromptID = &id
+	case RelayCommandCancelTurnTarget:
+		switch target := command.Target.(type) {
+		case TurnInterruptTargetActivePrompt:
+			id := target.CommandID
+			snapshot.CancellingPromptID = &id
+		case TurnInterruptTargetQueuedRestart:
+			id := target.CommandID
+			snapshot.CancellingPromptID = &id
+		case TurnInterruptTargetCapacityRetry:
+			if snapshot.ActivePrompt != nil && snapshot.ActivePrompt.CommandID == target.CommandID {
+				id := target.CommandID
+				snapshot.CancellingPromptID = &id
+			}
+		case TurnInterruptTargetGoalResume, TurnInterruptTargetQuotaRecovery:
+		case TurnInterruptTargetAutonomous:
+			if snapshot.CancellingHarnessTurn == nil || snapshot.CancellingHarnessTurn.FirstOrdinal != target.StartOrdinal {
+				snapshot.CancellingHarnessTurn = &HarnessTurnCancel{FirstOrdinal: target.StartOrdinal}
+			}
+		}
 	case RelayCommandCancel, RelayCommandCancelTurn:
 		snapshot.CancellingPromptID = nil
 		if snapshot.ActivePrompt != nil {
@@ -929,8 +981,9 @@ func applyCommandQueued(snapshot *RelaySnapshot, event *RelayEvent, queued *Rela
 		} else {
 			withdraw()
 		}
-	case RelayCommandCancel, RelayCommandCancelTurn, RelayCommandCancelTurnFor, RelayCommandApplyQueuedFor,
-		RelayCommandClearContext, RelayCommandRestoreExecutionMode, RelayCommandSetSessionMode:
+	case RelayCommandCancel, RelayCommandCancelTurn, RelayCommandCancelTurnFor, RelayCommandCancelTurnTarget,
+		RelayCommandApplyQueuedFor, RelayCommandClearContext, RelayCommandRestoreExecutionMode,
+		RelayCommandSetSessionMode:
 		withdraw()
 	}
 	// A quota goal resume is automatic work, not the user taking over.
@@ -965,20 +1018,13 @@ func applyCommandQueued(snapshot *RelaySnapshot, event *RelayEvent, queued *Rela
 			snapshot.CapacityRetry = nil
 		}
 	}
-	snapshot.HandledCommands[commandID] = HandledRelayCommand{Command: command, AcceptedOrdinal: ordinal}
+	snapshot.HandledCommands[commandID] = HandledRelayCommand{AcceptedOrdinal: ordinal}
 	snapshot.Dispatches[commandID] = RelayDispatchRecord{Command: command, State: RelayDispatchStateQueued}
 	// Prompts and configuration changes share one FIFO queue so they reach
 	// the agent in the order the user submitted them.
-	var payload StoredQueuedRelayPayload
-	if isPrompt {
-		payload = StoredQueuedRelayPayloadPrompt{Prompt: slices.Clone(prompt)}
-	} else if setConfig, ok := command.(RelayCommandSetConfig); ok {
-		payload = StoredQueuedRelayPayloadSetConfig{Key: setConfig.Key, Value: setConfig.Value}
-	}
-	if payload != nil {
-		entry := StoredQueuedRelayCommand{
+	if RelayCommandIsQueueEntry(command) {
+		entry := QueuedRelayPrompt{
 			CommandID:   commandID,
-			Payload:     payload,
 			CreatedAtMs: queued.CreatedAtMs,
 		}
 		if queued.InsertAtFront {
@@ -1028,7 +1074,7 @@ func isPromptCommand(command RelayCommand) bool {
 }
 
 func queuedIndex(snapshot *RelaySnapshot, commandID string) int {
-	return slices.IndexFunc(snapshot.QueuedPrompts, func(queued StoredQueuedRelayCommand) bool {
+	return slices.IndexFunc(snapshot.QueuedPrompts, func(queued QueuedRelayPrompt) bool {
 		return queued.CommandID == commandID
 	})
 }
@@ -1050,10 +1096,6 @@ func applyCommandStarted(snapshot *RelaySnapshot, started *RelayObservationComma
 		}
 		queued := snapshot.QueuedPrompts[index]
 		snapshot.QueuedPrompts = slices.Delete(snapshot.QueuedPrompts, index, index+1)
-		prompt, isPrompt := queued.Payload.(StoredQueuedRelayPayloadPrompt)
-		if !isPrompt {
-			return fmt.Errorf("queued command %s is not a prompt", commandID)
-		}
 		snapshot.Execution = RelayExecutionStateRunning
 		// New input supersedes the finished turn the liveness describes once
 		// it runs, not while it is only queued: a queued prompt that is
@@ -1061,9 +1103,8 @@ func applyCommandStarted(snapshot *RelaySnapshot, started *RelayObservationComma
 		snapshot.WorkLiveness = nil
 		startedAtMs := started.StartedAtMs
 		snapshot.ActivityTurnStartedAtMs = &startedAtMs
-		snapshot.ActivePrompt = &StoredActiveRelayPrompt{
+		snapshot.ActivePrompt = &ActiveRelayPrompt{
 			CommandID:   queued.CommandID,
-			Prompt:      prompt.Prompt,
 			CreatedAtMs: queued.CreatedAtMs,
 			StartedAtMs: started.StartedAtMs,
 		}
@@ -1250,6 +1291,16 @@ func applyCommandCompleted(snapshot *RelaySnapshot, event *RelayEvent, completed
 		if _, ok := outcome.(RelayCommandOutcomeGoalControlled); !ok {
 			return incompatible()
 		}
+	case RelayCommandCancelTurnTarget:
+		if _, ok := outcome.(RelayCommandOutcomeCancelled); !ok {
+			return incompatible()
+		}
+		if target, ok := command.Target.(TurnInterruptTargetAutonomous); ok &&
+			snapshot.CancellingHarnessTurn != nil && snapshot.CancellingHarnessTurn.FirstOrdinal == target.StartOrdinal {
+			applied := *snapshot.CancellingHarnessTurn
+			applied.Applied = true
+			snapshot.CancellingHarnessTurn = &applied
+		}
 	case RelayCommandCancelTurnFor, RelayCommandApplyQueuedFor:
 		// A cancel acknowledgement does not end its originating prompt, and
 		// must never retarget cancellation to a later one.
@@ -1405,7 +1456,7 @@ func applySteered(snapshot *RelaySnapshot, commandID, queuedCommandID string, is
 		return errors.New("steered prompt is no longer queued")
 	}
 	queued := snapshot.QueuedPrompts[0]
-	if _, isPrompt := queued.Payload.(StoredQueuedRelayPayloadPrompt); queued.CommandID != queuedCommandID || !isPrompt {
+	if queued.CommandID != queuedCommandID {
 		return errors.New("steered prompt is not the queued prompt head")
 	}
 	target, ok := snapshot.Dispatches[queuedCommandID]
@@ -1507,6 +1558,25 @@ func applyCommandTerminated(snapshot *RelaySnapshot, event *RelayEvent, commandI
 		if snapshot.CancellingPromptID != nil && *snapshot.CancellingPromptID == command.ActivePromptID {
 			snapshot.CancellingPromptID = nil
 		}
+	case RelayCommandCancelTurnTarget:
+		clearPrompt := func(promptID string) {
+			if snapshot.CancellingPromptID != nil && *snapshot.CancellingPromptID == promptID {
+				snapshot.CancellingPromptID = nil
+			}
+		}
+		switch target := command.Target.(type) {
+		case TurnInterruptTargetActivePrompt:
+			clearPrompt(target.CommandID)
+		case TurnInterruptTargetQueuedRestart:
+			clearPrompt(target.CommandID)
+		case TurnInterruptTargetCapacityRetry:
+			clearPrompt(target.CommandID)
+		case TurnInterruptTargetGoalResume, TurnInterruptTargetQuotaRecovery:
+		case TurnInterruptTargetAutonomous:
+			if stop := snapshot.CancellingHarnessTurn; stop != nil && stop.FirstOrdinal == target.StartOrdinal && !stop.Applied {
+				snapshot.CancellingHarnessTurn = nil
+			}
+		}
 	case RelayCommandCancel, RelayCommandCancelTurn:
 		snapshot.CancellingPromptID = nil
 		// A refused stop leaves the turn running. Admission refuses a second
@@ -1528,7 +1598,7 @@ func applyCommandTerminated(snapshot *RelaySnapshot, event *RelayEvent, commandI
 	}) {
 		return fmt.Errorf("terminated command %s is not in the ledger", commandID)
 	}
-	snapshot.QueuedPrompts = slices.DeleteFunc(snapshot.QueuedPrompts, func(queued StoredQueuedRelayCommand) bool {
+	snapshot.QueuedPrompts = slices.DeleteFunc(snapshot.QueuedPrompts, func(queued QueuedRelayPrompt) bool {
 		return queued.CommandID == commandID
 	})
 	mailboxContext, hasMailboxContext := snapshot.MailboxPromptContexts[commandID]
@@ -1587,21 +1657,18 @@ func applyCommandTerminated(snapshot *RelaySnapshot, event *RelayEvent, commandI
 		return fmt.Errorf("invalid interrupted prompt recovery %s", recoveryID)
 	}
 	acceptedOrdinal := snapshot.HandledCommands[commandID].AcceptedOrdinal
-	// Release every stored copy of the old execution payload before
-	// installing its replacement. No journal prefix or snapshot can contain
-	// two accepted copies, even at the snapshot byte limit.
+	// Release the old dispatch before installing its replacement. No
+	// journal prefix or snapshot can contain two accepted turns.
 	if _, err := snapshot.CompactTerminalCommands(); err != nil {
 		return err
 	}
-	prompt, ok := RelayCommandPromptBlocks(command)
-	if !ok {
+	if _, ok := RelayCommandPromptBlocks(command); !ok {
 		return errors.New("recovery command is not a prompt")
 	}
-	snapshot.HandledCommands[recoveryID] = HandledRelayCommand{Command: command, AcceptedOrdinal: acceptedOrdinal}
+	snapshot.HandledCommands[recoveryID] = HandledRelayCommand{AcceptedOrdinal: acceptedOrdinal}
 	snapshot.Dispatches[recoveryID] = RelayDispatchRecord{Command: command, State: RelayDispatchStateQueued}
-	snapshot.QueuedPrompts = slices.Insert(snapshot.QueuedPrompts, 0, StoredQueuedRelayCommand{
+	snapshot.QueuedPrompts = slices.Insert(snapshot.QueuedPrompts, 0, QueuedRelayPrompt{
 		CommandID:   recoveryID,
-		Payload:     StoredQueuedRelayPayloadPrompt{Prompt: slices.Clone(prompt)},
 		CreatedAtMs: event.RecordedAtMs,
 	})
 	if hasMailboxContext {
@@ -1843,6 +1910,9 @@ func applyMailboxEventsDelivered(snapshot *RelaySnapshot, event *RelayEvent, del
 		return errors.New("leased hook delivery is missing its event details")
 	}
 	recordHandbackMailboxAssignments(snapshot, claimed)
+	// Prompt attachment is claimed only after CommandStarted, when the
+	// worker is about to send the owning prompt to the harness.
+	recordDelegatedMailboxInstructions(snapshot, claimed)
 	if delivered.Path == MailboxDeliveryPathToolHook && delivered.LeaseID != nil {
 		snapshot.MailboxHookLease = nil
 	} else {
@@ -1867,42 +1937,48 @@ func recordCatalogueMode(snapshot *RelaySnapshot) {
 }
 
 // CompactTerminalCommands drops execution payloads only after every side
-// effect of a terminal event. Also upgrades legacy receipts when a stored
-// snapshot is opened.
+// effect of a terminal event.
 func (s *RelaySnapshot) CompactTerminalCommands() (bool, error) {
 	changed := false
 	for _, id := range slices.Sorted(maps.Keys(s.HandledCommands)) {
 		handled := s.HandledCommands[id]
-		if handled.TerminalOrdinal == nil {
+		dispatch, live := s.Dispatches[id]
+		if handled.TerminalOrdinal == nil || !live {
 			continue
 		}
-		if command := handled.Command; command != nil {
-			digest, err := relayCommandDigest(command)
+		if handled.TerminalIdentity == nil {
+			identity, err := terminalRelayCommandIdentityFromCommand(dispatch.Command)
 			if err != nil {
 				return changed, err
 			}
-			var mailboxEventKey *string
-			if delivery, ok := command.(RelayCommandDeliverMailboxEvent); ok {
-				key := delivery.Event.Key
-				mailboxEventKey = &key
-			}
-			handled.TerminalIdentity = &TerminalRelayCommandIdentity{
-				Digest:               digest,
-				MailboxEventKey:      mailboxEventKey,
-				Prompt:               RelayCommandKindOf(command) == RelayCommandKindPrompt,
-				CancelsCapacityRetry: cancelsCapacityRetry(command),
-				ReleasesHistory:      ReleasesHistory(command),
-			}
-			handled.Command = nil
+			handled.TerminalIdentity = &identity
 			s.HandledCommands[id] = handled
-			changed = true
 		}
-		if _, ok := s.Dispatches[id]; ok {
-			delete(s.Dispatches, id)
-			changed = true
-		}
+		delete(s.Dispatches, id)
+		changed = true
 	}
 	return changed, nil
+}
+
+// terminalRelayCommandIdentityFromCommand is
+// TerminalRelayCommandIdentity::from_command.
+func terminalRelayCommandIdentityFromCommand(command RelayCommand) (TerminalRelayCommandIdentity, error) {
+	digest, err := relayCommandDigest(command)
+	if err != nil {
+		return TerminalRelayCommandIdentity{}, err
+	}
+	var mailboxEventKey *string
+	if delivery, ok := command.(RelayCommandDeliverMailboxEvent); ok {
+		key := delivery.Event.Key
+		mailboxEventKey = &key
+	}
+	return TerminalRelayCommandIdentity{
+		Digest:               digest,
+		MailboxEventKey:      mailboxEventKey,
+		Prompt:               RelayCommandKindOf(command) == RelayCommandKindPrompt,
+		CancelsCapacityRetry: cancelsCapacityRetry(command),
+		ReleasesHistory:      ReleasesHistory(command),
+	}, nil
 }
 
 // ReleasesHistory: legacy archive completions also retry collection of an
@@ -1937,7 +2013,7 @@ func terminalizeRemovedPrompts(snapshot *RelaySnapshot, removedCommandIDs []stri
 		// mailbox context it holds (a restart continuation inherits one).
 		delete(snapshot.MailboxPromptContexts, commandID)
 	}
-	snapshot.QueuedPrompts = slices.DeleteFunc(snapshot.QueuedPrompts, func(queued StoredQueuedRelayCommand) bool {
+	snapshot.QueuedPrompts = slices.DeleteFunc(snapshot.QueuedPrompts, func(queued QueuedRelayPrompt) bool {
 		return slices.Contains(removedCommandIDs, queued.CommandID)
 	})
 	return nil
@@ -1975,8 +2051,9 @@ func ValidateRelaySnapshotFrontiers(snapshot *RelaySnapshot) error {
 // automated recovery.
 func cancelsCapacityRetry(command RelayCommand) bool {
 	switch command.(type) {
-	case RelayCommandPrompt, RelayCommandCancel, RelayCommandCancelTurn, RelayCommandSetConfig,
-		RelayCommandRestoreExecutionMode, RelayCommandGoalControl, RelayCommandSetSessionMode, RelayCommandClose:
+	case RelayCommandPrompt, RelayCommandCancel, RelayCommandCancelTurn, RelayCommandCancelTurnTarget,
+		RelayCommandSetConfig, RelayCommandRestoreExecutionMode, RelayCommandGoalControl,
+		RelayCommandSetSessionMode, RelayCommandClose:
 		return true
 	}
 	return false
@@ -1991,6 +2068,50 @@ func recordHandbackMailboxAssignments(snapshot *RelaySnapshot, events []MailboxE
 		assignmentID := id
 		snapshot.HandbackChecks.AssignmentID = &assignmentID
 		handbackContext(snapshot).HandbackUser(id, []acpschema.ContentBlock{relayTextBlock(text)})
+	}
+}
+
+func recordDelegatedParentInstruction(snapshot *RelaySnapshot, instruction DelegatedParentInstruction) {
+	if slices.ContainsFunc(snapshot.DelegatedParentInstructions, func(input DelegatedParentInstruction) bool {
+		return input.ID == instruction.ID
+	}) {
+		return
+	}
+	if len(instruction.ID) > UserBytes {
+		snapshot.DelegatedParentInstructionsOmitted = true
+		return
+	}
+	textBudget := UserBytes - len(instruction.ID)
+	if len(instruction.Text) > textBudget {
+		instruction.Text = instruction.Text[:floorCharBoundary(instruction.Text, textBudget)]
+		snapshot.DelegatedParentInstructionsOmitted = true
+	}
+	// Published snapshots may share the old slice, so append to a copy.
+	instructions := append(slices.Clone(snapshot.DelegatedParentInstructions), instruction)
+	bytes, retained := 0, 0
+	for index := len(instructions) - 1; index >= 0 && retained < MaxMessages; index-- {
+		bytes += len(instructions[index].ID) + len(instructions[index].Text)
+		if bytes > UserBytes {
+			break
+		}
+		retained++
+	}
+	if removed := len(instructions) - retained; removed > 0 {
+		instructions = slices.Clone(instructions[removed:])
+		snapshot.DelegatedParentInstructionsOmitted = true
+	}
+	snapshot.DelegatedParentInstructions = instructions
+}
+
+func recordDelegatedMailboxInstructions(snapshot *RelaySnapshot, events []MailboxEvent) {
+	for i := range events {
+		if body, ok := events[i].Body.(MailboxEventBodyParentMessage); ok {
+			recordDelegatedParentInstruction(snapshot, DelegatedParentInstruction{
+				ID:   "parent-mailbox:" + events[i].Key,
+				Kind: DelegatedParentInstructionKindParentMessage,
+				Text: body.Text,
+			})
+		}
 	}
 }
 
@@ -2057,7 +2178,9 @@ func applyAssessmentContext(snapshot *RelaySnapshot, event *RelayEvent) {
 		id := *delivered
 		dispatch, known := snapshot.Dispatches[id]
 		if wake, ok := dispatch.Command.(RelayCommandMailboxWake); known && ok && !IsRestartContinuation(id) {
-			recordHandbackMailboxAssignments(snapshot, slices.Clone(wake.Events))
+			events := slices.Clone(wake.Events)
+			recordHandbackMailboxAssignments(snapshot, events)
+			recordDelegatedMailboxInstructions(snapshot, events)
 		}
 		if prompt, ok := relayDispatchPrompt(snapshot, id); ok {
 			// The initial assignment can be queued before the worker records
@@ -2074,6 +2197,21 @@ func applyAssessmentContext(snapshot *RelaySnapshot, event *RelayEvent) {
 			}
 			if snapshot.HandbackChecks.Context != nil {
 				snapshot.HandbackChecks.Context.HandbackUser(id, prompt)
+			}
+			_, started := event.Observation.(RelayObservationCommandStarted)
+			_, isPrompt := snapshot.Dispatches[id].Command.(RelayCommandPrompt)
+			if started && generated && producer == GeneratedPromptSubagentSpawn && isPrompt {
+				var texts []string
+				for _, block := range prompt {
+					if block.Kind == acpschema.ContentBlockKindText && block.Text != nil {
+						texts = append(texts, block.Text.Text)
+					}
+				}
+				recordDelegatedParentInstruction(snapshot, DelegatedParentInstruction{
+					ID:   id,
+					Kind: DelegatedParentInstructionKindSpawnBrief,
+					Text: strings.Join(texts, "\n"),
+				})
 			}
 		}
 		switch dispatch.Command.(type) {
@@ -2104,7 +2242,23 @@ func applyAssessmentContext(snapshot *RelaySnapshot, event *RelayEvent) {
 				snapshot.CancellingPromptID = &id
 			}
 		}
+		pendingRequest := snapshot.PendingElicitations[observation.ElicitationID]
 		delete(snapshot.PendingElicitations, observation.ElicitationID)
+		if input, ok := TrustedUserInputFromElicitation(
+			// Legacy bridges could reuse IDs. The ordinal distinguishes their
+			// answers.
+			fmt.Sprintf("elicitation:%d:%s", event.Ordinal, observation.ElicitationID),
+			observation.ElicitationID,
+			pendingRequest,
+			observation.Action,
+			observation.PermissionDecision,
+			observation.Reply,
+			observation.Answers,
+		); ok {
+			inputs := append(snapshot.TrustedUserInputs, input)
+			retained := TrustedUserInputsRetainedCount(inputs)
+			snapshot.TrustedUserInputs = slices.Clone(inputs[len(inputs)-retained:])
+		}
 		if observation.Reply != nil {
 			clearNotifications(snapshot, event.Ordinal)
 			editAssessmentContext(snapshot, func(context *ContextHistory) { context.SetAsideReplies(true) })
@@ -2158,6 +2312,10 @@ func applyAssessmentContext(snapshot *RelaySnapshot, event *RelayEvent) {
 		case RelayCommandOutcomeContextCleared:
 			context := DefaultContextHistory()
 			snapshot.AssessmentContext = &context
+			snapshot.TrustedUserInputs = nil
+			snapshot.DelegatedParentInstructions = nil
+			snapshot.DelegatedParentInstructionsOmitted = false
+			snapshot.PriorGuardianReviews = nil
 			snapshot.Assessment = nil
 			// The conversation that held any open request is gone, so fence
 			// it like person input; a fresh conversation inherits no

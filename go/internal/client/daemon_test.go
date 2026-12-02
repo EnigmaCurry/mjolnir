@@ -203,6 +203,25 @@ func TestContainerOwnerToleratesFutureFieldsWhileLegacyMetadataStaysStrict(t *te
 	}
 }
 
+func TestAPIEndpointDiscoveryToleratesFutureFields(t *testing.T) {
+	path := APIEndpointPathIn(t.TempDir())
+	body := fmt.Sprintf(`{"address": "127.0.0.1:8787", "token": "fixture-token", "pid": 42,
+		"instance_id": "current-start", "protocol_version": %d, "future_field": {"extra": true}}`, ProtocolVersion)
+	if err := os.WriteFile(path, []byte(body), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	endpoint, err := ReadAPIEndpointFrom(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if endpoint == nil {
+		t.Fatal("no endpoint")
+	}
+	if endpoint.InstanceID != "current-start" {
+		t.Fatalf("instance %q", endpoint.InstanceID)
+	}
+}
+
 // Hard-won: 372572b0b7b6: stopped daemon endpoint removal broke status and session refresh
 func TestAMissingEndpointFileReadsAsAStoppedDaemon(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "daemon.json")
@@ -764,12 +783,12 @@ func TestRefusedBlobConsumerReuploadsBeforeSingleAcceptance(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			install, ok := consume.Action.(DaemonActionInstallAttachment)
+			transcribe, ok := consume.Action.(DaemonActionTranscribeAudio)
 			if !ok {
 				return errors.New("expected consumer")
 			}
-			if install.Blob != blob {
-				return fmt.Errorf("consumed %q, uploaded %q", install.Blob, blob)
+			if transcribe.Blob != blob {
+				return fmt.Errorf("consumed %q, uploaded %q", transcribe.Blob, blob)
 			}
 			if attempt == 2 {
 				// Lost ACK must not reconnect or replay.
@@ -791,15 +810,8 @@ func TestRefusedBlobConsumerReuploadsBeforeSingleAcceptance(t *testing.T) {
 		}
 		return nil
 	})
-	reference := core.AttachmentRef{
-		Sha256:   strings.Repeat("a", 64),
-		MimeType: "image/png",
-		Size:     len(payload),
-		Width:    1,
-		Height:   1,
-	}
 	action := func(blob string) DaemonAction {
-		return DaemonActionInstallAttachment{SessionID: "session", Reference: reference, Blob: blob}
+		return DaemonActionTranscribeAudio{PreferredProfile: "test", Blob: blob}
 	}
 	reader := bytes.NewReader(payload)
 	client := daemonTestConnect(t, metadata)

@@ -494,7 +494,7 @@ func TestRawCheckpointRestoresReviewRefsAndDeclaresTheNewSchema(t *testing.T) {
 	baseline := "refs/mj/review-baseline"
 	start := "refs/mj/session-start/" + checkpointSha256Hex(session) + "/" + checkpointSha256Hex(baseline)
 	checkpointWriteFile(t, filepath.Join(source, "README.md"), []byte("review baseline\n"))
-	tree := checkpointMust(CaptureWorktreeTree(SystemGit{}, source))(t)
+	tree := fixtureTreeWithEdit(source, "README.md")
 	point := checkpointMust(RecordReviewPoint(SystemGit{}, source, &ReviewPoint{
 		Tree:    tree,
 		Head:    &head,
@@ -613,13 +613,13 @@ func TestRemoteWorkspaceCaptureUsesImmutableMarkerBaseAfterOriginMoves(t *testin
 	gitLine(repository, "update-ref", "refs/remotes/origin/main", head)
 
 	spec.Repositories[0].Capture = CheckpointRepositoryCapture{Mode: CheckpointRepositoryCaptureRemoteWorkspace}
-	repositories := checkpointMust(collectCheckpointRepositories(spec.WorkspaceRoot, spec.Repositories, SystemGit{}))(t)
+	repositories := checkpointMust(collectCheckpointRepositories(spec.WorkspaceRoot, spec.Repositories, SystemGit{}, temp))(t)
 	snapshot := repositories[0]
 	if !snapshot.Metadata.RemoteWorkspace || snapshot.Metadata.BaseCommit != base || snapshot.Metadata.HeadCommit != head ||
 		!slices.Equal(snapshot.Metadata.PushURLs, []string{pushURL}) {
 		t.Fatalf("metadata = %+v", snapshot.Metadata)
 	}
-	if len(snapshot.CommittedBundle) == 0 {
+	if size := checkpointMust(repositoryPayloadSize(snapshot.CommittedBundle))(t); size == 0 {
 		t.Fatal("the session commit was not bundled")
 	}
 }
