@@ -67,6 +67,7 @@ check `web/src/api/types.ts` for changes to the shapes in `mj.ts`.
 
 ## Not done
 
-Answering an agent's structured questions (from `/mj` or the model) (it shows the question and sends you
-to `mj` or the web viewer), suspending sessions,
-changing a running session's model, and peeking at a session that is not running.
+- Answering an agent's structured questions, from `/mj` or from the model:
+  `/mj` shows the question and sends you to `mj` or the web viewer.
+- Suspending sessions, and changing a running session's model, from `/mj`.
+- Peeking at a session that is not running (`mj transcript` reads it).
