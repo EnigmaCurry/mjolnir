@@ -136,7 +136,15 @@ interface SuspendPreflight {
 
 interface LaunchOptions {
   profiles: { id: string; harness: string }[];
-  targets: { id: string; kind: string; runtime_missing?: unknown }[];
+  targets: {
+    id: string;
+    kind: string;
+    host?: string | null;
+    runtime_missing?: unknown;
+    /** "ready", "unavailable", or "unknown" until the daemon checks. */
+    availability?: string;
+  }[];
+  default?: { profile_id?: string; target_id?: string } | null;
 }
 
 interface Transcript {
@@ -1065,8 +1073,59 @@ export default function (pi: ExtensionAPI) {
    * after the folder unless `--workspace` names another. `mj new` picks the
    * saved profile and target.
    */
+  /** What running on a target means, for the target menu. */
+  function targetMeaning(kind: string, host?: string | null): string {
+    if (kind === "local-bare") return "on this machine, in this folder";
+    if (kind === "local-podman") return "in a Podman container here (cloned from the project's Git remote)";
+    if (kind === "local-docker") return "in a Docker container here (cloned from the project's Git remote)";
+    if (kind.startsWith("ssh")) return `on ${host ?? "a remote host"} (${kind})`;
+    return kind;
+  }
+
+  /** Ask which target the new session runs on; the saved default comes first. */
+  async function chooseTarget(ctx: ExtensionContext): Promise<string | undefined> {
+    let options: LaunchOptions;
+    try {
+      options = await daemon.request<LaunchOptions>("GET", "/options");
+      if (options.targets.some((t) => t.availability === "unknown")) {
+        // The daemon checks targets only when asked; the answer comes back
+        // in the options. Show the menu after a few seconds regardless, with
+        // the targets still unchecked marked as such.
+        ctx.ui.notify("mj: checking which targets are available…", "info");
+        await daemon.request("POST", "/actions", { action: "check-availability" });
+        for (let i = 0; i < 20 && options.targets.some((t) => t.availability === "unknown"); i++) {
+          await sleep(500);
+          options = await daemon.request<LaunchOptions>("GET", "/options");
+        }
+      }
+    } catch (e) {
+      ctx.ui.notify(`mj: ${(e as Error).message}`, "error");
+      return undefined;
+    }
+    const preferred = options.default?.target_id;
+    const targets = options.targets
+      .filter((t) => !t.runtime_missing && t.availability !== "unavailable")
+      .sort((a, b) => Number(b.id === preferred) - Number(a.id === preferred));
+    if (!targets.length) {
+      ctx.ui.notify("mj: no target is available (mj doctor says why)", "error");
+      return undefined;
+    }
+    if (targets.length === 1) return targets[0].id;
+    const labels = targets.map(
+      (t) =>
+        `${t.id}: ${targetMeaning(t.kind, t.host)}${t.availability === "unknown" ? " (not checked yet)" : ""}`,
+    );
+    const picked = await ctx.ui.select("Where should the session run?", labels);
+    return picked ? targets[labels.indexOf(picked)].id : undefined;
+  }
+
   async function create(ctx: ExtensionContext, arg: string): Promise<void> {
     const { flags, prompt, workspace } = parseNew(arg);
+    if (!flags.includes("--target")) {
+      const target = await chooseTarget(ctx);
+      if (!target) return;
+      flags.push("--target", target);
+    }
     if (!workspace) {
       // One workspace per project folder, named after it: created the first
       // time, reused after (`mj workspaces create` selects an existing one).
