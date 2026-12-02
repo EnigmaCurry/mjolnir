@@ -1073,12 +1073,25 @@ export default function (pi: ExtensionAPI) {
       made = await runNew(ctx.cwd, flags, prompt);
     } catch (e) {
       const why = (e as Error).message;
-      const names = [...workspaces.values()].sort();
-      if (workspace || !/--workspace NAME/.test(why) || !names.length) {
+      if (workspace || !/--workspace NAME/.test(why)) {
         return note(["mj new failed:", ...why.split("\n")]);
       }
-      const picked = await ctx.ui.select("Create it in which workspace?", names);
+      const NEW = "New workspace…";
+      const names = [...workspaces.values()].sort();
+      let picked = await ctx.ui.select("Create it in which workspace?", [...names, NEW]);
       if (!picked) return;
+      if (picked === NEW) {
+        const folder = ctx.cwd.split("/").filter(Boolean).pop() ?? "work";
+        const typed = (await ctx.ui.input(`New workspace name (empty: ${folder})`, folder))?.trim();
+        if (typed === undefined) return;
+        picked = typed || folder;
+        try {
+          // Creates it, or selects the one that already has the name.
+          await runMj(["workspaces", "create", picked]);
+        } catch (e2) {
+          return note([`could not create workspace ${picked}:`, ...(e2 as Error).message.split("\n")]);
+        }
+      }
       try {
         made = await runNew(ctx.cwd, [...flags, "--workspace", picked], prompt);
       } catch (e2) {
