@@ -99,6 +99,13 @@ The push creates `my-idea` on Forgejo, private. Now
 `mj new --target podman --project-directory . "..."` works, and the session can
 push branches back (`git push` in the session publishes its branch).
 
+## For pi's `mjolnir` skill
+
+`contrib/pi-mj`'s skill prepares new projects for sessions. It publishes them
+to the address in `~/.config/forgejo/url`, your Forgejo plus your user name:
+
+    printf 'http://YOUR.ADDRESS:3000/%s\n' "$USER" > ~/.config/forgejo/url
+
 ## Looking after it
 
 - **Upgrade:** change the image tag in

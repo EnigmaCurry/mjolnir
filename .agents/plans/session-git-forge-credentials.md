@@ -26,7 +26,8 @@ To see it working: create a private repository on the forge, run `mj new --targe
 - [x] (2026-12-02 23:10Z) Milestone 2: the first clone uses a matching forge token. `clone_commands` takes `CloneCredentials { github_token, git }`; `ProvisionOptions` gained `git_credentials`; the controller reads the tokens in provisioning's `preparation` step (so a bad token file fails under the provisioning failure handling) and in resume repair. Test: `checkout_authentication_uses_real_git_without_persisting_the_token` extended (forge token on stdin only for a covered repository, never in argv; another forge's entry gives nothing).
 - [x] (2026-12-02 23:50Z) Milestone 3: the running session's Git uses the forge token. `install_session_git_credentials` and `install_configured_session_git_credentials` in `mj-worker-staging/src/worker_binary/session_token.rs`, called from `start_worker` (`process.rs`) and the recovery restart (`mj-session-runtime/src/session_manager/recovery.rs`); the worker includes `<worker root>/git-credentials/config` (`SESSION_GIT_CREDENTIALS_DIRECTORY` in `mj-core/src/worker_launch.rs`). Tests: `session_git_reads_forge_credentials_only_when_credentialed` (mj-worker, real Git), `session_git_credentials_install_replaces_and_removes_token_files` (mj-session-runtime, the real install script).
 - [x] (2026-12-03 00:20Z) Milestone 4: `mj migrate` relocates forge token paths (`preflight.rs` checks them, `rewrite.rs` relocates them; `staged_config_rewrites_profile_homes_and_ec2_paths_with_native_daemon` extended). Documentation: "Credentials for other Git forges" in `docs/src/content/docs/workspaces-bundles.md`, a pointer from `containers.md`, and `contrib/forgejo/` (how-to and Quadlet unit).
-- [ ] Milestone 5: end-to-end in an isolated instance against a real Forgejo; then install.
+- [x] (2026-12-03 00:50Z) Milestone 5: end to end in the isolated instance `forgetest` (daemon build 4fd0fcd5) against a real Forgejo 17.0.2 on the development host. A Podman session on a private repository cloned it, created branch `hello`, committed and pushed (the branch and file confirmed through Forgejo's API). The token was in neither the container's environment nor any process's argv or environ; it existed only in `git-credentials/token-0` (mode 600). A `--no-github-credentials` session started (its clone authenticated) but its `git push` failed with "could not read Username", and it had no `git-credentials` directory.
+- [ ] Install on the host (`just install`, `mj daemon restart`) and add the `[[git.credentials]]` entry to the live configuration.
 
 ## Surprises & Discoveries
 
@@ -60,7 +61,7 @@ To see it working: create a private repository on the forge, run `mj new --targe
 
 ## Outcomes & Retrospective
 
-(To be written at completion.)
+Container sessions now clone private repositories from a self-hosted forge and push branches back, with the token kept out of argv, environments and Git configuration files; a credential-free session gets none. The work followed the GitHub token's two paths but used one mechanism for both of a forge token's uses (stdin for the clone, an installed file read by a URL-scoped helper for the session), which kept the change small: no new environment secrets, no worker seeding, and old controllers and workers mix safely because a missing include is ignored. Remaining limitation, by decision: removing every `[[git.credentials]]` entry does not reach sessions that already exist. Lesson: a configuration error's reason must be in its message, not an anyhow context, because serde prints only the outermost message.
 
 ## Context and Orientation
 
@@ -136,3 +137,5 @@ In `mj-core/src/remote_git.rs`:
     pub fn token_credential_for<'a>(credentials: &'a [TokenCredential], url: &str) -> Option<&'a TokenCredential>;
     pub fn token_credential_clone_config(url: &str, username: &str) -> Vec<String>;
     pub fn session_credential_gitconfig(entries: &[(String, String, String)]) -> String;
+
+Revision 2026-12-03: milestones 1 to 5 completed and recorded; the test instance's evidence is in Progress; Outcomes written. The plan's example addresses use documentation ranges (192.0.2.0/24, git.example) rather than the development host's.

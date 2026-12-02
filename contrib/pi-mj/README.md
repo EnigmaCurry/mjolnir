@@ -8,6 +8,17 @@ conversation stream in.
 pi -e contrib/pi-mj/mj.ts
 ```
 
+## Set it up with an agent
+
+Give this to any coding agent on the machine that runs Mjolnir (`mj` and `pi`
+installed):
+
+> Set up pi to drive Mjolnir: if `mj` or `pi` is not installed, stop and tell me. If https://github.com/EnigmaCurry/mjolnir is not already cloned on this machine, clone it. Make the host ready for Mjolnir by following `mj doctor instructions --platform linux` (or `macos`): the `mj doctor --json` loop, fixing each `fixable` check, then `mj doctor --json --smoke`; ask me before installing packages, using sudo, or changing system settings, and ask which harness profiles I use rather than signing in every one (a profile I don't use may stay `fixable`). If nothing starts the Mjolnir daemon at boot yet (no systemd user unit for it in `systemctl --user list-unit-files`), install that clone's `contrib/pi-mj/mjolnir.service` as described in its header comment: copy it to `~/.config/systemd/user/`, replace `MJ` with the output of `command -v mj`, run `loginctl enable-linger "$USER"` (ask me if that is refused), `systemctl --user daemon-reload`, `systemctl --user enable --now mjolnir`, and check `mj daemon status`; do not replace a unit or daemon setup that already exists. Then add the absolute path of its `contrib/pi-mj/mj.ts` to the `extensions` array in `~/.pi/agent/settings.json`, creating the array if needed and keeping every other setting; then start pi in a terminal you can read (for example in tmux) and confirm that its startup screen lists `mj.ts` under Extensions and `mjolnir` under Skills, and that typing `/mj ls` lists the daemon's sessions. Read `contrib/pi-mj/README.md` in that clone for details, and report what you changed.
+
+To also have new projects published to a Forgejo on the same machine, follow
+[`contrib/forgejo`](../forgejo/README.md); the skill uses it when
+`~/.config/forgejo/url` exists.
+
 | Command | What it does |
 | --- | --- |
 | `/mj` or `/mj ls` | Lists sessions by workspace, with their state. |

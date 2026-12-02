@@ -1,6 +1,6 @@
 ---
 name: mjolnir
-description: Drive Mjolnir coding-agent sessions with the `mj` CLI - list sessions, create one on a folder, prompt it, wait for or check on its turn, and read what it did. Use when the user asks you to hand work to a Mjolnir session, start or prompt one, or check on one.
+description: Drive Mjolnir coding-agent sessions with the `mj` CLI - prepare a new project (git init, publish to the user's own Forgejo), list sessions, create one on a folder, prompt it, wait for or check on its turn, and read what it did. Use when the user asks you to hand work to a Mjolnir session, start or prompt one, set up a project for one, or check on one.
 ---
 
 # Mjolnir from pi
@@ -38,6 +38,35 @@ mj new --json --workspace NAME --project-directory DIR --title "TITLE" "FIRST PR
   them only when the user asks for a particular one.
 - `mj new` explains what it is missing when it cannot decide something (for
   example the workspace). Ask the user rather than guessing a workspace.
+
+## Prepare a new project
+
+Container sessions (Podman, Docker, remote hosts) clone the project from its
+network Git remote; they never see the folder itself. `mj new` refuses a folder
+that is not a Git repository with a commit, or whose repository has no network
+remote ("the project's Git repository has no remote"). When the user asks for
+a session on such a folder, prepare it, then create the session:
+
+1. Not a Git repository: `git init -b main`. Look at `git status` before the
+   first commit: leave out build output and anything secret (`.env`, keys,
+   tokens); write a `.gitignore` for them. Then `git add -A` and
+   `git commit -m "Initial commit"`.
+2. No remote: if `~/.config/forgejo/url` exists, it holds the base URL of the
+   user's own Git forge (their Forgejo, with the owner, for example
+   `http://192.0.2.10:3000/me`). Publish the project there, private:
+
+       git remote add origin "$(cat ~/.config/forgejo/url)/NAME.git"
+       git push -u origin main
+
+   `NAME` is the folder's name unless the user gives one. The push creates the
+   repository on the forge; Git on this machine already has the credential.
+   Without that file, ask the user where the project should be published
+   (for example a GitHub repository they create), and do not invent a remote.
+3. Then `mj new --json --workspace NAME --project-directory DIR ...` as above.
+   Sessions get the forge's token from Mjolnir's configuration, so they can
+   clone the private repository and push their branches back to it.
+
+Tell the user what you published and where.
 
 ## Prompt one
 

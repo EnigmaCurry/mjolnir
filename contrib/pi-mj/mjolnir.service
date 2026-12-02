@@ -1,0 +1,31 @@
+# Start the Mjolnir daemon at boot, as a systemd user unit.
+#
+# Install: copy to ~/.config/systemd/user/, replace MJ with the absolute path
+# of `mj` (`command -v mj`), then:
+#   loginctl enable-linger "$USER"     # run without a login, from boot
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now mjolnir
+#   mj daemon status
+#
+# This unit does not run the daemon itself. `mj` owns the daemon's
+# lifecycle: with lingering on, it starts `mj daemon-run` in a transient
+# scope of its own (systemd-run --user --scope), which outlives this unit and
+# keeps daemon upgrades and handoffs working; a daemon owned by this unit
+# would fight them. The unit only asks for it at boot.
+
+[Unit]
+Description=Start the Mjolnir daemon
+After=podman.socket
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# `endpoint` starts the daemon when none is running. Its output includes the
+# API token, which must not reach the journal.
+ExecStart=MJ daemon endpoint --json
+StandardOutput=null
+ExecStop=MJ daemon stop
+TimeoutStartSec=5min
+
+[Install]
+WantedBy=default.target
