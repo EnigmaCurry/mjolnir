@@ -1640,6 +1640,8 @@ export default function (pi: ExtensionAPI) {
   }
 
   function showMap(ctx: ExtensionContext, selectId?: string): Promise<MapAction> {
+    // Full screen, so the map is an uncluttered overview of its own.
+    const options = { overlay: true, overlayOptions: { anchor: "center", width: "100%", maxHeight: "100%" } };
     return ctx.ui.custom<MapAction>((tui, theme, keybindings, done) => {
       let selected = Math.max(
         0,
@@ -1663,15 +1665,32 @@ export default function (pi: ExtensionAPI) {
       return {
         invalidate() {},
         render(width: number): string[] {
+          // A full-screen overlay with one framed panel in the middle. Every
+          // region has a fixed height, padded when it has less to show, so
+          // the panel neither moves nor changes size as content comes and goes.
           const lines = mapLines();
           if (selected >= lines.length) selected = Math.max(0, lines.length - 1);
           const current = lines[selected];
-          const rowsTotal = typeof tui?.terminal?.rows === "number" ? tui.terminal.rows : process.stdout.rows || 40;
-          const listHeight = Math.max(5, rowsTotal - 16);
+          const screenRows = typeof tui?.terminal?.rows === "number" ? tui.terminal.rows : process.stdout.rows || 40;
+          const panelWidth = Math.max(20, Math.min(110, width - 4));
+          const panelHeight = Math.max(14, Math.min(30, screenRows - 2));
+          const inner = panelWidth - 4; // frame and one space each side
+          const PREVIEW = 8;
+          const listHeight = panelHeight - 2 /* frame */ - 2 /* title, blank */ - 1 /* rule */ - PREVIEW - 2 /* message, help */;
+          const fit = (line: string) => {
+            const cut = truncateToWidth(line, inner);
+            return cut + " ".repeat(Math.max(0, inner - visibleWidth(cut)));
+          };
+
+          const body: string[] = [];
+          body.push(theme.fg("accent", "◆ Mjolnir") + theme.fg("dim", `  ${sessions.size} sessions · ${link}`), "");
           const start = Math.min(Math.max(0, selected - Math.floor(listHeight / 2)), Math.max(0, lines.length - listHeight));
-          const out = [theme.fg("accent", "◆ Mjolnir") + theme.fg("dim", `  ${sessions.size} sessions · ${link}`)];
-          for (let i = start; i < Math.min(lines.length, start + listHeight); i++) {
+          for (let i = start; i < start + listHeight; i++) {
             const l = lines[i];
+            if (!l) {
+              body.push("");
+              continue;
+            }
             const cursor = i === selected ? theme.fg("accent", "› ") : "  ";
             let text: string;
             if (l.kind === "workspace") {
@@ -1687,31 +1706,48 @@ export default function (pi: ExtensionAPI) {
                 here +
                 theme.fg("dim", `  ${modelText(r)} on ${r.target_id}`);
             }
-            out.push(truncateToWidth(cursor + text, width));
+            body.push(cursor + text);
           }
-          if (lines.length > listHeight) out.push(theme.fg("dim", `  (${selected + 1}/${lines.length})`));
-          out.push(theme.fg("dim", "─".repeat(Math.max(1, Math.min(width, 80)))));
+          const position = lines.length > listHeight ? ` ${selected + 1}/${lines.length} ` : "";
+          body.push(theme.fg("dim", "─".repeat(Math.max(0, inner - position.length)) + position));
+          const detail: string[] = [];
           if (current?.row) {
             const r = current.row;
             void preview(r.id);
-            if (r.attention === "needs_input") {
-              out.push(truncateToWidth(theme.fg("warning", `? ${r.question_message ?? "waiting for you"}`), width));
-            }
-            for (const line of previews.get(r.id)?.lines ?? []) out.push(truncateToWidth(theme.fg("dim", line), width));
+            if (r.attention === "needs_input") detail.push(theme.fg("warning", `? ${r.question_message ?? "waiting for you"}`));
+            for (const line of previews.get(r.id)?.lines ?? []) detail.push(theme.fg("dim", line));
           } else if (current) {
-            out.push(theme.fg("dim", `workspace ${current.workspace}: n starts a session here, on pi's folder`));
+            detail.push(theme.fg("dim", `workspace ${current.workspace}: n starts a session here, on pi's folder`));
           }
-          if (message) out.push(theme.fg("warning", message));
-          out.push(
-            truncateToWidth(
-              theme.fg(
-                "dim",
-                "↑↓ move · enter attach · n new · x stop turn · s suspend · r resume · R restart · m move · c cancel · d destroy · esc close",
-              ),
-              width,
+          const shown = detail.slice(-PREVIEW);
+          while (shown.length < PREVIEW) shown.push("");
+          body.push(...shown);
+          body.push(message ? theme.fg("warning", message) : "");
+          body.push(
+            theme.fg(
+              "dim",
+              "enter attach · n new · x stop · s suspend · r resume · R restart · m move · c cancel · d destroy · esc",
             ),
           );
-          return out;
+
+          const frame = (left: string, fill: string, right: string) =>
+            theme.fg("dim", left + fill.repeat(panelWidth - 2) + right);
+          const panel = [
+            frame("╭", "─", "╮"),
+            ...body.map((line) => theme.fg("dim", "│") + " " + fit(line) + " " + theme.fg("dim", "│")),
+            frame("╰", "─", "╯"),
+          ];
+          const margin = " ".repeat(Math.floor((width - panelWidth) / 2));
+          const blank = " ".repeat(width);
+          const top = Math.max(0, Math.floor((screenRows - panel.length) / 2));
+          const screen: string[] = [];
+          for (let i = 0; i < top; i++) screen.push(blank);
+          for (const line of panel) {
+            const placed = margin + line;
+            screen.push(placed + " ".repeat(Math.max(0, width - visibleWidth(placed))));
+          }
+          while (screen.length < screenRows) screen.push(blank);
+          return screen.slice(0, screenRows);
         },
         handleInput(data: string): void {
           const lines = mapLines();
@@ -1746,7 +1782,7 @@ export default function (pi: ExtensionAPI) {
           tui.requestRender();
         },
       };
-    });
+    }, options as never);
   }
 
   pi.registerCommand("mj", {
