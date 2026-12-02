@@ -590,10 +590,11 @@ export default function (pi: ExtensionAPI) {
     const rest = [...a.entries.values()].filter((e) => e.id > a.committedThrough).sort((x, y) => x.id - y.id);
     commit(a, rest);
     note([`detached from ${a.title}`]);
+    pi.appendEntry("mj-state", { attached: null });
   }
 
   function commit(a: Attached, entries: Entry[]): void {
-    for (const entry of entries) pi.appendEntry("mj-entry", { title: a.title, entry });
+    for (const entry of entries) pi.appendEntry("mj-entry", { session: a.id, title: a.title, entry });
   }
 
   // ---- commands --------------------------------------------------------------
@@ -939,25 +940,35 @@ export default function (pi: ExtensionAPI) {
   }
 
   /** Follow one session by id; its row may not have reached the feed yet. */
-  async function follow(ctx: ExtensionContext, id: string, offer = true): Promise<void> {
+  async function follow(
+    ctx: ExtensionContext,
+    id: string,
+    offer = true,
+    restored?: { committedThrough: number },
+  ): Promise<void> {
     const row = sessions.get(id);
     release();
     const a: Attached = {
       id,
       title: row?.title ?? "new session",
       entries: new Map(),
-      committedThrough: 0,
+      committedThrough: restored?.committedThrough ?? 0,
       afterSeq: null,
       presentationKey: null,
       wanted: 0,
       fetching: false,
-      first: true,
+      // A restored attachment's history is already in pi's chat.
+      first: !restored,
       wasLive: isLive(row),
       resuming: false,
       pending: [],
     };
     attached = a;
-    note([`attached to ${short(id)} ${a.title}: what you type now goes to it; /mj detach to stop`]);
+    // Remembered in pi's session, so a /reload or a resumed pi attaches again.
+    pi.appendEntry("mj-state", { attached: id });
+    if (!restored) {
+      note([`attached to ${short(id)} ${a.title}: what you type now goes to it; /mj detach to stop`]);
+    }
     refresh();
     if (!row || a.wasLive || row.transitioning) {
       // A session that is starting or moving is fetched when it goes live.
@@ -1313,6 +1324,37 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", async (_event, ctx) => {
     ui = ctx;
+    // Attach again to the session this pi session was attached to when it
+    // last stopped (a /reload, or pi resumed later), without repeating the
+    // conversation already written into the chat.
+    let id: string | null = null;
+    // The newest entry of each session already in the chat, over the whole
+    // branch: attaching to a session again continues after it.
+    const written = new Map<string, number>();
+    for (const entry of ctx.sessionManager.getBranch() as { type: string; customType?: string; data?: unknown }[]) {
+      if (entry.type !== "custom") continue;
+      if (entry.customType === "mj-state") {
+        id = (entry.data as { attached?: string | null } | undefined)?.attached ?? null;
+      } else if (entry.customType === "mj-entry") {
+        const data = entry.data as { session?: string; entry?: Entry } | undefined;
+        if (data?.session && data.entry) {
+          written.set(data.session, Math.max(written.get(data.session) ?? 0, data.entry.id));
+        }
+      }
+    }
+    if (!id) return;
+    const committedThrough = written.get(id) ?? 0;
+    const restore = id;
+    void (async () => {
+      ensureFeed();
+      try {
+        await waitForSnapshot();
+      } catch (e) {
+        return ctx.ui.notify(`mj: could not attach again: ${(e as Error).message}`, "warning");
+      }
+      if (!sessions.has(restore)) return note([`the attached session ${short(restore)} is gone`]);
+      await follow(ctx, restore, false, { committedThrough });
+    })();
   });
 
   pi.on("session_shutdown", async () => {
