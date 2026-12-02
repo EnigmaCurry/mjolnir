@@ -38,7 +38,7 @@
 // the first /mj command, and everything stops with the pi session.
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { matchesKey, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { matchesKey, Text, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -1595,7 +1595,8 @@ export default function (pi: ExtensionAPI) {
     let lines: string[];
     try {
       const t = await daemon.request<Transcript>("GET", `/conversations/${id}`);
-      lines = tail(t.entries, 8);
+      // Plenty: the map shows as many of the newest as its preview area holds.
+      lines = tail(t.entries, 400);
     } catch (e) {
       lines = [e instanceof HttpError && e.status === 404 ? "(not running)" : `(${(e as Error).message})`];
     }
@@ -1678,11 +1679,14 @@ export default function (pi: ExtensionAPI) {
           if (selected >= lines.length) selected = Math.max(0, lines.length - 1);
           const current = lines[selected];
           const screenRows = typeof tui?.terminal?.rows === "number" ? tui.terminal.rows : process.stdout.rows || 40;
-          const panelWidth = Math.max(20, Math.min(110, width - 4));
-          const panelHeight = Math.max(14, Math.min(30, screenRows - 2));
+          // Most of the screen; the list takes about 40% of the inside and
+          // the preview the rest. Fixed for a given terminal size.
+          const panelWidth = Math.max(20, Math.min(width - 4, Math.floor(width * 0.92)));
+          const panelHeight = Math.max(16, Math.min(screenRows - 2, Math.floor(screenRows * 0.92)));
           const inner = panelWidth - 4; // frame and one space each side
-          const PREVIEW = 8;
-          const listHeight = panelHeight - 2 /* frame */ - 2 /* title, blank */ - 1 /* rule */ - PREVIEW - 3 /* message, help */;
+          const usable = panelHeight - 2 /* frame */ - 2 /* title, blank */ - 1 /* rule */ - 3; /* message, help */
+          const listHeight = Math.max(4, Math.floor(usable * 0.4));
+          const PREVIEW = usable - listHeight;
           const fit = (line: string) => {
             const cut = truncateToWidth(line, inner);
             return cut + " ".repeat(Math.max(0, inner - visibleWidth(cut)));
@@ -1721,7 +1725,13 @@ export default function (pi: ExtensionAPI) {
             const r = current.row;
             void preview(r.id);
             if (r.attention === "needs_input") detail.push(theme.fg("warning", `? ${r.question_message ?? "waiting for you"}`));
-            for (const line of previews.get(r.id)?.lines ?? []) detail.push(theme.fg("dim", line));
+            for (const line of previews.get(r.id)?.lines ?? []) {
+              // Continuation lines keep the line's own indent.
+              const lead = /^ */.exec(line)![0];
+              for (const wrapped of wrapTextWithAnsi(line.slice(lead.length), Math.max(10, inner - lead.length))) {
+                detail.push(theme.fg("dim", lead + wrapped));
+              }
+            }
           } else if (current) {
             detail.push(theme.fg("dim", `workspace ${current.workspace}: n starts a session here, on pi's folder`));
           }
