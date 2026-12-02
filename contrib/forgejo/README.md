@@ -99,12 +99,20 @@ The push creates `my-idea` on Forgejo, private. Now
 `mj new --target podman --project-directory . "..."` works, and the session can
 push branches back (`git push` in the session publishes its branch).
 
-## For pi's `mjolnir` skill
+## For agents: `forgejo-repo`
 
-`contrib/pi-mj`'s skill prepares new projects for sessions. It publishes them
-to the address in `~/.config/forgejo/url`, your Forgejo plus your user name:
+`forgejo-repo` (beside this file) checks a new repository name and sets a
+repository's description, reading the token itself, so an agent can publish a
+project without being able to read the token. `contrib/pi-mj`'s skill uses it
+when it is on the PATH:
 
     printf 'http://YOUR.ADDRESS:3000/%s\n' "$USER" > ~/.config/forgejo/url
+    ln -s "$PWD/forgejo-repo" ~/.local/bin/forgejo-repo
+    forgejo-repo check my-idea     # prints the clone URL if the name is free
+    forgejo-repo describe my-idea "One line about the project"
+
+It uses `~/.config/forgejo/host-token` (or `FORGEJO_TOKEN_FILE`) and passes
+it to curl on standard input, never on the command line.
 
 ## Looking after it
 

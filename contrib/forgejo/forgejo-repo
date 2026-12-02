@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# forgejo-repo: what an agent needs to publish a new project to your Forgejo,
+# without ever seeing the Forgejo token.
+#
+#   forgejo-repo check NAME          NAME is a valid repository name that is
+#                                    not taken: print its clone URL, exit 0.
+#                                    Otherwise say why on stderr, exit 1.
+#   forgejo-repo describe NAME TEXT  set the repository's description.
+#
+# Creating the repository is a `git push` to the clone URL (Forgejo's
+# push-to-create, see README.md); this only checks and describes.
+#
+# Reads ~/.config/forgejo/url, the base URL with the owner (for example
+# http://192.0.2.10:3000/me), and the token in ~/.config/forgejo/host-token,
+# or FORGEJO_TOKEN_FILE. The token goes to curl on stdin, never in argv.
+set -euo pipefail
+
+usage() {
+    sed -n '2,10s/^# \{0,1\}//p' "$0" >&2
+    exit 2
+}
+
+config=${XDG_CONFIG_HOME:-$HOME/.config}/forgejo
+[ -r "$config/url" ] || { echo "forgejo-repo: $config/url is missing (see contrib/forgejo/README.md)" >&2; exit 1; }
+base=$(head -n 1 "$config/url")
+base=${base%/}
+token_file=${FORGEJO_TOKEN_FILE:-$config/host-token}
+[ -r "$token_file" ] || { echo "forgejo-repo: no token file $token_file (set FORGEJO_TOKEN_FILE)" >&2; exit 1; }
+server=${base%/*}
+owner=${base##*/}
+
+valid_name() {
+    # Forgejo's rules: letters, digits, '-', '_' and '.', at most 100
+    # characters, not '.' or '..', and not ending in '.git' or '.wiki'.
+    [[ $1 =~ ^[A-Za-z0-9._-]{1,100}$ ]] && [[ $1 != . && $1 != .. ]] &&
+        [[ $1 != *.git && $1 != *.wiki ]]
+}
+
+# api METHOD PATH [JSON]: print the HTTP status; the body goes to $body.
+body=$(mktemp)
+trap 'rm -f "$body"' EXIT
+api() {
+    local method=$1 path=$2 data=${3-}
+    local args=(-sS -o "$body" -w '%{http_code}' -X "$method" --header @-)
+    [ -n "$data" ] && args+=(-H 'Content-Type: application/json' --data "$data")
+    printf 'Authorization: token %s\n' "$(head -n 1 "$token_file")" |
+        curl "${args[@]}" "$server/api/v1$path"
+}
+
+[ $# -ge 2 ] || usage
+command=$1 name=$2
+valid_name "$name" || {
+    echo "forgejo-repo: \"$name\" is not a valid repository name: use letters, digits, '-', '_' and '.' (at most 100)" >&2
+    exit 1
+}
+
+case $command in
+check)
+    [ $# -eq 2 ] || usage
+    status=$(api GET "/repos/$owner/$name")
+    case $status in
+    404) echo "$base/$name.git" ;;
+    200) echo "forgejo-repo: $owner/$name already exists: choose another name" >&2; exit 1 ;;
+    *) echo "forgejo-repo: Forgejo answered HTTP $status: $(head -c 300 "$body")" >&2; exit 1 ;;
+    esac
+    ;;
+describe)
+    [ $# -eq 3 ] || usage
+    data=$(jq -n --arg description "$3" '{description: $description}')
+    status=$(api PATCH "/repos/$owner/$name" "$data")
+    [ "$status" = 200 ] || { echo "forgejo-repo: Forgejo answered HTTP $status: $(head -c 300 "$body")" >&2; exit 1; }
+    ;;
+*)
+    usage
+    ;;
+esac

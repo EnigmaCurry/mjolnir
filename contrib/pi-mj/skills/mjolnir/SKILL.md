@@ -51,22 +51,26 @@ a session on such a folder, prepare it, then create the session:
    first commit: leave out build output and anything secret (`.env`, keys,
    tokens); write a `.gitignore` for them. Then `git add -A` and
    `git commit -m "Initial commit"`.
-2. No remote: if `~/.config/forgejo/url` exists, it holds the base URL of the
-   user's own Git forge (their Forgejo, with the owner, for example
-   `http://192.0.2.10:3000/me`). Publish the project there, private:
+2. No remote: if `forgejo-repo` is installed (`command -v forgejo-repo`),
+   the user has their own Git forge (Forgejo). Publish the project there:
 
-       git remote add origin "$(cat ~/.config/forgejo/url)/NAME.git"
-       git push -u origin main
+   - The name is the one the user gave, else the folder's name. Run
+     `forgejo-repo check NAME`: it prints the clone URL when the name is
+     valid and free. When it refuses (taken, or not a valid name), ask the
+     user for a name; do not pick one yourself.
+   - `git remote add origin URL` with the URL it printed, then
+     `git push -u origin main`. The push creates the repository, private.
+   - Write a one-line description of the project from what the user said and
+     the folder's contents (its README, if any), and set it with
+     `forgejo-repo describe NAME "DESCRIPTION"`.
 
-   `NAME` is the folder's name unless the user gives one. The push creates the
-   repository on the forge; Git on this machine already has the credential.
-   Without that file, ask the user where the project should be published
+   Without `forgejo-repo`, ask the user where the project should be published
    (for example a GitHub repository they create), and do not invent a remote.
 3. Then `mj new --json --workspace NAME --project-directory DIR ...` as above.
    Sessions get the forge's token from Mjolnir's configuration, so they can
    clone the private repository and push their branches back to it.
 
-Tell the user what you published and where.
+Tell the user the repository's name, its URL and the description you set.
 
 ## Prompt one
 
