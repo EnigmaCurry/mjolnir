@@ -42,6 +42,9 @@ shared `/workspace`. Files Git ignores and anything
 outside the checkout do not travel, and a checkout with no network remote cannot
 become a container workspace. See
 [Resume a local session into a container](/sessions/#resume-a-local-session-into-a-container).
+A private repository on GitHub is cloned with the session's GitHub
+credentials; one on another forge needs
+[`[[git.credentials]]`](/workspaces-bundles/#credentials-for-other-git-forges).
 
 Suspending a session first writes and verifies a recovery archive, then removes
 that exact container. No mutable session workspace persists past the session

@@ -214,7 +214,15 @@ pub fn inspect_preflight(
             "GitHub App key",
             config.github.app.as_ref().map(|app| &app.private_key_path),
         ),
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        config
+            .git
+            .credentials
+            .iter()
+            .map(|entry| ("Git forge token", Some(&entry.token_path))),
+    ) {
         if let Some(path) = path {
             let source = mj_core::path_input::expand_home(path, Some(old_home))?;
             let config_relative = strip_normal_prefix(&source, old_config_root)

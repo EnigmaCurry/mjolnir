@@ -383,6 +383,9 @@ pub fn rewrite_staged_config_and_files(
     if let Some(app) = &mut config.github.app {
         relocate_credential(&mut app.private_key_path)?;
     }
+    for entry in &mut config.git.credentials {
+        relocate_credential(&mut entry.token_path)?;
+    }
     config.daemon = DaemonConfig::default();
     config.validate()?;
     config.save_to(output_config_path)?;
@@ -429,6 +432,11 @@ mod config_migration_tests {
         std::fs::write(staged.join("secrets.toml"), "KEY = \"retained-secret\"\n").unwrap();
         std::fs::write(out.join("secrets.toml"), "KEY = \"retained-secret\"\n").unwrap();
         config.github.session_token_path = Some("/outside/token".into());
+        config.git.credentials = vec![mj_core::config::GitCredentialConfig {
+            url: "https://git.example/".into(),
+            username: None,
+            token_path: "~/.config/forgejo/session-token".into(),
+        }];
         config.machines.insert(
             MachineId::local(),
             Machine::Local {
@@ -576,6 +584,10 @@ mod config_migration_tests {
         assert_eq!(
             reloaded.github.app.as_ref().unwrap().private_key_path,
             new_home.join(".secrets/app.pem")
+        );
+        assert_eq!(
+            reloaded.git.credentials[0].token_path,
+            new_home.join(".config/forgejo/session-token")
         );
         assert_eq!(
             reloaded.profiles["personal"]

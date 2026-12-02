@@ -261,6 +261,40 @@ Each new clone uses `push.default=current` so a normal push publishes its sessio
 branch to the configured push destination(s). Targets do not inherit arbitrary
 Git configuration or credential helpers.
 
+## Credentials for other Git forges
+
+GitHub repositories get the GitHub credentials described in
+[GitHub App credentials](/github-app/). A repository on another forge, such as
+a self-hosted Forgejo or Gitea, gets a token when `config.toml` names one for
+its URL:
+
+```toml
+[[git.credentials]]
+url = "https://git.example.com/"                # http:// or https://
+token_path = "~/.config/forgejo/session-token"  # a file on the controller host
+# username = "bot"                              # optional; defaults to "git"
+```
+
+The token is sent as the HTTP password, so it must be an access token the
+forge accepts for Git over HTTP (Forgejo and Gitea ignore the user name; GitLab
+needs a non-empty one). An entry covers repository URLs with the same scheme,
+host and port whose path starts with the entry's path, so
+`https://git.example.com/team/` covers only that owner's repositories. GitHub's
+hosts are refused here, and SSH remotes are never offered a token.
+
+The first clone of a container or remote session reads the token on its
+standard input, so it never appears in a command line or a Git configuration.
+Before each worker start, Mjolnir installs the token beside the worker with a
+credential helper scoped to the entry's URL, so the agent can fetch and push
+over HTTP. The file is read again each time, so a replaced token reaches each
+session at its next start. A session created without GitHub credentials
+(`--no-github-credentials`) gets no forge token either; its first clone still
+uses one, so it can start. Sessions on this machine or a bare SSH host use that
+host's own Git configuration instead. A token sent to an `http://` URL crosses
+the network unencrypted; use one only on a network you trust, such as a VPN.
+[`contrib/forgejo`](https://github.com/EnigmaCurry/mjolnir/tree/master/contrib/forgejo)
+in this fork shows a Forgejo set up for Mjolnir sessions on one machine.
+
 ## Multi-root behavior
 
 The primary repository is the session `cwd`. Other bundle repositories are

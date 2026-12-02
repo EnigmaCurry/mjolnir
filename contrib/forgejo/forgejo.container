@@ -1,0 +1,43 @@
+# Forgejo: a Git forge on this machine for Mjolnir sessions, so podman
+# sessions can clone projects that are not on GitHub (and push back to them).
+# Rootless podman, run by systemd through Quadlet:
+#   systemctl --user daemon-reload && systemctl --user start forgejo
+# Replace 192.0.2.10 (an example address) with this machine's address on a
+# private network, such as a WireGuard or LAN address. Not 127.0.0.1:
+# Mjolnir refuses loopback remotes, since a container's loopback is its own.
+# Data: ~/.local/share/forgejo (owned by you). Admin login and tokens:
+# ~/.config/forgejo/ (mode 600). The how-to: README.md beside this file.
+
+[Unit]
+Description=Forgejo, a Git forge for Mjolnir sessions (http://192.0.2.10:3000)
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=codeberg.org/forgejo/forgejo:17.0.2-rootless
+ContainerName=forgejo
+# The image's git user is 1000:1000; keep-id maps it to you, so the files on
+# the host are yours.
+UserNS=keep-id:uid=1000,gid=1000
+Volume=%h/.local/share/forgejo/data:/var/lib/gitea:Z
+PublishPort=192.0.2.10:3000:3000
+Environment=FORGEJO__server__ROOT_URL=http://192.0.2.10:3000/
+Environment=FORGEJO__server__HTTP_PORT=3000
+Environment=FORGEJO__server__DISABLE_SSH=true
+Environment=FORGEJO__database__DB_TYPE=sqlite3
+Environment=FORGEJO__security__INSTALL_LOCK=true
+Environment=FORGEJO__service__DISABLE_REGISTRATION=true
+Environment=FORGEJO__service__REQUIRE_SIGNIN_VIEW=true
+Environment=FORGEJO__repository__DEFAULT_PRIVATE=private
+Environment=FORGEJO__repository__DEFAULT_BRANCH=main
+# `git push` to a new name creates the repository (private), so tokens need
+# only write:repository, not write:user.
+Environment=FORGEJO__repository__ENABLE_PUSH_CREATE_USER=true
+Environment=FORGEJO__repository__DEFAULT_PUSH_CREATE_PRIVATE=true
+
+[Service]
+Restart=on-failure
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target
