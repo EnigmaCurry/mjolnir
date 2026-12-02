@@ -1,6 +1,7 @@
 // pi-mj: a minimal developer console for the Mjolnir daemon inside pi.
 //
-//   /mj [ls]            list sessions
+//   /mj                 the map: workspaces, sessions and sub-agents, live; keys act on them
+//   /mj ls              list sessions as text
 //   /mj attach [ref]    follow a session's conversation live; typed input goes to it
 //   /mj detach          stop following; typed input goes to pi again
 //   /mj say TEXT        prompt the attached session (the same as typing while attached)
@@ -321,6 +322,10 @@ export default function (pi: ExtensionAPI) {
   let link = "connecting";
   let ui: ExtensionContext | undefined;
   let attached: Attached | undefined;
+  /** Each session's newest conversation sequence, from the feed. */
+  const versions = new Map<string, number>();
+  /** Redraws the open map, when one is open. */
+  let mapRedraw: (() => void) | undefined;
 
   // ---- display -------------------------------------------------------------
 
@@ -329,6 +334,8 @@ export default function (pi: ExtensionAPI) {
   function phase(row: Row | undefined): string {
     if (!row) return "gone";
     if (row.transitioning) return row.lifecycle ?? "moving";
+    // A sub-agent that finished its task waits, parked, for its parent.
+    if (row.state === "parked") return "parked";
     // A stopped session's chat phase is stale: its lifecycle says what it is.
     if (row.lifecycle && row.lifecycle !== "live") return row.lifecycle;
     if (row.attention === "needs_input") return "needs you";
@@ -580,6 +587,10 @@ export default function (pi: ExtensionAPI) {
       for (const w of frame.metadata?.workspaces ?? []) workspaces.set(w.id, w.name);
     }
     cursor = frame.cursor;
+    for (const [id, version] of Object.entries(frame.conversation_versions ?? {})) {
+      versions.set(id, version.latest_seq);
+    }
+    mapRedraw?.();
     if (attached) {
       const a = attached;
       const row = sessions.get(a.id);
@@ -1499,11 +1510,227 @@ export default function (pi: ExtensionAPI) {
     await act(ctx, { action: "prompt", session_id: attached.id, command_id: randomUUID(), text });
   }
 
-  const SUBCOMMANDS = ["ls", "new", "attach", "detach", "say", "stop", "resume", "suspend", "restart", "move", "cancel", "destroy"];
+  const SUBCOMMANDS = ["map", "ls", "new", "attach", "detach", "say", "stop", "resume", "suspend", "restart", "move", "cancel", "destroy"];
   const TAKES_REF = ["attach", "resume", "suspend", "restart", "move", "cancel", "destroy"];
 
+  async function resumeSession(ctx: ExtensionContext, arg: string): Promise<void> {
+    const { flags, ref } = takeFlags(arg, ["target", "profile"]);
+    const row = ref || !attached ? await pick(ctx, ref, "Resume which session?") : sessions.get(attached.id);
+    if (!row) return;
+    if (isLive(row)) return ctx.ui.notify(`"${row.title}" is already running`, "info");
+    if (row.id !== attached?.id) await follow(ctx, row.id, false);
+    if (!attached) return;
+    return startResume(ctx, attached, Object.entries(flags).flatMap(([k, v]) => [`--${k}`, v]));
+  }
+
+  // ---- the map ---------------------------------------------------------------
+
+  /** One line of the map: a workspace, or a session (with sub-agents nested). */
+  interface MapLine {
+    kind: "workspace" | "session";
+    workspace: string;
+    row?: Row;
+    depth: number;
+  }
+
+  /** Workspaces in name order, each with its sessions, sub-agents under their parents. */
+  function mapLines(): MapLine[] {
+    const lines: MapLine[] = [];
+    const rows = [...sessions.values()];
+    const children = new Map<string, Row[]>();
+    for (const r of rows) {
+      if (r.subagent_parent_id && sessions.has(r.subagent_parent_id)) {
+        children.set(r.subagent_parent_id, [...(children.get(r.subagent_parent_id) ?? []), r]);
+      }
+    }
+    const byTitle = (x: Row, y: Row) => x.title.localeCompare(y.title);
+    const add = (r: Row, workspace: string, depth: number) => {
+      lines.push({ kind: "session", workspace, row: r, depth });
+      for (const c of (children.get(r.id) ?? []).sort(byTitle)) add(c, workspace, depth + 1);
+    };
+    const ids = new Set([...workspaces.keys(), ...rows.map((r) => r.workspace_id)]);
+    const named = [...ids].map((id) => [id, workspaces.get(id) ?? short(id)] as const);
+    for (const [id, name] of named.sort((x, y) => x[1].localeCompare(y[1]))) {
+      lines.push({ kind: "workspace", workspace: name, depth: 0 });
+      const top = rows.filter(
+        (r) => r.workspace_id === id && !(r.subagent_parent_id && sessions.has(r.subagent_parent_id)),
+      );
+      for (const r of top.sort(byTitle)) add(r, name, 1);
+    }
+    return lines;
+  }
+
+  type MapAction =
+    | { kind: "close" }
+    | { kind: "attach" | "suspend" | "resume" | "restart" | "move" | "destroy" | "cancel"; id: string }
+    | { kind: "new"; workspace: string };
+
+  /** The map's preview of the selected session: its last lines, fetched when it changes. */
+  const previews = new Map<string, { seq: number | undefined; lines: string[] }>();
+  async function preview(id: string): Promise<void> {
+    const seq = versions.get(id);
+    const cached = previews.get(id);
+    if (cached && cached.seq === seq) return;
+    previews.set(id, { seq, lines: cached?.lines ?? ["…"] });
+    let lines: string[];
+    try {
+      const t = await daemon.request<Transcript>("GET", `/conversations/${id}`);
+      lines = tail(t.entries, 8);
+    } catch (e) {
+      lines = [e instanceof HttpError && e.status === 404 ? "(not running)" : `(${(e as Error).message})`];
+    }
+    previews.set(id, { seq, lines });
+    mapRedraw?.();
+  }
+
+  /**
+   * `/mj`: a live map of the daemon's workspaces, sessions and sub-agents.
+   * Arrows move, Enter attaches, letters act on the selected session. An
+   * action that asks questions closes the map, runs the same code as its
+   * command, and reopens the map on the same session.
+   */
+  async function openMap(ctx: ExtensionContext, selectId?: string): Promise<void> {
+    for (;;) {
+      const action = await showMap(ctx, selectId);
+      if (action.kind === "close") return;
+      if (action.kind === "attach") return follow(ctx, action.id, true);
+      if (action.kind === "new") return create(ctx, `--workspace "${action.workspace}"`);
+      selectId = action.id;
+      switch (action.kind) {
+        case "suspend":
+          await suspend(ctx, action.id);
+          break;
+        case "resume":
+          await resumeSession(ctx, action.id);
+          return; // it attaches, to follow the resume
+        case "restart":
+          await restart(ctx, action.id);
+          break;
+        case "move":
+          await move(ctx, action.id);
+          break;
+        case "destroy":
+          await destroy(ctx, action.id);
+          break;
+        case "cancel":
+          await cancel(ctx, action.id);
+          break;
+      }
+    }
+  }
+
+  function showMap(ctx: ExtensionContext, selectId?: string): Promise<MapAction> {
+    return ctx.ui.custom<MapAction>((tui, theme, keybindings, done) => {
+      let selected = Math.max(
+        0,
+        mapLines().findIndex((l) => l.row?.id === selectId),
+      );
+      let message = "";
+      const finish = (action: MapAction) => {
+        mapRedraw = undefined;
+        done(action);
+      };
+      mapRedraw = () => tui.requestRender();
+      // Needs you: warning; working: accent; not running: dim; idle: plain.
+      const paint = (r: Row, text: string) =>
+        r.attention === "needs_input"
+          ? theme.fg("warning", text)
+          : r.chat_phase === "running" && isLive(r)
+            ? theme.fg("accent", text)
+            : !isLive(r)
+              ? theme.fg("dim", text)
+              : text;
+      return {
+        invalidate() {},
+        render(width: number): string[] {
+          const lines = mapLines();
+          if (selected >= lines.length) selected = Math.max(0, lines.length - 1);
+          const current = lines[selected];
+          const rowsTotal = typeof tui?.terminal?.rows === "number" ? tui.terminal.rows : process.stdout.rows || 40;
+          const listHeight = Math.max(5, rowsTotal - 16);
+          const start = Math.min(Math.max(0, selected - Math.floor(listHeight / 2)), Math.max(0, lines.length - listHeight));
+          const out = [theme.fg("accent", "◆ Mjolnir") + theme.fg("dim", `  ${sessions.size} sessions · ${link}`)];
+          for (let i = start; i < Math.min(lines.length, start + listHeight); i++) {
+            const l = lines[i];
+            const cursor = i === selected ? theme.fg("accent", "› ") : "  ";
+            let text: string;
+            if (l.kind === "workspace") {
+              text = theme.fg("accent", l.workspace);
+            } else {
+              const r = l.row!;
+              const indent = "  ".repeat(l.depth - 1) + (l.depth > 1 ? "↳ " : "");
+              const here = attached?.id === r.id ? theme.fg("accent", " ●") : "";
+              text =
+                indent +
+                theme.fg("dim", `${short(r.id)} `) +
+                paint(r, `${phase(r).padEnd(10)} ${r.title}`) +
+                here +
+                theme.fg("dim", `  ${r.profile_id} on ${r.target_id}`);
+            }
+            out.push(truncateToWidth(cursor + text, width));
+          }
+          if (lines.length > listHeight) out.push(theme.fg("dim", `  (${selected + 1}/${lines.length})`));
+          out.push(theme.fg("dim", "─".repeat(Math.max(1, Math.min(width, 80)))));
+          if (current?.row) {
+            const r = current.row;
+            void preview(r.id);
+            if (r.attention === "needs_input") {
+              out.push(truncateToWidth(theme.fg("warning", `? ${r.question_message ?? "waiting for you"}`), width));
+            }
+            for (const line of previews.get(r.id)?.lines ?? []) out.push(truncateToWidth(theme.fg("dim", line), width));
+          } else if (current) {
+            out.push(theme.fg("dim", `workspace ${current.workspace}: n starts a session here, on pi's folder`));
+          }
+          if (message) out.push(theme.fg("warning", message));
+          out.push(
+            truncateToWidth(
+              theme.fg(
+                "dim",
+                "↑↓ move · enter attach · n new · x stop turn · s suspend · r resume · R restart · m move · c cancel · d destroy · esc close",
+              ),
+              width,
+            ),
+          );
+          return out;
+        },
+        handleInput(data: string): void {
+          const lines = mapLines();
+          const row = lines[selected]?.row;
+          const needRow = (kind: Exclude<MapAction["kind"], "close" | "new">) => {
+            if (row) finish({ kind, id: row.id } as MapAction);
+            else message = "select a session first";
+          };
+          message = "";
+          if (keybindings.matches(data, "tui.select.up") || data === "k") selected = Math.max(0, selected - 1);
+          else if (keybindings.matches(data, "tui.select.down") || data === "j") selected = Math.min(lines.length - 1, selected + 1);
+          else if (keybindings.matches(data, "tui.select.cancel") || data === "q") return finish({ kind: "close" });
+          else if (keybindings.matches(data, "tui.select.confirm") || data === "a") return needRow("attach");
+          else if (data === "n") {
+            const workspace = lines[selected]?.workspace;
+            if (workspace) return finish({ kind: "new", workspace });
+          } else if (data === "x") {
+            if (row && row.chat_phase === "running") {
+              void daemon
+                .request("POST", "/actions", { action: "interrupt-turn", session_id: row.id })
+                .then(() => (message = `interrupt sent to ${row.title}`))
+                .catch((e) => (message = `interrupt failed: ${(e as Error).message}`))
+                .finally(() => tui.requestRender());
+            } else message = row ? "its turn is not running" : "select a session first";
+          } else if (data === "s") return needRow("suspend");
+          else if (data === "r") return needRow("resume");
+          else if (data === "R") return needRow("restart");
+          else if (data === "m") return needRow("move");
+          else if (data === "c") return needRow("cancel");
+          else if (data === "d") return needRow("destroy");
+          else return;
+          tui.requestRender();
+        },
+      };
+    });
+  }
+
   pi.registerCommand("mj", {
-    description: "Mjolnir: /mj ls | new [--target T …] [PROMPT] | attach [ref] | detach | say TEXT | stop | resume | suspend | restart | move | cancel | destroy [ref]",
+    description: "Mjolnir: /mj (map) | ls | new [--target T …] [PROMPT] | attach [ref] | detach | say TEXT | stop | resume | suspend | restart | move | cancel | destroy [ref]",
     getArgumentCompletions: (prefix: string) => {
       const [sub, ...rest] = prefix.split(" ");
       if (!rest.length) {
@@ -1519,7 +1746,7 @@ export default function (pi: ExtensionAPI) {
     handler: async (args, ctx) => {
       ui = ctx;
       ensureFeed();
-      const [sub = "ls", ...rest] = args.trim().split(/\s+/).filter(Boolean);
+      const [sub = "map", ...rest] = args.trim().split(/\s+/).filter(Boolean);
       const arg = args.trim().slice(sub.length).trim();
       try {
         await waitForSnapshot();
@@ -1527,6 +1754,8 @@ export default function (pi: ExtensionAPI) {
         return ctx.ui.notify(`mj: ${(e as Error).message}`, "error");
       }
       switch (sub) {
+        case "map":
+          return ctx.hasUI ? openMap(ctx) : list();
         case "ls":
           return list();
         case "new":
@@ -1544,15 +1773,8 @@ export default function (pi: ExtensionAPI) {
           return;
         case "destroy":
           return destroy(ctx, rest.join(" "));
-        case "resume": {
-          const { flags, ref } = takeFlags(arg, ["target", "profile"]);
-          const row = ref || !attached ? await pick(ctx, ref, "Resume which session?") : sessions.get(attached.id);
-          if (!row) return;
-          if (isLive(row)) return ctx.ui.notify(`"${row.title}" is already running`, "info");
-          if (row.id !== attached?.id) await follow(ctx, row.id, false);
-          if (!attached) return;
-          return startResume(ctx, attached, Object.entries(flags).flatMap(([k, v]) => [`--${k}`, v]));
-        }
+        case "resume":
+          return resumeSession(ctx, arg);
         case "suspend":
           return suspend(ctx, arg);
         case "restart":
