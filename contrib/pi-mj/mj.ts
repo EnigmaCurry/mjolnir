@@ -40,7 +40,8 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Text } from "@earendil-works/pi-tui";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { dirname, join } from "node:path";
+import { appendFileSync, mkdirSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 
@@ -143,6 +144,9 @@ interface LaunchOptions {
     runtime_missing?: unknown;
     /** "ready", "unavailable", or "unknown" until the daemon checks. */
     availability?: string;
+    /** True for targets that run in the folder itself (bare); false for
+     * containers and others that clone the project from its Git remote. */
+    requires_project_directory?: boolean;
   }[];
   default?: { profile_id?: string; target_id?: string } | null;
 }
@@ -1130,6 +1134,158 @@ export default function (pi: ExtensionAPI) {
     return picked ? targets[labels.indexOf(picked)].id : undefined;
   }
 
+  /** Run `git ARGS` in `cwd`: its trimmed output, or an error with Git's message. */
+  function git(cwd: string, args: string[]): Promise<string> {
+    return new Promise((resolve, reject) => {
+      execFile("git", args, { cwd }, (error, stdout, stderr) => {
+        if (error) reject(new Error((stderr || error.message).trim()));
+        else resolve(stdout.trim());
+      });
+    });
+  }
+
+  const succeeds = (promise: Promise<unknown>) => promise.then(() => true, () => false);
+
+  /** A remote Mjolnir can clone from: a network URL, not a path or loopback. */
+  function isNetworkRemote(url: string): boolean {
+    const scp = /^[^/:@]+@[^/:]+:/.test(url) || /^[A-Za-z0-9.-]+:[^/]/.test(url);
+    const scheme = /^(https?|ssh|git):\/\/([^/@]*@)?([^/:]+)/.exec(url);
+    if (scheme) return !/^(localhost|127\.|\[?::1\]?$)/.test(scheme[3]);
+    return scp && !url.startsWith("/");
+  }
+
+  /**
+   * A container session clones the project from its Git remote, so the
+   * folder must be a Git repository with a commit and a network remote.
+   * When it is not, say what is missing and offer to fix it (with the
+   * user's Forgejo, `contrib/forgejo`), to run on this machine instead, or
+   * to stop: never leave the user at Mjolnir's error.
+   */
+  async function readyForTarget(
+    ctx: ExtensionContext,
+    targetId: string,
+  ): Promise<"ok" | "cancel" | { local: string }> {
+    let options: LaunchOptions;
+    try {
+      options = await daemon.request<LaunchOptions>("GET", "/options");
+    } catch {
+      return "ok"; // mj new reports what it needs
+    }
+    const target = options.targets.find((t) => t.id === targetId);
+    if (!target || target.requires_project_directory) return "ok";
+    const cwd = ctx.cwd;
+    const isRepo = await succeeds(git(cwd, ["rev-parse", "--is-inside-work-tree"]));
+    const hasCommit = isRepo && (await succeeds(git(cwd, ["rev-parse", "--verify", "HEAD"])));
+    const origin = isRepo ? await git(cwd, ["remote", "get-url", "origin"]).catch(() => "") : "";
+    if (isRepo && hasCommit && origin && isNetworkRemote(origin)) return "ok";
+
+    const local = options.targets.find((t) => t.requires_project_directory && t.availability !== "unavailable");
+    const forge = await succeeds(
+      new Promise<void>((resolve, reject) =>
+        execFile("sh", ["-c", "command -v forgejo-repo"], (error) => (error ? reject(error) : resolve())),
+      ),
+    );
+    const missing = !isRepo
+      ? "This folder is not a Git repository."
+      : !hasCommit
+        ? "This repository has no commits yet."
+        : origin
+          ? `Its origin (${origin}) is not a network remote.`
+          : "This repository has no remote.";
+    const why = `${target.id} runs in a container, which clones the project from its Git remote. ${missing}`;
+    const PREPARE = "Prepare it: commit and publish it to your Forgejo (private)";
+    const LOCAL = local ? `Run on ${local.id} instead (this folder, on this machine)` : undefined;
+    const CANCEL = "Cancel";
+    const canPrepare = forge && !(origin && !isNetworkRemote(origin));
+    const choices = [...(canPrepare ? [PREPARE] : []), ...(LOCAL ? [LOCAL] : []), CANCEL];
+    const hint = canPrepare
+      ? ""
+      : forge
+        ? "\nFix or remove that origin to publish it."
+        : "\nTo publish new projects to a Forgejo of your own, see contrib/forgejo in the Mjolnir fork.";
+    const answer = await ctx.ui.select(`${why}${hint}`, choices);
+    if (answer === LOCAL && local) return { local: local.id };
+    if (answer !== PREPARE) return "cancel";
+    return (await prepareAndPublish(ctx, cwd, isRepo, hasCommit)) ? "ok" : "cancel";
+  }
+
+  async function prepareAndPublish(
+    ctx: ExtensionContext,
+    cwd: string,
+    isRepo: boolean,
+    hasCommit: boolean,
+  ): Promise<boolean> {
+    const fail = (what: string, e: unknown) => {
+      note([`${what}:`, ...String((e as Error).message ?? e).split("\n")]);
+      return false;
+    };
+    try {
+      if (!isRepo) {
+        await git(cwd, ["init", "-b", "main"]);
+        // Mjolnir keeps its own working files in .mj; they are not the project.
+        const exclude = join(cwd, ".git", "info", "exclude");
+        mkdirSync(dirname(exclude), { recursive: true });
+        appendFileSync(exclude, "\n# Mjolnir's working files\n.mj/\n");
+      }
+      if (!hasCommit) {
+        const status = await git(cwd, ["status", "--porcelain", "--untracked-files=all"]);
+        const files = status ? status.split("\n").map((line) => line.slice(3)) : [];
+        if (files.length) {
+          const shown = files.slice(0, 15).map((f) => `  ${f}`);
+          if (files.length > 15) shown.push(`  … and ${files.length - 15} more`);
+          const COMMIT = files.length === 1 ? "Commit this file" : `Commit these ${files.length} files`;
+          const answer = await ctx.ui.select(
+            ["The first commit would contain (leave out build output and secrets with a .gitignore first):", ...shown].join("\n"),
+            ["Cancel (the folder stays a Git repository; nothing is committed)", COMMIT],
+          );
+          if (answer !== COMMIT) return false;
+          await git(cwd, ["add", "-A"]);
+          await git(cwd, ["commit", "-m", "Initial commit"]);
+        } else {
+          await git(cwd, ["commit", "--allow-empty", "-m", "Initial commit"]);
+        }
+      }
+    } catch (e) {
+      return fail("could not prepare the repository", e);
+    }
+    // A name for the repository: the folder's, unless taken or not valid.
+    let name = basename(cwd);
+    let url = "";
+    for (;;) {
+      try {
+        url = await runTool("forgejo-repo", ["check", name]);
+        break;
+      } catch (e) {
+        const typed = (
+          await ctx.ui.input(`${(e as Error).message.replace(/^forgejo-repo: /, "")}. Repository name:`, name)
+        )?.trim();
+        if (!typed) return false;
+        name = typed;
+      }
+    }
+    const description = (await ctx.ui.input(`One-line description of ${name} (optional)`, ""))?.trim();
+    try {
+      await git(cwd, ["remote", "add", "origin", url]);
+      ctx.ui.notify(`mj: publishing to ${url}…`, "info");
+      await git(cwd, ["push", "-u", "origin", "HEAD"]);
+      if (description) await runTool("forgejo-repo", ["describe", name, description]);
+    } catch (e) {
+      return fail(`could not publish to ${url}`, e);
+    }
+    note([`published ${name} to ${url} (private)${description ? `: ${description}` : ""}`]);
+    return true;
+  }
+
+  /** Run a helper on the PATH: its trimmed output, or its error message. */
+  function runTool(command: string, args: string[]): Promise<string> {
+    return new Promise((resolve, reject) => {
+      execFile(command, args, (error, stdout, stderr) => {
+        if (error) reject(new Error((stderr || error.message).trim()));
+        else resolve(stdout.trim());
+      });
+    });
+  }
+
   async function create(ctx: ExtensionContext, arg: string): Promise<void> {
     const { flags, prompt, workspace } = parseNew(arg);
     if (!flags.includes("--target")) {
@@ -1137,6 +1293,9 @@ export default function (pi: ExtensionAPI) {
       if (!target) return;
       flags.push("--target", target);
     }
+    const ready = await readyForTarget(ctx, flags[flags.indexOf("--target") + 1]);
+    if (ready === "cancel") return;
+    if (typeof ready === "object") flags[flags.indexOf("--target") + 1] = ready.local;
     if (!workspace) {
       // One workspace per project folder, named after it: created the first
       // time, reused after (`mj workspaces create` selects an existing one).

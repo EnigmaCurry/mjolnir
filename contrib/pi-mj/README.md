@@ -52,6 +52,12 @@ Attaching to a session that is not running asks whether to resume it, and
 typing to one does too: what you typed is sent once it is running. Prompts
 typed while a resume is under way wait for it the same way.
 
+A container target clones the project from its Git remote. When pi's folder
+is not a Git repository, has no commit, or has no remote, `/mj new` says so and
+offers to prepare it (`git init`, a first commit after showing its files, and
+a private repository on your Forgejo through `forgejo-repo`, with an optional
+description), to run on this machine instead, or to stop.
+
 The attachment is kept in pi's session: after `/reload`, or when the pi
 session is resumed later, it attaches again and continues after the last
 entry already in the chat. `/mj detach` ends it for good.
