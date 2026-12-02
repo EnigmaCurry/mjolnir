@@ -6,6 +6,7 @@
 //   /mj say TEXT        prompt the attached session (the same as typing while attached)
 //   /mj stop            interrupt the attached session's turn
 //   /mj resume [ref]    resume a suspended session (attaching to one offers this too)
+//   /mj destroy [ref]   permanently destroy a session, after asking
 //   /mj new [--target T] [--profile P] [--model M] [--effort E] [--title T] [--workspace W] [PROMPT]
 //                       create a session on pi's folder (`mj new`) and attach to it
 //
@@ -19,6 +20,7 @@
 //   GET  /api/v1/viewer/events?format=changes[&since=INC:SEQ]   SSE: snapshot, then deltas
 //   GET  /api/v1/conversations/{id}?after_seq=N&presentation_key=K
 //   POST /api/v1/actions   {action: "prompt" | "interrupt-turn", ...}
+//   POST /api/v1/sessions/{id}/destroy   {}
 //
 // The endpoint and bearer token come from `mj daemon endpoint --json --existing`
 // (set MJ_PI_INSTANCE to use `mj --instance NAME`). Nothing is started until
@@ -428,7 +430,14 @@ export default function (pi: ExtensionAPI) {
       }
       for (const [id, row] of frame.sessions) {
         if (row) sessions.set(id, row);
-        else sessions.delete(id);
+        else {
+          sessions.delete(id);
+          const title = destroying.get(id);
+          if (title !== undefined) {
+            destroying.delete(id);
+            note([`destroyed ${short(id)} ${title}`]);
+          }
+        }
       }
       for (const w of frame.metadata?.workspaces ?? []) workspaces.set(w.id, w.name);
     }
@@ -573,21 +582,70 @@ export default function (pi: ExtensionAPI) {
     note(lines.length ? lines : ["no sessions"]);
   }
 
-  async function attach(ctx: ExtensionContext, ref: string, offer = true): Promise<void> {
-    let row: Row | undefined;
+  /** The session `ref` names, or the one picked from a menu when there is no ref. */
+  async function pick(ctx: ExtensionContext, ref: string, question: string): Promise<Row | undefined> {
     if (ref) {
       const hit = resolve(ref);
-      if (typeof hit === "string") return ctx.ui.notify(hit, "warning");
-      row = hit;
-    } else {
-      const rows = [...sessions.values()].sort((x, y) => x.title.localeCompare(y.title));
-      if (!rows.length) return ctx.ui.notify("no sessions", "warning");
-      const labels = rows.map((r) => `${short(r.id)}  ${phase(r).padEnd(10)} ${r.title}`);
-      const picked = await ctx.ui.select("Attach to which session?", labels);
-      if (!picked) return;
-      row = rows[labels.indexOf(picked)];
+      if (typeof hit === "string") {
+        ctx.ui.notify(hit, "warning");
+        return undefined;
+      }
+      return hit;
     }
-    await follow(ctx, row.id, offer);
+    const rows = [...sessions.values()].sort((x, y) => x.title.localeCompare(y.title));
+    if (!rows.length) {
+      ctx.ui.notify("no sessions", "warning");
+      return undefined;
+    }
+    const labels = rows.map((r) => `${short(r.id)}  ${phase(r).padEnd(10)} ${r.title}`);
+    const picked = await ctx.ui.select(question, labels);
+    return picked ? rows[labels.indexOf(picked)] : undefined;
+  }
+
+  async function attach(ctx: ExtensionContext, ref: string, offer = true): Promise<void> {
+    const row = await pick(ctx, ref, "Attach to which session?");
+    if (row) await follow(ctx, row.id, offer);
+  }
+
+  /** Sessions this console asked the daemon to destroy, until their rows go. */
+  const destroying = new Map<string, string>();
+
+  /**
+   * Destroy a session after the user confirms. It cannot be undone, so it is
+   * never done without asking, and the question says what goes with it. The
+   * daemon accepts it and works in the background; the session's row leaving
+   * the feed says it is done.
+   */
+  async function destroy(ctx: ExtensionContext, ref: string): Promise<void> {
+    // No ref: the attached session, or a menu when nothing is attached.
+    const fromAttached = !ref && attached !== undefined;
+    const row = fromAttached ? sessions.get(attached!.id) : await pick(ctx, ref, "Destroy which session?");
+    if (!row) {
+      if (fromAttached) ctx.ui.notify("the attached session is already gone", "info");
+      return;
+    }
+    if (!ctx.hasUI) return ctx.ui.notify("mj: destroy asks first, and there is no UI to ask in", "error");
+    const children = [...sessions.values()].filter((r) => r.subagent_parent_id === row.id).length;
+    // A menu, not confirm(): confirm's cursor starts on Yes, and one stray
+    // Enter must not destroy anything. Keeping it is the first choice.
+    const keep = "No, keep it";
+    const answer = await ctx.ui.select(
+      `Destroy "${row.title}"? It is ${phase(row)} on ${row.target_id}. This permanently removes the session, ` +
+        `its environment and its recovery copy` +
+        (children ? `, and its ${children} sub-agent${children > 1 ? "s" : ""}` : "") +
+        ". Work not pushed or exported is lost. It cannot be undone.",
+      [keep, "Yes, destroy it"],
+    );
+    if (!answer || answer === keep) return;
+    try {
+      await daemon.request("POST", `/sessions/${row.id}/destroy`, {});
+    } catch (e) {
+      return ctx.ui.notify(`mj: destroy refused: ${(e as Error).message}`, "error");
+    }
+    if (attached?.id === row.id) release();
+    destroying.set(row.id, row.title);
+    note([`destroying ${short(row.id)} ${row.title}`]);
+    refresh();
   }
 
   /** Follow one session by id; its row may not have reached the feed yet. */
@@ -773,17 +831,17 @@ export default function (pi: ExtensionAPI) {
     await act(ctx, { action: "prompt", session_id: attached.id, command_id: randomUUID(), text });
   }
 
-  const SUBCOMMANDS = ["ls", "new", "attach", "detach", "say", "stop", "resume"];
+  const SUBCOMMANDS = ["ls", "new", "attach", "detach", "say", "stop", "resume", "destroy"];
 
   pi.registerCommand("mj", {
-    description: "Mjolnir: /mj ls | new [--target T …] [PROMPT] | attach [ref] | detach | say TEXT | stop | resume [ref]",
+    description: "Mjolnir: /mj ls | new [--target T …] [PROMPT] | attach [ref] | detach | say TEXT | stop | resume [ref] | destroy [ref]",
     getArgumentCompletions: (prefix: string) => {
       const [sub, ...rest] = prefix.split(" ");
       if (!rest.length) {
         const items = SUBCOMMANDS.filter((s) => s.startsWith(sub)).map((s) => ({ value: s, label: s }));
         return items.length ? items : null;
       }
-      if (sub !== "attach" && sub !== "resume") return null;
+      if (sub !== "attach" && sub !== "resume" && sub !== "destroy") return null;
       const items = [...sessions.values()]
         .filter((r) => r.id.startsWith(rest.join(" ")) || r.title.toLowerCase().includes(rest.join(" ").toLowerCase()))
         .map((r) => ({ value: `${sub} ${short(r.id)}`, label: `${short(r.id)} ${r.title}`, description: phase(r) }));
@@ -815,6 +873,8 @@ export default function (pi: ExtensionAPI) {
           if (!attached) return ctx.ui.notify("not attached", "warning");
           if (await act(ctx, { action: "interrupt-turn", session_id: attached.id })) ctx.ui.notify("interrupt sent", "info");
           return;
+        case "destroy":
+          return destroy(ctx, rest.join(" "));
         case "resume": {
           if (rest.length) {
             const hit = resolve(rest.join(" "));
@@ -826,7 +886,7 @@ export default function (pi: ExtensionAPI) {
           return startResume(ctx, attached);
         }
         default:
-          return ctx.ui.notify(`unknown: /mj ${sub} (ls, new, attach, detach, say, stop, resume)`, "warning");
+          return ctx.ui.notify(`unknown: /mj ${sub} (ls, new, attach, detach, say, stop, resume, destroy)`, "warning");
       }
     },
   });

@@ -16,6 +16,7 @@ pi -e contrib/pi-mj/mj.ts
 | `/mj say TEXT` | Prompts the attached session. |
 | `/mj stop` | Interrupts the attached session's turn. |
 | `/mj resume [ref]` | Resumes a suspended session (`mj resume --session`) and follows it. |
+| `/mj destroy [ref]` | Permanently destroys a session (the attached one, or a menu, when no ref is given), after asking; keeping it is the default answer. |
 | `/mj detach` | Stops following. |
 
 While attached, anything typed that is not a `/command` or `!shell` line is a
@@ -56,7 +57,8 @@ It uses the daemon's private viewer API, the one the web viewer uses
 - `GET /api/v1/conversations/{id}?after_seq=N&presentation_key=K`: the
   entries changed since `N`, or all of them with `reset: true`;
 - `POST /api/v1/actions` with `prompt` (with a fresh `command_id`) or
-  `interrupt-turn`.
+  `interrupt-turn`;
+- `POST /api/v1/sessions/{id}/destroy` with `{}`.
 
 The address and token come from `mj daemon endpoint --json --existing`, which
 never starts a daemon. Set `MJ_PI_INSTANCE=NAME` to use `mj --instance NAME`.
