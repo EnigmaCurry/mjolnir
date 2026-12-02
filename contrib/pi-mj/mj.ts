@@ -291,10 +291,6 @@ const ATTACH_HISTORY = 30;
 interface Attached {
   id: string;
   title: string;
-  /** The session's settings, by key ("model", "effort", "fast", ...). */
-  config: Map<string, string>;
-  /** The config_options_ref `config` was read for. */
-  configRef?: string;
   entries: Map<number, Entry>;
   /** Highest entry id already written into pi's chat. */
   committedThrough: number;
@@ -411,15 +407,16 @@ export default function (pi: ExtensionAPI) {
           const row = sessions.get(a.id);
           const where = row ? ` · ${workspaces.get(row.workspace_id) ?? short(row.workspace_id)} on ${row.target_id}` : "";
           const left = theme.fg("accent", `mj → ${a.title}`) + theme.fg("dim", `${where} · ${phase(row)}`);
-          const model = a.config.get("model");
-          const effort = a.config.get("effort");
+          const config = settingsOf(a.id);
+          const model = config?.get("model");
+          const effort = config?.get("effort");
           const right = theme.fg(
             "dim",
             [
               row?.profile_id,
               model,
               effort && effort !== "default" ? `effort ${effort}` : undefined,
-              a.config.get("fast") === "on" ? "fast" : undefined,
+              config?.get("fast") === "on" ? "fast" : undefined,
             ]
               .filter(Boolean)
               .join(" · "),
@@ -437,18 +434,33 @@ export default function (pi: ExtensionAPI) {
     });
   }
 
-  /** Read the attached session's settings when they may have changed. */
-  async function readConfig(a: Attached): Promise<void> {
-    const ref = sessions.get(a.id)?.config_options_ref;
-    if (a.configRef !== undefined && a.configRef === ref) return;
-    a.configRef = ref;
+  /**
+   * Each session's settings ("model", "effort", "fast", ...), read from its
+   * full row and kept for the config_options_ref they were read at. The feed
+   * carries only that reference, which changes whenever the settings do.
+   */
+  const settings = new Map<string, { ref: string | undefined; values?: Map<string, string> }>();
+
+  /** A session's settings as last read; reads them again when they changed. */
+  function settingsOf(id: string): Map<string, string> | undefined {
+    const ref = sessions.get(id)?.config_options_ref;
+    const known = settings.get(id);
+    if (!known || known.ref !== ref) void readSettings(id, ref, known?.values);
+    return settings.get(id)?.values;
+  }
+
+  async function readSettings(id: string, ref: string | undefined, previous?: Map<string, string>): Promise<void> {
+    // One read per (session, ref); the previous values show meanwhile.
+    settings.set(id, { ref, values: previous });
     try {
-      const { row } = await daemon.request<{ row: { config_options?: ConfigOption[] } }>("GET", `/sessions/${a.id}/row`);
-      a.config = new Map((row.config_options ?? []).flatMap((o) => (o.current ? [[o.key, o.current] as const] : [])));
+      const { row } = await daemon.request<{ row: { config_options?: ConfigOption[] } }>("GET", `/sessions/${id}/row`);
+      const values = new Map((row.config_options ?? []).flatMap((o) => (o.current ? [[o.key, o.current] as const] : [])));
+      if (settings.get(id)?.ref === ref) settings.set(id, { ref, values });
     } catch {
-      a.configRef = undefined; // try again at the next change
+      // A session that is not running has no row to read; it shows no model.
     }
     refresh();
+    mapRedraw?.();
   }
 
   function refresh(): void {
@@ -595,7 +607,7 @@ export default function (pi: ExtensionAPI) {
       const a = attached;
       const row = sessions.get(a.id);
       if (row) a.title = row.title;
-      if (row && row.config_options_ref !== a.configRef) void readConfig(a);
+      if (row) settingsOf(a.id);
       const live = isLive(row);
       if (live && !a.wasLive) wentLive(a);
       a.wasLive = live;
@@ -1058,7 +1070,6 @@ export default function (pi: ExtensionAPI) {
     const a: Attached = {
       id,
       title: row?.title ?? "new session",
-      config: new Map(),
       entries: new Map(),
       committedThrough: restored?.committedThrough ?? 0,
       afterSeq: null,
@@ -1074,7 +1085,7 @@ export default function (pi: ExtensionAPI) {
     attached = a;
     // Remembered in pi's session, so a /reload or a resumed pi attaches again.
     pi.appendEntry("mj-state", { attached: id });
-    if (row) void readConfig(a);
+    if (row) settingsOf(id);
     if (!restored) {
       note([`attached to ${short(id)} ${a.title}: what you type now goes to it; /mj detach to stop`]);
     }
@@ -1665,7 +1676,7 @@ export default function (pi: ExtensionAPI) {
                 theme.fg("dim", `${short(r.id)} `) +
                 paint(r, `${phase(r).padEnd(10)} ${r.title}`) +
                 here +
-                theme.fg("dim", `  ${r.profile_id} on ${r.target_id}`);
+                theme.fg("dim", `  ${[r.profile_id, settingsOf(r.id)?.get("model")].filter(Boolean).join(" · ")} on ${r.target_id}`);
             }
             out.push(truncateToWidth(cursor + text, width));
           }
