@@ -47,7 +47,8 @@ that is not a Git repository with a commit, or whose repository has no network
 remote ("the project's Git repository has no remote"). When the user asks for
 a session on such a folder, prepare it, then create the session:
 
-1. Not a Git repository: `git init -b main`. Look at `git status` before the
+1. Not a Git repository: `git init` (the user's `init.defaultBranch` names
+   the branch; do not choose one). Look at `git status` before the
    first commit: leave out build output and anything secret (`.env`, keys,
    tokens); write a `.gitignore` for them. Then `git add -A` and
    `git commit -m "Initial commit"`.
@@ -59,7 +60,8 @@ a session on such a folder, prepare it, then create the session:
      valid and free. When it refuses (taken, or not a valid name), ask the
      user for a name; do not pick one yourself.
    - `git remote add origin URL` with the URL it printed, then
-     `git push -u origin main`. The push creates the repository, private.
+     `git push -u origin HEAD`. The push creates the repository, private, with
+     the pushed branch as its default branch.
    - Write a one-line description of the project from what the user said and
      the folder's contents (its README, if any), and set it with
      `forgejo-repo describe NAME "DESCRIPTION"`.

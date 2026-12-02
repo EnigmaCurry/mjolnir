@@ -1221,7 +1221,8 @@ export default function (pi: ExtensionAPI) {
     };
     try {
       if (!isRepo) {
-        await git(cwd, ["init", "-b", "main"]);
+        // The user's own init.defaultBranch names the first branch.
+        await git(cwd, ["init"]);
         // Mjolnir keeps its own working files in .mj; they are not the project.
         const exclude = join(cwd, ".git", "info", "exclude");
         mkdirSync(dirname(exclude), { recursive: true });

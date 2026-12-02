@@ -37,7 +37,8 @@ for them, for example with ufw:
 variables, with no install page:
 
 - registration is off, and nothing is visible without signing in;
-- new repositories are private, with `main` as their default branch;
+- new repositories are private; one made by a push takes the pushed branch
+  as its default branch (`main` for one made in the web interface);
 - `git push` to a name that does not exist yet creates the repository, so a
   project is published with an ordinary push and tokens need no account
   permissions;
@@ -90,10 +91,10 @@ Forgejo behind HTTPS.
 ## 6. A new project
 
     cd ~/projects/my-idea
-    git init -b main
+    git init
     git add -A && git commit -m "Initial commit"
     git remote add origin http://YOUR.ADDRESS:3000/$USER/my-idea.git
-    git push -u origin main
+    git push -u origin HEAD
 
 The push creates `my-idea` on Forgejo, private. Now
 `mj new --target podman --project-directory . "..."` works, and the session can

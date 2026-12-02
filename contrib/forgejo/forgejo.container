@@ -29,6 +29,8 @@ Environment=FORGEJO__security__INSTALL_LOCK=true
 Environment=FORGEJO__service__DISABLE_REGISTRATION=true
 Environment=FORGEJO__service__REQUIRE_SIGNIN_VIEW=true
 Environment=FORGEJO__repository__DEFAULT_PRIVATE=private
+# The first branch of a repository made in the web interface; a repository
+# made by a push takes the pushed branch instead.
 Environment=FORGEJO__repository__DEFAULT_BRANCH=main
 # `git push` to a new name creates the repository (private), so tokens need
 # only write:repository, not write:user.
