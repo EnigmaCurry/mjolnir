@@ -25,6 +25,7 @@ pub mod ec2_records;
 pub mod elicitation;
 pub mod event_outcome;
 pub mod file_lock;
+pub mod git_config_file;
 pub mod github_item;
 pub mod github_rate_limit;
 pub mod github_reference;

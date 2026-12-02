@@ -820,6 +820,116 @@ fn sanitize_diagnostic(text: &str, source: &str) -> String {
     text.replace(source, &displayed)
 }
 
+/// A token for one Git forge URL other than GitHub's (`[[git.credentials]]`),
+/// read from its file. Sent as the HTTP basic-auth password.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TokenCredential {
+    /// The normalized URL the token covers (see [`token_credential_for`]).
+    pub url: String,
+    pub username: String,
+    pub token: String,
+}
+
+impl std::fmt::Debug for TokenCredential {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TokenCredential")
+            .field("url", &self.url)
+            .field("username", &self.username)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+/// The environment variable that carries a forge token into one Git command,
+/// read from that command's standard input.
+pub const GIT_TOKEN_ENV: &str = "MJ_GIT_TOKEN";
+
+/// The credential whose URL covers `url`, the way Git matches
+/// `credential.<url>.*` keys: the same scheme, the same host (ignoring case
+/// and a trailing dot), the same port once each scheme's default is applied,
+/// and a credential path that is a whole-segment prefix of the URL's path.
+/// The longest matching path wins. Only `http` and `https` URLs can match;
+/// SSH remotes are never offered a token.
+pub fn token_credential_for<'a>(
+    credentials: &'a [TokenCredential],
+    url: &str,
+) -> Option<&'a TokenCredential> {
+    let target = Url::parse(url.trim()).ok()?;
+    if !matches!(target.scheme(), "http" | "https") {
+        return None;
+    }
+    credentials
+        .iter()
+        .filter_map(|credential| {
+            let covered = Url::parse(&credential.url).ok()?;
+            let same_host = |a: &Url, b: &Url| {
+                let host = |u: &Url| {
+                    u.host_str()
+                        .map(|host| host.trim_end_matches('.').to_ascii_lowercase())
+                };
+                host(a).is_some() && host(a) == host(b)
+            };
+            if covered.scheme() != target.scheme()
+                || !same_host(&covered, &target)
+                || covered.port_or_known_default() != target.port_or_known_default()
+            {
+                return None;
+            }
+            let prefix = covered.path().trim_end_matches('/');
+            let path = target.path();
+            let within = prefix.is_empty()
+                || path == prefix
+                || path
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'));
+            within.then_some((prefix.len(), credential))
+        })
+        .max_by_key(|(length, _)| *length)
+        .map(|(_, credential)| credential)
+}
+
+/// The shell text of a credential helper that answers `get` with `username`
+/// and the password `password_expression` expands to.
+fn token_helper(username: &str, password_expression: &str) -> String {
+    format!(
+        "!f() {{ if [ \"$1\" = get ]; then printf '%s\\n' {} \"password={password_expression}\"; fi; }}; f",
+        crate::targets::posix_quote(&format!("username={username}"))
+    )
+}
+
+/// `git -c` arguments for one fetch from `url` that answer its credential
+/// request with the token in the command's [`GIT_TOKEN_ENV`]. The empty
+/// value first clears every helper configured for that URL, so only this one
+/// answers, and only for that URL.
+pub fn token_credential_clone_config(url: &str, username: &str) -> Vec<String> {
+    let key = format!("credential.{url}.helper");
+    vec![
+        "-c".to_owned(),
+        format!("{key}="),
+        "-c".to_owned(),
+        format!(
+            "{key}={}",
+            token_helper(username, &format!("${GIT_TOKEN_ENV}"))
+        ),
+    ]
+}
+
+/// A Git configuration file giving a session its forge credentials: for each
+/// `(url, username, token file)`, a helper for that URL alone that reads the
+/// token from the file whenever Git asks, so a replaced token takes effect at
+/// once. The empty helper first clears the ones included before it.
+pub fn session_credential_gitconfig(entries: &[(String, String, String)]) -> Result<String> {
+    let mut lines = Vec::new();
+    for (url, username, token_file) in entries {
+        let key = format!("credential.{url}.helper");
+        let read = format!("$(cat {})", crate::targets::posix_quote(token_file));
+        lines.push((key.clone(), String::new()));
+        lines.push((key, token_helper(username, &read)));
+    }
+    crate::git_config_file::render_git_config(&lines)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1126,5 +1236,109 @@ mod tests {
             display_url("git@github.com:org/repo.git"),
             "github.com:org/repo.git"
         );
+    }
+
+    fn forge(url: &str, token: &str) -> TokenCredential {
+        TokenCredential {
+            url: url.to_owned(),
+            username: "git".to_owned(),
+            token: token.to_owned(),
+        }
+    }
+
+    #[test]
+    fn token_credential_is_offered_only_to_urls_its_entry_covers() {
+        let credentials = [
+            forge("http://192.0.2.10:3000/", "host-wide"),
+            forge("https://git.example/team/", "team"),
+            forge("https://git.example/team/inner/", "inner"),
+        ];
+        let token = |url: &str| token_credential_for(&credentials, url).map(|c| c.token.as_str());
+        assert_eq!(
+            token("http://192.0.2.10:3000/owner/project.git"),
+            Some("host-wide")
+        );
+        assert_eq!(
+            token("http://user@192.0.2.10:3000/owner/project.git"),
+            Some("host-wide")
+        );
+        assert_eq!(token("https://GIT.example./team/project.git"), Some("team"));
+        assert_eq!(
+            token("https://git.example:443/team/project.git"),
+            Some("team")
+        );
+        assert_eq!(
+            token("https://git.example/team/inner/project.git"),
+            Some("inner")
+        );
+        // Another scheme, port, host, or a path that only shares a prefix
+        // string with the entry's path gets nothing.
+        for url in [
+            "https://192.0.2.10:3000/owner/project.git",
+            "http://192.0.2.10:3001/owner/project.git",
+            "http://192.0.2.11:3000/owner/project.git",
+            "https://git.example/teammate/project.git",
+            "https://git.example/project.git",
+            "http://git.example/team/project.git",
+            "https://evil.example/team/project.git",
+            "ssh://git@git.example/team/project.git",
+            "git@git.example:team/project.git",
+        ] {
+            assert_eq!(token(url), None, "{url} must not receive a token");
+        }
+    }
+
+    // Real Git reads the helpers Mjolnir writes: the forge URL gets the token
+    // from the file and the user name, and no other URL gets anything.
+    #[test]
+    fn git_answers_forge_credentials_from_the_session_file_and_clone_config() {
+        let directory = tempfile::tempdir().unwrap();
+        let token_file = directory.path().join("token-0");
+        std::fs::write(&token_file, "file-token\n").unwrap();
+        let config = directory.path().join("config");
+        std::fs::write(
+            &config,
+            session_credential_gitconfig(&[(
+                "http://192.0.2.10:3000/".to_owned(),
+                "o'brien".to_owned(),
+                token_file.to_string_lossy().into_owned(),
+            )])
+            .unwrap(),
+        )
+        .unwrap();
+        let fill = |url: &str, extra: &[String], token_env: Option<&str>| {
+            let mut command = std::process::Command::new("git");
+            command
+                .env("GIT_CONFIG_GLOBAL", &config)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_ASKPASS", "/bin/false")
+                .env_remove(GIT_TOKEN_ENV)
+                .args(extra)
+                .args(["credential", "fill"]);
+            if let Some(token) = token_env {
+                command.env(GIT_TOKEN_ENV, token);
+            }
+            let input = format!("url={url}\n\n");
+            let output = crate::subprocess::run_with_input(&mut command, input.as_bytes()).unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let answer = fill("http://192.0.2.10:3000/owner/project.git", &[], None);
+        assert!(answer.contains("username=o'brien\n"), "{answer}");
+        assert!(answer.contains("password=file-token\n"), "{answer}");
+        let elsewhere = fill("http://192.0.2.11:3000/owner/project.git", &[], None);
+        assert!(!elsewhere.contains("password="), "{elsewhere}");
+
+        // The clone form: the token comes from the command's environment and
+        // replaces the file helper for that URL.
+        let clone_config = token_credential_clone_config("http://192.0.2.10:3000/", "git");
+        let answer = fill(
+            "http://192.0.2.10:3000/owner/project.git",
+            &clone_config,
+            Some("stdin-token"),
+        );
+        assert!(answer.contains("username=git\n"), "{answer}");
+        assert!(answer.contains("password=stdin-token\n"), "{answer}");
+        assert!(!answer.contains("file-token"), "{answer}");
     }
 }

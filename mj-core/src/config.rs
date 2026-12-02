@@ -23,6 +23,7 @@ mod containers;
 mod daemon;
 mod document;
 mod dsh_credentials;
+mod git;
 mod github;
 mod harness;
 mod keys;
@@ -37,6 +38,7 @@ mod ui;
 pub use aws::*;
 pub use containers::*;
 pub use daemon::*;
+pub use git::*;
 pub use github::*;
 pub use harness::*;
 pub use keys::*;
@@ -1453,6 +1455,8 @@ pub struct Config {
     /// Where the daemon runs: on this computer or in a container.
     pub daemon: DaemonConfig,
     pub github: GithubConfig,
+    /// Credentials for Git forges other than GitHub (`[[git.credentials]]`).
+    pub git: GitConfig,
     pub guardian: GuardianConfig,
     pub review: ReviewConfig,
     pub sessionwiki: SessionWikiConfig,
@@ -1536,6 +1540,8 @@ struct StoredConfig {
     daemon: DaemonConfig,
     #[serde(default, skip_serializing_if = "GithubConfig::is_default")]
     github: GithubConfig,
+    #[serde(default, skip_serializing_if = "GitConfig::is_default")]
+    git: GitConfig,
     #[serde(default, skip_serializing_if = "GuardianConfig::is_default")]
     guardian: GuardianConfig,
     #[serde(default)]
@@ -1735,6 +1741,7 @@ impl TryFrom<StoredConfig> for Config {
             phone,
             daemon,
             mut github,
+            git,
             guardian,
             review,
             continuation: _,
@@ -1756,6 +1763,7 @@ impl TryFrom<StoredConfig> for Config {
         strip_project_credentials(&mut bundles);
         github.watch.enabled &= mailbox.enabled;
         github.validate()?;
+        git.validate()?;
         for profile in profiles.values_mut() {
             profile.inherit_provider_key();
         }
@@ -1832,6 +1840,7 @@ impl TryFrom<StoredConfig> for Config {
             phone,
             daemon,
             github,
+            git,
             guardian,
             review,
             sessionwiki,
@@ -1895,6 +1904,7 @@ impl From<Config> for StoredConfig {
             phone: config.phone,
             daemon: config.daemon,
             github: config.github,
+            git: config.git,
             guardian: config.guardian,
             review: config.review,
             continuation: LegacyContinuationConfig::default(),
@@ -1929,6 +1939,7 @@ impl Default for Config {
             phone: PhoneConfig::default(),
             daemon: DaemonConfig::default(),
             github: GithubConfig::default(),
+            git: GitConfig::default(),
             guardian: GuardianConfig::default(),
             review: ReviewConfig::default(),
             sessionwiki: SessionWikiConfig::default(),

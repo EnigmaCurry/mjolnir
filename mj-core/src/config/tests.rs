@@ -872,6 +872,7 @@ fn sample_config() -> Config {
         phone: PhoneConfig::default(),
         daemon: Default::default(),
         github: GithubConfig::default(),
+        git: Default::default(),
         review: ReviewConfig::default(),
         sessionwiki: SessionWikiConfig::default(),
         subagents: SubagentConfig::default(),
@@ -4115,4 +4116,43 @@ fn default_container_mounts_load_from_toml_and_round_trip() {
     .unwrap();
     let error = format!("{:#}", Config::load_from(&path).unwrap_err());
     assert!(error.contains("[containers] mounts"), "{error}");
+}
+
+#[test]
+fn git_credentials_load_from_toml_and_survive_a_save() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.toml");
+    fs::write(
+        &path,
+        format!(
+            "version = {CONFIG_VERSION}\n\
+             [[git.credentials]]\n\
+             url = \"http://192.0.2.10:3000\"\n\
+             token_path = \"~/.config/forgejo/token\"\n\
+             [[git.credentials]]\n\
+             url = \"https://git.example/team/\"\n\
+             username = \"bot\"\n\
+             token_path = \"/srv/team-token\"\n"
+        ),
+    )
+    .unwrap();
+    let config = Config::load_from(&path).unwrap();
+    assert_eq!(config.git.credentials.len(), 2);
+    assert_eq!(config.git.credentials[1].username.as_deref(), Some("bot"));
+    config.save_to(&path).unwrap();
+    assert_eq!(Config::load_from(&path).unwrap().git, config.git);
+
+    // GitHub keeps its own credentials; an entry for it is refused on load.
+    fs::write(
+        &path,
+        format!(
+            "version = {CONFIG_VERSION}\n\
+             [[git.credentials]]\n\
+             url = \"https://github.com/\"\n\
+             token_path = \"/srv/token\"\n"
+        ),
+    )
+    .unwrap();
+    let error = format!("{:#}", Config::load_from(&path).unwrap_err());
+    assert!(error.contains("[github]"), "{error}");
 }
