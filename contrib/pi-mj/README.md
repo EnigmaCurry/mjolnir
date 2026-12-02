@@ -22,7 +22,7 @@ To also have new projects published to a Forgejo on the same machine, follow
 | Command | What it does |
 | --- | --- |
 | `/mj` or `/mj ls` | Lists sessions by workspace, with their state. |
-| `/mj new [flags] [PROMPT]` | Creates a session on pi's folder with `mj new` and attaches to it. The flags `--target`, `--profile`, `--model`, `--effort`, `--title` and `--workspace` pass through; without them it uses the saved defaults, and the folder's workspace or a menu whose last choice creates a new workspace (named after the folder unless you type a name). |
+| `/mj new [flags] [PROMPT]` | Creates a session on pi's folder with `mj new` and attaches to it. The flags `--target`, `--profile`, `--model`, `--effort`, `--title` and `--workspace` pass through; without them it uses the saved defaults, in a workspace named after the folder (created the first time, reused after). |
 | `/mj attach [ref]` | Follows a session. `ref` is an id prefix or part of a title; without one, a menu opens. |
 | `/mj say TEXT` | Prompts the attached session. |
 | `/mj stop` | Interrupts the attached session's turn. |
