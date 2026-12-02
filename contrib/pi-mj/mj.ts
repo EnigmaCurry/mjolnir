@@ -9,6 +9,10 @@
 //   /mj new [--target T] [--profile P] [--model M] [--effort E] [--title T] [--workspace W] [PROMPT]
 //                       create a session on pi's folder (`mj new`) and attach to it
 //
+// For pi's own model: the tool `mj_peek` (the last lines of a session's
+// conversation) and the skill `mjolnir` (skills/mjolnir/SKILL.md), which
+// teaches it the `mj` CLI for everything else.
+//
 // It speaks the daemon's private viewer API, the same one the web viewer uses
 // (web/src/api/client.ts, web/src/api/events.ts):
 //
@@ -24,6 +28,9 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Text } from "@earendil-works/pi-tui";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { Type } from "typebox";
 
 // ---------------------------------------------------------------------------
 // Wire types (the subset this console reads; see web/src/api/types.ts)
@@ -845,6 +852,58 @@ export default function (pi: ExtensionAPI) {
     const data = entry.data as { lines: string[] } | undefined;
     return new Text(theme.fg("dim", (data?.lines ?? []).map((l, i) => (i ? l : `◆ ${l}`)).join("\n")), 0, 0);
   });
+
+  // ---- for pi's model ---------------------------------------------------------
+
+  /** A conversation's last `count` lines, as plain text. */
+  function tail(entries: Entry[], count: number): string[] {
+    const lines: string[] = [];
+    for (const e of entries.sort((x, y) => x.id - y.id)) {
+      const status = e.tool_status && !e.label.toLowerCase().includes(e.tool_status.toLowerCase()) ? ` (${e.tool_status})` : "";
+      lines.push(`${e.glyph} ${e.label}${status}`, ...e.lines.map((l) => `  ${l}`));
+    }
+    return lines.length > count ? lines.slice(-count) : lines;
+  }
+
+  pi.registerTool({
+    name: "mj_peek",
+    label: "Mjolnir peek",
+    description:
+      "Show the last lines of a Mjolnir session's conversation and what it is doing now, without waiting for its turn to end. " +
+      "`session` is an id prefix (8+ hex characters) or part of the title, as `mj sessions` lists them.",
+    promptSnippet: "Peek at the last lines of a running Mjolnir session's conversation",
+    promptGuidelines: [
+      "Use mj_peek to check on a long Mjolnir turn while it runs, instead of blocking on `mj wait` or reading the whole transcript.",
+    ],
+    parameters: Type.Object({
+      session: Type.String({ description: "Session id prefix or part of its title" }),
+      lines: Type.Optional(Type.Number({ description: "How many lines from the end (default 30)" })),
+    }),
+    async execute(_id, params, signal) {
+      ensureFeed();
+      await waitForSnapshot();
+      const hit = resolve(params.session);
+      if (typeof hit === "string") throw new Error(hit);
+      const count = Math.max(1, Math.floor(params.lines ?? 30));
+      const head = `${short(hit.id)} ${hit.title} · ${phase(hit)}` +
+        (hit.activity && !/^\[?idle\]?$/i.test(hit.activity) ? ` · ${hit.activity}` : "") +
+        (hit.attention === "needs_input" ? ` · waiting for an answer: ${hit.question_message ?? "a question"}` : "");
+      let body: string[];
+      try {
+        const t = await daemon.request<Transcript>("GET", `/conversations/${hit.id}`, undefined, signal);
+        body = tail(t.entries, count);
+      } catch (e) {
+        if (!(e instanceof HttpError) || (e.status !== 404 && e.status !== 409)) throw e;
+        body = [e.status === 404 ? "(not running: its conversation is readable with `mj transcript`)" : "(changing state)"];
+      }
+      return { content: [{ type: "text", text: [head, ...body].join("\n") }], details: { session: hit.id } };
+    },
+  });
+
+  // The skill that teaches pi's model the `mj` CLI ships beside this file.
+  pi.on("resources_discover", async () => ({
+    skillPaths: [join(dirname(fileURLToPath(import.meta.url)), "skills")],
+  }));
 
   pi.on("session_start", async (_event, ctx) => {
     ui = ctx;

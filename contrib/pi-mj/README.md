@@ -30,6 +30,21 @@ Settled entries are written into pi's chat as TUI-only entries (never part of
 pi's model context); the entry still growing or a tool still running stays in
 a live panel above the editor.
 
+## For pi's own model
+
+The `/mj` commands are yours; pi's model cannot call them. It gets two
+things instead:
+
+- the skill `mjolnir` (`skills/mjolnir/SKILL.md`, which the extension adds
+  to pi's skills): how to drive sessions with the `mj` CLI from its shell
+  (`mj sessions`, `mj new`, `mj prompt`, `mj message`, `mj wait`,
+  `mj transcript`, `mj interrupt-turn`), and to leave `mj destroy` and
+  `mj suspend` to you;
+- the tool `mj_peek` (`session`, `lines`): a session's state and the last
+  lines of its conversation, so it can check on a long turn while it runs.
+  A shell command still running shows as its command; its output arrives
+  when it finishes.
+
 ## How it talks to the daemon
 
 It uses the daemon's private viewer API, the one the web viewer uses
@@ -52,6 +67,6 @@ check `web/src/api/types.ts` for changes to the shapes in `mj.ts`.
 
 ## Not done
 
-Answering an agent's structured questions (it shows the question and sends you
+Answering an agent's structured questions (from `/mj` or the model) (it shows the question and sends you
 to `mj` or the web viewer), suspending sessions,
-changing a running session's model, and tools for pi's own model to drive sessions.
+changing a running session's model, and peeking at a session that is not running.
