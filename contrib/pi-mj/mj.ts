@@ -1581,7 +1581,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   type MapAction =
-    | { kind: "close" }
+    | { kind: "close"; detach?: boolean }
     | { kind: "attach" | "suspend" | "resume" | "restart" | "move" | "destroy" | "cancel"; id: string }
     | { kind: "new"; workspace: string };
 
@@ -1612,7 +1612,13 @@ export default function (pi: ExtensionAPI) {
   async function openMap(ctx: ExtensionContext, selectId?: string): Promise<void> {
     for (;;) {
       const action = await showMap(ctx, selectId);
-      if (action.kind === "close") return;
+      if (action.kind === "close") {
+        if (action.detach && attached) {
+          release();
+          refresh();
+        }
+        return;
+      }
       if (action.kind === "attach") return follow(ctx, action.id, true);
       if (action.kind === "new") return create(ctx, `--workspace "${action.workspace}"`);
       selectId = action.id;
@@ -1676,7 +1682,7 @@ export default function (pi: ExtensionAPI) {
           const panelHeight = Math.max(14, Math.min(30, screenRows - 2));
           const inner = panelWidth - 4; // frame and one space each side
           const PREVIEW = 8;
-          const listHeight = panelHeight - 2 /* frame */ - 2 /* title, blank */ - 1 /* rule */ - PREVIEW - 2 /* message, help */;
+          const listHeight = panelHeight - 2 /* frame */ - 2 /* title, blank */ - 1 /* rule */ - PREVIEW - 3 /* message, help */;
           const fit = (line: string) => {
             const cut = truncateToWidth(line, inner);
             return cut + " ".repeat(Math.max(0, inner - visibleWidth(cut)));
@@ -1724,10 +1730,8 @@ export default function (pi: ExtensionAPI) {
           body.push(...shown);
           body.push(message ? theme.fg("warning", message) : "");
           body.push(
-            theme.fg(
-              "dim",
-              "enter attach · n new · x stop · s suspend · r resume · R restart · m move · c cancel · d destroy · esc/F1",
-            ),
+            theme.fg("dim", "n new · x stop turn · s suspend · r resume · R restart · m move · c cancel · d destroy"),
+            theme.fg("dim", "↑↓ move · enter attach · F1 close · esc close and detach"),
           );
 
           const frame = (left: string, fill: string, right: string) =>
@@ -1759,8 +1763,10 @@ export default function (pi: ExtensionAPI) {
           message = "";
           if (keybindings.matches(data, "tui.select.up") || data === "k") selected = Math.max(0, selected - 1);
           else if (keybindings.matches(data, "tui.select.down") || data === "j") selected = Math.min(lines.length - 1, selected + 1);
-          else if (keybindings.matches(data, "tui.select.cancel") || data === "q" || matchesKey(data, "f1"))
-            return finish({ kind: "close" });
+          // Esc leaves Mjolnir altogether: it closes the map and detaches.
+          // F1 and q only close the map.
+          else if (keybindings.matches(data, "tui.select.cancel")) return finish({ kind: "close", detach: true });
+          else if (data === "q" || matchesKey(data, "f1")) return finish({ kind: "close" });
           else if (keybindings.matches(data, "tui.select.confirm") || data === "a") return needRow("attach");
           else if (data === "n") {
             const workspace = lines[selected]?.workspace;
