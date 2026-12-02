@@ -13999,3 +13999,65 @@ async fn submit_peer_mailbox_socket_acceptance_wakes_dispatch() {
     drop(writer);
     server_task.await.unwrap().unwrap();
 }
+
+// The files the controller installs beside a worker
+// (`install_session_git_credentials`) give a credentialed session's Git the
+// forge token, replacing a host helper for that forge, for that forge only;
+// a credential-free session's Git does not read them.
+#[test]
+fn session_git_reads_forge_credentials_only_when_credentialed() {
+    let directory = tempfile::tempdir().unwrap();
+    let worker = directory.path().join("worker");
+    let home = directory.path().join("home");
+    let installed = worker.join(mj_core::worker_launch::SESSION_GIT_CREDENTIALS_DIRECTORY);
+    std::fs::create_dir_all(&installed).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let token = installed.join("token-0");
+    std::fs::write(&token, "forge-secret\n").unwrap();
+    std::fs::write(
+        installed.join("config"),
+        mj_core::remote_git::session_credential_gitconfig(&[(
+            "https://git.example/".into(),
+            "git".into(),
+            token.to_string_lossy().into_owned(),
+        )])
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".gitconfig"),
+        "[credential \"https://git.example/\"]\n\thelper = \"!f() { echo username=host; echo password=host-secret; }; f\"\n",
+    )
+    .unwrap();
+    for no_credentials in [false, true] {
+        let mut environment = BTreeMap::from([
+            ("PATH".into(), std::env::var("PATH").unwrap()),
+            ("HOME".into(), home.to_string_lossy().into_owned()),
+        ]);
+        unix::configure_github_cli(&worker, &mut environment, Some(&home), None, no_credentials)
+            .unwrap();
+        let fill = |host: &str| {
+            let mut command = std::process::Command::new("git");
+            command
+                .args(["credential", "fill"])
+                .env_clear()
+                .envs(&environment)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_ASKPASS", "/bin/false")
+                .current_dir(directory.path());
+            let input = format!("protocol=https\nhost={host}\npath=team/repo.git\n\n");
+            let output =
+                mj_core::subprocess::run_with_input(&mut command, input.as_bytes()).unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let forge = fill("git.example");
+        let elsewhere = fill("other.example");
+        assert!(!elsewhere.contains("password="), "{elsewhere}");
+        assert!(!forge.contains("host-secret"), "{forge}");
+        if no_credentials {
+            assert!(!forge.contains("forge-secret"), "{forge}");
+        } else {
+            assert!(forge.contains("password=forge-secret\n"), "{forge}");
+        }
+    }
+}

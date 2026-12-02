@@ -40,6 +40,10 @@ pub(crate) fn prepend_github_cli_path(
 }
 
 const GIT_SETUP_PREFIX: &str = "harness-git-";
+/// The directory beside the worker where the controller installs forge
+/// credentials: `token-<n>` files and a `config` that reads them.
+pub const GIT_CREDENTIALS_DIRECTORY: &str =
+    mj_core::worker_launch::SESSION_GIT_CREDENTIALS_DIRECTORY;
 const CURRENT_GIT_SETUP: &str = "current-git-setup";
 
 pub(super) fn new_git_setup(root: &std::path::Path) -> Result<tempfile::TempDir> {
@@ -311,7 +315,20 @@ exec gh "$@"
             extra_global_include,
         )?;
     } else {
-        configure_git_config_file(root, environment, &paths, saved_home, extra_global_include)?;
+        // The controller installs forge credentials beside the session's
+        // GitHub token (`<worker root>/git-credentials/config`).
+        let forge_credentials = std::path::absolute(token_path)
+            .context("resolve session GitHub token path")?
+            .parent()
+            .map(|worker_root| worker_root.join(GIT_CREDENTIALS_DIRECTORY).join("config"));
+        configure_git_config_file(
+            root,
+            environment,
+            &paths,
+            saved_home,
+            extra_global_include,
+            forge_credentials.as_deref(),
+        )?;
     }
     Ok(())
 }
@@ -504,6 +521,7 @@ pub(crate) fn configure_git_config_file(
     paths: &GithubCliPaths,
     saved_home: Option<&std::path::Path>,
     extra_global_include: Option<&std::path::Path>,
+    forge_credentials: Option<&std::path::Path>,
 ) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -594,6 +612,15 @@ pub(crate) fn configure_git_config_file(
         "include.path".to_owned(),
         inherited_path.to_string_lossy().into_owned(),
     ));
+    // Forge credentials come after every included file, so their helpers,
+    // each scoped to its forge's URL, replace any configured before them. A
+    // missing file (no forge configured, or an older controller) is ignored.
+    if let Some(forge_credentials) = forge_credentials {
+        entries.push((
+            "include.path".to_owned(),
+            forge_credentials.to_string_lossy().into_owned(),
+        ));
+    }
 
     // The empty value clears image and user helpers before the absolute Hel
     // helper is added. Settings later in the file win, so these outrank every

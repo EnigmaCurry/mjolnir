@@ -24,7 +24,7 @@ To see it working: create a private repository on the forge, run `mj new --targe
 - [x] (2026-12-02 21:40Z) Research: traced how the GitHub token reaches a container session's first clone and its worker; confirmed Forgejo ignores the username sent with a token; confirmed Podman containers on the development host reach the forge at the host's WireGuard address.
 - [x] (2026-12-02 22:30Z) Milestone 1: configuration `[[git.credentials]]`, URL matching, token reading, and the credential-helper text, in `mj-core`. The Git configuration renderer moved from `mj-worker/src/worker_runtime/unix/git_env.rs` to `mj-core/src/git_config_file.rs` so the controller and the worker share it. Tests: `token_credential_is_offered_only_to_urls_its_entry_covers`, `git_answers_forge_credentials_from_the_session_file_and_clone_config` (real `git credential fill`), `git_credentials_load_from_toml_and_survive_a_save`.
 - [x] (2026-12-02 23:10Z) Milestone 2: the first clone uses a matching forge token. `clone_commands` takes `CloneCredentials { github_token, git }`; `ProvisionOptions` gained `git_credentials`; the controller reads the tokens in provisioning's `preparation` step (so a bad token file fails under the provisioning failure handling) and in resume repair. Test: `checkout_authentication_uses_real_git_without_persisting_the_token` extended (forge token on stdin only for a covered repository, never in argv; another forge's entry gives nothing).
-- [ ] Milestone 3: the running session's Git uses the forge token (controller installs it; worker includes it).
+- [x] (2026-12-02 23:50Z) Milestone 3: the running session's Git uses the forge token. `install_session_git_credentials` and `install_configured_session_git_credentials` in `mj-worker-staging/src/worker_binary/session_token.rs`, called from `start_worker` (`process.rs`) and the recovery restart (`mj-session-runtime/src/session_manager/recovery.rs`); the worker includes `<worker root>/git-credentials/config` (`SESSION_GIT_CREDENTIALS_DIRECTORY` in `mj-core/src/worker_launch.rs`). Tests: `session_git_reads_forge_credentials_only_when_credentialed` (mj-worker, real Git), `session_git_credentials_install_replaces_and_removes_token_files` (mj-session-runtime, the real install script).
 - [ ] Milestone 4: `mj migrate` relocates forge token paths; documentation.
 - [ ] Milestone 5: end-to-end in an isolated instance against a real Forgejo; then install.
 
@@ -53,6 +53,10 @@ To see it working: create a private repository on the forge, run `mj new --targe
   Rationale: matches `inherits_controller_git_settings` in `mj-controller/src/controller/provisioning.rs` and the repository rule that bare targets use the host's Git configuration.
 - Decision: the credential-free choice (`no_github_credentials`) withholds forge credentials from the running session too.
   Rationale: the choice exists so that an agent cannot push or act with the person's identity; a forge token would defeat it. The first clone is still authenticated so the session can start, as for GitHub.
+
+- Decision: the install runs before a worker start only when `[[git.credentials]]` is non-empty; with none configured nothing runs on the target.
+  Rationale: running it on every worker start would add a command on the target (an SSH round trip for remote targets) for every person, including those without a forge. The cost: removing all entries from the configuration does not remove token files from sessions that already exist (they are removed when such a session is destroyed); removing one entry while others remain does reach them at their next worker start.
+  Date/Author: 2026-12-02, Claude.
 
 ## Outcomes & Retrospective
 

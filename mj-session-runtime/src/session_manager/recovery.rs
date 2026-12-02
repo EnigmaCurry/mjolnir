@@ -413,13 +413,12 @@ fn restart_owned_worker(
     refresh_worker_launch_if_stale(executor, plan.launch_refresh.as_ref())?;
     if let Some(id) = session_id {
         let config = mj_core::config::Config::load()?;
-        if config.github.session_token_path.is_some() {
+        if config.github.session_token_path.is_some() || !config.git.credentials.is_empty() {
             let session = crate::database::read_durable_session_record(id)?
-                .context("session disappeared before installing its GitHub token")?;
-            if !session.no_github_credentials {
-                let backend =
-                    crate::targets::backend_locator(&plan.source_target, &session, &config)?;
-                let root = crate::targets::worker_root(&backend, id)?;
+                .context("session disappeared before installing its Git credentials")?;
+            let backend = crate::targets::backend_locator(&plan.source_target, &session, &config)?;
+            let root = crate::targets::worker_root(&backend, id)?;
+            if config.github.session_token_path.is_some() && !session.no_github_credentials {
                 mj_worker_staging::worker_binary::install_configured_session_github_token(
                     &config.github,
                     executor,
@@ -427,6 +426,13 @@ fn restart_owned_worker(
                     &root,
                 )?;
             }
+            mj_worker_staging::worker_binary::install_configured_session_git_credentials(
+                &config.git,
+                session.no_github_credentials,
+                executor,
+                &backend,
+                &root,
+            )?;
         }
     }
     plan.restart

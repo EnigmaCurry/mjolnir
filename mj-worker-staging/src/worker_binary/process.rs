@@ -387,17 +387,25 @@ pub fn start_worker(
         .target
         .as_ref()
         .context("worker has no durable placement")?;
+    let config = mj_core::config::Config::load()?;
     ensure!(
-        backend_locator(target, &session, &mj_core::config::Config::load()?)? == *locator,
+        backend_locator(target, &session, &config)? == *locator,
         "worker launch does not match its admitted placement"
     );
     crate::database::admit_environment_worker(owner.session_id(), target)?;
-    if github.session_token_path.is_some() {
+    if github.session_token_path.is_some() || !config.git.credentials.is_empty() {
         let session = crate::database::read_durable_session_record(owner.session_id())?
-            .context("session disappeared before installing its GitHub token")?;
-        if !session.no_github_credentials {
+            .context("session disappeared before installing its Git credentials")?;
+        if github.session_token_path.is_some() && !session.no_github_credentials {
             install_configured_session_github_token(github, executor, locator, worker_root)?;
         }
+        install_configured_session_git_credentials(
+            &config.git,
+            session.no_github_credentials,
+            executor,
+            locator,
+            worker_root,
+        )?;
     }
     execute_checked(executor, start_worker_command(locator, worker_root))?;
     Ok(())

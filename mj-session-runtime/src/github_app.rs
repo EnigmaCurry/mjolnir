@@ -1862,4 +1862,63 @@ mod tests {
             usize::from(first_len & 0x7f) + 1
         }
     }
+
+    // The forge credential install runs as a real shell script: tokens land
+    // in mode-600 files the config names (never in the config itself), a
+    // shorter list removes the tokens it no longer names, and an empty list
+    // (a credential-free session) removes the directory.
+    #[test]
+    fn session_git_credentials_install_replaces_and_removes_token_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("worker 資料 with spaces");
+        fs::create_dir(&root).unwrap();
+        let locator = mj_core::targets::TargetLocator::LocalBare {
+            worker_root: root.to_string_lossy().into_owned(),
+        };
+        let credential = |url: &str, token: &str| mj_core::remote_git::TokenCredential {
+            url: url.into(),
+            username: "git".into(),
+            token: token.into(),
+        };
+        let installed = root.join(mj_core::worker_launch::SESSION_GIT_CREDENTIALS_DIRECTORY);
+        let install = |credentials: &[mj_core::remote_git::TokenCredential]| {
+            mj_worker_staging::worker_binary::install_session_git_credentials(
+                credentials,
+                &mj_core::targets::ProcessExecutor,
+                &locator,
+                root.to_str().unwrap(),
+            )
+            .unwrap();
+        };
+        install(&[
+            credential("https://one.example/", "first-secret"),
+            credential("https://two.example/", "second-secret"),
+        ]);
+        for (index, token) in ["first-secret", "second-secret"].iter().enumerate() {
+            let path = installed.join(format!("token-{index}"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), format!("{token}\n"));
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let config = fs::read_to_string(installed.join("config")).unwrap();
+        assert!(config.contains("https://two.example/") && !config.contains("secret"));
+
+        install(&[credential("https://one.example/", "rotated-secret")]);
+        assert_eq!(
+            fs::read_to_string(installed.join("token-0")).unwrap(),
+            "rotated-secret\n"
+        );
+        assert!(!installed.join("token-1").exists());
+        assert!(
+            !fs::read_to_string(installed.join("config"))
+                .unwrap()
+                .contains("two.example")
+        );
+
+        install(&[]);
+        assert!(!installed.exists());
+    }
 }

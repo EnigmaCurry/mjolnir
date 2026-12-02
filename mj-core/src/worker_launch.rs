@@ -132,6 +132,10 @@ pub const MBX_REMOTE_ENVIRONMENT: [&str; 3] =
 /// Internal launch directive: include this absolute Git config file in the
 /// worker-owned session global config, then remove the key before harness use.
 pub const SESSION_GIT_CONFIG_INCLUDE_PATH: &str = "MJ_SESSION_GIT_CONFIG_INCLUDE_PATH";
+/// Directory beside a session's worker where the controller installs the
+/// session's forge credentials (`[[git.credentials]]`): `token-<n>` files and
+/// a Git `config` whose helpers read them. The worker includes the `config`.
+pub const SESSION_GIT_CREDENTIALS_DIRECTORY: &str = "git-credentials";
 /// Controller-authored environment marker so old launch.json readers remain
 /// compatible while a new worker can distinguish a managed child whose
 /// historical handback tool is disabled.
