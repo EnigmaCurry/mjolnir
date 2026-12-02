@@ -21,7 +21,7 @@ To also have new projects published to a Forgejo on the same machine, follow
 
 | Command | What it does |
 | --- | --- |
-| `/mj` | Opens the map: a live tree of workspaces, their sessions and sub-agents, with each session's profile, model, effort (when not the default) and target and the selected session's last lines. Arrows (or `j`/`k`) move; Enter attaches; `n` starts a session in the selected workspace; `x` stops a running turn; `s` suspend, `r` resume, `R` restart, `m` move, `c` cancel, `d` destroy (each asks as its command does, then the map reopens); Esc closes. |
+| `/mj` or F1 | Opens the map (F1 again closes it): a live tree of workspaces, their sessions and sub-agents, with each session's profile, model, effort (when not the default) and target and the selected session's last lines. Arrows (or `j`/`k`) move; Enter attaches; `n` starts a session in the selected workspace; `x` stops a running turn; `s` suspend, `r` resume, `R` restart, `m` move, `c` cancel, `d` destroy (each asks as its command does, then the map reopens); Esc closes. |
 | `/mj ls` | Lists sessions by workspace, with their state, as text. |
 | `/mj new [flags] [PROMPT]` | Creates a session on pi's folder with `mj new` and attaches to it. The flags `--target`, `--profile`, `--model`, `--effort`, `--title` and `--workspace` pass through; without `--target` it asks where the session runs (the targets the daemon reports available; your saved default first), otherwise it uses the saved defaults, in a workspace named after the folder (created the first time, reused after). |
 | `/mj attach [ref]` | Follows a session. `ref` is an id prefix or part of a title; without one, a menu opens. |

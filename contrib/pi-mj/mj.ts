@@ -38,7 +38,7 @@
 // the first /mj command, and everything stops with the pi session.
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { matchesKey, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -1726,7 +1726,7 @@ export default function (pi: ExtensionAPI) {
           body.push(
             theme.fg(
               "dim",
-              "enter attach · n new · x stop · s suspend · r resume · R restart · m move · c cancel · d destroy · esc",
+              "enter attach · n new · x stop · s suspend · r resume · R restart · m move · c cancel · d destroy · esc/F1",
             ),
           );
 
@@ -1759,7 +1759,8 @@ export default function (pi: ExtensionAPI) {
           message = "";
           if (keybindings.matches(data, "tui.select.up") || data === "k") selected = Math.max(0, selected - 1);
           else if (keybindings.matches(data, "tui.select.down") || data === "j") selected = Math.min(lines.length - 1, selected + 1);
-          else if (keybindings.matches(data, "tui.select.cancel") || data === "q") return finish({ kind: "close" });
+          else if (keybindings.matches(data, "tui.select.cancel") || data === "q" || matchesKey(data, "f1"))
+            return finish({ kind: "close" });
           else if (keybindings.matches(data, "tui.select.confirm") || data === "a") return needRow("attach");
           else if (data === "n") {
             const workspace = lines[selected]?.workspace;
@@ -1784,6 +1785,22 @@ export default function (pi: ExtensionAPI) {
       };
     }, options as never);
   }
+
+  // F1 opens the map from anywhere in pi (and closes it again).
+  pi.registerShortcut("f1", {
+    description: "Mjolnir: the map of workspaces, sessions and sub-agents",
+    handler: async (ctx) => {
+      ui = ctx;
+      if (!ctx.hasUI) return;
+      ensureFeed();
+      try {
+        await waitForSnapshot();
+      } catch (e) {
+        return ctx.ui.notify(`mj: ${(e as Error).message}`, "error");
+      }
+      await openMap(ctx);
+    },
+  });
 
   pi.registerCommand("mj", {
     description: "Mjolnir: /mj (map) | ls | new [--target T …] [PROMPT] | attach [ref] | detach | say TEXT | stop | resume | suspend | restart | move | cancel | destroy [ref]",
