@@ -441,6 +441,15 @@ export default function (pi: ExtensionAPI) {
    */
   const settings = new Map<string, { ref: string | undefined; values?: Map<string, string> }>();
 
+  /** "profile · model · effort high" for a session; effort only when not the default. */
+  function modelText(r: Row): string {
+    const config = settingsOf(r.id);
+    const effort = config?.get("effort");
+    return [r.profile_id, config?.get("model"), effort && effort !== "default" ? `effort ${effort}` : undefined]
+      .filter(Boolean)
+      .join(" · ");
+  }
+
   /** A session's settings as last read; reads them again when they changed. */
   function settingsOf(id: string): Map<string, string> | undefined {
     const ref = sessions.get(id)?.config_options_ref;
@@ -1676,7 +1685,7 @@ export default function (pi: ExtensionAPI) {
                 theme.fg("dim", `${short(r.id)} `) +
                 paint(r, `${phase(r).padEnd(10)} ${r.title}`) +
                 here +
-                theme.fg("dim", `  ${[r.profile_id, settingsOf(r.id)?.get("model")].filter(Boolean).join(" · ")} on ${r.target_id}`);
+                theme.fg("dim", `  ${modelText(r)} on ${r.target_id}`);
             }
             out.push(truncateToWidth(cursor + text, width));
           }
