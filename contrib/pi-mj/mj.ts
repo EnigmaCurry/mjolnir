@@ -5,8 +5,14 @@
 //   /mj detach          stop following; typed input goes to pi again
 //   /mj say TEXT        prompt the attached session (the same as typing while attached)
 //   /mj stop            interrupt the attached session's turn
-//   /mj resume [ref]    resume a suspended session (attaching to one offers this too)
+//   /mj resume [ref] [--target T] [--profile P]
+//                       resume a suspended session (attaching to one offers this too)
+//   /mj suspend [ref]   save a recovery copy and release its environment, after a preview
+//   /mj restart [ref]   restart a running session's agent
+//   /mj move [ref] [--target T] [--profile P]   move it, after a preview
+//   /mj cancel [ref]    cancel the lifecycle operation under way
 //   /mj destroy [ref]   permanently destroy a session, after asking
+//   (no ref: the attached session, or a menu)
 //   /mj new [--target T] [--profile P] [--model M] [--effort E] [--title T] [--workspace W] [PROMPT]
 //                       create a session on pi's folder (`mj new`) and attach to it
 //
@@ -21,6 +27,10 @@
 //   GET  /api/v1/conversations/{id}?after_seq=N&presentation_key=K
 //   POST /api/v1/actions   {action: "prompt" | "interrupt-turn", ...}
 //   POST /api/v1/sessions/{id}/destroy   {}
+//   GET  /api/v1/sessions/{id}/suspend-preflight, POST .../suspend-resolve-blockers
+//   POST /api/v1/actions   {action: "suspend" | "cancel", ...}
+//   GET  /api/v1/options   (targets and profiles for /mj move)
+// and runs `mj resume`, `mj restart` and `mj move`, which wait and report.
 //
 // The endpoint and bearer token come from `mj daemon endpoint --json --existing`
 // (set MJ_PI_INSTANCE to use `mj --instance NAME`). Nothing is started until
@@ -96,6 +106,37 @@ interface Entry {
   glyph: string;
   tone: string;
   tool_status?: string;
+}
+
+interface Checkout {
+  repository_id: string;
+  checkout_path: string;
+}
+
+interface UntrackedPath {
+  checkout: Checkout;
+  path: string;
+  bytes: number;
+  identity: unknown;
+}
+
+/** `SuspendPreflight` in web/src/api/types.ts (the fields read here). */
+interface SuspendPreflight {
+  untracked: UntrackedPath[];
+  nested_repositories: UntrackedPath[];
+  untracked_stashes: { checkout: Checkout; commit: string; message: string }[];
+  keep_dir_entries: UntrackedPath[];
+  operations: { checkout: Checkout; kind: string }[];
+  interrupting: boolean;
+  children_not_handed_back: string[];
+  owning_children_to_suspend?: number;
+  blockers: { kind: string; paths: string[]; remedy: string }[];
+  existing_checkpoint?: { verified: boolean };
+}
+
+interface LaunchOptions {
+  profiles: { id: string; harness: string }[];
+  targets: { id: string; kind: string; runtime_missing?: unknown }[];
 }
 
 interface Transcript {
@@ -429,8 +470,10 @@ export default function (pi: ExtensionAPI) {
         throw new Error("events: missed a change");
       }
       for (const [id, row] of frame.sessions) {
-        if (row) sessions.set(id, row);
-        else {
+        if (row) {
+          sessions.set(id, row);
+          watch(row);
+        } else {
           sessions.delete(id);
           const title = destroying.get(id);
           if (title !== undefined) {
@@ -607,6 +650,250 @@ export default function (pi: ExtensionAPI) {
     if (row) await follow(ctx, row.id, offer);
   }
 
+  /**
+   * Lifecycle actions the daemon accepted and runs in the background: once the
+   * session has been seen changing and stops, say how it ended.
+   */
+  const lifecycles = new Map<string, { verb: string; expect: string; title: string; moved: boolean }>();
+
+  function watch(row: Row): void {
+    const w = lifecycles.get(row.id);
+    if (!w) return;
+    if (row.transitioning || row.lifecycle !== "live") w.moved = true;
+    if (!w.moved || row.transitioning) return;
+    lifecycles.delete(row.id);
+    note([row.lifecycle === w.expect
+      ? `${w.verb}: ${short(row.id)} ${row.title} is ${row.lifecycle}`
+      : `${w.verb} did not finish: ${short(row.id)} ${row.title} is ${phase(row)}; \`mj notices --session ${short(row.id)}\` says why`]);
+  }
+
+  /** Run `mj ARGS` beside pi; resolves with its output, rejects with its last error lines. */
+  function runMj(args: string[]): Promise<string> {
+    const instance = process.env.MJ_PI_INSTANCE;
+    return new Promise((resolve, reject) => {
+      execFile("mj", [...(instance ? ["--instance", instance] : []), ...args], (error, stdout, stderr) => {
+        if (error) reject(new Error((stderr || stdout || error.message).trim()));
+        else resolve(stdout);
+      });
+    });
+  }
+
+  /** `--name value` flags from `names`, anywhere in `arg`; the rest is the ref. */
+  function takeFlags(arg: string, names: string[]): { flags: Record<string, string>; ref: string } {
+    const flags: Record<string, string> = {};
+    const ref = arg.replace(/--([a-z]+)\s+("([^"]*)"|\S+)/g, (all, name: string, raw: string, quoted?: string) => {
+      if (!names.includes(name)) return all;
+      flags[name] = quoted ?? raw;
+      return "";
+    }).trim();
+    return { flags, ref };
+  }
+
+  /** The session a lifecycle command acts on: `ref`, else the attached one, else a menu. */
+  async function chosen(ctx: ExtensionContext, ref: string, question: string): Promise<Row | undefined> {
+    if (ref || !attached) return pick(ctx, ref, question);
+    const row = sessions.get(attached.id);
+    if (!row) ctx.ui.notify("the attached session is gone", "info");
+    return row;
+  }
+
+  /** A menu whose first answer is the safe one, unless `safeFirst` is false. */
+  async function choose(ctx: ExtensionContext, question: string, go: string, stay: string, safeFirst: boolean): Promise<boolean> {
+    const answer = await ctx.ui.select(question, safeFirst ? [stay, go] : [go, stay]);
+    return answer === go;
+  }
+
+  function lostLines(p: SuspendPreflight): string[] {
+    const where = (c: Checkout) => (c.checkout_path ? `${c.checkout_path}/` : "");
+    return [
+      ...p.untracked.map((u) => `${where(u.checkout)}${u.path}`),
+      ...p.nested_repositories.map((u) => `${where(u.checkout)}${u.path} (nested repository)`),
+      ...p.untracked_stashes.map((st) => `stash ${st.commit.slice(0, 8)} ${st.message}`),
+      ...p.keep_dir_entries.map((u) => `.mj/keep/${u.path}`),
+    ];
+  }
+
+  function listed(lines: string[], max = 12): string[] {
+    const shown = lines.slice(0, max).map((l) => `  - ${l}`);
+    return lines.length > max ? [...shown, `  … and ${lines.length - max} more`] : shown;
+  }
+
+  /**
+   * Suspend the way the web viewer does: read the preflight, show what would
+   * be lost, and consent to discarding exactly those items (`Shown`), so a
+   * file that appears after the preview is refused rather than lost.
+   */
+  async function suspend(ctx: ExtensionContext, ref: string): Promise<void> {
+    const row = await chosen(ctx, ref, "Suspend which session?");
+    if (!row) return;
+    if (!isLive(row)) return ctx.ui.notify(`"${row.title}" is ${phase(row)}: there is nothing to suspend`, "info");
+    let p: SuspendPreflight;
+    try {
+      p = await daemon.request<SuspendPreflight>("GET", `/sessions/${row.id}/suspend-preflight`);
+      while (p.blockers.length) {
+        const fix = await choose(
+          ctx,
+          [`"${row.title}" cannot be suspended yet:`, ...p.blockers.flatMap((b) => [`  ${b.kind}: ${b.paths.join(", ")}`, `    ${b.remedy}`])].join("\n"),
+          "Fix them (mj suspend --fix-blockers does the same), then check again",
+          "Leave it running",
+          true,
+        );
+        if (!fix) return;
+        p = (await daemon.request<{ preflight: SuspendPreflight }>("POST", `/sessions/${row.id}/suspend-resolve-blockers`)).preflight;
+      }
+    } catch (e) {
+      return ctx.ui.notify(`mj: suspend check failed: ${(e as Error).message}`, "error");
+    }
+    const lost = lostLines(p);
+    const children = p.owning_children_to_suspend ?? 0;
+    const details = [
+      `Suspend "${row.title}"? It saves a recovery copy and releases its environment on ${row.target_id}; /mj resume brings it back.`,
+      ...(p.interrupting ? ["Its running turn is interrupted."] : []),
+      ...(children ? [`${children} sub-agent${children > 1 ? "s are" : " is"} suspended with it.`] : []),
+      ...(p.children_not_handed_back.length ? [`Sub-agents whose work is not handed back: ${p.children_not_handed_back.map(short).join(", ")}`] : []),
+      ...(lost.length ? ["Not kept, so lost (commit or `git add` what you want kept):", ...listed(lost)] : []),
+      ...(p.operations.length ? [`Git operation in progress, aborted: ${p.operations.map((o) => o.kind).join(", ")}`] : []),
+    ];
+    const risky = p.interrupting || lost.length > 0 || p.operations.length > 0;
+    const go = lost.length || p.operations.length ? "Suspend, losing what is listed" : "Suspend it";
+    if (!(await choose(ctx, details.join("\n"), go, "Keep it running", risky))) return;
+    const action: Record<string, unknown> = { action: "suspend", session_id: row.id };
+    if (lost.length) {
+      action.discard_untracked = {
+        Shown: [
+          ...p.untracked.map((u) => ({ Path: { checkout: u.checkout, path: u.path, identity: u.identity } })),
+          ...p.nested_repositories.map((u) => ({ NestedRepository: { checkout: u.checkout, path: u.path, identity: u.identity } })),
+          ...p.untracked_stashes.map((st) => ({ Stash: st })),
+          ...p.keep_dir_entries.map((u) => ({ KeepDirFile: { checkout: u.checkout, path: u.path, identity: u.identity } })),
+        ],
+      };
+    }
+    if (p.operations.length) action.abort_operations = { Shown: p.operations };
+    try {
+      await daemon.request("POST", "/actions", action);
+    } catch (e) {
+      // Consent covers only what was shown: anything new is refused, not lost.
+      note([`suspend refused: ${(e as Error).message}`, "Its files changed since the preview: /mj suspend again shows them."]);
+      return ctx.ui.notify(`mj: suspend of ${row.title} refused`, "error");
+    }
+    lifecycles.set(row.id, { verb: "suspend", expect: "suspended", title: row.title, moved: false });
+    note([`suspending ${short(row.id)} ${row.title}`]);
+  }
+
+  async function restart(ctx: ExtensionContext, ref: string): Promise<void> {
+    const row = await chosen(ctx, ref, "Restart which session's agent?");
+    if (!row) return;
+    if (!isLive(row)) return ctx.ui.notify(`"${row.title}" is ${phase(row)}: /mj resume starts it`, "info");
+    const running = row.chat_phase === "running";
+    const ok = await choose(
+      ctx,
+      `Restart the agent of "${row.title}"? Its harness process is started again; the session, its files and its conversation stay.` +
+        (running ? "\nIts running turn is interrupted." : ""),
+      "Restart it",
+      "Leave it",
+      running,
+    );
+    if (!ok) return;
+    note([`restarting ${short(row.id)} ${row.title}`]);
+    runMj(["restart", "--session", row.id]).then(
+      (out) => note([`restart: ${out.trim() || "done"}`]),
+      (e) => {
+        note(["restart failed:", ...(e as Error).message.split("\n")]);
+        ctx.ui.notify(`mj: restart of ${row.title} failed`, "error");
+      },
+    );
+  }
+
+  /** Move to another target or profile, through `mj move` after its dry run. */
+  async function move(ctx: ExtensionContext, arg: string): Promise<void> {
+    const { flags, ref } = takeFlags(arg, ["target", "profile"]);
+    const row = await chosen(ctx, ref, "Move which session?");
+    if (!row) return;
+    let target = flags.target;
+    let profile = flags.profile;
+    if (!target && !profile) {
+      let options: LaunchOptions;
+      try {
+        options = await daemon.request<LaunchOptions>("GET", "/options");
+      } catch (e) {
+        return ctx.ui.notify(`mj: ${(e as Error).message}`, "error");
+      }
+      const targets = options.targets.filter((t) => !t.runtime_missing);
+      const tLabels = targets.map((t) => `${t.id} (${t.kind})${t.id === row.target_id ? " · where it is" : ""}`);
+      const t = await ctx.ui.select(`Move "${row.title}" to which target?`, tLabels);
+      if (!t) return;
+      target = targets[tLabels.indexOf(t)].id;
+      const profiles = [row.profile_id, ...options.profiles.map((p) => p.id).filter((id) => id !== row.profile_id)];
+      const pLabels = profiles.map((id) => (id === row.profile_id ? `${id} · keep it` : id));
+      const pr = await ctx.ui.select("On which profile?", pLabels);
+      if (!pr) return;
+      profile = profiles[pLabels.indexOf(pr)];
+    }
+    if ((target ?? row.target_id) === row.target_id && (profile ?? row.profile_id) === row.profile_id) {
+      return ctx.ui.notify(`"${row.title}" is already on ${row.profile_id}@${row.target_id}`, "info");
+    }
+    const to = [...(target ? ["--target", target] : []), ...(profile ? ["--profile", profile] : [])];
+    if (!isLive(row)) {
+      // Only a running session moves; a stopped one is resumed where it is to go.
+      if (row.transitioning) return ctx.ui.notify(`"${row.title}" is ${phase(row)}; move it once that is done`, "info");
+      // A failed or lost session still has its environment: the daemon repairs
+      // it only where it is, with its own profile and target, and moves it after.
+      if (row.lifecycle !== "suspended") {
+        return note([
+          `"${row.title}" is ${phase(row)}: Mjolnir repairs it where it is (${row.profile_id}@${row.target_id}) before it can move.`,
+          "/mj resume it first, then /mj move it.",
+        ]);
+      }
+      const dest = `${profile ?? row.profile_id}@${target ?? row.target_id}`;
+      const ok = await choose(
+        ctx,
+        `"${row.title}" is ${phase(row)}, and only a running session moves. Resume it on ${dest} instead? It restores its checkpoint there.`,
+        `Resume it on ${dest}`,
+        "Leave it",
+        false,
+      );
+      if (!ok) return;
+      if (row.id !== attached?.id) await follow(ctx, row.id, false);
+      if (attached) startResume(ctx, attached, to);
+      return;
+    }
+    const base = ["move", "--session", row.id, ...to];
+    let preview: string;
+    try {
+      preview = (await runMj([...base, "--dry-run"])).trim();
+    } catch (e) {
+      return note([`move to ${profile ?? row.profile_id}@${target ?? row.target_id} is not possible:`, ...(e as Error).message.split("\n")]);
+    }
+    const lossy = /would be lost/i.test(preview);
+    const interrupting = row.chat_phase === "running";
+    const where = `${profile ?? row.profile_id}@${target ?? row.target_id}`;
+    const ok = await choose(
+      ctx,
+      [`Move "${row.title}" from ${row.profile_id}@${row.target_id} to ${where}?`,
+        ...(interrupting ? ["Its running turn is interrupted."] : []),
+        ...(preview ? preview.split("\n").slice(0, 16).map((l) => `  ${l}`) : [])].join("\n"),
+      lossy ? "Move it, losing what is listed" : "Move it",
+      "Leave it where it is",
+      lossy || interrupting,
+    );
+    if (!ok) return;
+    note([`moving ${short(row.id)} ${row.title} to ${where} (this can take a few minutes)`]);
+    runMj([...base, "--yes", ...(lossy ? ["--discard-untracked"] : [])]).then(
+      () => note([`moved ${short(row.id)} ${row.title} to ${where}`]),
+      (e) => {
+        note(["move failed:", ...(e as Error).message.split("\n")]);
+        ctx.ui.notify(`mj: move of ${row.title} failed`, "error");
+      },
+    );
+  }
+
+  async function cancel(ctx: ExtensionContext, ref: string): Promise<void> {
+    const row = await chosen(ctx, ref, "Cancel which session's operation?");
+    if (!row) return;
+    if (!row.transitioning) return ctx.ui.notify(`"${row.title}" is ${phase(row)}: nothing is under way`, "info");
+    if (await act(ctx, { action: "cancel", session_id: row.id })) note([`cancelling what ${short(row.id)} ${row.title} was doing`]);
+  }
+
   /** Sessions this console asked the daemon to destroy, until their rows go. */
   const destroying = new Map<string, string>();
 
@@ -617,13 +904,8 @@ export default function (pi: ExtensionAPI) {
    * the feed says it is done.
    */
   async function destroy(ctx: ExtensionContext, ref: string): Promise<void> {
-    // No ref: the attached session, or a menu when nothing is attached.
-    const fromAttached = !ref && attached !== undefined;
-    const row = fromAttached ? sessions.get(attached!.id) : await pick(ctx, ref, "Destroy which session?");
-    if (!row) {
-      if (fromAttached) ctx.ui.notify("the attached session is already gone", "info");
-      return;
-    }
+    const row = await chosen(ctx, ref, "Destroy which session?");
+    if (!row) return;
     if (!ctx.hasUI) return ctx.ui.notify("mj: destroy asks first, and there is no UI to ask in", "error");
     const children = [...sessions.values()].filter((r) => r.subagent_parent_id === row.id).length;
     // A menu, not confirm(): confirm's cursor starts on Yes, and one stray
@@ -708,20 +990,17 @@ export default function (pi: ExtensionAPI) {
     startResume(ctx, a);
   }
 
-  function startResume(ctx: ExtensionContext, a: Attached): void {
+  function startResume(ctx: ExtensionContext, a: Attached, flags: string[] = []): void {
     if (a.resuming) return;
     a.resuming = true;
     a.problem = "resuming: restoring its checkpoint (this can take a few minutes)";
     refresh();
-    const instance = process.env.MJ_PI_INSTANCE;
-    const args = [...(instance ? ["--instance", instance] : []), "resume", "--session", a.id];
     // Runs beside pi; the event stream says when the session is live.
-    execFile("mj", args, (error, _stdout, stderr) => {
-      if (!error) return;
+    runMj(["resume", "--session", a.id, ...flags]).catch((error: Error) => {
       a.resuming = false;
       const dropped = a.pending.length;
       a.pending = [];
-      const why = (stderr || error.message).trim().split("\n").pop() ?? "";
+      const why = error.message.split("\n").pop() ?? "";
       a.problem = `resume failed: ${why}${dropped ? ` (${dropped} unsent prompt${dropped > 1 ? "s" : ""} dropped)` : ""}`;
       if (attached === a) ctx.ui.notify(`mj: ${a.problem}`, "error");
       refresh();
@@ -831,17 +1110,18 @@ export default function (pi: ExtensionAPI) {
     await act(ctx, { action: "prompt", session_id: attached.id, command_id: randomUUID(), text });
   }
 
-  const SUBCOMMANDS = ["ls", "new", "attach", "detach", "say", "stop", "resume", "destroy"];
+  const SUBCOMMANDS = ["ls", "new", "attach", "detach", "say", "stop", "resume", "suspend", "restart", "move", "cancel", "destroy"];
+  const TAKES_REF = ["attach", "resume", "suspend", "restart", "move", "cancel", "destroy"];
 
   pi.registerCommand("mj", {
-    description: "Mjolnir: /mj ls | new [--target T …] [PROMPT] | attach [ref] | detach | say TEXT | stop | resume [ref] | destroy [ref]",
+    description: "Mjolnir: /mj ls | new [--target T …] [PROMPT] | attach [ref] | detach | say TEXT | stop | resume | suspend | restart | move | cancel | destroy [ref]",
     getArgumentCompletions: (prefix: string) => {
       const [sub, ...rest] = prefix.split(" ");
       if (!rest.length) {
         const items = SUBCOMMANDS.filter((s) => s.startsWith(sub)).map((s) => ({ value: s, label: s }));
         return items.length ? items : null;
       }
-      if (sub !== "attach" && sub !== "resume" && sub !== "destroy") return null;
+      if (!TAKES_REF.includes(sub)) return null;
       const items = [...sessions.values()]
         .filter((r) => r.id.startsWith(rest.join(" ")) || r.title.toLowerCase().includes(rest.join(" ").toLowerCase()))
         .map((r) => ({ value: `${sub} ${short(r.id)}`, label: `${short(r.id)} ${r.title}`, description: phase(r) }));
@@ -876,17 +1156,24 @@ export default function (pi: ExtensionAPI) {
         case "destroy":
           return destroy(ctx, rest.join(" "));
         case "resume": {
-          if (rest.length) {
-            const hit = resolve(rest.join(" "));
-            if (typeof hit === "string") return ctx.ui.notify(hit, "warning");
-            if (hit.id !== attached?.id) await attach(ctx, hit.id, false);
-          }
-          if (!attached) return ctx.ui.notify("/mj resume REF, or attach first", "warning");
-          if (isLive(sessions.get(attached.id))) return ctx.ui.notify("it is already running", "info");
-          return startResume(ctx, attached);
+          const { flags, ref } = takeFlags(arg, ["target", "profile"]);
+          const row = ref || !attached ? await pick(ctx, ref, "Resume which session?") : sessions.get(attached.id);
+          if (!row) return;
+          if (isLive(row)) return ctx.ui.notify(`"${row.title}" is already running`, "info");
+          if (row.id !== attached?.id) await follow(ctx, row.id, false);
+          if (!attached) return;
+          return startResume(ctx, attached, Object.entries(flags).flatMap(([k, v]) => [`--${k}`, v]));
         }
+        case "suspend":
+          return suspend(ctx, arg);
+        case "restart":
+          return restart(ctx, arg);
+        case "move":
+          return move(ctx, arg);
+        case "cancel":
+          return cancel(ctx, arg);
         default:
-          return ctx.ui.notify(`unknown: /mj ${sub} (ls, new, attach, detach, say, stop, resume, destroy)`, "warning");
+          return ctx.ui.notify(`unknown: /mj ${sub} (${SUBCOMMANDS.join(", ")})`, "warning");
       }
     },
   });
