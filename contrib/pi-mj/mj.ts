@@ -37,7 +37,7 @@
 // the first /mj command, and everything stops with the pi session.
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import { Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -75,6 +75,15 @@ interface Row {
   queued_prompt_count?: number;
   subagent_parent_id?: string | null;
   activity?: string;
+  /** Changes whenever the session's config options (model, effort, ...) do. */
+  config_options_ref?: string;
+}
+
+/** One of a session's settings, from its full row (`GET /sessions/{id}/row`). */
+interface ConfigOption {
+  key: string;
+  label: string;
+  current?: string;
 }
 
 interface Workspace {
@@ -281,6 +290,10 @@ const ATTACH_HISTORY = 30;
 interface Attached {
   id: string;
   title: string;
+  /** The session's settings, by key ("model", "effort", "fast", ...). */
+  config: Map<string, string>;
+  /** The config_options_ref `config` was read for. */
+  configRef?: string;
   entries: Map<number, Entry>;
   /** Highest entry id already written into pi's chat. */
   committedThrough: number;
@@ -364,6 +377,73 @@ export default function (pi: ExtensionAPI) {
     pi.appendEntry("mj-note", { lines });
   }
 
+  // While attached, pi's footer (its own model and usage) describes the wrong
+  // agent: replace it with the attached session's, and put pi's back after.
+  let footerShown = false;
+  let footerRender: (() => void) | undefined;
+
+  function footer(): void {
+    if (!ui?.hasUI) return;
+    if (!attached) {
+      if (footerShown) ui.ui.setFooter(undefined);
+      footerShown = false;
+      return;
+    }
+    if (footerShown) return footerRender?.();
+    footerShown = true;
+    ui.ui.setFooter((tui, theme, footerData) => {
+      footerRender = () => tui.requestRender();
+      return {
+        invalidate() {},
+        dispose() {
+          footerRender = undefined;
+        },
+        render(width: number): string[] {
+          const a = attached;
+          if (!a) return [];
+          const row = sessions.get(a.id);
+          const where = row ? ` · ${workspaces.get(row.workspace_id) ?? short(row.workspace_id)} on ${row.target_id}` : "";
+          const left = theme.fg("accent", `mj → ${a.title}`) + theme.fg("dim", `${where} · ${phase(row)}`);
+          const model = a.config.get("model");
+          const effort = a.config.get("effort");
+          const right = theme.fg(
+            "dim",
+            [
+              row?.profile_id,
+              model,
+              effort && effort !== "default" ? `effort ${effort}` : undefined,
+              a.config.get("fast") === "on" ? "fast" : undefined,
+            ]
+              .filter(Boolean)
+              .join(" · "),
+          );
+          const pad = " ".repeat(Math.max(1, width - visibleWidth(left) - visibleWidth(right)));
+          const lines = [truncateToWidth(left + pad + right, width)];
+          const statuses = footerData.getExtensionStatuses() as unknown;
+          const others = [...(statuses instanceof Map ? statuses.entries() : Object.entries(statuses ?? {}))]
+            .filter(([key]) => key !== "mj")
+            .map(([, text]) => String(text));
+          if (others.length) lines.push(truncateToWidth(theme.fg("dim", others.join("  ")), width));
+          return lines;
+        },
+      };
+    });
+  }
+
+  /** Read the attached session's settings when they may have changed. */
+  async function readConfig(a: Attached): Promise<void> {
+    const ref = sessions.get(a.id)?.config_options_ref;
+    if (a.configRef !== undefined && a.configRef === ref) return;
+    a.configRef = ref;
+    try {
+      const { row } = await daemon.request<{ row: { config_options?: ConfigOption[] } }>("GET", `/sessions/${a.id}/row`);
+      a.config = new Map((row.config_options ?? []).flatMap((o) => (o.current ? [[o.key, o.current] as const] : [])));
+    } catch {
+      a.configRef = undefined; // try again at the next change
+    }
+    refresh();
+  }
+
   function refresh(): void {
     if (!ui?.hasUI) return;
     const needYou = [...sessions.values()].filter((r) => r.attention === "needs_input" && r.id !== attached?.id).length;
@@ -373,6 +453,7 @@ export default function (pi: ExtensionAPI) {
     else status = `mj: ${sessions.size} sessions`;
     if (needYou) status += ` · ${needYou} need you`;
     ui.ui.setStatus("mj", status);
+    footer();
 
     if (!attached) {
       ui.ui.setWidget("mj", undefined);
@@ -503,6 +584,7 @@ export default function (pi: ExtensionAPI) {
       const a = attached;
       const row = sessions.get(a.id);
       if (row) a.title = row.title;
+      if (row && row.config_options_ref !== a.configRef) void readConfig(a);
       const live = isLive(row);
       if (live && !a.wasLive) wentLive(a);
       a.wasLive = live;
@@ -965,6 +1047,7 @@ export default function (pi: ExtensionAPI) {
     const a: Attached = {
       id,
       title: row?.title ?? "new session",
+      config: new Map(),
       entries: new Map(),
       committedThrough: restored?.committedThrough ?? 0,
       afterSeq: null,
@@ -980,6 +1063,7 @@ export default function (pi: ExtensionAPI) {
     attached = a;
     // Remembered in pi's session, so a /reload or a resumed pi attaches again.
     pi.appendEntry("mj-state", { attached: id });
+    if (row) void readConfig(a);
     if (!restored) {
       note([`attached to ${short(id)} ${a.title}: what you type now goes to it; /mj detach to stop`]);
     }
