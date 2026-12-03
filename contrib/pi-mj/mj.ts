@@ -469,6 +469,22 @@ export default function (pi: ExtensionAPI) {
   interface Officer {
     title: string;
     place?: string;
+    /** The computer its agent runs on. */
+    machine?: string;
+  }
+  /**
+   * Tells pi's other extensions whose officer the attached session is (or
+   * that none is: null), on `ship:officer`: agent-face's helm shows it on its
+   * status line in place of this pi session's own, while attached.
+   */
+  let announced = "";
+  function announce(): void {
+    const o = attached ? officers.get(attached.id) : undefined;
+    const now = o ? { ...o, session: attached!.id } : null;
+    const key = JSON.stringify(now);
+    if (key === announced) return;
+    announced = key;
+    pi.events.emit("ship:officer", now);
   }
   const officers = new Map<string, Officer>();
   let officersRead = 0;
@@ -487,15 +503,16 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       try {
-        const list = (JSON.parse(stdout).officers ?? []) as { session?: string; from?: string; title?: string; name?: string; place?: { name?: string } }[];
+        const list = (JSON.parse(stdout).officers ?? []) as { session?: string; from?: string; machine?: string; title?: string; name?: string; place?: { name?: string } }[];
         const next = new Map<string, Officer>();
         for (const o of list) {
-          if (o.session && (o.from ?? "mjolnir") === "mjolnir") next.set(o.session, { title: o.title || o.name || "", place: o.place?.name });
+          if (o.session && (o.from ?? "mjolnir") === "mjolnir") next.set(o.session, { title: o.title || o.name || "", place: o.place?.name, machine: o.machine || undefined });
         }
-        const same = next.size === officers.size && [...next].every(([k, v]) => officers.get(k)?.title === v.title && officers.get(k)?.place === v.place);
+        const same = next.size === officers.size && [...next].every(([k, v]) => officers.get(k)?.title === v.title && officers.get(k)?.place === v.place && officers.get(k)?.machine === v.machine);
         if (same) return;
         officers.clear();
         for (const [k, v] of next) officers.set(k, v);
+        announce();
         mapRedraw?.();
         widgetRedraw?.();
       } catch {
@@ -1288,6 +1305,7 @@ export default function (pi: ExtensionAPI) {
   function release(): void {
     const a = attached;
     attached = undefined;
+    announce();
     if (!a) return;
     for (const shell of shells.values()) shell.fail(new Error(`detached from ${a.title}; the command may still be running there`));
     const rest = [...a.entries.values()].filter((e) => e.id > a.committedThrough && !a.ahead.has(e.id)).sort((x, y) => x.id - y.id);
@@ -1708,6 +1726,10 @@ export default function (pi: ExtensionAPI) {
       sending: false,
     };
     attached = a;
+    announce();
+    // (At once, not at the next reading: whose officer this is.)
+    officersRead = 0;
+    readOfficers();
     // Remembered in pi's session, so a /reload or a resumed pi attaches again.
     pi.appendEntry("mj-state", { attached: id });
     if (row) settingsOf(id);
@@ -3764,6 +3786,7 @@ export default function (pi: ExtensionAPI) {
     feed?.abort();
     feed = undefined;
     attached = undefined;
+    announce();
     cursor = null;
     link = "connecting";
   });
