@@ -71,6 +71,14 @@ offers to prepare it (`git init`, a first commit after showing its files, and
 a private repository on your Forgejo through `forgejo-repo`, with an optional
 description), to run on this machine instead, or to stop.
 
+For a container target, when the project has no tool recipe (`mise.toml`,
+`.tool-versions`, `rust-toolchain.toml`, `.nvmrc`, `.python-version` and the
+like), `/mj new` offers a checklist (Rust, Go, Python, Node.js, Svelte, Deno,
+Bun, Java, Ruby, Zig, C/C++), shows the `mise.toml` it makes, and commits it
+alone and pushes it (the container clones from the remote), or only writes
+it, or skips. Container sessions install what the recipe names when they
+start (Mjolnir's project environments).
+
 Preparing a new project also asks how agents treat its default branch: work on
 a branch per task and push it while you merge, or commit and push straight to
 it. The answer becomes a `## Git` section in the project's `AGENTS.md` (with a

@@ -1475,6 +1475,17 @@ export default function (pi: ExtensionAPI) {
     return picked ? targets[labels.indexOf(picked)].id : undefined;
   }
 
+  /** Whether a target clones the project into a container (not a bare one). */
+  async function isContainerTarget(id: string): Promise<boolean> {
+    try {
+      const options = await daemon.request<LaunchOptions>("GET", "/options");
+      const target = options.targets.find((t) => t.id === id);
+      return !!target && !target.requires_project_directory;
+    } catch {
+      return false;
+    }
+  }
+
   /** Run `git ARGS` in `cwd`: its trimmed output, or an error with Git's message. */
   function git(cwd: string, args: string[]): Promise<string> {
     return new Promise((resolve, reject) => {
@@ -1832,6 +1843,143 @@ export default function (pi: ExtensionAPI) {
     return { folder };
   }
 
+  // ---- tools for container sessions (a mise recipe) ---------------------------
+
+  /** Tool sets offered for a project's mise.toml. */
+  // Versions follow mise: "latest" is the newest stable release, "lts" the
+  // newest long-term-support one, and "3" the newest 3.x.
+  const TOOLSETS: { name: string; summary: string; tools: Record<string, string>; packages: string[] }[] = [
+    {
+      name: "Rust",
+      summary: "rust stable, C toolchain, pkg-config, OpenSSL headers",
+      tools: { rust: "stable" },
+      packages: ["build-essential", "pkg-config", "libssl-dev"],
+    },
+    { name: "Go", summary: "go, latest", tools: { go: "latest" }, packages: [] },
+    { name: "Python", summary: "python 3 (newest), uv", tools: { python: "3", uv: "latest" }, packages: [] },
+    { name: "Node.js", summary: "node LTS", tools: { node: "lts" }, packages: [] },
+    { name: "Svelte", summary: "node LTS, the sv command", tools: { node: "lts", "npm:sv": "latest" }, packages: [] },
+    { name: "Deno", summary: "deno, latest", tools: { deno: "latest" }, packages: [] },
+    { name: "Bun", summary: "bun, latest", tools: { bun: "latest" }, packages: [] },
+    { name: "Java", summary: "java 25 (LTS), maven", tools: { java: "25", maven: "latest" }, packages: [] },
+    {
+      name: "Ruby",
+      summary: "ruby, latest (built from source: slow first start)",
+      tools: { ruby: "latest" },
+      packages: ["build-essential", "libssl-dev", "libyaml-dev", "zlib1g-dev", "libffi-dev"],
+    },
+    { name: "Zig", summary: "zig, latest", tools: { zig: "latest" }, packages: [] },
+    {
+      name: "C/C++",
+      summary: "C/C++ compilers, cmake, ninja, pkg-config",
+      tools: {},
+      packages: ["build-essential", "cmake", "ninja-build", "pkg-config"],
+    },
+  ];
+
+  /** Files mise reads as a project's tool recipe (Mjolnir's project environments). */
+  const RECIPE_FILES = [
+    "mise.toml",
+    ".mise.toml",
+    ".tool-versions",
+    "rust-toolchain.toml",
+    "rust-toolchain",
+    ".nvmrc",
+    ".node-version",
+    ".python-version",
+  ];
+
+  /** A checklist: Space toggles, Enter accepts, Esc skips (resolves undefined). */
+  function checklist(ctx: ExtensionContext, title: string, items: string[]): Promise<boolean[] | undefined> {
+    return ctx.ui.custom<boolean[] | undefined>((tui, theme, keybindings, done) => {
+      const checked = items.map(() => false);
+      let at = 0;
+      return {
+        invalidate() {},
+        render(width: number): string[] {
+          return [
+            theme.fg("accent", title),
+            ...items.map(
+              (item, i) =>
+                (i === at ? theme.fg("accent", "› ") : "  ") + (checked[i] ? theme.fg("accent", "[x] ") : "[ ] ") + item,
+            ),
+            theme.fg("dim", "↑↓ move · space toggle · enter accept · esc skip"),
+          ].map((line) => truncateToWidth(line, width));
+        },
+        handleInput(data: string): void {
+          if (keybindings.matches(data, "tui.select.up")) at = Math.max(0, at - 1);
+          else if (keybindings.matches(data, "tui.select.down")) at = Math.min(items.length - 1, at + 1);
+          else if (data === " ") checked[at] = !checked[at];
+          else if (keybindings.matches(data, "tui.select.confirm")) return done(checked);
+          else if (keybindings.matches(data, "tui.select.cancel")) return done(undefined);
+          else return;
+          tui.requestRender();
+        },
+      };
+    });
+  }
+
+  function recipeText(chosen: (typeof TOOLSETS)[number][]): string {
+    const tools: Record<string, string> = {};
+    const packages = new Set<string>();
+    for (const set of chosen) {
+      Object.assign(tools, set.tools);
+      for (const p of set.packages) packages.add(p);
+    }
+    const lines = ["# Tools for this project's Mjolnir container sessions (and anyone using mise)."];
+    if (Object.keys(tools).length) {
+      lines.push(
+        "[tools]",
+        ...Object.entries(tools).map(([k, v]) => `${/^[a-z0-9_-]+$/.test(k) ? k : JSON.stringify(k)} = "${v}"`),
+      );
+    }
+    if (packages.size) {
+      if (lines.length > 1) lines.push("");
+      lines.push("[bootstrap.packages]", ...[...packages].map((p) => `"apt:${p}" = "latest"`));
+    }
+    return lines.join("\n") + "\n";
+  }
+
+  /**
+   * A container session installs the tools its project's mise recipe names.
+   * When the project has none, offer to write one, then commit it alone and
+   * push it, since the container clones from the remote. Skipping is fine.
+   */
+  async function offerTools(ctx: ExtensionContext, folder: string): Promise<boolean> {
+    if (RECIPE_FILES.some((file) => existsSync(join(folder, file)))) return true;
+    const picked = await checklist(
+      ctx,
+      `Tools for container sessions of ${basename(folder)} (written to mise.toml; Esc for none):`,
+      TOOLSETS.map((t) => `${t.name.padEnd(8)} ${t.summary}`),
+    );
+    const chosen = TOOLSETS.filter((_, i) => picked?.[i]);
+    if (!chosen.length) return true;
+    const text = recipeText(chosen);
+    const branch = (await git(folder, ["symbolic-ref", "--short", "HEAD"]).catch(() => "")) || "HEAD";
+    const COMMIT = `Commit mise.toml and push it to origin ${branch}`;
+    const answer = await ctx.ui.select(
+      ["mise.toml:", ...text.trimEnd().split("\n").map((l) => `  ${l}`)].join("\n"),
+      [COMMIT, "Write it but do not commit (sessions get it once it is pushed)", "Cancel"],
+    );
+    if (answer === "Cancel" || !answer) return false;
+    writeFileSync(join(folder, "mise.toml"), text);
+    if (answer !== COMMIT) {
+      note(["wrote mise.toml; commit and push it for container sessions to use it"]);
+      return true;
+    }
+    try {
+      await git(folder, ["add", "mise.toml"]);
+      await git(folder, ["commit", "-m", "Add mise.toml: tools for container sessions", "--", "mise.toml"]);
+      ctx.ui.notify(`mj: pushing mise.toml to origin ${branch}…`, "info");
+      await git(folder, ["push", "origin", "HEAD"]);
+    } catch (e) {
+      note(["could not commit and push mise.toml:", ...(e as Error).message.split("\n")]);
+      return false;
+    }
+    note([`added mise.toml (${chosen.map((t) => t.name).join(", ")}) and pushed it to origin ${branch}`]);
+    return true;
+  }
+
   async function create(ctx: ExtensionContext, arg: string, folder = ctx.cwd): Promise<void> {
     const { flags, prompt, workspace } = parseNew(arg);
     if (!flags.includes("--target")) {
@@ -1842,6 +1990,9 @@ export default function (pi: ExtensionAPI) {
     const ready = await readyForTarget(ctx, flags[flags.indexOf("--target") + 1], folder);
     if (ready === "cancel") return;
     if (typeof ready === "object") flags[flags.indexOf("--target") + 1] = ready.local;
+    else if (await isContainerTarget(flags[flags.indexOf("--target") + 1])) {
+      if (!(await offerTools(ctx, folder))) return;
+    }
     if (!workspace) {
       // Ask which workspace, the folder's own first: named after the folder,
       // created the first time, reused after (`mj workspaces create` selects
