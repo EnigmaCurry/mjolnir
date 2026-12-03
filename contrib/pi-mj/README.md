@@ -77,6 +77,21 @@ attached session, the map's preview and pi's own chat are headed with the
 officer's rank and name instead of `Agent` (in the chat, as they were when
 the line came). Without agent-face, nothing changes.
 
+**Attaching opens the session's own view.** It covers the whole screen, over
+pi's chat, with an input line of its own: the session's conversation (from its
+last context clear), its officer, state, questions and problems. pi's chat
+stays pi's own agent's thread: nothing of the session is written into it, and
+pi's agent goes on working underneath while the view is up. Esc (or
+`/detach`) pops out: back to pi, the session going on in the background as it
+always does. F1 (or `/map`) pops out to the map. In the view, Enter sends what
+is typed to the session, slash commands too (`/compact`, `/clear`), but
+`/answer`, which answers its question form; `!command` runs in the session's
+checkout and its block shows in the conversation; PgUp and PgDn scroll. A
+dialog it needs (a form's questions, whether to resume it) is put over pi
+with the view hidden while it is open. A `/reload` is back in pi, attached to
+nothing. (`THREAD_VIEW` in `mj.ts`: false gives back the attachment in pi's
+chat that the rest of this section describes.)
+
 While attached, anything typed that is not a `/command` is a prompt for the
 attached session, not for pi. When Mjolnir reads the agent's last reply as a
 question for you, a line under it says so: type your answer, or `/mj dismiss`

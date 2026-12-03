@@ -50,7 +50,7 @@
 // the first /mj command, and everything stops with the pi session.
 
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Markdown, matchesKey, Text, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { Editor, type EditorTheme, Markdown, matchesKey, Text, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -378,6 +378,8 @@ interface Attached {
   /** A pending prompt's request is in flight. */
   sending: boolean;
   problem?: string;
+  /** What pi-mj itself says of it while its view is up (notes, shell lines sent), newest last. */
+  notes: string[][];
 }
 
 export default function (pi: ExtensionAPI) {
@@ -600,6 +602,13 @@ export default function (pi: ExtensionAPI) {
 
   function note(lines: string[]): void {
     if (!live) return;
+    // (While a session's view is up, its notes are shown there, not in pi's chat.)
+    if (attached && THREAD_VIEW) {
+      attached.notes.push(lines);
+      if (attached.notes.length > 20) attached.notes.shift();
+      threadRedraw?.();
+      return;
+    }
     pi.appendEntry("mj-note", { lines });
   }
 
@@ -950,7 +959,7 @@ export default function (pi: ExtensionAPI) {
   function askAttachedForm(): void {
     const a = attached;
     const form = a && sessions.get(a.id)?.notification_card?.form;
-    if (!a || !form || !ui?.hasUI || answering || mapRedraw || formsAsked.has(form.request_id)) return;
+    if (!a || !form || !ui?.hasUI || answering || mapRedraw || threadHidden || formsAsked.has(form.request_id)) return;
     formsAsked.add(form.request_id);
     void answer(ui, a.id);
   }
@@ -977,8 +986,9 @@ export default function (pi: ExtensionAPI) {
     ui.ui.setStatus("mj", status);
     footer();
 
-    if (!attached) {
+    if (!attached || THREAD_VIEW) {
       ui.ui.setWidget("mj", undefined);
+      threadRedraw?.();
       return;
     }
     const a = attached;
@@ -1308,14 +1318,19 @@ export default function (pi: ExtensionAPI) {
     announce();
     if (!a) return;
     for (const shell of shells.values()) shell.fail(new Error(`detached from ${a.title}; the command may still be running there`));
-    const rest = [...a.entries.values()].filter((e) => e.id > a.committedThrough && !a.ahead.has(e.id)).sort((x, y) => x.id - y.id);
-    commit(a, rest);
-    note([`detached from ${a.title}`]);
-    pi.appendEntry("mj-state", { attached: null });
+    threadClose?.();
+    if (!THREAD_VIEW) {
+      const rest = [...a.entries.values()].filter((e) => e.id > a.committedThrough && !a.ahead.has(e.id)).sort((x, y) => x.id - y.id);
+      commit(a, rest);
+      note([`detached from ${a.title}`]);
+      pi.appendEntry("mj-state", { attached: null });
+    }
   }
 
   function commit(a: Attached, entries: Entry[]): void {
-    if (!live) return;
+    // (An attached session is shown in its own view, never in pi's chat,
+    // which is pi's own agent's: see showThread.)
+    if (!live || THREAD_VIEW) return;
     // (With its officer as they are now: the line is theirs, though they go.)
     const officer = officerOf(a.id)?.title;
     for (const entry of entries.filter((e) => !ranHere(e))) pi.appendEntry("mj-entry", { session: a.id, title: a.title, entry, officer });
@@ -1705,7 +1720,18 @@ export default function (pi: ExtensionAPI) {
     offer = true,
     restored?: { committedThrough: number },
   ): Promise<void> {
-    if (!restored && (await freshScreen(ctx, id, offer))) return;
+    await attachTo(ctx, id, offer, restored);
+    // Its own view, over pi's chat, until popped out of (it goes on in the background).
+    if (THREAD_VIEW && attached?.id === id) showThread(ctx);
+  }
+
+  async function attachTo(
+    ctx: ExtensionContext,
+    id: string,
+    offer: boolean,
+    restored?: { committedThrough: number },
+  ): Promise<void> {
+    if (!THREAD_VIEW && !restored && (await freshScreen(ctx, id, offer))) return;
     const row = sessions.get(id);
     release();
     const a: Attached = {
@@ -1724,6 +1750,7 @@ export default function (pi: ExtensionAPI) {
       resuming: false,
       pending: [],
       sending: false,
+      notes: [],
     };
     attached = a;
     announce();
@@ -1731,9 +1758,10 @@ export default function (pi: ExtensionAPI) {
     officersRead = 0;
     readOfficers();
     // Remembered in pi's session, so a /reload or a resumed pi attaches again.
-    pi.appendEntry("mj-state", { attached: id });
+    // (Not with the view: a reload is back in pi, the session in the background.)
+    if (!THREAD_VIEW) pi.appendEntry("mj-state", { attached: id });
     if (row) settingsOf(id);
-    if (!restored) {
+    if (!restored && !THREAD_VIEW) {
       note([`attached to ${short(id)} ${a.title}: what you type now goes to it; /mj detach to stop`]);
     }
     refresh();
@@ -1792,11 +1820,11 @@ export default function (pi: ExtensionAPI) {
     }
     const where = row ? ` on ${row.target_id}` : "";
     const yes = ctx.hasUI
-      ? await ctx.ui.confirm(
+      ? await aside(() => ctx.ui.confirm(
           `Resume "${a.title}"?`,
           `It is ${phase(row)}. Resuming restores its checkpoint${where}` +
             (prompt ? ", then sends what you typed." : "."),
-        )
+        ))
       : false;
     if (attached !== a) return;
     if (!yes) {
@@ -2598,7 +2626,7 @@ export default function (pi: ExtensionAPI) {
     answering = true;
     refresh();
     try {
-      await answerNow(ctx, ref);
+      await aside(() => answerNow(ctx, ref));
     } finally {
       answering = false;
       refresh();
@@ -2907,6 +2935,170 @@ export default function (pi: ExtensionAPI) {
     if (row.id !== attached?.id) await follow(ctx, row.id, false);
     if (!attached) return;
     return startResume(ctx, attached, Object.entries(flags).flatMap(([k, v]) => [`--${k}`, v]));
+  }
+
+  // ---- an attached session's own view -------------------------------------------
+
+  /**
+   * Attaching shows the session in a view of its own, full screen over pi's
+   * chat, with an input line of its own: pi's chat stays pi's own agent's
+   * thread, and its agent works on underneath. Esc pops out (the session
+   * goes on in the background, as it always does); F1 is the map.
+   */
+  const THREAD_VIEW = true;
+  let threadRedraw: (() => void) | undefined;
+  let threadClose: (() => void) | undefined;
+  let threadHandle: { setHidden(hidden: boolean): void; focus?(): void } | undefined;
+  /** The view is hidden for a dialog put over it (`aside`). */
+  let threadHidden = false;
+
+  /** A dialog over the view: the view is hidden while it is open. */
+  async function aside<T>(fn: () => Promise<T>): Promise<T> {
+    const h = threadClose ? threadHandle : undefined;
+    if (!h || threadHidden) return fn();
+    threadHidden = true;
+    h.setHidden(true);
+    try {
+      return await fn();
+    } finally {
+      threadHidden = false;
+      if (threadClose) {
+        h.setHidden(false);
+        h.focus?.();
+        threadRedraw?.();
+      }
+    }
+  }
+
+  /** Run a shell line in the attached session: its block shows in the conversation. */
+  async function shellInSession(a: Attached, command: string): Promise<void> {
+    if (!isLive(sessions.get(a.id))) return note([`not run: ${a.title} is not running (resume it first)`]);
+    try {
+      await daemon.request("POST", "/actions", { action: "run-shell", session_id: a.id, command_id: randomUUID(), command });
+    } catch (e) {
+      note([`! ${command}`, `not run: ${(e as Error).message}`]);
+    }
+  }
+
+  function showThread(ctx: ExtensionContext): void {
+    const a = attached;
+    if (!ctx.hasUI || !a || threadClose) return;
+    let closed = false;
+    const options = {
+      overlay: true,
+      overlayOptions: { anchor: "center", width: "100%", maxHeight: "100%" },
+      onHandle: (h: { setHidden(hidden: boolean): void; focus?(): void }) => {
+        threadHandle = h;
+      },
+    };
+    const done = ctx.ui.custom<"back" | "map" | "gone">((tui, theme, keybindings, finish) => {
+      const editorTheme: EditorTheme = {
+        borderColor: (t: string) => theme.fg("accent", t),
+        selectList: {
+          selectedPrefix: (t: string) => theme.fg("accent", t),
+          selectedText: (t: string) => theme.fg("accent", t),
+          description: (t: string) => theme.fg("muted", t),
+          scrollInfo: (t: string) => theme.fg("dim", t),
+          noMatch: (t: string) => theme.fg("warning", t),
+        },
+      };
+      const editor = new Editor(tui, editorTheme);
+      /** Lines scrolled up from the newest. */
+      let scroll = 0;
+      const end = (how: "back" | "map" | "gone") => {
+        if (closed) return;
+        closed = true;
+        threadRedraw = undefined;
+        threadClose = undefined;
+        threadHandle = undefined;
+        finish(how);
+      };
+      threadRedraw = () => tui.requestRender();
+      threadClose = () => end("gone");
+      editor.onSubmit = (value: string) => {
+        const text = value.trim();
+        editor.setText("");
+        scroll = 0;
+        tui.requestRender();
+        if (!text) return;
+        if (attached !== a) return end("gone");
+        if (["/detach", "/back", "/mj detach", "/exit"].includes(text)) return end("back");
+        if (text === "/answer" || text === "/mj answer") return void answer(ctx, a.id);
+        if (text === "/map" || text === "/mj") return end("map");
+        if (text.startsWith("!")) return void shellInSession(a, text.replace(/^!+/, "").trim());
+        // Anything else, slash commands too (/compact, /clear...), is for the session.
+        void say(ctx, value);
+      };
+      const component = {
+        _focused: false,
+        get focused() {
+          return this._focused;
+        },
+        set focused(v: boolean) {
+          this._focused = v;
+          (editor as unknown as { focused: boolean }).focused = v;
+        },
+        invalidate() {
+          editor.invalidate?.();
+        },
+        render(width: number): string[] {
+          const rows = typeof tui?.terminal?.rows === "number" ? tui.terminal.rows : process.stdout.rows || 40;
+          const row = sessions.get(a.id);
+          const officer = officerOf(a.id);
+          const head =
+            theme.fg("accent", `◆ ${officer?.title ?? "Agent"}`) +
+            theme.fg("dim", ` · ${short(a.id)} ${a.title} → ${phase(row)}`) +
+            (officer?.place ? theme.fg("dim", ` · ${officer.place}`) : "") +
+            (officer?.machine ? theme.fg("dim", ` · ${officer.machine}`) : "");
+          const rule = theme.fg("dim", "─".repeat(width));
+          // The conversation, from its last context clear.
+          const body: string[] = [];
+          const entries = sinceClear([...a.entries.values()].sort((x, y) => x.id - y.id));
+          for (const entry of entries.slice(-200)) body.push(...entryLines(entry, theme, width, undefined, false, officer?.title), "");
+          if (!entries.length) body.push(theme.fg("dim", a.problem ? "" : "… reading its conversation"));
+          if (row?.attention === "needs_input" && !answering) {
+            const form = row.notification_card?.form;
+            const asks = form
+              ? [`? ${(form.message ?? "the agent has a question for you").split("\n")[0]} (/answer to answer it)`, ...formQuestions(row).map((q) => `  · ${q}`)]
+              : ["? its reply above asks you something: type your answer"];
+            for (const line of asks) body.push(...wrapIndented(line, width, "").map((p) => theme.fg("warning", p)));
+          }
+          for (const lines of a.notes) for (const line of lines) body.push(...wrapIndented(line, width, "  ").map((p) => theme.fg("dim", p)));
+          if (a.pending.length) body.push(theme.fg("dim", `${a.pending.length} prompt${a.pending.length > 1 ? "s" : ""} waiting to be sent`));
+          if (a.problem) body.push(...wrapIndented(a.problem, width, "").map((p) => theme.fg("error", p)));
+          const input = editor.render(width);
+          const help = theme.fg("dim", "enter send · !cmd runs in the session · /answer · pgup/pgdn scroll · esc back to pi (it goes on) · F1 map");
+          const room = Math.max(1, rows - 2 - input.length - 2);
+          scroll = Math.min(scroll, Math.max(0, body.length - room));
+          const from = Math.max(0, body.length - room - scroll);
+          const shown = body.slice(from, from + room);
+          const top = from > 0 ? theme.fg("dim", `… ${from} lines above`) : "";
+          if (top && shown.length) shown[0] = top;
+          while (shown.length < room) shown.unshift("");
+          const fit = (line: string) => {
+            const cut = truncateToWidth(line, width);
+            return cut + " ".repeat(Math.max(0, width - visibleWidth(cut)));
+          };
+          return [head, rule, ...shown, rule, ...input, help].map(fit).slice(0, rows);
+        },
+        handleInput(data: string): void {
+          if (matchesKey(data, "escape")) return end("back");
+          if (matchesKey(data, "f1")) return end("map");
+          if (matchesKey(data, "pageUp")) scroll += 10;
+          else if (matchesKey(data, "pageDown")) scroll = Math.max(0, scroll - 10);
+          else editor.handleInput(data);
+          tui.requestRender();
+        },
+      };
+      return component;
+    }, options as never);
+    void Promise.resolve(done).then(async (how) => {
+      // Popped out: the session goes on in the background.
+      if (how === "gone") return;
+      if (attached === a) release();
+      refresh();
+      if (how === "map") await openMap(ctx, a.id);
+    });
   }
 
   // ---- the map ---------------------------------------------------------------
@@ -3759,7 +3951,7 @@ export default function (pi: ExtensionAPI) {
       written.set(id, carried.committedThrough ?? 0);
       pi.appendEntry("mj-state", { attached: id });
     }
-    if (!id) return;
+    if (!id || THREAD_VIEW) return;
     const committedThrough = written.get(id) ?? 0;
     const restore = id;
     void (async () => {
