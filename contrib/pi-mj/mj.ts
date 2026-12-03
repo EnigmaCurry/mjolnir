@@ -565,6 +565,41 @@ export default function (pi: ExtensionAPI) {
   const notices = new Map<string, string | null>();
   const noticeFetches = new Map<string, Promise<void>>();
 
+  /** Open question forms, by request id; null while one is read. */
+  const forms = new Map<string, ElicitationRequest | null>();
+
+  /**
+   * The questions of a session's open form, one line each ("Drinks: Do you
+   * like drinks? (Yes / No)"): a form's message is often only "Please answer
+   * the following questions", and the questions are its fields. Read from
+   * the holder's row the first time; empty until then.
+   */
+  function formQuestions(r: Row): string[] {
+    const card = r.notification_card;
+    const id = card?.form?.request_id;
+    if (!card || !id) return [];
+    if (!forms.has(id)) {
+      forms.set(id, null);
+      daemon
+        .request<{ row: { pending_elicitations?: ElicitationRequest[] } }>("GET", `/sessions/${card.holder ?? r.id}/row`)
+        .then((got) => {
+          for (const request of got.row.pending_elicitations ?? []) forms.set(request.id, request);
+          refresh();
+          mapRedraw?.();
+        })
+        .catch(() => forms.delete(id));
+    }
+    const request = forms.get(id);
+    if (!request) return [];
+    const fields = request.fields ?? [];
+    return fields
+      .filter((f) => !(f.custom_answer_for && fields.some((p) => p.id === f.custom_answer_for)))
+      .map((f) => {
+        const choices = f.kind === "boolean" ? ["Yes", "No"] : (f.options ?? []).map((o) => o.title);
+        return `${f.title}${f.description ? `: ${f.description}` : ""}${choices.length ? ` (${choices.join(" / ")})` : ""}`;
+      });
+  }
+
   /**
    * The text the Inbox shows for a session's card: its open form, or the
    * message of its newest entry. The card names the message; its text comes
@@ -573,7 +608,7 @@ export default function (pi: ExtensionAPI) {
   function noticeText(r: Row): string | undefined {
     const card = r.notification_card;
     if (!card) return undefined;
-    if (card.form?.message) return gist(card.form.message);
+    if (card.form?.message) return gist([card.form.message, ...formQuestions(r)].join(" "));
     const newest = card.entries?.[card.entries.length - 1];
     const selector: Record<string, string | number> | undefined =
       card.form?.raised_at_ms != null
@@ -718,8 +753,25 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
+  /** Forms already put to the person on their own (once each), and whether a form is open. */
+  const formsAsked = new Set<string>();
+  let answering = false;
+
+  /**
+   * The attached session asks with a form: put its questions to the person
+   * at once, once per form (not over the map; Esc leaves it for /mj answer).
+   */
+  function askAttachedForm(): void {
+    const a = attached;
+    const form = a && sessions.get(a.id)?.notification_card?.form;
+    if (!a || !form || !ui?.hasUI || answering || mapRedraw || formsAsked.has(form.request_id)) return;
+    formsAsked.add(form.request_id);
+    void answer(ui, a.id);
+  }
+
   function refresh(): void {
     if (!ui?.hasUI) return;
+    askAttachedForm();
     const others = [...sessions.values()].filter((r) => r.id !== attached?.id && !r.subagent_parent_id);
     const count = (attention: string) => others.filter((r) => r.attention === attention).length;
     let status: string;
@@ -755,10 +807,14 @@ export default function (pi: ExtensionAPI) {
       for (const entry of pending) out.push(...entryLines(entry, theme, width));
       if (row?.attention === "needs_input") {
         // The reply it asks in is in the chat just above; a form is not.
-        const line = row.notification_card?.form
-          ? `? ${attentionText(row) ?? "the agent has a question for you"} (/mj answer to answer it)`
-          : "? the agent's reply above asks you something: type your answer, or /mj dismiss to clear this";
-        out.push(...wrapIndented(line, width, "").map((part) => theme.fg("warning", part)));
+        const form = row.notification_card?.form;
+        const lines = form
+          ? [
+              `? ${form.message ?? "the agent has a question for you"} (${answering ? "answer it above" : "/mj answer to answer it"})`,
+              ...formQuestions(row).map((q) => `  · ${q}`),
+            ]
+          : ["? the agent's reply above asks you something: type your answer, or /mj dismiss to clear this"];
+        for (const line of lines) out.push(...wrapIndented(line, width, "").map((part) => theme.fg("warning", part)));
       }
       if (a.problem) out.push(...wrapIndented(a.problem, width, "").map((part) => theme.fg("error", part)));
       const where = row ? ` · ${workspaces.get(row.workspace_id) ?? short(row.workspace_id)} on ${row.target_id}` : "";
@@ -2024,6 +2080,16 @@ export default function (pi: ExtensionAPI) {
    * answer to it is a prompt.
    */
   async function answer(ctx: ExtensionContext, ref: string): Promise<void> {
+    if (answering) return ctx.ui.notify("mj: a question form is already open", "info");
+    answering = true;
+    try {
+      await answerNow(ctx, ref);
+    } finally {
+      answering = false;
+    }
+  }
+
+  async function answerNow(ctx: ExtensionContext, ref: string): Promise<void> {
     const row = await chosen(ctx, ref, "Answer which session's question?");
     if (!row) return;
     const holder = row.notification_card?.holder ?? row.id;
@@ -2524,7 +2590,12 @@ export default function (pi: ExtensionAPI) {
                   ? " (? answers it)"
                   : " (Enter, then type your answer; z dismisses)"
                 : " (z dismisses)";
-              const lines = wrapIndented(`${label[1]}: ${said ?? ""}`.trim() + how, inner, "").slice(0, 4);
+              const form = r.notification_card?.form;
+              const lines = form
+                ? [`${label[1]}: ${form.message ?? "a question"}${how}`, ...formQuestions(r).map((q) => `  · ${q}`)]
+                    .flatMap((line) => wrapIndented(line, inner, ""))
+                    .slice(0, 8)
+                : wrapIndented(`${label[1]}: ${said ?? ""}`.trim() + how, inner, "").slice(0, 4);
               for (const line of lines) pinned.push(theme.fg(label[0] as never, line));
               pinned.push("");
             }

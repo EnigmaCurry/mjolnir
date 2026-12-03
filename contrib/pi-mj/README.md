@@ -63,8 +63,10 @@ unread), and `z` dismisses the selected session's notification.
 While attached, anything typed that is not a `/command` is a prompt for the
 attached session, not for pi. When Mjolnir reads the agent's last reply as a
 question for you, a line under it says so: type your answer, or `/mj dismiss`
-to clear it. When it asks with a form, the line shows the question, and
-`/mj answer` answers it. The footer says where input goes and how each
+to clear it. When it asks with a form, pi puts the form's questions to you
+at once, in its own dialogs (once per form; not while the map is open);
+Escape leaves the form open, its questions listed under the session, and
+`/mj answer` comes back to it. The footer says where input goes and how each
 session stands.
 
 `!command` (and `!!command`) also runs in the attached session, not on this
