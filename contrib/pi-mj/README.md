@@ -112,7 +112,8 @@ answer goes first: put it in `~/.config/pi-mj/settings.json` as
 `{"branchRule": "branch"}` or `{"branchRule": "default"}`.
 
 While attached, pi's footer (its own model and usage) is replaced by the
-session's: title, workspace and target, state, what it is doing (its turn and step
+session's: workspace and target, then the session (id and title), then its state,
+what it is doing (its turn and step
 times) and prompts queued, and on the right its profile,
 model, effort and fast mode, read from the session's row
 (`GET /api/v1/sessions/{id}/row`) and again whenever they change. Other

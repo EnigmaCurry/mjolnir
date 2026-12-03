@@ -472,10 +472,12 @@ export default function (pi: ExtensionAPI) {
           const a = attached;
           if (!a) return [];
           const row = sessions.get(a.id);
-          const where = row ? ` · ${workspaces.get(row.workspace_id) ?? short(row.workspace_id)} on ${row.target_id}` : "";
+          // From the outside in: workspace and target, the session, its state.
+          const where = row ? `${workspaces.get(row.workspace_id) ?? short(row.workspace_id)} on ${row.target_id} → ` : "";
           const activity = row?.activity && !/^\[?idle\]?$/i.test(row.activity) ? ` · ${row.activity}` : "";
           const queued = row?.queued_prompt_count ? ` · ${row.queued_prompt_count} queued` : "";
-          const left = theme.fg("accent", `mj → ${a.title}`) + theme.fg("dim", `${where} · ${phase(row)}${activity}${queued}`);
+          const left = theme.fg("dim", `mj → ${where}`) + theme.fg("accent", `${short(a.id)} ${a.title}`) +
+            theme.fg("dim", ` → ${phase(row)}${activity}${queued}`);
           const config = settingsOf(a.id);
           const model = config?.get("model");
           const effort = config?.get("effort");
