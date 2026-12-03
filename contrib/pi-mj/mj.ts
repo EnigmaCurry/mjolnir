@@ -37,8 +37,8 @@
 // (set MJ_PI_INSTANCE to use `mj --instance NAME`). Nothing is started until
 // the first /mj command, and everything stops with the pi session.
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { matchesKey, Text, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Markdown, matchesKey, Text, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -363,17 +363,39 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  function renderEntry(entry: Entry, theme: ExtensionContext["ui"]["theme"], title?: string, expanded = true): string {
+  /** Wrap `line` to `width`, continuation lines keeping its indent plus `indent`. */
+  function wrapIndented(line: string, width: number, indent: string): string[] {
+    const lead = indent + (/^ */.exec(line)?.[0] ?? "");
+    const rest = line.slice(lead.length - indent.length);
+    return wrapTextWithAnsi(rest, Math.max(10, width - visibleWidth(lead))).map((part) => lead + part);
+  }
+
+  /**
+   * One conversation entry at `width`: its heading, then an agent's or the
+   * user's message as Markdown (formatted and wrapped the way pi shows its
+   * own replies), or a tool's or Mjolnir's lines wrapped with their indent.
+   */
+  function entryLines(
+    entry: Entry,
+    theme: ExtensionContext["ui"]["theme"],
+    width: number,
+    title?: string,
+    expanded = true,
+  ): string[] {
     const head = theme.fg(toneColor(entry.tone) as never, `${entry.glyph} ${entry.label}`) +
       (title ? theme.fg("dim", ` · ${title}`) : "");
     let lines = entry.lines;
     if (entry.role === "tool" && !expanded && lines.length > 6) {
       lines = [...lines.slice(0, 6), `… ${entry.lines.length - 6} more lines`];
     }
-    const body = entry.role === "agent" || entry.role === "user"
-      ? lines
-      : lines.map((line) => theme.fg(entry.role === "tool" ? "muted" : "dim", line));
-    return [head, ...body.map((line) => `  ${line}`)].join("\n");
+    let body: string[];
+    if (entry.role === "agent" || entry.role === "user") {
+      body = new Markdown(lines.join("\n"), 2, 0, getMarkdownTheme()).render(width);
+    } else {
+      const color = entry.role === "tool" ? "muted" : "dim";
+      body = lines.flatMap((line) => wrapIndented(line, width, "  ").map((part) => theme.fg(color, part)));
+    }
+    return [truncateToWidth(head, width), ...body];
   }
 
   function note(lines: string[]): void {
@@ -489,24 +511,30 @@ export default function (pi: ExtensionAPI) {
     }
     const a = attached;
     const row = sessions.get(a.id);
-    ui.ui.setWidget("mj", (tui, theme) => {
+    ui.ui.setWidget("mj", (tui, theme) => ({
+      invalidate() {},
+      render(width: number): string[] {
       const out: string[] = [];
       const pending = [...a.entries.values()].filter((e) => e.id > a.committedThrough).sort((x, y) => x.id - y.id);
-      for (const entry of pending) out.push(renderEntry(entry, theme));
+      for (const entry of pending) out.push(...entryLines(entry, theme, width));
       if (row?.attention === "needs_input") {
-        out.push(theme.fg("warning", `? ${row.question_message ?? "the agent is waiting for you"} (answer it in mj or the web viewer)`));
+        out.push(
+          ...wrapIndented(`? ${row.question_message ?? "the agent is waiting for you"} (answer it in mj or the web viewer)`, width, "")
+            .map((part) => theme.fg("warning", part)),
+        );
       }
-      if (a.problem) out.push(theme.fg("error", a.problem));
+      if (a.problem) out.push(...wrapIndented(a.problem, width, "").map((part) => theme.fg("error", part)));
       const where = row ? ` · ${workspaces.get(row.workspace_id) ?? short(row.workspace_id)} on ${row.target_id}` : "";
       const header = theme.fg("accent", `◆ mj ${short(a.id)} ${a.title}`) + theme.fg("dim", where) +
         theme.fg("dim", ` · ${phase(row)}${row?.activity && !/^\[?idle\]?$/i.test(row.activity) ? ` · ${row.activity}` : ""}` +
           `${row?.queued_prompt_count ? ` · ${row.queued_prompt_count} queued` : ""} · input goes here · /mj detach`);
       const rows = typeof tui?.terminal?.rows === "number" ? tui.terminal.rows : process.stdout.rows || 40;
       const budget = Math.max(6, Math.floor(rows / 2));
-      const lines = out.join("\n").split("\n");
+      const lines = out;
       const tail = lines.length > budget ? [theme.fg("dim", `… ${lines.length - budget} lines above`), ...lines.slice(-budget)] : lines;
-      return new Text([header, ...tail].join("\n"), 0, 0);
-    });
+      return [truncateToWidth(header, width), ...tail];
+      },
+    }));
   }
 
   // ---- the feed ------------------------------------------------------------
@@ -1586,21 +1614,20 @@ export default function (pi: ExtensionAPI) {
     | { kind: "new"; workspace: string };
 
   /** The map's preview of the selected session: its last lines, fetched when it changes. */
-  const previews = new Map<string, { seq: number | undefined; lines: string[] }>();
+  const previews = new Map<string, { seq: number | undefined; entries: Entry[]; note?: string }>();
   async function preview(id: string): Promise<void> {
     const seq = versions.get(id);
     const cached = previews.get(id);
     if (cached && cached.seq === seq) return;
-    previews.set(id, { seq, lines: cached?.lines ?? ["…"] });
-    let lines: string[];
+    previews.set(id, { seq, entries: cached?.entries ?? [], note: cached ? cached.note : "…" });
     try {
       const t = await daemon.request<Transcript>("GET", `/conversations/${id}`);
-      // Plenty: the map shows as many of the newest as its preview area holds.
-      lines = tail(t.entries, 400);
+      // The newest entries; the map renders as many as its preview area holds.
+      previews.set(id, { seq, entries: t.entries.sort((x, y) => x.id - y.id).slice(-30) });
     } catch (e) {
-      lines = [e instanceof HttpError && e.status === 404 ? "(not running)" : `(${(e as Error).message})`];
+      const note = e instanceof HttpError && e.status === 404 ? "(not running)" : `(${(e as Error).message})`;
+      previews.set(id, { seq, entries: [], note });
     }
-    previews.set(id, { seq, lines });
     mapRedraw?.();
   }
 
@@ -1725,13 +1752,10 @@ export default function (pi: ExtensionAPI) {
             const r = current.row;
             void preview(r.id);
             if (r.attention === "needs_input") detail.push(theme.fg("warning", `? ${r.question_message ?? "waiting for you"}`));
-            for (const line of previews.get(r.id)?.lines ?? []) {
-              // Continuation lines keep the line's own indent.
-              const lead = /^ */.exec(line)![0];
-              for (const wrapped of wrapTextWithAnsi(line.slice(lead.length), Math.max(10, inner - lead.length))) {
-                detail.push(theme.fg("dim", lead + wrapped));
-              }
-            }
+            // Rendered the way the chat shows them (Markdown, wrapped).
+            const shownPreview = previews.get(r.id);
+            if (shownPreview?.note) detail.push(theme.fg("dim", shownPreview.note));
+            for (const entry of shownPreview?.entries ?? []) detail.push(...entryLines(entry, theme, inner));
           } else if (current) {
             detail.push(theme.fg("dim", `workspace ${current.workspace}: n starts a session here, on pi's folder`));
           }
@@ -1892,7 +1916,10 @@ export default function (pi: ExtensionAPI) {
   pi.registerEntryRenderer("mj-entry", (entry, { expanded }, theme) => {
     const data = entry.data as { title: string; entry: Entry } | undefined;
     if (!data) return new Text(theme.fg("warning", "[mj] missing entry"), 0, 0);
-    return new Text(renderEntry(data.entry, theme, data.title, expanded), 0, 0);
+    return {
+      invalidate() {},
+      render: (width: number) => entryLines(data.entry, theme, width, data.title, expanded),
+    };
   });
 
   pi.registerEntryRenderer("mj-note", (entry, _options, theme) => {
