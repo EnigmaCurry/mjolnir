@@ -1807,7 +1807,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   type MapAction =
-    | { kind: "close"; detach?: boolean }
+    | { kind: "close" }
     | { kind: "attach" | "suspend" | "resume" | "restart" | "move" | "destroy" | "cancel"; id: string }
     | { kind: "new"; workspace?: string; sessionId?: string };
 
@@ -1838,13 +1838,7 @@ export default function (pi: ExtensionAPI) {
   async function openMap(ctx: ExtensionContext, selectId?: string): Promise<void> {
     for (;;) {
       const action = await showMap(ctx, selectId);
-      if (action.kind === "close") {
-        if (action.detach && attached) {
-          release();
-          refresh();
-        }
-        return;
-      }
+      if (action.kind === "close") return;
       if (action.kind === "attach") return follow(ctx, action.id, true);
       if (action.kind === "new") {
         const chosen = await chooseFolder(ctx, action.workspace, action.sessionId);
@@ -1975,7 +1969,7 @@ export default function (pi: ExtensionAPI) {
           body.push(message ? theme.fg("warning", message) : "");
           body.push(
             theme.fg("dim", "n new session · x stop turn · s suspend · r resume · R restart · m move · c cancel · d destroy"),
-            theme.fg("dim", "↑↓ move · enter attach · F1 close · esc close and detach"),
+            theme.fg("dim", "↑↓ move · enter attach · esc or F1 close"),
           );
 
           const frame = (left: string, fill: string, right: string) =>
@@ -2007,10 +2001,9 @@ export default function (pi: ExtensionAPI) {
           message = "";
           if (keybindings.matches(data, "tui.select.up") || data === "k") selected = Math.max(0, selected - 1);
           else if (keybindings.matches(data, "tui.select.down") || data === "j") selected = Math.min(lines.length - 1, selected + 1);
-          // Esc leaves Mjolnir altogether: it closes the map and detaches.
-          // F1 and q only close the map.
-          else if (keybindings.matches(data, "tui.select.cancel")) return finish({ kind: "close", detach: true });
-          else if (data === "q" || matchesKey(data, "f1")) return finish({ kind: "close" });
+          // Esc, q and F1 close the map; the attachment stays as it was.
+          else if (keybindings.matches(data, "tui.select.cancel") || data === "q" || matchesKey(data, "f1"))
+            return finish({ kind: "close" });
           else if (keybindings.matches(data, "tui.select.confirm") || data === "a") return needRow("attach");
           else if (data === "n") return finish({ kind: "new", workspace: lines[selected]?.workspace, sessionId: lines[selected]?.row?.id });
           else if (data === "x") {
