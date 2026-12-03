@@ -100,7 +100,10 @@ interface Row {
   plan_mode_active?: boolean;
   /** A locator of the question's message (`agent:msg_...`), not its text. */
   question_message?: string;
+  /** A summary row (a session not running) counts its queue... */
   queued_prompt_count?: number;
+  /** ...and a full row (a running one) lists it (web/src/api/types.ts). */
+  queued_prompts?: { id: string; text: string }[];
   subagent_parent_id?: string | null;
   activity?: string;
   /** Changes whenever the session's config options (model, effort, ...) do. */
@@ -413,6 +416,11 @@ export default function (pi: ExtensionAPI) {
     return row?.lifecycle === "live" && !row.transitioning;
   }
 
+  /** Prompts waiting behind the session's turn, from whichever kind of row it is. */
+  function queuedCount(row: Row | undefined): number {
+    return row?.queued_prompts?.length ?? row?.queued_prompt_count ?? 0;
+  }
+
   function toneColor(tone: string): string {
     switch (tone) {
       case "user":
@@ -535,7 +543,8 @@ export default function (pi: ExtensionAPI) {
           // From the outside in: workspace and target, the session, its state.
           const where = row ? `${workspaces.get(row.workspace_id) ?? short(row.workspace_id)} on ${row.target_id} → ` : "";
           const activity = row?.activity && !/^\[?idle\]?$/i.test(row.activity) ? ` · ${row.activity}` : "";
-          const queued = row?.queued_prompt_count ? ` · ${row.queued_prompt_count} queued` : "";
+          const waiting = queuedCount(row);
+          const queued = waiting ? ` · ${waiting} queued` : "";
           const plan = row?.plan_mode_active ? " · plan mode" : "";
           const state = ` → ${phase(row)}${activity}${queued}`;
           // Narrow (a phone-shaped movie, a split pane): the state must stay
@@ -2723,7 +2732,16 @@ export default function (pi: ExtensionAPI) {
       attached.pending.push(text);
       return ctx.ui.notify("queued: it is sent once the session is running", "info");
     }
-    await act(ctx, `/sessions/${attached.id}/prompt`, { text, command_id: randomUUID() });
+    const sent = await act(ctx, `/sessions/${attached.id}/prompt`, { text, command_id: randomUUID() });
+    // During a turn the daemon queues it; say so, and what the turn waits for.
+    if (sent && row?.chat_phase === "running") {
+      ctx.ui.notify(
+        row.notification_card?.form
+          ? "queued: sent when its turn ends, and the turn waits for its form: /mj answer to answer it"
+          : "queued: sent when its turn ends",
+        "info",
+      );
+    }
   }
 
   const SUBCOMMANDS = ["map", "ls", "answer", "plan", "model", "effort", "fast", "diff", "export", "dismiss", "new", "attach", "detach", "say", "stop", "resume", "suspend", "restart", "move", "cancel", "destroy"];
