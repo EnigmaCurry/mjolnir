@@ -1642,21 +1642,23 @@ export default function (pi: ExtensionAPI) {
     ctx: ExtensionContext,
     workspace: string | undefined,
     sessionId: string | undefined,
-  ): Promise<string | undefined> {
+  ): Promise<{ folder: string; workspace?: string } | undefined> {
     const known = knownFolders();
-    const choices: { label: string; folder?: string }[] = [];
-    const offer = (folder: string | undefined, why: string) => {
+    // `workspace` on a choice: the selected workspace it belongs to, which
+    // then holds the new session without asking again.
+    const choices: { label: string; folder?: string; workspace?: string }[] = [];
+    const offer = (folder: string | undefined, why: string, belongs?: string) => {
       if (!folder || !existsSync(folder) || choices.some((c) => c.folder === folder)) return;
-      choices.push({ label: `${basename(folder)}   ${tidy(folder)}   (${why})`, folder });
+      choices.push({ label: `${basename(folder)}   ${tidy(folder)}   (${why})`, folder, workspace: belongs });
     };
     // A sub-agent's folder is its top-level parent's.
     let root = sessionId ? sessions.get(sessionId) : undefined;
     while (root?.subagent_parent_id && sessions.has(root.subagent_parent_id)) root = sessions.get(root.subagent_parent_id);
-    if (root) offer(known.sessions[root.id], `the selected session's folder`);
+    if (root) offer(known.sessions[root.id], `the selected session's folder`, workspace);
     if (workspace) {
-      offer(known.workspaces[workspace], `${workspace}'s folder`);
+      offer(known.workspaces[workspace], `${workspace}'s folder`, workspace);
       for (const r of sessions.values()) {
-        if (workspaces.get(r.workspace_id) === workspace) offer(known.sessions[r.id], `used in ${workspace}`);
+        if (workspaces.get(r.workspace_id) === workspace) offer(known.sessions[r.id], `used in ${workspace}`, workspace);
       }
     }
     offer(ctx.cwd, "pi's folder");
@@ -1664,7 +1666,7 @@ export default function (pi: ExtensionAPI) {
     const answer = await ctx.ui.select("New session for which project?", choices.map((c) => c.label));
     const choice = choices.find((c) => c.label === answer);
     if (!choice) return undefined;
-    if (choice.folder) return choice.folder;
+    if (choice.folder) return { folder: choice.folder, workspace: choice.workspace };
     const typed = (await ctx.ui.input("Folder for the new session", tidy(ctx.cwd)))?.trim();
     if (!typed) return undefined;
     const folder = typed.startsWith("~") ? join(homedir(), typed.slice(1)) : typed.startsWith("/") ? typed : join(ctx.cwd, typed);
@@ -1672,7 +1674,7 @@ export default function (pi: ExtensionAPI) {
       ctx.ui.notify(`mj: ${folder} does not exist`, "error");
       return undefined;
     }
-    return folder;
+    return { folder };
   }
 
   async function create(ctx: ExtensionContext, arg: string, folder = ctx.cwd): Promise<void> {
@@ -1839,12 +1841,14 @@ export default function (pi: ExtensionAPI) {
       }
       if (action.kind === "attach") return follow(ctx, action.id, true);
       if (action.kind === "new") {
-        const folder = await chooseFolder(ctx, action.workspace, action.sessionId);
-        if (!folder) {
+        const chosen = await chooseFolder(ctx, action.workspace, action.sessionId);
+        if (!chosen) {
           selectId = undefined;
           continue;
         }
-        return create(ctx, "", folder);
+        // A folder of the selected workspace goes there; any other asks.
+        const arg = chosen.workspace ? `--workspace "${chosen.workspace}"` : "";
+        return create(ctx, arg, chosen.folder);
       }
       selectId = action.id;
       switch (action.kind) {
