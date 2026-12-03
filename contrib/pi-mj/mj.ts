@@ -369,8 +369,14 @@ interface Attached {
   wasLive: boolean;
   /** A resume this console started is under way. */
   resuming: boolean;
-  /** Prompts typed while the session was not running, sent once it is. */
-  pending: string[];
+  /**
+   * Prompts typed while the session was not running, in order, sent once the
+   * daemon takes them. Each keeps its command id, so sending it again after a
+   * refusal can never make two prompts of one.
+   */
+  pending: { text: string; commandId: string }[];
+  /** A pending prompt's request is in flight. */
+  sending: boolean;
   problem?: string;
 }
 
@@ -543,7 +549,8 @@ export default function (pi: ExtensionAPI) {
           // From the outside in: workspace and target, the session, its state.
           const where = row ? `${workspaces.get(row.workspace_id) ?? short(row.workspace_id)} on ${row.target_id} → ` : "";
           const activity = row?.activity && !/^\[?idle\]?$/i.test(row.activity) ? ` · ${row.activity}` : "";
-          const waiting = queuedCount(row);
+          // The daemon's queue, and prompts this console holds until it takes them.
+          const waiting = queuedCount(row) + a.pending.length;
           const queued = waiting ? ` · ${waiting} queued` : "";
           const plan = row?.plan_mode_active ? " · plan mode" : "";
           const state = ` → ${phase(row)}${activity}${queued}`;
@@ -1040,6 +1047,8 @@ export default function (pi: ExtensionAPI) {
       if (row) settingsOf(a.id);
       const live = isLive(row);
       if (live && !a.wasLive) wentLive(a);
+      // A prompt the daemon refused for now goes again at each change of the row.
+      else if (live && a.pending.length) void sendPending(a);
       if (row?.lifecycle === "failed" && !a.problem?.startsWith("failed")) {
         a.problem = "failed";
         void explainFailure(a);
@@ -1595,6 +1604,7 @@ export default function (pi: ExtensionAPI) {
       wasLive: isLive(row),
       resuming: false,
       pending: [],
+      sending: false,
     };
     attached = a;
     // Remembered in pi's session, so a /reload or a resumed pi attaches again.
@@ -1643,7 +1653,7 @@ export default function (pi: ExtensionAPI) {
   async function offerResume(ctx: ExtensionContext, a: Attached, prompt?: string): Promise<void> {
     if (a.resuming) {
       if (prompt) {
-        a.pending.push(prompt);
+        a.pending.push({ text: prompt, commandId: randomUUID() });
         ctx.ui.notify("queued: it is sent once the session is running", "info");
       }
       return;
@@ -1670,7 +1680,7 @@ export default function (pi: ExtensionAPI) {
       a.problem = "the session is not running: /mj resume starts it";
       return refresh();
     }
-    if (prompt) a.pending.push(prompt);
+    if (prompt) a.pending.push({ text: prompt, commandId: randomUUID() });
     startResume(ctx, a);
   }
 
@@ -1696,15 +1706,34 @@ export default function (pi: ExtensionAPI) {
     a.resuming = false;
     a.problem = undefined;
     void pump(a);
-    const waiting = a.pending;
-    a.pending = [];
-    for (const text of waiting) {
-      void daemon
-        .request("POST", `/sessions/${a.id}/prompt`, { text, command_id: randomUUID() })
-        .catch((e) => {
-          a.problem = `a prompt typed while it was resuming was not sent: ${(e as Error).message}`;
-          refresh();
-        });
+    void sendPending(a);
+  }
+
+  /**
+   * Send the attached session's pending prompts, in order. The daemon alone
+   * decides when a session takes a prompt: a resumed session reads live a
+   * moment before it does (its conversation is still closed), and the daemon
+   * answers 409 then. A refused prompt stays pending, and the next change to
+   * the session's row (applyFrame) tries it again. Any other failure is final
+   * for that prompt and is written into the chat.
+   */
+  async function sendPending(a: Attached): Promise<void> {
+    if (a.sending) return;
+    a.sending = true;
+    try {
+      while (a.pending.length && attached === a) {
+        const next = a.pending[0];
+        try {
+          await daemon.request("POST", `/sessions/${a.id}/prompt`, { text: next.text, command_id: next.commandId });
+        } catch (e) {
+          if (e instanceof HttpError && e.status === 409) return;
+          note([`not sent to ${a.title}: "${next.text}"`, (e as Error).message]);
+        }
+        a.pending.shift();
+        refresh();
+      }
+    } finally {
+      a.sending = false;
     }
   }
 
@@ -2730,7 +2759,7 @@ export default function (pi: ExtensionAPI) {
     const row = sessions.get(attached.id);
     if (!isLive(row) && !row?.transitioning) return offerResume(ctx, attached, text);
     if (!isLive(row)) {
-      attached.pending.push(text);
+      attached.pending.push({ text, commandId: randomUUID() });
       return ctx.ui.notify("queued: it is sent once the session is running", "info");
     }
     const sent = await act(ctx, `/sessions/${attached.id}/prompt`, { text, command_id: randomUUID() });
