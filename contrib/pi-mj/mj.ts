@@ -858,12 +858,13 @@ export default function (pi: ExtensionAPI) {
         .filter((e) => e.id > a.committedThrough && !a.ahead.has(e.id) && !ranHere(e))
         .sort((x, y) => x.id - y.id);
       for (const entry of pending) out.push(...entryLines(entry, theme, width, undefined, false));
-      if (row?.attention === "needs_input") {
+      // While its dialogs are open they ask the questions: no list of them too.
+      if (row?.attention === "needs_input" && !(answering && row.notification_card?.form)) {
         // The reply it asks in is in the chat just above; a form is not.
         const form = row.notification_card?.form;
         const lines = form
           ? [
-              `? ${truncateToWidth((form.message ?? "the agent has a question for you").split("\n")[0], 200)} (${answering ? "answer it above" : "/mj answer to answer it"})`,
+              `? ${truncateToWidth((form.message ?? "the agent has a question for you").split("\n")[0], 200)} (/mj answer to answer it)`,
               ...formQuestions(row).map((q) => `  · ${q}`),
             ]
           : ["? the agent's reply above asks you something: type your answer, or /mj dismiss to clear this"];
@@ -2281,10 +2282,12 @@ export default function (pi: ExtensionAPI) {
   async function answer(ctx: ExtensionContext, ref: string): Promise<void> {
     if (answering) return ctx.ui.notify("mj: a question form is already open", "info");
     answering = true;
+    refresh();
     try {
       await answerNow(ctx, ref);
     } finally {
       answering = false;
+      refresh();
     }
   }
 
@@ -2372,9 +2375,13 @@ export default function (pi: ExtensionAPI) {
       const got = await ctx.ui.input(`${f.title}${f.description ? `: ${f.description}` : ""}${optional ? " (Enter to skip)" : ""}`, "");
       return got?.trim();
     };
+    // Which question of how many, when there are several; whether one may
+    // be left unanswered shows as the "(leave it unanswered)" choice.
+    const asked = fields.filter((f) => !companionIds.has(f.id));
     for (const f of fields) {
       if (companionIds.has(f.id)) continue;
-      const question = `${head}\n\n${f.title}${f.description ? `: ${f.description}` : ""}${f.required ? "" : " (optional)"}`;
+      const count = asked.length > 1 ? `${asked.indexOf(f) + 1} of ${asked.length}: ` : "";
+      const question = `${head}\n\n${count}${f.title}${f.description ? `: ${f.description}` : ""}`;
       const companion = companions.get(f.id);
       const detail = companion?.custom_answer_option != null && companion.custom_answer_option !== ALONGSIDE_OPTION;
       const opts = f.options ?? [];
