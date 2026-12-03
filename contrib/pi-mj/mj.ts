@@ -2546,6 +2546,14 @@ export default function (pi: ExtensionAPI) {
           // region has a fixed height, padded when it has less to show, so
           // the panel neither moves nor changes size as content comes and goes.
           const lines = mapLines();
+          // The targets each workspace's sessions run on: shown on its line, and
+          // on a session's only when the workspace has more than one.
+          const targetsIn = new Map<string, Set<string>>();
+          for (const l of lines) {
+            if (l.kind === "session" && l.row) {
+              targetsIn.set(l.workspace, (targetsIn.get(l.workspace) ?? new Set()).add(l.row.target_id));
+            }
+          }
           if (selected >= lines.length) selected = Math.max(0, lines.length - 1);
           const current = lines[selected];
           const screenRows = typeof tui?.terminal?.rows === "number" ? tui.terminal.rows : process.stdout.rows || 40;
@@ -2580,7 +2588,8 @@ export default function (pi: ExtensionAPI) {
                 theme.fg("dim", `   this session   ${model}`) +
                 (attached ? "" : theme.fg("accent", " ●"));
             } else if (l.kind === "workspace") {
-              text = theme.fg("accent", l.workspace);
+              const where = [...(targetsIn.get(l.workspace) ?? [])];
+              text = theme.fg("accent", l.workspace) + (where.length ? theme.fg("dim", ` on ${where.join(", ")}`) : "");
             } else {
               const r = l.row!;
               const here = attached?.id === r.id ? theme.fg("accent", " ●") : "";
@@ -2588,7 +2597,7 @@ export default function (pi: ExtensionAPI) {
               text =
                 theme.fg("dim", l.guide ?? "") +
                 attentionMark(r, theme) +
-                theme.fg("dim", `on ${r.target_id} → ${short(r.id)} `) +
+                theme.fg("dim", `${(targetsIn.get(l.workspace)?.size ?? 0) > 1 ? `on ${r.target_id} → ` : ""}${short(r.id)} `) +
                 paint(r, r.title) +
                 theme.fg("dim", " → ") +
                 paint(r, phase(r)) +
