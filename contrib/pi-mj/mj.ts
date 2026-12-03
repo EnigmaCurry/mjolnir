@@ -362,6 +362,13 @@ export default function (pi: ExtensionAPI) {
   let feed: AbortController | undefined;
   let link = "connecting";
   let ui: ExtensionContext | undefined;
+  /**
+   * False once pi has replaced this session (/new, a clear-screen attach,
+   * /resume, /reload): pi then loads this extension afresh, and the old
+   * instance's pi and ctx throw if used. Late timers and fetches of the old
+   * instance check this before they touch pi.
+   */
+  let live = true;
   let attached: Attached | undefined;
   /** Each session's newest conversation sequence, from the feed. */
   const versions = new Map<string, number>();
@@ -444,6 +451,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   function note(lines: string[]): void {
+    if (!live) return;
     pi.appendEntry("mj-note", { lines });
   }
 
@@ -1090,6 +1098,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   function commit(a: Attached, entries: Entry[]): void {
+    if (!live) return;
     for (const entry of entries.filter((e) => !ranHere(e))) pi.appendEntry("mj-entry", { session: a.id, title: a.title, entry });
   }
 
@@ -3191,6 +3200,14 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", async () => {
+    live = false;
+    ui = undefined; // refresh, footer, alerts and dialogs all need it
+    mapRedraw = undefined;
+    for (const timer of alertTimers.values()) clearTimeout(timer);
+    alertTimers.clear();
+    for (const q of quiet.values()) if (q.timer) clearTimeout(q.timer);
+    quiet.clear();
+    for (const shell of shells.values()) shell.fail(new Error("pi's session was replaced"));
     feed?.abort();
     feed = undefined;
     attached = undefined;
