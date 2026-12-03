@@ -21,8 +21,9 @@
 // conversation) and the skill `mjolnir` (skills/mjolnir/SKILL.md), which
 // teaches it the `mj` CLI for everything else.
 //
-// It speaks the daemon's private viewer API, the same one the web viewer uses
-// (web/src/api/client.ts, web/src/api/events.ts):
+// It speaks the routes the web viewer uses (web/src/api/client.ts,
+// web/src/api/events.ts). Most are undocumented, so outside the stable
+// contract that docs/src/content/docs/api-reference.md defines:
 //
 //   GET  /api/v1/viewer/events?format=changes[&since=INC:SEQ]   SSE: snapshot, then deltas
 //   GET  /api/v1/conversations/{id}?after_seq=N&presentation_key=K

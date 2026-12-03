@@ -192,8 +192,11 @@ things instead:
 
 ## How it talks to the daemon
 
-It uses the daemon's private viewer API, the one the web viewer uses
-(`web/src/api/client.ts`, `web/src/api/events.ts`), with the bearer token:
+It uses the routes the web viewer uses (`web/src/api/client.ts`,
+`web/src/api/events.ts`), with the bearer token. Most of them are
+undocumented: the [HTTP API reference](../../docs/src/content/docs/api-reference.md)
+says the routes it documents are the stable contract, and it does not
+document these.
 
 - `GET /api/v1/viewer/events?format=changes[&since=INCARNATION:SEQ]`: SSE, a
   snapshot of the session rows and then deltas, each with the conversations'
@@ -217,8 +220,10 @@ The address and token come from `mj daemon endpoint --json --existing`, which
 never starts a daemon. Set `MJ_PI_INSTANCE=NAME` to use `mj --instance NAME`.
 Nothing connects until the first `/mj` command.
 
-These routes are not the stable `/api/v1` contract: after updating Mjolnir,
-check `web/src/api/types.ts` for changes to the shapes in `mj.ts`.
+Of these, only `destroy`, `options`, `suspend-preflight` and
+`suspend-resolve-blockers` are in the API reference. The rest are not part
+of the stable contract: after updating Mjolnir, check `web/src/api/types.ts`
+for changes to the shapes in `mj.ts`.
 
 ## Not done
 
