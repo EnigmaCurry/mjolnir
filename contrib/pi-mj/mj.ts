@@ -1033,7 +1033,12 @@ export default function (pi: ExtensionAPI) {
           }
         }
       }
-      for (const w of frame.metadata?.workspaces ?? []) workspaces.set(w.id, w.name);
+      // When a change carries the workspaces, it carries all of them (the web
+      // viewer replaces its list with it): a workspace left out was removed.
+      if (frame.metadata?.workspaces) {
+        workspaces.clear();
+        for (const w of frame.metadata.workspaces) workspaces.set(w.id, w.name);
+      }
     }
     cursor = frame.cursor;
     for (const [id, version] of Object.entries(frame.conversation_versions ?? {})) {
@@ -1576,6 +1581,31 @@ export default function (pi: ExtensionAPI) {
     if (attached?.id === row.id) release();
     destroying.set(row.id, row.title);
     note([`destroying ${short(row.id)} ${row.title}`]);
+    refresh();
+  }
+
+  /**
+   * Remove an empty workspace (the map's `d` on it): Mjolnir's
+   * `POST /workspaces/{id}/close`, which deletes the workspace record. The
+   * map offers it only when the workspace holds no session at all; the daemon
+   * refuses it anyway while one is active.
+   */
+  async function removeWorkspace(ctx: ExtensionContext, id: string, name: string): Promise<void> {
+    if (!ctx.hasUI) return ctx.ui.notify("mj: removing a workspace asks first, and there is no UI to ask in", "error");
+    if ([...sessions.values()].some((r) => r.workspace_id === id)) {
+      return ctx.ui.notify(`mj: ${name} holds sessions again: destroy them first`, "warning");
+    }
+    // As for destroy: keeping it is the first choice, so a stray Enter keeps it.
+    const keep = "No, keep it";
+    const answer = await ctx.ui.select(`Remove the empty workspace "${name}"?`, [keep, "Yes, remove it"]);
+    if (!answer || answer === keep) return;
+    try {
+      await daemon.request("POST", `/workspaces/${encodeURIComponent(id)}/close`);
+    } catch (e) {
+      return ctx.ui.notify(`mj: removing ${name} refused: ${(e as Error).message}`, "error");
+    }
+    workspaces.delete(id);
+    note([`removed the workspace ${name}`]);
     refresh();
   }
 
@@ -2793,6 +2823,8 @@ export default function (pi: ExtensionAPI) {
     /** "root": this pi session itself, where Enter returns typed input to pi. */
     kind: "root" | "workspace" | "session";
     workspace: string;
+    /** A workspace line's id (the one Mjolnir's routes take). */
+    workspaceId?: string;
     row?: Row;
     depth: number;
     /** Tree lines drawn before a session: "├─ ", "└─ ", "│  ├─ ", ... */
@@ -2820,7 +2852,7 @@ export default function (pi: ExtensionAPI) {
     const ids = new Set([...workspaces.keys(), ...rows.map((r) => r.workspace_id)]);
     const named = [...ids].map((id) => [id, workspaces.get(id) ?? short(id)] as const);
     for (const [id, name] of named.sort((x, y) => x[1].localeCompare(y[1]))) {
-      lines.push({ kind: "workspace", workspace: name, depth: 0 });
+      lines.push({ kind: "workspace", workspace: name, workspaceId: id, depth: 0 });
       const top = rows.filter(
         (r) => r.workspace_id === id && !(r.subagent_parent_id && sessions.has(r.subagent_parent_id)),
       );
@@ -2834,7 +2866,8 @@ export default function (pi: ExtensionAPI) {
     | { kind: "close" }
     | { kind: "root" }
     | { kind: "attach" | "suspend" | "resume" | "restart" | "move" | "destroy" | "cancel" | "answer"; id: string }
-    | { kind: "new"; workspace?: string; sessionId?: string };
+    | { kind: "new"; workspace?: string; sessionId?: string }
+    | { kind: "remove-workspace"; id: string; name: string };
 
   /** The map's preview of the selected session: its last lines, fetched when it changes. */
   const previews = new Map<string, { seq: number | undefined; entries: Entry[]; note?: string }>();
@@ -2879,6 +2912,11 @@ export default function (pi: ExtensionAPI) {
         // A folder of the selected workspace goes there; any other asks.
         const arg = chosen.workspace ? `--workspace "${chosen.workspace}"` : "";
         return create(ctx, arg, chosen.folder);
+      }
+      if (action.kind === "remove-workspace") {
+        await removeWorkspace(ctx, action.id, action.name);
+        selectId = undefined;
+        continue;
       }
       selectId = action.id;
       switch (action.kind) {
@@ -3054,7 +3092,7 @@ export default function (pi: ExtensionAPI) {
           body.push(...shown);
           body.push(message ? theme.fg("warning", message) : "");
           body.push(
-            theme.fg("dim", "n new session · x stop turn · s suspend · r resume · R restart · m move · c cancel · d destroy"),
+            theme.fg("dim", "n new session · x stop turn · s suspend · r resume · R restart · m move · c cancel · d destroy (an empty workspace: remove)"),
             theme.fg("dim", "↑↓ move · enter attach · o next needing you · ? answer question · z dismiss · esc or F1 close"),
           );
 
@@ -3080,7 +3118,7 @@ export default function (pi: ExtensionAPI) {
         handleInput(data: string): void {
           const lines = mapLines();
           const row = lines[selected]?.row;
-          const needRow = (kind: Exclude<MapAction["kind"], "close" | "new" | "root">) => {
+          const needRow = (kind: Exclude<MapAction["kind"], "close" | "new" | "root" | "remove-workspace">) => {
             if (row) finish({ kind, id: row.id } as MapAction);
             else if (lines[selected]?.kind === "root") message = "that is this pi session: select a Mjolnir session";
             else message = "select a session first";
@@ -3132,7 +3170,16 @@ export default function (pi: ExtensionAPI) {
           else if (data === "R") return needRow("restart");
           else if (data === "m") return needRow("move");
           else if (data === "c") return needRow("cancel");
-          else if (data === "d") return needRow("destroy");
+          else if (data === "d") {
+            const line = lines[selected];
+            // On a workspace: remove it, but only once it holds no session of
+            // any kind (running, suspended or failed). Its sessions go first.
+            if (line?.kind === "workspace" && line.workspaceId) {
+              const held = [...sessions.values()].filter((r) => r.workspace_id === line.workspaceId).length;
+              if (held) message = `${line.workspace} holds ${held} session${held > 1 ? "s" : ""}: destroy ${held > 1 ? "them" : "it"} first`;
+              else return finish({ kind: "remove-workspace", id: line.workspaceId, name: line.workspace });
+            } else return needRow("destroy");
+          }
           else if (data === "?") return needRow("answer");
           else return;
           tui.requestRender();
