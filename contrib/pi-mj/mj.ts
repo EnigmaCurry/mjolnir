@@ -524,9 +524,20 @@ export default function (pi: ExtensionAPI) {
           const where = row ? `${workspaces.get(row.workspace_id) ?? short(row.workspace_id)} on ${row.target_id} → ` : "";
           const activity = row?.activity && !/^\[?idle\]?$/i.test(row.activity) ? ` · ${row.activity}` : "";
           const queued = row?.queued_prompt_count ? ` · ${row.queued_prompt_count} queued` : "";
-          const plan = row?.plan_mode_active ? theme.fg("warning", " · plan mode") : "";
-          const left = theme.fg("dim", `mj → ${where}`) + theme.fg("accent", `${short(a.id)} ${a.title}`) +
-            theme.fg("dim", ` → ${phase(row)}${activity}${queued}`) + plan;
+          const plan = row?.plan_mode_active ? " · plan mode" : "";
+          const state = ` → ${phase(row)}${activity}${queued}`;
+          // Narrow (a phone-shaped movie, a split pane): the state must stay
+          // on screen, so the title gives way first, then where it runs.
+          const compose = (place: string, title: string) =>
+            theme.fg("dim", `mj → ${place}`) + theme.fg("accent", `${short(a.id)} ${title}`) +
+            theme.fg("dim", state) + (plan ? theme.fg("warning", plan) : "");
+          const fixed = (place: string) => visibleWidth(`mj → ${place}${short(a.id)} ${state}${plan}`);
+          const fit = (place: string, room: number) => {
+            const space = room - fixed(place);
+            if (space >= visibleWidth(a.title)) return compose(place, a.title);
+            if (space >= 8) return compose(place, truncateToWidth(a.title, space, "…"));
+            return undefined;
+          };
           const config = settingsOf(a.id);
           const model = config?.get("model");
           const effort = config?.get("effort");
@@ -541,8 +552,17 @@ export default function (pi: ExtensionAPI) {
               .filter(Boolean)
               .join(" · "),
           );
-          const pad = " ".repeat(Math.max(1, width - visibleWidth(left) - visibleWidth(right)));
-          const lines = [truncateToWidth(left + pad + right, width)];
+          const whole = fit(where, width);
+          const oneLine = whole !== undefined && visibleWidth(whole) + 1 + visibleWidth(right) <= width;
+          const lines: string[] = [];
+          if (oneLine) {
+            lines.push(whole + " ".repeat(Math.max(1, width - visibleWidth(whole) - visibleWidth(right))) + right);
+          } else {
+            // The model on a line of its own, right-aligned, under the session.
+            const left = whole ?? fit("", width) ?? compose("", a.title);
+            lines.push(truncateToWidth(left, width));
+            if (visibleWidth(right)) lines.push(" ".repeat(Math.max(0, width - visibleWidth(right))) + truncateToWidth(right, width));
+          }
           const statuses = footerData.getExtensionStatuses() as unknown;
           const others = [...(statuses instanceof Map ? statuses.entries() : Object.entries(statuses ?? {}))]
             .filter(([key]) => key !== "mj")
