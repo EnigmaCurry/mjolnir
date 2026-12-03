@@ -750,6 +750,22 @@ for line in sys.stdin:
             report_execution("idle")
             send({"jsonrpc": "2.0", "id": ident, "result": {"stopReason": "end_turn"}})
             continue
+        if text == "help":
+            say("\\n".join([
+                "I am Mjolnir's scripted test agent: no model, no tokens. Type one of these:",
+                "",
+                "- `help`: this list",
+                "- `live tool call`: a tool call that runs and shows its output",
+                "- `live slow turn`: a 20-second turn, to interrupt",
+                "- `live elicitation`: a form with every kind of field (text, yes/no, one choice, several)",
+                "- `live permission`: a permission request to run a command (Allow once / Reject once)",
+                "",
+                "Anything else gets the reply `reliability reply: <what you typed>`.",
+                "None of these takes arguments: type them exactly.",
+            ]))
+            report_execution("idle")
+            send({"jsonrpc": "2.0", "id": ident, "result": {"stopReason": "end_turn"}})
+            continue
         if text in ("live tool call", "live slow turn", "live elicitation", "live permission"):
             if text == "live tool call":
                 update({"sessionUpdate": "tool_call", "toolCallId": "live-tool", "title": "Live tool call", "kind": "execute", "status": "in_progress", "rawInput": {"command": "echo live input"}})

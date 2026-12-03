@@ -8,8 +8,10 @@
     lab.py env     print the environment that points mj and pi at the lab
     lab.py stop    stop the lab's daemon and delete everything it made
 
-In the lab's pi, `/mj attach lab`, then type one of the test agent's prompts:
+In the lab's pi, `/mj attach lab`, then type one of the test agent's prompts
+(`help` lists them in the session):
 
+    help               the agent lists its prompts
     live permission    a permission request (Allow once / Reject once)
     live elicitation   a form with every kind of field
     live tool call     a tool call with output
@@ -82,7 +84,7 @@ def start():
     state["session"] = session
     STATE.write_text(json.dumps(state))
     print(f"lab started: session {session[:8]} \"lab\"")
-    print(f"  {Path(__file__).name} pi    then /mj attach lab, and type: live permission")
+    print(f"  {Path(__file__).name} pi    then /mj attach lab, and type: help")
     print(f"  {Path(__file__).name} stop  when done")
 
 

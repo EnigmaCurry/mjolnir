@@ -164,10 +164,12 @@ contrib/pi-mj/lab.py pi      # pi pointed at the lab; then /mj attach lab
 contrib/pi-mj/lab.py stop    # stop it and delete everything it made
 ```
 
-Type one of the test agent's prompts to the attached session:
+Type one of the test agent's prompts to the attached session (`help` lists
+them there too):
 
 | Prompt | What happens |
 | --- | --- |
+| `help` | The agent lists its prompts |
 | `live permission` | A permission request to run a command (Allow once / Reject once) |
 | `live elicitation` | A form with every kind of field: text, yes/no, one choice, several |
 | `live tool call` | A tool call with its output |
