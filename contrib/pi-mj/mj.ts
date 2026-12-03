@@ -43,7 +43,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 
@@ -1265,7 +1265,8 @@ export default function (pi: ExtensionAPI) {
   function runMj(args: string[]): Promise<string> {
     const instance = process.env.MJ_PI_INSTANCE;
     return new Promise((resolve, reject) => {
-      execFile("mj", [...(instance ? ["--instance", instance] : []), ...args], (error, stdout, stderr) => {
+      // Diffs and exports can be large: the default 1 MiB would cut them off.
+      execFile("mj", [...(instance ? ["--instance", instance] : []), ...args], { maxBuffer: 256 * 1024 * 1024 }, (error, stdout, stderr) => {
         if (error) reject(new Error((stderr || stdout || error.message).trim()));
         else resolve(stdout);
       });
@@ -2270,6 +2271,112 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
+  // ---- a session's work: diff and export -----------------------------------------
+
+  interface DiffSummary {
+    diff: string;
+    base: string;
+    tracked_files?: { path: string; insertions: number; deletions: number; binary: boolean }[];
+    untracked_total?: number;
+  }
+
+  /**
+   * `/mj diff [PATH]`: what the attached session (or one from a menu) has
+   * changed since it started (`mj diff`): its diffstat in the chat, then a
+   * menu of the changed files, each one's diff written into the chat when
+   * picked, until Esc. With PATH, that file's diff at once.
+   */
+  async function showDiff(ctx: ExtensionContext, arg: string): Promise<void> {
+    const row = await chosen(ctx, "", "Show which session's changes?");
+    if (!row) return;
+    const path = arg.trim();
+    if (path) return writeDiff(ctx, row, [path]);
+    let summary: DiffSummary;
+    try {
+      summary = JSON.parse(await runMj(["diff", "--session", row.id, "--json"])) as DiffSummary;
+    } catch (e) {
+      return ctx.ui.notify(`mj: could not read ${row.title}'s changes: ${(e as Error).message}`, "error");
+    }
+    const files = summary.tracked_files ?? [];
+    const untracked = summary.untracked_total ?? 0;
+    const more = untracked ? `\n${untracked} untracked file${untracked === 1 ? "" : "s"} (not in a diff; the agent can show them)` : "";
+    if (!files.length) {
+      return ctx.ui.notify(`mj: ${row.title} has no changes to tracked files${more ? `; ${more.trim()}` : ""}`, "info");
+    }
+    if (live) {
+      // Mjolnir's summary lists untracked files itself.
+      pi.appendEntry("mj-diff", { title: row.title, heading: `changes since ${summary.base.slice(0, 8)}`, text: summary.diff.trimEnd() });
+    }
+    const all = `All ${files.length} files`;
+    const labels = [...(files.length > 1 ? [all] : []), ...files.map((f) => `${f.path}  +${f.insertions} −${f.deletions}${f.binary ? " (binary)" : ""}`)];
+    for (;;) {
+      const picked = await ctx.ui.select(`${row.title}: show the diff of (Esc when done)`, labels);
+      if (picked === undefined) return;
+      const paths = picked === all ? files.map((f) => f.path) : [files[labels.indexOf(picked) - (files.length > 1 ? 1 : 0)].path];
+      await writeDiff(ctx, row, paths);
+    }
+  }
+
+  async function writeDiff(ctx: ExtensionContext, row: Row, paths: string[]): Promise<void> {
+    try {
+      const text = await runMj(["diff", "--session", row.id, ...paths]);
+      if (!text.trim()) return ctx.ui.notify(`mj: no changes in ${paths.join(", ")}`, "info");
+      if (live) pi.appendEntry("mj-diff", { title: row.title, heading: paths.length === 1 ? paths[0] : `${paths.length} files`, text: text.trimEnd() });
+    } catch (e) {
+      ctx.ui.notify(`mj: could not read the diff: ${(e as Error).message}`, "error");
+    }
+  }
+
+  /**
+   * `/mj export`: get the attached session's work (or one from a menu) out
+   * with `mj export`: a patch or a git bundle saved to a file (in pi's
+   * folder, named after the session, unless another path is typed), or its
+   * work pushed as a branch to the project's remote, after asking.
+   */
+  async function exportWork(ctx: ExtensionContext): Promise<void> {
+    const row = await chosen(ctx, "", "Export which session's work?");
+    if (!row) return;
+    const kinds = [
+      "Patch: a file of its changes, for git apply",
+      "Branch: push its work to the project's remote as a branch",
+      "Bundle: a git bundle of its commits",
+    ];
+    const picked = await ctx.ui.select(`Export ${row.title}'s work as`, kinds);
+    if (picked === undefined) return;
+    const kind = (["patch", "branch", "bundle"] as const)[kinds.indexOf(picked)];
+    const slug = row.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || short(row.id);
+    if (kind === "branch") {
+      const typed = (await ctx.ui.input(`Branch name (Enter: mj/${slug})`, `mj/${slug}`))?.trim();
+      if (typed === undefined) return;
+      const branch = typed || `mj/${slug}`;
+      if (!(await choose(ctx, `Push ${row.title}'s work to its project's remote as ${branch}?`, "Push it", "Not now", true))) return;
+      try {
+        const out = await runMj(["export", "--session", row.id, "--kind", "branch", "--branch", branch]);
+        note([`exported ${row.title} as branch ${branch}`, ...out.trim().split("\n").filter(Boolean)]);
+      } catch (e) {
+        ctx.ui.notify(`mj: the branch was not pushed: ${(e as Error).message}`, "error");
+      }
+      return;
+    }
+    const fallback = join(ctx.cwd, `${slug}.${kind}`);
+    const typed = (await ctx.ui.input(`Save the ${kind} to (Enter: ${fallback})`, fallback))?.trim();
+    if (typed === undefined) return;
+    const target = !typed
+      ? fallback
+      : typed.startsWith("~/")
+        ? join(homedir(), typed.slice(2))
+        : isAbsolute(typed)
+          ? typed
+          : join(ctx.cwd, typed);
+    if (existsSync(target) && !(await choose(ctx, `${target} exists. Replace it?`, "Replace it", "Keep it", true))) return;
+    try {
+      const got = JSON.parse(await runMj(["export", "--session", row.id, "--kind", kind, "--out", target, "--json"])) as { path?: string; bytes?: number };
+      note([`exported ${row.title}'s work as a ${kind}: ${got.path ?? target} (${got.bytes ?? "?"} bytes)`]);
+    } catch (e) {
+      ctx.ui.notify(`mj: the ${kind} was not written: ${(e as Error).message}`, "error");
+    }
+  }
+
   // ---- structured questions ----------------------------------------------------
 
   /**
@@ -2576,7 +2683,7 @@ export default function (pi: ExtensionAPI) {
     await act(ctx, { action: "prompt", session_id: attached.id, command_id: randomUUID(), text });
   }
 
-  const SUBCOMMANDS = ["map", "ls", "answer", "plan", "model", "effort", "fast", "dismiss", "new", "attach", "detach", "say", "stop", "resume", "suspend", "restart", "move", "cancel", "destroy"];
+  const SUBCOMMANDS = ["map", "ls", "answer", "plan", "model", "effort", "fast", "diff", "export", "dismiss", "new", "attach", "detach", "say", "stop", "resume", "suspend", "restart", "move", "cancel", "destroy"];
   const TAKES_REF = ["answer", "plan", "dismiss", "attach", "resume", "suspend", "restart", "move", "cancel", "destroy"];
 
   async function resumeSession(ctx: ExtensionContext, arg: string): Promise<void> {
@@ -2961,7 +3068,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerCommand("mj", {
-    description: "Mjolnir: /mj (map) | ls | new [--target T …] [PROMPT] | attach [ref] | detach | say TEXT | stop | answer | plan [on|off] | model [MODEL] | effort [LEVEL] | fast [on|off] | dismiss | resume | suspend | restart | move | cancel | destroy [ref]",
+    description: "Mjolnir: /mj (map) | ls | new [--target T …] [PROMPT] | attach [ref] | detach | say TEXT | stop | answer | plan [on|off] | model [MODEL] | effort [LEVEL] | fast [on|off] | diff [PATH] | export | dismiss | resume | suspend | restart | move | cancel | destroy [ref]",
     getArgumentCompletions: (prefix: string) => {
       const [sub, ...rest] = prefix.split(" ");
       if (!rest.length) {
@@ -3022,6 +3129,10 @@ export default function (pi: ExtensionAPI) {
         case "effort":
         case "fast":
           return setSetting(ctx, sub, arg);
+        case "diff":
+          return showDiff(ctx, arg);
+        case "export":
+          return exportWork(ctx);
         case "dismiss": {
           const row = await chosen(ctx, arg, "Dismiss which session's notification?");
           if (row) ctx.ui.notify(`mj: ${await dismiss(ctx, row)}`, "info");
@@ -3226,6 +3337,33 @@ export default function (pi: ExtensionAPI) {
     return {
       invalidate() {},
       render: (width: number) => entryLines(data.entry, theme, width, data.title, expanded),
+    };
+  });
+
+  // A diff or diffstat, coloured; long ones show their start until Ctrl+O.
+  pi.registerEntryRenderer("mj-diff", (entry, { expanded }, theme) => {
+    const data = entry.data as { title: string; heading: string; text: string } | undefined;
+    return {
+      invalidate() {},
+      render: (width: number) => {
+        const all = (data?.text ?? "").split("\n");
+        const shown = !expanded && all.length > 60 ? all.slice(0, 60) : all;
+        const paint = (line: string) =>
+          /^(diff --git|index |--- |\+\+\+ |new file|deleted file|similarity|rename )/.test(line)
+            ? theme.fg("dim", line)
+            : line.startsWith("@@")
+              ? theme.fg("accent", line)
+              : line.startsWith("+")
+                ? theme.fg("success", line)
+                : line.startsWith("-")
+                  ? theme.fg("error", line)
+                  : line;
+        return [
+          truncateToWidth(theme.fg("accent", `± ${data?.heading ?? "diff"}`) + theme.fg("dim", ` · ${data?.title ?? ""}`), width),
+          ...shown.map((line) => truncateToWidth(`  ${paint(line)}`, width)),
+          ...(shown.length < all.length ? [theme.fg("dim", `  … ${all.length - shown.length} more lines (Ctrl+O)`)] : []),
+        ];
+      },
     };
   });
 
