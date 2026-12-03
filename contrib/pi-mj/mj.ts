@@ -79,7 +79,7 @@ interface Row {
     entries?: { completed_ordinal: number; message: string | { found: string } }[];
     dismissal: unknown;
     holder?: string | null;
-    form?: { request_id: string; raised_at_ms?: number } | null;
+    form?: { request_id: string; raised_at_ms?: number; message?: string } | null;
   } | null;
   /** What dismissing a failure sends back (when there is no card). */
   notification_dismissal?: { failure?: { last_error?: string } } | Record<string, unknown> | null;
@@ -179,6 +179,33 @@ interface LaunchOptions {
   }[];
   default?: { profile_id?: string; target_id?: string } | null;
 }
+
+/** A structured question (an ACP elicitation), as `/sessions/{id}/row` lists it. */
+interface ElicitationField {
+  id: string;
+  title: string;
+  description?: string;
+  required: boolean;
+  /** A text field answering beside or instead of the select it names. */
+  custom_answer_for?: string;
+  /** Absent: Alternative; ALONGSIDE: Alongside; else Detail, for that one option. */
+  custom_answer_option?: string;
+  kind: "text" | "single_select" | "multi_select" | "boolean" | "integer" | "number";
+  options?: { value: string; title: string; description?: string }[];
+  minimum?: number;
+  maximum?: number;
+}
+
+interface ElicitationRequest {
+  id: string;
+  message: string;
+  title?: string;
+  description?: string;
+  fields: ElicitationField[];
+}
+
+/** `custom_answer_option` for a companion that rides beside a pick (web/src/api/types.ts). */
+const ALONGSIDE_OPTION = "\u001falongside";
 
 interface Transcript {
   latest_seq: number;
@@ -546,6 +573,7 @@ export default function (pi: ExtensionAPI) {
   function noticeText(r: Row): string | undefined {
     const card = r.notification_card;
     if (!card) return undefined;
+    if (card.form?.message) return gist(card.form.message);
     const newest = card.entries?.[card.entries.length - 1];
     const selector: Record<string, string | number> | undefined =
       card.form?.raised_at_ms != null
@@ -679,7 +707,7 @@ export default function (pi: ExtensionAPI) {
     const target = dismissalTarget(r);
     if (!target) {
       return r.notification_card?.form
-        ? `${r.title}: an open form or permission request cannot be dismissed; answer it in mj or the web viewer`
+        ? `${r.title}: an open question form cannot be dismissed; /mj answer answers it (or declines it)`
         : `${r.title} has no notification to dismiss`;
     }
     try {
@@ -728,7 +756,7 @@ export default function (pi: ExtensionAPI) {
       if (row?.attention === "needs_input") {
         // The reply it asks in is in the chat just above; a form is not.
         const line = row.notification_card?.form
-          ? `? ${attentionText(row) ?? "the agent has a form for you"} (a form: answer it in mj or the web viewer)`
+          ? `? ${attentionText(row) ?? "the agent has a question for you"} (/mj answer to answer it)`
           : "? the agent's reply above asks you something: type your answer, or /mj dismiss to clear this";
         out.push(...wrapIndented(line, width, "").map((part) => theme.fg("warning", part)));
       }
@@ -1965,7 +1993,7 @@ export default function (pi: ExtensionAPI) {
         invalidate() {},
         render(width: number): string[] {
           return [
-            theme.fg("accent", title),
+            ...title.split("\n").map((line) => theme.fg("accent", line)),
             ...items.map(
               (item, i) =>
                 (i === at ? theme.fg("accent", "› ") : "  ") + (checked[i] ? theme.fg("accent", "[x] ") : "[ ] ") + item,
@@ -1984,6 +2012,146 @@ export default function (pi: ExtensionAPI) {
         },
       };
     });
+  }
+
+  // ---- structured questions ----------------------------------------------------
+
+  /**
+   * Answer a session's open question form (an elicitation: the agent's
+   * AskUserQuestion, a permission request) with pi's dialogs, field by field,
+   * and send it as the web viewer's form does (`respond-elicitation`). Esc
+   * leaves it open. A question asked in a reply's text has no form: the
+   * answer to it is a prompt.
+   */
+  async function answer(ctx: ExtensionContext, ref: string): Promise<void> {
+    const row = await chosen(ctx, ref, "Answer which session's question?");
+    if (!row) return;
+    const holder = row.notification_card?.holder ?? row.id;
+    let requests: ElicitationRequest[];
+    try {
+      const got = await daemon.request<{ row: { pending_elicitations?: ElicitationRequest[] } }>("GET", `/sessions/${holder}/row`);
+      requests = got.row.pending_elicitations ?? [];
+    } catch (e) {
+      return ctx.ui.notify(`mj: could not read ${row.title}'s question: ${(e as Error).message}`, "error");
+    }
+    if (!requests.length) {
+      return ctx.ui.notify(
+        row.attention === "needs_input"
+          ? `mj: ${row.title} asks in its last reply, not in a form: attach and type your answer (/mj dismiss clears it)`
+          : `mj: ${row.title} has no open question`,
+        "info",
+      );
+    }
+    for (const request of requests) {
+      const filled = await fillForm(ctx, row.title, request);
+      if (filled === undefined) return ctx.ui.notify("mj: not answered; /mj answer comes back to it", "info");
+      const response = filled === "decline" ? { action: "decline" } : { action: "accept", content: filled };
+      try {
+        await daemon.request("POST", "/actions", {
+          action: "respond-elicitation",
+          session_id: holder,
+          elicitation_id: request.id,
+          response,
+        });
+      } catch (e) {
+        return ctx.ui.notify(`mj: the answer was not taken: ${(e as Error).message}`, "error");
+      }
+      ctx.ui.notify(`mj: ${filled === "decline" ? "declined" : "answered"} ${row.title}'s question`, "info");
+    }
+  }
+
+  /**
+   * One dialog per question. A select's companion text field (the first text
+   * field naming it, as mj-core decides) is offered as "Type your own
+   * answer…", or after picking the option it details. Only answered fields
+   * are sent, as the web viewer does. Undefined: Esc, leave it open.
+   */
+  async function fillForm(
+    ctx: ExtensionContext,
+    title: string,
+    request: ElicitationRequest,
+  ): Promise<Record<string, string | number | boolean | string[]> | "decline" | undefined> {
+    const content: Record<string, string | number | boolean | string[]> = {};
+    const fields = request.fields ?? [];
+    const companions = new Map<string, ElicitationField>();
+    for (const f of fields) {
+      if (f.kind === "text" && f.custom_answer_for && !companions.has(f.custom_answer_for) && fields.some((p) => p.id === f.custom_answer_for)) {
+        companions.set(f.custom_answer_for, f);
+      }
+    }
+    const companionIds = new Set([...companions.values()].map((f) => f.id));
+    const head = [`${title} asks:`, request.title, request.message, request.description].filter(Boolean).join("\n");
+    const OWN = "Type your own answer…";
+    const SKIP = "(leave it unanswered)";
+    const DECLINE = "Decline to answer";
+    const text = async (f: ElicitationField, optional: boolean): Promise<string | undefined> => {
+      const got = await ctx.ui.input(`${f.title}${f.description ? `: ${f.description}` : ""}${optional ? " (Enter to skip)" : ""}`, "");
+      return got?.trim();
+    };
+    for (const f of fields) {
+      if (companionIds.has(f.id)) continue;
+      const question = `${head}\n\n${f.title}${f.description ? `: ${f.description}` : ""}${f.required ? "" : " (optional)"}`;
+      const companion = companions.get(f.id);
+      const detail = companion?.custom_answer_option != null && companion.custom_answer_option !== ALONGSIDE_OPTION;
+      const opts = f.options ?? [];
+      const labels = opts.map((o) => (o.description ? `${o.title}: ${o.description}` : o.title));
+      if (f.kind === "single_select" || f.kind === "boolean") {
+        const choices = f.kind === "boolean" ? ["Yes", "No"] : labels;
+        const extra = [...(companion && !detail ? [OWN] : []), ...(f.required ? [] : [SKIP]), DECLINE];
+        const picked = await ctx.ui.select(question, [...choices, ...extra]);
+        if (picked === undefined) return undefined;
+        if (picked === DECLINE) return "decline";
+        if (picked === SKIP) continue;
+        if (picked === OWN) {
+          const own = await text(companion!, false);
+          if (own === undefined) return undefined;
+          if (own) content[companion!.id] = own;
+          continue;
+        }
+        if (f.kind === "boolean") {
+          content[f.id] = picked === "Yes";
+          continue;
+        }
+        const option = opts[labels.indexOf(picked)];
+        content[f.id] = option.value;
+        if (companion && detail && companion.custom_answer_option === option.value) {
+          const more = await text(companion, true);
+          if (more === undefined) return undefined;
+          if (more) content[companion.id] = more;
+        }
+      } else if (f.kind === "multi_select") {
+        const checked = await checklist(ctx, question, labels);
+        if (checked === undefined) return undefined;
+        const values = opts.filter((_, i) => checked[i]).map((o) => o.value);
+        if (values.length) content[f.id] = values;
+        if (companion && !detail) {
+          const own = await text(companion, true);
+          if (own === undefined) return undefined;
+          if (own) content[companion.id] = own;
+        }
+      } else if (f.kind === "integer" || f.kind === "number") {
+        for (;;) {
+          const raw = await ctx.ui.input(question, f.required ? "" : "Enter to skip");
+          if (raw === undefined) return undefined;
+          if (!raw.trim() && !f.required) break;
+          const n = Number(raw.trim());
+          const bad =
+            !Number.isFinite(n) || (f.kind === "integer" && !Number.isInteger(n)) ||
+            (f.minimum !== undefined && n < f.minimum) || (f.maximum !== undefined && n > f.maximum);
+          if (!bad) {
+            content[f.id] = n;
+            break;
+          }
+          ctx.ui.notify(`mj: ${f.title} takes ${f.kind === "integer" ? "a whole number" : "a number"}` +
+            `${f.minimum !== undefined ? ` from ${f.minimum}` : ""}${f.maximum !== undefined ? ` to ${f.maximum}` : ""}`, "warning");
+        }
+      } else {
+        const got = await ctx.ui.input(question, f.required ? "" : "Enter to skip");
+        if (got === undefined) return undefined;
+        if (got.trim()) content[f.id] = got.trim();
+      }
+    }
+    return content;
   }
 
   function recipeText(chosen: (typeof TOOLSETS)[number][]): string {
@@ -2117,8 +2285,8 @@ export default function (pi: ExtensionAPI) {
     await act(ctx, { action: "prompt", session_id: attached.id, command_id: randomUUID(), text });
   }
 
-  const SUBCOMMANDS = ["map", "ls", "dismiss", "new", "attach", "detach", "say", "stop", "resume", "suspend", "restart", "move", "cancel", "destroy"];
-  const TAKES_REF = ["dismiss", "attach", "resume", "suspend", "restart", "move", "cancel", "destroy"];
+  const SUBCOMMANDS = ["map", "ls", "answer", "dismiss", "new", "attach", "detach", "say", "stop", "resume", "suspend", "restart", "move", "cancel", "destroy"];
+  const TAKES_REF = ["answer", "dismiss", "attach", "resume", "suspend", "restart", "move", "cancel", "destroy"];
 
   async function resumeSession(ctx: ExtensionContext, arg: string): Promise<void> {
     const { flags, ref } = takeFlags(arg, ["target", "profile"]);
@@ -2177,7 +2345,7 @@ export default function (pi: ExtensionAPI) {
   type MapAction =
     | { kind: "close" }
     | { kind: "root" }
-    | { kind: "attach" | "suspend" | "resume" | "restart" | "move" | "destroy" | "cancel"; id: string }
+    | { kind: "attach" | "suspend" | "resume" | "restart" | "move" | "destroy" | "cancel" | "answer"; id: string }
     | { kind: "new"; workspace?: string; sessionId?: string };
 
   /** The map's preview of the selected session: its last lines, fetched when it changes. */
@@ -2243,6 +2411,9 @@ export default function (pi: ExtensionAPI) {
           break;
         case "cancel":
           await cancel(ctx, action.id);
+          break;
+        case "answer":
+          await answer(ctx, action.id);
           break;
       }
     }
@@ -2350,7 +2521,7 @@ export default function (pi: ExtensionAPI) {
             if (label) {
               const how = r.attention === "needs_input"
                 ? r.notification_card?.form
-                  ? " (a form: answer it in mj or the web viewer)"
+                  ? " (? answers it)"
                   : " (Enter, then type your answer; z dismisses)"
                 : " (z dismisses)";
               const lines = wrapIndented(`${label[1]}: ${said ?? ""}`.trim() + how, inner, "").slice(0, 4);
@@ -2379,7 +2550,7 @@ export default function (pi: ExtensionAPI) {
           body.push(message ? theme.fg("warning", message) : "");
           body.push(
             theme.fg("dim", "n new session · x stop turn · s suspend · r resume · R restart · m move · c cancel · d destroy"),
-            theme.fg("dim", "↑↓ move · enter attach · o next needing you · z dismiss notification · esc or F1 close"),
+            theme.fg("dim", "↑↓ move · enter attach · o next needing you · ? answer question · z dismiss · esc or F1 close"),
           );
 
           const frame = (left: string, fill: string, right: string) =>
@@ -2457,6 +2628,7 @@ export default function (pi: ExtensionAPI) {
           else if (data === "m") return needRow("move");
           else if (data === "c") return needRow("cancel");
           else if (data === "d") return needRow("destroy");
+          else if (data === "?") return needRow("answer");
           else return;
           tui.requestRender();
         },
@@ -2534,6 +2706,8 @@ export default function (pi: ExtensionAPI) {
           return move(ctx, arg);
         case "cancel":
           return cancel(ctx, arg);
+        case "answer":
+          return answer(ctx, arg);
         case "dismiss": {
           const row = await chosen(ctx, arg, "Dismiss which session's notification?");
           if (row) ctx.ui.notify(`mj: ${await dismiss(ctx, row)}`, "info");

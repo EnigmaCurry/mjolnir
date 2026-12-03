@@ -21,8 +21,9 @@ To also have new projects published to a Forgejo on the same machine, follow
 
 | Command | What it does |
 | --- | --- |
-| `/mj` or F1 | Opens the map (F1 again, or Esc, closes it). Its first line is this pi session: Enter there detaches, so typed input goes to pi again: a live tree of workspaces, their sessions and sub-agents, with each session's profile, model, effort (when not the default) and target and the selected session's last lines. Arrows (or `j`/`k`) move; Enter attaches; `n` starts a session, asking which project: the selected session's folder, the selected workspace's own folder (the one it is named after), other folders its sessions use, pi's folder, or another, the most specific first (pi-mj records them in `~/.local/state/pi-mj/folders.json` as it creates sessions), then as `/mj new`; `x` stops a running turn; `s` suspend, `r` resume, `R` restart, `m` move, `c` cancel, `d` destroy (each asks as its command does, then the map reopens); Esc, F1 or `q` closes the map; the attachment stays as it was. |
-| `/mj dismiss [ref]` | Dismisses a session's notification, as the web Inbox does (a failure, a text question, an important reply; an open form or permission request cannot be dismissed). |
+| `/mj` or F1 | Opens the map (F1 again, or Esc, closes it). Its first line is this pi session: Enter there detaches, so typed input goes to pi again: a live tree of workspaces, their sessions and sub-agents, with each session's profile, model, effort (when not the default) and target and the selected session's last lines. Arrows (or `j`/`k`) move; Enter attaches; `n` starts a session, asking which project: the selected session's folder, the selected workspace's own folder (the one it is named after), other folders its sessions use, pi's folder, or another, the most specific first (pi-mj records them in `~/.local/state/pi-mj/folders.json` as it creates sessions), then as `/mj new`; `x` stops a running turn; `?` answers the selected session's question form (as `/mj answer`); `s` suspend, `r` resume, `R` restart, `m` move, `c` cancel, `d` destroy (each asks as its command does, then the map reopens); Esc, F1 or `q` closes the map; the attachment stays as it was. |
+| `/mj answer [ref]` | Answers a session's question form (the agent's structured question, or a permission request; the attached session, or a menu): its question and choices in pi's dialogs, one per question, with "Type your own answer…" where the form takes one, or "Decline to answer". Esc leaves it open. Sent as the web viewer's form sends it (`respond-elicitation`). |
+| `/mj dismiss [ref]` | Dismisses a session's notification, as the web Inbox does (a failure, a question in a reply, an important reply; an open form cannot be dismissed: answer or decline it). |
 | `/mj ls` | Lists sessions by workspace, with their state, as text. |
 | `/mj new [flags] [PROMPT]` | Creates a session on pi's folder with `mj new` and attaches to it. The flags `--target`, `--profile`, `--model`, `--effort`, `--title` and `--workspace` pass through; without `--target` it asks where the session runs (the targets the daemon reports available; the folder's last target first, else Mjolnir's saved default), otherwise it uses the saved defaults, in a workspace it asks for: the folder's own first (named after it, created the first time), any other, or a new one. |
 | `/mj attach [ref]` | Follows a session. `ref` is an id prefix or part of a title; without one, a menu opens. |
@@ -62,7 +63,8 @@ unread), and `z` dismisses the selected session's notification.
 While attached, anything typed that is not a `/command` is a prompt for the
 attached session, not for pi. When Mjolnir reads the agent's last reply as a
 question for you, a line under it says so: type your answer, or `/mj dismiss`
-to clear it. The footer says where input goes and how each
+to clear it. When it asks with a form, the line shows the question, and
+`/mj answer` answers it. The footer says where input goes and how each
 session stands.
 
 `!command` (and `!!command`) also runs in the attached session, not on this
@@ -138,6 +140,8 @@ It uses the daemon's private viewer API, the one the web viewer uses
   `latest_seq`;
 - `GET /api/v1/conversations/{id}?after_seq=N&presentation_key=K`: the
   entries changed since `N`, or all of them with `reset: true`;
+- `GET /api/v1/sessions/{id}/row` (`pending_elicitations`) and `POST
+  /api/v1/actions` with `respond-elicitation`, for question forms;
 - `POST /api/v1/actions` with `prompt` (with a fresh `command_id`),
   `interrupt-turn`, or `run-shell` and `cancel-shell` (the shell's output
   arrives as its conversation entry, which carries its `command_id`);
@@ -158,7 +162,7 @@ check `web/src/api/types.ts` for changes to the shapes in `mj.ts`.
 
 ## Not done
 
-- Answering an agent's structured questions, from `/mj` or from the model:
-  `/mj` shows the question and sends you to `mj` or the web viewer.
+- Answering structured questions from pi's model (`/mj answer` is yours; the
+  model can use `mj elicitations` and `mj respond`).
 - Changing a running session's model from `/mj` (`/mj move --profile` changes its profile).
 - Peeking at a session that is not running (`mj transcript` reads it).
