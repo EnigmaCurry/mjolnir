@@ -22,6 +22,7 @@ To also have new projects published to a Forgejo on the same machine, follow
 | Command | What it does |
 | --- | --- |
 | `/mj` or F1 | Opens the map (F1 again, or Esc, closes it). Its first line is this pi session: Enter there detaches, so typed input goes to pi again: a live tree of workspaces, their sessions and sub-agents, with each session's profile, model, effort (when not the default) and target and the selected session's last lines. Arrows (or `j`/`k`) move; Enter attaches; `n` starts a session, asking which project: the selected session's folder, the selected workspace's own folder (the one it is named after), other folders its sessions use, pi's folder, or another, the most specific first (pi-mj records them in `~/.local/state/pi-mj/folders.json` as it creates sessions), then as `/mj new`; `x` stops a running turn; `s` suspend, `r` resume, `R` restart, `m` move, `c` cancel, `d` destroy (each asks as its command does, then the map reopens); Esc, F1 or `q` closes the map; the attachment stays as it was. |
+| `/mj dismiss [ref]` | Dismisses a session's notification, as the web Inbox does (a failure, a text question, an important reply; an open form or permission request cannot be dismissed). |
 | `/mj ls` | Lists sessions by workspace, with their state, as text. |
 | `/mj new [flags] [PROMPT]` | Creates a session on pi's folder with `mj new` and attaches to it. The flags `--target`, `--profile`, `--model`, `--effort`, `--title` and `--workspace` pass through; without `--target` it asks where the session runs (the targets the daemon reports available; the folder's last target first, else Mjolnir's saved default), otherwise it uses the saved defaults, in a workspace it asks for: the folder's own first (named after it, created the first time), any other, or a new one. |
 | `/mj attach [ref]` | Follows a session. `ref` is an id prefix or part of a title; without one, a menu opens. |
@@ -44,6 +45,17 @@ Suspend consents to discarding exactly the items its preview showed (as the
 web viewer does): a file that appears after the preview makes the daemon
 refuse, and `/mj suspend` again shows it. Move goes through `mj move`, whose
 `--discard-untracked` covers whatever is untracked when it runs.
+
+Mjolnir's notifications reach pi too. When a session you are not attached to
+starts needing you, fails, becomes unreachable, or finishes with an important
+reply, pi shows a notification with its question or reason, after Mjolnir's
+`[notify] delay_seconds` (2 by default) if the state lasts that long; states
+already there when pi connects do not alert, nor do sub-agents (their parent
+handles them). The footer counts each kind. In the map, rows are marked
+(`✖` failed, `⚠` unreachable, `!` needs you, `★` important, `•` unread), the
+preview starts with the notification, `o` jumps to the next session needing
+attention in Mjolnir's order (failed, unreachable, needs you, important,
+unread), and `z` dismisses the selected session's notification.
 
 While attached, anything typed that is not a `/command` or `!shell` line is a
 prompt for the attached session, not for pi. The footer says where input goes

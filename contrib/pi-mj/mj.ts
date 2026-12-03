@@ -70,7 +70,17 @@ interface Row {
   state: string;
   lifecycle?: string;
   chat_phase?: "idle" | "running" | "closing" | "closed";
+  /** failed, unreachable, needs_input, important, unread, working, idle, ... */
   attention?: string;
+  /** What the Inbox shows for the session: its question or important reply. */
+  notification_card?: {
+    badge: string;
+    entries?: { message: string | { found: string } }[];
+    dismissal: unknown;
+    form?: unknown;
+  } | null;
+  /** What dismissing a failure sends back (when there is no card). */
+  notification_dismissal?: { failure?: { last_error?: string } } | Record<string, unknown> | null;
   transitioning?: boolean;
   question_message?: string;
   queued_prompt_count?: number;
@@ -497,14 +507,148 @@ export default function (pi: ExtensionAPI) {
     mapRedraw?.();
   }
 
+  // ---- attention (Mjolnir's notifications) --------------------------------------
+
+  /** Attention that calls for the person, in Mjolnir's attention-walk order. */
+  const ATTENTION_ORDER = ["failed", "unreachable", "needs_input", "important", "unread"];
+
+  function attentionMark(r: Row, theme: ExtensionContext["ui"]["theme"]): string {
+    switch (r.attention) {
+      case "failed":
+        return theme.fg("error", "✖ ");
+      case "unreachable":
+        return theme.fg("error", "⚠ ");
+      case "needs_input":
+        return theme.fg("warning", "! ");
+      case "important":
+        return theme.fg("accent", "★ ");
+      case "unread":
+        return theme.fg("accent", "• ");
+      default:
+        return "  ";
+    }
+  }
+
+  /** The words of a session's notification: its card's message, or its failure. */
+  function attentionText(r: Row): string | undefined {
+    const entries = r.notification_card?.entries ?? [];
+    for (const entry of [...entries].reverse()) {
+      const text = typeof entry.message === "object" ? entry.message.found : undefined;
+      if (text) return text;
+    }
+    if (r.question_message) return r.question_message;
+    const failure = (r.notification_dismissal as { failure?: { last_error?: string } } | null)?.failure;
+    if (failure?.last_error) {
+      return failure.last_error
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line && !line.startsWith("; full diagnostic"))
+        .slice(0, 2)
+        .join(" ")
+        .replace(/Cloning into '[^']*'\.\.\.\s*/g, "");
+    }
+    return undefined;
+  }
+
+  /** What dismissing this session's notification sends, as the Inbox does. */
+  function dismissalTarget(r: Row): unknown {
+    if (r.notification_card) return r.notification_card.dismissal;
+    if (r.attention !== "failed" && r.attention !== "unreachable") return null;
+    return r.notification_dismissal ?? null;
+  }
+
+  /** Mjolnir's `[notify] delay_seconds`: how long a state must last before an alert. */
+  function alertDelayMs(): number {
+    try {
+      const config = readFileSync(join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "mjolnir", "config.toml"), "utf8");
+      const section = /^\[notify\]\s*$([\s\S]*?)(?=^\[|(?![\s\S]))/m.exec(config)?.[1] ?? "";
+      const seconds = Number(/^\s*delay_seconds\s*=\s*(\d+)/m.exec(section)?.[1]);
+      if (Number.isFinite(seconds)) return seconds * 1000;
+    } catch {
+      // no config: Mjolnir's default
+    }
+    return 2000; // Mjolnir's documented default
+  }
+
+  /** The alert each session was last seen with, and alerts waiting out the delay. */
+  const alertSeen = new Map<string, string | null>();
+  const alertTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  function alertKey(r: Row): string | null {
+    if (!["failed", "unreachable", "needs_input", "important"].includes(r.attention ?? "")) return null;
+    return `${r.attention}:${JSON.stringify(dismissalTarget(r))}:${r.notification_card?.entries?.length ?? 0}`;
+  }
+
+  /**
+   * Alert in pi when a top-level session starts needing the person (a
+   * question, a failure, an unreachable worker, an important reply), unless
+   * it is the attached session. States seen in the first snapshot are not
+   * news. Sub-agents' questions go to their parent, so they do not alert.
+   */
+  function checkAlert(r: Row, initial: boolean): void {
+    const key = r.subagent_parent_id ? null : alertKey(r);
+    const before = alertSeen.get(r.id);
+    alertSeen.set(r.id, key);
+    if (initial || key === null || key === before) return;
+    clearTimeout(alertTimers.get(r.id));
+    alertTimers.set(
+      r.id,
+      setTimeout(() => {
+        alertTimers.delete(r.id);
+        const now = sessions.get(r.id);
+        if (!now || alertKey(now) !== key || attached?.id === r.id || !ui?.hasUI) return;
+        const what =
+          now.attention === "needs_input"
+            ? "needs you"
+            : now.attention === "important"
+              ? "has an important reply"
+              : now.attention === "failed"
+                ? "failed"
+                : "is unreachable";
+        const text = attentionText(now);
+        ui.ui.notify(
+          `mj: ${now.title} ${what}${text ? `: ${truncateToWidth(text, 160)}` : ""} (F1)`,
+          now.attention === "failed" || now.attention === "unreachable" ? "error" : "warning",
+        );
+        refresh();
+      }, alertDelayMs()),
+    );
+  }
+
+  /** Send the Inbox's dismiss for a session's notification. */
+  async function dismiss(ctx: ExtensionContext, r: Row): Promise<string> {
+    const target = dismissalTarget(r);
+    if (!target) {
+      return r.notification_card?.form
+        ? `${r.title}: an open form or permission request cannot be dismissed; answer it in mj or the web viewer`
+        : `${r.title} has no notification to dismiss`;
+    }
+    try {
+      await daemon.request("POST", "/actions", { action: "dismiss-notification", session_id: r.id, target });
+      return `dismissed ${r.title}'s notification`;
+    } catch (e) {
+      return `could not dismiss: ${(e as Error).message}`;
+    }
+  }
+
   function refresh(): void {
     if (!ui?.hasUI) return;
-    const needYou = [...sessions.values()].filter((r) => r.attention === "needs_input" && r.id !== attached?.id).length;
+    const others = [...sessions.values()].filter((r) => r.id !== attached?.id && !r.subagent_parent_id);
+    const count = (attention: string) => others.filter((r) => r.attention === attention).length;
     let status: string;
     if (link !== "live") status = `mj: ${link}`;
     else if (attached) status = `mj → ${attached.title} [${phase(sessions.get(attached.id))}]`;
     else status = `mj: ${sessions.size} sessions`;
-    if (needYou) status += ` · ${needYou} need you`;
+    for (const [attention, label] of [
+      ["needs_input", "need you"],
+      ["failed", "failed"],
+      ["unreachable", "unreachable"],
+      ["important", "important"],
+      ["unread", "unread"],
+    ] as const) {
+      const n = count(attention);
+      if (n) status += ` · ${n} ${label}`;
+    }
     ui.ui.setStatus("mj", status);
     footer();
 
@@ -615,7 +759,11 @@ export default function (pi: ExtensionAPI) {
     }
     if (frame.kind === "snapshot") {
       sessions.clear();
-      for (const row of frame.snapshot.sessions) sessions.set(row.id, row);
+      // States already there when the console connects are not news.
+      for (const row of frame.snapshot.sessions) {
+        sessions.set(row.id, row);
+        checkAlert(row, !alertSeen.has(row.id));
+      }
       workspaces.clear();
       for (const w of frame.snapshot.workspaces ?? []) workspaces.set(w.id, w.name);
     } else {
@@ -627,6 +775,7 @@ export default function (pi: ExtensionAPI) {
         if (row) {
           sessions.set(id, row);
           watch(row);
+          checkAlert(row, false);
         } else {
           sessions.delete(id);
           const title = destroying.get(id);
@@ -1750,8 +1899,8 @@ export default function (pi: ExtensionAPI) {
     await act(ctx, { action: "prompt", session_id: attached.id, command_id: randomUUID(), text });
   }
 
-  const SUBCOMMANDS = ["map", "ls", "new", "attach", "detach", "say", "stop", "resume", "suspend", "restart", "move", "cancel", "destroy"];
-  const TAKES_REF = ["attach", "resume", "suspend", "restart", "move", "cancel", "destroy"];
+  const SUBCOMMANDS = ["map", "ls", "dismiss", "new", "attach", "detach", "say", "stop", "resume", "suspend", "restart", "move", "cancel", "destroy"];
+  const TAKES_REF = ["dismiss", "attach", "resume", "suspend", "restart", "move", "cancel", "destroy"];
 
   async function resumeSession(ctx: ExtensionContext, arg: string): Promise<void> {
     const { flags, ref } = takeFlags(arg, ["target", "profile"]);
@@ -1955,6 +2104,7 @@ export default function (pi: ExtensionAPI) {
               const here = attached?.id === r.id ? theme.fg("accent", " ●") : "";
               text =
                 theme.fg("dim", l.guide ?? "") +
+                attentionMark(r, theme) +
                 theme.fg("dim", `${short(r.id)} `) +
                 paint(r, `${phase(r).padEnd(10)} ${r.title}`) +
                 here +
@@ -1968,7 +2118,21 @@ export default function (pi: ExtensionAPI) {
           if (current?.row) {
             const r = current.row;
             void preview(r.id);
-            if (r.attention === "needs_input") detail.push(theme.fg("warning", `? ${r.question_message ?? "waiting for you"}`));
+            // Its notification first, as the Inbox shows it.
+            const said = attentionText(r);
+            const labels: Record<string, [string, string]> = {
+              failed: ["error", "failed"],
+              unreachable: ["error", "unreachable"],
+              needs_input: ["warning", "needs you"],
+              important: ["accent", "important"],
+            };
+            const label = labels[r.attention ?? ""];
+            if (label) {
+              for (const line of wrapIndented(`${label[1]}: ${said ?? ""}`.trim(), inner, "")) {
+                detail.push(theme.fg(label[0] as never, line));
+              }
+              detail.push("");
+            }
             // Rendered the way the chat shows them (Markdown, wrapped).
             const shownPreview = previews.get(r.id);
             if (shownPreview?.note) detail.push(theme.fg("dim", shownPreview.note));
@@ -1991,7 +2155,7 @@ export default function (pi: ExtensionAPI) {
           body.push(message ? theme.fg("warning", message) : "");
           body.push(
             theme.fg("dim", "n new session · x stop turn · s suspend · r resume · R restart · m move · c cancel · d destroy"),
-            theme.fg("dim", "↑↓ move · enter attach · esc or F1 close"),
+            theme.fg("dim", "↑↓ move · enter attach · o next needing you · z dismiss notification · esc or F1 close"),
           );
 
           const frame = (left: string, fill: string, right: string) =>
@@ -2032,6 +2196,29 @@ export default function (pi: ExtensionAPI) {
             return needRow("attach");
           }
           else if (data === "n") return finish({ kind: "new", workspace: lines[selected]?.workspace, sessionId: lines[selected]?.row?.id });
+          else if (data === "o") {
+            // The next session needing attention, in Mjolnir's order
+            // (failed, unreachable, needs you, important, unread), after
+            // the current one within the same kind.
+            const ranked = lines
+              .map((l, i) => ({ i, rank: l.row ? ATTENTION_ORDER.indexOf(l.row.attention ?? "") : -1 }))
+              .filter((x) => x.rank >= 0)
+              .sort((a, b) => a.rank - b.rank || a.i - b.i);
+            if (!ranked.length) message = "nothing needs you";
+            else {
+              const at = ranked.findIndex((x) => x.i === selected);
+              selected = ranked[(at + 1) % ranked.length].i;
+            }
+          } else if (data === "z") {
+            if (!row) message = "select a session first";
+            else {
+              message = "dismissing…";
+              void dismiss(ctx, row).then((result) => {
+                message = result;
+                tui.requestRender();
+              });
+            }
+          }
           else if (data === "x") {
             if (row && row.chat_phase === "running") {
               void daemon
@@ -2123,6 +2310,11 @@ export default function (pi: ExtensionAPI) {
           return move(ctx, arg);
         case "cancel":
           return cancel(ctx, arg);
+        case "dismiss": {
+          const row = await chosen(ctx, arg, "Dismiss which session's notification?");
+          if (row) ctx.ui.notify(`mj: ${await dismiss(ctx, row)}`, "info");
+          return;
+        }
         default:
           return ctx.ui.notify(`unknown: /mj ${sub} (${SUBCOMMANDS.join(", ")})`, "warning");
       }
