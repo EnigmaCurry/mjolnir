@@ -2883,6 +2883,46 @@ export default function (pi: ExtensionAPI) {
     return { operations: { exec: (command, _cwd, { onData, signal }) => runInSession(a, command, onData, signal) } };
   });
 
+  // pi's /new and /compact are built in, so no command of ours can take
+  // them; while attached they go to the session instead of pi, as Mjolnir's
+  // context commands (/clear starts its context afresh, /compact summarizes
+  // it). /mj detach first to start or compact pi's own session.
+  pi.on("session_before_switch", async (event, ctx) => {
+    const a = attached;
+    if (event.reason !== "new" || !a) return undefined;
+    ui = ctx;
+    note([`/new went to ${a.title} as /clear: its agent starts with a fresh context (/mj detach first for a new pi session)`]);
+    await say(ctx, "/clear");
+    return { cancel: true };
+  });
+
+  // /clear and /reset mean what /new means: the attached session's context
+  // afresh, or else a new pi session.
+  for (const name of ["clear", "reset"]) {
+    pi.registerCommand(name, {
+      description: "Same as /new: a fresh context for the attached Mjolnir session, or else a new pi session",
+      handler: async (_arg, ctx) => {
+        ui = ctx;
+        const a = attached;
+        if (!a) {
+          await ctx.newSession();
+          return;
+        }
+        note([`/${name} went to ${a.title} as /clear: its agent starts with a fresh context (/mj detach first for a new pi session)`]);
+        await say(ctx, "/clear");
+      },
+    });
+  }
+
+  pi.on("session_before_compact", async (event, ctx) => {
+    const a = attached;
+    if (event.reason !== "manual" || !a) return undefined;
+    ui = ctx;
+    note([`/compact went to ${a.title}: its agent compacts its context (/mj detach first to compact pi's)`]);
+    await say(ctx, `/compact ${event.customInstructions ?? ""}`.trim());
+    return { cancel: true };
+  });
+
   // While attached, plain typed input is a prompt for the attached session.
   // Commands (/...) still go to pi; shell lines (!...) go to pi's shell, which
   // runs them in the session (above).

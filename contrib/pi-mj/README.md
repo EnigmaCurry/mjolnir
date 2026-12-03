@@ -69,6 +69,12 @@ Escape leaves the form open, its questions listed under the session, and
 `/mj answer` comes back to it. The footer says where input goes and how each
 session stands.
 
+`/new`, `/clear` and `/reset` mean the same, and while attached they go to
+the session: its agent starts with a fresh context (Mjolnir's `/clear`); pi's
+own session stays. Detached, all three start a new pi session. pi's
+`/compact` likewise compacts the session's context while attached. `/mj
+detach` first to start or compact pi's own session.
+
 `!command` (and `!!command`) also runs in the attached session, not on this
 machine: in its checkout, inside its container for a container target, as the
 web viewer's `!` does (the `run-shell` action). The output streams into pi's
