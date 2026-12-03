@@ -1317,6 +1317,7 @@ export default function (pi: ExtensionAPI) {
   async function readyForTarget(
     ctx: ExtensionContext,
     targetId: string,
+    cwd: string,
   ): Promise<"ok" | "cancel" | { local: string }> {
     let options: LaunchOptions;
     try {
@@ -1326,7 +1327,6 @@ export default function (pi: ExtensionAPI) {
     }
     const target = options.targets.find((t) => t.id === targetId);
     if (!target || target.requires_project_directory) return "ok";
-    const cwd = ctx.cwd;
     const isRepo = await succeeds(git(cwd, ["rev-parse", "--is-inside-work-tree"]));
     const hasCommit = isRepo && (await succeeds(git(cwd, ["rev-parse", "--verify", "HEAD"])));
     const origin = isRepo ? await git(cwd, ["remote", "get-url", "origin"]).catch(() => "") : "";
@@ -1505,20 +1505,70 @@ export default function (pi: ExtensionAPI) {
     });
   }
 
-  async function create(ctx: ExtensionContext, arg: string): Promise<void> {
+  /** Where pi-mj remembers which folder each workspace it created is for. */
+  const foldersFile = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "pi-mj", "folders.json");
+
+  function knownFolders(): Record<string, string> {
+    try {
+      return JSON.parse(readFileSync(foldersFile, "utf8")) as Record<string, string>;
+    } catch {
+      return {};
+    }
+  }
+
+  function rememberFolder(workspace: string, folder: string): void {
+    try {
+      mkdirSync(dirname(foldersFile), { recursive: true });
+      writeFileSync(foldersFile, JSON.stringify({ ...knownFolders(), [workspace]: folder }, null, 2) + "\n");
+    } catch {
+      // Only a convenience for the map's next new session.
+    }
+  }
+
+  /** "~/x" for a path under the home folder. */
+  const tidy = (path: string) => (path.startsWith(homedir() + "/") ? `~${path.slice(homedir().length)}` : path);
+
+  /**
+   * Which project a new session from the map is for: the selected
+   * workspace's folder when pi-mj knows it, else pi's folder, or another.
+   */
+  async function chooseFolder(ctx: ExtensionContext, workspace: string | undefined): Promise<string | undefined> {
+    const folders = knownFolders();
+    const selected = workspace ? folders[workspace] : undefined;
+    const choices: { label: string; folder?: string }[] = [];
+    if (selected && existsSync(selected)) {
+      choices.push({ label: `${workspace}   ${tidy(selected)}   (selected in the map)`, folder: selected });
+    }
+    if (ctx.cwd !== selected) choices.push({ label: `${basename(ctx.cwd)}   ${tidy(ctx.cwd)}   (pi's folder)`, folder: ctx.cwd });
+    choices.push({ label: "Another folder…" });
+    const answer = await ctx.ui.select("New session for which project?", choices.map((c) => c.label));
+    const choice = choices.find((c) => c.label === answer);
+    if (!choice) return undefined;
+    if (choice.folder) return choice.folder;
+    const typed = (await ctx.ui.input("Folder for the new session", tidy(ctx.cwd)))?.trim();
+    if (!typed) return undefined;
+    const folder = typed.startsWith("~") ? join(homedir(), typed.slice(1)) : typed.startsWith("/") ? typed : join(ctx.cwd, typed);
+    if (!existsSync(folder)) {
+      ctx.ui.notify(`mj: ${folder} does not exist`, "error");
+      return undefined;
+    }
+    return folder;
+  }
+
+  async function create(ctx: ExtensionContext, arg: string, folder = ctx.cwd): Promise<void> {
     const { flags, prompt, workspace } = parseNew(arg);
     if (!flags.includes("--target")) {
       const target = await chooseTarget(ctx);
       if (!target) return;
       flags.push("--target", target);
     }
-    const ready = await readyForTarget(ctx, flags[flags.indexOf("--target") + 1]);
+    const ready = await readyForTarget(ctx, flags[flags.indexOf("--target") + 1], folder);
     if (ready === "cancel") return;
     if (typeof ready === "object") flags[flags.indexOf("--target") + 1] = ready.local;
     if (!workspace) {
       // One workspace per project folder, named after it: created the first
       // time, reused after (`mj workspaces create` selects an existing one).
-      const name = ctx.cwd.split("/").filter(Boolean).pop() ?? "home";
+      const name = folder.split("/").filter(Boolean).pop() ?? "home";
       try {
         await runMj(["workspaces", "create", name]);
       } catch (e) {
@@ -1529,10 +1579,11 @@ export default function (pi: ExtensionAPI) {
     ctx.ui.notify("mj: creating a session…", "info");
     let made: { id: string; notice?: string };
     try {
-      made = await runNew(ctx.cwd, flags, prompt);
+      made = await runNew(folder, flags, prompt);
     } catch (e) {
       return note(["mj new failed:", ...(e as Error).message.split("\n")]);
     }
+    rememberFolder(flags[flags.indexOf("--workspace") + 1], folder);
     if (made.notice) note([made.notice]);
     await follow(ctx, made.id, false);
   }
@@ -1617,7 +1668,7 @@ export default function (pi: ExtensionAPI) {
   type MapAction =
     | { kind: "close"; detach?: boolean }
     | { kind: "attach" | "suspend" | "resume" | "restart" | "move" | "destroy" | "cancel"; id: string }
-    | { kind: "new" };
+    | { kind: "new"; workspace?: string };
 
   /** The map's preview of the selected session: its last lines, fetched when it changes. */
   const previews = new Map<string, { seq: number | undefined; entries: Entry[]; note?: string }>();
@@ -1654,8 +1705,14 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       if (action.kind === "attach") return follow(ctx, action.id, true);
-      // Exactly /mj new: pi's folder, in the workspace named after it.
-      if (action.kind === "new") return create(ctx, "");
+      if (action.kind === "new") {
+        const folder = await chooseFolder(ctx, action.workspace);
+        if (!folder) {
+          selectId = undefined;
+          continue;
+        }
+        return create(ctx, "", folder);
+      }
       selectId = action.id;
       switch (action.kind) {
         case "suspend":
@@ -1774,7 +1831,7 @@ export default function (pi: ExtensionAPI) {
           body.push(...shown);
           body.push(message ? theme.fg("warning", message) : "");
           body.push(
-            theme.fg("dim", `n new session for ${basename(ctx.cwd)} · x stop turn · s suspend · r resume · R restart · m move · c cancel · d destroy`),
+            theme.fg("dim", "n new session · x stop turn · s suspend · r resume · R restart · m move · c cancel · d destroy"),
             theme.fg("dim", "↑↓ move · enter attach · F1 close · esc close and detach"),
           );
 
@@ -1812,7 +1869,7 @@ export default function (pi: ExtensionAPI) {
           else if (keybindings.matches(data, "tui.select.cancel")) return finish({ kind: "close", detach: true });
           else if (data === "q" || matchesKey(data, "f1")) return finish({ kind: "close" });
           else if (keybindings.matches(data, "tui.select.confirm") || data === "a") return needRow("attach");
-          else if (data === "n") return finish({ kind: "new" });
+          else if (data === "n") return finish({ kind: "new", workspace: lines[selected]?.workspace });
           else if (data === "x") {
             if (row && row.chat_phase === "running") {
               void daemon
