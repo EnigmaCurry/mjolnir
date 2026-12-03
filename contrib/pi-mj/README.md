@@ -66,6 +66,17 @@ how to answer or dismiss it), `o` jumps to the next session needing
 attention in Mjolnir's order (failed, unreachable, needs you, important,
 unread), and `z` dismisses the selected session's notification.
 
+**Officers on agent-face's ship.** Where
+[agent-face](https://github.com/EnigmaCurry/agent-face) is installed (its
+`agent-face` on the PATH), each Claude Code session Mjolnir runs comes aboard
+its ship as an officer of its own. pi-mj reads them from `agent-face away`
+every few seconds while the map is open or a session is attached: the map
+shows each session's officer and where they are on the ship after its line
+(`⚑ Lt. Tova Hale · Main Bridge, the conn`), and the agent's lines in the
+attached session, the map's preview and pi's own chat are headed with the
+officer's rank and name instead of `Agent` (in the chat, as they were when
+the line came). Without agent-face, nothing changes.
+
 While attached, anything typed that is not a `/command` is a prompt for the
 attached session, not for pi. When Mjolnir reads the agent's last reply as a
 question for you, a line under it says so: type your answer, or `/mj dismiss`

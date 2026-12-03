@@ -400,6 +400,8 @@ export default function (pi: ExtensionAPI) {
   const versions = new Map<string, number>();
   /** Redraws the open map, when one is open. */
   let mapRedraw: (() => void) | undefined;
+  /** Redraws the attached session's widget, when there is one. */
+  let widgetRedraw: (() => void) | undefined;
 
   // ---- display -------------------------------------------------------------
 
@@ -453,6 +455,66 @@ export default function (pi: ExtensionAPI) {
     return wrapTextWithAnsi(rest, Math.max(10, width - visibleWidth(lead))).map((part) => lead + part);
   }
 
+  // ---- officers on agent-face's ship -----------------------------------------
+
+  /**
+   * A session's officer on agent-face's ship: agent-face (an animated face
+   * with a voice, on a starship's bridge) brings each Claude Code session
+   * Mjolnir runs aboard as an officer of its own. Who they are ("Lt. Tova
+   * Hale") and where they are on the ship ("Main Bridge, the conn"), from
+   * `agent-face away` on this computer; nothing where agent-face is not
+   * installed. Read every few seconds while the map is open or a session
+   * is attached, and the map redrawn when it changes.
+   */
+  interface Officer {
+    title: string;
+    place?: string;
+  }
+  const officers = new Map<string, Officer>();
+  let officersRead = 0;
+  let officersReading = false;
+  let noFace = false;
+  let officersTimer: ReturnType<typeof setInterval> | undefined;
+  function readOfficers(): void {
+    if (noFace || officersReading || Date.now() - officersRead < 3000) return;
+    officersReading = true;
+    // (As nobody's: run from pi, the face would take pi for an agent of its own.)
+    execFile("agent-face", ["away"], { timeout: 3000, env: { ...process.env, AGENT_FACE_AGENT: "none" } }, (error, stdout) => {
+      officersReading = false;
+      officersRead = Date.now();
+      if (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") noFace = true;
+        return;
+      }
+      try {
+        const list = (JSON.parse(stdout).officers ?? []) as { session?: string; from?: string; title?: string; name?: string; place?: { name?: string } }[];
+        const next = new Map<string, Officer>();
+        for (const o of list) {
+          if (o.session && (o.from ?? "mjolnir") === "mjolnir") next.set(o.session, { title: o.title || o.name || "", place: o.place?.name });
+        }
+        const same = next.size === officers.size && [...next].every(([k, v]) => officers.get(k)?.title === v.title && officers.get(k)?.place === v.place);
+        if (same) return;
+        officers.clear();
+        for (const [k, v] of next) officers.set(k, v);
+        mapRedraw?.();
+        widgetRedraw?.();
+      } catch {
+        // (Not JSON: an older agent-face. Nothing to show.)
+      }
+    });
+    if (!officersTimer) {
+      officersTimer = setInterval(() => {
+        if (mapRedraw || attached) readOfficers();
+      }, 4000);
+      officersTimer.unref?.();
+    }
+  }
+  /** Session `id`'s officer on the ship, if it has one aboard. */
+  function officerOf(id: string | undefined): Officer | undefined {
+    readOfficers();
+    return id ? officers.get(id) : undefined;
+  }
+
   /**
    * One conversation entry at `width`: its heading, then an agent's or the
    * user's message as Markdown (formatted and wrapped the way pi shows its
@@ -464,8 +526,11 @@ export default function (pi: ExtensionAPI) {
     width: number,
     title?: string,
     expanded = true,
+    officer?: string,
   ): string[] {
-    const head = theme.fg(toneColor(entry.tone) as never, `${entry.glyph} ${entry.label}`) +
+    // (An agent's line is its officer's, rank and name, when it has one aboard.)
+    const label = officer && entry.role === "agent" ? officer : entry.label;
+    const head = theme.fg(toneColor(entry.tone) as never, `${entry.glyph} ${label}`) +
       (title ? theme.fg("dim", ` · ${title}`) : "");
     let lines = entry.lines;
     if (!expanded) lines = compactMailbox(lines);
@@ -901,14 +966,17 @@ export default function (pi: ExtensionAPI) {
     }
     const a = attached;
     const row = sessions.get(a.id);
-    ui.ui.setWidget("mj", (tui, theme) => ({
+    ui.ui.setWidget("mj", (tui, theme) => {
+      // (Its officer may come aboard, or move, between the session's events.)
+      widgetRedraw = () => tui.requestRender();
+      return {
       invalidate() {},
       render(width: number): string[] {
       const out: string[] = [];
       const pending = [...a.entries.values()]
         .filter((e) => e.id > a.committedThrough && !a.ahead.has(e.id) && !ranHere(e))
         .sort((x, y) => x.id - y.id);
-      for (const entry of pending) out.push(...entryLines(entry, theme, width, undefined, false));
+      for (const entry of pending) out.push(...entryLines(entry, theme, width, undefined, false, officerOf(a.id)?.title));
       // While its dialogs are open they ask the questions: no list of them too.
       if (row?.attention === "needs_input" && !(answering && row.notification_card?.form)) {
         // The reply it asks in is in the chat just above; a form is not.
@@ -929,7 +997,8 @@ export default function (pi: ExtensionAPI) {
       const tail = lines.length > budget ? [theme.fg("dim", `… ${lines.length - budget} lines above`), ...lines.slice(-budget)] : lines;
       return tail;
       },
-    }));
+      };
+    });
   }
 
   // ---- the feed ------------------------------------------------------------
@@ -1229,7 +1298,9 @@ export default function (pi: ExtensionAPI) {
 
   function commit(a: Attached, entries: Entry[]): void {
     if (!live) return;
-    for (const entry of entries.filter((e) => !ranHere(e))) pi.appendEntry("mj-entry", { session: a.id, title: a.title, entry });
+    // (With its officer as they are now: the line is theirs, though they go.)
+    const officer = officerOf(a.id)?.title;
+    for (const entry of entries.filter((e) => !ranHere(e))) pi.appendEntry("mj-entry", { session: a.id, title: a.title, entry, officer });
   }
 
   // ---- commands --------------------------------------------------------------
@@ -2831,6 +2902,13 @@ export default function (pi: ExtensionAPI) {
     guide?: string;
   }
 
+  /** A session's officer and where they are, for its line on the map. */
+  function officerText(id: string, theme: ExtensionContext["ui"]["theme"]): string {
+    const o = officerOf(id);
+    if (!o) return "";
+    return theme.fg("accent", `   ⚑ ${o.title}`) + (o.place ? theme.fg("dim", ` · ${o.place}`) : "");
+  }
+
   /** Workspaces in name order, each with its sessions, sub-agents under their parents. */
   function mapLines(): MapLine[] {
     const lines: MapLine[] = [{ kind: "root", workspace: "", depth: 0 }];
@@ -3035,7 +3113,8 @@ export default function (pi: ExtensionAPI) {
                 theme.fg("dim", " → ") +
                 paint(r, phase(r)) +
                 here +
-                theme.fg("dim", `   ${modelText(r)}`);
+                theme.fg("dim", `   ${modelText(r)}`) +
+                officerText(r.id, theme);
             }
             body.push(cursor + text);
           }
@@ -3074,7 +3153,7 @@ export default function (pi: ExtensionAPI) {
             // Rendered the way the chat shows them (Markdown, wrapped).
             const shownPreview = previews.get(r.id);
             if (shownPreview?.note) detail.push(theme.fg("dim", shownPreview.note));
-            for (const entry of shownPreview?.entries ?? []) detail.push(...entryLines(entry, theme, inner, undefined, false));
+            for (const entry of shownPreview?.entries ?? []) detail.push(...entryLines(entry, theme, inner, undefined, false, officerOf(r.id)?.title));
           } else if (current?.kind === "root") {
             detail.push(
               theme.fg(
@@ -3477,11 +3556,11 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerEntryRenderer("mj-entry", (entry, { expanded }, theme) => {
-    const data = entry.data as { title: string; entry: Entry } | undefined;
+    const data = entry.data as { session?: string; title: string; entry: Entry; officer?: string } | undefined;
     if (!data) return new Text(theme.fg("warning", "[mj] missing entry"), 0, 0);
     return {
       invalidate() {},
-      render: (width: number) => entryLines(data.entry, theme, width, data.title, expanded),
+      render: (width: number) => entryLines(data.entry, theme, width, data.title, expanded, data.officer ?? officerOf(data.session)?.title),
     };
   });
 
