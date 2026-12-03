@@ -485,6 +485,49 @@ fn every_launch_request_registers_only_acp_delivered_mcp_servers() {
     spec.subagent_mcp_socket.as_mut().unwrap().review_tools = false;
 }
 
+#[test]
+fn a_configured_mcp_server_travels_over_acp_with_its_environment() {
+    use mj_core::worker_launch::ReviewMcpServer;
+    let configured = || {
+        ReviewerMcpServer::new(ReviewMcpServer {
+            name: "context7".into(),
+            command: "npx".into(),
+            args: vec!["-y".into(), "@upstash/context7-mcp".into()],
+            env: BTreeMap::from([("CONTEXT7_API_KEY".into(), "secret".into())]),
+        })
+    };
+    let mut spec = reload_fallback_spec(HarnessKind::Codex);
+    spec.extra_mcp_servers = vec![configured()];
+    let request = serde_json::to_value(new_session_request(&spec, &[], true, None)).unwrap();
+    let server = request["mcpServers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|server| server["name"] == "context7")
+        .expect("the configured server is offered over ACP");
+    assert_eq!(server["command"], "npx");
+    assert_eq!(
+        server["args"],
+        serde_json::json!(["-y", "@upstash/context7-mcp"])
+    );
+    assert_eq!(server["env"][0]["name"], "CONTEXT7_API_KEY");
+    assert_eq!(server["env"][0]["value"], "secret");
+
+    // Claude is not given ACP servers at all; its staged `.claude.json` is
+    // written by the worker instead.
+    let mut claude = reload_fallback_spec(HarnessKind::Claude);
+    claude.extra_mcp_servers = vec![configured()];
+    let request = serde_json::to_value(new_session_request(&claude, &[], true, None)).unwrap();
+    assert!(
+        !request["mcpServers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|server| server["name"] == "context7"),
+        "{request}"
+    );
+}
+
 /// OpenCode 2.2.7 titles an MCP call `<server>_<tool>`, and server names may
 /// contain `_`, so another server can produce an owned tool's exact title.
 // Hard-won: 01332d2da: a server named `mj-agents_send` could borrow `send_message`'s approval
@@ -577,6 +620,7 @@ fn antigravity_owned_mcp_servers_are_granted_in_its_project_file() {
         name: "mj-agents_send".into(),
         command: "analyzer".into(),
         args: vec![],
+        env: BTreeMap::new(),
     })];
     stage_antigravity_grants(&spec).unwrap();
     let staged = std::fs::read_to_string(&project).unwrap();
@@ -868,12 +912,14 @@ fn guardian_preapproves_trusted_gh_and_owned_mcp_on_every_session_open() {
                         name: "mj-tools".into(),
                         command: "tool-server".into(),
                         args: vec![],
+                        env: BTreeMap::new(),
                     },
                     // A name resembling our namespace must not imply ownership.
                     ReviewMcpServer {
                         name: "mj-third-party".into(),
                         command: "analyzer".into(),
                         args: vec![],
+                        env: BTreeMap::new(),
                     },
                 ]
                 .into_iter()
@@ -5103,6 +5149,30 @@ async fn acknowledged_cancel_keeps_the_bridge_for_the_next_prompt() {
         "the second prompt must reuse the open session: {methods:?}"
     );
     bridge.abort();
+}
+
+#[tokio::test]
+async fn cancel_notification_outcomes_preserve_events_and_error() {
+    let (events, mut received) = mpsc::channel(2);
+    assert_eq!(
+        report_cancel(&events, "sent".into(), Ok(())).await.unwrap(),
+        None
+    );
+    assert!(
+        matches!(received.recv().await, Some(RuntimeEvent::CancelApplied { request_id }) if request_id == "sent")
+    );
+
+    let error = agent_client_protocol::Error::internal_error();
+    let expected = error.to_string();
+    assert_eq!(
+        report_cancel(&events, "failed".into(), Err(error))
+            .await
+            .unwrap(),
+        Some(expected.clone())
+    );
+    assert!(
+        matches!(received.recv().await, Some(RuntimeEvent::CommandRejected { request_id, message, .. }) if request_id == "failed" && message == format!("cancel ACP prompt: {expected}"))
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -11051,7 +11121,7 @@ async fn exercise_antigravity_prompt_steering(scenario: u8) {
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     if scenario == 5 || scenario == 7 {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        tokio::task::spawn_blocking(move || {
+        mj_core::runtime::spawn_blocking(move || {
             let _ = started_tx.send(());
             let _ = release_rx.recv();
         });
@@ -11128,8 +11198,14 @@ async fn exercise_antigravity_prompt_steering(scenario: u8) {
                     event,
                     RuntimeEvent::SteerApplied { .. } | RuntimeEvent::PromptFinished { .. }
                 ));
-                if matches!(event, RuntimeEvent::SteerReturned { request_id, .. } if request_id == id)
-                {
+                if matches!(
+                    event,
+                    RuntimeEvent::CommandInterrupted {
+                        request_id,
+                        reason: mj_core::event_outcome::OutcomeReason::RequestedCancellation,
+                        ..
+                    } if request_id == id
+                ) {
                     break;
                 }
             }
@@ -11149,7 +11225,7 @@ async fn exercise_antigravity_prompt_steering(scenario: u8) {
                     !matches!(event, RuntimeEvent::SteerApplied { .. }),
                     "premature application: {event:?}"
                 );
-                if matches!(&event, RuntimeEvent::SteerReturned { request_id, .. } if scenario == 3 && request_id == id)
+                if matches!(&event, RuntimeEvent::CommandInterrupted { request_id, reason: mj_core::event_outcome::OutcomeReason::RequestedCancellation, .. } if scenario == 3 && request_id == id)
                     || matches!(&event, RuntimeEvent::CommandRejected { request_id, reason: mj_core::event_outcome::OutcomeReason::CommandFailed, .. } if scenario == 4 && request_id == id)
                 {
                     break;

@@ -761,9 +761,6 @@ func serveSession(ctx context.Context, connection *acp.Connection, spec *LaunchS
 		nativeSessionUsed: nativeSessionUsed,
 	}
 	unlockOpened()
-	if resolved := takePendingReloadAck(sessionOpen.pendingReloadAck); resolved != nil {
-		sendResolution(resolved, nil)
-	}
 	// Drop anything the worker queued for the bridge this one replaced. The
 	// worker dispatches only while it believes the session is configured; it
 	// clears that flag on `HarnessRestarting` and sets it again only after
@@ -860,6 +857,10 @@ func serveSession(ctx context.Context, connection *acp.Connection, spec *LaunchS
 	if err := session.sessionConfigured(); err != nil {
 		return nil, err
 	}
+	if resolved := takePendingReloadAck(sessionOpen.pendingReloadAck); resolved != nil {
+		resolved.answer(ReloadResolution{Kind: ReloadResolutionStarted})
+	}
+
 	if err := session.sessionModesConfigured(); err != nil {
 		return nil, err
 	}
@@ -961,7 +962,7 @@ func (s *servedSession) serve() (SessionRestart, error) {
 			prompt, err := resolveAttachments(attachments.Root, attachments.Prompt)
 			if err != nil {
 				if err := s.reject(core.OutcomeReasonCommandFailed, attachments.RequestID,
-					"could not load attached images: "+err.Error()); err != nil {
+					"could not load prompt attachments: "+err.Error()); err != nil {
 					return nil, err
 				}
 				continue
@@ -1107,18 +1108,21 @@ func (s *servedSession) command(request CommandRequest) (restart SessionRestart,
 		return nil, false, nil
 	case CommandRequestReloadLaunchConfig:
 		var resumeSession *string
-		if request.LaunchConfig.Harness == spec.Harness {
-			nativeSessionID := string(s.sessionID)
+		if request.LaunchConfig.NativeSessionID != nil {
+			nativeSessionID := *request.LaunchConfig.NativeSessionID
 			resumeSession = &nativeSessionID
 		}
 		return SessionRestartReloadLaunchConfig{
 			LaunchConfig:          request.LaunchConfig,
+			SubagentMCPSocket:     request.SubagentMCPSocket,
+			ManagedSubagent:       request.ManagedSubagent,
 			Environment:           request.Environment,
 			Command:               request.Command,
 			Args:                  request.Args,
 			AdditionalDirectories: request.AdditionalDirectories,
 			SupervisorSpec:        request.SupervisorSpec,
 			Leases:                request.Leases,
+			OnRestart:             request.OnRestart,
 			ResumeSession:         resumeSession,
 			Resolved:              request.Resolved,
 		}, true, nil
@@ -1780,8 +1784,7 @@ func (s *servedSession) prompt(requestID string, prompt []schema.ContentBlock) (
 			case CommandRequestStopBackgroundTask:
 				resolveBackgroundTaskStop(ctx, connection, s.sessionID, s.terminals, command.Target, command.Resolved)
 			case CommandRequestReloadLaunchConfig:
-				sendResolution(command.Resolved, errors.New("cannot reload launch configuration while a turn is active"))
-				releaseReloadLeases(command.Leases)
+				command.refuse("cannot reload launch configuration while a turn is active")
 			}
 		case turnModeRestored:
 			modeRestoration = nil

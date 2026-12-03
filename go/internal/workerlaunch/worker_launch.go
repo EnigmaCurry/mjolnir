@@ -16,9 +16,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 
-	"github.com/BrokkAi/mjolnir/go/internal/buildcache"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/sessiontypes"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
@@ -87,7 +85,11 @@ func AwsSessionInputs(config *core.Config, state *core.StateState, sessionID str
 	if err != nil {
 		return fail(err)
 	}
-	return &profile, backend, maps.Clone(runtime.Environment), nil
+	environment, err := runtime.LaunchEnvironment()
+	if err != nil {
+		return fail(err)
+	}
+	return &profile, backend, environment, nil
 }
 
 // WorkerPlacement is where this session's worker lives: its backend locator
@@ -131,7 +133,8 @@ type StagedWorkerProfile struct {
 // profile staged for it (nil when none). ctx must carry the session's worker
 // permit (Rust: worker_lifecycle::require).
 func PrepareWorkerFiles(ctx context.Context, config *core.Config, state *core.StateState, sessionID string, backend *core.TargetsTargetLocator, workerRoot string, executor core.CommandExecutor, history workerstaging.LaunchHistory) (*string, error) {
-	profile, err := PrepareWorkerFilesFor(ctx, config, state, sessionID, backend, workerRoot, executor, workerstaging.WorkerFilePreparationInstall, history)
+	profile, err := PrepareWorkerFilesFor(ctx, config, state, sessionID, backend, workerRoot, executor,
+		workerstaging.WorkerFilePreparation{Kind: workerstaging.WorkerFilePreparationInstall}, history)
 	if err != nil {
 		return nil, err
 	}
@@ -142,11 +145,12 @@ func PrepareWorkerFiles(ctx context.Context, config *core.Config, state *core.St
 // prepares the installed managed harness. Returns the AWS profile and login
 // identity staged for the worker.
 func PrepareWorkerFilesFor(ctx context.Context, config *core.Config, state *core.StateState, sessionID string, backend *core.TargetsTargetLocator, workerRoot string, executor core.CommandExecutor, preparation workerstaging.WorkerFilePreparation, history workerstaging.LaunchHistory) (StagedWorkerProfile, error) {
-	launch, stagedProfile, err := StageWorkerFilesFor(ctx, config, state, sessionID, backend, workerRoot, executor, preparation, history)
+	candidate := preparation.Kind == workerstaging.WorkerFilePreparationStageCandidate
+	launch, stagedProfile, err := StageWorkerFilesFor(ctx, config, state, sessionID, backend, workerRoot, executor, preparation, history, nil)
 	if err != nil {
 		return StagedWorkerProfile{}, err
 	}
-	if launch != nil {
+	if launch != nil && !candidate {
 		if err := workerstaging.PrepareInstalledManagedHarness(executor, backend, workerRoot, launch); err != nil {
 			return StagedWorkerProfile{}, err
 		}
@@ -158,31 +162,18 @@ func PrepareWorkerFilesFor(ctx context.Context, config *core.Config, state *core
 // configuration, nil when there is none) so a new checkout can finish first,
 // and the AWS profile and login identity staged for the worker. ctx must
 // carry the session's worker permit (Rust: worker_lifecycle::require).
-func StageWorkerFilesFor(ctx context.Context, config *core.Config, state *core.StateState, sessionID string, backend *core.TargetsTargetLocator, workerRoot string, executor core.CommandExecutor, preparation workerstaging.WorkerFilePreparation, history workerstaging.LaunchHistory) (*core.WorkerLaunchConfig, StagedWorkerProfile, error) {
+func StageWorkerFilesFor(ctx context.Context, config *core.Config, state *core.StateState, sessionID string, backend *core.TargetsTargetLocator, workerRoot string, executor core.CommandExecutor, preparation workerstaging.WorkerFilePreparation, history workerstaging.LaunchHistory, createdContainer *targets.CreationObservation) (*core.WorkerLaunchConfig, StagedWorkerProfile, error) {
 	panic("unported: mj-worker-launch/src/worker_launch.rs stage_worker_files_for")
 }
 
 // InstallBuildCacheShim stages and verifies the session's mbx, then installs
 // marked launchers in the session's `bin` directory on the worker PATH.
-func InstallBuildCacheShim(config *core.Config, state *core.StateState, session *core.SessionRecord, backend *core.TargetsTargetLocator, launch *core.WorkerLaunchConfig, executor core.CommandExecutor) error {
+func InstallBuildCacheShim(session *core.SessionRecord, backend *core.TargetsTargetLocator, launch *core.WorkerLaunchConfig, executor core.CommandExecutor) error {
 	panic("unported: mj-worker-launch/src/worker_launch.rs install_build_cache_shim")
 }
 
-func PrepareBuildCacheLinks(config *core.Config, state *core.StateState, session *core.SessionRecord, backend *core.TargetsTargetLocator, launch *core.WorkerLaunchConfig, executor core.CommandExecutor) error {
-	return InstallBuildCacheShim(config, state, session, backend, launch, executor)
-}
-
-// BuildCacheConfiguration is the session's prepared mbx configuration
-// directory and the configuration roots its launch reads.
-func BuildCacheConfiguration(config *core.Config, state *core.StateState, session *core.SessionRecord, backend *core.TargetsTargetLocator, launch *core.WorkerLaunchConfig, executor core.CommandExecutor) (string, []string, error) {
-	if session.BuildCache == nil {
-		return "", nil, errors.New("session has no build cache")
-	}
-	configuration, err := buildcache.PrepareSessionConfiguration(config, backend, session.BuildCache, executor)
-	if err != nil {
-		return "", nil, err
-	}
-	return configuration, workerstaging.BuildCacheConfigRoots(launch), nil
+func PrepareBuildCacheLinks(session *core.SessionRecord, backend *core.TargetsTargetLocator, launch *core.WorkerLaunchConfig, executor core.CommandExecutor) error {
+	return InstallBuildCacheShim(session, backend, launch, executor)
 }
 
 // DiagnoseWorker probes the installed binary and the worker's recorded state
@@ -215,8 +206,10 @@ func SessionLaunchConfig(config *core.Config, state *core.StateState, sessionID 
 }
 
 // sessionLaunchConfigWithSource is SessionLaunchConfig with the AWS
-// credential source already resolved (nil when the session receives none).
-func sessionLaunchConfigWithSource(config *core.Config, state *core.StateState, sessionID string, backend *core.TargetsTargetLocator, history workerstaging.LaunchHistory, awsSource *core.AwsCredentialSource) (core.WorkerLaunchConfig, *core.ProjectMemoryLaunchConfig, string, error) {
+// credential source already resolved (nil when the session receives none)
+// and targetEnvironment, the target environment resolved once for this
+// launch.
+func sessionLaunchConfigWithSource(config *core.Config, state *core.StateState, sessionID string, backend *core.TargetsTargetLocator, history workerstaging.LaunchHistory, targetEnvironment map[string]string, awsSource *core.AwsCredentialSource) (core.WorkerLaunchConfig, *core.ProjectMemoryLaunchConfig, string, error) {
 	panic("unported: mj-worker-launch/src/worker_launch.rs session_launch_config_with_source")
 }
 
@@ -265,7 +258,7 @@ func ReconnectCommand(config *core.Config, state *core.StateState, sessionID str
 	if session == nil {
 		return core.CommandSpec{}, fmt.Errorf("unknown session %s", sessionID)
 	}
-	if err := session.ValidateConfiguration(config); err != nil {
+	if err := state.ValidateSessionConfiguration(session, config); err != nil {
 		return core.CommandSpec{}, err
 	}
 	if session.Target == nil {

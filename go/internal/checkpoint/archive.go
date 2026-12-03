@@ -197,22 +197,6 @@ type VerifiedArchiveMetadata struct {
 	ArchiveSha256    string
 }
 
-// VerifiedRepositoryBundle is repository state retained by the resume source
-// preflight. The rest of the archive is still streamed, hashed, and validated
-// without being held in memory.
-type VerifiedRepositoryBundle struct {
-	Metadata        core.RepositoryMetadata
-	CommittedBundle []byte
-}
-
-type VerifiedRepositoryBundles struct {
-	ArchiveSha256 string
-	// PrimaryRepository is the id, within Repositories, of the repository the
-	// session's work is primarily in.
-	PrimaryRepository string
-	Repositories      []VerifiedRepositoryBundle
-}
-
 type CheckpointRepositoryBundle struct {
 	Metadata        core.RepositoryMetadata
 	CommittedBundle []byte
@@ -538,12 +522,35 @@ func readArchiveForRestore(path string) (VerifiedArchive, error) {
 }
 
 func readArchiveRepositories(path string) (VerifiedArchive, error) {
-	return readArchiveRetaining(path, payloadRetentionRepositories)
+	return readArchiveRepositoriesUnless(path, nil)
 }
 
-// readArchiveRetaining is the shared body of readArchiveForRestore and
-// readArchiveRepositories, which open the archive for its digest without
-// naming the path in the error.
+// readArchiveRepositoriesUnless is readArchiveRepositories that stops on any
+// physical read once probe returns true.
+func readArchiveRepositoriesUnless(path string, probe ArchivePurgeCancel) (VerifiedArchive, error) {
+	contents, err := readVerifiedZipCancellable(path, payloadRetentionRepositories, nil, probe)
+	if err != nil {
+		return VerifiedArchive{}, err
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return VerifiedArchive{}, fmt.Errorf("open %s: %w", path, err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return VerifiedArchive{}, err
+	}
+	reader := &archiveFile{probe: probe, file: file, len: uint64(info.Size())}
+	digest, err := digestReader(reader.reader())
+	if err != nil {
+		return VerifiedArchive{}, err
+	}
+	return VerifiedArchive{Manifest: contents.manifest, Payloads: contents.payloads, ArchiveSha256: digest}, nil
+}
+
+// readArchiveRetaining is the body of readArchiveForRestore, which opens the
+// archive for its digest without naming the path in the error.
 func readArchiveRetaining(path string, retention payloadRetention) (VerifiedArchive, error) {
 	contents, err := readVerifiedZip(path, retention)
 	if err != nil {
@@ -578,7 +585,14 @@ func CheckpointPayloadReaderOpen(path string) (*CheckpointPayloadReader, error) 
 }
 
 func (r *CheckpointPayloadReader) CopyPayload(descriptor *core.PayloadDescriptor, writer io.Writer) error {
-	return copyPayloadFromArchive(r.archive, descriptor, writer)
+	return copyPayloadFromArchive(r.archive, descriptor, writer, nil)
+}
+
+// CopyPayloadUnless is CopyPayload, stopping with ArchiveReadCancelled once
+// cancelled returns true. The probe runs before every write, so a large
+// payload stops promptly.
+func (r *CheckpointPayloadReader) CopyPayloadUnless(descriptor *core.PayloadDescriptor, writer io.Writer, cancelled func() bool) error {
+	return copyPayloadFromArchive(r.archive, descriptor, writer, cancelled)
 }
 
 // Close releases the archive file. (Rust closes it when the reader drops.)
@@ -586,8 +600,8 @@ func (r *CheckpointPayloadReader) Close() error {
 	return r.archive.close()
 }
 
-func copyPayloadFromArchive(archive *archiveZip, descriptor *core.PayloadDescriptor, writer io.Writer) error {
-	output := &payloadDestination{writer: writer, digest: sha256.New()}
+func copyPayloadFromArchive(archive *archiveZip, descriptor *core.PayloadDescriptor, writer io.Writer, cancelled func() bool) error {
+	output := &payloadDestination{writer: writer, cancelled: cancelled, digest: sha256.New()}
 	copyEntry := func(name string) error {
 		entry, err := archive.byName(name)
 		if err != nil {
@@ -623,12 +637,16 @@ func copyPayloadFromArchive(archive *archiveZip, descriptor *core.PayloadDescrip
 
 // payloadDestination digests and counts exactly the bytes its writer took.
 type payloadDestination struct {
-	writer io.Writer
-	digest hash.Hash
-	size   uint64
+	writer    io.Writer
+	cancelled func() bool
+	digest    hash.Hash
+	size      uint64
 }
 
 func (d *payloadDestination) Write(data []byte) (int, error) {
+	if d.cancelled != nil && d.cancelled() {
+		return 0, ArchiveReadCancelled{}
+	}
 	count, err := d.writer.Write(data)
 	d.digest.Write(data[:count])
 	d.size += uint64(count)
@@ -702,51 +720,6 @@ func verifyArchiveStreamingProbed(path string, cancelled *atomic.Bool, probe Arc
 		return VerifiedArchiveMetadata{}, err
 	}
 	return VerifiedArchiveMetadata{Manifest: contents.manifest, CanonicalSession: contents.canonicalSession, ArchiveSha256: digest}, nil
-}
-
-// VerifyRepositoryBundlesStreaming verifies an archive while retaining only
-// its Git bundle payloads.
-//
-// Resume uses this before provisioning to prove that the configured sources
-// still provide every prerequisite of each thin bundle. Native artifacts and
-// patches can be very large, so they stay on the streaming path.
-func VerifyRepositoryBundlesStreaming(path string) (VerifiedRepositoryBundles, error) {
-	contents, err := readVerifiedZip(path, payloadRetentionCanonicalAndGitBundles)
-	if err != nil {
-		return VerifiedRepositoryBundles{}, err
-	}
-	repositories := make([]VerifiedRepositoryBundle, 0, len(contents.manifest.Repositories))
-	for index := range contents.manifest.Repositories {
-		repository := &contents.manifest.Repositories[index]
-		descriptor, err := committedBundleDescriptor(&contents.manifest, repository)
-		if err != nil {
-			return VerifiedRepositoryBundles{}, err
-		}
-		committedBundle, ok := contents.payloads[descriptor.Path]
-		if !ok {
-			return VerifiedRepositoryBundles{}, fmt.Errorf(
-				"verified committed bundle for repository %s was not retained",
-				archiveDebugString(repository.Metadata.ID))
-		}
-		repositories = append(repositories, VerifiedRepositoryBundle{
-			Metadata:        repository.Metadata,
-			CommittedBundle: committedBundle,
-		})
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return VerifiedRepositoryBundles{}, fmt.Errorf("open %s: %w", path, err)
-	}
-	defer file.Close()
-	digest, err := digestReader(file)
-	if err != nil {
-		return VerifiedRepositoryBundles{}, err
-	}
-	return VerifiedRepositoryBundles{
-		ArchiveSha256:     digest,
-		PrimaryRepository: contents.manifest.Bundle.PrimaryRepository,
-		Repositories:      repositories,
-	}, nil
 }
 
 // committedBundleDescriptor is the descriptor of repository's committed
@@ -1839,7 +1812,6 @@ const (
 	payloadRetentionRestore
 	payloadRetentionRepositories
 	payloadRetentionCanonicalOnly
-	payloadRetentionCanonicalAndGitBundles
 )
 
 type verifiedZipContents struct {
@@ -2000,8 +1972,6 @@ func retainsPayload(retention payloadRetention, role *core.PayloadRole) bool {
 			return false
 		}
 		return true
-	case payloadRetentionCanonicalAndGitBundles:
-		return role.Kind == core.PayloadRoleGitBundle
 	}
 	return false
 }
@@ -2144,7 +2114,7 @@ func readVerifiedZipCancellable(path string, retention payloadRetention, cancell
 		// omitted sharded bodies in order before returning any trusted
 		// archive state.
 		if len(descriptor.Parts) > 0 && !retainsParts(retention, &descriptor.Role) {
-			if err := copyPayloadFromArchive(archive, descriptor, io.Discard); err != nil {
+			if err := copyPayloadFromArchive(archive, descriptor, io.Discard, nil); err != nil {
 				return verifiedZipContents{}, err
 			}
 		}
@@ -2996,11 +2966,11 @@ func ReadSessionFile(root, relative string) ([]byte, error) {
 	// The directory that was searched, as the caller spelled it, so a refusal
 	// names somewhere the person can look (#1079).
 	searched := root
-	resolvedRoot, err := archiveCanonicalize(root)
+	resolvedRoot, err := core.Canonicalize(root)
 	if err != nil {
 		return nil, SessionExportErrorFailed{fmt.Errorf("resolve session workspace %s: %w", root, err)}
 	}
-	path, err := archiveCanonicalize(filepath.Join(resolvedRoot, relative))
+	path, err := core.Canonicalize(filepath.Join(resolvedRoot, relative))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, SessionExportErrorRefused(fmt.Sprintf("%s is not in the session workspace %s", relative, searched))
 	}
@@ -3025,21 +2995,6 @@ func ReadSessionFile(root, relative string) ([]byte, error) {
 		return nil, SessionExportErrorFailed{fmt.Errorf("read %s in the session workspace: %w", relative, err)}
 	}
 	return contents, nil
-}
-
-// archiveCanonicalize is fs::canonicalize (realpath): the absolute path with
-// every link resolved, where `..` steps out of the directory a link resolved
-// to rather than undoing the link's name, and an error when a part of it does
-// not exist. filepath.Abs would clean `link/..` away first.
-func archiveCanonicalize(path string) (string, error) {
-	if !filepath.IsAbs(path) {
-		directory, err := os.Getwd()
-		if err != nil {
-			return "", err
-		}
-		path = directory + string(filepath.Separator) + path
-	}
-	return filepath.EvalSymlinks(path)
 }
 
 // payloadRoleDebug writes role as Rust's {:?} does, as in

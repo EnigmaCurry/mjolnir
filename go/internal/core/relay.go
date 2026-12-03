@@ -248,7 +248,18 @@ const (
 	// 89 includes verified delegated parent instructions in guardian
 	// requests.
 	RelayGuardianParentInstructionsProtocol uint32 = 89
-	RelayProtocolVersion                    uint32 = RelayGuardianParentInstructionsProtocol
+	// 90 adds file attachment transfers and prompt references.
+	RelayFileAttachmentProtocol      uint32 = 90
+	RelayStagedInPlaceReloadProtocol uint32 = 91
+	// 92 adds the unified `search_history` history query.
+	RelaySearchHistoryProtocol uint32 = 92
+	// 93 preserves retired copied logins and obeys planned native-session
+	// identity.
+	RelayRetiredLoginAndContinuityProtocol uint32 = 93
+	// 94 adds read_session backward paging (tail/before),
+	// max_message_chars, "self", and role="dialogue".
+	RelayReadSessionV2Protocol uint32 = 94
+	RelayProtocolVersion       uint32 = RelayReadSessionV2Protocol
 	// Connection-only worker CPU measurements.
 	RelayCpuUsageProtocol uint32 = 29
 

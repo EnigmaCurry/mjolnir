@@ -665,10 +665,7 @@ func schemaCacheKey(path string) string {
 	if !ok || parent == "" || name == ".." || name == "." || name == string(filepath.Separator) {
 		return path
 	}
-	canonical, err := filepath.Abs(parent)
-	if err == nil {
-		canonical, err = filepath.EvalSymlinks(canonical)
-	}
+	canonical, err := core.Canonicalize(parent)
 	if err != nil {
 		return path
 	}
@@ -4444,6 +4441,156 @@ func migrateSchema(connection *Connection) error {
              INSERT INTO schema_migrations(version, applied_at)
                  VALUES (155, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
              PRAGMA user_version=155;`); err != nil {
+				return err
+			}
+			return transaction.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+	// Revision 156 is breaking: older daemons ignore `region` and
+	// `aws_profile` on ec2_move_grants and would query or reconcile
+	// non-default-region grants against the wrong AWS region/profile.
+	if version < 156 {
+		if err := func() error {
+			transaction, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer transaction.Rollback()
+			for _, column := range []string{"region", "aws_profile"} {
+				if has, err := tableHasColumn(transaction, "ec2_move_grants", column); err != nil {
+					return err
+				} else if !has {
+					if _, err := transaction.Exec("ALTER TABLE ec2_move_grants ADD COLUMN " + column + " TEXT;"); err != nil {
+						return err
+					}
+				}
+			}
+			if _, err := transaction.Exec(`UPDATE schema_compatibility
+                 SET minimum_compatible_version = 156 WHERE singleton = 1;
+             INSERT INTO schema_migrations(version, applied_at)
+                 VALUES (156, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+             PRAGMA user_version=156;`); err != nil {
+				return err
+			}
+			return transaction.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+	// Revision 157 is breaking, for two reasons that ship together.
+	// Recorded target runtimes keep secret-sourced environment entries as
+	// `environment_references`: an older daemon rewrites `target_runtime_json`
+	// without the field, silently dropping those variables at the next launch.
+	// And a managed checkout's path derives from its descriptor, so its
+	// `project_directory` is NULL: an older daemon rejects such a record, and
+	// reads NULL as a bundle workspace.
+	// `target_secret_scrub_pending` marks a store upgraded from an earlier
+	// revision, whose recorded runtimes may hold resolved secrets the daemon
+	// rewrites once at its next start; a new store never gets the row.
+	// Work is O(rows of `subagent_sessions`), two triggers, and four existence
+	// probes; no large blob table is scanned. Existing
+	// `sessions.project_directory` values stay: a legacy sub-agent whose
+	// parent is gone has no other record of its path.
+	if version < 157 {
+		if err := func() error {
+			// The rewrite below frees pages that held resolved secrets: zero
+			// them, and drop the log frames that still hold the earlier page
+			// images. Both cost in proportion to the rows rewritten, unlike a
+			// `VACUUM` of a store that is gigabytes of transcripts. A reader
+			// holding the log leaves the truncation to the repair that
+			// follows this upgrade.
+			secure, err := enableSecureDelete(connection)
+			if err != nil {
+				return err
+			}
+			defer secure.restore()
+			scrubbed, err := func() (int64, error) {
+				transaction, err := connection.BeginWith(TransactionImmediate)
+				if err != nil {
+					return 0, err
+				}
+				defer transaction.Rollback()
+				// Reviewer launches recorded the profile's resolved
+				// environment, which the launch now takes from the live
+				// profile.
+				result, err := transaction.Exec(`UPDATE subagent_sessions
+                SET record_json = json_remove(record_json, '$.reviewer_launch.environment')
+              WHERE json_type(record_json, '$.reviewer_launch.environment') IS NOT NULL`)
+				if err != nil {
+					return 0, err
+				}
+				scrubbed, err := result.RowsAffected()
+				if err != nil {
+					return 0, err
+				}
+				if _, err := transaction.Exec(`CREATE TABLE IF NOT EXISTS target_secret_scrub_pending (
+                 singleton INTEGER PRIMARY KEY CHECK(singleton = 1)
+             ) STRICT;
+             INSERT OR IGNORE INTO target_secret_scrub_pending(singleton)
+                 SELECT 1 WHERE EXISTS(SELECT 1 FROM sessions)
+                     OR EXISTS(SELECT 1 FROM session_moves)
+                     OR EXISTS(SELECT 1 FROM retained_move_sources)
+                     OR EXISTS(SELECT 1 FROM environments)
+                     OR EXISTS(SELECT 1 FROM environment_workers);
+             DROP TRIGGER IF EXISTS project_discovery_insert;
+             DROP TRIGGER IF EXISTS project_discovery_update;
+             CREATE TRIGGER project_discovery_insert AFTER INSERT ON sessions
+                WHEN NEW.project_directory IS NOT NULL OR NEW.managed_worktree IS NOT NULL BEGIN
+                    INSERT INTO project_discovery_changes(session_id,directory,managed_worktree,target_template_id)
+                    VALUES(NEW.session_id,NEW.project_directory,NEW.managed_worktree,NEW.target_template_id);
+                END;
+             CREATE TRIGGER project_discovery_update AFTER UPDATE OF project_directory,managed_worktree,target_template_id ON sessions
+                WHEN (NEW.project_directory IS NOT NULL OR NEW.managed_worktree IS NOT NULL) AND
+                    (NEW.project_directory IS NOT OLD.project_directory
+                    OR NEW.managed_worktree IS NOT OLD.managed_worktree
+                    OR NEW.target_template_id IS NOT OLD.target_template_id) BEGIN
+                    INSERT INTO project_discovery_changes(session_id,directory,managed_worktree,target_template_id)
+                    VALUES(NEW.session_id,NEW.project_directory,NEW.managed_worktree,NEW.target_template_id);
+                END;
+             UPDATE schema_compatibility
+                 SET minimum_compatible_version = 157 WHERE singleton = 1;
+             INSERT INTO schema_migrations(version, applied_at)
+                 VALUES (157, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+             PRAGMA user_version=157;`); err != nil {
+					return 0, err
+				}
+				return scrubbed, transaction.Commit()
+			}()
+			if err != nil {
+				return err
+			}
+			if scrubbed > 0 {
+				if _, err := truncateWAL(connection, "migration 157"); err != nil {
+					return err
+				}
+			}
+			return nil
+		}(); err != nil {
+			return err
+		}
+	}
+	// Revision 158 is compatible: additive Move credential authority, ignored
+	// by older readers/writers; existing rows and formats remain unchanged.
+	if version < 158 {
+		if err := func() error {
+			transaction, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer transaction.Rollback()
+			if _, err := transaction.Exec(`CREATE TABLE IF NOT EXISTS pending_retired_logins (
+                 session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+                 operation_id TEXT NOT NULL CHECK(length(trim(operation_id)) > 0),
+                 source_profile_id TEXT NOT NULL CHECK(length(trim(source_profile_id)) > 0),
+                 harness_kind TEXT NOT NULL CHECK(length(trim(harness_kind)) > 0),
+                 store_id TEXT NOT NULL CHECK(length(trim(store_id)) > 0),
+                 PRIMARY KEY (session_id, operation_id)
+             ) STRICT;
+             INSERT INTO schema_migrations(version, applied_at)
+                 VALUES (158, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+             PRAGMA user_version=158;`); err != nil {
 				return err
 			}
 			return transaction.Commit()

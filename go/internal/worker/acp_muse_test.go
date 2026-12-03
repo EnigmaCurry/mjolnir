@@ -285,7 +285,7 @@ func TestMuseSessionsReceiveMcpServersAndSaySoWhenTheHostWithholdsThem(t *testin
 	if !containsString(opened.received[0], "mj-memory") || !containsString(opened.received[0], "mj-agents") {
 		t.Fatalf("received = %v", opened.received)
 	}
-	if !strings.Contains(opened.standing, "search_sessions") || !strings.Contains(opened.standing, "send_message") {
+	if !strings.Contains(opened.standing, "search_history") || !strings.Contains(opened.standing, "send_message") {
 		t.Fatal(opened.standing)
 	}
 
@@ -301,7 +301,7 @@ func TestMuseSessionsReceiveMcpServersAndSaySoWhenTheHostWithholdsThem(t *testin
 	if !containsString(opened.received[0], "mj-memory") || !containsString(opened.received[0], "mj-agents") {
 		t.Fatalf("received = %v", opened.received)
 	}
-	if strings.Contains(opened.standing, "search_sessions") || strings.Contains(opened.standing, "send_message") {
+	if strings.Contains(opened.standing, "search_history") || strings.Contains(opened.standing, "send_message") {
 		t.Fatal(opened.standing)
 	}
 	warned := false
@@ -336,7 +336,7 @@ func TestAMuseHostThatCouldNotStartReportsItsOwnDiagnostic(t *testing.T) {
 }
 
 func TestRealMuseAdapterChatSelectorsImagesPermissionsQuestionsAndResume(t *testing.T) {
-	acpDriveSkipUnlessIgnoredTestsRequested(t, "requires MJ_MUSE_ACP_TEST_BINARY pointing to verified muse-acp 0.25.0")
+	acpDriveSkipUnlessIgnoredTestsRequested(t, "requires MJ_MUSE_ACP_TEST_BINARY pointing to verified muse-acp 0.26.0")
 	adapter, ok := os.LookupEnv("MJ_MUSE_ACP_TEST_BINARY")
 	if !ok {
 		t.Fatal("set adapter path")

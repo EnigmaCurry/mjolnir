@@ -381,8 +381,8 @@ func privateStagedHome(root string, sessionID string, home string) bool {
 	parent, hasParent := workerRuntimePathParent(home)
 	localProfile := false
 	if hasName && name == "profile" && hasParent {
-		canonicalParent, parentErr := workerRuntimeCanonicalize(parent)
-		canonicalRoot, rootErr := workerRuntimeCanonicalize(root)
+		canonicalParent, parentErr := core.Canonicalize(parent)
+		canonicalRoot, rootErr := core.Canonicalize(root)
 		localProfile = parentErr == nil && rootErr == nil && canonicalParent == canonicalRoot
 	}
 	var stagedDirectories []string
@@ -671,7 +671,7 @@ func excludeDefaultClaudeInstructions(root string, sessionID string, home string
 	})
 }
 
-func configureCodexMCPProfile(root string, sessionID string, home string, role *core.SubagentMcpRole, policy core.ExecutionPolicy, subtleSubagents bool, reviewTools bool, managedSubagent bool) (bool, error) {
+func configureCodexMCPProfile(root string, sessionID string, home string, role *core.SubagentMcpRole, policy core.ExecutionPolicy, subtleSubagents bool, reviewTools bool, managedSubagent bool, sandbox *gitHarnessSandbox) (bool, error) {
 	if !privateStagedHome(root, sessionID, home) {
 		return false, nil
 	}
@@ -692,6 +692,13 @@ func configureCodexMCPProfile(root string, sessionID string, home string, role *
 			return false, err
 		}
 		changed = disabled || changed
+	}
+	if sandbox != nil {
+		permitted, err := configureCodexPermissions(config, path, policy, sandbox)
+		if err != nil {
+			return false, err
+		}
+		changed = permitted || changed
 	}
 	if changed {
 		text, err := core.TOMLTableToString(config)
@@ -854,11 +861,11 @@ func configureCodexMCPServers(config map[string]any, path string, root string, r
 	return true, nil
 }
 
-func configureCodexProfile(root string, sessionID string, home string, environment map[string]string, role *core.SubagentMcpRole, policy core.ExecutionPolicy, subtleSubagents bool, reviewTools bool, managedSubagent bool) (bool, error) {
+func configureCodexProfile(root string, sessionID string, home string, environment map[string]string, role *core.SubagentMcpRole, policy core.ExecutionPolicy, subtleSubagents bool, reviewTools bool, managedSubagent bool, sandbox *gitHarnessSandbox) (bool, error) {
 	if err := configureCodexMailboxHook(root, environment); err != nil {
 		return false, err
 	}
-	return configureCodexMCPProfile(root, sessionID, home, role, policy, subtleSubagents, reviewTools, managedSubagent)
+	return configureCodexMCPProfile(root, sessionID, home, role, policy, subtleSubagents, reviewTools, managedSubagent, sandbox)
 }
 
 // configureCodexMailboxHook puts the mailbox hook in codex-acp's per-thread

@@ -112,7 +112,10 @@ type ApiSession struct {
 	State          string                                 `json:"state"`
 	Lifecycle      sessionruntime.ViewerLifecycleCategory `json:"lifecycle"`
 	ChatPhase      ViewerChatPhase                        `json:"chat_phase"`
-	IsIdle         bool                                   `json:"is_idle"`
+	// IsIdle is whether this session's own worker is idle.
+	IsIdle           bool `json:"is_idle"`
+	SubtreeIdle      bool `json:"subtree_idle" serde:"default"`
+	WorkingSubagents int  `json:"working_subagents" serde:"default"`
 	// ActivityState is what this session is doing, in more detail than
 	// ChatPhase's four values allow: in particular it can say that the
 	// daemon cannot see the worker and report what it last knew, rather than
@@ -575,6 +578,18 @@ type ExportRequest struct {
 	Kind ExportKind `json:"kind"`
 	// Branch is the branch to push. Required when Kind is `branch`.
 	Branch *string `json:"branch,omitempty" serde:"default"`
+}
+
+// ExportNoticeHeader is the response header carrying ExportPatch.Notice.
+const ExportNoticeHeader = "x-mj-export-notice"
+
+// ExportPatch is a unified patch of the session's tracked work, exactly as
+// Git wrote it. File content need not be UTF-8, so the patch is bytes.
+type ExportPatch struct {
+	Bytes []byte
+	// Notice is one line telling the caller what the patch is relative to,
+	// when that is not the session's launch base.
+	Notice *string
 }
 
 // StartReviewResponse is what `POST /sessions/{id}/review` was accepted as:

@@ -31,6 +31,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -5387,11 +5388,28 @@ func TestDaemonRestartServesAClosedRelayWithoutStartingAcp(t *testing.T) {
 	daemon := core.Spawn(func() error { return RunDaemon(ctx, root, config) })
 	stream := runtimeRelayConnectWhileRunning(t, root, daemon, 10*time.Second, "closed relay daemon stopped during startup")
 	defer stream.Close()
-	response := runtimeRelayExchange(t, bufio.NewReader(stream), stream, core.RelayRequestEnvelope{
+	encoded := runtimeRelayFrame(t, core.RelayRequestEnvelope{
 		RequestID:       "status-after-closed-restart",
 		ProtocolVersion: core.RelayProtocolVersion,
 		Request:         core.RelayRequestStatus{},
 	})
+	// Pipeline a second observation before reading either reply. The real
+	// Unix server must drain buffered frames in order without another send.
+	encoded = append(encoded, runtimeRelayFrame(t, core.RelayRequestEnvelope{
+		RequestID:       "pipelined-history",
+		ProtocolVersion: core.RelayProtocolVersion,
+		Request:         core.RelayRequestHistoryRequests{},
+	})...)
+	runtimeRelayWrite(t, stream, encoded)
+	lines := bufio.NewReader(stream)
+	response := runtimeRelayReadResponse(t, lines)
+	second := runtimeRelayReadResponse(t, lines)
+	if second.RequestID != "pipelined-history" {
+		t.Fatalf("second reply answers %q", second.RequestID)
+	}
+	if _, ok := runtimeRelayOk(t, second, "the pipelined history request failed").(core.RelayResponsePayloadHistoryRequests); !ok {
+		t.Fatalf("the pipelined request was not answered with history requests: %#v", second.Body)
+	}
 	status, ok := runtimeRelayOk(t, response, "closed relay did not serve status after restart").(core.RelayResponsePayloadStatus)
 	if !ok {
 		t.Fatalf("closed relay did not serve status after restart: %#v", response.Body)
@@ -5585,8 +5603,8 @@ func TestARestoredNeverPromptedSessionMayReplaceItsNativeSession(t *testing.T) {
 			ReplacedUnusedNativeSessionID: nil,
 		})
 		runtimeRelayMust(t, err)
-		if got := relay.NativeSessionMayHaveHistory(); got != !nativeSessionUnused {
-			t.Fatalf("the replacement opened here and has not been used: unused=%v, may have history = %v", nativeSessionUnused, got)
+		if relay.NativeSessionMayHaveHistory() {
+			t.Fatalf("the replacement opened here and has not been used (unused=%v)", nativeSessionUnused)
 		}
 	}
 }
@@ -6707,6 +6725,58 @@ func TestAcpWorkspaceRootsAddTheMemoryReplicaOutsideControllerAttachments(t *tes
 	}
 }
 
+func TestABorrowedChildsPreservedOwnerRootsReachTheSandboxButNotReviewDiscovery(t *testing.T) {
+	owner := "/workspace/owner"
+	workspace := "/workspace/api"
+	cwd := "/workspace/owner/crates/foo"
+	toolCache := "/cache/tools"
+	for _, harness := range []core.HarnessKind{core.HarnessKindCodex, core.HarnessKindClaude, core.HarnessKindMuse} {
+		config := launchConfig("/profile")
+		config.Harness = harness
+		config.Cwd = cwd
+		config.AdditionalDirectories = []string{workspace}
+		// The working directory and a root already attached are not
+		// repeated.
+		config.WritableDirectories = []string{owner, cwd, workspace}
+
+		expected := []string{workspace, owner}
+		if harness == core.HarnessKindMuse {
+			expected = []string{workspace}
+		}
+		if got := acpAdditionalDirectories(&config); !slices.Equal(got, expected) {
+			t.Fatalf("%s: %q, want %q", harness, got, expected)
+		}
+		if got := reviewerWorkspaceDirectories(&config); !slices.Equal(got, []string{workspace}) {
+			t.Fatalf("%s reviews only the repositories it was launched with: %q", harness, got)
+		}
+
+		// The harness sandbox profile starts from the same list as the ACP
+		// launch, tool caches included.
+		environment := map[string]string{"MJ_TOOL_CACHE_DIR": toolCache}
+		withCache := slices.Clone(expected)
+		if harness != core.HarnessKindMuse {
+			withCache = append(withCache, toolCache)
+		}
+		if got := acpSessionDirectories(&config, environment); !slices.Equal(got, withCache) {
+			t.Fatalf("%s: %q, want %q", harness, got, withCache)
+		}
+	}
+}
+
+func TestTheHarnessSandboxTakesItsDirectoriesFromTheLaunchEnvironment(t *testing.T) {
+	config := launchConfig("/profile")
+	config.Harness = core.HarnessKindCodex
+	// The configuration still names a tool cache that the launch removed as
+	// excluded; the sandbox must not grant it back.
+	config.Environment["MJ_TOOL_CACHE_DIR"] = "/cache/excluded"
+	config.ExcludedEnvironment = append(config.ExcludedEnvironment, "MJ_TOOL_CACHE_DIR")
+	launchEnvironment := map[string]string{"MJ_NX_HOME_DIR": "/cache/nx"}
+
+	if got := harnessSandbox(&config, launchEnvironment).directories; !slices.Equal(got, []string{"/cache/nx"}) {
+		t.Fatalf("%q", got)
+	}
+}
+
 // Hard-won: #1305: one file over 100 KiB blocked every memory snapshot and checkpoint.
 func TestProjectMemoryConnectionRequestsRoundTripReplicaAndBaseline(t *testing.T) {
 	directory := t.TempDir()
@@ -7629,7 +7699,10 @@ func runtimeRelayClosedWriter() io.Writer {
 
 // Hard-won: 630dee318: File polling imposed a five-second startup budget on a correct process tree.
 func TestAcpSupervisorTerminatesDescendantsWhenParentInputEnds(t *testing.T) {
-	for _, brokenOutput := range []bool{false, true} {
+	// Own fixture orphans instead of relying on the test host's PID 1 reaper.
+	relayTestsOwnOrphans(t)
+	for _, c := range []struct{ brokenOutput, leaderExits bool }{{false, false}, {true, false}, {false, true}} {
+		brokenOutput, leaderExits := c.brokenOutput, c.leaderExits
 		func() {
 			root := t.TempDir()
 			marker := filepath.Join(root, "descendant-writes")
@@ -7656,6 +7729,7 @@ read_ready, write_ready = os.pipe()
 if os.fork() == 0:
     os.close(read_ready)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    with open(sys.argv[1] + '.child-pid', 'w') as f: f.write(str(os.getpid()))
     with open(sys.argv[1], 'a') as f: f.write('x')
     with socket.socket(socket.AF_UNIX) as ready:
         ready.connect(sys.argv[2])
@@ -7669,11 +7743,13 @@ if os.fork() == 0:
 os.close(write_ready)
 assert os.read(read_ready, 1) == b'x'
 os.close(read_ready)
+if sys.argv[3] == 'exit': sys.exit(0)
 print('x' * 100000, flush=True)
 while True: time.sleep(1)
 `,
 					marker,
 					readyPath,
+					map[bool]string{true: "exit", false: "stay"}[leaderExits],
 				},
 				Environment:         map[string]string{},
 				ExcludedEnvironment: []string{},
@@ -7713,7 +7789,7 @@ while True: time.sleep(1)
 			case <-time.After(ioTimeout):
 				t.Fatal("timed out waiting for descendant readiness")
 			}
-			if !brokenOutput {
+			if !brokenOutput && !leaderExits {
 				held.Close()
 			}
 			waitCtx, cancel := context.WithTimeout(context.Background(), ioTimeout)
@@ -7729,7 +7805,16 @@ while True: time.sleep(1)
 			} else if result != nil {
 				t.Fatal(result)
 			}
-			time.Sleep(50 * time.Millisecond)
+			text, err := os.ReadFile(filepath.Join(root, "descendant-writes.child-pid"))
+			runtimeRelayMust(t, err)
+			descendant, err := strconv.Atoi(string(text))
+			runtimeRelayMust(t, err)
+			// Success acknowledges group exit, not merely that KILL was
+			// sent. A planned reload's wait for this supervisor cannot
+			// finish earlier.
+			if err := syscall.Kill(descendant, 0); !errors.Is(err, syscall.ESRCH) {
+				t.Fatalf("leader exits %v: the descendant %d is still there: %v", leaderExits, descendant, err)
+			}
 			info, err := os.Stat(marker)
 			runtimeRelayMust(t, err)
 			size := info.Size()
@@ -9005,4 +9090,132 @@ func TestAntigravityConnectedWithHookPublishesSteeringAndEnablesAutomaticSteerin
 	if !ok || drained.LeaseID == nil || drained.Text == nil || drained.Count != 1 || !strings.Contains(*drained.Text, "steer me") {
 		t.Fatalf("drain = %#v", answer)
 	}
+}
+
+func TestFileAttachmentProtocol90TransfersBinaryAndDispatchesFileOnlyPrompt(t *testing.T) {
+	temp := t.TempDir()
+	relayRoot := filepath.Join(temp, "relay")
+	relay := runtimeRelayCell(t, relayRoot, "1.0.0")
+	server, client := runtimeRelayPair(t)
+	wakes := newDispatchWakeChannel()
+	fatal, _ := fatalReports()
+	serving := core.Spawn(func() error {
+		return serveClient(context.Background(), server, relay, wakes, testCredentials(), nil, fatal)
+	})
+	lines := bufio.NewReader(client)
+	exchange := func(protocolVersion uint32, request core.RelayRequest) core.RelayResponseBody {
+		t.Helper()
+		return runtimeRelayExchange(t, lines, client, core.RelayRequestEnvelope{
+			RequestID:       "file-test",
+			ProtocolVersion: protocolVersion,
+			Request:         request,
+		}).Body
+	}
+
+	data := bytes.Repeat(func() []byte {
+		pattern := make([]byte, 256)
+		for i := range pattern {
+			pattern[i] = byte(i)
+		}
+		return pattern
+	}(), 300)
+	reference, err := core.NewFileAttachmentRef(data, "input.bin", "application/octet-stream")
+	runtimeRelayMust(t, err)
+	// core's attachment module reads the unstable ACP schema; a relay prompt
+	// is the stable one. Both share the wire form, so the block crosses by
+	// its JSON.
+	var block acpschema.ContentBlock
+	encodedBlock, err := json.Marshal(reference.ContentBlock())
+	runtimeRelayMust(t, err)
+	runtimeRelayMust(t, json.Unmarshal(encodedBlock, &block))
+	present := core.RelayRequestFileAttachmentPresent{Reference: reference}
+	install := core.RelayRequestInstallFileAttachment{Reference: reference, Data: base64.StdEncoding.EncodeToString(data)}
+	read := core.RelayRequestReadFileAttachment{Reference: reference}
+	submit := core.RelayRequestSubmit{
+		CommandID: "file-only",
+		Command:   core.RelayCommandPrompt{Prompt: []acpschema.ContentBlock{block}},
+	}
+	for _, request := range []core.RelayRequest{present, install, read, submit} {
+		if body, ok := exchange(core.RelayFileAttachmentProtocol-1, request).(core.RelayResponseBodyError); !ok {
+			t.Fatalf("protocol 89 accepted %T: %#v", request, body)
+		}
+	}
+	protocol := core.RelayProtocolVersion
+	if body := exchange(protocol, present); !reflect.DeepEqual(body, core.RelayResponseBody(core.RelayResponseBodyOk{
+		Payload: core.RelayResponsePayloadAttachmentPresent{Present: false},
+	})) {
+		t.Fatalf("present before install: %#v", body)
+	}
+	if body := exchange(protocol, install); !reflect.DeepEqual(body, core.RelayResponseBody(core.RelayResponseBodyOk{
+		Payload: core.RelayResponsePayloadAttachmentInstalled{},
+	})) {
+		t.Fatalf("install: %#v", body)
+	}
+	if body := exchange(protocol, present); !reflect.DeepEqual(body, core.RelayResponseBody(core.RelayResponseBodyOk{
+		Payload: core.RelayResponsePayloadAttachmentPresent{Present: true},
+	})) {
+		t.Fatalf("present after install: %#v", body)
+	}
+	body := exchange(protocol, read)
+	ok, isOk := body.(core.RelayResponseBodyOk)
+	if !isOk {
+		t.Fatalf("expected downloaded file: %#v", body)
+	}
+	downloaded, isData := ok.Payload.(core.RelayResponsePayloadAttachmentData)
+	if !isData {
+		t.Fatalf("expected downloaded file: %#v", body)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(downloaded.Data)
+	runtimeRelayMust(t, err)
+	if !bytes.Equal(decoded, data) {
+		t.Fatal("the file did not round-trip")
+	}
+	locked := relay.Lock()
+	latest := locked.LatestOrdinal()
+	locked.Unlock()
+	if latest != 0 {
+		t.Fatalf("file traffic was journaled: latest ordinal %d", latest)
+	}
+	body = exchange(protocol, submit)
+	if ok, isOk := body.(core.RelayResponseBodyOk); !isOk {
+		t.Fatalf("submit: %#v", body)
+	} else if _, accepted := ok.Payload.(core.RelayResponsePayloadAccepted); !accepted {
+		t.Fatalf("submit: %#v", body)
+	}
+	client.Close()
+	runtimeRelayJoinOk(t, serving, "relay client")
+
+	events, eventRx := runtimeEventChannel()
+	commands := newCommandChannel(1)
+	coordinator, stop := runtimeRelaySpawnCoordinator(relay, eventRx, wakes, commands)
+	defer stop()
+	runtimeRelayEmit(t, events, core.RuntimeEventSessionConfigured{ConfigOptions: []acpschema.SessionConfigOption{}})
+	attachments, isAttachments := runtimeRelayCommandWithin(t, commands, ioTimeout).(CommandRequestPromptAttachments)
+	if !isAttachments {
+		t.Fatal("file-only prompt skipped attachment dispatch")
+	}
+	if attachments.RequestID != "file-only" {
+		t.Fatalf("request id %q", attachments.RequestID)
+	}
+	if attachments.Root != relayRoot {
+		t.Fatalf("root %q, want %q", attachments.Root, relayRoot)
+	}
+	prompt, err := resolveAttachments(attachments.Root, attachments.Prompt)
+	runtimeRelayMust(t, err)
+	path := filepath.Join(attachments.Root, "attachments/files", reference.Sha256[:16], "input.bin")
+	expected := fmt.Sprintf("Attached file: input.bin (application/octet-stream, 75.0 KiB) at %s", path)
+	got, err := json.Marshal(prompt)
+	runtimeRelayMust(t, err)
+	want, err := json.Marshal([]acpschema.ContentBlock{{Text: &acpschema.TextContent{Text: expected}}})
+	runtimeRelayMust(t, err)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("resolved prompt %s, want %s", got, want)
+	}
+	if written := runtimeRelayReadFile(t, path); !bytes.Equal(written, data) {
+		t.Fatal("the materialized file differs")
+	}
+
+	runtimeRelayEmit(t, events, core.RuntimeEventStopped{})
+	events.close()
+	runtimeRelayJoinOk(t, coordinator, "relay coordinator")
 }

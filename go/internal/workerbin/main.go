@@ -314,6 +314,18 @@ type workerCommandDiff struct {
 	json bool
 }
 
+// workerCommandBundle writes the session's committed history as a Git
+// bundle to standard output.
+type workerCommandBundle struct {
+	repository string
+	// base is the commit the session started from, when the controller
+	// recorded one.
+	base *string
+	// branch is the session branch, whose reflog names the commit it was
+	// created at.
+	branch *string
+}
+
 // workerCommandReadFile writes one file from the session workspace to
 // standard output.
 type workerCommandReadFile struct {
@@ -394,6 +406,7 @@ func (workerCommandMailboxHook) isWorkerCommand()          {}
 func (workerCommandMailboxRequest) isWorkerCommand()       {}
 func (workerCommandSubagentMcp) isWorkerCommand()          {}
 func (workerCommandDiff) isWorkerCommand()                 {}
+func (workerCommandBundle) isWorkerCommand()               {}
 func (workerCommandReadFile) isWorkerCommand()             {}
 func (workerCommandFetch) isWorkerCommand()                {}
 func (workerCommandStoreFetch) isWorkerCommand()           {}
@@ -402,7 +415,7 @@ func (workerCommandPushBranch) isWorkerCommand()           {}
 
 // mailboxHookEvents are the values `mailbox-hook --event` accepts (clap's
 // value_parser list).
-var mailboxHookEvents = []string{"PostToolUse", "PostToolBatch"}
+var mailboxHookEvents = []string{"PostToolUse", "PostToolBatch", "Stop"}
 
 // mailboxHookFormats are the values `mailbox-hook --format` accepts; the
 // first is the default.
@@ -491,7 +504,7 @@ func bootstrapLoginEnvironment(parsed *cli, owner *worker.WorkerRootOwner) error
 			return err
 		}
 		needsLogin = launch.RunMode != core.WorkerRunModeCheckpointOnly
-	case workerCommandPrepareHarness, workerCommandDiscoverConfig, workerCommandDiff, workerCommandPushBranch:
+	case workerCommandPrepareHarness, workerCommandDiscoverConfig, workerCommandDiff, workerCommandBundle, workerCommandPushBranch:
 		needsLogin = true
 	default:
 		return nil
@@ -649,6 +662,13 @@ const workerRuntimeThreads = 4
 func runWorker(parsed *cli, exitRoot string, owner *worker.WorkerRootOwner) error {
 	if exitRoot != "" {
 		worker.RecordStartupStep(exitRoot, core.WorkerStartupStepLoginEnvironment)
+	}
+	if run, ok := parsed.command.(commandWorker).command.(workerCommandRun); ok {
+		// A reload that committed before the previous worker stopped is
+		// finished before anything reads launch.json.
+		if _, err := worker.RollForwardPendingReloadIfAny(run.root); err != nil {
+			return core.WorkerHarnessStartupFailure{Message: "recover committed harness reload: " + err.Error()}
+		}
 	}
 	if err := bootstrapLoginEnvironment(parsed, owner); err != nil {
 		return fmt.Errorf("initialize worker environment: %w", err)
@@ -833,11 +853,11 @@ func runCommand(ctx context.Context, parsed command, owner *worker.WorkerRootOwn
 		})
 	case workerCommandDiff:
 		if command.patch {
-			patch, failure := checkpoint.SessionDiffPatch(checkpoint.SystemGit{}, command.repository, command.base, command.branch)
+			patch, failure := checkpoint.SessionDiffPatchBytes(checkpoint.SystemGit{}, command.repository, command.base, command.branch)
 			if failure != nil {
 				return exportError(failure)
 			}
-			return writeStdout([]byte(patch))
+			return writeStdout(patch)
 		}
 		result, failure := checkpoint.SessionDiffDetails(checkpoint.SystemGit{}, command.repository, command.base, command.branch, command.paths)
 		if failure != nil {
@@ -851,6 +871,14 @@ func runCommand(ctx context.Context, parsed command, owner *worker.WorkerRootOwn
 			return writeStdout(data)
 		}
 		return writeStdout([]byte(result.Diff))
+	case workerCommandBundle:
+		// A checkout that recorded no launch base is bundled against what
+		// its origin already has, as a suspended session's is.
+		bundle, failure := checkpoint.SessionBundleBytes(checkpoint.SystemGit{}, command.repository, command.base, command.branch, true, nil)
+		if failure != nil {
+			return exportError(failure)
+		}
+		return writeStdout(bundle)
 	case workerCommandReadFile:
 		data, err := checkpoint.ReadSessionFile(command.root, command.path)
 		if err != nil {

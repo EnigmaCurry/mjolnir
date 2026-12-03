@@ -1084,7 +1084,7 @@ func ExportCheckpointWithNativeState(spec *CheckpointExportSpec, git GitCommandR
 	if slices.ContainsFunc(spec.Repositories, func(repository CheckpointRepositorySpec) bool {
 		return repository.Capture.Equal(CheckpointRepositoryCapture{Mode: CheckpointRepositoryCaptureOriginDelta})
 	}) {
-		if err := verifyOriginDeltaQuiescence(relayRoot, workspaceRoot, spec.Repositories, git); err != nil {
+		if err := verifyOriginDeltaCaptureScope(relayRoot, workspaceRoot, spec.Session.ID, spec.Repositories, git); err != nil {
 			return TargetCheckpoint{}, err
 		}
 	}
@@ -1132,62 +1132,71 @@ func collectCheckpointRepositories(workspaceRoot string, specifications []Checkp
 		UntrackedFilesInclude, &CaptureConsent{})
 }
 
-func verifyOriginDeltaQuiescence(relayRoot string, workspaceRoot string, repositories []CheckpointRepositorySpec, git GitCommandRunner) error {
-	var originDeltaRepositories []*CheckpointRepositorySpec
-	for index := range repositories {
-		if repositories[index].Capture.Mode == CheckpointRepositoryCaptureOriginDelta {
-			originDeltaRepositories = append(originDeltaRepositories, &repositories[index])
-		}
-	}
-	if len(originDeltaRepositories) == 0 {
-		return errors.New("managed clone suspend requires at least one origin-delta repository")
-	}
-	request, ok, err := core.WorkerSuspendRead[core.SuspendRequest](relayRoot, core.WorkerSuspendRequest)
+func verifyOriginDeltaCaptureScope(relayRoot string, workspaceRoot string, sessionID string, repositories []CheckpointRepositorySpec, git GitCommandRunner) error {
+	launch, err := core.WorkerLaunchConfigRead(core.Join(relayRoot, "launch.json"))
 	if err != nil {
 		return err
 	}
-	if !ok {
-		return errors.New("managed clone capture has no quiescence request")
+	if launch.SessionID != sessionID || launch.RunMode != core.WorkerRunModeCheckpointOnly {
+		return errors.New("managed clone capture requires a checkpoint-only worker for this session")
 	}
-	receipt, ok, err := core.WorkerSuspendRead[core.SuspendReceipt](relayRoot, core.WorkerSuspendReceipt)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return errors.New("managed clone capture has no quiescence receipt")
-	}
-	quiesced := false
-	if receipt.Operation == request.Operation && receipt.Error == nil {
-		alive, err := request.Worker.IsAlive()
+	var checkout string
+	if capture := launch.SuspendCapture; capture != nil {
+		// The caller holds the relay barrier. This worker serves that
+		// barrier only after draining writers under its root lock.
+		operation, ok, err := core.WorkerSuspendRead[string](relayRoot, core.WorkerSuspendAccepted)
 		if err != nil {
 			return err
 		}
-		if !alive {
-			launch, err := core.WorkerLaunchConfigRead(core.Join(relayRoot, "launch.json"))
-			if err != nil {
-				return err
-			}
-			quiesced = launch.RunMode == core.WorkerRunModeCheckpointOnly
+		if !ok {
+			return errors.New("managed clone capture has no accepted suspend operation")
 		}
+		if capture.Operation != operation {
+			return errors.New("capture worker belongs to a different suspend operation")
+		}
+		checkout = capture.Checkout
+	} else {
+		// restart_worker_for_checkpoint can replace hel while retaining a
+		// legacy capture launch. Keep its receipt until those launches can
+		// no longer reach the current exporter through that restart.
+		request, ok, err := core.WorkerSuspendRead[core.SuspendRequest](relayRoot, core.WorkerSuspendRequest)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errors.New("managed clone capture has no quiescence request")
+		}
+		receipt, ok, err := core.WorkerSuspendRead[core.SuspendReceipt](relayRoot, core.WorkerSuspendReceipt)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errors.New("managed clone capture has no quiescence receipt")
+		}
+		if receipt.Operation != request.Operation || receipt.Error != nil {
+			return errors.New("managed clone capture requires a successful quiescence receipt")
+		}
+		checkout = request.Checkout
 	}
-	if !quiesced {
-		return errors.New("managed clone capture requires a quiesced worker")
-	}
-	quiescedCheckout, err := checkpointCanonicalize(request.Checkout)
+	quiescedCheckout, err := core.Canonicalize(checkout)
 	if err != nil {
 		return err
 	}
-	for _, repository := range originDeltaRepositories {
+	for index := range repositories {
+		repository := &repositories[index]
+		if repository.Capture.Mode != CheckpointRepositoryCaptureOriginDelta {
+			continue
+		}
 		location, err := locateCheckout(git, core.Join(workspaceRoot, repository.RelativeDestination))
 		if err != nil {
 			return err
 		}
-		topLevel, err := checkpointCanonicalize(location.topLevel)
+		topLevel, err := core.Canonicalize(location.topLevel)
 		if err != nil {
 			return err
 		}
 		if !checkpointPathStartsWith(topLevel, quiescedCheckout) {
-			return errors.New("quiescence receipt belongs to a different checkout")
+			return errors.New("suspend capture scope belongs to a different checkout")
 		}
 	}
 	return nil
@@ -1245,7 +1254,7 @@ func captureOneRepository(git GitCommandRunner, input RepositoryInput, consent *
 
 // originDeltaRepositorySnapshot is the archive snapshot of an origin-delta
 // capture: its metadata and pack, and no legacy Git payloads.
-func originDeltaRepositorySnapshot(repository *CheckpointRepositorySpec, location checkoutLocation, origin string, snapshot WorkspaceSnapshot) RepositorySnapshotOf[stagedPayload] {
+func originDeltaRepositorySnapshot(repository *CheckpointRepositorySpec, location checkoutLocation, origin string, baseCommit string, snapshot WorkspaceSnapshot) RepositorySnapshotOf[stagedPayload] {
 	metadata := snapshot.Metadata
 	var branch *string
 	if metadata.Head.Kind == core.SnapshotHeadBranch {
@@ -1258,6 +1267,7 @@ func originDeltaRepositorySnapshot(repository *CheckpointRepositorySpec, locatio
 			RelativeDestination:  repository.RelativeDestination,
 			CheckoutSubdirectory: location.subdirectory,
 			Origin:               origin,
+			BaseCommit:           baseCommit,
 			HeadCommit:           metadata.Head.Commit,
 			Branch:               branch,
 			OriginDelta:          &metadata,
@@ -1287,10 +1297,14 @@ func collectOriginDelta(
 	if err != nil {
 		return RepositorySnapshotOf[stagedPayload]{}, err
 	}
+	baseCommit, err := remoteWorkspaceBaseOrEmpty(git, location.topLevel)
+	if err != nil {
+		return RepositorySnapshotOf[stagedPayload]{}, err
+	}
 	if snapshot.Metadata.OriginURL == nil {
 		return RepositorySnapshotOf[stagedPayload]{}, errors.New("managed checkout has no origin")
 	}
-	return originDeltaRepositorySnapshot(repository, location, *snapshot.Metadata.OriginURL, snapshot), nil
+	return originDeltaRepositorySnapshot(repository, location, *snapshot.Metadata.OriginURL, baseCommit, snapshot), nil
 }
 
 func RawSnapshotInput(id string, path string, launch *LaunchRecord, originOverride *string, packPath string) RepositoryInput {
@@ -1330,7 +1344,7 @@ func collectOriginDeltaRaw(
 	if snapshot.Metadata.OriginURL != nil {
 		origin = *snapshot.Metadata.OriginURL
 	}
-	return originDeltaRepositorySnapshot(repository, location, origin, snapshot), nil
+	return originDeltaRepositorySnapshot(repository, location, origin, "", snapshot), nil
 }
 
 func CutoffSnapshotInput(id string, path string, _ *string, excludeCommits []string, packPath string) (RepositoryInput, error) {
@@ -1367,7 +1381,21 @@ func collectOriginDeltaCutoff(
 	if err != nil {
 		return RepositorySnapshotOf[stagedPayload]{}, err
 	}
-	return originDeltaRepositorySnapshot(repository, location, "", snapshot), nil
+	baseCommit, err := remoteWorkspaceBaseOrEmpty(git, location.topLevel)
+	if err != nil {
+		return RepositorySnapshotOf[stagedPayload]{}, err
+	}
+	return originDeltaRepositorySnapshot(repository, location, "", baseCommit, snapshot), nil
+}
+
+// remoteWorkspaceBaseOrEmpty is a managed network workspace's recorded launch
+// base, or empty when the checkout records none.
+func remoteWorkspaceBaseOrEmpty(git GitCommandRunner, repository string) (string, error) {
+	base, err := RemoteWorkspaceBase(git, repository)
+	if err != nil || base == nil {
+		return "", err
+	}
+	return *base, nil
 }
 
 // collectCheckpointRepositoriesWithPolicy collects the repositories in
@@ -1545,11 +1573,11 @@ func CheckpointHarnessHome(relayRoot string, requested string) (string, error) {
 	if installed, err = resolveHomeRelativeTargetPath(installed); err != nil {
 		return "", err
 	}
-	requestedReal, err := checkpointCanonicalize(requested)
+	requestedReal, err := core.Canonicalize(requested)
 	if err != nil {
 		return "", fmt.Errorf("resolve checkpoint harness home: %w", err)
 	}
-	installedReal, err := checkpointCanonicalize(installed)
+	installedReal, err := core.Canonicalize(installed)
 	if err != nil {
 		return "", fmt.Errorf("resolve installed worker harness home: %w", err)
 	}

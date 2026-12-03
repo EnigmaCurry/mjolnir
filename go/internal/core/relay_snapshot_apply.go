@@ -746,6 +746,9 @@ func applySessionOpened(snapshot *RelaySnapshot, event *RelayEvent, opened *Rela
 		snapshot.Continuation.QuotaSuppressed = true
 		snapshot.Continuation.WithdrawnOrdinal = &ordinal
 	}
+	// Read this before the id is overwritten. A same-id reopen with no
+	// version-1 evidence still uses the legacy sticky flag.
+	sameID := snapshot.NativeSessionID != nil && *snapshot.NativeSessionID == opened.NativeSessionID
 	nativeSessionID := opened.NativeSessionID
 	snapshot.NativeSessionID = &nativeSessionID
 	snapshot.NativeSessionOpenedOrdinal = &ordinal
@@ -754,20 +757,24 @@ func applySessionOpened(snapshot *RelaySnapshot, event *RelayEvent, opened *Rela
 	snapshot.NativeContinuityLost = opened.NativeContinuityLost
 	snapshot.ReplacedUnusedNativeSessionID = cloneStringPtr(opened.ReplacedUnusedNativeSessionID)
 	// A resumed thread was not created here, so this journal cannot show
-	// everything the thread contains. Once true this never clears: replacing
-	// such a thread would discard native history.
-	if opened.Resumed {
-		snapshot.NativeSessionUsed = true
-	}
+	// everything the thread contains. Replacing it would discard native
+	// history. NativeSessionUsed resets on ContextCleared and on a
+	// non-resumed open of a new native session id.
 	var usage NativeSessionUse
 	switch evidence := snapshot.NativeUseEvidence; {
 	case opened.Resumed:
+		snapshot.NativeSessionUsed = true
 		usage = NativeSessionUseUsed
 	case evidence != nil && evidence.Version == 1 && evidence.NativeSessionID == opened.NativeSessionID:
 		usage = evidence.Usage
-	case snapshot.NativeSessionUsed:
+	case sameID && snapshot.NativeSessionUsed:
+		// Legacy journals proved this same id was used before evidence
+		// existed. Keep that protection.
 		usage = NativeSessionUseUnknown
 	default:
+		// session/new created an empty identity (cross-harness Move, or the
+		// native_continuity_lost replacement).
+		snapshot.NativeSessionUsed = false
 		usage = NativeSessionUseUnused
 	}
 	snapshot.RecordNativeUse(usage)
@@ -2068,6 +2075,73 @@ func recordHandbackMailboxAssignments(snapshot *RelaySnapshot, events []MailboxE
 		assignmentID := id
 		snapshot.HandbackChecks.AssignmentID = &assignmentID
 		handbackContext(snapshot).HandbackUser(id, []acpschema.ContentBlock{relayTextBlock(text)})
+	}
+}
+
+// SeedLegacyDelegatedParentInstructions restores delivered parent
+// authorization from the handback window saved by workers that did not yet
+// keep a dedicated Guardian projection.
+func SeedLegacyDelegatedParentInstructions(snapshot *RelaySnapshot) {
+	if len(snapshot.DelegatedParentInstructions) != 0 {
+		return
+	}
+	if snapshot.HandbackChecks.Context == nil {
+		if snapshot.ManagedSubagent && snapshot.LatestPromptAcceptedOrdinal != nil {
+			snapshot.DelegatedParentInstructionsOmitted = true
+		}
+		return
+	}
+	context := DeepClone(*snapshot.HandbackChecks.Context)
+
+	// /clear reset the conversation, but kept lifetime handback assignments.
+	// Only a retained receipt can prove that a legacy snapshot had a clear.
+	var clearedThrough *uint64
+	for _, receipt := range snapshot.HandledCommands {
+		if _, cleared := receipt.Outcome.(RelayCommandOutcomeContextCleared); !cleared || receipt.TerminalOrdinal == nil {
+			continue
+		}
+		if clearedThrough == nil || *receipt.TerminalOrdinal > *clearedThrough {
+			ordinal := *receipt.TerminalOrdinal
+			clearedThrough = &ordinal
+		}
+	}
+
+	if !context.AuthorizationComplete {
+		snapshot.DelegatedParentInstructionsOmitted = true
+	}
+	for _, message := range context.Messages {
+		if message.Role != "user" {
+			continue
+		}
+		rawID, ok := strings.CutPrefix(message.ID, "user:")
+		if !ok {
+			continue
+		}
+		var id string
+		var kind DelegatedParentInstructionKind
+		if key, parent := strings.CutPrefix(rawID, handbackParentMailboxPrefix); parent {
+			if clearedThrough != nil {
+				ordinal, delivered := snapshot.DeliveredMailboxEventKeys[key]
+				if !delivered {
+					snapshot.DelegatedParentInstructionsOmitted = true
+					continue
+				}
+				if ordinal <= *clearedThrough {
+					continue
+				}
+			}
+			id, kind = "parent-mailbox:"+key, DelegatedParentInstructionKindParentMessage
+		} else if producer, generated := GeneratedPromptOf(rawID); clearedThrough == nil && generated && producer == GeneratedPromptSubagentSpawn {
+			id, kind = rawID, DelegatedParentInstructionKindSpawnBrief
+		} else {
+			continue
+		}
+		// A head/tail trim did not change the legacy completeness flag, and
+		// assistant eviction does not say whether a parent entry was lost.
+		if strings.Contains(message.Text, trimMiddleMarkerSuffix) {
+			snapshot.DelegatedParentInstructionsOmitted = true
+		}
+		recordDelegatedParentInstruction(snapshot, DelegatedParentInstruction{ID: id, Kind: kind, Text: message.Text})
 	}
 }
 

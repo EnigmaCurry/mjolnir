@@ -76,6 +76,7 @@ func sessionMetadataText(session *core.SessionRecord, detail *SessionDetail, ope
 		false,
 		AttentionLevelIdle,
 		nil,
+		0,
 		operation,
 		renderNowEpochSeconds,
 		sessionTargetLabel(&state, session, operation, config),
@@ -471,7 +472,7 @@ func TestPaneSizeControlsAreStyledRegisteredAndClickableWithoutMovingFocus(t *te
 	if focusedTargets == "" {
 		t.Fatal("focused Targets row")
 	}
-	if !strings.Contains(focusedTargets, "─ Targets ──") || !strings.HasSuffix(focusedTargets, "─") || strings.Contains(focusedTargets, "═") {
+	if !strings.Contains(focusedTargets, "─ Targets ▾ ──") || !strings.HasSuffix(focusedTargets, "─") || strings.Contains(focusedTargets, "═") {
 		t.Fatal(focusedTargets)
 	}
 	dashboard.focus = FocusSessions
@@ -1119,6 +1120,53 @@ func TestAStartingSessionKeepsOnePreviewAcrossIncompleteStatePublications(t *tes
 	}
 }
 
+func TestIdleParentShowsWorkingSubagentWithASpinnerAndNoIdleClock(t *testing.T) {
+	session := runningSession()
+	id := session.ID
+	dashboard := dashboardWithSession(session)
+	serveAttention(dashboard, []string{id}, core.SessionAttentionWorking)
+	verdict := dashboard.verdict(id)
+	verdict.Working = true
+	verdict.Idle = true
+	verdict.WorkingDescendants = 1
+	dashboard.setSessionVerdict(id, verdict)
+
+	since := int64(1000)
+	detail := &SessionDetail{
+		activity: client.SessionActivity{
+			ReportedState: &core.ActivityState{Kind: core.ActivityStateIdle, SinceMs: &since},
+		},
+	}
+	(*dashboard.sessionDetails.Mut())[id] = detail
+
+	rows := drawnSessionRows(dashboard, 80)
+	lines := rows[0].lines
+	if !slices.ContainsFunc(lines, func(line chat.Line) bool {
+		return strings.Contains(line.String(), chat.ThemeGlyphs().Working)
+	}) {
+		t.Fatalf("no working glyph in %q", lines)
+	}
+	index := slices.IndexFunc(lines, func(line chat.Line) bool { return strings.Contains(line.String(), "1 subagent") })
+	if index < 0 {
+		t.Fatalf("no subagent line in %q", lines)
+	}
+	if got := lines[index].Spans[2].Content; got != "1 subagent" {
+		t.Fatalf("the spinner precedes the label: span = %q", got)
+	}
+	if slices.ContainsFunc(lines, func(line chat.Line) bool { return strings.Contains(line.String(), "Idle") }) {
+		t.Fatalf("a line says Idle: %q", lines)
+	}
+	if !dashboard.NeedsFastTick() {
+		t.Fatal("needs_fast_tick")
+	}
+	if !dashboard.AnimationChanged() {
+		t.Fatal("animation_changed")
+	}
+	if clock, ok := sessionDisplayClock(dashboard, &session, (*dashboard.sessionDetails.Get())[id], nil, false, nil, 60); ok {
+		t.Fatalf("display clock = %q", clock)
+	}
+}
+
 func TestFinishingALaunchRemovesAPreviewAbsentFromAuthoritativeState(t *testing.T) {
 	session := runningSession()
 	id := session.ID
@@ -1239,7 +1287,7 @@ func TestTheMinimizedListFollowsTheTerminalHeightEachFrame(t *testing.T) {
 func minimizedProfilesRow(t *testing.T, dashboard *DashboardState) string {
 	t.Helper()
 	for _, line := range drawn(dashboard, 120, 44) {
-		if strings.Contains(line, "─ Profiles ──") {
+		if strings.Contains(line, "─ Profiles ▾ ──") {
 			return line
 		}
 	}
@@ -1392,7 +1440,7 @@ func TestTheMinimizedRowsStayExplicitAboutReadingsTheyDoNotHave(t *testing.T) {
 	// No sample at all.
 	targets := func(lines []string) string {
 		for _, line := range lines {
-			if strings.Contains(line, "─ Targets ──") {
+			if strings.Contains(line, "─ Targets ▾ ──") {
 				return line
 			}
 		}

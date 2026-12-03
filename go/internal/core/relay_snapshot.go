@@ -160,29 +160,33 @@ func RelayCommandMinimumProtocol(command RelayCommand) uint32 {
 	case RelayCommandCancelTurn:
 		return 7
 	case RelayCommandPrompt:
+		unstable, converted := relayPromptAsUnstable(command.Prompt)
+		if converted && HasFileReferences(unstable) {
+			return RelayFileAttachmentProtocol
+		}
 		if kind, _, ok := ContextCommandOf(command.Prompt); ok && kind == ContextCommandClear {
 			return 15
 		}
-		if relayPromptHasAttachmentReferences(command.Prompt) {
+		if converted && HasReferences(unstable) {
 			return 8
 		}
 	}
 	return RelayMinProtocolVersion
 }
 
-// relayPromptHasAttachmentReferences asks the attachment module, which reads
-// prompts as the unstable ACP schema, about a stable-schema prompt. The two
-// schemas share the wire form, so the prompt crosses by its JSON.
-func relayPromptHasAttachmentReferences(prompt []acpschema.ContentBlock) bool {
+// relayPromptAsUnstable reads a stable-schema prompt as the unstable ACP
+// schema the attachment module reads prompts in. The two schemas share the
+// wire form, so the prompt crosses by its JSON.
+func relayPromptAsUnstable(prompt []acpschema.ContentBlock) ([]acpunstable.ContentBlock, bool) {
 	encoded, err := relayMarshalJSON(prompt)
 	if err != nil {
-		return false
+		return nil, false
 	}
 	var unstable []acpunstable.ContentBlock
 	if json.Unmarshal(encoded, &unstable) != nil {
-		return false
+		return nil, false
 	}
-	return HasReferences(unstable)
+	return unstable, true
 }
 
 // RelayCommandIsQueueEntry reports whether this command waits its turn in the
@@ -619,9 +623,10 @@ func (c *RelayCursor) UnmarshalJSON(data []byte) error {
 // in-place Move, bound to the relay's store_id. While present, queued
 // prompts and config entries are not promoted or claimed.
 type InPlaceMoveHold struct {
-	OperationID               string   `json:"operation_id"`
-	CapturedPendingCommandIDs []string `json:"captured_pending_command_ids"`
-	HarnessRestarted          bool     `json:"harness_restarted,omitempty"`
+	ReloadPhase               *InPlaceReloadPhase `json:"reload_phase,omitempty"`
+	OperationID               string              `json:"operation_id"`
+	CapturedPendingCommandIDs []string            `json:"captured_pending_command_ids"`
+	HarnessRestarted          bool                `json:"harness_restarted,omitempty"`
 }
 
 // UnmarshalJSON requires the fields serde requires; harness_restarted
@@ -1004,6 +1009,22 @@ func (s *RelayOperationalState) ActivityState() ActivityState {
 	}
 	facts := s.Facts()
 	return Classify(&facts)
+}
+
+// IsComputing reports whether the worker's work can make progress while the
+// foreground waits for input.
+func (s *RelayOperationalState) IsComputing(waitingForInput bool) bool {
+	state := s.ActivityState()
+	return state.IsComputing(waitingForInput, len(s.BackgroundCommands) > 0 || len(s.ActiveUserShells) > 0)
+}
+
+// HasRunningTurnOrRetry reports whether a turn is open or a retry is armed.
+func (s *RelayOperationalState) HasRunningTurnOrRetry() bool {
+	return s.ActivePrompt != nil ||
+		s.HarnessTurn != nil ||
+		s.Goal.Running() ||
+		(s.CapacityRetry != nil && !s.CapacityRetry.Submitted) ||
+		(s.Continuation.QuotaRecovery != nil && !s.Continuation.QuotaRecovery.Submitted)
 }
 
 // IsQuiet reports whether nothing the worker owns would be destroyed by
@@ -1679,8 +1700,10 @@ type RelaySnapshot struct {
 	// outside this journal. Codex writes a thread's rollout only at its first
 	// user message, so an unused thread can be missing on disk and safely
 	// replaced; a used one cannot. Older snapshots omit the field and read as
-	// false, and it is written only once true so an older worker keeps
-	// reading the snapshots of sessions that never used their thread.
+	// false. It resets on ContextCleared and on a non-resumed SessionOpened
+	// that records a new native session id. It is omitted while false so an
+	// older worker keeps reading the snapshots of sessions that never used
+	// their thread.
 	NativeSessionUsed bool                      `json:"native_session_used,omitempty"`
 	NativeUseEvidence *NativeSessionUseEvidence `json:"native_use_evidence,omitempty"`
 	// Accepted command receipts retained until their durable operation
@@ -3648,4 +3671,63 @@ func UnmarshalRelayCommandOutcomeJSON(data []byte) (RelayCommandOutcome, error) 
 		return nil, err
 	}
 	return value, nil
+}
+
+// InPlaceReloadPhaseKind names an InPlaceReloadPhase variant (serde tag
+// "phase", snake_case).
+type InPlaceReloadPhaseKind string
+
+const (
+	InPlaceReloadPhaseCommitted         InPlaceReloadPhaseKind = "committed"
+	InPlaceReloadPhaseStarted           InPlaceReloadPhaseKind = "started"
+	InPlaceReloadPhaseFailedAfterCommit InPlaceReloadPhaseKind = "failed_after_commit"
+)
+
+// InPlaceReloadPhase is how far a staged in-place reload has got (Rust enum
+// InPlaceReloadPhase, internally tagged by "phase"). Message is set only for
+// InPlaceReloadPhaseFailedAfterCommit.
+type InPlaceReloadPhase struct {
+	Phase   InPlaceReloadPhaseKind
+	Message string
+}
+
+// inPlaceReloadFailure is the content of the failed_after_commit phase.
+type inPlaceReloadFailure struct {
+	Message string `json:"message"`
+}
+
+// MarshalJSON writes serde's internally tagged form.
+func (p InPlaceReloadPhase) MarshalJSON() ([]byte, error) {
+	switch p.Phase {
+	case InPlaceReloadPhaseCommitted, InPlaceReloadPhaseStarted:
+		return relayInternalJSON("phase", string(p.Phase), nil)
+	case InPlaceReloadPhaseFailedAfterCommit:
+		return relayInternalJSON("phase", string(p.Phase), inPlaceReloadFailure{p.Message})
+	}
+	return nil, fmt.Errorf("unknown in-place reload phase %q", p.Phase)
+}
+
+// UnmarshalJSON reads serde's internally tagged form; failed_after_commit
+// requires its message.
+func (p *InPlaceReloadPhase) UnmarshalJSON(data []byte) error {
+	name, err := relaySplitInternal(data, "phase")
+	if err != nil {
+		return fmt.Errorf("decode InPlaceReloadPhase: %w", err)
+	}
+	switch kind := InPlaceReloadPhaseKind(name); kind {
+	case InPlaceReloadPhaseCommitted, InPlaceReloadPhaseStarted:
+		*p = InPlaceReloadPhase{Phase: kind}
+		return nil
+	case InPlaceReloadPhaseFailedAfterCommit:
+		var wire inPlaceReloadFailure
+		if err := relayRequireKeys(data, reflect.TypeFor[inPlaceReloadFailure](), "message"); err != nil {
+			return err
+		}
+		if err := json.Unmarshal(data, &wire); err != nil {
+			return err
+		}
+		*p = InPlaceReloadPhase{Phase: kind, Message: wire.Message}
+		return nil
+	}
+	return fmt.Errorf("decode InPlaceReloadPhase: unknown variant %q", name)
 }

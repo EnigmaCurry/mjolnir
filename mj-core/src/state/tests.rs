@@ -558,6 +558,7 @@ fn sample_config() -> Config {
         guardian: crate::config::GuardianConfig::default(),
         images: Default::default(),
         containers: Default::default(),
+        mcp: Default::default(),
         jev: Default::default(),
         quota: Default::default(),
         keys: Default::default(),

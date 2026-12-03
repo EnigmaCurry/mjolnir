@@ -864,7 +864,7 @@ func absoluteGitPath(repository string, output []byte) (string, error) {
 		return "", err
 	}
 	// std::path::absolute, which snapshot.rs uses as well.
-	return snapshotAbsolute(gitJoin(repository, path))
+	return core.AbsolutePath(gitJoin(repository, path))
 }
 
 // gitDirectories returns the worktree's own Git directory and the
@@ -891,25 +891,15 @@ func gitDirectories(runner GitCommandRunner, repository string) (gitDir string, 
 }
 
 func sameDirectory(left string, right string) (bool, error) {
-	canonicalLeft, err := gitCanonicalize(left)
+	canonicalLeft, err := core.Canonicalize(left)
 	if err != nil {
 		return false, fmt.Errorf("resolve %s: %w", left, err)
 	}
-	canonicalRight, err := gitCanonicalize(right)
+	canonicalRight, err := core.Canonicalize(right)
 	if err != nil {
 		return false, fmt.Errorf("resolve %s: %w", right, err)
 	}
 	return canonicalLeft == canonicalRight, nil
-}
-
-// gitCanonicalize is Rust's `fs::canonicalize`: an absolute path with every
-// link resolved, which must exist.
-func gitCanonicalize(path string) (string, error) {
-	absolute, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	return filepath.EvalSymlinks(absolute)
 }
 
 // scratchIndex is a scratch index of its own for one capture or merge,
@@ -1817,7 +1807,7 @@ func unquoteGitPath(path []byte) (string, error) {
 // registeredWorktreePaths reads registered checkout paths without pruning
 // them. Old-Git path checks apply only inside the requested checkout.
 func registeredWorktreePaths(runner GitCommandRunner, repository string) ([]string, error) {
-	topLevel, err := gitCanonicalize(repository)
+	topLevel, err := core.Canonicalize(repository)
 	if err != nil {
 		return nil, fmt.Errorf("resolve %s: %w", repository, err)
 	}
@@ -1909,7 +1899,7 @@ func registeredWorktreePaths(runner GitCommandRunner, repository string) ([]stri
 // is gone, holds nothing this checkout's session owns and is left out; this
 // never prunes a registration.
 func discoverLinkedWorktrees(runner GitCommandRunner, repository string) ([]linkedWorktreeDirectory, error) {
-	topLevel, err := gitCanonicalize(repository)
+	topLevel, err := core.Canonicalize(repository)
 	if err != nil {
 		return nil, fmt.Errorf("resolve %s: %w", repository, err)
 	}
@@ -1929,7 +1919,7 @@ func discoverLinkedWorktrees(runner GitCommandRunner, repository string) ([]link
 		if !archivePathStartsWith(path, repository) && !archivePathStartsWith(path, topLevel) {
 			continue
 		}
-		directory, err := gitCanonicalize(path)
+		directory, err := core.Canonicalize(path)
 		if errors.Is(err, fs.ErrNotExist) {
 			// Registered, but the directory is gone: nothing to capture.
 			continue
@@ -2673,7 +2663,7 @@ func restoreLinkedWorktree(runner GitCommandRunner, repository string, worktree 
 		return nil, fmt.Errorf("inspect %s: %w", directory, err)
 	}
 
-	canonicalRepository, err := gitCanonicalize(repository)
+	canonicalRepository, err := core.Canonicalize(repository)
 	if err != nil {
 		return nil, fmt.Errorf("resolve %s: %w", repository, err)
 	}
@@ -3322,7 +3312,7 @@ func writeUntrackedTar(
 			return fmt.Errorf("stat untracked path %s: %w", source, err)
 		}
 		if len(linkedWorktrees) > 0 && metadata.IsDir() {
-			directory, err := gitCanonicalize(source)
+			directory, err := core.Canonicalize(source)
 			if err != nil {
 				return fmt.Errorf("resolve %s: %w", source, err)
 			}
@@ -3875,6 +3865,199 @@ func SessionDiffPatch(runner GitCommandRunner, repository string, base *string, 
 	return details.Diff, nil
 }
 
+// locateSessionBase locates the checkout and names the revision a session
+// export compares against: the caller's base, else the launch base the
+// checkout recorded. A nil base means no base is recorded anywhere.
+func locateSessionBase(runner GitCommandRunner, repository string, base *string, branch *string) (string, *string, SessionExportError) {
+	failed := func(err error) (string, *string, SessionExportError) {
+		return "", nil, SessionExportErrorFailed{Err: err}
+	}
+	checkout, err := locateCheckout(runner, repository)
+	if err != nil {
+		return failed(err)
+	}
+	repository = checkout.topLevel
+	if base != nil {
+		requested := strings.TrimSpace(*base)
+		if requested == "" {
+			return "", nil, SessionExportErrorRefused("diff base must not be empty")
+		}
+		return checkout.topLevel, &requested, nil
+	}
+	recorded, err := RemoteWorkspaceBase(runner, repository)
+	if err != nil {
+		return failed(err)
+	}
+	if branch != nil && recorded == nil {
+		recorded, err = branchCreationCommit(runner, repository, *branch)
+		if err != nil {
+			return failed(err)
+		}
+	}
+	return checkout.topLevel, recorded, nil
+}
+
+// resolveSessionDiffBase locates the checkout and resolves the commit a
+// session diff compares against: the checkout's top level and the base.
+func resolveSessionDiffBase(runner GitCommandRunner, repository string, base *string, branch *string) (string, string, SessionExportError) {
+	topLevel, recorded, exportErr := locateSessionBase(runner, repository, base, branch)
+	if exportErr != nil {
+		return "", "", exportErr
+	}
+	if recorded == nil {
+		return "", "", SessionExportErrorRefused("no session base recorded")
+	}
+	return resolveCommit(runner, topLevel, *recorded)
+}
+
+func resolveCommit(runner GitCommandRunner, topLevel string, base string) (string, string, SessionExportError) {
+	failed := func(err error) (string, string, SessionExportError) {
+		return "", "", SessionExportErrorFailed{Err: err}
+	}
+	resolved, err := runGit(runner, topLevel,
+		[]string{"rev-parse", "--verify", "--end-of-options", base + "^{commit}"}, nil)
+	if err != nil {
+		return failed(err)
+	}
+	if resolved.Status != 0 {
+		return "", "", SessionExportErrorRefused(
+			fmt.Sprintf("diff base %s does not resolve to a commit", gitRustDebugString(base)))
+	}
+	resolvedBase, err := trimOutput(resolved.Stdout, "resolve the session diff base")
+	if err != nil {
+		return failed(err)
+	}
+	return topLevel, resolvedBase, nil
+}
+
+// SessionBundleBytes exports the session's committed history as a native
+// Git bundle.
+//
+// The bundle holds `HEAD`, the local branches and the tags, and the commits
+// they reach beyond the session base. The base is base, else the launch base
+// the checkout recorded; with none recorded and fallbackOrigin set, it is
+// everything `origin` already has. Stashes, operation state and Mjolnir's
+// own refs are not bundled, so the bundle is committed history and nothing
+// else. A session with no commits beyond its base is refused, because Git
+// cannot write an empty bundle and its edits are in the patch export.
+//
+// selectedRefs names exactly the refs to bundle besides `HEAD`, for a
+// checkout whose branches and tags are not all the session's: one rebuilt
+// from a seed repository also holds what the seed gained since. Nil bundles
+// every local branch and tag of a checkout that owns its Git directory. A
+// linked worktree shares branches and tags with its siblings, so it bundles
+// only its own `HEAD` and the branch checked out there.
+func SessionBundleBytes(runner GitCommandRunner, repository string, base *string, branch *string, fallbackOrigin bool, selectedRefs []string) ([]byte, SessionExportError) {
+	failed := func(err error) ([]byte, SessionExportError) {
+		return nil, SessionExportErrorFailed{Err: err}
+	}
+	for _, name := range selectedRefs {
+		if !strings.HasPrefix(name, "refs/") {
+			return failed(fmt.Errorf("%s is not a full ref name", gitRustDebugString(name)))
+		}
+	}
+	topLevel, recorded, exportErr := locateSessionBase(runner, repository, base, branch)
+	if exportErr != nil {
+		return nil, exportErr
+	}
+	var exclusion []string
+	var noneMessage string
+	switch {
+	case recorded != nil:
+		_, resolved, exportErr := resolveCommit(runner, topLevel, *recorded)
+		if exportErr != nil {
+			return nil, exportErr
+		}
+		exclusion = []string{"^" + resolved}
+		noneMessage = "no commits beyond the session base; use `mj export --kind patch` for uncommitted edits"
+	case fallbackOrigin:
+		hasOrigin, err := HasOriginRefs(runner, topLevel)
+		if err != nil {
+			return failed(err)
+		}
+		if !hasOrigin {
+			return nil, SessionExportErrorRefused(
+				"no session base is recorded and the checkout has no origin refs to bundle against; use `mj export --kind patch` for uncommitted edits")
+		}
+		exclusion = []string{"--not", "--remotes=origin"}
+		noneMessage = "no commits beyond origin; use `mj export --kind patch` for uncommitted edits"
+	default:
+		return nil, SessionExportErrorRefused("no session base recorded")
+	}
+	gitDir, commonDir, err := gitDirectories(runner, topLevel)
+	if err != nil {
+		return failed(err)
+	}
+	ownsGitDir, err := sameDirectory(gitDir, commonDir)
+	if err != nil {
+		return failed(err)
+	}
+	ownRefs := selectedRefs
+	if selectedRefs == nil && !ownsGitDir {
+		// Git lets one worktree hold a branch, and it names the same commit
+		// as `HEAD`; a detached `HEAD` has none.
+		branch, err := runGit(runner, topLevel, []string{"symbolic-ref", "--quiet", "HEAD"}, nil)
+		if err != nil {
+			return failed(err)
+		}
+		switch branch.Status {
+		case 0:
+			name, err := trimOutput(branch.Stdout, "read the checked-out branch")
+			if err != nil {
+				return failed(err)
+			}
+			ownRefs = []string{name}
+		case 1:
+			ownRefs = []string{}
+		default:
+			return failed(gitFailure("read the checked-out branch", &branch))
+		}
+	}
+	selection := func(verb ...string) []string {
+		if ownRefs == nil {
+			return slices.Concat(verb, []string{"HEAD", "--branches", "--tags"}, exclusion)
+		}
+		// A BTreeSet in Rust: each ref once, in byte order.
+		refs := slices.Compact(slices.Sorted(slices.Values(ownRefs)))
+		return slices.Concat(verb, []string{"HEAD"}, refs, exclusion)
+	}
+	counted, err := gitBytesOwned(runner, topLevel, selection("rev-list", "--count"), "count commits beyond the session base")
+	if err != nil {
+		return failed(err)
+	}
+	countText, err := gitDecodeUTF8(counted)
+	if err != nil {
+		return failed(fmt.Errorf("decode the commit count: %w", err))
+	}
+	count, err := gitParseUint(strings.TrimSpace(countText), 64)
+	if err != nil {
+		return failed(fmt.Errorf("parse the commit count: %w", err))
+	}
+	if count == 0 {
+		return nil, SessionExportErrorRefused(noneMessage)
+	}
+	bundle, err := gitBytesOwned(runner, topLevel, selection("bundle", "create", "-"), "create the session bundle")
+	if err != nil {
+		return failed(err)
+	}
+	return bundle, nil
+}
+
+// SessionDiffPatchBytes exports the whole-checkout patch as the exact bytes
+// Git wrote. File content is not required to be UTF-8, so this must not go
+// through a string conversion.
+func SessionDiffPatchBytes(runner GitCommandRunner, repository string, base *string, branch *string) ([]byte, SessionExportError) {
+	repository, resolvedBase, exportErr := resolveSessionDiffBase(runner, repository, base, branch)
+	if exportErr != nil {
+		return nil, exportErr
+	}
+	patch, err := sessionPatchBytes(runner, repository, resolvedBase, nil)
+	if err != nil {
+		return nil, SessionExportErrorFailed{Err: err}
+	}
+	return patch, nil
+}
+
 // sessionDiffWithMode: nil paths select the whole-checkout patch used by
 // export; empty paths the summary.
 func sessionDiffWithMode(runner GitCommandRunner, repository string, base *string, branch *string, paths []string) (SessionDiff, SessionExportError) {
@@ -3884,54 +4067,9 @@ func sessionDiffWithMode(runner GitCommandRunner, repository string, base *strin
 	if slices.Contains(paths, "") {
 		return SessionDiff{}, SessionExportErrorRefused("diff paths must not be empty")
 	}
-	checkout, err := locateCheckout(runner, repository)
-	if err != nil {
-		return failed(err)
-	}
-	repository = checkout.topLevel
-	var requested string
-	if base != nil {
-		requested = strings.TrimSpace(*base)
-		if requested == "" {
-			return SessionDiff{}, SessionExportErrorRefused("diff base must not be empty")
-		}
-	} else {
-		var recorded *string
-		var err error
-		if branch != nil {
-			recorded, err = RemoteWorkspaceBase(runner, repository)
-			if err != nil {
-				return failed(err)
-			}
-			if recorded == nil {
-				recorded, err = branchCreationCommit(runner, repository, *branch)
-				if err != nil {
-					return failed(err)
-				}
-			}
-		} else {
-			recorded, err = RemoteWorkspaceBase(runner, repository)
-			if err != nil {
-				return failed(err)
-			}
-		}
-		if recorded == nil {
-			return SessionDiff{}, SessionExportErrorRefused("no session base recorded")
-		}
-		requested = *recorded
-	}
-	resolved, err := runGit(runner, repository,
-		[]string{"rev-parse", "--verify", "--end-of-options", requested + "^{commit}"}, nil)
-	if err != nil {
-		return failed(err)
-	}
-	if resolved.Status != 0 {
-		return SessionDiff{}, SessionExportErrorRefused(
-			fmt.Sprintf("diff base %s does not resolve to a commit", gitRustDebugString(requested)))
-	}
-	resolvedBase, err := trimOutput(resolved.Stdout, "resolve the session diff base")
-	if err != nil {
-		return failed(err)
+	repository, resolvedBase, exportErr := resolveSessionDiffBase(runner, repository, base, branch)
+	if exportErr != nil {
+		return SessionDiff{}, exportErr
 	}
 	head, err := gitText(runner, repository, []string{"rev-parse", "--verify", "HEAD^{commit}"})
 	if err != nil {
@@ -3988,6 +4126,14 @@ func sessionDiffWithMode(runner GitCommandRunner, repository string, base *strin
 // sessionPatch is the patch of the given paths, or of the whole checkout
 // when paths is nil.
 func sessionPatch(runner GitCommandRunner, repository string, base string, paths []string) (string, error) {
+	patch, err := sessionPatchBytes(runner, repository, base, paths)
+	if err != nil {
+		return "", err
+	}
+	return core.LossyUTF8(patch), nil
+}
+
+func sessionPatchBytes(runner GitCommandRunner, repository string, base string, paths []string) ([]byte, error) {
 	arguments := slices.Clone(sessionDiffConfig[:])
 	if paths != nil {
 		arguments = append(arguments, "--literal-pathspecs")
@@ -3998,11 +4144,7 @@ func sessionPatch(runner GitCommandRunner, repository string, base string, paths
 	} else {
 		arguments = append(arguments, ":/")
 	}
-	patch, err := gitBytesOwned(runner, repository, arguments, "diff tracked session paths")
-	if err != nil {
-		return "", err
-	}
-	return core.LossyUTF8(patch), nil
+	return gitBytesOwned(runner, repository, arguments, "diff tracked session paths")
 }
 
 // nulRecords are the non-empty NUL-separated records, each read as lossy

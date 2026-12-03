@@ -28,6 +28,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -92,7 +93,7 @@ const GuardianProjectInstructionsBytes = 32 * 1024
 // CollectProjectInstructions collects repository instruction files from the
 // working directory's scope; ok is false when there are none.
 func CollectProjectInstructions(cwd string) (string, bool) {
-	canonical, err := guardianCanonicalize(cwd)
+	canonical, err := Canonicalize(cwd)
 	if err != nil {
 		return "", false
 	}
@@ -118,7 +119,7 @@ func CollectProjectInstructions(cwd string) (string, bool) {
 	} else {
 		home := ""
 		if path, ok := UserHome(); ok {
-			if resolved, err := guardianCanonicalize(path); err == nil {
+			if resolved, err := Canonicalize(path); err == nil {
 				home = resolved
 			}
 		}
@@ -137,7 +138,7 @@ func CollectProjectInstructions(cwd string) (string, bool) {
 		found := false
 		for _, name := range []string{"AGENTS.override.md", "AGENTS.md"} {
 			candidate := filepath.Join(dir, name)
-			resolved, err := guardianCanonicalize(candidate)
+			resolved, err := Canonicalize(candidate)
 			if err != nil {
 				continue
 			}
@@ -180,15 +181,6 @@ func CollectProjectInstructions(cwd string) (string, bool) {
 		return "", false
 	}
 	return instructions.String(), true
-}
-
-// guardianCanonicalize is std::fs::canonicalize.
-func guardianCanonicalize(path string) (string, error) {
-	absolute, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	return filepath.EvalSymlinks(absolute)
 }
 
 // guardianAncestors is Path::ancestors of a clean absolute path: the path,
@@ -672,6 +664,14 @@ type DelegatedParentInstruction struct {
 
 func (i *DelegatedParentInstruction) UnmarshalJSON(data []byte) error {
 	type plain DelegatedParentInstruction
+	members, err := transcriptObject(data)
+	if err != nil {
+		return err
+	}
+	// serde reads none of the fields from null.
+	if err := relayRejectNullFields(members, reflect.TypeFor[plain](), nil); err != nil {
+		return err
+	}
 	return transcriptStrictDecode(data, (*plain)(i), true)
 }
 
@@ -912,7 +912,7 @@ func (r *GuardianReviewRequest) renderRequest(actionInstructions string) string 
 			fmt.Fprintf(&text, "[%d] %s: %s — %s\n", index+1,
 				guardianCompactJSON(review.Tool), review.Outcome.asStr(), guardianCompactJSON(review.ActionSummary))
 			if review.RiskLevel != nil {
-				fmt.Fprintf(&text, "Risk level: %s\n", review.RiskLevel.asStr())
+				fmt.Fprintf(&text, "Risk level: %s\n", review.RiskLevel.AsStr())
 			}
 			if review.UserAuthorization != nil {
 				fmt.Fprintf(&text, "User authorization: %s\n", review.UserAuthorization.asStr())
@@ -1806,7 +1806,8 @@ const (
 	RiskLevelCritical RiskLevel = "critical"
 )
 
-func (l RiskLevel) asStr() string {
+// AsStr is the level as the reviewer and the forms write it.
+func (l RiskLevel) AsStr() string {
 	return string(l)
 }
 
@@ -1959,11 +1960,27 @@ func (a *Assessment) EnforcedOutcome() Outcome {
 	return a.Outcome
 }
 
-// DenialNotice is the transcript notice for a denied action: what was
-// refused, as the permission form would show it, then Codex's "Reason:"
-// line.
-func DenialNotice(subject, rationale string) string {
-	return fmt.Sprintf("Mjolnir guardian denied %s\nReason: %s", subject, rationale)
+// DeniedEscalationPreface is the line the person's form opens with when the
+// guardian flagged a request instead of allowing it.
+//
+// Kept to a single line with rationale bounded by TrimMiddle so compact
+// push/desktop alerts (`phone_line`) carry the risk and reason, and so a long
+// rationale cannot evict older human answers from `retained_count`.
+//
+// Corpus builders consuming stored permission form messages must strip this
+// preface: `wolf_action_text` only strips form headers whose first line ends
+// with `" requests permission:"`, so leaving this line attached would leak
+// the guardian's own verdict and rationale into offline training/eval inputs.
+func DeniedEscalationPreface(riskLevel *RiskLevel, rationale string) string {
+	collapsed := strings.Join(strings.Fields(rationale), " ")
+	reason := "auto-review did not approve this action"
+	if collapsed != "" {
+		reason = TrimMiddle(collapsed)
+	}
+	if riskLevel != nil {
+		return fmt.Sprintf("Mjolnir guardian flagged this as %s risk: %s\n", riskLevel.AsStr(), reason)
+	}
+	return fmt.Sprintf("Mjolnir guardian flagged this request: %s\n", reason)
 }
 
 // AskPersonPreface is the line the person's form opens with when the

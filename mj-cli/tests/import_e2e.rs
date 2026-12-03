@@ -96,6 +96,7 @@ async fn imported_claude_session_resumes_natively_async() -> anyhow::Result<()> 
     let mut config = Config {
         images: Default::default(),
         containers: Default::default(),
+        mcp: Default::default(),
         keys: Default::default(),
         jev: Default::default(),
         quota: Default::default(),
@@ -228,6 +229,7 @@ async fn imported_kimi_session_resumes_natively_async() -> anyhow::Result<()> {
     let config = Config {
         images: Default::default(),
         containers: Default::default(),
+        mcp: Default::default(),
         keys: Default::default(),
         jev: Default::default(),
         quota: Default::default(),
@@ -367,6 +369,7 @@ async fn imported_grok_session_resumes_natively_async() -> anyhow::Result<()> {
     let config = Config {
         images: Default::default(),
         containers: Default::default(),
+        mcp: Default::default(),
         keys: Default::default(),
         jev: Default::default(),
         quota: Default::default(),
@@ -613,6 +616,7 @@ async fn imported_codex_session_resumes_natively_async() -> anyhow::Result<()> {
     let config = Config {
         images: Default::default(),
         containers: Default::default(),
+        mcp: Default::default(),
         keys: Default::default(),
         jev: Default::default(),
         quota: Default::default(),

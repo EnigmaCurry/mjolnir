@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"maps"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -27,10 +26,25 @@ func OracleLaunchEnabled(session *core.SessionRecord, ownsEnvironment bool, choi
 	return ownsEnvironment && len(session.EffectiveOracle(choices)) != 0
 }
 
-type WorkerFilePreparation int
+// WorkerFilePreparationKind names a WorkerFilePreparation variant.
+type WorkerFilePreparationKind int
+
+// WorkerFilePreparation is how a worker's files are prepared (Rust enum
+// WorkerFilePreparation). OperationID, ExpectedStoreID and CandidateID are
+// set only for WorkerFilePreparationStageCandidate.
+type WorkerFilePreparation struct {
+	Kind            WorkerFilePreparationKind
+	OperationID     string
+	ExpectedStoreID string
+	CandidateID     string
+}
 
 const (
-	WorkerFilePreparationInstall WorkerFilePreparation = iota
+	WorkerFilePreparationInstall WorkerFilePreparationKind = iota
+	// WorkerFilePreparationStageCandidate stages the profile privately as
+	// reload candidate CandidateID for in-place Move OperationID, without
+	// touching live files.
+	WorkerFilePreparationStageCandidate
 	// WorkerFilePreparationRefreshProfile restages the profile into a
 	// retained home, and replaces the worker binary when the retained
 	// worker's build differs.
@@ -40,9 +54,6 @@ const (
 	// profile's current login (#1547). The worker binary is the caller's
 	// business.
 	WorkerFilePreparationRefreshProfileOnly
-	// WorkerFilePreparationRestoreProfileOnly restores a source home after a
-	// failed in-place Move, keeping its AWS selection.
-	WorkerFilePreparationRestoreProfileOnly
 )
 
 // LaunchHistory is the session history a launch continues:
@@ -208,17 +219,24 @@ func ApplyAwsLaunchEnvironment(environment map[string]string, targetProfileHome 
 // project memory configuration (nil when the session has none), and the
 // target profile home.
 func WorkerLaunchConfig(session *core.SessionRecord, profile *core.HarnessProfile, bundle *core.ProjectBundle, backend *core.TargetsTargetLocator, workerWorkspace LaunchWorkspace, target *core.TargetRuntimeSettings, config *core.Config) (core.WorkerLaunchConfig, *core.ProjectMemoryLaunchConfig, string, error) {
-	awsSource, err := targets.SourceForStagedProfile(profile, backend, target.Environment, session.StagedAwsProfile)
+	// One resolution per launch: the AWS decision and the worker's
+	// environment must see the same secret values.
+	targetEnvironment, err := target.LaunchEnvironment()
 	if err != nil {
 		return core.WorkerLaunchConfig{}, nil, "", err
 	}
-	return WorkerLaunchConfigWithCheckout(session, session.RecordCheckout(), profile, bundle, backend, workerWorkspace, target, config, awsSource)
+	awsSource, err := targets.SourceForStagedProfile(profile, backend, targetEnvironment, session.StagedAwsProfile)
+	if err != nil {
+		return core.WorkerLaunchConfig{}, nil, "", err
+	}
+	return WorkerLaunchConfigWithCheckout(session, session.RecordCheckout(), profile, bundle, backend, workerWorkspace, target, targetEnvironment, config, awsSource)
 }
 
 // WorkerLaunchConfigWithCheckout is WorkerLaunchConfig for checkout, with
 // the AWS credential source already resolved (nil when the session receives
-// none).
-func WorkerLaunchConfigWithCheckout(session *core.SessionRecord, checkout core.Checkout, profile *core.HarnessProfile, bundle *core.ProjectBundle, backend *core.TargetsTargetLocator, workerWorkspace LaunchWorkspace, target *core.TargetRuntimeSettings, config *core.Config, awsSource *core.AwsCredentialSource) (core.WorkerLaunchConfig, *core.ProjectMemoryLaunchConfig, string, error) {
+// none). targetEnvironment is target.LaunchEnvironment(), resolved once by
+// the caller; this function takes ownership of it.
+func WorkerLaunchConfigWithCheckout(session *core.SessionRecord, checkout core.Checkout, profile *core.HarnessProfile, bundle *core.ProjectBundle, backend *core.TargetsTargetLocator, workerWorkspace LaunchWorkspace, target *core.TargetRuntimeSettings, targetEnvironment map[string]string, config *core.Config, awsSource *core.AwsCredentialSource) (core.WorkerLaunchConfig, *core.ProjectMemoryLaunchConfig, string, error) {
 	fail := func(err error) (core.WorkerLaunchConfig, *core.ProjectMemoryLaunchConfig, string, error) {
 		return core.WorkerLaunchConfig{}, nil, "", err
 	}
@@ -229,10 +247,17 @@ func WorkerLaunchConfigWithCheckout(session *core.SessionRecord, checkout core.C
 	if err != nil {
 		return fail(err)
 	}
-	cwd := primary
+	// A borrowed child's working directory moves cwd below (or away from)
+	// its owner's checkout. Every directory the fold leaves, the owner's root
+	// included, stays writable so the repository the child works in keeps a
+	// writable Git directory. They are not additional directories: review
+	// discovery and Muse's single-repository check read that list.
+	visited := []string{primary}
 	for _, directory := range workerWorkspace.WorkingDirectories {
-		cwd = core.Join(cwd, directory)
+		visited = append(visited, core.Join(visited[len(visited)-1], directory))
 	}
+	cwd := visited[len(visited)-1]
+	visited = visited[:len(visited)-1]
 	additionalDirectories := slices.Clone(additional)
 	if additionalDirectories == nil {
 		additionalDirectories = []string{}
@@ -244,12 +269,20 @@ func WorkerLaunchConfigWithCheckout(session *core.SessionRecord, checkout core.C
 	for _, resource := range core.AppliedContainerSettingsOf(owner).AdditionalMounts {
 		additionalDirectories = append(additionalDirectories, resource.Destination)
 	}
+	writableDirectories := []string{}
+	contains := func(list []string, path string) bool {
+		return slices.ContainsFunc(list, func(entry string) bool { return core.PathEqual(entry, path) })
+	}
+	for _, directory := range visited {
+		if !core.PathEqual(directory, cwd) && !contains(additionalDirectories, directory) && !contains(writableDirectories, directory) {
+			writableDirectories = append(writableDirectories, directory)
+		}
+	}
 	if profile.Kind == core.HarnessKindMuse && len(additionalDirectories) != 0 {
 		return fail(fmt.Errorf("%s ACP does not support multiple workspace roots; use a single-repository bundle",
 			profile.Kind.DisplayName()))
 	}
 	bridgeCommand, bridgeArgs := BridgeLaunch(profile.Kind, executionPolicy)
-	targetEnvironment := maps.Clone(target.Environment)
 	if targetEnvironment == nil {
 		targetEnvironment = map[string]string{}
 	}
@@ -283,7 +316,13 @@ func WorkerLaunchConfigWithCheckout(session *core.SessionRecord, checkout core.C
 		if nitroBuildCache {
 			delete(targetEnvironment, "MJ_MBX_CONFIG_DIR")
 		} else {
-			targetEnvironment["MJ_MBX_CONFIG_DIR"] = core.BuildCacheConfigurationDirectory(buildCache.Directory)
+			// A private snapshot of the host's policy, staged before launch.
+			targetEnvironment["MJ_MBX_CONFIG_DIR"] = ContainerMbxConfigDirectory
+			// The root the container was created with, whatever the host's
+			// configuration says now.
+			if root := buildCache.TargetRoot; root != nil {
+				targetEnvironment["MBX_TARGET_ROOT"] = core.Text(*root)
+			}
 		}
 		// Compiler symlinks name this worker's private executable. Sharing
 		// them lets another container replace them with an unreachable path.
@@ -328,12 +367,12 @@ func WorkerLaunchConfigWithCheckout(session *core.SessionRecord, checkout core.C
 		// Harnesses clear their environment. Host CLI commands must still
 		// address the daemon that created this session, including named
 		// instances.
-		configDir, err := filepath.Abs(core.ConfigDir())
+		configDir, err := core.AbsolutePath(core.ConfigDir())
 		if err != nil {
 			return fail(fmt.Errorf("resolve host Mjolnir configuration directory: %w", err))
 		}
 		environment["MJ_CONFIG_DIR"] = configDir
-		dataDir, err := filepath.Abs(core.DataDir())
+		dataDir, err := core.AbsolutePath(core.DataDir())
 		if err != nil {
 			return fail(fmt.Errorf("resolve host Mjolnir data directory: %w", err))
 		}
@@ -351,7 +390,7 @@ func WorkerLaunchConfigWithCheckout(session *core.SessionRecord, checkout core.C
 	// The project's identity also keys the shared tool cache and names the
 	// Claude project directory, so it is worked out for every session. Only
 	// the memory launch config below depends on the session's choice.
-	projectMemory, err := ProjectMemoryLaunch(session, bundle, primary, additional, targetProfileHome, workerWorkspace.ParentWorktree)
+	projectMemory, err := ProjectMemoryLaunch(session, checkout, bundle, primary, additional, targetProfileHome, workerWorkspace.ParentWorktree)
 	if err != nil {
 		return fail(err)
 	}
@@ -455,6 +494,7 @@ func WorkerLaunchConfigWithCheckout(session *core.SessionRecord, checkout core.C
 		ExcludedEnvironment:   excludedEnvironment,
 		Cwd:                   cwd,
 		AdditionalDirectories: additionalDirectories,
+		WritableDirectories:   writableDirectories,
 		NativeSessionID:       session.NativeSessionID,
 		ProjectMemory:         launchMemory,
 		ExecutionPolicy:       executionPolicy,
