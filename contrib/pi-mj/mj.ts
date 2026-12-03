@@ -1289,7 +1289,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   /** Ask which target the new session runs on; the saved default comes first. */
-  async function chooseTarget(ctx: ExtensionContext): Promise<string | undefined> {
+  async function chooseTarget(ctx: ExtensionContext, folder: string): Promise<string | undefined> {
     let options: LaunchOptions;
     try {
       options = await daemon.request<LaunchOptions>("GET", "/options");
@@ -1308,7 +1308,8 @@ export default function (pi: ExtensionAPI) {
       ctx.ui.notify(`mj: ${(e as Error).message}`, "error");
       return undefined;
     }
-    const preferred = options.default?.target_id;
+    // This folder's last target first, else Mjolnir's saved default.
+    const preferred = knownFolders().targets[folder] ?? options.default?.target_id;
     const targets = options.targets
       .filter((t) => !t.runtime_missing && t.availability !== "unavailable")
       .sort((a, b) => Number(b.id === preferred) - Number(a.id === preferred));
@@ -1601,27 +1602,32 @@ export default function (pi: ExtensionAPI) {
   interface Folders {
     sessions: Record<string, string>;
     workspaces: Record<string, string>;
+    /** The target each folder's last session ran on, offered first next time. */
+    targets: Record<string, string>;
   }
 
   function knownFolders(): Folders {
     try {
       const data = JSON.parse(readFileSync(foldersFile, "utf8")) as Partial<Folders> & Record<string, unknown>;
-      if (data.sessions || data.workspaces) return { sessions: data.sessions ?? {}, workspaces: data.workspaces ?? {} };
+      if (data.sessions || data.workspaces || data.targets) {
+        return { sessions: data.sessions ?? {}, workspaces: data.workspaces ?? {}, targets: data.targets ?? {} };
+      }
       // The first format mapped workspace names to folders; keep namesakes.
       const workspaces: Record<string, string> = {};
       for (const [name, folder] of Object.entries(data)) {
         if (typeof folder === "string" && basename(folder) === name) workspaces[name] = folder;
       }
-      return { sessions: {}, workspaces };
+      return { sessions: {}, workspaces, targets: {} };
     } catch {
-      return { sessions: {}, workspaces: {} };
+      return { sessions: {}, workspaces: {}, targets: {} };
     }
   }
 
-  function rememberFolder(sessionId: string, workspace: string, folder: string): void {
+  function rememberFolder(sessionId: string, workspace: string, folder: string, target: string): void {
     try {
       const known = knownFolders();
       known.sessions[sessionId] = folder;
+      known.targets[folder] = target;
       if (basename(folder) === workspace) known.workspaces[workspace] = folder;
       mkdirSync(dirname(foldersFile), { recursive: true });
       writeFileSync(foldersFile, JSON.stringify(known, null, 2) + "\n");
@@ -1680,7 +1686,7 @@ export default function (pi: ExtensionAPI) {
   async function create(ctx: ExtensionContext, arg: string, folder = ctx.cwd): Promise<void> {
     const { flags, prompt, workspace } = parseNew(arg);
     if (!flags.includes("--target")) {
-      const target = await chooseTarget(ctx);
+      const target = await chooseTarget(ctx, folder);
       if (!target) return;
       flags.push("--target", target);
     }
@@ -1718,7 +1724,7 @@ export default function (pi: ExtensionAPI) {
     } catch (e) {
       return note(["mj new failed:", ...(e as Error).message.split("\n")]);
     }
-    rememberFolder(made.id, flags[flags.indexOf("--workspace") + 1], folder);
+    rememberFolder(made.id, flags[flags.indexOf("--workspace") + 1], folder, flags[flags.indexOf("--target") + 1]);
     if (made.notice) note([made.notice]);
     await follow(ctx, made.id, false);
   }
