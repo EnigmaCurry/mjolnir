@@ -2584,13 +2584,16 @@ export default function (pi: ExtensionAPI) {
             } else {
               const r = l.row!;
               const here = attached?.id === r.id ? theme.fg("accent", " ●") : "";
+              // As the footer: (workspace, the line above) on target → id title → state.
               text =
                 theme.fg("dim", l.guide ?? "") +
                 attentionMark(r, theme) +
-                theme.fg("dim", `${short(r.id)} `) +
-                paint(r, `${phase(r).padEnd(10)} ${r.title}`) +
+                theme.fg("dim", `on ${r.target_id} → ${short(r.id)} `) +
+                paint(r, r.title) +
+                theme.fg("dim", " → ") +
+                paint(r, phase(r)) +
                 here +
-                theme.fg("dim", `  ${modelText(r)} on ${r.target_id}`);
+                theme.fg("dim", `   ${modelText(r)}`);
             }
             body.push(cursor + text);
           }
