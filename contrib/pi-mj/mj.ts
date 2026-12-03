@@ -84,6 +84,8 @@ interface Row {
   /** What dismissing a failure sends back (when there is no card). */
   notification_dismissal?: { failure?: { last_error?: string } } | Record<string, unknown> | null;
   transitioning?: boolean;
+  /** Plan mode: the agent plans and asks for approval before it changes anything. */
+  plan_mode_active?: boolean;
   /** A locator of the question's message (`agent:msg_...`), not its text. */
   question_message?: string;
   queued_prompt_count?: number;
@@ -339,6 +341,8 @@ interface Attached {
   entries: Map<number, Entry>;
   /** Highest entry id already written into pi's chat. */
   committedThrough: number;
+  /** Entries after committedThrough already in pi's chat: proposed plans, written ahead of an open step. */
+  ahead: Set<number>;
   afterSeq: number | null;
   presentationKey: string | null;
   /** The newest version the feed announced; fetches run until they reach it. */
@@ -442,7 +446,7 @@ export default function (pi: ExtensionAPI) {
       lines = [...lines.slice(0, 6), `… ${entry.lines.length - 6} more lines`];
     }
     let body: string[];
-    if (entry.role === "agent" || entry.role === "user") {
+    if (entry.role === "agent" || entry.role === "user" || entry.role === "plan-proposal" || entry.role === "plan") {
       body = new Markdown(lines.join("\n"), 2, 0, getMarkdownTheme()).render(width);
     } else {
       const color = entry.role === "tool" ? "muted" : "dim";
@@ -519,8 +523,9 @@ export default function (pi: ExtensionAPI) {
           const where = row ? `${workspaces.get(row.workspace_id) ?? short(row.workspace_id)} on ${row.target_id} → ` : "";
           const activity = row?.activity && !/^\[?idle\]?$/i.test(row.activity) ? ` · ${row.activity}` : "";
           const queued = row?.queued_prompt_count ? ` · ${row.queued_prompt_count} queued` : "";
+          const plan = row?.plan_mode_active ? theme.fg("warning", " · plan mode") : "";
           const left = theme.fg("dim", `mj → ${where}`) + theme.fg("accent", `${short(a.id)} ${a.title}`) +
-            theme.fg("dim", ` → ${phase(row)}${activity}${queued}`);
+            theme.fg("dim", ` → ${phase(row)}${activity}${queued}`) + plan;
           const config = settingsOf(a.id);
           const model = config?.get("model");
           const effort = config?.get("effort");
@@ -655,7 +660,7 @@ export default function (pi: ExtensionAPI) {
   function noticeText(r: Row): string | undefined {
     const card = r.notification_card;
     if (!card) return undefined;
-    if (card.form?.message) return gist([card.form.message, ...formQuestions(r)].join(" "));
+    if (card.form?.message) return gist([card.form.message.split("\n")[0], ...formQuestions(r)].join(" "));
     const newest = card.entries?.[card.entries.length - 1];
     const selector: Record<string, string | number> | undefined =
       card.form?.raised_at_ms != null
@@ -849,7 +854,7 @@ export default function (pi: ExtensionAPI) {
       render(width: number): string[] {
       const out: string[] = [];
       const pending = [...a.entries.values()]
-        .filter((e) => e.id > a.committedThrough && !ranHere(e))
+        .filter((e) => e.id > a.committedThrough && !a.ahead.has(e.id) && !ranHere(e))
         .sort((x, y) => x.id - y.id);
       for (const entry of pending) out.push(...entryLines(entry, theme, width, undefined, false));
       if (row?.attention === "needs_input") {
@@ -857,7 +862,7 @@ export default function (pi: ExtensionAPI) {
         const form = row.notification_card?.form;
         const lines = form
           ? [
-              `? ${form.message ?? "the agent has a question for you"} (${answering ? "answer it above" : "/mj answer to answer it"})`,
+              `? ${truncateToWidth((form.message ?? "the agent has a question for you").split("\n")[0], 200)} (${answering ? "answer it above" : "/mj answer to answer it"})`,
               ...formQuestions(row).map((q) => `  · ${q}`),
             ]
           : ["? the agent's reply above asks you something: type your answer, or /mj dismiss to clear this"];
@@ -1067,15 +1072,43 @@ export default function (pi: ExtensionAPI) {
     const ids = [...a.entries.keys()].filter((id) => id > a.committedThrough).sort((x, y) => x - y);
     const last = Math.max(...a.entries.keys());
     const ready: Entry[] = [];
+    let through = a.committedThrough;
+    let stoppedAt: number | undefined;
     for (const id of ids) {
       const entry = a.entries.get(id)!;
+      if (a.ahead.has(id)) {
+        through = id;
+        continue;
+      }
       const toolOpen = entry.role === "tool" && /running|pending|started/.test(entry.tool_status ?? "");
-      if (running && toolOpen) break;
-      if (shellOpen(entry) && !ranHere(entry)) break;
-      if (id === last && (running || ((a.afterSeq ?? 0) <= entry.updated_seq && !quietFor(a, entry)))) break;
+      if ((running && toolOpen) || (shellOpen(entry) && !ranHere(entry))) {
+        stoppedAt = id;
+        break;
+      }
+      // A proposed plan does not change once proposed, and the person reads it
+      // before answering its review: into the chat whole, at once.
+      if (id === last && entry.role !== "plan-proposal" && (running || ((a.afterSeq ?? 0) <= entry.updated_seq && !quietFor(a, entry)))) break;
       ready.push(entry);
+      through = id;
     }
-    if (!ready.length) return;
+    // A plan proposed behind a step still open (the review waiting for the
+    // person is such a step) goes into the chat ahead of it, whole.
+    const plans =
+      stoppedAt === undefined
+        ? []
+        : ids.map((id) => a.entries.get(id)!).filter((e) => e.id > stoppedAt! && e.role === "plan-proposal" && !a.ahead.has(e.id));
+    const writeAhead = () => {
+      for (const entry of plans) {
+        commit(a, [entry]);
+        a.ahead.add(entry.id);
+      }
+    };
+    if (!ready.length) {
+      a.committedThrough = through;
+      if (plans.length) a.first = false;
+      writeAhead();
+      return;
+    }
     let shown = ready;
     // What came before the session's last context clear is not its
     // conversation any more: an attach starts at the clear.
@@ -1086,7 +1119,9 @@ export default function (pi: ExtensionAPI) {
     }
     a.first = false;
     commit(a, shown);
-    a.committedThrough = ready[ready.length - 1].id;
+    a.committedThrough = through;
+    for (const id of a.ahead) if (id <= through) a.ahead.delete(id);
+    writeAhead();
   }
 
   /** How long an idle session's last entry stays unchanged before it counts as final. */
@@ -1126,7 +1161,7 @@ export default function (pi: ExtensionAPI) {
     attached = undefined;
     if (!a) return;
     for (const shell of shells.values()) shell.fail(new Error(`detached from ${a.title}; the command may still be running there`));
-    const rest = [...a.entries.values()].filter((e) => e.id > a.committedThrough).sort((x, y) => x.id - y.id);
+    const rest = [...a.entries.values()].filter((e) => e.id > a.committedThrough && !a.ahead.has(e.id)).sort((x, y) => x.id - y.id);
     commit(a, rest);
     note([`detached from ${a.title}`]);
     pi.appendEntry("mj-state", { attached: null });
@@ -1502,6 +1537,7 @@ export default function (pi: ExtensionAPI) {
       title: row?.title ?? "new session",
       entries: new Map(),
       committedThrough: restored?.committedThrough ?? 0,
+      ahead: new Set(),
       afterSeq: null,
       presentationKey: null,
       wanted: 0,
@@ -2127,7 +2163,7 @@ export default function (pi: ExtensionAPI) {
   ];
 
   /** A checklist: Space toggles, Enter accepts, Esc skips (resolves undefined). */
-  function checklist(ctx: ExtensionContext, title: string, items: string[]): Promise<boolean[] | undefined> {
+  function checklist(ctx: ExtensionContext, title: string, items: string[], escape = "skip"): Promise<boolean[] | undefined> {
     return ctx.ui.custom<boolean[] | undefined>((tui, theme, keybindings, done) => {
       const checked = items.map(() => false);
       let at = 0;
@@ -2140,7 +2176,7 @@ export default function (pi: ExtensionAPI) {
               (item, i) =>
                 (i === at ? theme.fg("accent", "› ") : "  ") + (checked[i] ? theme.fg("accent", "[x] ") : "[ ] ") + item,
             ),
-            theme.fg("dim", "↑↓ move · space toggle · enter accept · esc skip"),
+            theme.fg("dim", `↑↓ move · space toggle · enter accept · esc ${escape}`),
           ].map((line) => truncateToWidth(line, width));
         },
         handleInput(data: string): void {
@@ -2154,6 +2190,29 @@ export default function (pi: ExtensionAPI) {
         },
       };
     });
+  }
+
+  /**
+   * `/mj plan [on|off] [ref]`: plan mode for a session (the attached one, or
+   * a menu): its agent plans, and asks for approval (a plan review, answered
+   * with /mj answer) before it changes anything. Without on or off, toggles.
+   */
+  async function planMode(ctx: ExtensionContext, arg: string): Promise<void> {
+    const words = arg.trim().split(/\s+/).filter(Boolean);
+    const want = words[0] === "on" ? true : words[0] === "off" ? false : undefined;
+    const ref = (want === undefined ? words : words.slice(1)).join(" ");
+    const row = await chosen(ctx, ref, "Plan mode for which session?");
+    if (!row) return;
+    const active = want ?? !row.plan_mode_active;
+    try {
+      await daemon.request("POST", "/actions", { action: "set-plan-mode", session_id: row.id, active });
+      ctx.ui.notify(
+        `mj: ${row.title}: plan mode ${active ? "on: it plans and asks you to approve before changing anything" : "off"}`,
+        "info",
+      );
+    } catch (e) {
+      ctx.ui.notify(`mj: plan mode was not changed: ${(e as Error).message}`, "error");
+    }
   }
 
   // ---- structured questions ----------------------------------------------------
@@ -2212,6 +2271,9 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
+  /** Long form messages already written into the chat, by request id. */
+  const formsWritten = new Set<string>();
+
   /**
    * One dialog per question. A select's companion text field (the first text
    * field naming it, as mj-core decides) is offered as "Type your own
@@ -2232,7 +2294,23 @@ export default function (pi: ExtensionAPI) {
       }
     }
     const companionIds = new Set([...companions.values()].map((f) => f.id));
-    const head = [`${title} asks:`, request.title, request.message, request.description].filter(Boolean).join("\n");
+    // A long message (a plan to review) does not fit in a dialog's title, and
+    // would push its choices off the screen: it goes into the chat, rendered,
+    // and the dialogs point to it. A plan review's plan is there already, as
+    // the session's "Proposed plan".
+    const long = request.message.split("\n").length > 4 || request.message.length > 300;
+    const planShown =
+      /^Review the agent's plan/.test(request.message) &&
+      [...(attached?.entries.values() ?? [])].some((e) => e.role === "plan-proposal");
+    if (long && !planShown && !formsWritten.has(request.id)) {
+      formsWritten.add(request.id);
+      if (live) pi.appendEntry("mj-form", { title, heading: request.title ?? "A question", text: request.message });
+    }
+    const head = long
+      ? [`${title} asks: ${request.title ?? "a question"} (${planShown ? "the proposed plan is above" : "read it above"})`, request.description]
+          .filter(Boolean)
+          .join("\n")
+      : [`${title} asks:`, request.title, request.message, request.description].filter(Boolean).join("\n");
     const OWN = "Type your own answer…";
     const SKIP = "(leave it unanswered)";
     const DECLINE = "Decline to answer";
@@ -2272,7 +2350,7 @@ export default function (pi: ExtensionAPI) {
           if (more) content[companion.id] = more;
         }
       } else if (f.kind === "multi_select") {
-        const checked = await checklist(ctx, question, labels);
+        const checked = await checklist(ctx, question, labels, "leave the question for later");
         if (checked === undefined) return undefined;
         const values = opts.filter((_, i) => checked[i]).map((o) => o.value);
         if (values.length) content[f.id] = values;
@@ -2437,8 +2515,8 @@ export default function (pi: ExtensionAPI) {
     await act(ctx, { action: "prompt", session_id: attached.id, command_id: randomUUID(), text });
   }
 
-  const SUBCOMMANDS = ["map", "ls", "answer", "dismiss", "new", "attach", "detach", "say", "stop", "resume", "suspend", "restart", "move", "cancel", "destroy"];
-  const TAKES_REF = ["answer", "dismiss", "attach", "resume", "suspend", "restart", "move", "cancel", "destroy"];
+  const SUBCOMMANDS = ["map", "ls", "answer", "plan", "dismiss", "new", "attach", "detach", "say", "stop", "resume", "suspend", "restart", "move", "cancel", "destroy"];
+  const TAKES_REF = ["answer", "plan", "dismiss", "attach", "resume", "suspend", "restart", "move", "cancel", "destroy"];
 
   async function resumeSession(ctx: ExtensionContext, arg: string): Promise<void> {
     const { flags, ref } = takeFlags(arg, ["target", "profile"]);
@@ -2690,7 +2768,7 @@ export default function (pi: ExtensionAPI) {
                 : " (z dismisses)";
               const form = r.notification_card?.form;
               const lines = form
-                ? [`${label[1]}: ${form.message ?? "a question"}${how}`, ...formQuestions(r).map((q) => `  · ${q}`)]
+                ? [`${label[1]}: ${(form.message ?? "a question").split("\n")[0]}${how}`, ...formQuestions(r).map((q) => `  · ${q}`)]
                     .flatMap((line) => wrapIndented(line, inner, ""))
                     .slice(0, 8)
                 : wrapIndented(`${label[1]}: ${said ?? ""}`.trim() + how, inner, "").slice(0, 4);
@@ -2822,7 +2900,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerCommand("mj", {
-    description: "Mjolnir: /mj (map) | ls | new [--target T …] [PROMPT] | attach [ref] | detach | say TEXT | stop | resume | suspend | restart | move | cancel | destroy [ref]",
+    description: "Mjolnir: /mj (map) | ls | new [--target T …] [PROMPT] | attach [ref] | detach | say TEXT | stop | answer | plan [on|off] | dismiss | resume | suspend | restart | move | cancel | destroy [ref]",
     getArgumentCompletions: (prefix: string) => {
       const [sub, ...rest] = prefix.split(" ");
       if (!rest.length) {
@@ -2877,6 +2955,8 @@ export default function (pi: ExtensionAPI) {
           return cancel(ctx, arg);
         case "answer":
           return answer(ctx, arg);
+        case "plan":
+          return planMode(ctx, arg);
         case "dismiss": {
           const row = await chosen(ctx, arg, "Dismiss which session's notification?");
           if (row) ctx.ui.notify(`mj: ${await dismiss(ctx, row)}`, "info");
@@ -3081,6 +3161,17 @@ export default function (pi: ExtensionAPI) {
     return {
       invalidate() {},
       render: (width: number) => entryLines(data.entry, theme, width, data.title, expanded),
+    };
+  });
+
+  pi.registerEntryRenderer("mj-form", (entry, _options, theme) => {
+    const data = entry.data as { title: string; heading: string; text: string } | undefined;
+    return {
+      invalidate() {},
+      render: (width: number) => [
+        truncateToWidth(theme.fg("warning", `? ${data?.heading ?? "A question"}`) + theme.fg("dim", ` · ${data?.title ?? ""}`), width),
+        ...new Markdown(data?.text ?? "", 2, 0, getMarkdownTheme()).render(width),
+      ],
     };
   });
 
