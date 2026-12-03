@@ -437,6 +437,7 @@ export default function (pi: ExtensionAPI) {
     const head = theme.fg(toneColor(entry.tone) as never, `${entry.glyph} ${entry.label}`) +
       (title ? theme.fg("dim", ` · ${title}`) : "");
     let lines = entry.lines;
+    if (!expanded) lines = compactMailbox(lines);
     if (entry.role === "tool" && !expanded && lines.length > 6) {
       lines = [...lines.slice(0, 6), `… ${entry.lines.length - 6} more lines`];
     }
@@ -448,6 +449,40 @@ export default function (pi: ExtensionAPI) {
       body = lines.flatMap((line) => wrapIndented(line, width, "  ").map((part) => theme.fg(color, part)));
     }
     return [truncateToWidth(head, width), ...body];
+  }
+
+  /**
+   * A child's hand-back in a "Mailbox events:" entry, as its event line and
+   * the child's own report, without Mjolnir's evidence block (state, the
+   * observation note, processes, working tree, changes, report directory);
+   * Ctrl+O shows it all. Other events stay as they are.
+   */
+  function compactMailbox(lines: string[]): string[] {
+    if (lines[0] !== "Mailbox events:") return lines;
+    const out: string[] = [];
+    let event: string[] = [];
+    const flush = () => {
+      if (!event.length) return;
+      const at = event.findIndex((l) => /^\s*Report directory:/.test(l));
+      if (at < 0) {
+        out.push(...event.map((l) => l.replace(/^ {2}/, "")));
+      } else {
+        const head = event[0].replace(/^\s*-\s*/, "").replace(/^Child task /, "");
+        const report = event.slice(at + 1).map((l) => l.replace(/^ {4}/, ""));
+        while (report.length && !report[0].trim()) report.shift();
+        out.push(`↳ ${head}`, ...report.slice(0, 6).map((l) => `  ${l}`));
+        if (report.length > 6) out.push(`  … ${report.length - 6} more lines (Ctrl+O)`);
+      }
+      event = [];
+    };
+    for (const line of lines.slice(1)) {
+      if (/^ {2}- /.test(line)) {
+        flush();
+        event = [line];
+      } else event.push(line);
+    }
+    flush();
+    return out;
   }
 
   function note(lines: string[]): void {
@@ -816,7 +851,7 @@ export default function (pi: ExtensionAPI) {
       const pending = [...a.entries.values()]
         .filter((e) => e.id > a.committedThrough && !ranHere(e))
         .sort((x, y) => x.id - y.id);
-      for (const entry of pending) out.push(...entryLines(entry, theme, width));
+      for (const entry of pending) out.push(...entryLines(entry, theme, width, undefined, false));
       if (row?.attention === "needs_input") {
         // The reply it asks in is in the chat just above; a form is not.
         const form = row.notification_card?.form;
@@ -2665,7 +2700,7 @@ export default function (pi: ExtensionAPI) {
             // Rendered the way the chat shows them (Markdown, wrapped).
             const shownPreview = previews.get(r.id);
             if (shownPreview?.note) detail.push(theme.fg("dim", shownPreview.note));
-            for (const entry of shownPreview?.entries ?? []) detail.push(...entryLines(entry, theme, inner));
+            for (const entry of shownPreview?.entries ?? []) detail.push(...entryLines(entry, theme, inner, undefined, false));
           } else if (current?.kind === "root") {
             detail.push(
               theme.fg(

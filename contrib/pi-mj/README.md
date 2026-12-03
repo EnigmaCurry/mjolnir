@@ -131,6 +131,11 @@ The attachment is kept in pi's session: after `/reload`, or when the pi
 session is resumed later, it attaches again and continues after the last
 entry already in the chat. `/mj detach` ends it for good.
 
+A child's hand-back report ("Mailbox events: Child task … finished") shows as
+its event line and the child's own words; Ctrl+O (pi's expand) shows
+Mjolnir's evidence block too (state, processes, working tree, report
+directory).
+
 Settled entries are written into pi's chat as TUI-only entries (never part of
 pi's model context); the entry still growing or a tool still running stays in
 a live panel above the editor.
