@@ -1436,6 +1436,7 @@ export default function (pi: ExtensionAPI) {
     offer = true,
     restored?: { committedThrough: number },
   ): Promise<void> {
+    if (!restored && (await freshScreen(ctx, id, offer))) return;
     const row = sessions.get(id);
     release();
     const a: Attached = {
@@ -2930,15 +2931,58 @@ export default function (pi: ExtensionAPI) {
   // session's context instead of pi's.
   pi.on("session_before_switch", async (event, ctx) => {
     const a = attached;
+    if (attachSwitch) {
+      attachSwitch = false; // attaching elsewhere on a clear screen: the session keeps its context
+      return undefined;
+    }
     if (event.reason !== "new" || !a) return undefined;
     ui = ctx;
     await say(ctx, "/clear");
     // Everything up to now stays in the old chat; the new one starts after it.
     const committedThrough = Math.max(a.committedThrough, ...a.entries.keys());
-    mkdirSync(dirname(handoffFile), { recursive: true });
-    writeFileSync(handoffFile, JSON.stringify({ id: a.id, committedThrough }));
+    giveHandoff({ id: a.id, committedThrough });
     return undefined;
   });
+
+  /** A new pi session started to attach on a clear screen, not by /new. */
+  let attachSwitch = false;
+
+  /**
+   * Attaching to a session while pi's chat shows another's: start a new pi
+   * session (a clear screen) and attach there, so nothing on screen seems to
+   * be this session's when it was not. Not when pi's chat holds a
+   * conversation with pi's own model: that is kept, and each entry names its
+   * session. Only commands can start a pi session, so from the map (F1) this
+   * goes through /mj attach.
+   */
+  async function freshScreen(ctx: ExtensionContext, id: string, offer: boolean): Promise<boolean> {
+    if (!ctx.hasUI) return false;
+    const branch = ctx.sessionManager.getBranch() as {
+      type: string;
+      customType?: string;
+      message?: { role?: string };
+      data?: { session?: string };
+    }[];
+    const ownTalk = branch.some((e) => e.type === "message" && (e.message?.role === "user" || e.message?.role === "assistant"));
+    const another =
+      (attached !== undefined && attached.id !== id) ||
+      branch.some((e) => e.type === "custom" && e.customType === "mj-entry" && e.data?.session && e.data.session !== id);
+    if (ownTalk || !another) return false;
+    const start = (ctx as { newSession?: () => Promise<{ cancelled?: boolean } | undefined> }).newSession;
+    if (!start) {
+      pi.sendUserMessage(`/mj attach ${id}`, { expandPromptTemplates: true });
+      return true;
+    }
+    giveHandoff({ id, fresh: true, offer });
+    attachSwitch = true;
+    const result = await start.call(ctx);
+    if (result?.cancelled) {
+      attachSwitch = false;
+      takeHandoff();
+      return false;
+    }
+    return true;
+  }
 
   // /clear and /reset mean what /new means: the attached session's context
   // afresh, or else a new pi session.
@@ -3047,9 +3091,23 @@ export default function (pi: ExtensionAPI) {
    */
   const handoffFile = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "pi-mj", `new-${process.pid}.json`);
 
-  function takeHandoff(): { id: string; committedThrough: number } | undefined {
+  interface Handoff {
+    id: string;
+    /** /new: continue after this entry. */
+    committedThrough?: number;
+    /** An attach on a clear screen: show its recent history, as attaching does. */
+    fresh?: boolean;
+    offer?: boolean;
+  }
+
+  function giveHandoff(handoff: Handoff): void {
+    mkdirSync(dirname(handoffFile), { recursive: true });
+    writeFileSync(handoffFile, JSON.stringify(handoff));
+  }
+
+  function takeHandoff(): Handoff | undefined {
     try {
-      const got = JSON.parse(readFileSync(handoffFile, "utf8")) as { id: string; committedThrough: number };
+      const got = JSON.parse(readFileSync(handoffFile, "utf8")) as Handoff;
       rmSync(handoffFile, { force: true });
       return got;
     } catch {
@@ -3083,9 +3141,24 @@ export default function (pi: ExtensionAPI) {
     // A new pi session made by /new while attached: the same session, its
     // context cleared, on a clear screen, after what the old chat showed.
     const carried = (event as { reason?: string }).reason === "new" ? takeHandoff() : undefined;
+    if (carried?.fresh) {
+      // An attach on a clear screen (freshScreen): attach as /mj attach does.
+      const target = carried.id;
+      void (async () => {
+        ensureFeed();
+        try {
+          await waitForSnapshot();
+        } catch (e) {
+          return ctx.ui.notify(`mj: could not attach: ${(e as Error).message}`, "warning");
+        }
+        if (!sessions.has(target)) return note([`the session ${short(target)} is gone`]);
+        await follow(ctx, target, carried.offer ?? true);
+      })();
+      return;
+    }
     if (carried) {
       id = carried.id;
-      written.set(id, carried.committedThrough);
+      written.set(id, carried.committedThrough ?? 0);
       pi.appendEntry("mj-state", { attached: id });
     }
     if (!id) return;

@@ -119,6 +119,12 @@ model, effort and fast mode, read from the session's row
 (`GET /api/v1/sessions/{id}/row`) and again whenever they change. Other
 extensions' footer statuses keep a line below. Detaching restores pi's footer.
 
+Attaching to a session while pi's chat shows another one starts a new pi
+session first, so the screen holds only the session attached to and nothing
+on it seems to be that session's when it was not (attaching again to the
+same session keeps the screen). Not when the chat holds a conversation with
+pi's own model: that stays, and every entry names its session.
+
 The attachment is kept in pi's session: after `/reload`, or when the pi
 session is resumed later, it attaches again and continues after the last
 entry already in the chat. `/mj detach` ends it for good.
