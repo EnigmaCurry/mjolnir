@@ -2418,7 +2418,7 @@ export default function (pi: ExtensionAPI) {
       );
     }
     for (const request of requests) {
-      const filled = await fillForm(ctx, row.title, request);
+      const filled = await fillForm(ctx, row.title, request, row.id);
       if (filled === undefined) return ctx.ui.notify("mj: not answered; /mj answer comes back to it", "info");
       const response = filled === "decline" ? { action: "decline" } : { action: "accept", content: filled };
       try {
@@ -2448,6 +2448,7 @@ export default function (pi: ExtensionAPI) {
     ctx: ExtensionContext,
     title: string,
     request: ElicitationRequest,
+    sessionId?: string,
   ): Promise<Record<string, string | number | boolean | string[]> | "decline" | undefined> {
     const content: Record<string, string | number | boolean | string[]> = {};
     const fields = request.fields ?? [];
@@ -2463,9 +2464,10 @@ export default function (pi: ExtensionAPI) {
     // and the dialogs point to it. A plan review's plan is there already, as
     // the session's "Proposed plan".
     const long = request.message.split("\n").length > 4 || request.message.length > 300;
-    const planShown =
-      /^Review the agent's plan/.test(request.message) &&
-      [...(attached?.entries.values() ?? [])].some((e) => e.role === "plan-proposal");
+    // Mjolnir records the plan of every plan review as the session's
+    // "Proposed plan", which the attached session's chat shows; it can come a
+    // moment after the review, so it is not waited for here.
+    const planShown = /^Review the agent's plan/.test(request.message) && sessionId !== undefined && attached?.id === sessionId;
     if (long && !planShown && !formsWritten.has(request.id)) {
       formsWritten.add(request.id);
       if (live) pi.appendEntry("mj-form", { title, heading: request.title ?? "A question", text: request.message });
