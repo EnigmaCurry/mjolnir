@@ -144,6 +144,32 @@ Settled entries are written into pi's chat as TUI-only entries (never part of
 pi's model context); the entry still growing or a tool still running stays in
 a live panel above the editor.
 
+## Trying it without real agents: `lab.py`
+
+`lab.py` starts a throwaway Mjolnir daemon (its own config and data, never
+the default instance) with Mjolnir's scripted test agent (the fake ACP agent
+of `tests/e2e/reliability_lab.py`), one session titled `lab`, and Mjolnir's
+guardian off, so permission requests reach you. It spends no tokens.
+
+```sh
+contrib/pi-mj/lab.py start   # the lab and its session
+contrib/pi-mj/lab.py pi      # pi pointed at the lab; then /mj attach lab
+contrib/pi-mj/lab.py stop    # stop it and delete everything it made
+```
+
+Type one of the test agent's prompts to the attached session:
+
+| Prompt | What happens |
+| --- | --- |
+| `live permission` | A permission request to run a command (Allow once / Reject once) |
+| `live elicitation` | A form with every kind of field: text, yes/no, one choice, several |
+| `live tool call` | A tool call with its output |
+| `live slow turn` | A 20-second turn, to interrupt with `/mj stop` |
+
+`lab.py env` prints the two variables (`MJ_CONFIG_DIR`, `MJ_DATA_DIR`) that
+point `mj` and pi at the lab. It needs this checkout, and the `mj` and
+`mj-worker` on PATH.
+
 ## For pi's own model
 
 The `/mj` commands are yours; pi's model cannot call them. It gets two
