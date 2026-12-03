@@ -2230,11 +2230,21 @@ export default function (pi: ExtensionAPI) {
     const row = await chosen(ctx, "", `Change which session's ${word}?`);
     if (!row) return;
     let option: ConfigOption | undefined;
-    try {
-      const got = await daemon.request<{ row: { config_options?: ConfigOption[] } }>("GET", `/sessions/${row.id}/row`);
-      option = got.row.config_options?.find((o) => o.key === key);
-    } catch (e) {
-      return ctx.ui.notify(`mj: could not read ${row.title}'s settings: ${(e as Error).message}`, "error");
+    // A session just made is still starting: its agent offers its settings
+    // once it runs. Wait for that (a minute at most) rather than refuse.
+    const starting = (r: Row | undefined) => r?.lifecycle === "starting" || (r?.lifecycle === "live" && !!r.transitioning);
+    if (starting(sessions.get(row.id))) ctx.ui.notify(`mj: ${row.title} is starting; the ${word} menu opens when it runs`, "info");
+    for (let tries = 0; ; tries++) {
+      try {
+        const got = await daemon.request<{ row: { config_options?: ConfigOption[] } }>("GET", `/sessions/${row.id}/row`);
+        option = got.row.config_options?.find((o) => o.key === key);
+      } catch (e) {
+        if (!starting(sessions.get(row.id))) {
+          return ctx.ui.notify(`mj: could not read ${row.title}'s settings: ${(e as Error).message}`, "error");
+        }
+      }
+      if (option?.choices?.length || !starting(sessions.get(row.id)) || tries >= 60) break;
+      await new Promise((resolve) => setTimeout(resolve, 1000));
     }
     const choices = option?.choices ?? [];
     if (!option || !choices.length) {
