@@ -3075,6 +3075,14 @@ export default function (pi: ExtensionAPI) {
         const items = SUBCOMMANDS.filter((s) => s.startsWith(sub)).map((s) => ({ value: s, label: s }));
         return items.length ? items : null;
       }
+      // plan and fast take on or off first: offering sessions there turned
+      // "/mj plan on" + Enter into a session matching "on".
+      if ((sub === "plan" || sub === "fast") && rest.length === 1) {
+        const words = ["on", "off"].filter((w) => w.startsWith(rest[0]) && w !== rest[0]);
+        if (words.length || ["on", "off"].includes(rest[0])) {
+          return words.length ? words.map((w) => ({ value: `${sub} ${w}`, label: w })) : null;
+        }
+      }
       if (!TAKES_REF.includes(sub)) return null;
       const items = [...sessions.values()]
         .filter((r) => r.id.startsWith(rest.join(" ")) || r.title.toLowerCase().includes(rest.join(" ").toLowerCase()))
