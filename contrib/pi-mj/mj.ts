@@ -2437,8 +2437,8 @@ export default function (pi: ExtensionAPI) {
   /**
    * Answer a session's open question form (an elicitation: the agent's
    * AskUserQuestion, a permission request) with pi's dialogs, field by field,
-   * and send it as the web viewer's form does (`respond-elicitation`). Esc
-   * leaves it open. A question asked in a reply's text has no form: the
+   * and send it through the API's elicitations route. Esc declines it. A
+   * question asked in a reply's text has no form: the
    * answer to it is a prompt.
    */
   async function answer(ctx: ExtensionContext, ref: string): Promise<void> {
@@ -2472,8 +2472,9 @@ export default function (pi: ExtensionAPI) {
       );
     }
     for (const request of requests) {
-      const filled = await fillForm(ctx, row.title, request, row.id);
-      if (filled === undefined) return ctx.ui.notify("mj: not answered; /mj answer comes back to it", "info");
+      // Esc in any of its dialogs (undefined) declines the form, as its
+      // "Decline to answer" choice does; the turn then goes on.
+      const filled = (await fillForm(ctx, row.title, request, row.id)) ?? "decline";
       const response = filled === "decline" ? { action: "decline" } : { action: "accept", content: filled };
       try {
         await daemon.request("POST", `/sessions/${holder}/elicitations/${encodeURIComponent(request.id)}`, response);
@@ -2569,7 +2570,7 @@ export default function (pi: ExtensionAPI) {
           if (more) content[companion.id] = more;
         }
       } else if (f.kind === "multi_select") {
-        const checked = await checklist(ctx, question, labels, "leave the question for later");
+        const checked = await checklist(ctx, question, labels, "decline to answer");
         if (checked === undefined) return undefined;
         const values = opts.filter((_, i) => checked[i]).map((o) => o.value);
         if (values.length) content[f.id] = values;
@@ -2736,9 +2737,8 @@ export default function (pi: ExtensionAPI) {
     // During a turn the daemon queues it; say so, and what the turn waits for.
     if (sent && row?.chat_phase === "running") {
       ctx.ui.notify(
-        row.notification_card?.form
-          ? "queued: sent when its turn ends, and the turn waits for its form: /mj answer to answer it"
-          : "queued: sent when its turn ends",
+        `queued "${text.length > 60 ? `${text.slice(0, 57)}…` : text}": sent when its turn ends` +
+          (row.notification_card?.form ? ", and the turn waits for its form: /mj answer to answer it" : ""),
         "info",
       );
     }

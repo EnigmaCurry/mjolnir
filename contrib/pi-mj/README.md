@@ -22,7 +22,7 @@ To also have new projects published to a Forgejo on the same machine, follow
 | Command | What it does |
 | --- | --- |
 | `/mj` or F1 | Opens the map (F1 again, or Esc, closes it). Its first line is this pi session: Enter there detaches, so typed input goes to pi again: a live tree of workspaces, their sessions and sub-agents, with each session's profile, model, effort (when not the default) and target and the selected session's last lines. Arrows (or `j`/`k`) move; Enter attaches; `n` starts a session, asking which project: the selected session's folder, the selected workspace's own folder (the one it is named after), other folders its sessions use, pi's folder, or another, the most specific first (pi-mj records them in `~/.local/state/pi-mj/folders.json` as it creates sessions), then as `/mj new`; `x` stops a running turn; `?` answers the selected session's question form (as `/mj answer`); `s` suspend, `r` resume, `R` restart, `m` move, `c` cancel, `d` destroy (each asks as its command does, then the map reopens); Esc, F1 or `q` closes the map; the attachment stays as it was. |
-| `/mj answer [ref]` | Answers a session's question form (the agent's structured question, or a permission request; the attached session, or a menu): its question and choices in pi's dialogs, one per question, with "Type your own answer…" where the form takes one, or "Decline to answer". Esc leaves it open. Sent through the API's elicitations route (`POST /sessions/{id}/elicitations/{request_id}`). |
+| `/mj answer [ref]` | Answers a session's question form (the agent's structured question, or a permission request; the attached session, or a menu): its question and choices in pi's dialogs, one per question, with "Type your own answer…" where the form takes one, or "Decline to answer". Esc declines it too. Sent through the API's elicitations route (`POST /sessions/{id}/elicitations/{request_id}`). |
 | `/mj plan [on\|off] [ref]` | Plan mode for a session (the attached one, or a menu; without on or off, toggles): its agent plans, and asks you to approve the plan before it changes anything. The footer says `plan mode` while it is on. |
 | `/mj model [MODEL]` | Changes the attached session's model live (a menu of sessions when none is attached), through the API's `PATCH /sessions/{id}/config`, which waits until the change is applied. Without MODEL, a menu of the models its agent offers, with the current one marked; MODEL is one of their values or names (`/mj model sonnet`). The footer shows the new model. |
 | `/mj effort [LEVEL]` | The same for its reasoning effort (`/mj effort high`; without LEVEL, a menu). The footer shows the effort when it is not the default. |
@@ -74,9 +74,11 @@ plan goes into the chat whole, rendered, as soon as it is proposed, and its
 review's dialog points to it; a permission request shows the command it asks
 to run. When it asks with a form, pi puts the form's questions to you
 at once, in its own dialogs (once per form; not while the map is open);
-Escape leaves the form open, its questions listed under the session, and
-`/mj answer` comes back to it. The footer says where input goes and how each
-session stands.
+Escape declines it, as its "Decline to answer" choice does, and the agent's
+turn goes on. A form that was not put to you (it came while the map was
+open) stays listed under the session until `/mj answer`. Anything typed while
+a turn runs is queued and sent when the turn ends; pi says so. The footer
+says where input goes and how each session stands.
 
 `/new`, `/clear` and `/reset` mean the same: a new pi session, with a clear
 screen. While attached, the session's agent also starts with a fresh context
