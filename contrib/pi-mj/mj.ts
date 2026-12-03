@@ -75,13 +75,16 @@ interface Row {
   /** What the Inbox shows for the session: its question or important reply. */
   notification_card?: {
     badge: string;
-    entries?: { message: string | { found: string } }[];
+    /** `message.found` is the id of the agent's message, not its text: see noticeText. */
+    entries?: { completed_ordinal: number; message: string | { found: string } }[];
     dismissal: unknown;
-    form?: unknown;
+    holder?: string | null;
+    form?: { request_id: string; raised_at_ms?: number } | null;
   } | null;
   /** What dismissing a failure sends back (when there is no card). */
   notification_dismissal?: { failure?: { last_error?: string } } | Record<string, unknown> | null;
   transitioning?: boolean;
+  /** A locator of the question's message (`agent:msg_...`), not its text. */
   question_message?: string;
   queued_prompt_count?: number;
   subagent_parent_id?: string | null;
@@ -531,14 +534,67 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
+  /** Texts of notification cards, by session and selector; null while it is fetched or when it failed. */
+  const notices = new Map<string, string | null>();
+  const noticeFetches = new Map<string, Promise<void>>();
+
+  /**
+   * The text the Inbox shows for a session's card: its open form, or the
+   * message of its newest entry. The card names the message; its text comes
+   * from `GET /sessions/{id}/notification-message`, as the web viewer reads it.
+   */
+  function noticeText(r: Row): string | undefined {
+    const card = r.notification_card;
+    if (!card) return undefined;
+    const newest = card.entries?.[card.entries.length - 1];
+    const selector: Record<string, string | number> | undefined =
+      card.form?.raised_at_ms != null
+        ? { holder: card.holder ?? r.id, request_id: card.form.request_id, raised_at_ms: card.form.raised_at_ms }
+        : newest
+          ? typeof newest.message === "object" && "found" in newest.message
+            ? { message_id: newest.message.found }
+            : { through: newest.completed_ordinal }
+          : undefined;
+    if (!selector) return undefined;
+    const query = new URLSearchParams(Object.entries(selector).map(([k, v]) => [k, String(v)])).toString();
+    const key = `${r.id}?${query}`;
+    if (!notices.has(key)) {
+      notices.set(key, null);
+      noticeFetches.set(
+        key,
+        daemon
+          .request<{ text: string }>("GET", `/sessions/${r.id}/notification-message?${query}`)
+          .then((m) => {
+            notices.set(key, m.text);
+            refresh();
+          })
+          .catch(() => {}), // the card still says what kind it is
+      );
+    }
+    const text = notices.get(key);
+    return text ? gist(text) : undefined;
+  }
+
+  /** attentionText, once the card's text has been read. */
+  async function attentionTextNow(r: Row): Promise<string | undefined> {
+    noticeText(r);
+    await Promise.all(noticeFetches.values());
+    return attentionText(r);
+  }
+
+  /**
+   * A message on one line, cut short. Mjolnir marks the whole reply as the
+   * question; the question itself can be anywhere in it, with or without "?".
+   */
+  function gist(text: string): string {
+    const line = text.replace(/\s+/g, " ").trim();
+    return line.length > 240 ? `${line.slice(0, 239)}…` : line;
+  }
+
   /** The words of a session's notification: its card's message, or its failure. */
   function attentionText(r: Row): string | undefined {
-    const entries = r.notification_card?.entries ?? [];
-    for (const entry of [...entries].reverse()) {
-      const text = typeof entry.message === "object" ? entry.message.found : undefined;
-      if (text) return text;
-    }
-    if (r.question_message) return r.question_message;
+    const notice = noticeText(r);
+    if (notice) return notice;
     const failure = (r.notification_dismissal as { failure?: { last_error?: string } } | null)?.failure;
     if (failure?.last_error) {
       return failure.last_error
@@ -593,6 +649,7 @@ export default function (pi: ExtensionAPI) {
     alertSeen.set(r.id, key);
     if (initial || key === null || key === before) return;
     clearTimeout(alertTimers.get(r.id));
+    noticeText(r); // read its text now, so the alert has it
     alertTimers.set(
       r.id,
       setTimeout(() => {
@@ -669,10 +726,11 @@ export default function (pi: ExtensionAPI) {
         .sort((x, y) => x.id - y.id);
       for (const entry of pending) out.push(...entryLines(entry, theme, width));
       if (row?.attention === "needs_input") {
-        out.push(
-          ...wrapIndented(`? ${row.question_message ?? "the agent is waiting for you"} (answer it in mj or the web viewer)`, width, "")
-            .map((part) => theme.fg("warning", part)),
-        );
+        // The reply it asks in is in the chat just above; a form is not.
+        const line = row.notification_card?.form
+          ? `? ${attentionText(row) ?? "the agent has a form for you"} (a form: answer it in mj or the web viewer)`
+          : "? the agent's reply above asks you something: type your answer, or /mj dismiss to clear this";
+        out.push(...wrapIndented(line, width, "").map((part) => theme.fg("warning", part)));
       }
       if (a.problem) out.push(...wrapIndented(a.problem, width, "").map((part) => theme.fg("error", part)));
       const where = row ? ` · ${workspaces.get(row.workspace_id) ?? short(row.workspace_id)} on ${row.target_id}` : "";
@@ -2275,6 +2333,8 @@ export default function (pi: ExtensionAPI) {
           const position = lines.length > listHeight ? ` ${selected + 1}/${lines.length} ` : "";
           body.push(theme.fg("dim", "─".repeat(Math.max(0, inner - position.length)) + position));
           const detail: string[] = [];
+          /** The notification, kept at the top however long the conversation below it. */
+          const pinned: string[] = [];
           if (current?.row) {
             const r = current.row;
             void preview(r.id);
@@ -2288,10 +2348,14 @@ export default function (pi: ExtensionAPI) {
             };
             const label = labels[r.attention ?? ""];
             if (label) {
-              for (const line of wrapIndented(`${label[1]}: ${said ?? ""}`.trim(), inner, "")) {
-                detail.push(theme.fg(label[0] as never, line));
-              }
-              detail.push("");
+              const how = r.attention === "needs_input"
+                ? r.notification_card?.form
+                  ? " (a form: answer it in mj or the web viewer)"
+                  : " (Enter, then type your answer; z dismisses)"
+                : " (z dismisses)";
+              const lines = wrapIndented(`${label[1]}: ${said ?? ""}`.trim() + how, inner, "").slice(0, 4);
+              for (const line of lines) pinned.push(theme.fg(label[0] as never, line));
+              pinned.push("");
             }
             // Rendered the way the chat shows them (Markdown, wrapped).
             const shownPreview = previews.get(r.id);
@@ -2309,7 +2373,7 @@ export default function (pi: ExtensionAPI) {
           } else if (current) {
             detail.push(theme.fg("dim", `workspace ${current.workspace}`));
           }
-          const shown = detail.slice(-PREVIEW);
+          const shown = [...pinned, ...detail.slice(-(PREVIEW - pinned.length))];
           while (shown.length < PREVIEW) shown.push("");
           body.push(...shown);
           body.push(message ? theme.fg("warning", message) : "");
@@ -2633,9 +2697,10 @@ export default function (pi: ExtensionAPI) {
       const hit = resolve(params.session);
       if (typeof hit === "string") throw new Error(hit);
       const count = Math.max(1, Math.floor(params.lines ?? 30));
+      const asked = hit.attention === "needs_input" ? await attentionTextNow(hit) : undefined;
       const head = `${short(hit.id)} ${hit.title} · ${phase(hit)}` +
         (hit.activity && !/^\[?idle\]?$/i.test(hit.activity) ? ` · ${hit.activity}` : "") +
-        (hit.attention === "needs_input" ? ` · waiting for an answer: ${hit.question_message ?? "a question"}` : "");
+        (hit.attention === "needs_input" ? ` · waiting for an answer: ${asked ?? "a question"}` : "");
       let body: string[];
       try {
         const t = await daemon.request<Transcript>("GET", `/conversations/${hit.id}`, undefined, signal);

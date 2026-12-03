@@ -53,12 +53,16 @@ reply, pi shows a notification with its question or reason, after Mjolnir's
 already there when pi connects do not alert, nor do sub-agents (their parent
 handles them). The footer counts each kind. In the map, rows are marked
 (`✖` failed, `⚠` unreachable, `!` needs you, `★` important, `•` unread), the
-preview starts with the notification, `o` jumps to the next session needing
+preview starts with the notification (the text of the agent's message, read
+from `GET /api/v1/sessions/{id}/notification-message` as the Inbox does, and
+how to answer or dismiss it), `o` jumps to the next session needing
 attention in Mjolnir's order (failed, unreachable, needs you, important,
 unread), and `z` dismisses the selected session's notification.
 
 While attached, anything typed that is not a `/command` is a prompt for the
-attached session, not for pi. The footer says where input goes and how each
+attached session, not for pi. When Mjolnir reads the agent's last reply as a
+question for you, a line under it says so: type your answer, or `/mj dismiss`
+to clear it. The footer says where input goes and how each
 session stands.
 
 `!command` (and `!!command`) also runs in the attached session, not on this
