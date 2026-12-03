@@ -1650,9 +1650,22 @@ export default function (pi: ExtensionAPI) {
     if (ready === "cancel") return;
     if (typeof ready === "object") flags[flags.indexOf("--target") + 1] = ready.local;
     if (!workspace) {
-      // One workspace per project folder, named after it: created the first
-      // time, reused after (`mj workspaces create` selects an existing one).
-      const name = folder.split("/").filter(Boolean).pop() ?? "home";
+      // Ask which workspace, the folder's own first: named after the folder,
+      // created the first time, reused after (`mj workspaces create` selects
+      // an existing one).
+      const own = folder.split("/").filter(Boolean).pop() ?? "home";
+      const existing = [...workspaces.values()];
+      const others = existing.filter((w) => w !== own).sort();
+      const NEW = "New workspace…";
+      const ownLabel = `${own}   (this folder's${existing.includes(own) ? "" : ", new"})`;
+      const answer = await ctx.ui.select("Which workspace?", [ownLabel, ...others, NEW]);
+      if (!answer) return;
+      let name = answer === ownLabel ? own : answer;
+      if (answer === NEW) {
+        const typed = (await ctx.ui.input(`New workspace name (empty: ${own})`, own))?.trim();
+        if (typed === undefined) return;
+        name = typed || own;
+      }
       try {
         await runMj(["workspaces", "create", name]);
       } catch (e) {
