@@ -57,9 +57,17 @@ preview starts with the notification, `o` jumps to the next session needing
 attention in Mjolnir's order (failed, unreachable, needs you, important,
 unread), and `z` dismisses the selected session's notification.
 
-While attached, anything typed that is not a `/command` or `!shell` line is a
-prompt for the attached session, not for pi. The footer says where input goes
-and how each session stands.
+While attached, anything typed that is not a `/command` is a prompt for the
+attached session, not for pi. The footer says where input goes and how each
+session stands.
+
+`!command` (and `!!command`) also runs in the attached session, not on this
+machine: in its checkout, inside its container for a container target, as the
+web viewer's `!` does (the `run-shell` action). The output streams into pi's
+usual shell block; Escape cancels it there. As in Mjolnir, the result is added
+to the session agent's next prompt (`!!` keeps it out of pi's own context
+only). A session that is not running refuses it; `/mj detach` gives `!` back
+to this machine.
 
 Attaching to a session that is not running asks whether to resume it, and
 typing to one does too: what you typed is sent once it is running. Prompts
@@ -125,8 +133,9 @@ It uses the daemon's private viewer API, the one the web viewer uses
   `latest_seq`;
 - `GET /api/v1/conversations/{id}?after_seq=N&presentation_key=K`: the
   entries changed since `N`, or all of them with `reset: true`;
-- `POST /api/v1/actions` with `prompt` (with a fresh `command_id`) or
-  `interrupt-turn`;
+- `POST /api/v1/actions` with `prompt` (with a fresh `command_id`),
+  `interrupt-turn`, or `run-shell` and `cancel-shell` (the shell's output
+  arrives as its conversation entry, which carries its `command_id`);
 - `POST /api/v1/sessions/{id}/destroy` with `{}`;
 - `GET /api/v1/sessions/{id}/suspend-preflight`, `POST
   /api/v1/sessions/{id}/suspend-resolve-blockers`, and `POST /api/v1/actions`

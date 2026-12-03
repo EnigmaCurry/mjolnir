@@ -131,6 +131,8 @@ interface Entry {
   glyph: string;
   tone: string;
   tool_status?: string;
+  /** Set on the entry of a shell command (`run-shell`): the command's id. */
+  command_id?: string;
 }
 
 interface Checkout {
@@ -662,7 +664,9 @@ export default function (pi: ExtensionAPI) {
       invalidate() {},
       render(width: number): string[] {
       const out: string[] = [];
-      const pending = [...a.entries.values()].filter((e) => e.id > a.committedThrough).sort((x, y) => x.id - y.id);
+      const pending = [...a.entries.values()]
+        .filter((e) => e.id > a.committedThrough && !ranHere(e))
+        .sort((x, y) => x.id - y.id);
       for (const entry of pending) out.push(...entryLines(entry, theme, width));
       if (row?.attention === "needs_input") {
         out.push(
@@ -840,7 +844,10 @@ export default function (pi: ExtensionAPI) {
         if (attached !== a) return;
         a.problem = undefined;
         if (t.reset) a.entries.clear();
-        for (const entry of t.entries) a.entries.set(entry.id, entry);
+        for (const entry of t.entries) {
+          a.entries.set(entry.id, entry);
+          if (entry.command_id) shells.get(entry.command_id)?.update(entry);
+        }
         a.afterSeq = t.latest_seq;
         a.presentationKey = t.presentation_key;
         if (a.wanted < t.latest_seq) a.wanted = t.latest_seq;
@@ -872,6 +879,7 @@ export default function (pi: ExtensionAPI) {
       const entry = a.entries.get(id)!;
       const toolOpen = entry.role === "tool" && /running|pending|started/.test(entry.tool_status ?? "");
       if (running && toolOpen) break;
+      if (shellOpen(entry) && !ranHere(entry)) break;
       if (id === last && (running || (a.afterSeq ?? 0) <= entry.updated_seq)) break;
       ready.push(entry);
     }
@@ -891,6 +899,7 @@ export default function (pi: ExtensionAPI) {
     const a = attached;
     attached = undefined;
     if (!a) return;
+    for (const shell of shells.values()) shell.fail(new Error(`detached from ${a.title}; the command may still be running there`));
     const rest = [...a.entries.values()].filter((e) => e.id > a.committedThrough).sort((x, y) => x.id - y.id);
     commit(a, rest);
     note([`detached from ${a.title}`]);
@@ -898,7 +907,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   function commit(a: Attached, entries: Entry[]): void {
-    for (const entry of entries) pi.appendEntry("mj-entry", { session: a.id, title: a.title, entry });
+    for (const entry of entries.filter((e) => !ranHere(e))) pi.appendEntry("mj-entry", { session: a.id, title: a.title, entry });
   }
 
   // ---- commands --------------------------------------------------------------
@@ -2472,8 +2481,97 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  // ---- shell lines (!...) while attached ---------------------------------------
+
+  /** Shell lines typed in pi that run in the attached session, by command id. */
+  const shells = new Map<string, { update(entry: Entry): void; fail(error: Error): void }>();
+  /** Command ids of those lines: pi shows their output itself, so the chat leaves them out. */
+  const ranHereIds = new Set<string>();
+
+  function ranHere(entry: Entry): boolean {
+    return !!entry.command_id && ranHereIds.has(entry.command_id);
+  }
+
+  function shellOpen(entry: Entry): boolean {
+    return /^Shell · (queued|running)\b/.test(entry.lines[0] ?? "");
+  }
+
+  /** A shell entry's status (`done`, `failed (exit 2)`, `running`...) and output so far. */
+  function shellParts(entry: Entry): { status: string; out: string; err: string } {
+    const status = /^Shell · (.*)/.exec(entry.lines[0] ?? "")?.[1] ?? "";
+    const text = entry.lines.join("\n");
+    const o = text.indexOf("\n\nstdout:\n");
+    const e = text.lastIndexOf("\n\nstderr:\n");
+    const marker = "\n[output continues; final tail will be shown on completion]";
+    const out = o < 0 ? "" : text.slice(o + 10, e > o ? e : undefined).replace(marker, "");
+    const err = e < 0 || e < o ? "" : text.slice(e + 10).replace(marker, "");
+    return { status, out, err };
+  }
+
+  /**
+   * Run a shell line in the attached session (the action the web viewer's
+   * composer sends for `!`): it runs in the session's checkout, and its result
+   * goes into the agent's next prompt, as there. The output streams back
+   * through the session's conversation, which the attachment already reads.
+   */
+  function runInSession(a: Attached, command: string, onData: (data: Buffer) => void, signal?: AbortSignal): Promise<{ exitCode: number | null }> {
+    if (!isLive(sessions.get(a.id))) {
+      return Promise.reject(new Error(`${a.title} is not running, so the command was not run: /mj resume starts it (/mj detach runs ! here)`));
+    }
+    const id = randomUUID();
+    ranHereIds.add(id);
+    const sent = { out: "", err: "" };
+    return new Promise((resolve, reject) => {
+      const cancel = () =>
+        void daemon.request("POST", "/actions", { action: "cancel-shell", session_id: a.id, shell_command_id: id }).catch(() => {});
+      const done = () => {
+        shells.delete(id);
+        signal?.removeEventListener("abort", cancel);
+      };
+      signal?.addEventListener("abort", cancel, { once: true });
+      shells.set(id, {
+        update(entry) {
+          const part = shellParts(entry);
+          for (const k of ["out", "err"] as const) {
+            const now = part[k];
+            const was = sent[k];
+            if (now === was) continue;
+            // Long output is cut while it runs and replaced by its tail at the end.
+            onData(Buffer.from(now.startsWith(was) ? now.slice(was.length) : `\n[…]\n${now}`));
+            sent[k] = now;
+          }
+          if (/^(queued|running)\b/.test(part.status)) return;
+          done();
+          if (signal?.aborted) return reject(new Error("aborted"));
+          const code = part.status === "done" ? 0 : Number(/exit (\d+)/.exec(part.status)?.[1] ?? NaN);
+          if (Number.isNaN(code)) onData(Buffer.from(`\n[${part.status}]\n`));
+          resolve({ exitCode: Number.isNaN(code) ? null : code });
+        },
+        fail(error) {
+          done();
+          reject(error);
+        },
+      });
+      daemon
+        .request("POST", "/actions", { action: "run-shell", session_id: a.id, command_id: id, command })
+        .catch((error: Error) => {
+          done();
+          reject(error);
+        });
+    });
+  }
+
+  // `!command` and `!!command` run in the attached session, not on this machine.
+  pi.on("user_bash", (_event, ctx) => {
+    const a = attached;
+    if (!a) return undefined;
+    ui = ctx;
+    return { operations: { exec: (command, _cwd, { onData, signal }) => runInSession(a, command, onData, signal) } };
+  });
+
   // While attached, plain typed input is a prompt for the attached session.
-  // Commands (/...) and shell lines (!...) still go to pi.
+  // Commands (/...) still go to pi; shell lines (!...) go to pi's shell, which
+  // runs them in the session (above).
   pi.on("input", async (event, ctx) => {
     if (!attached || event.source !== "interactive") return { action: "continue" };
     const text = event.text.trim();
