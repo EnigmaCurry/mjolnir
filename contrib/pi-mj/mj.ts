@@ -1592,18 +1592,39 @@ export default function (pi: ExtensionAPI) {
   /** Where pi-mj remembers which folder each workspace it created is for. */
   const foldersFile = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "pi-mj", "folders.json");
 
-  function knownFolders(): Record<string, string> {
+  /**
+   * Which folder each session pi-mj created is for, and each workspace's
+   * home folder (the folder it is named after). A workspace can hold
+   * sessions from any folder, so it gets a home folder only from its
+   * namesake, never from a session merely filed in it.
+   */
+  interface Folders {
+    sessions: Record<string, string>;
+    workspaces: Record<string, string>;
+  }
+
+  function knownFolders(): Folders {
     try {
-      return JSON.parse(readFileSync(foldersFile, "utf8")) as Record<string, string>;
+      const data = JSON.parse(readFileSync(foldersFile, "utf8")) as Partial<Folders> & Record<string, unknown>;
+      if (data.sessions || data.workspaces) return { sessions: data.sessions ?? {}, workspaces: data.workspaces ?? {} };
+      // The first format mapped workspace names to folders; keep namesakes.
+      const workspaces: Record<string, string> = {};
+      for (const [name, folder] of Object.entries(data)) {
+        if (typeof folder === "string" && basename(folder) === name) workspaces[name] = folder;
+      }
+      return { sessions: {}, workspaces };
     } catch {
-      return {};
+      return { sessions: {}, workspaces: {} };
     }
   }
 
-  function rememberFolder(workspace: string, folder: string): void {
+  function rememberFolder(sessionId: string, workspace: string, folder: string): void {
     try {
+      const known = knownFolders();
+      known.sessions[sessionId] = folder;
+      if (basename(folder) === workspace) known.workspaces[workspace] = folder;
       mkdirSync(dirname(foldersFile), { recursive: true });
-      writeFileSync(foldersFile, JSON.stringify({ ...knownFolders(), [workspace]: folder }, null, 2) + "\n");
+      writeFileSync(foldersFile, JSON.stringify(known, null, 2) + "\n");
     } catch {
       // Only a convenience for the map's next new session.
     }
@@ -1613,17 +1634,32 @@ export default function (pi: ExtensionAPI) {
   const tidy = (path: string) => (path.startsWith(homedir() + "/") ? `~${path.slice(homedir().length)}` : path);
 
   /**
-   * Which project a new session from the map is for: the selected
-   * workspace's folder when pi-mj knows it, else pi's folder, or another.
+   * Which project a new session from the map is for, the most specific
+   * first: the selected session's folder, the selected workspace's home
+   * folder, other folders its sessions use, pi's folder, or another.
    */
-  async function chooseFolder(ctx: ExtensionContext, workspace: string | undefined): Promise<string | undefined> {
-    const folders = knownFolders();
-    const selected = workspace ? folders[workspace] : undefined;
+  async function chooseFolder(
+    ctx: ExtensionContext,
+    workspace: string | undefined,
+    sessionId: string | undefined,
+  ): Promise<string | undefined> {
+    const known = knownFolders();
     const choices: { label: string; folder?: string }[] = [];
-    if (selected && existsSync(selected)) {
-      choices.push({ label: `${workspace}   ${tidy(selected)}   (selected in the map)`, folder: selected });
+    const offer = (folder: string | undefined, why: string) => {
+      if (!folder || !existsSync(folder) || choices.some((c) => c.folder === folder)) return;
+      choices.push({ label: `${basename(folder)}   ${tidy(folder)}   (${why})`, folder });
+    };
+    // A sub-agent's folder is its top-level parent's.
+    let root = sessionId ? sessions.get(sessionId) : undefined;
+    while (root?.subagent_parent_id && sessions.has(root.subagent_parent_id)) root = sessions.get(root.subagent_parent_id);
+    if (root) offer(known.sessions[root.id], `the selected session's folder`);
+    if (workspace) {
+      offer(known.workspaces[workspace], `${workspace}'s folder`);
+      for (const r of sessions.values()) {
+        if (workspaces.get(r.workspace_id) === workspace) offer(known.sessions[r.id], `used in ${workspace}`);
+      }
     }
-    if (ctx.cwd !== selected) choices.push({ label: `${basename(ctx.cwd)}   ${tidy(ctx.cwd)}   (pi's folder)`, folder: ctx.cwd });
+    offer(ctx.cwd, "pi's folder");
     choices.push({ label: "Another folder…" });
     const answer = await ctx.ui.select("New session for which project?", choices.map((c) => c.label));
     const choice = choices.find((c) => c.label === answer);
@@ -1680,7 +1716,7 @@ export default function (pi: ExtensionAPI) {
     } catch (e) {
       return note(["mj new failed:", ...(e as Error).message.split("\n")]);
     }
-    rememberFolder(flags[flags.indexOf("--workspace") + 1], folder);
+    rememberFolder(made.id, flags[flags.indexOf("--workspace") + 1], folder);
     if (made.notice) note([made.notice]);
     await follow(ctx, made.id, false);
   }
@@ -1765,7 +1801,7 @@ export default function (pi: ExtensionAPI) {
   type MapAction =
     | { kind: "close"; detach?: boolean }
     | { kind: "attach" | "suspend" | "resume" | "restart" | "move" | "destroy" | "cancel"; id: string }
-    | { kind: "new"; workspace?: string };
+    | { kind: "new"; workspace?: string; sessionId?: string };
 
   /** The map's preview of the selected session: its last lines, fetched when it changes. */
   const previews = new Map<string, { seq: number | undefined; entries: Entry[]; note?: string }>();
@@ -1803,7 +1839,7 @@ export default function (pi: ExtensionAPI) {
       }
       if (action.kind === "attach") return follow(ctx, action.id, true);
       if (action.kind === "new") {
-        const folder = await chooseFolder(ctx, action.workspace);
+        const folder = await chooseFolder(ctx, action.workspace, action.sessionId);
         if (!folder) {
           selectId = undefined;
           continue;
@@ -1966,7 +2002,7 @@ export default function (pi: ExtensionAPI) {
           else if (keybindings.matches(data, "tui.select.cancel")) return finish({ kind: "close", detach: true });
           else if (data === "q" || matchesKey(data, "f1")) return finish({ kind: "close" });
           else if (keybindings.matches(data, "tui.select.confirm") || data === "a") return needRow("attach");
-          else if (data === "n") return finish({ kind: "new", workspace: lines[selected]?.workspace });
+          else if (data === "n") return finish({ kind: "new", workspace: lines[selected]?.workspace, sessionId: lines[selected]?.row?.id });
           else if (data === "x") {
             if (row && row.chat_phase === "running") {
               void daemon
