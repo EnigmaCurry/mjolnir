@@ -473,7 +473,9 @@ export default function (pi: ExtensionAPI) {
           if (!a) return [];
           const row = sessions.get(a.id);
           const where = row ? ` · ${workspaces.get(row.workspace_id) ?? short(row.workspace_id)} on ${row.target_id}` : "";
-          const left = theme.fg("accent", `mj → ${a.title}`) + theme.fg("dim", `${where} · ${phase(row)}`);
+          const activity = row?.activity && !/^\[?idle\]?$/i.test(row.activity) ? ` · ${row.activity}` : "";
+          const queued = row?.queued_prompt_count ? ` · ${row.queued_prompt_count} queued` : "";
+          const left = theme.fg("accent", `mj → ${a.title}`) + theme.fg("dim", `${where} · ${phase(row)}${activity}${queued}`);
           const config = settingsOf(a.id);
           const model = config?.get("model");
           const effort = config?.get("effort");
@@ -817,15 +819,12 @@ export default function (pi: ExtensionAPI) {
         for (const line of lines) out.push(...wrapIndented(line, width, "").map((part) => theme.fg("warning", part)));
       }
       if (a.problem) out.push(...wrapIndented(a.problem, width, "").map((part) => theme.fg("error", part)));
-      const where = row ? ` · ${workspaces.get(row.workspace_id) ?? short(row.workspace_id)} on ${row.target_id}` : "";
-      const header = theme.fg("accent", `◆ mj ${short(a.id)} ${a.title}`) + theme.fg("dim", where) +
-        theme.fg("dim", ` · ${phase(row)}${row?.activity && !/^\[?idle\]?$/i.test(row.activity) ? ` · ${row.activity}` : ""}` +
-          `${row?.queued_prompt_count ? ` · ${row.queued_prompt_count} queued` : ""} · input goes here · /mj detach`);
+      // Where input goes and how the session stands is the footer's (footer()).
       const rows = typeof tui?.terminal?.rows === "number" ? tui.terminal.rows : process.stdout.rows || 40;
       const budget = Math.max(6, Math.floor(rows / 2));
       const lines = out;
       const tail = lines.length > budget ? [theme.fg("dim", `… ${lines.length - budget} lines above`), ...lines.slice(-budget)] : lines;
-      return [truncateToWidth(header, width), ...tail];
+      return tail;
       },
     }));
   }

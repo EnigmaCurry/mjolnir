@@ -104,7 +104,8 @@ answer goes first: put it in `~/.config/pi-mj/settings.json` as
 `{"branchRule": "branch"}` or `{"branchRule": "default"}`.
 
 While attached, pi's footer (its own model and usage) is replaced by the
-session's: title, workspace and target, state, and on the right its profile,
+session's: title, workspace and target, state, what it is doing (its turn and step
+times) and prompts queued, and on the right its profile,
 model, effort and fast mode, read from the session's row
 (`GET /api/v1/sessions/{id}/row`) and again whenever they change. Other
 extensions' footer statuses keep a line below. Detaching restores pi's footer.
