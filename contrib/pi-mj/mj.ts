@@ -78,6 +78,9 @@ interface Row {
   activity?: string;
   /** Changes whenever the session's config options (model, effort, ...) do. */
   config_options_ref?: string;
+  /** Whether a verified checkpoint exists to resume from. */
+  has_checkpoint?: boolean;
+  has_error?: boolean;
 }
 
 /** One of a session's settings, from its full row (`GET /sessions/{id}/row`). */
@@ -647,6 +650,10 @@ export default function (pi: ExtensionAPI) {
       if (row) settingsOf(a.id);
       const live = isLive(row);
       if (live && !a.wasLive) wentLive(a);
+      if (row?.lifecycle === "failed" && !a.problem?.startsWith("failed")) {
+        a.problem = "failed";
+        void explainFailure(a);
+      }
       a.wasLive = live;
       const version = frame.conversation_versions?.[attached.id];
       if (version && version.latest_seq > attached.wanted) {
@@ -1140,6 +1147,29 @@ export default function (pi: ExtensionAPI) {
    * A session that is not running cannot show or take anything. Rather than
    * leave the user there, offer to resume it; on no, say how to do it later.
    */
+  /**
+   * Why a session failed, from its full row (`launch_error`), first lines
+   * only; shown in the panel so a failed session is never a mystery.
+   */
+  async function explainFailure(a: Attached): Promise<void> {
+    try {
+      const { row } = await daemon.request<{ row: { launch_error?: string } }>("GET", `/sessions/${a.id}/row`);
+      const why = (row.launch_error ?? "")
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line && !line.startsWith("Cloning into") && !line.startsWith("; full diagnostic"))
+        .slice(0, 3)
+        .join(" ")
+        .replace(/Cloning into '[^']*'\.\.\.\s*/g, "");
+      if (attached === a && why) {
+        a.problem = `failed while starting: ${why}`;
+        refresh();
+      }
+    } catch {
+      // the row says no more than the state does
+    }
+  }
+
   async function offerResume(ctx: ExtensionContext, a: Attached, prompt?: string): Promise<void> {
     if (a.resuming) {
       if (prompt) {
@@ -1149,6 +1179,14 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     const row = sessions.get(a.id);
+    if (row && row.has_checkpoint === false) {
+      // It never got as far as a checkpoint (it failed while starting), so a
+      // resume has nothing to restore: say so, and what to do instead.
+      if (prompt) ctx.ui.notify("mj: not sent: the session is not running", "warning");
+      await explainFailure(a);
+      a.problem = `${a.problem ?? `it is ${phase(row)}`}. There is nothing to resume: /mj destroy removes it; /mj new again once the cause is fixed.`;
+      return refresh();
+    }
     const where = row ? ` on ${row.target_id}` : "";
     const yes = ctx.hasUI
       ? await ctx.ui.confirm(
@@ -1330,7 +1368,16 @@ export default function (pi: ExtensionAPI) {
     const isRepo = await succeeds(git(cwd, ["rev-parse", "--is-inside-work-tree"]));
     const hasCommit = isRepo && (await succeeds(git(cwd, ["rev-parse", "--verify", "HEAD"])));
     const origin = isRepo ? await git(cwd, ["remote", "get-url", "origin"]).catch(() => "") : "";
-    if (isRepo && hasCommit && origin && isNetworkRemote(origin)) return "ok";
+    if (isRepo && hasCommit && origin && isNetworkRemote(origin)) {
+      // The container clones from origin: make sure it can (it does not
+      // exist any more, the server is down, credentials are missing).
+      const reach = await git(cwd, ["ls-remote", "origin", "HEAD"]).then(
+        () => "",
+        (e: Error) => e.message.split("\n").filter(Boolean).slice(-1)[0] ?? e.message,
+      );
+      if (!reach) return "ok";
+      return remoteUnreachable(ctx, cwd, options, target.id, origin, reach);
+    }
 
     const local = options.targets.find((t) => t.requires_project_directory && t.availability !== "unavailable");
     const forge = await succeeds(
@@ -1360,6 +1407,43 @@ export default function (pi: ExtensionAPI) {
     if (answer === LOCAL && local) return { local: local.id };
     if (answer !== PREPARE) return "cancel";
     return (await prepareAndPublish(ctx, cwd, isRepo, hasCommit)) ? "ok" : "cancel";
+  }
+
+  /** Origin cannot be reached: publish it again to the user's Forgejo, run locally, or stop. */
+  async function remoteUnreachable(
+    ctx: ExtensionContext,
+    cwd: string,
+    options: LaunchOptions,
+    targetId: string,
+    origin: string,
+    reason: string,
+  ): Promise<"ok" | "cancel" | { local: string }> {
+    const local = options.targets.find((t) => t.requires_project_directory && t.availability !== "unavailable");
+    let forgeBase = "";
+    try {
+      forgeBase = readFileSync(join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "forgejo", "url"), "utf8").trim();
+    } catch {
+      // no Forgejo of the user's own
+    }
+    const onForge = forgeBase !== "" && origin.startsWith(forgeBase.replace(/\/$/, "") + "/");
+    const REPUBLISH = "Publish it to your Forgejo again (the push recreates the repository)";
+    const LOCAL = local ? `Run on ${local.id} instead (this folder, on this machine)` : undefined;
+    const choices = [...(onForge ? [REPUBLISH] : []), ...(LOCAL ? [LOCAL] : []), "Cancel"];
+    const answer = await ctx.ui.select(
+      `${targetId} clones the project from origin, which cannot be reached:\n  ${origin}\n  ${reason}`,
+      choices,
+    );
+    if (answer === LOCAL && local) return { local: local.id };
+    if (answer !== REPUBLISH) return "cancel";
+    try {
+      ctx.ui.notify(`mj: publishing to ${origin}…`, "info");
+      await git(cwd, ["push", "-u", "origin", "HEAD"]);
+    } catch (e) {
+      note([`could not publish to ${origin}:`, ...(e as Error).message.split("\n")]);
+      return "cancel";
+    }
+    note([`published ${basename(cwd)} to ${origin} again (private)`]);
+    return "ok";
   }
 
   async function prepareAndPublish(
