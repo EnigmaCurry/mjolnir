@@ -2498,7 +2498,8 @@ export default function (pi: ExtensionAPI) {
 
   /** A shell entry's status (`done`, `failed (exit 2)`, `running`...) and output so far. */
   function shellParts(entry: Entry): { status: string; out: string; err: string } {
-    const status = /^Shell · (.*)/.exec(entry.lines[0] ?? "")?.[1] ?? "";
+    // "Shell · done · 12 ms", "Shell · failed (exit 2) · 5 ms", "Shell · running"
+    const status = (/^Shell · (.*)/.exec(entry.lines[0] ?? "")?.[1] ?? "").split(" · ")[0];
     const text = entry.lines.join("\n");
     const o = text.indexOf("\n\nstdout:\n");
     const e = text.lastIndexOf("\n\nstderr:\n");
@@ -2520,7 +2521,12 @@ export default function (pi: ExtensionAPI) {
     }
     const id = randomUUID();
     ranHereIds.add(id);
+    pi.appendEntry("mj-shell", { command_id: id }); // so a /reload still leaves it out of the chat
     const sent = { out: "", err: "" };
+    // Say where it runs before anything else: the block looks like pi's own.
+    const row = sessions.get(a.id)!;
+    const workspace = workspaces.get(row.workspace_id) ?? short(row.workspace_id);
+    onData(Buffer.from(`◆ in ${workspace} · ${short(a.id)} (${a.title}) on ${row.target_id}\n`));
     return new Promise((resolve, reject) => {
       const cancel = () =>
         void daemon.request("POST", "/actions", { action: "cancel-shell", session_id: a.id, shell_command_id: id }).catch(() => {});
@@ -2660,6 +2666,9 @@ export default function (pi: ExtensionAPI) {
       if (entry.type !== "custom") continue;
       if (entry.customType === "mj-state") {
         id = (entry.data as { attached?: string | null } | undefined)?.attached ?? null;
+      } else if (entry.customType === "mj-shell") {
+        const shell = (entry.data as { command_id?: string } | undefined)?.command_id;
+        if (shell) ranHereIds.add(shell);
       } else if (entry.customType === "mj-entry") {
         const data = entry.data as { session?: string; entry?: Entry } | undefined;
         if (data?.session && data.entry) {

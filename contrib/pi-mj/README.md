@@ -64,7 +64,8 @@ session stands.
 `!command` (and `!!command`) also runs in the attached session, not on this
 machine: in its checkout, inside its container for a container target, as the
 web viewer's `!` does (the `run-shell` action). The output streams into pi's
-usual shell block; Escape cancels it there. As in Mjolnir, the result is added
+usual shell block under a first line saying where it ran (workspace, session
+id, title, target); Escape cancels it there. As in Mjolnir, the result is added
 to the session agent's next prompt (`!!` keeps it out of pi's own context
 only). A session that is not running refuses it; `/mj detach` gives `!` back
 to this machine.
