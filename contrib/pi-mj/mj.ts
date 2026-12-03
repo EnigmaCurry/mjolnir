@@ -1767,7 +1767,8 @@ export default function (pi: ExtensionAPI) {
 
   /** One line of the map: a workspace, or a session (with sub-agents nested). */
   interface MapLine {
-    kind: "workspace" | "session";
+    /** "root": this pi session itself, where Enter returns typed input to pi. */
+    kind: "root" | "workspace" | "session";
     workspace: string;
     row?: Row;
     depth: number;
@@ -1777,7 +1778,7 @@ export default function (pi: ExtensionAPI) {
 
   /** Workspaces in name order, each with its sessions, sub-agents under their parents. */
   function mapLines(): MapLine[] {
-    const lines: MapLine[] = [];
+    const lines: MapLine[] = [{ kind: "root", workspace: "", depth: 0 }];
     const rows = [...sessions.values()];
     const children = new Map<string, Row[]>();
     for (const r of rows) {
@@ -1808,6 +1809,7 @@ export default function (pi: ExtensionAPI) {
 
   type MapAction =
     | { kind: "close" }
+    | { kind: "root" }
     | { kind: "attach" | "suspend" | "resume" | "restart" | "move" | "destroy" | "cancel"; id: string }
     | { kind: "new"; workspace?: string; sessionId?: string };
 
@@ -1839,6 +1841,11 @@ export default function (pi: ExtensionAPI) {
     for (;;) {
       const action = await showMap(ctx, selectId);
       if (action.kind === "close") return;
+      if (action.kind === "root") {
+        // Back to pi: typed input goes to pi's own model again.
+        release();
+        return refresh();
+      }
       if (action.kind === "attach") return follow(ctx, action.id, true);
       if (action.kind === "new") {
         const chosen = await chooseFolder(ctx, action.workspace, action.sessionId);
@@ -1935,7 +1942,13 @@ export default function (pi: ExtensionAPI) {
             }
             const cursor = i === selected ? theme.fg("accent", "› ") : "  ";
             let text: string;
-            if (l.kind === "workspace") {
+            if (l.kind === "root") {
+              const model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "";
+              text =
+                theme.fg("accent", "pi") +
+                theme.fg("dim", `   this session   ${model}`) +
+                (attached ? "" : theme.fg("accent", " ●"));
+            } else if (l.kind === "workspace") {
               text = theme.fg("accent", l.workspace);
             } else {
               const r = l.row!;
@@ -1960,6 +1973,15 @@ export default function (pi: ExtensionAPI) {
             const shownPreview = previews.get(r.id);
             if (shownPreview?.note) detail.push(theme.fg("dim", shownPreview.note));
             for (const entry of shownPreview?.entries ?? []) detail.push(...entryLines(entry, theme, inner));
+          } else if (current?.kind === "root") {
+            detail.push(
+              theme.fg(
+                "dim",
+                attached
+                  ? `Enter returns to pi: what you type goes to pi's own model, not to ${attached.title}.`
+                  : "What you type goes to pi's own model. Enter on a session attaches to it.",
+              ),
+            );
           } else if (current) {
             detail.push(theme.fg("dim", `workspace ${current.workspace}`));
           }
@@ -1994,8 +2016,9 @@ export default function (pi: ExtensionAPI) {
         handleInput(data: string): void {
           const lines = mapLines();
           const row = lines[selected]?.row;
-          const needRow = (kind: Exclude<MapAction["kind"], "close" | "new">) => {
+          const needRow = (kind: Exclude<MapAction["kind"], "close" | "new" | "root">) => {
             if (row) finish({ kind, id: row.id } as MapAction);
+            else if (lines[selected]?.kind === "root") message = "that is this pi session: select a Mjolnir session";
             else message = "select a session first";
           };
           message = "";
@@ -2004,7 +2027,10 @@ export default function (pi: ExtensionAPI) {
           // Esc, q and F1 close the map; the attachment stays as it was.
           else if (keybindings.matches(data, "tui.select.cancel") || data === "q" || matchesKey(data, "f1"))
             return finish({ kind: "close" });
-          else if (keybindings.matches(data, "tui.select.confirm") || data === "a") return needRow("attach");
+          else if (keybindings.matches(data, "tui.select.confirm") || data === "a") {
+            if (lines[selected]?.kind === "root") return finish({ kind: "root" });
+            return needRow("attach");
+          }
           else if (data === "n") return finish({ kind: "new", workspace: lines[selected]?.workspace, sessionId: lines[selected]?.row?.id });
           else if (data === "x") {
             if (row && row.chat_phase === "running") {
