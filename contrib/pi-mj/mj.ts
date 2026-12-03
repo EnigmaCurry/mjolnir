@@ -21,17 +21,28 @@
 // conversation) and the skill `mjolnir` (skills/mjolnir/SKILL.md), which
 // teaches it the `mj` CLI for everything else.
 //
-// It speaks the routes the web viewer uses (web/src/api/client.ts,
-// web/src/api/events.ts). Most are undocumented, so outside the stable
-// contract that docs/src/content/docs/api-reference.md defines:
+// Where docs/src/content/docs/api-reference.md (the stable contract) has a
+// route, it uses that route:
+//
+//   POST  /api/v1/sessions/{id}/prompt   {text, command_id}
+//   POST  /api/v1/sessions/{id}/interrupt-turn
+//   GET   /api/v1/sessions/{id}   (config_options)
+//   PATCH /api/v1/sessions/{id}/config   {key, value}
+//   GET   /api/v1/sessions/{id}/elicitations, POST .../elicitations/{request_id}
+//   GET   /api/v1/sessions/{id}/suspend-preflight, POST .../suspend-resolve-blockers
+//   POST  /api/v1/sessions/{id}/suspend   {discard_untracked, abort_operations}
+//   POST  /api/v1/sessions/{id}/destroy   {}
+//   GET   /api/v1/options   (targets and profiles for /mj move)
+//
+// For the rest it uses routes only the web viewer uses (web/src/api/client.ts,
+// web/src/api/events.ts), which the contract does not cover:
 //
 //   GET  /api/v1/viewer/events?format=changes[&since=INC:SEQ]   SSE: snapshot, then deltas
 //   GET  /api/v1/conversations/{id}?after_seq=N&presentation_key=K
-//   POST /api/v1/actions   {action: "prompt" | "interrupt-turn", ...}
-//   POST /api/v1/sessions/{id}/destroy   {}
-//   GET  /api/v1/sessions/{id}/suspend-preflight, POST .../suspend-resolve-blockers
-//   POST /api/v1/actions   {action: "suspend" | "cancel", ...}
-//   GET  /api/v1/options   (targets and profiles for /mj move)
+//   GET  /api/v1/sessions/{id}/row   (launch_error), .../notification-message
+//   POST /api/v1/actions   {action: "set-plan-mode" | "run-shell" | "cancel-shell"
+//                           | "dismiss-notification" | "cancel" | "check-availability", ...}
+//
 // and runs `mj resume`, `mj restart` and `mj move`, which wait and report.
 //
 // The endpoint and bearer token come from `mj daemon endpoint --json --existing`
@@ -99,7 +110,7 @@ interface Row {
   has_error?: boolean;
 }
 
-/** One of a session's settings, from its full row (`GET /sessions/{id}/row`). */
+/** One of a session's settings, from its `config_options` (`GET /sessions/{id}`). */
 interface ConfigOption {
   key: string;
   label: string;
@@ -184,7 +195,7 @@ interface LaunchOptions {
   default?: { profile_id?: string; target_id?: string } | null;
 }
 
-/** A structured question (an ACP elicitation), as `/sessions/{id}/row` lists it. */
+/** A structured question (an ACP elicitation), as `GET /sessions/{id}/elicitations` lists it. */
 interface ElicitationField {
   id: string;
   title: string;
@@ -603,11 +614,14 @@ export default function (pi: ExtensionAPI) {
     // One read per (session, ref); the previous values show meanwhile.
     settings.set(id, { ref, values: previous });
     try {
-      const { row } = await daemon.request<{ row: { config_options?: ConfigOption[] } }>("GET", `/sessions/${id}/row`);
-      const values = new Map((row.config_options ?? []).flatMap((o) => (o.current ? [[o.key, o.current] as const] : [])));
-      if (settings.get(id)?.ref === ref) settings.set(id, { ref, values });
+      const session = await daemon.request<{ config_options?: ConfigOption[] }>("GET", `/sessions/${id}`);
+      // A session that is not running reports no settings; the previous values stay.
+      if (session.config_options?.length) {
+        const values = new Map(session.config_options.flatMap((o) => (o.current ? [[o.key, o.current] as const] : [])));
+        if (settings.get(id)?.ref === ref) settings.set(id, { ref, values });
+      }
     } catch {
-      // A session that is not running has no row to read; it shows no model.
+      // Unreadable for now: the previous values stay.
     }
     refresh();
     mapRedraw?.();
@@ -655,9 +669,9 @@ export default function (pi: ExtensionAPI) {
     if (!forms.has(id)) {
       forms.set(id, null);
       daemon
-        .request<{ row: { pending_elicitations?: ElicitationRequest[] } }>("GET", `/sessions/${card.holder ?? r.id}/row`)
+        .request<ElicitationRequest[]>("GET", `/sessions/${card.holder ?? r.id}/elicitations`)
         .then((got) => {
-          for (const request of got.row.pending_elicitations ?? []) forms.set(request.id, request);
+          for (const request of got ?? []) forms.set(request.id, request);
           refresh();
           mapRedraw?.();
         })
@@ -1373,9 +1387,9 @@ export default function (pi: ExtensionAPI) {
     const risky = p.interrupting || lost.length > 0 || p.operations.length > 0;
     const go = lost.length || p.operations.length ? "Suspend, losing what is listed" : "Suspend it";
     if (!(await choose(ctx, details.join("\n"), go, "Keep it running", risky))) return;
-    const action: Record<string, unknown> = { action: "suspend", session_id: row.id };
+    const consent: Record<string, unknown> = {};
     if (lost.length) {
-      action.discard_untracked = {
+      consent.discard_untracked = {
         Shown: [
           ...p.untracked.map((u) => ({ Path: { checkout: u.checkout, path: u.path, identity: u.identity } })),
           ...p.nested_repositories.map((u) => ({ NestedRepository: { checkout: u.checkout, path: u.path, identity: u.identity } })),
@@ -1384,9 +1398,10 @@ export default function (pi: ExtensionAPI) {
         ],
       };
     }
-    if (p.operations.length) action.abort_operations = { Shown: p.operations };
+    if (p.operations.length) consent.abort_operations = { Shown: p.operations };
     try {
-      await daemon.request("POST", "/actions", action);
+      const done = await daemon.request<{ warning?: string }>("POST", `/sessions/${row.id}/suspend`, consent);
+      if (done?.warning) note([`suspend: ${done.warning}`]);
     } catch (e) {
       // Consent covers only what was shown: anything new is refused, not lost.
       note([`suspend refused: ${(e as Error).message}`, "Its files changed since the preview: /mj suspend again shows them."]);
@@ -1507,7 +1522,7 @@ export default function (pi: ExtensionAPI) {
     const row = await chosen(ctx, ref, "Cancel which session's operation?");
     if (!row) return;
     if (!row.transitioning) return ctx.ui.notify(`"${row.title}" is ${phase(row)}: nothing is under way`, "info");
-    if (await act(ctx, { action: "cancel", session_id: row.id })) note([`cancelling what ${short(row.id)} ${row.title} was doing`]);
+    if (await act(ctx, "/actions", { action: "cancel", session_id: row.id })) note([`cancelling what ${short(row.id)} ${row.title} was doing`]);
   }
 
   /** Sessions this console asked the daemon to destroy, until their rows go. */
@@ -1676,7 +1691,7 @@ export default function (pi: ExtensionAPI) {
     a.pending = [];
     for (const text of waiting) {
       void daemon
-        .request("POST", "/actions", { action: "prompt", session_id: a.id, command_id: randomUUID(), text })
+        .request("POST", `/sessions/${a.id}/prompt`, { text, command_id: randomUUID() })
         .catch((e) => {
           a.problem = `a prompt typed while it was resuming was not sent: ${(e as Error).message}`;
           refresh();
@@ -2257,8 +2272,8 @@ export default function (pi: ExtensionAPI) {
     if (starting(sessions.get(row.id))) ctx.ui.notify(`mj: ${row.title} is starting; the ${word} menu opens when it runs`, "info");
     for (let tries = 0; ; tries++) {
       try {
-        const got = await daemon.request<{ row: { config_options?: ConfigOption[] } }>("GET", `/sessions/${row.id}/row`);
-        option = got.row.config_options?.find((o) => o.key === key);
+        const got = await daemon.request<{ config_options?: ConfigOption[] }>("GET", `/sessions/${row.id}`);
+        option = got.config_options?.find((o) => o.key === key);
       } catch (e) {
         if (!starting(sessions.get(row.id))) {
           return ctx.ui.notify(`mj: could not read ${row.title}'s settings: ${(e as Error).message}`, "error");
@@ -2291,7 +2306,7 @@ export default function (pi: ExtensionAPI) {
     }
     if (value === option.current) return ctx.ui.notify(`mj: ${row.title}'s ${word} is ${value} already`, "info");
     try {
-      await daemon.request("POST", "/actions", { action: "set-config", session_id: row.id, key, value });
+      await daemon.request("PATCH", `/sessions/${row.id}/config`, { key, value });
       const name = choices.find((c) => c.value === value)?.name ?? value;
       ctx.ui.notify(
         `mj: ${row.title}: ${word} ${name}${row.chat_phase === "running" ? " (from its next turn)" : ""}`,
@@ -2435,8 +2450,7 @@ export default function (pi: ExtensionAPI) {
     const holder = row.notification_card?.holder ?? row.id;
     let requests: ElicitationRequest[];
     try {
-      const got = await daemon.request<{ row: { pending_elicitations?: ElicitationRequest[] } }>("GET", `/sessions/${holder}/row`);
-      requests = got.row.pending_elicitations ?? [];
+      requests = (await daemon.request<ElicitationRequest[]>("GET", `/sessions/${holder}/elicitations`)) ?? [];
     } catch (e) {
       return ctx.ui.notify(`mj: could not read ${row.title}'s question: ${(e as Error).message}`, "error");
     }
@@ -2453,12 +2467,7 @@ export default function (pi: ExtensionAPI) {
       if (filled === undefined) return ctx.ui.notify("mj: not answered; /mj answer comes back to it", "info");
       const response = filled === "decline" ? { action: "decline" } : { action: "accept", content: filled };
       try {
-        await daemon.request("POST", "/actions", {
-          action: "respond-elicitation",
-          session_id: holder,
-          elicitation_id: request.id,
-          response,
-        });
+        await daemon.request("POST", `/sessions/${holder}/elicitations/${encodeURIComponent(request.id)}`, response);
       } catch (e) {
         return ctx.ui.notify(`mj: the answer was not taken: ${(e as Error).message}`, "error");
       }
@@ -2695,9 +2704,10 @@ export default function (pi: ExtensionAPI) {
     await follow(ctx, made.id, false);
   }
 
-  async function act(ctx: ExtensionContext, body: Record<string, unknown>): Promise<boolean> {
+  /** POSTs to a daemon route; a failure is shown, and the answer is whether it was taken. */
+  async function act(ctx: ExtensionContext, path: string, body?: Record<string, unknown>): Promise<boolean> {
     try {
-      await daemon.request("POST", "/actions", body);
+      await daemon.request("POST", path, body);
       return true;
     } catch (e) {
       ctx.ui.notify(`mj: ${(e as Error).message}`, "error");
@@ -2713,7 +2723,7 @@ export default function (pi: ExtensionAPI) {
       attached.pending.push(text);
       return ctx.ui.notify("queued: it is sent once the session is running", "info");
     }
-    await act(ctx, { action: "prompt", session_id: attached.id, command_id: randomUUID(), text });
+    await act(ctx, `/sessions/${attached.id}/prompt`, { text, command_id: randomUUID() });
   }
 
   const SUBCOMMANDS = ["map", "ls", "answer", "plan", "model", "effort", "fast", "diff", "export", "dismiss", "new", "attach", "detach", "say", "stop", "resume", "suspend", "restart", "move", "cancel", "destroy"];
@@ -3065,7 +3075,7 @@ export default function (pi: ExtensionAPI) {
           else if (data === "x") {
             if (row && row.chat_phase === "running") {
               void daemon
-                .request("POST", "/actions", { action: "interrupt-turn", session_id: row.id })
+                .request("POST", `/sessions/${row.id}/interrupt-turn`)
                 .then(() => (message = `interrupt sent to ${row.title}`))
                 .catch((e) => (message = `interrupt failed: ${(e as Error).message}`))
                 .finally(() => tui.requestRender());
@@ -3148,7 +3158,7 @@ export default function (pi: ExtensionAPI) {
           return arg ? say(ctx, arg) : ctx.ui.notify("/mj say TEXT", "warning");
         case "stop":
           if (!attached) return ctx.ui.notify("not attached", "warning");
-          if (await act(ctx, { action: "interrupt-turn", session_id: attached.id })) ctx.ui.notify("interrupt sent", "info");
+          if (await act(ctx, `/sessions/${attached.id}/interrupt-turn`)) ctx.ui.notify("interrupt sent", "info");
           return;
         case "destroy":
           return destroy(ctx, rest.join(" "));

@@ -22,9 +22,9 @@ To also have new projects published to a Forgejo on the same machine, follow
 | Command | What it does |
 | --- | --- |
 | `/mj` or F1 | Opens the map (F1 again, or Esc, closes it). Its first line is this pi session: Enter there detaches, so typed input goes to pi again: a live tree of workspaces, their sessions and sub-agents, with each session's profile, model, effort (when not the default) and target and the selected session's last lines. Arrows (or `j`/`k`) move; Enter attaches; `n` starts a session, asking which project: the selected session's folder, the selected workspace's own folder (the one it is named after), other folders its sessions use, pi's folder, or another, the most specific first (pi-mj records them in `~/.local/state/pi-mj/folders.json` as it creates sessions), then as `/mj new`; `x` stops a running turn; `?` answers the selected session's question form (as `/mj answer`); `s` suspend, `r` resume, `R` restart, `m` move, `c` cancel, `d` destroy (each asks as its command does, then the map reopens); Esc, F1 or `q` closes the map; the attachment stays as it was. |
-| `/mj answer [ref]` | Answers a session's question form (the agent's structured question, or a permission request; the attached session, or a menu): its question and choices in pi's dialogs, one per question, with "Type your own answer…" where the form takes one, or "Decline to answer". Esc leaves it open. Sent as the web viewer's form sends it (`respond-elicitation`). |
+| `/mj answer [ref]` | Answers a session's question form (the agent's structured question, or a permission request; the attached session, or a menu): its question and choices in pi's dialogs, one per question, with "Type your own answer…" where the form takes one, or "Decline to answer". Esc leaves it open. Sent through the API's elicitations route (`POST /sessions/{id}/elicitations/{request_id}`). |
 | `/mj plan [on\|off] [ref]` | Plan mode for a session (the attached one, or a menu; without on or off, toggles): its agent plans, and asks you to approve the plan before it changes anything. The footer says `plan mode` while it is on. |
-| `/mj model [MODEL]` | Changes the attached session's model live (a menu of sessions when none is attached), as the web viewer's picker does (`set-config`). Without MODEL, a menu of the models its agent offers, with the current one marked; MODEL is one of their values or names (`/mj model sonnet`). The footer shows the new model. |
+| `/mj model [MODEL]` | Changes the attached session's model live (a menu of sessions when none is attached), through the API's `PATCH /sessions/{id}/config`, which waits until the change is applied. Without MODEL, a menu of the models its agent offers, with the current one marked; MODEL is one of their values or names (`/mj model sonnet`). The footer shows the new model. |
 | `/mj effort [LEVEL]` | The same for its reasoning effort (`/mj effort high`; without LEVEL, a menu). The footer shows the effort when it is not the default. |
 | `/mj fast [on\|off]` | The same for fast mode; without on or off, toggles. The footer says `fast` while it is on. |
 | `/mj diff [PATH]` | What the attached session (or one from a menu) has changed since it started (`mj diff`): its diffstat in the chat, then a menu of the changed files; each one picked has its diff written into the chat, coloured (long ones open with Ctrl+O), until Esc. With PATH, that file's diff at once. |
@@ -124,8 +124,8 @@ While attached, pi's footer (its own model and usage) is replaced by the
 session's: workspace and target, then the session (id and title), then its state,
 what it is doing (its turn and step
 times) and prompts queued, and on the right its profile,
-model, effort and fast mode, read from the session's row
-(`GET /api/v1/sessions/{id}/row`) and again whenever they change. Other
+model, effort and fast mode, read from the session
+(`GET /api/v1/sessions/{id}`) and again whenever they change. Other
 extensions' footer statuses keep a line below. Detaching restores pi's footer.
 
 Attaching to a session while pi's chat shows another one starts a new pi
@@ -192,38 +192,47 @@ things instead:
 
 ## How it talks to the daemon
 
-It uses the routes the web viewer uses (`web/src/api/client.ts`,
-`web/src/api/events.ts`), with the bearer token. Most of them are
-undocumented: the [HTTP API reference](../../docs/src/content/docs/api-reference.md)
-says the routes it documents are the stable contract, and it does not
-document these.
+It talks to the daemon's HTTP API with the bearer token. The
+[HTTP API reference](../../docs/src/content/docs/api-reference.md) says the
+routes it documents are the stable contract, so pi-mj uses those wherever
+one exists:
+
+- `POST /api/v1/sessions/{id}/prompt` (with a fresh `command_id`) and
+  `POST /api/v1/sessions/{id}/interrupt-turn`;
+- `GET /api/v1/sessions/{id}` for the session's settings (`config_options`),
+  and `PATCH /api/v1/sessions/{id}/config` to change model, effort or fast
+  mode;
+- `GET /api/v1/sessions/{id}/elicitations` and
+  `POST /api/v1/sessions/{id}/elicitations/{request_id}` for question forms;
+- `GET /api/v1/sessions/{id}/suspend-preflight`,
+  `POST /api/v1/sessions/{id}/suspend-resolve-blockers`, and
+  `POST /api/v1/sessions/{id}/suspend` (with `Shown` consent);
+- `POST /api/v1/sessions/{id}/destroy` with `{}`;
+- `GET /api/v1/options` for the new and move menus.
+
+The rest uses routes that only the web viewer uses (`web/src/api/client.ts`,
+`web/src/api/events.ts`) and the contract does not cover:
 
 - `GET /api/v1/viewer/events?format=changes[&since=INCARNATION:SEQ]`: SSE, a
   snapshot of the session rows and then deltas, each with the conversations'
   `latest_seq`;
 - `GET /api/v1/conversations/{id}?after_seq=N&presentation_key=K`: the
   entries changed since `N`, or all of them with `reset: true`;
-- `GET /api/v1/sessions/{id}/row` (`pending_elicitations`) and `POST
-  /api/v1/actions` with `respond-elicitation`, for question forms;
-- `POST /api/v1/actions` with `prompt` (with a fresh `command_id`),
-  `interrupt-turn`, or `run-shell` and `cancel-shell` (the shell's output
-  arrives as its conversation entry, which carries its `command_id`);
-- `POST /api/v1/sessions/{id}/destroy` with `{}`;
-- `GET /api/v1/sessions/{id}/suspend-preflight`, `POST
-  /api/v1/sessions/{id}/suspend-resolve-blockers`, and `POST /api/v1/actions`
-  with `suspend` (with `Shown` consent) or `cancel`;
-- `GET /api/v1/options` for the move menus.
+- `GET /api/v1/sessions/{id}/row` for a launch error, and
+  `GET /api/v1/sessions/{id}/notification-message`;
+- `POST /api/v1/actions` with `set-plan-mode`, `run-shell` and `cancel-shell`
+  (the shell's output arrives as its conversation entry, which carries its
+  `command_id`), `dismiss-notification`, `cancel`, and `check-availability`.
+
+After updating Mjolnir, check `web/src/api/types.ts` for changes to these
+shapes in `mj.ts`. The `discard_untracked` consent that `suspend` takes is not
+described in the reference either.
 
 Resume, restart and move run the `mj` CLI, which waits and reports.
 
 The address and token come from `mj daemon endpoint --json --existing`, which
 never starts a daemon. Set `MJ_PI_INSTANCE=NAME` to use `mj --instance NAME`.
 Nothing connects until the first `/mj` command.
-
-Of these, only `destroy`, `options`, `suspend-preflight` and
-`suspend-resolve-blockers` are in the API reference. The rest are not part
-of the stable contract: after updating Mjolnir, check `web/src/api/types.ts`
-for changes to the shapes in `mj.ts`.
 
 ## Not done
 
