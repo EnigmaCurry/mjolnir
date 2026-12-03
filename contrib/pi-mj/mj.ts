@@ -1010,6 +1010,12 @@ export default function (pi: ExtensionAPI) {
    * (the turn's end). The session row's phase alone is not enough: it travels
    * on another path and can say the turn is over before the transcript has
    * the reply's last words, which is how a reply was once cut off here.
+   *
+   * Mjolnir does not always write a record after the turn's last reply. So
+   * a last entry that has not changed for QUIET_MS while the session is not
+   * running is final too: a reply still arriving changes its version and
+   * starts the wait again. Until then it stays in the live panel, which pi
+   * draws just above the input, far below the chat when the screen is not full.
    */
   function settle(a: Attached): void {
     const running = sessions.get(a.id)?.chat_phase === "running";
@@ -1021,7 +1027,7 @@ export default function (pi: ExtensionAPI) {
       const toolOpen = entry.role === "tool" && /running|pending|started/.test(entry.tool_status ?? "");
       if (running && toolOpen) break;
       if (shellOpen(entry) && !ranHere(entry)) break;
-      if (id === last && (running || (a.afterSeq ?? 0) <= entry.updated_seq)) break;
+      if (id === last && (running || ((a.afterSeq ?? 0) <= entry.updated_seq && !quietFor(a, entry)))) break;
       ready.push(entry);
     }
     if (!ready.length) return;
@@ -1033,6 +1039,26 @@ export default function (pi: ExtensionAPI) {
     a.first = false;
     commit(a, shown);
     a.committedThrough = ready[ready.length - 1].id;
+  }
+
+  /** How long an idle session's last entry stays unchanged before it counts as final. */
+  const QUIET_MS = 3000;
+  const quiet = new Map<string, { key: string; since: number; timer?: ReturnType<typeof setTimeout> }>();
+
+  /** Whether the entry has been unchanged for QUIET_MS; if not, settle again then. */
+  function quietFor(a: Attached, entry: Entry): boolean {
+    const key = `${entry.id}:${entry.updated_seq}`;
+    const known = quiet.get(a.id);
+    if (known?.key === key) return Date.now() - known.since >= QUIET_MS;
+    if (known?.timer) clearTimeout(known.timer);
+    const timer = setTimeout(() => {
+      if (attached === a) {
+        settle(a);
+        refresh();
+      }
+    }, QUIET_MS + 50);
+    quiet.set(a.id, { key, since: Date.now(), timer });
+    return false;
   }
 
   /** Leave the attached session, keeping what the widget showed in pi's chat. */
