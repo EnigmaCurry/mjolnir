@@ -103,6 +103,7 @@ interface ConfigOption {
   key: string;
   label: string;
   current?: string;
+  choices?: { value: string; name: string; description?: string | null }[];
 }
 
 interface Workspace {
@@ -2215,6 +2216,54 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
+  /**
+   * `/mj model [MODEL]`: the attached session's model (or a menu of
+   * sessions when none is attached), changed live with set-config, as the
+   * web viewer's model picker does. Without MODEL, a menu of the choices its
+   * agent offers, the current one marked; MODEL is a choice's value or name.
+   */
+  async function setModel(ctx: ExtensionContext, arg: string): Promise<void> {
+    const row = await chosen(ctx, "", "Change which session's model?");
+    if (!row) return;
+    let option: ConfigOption | undefined;
+    try {
+      const got = await daemon.request<{ row: { config_options?: ConfigOption[] } }>("GET", `/sessions/${row.id}/row`);
+      option = got.row.config_options?.find((o) => o.key === "model");
+    } catch (e) {
+      return ctx.ui.notify(`mj: could not read ${row.title}'s settings: ${(e as Error).message}`, "error");
+    }
+    const choices = option?.choices ?? [];
+    if (!option || !choices.length) {
+      return ctx.ui.notify(`mj: ${row.title}'s agent offers no model choice${isLive(row) ? "" : " while it is not running"}`, "info");
+    }
+    let value: string | undefined;
+    const wanted = arg.trim().toLowerCase();
+    if (wanted) {
+      value = choices.find((c) => c.value.toLowerCase() === wanted || c.name.toLowerCase() === wanted)?.value;
+      if (!value) {
+        return ctx.ui.notify(`mj: no model "${arg.trim()}" for ${row.title}: ${choices.map((c) => c.value).join(", ")}`, "warning");
+      }
+    } else {
+      const labels = choices.map(
+        (c) => `${c.name}${c.description ? `: ${c.description}` : ""}${c.value === option!.current ? "  (current)" : ""}`,
+      );
+      const picked = await ctx.ui.select(`Model for ${row.title}`, labels);
+      if (picked === undefined) return;
+      value = choices[labels.indexOf(picked)].value;
+    }
+    if (value === option.current) return ctx.ui.notify(`mj: ${row.title} is on ${value} already`, "info");
+    try {
+      await daemon.request("POST", "/actions", { action: "set-config", session_id: row.id, key: "model", value });
+      const name = choices.find((c) => c.value === value)?.name ?? value;
+      ctx.ui.notify(
+        `mj: ${row.title}: model ${name}${row.chat_phase === "running" ? " (from its next turn)" : ""}`,
+        "info",
+      );
+    } catch (e) {
+      ctx.ui.notify(`mj: the model was not changed: ${(e as Error).message}`, "error");
+    }
+  }
+
   // ---- structured questions ----------------------------------------------------
 
   /**
@@ -2515,7 +2564,7 @@ export default function (pi: ExtensionAPI) {
     await act(ctx, { action: "prompt", session_id: attached.id, command_id: randomUUID(), text });
   }
 
-  const SUBCOMMANDS = ["map", "ls", "answer", "plan", "dismiss", "new", "attach", "detach", "say", "stop", "resume", "suspend", "restart", "move", "cancel", "destroy"];
+  const SUBCOMMANDS = ["map", "ls", "answer", "plan", "model", "dismiss", "new", "attach", "detach", "say", "stop", "resume", "suspend", "restart", "move", "cancel", "destroy"];
   const TAKES_REF = ["answer", "plan", "dismiss", "attach", "resume", "suspend", "restart", "move", "cancel", "destroy"];
 
   async function resumeSession(ctx: ExtensionContext, arg: string): Promise<void> {
@@ -2900,7 +2949,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerCommand("mj", {
-    description: "Mjolnir: /mj (map) | ls | new [--target T …] [PROMPT] | attach [ref] | detach | say TEXT | stop | answer | plan [on|off] | dismiss | resume | suspend | restart | move | cancel | destroy [ref]",
+    description: "Mjolnir: /mj (map) | ls | new [--target T …] [PROMPT] | attach [ref] | detach | say TEXT | stop | answer | plan [on|off] | model [MODEL] | dismiss | resume | suspend | restart | move | cancel | destroy [ref]",
     getArgumentCompletions: (prefix: string) => {
       const [sub, ...rest] = prefix.split(" ");
       if (!rest.length) {
@@ -2957,6 +3006,8 @@ export default function (pi: ExtensionAPI) {
           return answer(ctx, arg);
         case "plan":
           return planMode(ctx, arg);
+        case "model":
+          return setModel(ctx, arg);
         case "dismiss": {
           const row = await chosen(ctx, arg, "Dismiss which session's notification?");
           if (row) ctx.ui.notify(`mj: ${await dismiss(ctx, row)}`, "info");
