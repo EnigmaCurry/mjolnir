@@ -1579,6 +1579,8 @@ export default function (pi: ExtensionAPI) {
     workspace: string;
     row?: Row;
     depth: number;
+    /** Tree lines drawn before a session: "├─ ", "└─ ", "│  ├─ ", ... */
+    guide?: string;
   }
 
   /** Workspaces in name order, each with its sessions, sub-agents under their parents. */
@@ -1592,9 +1594,12 @@ export default function (pi: ExtensionAPI) {
       }
     }
     const byTitle = (x: Row, y: Row) => x.title.localeCompare(y.title);
-    const add = (r: Row, workspace: string, depth: number) => {
-      lines.push({ kind: "session", workspace, row: r, depth });
-      for (const c of (children.get(r.id) ?? []).sort(byTitle)) add(c, workspace, depth + 1);
+    // `above` is the tree lines of the levels above; `last` says whether
+    // this session is the last at its level, which ends its branch.
+    const add = (r: Row, workspace: string, depth: number, above: string, last: boolean) => {
+      lines.push({ kind: "session", workspace, row: r, depth, guide: `${above}${last ? "└─ " : "├─ "}` });
+      const kids = (children.get(r.id) ?? []).sort(byTitle);
+      kids.forEach((c, i) => add(c, workspace, depth + 1, `${above}${last ? "   " : "│  "}`, i === kids.length - 1));
     };
     const ids = new Set([...workspaces.keys(), ...rows.map((r) => r.workspace_id)]);
     const named = [...ids].map((id) => [id, workspaces.get(id) ?? short(id)] as const);
@@ -1603,7 +1608,8 @@ export default function (pi: ExtensionAPI) {
       const top = rows.filter(
         (r) => r.workspace_id === id && !(r.subagent_parent_id && sessions.has(r.subagent_parent_id)),
       );
-      for (const r of top.sort(byTitle)) add(r, name, 1);
+      const sorted = top.sort(byTitle);
+      sorted.forEach((r, i) => add(r, name, 1, "  ", i === sorted.length - 1));
     }
     return lines;
   }
@@ -1734,10 +1740,9 @@ export default function (pi: ExtensionAPI) {
               text = theme.fg("accent", l.workspace);
             } else {
               const r = l.row!;
-              const indent = "  ".repeat(l.depth - 1) + (l.depth > 1 ? "↳ " : "");
               const here = attached?.id === r.id ? theme.fg("accent", " ●") : "";
               text =
-                indent +
+                theme.fg("dim", l.guide ?? "") +
                 theme.fg("dim", `${short(r.id)} `) +
                 paint(r, `${phase(r).padEnd(10)} ${r.title}`) +
                 here +
