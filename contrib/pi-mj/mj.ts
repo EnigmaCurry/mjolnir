@@ -1617,7 +1617,7 @@ export default function (pi: ExtensionAPI) {
   type MapAction =
     | { kind: "close"; detach?: boolean }
     | { kind: "attach" | "suspend" | "resume" | "restart" | "move" | "destroy" | "cancel"; id: string }
-    | { kind: "new"; workspace: string };
+    | { kind: "new" };
 
   /** The map's preview of the selected session: its last lines, fetched when it changes. */
   const previews = new Map<string, { seq: number | undefined; entries: Entry[]; note?: string }>();
@@ -1654,7 +1654,8 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       if (action.kind === "attach") return follow(ctx, action.id, true);
-      if (action.kind === "new") return create(ctx, `--workspace "${action.workspace}"`);
+      // Exactly /mj new: pi's folder, in the workspace named after it.
+      if (action.kind === "new") return create(ctx, "");
       selectId = action.id;
       switch (action.kind) {
         case "suspend":
@@ -1683,10 +1684,14 @@ export default function (pi: ExtensionAPI) {
     // Full screen, so the map is an uncluttered overview of its own.
     const options = { overlay: true, overlayOptions: { anchor: "center", width: "100%", maxHeight: "100%" } };
     return ctx.ui.custom<MapAction>((tui, theme, keybindings, done) => {
-      let selected = Math.max(
-        0,
-        mapLines().findIndex((l) => l.row?.id === selectId),
-      );
+      // Start on the session asked for, else the attached one, else the
+      // workspace of pi's own folder, else the top.
+      const opening = mapLines();
+      const folder = basename(ctx.cwd);
+      const wanted = selectId ?? attached?.id;
+      const atWanted = wanted === undefined ? -1 : opening.findIndex((l) => l.row?.id === wanted);
+      const atFolder = opening.findIndex((l) => l.kind === "workspace" && l.workspace === folder);
+      let selected = atWanted >= 0 ? atWanted : atFolder >= 0 ? atFolder : 0;
       let message = "";
       const finish = (action: MapAction) => {
         mapRedraw = undefined;
@@ -1762,14 +1767,14 @@ export default function (pi: ExtensionAPI) {
             if (shownPreview?.note) detail.push(theme.fg("dim", shownPreview.note));
             for (const entry of shownPreview?.entries ?? []) detail.push(...entryLines(entry, theme, inner));
           } else if (current) {
-            detail.push(theme.fg("dim", `workspace ${current.workspace}: n starts a session here, on pi's folder`));
+            detail.push(theme.fg("dim", `workspace ${current.workspace}`));
           }
           const shown = detail.slice(-PREVIEW);
           while (shown.length < PREVIEW) shown.push("");
           body.push(...shown);
           body.push(message ? theme.fg("warning", message) : "");
           body.push(
-            theme.fg("dim", "n new · x stop turn · s suspend · r resume · R restart · m move · c cancel · d destroy"),
+            theme.fg("dim", `n new session for ${basename(ctx.cwd)} · x stop turn · s suspend · r resume · R restart · m move · c cancel · d destroy`),
             theme.fg("dim", "↑↓ move · enter attach · F1 close · esc close and detach"),
           );
 
@@ -1807,10 +1812,8 @@ export default function (pi: ExtensionAPI) {
           else if (keybindings.matches(data, "tui.select.cancel")) return finish({ kind: "close", detach: true });
           else if (data === "q" || matchesKey(data, "f1")) return finish({ kind: "close" });
           else if (keybindings.matches(data, "tui.select.confirm") || data === "a") return needRow("attach");
-          else if (data === "n") {
-            const workspace = lines[selected]?.workspace;
-            if (workspace) return finish({ kind: "new", workspace });
-          } else if (data === "x") {
+          else if (data === "n") return finish({ kind: "new" });
+          else if (data === "x") {
             if (row && row.chat_phase === "running") {
               void daemon
                 .request("POST", "/actions", { action: "interrupt-turn", session_id: row.id })
