@@ -41,7 +41,7 @@ import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@ear
 import { Markdown, matchesKey, Text, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -2884,16 +2884,20 @@ export default function (pi: ExtensionAPI) {
   });
 
   // pi's /new and /compact are built in, so no command of ours can take
-  // them; while attached they go to the session instead of pi, as Mjolnir's
-  // context commands (/clear starts its context afresh, /compact summarizes
-  // it). /mj detach first to start or compact pi's own session.
+  // them. /new while attached also gives the session a fresh context
+  // (Mjolnir's /clear), and pi's new session, with a clear screen, attaches
+  // to it again (session_start). /compact while attached compacts the
+  // session's context instead of pi's.
   pi.on("session_before_switch", async (event, ctx) => {
     const a = attached;
     if (event.reason !== "new" || !a) return undefined;
     ui = ctx;
-    note([`/new went to ${a.title} as /clear: its agent starts with a fresh context (/mj detach first for a new pi session)`]);
     await say(ctx, "/clear");
-    return { cancel: true };
+    // Everything up to now stays in the old chat; the new one starts after it.
+    const committedThrough = Math.max(a.committedThrough, ...a.entries.keys());
+    mkdirSync(dirname(handoffFile), { recursive: true });
+    writeFileSync(handoffFile, JSON.stringify({ id: a.id, committedThrough }));
+    return undefined;
   });
 
   // /clear and /reset mean what /new means: the attached session's context
@@ -2903,13 +2907,7 @@ export default function (pi: ExtensionAPI) {
       description: "Same as /new: a fresh context for the attached Mjolnir session, or else a new pi session",
       handler: async (_arg, ctx) => {
         ui = ctx;
-        const a = attached;
-        if (!a) {
-          await ctx.newSession();
-          return;
-        }
-        note([`/${name} went to ${a.title} as /clear: its agent starts with a fresh context (/mj detach first for a new pi session)`]);
-        await say(ctx, "/clear");
+        await ctx.newSession(); // what /new does, attached or not (session_before_switch)
       },
     });
   }
@@ -3002,7 +3000,24 @@ export default function (pi: ExtensionAPI) {
     skillPaths: [join(dirname(fileURLToPath(import.meta.url)), "skills")],
   }));
 
-  pi.on("session_start", async (_event, ctx) => {
+  /**
+   * /new while attached hands the attachment to pi's new session through
+   * this file: pi writes a session file only once it has a message of its
+   * own, so the new session cannot read the old one's. One per pi process.
+   */
+  const handoffFile = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "pi-mj", `new-${process.pid}.json`);
+
+  function takeHandoff(): { id: string; committedThrough: number } | undefined {
+    try {
+      const got = JSON.parse(readFileSync(handoffFile, "utf8")) as { id: string; committedThrough: number };
+      rmSync(handoffFile, { force: true });
+      return got;
+    } catch {
+      return undefined;
+    }
+  }
+
+  pi.on("session_start", async (event, ctx) => {
     ui = ctx;
     // Attach again to the session this pi session was attached to when it
     // last stopped (a /reload, or pi resumed later), without repeating the
@@ -3024,6 +3039,14 @@ export default function (pi: ExtensionAPI) {
           written.set(data.session, Math.max(written.get(data.session) ?? 0, data.entry.id));
         }
       }
+    }
+    // A new pi session made by /new while attached: the same session, its
+    // context cleared, on a clear screen, after what the old chat showed.
+    const carried = (event as { reason?: string }).reason === "new" ? takeHandoff() : undefined;
+    if (carried) {
+      id = carried.id;
+      written.set(id, carried.committedThrough);
+      pi.appendEntry("mj-state", { attached: id });
     }
     if (!id) return;
     const committedThrough = written.get(id) ?? 0;
