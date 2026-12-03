@@ -1034,9 +1034,12 @@ export default function (pi: ExtensionAPI) {
     }
     if (!ready.length) return;
     let shown = ready;
-    if (a.first && ready.length > ATTACH_HISTORY) {
-      shown = ready.slice(-ATTACH_HISTORY);
-      note([`… ${ready.length - ATTACH_HISTORY} earlier entries of ${a.title} not shown`]);
+    // What came before the session's last context clear is not its
+    // conversation any more: an attach starts at the clear.
+    if (a.first) shown = sinceClear(ready);
+    if (a.first && shown.length > ATTACH_HISTORY) {
+      note([`… ${shown.length - ATTACH_HISTORY} earlier entries of ${a.title} not shown`]);
+      shown = shown.slice(-ATTACH_HISTORY);
     }
     a.first = false;
     commit(a, shown);
@@ -1061,6 +1064,17 @@ export default function (pi: ExtensionAPI) {
     }, QUIET_MS + 50);
     quiet.set(a.id, { key, since: Date.now(), timer });
     return false;
+  }
+
+  /** Mjolnir's mark of a context clear (`/clear`, or /new in pi). */
+  function isClearMark(entry: Entry): boolean {
+    return entry.role === "system" && /^Context cleared\b/.test(entry.lines[0] ?? "");
+  }
+
+  /** The entries from the last context clear on (all of them when there was none). */
+  function sinceClear(entries: Entry[]): Entry[] {
+    for (let i = entries.length - 1; i >= 0; i--) if (isClearMark(entries[i])) return entries.slice(i);
+    return entries;
   }
 
   /** Leave the attached session, keeping what the widget showed in pi's chat. */
@@ -2452,7 +2466,7 @@ export default function (pi: ExtensionAPI) {
     try {
       const t = await daemon.request<Transcript>("GET", `/conversations/${id}`);
       // The newest entries; the map renders as many as its preview area holds.
-      previews.set(id, { seq, entries: t.entries.sort((x, y) => x.id - y.id).slice(-30) });
+      previews.set(id, { seq, entries: sinceClear(t.entries.sort((x, y) => x.id - y.id)).slice(-30) });
     } catch (e) {
       const note = e instanceof HttpError && e.status === 404 ? "(not running)" : `(${(e as Error).message})`;
       previews.set(id, { seq, entries: [], note });

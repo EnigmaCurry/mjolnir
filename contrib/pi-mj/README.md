@@ -122,7 +122,9 @@ extensions' footer statuses keep a line below. Detaching restores pi's footer.
 Attaching to a session while pi's chat shows another one starts a new pi
 session first, so the screen holds only the session attached to and nothing
 on it seems to be that session's when it was not (attaching again to the
-same session keeps the screen). Not when the chat holds a conversation with
+same session keeps the screen). An attach, and the map's preview, start at
+the session's last context clear: what came before it is not its
+conversation any more. Not when the chat holds a conversation with
 pi's own model: that stays, and every entry names its session.
 
 The attachment is kept in pi's session: after `/reload`, or when the pi
