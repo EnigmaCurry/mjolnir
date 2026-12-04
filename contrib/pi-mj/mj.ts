@@ -3017,6 +3017,21 @@ export default function (pi: ExtensionAPI) {
       };
       threadRedraw = () => tui.requestRender();
       threadClose = () => end("gone");
+      // Something of agent-face's in this pi (its `/face`, the helm's F2, an
+      // officer's F3), asked for from the view: handed to it on `event`, the
+      // view hidden while it has a screen of its own up.
+      const handOver = (event: string, args: string, what: string): void =>
+        void aside(
+          () =>
+            new Promise<void>((resolve) => {
+              const ask = { args, ctx, taken: false, wait: (p: Promise<unknown>) => ((ask.taken = true), void Promise.resolve(p).finally(resolve)) };
+              pi.events.emit(event, ask);
+              if (!ask.taken) {
+                note([`${what}: nothing in this pi session answers it (agent-face's face or helm)`]);
+                resolve();
+              }
+            }),
+        );
       editor.onSubmit = (value: string) => {
         const text = value.trim();
         editor.setText("");
@@ -3030,19 +3045,10 @@ export default function (pi: ExtensionAPI) {
         // `/face ...` is agent-face's own command in this pi (face mode, and
         // `/face settings`, which is then this session's officer's): handed
         // to it on `ship:face`, with the view hidden while it has a screen up.
-        if (text === "/face" || text.startsWith("/face ")) {
-          return void aside(
-            () =>
-              new Promise<void>((resolve) => {
-                const ask = { args: text.slice(5).trim(), ctx, taken: false, wait: (p: Promise<unknown>) => ((ask.taken = true), void Promise.resolve(p).finally(resolve)) };
-                pi.events.emit("ship:face", ask);
-                if (!ask.taken) {
-                  note(["/face: agent-face is not in this pi session"]);
-                  resolve();
-                }
-              }),
-          );
-        }
+        if (text === "/face" || text.startsWith("/face ")) return handOver("ship:face", text.slice(5).trim(), "/face");
+        // (And the ship's rooms and this officer's post, as F2 and F3 are.)
+        if (text === "/rooms") return handOver("ship:rooms", "", "/rooms");
+        if (text === "/post") return handOver("ship:post", "", "/post");
         if (text.startsWith("!")) return void shellInSession(a, text.replace(/^!+/, "").trim());
         // Anything else, slash commands too (/compact, /clear...), is for the session.
         void say(ctx, value);
@@ -3085,7 +3091,7 @@ export default function (pi: ExtensionAPI) {
           if (a.pending.length) body.push(theme.fg("dim", `${a.pending.length} prompt${a.pending.length > 1 ? "s" : ""} waiting to be sent`));
           if (a.problem) body.push(...wrapIndented(a.problem, width, "").map((p) => theme.fg("error", p)));
           const input = editor.render(width);
-          const help = theme.fg("dim", "enter send · !cmd runs in the session · /answer · pgup/pgdn scroll · esc back to pi (it goes on) · F1 map");
+          const help = theme.fg("dim", "enter send · !cmd runs in the session · /answer · pgup/pgdn scroll · esc back to pi (it goes on) · F1 map · F2 rooms · F3 post");
           const room = Math.max(1, rows - 2 - input.length - 2);
           scroll = Math.min(scroll, Math.max(0, body.length - room));
           const from = Math.max(0, body.length - room - scroll);
@@ -3102,6 +3108,8 @@ export default function (pi: ExtensionAPI) {
         handleInput(data: string): void {
           if (matchesKey(data, "escape")) return end("back");
           if (matchesKey(data, "f1")) return end("map");
+          if (matchesKey(data, "f2")) return handOver("ship:rooms", "", "F2");
+          if (matchesKey(data, "f3")) return handOver("ship:post", "", "F3");
           if (matchesKey(data, "pageUp")) scroll += 10;
           else if (matchesKey(data, "pageDown")) scroll = Math.max(0, scroll - 10);
           else editor.handleInput(data);

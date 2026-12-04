@@ -87,7 +87,9 @@ always does. F1 (or `/map`) pops out to the map. In the view, Enter sends what
 is typed to the session, slash commands too (`/compact`, `/clear`), but
 `/answer`, which answers its question form, and `/face ...`, which is
 agent-face's command in this pi (`/face settings` there is the session's
-officer's: their uniform, face and voice); `!command` runs in the session's
+officer's: their uniform, face and voice); F2 and F3 (or `/rooms`, `/post`)
+are agent-face's too, where it is loaded: the ship's rooms, and where the
+session's officer is posted; `!command` runs in the session's
 checkout and its block shows in the conversation; PgUp and PgDn scroll. A
 dialog it needs (a form's questions, whether to resume it) is put over pi
 with the view hidden while it is open. A `/reload` is back in pi, attached to
