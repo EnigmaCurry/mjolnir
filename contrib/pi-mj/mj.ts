@@ -1940,8 +1940,8 @@ export default function (pi: ExtensionAPI) {
 
   /**
    * Create a session on pi's folder and attach to it, in the workspace named
-   * after the folder unless `--workspace` names another. `mj new` picks the
-   * saved profile and target.
+   * after the folder unless `--workspace` names another. it asks for the
+   * target and the harness (a profile) unless flags name them.
    */
   /** What running on a target means, for the target menu. */
   function targetMeaning(kind: string, host?: string | null): string {
@@ -1988,6 +1988,49 @@ export default function (pi: ExtensionAPI) {
     );
     const picked = await ctx.ui.select("Where should the session run?", labels);
     return picked ? targets[labels.indexOf(picked)].id : undefined;
+  }
+
+  /** A harness kind as people call it, for the harness menu. */
+  function harnessName(kind: string): string {
+    const names: Record<string, string> = {
+      claude: "Claude Code",
+      codex: "Codex",
+      kimi: "Kimi Code",
+      grok: "Grok Build",
+      muse: "Muse Code",
+      "open-code": "OpenCode",
+      opencode: "OpenCode",
+      dsh: "DSH",
+      antigravity: "Antigravity",
+    };
+    return names[kind.toLowerCase()] ?? kind;
+  }
+
+  /**
+   * Ask which harness the new session runs: one of Mjolnir's profiles (a
+   * harness and an account), this folder's last one first, else Mjolnir's
+   * saved default. `null`: there is nothing to ask (one profile, or the
+   * daemon could not say), and `mj new` picks. `undefined`: cancelled.
+   */
+  async function chooseProfile(ctx: ExtensionContext, folder: string): Promise<string | null | undefined> {
+    let options: LaunchOptions;
+    try {
+      options = await daemon.request<LaunchOptions>("GET", "/options");
+    } catch {
+      return null; // mj new uses the saved default, or says what it needs
+    }
+    const preferred = knownFolders().profiles[folder] ?? options.default?.profile_id;
+    const profiles = [...options.profiles].sort((a, b) => Number(b.id === preferred) - Number(a.id === preferred));
+    if (profiles.length < 2) return null;
+    const width = Math.max(...profiles.map((p) => harnessName(p.harness).length));
+    const labels = profiles.map((p) => {
+      const name = harnessName(p.harness);
+      // The profile's id only where it says more than the harness does.
+      const same = p.id.replace(/[^a-z]/gi, "").toLowerCase() === p.harness.replace(/[^a-z]/gi, "").toLowerCase();
+      return same ? name : `${name.padEnd(width)}   (profile ${p.id})`;
+    });
+    const picked = await ctx.ui.select("Which harness should run it?", labels);
+    return picked ? profiles[labels.indexOf(picked)].id : undefined;
   }
 
   /** Whether a target clones the project into a container (not a bare one). */
@@ -2279,30 +2322,38 @@ export default function (pi: ExtensionAPI) {
     workspaces: Record<string, string>;
     /** The target each folder's last session ran on, offered first next time. */
     targets: Record<string, string>;
+    /** The profile (harness and account) each folder's last session ran on. */
+    profiles: Record<string, string>;
   }
 
   function knownFolders(): Folders {
     try {
       const data = JSON.parse(readFileSync(foldersFile, "utf8")) as Partial<Folders> & Record<string, unknown>;
-      if (data.sessions || data.workspaces || data.targets) {
-        return { sessions: data.sessions ?? {}, workspaces: data.workspaces ?? {}, targets: data.targets ?? {} };
+      if (data.sessions || data.workspaces || data.targets || data.profiles) {
+        return {
+          sessions: data.sessions ?? {},
+          workspaces: data.workspaces ?? {},
+          targets: data.targets ?? {},
+          profiles: data.profiles ?? {},
+        };
       }
       // The first format mapped workspace names to folders; keep namesakes.
       const workspaces: Record<string, string> = {};
       for (const [name, folder] of Object.entries(data)) {
         if (typeof folder === "string" && basename(folder) === name) workspaces[name] = folder;
       }
-      return { sessions: {}, workspaces, targets: {} };
+      return { sessions: {}, workspaces, targets: {}, profiles: {} };
     } catch {
-      return { sessions: {}, workspaces: {}, targets: {} };
+      return { sessions: {}, workspaces: {}, targets: {}, profiles: {} };
     }
   }
 
-  function rememberFolder(sessionId: string, workspace: string, folder: string, target: string): void {
+  function rememberFolder(sessionId: string, workspace: string, folder: string, target: string, profile?: string): void {
     try {
       const known = knownFolders();
       known.sessions[sessionId] = folder;
       known.targets[folder] = target;
+      if (profile) known.profiles[folder] = profile;
       if (basename(folder) === workspace) known.workspaces[workspace] = folder;
       mkdirSync(dirname(foldersFile), { recursive: true });
       writeFileSync(foldersFile, JSON.stringify(known, null, 2) + "\n");
@@ -2872,6 +2923,12 @@ export default function (pi: ExtensionAPI) {
     else if (await isContainerTarget(flags[flags.indexOf("--target") + 1])) {
       if (!(await offerTools(ctx, folder))) return;
     }
+    // `--model` has Mjolnir pick the profile (and `mj new` refuses both).
+    if (!flags.includes("--profile") && !flags.includes("--model")) {
+      const profile = await chooseProfile(ctx, folder);
+      if (profile === undefined) return;
+      if (profile) flags.push("--profile", profile);
+    }
     if (!workspace) {
       // Ask which workspace, the folder's own first: named after the folder,
       // created the first time, reused after (`mj workspaces create` selects
@@ -2903,7 +2960,13 @@ export default function (pi: ExtensionAPI) {
     } catch (e) {
       return note(["mj new failed:", ...(e as Error).message.split("\n")]);
     }
-    rememberFolder(made.id, flags[flags.indexOf("--workspace") + 1], folder, flags[flags.indexOf("--target") + 1]);
+    rememberFolder(
+      made.id,
+      flags[flags.indexOf("--workspace") + 1],
+      folder,
+      flags[flags.indexOf("--target") + 1],
+      flags.includes("--profile") ? flags[flags.indexOf("--profile") + 1] : undefined,
+    );
     if (made.notice) note([made.notice]);
     await follow(ctx, made.id, false);
   }
