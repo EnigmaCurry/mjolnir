@@ -1662,7 +1662,7 @@ mod tests {
                 pool.remaining = 50;
                 let accent = theme::palette().muted;
                 assert!(!matches!(accent, Color::Rgb(..)));
-                let spans = pool_bar(&pool, 20, now, accent, &Default::default());
+                let spans = pool_bar(&pool, 40, now, accent, &Default::default());
                 let available = spans
                     .iter()
                     .find(|span| span.content.contains('█'))
