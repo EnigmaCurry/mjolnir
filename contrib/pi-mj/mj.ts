@@ -58,6 +58,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
+import { foldChildren, foldText, isInactive, orderRows, stampRows, type Stamps } from "./order.ts";
 
 // ---------------------------------------------------------------------------
 // Wire types (the subset this console reads; see web/src/api/types.ts)
@@ -111,6 +112,8 @@ interface Row {
   /** Whether a verified checkpoint exists to resume from. */
   has_checkpoint?: boolean;
   has_error?: boolean;
+  updated_at?: string;
+  last_activity_at_ms?: number;
 }
 
 /** One of a session's settings, from its `config_options` (`GET /sessions/{id}`). */
@@ -3239,7 +3242,8 @@ export default function (pi: ExtensionAPI) {
   /** One line of the map: a workspace, or a session (with sub-agents nested). */
   interface MapLine {
     /** "root": this pi session itself, where Enter returns typed input to pi. */
-    kind: "root" | "workspace" | "session";
+    /** "fold": the line that stands for a parent's folded, inactive sub-agents. */
+    kind: "root" | "workspace" | "session" | "fold";
     workspace: string;
     /** A workspace line's id (the one Mjolnir's routes take). */
     workspaceId?: string;
@@ -3247,7 +3251,18 @@ export default function (pi: ExtensionAPI) {
     depth: number;
     /** Tree lines drawn before a session: "├─ ", "└─ ", "│  ├─ ", ... */
     guide?: string;
+    /** A fold line's parent session, its folded children, and whether they are shown. */
+    parentId?: string;
+    folded?: Row[];
+    expanded?: boolean;
   }
+
+  /** What keeps a line selected while lines come, go and reorder. */
+  const lineKey = (l: MapLine | undefined): string =>
+    !l ? "" : l.kind === "session" ? `s:${l.row!.id}` : l.kind === "fold" ? `f:${l.parentId}` : l.kind === "workspace" ? `w:${l.workspaceId}` : "root";
+
+  /** When each session entered its activity group (order.ts): the map's order within a group. */
+  const stamps: Stamps = new Map();
 
   /** A session's officer and where they are, for its line on the map. */
   function officerText(id: string, theme: ExtensionContext["ui"]["theme"]): string {
@@ -3256,24 +3271,48 @@ export default function (pi: ExtensionAPI) {
     return theme.fg("accent", `   ⚑ ${o.title}`) + (o.place ? theme.fg("dim", ` · ${o.place}`) : "");
   }
 
-  /** Workspaces in name order, each with its sessions, sub-agents under their parents. */
-  function mapLines(): MapLine[] {
+  /**
+   * Workspaces in name order, each with its sessions, sub-agents under their
+   * parents. Siblings go by activity (order.ts): working, needing you, idle,
+   * parked, stopped; newest into its group first. A parent with many parked
+   * or stopped sub-agents folds the older ones into one line, unless its id
+   * is in `expanded`.
+   */
+  function mapLines(expanded: ReadonlySet<string> = new Set()): MapLine[] {
     // (A console of one session has no pi of its own to go back to: no first line.)
     const lines: MapLine[] = ROOT ? [] : [{ kind: "root", workspace: "", depth: 0 }];
     const rows = [...sessions.values()];
+    stampRows(rows, stamps, Date.now());
     const children = new Map<string, Row[]>();
     for (const r of rows) {
       if (r.subagent_parent_id && sessions.has(r.subagent_parent_id)) {
         children.set(r.subagent_parent_id, [...(children.get(r.subagent_parent_id) ?? []), r]);
       }
     }
-    const byTitle = (x: Row, y: Row) => x.title.localeCompare(y.title);
+    // Never folded: the attached session, the console's own, and any with
+    // an active sub-agent somewhere under it.
+    const busyBelow = new Map<string, boolean>();
+    const kept = (r: Row): boolean => {
+      if (r.id === attached?.id || r.id === ROOT) return true;
+      let busy = busyBelow.get(r.id);
+      if (busy === undefined) {
+        busyBelow.set(r.id, false); // (a cycle in bad data ends here)
+        busy = (children.get(r.id) ?? []).some((c) => !isInactive(c) || kept(c));
+        busyBelow.set(r.id, busy);
+      }
+      return busy;
+    };
     // `above` is the tree lines of the levels above; `last` says whether
     // this session is the last at its level, which ends its branch.
     const add = (r: Row, workspace: string, depth: number, above: string, last: boolean) => {
       lines.push({ kind: "session", workspace, row: r, depth, guide: `${above}${last ? "└─ " : "├─ "}` });
-      const kids = (children.get(r.id) ?? []).sort(byTitle);
-      kids.forEach((c, i) => add(c, workspace, depth + 1, `${above}${last ? "   " : "│  "}`, i === kids.length - 1));
+      const open = expanded.has(r.id);
+      const { shown, folded } = foldChildren(orderRows(children.get(r.id) ?? [], stamps), open, kept);
+      const below = `${above}${last ? "   " : "│  "}`;
+      shown.forEach((c, i) => add(c, workspace, depth + 1, below, i === shown.length - 1 && !folded.length));
+      if (folded.length) {
+        lines.push({ kind: "fold", workspace, depth: depth + 1, guide: `${below}└─ `, parentId: r.id, folded, expanded: open });
+      }
     };
     const ids = new Set([...workspaces.keys(), ...rows.map((r) => r.workspace_id)]);
     const named = [...ids].map((id) => [id, workspaces.get(id) ?? short(id)] as const);
@@ -3282,7 +3321,7 @@ export default function (pi: ExtensionAPI) {
       const top = rows.filter(
         (r) => r.workspace_id === id && !(r.subagent_parent_id && sessions.has(r.subagent_parent_id)),
       );
-      const sorted = top.sort(byTitle);
+      const sorted = orderRows(top, stamps);
       sorted.forEach((r, i) => add(r, name, 1, "  ", i === sorted.length - 1));
     }
     return lines;
@@ -3326,8 +3365,11 @@ export default function (pi: ExtensionAPI) {
   }
 
   async function mapLoop(ctx: ExtensionContext, selectId?: string): Promise<void> {
+    // Parents whose folded sub-agents are shown: kept while the map is open,
+    // across the times it closes for an action and reopens.
+    const expanded = new Set<string>();
     for (;;) {
-      const action = await showMap(ctx, selectId);
+      const action = await showMap(ctx, expanded, selectId);
       if (action.kind === "close") return;
       if (action.kind === "root") {
         // Back to pi: typed input goes to pi's own model again.
@@ -3377,18 +3419,42 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  function showMap(ctx: ExtensionContext, selectId?: string): Promise<MapAction> {
+  function showMap(ctx: ExtensionContext, expanded: Set<string>, selectId?: string): Promise<MapAction> {
     // Full screen, so the map is an uncluttered overview of its own.
     const options = { overlay: true, overlayOptions: { anchor: "center", width: "100%", maxHeight: "100%" } };
     return ctx.ui.custom<MapAction>((tui, theme, keybindings, done) => {
       // Start on the session asked for, else the attached one, else the
       // workspace of pi's own folder, else the top.
-      const opening = mapLines();
       const folder = basename(ctx.cwd);
       const wanted = selectId ?? attached?.id;
+      // A session asked for that is folded away: open its parent's fold.
+      const parentOfWanted = wanted ? sessions.get(wanted)?.subagent_parent_id : undefined;
+      if (parentOfWanted && !mapLines(expanded).some((l) => l.row?.id === wanted)) expanded.add(parentOfWanted);
+      const opening = mapLines(expanded);
       const atWanted = wanted === undefined ? -1 : opening.findIndex((l) => l.row?.id === wanted);
       const atFolder = opening.findIndex((l) => l.kind === "workspace" && l.workspace === folder);
       let selected = atWanted >= 0 ? atWanted : atFolder >= 0 ? atFolder : 0;
+      // The selection follows its line (a session, a workspace, a fold), not
+      // its index, as rows reorder; only a line that is gone falls back to
+      // the index it had.
+      let selectedKey = lineKey(opening[selected]);
+      const locate = (lines: MapLine[]) => {
+        const at = lines.findIndex((l) => lineKey(l) === selectedKey);
+        selected = at >= 0 ? at : Math.max(0, Math.min(selected, lines.length - 1));
+        selectedKey = lineKey(lines[selected]);
+      };
+      const select = (lines: MapLine[], at: number) => {
+        selected = at;
+        selectedKey = lineKey(lines[at]);
+      };
+      /** Folds or unfolds a parent's inactive sub-agents, keeping the selection in view. */
+      const toggleFold = (parentId: string) => {
+        if (expanded.has(parentId)) expanded.delete(parentId);
+        else expanded.add(parentId);
+        const lines = mapLines(expanded);
+        if (!lines.some((l) => lineKey(l) === selectedKey)) select(lines, Math.max(0, lines.findIndex((l) => l.kind === "fold" && l.parentId === parentId)));
+        else locate(lines);
+      };
       let message = "";
       const finish = (action: MapAction) => {
         mapRedraw = undefined;
@@ -3401,7 +3467,7 @@ export default function (pi: ExtensionAPI) {
           ? theme.fg("warning", text)
           : r.chat_phase === "running" && isLive(r)
             ? theme.fg("accent", text)
-            : !isLive(r)
+            : !isLive(r) || isInactive(r)
               ? theme.fg("dim", text)
               : text;
       return {
@@ -3410,7 +3476,8 @@ export default function (pi: ExtensionAPI) {
           // A full-screen overlay with one framed panel in the middle. Every
           // region has a fixed height, padded when it has less to show, so
           // the panel neither moves nor changes size as content comes and goes.
-          const lines = mapLines();
+          const lines = mapLines(expanded);
+          locate(lines);
           // The targets each workspace's sessions run on: shown on its line, and
           // on a session's only when the workspace has more than one.
           const targetsIn = new Map<string, Set<string>>();
@@ -3419,7 +3486,6 @@ export default function (pi: ExtensionAPI) {
               targetsIn.set(l.workspace, (targetsIn.get(l.workspace) ?? new Set()).add(l.row.target_id));
             }
           }
-          if (selected >= lines.length) selected = Math.max(0, lines.length - 1);
           const current = lines[selected];
           const screenRows = typeof tui?.terminal?.rows === "number" ? tui.terminal.rows : process.stdout.rows || 40;
           // Most of the screen; the list takes about 40% of the inside and
@@ -3452,6 +3518,8 @@ export default function (pi: ExtensionAPI) {
                 theme.fg("accent", "pi") +
                 theme.fg("dim", `   this session   ${model}`) +
                 (attached ? "" : theme.fg("accent", " ●"));
+            } else if (l.kind === "fold") {
+              text = theme.fg("dim", (l.guide ?? "") + "  " + foldText(l.folded ?? [], !!l.expanded));
             } else if (l.kind === "workspace") {
               const where = [...(targetsIn.get(l.workspace) ?? [])];
               text = theme.fg("accent", l.workspace) + (where.length ? theme.fg("dim", ` on ${where.join(", ")}`) : "");
@@ -3517,6 +3585,15 @@ export default function (pi: ExtensionAPI) {
                   : "What you type goes to pi's own model. Enter on a session attaches to it.",
               ),
             );
+          } else if (current?.kind === "fold") {
+            const parent = sessions.get(current.parentId ?? "");
+            detail.push(
+              theme.fg(
+                "dim",
+                `${current.folded?.length ?? 0} older parked or stopped sub-agents of ${parent?.title ?? "this session"}: ` +
+                  `enter or f ${current.expanded ? "folds them away" : "shows them"}.`,
+              ),
+            );
           } else if (current) {
             detail.push(theme.fg("dim", `workspace ${current.workspace}`));
           }
@@ -3526,7 +3603,7 @@ export default function (pi: ExtensionAPI) {
           body.push(message ? theme.fg("warning", message) : "");
           body.push(
             theme.fg("dim", "n new session · x stop turn · s suspend · r resume · R restart · m move · c cancel · d destroy (an empty workspace: remove)"),
-            theme.fg("dim", "↑↓ move · enter attach · o next needing you · ? answer question · z dismiss · esc or F1 close"),
+            theme.fg("dim", "↑↓ move · enter attach · f fold/unfold old sub-agents · o next needing you · ? answer question · z dismiss · esc or F1 close"),
           );
 
           const frame = (left: string, fill: string, right: string) =>
@@ -3549,7 +3626,8 @@ export default function (pi: ExtensionAPI) {
           return screen.slice(0, screenRows);
         },
         handleInput(data: string): void {
-          const lines = mapLines();
+          const lines = mapLines(expanded);
+          locate(lines);
           const row = lines[selected]?.row;
           const needRow = (kind: Exclude<MapAction["kind"], "close" | "new" | "root" | "remove-workspace">) => {
             if (row) finish({ kind, id: row.id } as MapAction);
@@ -3557,11 +3635,20 @@ export default function (pi: ExtensionAPI) {
             else message = "select a session first";
           };
           message = "";
-          if (keybindings.matches(data, "tui.select.up") || data === "k") selected = Math.max(0, selected - 1);
-          else if (keybindings.matches(data, "tui.select.down") || data === "j") selected = Math.min(lines.length - 1, selected + 1);
+          const line = lines[selected];
+          if (keybindings.matches(data, "tui.select.up") || data === "k") select(lines, Math.max(0, selected - 1));
+          else if (keybindings.matches(data, "tui.select.down") || data === "j") select(lines, Math.min(lines.length - 1, selected + 1));
           // Esc, q and F1 close the map; the attachment stays as it was.
           else if (keybindings.matches(data, "tui.select.cancel") || data === "q" || matchesKey(data, "f1"))
             return finish({ kind: "close" });
+          else if (line?.kind === "fold" && keybindings.matches(data, "tui.select.confirm")) toggleFold(line.parentId!);
+          else if (data === "f") {
+            // On a fold line, a parent with one, or one of its sub-agents.
+            const ownFold = (id: string | undefined) => (id ? lines.find((l) => l.kind === "fold" && l.parentId === id) : undefined);
+            const fold = line?.kind === "fold" ? line : ownFold(row?.id) ?? ownFold(row?.subagent_parent_id ?? undefined);
+            if (fold) toggleFold(fold.parentId!);
+            else message = "nothing folded here: f folds a session's old parked sub-agents (more than 5)";
+          }
           else if (keybindings.matches(data, "tui.select.confirm") || data === "a") {
             if (lines[selected]?.kind === "root") return finish({ kind: "root" });
             return needRow("attach");
@@ -3578,7 +3665,7 @@ export default function (pi: ExtensionAPI) {
             if (!ranked.length) message = "nothing needs you";
             else {
               const at = ranked.findIndex((x) => x.i === selected);
-              selected = ranked[(at + 1) % ranked.length].i;
+              select(lines, ranked[(at + 1) % ranked.length].i);
             }
           } else if (data === "z") {
             if (!row) message = "select a session first";
@@ -3604,7 +3691,6 @@ export default function (pi: ExtensionAPI) {
           else if (data === "m") return needRow("move");
           else if (data === "c") return needRow("cancel");
           else if (data === "d") {
-            const line = lines[selected];
             // On a workspace: remove it, but only once it holds no session of
             // any kind (running, suspended or failed). Its sessions go first.
             if (line?.kind === "workspace" && line.workspaceId) {
