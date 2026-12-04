@@ -98,8 +98,11 @@ chat that the rest of this section describes.)
 
 **A console of one session.** With `MJ_PI_ROOT=SESSION-ID` in pi's
 environment, pi is that session's console: it attaches to it as it starts,
-what is typed at pi's own prompt (detached) goes to it too, and neither it
-nor its workspace can be destroyed or removed from the map. agent-face's
+and that session's view is home. Esc does nothing there; Esc in another
+session's view, closing the map, and `/mj detach` all come back to it,
+never to pi's own prompt, and the map has no line for pi. `/quit` (or
+`/exit`, or Ctrl+D on an empty line) ends the console; the session goes on.
+Neither it nor its workspace can be destroyed or removed from the map. agent-face's
 `agent-construct` runs pi so, for Glyph Construct's own session.
 
 While attached, anything typed that is not a `/command` is a prompt for the

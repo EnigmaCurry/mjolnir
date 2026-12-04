@@ -261,8 +261,10 @@ const sleep = (ms: number, signal?: AbortSignal) =>
 
 /**
  * The one session this pi is the console of (MJ_PI_ROOT, its id): attached
- * to from the start, what is typed at pi's own prompt is for it, and
- * neither it nor its workspace is destroyed from here. agent-face's
+ * to from the start, and home: leaving another session's view or the map
+ * comes back to its view, never to pi's own prompt (Esc in its view does
+ * nothing; /quit or Ctrl+D on an empty line ends pi). Neither it nor its
+ * workspace is destroyed from here. agent-face's
  * `agent-construct` sets it: Glyph Construct's own session.
  */
 const ROOT = (process.env.MJ_PI_ROOT ?? "").trim();
@@ -3027,6 +3029,12 @@ export default function (pi: ExtensionAPI) {
       };
       threadRedraw = () => tui.requestRender();
       threadClose = () => end("gone");
+      // The console's own session (MJ_PI_ROOT): there is no pi to go back to.
+      const atHome = a.id === ROOT;
+      const quit = (): void => {
+        end("gone");
+        ctx.shutdown();
+      };
       // Something of agent-face's in this pi (its `/face`, the helm's F2, an
       // officer's F3), asked for from the view: handed to it on `event`, the
       // view hidden while it has a screen of its own up.
@@ -3049,7 +3057,11 @@ export default function (pi: ExtensionAPI) {
         tui.requestRender();
         if (!text) return;
         if (attached !== a) return end("gone");
-        if (["/detach", "/back", "/mj detach", "/exit"].includes(text)) return end("back");
+        if (atHome && ["/quit", "/exit"].includes(text)) return quit();
+        if (["/detach", "/back", "/mj detach", "/exit"].includes(text)) {
+          if (atHome) return void note(["this is the console's own session: /quit (or Ctrl+D) ends the console, and it goes on"]);
+          return end("back");
+        }
         if (text === "/answer" || text === "/mj answer") return void answer(ctx, a.id);
         if (text === "/map" || text === "/mj") return end("map");
         // `/face ...` is agent-face's own command in this pi (face mode, and
@@ -3101,7 +3113,8 @@ export default function (pi: ExtensionAPI) {
           if (a.pending.length) body.push(theme.fg("dim", `${a.pending.length} prompt${a.pending.length > 1 ? "s" : ""} waiting to be sent`));
           if (a.problem) body.push(...wrapIndented(a.problem, width, "").map((p) => theme.fg("error", p)));
           const input = editor.render(width);
-          const help = theme.fg("dim", "enter send · !cmd runs in the session · /answer · pgup/pgdn scroll · esc back to pi (it goes on) · F1 map · F2 rooms · F3 post");
+          const leave = atHome ? "/quit ends the console (it goes on)" : ROOT ? "esc back to the console's session (it goes on)" : "esc back to pi (it goes on)";
+          const help = theme.fg("dim", `enter send · !cmd runs in the session · /answer · pgup/pgdn scroll · ${leave} · F1 map · F2 rooms · F3 post`);
           const room = Math.max(1, rows - 2 - input.length - 2);
           scroll = Math.min(scroll, Math.max(0, body.length - room));
           const from = Math.max(0, body.length - room - scroll);
@@ -3116,7 +3129,8 @@ export default function (pi: ExtensionAPI) {
           return [head, rule, ...shown, rule, ...input, help].map(fit).slice(0, rows);
         },
         handleInput(data: string): void {
-          if (matchesKey(data, "escape")) return end("back");
+          if (matchesKey(data, "escape")) return atHome ? undefined : end("back");
+          if (atHome && matchesKey(data, "ctrl+d") && !editor.getText()) return quit();
           if (matchesKey(data, "f1")) return end("map");
           if (matchesKey(data, "f2")) return handOver("ship:rooms", "", "F2");
           if (matchesKey(data, "f3")) return handOver("ship:post", "", "F3");
@@ -3133,8 +3147,20 @@ export default function (pi: ExtensionAPI) {
       if (how === "gone") return;
       if (attached === a) release();
       refresh();
-      if (how === "map") await openMap(ctx, a.id);
+      if (how === "map") return openMap(ctx, a.id);
+      await home(ctx);
     });
+  }
+
+  /**
+   * A console of one session (MJ_PI_ROOT) shows that session whenever
+   * nothing else is up: pi's own prompt is not a place to be left at.
+   */
+  async function home(ctx: ExtensionContext): Promise<void> {
+    if (!ROOT || !THREAD_VIEW || !live || !ctx.hasUI || threadClose) return;
+    if (attached && attached.id !== ROOT) return;
+    if (!sessions.has(ROOT)) return ctx.ui.notify(`mj: the root session ${short(ROOT)} is gone`, "warning");
+    await follow(ctx, ROOT, false);
   }
 
   // ---- the map ---------------------------------------------------------------
@@ -3161,7 +3187,8 @@ export default function (pi: ExtensionAPI) {
 
   /** Workspaces in name order, each with its sessions, sub-agents under their parents. */
   function mapLines(): MapLine[] {
-    const lines: MapLine[] = [{ kind: "root", workspace: "", depth: 0 }];
+    // (A console of one session has no pi of its own to go back to: no first line.)
+    const lines: MapLine[] = ROOT ? [] : [{ kind: "root", workspace: "", depth: 0 }];
     const rows = [...sessions.values()];
     const children = new Map<string, Row[]>();
     for (const r of rows) {
@@ -3222,6 +3249,12 @@ export default function (pi: ExtensionAPI) {
    * command, and reopens the map on the same session.
    */
   async function openMap(ctx: ExtensionContext, selectId?: string): Promise<void> {
+    await mapLoop(ctx, selectId);
+    // (A console of one session: closing the map is back at that session.)
+    await home(ctx);
+  }
+
+  async function mapLoop(ctx: ExtensionContext, selectId?: string): Promise<void> {
     for (;;) {
       const action = await showMap(ctx, selectId);
       if (action.kind === "close") return;
@@ -3576,7 +3609,8 @@ export default function (pi: ExtensionAPI) {
           return attach(ctx, rest.join(" "));
         case "detach":
           release();
-          return refresh();
+          refresh();
+          return home(ctx);
         case "say":
           return arg ? say(ctx, arg) : ctx.ui.notify("/mj say TEXT", "warning");
         case "stop":
