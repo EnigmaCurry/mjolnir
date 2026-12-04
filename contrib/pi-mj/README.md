@@ -92,9 +92,11 @@ are agent-face's too, where it is loaded: the ship's rooms, and where the
 session's officer is posted; `!command` runs in the session's
 checkout and its block shows in the conversation; PgUp and PgDn scroll. A
 dialog it needs (a form's questions, whether to resume it) is put over pi
-with the view hidden while it is open. A `/reload` is back in pi, attached to
-nothing. (`THREAD_VIEW` in `mj.ts`: false gives back the attachment in pi's
-chat that the rest of this section describes.)
+with the view hidden while it is open. `/reload` typed in the view is pi's own,
+not the session's: the view closes and pi reloads its extensions, skills and
+settings as `/reload` at its prompt does (`/mj reload` is the same, from
+anywhere), and is then back in pi, attached to nothing. (`THREAD_VIEW` in
+`mj.ts`: false gives back the attachment in pi's chat that the rest of this section describes.)
 
 **A console of one session.** With `MJ_PI_ROOT=SESSION-ID` in pi's
 environment, pi is that session's console: it attaches to it as it starts,
@@ -102,6 +104,8 @@ and that session's view is home. Esc does nothing there; Esc (or Ctrl+D on
 an empty line) in another session's view, closing the map, and `/mj detach` all come back to it,
 never to pi's own prompt, and the map has no line for pi. `/quit` (or
 `/exit`, or Ctrl+D on an empty line) ends the console; the session goes on.
+`/reload` in any session's view reloads pi, and the console comes back to its
+session's view by itself.
 Neither it nor its workspace can be destroyed or removed from the map. agent-face's
 `agent-construct` runs pi so, for Glyph Construct's own session.
 

@@ -3001,7 +3001,7 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  const SUBCOMMANDS = ["map", "ls", "answer", "plan", "model", "effort", "fast", "diff", "export", "dismiss", "new", "attach", "detach", "say", "stop", "resume", "suspend", "restart", "move", "cancel", "destroy"];
+  const SUBCOMMANDS = ["map", "ls", "answer", "plan", "model", "effort", "fast", "diff", "export", "dismiss", "new", "attach", "detach", "say", "stop", "resume", "suspend", "restart", "move", "cancel", "destroy", "reload"];
   const TAKES_REF = ["answer", "plan", "dismiss", "attach", "resume", "suspend", "restart", "move", "cancel", "destroy"];
 
   async function resumeSession(ctx: ExtensionContext, arg: string): Promise<void> {
@@ -3124,6 +3124,13 @@ export default function (pi: ExtensionAPI) {
         if (["/detach", "/back", "/mj detach", "/exit"].includes(text)) {
           if (atHome) return void note(["this is the console's own session: /quit (or Ctrl+D) ends the console, and it goes on"]);
           return end("back");
+        }
+        // pi's own /reload, not the session's: the view closed first, then
+        // pi reloads as its /reload does (through `/mj reload`, since only a
+        // command's context can reload pi). A console comes back home after.
+        if (text === "/reload" || text === "/mj reload") {
+          end("gone");
+          return void pi.sendUserMessage("/mj reload", { expandPromptTemplates: true });
         }
         if (text === "/answer" || text === "/mj answer") return void answer(ctx, a.id);
         if (text === "/map" || text === "/mj") return end("map");
@@ -3631,7 +3638,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerCommand("mj", {
-    description: "Mjolnir: /mj (map) | ls | new [--target T …] [PROMPT] | attach [ref] | detach | say TEXT | stop | answer | plan [on|off] | model [MODEL] | effort [LEVEL] | fast [on|off] | diff [PATH] | export | dismiss | resume | suspend | restart | move | cancel | destroy [ref]",
+    description: "Mjolnir: /mj (map) | ls | new [--target T …] [PROMPT] | attach [ref] | detach | say TEXT | stop | answer | plan [on|off] | model [MODEL] | effort [LEVEL] | fast [on|off] | diff [PATH] | export | dismiss | resume | suspend | restart | move | cancel | destroy [ref] | reload (pi's /reload)",
     getArgumentCompletions: (prefix: string) => {
       const [sub, ...rest] = prefix.split(" ");
       if (!rest.length) {
@@ -3654,6 +3661,14 @@ export default function (pi: ExtensionAPI) {
     },
     handler: async (args, ctx) => {
       ui = ctx;
+      // pi's /reload, for the session's view, where /reload is not pi's: on
+      // success this instance is shut down and session_start of the new one
+      // takes over; if pi refused (its agent is mid-reply), the view is back.
+      if (args.trim() === "reload") {
+        await ctx.reload();
+        if (live && attached && !threadClose) showThread(ctx);
+        return;
+      }
       ensureFeed();
       const [sub = "map", ...rest] = args.trim().split(/\s+/).filter(Boolean);
       const arg = args.trim().slice(sub.length).trim();
