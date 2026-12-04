@@ -3779,14 +3779,27 @@ fn worker_source_check(
             title,
             format!("{triple} worker will be verified and downloaded from {url} when needed."),
         ),
-        Err(error) => DoctorCheck::fixable(
-            check_id,
-            title,
-            format!("No usable {triple} worker source: {error:#}"),
-            format!(
-                "Build it with `cargo build --release --target {triple} -p brokk-mj-worker --bin mj-worker`, install `mj-worker-{triple}` beside `mj`, or set MJ_WORKER_BINARY, MJ_WORKER_DIR, or MJ_WORKER_URL with MJ_WORKER_SHA256."
-            ),
-        ),
+        Err(error) => {
+            let detail = format!("{error:#}");
+            // A worker was found but is from another build: the usual case
+            // after `scripts/install.sh`, which rebuilds only this host's
+            // architecture and leaves the other one's stale beside `mj`.
+            let remediation = if detail.contains("rejected sources") {
+                format!(
+                    "The {triple} worker is from another build than this mj. Rebuild it from the commit mj was built from, on a host of that architecture, with `scripts/build-remote-worker.sh USER@HOST` in Mjolnir's source checkout (or install `mj-worker-{triple}` from the same release), then rerun `mj doctor`. Sessions on this target cannot start until then."
+                )
+            } else {
+                format!(
+                    "Build it with `cargo build --release --target {triple} -p brokk-mj-worker --bin mj-worker`, install `mj-worker-{triple}` beside `mj`, or set MJ_WORKER_BINARY, MJ_WORKER_DIR, or MJ_WORKER_URL with MJ_WORKER_SHA256."
+                )
+            };
+            DoctorCheck::fixable(
+                check_id,
+                title,
+                format!("No usable {triple} worker source: {detail}"),
+                remediation,
+            )
+        }
     }
 }
 

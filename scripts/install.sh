@@ -65,3 +65,44 @@ for index in "${!sources[@]}"; do
 done
 
 "$bin_dir/mj" --version
+
+# Workers for the other Linux architecture. This script builds only the host's,
+# and Mjolnir refuses a worker from another build, so one left beside `mj` by
+# an earlier install (or the release installer) is now stale: every SSH or
+# container target on that architecture fails to start sessions until it is
+# rebuilt from this commit. Build each on a host of its own architecture when
+# MJ_REMOTE_WORKER_HOSTS names one, then say loudly what is still stale.
+worker_stamp() {
+  grep -a -o -E 'MJ-WORKER-BUILD:[0-9][0-9A-Za-z.+-]*\+[0-9a-f]{40}' "$1" 2>/dev/null | head -n 1 || true
+}
+for host in ${MJ_REMOTE_WORKER_HOSTS:-}; do
+  "$repo_root/scripts/build-remote-worker.sh" --bin-dir "$bin_dir" "$host" ||
+    echo "warning: building the worker on $host failed; see above" >&2
+done
+native_stamp=$(worker_stamp "$bin_dir/mj-worker")
+stale=()
+if [ -n "$native_stamp" ]; then
+  for other in "$bin_dir"/mj-worker-*-unknown-linux-musl; do
+    [ -e "$other" ] || continue
+    other_triple=${other##*/mj-worker-}
+    [ "$other_triple" != "$built_portable_triple" ] || continue
+    [ "$(worker_stamp "$other")" != "$native_stamp" ] || continue
+    stale+=("$other_triple")
+  done
+fi
+if [ "${#stale[@]}" -gt 0 ]; then
+  {
+    echo
+    echo "**********************************************************************"
+    echo "STALE WORKER: targets on these architectures cannot start sessions"
+    echo "until their worker is rebuilt from $(git -C "$repo_root" rev-parse --short HEAD 2>/dev/null || echo 'this commit'):"
+    for triple in "${stale[@]}"; do
+      echo "  $bin_dir/mj-worker-$triple ($(worker_stamp "$bin_dir/mj-worker-$triple" | sed 's/^MJ-WORKER-BUILD://' || true))"
+    done
+    echo "Rebuild each on a host of that architecture (an SSH machine you use):"
+    echo "  $repo_root/scripts/build-remote-worker.sh --bin-dir $bin_dir USER@HOST"
+    echo "or set MJ_REMOTE_WORKER_HOSTS=\"USER@HOST ...\" so the install does it."
+    echo "\`mj doctor\` reports the affected targets until then."
+    echo "**********************************************************************"
+  } >&2
+fi

@@ -64,6 +64,7 @@ echo aarch64-unknown-linux-musl
         chmod 755 "$output/$binary"
       else
         echo "worker \${triple:-native}" > "$output/$binary"
+        if [ -n "\${WORKER_STAMP:-}" ]; then printf '\\0MJ-WORKER-BUILD:%s\\0\\n' "$WORKER_STAMP" >> "$output/$binary"; fi
       fi
       printf '{"reason":"compiler-artifact","target":{"name":"%s","kind":["bin"]},"executable":"%s"}\n' "$binary" "$output/$binary"
       done
@@ -151,5 +152,27 @@ test('Darwin installs the native and portable workers with both host binaries', 
       assert.equal(existsSync(`${installed(name)}.next`), false);
     }
     assert.equal(readFileSync(installed('mj-worker-aarch64-unknown-linux-musl'), 'utf8'), 'worker from container\n');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// Hard-won: an install rebuilt only the host's worker, and the other
+// architecture's, left beside mj, silently stopped every session on those targets.
+test('install says loudly that another architecture\'s worker is stale', () => {
+  const { root, installed, run } = fixture('Linux', 'aarch64');
+  try {
+    const current = `2.80.0+${'a'.repeat(40)}`;
+    const old = `2.75.0+${'b'.repeat(40)}`;
+    mkdirSync(path.dirname(installed('mj')), { recursive: true });
+    writeFileSync(installed('mj-worker-x86_64-unknown-linux-musl'), `worker\0MJ-WORKER-BUILD:${old}\0\n`);
+    const result = run({ INSTALLED_TARGET: 'aarch64-unknown-linux-musl', WORKER_STAMP: current });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /STALE WORKER/);
+    assert.match(result.stderr, new RegExp(`mj-worker-x86_64-unknown-linux-musl \\(${old.replace('+', '\\+')}\\)`));
+    assert.match(result.stderr, /scripts\/build-remote-worker\.sh --bin-dir /);
+    // A worker of the same build is not reported.
+    writeFileSync(installed('mj-worker-x86_64-unknown-linux-musl'), `worker\0MJ-WORKER-BUILD:${current}\0\n`);
+    const again = run({ INSTALLED_TARGET: 'aarch64-unknown-linux-musl', WORKER_STAMP: current });
+    assert.equal(again.status, 0, again.stderr);
+    assert.doesNotMatch(again.stderr, /STALE WORKER/);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

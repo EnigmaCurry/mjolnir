@@ -2587,3 +2587,36 @@ fn golden_doctor_retired_harness_sessions() {
         std::str::from_utf8(&rendered).unwrap(),
     );
 }
+
+#[test]
+fn a_stale_worker_fails_with_the_command_that_rebuilds_it() {
+    let triple = "x86_64-unknown-linux-musl";
+    let stale = worker_source_check(
+        "worker.remote".into(),
+        "Worker".into(),
+        triple,
+        Err(anyhow!(
+            "no worker matching controller worker inputs 2.80.0+ab for {triple}; rejected sources:\nworker /bin/mj-worker-{triple} was built as 2.75.0+cd"
+        )),
+    );
+    assert!(matches!(stale.status, CheckStatus::Fixable), "{stale:?}");
+    let remediation = stale.remediation.as_deref().unwrap_or_default();
+    assert!(
+        remediation.contains("scripts/build-remote-worker.sh USER@HOST"),
+        "{remediation}"
+    );
+    let missing = worker_source_check(
+        "worker.remote".into(),
+        "Worker".into(),
+        triple,
+        Err(anyhow!("no worker for {triple}")),
+    );
+    assert!(matches!(missing.status, CheckStatus::Fixable));
+    assert!(
+        !missing
+            .remediation
+            .as_deref()
+            .unwrap_or_default()
+            .contains("build-remote-worker")
+    );
+}
