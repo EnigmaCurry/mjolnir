@@ -470,6 +470,8 @@ export default function (pi: ExtensionAPI) {
    */
   interface Officer {
     title: string;
+    /** Their name on the ship: the key they are known by there. */
+    name?: string;
     place?: string;
     /** The computer its agent runs on. */
     machine?: string;
@@ -508,7 +510,7 @@ export default function (pi: ExtensionAPI) {
         const list = (JSON.parse(stdout).officers ?? []) as { session?: string; from?: string; machine?: string; title?: string; name?: string; place?: { name?: string } }[];
         const next = new Map<string, Officer>();
         for (const o of list) {
-          if (o.session && (o.from ?? "mjolnir") === "mjolnir") next.set(o.session, { title: o.title || o.name || "", place: o.place?.name, machine: o.machine || undefined });
+          if (o.session && (o.from ?? "mjolnir") === "mjolnir") next.set(o.session, { title: o.title || o.name || "", name: o.name || undefined, place: o.place?.name, machine: o.machine || undefined });
         }
         const same = next.size === officers.size && [...next].every(([k, v]) => officers.get(k)?.title === v.title && officers.get(k)?.place === v.place && officers.get(k)?.machine === v.machine);
         if (same) return;
@@ -3025,6 +3027,22 @@ export default function (pi: ExtensionAPI) {
         if (["/detach", "/back", "/mj detach", "/exit"].includes(text)) return end("back");
         if (text === "/answer" || text === "/mj answer") return void answer(ctx, a.id);
         if (text === "/map" || text === "/mj") return end("map");
+        // `/face ...` is agent-face's own command in this pi (face mode, and
+        // `/face settings`, which is then this session's officer's): handed
+        // to it on `ship:face`, with the view hidden while it has a screen up.
+        if (text === "/face" || text.startsWith("/face ")) {
+          return void aside(
+            () =>
+              new Promise<void>((resolve) => {
+                const ask = { args: text.slice(5).trim(), ctx, taken: false, wait: (p: Promise<unknown>) => ((ask.taken = true), void Promise.resolve(p).finally(resolve)) };
+                pi.events.emit("ship:face", ask);
+                if (!ask.taken) {
+                  note(["/face: agent-face is not in this pi session"]);
+                  resolve();
+                }
+              }),
+          );
+        }
         if (text.startsWith("!")) return void shellInSession(a, text.replace(/^!+/, "").trim());
         // Anything else, slash commands too (/compact, /clear...), is for the session.
         void say(ctx, value);
@@ -3760,6 +3778,15 @@ export default function (pi: ExtensionAPI) {
   // While attached, plain typed input is a prompt for the attached session.
   // Commands (/...) still go to pi; shell lines (!...) go to pi's shell, which
   // runs them in the session (above).
+  // agent-face's `/face settings` has the attached session write its
+  // project's own file: a command for its checkout, and no other session's.
+  pi.events.on("mj:shell", (ask: unknown) => {
+    const { session, command } = (ask ?? {}) as { session?: string; command?: string };
+    const a = attached;
+    if (!a || a.id !== session || typeof command !== "string" || !command.trim()) return;
+    void shellInSession(a, command);
+  });
+
   pi.on("input", async (event, ctx) => {
     if (!attached || event.source !== "interactive") return { action: "continue" };
     const text = event.text.trim();
