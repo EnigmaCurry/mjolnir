@@ -1217,6 +1217,9 @@ func TestAUsedCodexThreadCodexCannotFindFailsInsteadOfStartingOver(t *testing.T)
 	if !strings.Contains(err.Error(), "no native history for session missing-thread") {
 		t.Fatalf("unexpected failure: %v", err)
 	}
+	if !strings.Contains(err.Error(), "start a fresh session instead of retrying Resume") {
+		t.Fatalf("the failure must tell the operator what to do next: %v", err)
+	}
 	var reported []core.RuntimeEvent
 	for {
 		event, ok := acpTestsTryRecv(events)
@@ -2506,55 +2509,5 @@ for line in sys.stdin:
 	runtime.abort()
 	if _, err := runtime.wait(t, ioTimeout, "the runtime did not stop"); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestReloadLaunchConfigClearsStaleAcceptedConfigSelectors(t *testing.T) {
-	spec := silentBridgeSpec(core.StallPolicy{})
-	spec.Harness = core.HarnessKindCodex
-	oldModel := "old-codex-model"
-	spec.InitialModel = &oldModel
-	setAccepted := func(model, effort string) {
-		accepted, unlock := spec.AcceptedConfig.Lock()
-		*accepted = core.AcceptedSessionConfig{Model: &model, Effort: &effort}
-		unlock()
-	}
-	acceptedEffort := func() *string {
-		accepted, unlock := spec.AcceptedConfig.Lock()
-		defer unlock()
-		return accepted.Effort
-	}
-	setAccepted("accepted-codex-model", "high")
-
-	// Same harness with a new initial_model clears stale accepted model so
-	// StartupModel selects the new Move model, while preserving effort.
-	sameHarness := launchConfig("/profile")
-	sameHarness.Harness = core.HarnessKindCodex
-	newModel := "new-codex-model"
-	sameHarness.InitialModel = &newModel
-	spec.applyReloadAcceptedConfig(&sameHarness)
-	spec.InitialModel = sameHarness.InitialModel
-	if model := spec.StartupModel(); model == nil || *model != "new-codex-model" {
-		t.Fatalf("startup model %v", model)
-	}
-	if effort := acceptedEffort(); effort == nil || *effort != "high" {
-		t.Fatalf("effort %v", effort)
-	}
-
-	// Harness switch clears accepted_config completely (both model and
-	// effort).
-	setAccepted("accepted-codex-model", "xhigh")
-	crossHarness := launchConfig("/profile")
-	crossHarness.Harness = core.HarnessKindClaude
-	claudeModel := "claude-sonnet"
-	crossHarness.InitialModel = &claudeModel
-	spec.applyReloadAcceptedConfig(&crossHarness)
-	spec.Harness = crossHarness.Harness
-	spec.InitialModel = crossHarness.InitialModel
-	if model := spec.StartupModel(); model == nil || *model != "claude-sonnet" {
-		t.Fatalf("startup model %v", model)
-	}
-	if effort := acceptedEffort(); effort != nil {
-		t.Fatalf("effort %v", *effort)
 	}
 }

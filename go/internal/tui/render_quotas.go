@@ -4,6 +4,7 @@ package tui
 import (
 	"fmt"
 	"iter"
+	"maps"
 	"math"
 	"math/bits"
 	"slices"
@@ -238,6 +239,45 @@ func renderQuotas(frame *chat.Frame, area uv.Rectangle, dashboard *DashboardStat
 	renderQuotasAt(frame, area, dashboard, size, now)
 }
 
+// quotaRefreshStatus is the title's refresh status. The age is the oldest
+// reading among profiles the daemon is free to check; a profile whose check
+// was refused is waiting for its next check, which a refresh does not bring
+// forward, so it is named as pending instead of holding the age back.
+func quotaRefreshStatus(quotas map[string]client.ProfileQuota, now uint64) string {
+	pending := func(quota *client.ProfileQuota) bool {
+		next, ok := quota.NextCheckAt()
+		return ok && next > now
+	}
+	var age, oldestOverall *uint64
+	var waiting []string
+	for _, id := range slices.Sorted(maps.Keys(quotas)) {
+		quota := quotas[id]
+		refreshed := quota.RefreshedAtEpochSeconds
+		if oldestOverall == nil || refreshed < *oldestOverall {
+			oldestOverall = &refreshed
+		}
+		if pending(&quota) {
+			waiting = append(waiting, id)
+			continue
+		}
+		if age == nil || refreshed < *age {
+			age = &refreshed
+		}
+	}
+	if age == nil {
+		// Every profile is waiting: show how old the oldest reading is.
+		age = oldestOverall
+	}
+	refreshed := "not refreshed"
+	if age != nil {
+		refreshed = "refreshed " + refreshAge(now, *age)
+	}
+	if len(waiting) == 0 {
+		return refreshed
+	}
+	return refreshed + ", pending: " + strings.Join(waiting, ", ")
+}
+
 // renderQuotasAt draws the Quota pane at now. size is set on the combined surface, where the pane carries its
 // size controls and its title opens the pane's menu.
 func renderQuotasAt(frame *chat.Frame, area uv.Rectangle, dashboard *DashboardState, size *core.PaneSize, now uint64) {
@@ -247,18 +287,7 @@ func renderQuotasAt(frame *chat.Frame, area uv.Rectangle, dashboard *DashboardSt
 	if len(dashboard.quotaRefreshing) > 0 {
 		refreshStatus = "refreshing" + chat.ThemeGlyphs().Ellipsis
 	} else {
-		var oldest *uint64
-		for _, quota := range dashboard.quotas {
-			if oldest == nil || quota.RefreshedAtEpochSeconds < *oldest {
-				refreshed := quota.RefreshedAtEpochSeconds
-				oldest = &refreshed
-			}
-		}
-		if oldest != nil {
-			refreshStatus = "refreshed " + refreshAge(now, *oldest)
-		} else {
-			refreshStatus = "not refreshed"
-		}
+		refreshStatus = quotaRefreshStatus(dashboard.quotas, now)
 	}
 	// On the combined surface (size is set) the title opens the pane's
 	// menu, and says so with a dropdown mark.
@@ -387,7 +416,7 @@ func tint(accent chat.Color, strength float64) chat.Color {
 		br, bg, bb = 30, 30, 30
 	}
 	mix := func(a, b uint8) uint8 {
-		return uint8(math.Round(float64(b) + (float64(a)-float64(b))*strength))
+		return uint8(math.Round(float64(b) + float64((float64(a)-float64(b))*strength)))
 	}
 	return chat.ColorRGB(mix(r, br), mix(g, bg), mix(b, bb))
 }
@@ -412,7 +441,7 @@ func readableOn(background chat.Color) chat.Color {
 		}
 		return math.Pow((value+0.055)/1.055, 2.4)
 	}
-	luminance := 0.2126*linear(r) + 0.7152*linear(g) + 0.0722*linear(b)
+	luminance := float64(0.2126*linear(r)) + float64(0.7152*linear(g)) + float64(0.0722*linear(b))
 	// Black text beats white above this luminance (equal contrast ratios).
 	if luminance > 0.179 {
 		return chat.ColorRGB(16, 16, 16)
@@ -486,7 +515,7 @@ func poolBar(pool *QuotaPool, width int, now uint64, accent chat.Color, refreshi
 	var refills []refill
 	for _, member := range pool.reportedMembers() {
 		if member.Remaining < 100 || isRefreshing(member.ID) {
-			refills = append(refills, refill{member, member.Weight * float64(100-int(member.Remaining))})
+			refills = append(refills, refill{member, float64(member.Weight * float64(100-int(member.Remaining)))})
 		}
 	}
 	available := pool.availableCapacity()
@@ -495,7 +524,7 @@ func poolBar(pool *QuotaPool, width int, now uint64, accent chat.Color, refreshi
 		for i, refill := range refills {
 			capacities[i] = refill.capacity
 		}
-		return refillWidths(available, capacities, weight*100, width)
+		return refillWidths(available, capacities, float64(weight*100), width)
 	}
 	labelWidth := func(label string) int { return chat.RawSpan(label).Width() }
 	percentageWidth := labelWidth(percentage)
@@ -1087,7 +1116,12 @@ func (d *PoolDetail) fiveHourSpans(five *FiveHourDetail, accent chat.Color) []ch
 
 // memberLines is a member's detail rows: its reading, the wrapped 5H and
 // BANK columns, its Fable sub-row, and its notes.
-func (d *PoolDetail) memberLines(member *PoolMember, readings *MemberReadings, selected, refreshing bool, accent chat.Color) []chat.Line {
+func dashboardQuotaPreferred(dashboard *DashboardState, id string) bool {
+	_, preferred := dashboard.QuotaPreferred[id]
+	return preferred
+}
+
+func (d *PoolDetail) memberLines(member *PoolMember, readings *MemberReadings, selected, refreshing, preferred bool, accent chat.Color) []chat.Line {
 	palette := chat.ThemePalette()
 	usable := member.Remaining > 0 && !member.AwaitingReading
 	var nameStyle chat.Style
@@ -1122,6 +1156,9 @@ func (d *PoolDetail) memberLines(member *PoolMember, readings *MemberReadings, s
 	var notes []string
 	if refreshing {
 		notes = append(notes, "refreshing"+chat.ThemeGlyphs().Ellipsis)
+	}
+	if preferred {
+		notes = append(notes, "pinned")
 	}
 	if member.AwaitingReading {
 		notes = append(notes, "reset due, awaiting reading")
@@ -1329,6 +1366,11 @@ func quotaLines(dashboard *DashboardState, width int, now uint64, focused bool) 
 				laid.profileRows = append(laid.profileRows, ProfileRowLine{ID: pool.Members[0].ID, Line: len(laid.lines)})
 			}
 			laid.lines = append(laid.lines, chat.LineFrom(spans...))
+			if !expanded && len(pool.Members) == 1 && dashboardQuotaPreferred(dashboard, pool.Members[0].ID) {
+				laid.profileRows = append(laid.profileRows, ProfileRowLine{ID: pool.Members[0].ID, Line: len(laid.lines)})
+				laid.poolRows = append(laid.poolRows, QuotaRowLine{Row: QuotaRowPool{Key: pool.Key}, Line: len(laid.lines)})
+				laid.lines = append(laid.lines, chat.StyledLine("  pinned", chat.Muted()))
+			}
 			if pool.Missing > 0 {
 				plural := "s"
 				if pool.Missing == 1 {
@@ -1348,7 +1390,8 @@ func quotaLines(dashboard *DashboardState, width int, now uint64, focused bool) 
 				member := &pool.Members[m]
 				var row QuotaRow = QuotaRowLane{Key: pool.Key, ID: member.ID}
 				selected := isSelected(row)
-				for _, line := range detail.memberLines(member, &detail.readings[m], selected, isRefreshing(member.ID), accent) {
+				_, preferred := dashboard.QuotaPreferred[member.ID]
+				for _, line := range detail.memberLines(member, &detail.readings[m], selected, isRefreshing(member.ID), preferred, accent) {
 					laid.poolRows = append(laid.poolRows, QuotaRowLine{Row: row, Line: len(laid.lines)})
 					laid.profileRows = append(laid.profileRows, ProfileRowLine{ID: member.ID, Line: len(laid.lines)})
 					laid.lines = append(laid.lines, line)
@@ -1361,6 +1404,9 @@ func quotaLines(dashboard *DashboardState, width int, now uint64, focused bool) 
 			}
 			id := text.ID
 			label := profileStatus(id, text.Text, dashboard.quotaRefreshing)
+			if _, preferred := dashboard.QuotaPreferred[id]; preferred {
+				label += " · pinned"
+			}
 			var row QuotaRow = QuotaRowProfile{ID: id}
 			selected := isSelected(row)
 			for index, wrapped := range wrapNote(id+": "+label, max(width-2, 0)) {

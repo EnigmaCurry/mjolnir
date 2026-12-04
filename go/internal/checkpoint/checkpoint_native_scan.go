@@ -641,6 +641,12 @@ func collectNativeTree(harness core.HarnessKind, home string, path string, sessi
 	inside := insideSession || (hasName && (fileName == sessionID ||
 		(harness == core.HarnessKindKimi && fileName == "session_"+sessionID)))
 	if info.IsDir() {
+		if harness == core.HarnessKindAntigravity {
+			if relative, ok := checkpointStripPrefix(path, home); ok &&
+				!shouldDescendAntigravityDir(relative, sessionID) {
+				return nil
+			}
+		}
 		entries, err := os.ReadDir(path)
 		if err != nil {
 			return err
@@ -758,24 +764,117 @@ func isOpencodeNativeArtifact(relativePath string) bool {
 }
 
 // antigravityConversations is where agy keeps one SQLite database per
-// conversation, named by the ACP session ID, and antigravityBrain the
-// directory per conversation beside it.
-const (
-	antigravityConversations = "antigravity-cli/conversations"
-	antigravityBrain         = "antigravity-cli/brain"
-)
+// conversation, named by the ACP session ID, and the directory per
+// conversation beside it.
+const antigravityConversations = "antigravity-cli/conversations"
+
+// checkpointNormalNamed is whether component is the normal component name.
+func checkpointNormalNamed(component checkpointComponent, name string) bool {
+	return component.kind == checkpointComponentNormal && component.text == name
+}
+
+// checkpointAnyNormalNamed is whether any of components is the normal
+// component name.
+func checkpointAnyNormalNamed(components []checkpointComponent, name string) bool {
+	for _, component := range components {
+		if checkpointNormalNamed(component, name) {
+			return true
+		}
+	}
+	return false
+}
 
 // isAntigravityNativeArtifact: a native session's own agy files: its
-// conversation database, and everything under its `brain` directory (the
-// full text of long tool output, which the conversation points the model
-// at, and agy's artifacts). Never the login, the logs, the indexes shared by
-// all conversations, or another conversation's files. The database's `-wal`
+// conversation database, user-facing artifacts directly under its `brain`
+// directory, and the two top-level transcript logs under
+// `.system_generated/logs/` that Mjolnir reads for handoff and indexing.
+// Never the login, shared indexes, another conversation's files, the
+// conversation's `scratch` directory, or agy's unbounded `.system_generated/`
+// runtime clutter (`steps/`, `logs/chunks/`, `tasks/`, `messages/`,
+// `subagents/`, or nested task `.system_generated/`). The database's `-wal`
 // and `-shm` files are not selected: the snapshot taken of the database
 // already holds their pages.
 func isAntigravityNativeArtifact(relativePath string, sessionID string) bool {
-	return checkpointPathEqual(relativePath, core.Join(antigravityConversations, sessionID+".db")) ||
-		checkpointPathEqual(relativePath, core.Join(antigravityConversations, sessionID+".pb")) ||
-		checkpointPathStartsWith(relativePath, core.Join(antigravityBrain, sessionID))
+	components := checkpointComponents(relativePath)
+	if len(components) < 2 || !checkpointNormalNamed(components[0], "antigravity-cli") {
+		return false
+	}
+	switch {
+	case checkpointNormalNamed(components[1], "conversations"):
+		rest := components[2:]
+		if len(rest) != 1 || rest[0].kind != checkpointComponentNormal {
+			return false
+		}
+		return rest[0].text == sessionID+".db" || rest[0].text == sessionID+".pb"
+	case checkpointNormalNamed(components[1], "brain"):
+		rest := components[2:]
+		if len(rest) == 0 || rest[0].kind != checkpointComponentNormal {
+			return false
+		}
+		return rest[0].text == sessionID && antigravityBrainFileSelected(rest[1:])
+	}
+	return false
+}
+
+// shouldDescendAntigravityDir is whether collectNativeTree should descend
+// into a directory under an Antigravity harness home. Mirrors
+// isAntigravityNativeArtifact so the walk skips unrelated conversations,
+// `scratch/` (where agents can stash throwaway project copies), and agy's
+// unbounded `.system_generated/` subtrees (such as `steps/`, which holds one
+// `output.txt` per tool call and can push the checkpoint manifest past its
+// 8 MiB cap) without even calling ReadDir on them.
+func shouldDescendAntigravityDir(relative string, sessionID string) bool {
+	components := checkpointComponents(relative)
+	if len(components) < 2 || !checkpointNormalNamed(components[0], "antigravity-cli") {
+		return false
+	}
+	switch {
+	case checkpointNormalNamed(components[1], "conversations"):
+		return len(components) == 2
+	case checkpointNormalNamed(components[1], "brain"):
+		rest := components[2:]
+		if len(rest) == 0 {
+			return true
+		}
+		if checkpointNormalNamed(rest[0], sessionID) {
+			return antigravityBrainDirSelected(rest[1:])
+		}
+		return false
+	}
+	return false
+}
+
+func antigravityBrainDirSelected(sub []checkpointComponent) bool {
+	if len(sub) == 0 {
+		return true
+	}
+	switch {
+	case checkpointNormalNamed(sub[0], "scratch"):
+		return false
+	case checkpointNormalNamed(sub[0], ".system_generated"):
+		switch {
+		case len(sub) == 1:
+			return true
+		case checkpointNormalNamed(sub[1], "logs"):
+			return len(sub) == 2
+		}
+		return false
+	}
+	return !checkpointAnyNormalNamed(sub, ".system_generated")
+}
+
+func antigravityBrainFileSelected(sub []checkpointComponent) bool {
+	if len(sub) == 0 {
+		return false
+	}
+	switch {
+	case checkpointNormalNamed(sub[0], "scratch"):
+		return false
+	case checkpointNormalNamed(sub[0], ".system_generated"):
+		return len(sub) == 3 && checkpointNormalNamed(sub[1], "logs") &&
+			(checkpointNormalNamed(sub[2], "transcript.jsonl") || checkpointNormalNamed(sub[2], "transcript_full.jsonl"))
+	}
+	return !checkpointAnyNormalNamed(sub, ".system_generated")
 }
 
 func isAntigravityLegacyConversation(path string) bool {
@@ -964,7 +1063,9 @@ func sqliteCopyInto(source string, destination string, label string, edit func(*
 	sourceConn.Close()
 	sourceDB.Close()
 
-	copyDB, err := sql.Open("sqlite", sqliteURI(destination, ""))
+	// Rust's bundled SQLite enforces foreign keys on every connection; an
+	// edit that must not (OpenCode's retain_session) turns them off itself.
+	copyDB, err := sql.Open("sqlite", sqliteURI(destination, "_pragma=foreign_keys(1)"))
 	if err != nil {
 		return err
 	}

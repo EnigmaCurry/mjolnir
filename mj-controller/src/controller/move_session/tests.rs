@@ -22,6 +22,84 @@ use super::recovery::{
 };
 use super::transport::{KeepTransferOptions, preview_transfer_route, targets_share_host};
 
+#[cfg(unix)]
+#[test]
+fn bare_destination_explicit_sizing_still_refuses() {
+    let name = crate::controller::test_support::test_name(
+        module_path!(),
+        "bare_destination_explicit_sizing_still_refuses",
+    );
+    if !super::test_fixtures::isolated_test_child(&name, "MJ_BARE_EXPLICIT_SIZE_CHILD") {
+        return;
+    }
+    let _writer = crate::database::install_isolated_test_writer();
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = mj_core::config::Config::default();
+    config.profiles.insert(
+        "codex".into(),
+        mj_core::config::HarnessProfile::new(
+            mj_core::config::HarnessKind::Codex,
+            dir.path().to_owned(),
+        ),
+    );
+    config
+        .targets
+        .insert("bare".into(), mj_core::config::TargetTemplate::LocalBare);
+    let mut session = crate::controller::test_support::checkpoint_test_session("explicit-size");
+    session.state = SessionState::Running;
+    session.last_profile = "codex".into();
+    session.target_template_id = "bare".into();
+    session.project_directory = Some(dir.path().to_owned());
+    crate::database::save_session(&session).unwrap();
+    let mut controller = crate::controller::Controller {
+        config,
+        state: Default::default(),
+    };
+    controller
+        .state
+        .environment_owners
+        .insert(session.id.clone(), session.id.clone());
+    controller
+        .state
+        .sessions
+        .insert(session.id.clone(), session.clone());
+    let selection = MoveSelection {
+        session_id: session.id,
+        profile_id: None,
+        target_template_id: Some("bare".into()),
+        resource_allocation: Some(mj_core::state::SessionResourceAllocation::Container {
+            cpus: 2,
+            memory_bytes: 1024 * 1024 * 1024,
+        }),
+        clear_resource_allocation: false,
+        additional_mounts: None,
+        consent: Default::default(),
+        skip_keep_paths: Vec::new(),
+        subagents: None,
+        oracle: None,
+        oracle_choice: None,
+    };
+    let catalog =
+        crate::profile_catalog::ProfileCatalog::with_probe(crate::profile_catalog::counting_probe(
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        ));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let error = runtime
+        .block_on(controller.prepare_move_session_controlled(
+            &catalog,
+            selection,
+            &crate::targets::ProcessExecutor,
+        ))
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains(mj_core::state::BARE_TARGET_FIXED_RESOURCES),
+        "{error:#}"
+    );
+}
+
 fn sample_target(name: &str) -> TargetLocator {
     TargetLocator::LocalBare {
         worker_root: PathBuf::from(format!("/tmp/mj-move-test-{name}")),
@@ -325,6 +403,7 @@ fn cross_target_move_route_preview_and_commit_point_ownership() {
         manifest: None,
         queued_prompts: Vec::new(),
         mailbox: None,
+        uncertain_steering: None,
     }));
     let sealed = failed.recovery_session.as_ref().unwrap();
     let mut reopened = sealed.clone();
@@ -908,6 +987,7 @@ fn retrying_partially_started_move_without_queue_preserves_original_choice() {
         manifest: None,
         queued_prompts: Vec::new(),
         mailbox: None,
+        uncertain_steering: None,
     }));
     let catalog =
         crate::profile_catalog::ProfileCatalog::new(tokio_util::sync::CancellationToken::new());
@@ -1272,6 +1352,7 @@ fn cross_target_move_yields_handoff_admission_during_source_stop_and_transfer() 
             manifest: None,
             queued_prompts: Vec::new(),
             mailbox: None,
+        uncertain_steering: None,
         }));
         crate::database::save_move_operation(&transferring).unwrap();
         let gate3 = std::sync::Arc::new(crate::upgrade::Gate::default());
@@ -1981,7 +2062,6 @@ mod staged_in_place_tests {
         if !isolated("repair_releases_settled_failed_hold_but_keeps_unsettled_started_hold") {
             return;
         }
-        use std::os::unix::fs::PermissionsExt;
         let _writer = crate::database::install_isolated_test_writer();
         for (settled, legacy_restart) in
             [(true, false), (false, false), (true, true), (false, true)]
@@ -2019,12 +2099,14 @@ mod staged_in_place_tests {
             crate::database::save_session(session).unwrap();
             let proxy = fixture.worker_root.join("hel");
             fs::remove_file(&proxy).unwrap();
-            fs::write(
-                &proxy,
-                format!("#!/bin/sh\nif [ \"$2\" = liveness ]; then if [ \"$3\" != --help ]; then printf 'alive\\n'; fi; exit 0; fi\n{}\n", latch_relay_proxy_command(&relay_root)),
-            )
-            .unwrap();
-            fs::set_permissions(&proxy, fs::Permissions::from_mode(0o755)).unwrap();
+            mj_core::test_hooks::install_script_only_fake(
+                proxy.parent().unwrap(),
+                proxy.file_name().unwrap().to_str().unwrap(),
+                &format!(
+                    "#!/bin/sh\nif [ \"$2\" = liveness ]; then if [ \"$3\" != --help ]; then printf 'alive\\n'; fi; exit 0; fi\n{}\n",
+                    latch_relay_proxy_command(&relay_root)
+                ),
+            );
             let admission = crate::controller::test_support::session_admission(LATCH_RELAY_SESSION);
             let owner =
                 crate::worker_lifecycle::WorkerPermit::acquire(LATCH_RELAY_SESSION, &admission)
@@ -2055,11 +2137,10 @@ mod staged_in_place_tests {
                             .unwrap();
                     }
                 }));
-            let hold =
-                mj_worker::relay::DurableRelay::open(&relay_root, LATCH_RELAY_SESSION, "1.0.0")
-                    .unwrap()
-                    .operational_state()
-                    .in_place_move_hold;
+            let hold = mj_worker::stand_in_relay::read_relay_snapshot(&relay_root)
+                .unwrap()
+                .operational_state()
+                .in_place_move_hold;
             assert_eq!(hold.is_none(), settled, "{hold:?}");
         }
     }
@@ -2073,7 +2154,6 @@ mod staged_in_place_tests {
         if !isolated("repair_settles_a_failed_after_commit_fenced_hold") {
             return;
         }
-        use std::os::unix::fs::PermissionsExt;
         let _writer = crate::database::install_isolated_test_writer();
         let mut fixture = in_place_fixture(HarnessKind::Claude, HarnessKind::Claude);
         let relay_root = seed_source_relay(&fixture.worker_root);
@@ -2102,15 +2182,14 @@ mod staged_in_place_tests {
         crate::database::save_session(session).unwrap();
         let proxy = fixture.worker_root.join("hel");
         fs::remove_file(&proxy).unwrap();
-        fs::write(
-            &proxy,
-            format!(
+        mj_core::test_hooks::install_script_only_fake(
+            proxy.parent().unwrap(),
+            proxy.file_name().unwrap().to_str().unwrap(),
+            &format!(
                 "#!/bin/sh\nif [ \"$2\" = liveness ]; then if [ \"$3\" != --help ]; then printf 'alive\\n'; fi; exit 0; fi\n{}\n",
                 latch_relay_proxy_command(&relay_root)
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&proxy, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let admission = crate::controller::test_support::session_admission(LATCH_RELAY_SESSION);
         let owner = crate::worker_lifecycle::WorkerPermit::acquire(LATCH_RELAY_SESSION, &admission)
             .unwrap();
@@ -2159,7 +2238,7 @@ mod staged_in_place_tests {
             .unwrap();
         assert_eq!(settled.phase, MovePhase::Failed);
         assert!(!settled.in_place_state.is_fenced());
-        let relay = mj_worker::relay::DurableRelay::open(&relay_root, LATCH_RELAY_SESSION, "1.0.0")
+        let relay = mj_worker::stand_in_relay::read_relay_snapshot(&relay_root)
             .unwrap()
             .operational_state();
         assert!(relay.in_place_move_hold.is_none());
@@ -2477,7 +2556,7 @@ mod staged_in_place_tests {
                 .is_none(),
             "no Move row was created by the cleanup"
         );
-        let relay = mj_worker::relay::DurableRelay::open(&relay_root, LATCH_RELAY_SESSION, "1.0.0")
+        let relay = mj_worker::stand_in_relay::read_relay_snapshot(&relay_root)
             .unwrap()
             .operational_state();
         assert!(
@@ -2527,18 +2606,16 @@ exit 0
     }
 
     fn install_latch_relay_proxy(worker_root: &std::path::Path, relay_root: &std::path::Path) {
-        use std::os::unix::fs::PermissionsExt;
         let proxy = worker_root.join("hel");
         fs::remove_file(&proxy).unwrap();
-        fs::write(
-            &proxy,
-            format!(
+        mj_core::test_hooks::install_script_only_fake(
+            proxy.parent().unwrap(),
+            proxy.file_name().unwrap().to_str().unwrap(),
+            &format!(
                 "#!/bin/sh\nif [ \"$2\" = liveness ]; then if [ \"$3\" != --help ]; then printf 'alive\\n'; fi; exit 0; fi\n{}\n",
                 latch_relay_proxy_command(relay_root)
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&proxy, fs::Permissions::from_mode(0o755)).unwrap();
+        );
     }
 
     fn committed_destination_repair_case(started_hold: bool) {
@@ -2637,7 +2714,7 @@ exit 0
         assert!(!settled.in_place_state.is_fenced());
         assert!(settled.in_place_state.handoff_complete());
         assert!(settled.is_resolved());
-        let relay = mj_worker::relay::DurableRelay::open(&relay_root, LATCH_RELAY_SESSION, "1.0.0")
+        let relay = mj_worker::stand_in_relay::read_relay_snapshot(&relay_root)
             .unwrap()
             .operational_state();
         assert!(relay.in_place_move_hold.is_none());
@@ -2821,12 +2898,11 @@ exit 0
                 assert!(format!("{error:#}").contains("handoff"), "{error:#}");
                 // The successor daemon decides: the hold and fence stay, and
                 // nothing was written to the session record.
-                let hold =
-                    mj_worker::relay::DurableRelay::open(&relay_root, LATCH_RELAY_SESSION, "1.0.0")
-                        .unwrap()
-                        .operational_state()
-                        .in_place_move_hold
-                        .unwrap();
+                let hold = mj_worker::stand_in_relay::read_relay_snapshot(&relay_root)
+                    .unwrap()
+                    .operational_state()
+                    .in_place_move_hold
+                    .unwrap();
                 assert_eq!(hold.operation_id, operation.operation_id);
                 assert!(operation.in_place_state.is_fenced());
                 assert_eq!(
@@ -2913,12 +2989,11 @@ exit 0
                         .last_profile,
                     IN_PLACE_SOURCE_PROFILE
                 );
-                let hold =
-                    mj_worker::relay::DurableRelay::open(&relay_root, LATCH_RELAY_SESSION, "1.0.0")
-                        .unwrap()
-                        .operational_state()
-                        .in_place_move_hold
-                        .unwrap();
+                let hold = mj_worker::stand_in_relay::read_relay_snapshot(&relay_root)
+                    .unwrap()
+                    .operational_state()
+                    .in_place_move_hold
+                    .unwrap();
                 assert!(hold.harness_restarted, "{hold:?}");
                 // The next daemon settles the Move from the hold.
                 fixture.controller.state = crate::database::load_state().unwrap();
@@ -3075,7 +3150,7 @@ exit 0
             assert!(operation.in_place_state.handoff_complete());
             assert!(!operation.in_place_state.is_fenced());
             assert!(operation.in_place_state.held_command_ids().is_empty());
-            let snapshot: mj_core::relay::RelaySnapshot = serde_json::from_slice(&fs::read(relay_root.join(mj_core::relay::RELAY_STATE_FILE)).unwrap()).unwrap();
+            let snapshot = mj_worker::stand_in_relay::read_relay_snapshot(&relay_root).unwrap();
             assert!(snapshot.in_place_move_hold.is_none());
             assert!(!snapshot.handled_commands.contains_key("cmd-must-not-continue"));
             assert_eq!(snapshot.dispatches["cmd-existing-user"].state, mj_core::relay::RelayDispatchState::InFlight);
@@ -3200,12 +3275,8 @@ exit 0
                             .unwrap();
                         assert_eq!(session.last_profile, IN_PLACE_SOURCE_PROFILE);
                         assert_eq!(session.state, SessionState::Running);
-                        let relay = mj_worker::relay::DurableRelay::open(
-                            &relay_root,
-                            LATCH_RELAY_SESSION,
-                            "1.0.0",
-                        )
-                        .unwrap();
+                        let relay =
+                            mj_worker::stand_in_relay::read_relay_snapshot(&relay_root).unwrap();
                         assert!(relay.operational_state().in_place_move_hold.is_none());
                     }
                     "success" | "live-native" | "subagent-same" | "subagent-cross" => {
@@ -3310,7 +3381,7 @@ exit 0
                     }
                     "failed" => {
                         let error = result.unwrap_err();
-                        fixture
+                        let outcome = fixture
                             .controller
                             .finish_move_result(&mut operation, Err(error), &executor)
                             .unwrap();
@@ -3322,6 +3393,10 @@ exit 0
                         assert_eq!(
                             session.last_error.as_deref(),
                             Some("replacement harness failed after commit")
+                        );
+                        assert_eq!(
+                            outcome.public_error, None,
+                            "the raw post-commit reload diagnostic is not published"
                         );
                         assert!(!operation.in_place_state.is_fenced());
                         assert_eq!(operation.phase, MovePhase::Failed);
@@ -3336,15 +3411,11 @@ exit 0
                             .insert(LATCH_RELAY_SESSION.into(), source_session);
                         operation.phase = MovePhase::Capturing;
                         operation.error = None;
-                        let store_id = mj_worker::relay::DurableRelay::open(
-                            &relay_root,
-                            LATCH_RELAY_SESSION,
-                            "1.0.0",
-                        )
-                        .unwrap()
-                        .operational_state()
-                        .store_id
-                        .unwrap();
+                        let store_id = mj_worker::stand_in_relay::read_relay_snapshot(&relay_root)
+                            .unwrap()
+                            .operational_state()
+                            .store_id
+                            .unwrap();
                         operation.in_place_state.fence_dispatch(store_id);
                         crate::database::save_move_operation(&operation).unwrap();
                         let channels = start_source_relay_manager(&relay_root);
@@ -3707,7 +3778,7 @@ exit 0
             "a retried release must not suspend the source"
         );
         assert!(
-            mj_worker::relay::DurableRelay::open(&relay_root, LATCH_RELAY_SESSION, "1.0.0")
+            mj_worker::stand_in_relay::read_relay_snapshot(&relay_root)
                 .unwrap()
                 .operational_state()
                 .in_place_move_hold
@@ -4061,6 +4132,7 @@ mod direct_peer_route {
             .map(|(_, id, region, profile)| Ec2InstanceRef {
                 instance_id: (*id).into(),
                 region: (*region).into(),
+                account: None,
                 aws_profile: profile.map(ToOwned::to_owned),
             })
     }

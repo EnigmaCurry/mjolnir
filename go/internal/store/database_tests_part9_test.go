@@ -29,7 +29,7 @@ func registerTestSubagent(path string, session *core.SessionRecord, relation *co
 		return err
 	}
 	defer tx.Rollback()
-	if err := insertSessionWithParent(tx, session, &relation.ParentSessionID); err != nil {
+	if err := insertSessionWithParent(tx, session, &relation.ParentSessionID, configuredSessionsRoot()); err != nil {
 		return err
 	}
 	if err := recordChildAccounting(tx, relation, nil); err != nil {
@@ -399,6 +399,7 @@ func TestQuotaRecoveryMigrationAdvancesTheBreakingFloorAndPreservesCache(t *test
 	restoreGithubV84Schema(t, raw)
 	restorePre101SubagentPreference(t, raw)
 	restoreReviewStateSchema(t, raw, 43)
+	restoreGithubV166Schema(t, raw)
 	restorePre153TranscriptLayout(t, raw)
 	dtExec(t, raw, `DROP TABLE quota_reset_cache;
         DELETE FROM schema_migrations WHERE version >= 44;

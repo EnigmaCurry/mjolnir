@@ -917,12 +917,9 @@ pub(super) async fn serve_session(
     {
         // A session the harness refuses the mode for stays usable rather than
         // failing the worker, which left a resumed session suspended on every
-        // retry (R8-2). Claude takes its default mode, new or reloaded, so a
-        // restored mode such as bypassPermissions never survives. Another
-        // harness keeps its own mode for a new session that refused the
-        // request; a reloaded one fails, since it opened in this mode before,
-        // and so does one whose bridge does not offer the mode at all (a Muse
-        // listing only allowAll would run without approvals).
+        // retry (R8-2). Select a known protective alternative when available.
+        // Otherwise a new session may keep its mode after a request refusal;
+        // a reloaded session or an unoffered policy mode fails visibly.
         let message = match take_safe_mode(
             connection,
             &session_id,
@@ -2164,16 +2161,28 @@ pub(super) async fn serve_session(
                 .await?;
             }
             CommandRequest::CancelUnpromptedTurn { request_id, target } => {
-                let outcome = spec.terminal_owner.as_ref().and_then(|owner| {
-                    let relay = owner.upgrade()?;
-                    let relay = relay.lock().expect("relay state lock poisoned");
-                    // Keep the relay's turn identity pinned until the ACP
-                    // notification is sent. The coordinator may settle this
-                    // turn while the request is waiting in the ACP inbox.
-                    relay.owns_unprompted_interrupt(&target).then(|| {
-                        cancel_prompt_turn(connection, &session_id, terminals, pending_elicitations)
-                    })
-                });
+                let outcome = if let Some(relay) = spec
+                    .terminal_owner
+                    .as_ref()
+                    .and_then(|owner| owner.upgrade())
+                {
+                    let connection = connection.clone();
+                    let sid = session_id.clone();
+                    let terminals = terminals.clone();
+                    let pending = pending_elicitations.clone();
+                    relay
+                        .read(move |relay| {
+                            // Keep the relay's turn identity pinned until the
+                            // non-blocking ACP cancel notification is queued,
+                            // without pausing the relay writer on another task.
+                            relay.owns_unprompted_interrupt(&target).then(|| {
+                                cancel_prompt_turn(&connection, &sid, &terminals, &pending)
+                            })
+                        })
+                        .await
+                } else {
+                    None
+                };
                 if let Some(outcome) = outcome {
                     pending_elicitations.end_withdrawal();
                     report_cancel(events, request_id, outcome).await?;
@@ -2287,7 +2296,7 @@ pub(super) async fn serve_session(
             CommandRequest::ReloadLaunchConfig {
                 launch_config,
                 subagent_mcp_socket,
-                claude_mcp_socket,
+                util_mcp_socket,
                 managed_subagent,
                 environment,
                 command,
@@ -2303,7 +2312,7 @@ pub(super) async fn serve_session(
                 return Ok(Some(SessionRestart::ReloadLaunchConfig {
                     launch_config,
                     subagent_mcp_socket,
-                    claude_mcp_socket,
+                    util_mcp_socket,
                     managed_subagent,
                     environment,
                     command,

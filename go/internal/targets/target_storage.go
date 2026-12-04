@@ -83,15 +83,7 @@ func (e *hostEntry) view(host string) core.TargetStorageView {
 }
 
 func (e *hostEntry) superseded(at uint64) bool {
-	return e.sampledAt != nil && *e.sampledAt >= saturatingAdd(at, noSpaceHoldSeconds)
-}
-
-// saturatingAdd is Rust's u64::saturating_add.
-func saturatingAdd(a, b uint64) uint64 {
-	if sum := a + b; sum >= a {
-		return sum
-	}
-	return ^uint64(0)
+	return e.sampledAt != nil && *e.sampledAt >= core.SaturatingAddUint64(at, noSpaceHoldSeconds)
 }
 
 type board struct {
@@ -145,7 +137,7 @@ var (
 func currentBoard() *board {
 	boardsMu.Lock()
 	defer boardsMu.Unlock()
-	key := core.DataDir()
+	key := core.CurrentDataLayout().Root()
 	b, ok := boards[key]
 	if !ok {
 		b = newBoard()
@@ -201,7 +193,7 @@ func RecordSamples(samples []core.HostStorageSample, sampledAt uint64) {
 			entry.filesystems = storageCloneFilesystems(sample.Filesystems)
 			at := sampledAt
 			entry.sampledAt = &at
-			hold := func(at uint64) bool { return sampledAt < saturatingAdd(at, noSpaceHoldSeconds) }
+			hold := func(at uint64) bool { return sampledAt < core.SaturatingAddUint64(at, noSpaceHoldSeconds) }
 			for mount, failure := range entry.noSpace {
 				if !hold(failure.at) {
 					delete(entry.noSpace, mount)
@@ -380,7 +372,8 @@ func StorageHost(locator *core.TargetsTargetLocator) string {
 // its storage in a VM image this board does not measure.
 func hostPath(locator *core.TargetsTargetLocator, path string) (string, bool) {
 	switch locator.Kind {
-	case core.TargetsTargetLocatorLocalBare, core.TargetsTargetLocatorAwsEc2, core.TargetsTargetLocatorSshBare:
+	case core.TargetsTargetLocatorLocalBare, core.TargetsTargetLocatorAwsEc2, core.TargetsTargetLocatorSshBare,
+		core.TargetsTargetLocatorSshHostBare:
 		return path, true
 	case core.TargetsTargetLocatorLocalPodman:
 		return core.LocalHomePath(core.ContainerStoragePodman.Path()), true

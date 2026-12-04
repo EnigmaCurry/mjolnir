@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -91,6 +90,28 @@ func ExportFromSpecReader(reader io.Reader) (checkpoint.TargetCheckpoint, error)
 	return exportCheckpoint(&spec)
 }
 
+// ResolveSuspendBlockersFromSpecFile is the hidden target CLI entry point
+// `mj worker resolve-suspend-blockers --spec PATH|-`.
+func ResolveSuspendBlockersFromSpecFile(path string) (core.WorkerResolveBlockersResult, error) {
+	var spec core.WorkerResolveBlockersSpec
+	if path == checkpoint.ExportSpecStdin {
+		read, err := checkpoint.ReadJSONFrom[core.WorkerResolveBlockersSpec](os.Stdin, "resolve suspend blockers spec")
+		if err != nil {
+			return core.WorkerResolveBlockersResult{}, err
+		}
+		spec = read
+	} else {
+		body, err := os.ReadFile(path)
+		if err != nil {
+			return core.WorkerResolveBlockersResult{}, err
+		}
+		if err := json.Unmarshal(body, &spec); err != nil {
+			return core.WorkerResolveBlockersResult{}, err
+		}
+	}
+	return checkpoint.ResolveWorkerSuspendBlockers(checkpoint.SystemGit{}, &spec)
+}
+
 // SuspendPreflightFromSpecFile is the hidden target CLI entry point:
 // `mj worker suspend-preflight --spec PATH|-`.
 func SuspendPreflightFromSpecFile(path string) (core.WorkerSuspendPreflightResult, error) {
@@ -156,7 +177,7 @@ func RunSuspendPreflight(spec *core.WorkerSuspendPreflightSpec, git checkpoint.G
 				return core.WorkerSuspendPreflightResult{}, err
 			}
 			result.KeepDirEntries = append(result.KeepDirEntries, entries...)
-			result.KeepDirBytes = checkpointSaturatingAdd(result.KeepDirBytes, size)
+			result.KeepDirBytes = core.SaturatingAddUint64(result.KeepDirBytes, size)
 		}
 
 		if spec.DryRun && gitDeltaUnavailable == nil {
@@ -170,7 +191,7 @@ func RunSuspendPreflight(spec *core.WorkerSuspendPreflightSpec, git checkpoint.G
 				reason := "Git size estimate unavailable: " + acpErrorChain(err)[0]
 				gitDeltaUnavailable = &reason
 			} else if gitDeltaTotal != nil && estimate.TotalBytes != nil {
-				total := checkpointSaturatingAdd(*gitDeltaTotal, *estimate.TotalBytes)
+				total := core.SaturatingAddUint64(*gitDeltaTotal, *estimate.TotalBytes)
 				gitDeltaTotal = &total
 			} else {
 				gitDeltaTotal = nil
@@ -193,10 +214,14 @@ func RunSuspendPreflight(spec *core.WorkerSuspendPreflightSpec, git checkpoint.G
 		for _, blocker := range inventory.Blockers {
 			paths := make([]string, 0, len(blocker.Paths))
 			for _, path := range blocker.Paths {
-				paths = append(paths, path.Value)
+				if !filepath.IsAbs(path.Value) && path.Checkout.CheckoutPath != "" {
+					paths = append(paths, core.Join(path.Checkout.CheckoutPath, path.Value))
+				} else {
+					paths = append(paths, path.Value)
+				}
 			}
 			result.Blockers = append(result.Blockers, core.SuspendBlocker{
-				Kind:   checkpoint.SnapshotRefusedDebug(blocker.Kind),
+				Kind:   checkpoint.SnapshotRefusedKindCode(blocker.Kind),
 				Paths:  paths,
 				Remedy: blocker.Remedy,
 			})
@@ -213,14 +238,6 @@ func RunSuspendPreflight(spec *core.WorkerSuspendPreflightSpec, git checkpoint.G
 		}
 	}
 	return result, nil
-}
-
-// checkpointSaturatingAdd is u64::saturating_add.
-func checkpointSaturatingAdd(a, b uint64) uint64 {
-	if a > math.MaxUint64-b {
-		return math.MaxUint64
-	}
-	return a + b
 }
 
 func CaptureFromSpecReader(reader io.Reader) (checkpoint.CapturedCheckpoint, error) {

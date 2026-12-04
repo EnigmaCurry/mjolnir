@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -245,20 +246,39 @@ func TestDshLaunchUsesNativeAgentsMdWithoutDuplicateSystemPrompt(t *testing.T) {
 	makeFixtureDir(t, staged)
 	instructions := "Keep durable results in the repository.\n\nQuote \"this\", `not this`, $HOME and 'that'."
 	writeFixture(t, filepath.Join(staged, "AGENTS.md"), []byte(instructions+"\n"))
-	launch := func(dataDir *string) core.ProcessOutput {
-		command, arguments := BridgeLaunch(core.HarnessKindDsh, core.ExecutionPolicyConfiguredApprovals)
-		environment := []string{
+	launch := func(dataDir *string) (core.ProcessOutput, error) {
+		environment := map[string]string{}
+		if dataDir != nil {
+			environment["DSH_ACP_DATA_DIR"] = *dataDir
+		}
+		launchEnvironment, err := core.DshLaunchEnvironment(environment)
+		if err != nil {
+			return core.ProcessOutput{}, err
+		}
+		processEnvironment := []string{
 			"HOME=" + root,
 			"PATH=" + bin + ":/usr/bin:/bin",
 			"DSH_ACP_SYSTEM_PROMPT=from the login shell",
 		}
-		if dataDir != nil {
-			environment = append(environment, core.HarnessKindDsh.HomeEnv()+"="+*dataDir)
+		// Rust's BTreeMap envs, in key order; a later value replaces an
+		// earlier one.
+		for _, values := range []map[string]string{environment, launchEnvironment} {
+			for _, key := range slices.Sorted(maps.Keys(values)) {
+				processEnvironment = append(processEnvironment, key+"="+values[key])
+			}
 		}
-		return runBridge(t, command, arguments, environment...)
+		return runBridge(t, filepath.Join(bin, "dsh-acp"), nil, processEnvironment...), nil
+	}
+	mustLaunch := func(dataDir *string) core.ProcessOutput {
+		t.Helper()
+		output, err := launch(dataDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return output
 	}
 
-	output := launch(&staged)
+	output := mustLaunch(&staged)
 	if !output.Status.Success() || string(output.Stdout) != "||"+staged+"|"+staged+"/dsh-home" {
 		t.Fatalf("%v %q %q", output.Status, output.Stdout, output.Stderr)
 	}
@@ -305,7 +325,7 @@ func TestDshLaunchUsesNativeAgentsMdWithoutDuplicateSystemPrompt(t *testing.T) {
 	if err := profile.EnsureStagedInstructionsDeliverable("dsh", staged); err != nil {
 		t.Fatal(err)
 	}
-	output = launch(&staged)
+	output = mustLaunch(&staged)
 	if !output.Status.Success() || string(output.Stdout) != "||"+staged+"|"+staged+"/dsh-home" {
 		t.Fatalf("%v %q", output.Status, output.Stdout)
 	}
@@ -372,60 +392,13 @@ func TestDshLaunchUsesNativeAgentsMdWithoutDuplicateSystemPrompt(t *testing.T) {
 	if err := os.Remove(filepath.Join(staged, "AGENTS.md")); err != nil {
 		t.Fatal(err)
 	}
-	output = launch(&staged)
+	output = mustLaunch(&staged)
 	if !output.Status.Success() || string(output.Stdout) != "||"+staged+"|"+staged+"/dsh-home" {
 		t.Fatalf("%v %q", output.Status, output.Stdout)
 	}
 
-	output = launch(nil)
-	if output.Status.Success() || len(output.Stdout) != 0 || !strings.Contains(lossyText(output.Stderr), "DSH_ACP_DATA_DIR") {
-		t.Fatalf("%v %q %q", output.Status, output.Stdout, output.Stderr)
-	}
-}
-
-// Hard-won: c330ea5f2: a pre-0.4 dsh-acp on PATH silently received no staged instructions.
-func TestDshLaunchDoesNotSelectAPreNativeLoader(t *testing.T) {
-	root := t.TempDir()
-	legacyBin := filepath.Join(root, "legacy-bin")
-	toolsBin := filepath.Join(root, "tools-bin")
-	makeFixtureDir(t, legacyBin)
-	makeFixtureDir(t, toolsBin)
-	core.InstallFakeCommand(legacyBin, "dsh-acp",
-		"#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'dsh-acp 0.3.0'; else echo legacy; fi\n")
-	for _, tool := range []string{"node", "npm"} {
-		core.InstallFakeCommand(toolsBin, tool, "#!/bin/sh\nexit 0\n")
-	}
-	core.InstallFakeCommand(toolsBin, "npx", "#!/bin/sh\nprintf 'npx|%s' \"$*\"\n")
-
-	launch := func(path string) core.ProcessOutput {
-		staged := filepath.Join(root, "staged")
-		makeFixtureDir(t, staged)
-		command, arguments := BridgeLaunch(core.HarnessKindDsh, core.ExecutionPolicyConfiguredApprovals)
-		if command != "sh" {
-			t.Fatal(command)
-		}
-		return runBridge(t, "/bin/sh", arguments, "HOME="+root, "PATH="+path, core.HarnessKindDsh.HomeEnv()+"="+staged)
-	}
-
-	fallbackPath := legacyBin + string(os.PathListSeparator) + toolsBin
-	output := launch(fallbackPath)
-	if !output.Status.Success() || string(output.Stdout) != fmt.Sprintf("npx|-y %s@%s", core.DshACPPackage, core.DshACPVersion) {
-		t.Fatalf("%v %q %q", output.Status, output.Stdout, output.Stderr)
-	}
-
-	output = launch(legacyBin)
-	stderr := lossyText(output.Stderr)
-	if output.Status.Success() ||
-		!strings.Contains(stderr, fmt.Sprintf("requires dsh-acp %s or newer", core.DshACPVersion)) ||
-		!strings.Contains(stderr, "install or upgrade dsh-acp, Node.js, npm, and npx in the target environment") {
-		t.Fatalf("%v %s", output.Status, stderr)
-	}
-
-	core.InstallFakeCommand(toolsBin, "node", "#!/bin/sh\nif [ \"$1\" = -e ]; then exit 1; fi\nexit 0\n")
-	output = launch(fallbackPath)
-	stderr = lossyText(output.Stderr)
-	if output.Status.Success() || !strings.Contains(stderr, "Node.js 24.9.0+") || !strings.Contains(stderr, "npm, and npx") {
-		t.Fatalf("%v %q %q", output.Status, output.Stdout, output.Stderr)
+	if _, err := launch(nil); err == nil || !strings.Contains(err.Error(), "DSH_ACP_DATA_DIR") {
+		t.Fatal(err)
 	}
 }
 
@@ -522,6 +495,7 @@ func TestSSHContainerInstallCarriesWorkerFilesOnTheInstallScriptStdin(t *testing
 	want := []archived{
 		{"launch.json", 0o600, readFixture(t, fixture.LaunchConfig)},
 		{"ownership.json", 0o600, readFixture(t, fixture.Ownership)},
+		{"peer.json", 0o600, readFixture(t, filepath.Join(filepath.Dir(fixture.Ownership), "peer.json"))},
 	}
 	if !slices.Equal(files, want) {
 		t.Fatalf("%+v", files)
@@ -534,7 +508,7 @@ func TestSSHContainerInstallCarriesWorkerFilesOnTheInstallScriptStdin(t *testing
 	if err := os.Mkdir(shim, 0o777); err != nil {
 		t.Fatal(err)
 	}
-	writeFixture(t, filepath.Join(shim, "podman"), []byte("#!/bin/sh\nif [ \"$1\" = cp ]; then case \"$2\" in */launch.json|*/ownership.json)\n"+
+	writeFixture(t, filepath.Join(shim, "podman"), []byte("#!/bin/sh\nif [ \"$1\" = cp ]; then case \"$2\" in */launch.json|*/ownership.json|*/peer.json)\n"+
 		"cp -- \"$2\" \"$HOME/seen-${2##*/}\"; ls -l \"$2\" | cut -c1-10 > \"$HOME/mode-${2##*/}\";; esac; fi\n"))
 	if err := os.Chmod(filepath.Join(shim, "podman"), 0o755); err != nil {
 		t.Fatal(err)
@@ -554,6 +528,7 @@ func TestSSHContainerInstallCarriesWorkerFilesOnTheInstallScriptStdin(t *testing
 	for _, file := range []struct{ name, original string }{
 		{"launch.json", fixture.LaunchConfig},
 		{"ownership.json", fixture.Ownership},
+		{"peer.json", filepath.Join(filepath.Dir(fixture.Ownership), "peer.json")},
 	} {
 		if got := readFixture(t, filepath.Join(home, "seen-"+file.name)); got != readFixture(t, file.original) {
 			t.Fatalf("%s = %q", file.name, got)
@@ -566,4 +541,58 @@ func TestSSHContainerInstallCarriesWorkerFilesOnTheInstallScriptStdin(t *testing
 	if _, err := os.Stat(filepath.Join(home, core.RemoteUploadStaging, session)); err == nil {
 		t.Fatal("the upload staging survived the install")
 	}
+}
+
+func TestHostBareRestageUnlinksPersonalHomeBeforeInstall(t *testing.T) {
+	localSSH := &workerTestExecutor{}
+	localSSH.execute = func(command *core.CommandSpec) (core.CommandOutput, error) {
+		if command.Program != "ssh" {
+			t.Fatalf("program %q", command.Program)
+		}
+		local := core.NewCommandSpec("sh", []string{"-c", command.Args[len(command.Args)-1]})
+		return core.ProcessExecutor{}.Execute(&local)
+	}
+	temp := t.TempDir()
+	personal := filepath.Join(temp, "personal")
+	if err := os.Mkdir(personal, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(personal, "auth.json"), []byte("personal"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	const id = "0123456789abcdef0123456789abcdef"
+	root := filepath.Join(temp, "data")
+	home := filepath.Join(root, "workers", id, "profile")
+	if err := os.MkdirAll(filepath.Dir(home), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(personal, home); err != nil {
+		t.Fatal(err)
+	}
+	locator := core.TargetsTargetLocator{
+		Kind:     core.TargetsTargetLocatorSshHostBare,
+		SSH:      &core.SshTarget{Destination: "test", SSHArgs: []string{}},
+		DataRoot: root,
+	}
+	if err := ClearProfileConfiguration(localSSH, &locator, id, home, core.HarnessKindCodex); err == nil {
+		t.Fatal("a profile home that is a link was cleared")
+	}
+	expectPersonal := func() {
+		t.Helper()
+		contents, err := os.ReadFile(filepath.Join(personal, "auth.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(contents) != "personal" {
+			t.Fatalf("personal login %q", contents)
+		}
+	}
+	expectPersonal()
+	if err := UnlinkHostBareProfileHome(localSSH, &locator, id, home); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(home); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the link remains: %v", err)
+	}
+	expectPersonal()
 }

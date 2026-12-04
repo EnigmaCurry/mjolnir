@@ -1,149 +1,95 @@
 use super::*;
 use mj_core::native_agent::NativeAgentEvent;
 
-impl DurableRelay {
-    /// Older snapshots predate the evidence that permits replacing an empty
-    /// native session. Recover that evidence once, without replaying historical
-    /// commands over the live snapshot or changing any journal frontiers.
-    pub(super) fn recover_native_history_evidence(&mut self) -> bool {
-        if self.snapshot.native_use_evidence.is_some() {
-            return false;
-        }
-        if self.snapshot.native_session_used {
-            self.snapshot.record_native_use(NativeSessionUse::Used);
-            return true;
-        }
-        // Shipped snapshots already proved this identity was opened after the
-        // retained floor and never used. Startup text is not contrary evidence.
-        if self
-            .snapshot
-            .native_session_opened_ordinal
-            .is_some_and(|opened| opened > self.snapshot.recovery_floor_ordinal)
-        {
-            let usage = if self
-                .snapshot
-                .dispatches
-                .values()
-                .any(RelayDispatchRecord::prompt_may_have_reached_agent)
-            {
-                self.snapshot.native_session_used = true;
-                NativeSessionUse::Unknown
-            } else {
-                NativeSessionUse::Unused
-            };
-            self.snapshot.record_native_use(usage);
-            return true;
-        }
-        let evidence = match self.read_native_history_evidence() {
-            Ok(evidence) => evidence,
-            Err(error) => {
-                // Old sealed history may be damaged even while the current
-                // native conversation is usable. Keep resume possible, but do
-                // not authorize an empty replacement from unproven evidence.
-                tracing::warn!(
-                    session_id = self.snapshot.session_id,
-                    "could not recover native session history evidence: {error:#}"
-                );
-                self.snapshot.native_session_used = true;
-                self.snapshot.record_native_use(NativeSessionUse::Unknown);
-                return true;
-            }
-        };
-        self.snapshot.native_session_opened_ordinal = evidence.opened.and_then(|(id, ordinal)| {
-            (Some(id.as_str()) == self.snapshot.native_session_id.as_deref()).then_some(ordinal)
-        });
-        self.snapshot.native_session_used = evidence.used
-            || self
-                .snapshot
-                .native_session_opened_ordinal
-                .is_none_or(|opened| opened <= self.snapshot.recovery_floor_ordinal);
-        self.snapshot
-            .record_native_use(if self.snapshot.native_session_used {
-                NativeSessionUse::Unknown
-            } else {
-                NativeSessionUse::Unused
-            });
-        if evidence.used {
-            self.snapshot.record_native_use(NativeSessionUse::Used);
-        }
-        true
-    }
+pub(super) fn missing_legacy_elicitations(snapshot: &RelaySnapshot) -> BTreeSet<String> {
+    snapshot
+        .assessment_questions
+        .iter()
+        .filter(|id| !snapshot.pending_elicitations.contains_key(*id))
+        .cloned()
+        .collect()
+}
 
-    fn read_native_history_evidence(&self) -> Result<NativeHistoryEvidence> {
-        let mut evidence = NativeHistoryEvidence::default();
-        self.visit_legacy_evidence(|event| evidence.observe(event, &self.snapshot.dispatches))?;
-        Ok(evidence)
-    }
-
-    pub(super) fn recover_pending_elicitations(&mut self) -> bool {
-        let missing: BTreeSet<_> = self
-            .snapshot
-            .assessment_questions
-            .iter()
-            .filter(|id| !self.snapshot.pending_elicitations.contains_key(*id))
-            .cloned()
-            .collect();
-        if missing.is_empty() {
-            return false;
+pub(super) fn apply_recovered_pending_elicitations(
+    snapshot: &mut RelaySnapshot,
+    missing: BTreeSet<String>,
+    mut recovered: BTreeMap<String, mj_core::elicitation::ElicitationRequest>,
+) {
+    for id in missing {
+        let body = recovered.remove(&id);
+        if body.is_none() {
+            tracing::warn!(session_id = %snapshot.session_id, question_id = %id,
+                "legacy pending question body is unavailable; the worker remains usable");
         }
-        let mut recovered = BTreeMap::new();
-        for event in &self.hot_events {
-            if let RelayObservation::ElicitationRequested { request } = &event.observation
-                && missing.contains(&request.id)
-            {
-                recovered.insert(request.id.clone(), request.clone());
-            }
-        }
-        if recovered.len() != missing.len()
-            && let Err(error) = self.visit_legacy_evidence(|event| {
-                if let RelayObservation::ElicitationRequested { request } = event.observation
-                    && missing.contains(&request.id)
-                {
-                    recovered.insert(request.id.clone(), request);
-                }
-            })
-        {
-            tracing::warn!(session_id = %self.snapshot.session_id,
-                "could not read legacy pending question history; preserving unavailable IDs: {error:#}");
-        }
-        for id in missing {
-            let body = recovered.remove(&id);
-            if body.is_none() {
-                tracing::warn!(session_id = %self.snapshot.session_id, question_id = %id,
-                    "legacy pending question body is unavailable; the worker remains usable");
-            }
-            self.snapshot.pending_elicitations.insert(id, body);
-        }
-        true
-    }
-
-    fn visit_legacy_evidence(&self, mut visit: impl FnMut(RelayEvent)) -> Result<()> {
-        let mut ordinal = self
-            .snapshot
-            .acknowledged_through
-            .min(self.snapshot.recovery_floor_ordinal);
-        let mut digest = if ordinal == self.snapshot.acknowledged_through {
-            self.snapshot.acknowledged_digest.clone()
-        } else {
-            self.snapshot.recovery_floor_digest.clone()
-        };
-        let plan = self.legacy_native_replay_plan(ordinal, &digest);
-        // Reuse bounded, digest-validated replay, including sealed segments.
-        // This runs during worker startup, before it serves any requests.
-        while ordinal < self.snapshot.latest_ordinal {
-            let page = plan.read_events_after(ordinal, &digest, RELAY_REPLAY_BYTE_BUDGET)?;
-            for event in page.events {
-                visit(event);
-            }
-            ordinal = page.through_ordinal;
-            digest = page.through_digest;
-        }
-        Ok(())
+        snapshot.pending_elicitations.insert(id, body);
     }
 }
 
+pub(super) fn apply_recovered_native_history_evidence(
+    snapshot: &mut RelaySnapshot,
+    read: Result<NativeHistoryEvidence>,
+) -> bool {
+    if snapshot.native_use_evidence.is_some() {
+        return false;
+    }
+    if snapshot.native_session_used {
+        snapshot.record_native_use(NativeSessionUse::Used);
+        return true;
+    }
+    // Shipped snapshots already proved this identity was opened after the
+    // retained floor and never used. Startup text is not contrary evidence.
+    if snapshot
+        .native_session_opened_ordinal
+        .is_some_and(|opened| opened > snapshot.recovery_floor_ordinal)
+    {
+        let usage = if snapshot
+            .dispatches
+            .values()
+            .any(RelayDispatchRecord::prompt_may_have_reached_agent)
+        {
+            snapshot.native_session_used = true;
+            NativeSessionUse::Unknown
+        } else {
+            NativeSessionUse::Unused
+        };
+        snapshot.record_native_use(usage);
+        return true;
+    }
+    let evidence = match read {
+        Ok(evidence) => evidence,
+        Err(error) => {
+            // Old sealed history may be damaged even while the current
+            // native conversation is usable. Keep resume possible, but do
+            // not authorize an empty replacement from unproven evidence.
+            tracing::warn!(
+                session_id = snapshot.session_id,
+                "could not recover native session history evidence: {error:#}"
+            );
+            snapshot.native_session_used = true;
+            snapshot.record_native_use(NativeSessionUse::Unknown);
+            return true;
+        }
+    };
+    snapshot.native_session_opened_ordinal = evidence.opened.and_then(|(id, ordinal)| {
+        (Some(id.as_str()) == snapshot.native_session_id.as_deref()).then_some(ordinal)
+    });
+    snapshot.native_session_used = evidence.used
+        || snapshot
+            .native_session_opened_ordinal
+            .is_none_or(|opened| opened <= snapshot.recovery_floor_ordinal);
+    snapshot.record_native_use(if snapshot.native_session_used {
+        NativeSessionUse::Unknown
+    } else {
+        NativeSessionUse::Unused
+    });
+    if evidence.used {
+        snapshot.record_native_use(NativeSessionUse::Used);
+    }
+    true
+}
+
 #[derive(Default)]
-struct NativeHistoryEvidence {
+pub(super) struct NativeHistoryEvidence {
     opened: Option<(String, u64)>,
     used: bool,
     // Keep identities and kinds only; queued prompt bodies can be large.
@@ -151,7 +97,11 @@ struct NativeHistoryEvidence {
 }
 
 impl NativeHistoryEvidence {
-    fn observe(&mut self, event: RelayEvent, dispatches: &BTreeMap<String, RelayDispatchRecord>) {
+    pub(super) fn observe(
+        &mut self,
+        event: RelayEvent,
+        dispatches: &BTreeMap<String, RelayDispatchRecord>,
+    ) {
         match event.observation {
             RelayObservation::SessionOpened {
                 native_session_id,
@@ -306,7 +256,8 @@ mod tests {
         let frontier = relay.latest_ordinal();
         let digest = relay.latest_digest().to_owned();
         acknowledge_relay(&mut relay, "old-acked-question", frontier);
-        drop(relay);
+        relay.flush_for_clean_shutdown().unwrap();
+        crate::relay::test_support::export_legacy_root(relay);
         let path = temp.path().join(RELAY_STATE_FILE);
         let mut saved: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -369,7 +320,7 @@ mod tests {
         relay.persist_snapshot().unwrap();
         let frontier = relay.latest_ordinal();
         let digest = relay.latest_digest().to_owned();
-        drop(relay);
+        crate::relay::test_support::export_legacy_root(relay);
         let path = temp.path().join(RELAY_STATE_FILE);
         let mut saved: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -389,16 +340,6 @@ mod tests {
                 payload: RelayResponsePayload::Acknowledged { .. }
             }
         ));
-        assert_eq!(
-            fs::metadata(
-                temp.path()
-                    .join(RELAY_JOURNAL_DIR)
-                    .join(RELAY_ACTIVE_SEGMENT)
-            )
-            .unwrap()
-            .len(),
-            0
-        );
         drop(relay);
         let mut relay = DurableRelay::open(temp.path(), SESSION, "new").unwrap();
         let response = relay.handle(relay_request(
@@ -442,8 +383,9 @@ mod tests {
                 ContentBlock::from("startup greeting"),
             )))
             .unwrap();
+        relay.flush_pending_text_chunk().unwrap();
         relay.persist_snapshot().unwrap();
-        drop(relay);
+        crate::relay::test_support::export_legacy_root(relay);
         let path = temp.path().join(RELAY_STATE_FILE);
         let mut saved: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -482,8 +424,23 @@ mod tests {
         let frontier = (relay.latest_ordinal(), relay.latest_digest().to_owned());
         let commands = relay.snapshot.dispatches.clone();
         relay.persist_snapshot().unwrap();
-        drop(relay);
+        crate::relay::test_support::export_legacy_root(relay);
         remove_history_evidence(temp.path());
+        {
+            use std::io::Write;
+            let journal = temp.path().join(RELAY_JOURNAL_DIR);
+            let active = journal.join(RELAY_ACTIVE_SEGMENT);
+            let bytes = fs::read(&active).unwrap();
+            let split = bytes.iter().position(|&b| b == b'\n').unwrap() + 1;
+            let file = fs::File::create(
+                journal.join("segment-00000000000000000001-00000000000000000001.jsonl.gz"),
+            )
+            .unwrap();
+            let mut gzip = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            gzip.write_all(&bytes[..split]).unwrap();
+            gzip.finish().unwrap();
+            fs::write(active, &bytes[split..]).unwrap();
+        }
 
         for _ in 0..2 {
             let relay = DurableRelay::open(temp.path(), SESSION, "upgraded").unwrap();
@@ -518,7 +475,7 @@ mod tests {
             relay.native_session_history(),
             NativeSessionHistory::MayHaveHistory
         );
-        drop(relay);
+        crate::relay::test_support::export_legacy_root(relay);
 
         // Legacy claims had no durable use marker. Keep the opening and
         // in-flight dispatch so upgrade must recover that evidence before
@@ -572,8 +529,8 @@ mod tests {
                     })
                     .unwrap();
             }
-            relay.persist_snapshot().unwrap();
-            drop(relay);
+            relay.flush_for_clean_shutdown().unwrap();
+            crate::relay::test_support::export_legacy_root(relay);
             remove_history_evidence(temp.path());
             let relay = DurableRelay::open(temp.path(), SESSION, "upgraded").unwrap();
             assert!(relay.native_session_may_have_history());
@@ -591,7 +548,7 @@ mod tests {
                 submit_floor(&mut relay, "archived", cursor);
             }
             relay.persist_snapshot().unwrap();
-            drop(relay);
+            crate::relay::test_support::export_legacy_root(relay);
             remove_history_evidence(temp.path());
             let relay = DurableRelay::open(temp.path(), SESSION, "upgraded").unwrap();
             assert!(relay.native_session_may_have_history());
@@ -613,10 +570,26 @@ mod tests {
                 .unwrap();
         }
         relay.persist_snapshot().unwrap();
-        let oldest = relay.journal_spans.first().unwrap().path.clone();
-        assert_eq!(oldest.extension().unwrap(), "gz");
-        drop(relay);
+        crate::relay::test_support::export_legacy_root(relay);
+        let active = temp
+            .path()
+            .join(RELAY_JOURNAL_DIR)
+            .join(RELAY_ACTIVE_SEGMENT);
+        let bytes = fs::read(&active).unwrap();
+        let split = bytes.iter().position(|&b| b == b'\n').unwrap() + 1;
+        let first: RelayEvent = serde_json::from_slice(&bytes[..split]).unwrap();
+        fs::write(&active, &bytes[split..]).unwrap();
+        let oldest = temp
+            .path()
+            .join(RELAY_JOURNAL_DIR)
+            .join("segment-00000000000000000001-00000000000000000001.jsonl.gz");
         remove_history_evidence(temp.path());
+        let state_path = temp.path().join(RELAY_STATE_FILE);
+        let mut state: serde_json::Value =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        state["acknowledged_through"] = serde_json::json!(first.ordinal);
+        state["acknowledged_digest"] = serde_json::json!(first.digest);
+        fs::write(state_path, serde_json::to_vec(&state).unwrap()).unwrap();
         fs::write(oldest, b"invalid compressed journal").unwrap();
         for _ in 0..2 {
             let relay = DurableRelay::open(temp.path(), SESSION, "upgraded").unwrap();
@@ -636,7 +609,7 @@ mod tests {
         submit_floor(&mut relay, "archived", cursor);
         open_session(&mut relay, false);
         relay.persist_snapshot().unwrap();
-        drop(relay);
+        crate::relay::test_support::export_legacy_root(relay);
         remove_history_evidence(temp.path());
         let relay = DurableRelay::open(temp.path(), SESSION, "upgraded").unwrap();
         assert!(!relay.native_session_may_have_history());

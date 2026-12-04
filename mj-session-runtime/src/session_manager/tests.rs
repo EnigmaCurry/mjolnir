@@ -84,6 +84,7 @@ async fn session_adoption_deadline_also_bounds_an_unanswered_manager_request() {
         harness_failure: Default::default(),
         guardian_stage1: Default::default(),
         guardian_stats: Default::default(),
+        sync_repositories: Default::default(),
         model_policies: watch::channel(BTreeMap::new()).0,
         commands,
         launches: mpsc::unbounded_channel().0,
@@ -2393,7 +2394,7 @@ async fn unfenced_hold_waits_for_a_busy_gate_then_releases_and_reopens_admission
             .unwrap_or(false)
     };
     let hold = || {
-        mj_worker::relay::DurableRelay::open(&relay_root, LEASED_RELAY_SESSION, "1.0.0")
+        mj_worker::stand_in_relay::read_relay_snapshot(&relay_root)
             .unwrap()
             .operational_state()
             .in_place_move_hold
@@ -3290,9 +3291,7 @@ fn relay_recording_peer(
 #[cfg(unix)]
 #[tokio::test]
 async fn wire_budget_queue_refusal_keeps_the_worker_connection() {
-    use mj_core::relay::{
-        RELAY_STATE_BYTE_BUDGET, RelayErrorCode, RelayObservation, RelaySnapshot,
-    };
+    use mj_core::relay::{RELAY_STATE_BYTE_BUDGET, RelayErrorCode, RelayObservation};
 
     const CHILD: &str = "MJ_TEST_WIRE_BUDGET_QUEUE_CHILD";
     if std::env::var_os(CHILD).is_none() {
@@ -3352,9 +3351,7 @@ async fn wire_budget_queue_refusal_keeps_the_worker_connection() {
                 value: "z".repeat(32 * 1024),
             })
             .unwrap();
-        let path = root.path().join(mj_core::relay::RELAY_STATE_FILE);
-        let mut snapshot: RelaySnapshot =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let mut snapshot = mj_worker::stand_in_relay::read_relay_snapshot(root.path()).unwrap();
         let key = "wire-budget-fixture".to_owned();
         snapshot.config.insert(key.clone(), String::new());
         let used = serde_json::to_vec(&snapshot.operational_state())
@@ -6104,7 +6101,7 @@ async fn worker_loss_warns_once_until_reachable_and_warns_on_the_next_loss() {
         })
         .unwrap();
     let warnings = || {
-        log.at(tracing::Level::WARN)
+        log.at_or_above(tracing::Level::INFO)
             .into_iter()
             .filter(|event| event.contains("session worker is "))
             .collect::<Vec<_>>()
@@ -6499,4 +6496,183 @@ async fn tick_reads_pipeline_without_lifecycle_guardian_consumption_and_retry_ac
     );
     drop(connection);
     peer.await.unwrap();
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn final_live_sync_old_worker_fails_waiter() {
+    use mj_core::test_hooks::latch_relay::*;
+
+    const CHILD: &str = "MJ_TEST_FINAL_SYNC_OLD_WORKER";
+    if std::env::var_os(CHILD).is_none() {
+        run_in_isolated_child(CHILD, "final_live_sync_old_worker_fails_waiter");
+        return;
+    }
+    let _writer = crate::database::install_isolated_test_writer();
+    let record = crate::database::test_fixtures::checkpoint_test_session(LATCH_RELAY_SESSION);
+    crate::database::save_session(&record).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let script = format!("\"$0\" --exact {CHILD_TEST} --nocapture | grep --line-buffered '^{{'");
+    let mut spec = CommandSpec::new(
+        "sh",
+        [
+            "-c".to_owned(),
+            script,
+            std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        ],
+    );
+    spec.env.insert(
+        LATCH_RELAY_ROOT.into(),
+        root.path().to_string_lossy().into_owned(),
+    );
+    spec.env.insert(
+        LATCH_RELAY_MAX_PROTOCOL.into(),
+        (mj_core::relay::RELAY_LIVE_SYNC_PROTOCOL - 1).to_string(),
+    );
+    let target = RelaySessionTarget {
+        session_id: LATCH_RELAY_SESSION.into(),
+        spec,
+        worker_recovery: None,
+        project_memory: None,
+    };
+    let (commands, receiver) = mpsc::channel(4);
+    let (_releases, releases) = mpsc::unbounded_channel();
+    let (retirement, retired) = watch::channel(false);
+    let (view, mut views) = watch::channel(ManagedSessionView::default());
+    let (updates, _updates_rx) = coalesced_update_channel();
+    let actor = mj_core::runtime::spawn(run_session_actor(
+        target, receiver, releases, retired, view, updates,
+    ));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !views.borrow().connected {
+            views.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("old worker connection");
+    let (reply, response) = oneshot::channel();
+    commands
+        .send(ActorCommand::FinalLiveSync {
+            trigger: "test",
+            reply,
+        })
+        .await
+        .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(10), response)
+        .await
+        .expect("final waiter must finish")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("protocol too old"),
+        "{error:#}"
+    );
+    retirement.send(true).unwrap();
+    actor.await.unwrap();
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn final_live_sync_waiter_fails_when_actor_drops() {
+    let (commands, receiver) = mpsc::channel(1);
+    let (_releases, releases) = mpsc::unbounded_channel();
+    let (_retirement, retired) = watch::channel(false);
+    let (view, _view_rx) = watch::channel(ManagedSessionView::default());
+    let (updates, _updates_rx) = coalesced_update_channel();
+    let mut actor = Box::pin(run_session_actor(
+        target("sh"),
+        receiver,
+        releases,
+        retired,
+        view,
+        updates,
+    ));
+    let (reply, mut response) = oneshot::channel();
+    commands
+        .send(ActorCommand::FinalLiveSync {
+            trigger: "test",
+            reply,
+        })
+        .await
+        .unwrap();
+    assert!(futures::poll!(actor.as_mut()).is_pending());
+    assert!(matches!(
+        response.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    drop(actor);
+    assert!(response.await.is_err());
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn final_live_sync_pending_waiter_fails_when_workspace_missing() {
+    const CHILD: &str = "MJ_TEST_FINAL_SYNC_MISSING_WORKSPACE";
+    if std::env::var_os(CHILD).is_none() {
+        run_in_isolated_child(
+            CHILD,
+            "final_live_sync_pending_waiter_fails_when_workspace_missing",
+        );
+        return;
+    }
+    let _writer = crate::database::install_isolated_test_writer();
+    register_leased_relay_session();
+    let mut record = crate::database::load_session_record(LEASED_RELAY_SESSION)
+        .unwrap()
+        .unwrap();
+    record.target = Some(Box::new(recovery_source_target()));
+    crate::database::save_session(&record).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let target = RelaySessionTarget {
+        session_id: LEASED_RELAY_SESSION.into(),
+        spec: CommandSpec::new("sh", ["-c", "exit 1"]),
+        worker_recovery: Some(WorkerRecoveryPlan {
+            source_target: recovery_source_target(),
+            target: None,
+            workspace: Some(WorkerWorkspace {
+                target: mj_core::state::ManagedWorktreeTarget::Local,
+                directory: directory.path().join("missing"),
+            }),
+            exit_record: None,
+            liveness_probe: CommandSpec::new("printf", ["dead\n"]).into(),
+            binary_refresh: None,
+            launch_refresh: None,
+            restart: CommandPlan {
+                description: "unused".into(),
+                commands: vec![],
+            }
+            .into(),
+        }),
+        project_memory: None,
+    };
+    let (commands, receiver) = mpsc::channel(4);
+    let (_releases, releases) = mpsc::unbounded_channel();
+    let (retirement, retired) = watch::channel(false);
+    let (view, _views) = watch::channel(ManagedSessionView::default());
+    let (updates, _updates_rx) = coalesced_update_channel();
+    let (reply, response) = oneshot::channel();
+    commands
+        .send(ActorCommand::FinalLiveSync {
+            trigger: "test",
+            reply,
+        })
+        .await
+        .unwrap();
+    let actor = mj_core::runtime::spawn(run_session_actor(
+        target, receiver, releases, retired, view, updates,
+    ));
+    let error = tokio::time::timeout(Duration::from_secs(15), response)
+        .await
+        .expect("pending final waiter must finish")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("the session's target is missing"),
+        "{error:#}"
+    );
+    retirement.send(true).unwrap();
+    actor.await.unwrap();
 }

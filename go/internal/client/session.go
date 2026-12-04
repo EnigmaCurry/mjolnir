@@ -64,7 +64,12 @@ type ManagedSessionView struct {
 	Attention core.SessionAttention
 	Snapshot  *core.ManagedSessionSnapshot
 	Connected bool
-	Error     *ViewError
+	// ConnectionGeneration identifies the fresh relay connection this view
+	// describes, or 0 when there is none. A returned or re-synced lease
+	// keeps the value its connection was created with, so a reader can tell
+	// a real reconnect from a routine update.
+	ConnectionGeneration uint64
+	Error                *ViewError
 }
 
 type RelayAttachment struct {
@@ -378,6 +383,27 @@ type GithubTokenBackend interface {
 	InstallGithubToken(ctx context.Context, token string) error
 }
 
+// SubagentClaimBackend is the optional SessionHandleBackend method that
+// claims queued sub-agent requests before executing them. Without it the
+// worker is treated as too old to claim, which executes as before.
+type SubagentClaimBackend interface {
+	ClaimSubagentRequests(ctx context.Context, requestIDs []string) (SubagentRequestClaim, error)
+}
+
+// SubagentRequestClaim is what a worker answered when the daemon claimed
+// queued sub-agent requests. Unsupported: the worker's protocol predates
+// claims; execute as before. Otherwise Claimed lists the IDs the worker
+// durably recorded as claimed; any request the daemon dispatched but is not
+// listed was withdrawn and must not be executed. PeerAcceptedRequestIDs are
+// the claimed IDs already committed to a colocated peer mailbox route; the
+// daemon must keep their mailbox route even before the target's protocol is
+// published.
+type SubagentRequestClaim struct {
+	Unsupported            bool
+	Claimed                []string
+	PeerAcceptedRequestIDs []string
+}
+
 // SessionHandle is one live session as a control surface drives it.
 type SessionHandle struct {
 	backend SessionHandleBackend
@@ -572,6 +598,13 @@ func (h SessionHandle) InstallGithubToken(ctx context.Context, token string) err
 	return errors.New("GitHub token refresh is unavailable")
 }
 
+func (h SessionHandle) ClaimSubagentRequests(ctx context.Context, requestIDs []string) (SubagentRequestClaim, error) {
+	if claims, ok := h.backend.(SubagentClaimBackend); ok {
+		return claims.ClaimSubagentRequests(ctx, requestIDs)
+	}
+	return SubagentRequestClaim{Unsupported: true}, nil
+}
+
 func (h SessionHandle) Reviewer(ctx context.Context, action ReviewerAction) (ReviewerOutcome, error) {
 	return h.backend.Reviewer(ctx, nil, action)
 }
@@ -623,6 +656,18 @@ type SessionSnapshotBackend interface {
 	Snapshot(ctx context.Context, sessionID string) (core.MaterializedSession, error)
 }
 
+// FindSessionBackend is the optional SessionControlBackend method that
+// finds the session's actor, or nil while none is attached.
+//
+// A caller with work that a retained session can still take without an
+// actor uses this instead of Session, which treats absence as an error. A
+// backend without it gets Rust's default, which suits a backend whose
+// Session only fails when no actor exists; a real manager implements it to
+// distinguish the two.
+type FindSessionBackend interface {
+	FindSession(ctx context.Context, sessionID string) (*SessionHandle, error)
+}
+
 // SessionControl resolves live sessions for control surfaces.
 type SessionControl struct {
 	backend SessionControlBackend
@@ -667,6 +712,18 @@ func (c SessionControl) Snapshot(ctx context.Context, sessionID string) (core.Ma
 
 func (c SessionControl) Session(ctx context.Context, sessionID string) (SessionHandle, error) {
 	return c.backend.Session(ctx, sessionID)
+}
+
+// FindSession is the session's actor, or nil while none is attached.
+func (c SessionControl) FindSession(ctx context.Context, sessionID string) (*SessionHandle, error) {
+	if finder, ok := c.backend.(FindSessionBackend); ok {
+		return finder.FindSession(ctx, sessionID)
+	}
+	handle, err := c.backend.Session(ctx, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	return &handle, nil
 }
 
 // WaitForSession waits up to timeout for the session's actor to be

@@ -1214,7 +1214,9 @@ fn prepare_archive_view_with_part_size<'a, T: RepositoryPayload>(
         .map(|payload| payload.descriptor.clone())
         .collect();
     let manifest = ArchiveManifest {
-        schema_version: if input
+        schema_version: if input.canonical_session.uncertain_steering.is_some() {
+            ARCHIVE_SCHEMA_VERSION_UNCERTAIN_STEERING
+        } else if input
             .canonical_session
             .mailbox
             .as_ref()
@@ -2091,6 +2093,18 @@ fn read_verified_zip_cancellable(
                 ARCHIVE_SCHEMA_VERSION_QUOTA_INPUT
             );
             ensure!(
+                manifest.schema_version >= ARCHIVE_SCHEMA_VERSION_UNCERTAIN_STEERING
+                    || snapshot.uncertain_steering.is_none(),
+                "uncertain steering requires archive schema {}",
+                ARCHIVE_SCHEMA_VERSION_UNCERTAIN_STEERING
+            );
+            ensure!(
+                manifest.schema_version != ARCHIVE_SCHEMA_VERSION_UNCERTAIN_STEERING
+                    || snapshot.uncertain_steering.is_some(),
+                "archive schema {} requires uncertain steering",
+                ARCHIVE_SCHEMA_VERSION_UNCERTAIN_STEERING
+            );
+            ensure!(
                 canonical_session.replace(snapshot).is_none(),
                 "archive contains duplicate canonical session payloads"
             );
@@ -2276,7 +2290,8 @@ fn parse_archive_manifest(manifest_bytes: &[u8]) -> Result<ArchiveManifest> {
             || header.schema_version == ARCHIVE_SCHEMA_VERSION_ORIGIN_DELTA
             || header.schema_version == ARCHIVE_SCHEMA_VERSION_NATIVE_USE
             || header.schema_version == ARCHIVE_SCHEMA_VERSION_PROMPT_CONTEXT
-            || header.schema_version == ARCHIVE_SCHEMA_VERSION_QUOTA_INPUT,
+            || header.schema_version == ARCHIVE_SCHEMA_VERSION_QUOTA_INPUT
+            || header.schema_version == ARCHIVE_SCHEMA_VERSION_UNCERTAIN_STEERING,
         "incompatible Mjolnir archive schema {}; this build requires schema {}",
         header.schema_version,
         ARCHIVE_SCHEMA_VERSION
@@ -2374,6 +2389,7 @@ fn validate_manifest(manifest: &ArchiveManifest) -> Result<()> {
     ensure!(
         manifest.schema_version == expected_schema
             || manifest.schema_version == ARCHIVE_SCHEMA_VERSION_QUOTA_INPUT
+            || manifest.schema_version == ARCHIVE_SCHEMA_VERSION_UNCERTAIN_STEERING
             || manifest.schema_version == ARCHIVE_SCHEMA_VERSION_PROMPT_CONTEXT
             || manifest.schema_version == ARCHIVE_SCHEMA_VERSION_NATIVE_USE
             || manifest.schema_version == ARCHIVE_SCHEMA_VERSION_MAILBOX
@@ -2967,27 +2983,26 @@ fn validate_secret_free_map(map: &BTreeMap<String, String>) -> Result<()> {
     Ok(())
 }
 
-fn origin_contains_credentials(origin: &str) -> bool {
+pub fn origin_contains_credentials(origin: &str) -> bool {
     let Ok(url) = url::Url::parse(origin) else {
         return false;
     };
-    matches!(url.scheme(), "http" | "https")
-        && (!url.username().is_empty() || url.password().is_some())
+    url.password().is_some()
+        || (matches!(url.scheme(), "http" | "https") && !url.username().is_empty())
 }
 
-/// Remove embedded HTTP credentials before storing Git provenance.
+/// Remove embedded credentials before storing Git provenance.
 pub fn redact_origin_credentials(origin: &str) -> Result<String> {
     let Ok(mut url) = url::Url::parse(origin) else {
         return Ok(origin.to_string());
     };
-    if !matches!(url.scheme(), "http" | "https") {
+    if !origin_contains_credentials(origin) {
         return Ok(origin.to_string());
     }
-    if url.username().is_empty() && url.password().is_none() {
-        return Ok(origin.to_string());
+    if matches!(url.scheme(), "http" | "https") {
+        url.set_username("")
+            .map_err(|()| anyhow!("cannot redact username from Git origin"))?;
     }
-    url.set_username("")
-        .map_err(|()| anyhow!("cannot redact username from Git origin"))?;
     url.set_password(None)
         .map_err(|()| anyhow!("cannot redact password from Git origin"))?;
     Ok(url.to_string())

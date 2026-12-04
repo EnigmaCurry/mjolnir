@@ -177,6 +177,37 @@ func (s *ProjectMemoryWireSnapshot) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// ProjectMemoryTurnSnapshot is a turn snapshot handed out by a worker: the
+// base the replica was synchronized from, the handout's id, and the replica
+// tree. Unknown fields are refused.
+type ProjectMemoryTurnSnapshot struct {
+	Base ProjectMemoryWireTree `json:"base"`
+	ID   string                `json:"id"`
+	Tree ProjectMemoryWireTree `json:"tree"`
+}
+
+// UnmarshalJSON refuses unknown fields and decodes both trees.
+func (s *ProjectMemoryTurnSnapshot) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Base json.RawMessage `json:"base"`
+		ID   string          `json:"id"`
+		Tree json.RawMessage `json:"tree"`
+	}
+	if err := SerdeDecodeStruct(data, &wire, true); err != nil {
+		return err
+	}
+	base, err := UnmarshalProjectMemoryWireTreeJSON(wire.Base)
+	if err != nil {
+		return fmt.Errorf("base: %w", err)
+	}
+	tree, err := UnmarshalProjectMemoryWireTreeJSON(wire.Tree)
+	if err != nil {
+		return fmt.Errorf("tree: %w", err)
+	}
+	s.Base, s.ID, s.Tree = base, wire.ID, tree
+	return nil
+}
+
 func ProjectMemoryWireSnapshotEncode(baseline, replica ProjectMemorySnapshot, protocol uint32) ([]byte, error) {
 	encodedBaseline, err := ProjectMemoryWireTreeEncode(baseline, protocol)
 	if err != nil {
@@ -351,6 +382,10 @@ func ReviewerRequestActionName(request ReviewerRequest) string {
 
 func RelayRequestMethodName(request RelayRequest) string {
 	switch request := request.(type) {
+	case RelayRequestSubmitPeerMailbox:
+		return "submit_peer_mailbox"
+	case RelayRequestClaimSubagentRequests:
+		return "claim_subagent_requests"
 	case RelayRequestHello:
 		return "hello"
 	case RelayRequestAntigravityStop:
@@ -377,6 +412,10 @@ func RelayRequestMethodName(request RelayRequest) string {
 		return "read_queued_command"
 	case RelayRequestReadCheckpointMailbox:
 		return "read_checkpoint_mailbox"
+	case RelayRequestReadCheckpointMailboxPage:
+		return "read_checkpoint_mailbox_page"
+	case RelayRequestReadCheckpointQuotaInput:
+		return "read_checkpoint_quota_input"
 	case RelayRequestReadCheckpointNativeUse:
 		return "read_checkpoint_native_use"
 	case RelayRequestBeginLiveBaseline:
@@ -525,6 +564,8 @@ func RelayRequestMinimumProtocol(request RelayRequest) uint32 {
 		return 9
 	case RelayRequestSubagentRequests, RelayRequestCompleteSubagentRequest:
 		return 12
+	case RelayRequestSubmitPeerMailbox, RelayRequestClaimSubagentRequests:
+		return RelayColocatedP2PProtocol
 	case RelayRequestPollSubagentQueue:
 		return RelaySubagentFeedProtocol
 	case RelayRequestWaitForChange:
@@ -542,6 +583,14 @@ func RelayRequestMinimumProtocol(request RelayRequest) uint32 {
 	case RelayRequestReplaceProjectMemoryTree:
 		return RelayProjectMemoryReplaceProtocol
 	case RelayRequestProjectMemoryTransfer:
+		switch action := request.Action.(type) {
+		case ProjectMemoryTransferActionBeginTurnSnapshot:
+			return RelayProjectMemoryTurnSyncProtocol
+		case ProjectMemoryTransferActionBeginUpload:
+			if _, deliver := action.Kind.(ProjectMemoryUploadKindDeliver); deliver {
+				return RelayProjectMemoryTurnSyncProtocol
+			}
+		}
 		return RelayProjectMemoryTransferProtocol
 	case RelayRequestBeginLiveBaseline, RelayRequestReadLiveBaselinePage, RelayRequestAbortLiveBaseline:
 		return RelayLiveBaselineProtocol
@@ -550,6 +599,10 @@ func RelayRequestMinimumProtocol(request RelayRequest) uint32 {
 		return RelayCommandRetentionProtocol
 	case RelayRequestReadCheckpointMailbox:
 		return RelayCheckpointMailboxProtocol
+	case RelayRequestReadCheckpointQuotaInput:
+		return RelayCheckpointQuotaInputProtocol
+	case RelayRequestReadCheckpointMailboxPage:
+		return RelayCheckpointMailboxPagesProtocol
 	case RelayRequestReadCheckpointNativeUse:
 		return RelayNativeUseEvidenceProtocol
 	case RelayRequestHoldInPlaceMoveDispatch, RelayRequestDiscardHeldMoveCommands, RelayRequestSubmitFront,
@@ -1119,6 +1172,19 @@ func (v ProjectMemoryTransferActionBeginSnapshot) MarshalJSON() ([]byte, error) 
 	return relayAdjacentJSON("action", "params", "begin_snapshot", nil)
 }
 
+type ProjectMemoryTransferActionBeginTurnSnapshot struct {
+	Absorbed    *string     `json:"absorbed"`
+	HeadVersion TreeVersion `json:"head_version"`
+}
+
+func (ProjectMemoryTransferActionBeginTurnSnapshot) isProjectMemoryTransferAction() {}
+
+// MarshalJSON writes the serde-tagged form of ProjectMemoryTransferActionBeginTurnSnapshot.
+func (v ProjectMemoryTransferActionBeginTurnSnapshot) MarshalJSON() ([]byte, error) {
+	type plain ProjectMemoryTransferActionBeginTurnSnapshot
+	return relayAdjacentJSON("action", "params", "begin_turn_snapshot", plain(v))
+}
+
 type ProjectMemoryTransferActionReadSnapshotPage struct {
 	TransferID uint64 `json:"transfer_id"`
 	Offset     uint64 `json:"offset"`
@@ -1205,12 +1271,13 @@ func (v ProjectMemoryTransferActionAbort) MarshalJSON() ([]byte, error) {
 
 // projectMemoryTransferActionVariants decodes each ProjectMemoryTransferAction variant by its wire name.
 var projectMemoryTransferActionVariants = map[string]func(json.RawMessage) (ProjectMemoryTransferAction, error){
-	"begin_snapshot":     relayVariant[ProjectMemoryTransferActionBeginSnapshot, ProjectMemoryTransferAction](true),
-	"read_snapshot_page": relayVariant[ProjectMemoryTransferActionReadSnapshotPage, ProjectMemoryTransferAction](true),
-	"begin_upload":       relayVariant[ProjectMemoryTransferActionBeginUpload, ProjectMemoryTransferAction](true),
-	"append_upload":      relayVariant[ProjectMemoryTransferActionAppendUpload, ProjectMemoryTransferAction](true),
-	"commit_upload":      relayVariant[ProjectMemoryTransferActionCommitUpload, ProjectMemoryTransferAction](true),
-	"abort":              relayVariant[ProjectMemoryTransferActionAbort, ProjectMemoryTransferAction](true),
+	"begin_snapshot":      relayVariant[ProjectMemoryTransferActionBeginSnapshot, ProjectMemoryTransferAction](true),
+	"begin_turn_snapshot": relayRequiredVariant[ProjectMemoryTransferActionBeginTurnSnapshot, ProjectMemoryTransferAction](),
+	"read_snapshot_page":  relayVariant[ProjectMemoryTransferActionReadSnapshotPage, ProjectMemoryTransferAction](true),
+	"begin_upload":        relayVariant[ProjectMemoryTransferActionBeginUpload, ProjectMemoryTransferAction](true),
+	"append_upload":       relayVariant[ProjectMemoryTransferActionAppendUpload, ProjectMemoryTransferAction](true),
+	"commit_upload":       relayVariant[ProjectMemoryTransferActionCommitUpload, ProjectMemoryTransferAction](true),
+	"abort":               relayVariant[ProjectMemoryTransferActionAbort, ProjectMemoryTransferAction](true),
 }
 
 // UnmarshalProjectMemoryTransferActionJSON decodes the serde-tagged form of ProjectMemoryTransferAction.
@@ -1254,10 +1321,51 @@ func (v ProjectMemoryUploadKindReplaceTree) MarshalJSON() ([]byte, error) {
 	return relayAdjacentJSON("kind", "params", "replace_tree", plain(v))
 }
 
+type ProjectMemoryUploadKindDeliver struct {
+	ID      string      `json:"id"`
+	Version TreeVersion `json:"version"`
+}
+
+func (ProjectMemoryUploadKindDeliver) isProjectMemoryUploadKind() {}
+
+// MarshalJSON writes the serde-tagged form of ProjectMemoryUploadKindDeliver.
+func (v ProjectMemoryUploadKindDeliver) MarshalJSON() ([]byte, error) {
+	type plain ProjectMemoryUploadKindDeliver
+	return relayAdjacentJSON("kind", "params", "deliver", plain(v))
+}
+
+// ProjectMemoryDeliveryOutcome is a worker's answer to a delivery: the tree
+// was rendered (delivered), the replica changed since the handout (dirty),
+// the handout is not the current one (stale), or a tool call is in flight
+// (busy).
+type ProjectMemoryDeliveryOutcome string
+
+const (
+	ProjectMemoryDeliveryOutcomeDelivered ProjectMemoryDeliveryOutcome = "delivered"
+	ProjectMemoryDeliveryOutcomeDirty     ProjectMemoryDeliveryOutcome = "dirty"
+	ProjectMemoryDeliveryOutcomeStale     ProjectMemoryDeliveryOutcome = "stale"
+	ProjectMemoryDeliveryOutcomeBusy      ProjectMemoryDeliveryOutcome = "busy"
+)
+
+func (o *ProjectMemoryDeliveryOutcome) UnmarshalJSON(data []byte) error {
+	var text string
+	if err := json.Unmarshal(data, &text); err != nil {
+		return err
+	}
+	switch ProjectMemoryDeliveryOutcome(text) {
+	case ProjectMemoryDeliveryOutcomeDelivered, ProjectMemoryDeliveryOutcomeDirty,
+		ProjectMemoryDeliveryOutcomeStale, ProjectMemoryDeliveryOutcomeBusy:
+		*o = ProjectMemoryDeliveryOutcome(text)
+		return nil
+	}
+	return fmt.Errorf("unknown variant `%s`, expected one of `delivered`, `dirty`, `stale`, `busy`", text)
+}
+
 // projectMemoryUploadKindVariants decodes each ProjectMemoryUploadKind variant by its wire name.
 var projectMemoryUploadKindVariants = map[string]func(json.RawMessage) (ProjectMemoryUploadKind, error){
 	"install_snapshot": relayVariant[ProjectMemoryUploadKindInstallSnapshot, ProjectMemoryUploadKind](true),
 	"replace_tree":     relayVariant[ProjectMemoryUploadKindReplaceTree, ProjectMemoryUploadKind](true),
+	"deliver":          relayRequiredVariant[ProjectMemoryUploadKindDeliver, ProjectMemoryUploadKind](),
 }
 
 // UnmarshalProjectMemoryUploadKindJSON decodes the serde-tagged form of ProjectMemoryUploadKind.
@@ -1278,6 +1386,24 @@ func UnmarshalProjectMemoryUploadKindJSON(data []byte) (ProjectMemoryUploadKind,
 type ProjectMemoryTransferResult interface {
 	json.Marshaler
 	isProjectMemoryTransferResult()
+}
+
+type ProjectMemoryTransferResultInSync struct{}
+
+func (ProjectMemoryTransferResultInSync) isProjectMemoryTransferResult() {}
+
+// MarshalJSON writes the serde-tagged form of ProjectMemoryTransferResultInSync.
+func (v ProjectMemoryTransferResultInSync) MarshalJSON() ([]byte, error) {
+	return relayAdjacentJSON("action", "data", "in_sync", nil)
+}
+
+type ProjectMemoryTransferResultBusy struct{}
+
+func (ProjectMemoryTransferResultBusy) isProjectMemoryTransferResult() {}
+
+// MarshalJSON writes the serde-tagged form of ProjectMemoryTransferResultBusy.
+func (v ProjectMemoryTransferResultBusy) MarshalJSON() ([]byte, error) {
+	return relayAdjacentJSON("action", "data", "busy", nil)
 }
 
 type ProjectMemoryTransferResultSnapshotStarted struct {
@@ -1355,6 +1481,18 @@ func (v ProjectMemoryTransferResultReplaced) MarshalJSON() ([]byte, error) {
 	return relayAdjacentJSON("action", "data", "replaced", plain(v))
 }
 
+type ProjectMemoryTransferResultDelivered struct {
+	Outcome ProjectMemoryDeliveryOutcome `json:"outcome"`
+}
+
+func (ProjectMemoryTransferResultDelivered) isProjectMemoryTransferResult() {}
+
+// MarshalJSON writes the serde-tagged form of ProjectMemoryTransferResultDelivered.
+func (v ProjectMemoryTransferResultDelivered) MarshalJSON() ([]byte, error) {
+	type plain ProjectMemoryTransferResultDelivered
+	return relayAdjacentJSON("action", "data", "delivered", plain(v))
+}
+
 type ProjectMemoryTransferResultAborted struct {
 	TransferID uint64 `json:"transfer_id"`
 }
@@ -1369,12 +1507,15 @@ func (v ProjectMemoryTransferResultAborted) MarshalJSON() ([]byte, error) {
 
 // projectMemoryTransferResultVariants decodes each ProjectMemoryTransferResult variant by its wire name.
 var projectMemoryTransferResultVariants = map[string]func(json.RawMessage) (ProjectMemoryTransferResult, error){
+	"in_sync":          relayVariant[ProjectMemoryTransferResultInSync, ProjectMemoryTransferResult](true),
+	"busy":             relayVariant[ProjectMemoryTransferResultBusy, ProjectMemoryTransferResult](true),
 	"snapshot_started": relayVariant[ProjectMemoryTransferResultSnapshotStarted, ProjectMemoryTransferResult](true),
 	"snapshot_page":    relayVariant[ProjectMemoryTransferResultSnapshotPage, ProjectMemoryTransferResult](true),
 	"upload_started":   relayVariant[ProjectMemoryTransferResultUploadStarted, ProjectMemoryTransferResult](true),
 	"upload_progress":  relayVariant[ProjectMemoryTransferResultUploadProgress, ProjectMemoryTransferResult](true),
 	"installed":        relayVariant[ProjectMemoryTransferResultInstalled, ProjectMemoryTransferResult](true),
 	"replaced":         relayVariant[ProjectMemoryTransferResultReplaced, ProjectMemoryTransferResult](true),
+	"delivered":        relayRequiredVariant[ProjectMemoryTransferResultDelivered, ProjectMemoryTransferResult](),
 	"aborted":          relayVariant[ProjectMemoryTransferResultAborted, ProjectMemoryTransferResult](true),
 }
 
@@ -1397,6 +1538,37 @@ func UnmarshalProjectMemoryTransferResultJSON(data []byte) (ProjectMemoryTransfe
 type RelayRequest interface {
 	json.Marshaler
 	isRelayRequest()
+}
+
+// RelayRequestSubmitPeerMailbox delivers a mailbox event from a colocated
+// peer worker.
+type RelayRequestSubmitPeerMailbox struct {
+	CommandID      string       `json:"command_id"`
+	Event          MailboxEvent `json:"event"`
+	AfterEventKeys []string     `json:"after_event_keys,omitempty"`
+}
+
+func (RelayRequestSubmitPeerMailbox) isRelayRequest() {}
+
+// MarshalJSON writes the serde-tagged form of RelayRequestSubmitPeerMailbox.
+func (v RelayRequestSubmitPeerMailbox) MarshalJSON() ([]byte, error) {
+	type plain RelayRequestSubmitPeerMailbox
+	return relayAdjacentJSON("method", "params", "submit_peer_mailbox", plain(v))
+}
+
+// RelayRequestClaimSubagentRequests durably claims queued sub-agent
+// requests before the daemon executes them.
+type RelayRequestClaimSubagentRequests struct {
+	RequestIDs []string `json:"request_ids"`
+}
+
+func (RelayRequestClaimSubagentRequests) isRelayRequest() {}
+
+// MarshalJSON writes the serde-tagged form of RelayRequestClaimSubagentRequests.
+func (v RelayRequestClaimSubagentRequests) MarshalJSON() ([]byte, error) {
+	type plain RelayRequestClaimSubagentRequests
+	v.RequestIDs = relayNonNil(v.RequestIDs)
+	return relayAdjacentJSON("method", "params", "claim_subagent_requests", plain(v))
 }
 
 type RelayRequestHello struct {
@@ -1670,6 +1842,44 @@ func (v RelayRequestReadCheckpointMailbox) MarshalJSON() ([]byte, error) {
 	return relayAdjacentJSON("method", "params", "read_checkpoint_mailbox", plain(v))
 }
 
+// RelayRequestReadCheckpointQuotaInput pages quota-interrupted input
+// serialized as UTF-8 JSON at the checkpoint cut. Protocol 96; a controller
+// at protocol 97 reads it, with the rest of the mailbox, through
+// RelayRequestReadCheckpointMailboxPage.
+type RelayRequestReadCheckpointQuotaInput struct {
+	BarrierCommandID string      `json:"barrier_command_id"`
+	Cut              RelayCursor `json:"cut"`
+	Offset           uint64      `json:"offset"`
+}
+
+func (RelayRequestReadCheckpointQuotaInput) isRelayRequest() {}
+
+// MarshalJSON writes the serde-tagged form of RelayRequestReadCheckpointQuotaInput.
+func (v RelayRequestReadCheckpointQuotaInput) MarshalJSON() ([]byte, error) {
+	type plain RelayRequestReadCheckpointQuotaInput
+	return relayAdjacentJSON("method", "params", "read_checkpoint_quota_input", plain(v))
+}
+
+// RelayRequestReadCheckpointMailboxPage is one page of a
+// CheckpointMailboxRead serialized as UTF-8 JSON: the whole mailbox at the
+// cut of a ready checkpoint barrier and the prompts of the mailbox wakes
+// queued there. The relay serializes the cut once and serves every page from
+// that text. Refused unless that barrier is ready at exactly Cut and nothing
+// has been journaled since. Protocol 97.
+type RelayRequestReadCheckpointMailboxPage struct {
+	BarrierCommandID string      `json:"barrier_command_id"`
+	Cut              RelayCursor `json:"cut"`
+	Offset           uint64      `json:"offset"`
+}
+
+func (RelayRequestReadCheckpointMailboxPage) isRelayRequest() {}
+
+// MarshalJSON writes the serde-tagged form of RelayRequestReadCheckpointMailboxPage.
+func (v RelayRequestReadCheckpointMailboxPage) MarshalJSON() ([]byte, error) {
+	type plain RelayRequestReadCheckpointMailboxPage
+	return relayAdjacentJSON("method", "params", "read_checkpoint_mailbox_page", plain(v))
+}
+
 // RelayRequestReadCheckpointNativeUse asks for the worker-owned
 // native-session-use evidence at the cut of a ready checkpoint barrier.
 // Refused unless that barrier is ready at exactly Cut and nothing has been
@@ -1677,6 +1887,9 @@ func (v RelayRequestReadCheckpointMailbox) MarshalJSON() ([]byte, error) {
 type RelayRequestReadCheckpointNativeUse struct {
 	BarrierCommandID string      `json:"barrier_command_id"`
 	Cut              RelayCursor `json:"cut"`
+	// PendingContextOffset is the UTF-8 byte offset into pending context;
+	// absent starts at zero. Each page uses the same barrier and cut.
+	PendingContextOffset *uint64 `json:"pending_context_offset,omitempty"`
 }
 
 func (RelayRequestReadCheckpointNativeUse) isRelayRequest() {}
@@ -2427,6 +2640,8 @@ func (v *RelayRequestReviewer) UnmarshalJSON(data []byte) error {
 
 // relayRequestVariants decodes each RelayRequest variant by its wire name.
 var relayRequestVariants = map[string]func(json.RawMessage) (RelayRequest, error){
+	"submit_peer_mailbox":             relayContentVariant[RelayRequestSubmitPeerMailbox, RelayRequest]("params", true),
+	"claim_subagent_requests":         relayContentVariant[RelayRequestClaimSubagentRequests, RelayRequest]("params", true),
 	"hello":                           relayRequiredVariant[RelayRequestHello, RelayRequest](),
 	"antigravity_stop":                relayRequiredVariant[RelayRequestAntigravityStop, RelayRequest](),
 	"attach":                          relayRequiredVariant[RelayRequestAttach, RelayRequest](),
@@ -2447,6 +2662,8 @@ var relayRequestVariants = map[string]func(json.RawMessage) (RelayRequest, error
 	"read_queued_command":             relayRequiredVariant[RelayRequestReadQueuedCommand, RelayRequest](),
 	"read_pending_elicitation":        relayRequiredVariant[RelayRequestReadPendingElicitation, RelayRequest](),
 	"read_checkpoint_mailbox":         relayRequiredVariant[RelayRequestReadCheckpointMailbox, RelayRequest](),
+	"read_checkpoint_quota_input":     relayRequiredVariant[RelayRequestReadCheckpointQuotaInput, RelayRequest](),
+	"read_checkpoint_mailbox_page":    relayRequiredVariant[RelayRequestReadCheckpointMailboxPage, RelayRequest](),
 	"update_command_retention":        relayRequiredVariant[RelayRequestUpdateCommandRetention, RelayRequest](),
 	"status":                          relayRequiredVariant[RelayRequestStatus, RelayRequest](),
 	"drain_mailbox":                   relayRequiredVariant[RelayRequestDrainMailbox, RelayRequest](),
@@ -2700,6 +2917,55 @@ func UnmarshalRelayResponseBodyJSON(data []byte) (RelayResponseBody, error) {
 type RelayResponsePayload interface {
 	json.Marshaler
 	isRelayResponsePayload()
+}
+
+// RelayResponsePayloadPeerMailboxAccepted answers SubmitPeerMailbox.
+type RelayResponsePayloadPeerMailboxAccepted struct {
+	CommandID       string               `json:"command_id"`
+	Ordinal         uint64               `json:"ordinal"`
+	MailboxDelivery *MailboxDeliveryMode `json:"mailbox_delivery,omitempty"`
+}
+
+func (RelayResponsePayloadPeerMailboxAccepted) isRelayResponsePayload() {}
+
+// MarshalJSON writes the serde-tagged form of RelayResponsePayloadPeerMailboxAccepted.
+func (v RelayResponsePayloadPeerMailboxAccepted) MarshalJSON() ([]byte, error) {
+	type plain RelayResponsePayloadPeerMailboxAccepted
+	return relayAdjacentJSON("type", "data", "peer_mailbox_accepted", plain(v))
+}
+
+// RelayResponsePayloadSubagentRequestsClaimed answers ClaimSubagentRequests
+// with the IDs the worker durably recorded as claimed.
+type RelayResponsePayloadSubagentRequestsClaimed struct {
+	Claimed []string `json:"claimed"`
+	// PeerAcceptedRequestIDs are the claimed IDs already committed to the
+	// peer mailbox route, returned atomically with the claim so the daemon
+	// never needs a stale queue snapshot to choose the route.
+	PeerAcceptedRequestIDs []string `json:"peer_accepted_request_ids,omitempty"`
+}
+
+func (RelayResponsePayloadSubagentRequestsClaimed) isRelayResponsePayload() {}
+
+// MarshalJSON writes the serde-tagged form of RelayResponsePayloadSubagentRequestsClaimed.
+func (v RelayResponsePayloadSubagentRequestsClaimed) MarshalJSON() ([]byte, error) {
+	type plain RelayResponsePayloadSubagentRequestsClaimed
+	v.Claimed = relayNonNil(v.Claimed)
+	return relayAdjacentJSON("type", "data", "subagent_requests_claimed", plain(v))
+}
+
+// relayContentVariant decodes a variant whose content serde requires: a
+// missing body is refused naming content, as serde names the adjacent
+// content key, and so are a missing field and a null for a field that is
+// not an Option; strict also refuses unknown fields (deny_unknown_fields).
+func relayContentVariant[T any, I any](content string, strict bool) func(json.RawMessage) (I, error) {
+	decode := relayVariant[T, I](strict)
+	return func(body json.RawMessage) (I, error) {
+		if err := relayRequireVariantContent(body, reflect.TypeFor[T](), content); err != nil {
+			var zero I
+			return zero, err
+		}
+		return decode(body)
+	}
 }
 
 // RelayResponsePayloadAntigravityStopObserved acknowledges an
@@ -2991,10 +3257,92 @@ func (v RelayResponsePayloadCheckpointMailbox) MarshalJSON() ([]byte, error) {
 	return relayAdjacentJSON("type", "data", "checkpoint_mailbox", plain(v))
 }
 
+// RelayResponsePayloadCheckpointQuotaInput is one UTF-8 page of the
+// quota-interrupted input at a checkpoint cut (protocol 96); NextOffset is
+// nil on the last page.
+type RelayResponsePayloadCheckpointQuotaInput struct {
+	Page       string  `json:"page"`
+	NextOffset *uint64 `json:"next_offset"`
+}
+
+func (RelayResponsePayloadCheckpointQuotaInput) isRelayResponsePayload() {}
+
+// MarshalJSON writes the serde-tagged form of RelayResponsePayloadCheckpointQuotaInput.
+func (v RelayResponsePayloadCheckpointQuotaInput) MarshalJSON() ([]byte, error) {
+	type plain RelayResponsePayloadCheckpointQuotaInput
+	return relayAdjacentJSON("type", "data", "checkpoint_quota_input", plain(v))
+}
+
+// RelayResponsePayloadCheckpointMailboxPage is one UTF-8 page of a
+// CheckpointMailboxRead (protocol 97).
+type RelayResponsePayloadCheckpointMailboxPage struct {
+	Page string `json:"page"`
+	// NextOffset is the absolute UTF-8 byte offset of the next page, at a
+	// character boundary and strictly greater than the requested offset;
+	// nil when complete.
+	NextOffset *uint64 `json:"next_offset"`
+}
+
+func (RelayResponsePayloadCheckpointMailboxPage) isRelayResponsePayload() {}
+
+// MarshalJSON writes the serde-tagged form of RelayResponsePayloadCheckpointMailboxPage.
+func (v RelayResponsePayloadCheckpointMailboxPage) MarshalJSON() ([]byte, error) {
+	type plain RelayResponsePayloadCheckpointMailboxPage
+	return relayAdjacentJSON("type", "data", "checkpoint_mailbox_page", plain(v))
+}
+
+// CheckpointMailboxRead is everything a checkpoint reads from a worker's
+// mailbox at one cut: the mailbox and the prompts of the queued mailbox
+// wakes. Pages of its JSON text travel in CheckpointMailboxPage responses.
+type CheckpointMailboxRead struct {
+	Mailbox CanonicalMailbox `json:"mailbox"`
+	// WakePrompts is the prompt blocks of each queued mailbox wake, by
+	// command ID.
+	WakePrompts map[string][]json.RawMessage `json:"wake_prompts"`
+}
+
+// MarshalJSON writes the read as serde does: the map sorted, and {} when
+// empty.
+func (r CheckpointMailboxRead) MarshalJSON() ([]byte, error) {
+	type plain CheckpointMailboxRead
+	return SerdeJSON(plain(r))
+}
+
+// UnmarshalJSON requires both fields and refuses unknown ones, as serde's
+// deny_unknown_fields derive does.
+func (r *CheckpointMailboxRead) UnmarshalJSON(data []byte) error {
+	type plain CheckpointMailboxRead
+	var decoded plain
+	if err := historyStrictDecode(data, &decoded, true); err != nil {
+		return err
+	}
+	var prompts struct {
+		WakePrompts map[string]*[]json.RawMessage `json:"wake_prompts"`
+	}
+	if err := json.Unmarshal(data, &prompts); err != nil {
+		return err
+	}
+	for _, blocks := range prompts.WakePrompts {
+		if blocks == nil {
+			return errors.New("invalid type: null, expected a sequence")
+		}
+	}
+	*r = CheckpointMailboxRead(decoded)
+	return nil
+}
+
 // RelayResponsePayloadCheckpointNativeUse is the native-session-use evidence
 // at a ready checkpoint cut (protocol 80); nil when the worker has none.
 type RelayResponsePayloadCheckpointNativeUse struct {
 	NativeUseEvidence *NativeSessionUseEvidence `json:"native_use_evidence"`
+	// PendingPromptContext is a UTF-8 page, present at protocol 95 when
+	// context is pending at the cut. An empty string remains distinct from
+	// absent context.
+	PendingPromptContext *string `json:"pending_prompt_context,omitempty"`
+	// NextContextOffset is the absolute UTF-8 byte offset of the next page,
+	// at a character boundary and strictly greater than the requested
+	// offset; absent when complete.
+	NextContextOffset *uint64 `json:"next_context_offset,omitempty"`
 }
 
 func (RelayResponsePayloadCheckpointNativeUse) isRelayResponsePayload() {}
@@ -3519,6 +3867,8 @@ func (v RelayResponsePayloadReviewRepositories) MarshalJSON() ([]byte, error) {
 
 // relayResponsePayloadVariants decodes each RelayResponsePayload variant by its wire name.
 var relayResponsePayloadVariants = map[string]func(json.RawMessage) (RelayResponsePayload, error){
+	"peer_mailbox_accepted":     relayContentVariant[RelayResponsePayloadPeerMailboxAccepted, RelayResponsePayload]("data", false),
+	"subagent_requests_claimed": relayContentVariant[RelayResponsePayloadSubagentRequestsClaimed, RelayResponsePayload]("data", false),
 	"antigravity_stop_observed": relayVariant[RelayResponsePayloadAntigravityStopObserved, RelayResponsePayload](false),
 	"command_retention_updated": relayVariant[RelayResponsePayloadCommandRetentionUpdated, RelayResponsePayload](false),
 	"command_retention_state":   relayVariant[RelayResponsePayloadCommandRetentionState, RelayResponsePayload](false),
@@ -3534,21 +3884,35 @@ var relayResponsePayloadVariants = map[string]func(json.RawMessage) (RelayRespon
 		err := json.Unmarshal(body, &v.State)
 		return v, err
 	},
-	"in_place_move_dispatch_held":              relayVariant[RelayResponsePayloadInPlaceMoveDispatchHeld, RelayResponsePayload](false),
-	"held_move_commands_discarded":             relayVariant[RelayResponsePayloadHeldMoveCommandsDiscarded, RelayResponsePayload](false),
-	"in_place_move_dispatch_released":          relayVariant[RelayResponsePayloadInPlaceMoveDispatchReleased, RelayResponsePayload](false),
-	"harness_restarted_in_place":               relayVariant[RelayResponsePayloadHarnessRestartedInPlace, RelayResponsePayload](false),
-	"checkpoint_native_use":                    relayVariant[RelayResponsePayloadCheckpointNativeUse, RelayResponsePayload](false),
-	"guardian_requests":                        relayVariant[RelayResponsePayloadGuardianRequests, RelayResponsePayload](false),
-	"guardian_request_completed":               relayVariant[RelayResponsePayloadGuardianRequestCompleted, RelayResponsePayload](false),
-	"review_repositories":                      relayVariant[RelayResponsePayloadReviewRepositories, RelayResponsePayload](false),
-	"live_baseline_waiting":                    relayVariant[RelayResponsePayloadLiveBaselineWaiting, RelayResponsePayload](false),
-	"live_baseline_started":                    relayVariant[RelayResponsePayloadLiveBaselineStarted, RelayResponsePayload](false),
-	"live_baseline_page":                       relayVariant[RelayResponsePayloadLiveBaselinePage, RelayResponsePayload](false),
-	"live_baseline_aborted":                    relayVariant[RelayResponsePayloadLiveBaselineAborted, RelayResponsePayload](false),
-	"queued_command":                           relayVariant[RelayResponsePayloadQueuedCommand, RelayResponsePayload](false),
-	"pending_elicitation":                      relayVariant[RelayResponsePayloadPendingElicitation, RelayResponsePayload](false),
-	"checkpoint_mailbox":                       relayVariant[RelayResponsePayloadCheckpointMailbox, RelayResponsePayload](false),
+	"in_place_move_dispatch_held":     relayVariant[RelayResponsePayloadInPlaceMoveDispatchHeld, RelayResponsePayload](false),
+	"held_move_commands_discarded":    relayVariant[RelayResponsePayloadHeldMoveCommandsDiscarded, RelayResponsePayload](false),
+	"in_place_move_dispatch_released": relayVariant[RelayResponsePayloadInPlaceMoveDispatchReleased, RelayResponsePayload](false),
+	"harness_restarted_in_place":      relayVariant[RelayResponsePayloadHarnessRestartedInPlace, RelayResponsePayload](false),
+	"checkpoint_native_use":           relayVariant[RelayResponsePayloadCheckpointNativeUse, RelayResponsePayload](false),
+	"guardian_requests":               relayVariant[RelayResponsePayloadGuardianRequests, RelayResponsePayload](false),
+	"guardian_request_completed":      relayVariant[RelayResponsePayloadGuardianRequestCompleted, RelayResponsePayload](false),
+	"review_repositories":             relayVariant[RelayResponsePayloadReviewRepositories, RelayResponsePayload](false),
+	"live_baseline_waiting":           relayVariant[RelayResponsePayloadLiveBaselineWaiting, RelayResponsePayload](false),
+	"live_baseline_started":           relayVariant[RelayResponsePayloadLiveBaselineStarted, RelayResponsePayload](false),
+	"live_baseline_page":              relayVariant[RelayResponsePayloadLiveBaselinePage, RelayResponsePayload](false),
+	"live_baseline_aborted":           relayVariant[RelayResponsePayloadLiveBaselineAborted, RelayResponsePayload](false),
+	"queued_command":                  relayVariant[RelayResponsePayloadQueuedCommand, RelayResponsePayload](false),
+	"pending_elicitation":             relayVariant[RelayResponsePayloadPendingElicitation, RelayResponsePayload](false),
+	"checkpoint_mailbox":              relayVariant[RelayResponsePayloadCheckpointMailbox, RelayResponsePayload](false),
+	"checkpoint_mailbox_page": func(body json.RawMessage) (RelayResponsePayload, error) {
+		// serde requires `page`; `next_offset` is an Option.
+		if err := relayRequireKeys(body, reflect.TypeFor[RelayResponsePayloadCheckpointMailboxPage](), "page"); err != nil {
+			return nil, err
+		}
+		return relayVariant[RelayResponsePayloadCheckpointMailboxPage, RelayResponsePayload](false)(body)
+	},
+	"checkpoint_quota_input": func(body json.RawMessage) (RelayResponsePayload, error) {
+		// serde requires `page`; `next_offset` is an Option.
+		if err := relayRequireKeys(body, reflect.TypeFor[RelayResponsePayloadCheckpointQuotaInput](), "page"); err != nil {
+			return nil, err
+		}
+		return relayVariant[RelayResponsePayloadCheckpointQuotaInput, RelayResponsePayload](false)(body)
+	},
 	"mailbox_drained":                          relayVariant[RelayResponsePayloadMailboxDrained, RelayResponsePayload](false),
 	"mailbox_acknowledged":                     relayVariant[RelayResponsePayloadMailboxAcknowledged, RelayResponsePayload](false),
 	"attachment_present":                       relayVariant[RelayResponsePayloadAttachmentPresent, RelayResponsePayload](false),

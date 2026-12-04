@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Clone, Debug)]
+pub struct FinalSyncReceipt {
+    pub generation: i64,
+    pub worker_fields_ordinal: u64,
+    pub published_at_ms: i64,
+}
+
 #[derive(Clone)]
 pub struct SessionManagerControl {
     pub session_gate: Arc<crate::recovery_gate::RecoveryGate>,
@@ -7,6 +14,7 @@ pub struct SessionManagerControl {
     pub harness_failure: Arc<std::sync::OnceLock<HarnessFailureHandler>>,
     pub guardian_stage1: Arc<std::sync::OnceLock<Arc<dyn GuardianStage1>>>,
     pub guardian_stats: Arc<std::sync::OnceLock<GuardianStatsRecorder>>,
+    pub sync_repositories: Arc<std::sync::OnceLock<SyncRepositoryProvider>>,
     pub model_policies: watch::Sender<BTreeMap<String, SessionModelPolicy>>,
     pub session_cpu: watch::Receiver<SessionCpuTable>,
     pub commands: mpsc::Sender<ManagerCommand>,
@@ -68,6 +76,42 @@ pub struct ManagedSessionHandle {
 }
 
 impl SessionManagerControl {
+    pub async fn final_live_sync(
+        &self,
+        session_id: &str,
+        trigger: &'static str,
+    ) -> Result<FinalSyncReceipt> {
+        let actor = self.find_session(session_id).await?.with_context(|| format!("cannot perform final live sync for {session_id}: the session's worker must be running and registered as its desired target"))?;
+        let (reply, response) = oneshot::channel();
+        actor
+            .commands
+            .send(ActorCommand::FinalLiveSync { trigger, reply })
+            .await
+            .context("session actor stopped before final live sync")?;
+        response
+            .await
+            .context("session actor stopped during final live sync")?
+    }
+
+    /// Exclude mirror work even when the session currently has no actor.
+    pub async fn hold_live_sync(
+        &self,
+        session_id: &str,
+    ) -> Result<mj_core::recovery_gate::ProjectMemorySyncGuard> {
+        Ok(self
+            .session_gate
+            .project_memory_sync_slot(session_id)
+            .checkpoint()
+            .await)
+    }
+
+    pub fn install_sync_repository_provider(&self, provider: SyncRepositoryProvider) {
+        assert!(
+            self.sync_repositories.set(provider).is_ok(),
+            "sync repository provider installed once"
+        );
+    }
+
     pub fn install_guardian_stats_recorder(&self, recorder: GuardianStatsRecorder) {
         assert!(
             self.guardian_stats.set(recorder).is_ok(),

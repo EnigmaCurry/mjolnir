@@ -45,9 +45,20 @@ impl DurableRelay {
         envelope: RelayRequestEnvelope,
         observed_baseline_digest: Option<Option<[u8; 32]>>,
     ) -> RelayResponseEnvelope {
+        self.handle_with_preparation(envelope, observed_baseline_digest, None)
+    }
+
+    pub(crate) fn handle_with_preparation(
+        &mut self,
+        envelope: RelayRequestEnvelope,
+        observed_baseline_digest: Option<Option<[u8; 32]>>,
+        harness_preparation: Option<HarnessPreparation>,
+    ) -> RelayResponseEnvelope {
+        let before = self.timing;
+        let method = envelope.request.method_name();
         let request_id = envelope.request_id.clone();
         let body = self
-            .handle_inner(&envelope, observed_baseline_digest)
+            .handle_inner(&envelope, observed_baseline_digest, harness_preparation)
             .unwrap_or_else(|error| RelayResponseBody::Error {
                 error: RelayProtocolError {
                     code: RelayErrorCode::Internal,
@@ -64,6 +75,18 @@ impl DurableRelay {
                 session_id = %self.snapshot.session_id,
                 "could not journal writes held behind a checkpoint barrier: {error:#}"
             );
+        }
+        let persists = self.timing.journal_appends - before.journal_appends
+            + self.timing.snapshot_persists
+            - before.snapshot_persists;
+        match method {
+            "drain_mailbox" => self.timing.drain_mailbox_persists += persists,
+            "ack_mailbox" => self.timing.ack_mailbox_persists += persists,
+            "acknowledge" => {
+                self.timing.acknowledge_snapshot_persists +=
+                    self.timing.snapshot_persists - before.snapshot_persists;
+            }
+            _ => {}
         }
         let protocol_version = match &body {
             RelayResponseBody::Ok {
@@ -127,6 +150,7 @@ impl DurableRelay {
         &mut self,
         envelope: &RelayRequestEnvelope,
         observed_baseline_digest: Option<Option<[u8; 32]>>,
+        harness_preparation: Option<HarnessPreparation>,
     ) -> Result<RelayResponseBody> {
         if let Some(body) = self.envelope_rejection(envelope) {
             return Ok(body);
@@ -151,7 +175,12 @@ impl DurableRelay {
                 after_ordinal,
                 after_digest,
                 known_state_digest,
-            } => match self.attach(*after_ordinal, after_digest, known_state_digest.as_deref())? {
+            } => match self.attach(
+                *after_ordinal,
+                after_digest,
+                known_state_digest.as_deref(),
+                harness_preparation,
+            )? {
                 Ok(payload) => payload,
                 Err(error) => return Ok(RelayResponseBody::Error { error }),
             },
@@ -574,12 +603,28 @@ impl DurableRelay {
                 if !self.reviewer_admissions.is_empty() || (!already_accepted && !idle) {
                     RelayResponsePayload::IdleReservation { ordinal: None }
                 } else {
-                    match self.submit_command(
-                        command_id,
-                        RelayCommand::BeginCheckpoint {
+                    // Confirming a barrier the controller already submitted
+                    // (its legacy-goal path) repeats that exact command under
+                    // its ID. A fresh reservation takes the shape this
+                    // protocol allows: only a controller that can carry an
+                    // uncertain steer may checkpoint over one.
+                    let barrier = match self.snapshot.dispatches.get(command_id) {
+                        Some(dispatch)
+                            if already_accepted
+                                && matches!(
+                                    dispatch.command,
+                                    RelayCommand::BeginCheckpoint { .. }
+                                ) =>
+                        {
+                            dispatch.command.clone()
+                        }
+                        _ => RelayCommand::BeginCheckpoint {
                             reason: Some("idle worker replacement".into()),
+                            preserves_uncertain_steering: envelope.protocol_version
+                                >= mj_core::relay::RELAY_CHECKPOINT_UNCERTAIN_STEERING_PROTOCOL,
                         },
-                    )? {
+                    };
+                    match self.submit_command(command_id, barrier)? {
                         Ok(RelayResponsePayload::Accepted { ordinal, .. }) => {
                             RelayResponsePayload::IdleReservation {
                                 ordinal: Some(ordinal),
@@ -594,7 +639,10 @@ impl DurableRelay {
                 self.install_prompt_context(text.clone())?;
                 RelayResponsePayload::PromptContextInstalled
             }
-            RelayRequest::AttachmentPresent { .. }
+            RelayRequest::PrepareSync { .. }
+            | RelayRequest::ReadSyncRange { .. }
+            | RelayRequest::ReleaseSync { .. }
+            | RelayRequest::AttachmentPresent { .. }
             | RelayRequest::InstallAttachment { .. }
             | RelayRequest::ReadAttachment { .. }
             | RelayRequest::FileAttachmentPresent { .. }
@@ -717,10 +765,40 @@ impl DurableRelay {
         after_ordinal: u64,
         after_digest: &str,
         known_state_digest: Option<&str>,
+        harness_preparation: Option<HarnessPreparation>,
     ) -> Result<std::result::Result<RelayResponsePayload, RelayProtocolError>> {
-        let state = self.operational_state();
-        self.replay_plan()
-            .attach(after_ordinal, after_digest, state, known_state_digest)
+        if let Err(error) = self.validate_db_cursor(after_ordinal, after_digest) {
+            return Ok(Err(relay_protocol_error(
+                RelayErrorCode::Desynchronized,
+                error.to_string(),
+                false,
+                Some(self.db_desynchronized_detail(after_ordinal, after_digest)),
+            )));
+        }
+        let result = self
+            .prepare_raw_attach(
+                String::new(),
+                0,
+                after_ordinal,
+                after_digest,
+                known_state_digest,
+                harness_preparation,
+            )
+            .and_then(|raw| raw.finish_payload());
+        match result {
+            Ok(payload) => Ok(Ok(payload)),
+            Err(error) => {
+                if let Some(corrupt) = error.downcast_ref::<db::UnreadableRelayOutbox>() {
+                    return Ok(Err(self.desynchronized_after_unreadable_outbox(
+                        after_ordinal,
+                        after_digest,
+                        corrupt.recover_after,
+                        corrupt.detail.clone(),
+                    )?));
+                }
+                Err(error)
+            }
+        }
     }
 
     fn acknowledge(
@@ -728,27 +806,17 @@ impl DurableRelay {
         through_ordinal: u64,
         through_digest: &str,
     ) -> Result<std::result::Result<RelayResponsePayload, RelayProtocolError>> {
-        let plan = self.replay_plan();
-        if let Err(error) = plan.validate_cursor(through_ordinal, through_digest) {
+        if let Err(error) = self.validate_db_cursor(through_ordinal, through_digest) {
             return Ok(Err(relay_protocol_error(
                 RelayErrorCode::Desynchronized,
                 error.to_string(),
                 false,
-                Some(plan.desynchronized_detail(through_ordinal, through_digest)),
+                Some(self.db_desynchronized_detail(through_ordinal, through_digest)),
             )));
         }
         if through_ordinal > self.snapshot.acknowledged_through {
-            let mut next_snapshot = self.snapshot.clone();
-            next_snapshot.acknowledged_through = through_ordinal;
-            next_snapshot.acknowledged_digest = through_digest.to_owned();
-            // The acknowledgement becomes durable before any journal GC.
-            self.commit_snapshot(next_snapshot)?;
-        }
-        // An earlier attempt may have durably advanced the ACK and then
-        // failed while rewriting or pruning history. Retrying the exact ACK
-        // must retry that cleanup instead of treating it as wholly complete.
-        if through_ordinal == self.snapshot.acknowledged_through {
-            self.garbage_collect_relay_history()?;
+            self.snapshot.acknowledged_through = through_ordinal;
+            self.snapshot.acknowledged_digest = through_digest.to_owned();
         }
         Ok(Ok(RelayResponsePayload::Acknowledged {
             through_ordinal: self.snapshot.acknowledged_through,

@@ -1,7 +1,37 @@
 //! Shared relay messages, deterministic state and framing. Durable execution lives in mj-worker.
+/// Fixed worker admission outcomes safe to show to a person.
+pub mod public_refusal {
+    pub const QUESTION_INACTIVE: &str = "The prose question is no longer active";
+    pub const UNCERTAIN_STEERING: &str =
+        "Resolve uncertain steering delivery before checkpointing or moving this session";
+    pub const TURN_CHANGED: &str = "Turn or queue changed; refresh the available controls";
+    pub const CANCEL_PENDING: &str = "Cancellation is already pending";
+    pub const STEERING_CHANGED: &str = "The steering operation changed";
+    pub const WAIT_ORIGINAL_TURN: &str =
+        "Wait for the original turn to settle before retrying uncertain input";
+    pub const WAIT_REMOVE_PROMPT: &str = "Wait for steering to settle before removing its prompt";
+    pub const WAIT_CLEAR_QUEUE: &str = "Wait for steering to settle before clearing the queue";
+    pub const TURN_CHANGED_BEFORE_DELIVERY: &str = "Turn or queue changed before control delivery";
+
+    pub fn is_public(message: &str) -> bool {
+        matches!(
+            message,
+            QUESTION_INACTIVE
+                | UNCERTAIN_STEERING
+                | TURN_CHANGED
+                | CANCEL_PENDING
+                | STEERING_CHANGED
+                | WAIT_ORIGINAL_TURN
+                | WAIT_REMOVE_PROMPT
+                | WAIT_CLEAR_QUEUE
+                | TURN_CHANGED_BEFORE_DELIVERY
+        )
+    }
+}
 pub mod capacity;
-pub mod protocol;
 #[doc(hidden)]
+pub mod legacy_apply;
+pub mod protocol;
 pub mod snapshot;
 mod types;
 use crate::archive::CanonicalQueuedPrompt;
@@ -245,7 +275,11 @@ pub const RELAY_COLOCATED_P2P_PROTOCOL: u32 = 101;
 /// 102 admits ordinal child quota retries ahead of held Move input and
 /// atomically withdraws queued retries when their turn is handed back.
 pub const RELAY_HELD_QUOTA_RETRY_PROTOCOL: u32 = 102;
-pub const RELAY_PROTOCOL_VERSION: u32 = RELAY_HELD_QUOTA_RETRY_PROTOCOL;
+/// Checkpoint requests can preserve uncertain steering at the cut.
+pub const RELAY_CHECKPOINT_UNCERTAIN_STEERING_PROTOCOL: u32 = 103;
+/// Live checkpoint sync requests and reports.
+pub const RELAY_LIVE_SYNC_PROTOCOL: u32 = 104;
+pub const RELAY_PROTOCOL_VERSION: u32 = RELAY_LIVE_SYNC_PROTOCOL;
 /// Connection-only worker CPU measurements.
 pub const RELAY_CPU_USAGE_PROTOCOL: u32 = 29;
 
@@ -296,7 +330,8 @@ pub const RELAY_EVENT_DIGEST_DOMAIN_V2: &[u8] = b"hel-relay-event-v2\0";
 // writers would drop it, so a later start could restore another harness's model.
 // Revision 34 is breaking: older workers cannot preserve quota-interrupted or injected steer input.
 // Revision 35 is breaking: older workers discard local peer reporting state.
-pub const RELAY_STATE_VERSION: u32 = 35;
+// Revision 36 is breaking: older readers reject direct hook deliveries with steering.
+pub const RELAY_STATE_VERSION: u32 = 36;
 /// The relay snapshot inside a worker root. Teardown and restore name it from
 /// here rather than repeating the literal.
 pub const RELAY_STATE_FILE: &str = "relay-state.json";
@@ -305,6 +340,30 @@ pub const RELAY_JOURNAL_DIR: &str = "relay-journal";
 /// The seed a checkpoint restore leaves in a worker root for the relay that
 /// opens next. It carries only what a fresh relay cannot derive on its own.
 pub const RESTORED_RELAY_SEED_FILE: &str = "relay-seed.json";
+/// SQLite relay and its possible transaction sidecars.
+pub const RELAY_DB_FILE: &str = "relay.db";
+pub const RELAY_DB_WAL_FILE: &str = "relay.db-wal";
+pub const RELAY_DB_SHM_FILE: &str = "relay.db-shm";
+pub const RELAY_DB_JOURNAL_FILE: &str = "relay.db-journal";
+/// Durable relay files, excluding the seed which may be replaced on restore.
+pub const RELAY_ROOT_DURABLE_ARTIFACTS: &[&str] = &[
+    RELAY_STATE_FILE,
+    RELAY_JOURNAL_DIR,
+    RELAY_DB_FILE,
+    RELAY_DB_WAL_FILE,
+    RELAY_DB_SHM_FILE,
+    RELAY_DB_JOURNAL_FILE,
+];
+/// All relay-owned root artifacts, including the restore seed.
+pub const RELAY_ROOT_ARTIFACTS: &[&str] = &[
+    RELAY_STATE_FILE,
+    RELAY_JOURNAL_DIR,
+    RESTORED_RELAY_SEED_FILE,
+    RELAY_DB_FILE,
+    RELAY_DB_WAL_FILE,
+    RELAY_DB_SHM_FILE,
+    RELAY_DB_JOURNAL_FILE,
+];
 /// File in which a running worker daemon records its own PID, inside its
 /// worker root. Session teardown reads it to stop that daemon before the root
 /// it writes to is removed.
@@ -461,6 +520,8 @@ impl AcpActivityClock {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RestoredRelaySeed {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncertain_steering: Option<crate::archive::CanonicalUncertainSteering>,
     /// Ignored. Archives written by protocol 26 workers carried a command
     /// receipt ledger here; it is accepted so those archives still restore.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -511,6 +572,15 @@ impl RestoredRelaySeed {
     /// The same frontier checks a canonical session snapshot carries, so a
     /// malformed seed is refused before it can become relay state.
     pub fn validate(&self) -> Result<()> {
+        if let Some(steering) = &self.uncertain_steering {
+            anyhow::ensure!(
+                self.queued_prompts
+                    .iter()
+                    .any(|p| p.command_id == steering.queued_prompt_id
+                        && matches!(p.kind, crate::archive::CanonicalQueuedCommandKind::Prompt)),
+                "uncertain steering prompt is not in the restored queue"
+            );
+        }
         if let Some(stack) = &self.notification_stack {
             stack.validate_at(self.event_frontier)?;
         }

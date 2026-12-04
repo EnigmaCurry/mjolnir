@@ -12,6 +12,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -22,7 +24,11 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 )
 
-const schemaVersion int64 = 158
+const schemaVersion int64 = 170
+
+// StoreSchemaVersion is the schema revision this build reads and writes,
+// for migration peers to compare.
+const StoreSchemaVersion int64 = schemaVersion
 
 // TestSession is a fully populated stopped session record for tests.
 func TestSession(id, bundle string) core.SessionRecord {
@@ -56,7 +62,7 @@ func TestSession(id, bundle string) core.SessionRecord {
 		ViewedThroughEventOrdinal: 7,
 		LastCheckpointError:       &lastCheckpointError,
 		Checkpoint: &core.CheckpointMetadata{
-			ArchivePath:   "sessions/test.hel.zip",
+			ArchivePath:   filepath.Join(os.TempDir(), "fixture", "sessions", "test.hel.zip"),
 			Sha256:        strings.Repeat("a", 64),
 			CreatedAt:     "2026-08-12T01:00:00Z",
 			EventFrontier: 6,

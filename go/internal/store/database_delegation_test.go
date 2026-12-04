@@ -151,6 +151,7 @@ func TestFinishedReportOutboxAndMarkerCommitOrRollBackTogether(t *testing.T) {
 	delegationMust(t, SaveSubagentSession(&child, &relation))
 	report := delegationDecode[core.SubagentFinishedReport](t, `{
             "child_session_id":"child", "task_name":"audit", "state":"completed", "finished":true,
+            "unanswered_event_keys":["A","B"],
             "output":"the report", "report_dir":"/reports/child"
         }`)
 	identity := delegationDecode[core.SubagentFinishIdentity](t, `{
@@ -204,16 +205,192 @@ func TestFinishedReportOutboxAndMarkerCommitOrRollBackTogether(t *testing.T) {
 	newerReport := report
 	newOutput := "new report"
 	newerReport.Output = &newOutput
+	newerReport.UnansweredEventKeys = []string{"A", "B", "C"}
+	newerReport.MessageDeliveries = nil
+	for _, key := range []string{"A", "B", "C"} {
+		newerReport.MessageDeliveries = append(newerReport.MessageDeliveries,
+			json.RawMessage(fmt.Sprintf(`{"event_key":%q,"status":"unanswered"}`, key)))
+	}
 	delegationMust(t, EnqueueSubagentReports("parent", []SubagentFinishReport{{Identity: newer, Report: newerReport}}, nil))
 	stale := report
 	parked := true
 	stale.Parked = &parked
 	delegationMust(t, EnqueueSubagentReports("parent", []SubagentFinishReport{{Identity: identity, Report: stale}}, nil))
-	if len(pending()) != 2 {
-		t.Fatalf("reports = %d", len(pending()))
+	rows := pending()
+	if len(rows) != 2 {
+		t.Fatalf("reports = %d", len(rows))
+	}
+	var advised [][]string
+	for _, row := range rows {
+		var event core.MailboxEvent
+		delegationMust(t, json.Unmarshal([]byte(row.EventJSON), &event))
+		finished, ok := event.Body.(core.MailboxEventBodySubagentFinished)
+		if !ok {
+			t.Fatalf("wrong report %#v", event.Body)
+		}
+		if slices.Equal(finished.Report.UnansweredEventKeys, []string{"C"}) {
+			if len(finished.Report.MessageDeliveries) != 1 {
+				t.Fatalf("deliveries %s", finished.Report.MessageDeliveries)
+			}
+			var delivery map[string]any
+			delegationMust(t, json.Unmarshal(finished.Report.MessageDeliveries[0], &delivery))
+			if delivery["event_key"] != "C" {
+				t.Fatalf("delivery %v", delivery)
+			}
+		}
+		advised = append(advised, finished.Report.UnansweredEventKeys)
+	}
+	slices.SortFunc(advised, slices.Compare[[]string])
+	if !reflect.DeepEqual(advised, [][]string{{"A", "B"}, {"C"}}) {
+		t.Fatalf("advised %q", advised)
 	}
 	if marker := reportedFinish(); marker == nil || !reflect.DeepEqual(*marker, newer) {
 		t.Fatalf("marker = %+v", marker)
+	}
+}
+
+// Hard-won: #1725: a failed or /clear-discarded finish report never
+// reached the parent, so it must not suppress resend advice on a later
+// finish.
+func TestUnansweredKeysIgnoreFailedAndClearDiscardedFinishReports(t *testing.T) {
+	if !delegationIsolated(t, "MJ_TEST_UNANSWERED_KEYS_REPORT_STATE", "unanswered-report-state",
+		"TestUnansweredKeysIgnoreFailedAndClearDiscardedFinishReports") {
+		return
+	}
+	writer := InstallIsolatedTestWriter()
+	defer writer.Shutdown()
+	parent := CheckpointTestSession("parent")
+	delegationMust(t, SaveSession(&parent))
+	children := []string{"queued", "delivered", "failed", "discarded"}
+	for _, child := range children {
+		relation := delegationDecode[core.SubagentRecord](t, fmt.Sprintf(`{
+            "child_session_id":%q, "parent_session_id":"parent", "task_name":"audit",
+            "profile_id":"profile", "working_directory":"", "initial_prompt":"audit",
+            "request_key":%q, "created_at":"now"
+        }`, child, "task-"+child))
+		session := CheckpointTestSession(child)
+		delegationMust(t, SaveSubagentSession(&session, &relation))
+	}
+	seedIdentity := func(ordinal uint64) core.SubagentFinishIdentity {
+		return delegationDecode[core.SubagentFinishIdentity](t, fmt.Sprintf(
+			`{"kind":"terminal", "state":"completed", "detail":"prior report", "last_completed_ordinal":%d}`, ordinal))
+	}
+	report := func(child string, keys []string, deliveries bool) core.SubagentFinishedReport {
+		value := map[string]any{
+			"child_session_id": child, "task_name": "audit", "state": "completed",
+			"finished": true, "unanswered_event_keys": keys,
+			"output": "report", "report_dir": "/reports/child",
+		}
+		if deliveries {
+			var list []any
+			for _, key := range keys {
+				list = append(list, map[string]any{"event_key": key, "status": "unanswered", "message": "queued"})
+			}
+			value["message_deliveries"] = list
+		}
+		encoded, err := json.Marshal(value)
+		delegationMust(t, err)
+		return delegationDecode[core.SubagentFinishedReport](t, string(encoded))
+	}
+	event := func(key string, report core.SubagentFinishedReport) string {
+		encoded, err := json.Marshal(core.MailboxEvent{
+			Key:         key,
+			Source:      "mjolnir",
+			Wake:        true,
+			CreatedAtMs: 1,
+			Body:        core.MailboxEventBodySubagentFinished{Report: &report},
+		})
+		delegationMust(t, err)
+		return string(encoded)
+	}
+	text := func(value string) *string { return &value }
+	ordinal := func(value uint64) *uint64 { return &value }
+	type seed struct {
+		child           string
+		acceptedAt      *string
+		acceptedOrdinal *uint64
+		failure         *string
+		state           bool
+		discarded       bool
+	}
+	seeds := []seed{
+		{child: "queued"},
+		{child: "delivered", acceptedAt: text("2026-08-12T00:00:01Z"), acceptedOrdinal: ordinal(1), state: true},
+		{child: "failed", acceptedAt: text("2026-08-12T00:00:02Z"), failure: text(MailboxClearedReason)},
+		{child: "discarded", acceptedAt: text("2026-08-12T00:00:03Z"), acceptedOrdinal: ordinal(1), state: true, discarded: true},
+	}
+	_, err := submitDatabaseWrite("seed finish reports", func(connection *Connection) (struct{}, error) {
+		for _, seed := range seeds {
+			identity := seedIdentity(1)
+			key := SubagentReportKey("parent", seed.child, &identity)
+			if _, err := connection.Exec(`INSERT INTO mailbox_outbox(event_key,target_session_id,event_json,wake,unpark,created_at,accepted_at,accepted_ordinal,failure)
+                     VALUES (?1,'parent',?2,1,0,'2026-08-12T00:00:00Z',?3,?4,?5)`,
+				key, event(key, report(seed.child, []string{"A", "B"}, false)), seed.acceptedAt, seed.acceptedOrdinal, seed.failure); err != nil {
+				return struct{}{}, err
+			}
+			if seed.state {
+				var discarded *string
+				if seed.discarded {
+					discarded = text(MailboxClearedReason)
+				}
+				if _, err := connection.Exec(`INSERT INTO mailbox_delivery_state(session_id,event_key,accepted_ordinal,updated_at_ms,discarded_reason)
+                         VALUES ('parent',?1,?2,1,?3)`, key, seed.acceptedOrdinal, discarded); err != nil {
+					return struct{}{}, err
+				}
+			}
+		}
+		return struct{}{}, nil
+	})
+	delegationMust(t, err)
+	type advice struct {
+		keys       []string
+		deliveries [][2]string
+	}
+	advised := map[string]advice{}
+	for _, child := range children {
+		identity := seedIdentity(2)
+		delegationMust(t, EnqueueSubagentReports("parent",
+			[]SubagentFinishReport{{Identity: identity, Report: report(child, []string{"A", "B", "C"}, true)}}, nil))
+		key := SubagentReportKey("parent", child, &identity)
+		stored, err := submitDatabaseWrite("read advised report", func(connection *Connection) (string, error) {
+			var stored string
+			err := connection.QueryRow("SELECT event_json FROM mailbox_outbox WHERE event_key=?1", key).Scan(&stored)
+			return stored, err
+		})
+		delegationMust(t, err)
+		event := delegationDecode[core.MailboxEvent](t, stored)
+		finished, ok := event.Body.(core.MailboxEventBodySubagentFinished)
+		if !ok {
+			t.Fatal("wrong report")
+		}
+		var deliveries [][2]string
+		for _, delivery := range finished.Report.MessageDeliveries {
+			var fields struct {
+				EventKey string `json:"event_key"`
+				Status   string `json:"status"`
+			}
+			delegationMust(t, json.Unmarshal(delivery, &fields))
+			deliveries = append(deliveries, [2]string{fields.EventKey, fields.Status})
+		}
+		advised[child] = advice{keys: finished.Report.UnansweredEventKeys, deliveries: deliveries}
+	}
+	if !slices.Equal(advised["queued"].keys, []string{"C"}) {
+		t.Fatalf("a queued report was already advised: %v", advised["queued"].keys)
+	}
+	if !slices.Equal(advised["queued"].deliveries, [][2]string{{"C", "unanswered"}}) {
+		t.Fatalf("%v", advised["queued"].deliveries)
+	}
+	if !slices.Equal(advised["delivered"].keys, []string{"C"}) {
+		t.Fatalf("a delivered report was already advised: %v", advised["delivered"].keys)
+	}
+	if !slices.Equal(advised["failed"].keys, []string{"A", "B", "C"}) {
+		t.Fatalf("a report that failed before acceptance never advised the parent: %v", advised["failed"].keys)
+	}
+	if !slices.Equal(advised["discarded"].keys, []string{"A", "B", "C"}) {
+		t.Fatalf("a report discarded by /clear after acceptance never advised the parent: %v", advised["discarded"].keys)
+	}
+	if !slices.Equal(advised["discarded"].deliveries, [][2]string{{"A", "unanswered"}, {"B", "unanswered"}, {"C", "unanswered"}}) {
+		t.Fatalf("%v", advised["discarded"].deliveries)
 	}
 }
 
@@ -303,8 +480,7 @@ func TestRetiringLegacyWaitTransfersReportsAtomically(t *testing.T) {
 		t.Fatalf("reports = %d", len(rows))
 	}
 	event := delegationDecode[core.MailboxEvent](t, rows[0].EventJSON)
-	key, err := subagentReportKey("parent", "child", &identity)
-	delegationMust(t, err)
+	key := SubagentReportKey("parent", "child", &identity)
 	if event.Key != key {
 		t.Fatalf("event key = %s, want %s", event.Key, key)
 	}

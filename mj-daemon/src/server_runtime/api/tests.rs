@@ -4,6 +4,39 @@ use mj_controller::profile_catalog::{ProfileCatalog, counting_probe, test_config
 use mj_core::config::HarnessKind;
 use mj_core::state::SessionRecord;
 
+#[tokio::test]
+async fn live_sync_detail_reads_published_store_time() {
+    if !isolated_parked_test("live_sync_detail_reads_published_store_time") {
+        return;
+    }
+    let _writer = mj_controller::database::install_isolated_test_writer();
+    store_parent_and_child("child-1");
+    let backend = child_backend(
+        "child-1",
+        mj_core::state::MaterializedSession::empty("child-1"),
+        vec![],
+        vec![],
+    );
+    assert_eq!(
+        backend
+            .live_checkpoint_published_at("child-1".into())
+            .await
+            .unwrap(),
+        None
+    );
+    mj_controller::database::publish_generation("child-1", 1, 1, "build-test", "{}").unwrap();
+    let row = mj_controller::database::load_published_generation("child-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        backend
+            .live_checkpoint_published_at("child-1".into())
+            .await
+            .unwrap(),
+        Some(row.published_at)
+    );
+}
+
 // Hard-won: #1450 review: autonomous outcomes must preserve turn identity and queued work.
 #[test]
 fn child_progress_uses_the_published_turn_and_report_together() {
@@ -203,6 +236,20 @@ struct RecordingExports {
 }
 
 impl ExportRuntime for RecordingExports {
+    fn subscribe_github(
+        self: Arc<Self>,
+        session: String,
+        target: String,
+        requested_at_ms: i64,
+    ) -> BoxFuture<'static, Result<serde_json::Value>> {
+        Box::pin(async move {
+            Ok(serde_json::json!({
+                "session": session,
+                "target": target,
+                "requested_at_ms": requested_at_ms,
+            }))
+        })
+    }
     fn set_review_baseline(
         &self,
         session_id: String,
@@ -551,6 +598,30 @@ async fn legacy_list_profiles_is_refused() {
         )
         .await;
     assert!(result.is_error && result.message.contains("no longer available"));
+}
+
+#[tokio::test]
+async fn subscribe_dispatch_forwards_session_and_target() {
+    let (backend, _) = selection_backend(SAME_MODELS, None).await;
+    let result = backend
+        .execute_subagent_tool(
+            "parent-1".into(),
+            mj_core::subagent::SubagentToolRequest {
+                originating_command_id: None,
+                request_id: "subscribe".into(),
+                created_at_ms: 1_700_000_000_123,
+                action: mj_core::subagent::SubagentToolAction::SubscribeGithub {
+                    target: "acme/repo#42".into(),
+                },
+            },
+        )
+        .await;
+    assert!(!result.is_error, "{}", result.message);
+    let value: serde_json::Value = serde_json::from_str(&result.message).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({"session":"parent-1", "target":"acme/repo#42", "requested_at_ms": 1_700_000_000_123i64})
+    );
 }
 
 #[tokio::test]
@@ -1181,6 +1252,7 @@ impl ExportRuntime for ParentExports {
 
 fn parent_record(id: &str, profile: &str) -> SessionRecord {
     SessionRecord {
+        published_mirror_at_ms: None,
         oracle_choice: None,
         oracle: true,
         notifications_ignored: false,
@@ -1645,7 +1717,6 @@ async fn prompt_reports_a_session_the_manager_does_not_hold() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_worker_command_an_older_hel_cannot_serve_runs_on_the_staged_control_worker() {
-    use std::os::unix::fs::PermissionsExt;
     const SESSION: &str = "0123456789abcdef0123456789abcdef";
     struct Stager {
         script: &'static str,
@@ -1661,9 +1732,11 @@ async fn a_worker_command_an_older_hel_cannot_serve_runs_on_the_staged_control_w
         ) -> Result<()> {
             self.staged
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            let path = std::path::Path::new(root).join("hel-control");
-            std::fs::write(&path, self.script)?;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+            mj_core::test_hooks::install_script_only_fake(
+                std::path::Path::new(root),
+                "hel-control",
+                self.script,
+            );
             Ok(())
         }
     }
@@ -1673,8 +1746,7 @@ async fn a_worker_command_an_older_hel_cannot_serve_runs_on_the_staged_control_w
         std::fs::create_dir_all(&worker_root).unwrap();
         let old_hel = "#!/bin/sh\necho 'error: unrecognized subcommand' >&2\nexit 2\n";
         let hel = worker_root.join("hel");
-        std::fs::write(&hel, old_hel).unwrap();
-        std::fs::set_permissions(&hel, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mj_core::test_hooks::install_script_only_fake(&worker_root, "hel", old_hel);
         let layout = SessionExportLayout {
             backend: mj_core::targets::TargetLocator::LocalBare {
                 worker_root: worker_root.to_str().unwrap().to_owned(),
@@ -1700,7 +1772,8 @@ async fn a_worker_command_an_older_hel_cannot_serve_runs_on_the_staged_control_w
                 stager,
             )
             .await;
-            let untouched = std::fs::read_to_string(&hel).unwrap() == old_hel;
+            let untouched =
+                std::fs::read_to_string(hel.with_extension("script")).unwrap() == old_hel;
             let staged = staged.load(std::sync::atomic::Ordering::Acquire);
             drop(directory);
             (result, staged, untouched)
@@ -1710,7 +1783,9 @@ async fn a_worker_command_an_older_hel_cannot_serve_runs_on_the_staged_control_w
     let (result, staged, untouched) = run("#!/bin/sh\nprintf 'bundle via %s' \"$0\"\n").await;
     let bytes = result.unwrap();
     assert!(
-        String::from_utf8(bytes).unwrap().ends_with("/hel-control"),
+        String::from_utf8(bytes)
+            .unwrap()
+            .ends_with("/hel-control.script"),
         "the staged control worker ran the command"
     );
     assert_eq!((staged, untouched), (1, true));
@@ -1733,7 +1808,6 @@ async fn a_worker_command_an_older_hel_cannot_serve_runs_on_the_staged_control_w
 #[cfg(unix)]
 #[tokio::test]
 async fn a_missing_hel_is_recovered_by_staging_the_control_worker() {
-    use std::os::unix::fs::PermissionsExt;
     const SESSION: &str = "0123456789abcdef0123456789abcdef";
     struct Stager {
         staged: Arc<std::sync::atomic::AtomicUsize>,
@@ -1749,9 +1823,11 @@ async fn a_missing_hel_is_recovered_by_staging_the_control_worker() {
             self.staged
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             std::fs::create_dir_all(root)?;
-            let path = std::path::Path::new(root).join("hel-control");
-            std::fs::write(&path, "#!/bin/sh\nprintf 'bundle via %s' \"$0\"\n")?;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+            mj_core::test_hooks::install_script_only_fake(
+                std::path::Path::new(root),
+                "hel-control",
+                "#!/bin/sh\nprintf 'bundle via %s' \"$0\"\n",
+            );
             Ok(())
         }
     }
@@ -1763,9 +1839,7 @@ async fn a_missing_hel_is_recovered_by_staging_the_control_worker() {
         let worker_root = directory.path().join(SESSION);
         if !missing_root {
             std::fs::create_dir_all(&worker_root).unwrap();
-            let hel_path = worker_root.join("hel");
-            std::fs::write(&hel_path, hel).unwrap();
-            std::fs::set_permissions(&hel_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            mj_core::test_hooks::install_script_only_fake(&worker_root, "hel", hel);
         }
         let layout = SessionExportLayout {
             backend: mj_core::targets::TargetLocator::LocalBare {
@@ -1796,7 +1870,9 @@ async fn a_missing_hel_is_recovered_by_staging_the_control_worker() {
         let (result, staged) = run_case(missing_root, hel).await;
         let bytes = result.unwrap();
         assert!(
-            String::from_utf8(bytes).unwrap().ends_with("/hel-control"),
+            String::from_utf8(bytes)
+                .unwrap()
+                .ends_with("/hel-control.script"),
             "the staged control worker ran the command"
         );
         assert_eq!(staged, 1);
@@ -1830,7 +1906,6 @@ async fn a_missing_hel_is_recovered_by_staging_the_control_worker() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_fetch_from_a_root_without_hel_stages_the_control_worker() {
-    use std::os::unix::fs::PermissionsExt;
     const CHILD: &str = "MJ_FETCH_MISSING_HEL_CHILD";
     const SESSION: &str = "0123456789abcdef0123456789abcdef";
     if std::env::var_os(CHILD).is_none() {
@@ -1874,12 +1949,11 @@ async fn a_fetch_from_a_root_without_hel_stages_the_control_worker() {
             self.staged
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             std::fs::create_dir_all(root)?;
-            let path = std::path::Path::new(root).join("hel-control");
-            std::fs::write(
-                &path,
+            mj_core::test_hooks::install_script_only_fake(
+                std::path::Path::new(root),
+                "hel-control",
                 "#!/bin/sh\nprintf '%s\\n' '{\"kind\":\"file\",\"path\":\"/w/out\",\"length\":5}'\nprintf 'hello'\n",
-            )?;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+            );
             Ok(())
         }
     }
@@ -2007,23 +2081,20 @@ async fn a_stopped_sessions_patch_export_reads_its_checkpoint_even_with_a_locato
 #[cfg(unix)]
 #[tokio::test]
 async fn a_dropped_live_export_request_stops_its_worker_command() {
-    use std::os::unix::fs::PermissionsExt;
     const SESSION: &str = "0123456789abcdef0123456789abcdef";
     let directory = tempfile::tempdir().unwrap();
     // The worker root is named for its session.
     let worker_root = directory.path().join(SESSION);
     std::fs::create_dir_all(&worker_root).unwrap();
-    let script = worker_root.join("hel");
     let pid_file = worker_root.join("pid");
-    std::fs::write(
-        &script,
-        format!(
+    mj_core::test_hooks::install_script_only_fake(
+        &worker_root,
+        "hel",
+        &format!(
             "#!/bin/sh\necho $$ > '{}'\nexec sleep 300\n",
             pid_file.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let layout = SessionExportLayout {
         backend: mj_core::targets::TargetLocator::LocalBare {
             worker_root: worker_root.to_str().unwrap().to_owned(),
@@ -6692,7 +6763,7 @@ async fn outbox_fails_queued_parent_message_for_protocol_33_and_reports_it() {
     let exports = ParkingExports::new(SessionState::Running, None);
     let exports_trait: Arc<dyn ExportRuntime> = exports.clone();
     let pending = mj_controller::database::pending_mailbox_events(10).unwrap();
-    crate::daemon::mailbox_delivery::deliver_session_events(
+    let _ = crate::daemon::mailbox_delivery::deliver_session_events(
         exports_trait,
         remote.control.clone(),
         tokio_util::sync::CancellationToken::new(),
@@ -9040,7 +9111,17 @@ async fn report_reconcile_fails_while_the_parent_queue_connects_and_a_retry_reco
         .reconcile_parent_reports("parent-1")
         .await
         .unwrap_err();
-    assert!(format!("{error:#}").contains("connecting"), "{error:#}");
+    assert!(error.is::<DelegationQueueConnecting>(), "{error:#}");
+    let mut failed = active_parent_view("working");
+    failed.snapshot.as_mut().unwrap().subagent_queue_error =
+        Some("delegation queue synchronization failed: hello timed out".into());
+    let (backend, _) = report_backend(failed);
+    let failure = backend
+        .reconcile_parent_reports("parent-1")
+        .await
+        .unwrap_err();
+    assert!(!failure.is::<DelegationQueueConnecting>());
+    assert!(format!("{failure:#}").contains("hello timed out"));
     assert!(
         mj_controller::database::pending_mailbox_events(10)
             .unwrap()

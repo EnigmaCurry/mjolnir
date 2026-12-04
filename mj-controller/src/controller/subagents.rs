@@ -438,6 +438,7 @@ impl Controller {
             orchestrator: request.orchestrator,
         };
         let mut session = SessionRecord {
+            published_mirror_at_ms: None,
             oracle_choice: None,
             oracle: false,
             notifications_ignored: true,

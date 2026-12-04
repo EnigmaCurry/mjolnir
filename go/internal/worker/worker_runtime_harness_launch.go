@@ -20,7 +20,6 @@ import (
 	"log/slog"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -194,8 +193,7 @@ func prepareHarnessLaunchInner(ctx context.Context, harness core.HarnessKind, po
 			}
 			if node != nil {
 				launch.managedNode = node
-				lease := node.LeasePath()
-				spec.NodeLease = &lease
+				spec.NodeLease = node.LeasePath()
 				path, ok := environment["PATH"]
 				if !ok {
 					launch.Release()
@@ -226,8 +224,7 @@ func prepareHarnessLaunchInner(ctx context.Context, harness core.HarnessKind, po
 	maps.Copy(environment, located.Environment)
 	launch.managed = located.Managed
 	if located.Managed != nil {
-		lease := located.Managed.LeasePath
-		spec.HarnessLease = &lease
+		spec.HarnessLease = located.Managed.LeasePath
 	}
 	command := spec.Command
 	if !filepath.IsAbs(command) && len(workerRuntimePathComponents(command)) > 1 {
@@ -307,9 +304,9 @@ func freezeNodeEntrypoints(ctx context.Context, setup string, launch *PreparedHa
 	if !bridgeUsesNode && len(providers) == 0 {
 		return nil
 	}
-	probe := exec.Command("node", "-p", "process.execPath")
-	probe.Env = workerRuntimeEnvironmentList(launch.environment)
-	probe.Dir = launch.Spec.Cwd
+	// Rust's Command finds node on the launch's PATH, not the worker's.
+	probe := childCommand("node", []string{"-p", "process.execPath"}, launch.environment)
+	probe.Dir = "/"
 	output, err := core.Capture(ctx, probe)
 	if err != nil {
 		return fmt.Errorf("resolve bridge Node executable: %w", err)

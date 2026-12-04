@@ -358,6 +358,128 @@ fn an_opencode_checkpoint_keeps_live_sessions_and_no_login_secret() {
     }
 }
 
+/// MiniMax Code 0.8.2 keeps a conversation's messages in a dated directory
+/// named by the encoded session ID, and its session record, which names that
+/// directory, in a shared SQLite database. A checkpoint keeps that session's
+/// directories and the database, the record still only in the write-ahead log
+/// included, and never another session's directories or the database's
+/// backups. mcode loads a session only in the workspace its record names, so
+/// a restore at a new workspace path records the new one.
+// Hard-won: #1736: mcode sessions could not suspend because the checkpoint scanned none of mcode's storage.
+#[test]
+fn an_mcode_checkpoint_keeps_the_conversation_and_its_session_record() {
+    // An ID and the directory mcode 0.8.2 created for it.
+    const ID: &str = "mvs_35bce7a8a3e74b1e93e9d2c044e8375b";
+    const DIRECTORY: &str = "v2/sessions/2026/12/03/18-15-32-153-session_bXZzXzM1YmNlN2E4YTNlNzRiMWU5M2U5ZDJjMDQ0ZTgzNzVi";
+    const DATABASE: &str = "v2/sqlite/runtime-state.sqlite";
+    let temp = tempfile::tempdir().unwrap();
+    let (mut spec, _) = fixture(temp.path());
+    spec.session.harness_kind = HarnessKind::Mcode;
+    spec.session.native_session_id = ID.into();
+    let home = temp.path().join("minimax");
+    spec.harness_home = home.clone();
+    let files = [
+        format!("{DIRECTORY}/manifest.json"),
+        format!("{DIRECTORY}/messages.jsonl"),
+        format!("{DIRECTORY}/reports/tool-outputs/call.txt"),
+        format!("sessions/{ID}/permission.json"),
+        // Another session's files, the backup and the login stay behind.
+        "v2/sessions/2026/12/03/18-20-00-000-session_bXZzX290aGVy/messages.jsonl".into(),
+        "sessions/mvs_other/permission.json".into(),
+        "v2/sqlite/backups/runtime-state-before-v2-migration.sqlite".into(),
+        "config.yaml".into(),
+    ];
+    for file in &files {
+        let path = home.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"{}\n").unwrap();
+    }
+    fs::create_dir_all(home.join("v2/sqlite")).unwrap();
+    let live = rusqlite::Connection::open(home.join(DATABASE)).unwrap();
+    live.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA wal_autocheckpoint = 0;
+         CREATE TABLE local_runtime_sessions (session_id TEXT PRIMARY KEY,
+             record_json TEXT NOT NULL, workspace_dir TEXT, project_workspace_dir TEXT,
+             history_relative_dir TEXT);
+         PRAGMA wal_checkpoint(TRUNCATE);",
+    )
+    .unwrap();
+    live.execute(
+        "INSERT INTO local_runtime_sessions VALUES
+             (?1, '{\"workspaceDir\":\"/old/app\",\"title\":\"t\"}', '/old/app', '/old/app', ?2)",
+        [ID, DIRECTORY.strip_prefix("v2/sessions/").unwrap()],
+    )
+    .unwrap();
+    assert!(
+        home.join("v2/sqlite/runtime-state.sqlite-wal")
+            .metadata()
+            .unwrap()
+            .len()
+            > 0
+    );
+
+    export_checkpoint(&spec).unwrap();
+    drop(live);
+
+    let archive = read_archive_verified(&spec.output_path).unwrap();
+    assert!(archive_holds_native_conversation(&archive.manifest));
+    let native = archive
+        .manifest
+        .payloads
+        .iter()
+        .filter_map(|descriptor| match &descriptor.role {
+            PayloadRole::NativeArtifact { relative_path } => Some(relative_path.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let mut expected = files[..4].iter().map(PathBuf::from).collect::<Vec<_>>();
+    expected.push(PathBuf::from(DATABASE));
+    expected.sort();
+    assert_eq!(native, expected);
+
+    let restored = temp.path().join("restored");
+    let moved = temp.path().join("moved workspace");
+    restore_checkpoint(
+        &CheckpointRestoreSpec {
+            report_root: None,
+            archive_path: spec.output_path.clone(),
+            workspace_root: spec.workspace_root.clone(),
+            relay_root: temp.path().join("restored-relay"),
+            harness_home: restored.clone(),
+            restore_repositories: false,
+            restore_native: true,
+            queue_policy: QueueRestorePolicy::Restore,
+            primary_repository_root: Some(moved.clone()),
+        },
+        &SystemGit,
+    )
+    .unwrap();
+
+    let database = rusqlite::Connection::open(restored.join(DATABASE)).unwrap();
+    let (directory, workspace, project, record): (String, String, String, String) = database
+        .query_row(
+            "SELECT history_relative_dir, workspace_dir, project_workspace_dir, record_json
+             FROM local_runtime_sessions WHERE session_id = ?1",
+            [ID],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    let moved = moved.to_str().unwrap();
+    assert_eq!((workspace.as_str(), project.as_str()), (moved, moved));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&record).unwrap(),
+        serde_json::json!({"workspaceDir": moved, "title": "t"})
+    );
+    assert!(
+        restored
+            .join("v2/sessions")
+            .join(directory)
+            .join("messages.jsonl")
+            .is_file()
+    );
+}
+
 /// The workspace record agy writes at `trajectory_metadata_blob.main`, as a
 /// protobuf: every workspace root nested in a repeated field 1 and again in a
 /// repeated field 7, around fields that relocation must leave as they are.
@@ -1843,6 +1965,7 @@ fn fixture(temp: &Path) -> (CheckpointExportSpec, PathBuf) {
                 origin_override: None,
             }],
             canonical_session: CanonicalSessionSnapshot {
+                uncertain_steering: None,
                 command_ledger: None,
                 assessment_state: None,
                 notification_stack: None,
@@ -1934,6 +2057,51 @@ fn a_plain_project_directory_is_recorded_but_never_captured_or_restored() {
             .all(|payload| payload.size == 0),
         "a plain folder contributes no Git payload content"
     );
+
+    // The same persisted repository record must survive mirror synthesis.
+    let mirror = crate::mirror::Manifest {
+        repositories_covered: vec![],
+        primary_repository: None,
+        files: vec![],
+        worker_fields_ordinal: 0,
+        trigger: "test".into(),
+        git: mj_core::relay::GitCapture::Captured,
+        git_ordinal: None,
+        git_ordinals: Default::default(),
+        git_capture_times: Some(Default::default()),
+        git_notices: vec![],
+    };
+    let synthesized = crate::mirror::synthesize_mirror_archive(
+        temp.path(),
+        &mirror,
+        spec.canonical_session.clone(),
+        spec.session.clone(),
+        spec.target.clone(),
+        spec.bundle.clone(),
+        vec![repository.metadata.clone()],
+        temp.path(),
+    )
+    .unwrap();
+    let synthesized_archive = read_archive_verified(&synthesized.path).unwrap();
+    assert_eq!(
+        synthesized_archive.manifest.repositories[0].metadata,
+        repository.metadata
+    );
+    restore_checkpoint(
+        &CheckpointRestoreSpec {
+            archive_path: synthesized.path.clone(),
+            workspace_root: spec.workspace_root.clone(),
+            report_root: None,
+            relay_root: temp.path().join("mirror-relay"),
+            harness_home: temp.path().join("mirror-home"),
+            restore_repositories: true,
+            restore_native: true,
+            queue_policy: QueueRestorePolicy::Restore,
+            primary_repository_root: Some(plain.clone()),
+        },
+        &NoGit,
+    )
+    .unwrap();
 
     // The user keeps working in the folder, and a restore must leave it alone:
     // no checkout, no overwrite, no removal of anything added since.
@@ -2583,6 +2751,7 @@ fn checkpoint_collects_the_configured_memory_replica_for_non_claude_harnesses() 
         accepted_reload_operation_id: None,
         cpu_accounting: Default::default(),
         no_github_credentials: false,
+        github_subscribe: false,
         oracle: false,
         orchestrator: false,
         orchestrators_enabled: false,
@@ -4584,8 +4753,71 @@ fn a_native_restore_says_whether_the_continued_session_ever_received_a_prompt() 
 #[test]
 fn restore_seeds_the_relay_frontier_and_can_discard_queued_prompts() {
     let temp = tempfile::tempdir().unwrap();
-    let (spec, _) = fixture(temp.path());
+    let (mut spec, _) = fixture(temp.path());
+    let steering = mj_core::archive::CanonicalUncertainSteering {
+        command_id: "steer-first".into(),
+        active_prompt_id: "prompt-first".into(),
+        queued_prompt_id: spec.canonical_session.queued_prompts[0].command_id.clone(),
+        message: Some("connection lost".into()),
+    };
+    spec.canonical_session.uncertain_steering = Some(steering.clone());
+    spec.canonical_session.mailbox = Some(mj_core::archive::CanonicalMailbox {
+        quota_input: mj_core::archive::CanonicalQuotaInput {
+            pending: vec![json!({"type":"text", "text":"retained"})],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
     export_checkpoint(&spec).unwrap();
+
+    assert_eq!(
+        read_archive_verified(&spec.output_path)
+            .unwrap()
+            .manifest
+            .schema_version,
+        crate::archive::ARCHIVE_SCHEMA_VERSION_UNCERTAIN_STEERING
+    );
+    let mismatched = temp.path().join("uncertain-schema-17.zip");
+    copy_archive_with_schema(
+        &spec.output_path,
+        &mismatched,
+        crate::archive::ARCHIVE_SCHEMA_VERSION_QUOTA_INPUT,
+    );
+    assert!(
+        format!("{:#}", read_archive_verified(&mismatched).unwrap_err())
+            .contains("uncertain steering requires archive schema")
+    );
+    let mut legacy = spec.canonical_session.clone();
+    legacy.uncertain_steering = None;
+    let missing = temp.path().join("uncertain-missing.zip");
+    copy_archive_with_canonical_session(&spec.output_path, &missing, &legacy);
+    assert!(
+        format!("{:#}", read_archive_verified(&missing).unwrap_err())
+            .contains("requires uncertain steering")
+    );
+    let legacy_archive = temp.path().join("legacy-17.zip");
+    copy_archive_with_schema(
+        &missing,
+        &legacy_archive,
+        crate::archive::ARCHIVE_SCHEMA_VERSION_QUOTA_INPUT,
+    );
+    let legacy_root = temp.path().join("legacy-relay");
+    restore_checkpoint(
+        &CheckpointRestoreSpec {
+            report_root: None,
+            archive_path: legacy_archive,
+            workspace_root: spec.workspace_root.clone(),
+            relay_root: legacy_root.clone(),
+            harness_home: temp.path().join("legacy-harness"),
+            restore_repositories: false,
+            restore_native: false,
+            queue_policy: QueueRestorePolicy::Restore,
+            primary_repository_root: None,
+        },
+        &SystemGit,
+    )
+    .unwrap();
+    assert!(restored_seed(&legacy_root).uncertain_steering.is_none());
 
     let kept = restored_seed(&restore_into(temp.path(), &spec, false));
     assert_eq!(kept.event_frontier, spec.canonical_session.event_frontier);
@@ -4595,6 +4827,12 @@ fn restore_seeds_the_relay_frontier_and_can_discard_queued_prompts() {
     );
     assert_eq!(kept.queued_prompts, spec.canonical_session.queued_prompts);
 
+    assert_eq!(kept.uncertain_steering, Some(steering.clone()));
+    let deferred =
+        relay_seed_for_restore(&spec.canonical_session, true, QueueRestorePolicy::Defer).unwrap();
+    assert_eq!(deferred.uncertain_steering, Some(steering));
+    assert_eq!(deferred.queued_prompts.len(), 1);
+
     let relay_root = restore_into(temp.path(), &spec, true);
     let discarded = restored_seed(&relay_root);
     assert_eq!(
@@ -4602,6 +4840,7 @@ fn restore_seeds_the_relay_frontier_and_can_discard_queued_prompts() {
         spec.canonical_session.event_frontier
     );
     assert!(discarded.queued_prompts.is_empty());
+    assert!(discarded.uncertain_steering.is_none());
     assert!(!relay_root.join("events.jsonl").exists());
 }
 
@@ -4944,7 +5183,7 @@ fn incompatible_schema_is_rejected_before_restore_mutates_target() {
     for schema_version in [
         1,
         crate::archive::ARCHIVE_SCHEMA_VERSION + 1,
-        crate::archive::ARCHIVE_SCHEMA_VERSION_QUOTA_INPUT + 1,
+        crate::archive::ARCHIVE_SCHEMA_VERSION_UNCERTAIN_STEERING + 1,
     ] {
         let incompatible = temp
             .path()
@@ -6100,6 +6339,7 @@ fn restore_checkpoint_with_notices_uses_primary_repository_root_for_origin_delta
 #[test]
 fn native_use_evidence_overrides_empty_transcript_and_content_matches_detects_change() {
     let base_empty = CanonicalSessionSnapshot {
+        uncertain_steering: None,
         command_ledger: None,
         assessment_state: None,
         notification_stack: None,
@@ -6164,5 +6404,375 @@ fn native_use_evidence_overrides_empty_transcript_and_content_matches_detects_ch
     assert!(
         !unused_snap.content_matches(&unknown_snap),
         "content_matches must not mask Unused -> Unknown evidence flip"
+    );
+}
+
+#[test]
+fn live_sync_sqlite_staging_keeps_wal_and_removes_credentials() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let data = home.join(".data/opencode");
+    let staging = temp.path().join("staging");
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(&staging).unwrap();
+    let live = rusqlite::Connection::open(data.join("opencode.db")).unwrap();
+    live.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE credential (secret TEXT); INSERT INTO credential VALUES ('secret'); CREATE TABLE session (value TEXT); INSERT INTO session VALUES ('live');").unwrap();
+    let selected =
+        collect_native_sync_artifacts(HarnessKind::OpenCode, &home, "session", false, &staging)
+            .unwrap();
+    assert_eq!(selected.len(), 1);
+    let item = &selected[0];
+    assert!(item.derived);
+    assert_eq!(item.sync_type, mj_core::relay::SyncType::SqlitePages);
+    let mj_core::archive::NativeArtifactData::File(path) = &item.artifact.data else {
+        panic!("database must be staged to disk")
+    };
+    assert!(path.starts_with(&staging));
+    let copy = rusqlite::Connection::open(path).unwrap();
+    let session: String = copy
+        .query_row("SELECT value FROM session", [], |row| row.get(0))
+        .unwrap();
+    let credentials: i64 = copy
+        .query_row("SELECT count(*) FROM credential", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(session, "live");
+    assert_eq!(credentials, 0);
+}
+
+#[test]
+fn mirror_archive_restores_git_and_native_to_fresh_workspace() {
+    use crate::mirror::{Manifest, ManifestFile, synthesize_mirror_archive};
+    use mj_core::relay::{GitCapture, SyncType};
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir().unwrap();
+    let (spec, _) = fixture(temp.path());
+    let checkout = spec.workspace_root.join("app");
+    let origin = temp.path().join("origin.git");
+    fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "--bare"]);
+    git(
+        &checkout,
+        &["remote", "set-url", "origin", origin.to_str().unwrap()],
+    );
+    git(&checkout, &["push", "origin", "HEAD:master"]);
+    fs::write(checkout.join("new"), b"committed").unwrap();
+    git(&checkout, &["add", "new"]);
+    git(&checkout, &["commit", "-m", "new"]);
+    let expected = git(&checkout, &["rev-parse", "HEAD"]);
+    export_checkpoint(&spec).unwrap();
+    let repository = crate::archive::read_checkpoint_manifest(&spec.output_path)
+        .unwrap()
+        .repositories
+        .remove(0)
+        .metadata;
+    let mirror_dir = temp.path().join("mirror");
+    fs::create_dir_all(&mirror_dir).unwrap();
+    let snapshot = crate::snapshot::capture_live_workspace_snapshot(
+        &SystemGit,
+        &checkout,
+        &mirror_dir.join("pack"),
+        None,
+        None,
+    )
+    .unwrap();
+    if let Some(pack) = &snapshot.pack {
+        fs::copy(pack, mirror_dir.join("pack")).unwrap();
+    }
+    fs::write(
+        mirror_dir.join("metadata"),
+        serde_json::to_vec(&snapshot.metadata).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        mirror_dir.join("checkout"),
+        br#"{"checkout_subdirectory":null}"#,
+    )
+    .unwrap();
+    fs::write(mirror_dir.join("native"), b"native\npartial").unwrap();
+    let mut files = Vec::new();
+    let mut add = |name: &str, storage: &str, kind| {
+        let bytes = fs::read(mirror_dir.join(storage)).unwrap();
+        let hash = lower_hex(Sha256::digest(&bytes));
+        files.push(ManifestFile {
+            path: name.into(),
+            sync_type: kind,
+            inode: None,
+            storage: storage.into(),
+            len: bytes.len() as u64,
+            sha256: (kind == SyncType::WholeFile).then(|| hash.clone()),
+            chunk_hashes: if kind == SyncType::AppendLog {
+                vec![hash]
+            } else {
+                vec![]
+            },
+            tail_sha256: None,
+            page_size: None,
+            page_hashes: vec![],
+            patches: vec![],
+        });
+    };
+    add("git/metadata.json", "metadata", SyncType::WholeFile);
+    add("git/checkout.json", "checkout", SyncType::WholeFile);
+    if snapshot.pack.is_some() {
+        add("git/pack", "pack", SyncType::WholeFile);
+    }
+    add(
+        &format!("native/sessions/2026/08/09/rollout-{NATIVE}.jsonl"),
+        "native",
+        SyncType::AppendLog,
+    );
+    let manifest = Manifest {
+        repositories_covered: Vec::new(),
+        primary_repository: None,
+        files,
+        worker_fields_ordinal: 0,
+        trigger: "test".into(),
+        git: GitCapture::Captured,
+        git_ordinal: None,
+        git_ordinals: Default::default(),
+        git_capture_times: None,
+        git_notices: vec![],
+    };
+    let archive = synthesize_mirror_archive(
+        &mirror_dir,
+        &manifest,
+        spec.canonical_session,
+        spec.session,
+        spec.target,
+        spec.bundle,
+        vec![repository],
+        temp.path(),
+    )
+    .unwrap();
+    let workspace = temp.path().join("restored");
+    fs::create_dir_all(&workspace).unwrap();
+    let primary = workspace.join("app");
+    git(
+        &workspace,
+        &[
+            "clone",
+            "--no-checkout",
+            origin.to_str().unwrap(),
+            primary.to_str().unwrap(),
+        ],
+    );
+    let home = temp.path().join("restored-home");
+    restore_checkpoint(
+        &CheckpointRestoreSpec {
+            archive_path: archive.path.clone(),
+            workspace_root: workspace,
+            report_root: None,
+            relay_root: temp.path().join("restored-relay"),
+            harness_home: home.clone(),
+            restore_repositories: true,
+            restore_native: true,
+            queue_policy: QueueRestorePolicy::Restore,
+            primary_repository_root: Some(primary.clone()),
+        },
+        &SystemGit,
+    )
+    .unwrap();
+    assert_eq!(git(&primary, &["rev-parse", "HEAD"]), expected);
+    assert_eq!(
+        fs::read(home.join(format!("sessions/2026/08/09/rollout-{NATIVE}.jsonl"))).unwrap(),
+        b"native\n"
+    );
+}
+
+#[test]
+fn multi_repo_live_mirror_archive_restores_git_and_native_to_fresh_workspace() {
+    use crate::mirror::{Manifest, ManifestFile, synthesize_mirror_archive};
+    use mj_core::relay::{GitCapture, SyncType};
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir().unwrap();
+    let (spec, _) = fixture(temp.path());
+    let checkout = spec.workspace_root.join("app");
+    let origin = temp.path().join("origin.git");
+    fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "--bare"]);
+    git(
+        &checkout,
+        &["remote", "set-url", "origin", origin.to_str().unwrap()],
+    );
+    git(&checkout, &["push", "origin", "HEAD:master"]);
+    fs::write(checkout.join("new"), b"committed").unwrap();
+    git(&checkout, &["add", "new"]);
+    git(&checkout, &["commit", "-m", "new"]);
+    let expected = git(&checkout, &["rev-parse", "HEAD"]);
+    export_checkpoint(&spec).unwrap();
+    let repository = crate::archive::read_checkpoint_manifest(&spec.output_path)
+        .unwrap()
+        .repositories
+        .remove(0)
+        .metadata;
+    let secondary = temp.path().join("secondary");
+    git(
+        temp.path(),
+        &[
+            "clone",
+            origin.to_str().unwrap(),
+            secondary.to_str().unwrap(),
+        ],
+    );
+    git(&secondary, &["config", "user.name", "Test"]);
+    git(&secondary, &["config", "user.email", "test@example.com"]);
+    fs::write(secondary.join("other"), b"second work").unwrap();
+    git(&secondary, &["add", "other"]);
+    git(&secondary, &["commit", "-m", "second"]);
+    let secondary_head = git(&secondary, &["rev-parse", "HEAD"]);
+    let mut second_repository = repository.clone();
+    second_repository.id = "second".into();
+    second_repository.relative_destination = "second".into();
+    let mirror_dir = temp.path().join("mirror");
+    fs::create_dir_all(&mirror_dir).unwrap();
+    let snapshot = crate::snapshot::capture_live_workspace_snapshot(
+        &SystemGit,
+        &checkout,
+        &mirror_dir.join("pack"),
+        None,
+        None,
+    )
+    .unwrap();
+    if let Some(pack) = &snapshot.pack {
+        fs::copy(pack, mirror_dir.join("pack")).unwrap();
+    }
+    fs::write(
+        mirror_dir.join("metadata"),
+        serde_json::to_vec(&snapshot.metadata).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        mirror_dir.join("checkout"),
+        br#"{"checkout_subdirectory":null}"#,
+    )
+    .unwrap();
+    let second_snapshot = crate::snapshot::capture_live_workspace_snapshot(
+        &SystemGit,
+        &secondary,
+        &mirror_dir.join("second-pack"),
+        None,
+        None,
+    )
+    .unwrap();
+    if let Some(pack) = &second_snapshot.pack {
+        fs::copy(pack, mirror_dir.join("second-pack")).unwrap();
+    }
+    fs::write(
+        mirror_dir.join("second-metadata"),
+        serde_json::to_vec(&second_snapshot.metadata).unwrap(),
+    )
+    .unwrap();
+    fs::write(mirror_dir.join("native"), b"native\npartial").unwrap();
+    let mut files = Vec::new();
+    let mut add = |name: &str, storage: &str, kind| {
+        let bytes = fs::read(mirror_dir.join(storage)).unwrap();
+        let hash = lower_hex(Sha256::digest(&bytes));
+        files.push(ManifestFile {
+            path: name.into(),
+            sync_type: kind,
+            inode: None,
+            storage: storage.into(),
+            len: bytes.len() as u64,
+            sha256: (kind == SyncType::WholeFile).then(|| hash.clone()),
+            chunk_hashes: if kind == SyncType::AppendLog {
+                vec![hash]
+            } else {
+                vec![]
+            },
+            tail_sha256: None,
+            page_size: None,
+            page_hashes: vec![],
+            patches: vec![],
+        });
+    };
+    add(
+        "git/second/metadata.json",
+        "second-metadata",
+        SyncType::WholeFile,
+    );
+    add("git/second/checkout.json", "checkout", SyncType::WholeFile);
+    if second_snapshot.pack.is_some() {
+        add("git/second/pack", "second-pack", SyncType::WholeFile);
+    }
+    add("git/metadata.json", "metadata", SyncType::WholeFile);
+    add("git/checkout.json", "checkout", SyncType::WholeFile);
+    if snapshot.pack.is_some() {
+        add("git/pack", "pack", SyncType::WholeFile);
+    }
+    add(
+        &format!("native/sessions/2026/08/09/rollout-{NATIVE}.jsonl"),
+        "native",
+        SyncType::AppendLog,
+    );
+    let manifest = Manifest {
+        repositories_covered: vec![repository.id.clone(), "second".into()],
+        primary_repository: None,
+        files,
+        worker_fields_ordinal: 0,
+        trigger: "test".into(),
+        git: GitCapture::Captured,
+        git_ordinal: None,
+        git_ordinals: Default::default(),
+        git_capture_times: None,
+        git_notices: vec![],
+    };
+    let archive = synthesize_mirror_archive(
+        &mirror_dir,
+        &manifest,
+        spec.canonical_session,
+        spec.session,
+        spec.target,
+        spec.bundle,
+        vec![repository, second_repository],
+        temp.path(),
+    )
+    .unwrap();
+    let workspace = temp.path().join("restored");
+    fs::create_dir_all(&workspace).unwrap();
+    let primary = workspace.join("app");
+    git(
+        &workspace,
+        &[
+            "clone",
+            "--no-checkout",
+            origin.to_str().unwrap(),
+            primary.to_str().unwrap(),
+        ],
+    );
+    let second_target = workspace.join("second");
+    git(
+        &workspace,
+        &[
+            "clone",
+            "--no-checkout",
+            origin.to_str().unwrap(),
+            second_target.to_str().unwrap(),
+        ],
+    );
+    let home = temp.path().join("restored-home");
+    restore_checkpoint(
+        &CheckpointRestoreSpec {
+            archive_path: archive.path.clone(),
+            workspace_root: workspace,
+            report_root: None,
+            relay_root: temp.path().join("restored-relay"),
+            harness_home: home.clone(),
+            restore_repositories: true,
+            restore_native: true,
+            queue_policy: QueueRestorePolicy::Restore,
+            primary_repository_root: Some(primary.clone()),
+        },
+        &SystemGit,
+    )
+    .unwrap();
+    assert_eq!(git(&primary, &["rev-parse", "HEAD"]), expected);
+    assert_eq!(git(&second_target, &["rev-parse", "HEAD"]), secondary_head);
+    assert_eq!(
+        fs::read(second_target.join("other")).unwrap(),
+        b"second work"
+    );
+    assert_eq!(
+        fs::read(home.join(format!("sessions/2026/08/09/rollout-{NATIVE}.jsonl"))).unwrap(),
+        b"native\n"
     );
 }

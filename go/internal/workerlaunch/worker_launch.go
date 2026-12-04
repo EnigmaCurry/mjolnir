@@ -166,6 +166,14 @@ func StageWorkerFilesFor(ctx context.Context, config *core.Config, state *core.S
 	panic("unported: mj-worker-launch/src/worker_launch.rs stage_worker_files_for")
 }
 
+// stageLegacyCandidateMemory stages the seed as the replica and baseline in
+// a reload candidate's profile overlay, for a worker older than seed
+// installation. Remove this compatibility path once workers older than seed
+// installation are gone.
+func stageLegacyCandidateMemory(memory *core.ProjectMemoryLaunchConfig, targetProfileHome, profileStage, seed string) ([2]string, error) {
+	panic("unported: mj-worker-launch/src/worker_launch.rs stage_legacy_candidate_memory")
+}
+
 // InstallBuildCacheShim stages and verifies the session's mbx, then installs
 // marked launchers in the session's `bin` directory on the worker PATH.
 func InstallBuildCacheShim(session *core.SessionRecord, backend *core.TargetsTargetLocator, launch *core.WorkerLaunchConfig, executor core.CommandExecutor) error {
@@ -234,6 +242,23 @@ func WorkerLaunchConfigForMove(config *core.Config, state *core.StateState, sess
 // synchronized, or nil for a session that has none.
 func ProjectMemorySyncTarget(config *core.Config, state *core.StateState, sessionID string) (*sessiontypes.ProjectMemorySyncTarget, error) {
 	panic("unported: mj-worker-launch/src/worker_launch.rs project_memory_sync_target")
+}
+
+// pinnedLegacyMemoryKey is the legacy project-memory key a host migration
+// pinned for a session without a project, or else for its workspace owner;
+// nil when none is.
+func pinnedLegacyMemoryKey(session, owner *core.SessionRecord) (*string, error) {
+	if session.Project != nil {
+		return nil, nil
+	}
+	key, err := store.ReadPinnedMemoryKey(session.ID)
+	if err != nil {
+		return nil, err
+	}
+	if key != nil || session.ID == owner.ID {
+		return key, nil
+	}
+	return store.ReadPinnedMemoryKey(owner.ID)
 }
 
 // ConfigureStagedReviewMCP writes servers into the staged profile of a

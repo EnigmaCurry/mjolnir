@@ -31,8 +31,10 @@ pub(crate) enum InPlaceHarnessRestartDecision {
 #[cfg(test)]
 mod checkpoint_hold_tests;
 mod commands;
+pub(crate) mod db;
 #[cfg(test)]
 mod in_place_move_tests;
+pub mod inspect;
 mod journal;
 mod native_history;
 mod replay;
@@ -46,10 +48,12 @@ mod reviewer_admission;
 pub(crate) use reviewer_admission::ReviewerAdmission;
 mod serving;
 mod verdict;
+pub(crate) mod view;
+mod writer;
 use background::{AirTaskEntry, KimiProvisionalTask, KimiTaskEntry, is_agent_output};
 use commands::validate_identifier;
-pub use replay::{DeferredRelayAttach, RelayReplayPlan};
 pub use serving::serve_relay_json_lines;
+pub use writer::RelayWriterClosed;
 #[cfg(test)]
 mod authentication_tests;
 #[cfg(test)]
@@ -66,10 +70,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use agent_client_protocol::v1::schema::{ContentBlock, SessionUpdate};
 use anyhow::{Context, Result, anyhow, bail};
 
-use journal::{
-    JournalReadMode, RelayJournalSpan, open_relay_journal, read_restored_relay_seed,
-    visit_relay_journal_file,
-};
+use journal::read_restored_relay_seed;
 use mj_checkpoint::archive::CanonicalQueuedCommandKind;
 use mj_core::clock::epoch_millis;
 /// Whether this relay models turns the harness starts on its own.
@@ -279,16 +280,20 @@ fn local_turn_belongs_to(turn: &LocalTurnReport, command_id: &str) -> bool {
         || turn.steered_command_id.as_deref() == Some(command_id)
 }
 
-/// The relay behind its lock. Every change to the relay takes this lock
-/// through [`Self::lock`], so each such release is counted as a possible
-/// change: a connection waiting for one (see
-/// [`mj_core::relay::RelayRequest::WaitForChange`]) wakes and compares what it
-/// is waiting on, without the relay listing its mutations. A waiting
-/// connection reads through [`Self::observe`], which cannot change the relay
-/// and is not counted, so waits never wake one another.
+/// Serialized owner of the durable relay.
 pub struct RelayCell {
-    relay: std::sync::Mutex<DurableRelay>,
+    tx: Option<tokio::sync::mpsc::UnboundedSender<writer::WriterCommand>>,
+    writer_thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    root: PathBuf,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    session_id: String,
     released: tokio::sync::watch::Sender<u64>,
+    drain_gate: tokio::sync::watch::Sender<Arc<view::DrainGateSnapshot>>,
+    #[cfg(unix)]
+    pub(crate) git_ref_changes: tokio::sync::watch::Sender<u64>,
+    #[cfg(unix)]
+    pub(crate) live_sync: std::sync::Arc<tokio::sync::Mutex<()>>,
     #[cfg(unix)]
     pub(crate) preparation_writer: std::sync::Arc<crate::worker_runtime::PreparationGate>,
     #[cfg(unix)]
@@ -297,9 +302,22 @@ pub struct RelayCell {
 
 impl RelayCell {
     pub fn new(relay: DurableRelay) -> Self {
+        let root = relay.root().to_path_buf();
+        let session_id = relay.operational_state().session_id;
+        let drain_gate = tokio::sync::watch::Sender::new(Arc::new(relay.drain_gate_snapshot()));
+        let released = tokio::sync::watch::Sender::new(0);
+        let (tx, thread) = writer::spawn(relay, released.clone(), drain_gate.clone());
         Self {
-            relay: std::sync::Mutex::new(relay),
-            released: tokio::sync::watch::Sender::new(0),
+            root,
+            session_id,
+            drain_gate,
+            tx: Some(tx),
+            writer_thread: std::sync::Mutex::new(Some(thread)),
+            released,
+            #[cfg(unix)]
+            git_ref_changes: tokio::sync::watch::Sender::new(0),
+            #[cfg(unix)]
+            live_sync: Default::default(),
             #[cfg(unix)]
             preparation_writer: Default::default(),
             #[cfg(unix)]
@@ -307,54 +325,24 @@ impl RelayCell {
         }
     }
 
-    pub fn lock(&self) -> std::sync::LockResult<RelayGuard<'_>> {
-        let released = &self.released;
-        match self.relay.lock() {
-            Ok(guard) => Ok(RelayGuard { guard, released }),
-            Err(poisoned) => Err(std::sync::PoisonError::new(RelayGuard {
-                guard: poisoned.into_inner(),
-                released,
-            })),
-        }
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn connection_identity(&self) -> (PathBuf, String) {
+        (self.root.clone(), self.session_id.clone())
     }
 
-    /// Read the relay without counting as a possible change. The guard only
-    /// reads, so nothing a change wait must see can happen under it.
-    pub fn observe(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, DurableRelay>> {
-        self.relay.lock()
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn drain_gate_is_antigravity(&self) -> bool {
+        self.drain_gate.borrow().harness_turns == HarnessTurnPolicy::Antigravity
     }
 
-    /// Changes on every release of a [`Self::lock`] guard.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn drain_gate(&self) -> Arc<view::DrainGateSnapshot> {
+        self.drain_gate.borrow().clone()
+    }
+
+    /// Changes after every write.
     pub fn releases(&self) -> tokio::sync::watch::Receiver<u64> {
         self.released.subscribe()
-    }
-}
-
-pub struct RelayGuard<'a> {
-    guard: std::sync::MutexGuard<'a, DurableRelay>,
-    released: &'a tokio::sync::watch::Sender<u64>,
-}
-
-impl std::ops::Deref for RelayGuard<'_> {
-    type Target = DurableRelay;
-
-    fn deref(&self) -> &DurableRelay {
-        &self.guard
-    }
-}
-
-impl std::ops::DerefMut for RelayGuard<'_> {
-    fn deref_mut(&mut self) -> &mut DurableRelay {
-        &mut self.guard
-    }
-}
-
-impl Drop for RelayGuard<'_> {
-    fn drop(&mut self) {
-        // A woken waiter takes the lock to look, so it sees this holder's
-        // writes once the mutex guard below is released.
-        self.released
-            .send_modify(|count| *count = count.wrapping_add(1));
     }
 }
 
@@ -374,7 +362,17 @@ pub enum NativeSessionHistory {
 /// `RelaySnapshot` is the canonical operational state. Journal spans retain
 /// observations newer than the durable controller acknowledgement. Operation-owned
 /// command receipts survive separately until their consumers finish.
+struct BufferedSessionChunk {
+    command_id: Option<String>,
+    update: SessionUpdate,
+    buffered_bytes: usize,
+    first_buffered_at: std::time::Instant,
+}
+
 pub struct DurableRelay {
+    active_hook_lease: Option<mj_core::relay::MailboxHookLease>,
+    // Process-local measurements; relay mutations are serialized by RelayCell.
+    pub(crate) timing: RelayTiming,
     /// Immutable input supplied when this worker was created; execution and
     /// completion live exclusively in the ordinary durable command queue.
     initial_commands: Vec<mj_core::worker_launch::InitialWorkerCommand>,
@@ -425,6 +423,10 @@ pub struct DurableRelay {
     /// permits a `PostToolUse` delivery.
     mailbox_delivery_mode: Option<mj_core::mailbox::MailboxDeliveryMode>,
     snapshot: RelaySnapshot,
+    db: db::RelayDb,
+    durable_acknowledged_through: u64,
+    acknowledgement_gc_pending: bool,
+    pending_text_chunk: Option<BufferedSessionChunk>,
     /// The running turn's report span and last assistant message segment.
     /// Process-local: a restart reconstructs what it can from `hot_events`,
     /// and defers a turn whose start is no longer retained.
@@ -437,33 +439,9 @@ pub struct DurableRelay {
     // Shared transitions retain this on Windows; only Unix runtime and tests consume it.
     #[cfg_attr(not(any(unix, test)), allow(dead_code))]
     pending_local_finish: Option<ReportableLocalFinish>,
-    /// Canonical, non-overlapping slices of the durable journal. Event bodies
-    /// stay on disk; only enough metadata to locate a requested ordinal is
-    /// retained in memory.
-    journal_spans: Vec<RelayJournalSpan>,
-    /// A small optimization for recent cursor validation. This is never the
-    /// source of truth and is deliberately fixed-size.
+    /// Recent event bodies used to rebuild the local turn context.
     hot_events: VecDeque<RelayEvent>,
-    /// Digests proven while serving older replay pages. Controllers normally
-    /// return the previous page's frontier, so retaining those sparse cursors
-    /// avoids decompressing that segment again merely to validate the next
-    /// request. Event bodies remain on disk and authoritative.
-    replay_cursors: VecDeque<(u64, String)>,
-    /// Journal bytes appended since `relay-state.json` last matched this
-    /// snapshot. Zero means the durable file is exactly this state.
-    unpersisted_journal_bytes: usize,
-    /// Bumped whenever a captured [`RelayReplayPlan`] stops describing the
-    /// journal on disk: sealing moves the active segment's events into a new
-    /// file, and garbage collection rewrites and prunes segments. Plain
-    /// appends never bump it — they only extend the active segment, which a
-    /// lock-free reader already tolerates.
-    journal_generation: u64,
-    /// Retry physical prefix cleanup once after reopen, or after a failed GC.
-    journal_cleanup_pending: bool,
-    /// A failed rollback left the on-disk append boundary unknown.
-    journal_append_failure: Option<String>,
-    #[cfg(test)]
-    journal_append_fault: Option<journal::JournalAppendFault>,
+    fatal_sync_error: Option<String>,
     pending_live_baselines: Vec<PendingLiveBaseline>,
     pending_native_resumes: Vec<PendingNativeResume>,
     acp_activity: AcpActivityClock,
@@ -584,14 +562,34 @@ pub struct DurableRelay {
     /// The background work the relay last saw, to tell work that starts from
     /// work already running. See `checkpoint_hold`.
     known_background_work: BTreeSet<String>,
-    /// Benchmark aid: stage and persist a snapshot on every append, the way
-    /// the relay did before transcript appends were amortized, so both
-    /// policies can be timed in one process.
-    #[cfg(test)]
-    stage_snapshot_every_append: bool,
+}
+
+#[derive(Default, Clone, Copy)]
+/// Counts persistence calls, not individual sync syscalls. On Unix each snapshot
+/// persist syncs file and directory; each fresh journal append also syncs its directory.
+pub(crate) struct RelayTiming {
+    pub(crate) stage_clone_us: u128,
+    pub(crate) budget_serialize_us: u128,
+    pub(crate) journal_sync_us: u128,
+    pub(crate) snapshot_persist_us: u128,
+    pub(crate) journal_appends: u64,
+    pub(crate) snapshot_persists: u64,
+    pub(crate) acknowledge_snapshot_persists: u64,
+    pub(crate) drain_mailbox_persists: u64,
+    pub(crate) ack_mailbox_persists: u64,
+    pub(crate) agent_message_chunk_appends: u64,
 }
 
 impl DurableRelay {
+    #[cfg(test)]
+    pub(crate) fn inject_commit_write_fault(&mut self) {
+        self.db.set_fault(db::RelayCommitFault::Write);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_commit_sync_fault(&mut self) {
+        self.db.set_fault(db::RelayCommitFault::Sync);
+    }
     /// The connection owns this queue hold until its cut or disconnection.
     pub fn reserve_live_baseline(
         &mut self,
@@ -909,7 +907,7 @@ impl DurableRelay {
     ) -> Result<Self> {
         let root = root.into();
         anyhow::ensure!(
-            root.join(RELAY_STATE_FILE).is_file(),
+            (root.join(RELAY_STATE_FILE).is_file() || root.join(RELAY_DB_FILE).is_file()),
             "checkpoint recovery requires existing relay state"
         );
         Self::open_with_harness(
@@ -955,237 +953,19 @@ impl DurableRelay {
         let root = root.into();
         let session_id = session_id.into();
         validate_identifier(&session_id, "session ID")?;
-        mj_core::config::create_owner_only_directory(&root.join(RELAY_JOURNAL_DIR))
+        mj_core::config::create_owner_only_directory(&root)
             .with_context(|| format!("create relay state directory {}", root.display()))?;
-
-        let state_path = root.join(RELAY_STATE_FILE);
-        let mut upgraded_state = false;
-        let mut snapshot = if state_path.exists() {
-            let bytes =
-                fs::read(&state_path).with_context(|| format!("read {}", state_path.display()))?;
-            let mut snapshot: RelaySnapshot = serde_json::from_slice(&bytes)
-                .with_context(|| format!("parse {}", state_path.display()))?;
-            if snapshot.format_version > RELAY_STATE_VERSION {
-                bail!(
-                    "relay state schema {} is newer than supported schema {RELAY_STATE_VERSION}",
-                    snapshot.format_version
+        let (db, mut snapshot) = db::RelayDb::open_or_migrate(&root, &session_id)?;
+        let hot_events: VecDeque<_> = match db.recent_outbox_events(RELAY_HOT_EVENT_CAPACITY) {
+            Ok(events) => events.into(),
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    error = %format!("{error:#}"),
+                    "could not warm relay hot events from outbox; starting with empty turn-context cache"
                 );
+                VecDeque::new()
             }
-            // Upgrade an older snapshot in place. The stored frontier digests
-            // stay valid — each is recomputed with the formula matching the
-            // record's format. Seed newly owned state before advancing the
-            // schema marker; the next persist writes the current version.
-            if snapshot.format_version < 23 {
-                seed_legacy_open_request(&mut snapshot);
-            }
-            if snapshot.format_version < 24
-                && let Some(turn) = snapshot.harness_turn.as_mut()
-            {
-                turn.autonomous =
-                    snapshot.continuation.autonomous_turn_started == Some(turn.first_ordinal);
-            }
-            // An older worker recorded a withdrawn continuation only as the
-            // quota flag, so a retry stays blocked for a session already in
-            // that state at upgrade.
-            if snapshot.format_version < 25
-                && snapshot.continuation.quota_suppressed
-                && snapshot.continuation.withdrawn_ordinal.is_none()
-            {
-                snapshot.continuation.withdrawn_ordinal = Some(snapshot.latest_ordinal);
-            }
-            if snapshot.format_version < 27 {
-                seed_legacy_notification_stack(&mut snapshot);
-            }
-            if snapshot.format_version < 28 {
-                // Old Moves had no explicit pins. Keep their acceptance receipts
-                // until the daemon has reconciled its durable operation owner.
-                snapshot.legacy_command_retention = true;
-            }
-            if snapshot.format_version < 32 {
-                mj_core::relay::seed_legacy_delegated_parent_instructions(&mut snapshot);
-            }
-            if snapshot.format_version < 35 {
-                // These fields were not written before revision 35.
-                snapshot.review_open = false;
-                snapshot.recorded_handbacks.clear();
-                snapshot.locally_reported_finishes.clear();
-            }
-            seed_missing_notification_time(&mut snapshot);
-            upgraded_state = snapshot.format_version < RELAY_STATE_VERSION;
-            snapshot.format_version = RELAY_STATE_VERSION;
-            // Older snapshots can still identify a live turn, even though
-            // they did not retain its start through subsequent background work.
-            snapshot.activity_turn_started_at_ms = snapshot
-                .active_prompt
-                .as_ref()
-                .map(|prompt| prompt.started_at_ms)
-                .or_else(|| {
-                    snapshot
-                        .harness_turn
-                        .as_ref()
-                        .map(|turn| turn.started_at_ms)
-                })
-                .or(snapshot.activity_turn_started_at_ms);
-            if snapshot.session_id != session_id {
-                bail!(
-                    "relay state belongs to session {}, not {session_id}",
-                    snapshot.session_id
-                );
-            }
-            snapshot
-        } else {
-            let mut snapshot = RelaySnapshot::new(session_id);
-            if let Some(restored) = read_restored_relay_seed(&root)? {
-                snapshot.assessment_context = None;
-                if let Some(value) = &restored.assessment_state {
-                    let state = mj_core::assessment::Checkpoint::decode(value)?;
-                    snapshot.assessment_context = state.context.map(Arc::new);
-                    snapshot.assessment = state.assessment.map(std::sync::Arc::new);
-                    snapshot.continuation = state.continuation;
-                    snapshot.capacity_retry = state.capacity_retry;
-                    snapshot.turn_completion = state.turn_completion;
-                    if let Some(open) = state.open_request {
-                        snapshot.request = open.request;
-                        snapshot.person_input_through = open.person_input_through;
-                    } else {
-                        seed_legacy_open_request(&mut snapshot);
-                    }
-                }
-                snapshot.latest_ordinal = restored.event_frontier;
-                if let Some(stack) = restored.notification_stack {
-                    snapshot.notification_stack = Arc::new(stack);
-                    seed_missing_notification_time(&mut snapshot);
-                } else {
-                    seed_legacy_notification_stack(&mut snapshot);
-                }
-                snapshot.latest_digest = restored.event_frontier_digest.clone();
-                snapshot.acknowledged_through = restored.event_frontier;
-                snapshot.acknowledged_digest = restored.event_frontier_digest.clone();
-                snapshot.recovery_floor_ordinal = restored.event_frontier;
-                snapshot.recovery_floor_digest = restored.event_frontier_digest;
-                // The accepted model and effort the worker pins on its first
-                // bridge start, exactly as it does after a restart.
-                snapshot.config.extend(restored.accepted_config);
-                // The cut has settled or recovered the old dispatch. Its
-                // command attachment is local to that dispatch, not the seed.
-                snapshot.pending_prompt_context =
-                    restored
-                        .pending_prompt_context
-                        .map(|text| PendingPromptContext {
-                            text,
-                            attached_command_id: None,
-                        });
-                snapshot.restored_native_session_unused = restored.native_session_unused;
-                if let Some(evidence) = restored.native_use_evidence {
-                    snapshot.native_session_used = evidence.usage == NativeSessionUse::Used;
-                    snapshot.native_use_evidence = Some(evidence);
-                } else {
-                    snapshot.record_native_use(if restored.native_session_unused {
-                        NativeSessionUse::Unused
-                    } else {
-                        NativeSessionUse::Unknown
-                    });
-                }
-                for queued in restored.queued_prompts {
-                    anyhow::ensure!(
-                        mj_core::continuation::valid_command_id(&queued.command_id),
-                        "invalid restored queued command ID"
-                    );
-                    if queued.content.is_empty() {
-                        bail!("restored queued command {} is empty", queued.command_id);
-                    }
-                    if snapshot.handled_commands.contains_key(&queued.command_id) {
-                        bail!(
-                            "restored canonical session contains duplicate queued command {}",
-                            queued.command_id
-                        );
-                    }
-                    let command = match queued.kind {
-                        CanonicalQueuedCommandKind::Prompt => RelayCommand::Prompt {
-                            prompt: queued
-                                .content
-                                .into_iter()
-                                .map(serde_json::from_value)
-                                .collect::<serde_json::Result<Vec<ContentBlock>>>()
-                                .with_context(|| {
-                                    format!(
-                                        "decode ACP content for restored queued command {}",
-                                        queued.command_id
-                                    )
-                                })?,
-                        },
-                        CanonicalQueuedCommandKind::SetConfig { key, value } => {
-                            RelayCommand::SetConfig { key, value }
-                        }
-                    };
-                    snapshot.handled_commands.insert(
-                        queued.command_id.clone(),
-                        HandledRelayCommand {
-                            terminal_identity: None,
-                            accepted_ordinal: restored.event_frontier,
-                            terminal_ordinal: None,
-                            outcome: None,
-                            failure: None,
-                        },
-                    );
-                    snapshot.dispatches.insert(
-                        queued.command_id.clone(),
-                        RelayDispatchRecord {
-                            command,
-                            state: RelayDispatchState::Queued,
-                        },
-                    );
-                    snapshot.queued_prompts.push(QueuedRelayPrompt {
-                        command_id: queued.command_id,
-                        created_at_ms: queued.queued_at_ms,
-                    });
-                }
-                // The archived worker's mail, as the restore policy selected
-                // it. A claimed context may name a prompt the controller
-                // admits later under the same command ID; dispatch finds it
-                // there before that prompt starts.
-                if let Some(mailbox) = restored.mailbox {
-                    snapshot.pending_mailbox_events = mailbox.pending_events;
-                    snapshot.delivered_mailbox_event_keys = mailbox.delivered_event_keys;
-                    snapshot.mailbox_prompt_contexts = mailbox.prompt_contexts;
-                    snapshot.quota_interrupted_input = mailbox
-                        .quota_input
-                        .pending
-                        .into_iter()
-                        .map(serde_json::from_value)
-                        .collect::<serde_json::Result<_>>()?;
-                    snapshot.frozen_prompt_contexts = mailbox.quota_input.frozen_prompt_contexts;
-                    snapshot.steered_prompt_contexts = mailbox
-                        .quota_input
-                        .steered
-                        .into_iter()
-                        .map(|(id, blocks)| {
-                            Ok((
-                                id,
-                                blocks
-                                    .into_iter()
-                                    .map(serde_json::from_value)
-                                    .collect::<serde_json::Result<_>>()?,
-                            ))
-                        })
-                        .collect::<serde_json::Result<_>>()?;
-                    snapshot.quota_prompt_contexts = mailbox
-                        .quota_input
-                        .claimed
-                        .into_iter()
-                        .map(|(id, blocks)| {
-                            Ok((
-                                id,
-                                blocks
-                                    .into_iter()
-                                    .map(serde_json::from_value)
-                                    .collect::<serde_json::Result<_>>()?,
-                            ))
-                        })
-                        .collect::<serde_json::Result<_>>()?;
-                }
-            }
-            snapshot
         };
 
         // Startup pins live until destroy. Upgrade from the lifetime prompt
@@ -1195,7 +975,6 @@ impl DurableRelay {
         // Without it, retain only accepted receipt IDs and complete a crashed
         // selector prefix normally. Missing selectors are idempotent settings.
         // This also finishes migration first opened without launch arguments.
-        let startup_owner_count = snapshot.initial_command_ids.len();
         for initial in initial_commands {
             if snapshot.latest_prompt_accepted_ordinal.is_some()
                 || snapshot.native_session_used
@@ -1206,67 +985,6 @@ impl DurableRelay {
                     .insert(initial.command_id.clone());
             }
         }
-        let registered_startup_owners = snapshot.initial_command_ids.len() != startup_owner_count;
-        let compacted_terminal_commands = snapshot.compact_terminal_commands()?;
-        let assigned_store_id = snapshot.store_id.is_none();
-        if assigned_store_id {
-            let mut random = [0u8; 16];
-            getrandom::fill(&mut random)
-                .map_err(|error| anyhow::anyhow!("generate worker store identity: {error}"))?;
-            snapshot.store_id = Some(format!("{:032x}", u128::from_le_bytes(random)));
-        }
-        validate_relay_snapshot_frontiers(&snapshot)?;
-        // Upgrade native-use evidence before discarding the old retained prefix.
-        let upgrading_native =
-            snapshot.native_session_id.is_some() && snapshot.native_use_evidence.is_none();
-        let upgrading_questions = snapshot
-            .assessment_questions
-            .iter()
-            .any(|id| !snapshot.pending_elicitations.contains_key(id));
-        let upgrading_history = upgrading_native || upgrading_questions;
-        let retained_through = if upgrading_history {
-            snapshot
-                .acknowledged_through
-                .min(snapshot.recovery_floor_ordinal)
-        } else {
-            snapshot.retained_through()
-        };
-        let retained_digest = if upgrading_history
-            && snapshot.recovery_floor_ordinal < snapshot.acknowledged_through
-        {
-            snapshot.recovery_floor_digest.clone()
-        } else {
-            snapshot.retained_digest().to_owned()
-        };
-        let snapshot_ordinal = snapshot.latest_ordinal;
-        let missing_native_history = upgrading_native;
-        let (journal_spans, hot_events) = open_relay_journal(
-            &root.join(RELAY_JOURNAL_DIR),
-            retained_through,
-            &retained_digest,
-            snapshot_ordinal,
-            &mut snapshot,
-        )?;
-        // Shipped retry records were command-bound. Read them forward once;
-        // all new transitions use the turn-owned assessment state machine.
-        let migrated_assessment =
-            snapshot.assessment.is_none() && snapshot.retry_assessment.is_some();
-        if migrated_assessment && let Some(old) = snapshot.retry_assessment.take() {
-            let completion = old.evidence.completion.clone().unwrap_or_else(|| {
-                mj_core::activity::verdict::CompletionEvidence::bounded(
-                    "legacy_completed_turn",
-                    None,
-                )
-            });
-            let mut a = mj_core::assessment::TurnAssessment::pending(
-                old.command_id,
-                old.ordinal,
-                epoch_millis(),
-                completion,
-            );
-            a.evidence = Some(old.evidence);
-            snapshot.assessment = Some(std::sync::Arc::new(a));
-        }
         ensure_serialized_budget(
             &snapshot.operational_state(),
             RELAY_STATE_BYTE_BUDGET,
@@ -1274,6 +992,7 @@ impl DurableRelay {
         )?;
 
         let mut relay = Self {
+            timing: RelayTiming::default(),
             in_place_harness_restart_in_flight: None,
             operator_away: Default::default(),
             root,
@@ -1302,19 +1021,17 @@ impl DurableRelay {
                 .map(|harness| SteeringDeliveryMode::for_harness(harness, false))
                 .unwrap_or_default(),
             mailbox_delivery_mode: None,
+            durable_acknowledged_through: snapshot.acknowledged_through,
+            acknowledgement_gc_pending: snapshot.acknowledged_through > 0,
+            pending_text_chunk: None,
             snapshot,
+            db,
+            active_hook_lease: None,
             local_turn: LocalTurnReport::default(),
             handback_tool: false,
             pending_local_finish: None,
-            journal_spans,
             hot_events,
-            replay_cursors: VecDeque::new(),
-            unpersisted_journal_bytes: 0,
-            journal_generation: 0,
-            journal_cleanup_pending: true,
-            journal_append_failure: None,
-            #[cfg(test)]
-            journal_append_fault: None,
+            fatal_sync_error: None,
             pending_live_baselines: Vec::new(),
             pending_native_resumes: Vec::new(),
             acp_activity: AcpActivityClock::default(),
@@ -1356,12 +1073,7 @@ impl DurableRelay {
             cut_spoiled_for: None,
             checkpoint_mailbox_text: None,
             known_background_work: BTreeSet::new(),
-            #[cfg(test)]
-            stage_snapshot_every_append: false,
         };
-        let recovered_native_history =
-            missing_native_history && relay.recover_native_history_evidence();
-        let recovered_questions = upgrading_questions && relay.recover_pending_elicitations();
         // Startup already reads the active journal into the bounded hot window.
         // Reuse it: old sealed history must not make worker startup slow or fail.
         if !checkpoint_only {
@@ -1504,7 +1216,6 @@ impl DurableRelay {
             .set_prior_guardian_reviews(relay.snapshot.prior_guardian_reviews());
         // Live-only work cannot be reconstructed on reopen. Nor can replay
         // prove an idle transition that was not yet saved with the snapshot.
-        let replayed = relay.snapshot.latest_ordinal > snapshot_ordinal;
         let idle = relay.activity_is_idle();
         if relay.snapshot.activity_was_idle != Some(idle) {
             relay.snapshot.idle_since_ms = None;
@@ -1513,30 +1224,10 @@ impl DurableRelay {
         if idle {
             relay.snapshot.activity_turn_started_at_ms = None;
         }
-        if !state_path.exists()
-            || upgraded_state
-            || replayed
-            || assigned_store_id
-            || recovered_native_history
-            || recovered_questions
-            || migrated_assessment
-            || compacted_terminal_commands
-            || registered_startup_owners
-        {
-            relay.persist_snapshot().with_context(|| {
-                if recovered_questions {
-                    format!(
-                        "save upgraded worker pending questions {:?}",
-                        relay
-                            .snapshot
-                            .pending_elicitations
-                            .keys()
-                            .collect::<Vec<_>>()
-                    )
-                } else {
-                    "save recovered worker snapshot".to_owned()
-                }
-            })?;
+        if *relay.db.committed_snapshot() != relay.snapshot {
+            relay
+                .persist_snapshot()
+                .context("save recovered worker snapshot")?;
         }
         // Complete an ACK's interrupted file collection before any startup
         // append can try sealing an acknowledged active file with no live span.
@@ -1884,7 +1575,18 @@ impl DurableRelay {
             turn_started_at_ms: self.snapshot.activity_turn_started_at_ms,
             expected_continuation: None,
             inferred_idle_since_ms: None,
-            queued_commands: self.snapshot.queued_prompts.len(),
+            queued_commands: mj_core::relay::SteeringOperation::queued_work_count(
+                self.snapshot.steering.as_ref(),
+                self.snapshot
+                    .queued_prompts
+                    .iter()
+                    .map(|queued| queued.command_id.as_str()),
+            ),
+            steering_settling: self
+                .snapshot
+                .steering
+                .as_ref()
+                .is_some_and(mj_core::relay::SteeringOperation::is_settling),
             tools_in_flight: self.foreground_tools.snapshot(),
             background_started_at_ms: background
                 .iter()
@@ -2150,10 +1852,12 @@ impl DurableRelay {
     }
 
     pub fn events_after(&self, after_ordinal: u64, after_digest: &str) -> Result<Vec<RelayEvent>> {
-        let plan = self.replay_plan();
-        plan.validate_cursor(after_ordinal, after_digest)?;
-        plan.read_events_after(after_ordinal, after_digest, usize::MAX)
-            .map(|page| page.events)
+        self.db.events_after(
+            after_ordinal,
+            after_digest,
+            self.snapshot.retained_through(),
+            self.snapshot.retained_digest(),
+        )
     }
 
     pub fn native_session_may_have_history(&self) -> bool {
@@ -2240,20 +1944,18 @@ impl DurableRelay {
         {
             return Ok(());
         }
-        let old_evidence = self.snapshot.native_use_evidence.clone();
-        self.snapshot.native_session_used = true;
-        self.snapshot.record_native_use(NativeSessionUse::Used);
-        if self.snapshot.native_use_evidence != old_evidence {
-            self.spoil_checkpoint_cut()?;
+        let mut next = self.snapshot.clone();
+        next.native_session_used = true;
+        next.record_native_use(NativeSessionUse::Used);
+        // Mark any ready checkpoint cut spoiled before persistence can fail so
+        // an already-used native session cannot be archived as unused.
+        if next.native_use_evidence != self.snapshot.native_use_evidence
+            && self.snapshot.checkpoint_ready_through.is_some()
+            && let Some(barrier) = self.snapshot.checkpoint_barrier.clone()
+        {
+            self.cut_spoiled_for = Some(barrier);
         }
-        self.persist_snapshot()
-    }
-
-    /// How many times the journal's files stopped matching a captured
-    /// [`RelayReplayPlan`]. A lock-free reader compares this before and after
-    /// its read to tell a stale plan from a real desynchronization.
-    pub fn journal_generation(&self) -> u64 {
-        self.journal_generation
+        self.commit_snapshot(next)
     }
 
     /// Journal an observation. While a checkpoint barrier holds its cut, one
@@ -2268,6 +1970,11 @@ impl DurableRelay {
         } = &observation
         {
             self.consume_claude_stop_acknowledgement(Some(session_id), update);
+        }
+        if let RelayObservation::SessionUpdate { update } = &observation
+            && self.buffer_session_text(None, update.as_ref())?
+        {
+            return Ok(self.snapshot.latest_ordinal);
         }
         let acp_ready = match &observation {
             RelayObservation::SessionConfigured { .. } => Some(true),
@@ -2294,6 +2001,107 @@ impl DurableRelay {
             self.session_setup = setup;
         }
         Ok(ordinal)
+    }
+
+    fn buffer_session_text(
+        &mut self,
+        command_id: Option<&str>,
+        update: &SessionUpdate,
+    ) -> Result<bool> {
+        const COALESCE_FLUSH_BYTES: usize = 16 * 1024;
+        const COALESCE_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+        let chunk = match update {
+            SessionUpdate::AgentMessageChunk(chunk) | SessionUpdate::AgentThoughtChunk(chunk)
+                if matches!(&chunk.content, ContentBlock::Text(_)) =>
+            {
+                chunk
+            }
+            _ => return Ok(false),
+        };
+        let ContentBlock::Text(new_text) = &chunk.content else {
+            unreachable!();
+        };
+        let bytes = new_text.text.len();
+        let merged = if let Some(pending) = self.pending_text_chunk.as_mut() {
+            let old = match (&mut pending.update, update) {
+                (SessionUpdate::AgentMessageChunk(old), SessionUpdate::AgentMessageChunk(_))
+                | (SessionUpdate::AgentThoughtChunk(old), SessionUpdate::AgentThoughtChunk(_))
+                    if pending.command_id.as_deref() == command_id =>
+                {
+                    Some(old)
+                }
+                _ => None,
+            };
+            if let Some(old) = old
+                && pending.buffered_bytes.saturating_add(bytes) <= COALESCE_FLUSH_BYTES
+                && old.message_id == chunk.message_id
+                && old.meta == chunk.meta
+                && let ContentBlock::Text(old_text) = &mut old.content
+                && old_text.annotations == new_text.annotations
+                && old_text.meta == new_text.meta
+            {
+                old_text.text.push_str(&new_text.text);
+                pending.buffered_bytes += bytes;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !merged {
+            self.flush_pending_text_chunk()?;
+            if bytes >= COALESCE_FLUSH_BYTES {
+                return Ok(false);
+            }
+            self.pending_text_chunk = Some(BufferedSessionChunk {
+                command_id: command_id.map(str::to_owned),
+                update: update.clone(),
+                buffered_bytes: bytes,
+                first_buffered_at: std::time::Instant::now(),
+            });
+        }
+        if self.pending_text_chunk.as_ref().is_some_and(|p| {
+            p.buffered_bytes >= COALESCE_FLUSH_BYTES
+                || p.first_buffered_at.elapsed() >= COALESCE_FLUSH_INTERVAL
+        }) {
+            self.flush_pending_text_chunk()?;
+        }
+        Ok(true)
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn pending_text_chunk_deadline(&self) -> Option<std::time::Instant> {
+        self.pending_text_chunk
+            .as_ref()
+            .map(|pending| pending.first_buffered_at + std::time::Duration::from_millis(50))
+    }
+
+    pub(crate) fn flush_pending_text_chunk(&mut self) -> Result<()> {
+        if let Some(pending) = self.pending_text_chunk.take() {
+            let before = self.snapshot.latest_ordinal;
+            let result = self.append_relay_event(
+                pending.command_id.as_deref(),
+                RelayObservation::SessionUpdate {
+                    update: Box::new(pending.update.clone()),
+                },
+            );
+            if result.is_err() && self.snapshot.latest_ordinal == before {
+                self.pending_text_chunk = Some(pending);
+            }
+            result?;
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn flush_for_clean_shutdown(&mut self) -> Result<()> {
+        self.flush_pending_text_chunk()?;
+        if self.snapshot.acknowledged_through > self.durable_acknowledged_through {
+            self.persist_snapshot()?;
+        }
+        self.finish_acknowledgement_gc()?;
+        Ok(())
     }
 
     pub fn record_session_update(&mut self, mut update: SessionUpdate) -> Result<u64> {
@@ -3117,14 +2925,104 @@ impl DurableRelay {
             .max();
     }
 
+    fn validate_db_cursor(&self, ordinal: u64, digest: &str) -> Result<()> {
+        self.db.validate_cursor(
+            ordinal,
+            digest,
+            self.snapshot.retained_through(),
+            self.snapshot.retained_digest(),
+            self.snapshot.latest_ordinal,
+            &self.snapshot.latest_digest,
+        )
+    }
+
+    fn db_desynchronized_detail(&self, ordinal: u64, digest: &str) -> RelayErrorDetail {
+        RelayErrorDetail::Desynchronized {
+            requested_after: ordinal,
+            requested_digest: digest.to_owned(),
+            earliest_available: self.snapshot.retained_through(),
+            earliest_digest: self.snapshot.retained_digest().to_owned(),
+            latest: self.snapshot.latest_ordinal,
+            latest_digest: self.snapshot.latest_digest.clone(),
+        }
+    }
+
     fn digest_at(&self, ordinal: u64) -> Result<Option<String>> {
-        self.replay_plan().digest_at(ordinal)
+        if ordinal == 0 {
+            return Ok(Some(RELAY_EVENT_GENESIS_DIGEST.to_owned()));
+        }
+        if ordinal == self.snapshot.acknowledged_through {
+            return Ok(Some(self.snapshot.acknowledged_digest.clone()));
+        }
+        if ordinal == self.snapshot.recovery_floor_ordinal {
+            return Ok(Some(self.snapshot.recovery_floor_digest.clone()));
+        }
+        if ordinal == self.snapshot.retained_through() {
+            return Ok(Some(self.snapshot.retained_digest().to_owned()));
+        }
+        if ordinal == self.snapshot.latest_ordinal {
+            return Ok(Some(self.snapshot.latest_digest.clone()));
+        }
+        self.db.digest_at(ordinal)
+    }
+
+    pub(crate) fn mutate_snapshot_for_stand_in(
+        &mut self,
+        mutate: impl FnOnce(&mut RelaySnapshot),
+    ) -> Result<()> {
+        let mut next = self.snapshot.clone();
+        mutate(&mut next);
+        self.commit_snapshot(next)
     }
 }
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    pub(crate) fn persist_relay_snapshot(
+        root: &std::path::Path,
+        snapshot: &mj_core::relay::RelaySnapshot,
+    ) -> anyhow::Result<()> {
+        let body = serde_json::to_vec(snapshot)?;
+        mj_core::config::atomic_write_existing(&root.join(super::RELAY_STATE_FILE), &body)
+    }
+
     use super::*;
+
+    pub(crate) fn export_legacy_root(relay: DurableRelay) {
+        use std::io::Write;
+        let root = relay.root().to_path_buf();
+        let mut snapshot = relay.snapshot.clone();
+        snapshot.format_version = RELAY_STATE_VERSION;
+        let events = relay
+            .db
+            .events_after(
+                snapshot.retained_through(),
+                snapshot.retained_digest(),
+                snapshot.retained_through(),
+                snapshot.retained_digest(),
+            )
+            .unwrap();
+        drop(relay);
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            match fs::remove_file(root.join(format!("{RELAY_DB_FILE}{suffix}"))) {
+                Ok(()) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => panic!("remove legacy fixture database: {error}"),
+            }
+        }
+        fs::create_dir_all(root.join(RELAY_JOURNAL_DIR)).unwrap();
+        let mut journal =
+            fs::File::create(root.join(RELAY_JOURNAL_DIR).join(RELAY_ACTIVE_SEGMENT)).unwrap();
+        for event in events {
+            serde_json::to_writer(&mut journal, &event).unwrap();
+            writeln!(journal).unwrap();
+        }
+        fs::write(
+            root.join(RELAY_STATE_FILE),
+            serde_json::to_vec(&snapshot).unwrap(),
+        )
+        .unwrap();
+    }
 
     pub(crate) const SESSION: &str = "018f9dd2-a3b4-7c8d-9000-123456789abc";
 
@@ -3295,7 +3193,10 @@ pub(crate) mod test_support {
         submit_relay(
             relay,
             command_id,
-            RelayCommand::BeginCheckpoint { reason: None },
+            RelayCommand::BeginCheckpoint {
+                reason: None,
+                preserves_uncertain_steering: false,
+            },
         );
         let claimed = relay.claim_pending_commands(true).unwrap();
         assert_eq!(claimed.len(), 1);
@@ -3318,6 +3219,265 @@ mod continuation_tests;
 mod handback_tests;
 #[cfg(test)]
 mod reporting_tests;
+
+/// Assign a durable 128-bit hex store identity if absent. Returns whether an ID was assigned.
+pub(crate) fn ensure_store_id(snapshot: &mut RelaySnapshot) -> Result<bool> {
+    if snapshot.store_id.is_some() {
+        return Ok(false);
+    }
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random)
+        .map_err(|error| anyhow::anyhow!("generate worker store identity: {error}"))?;
+    snapshot.store_id = Some(format!("{:032x}", u128::from_le_bytes(random)));
+    Ok(true)
+}
+
+/// Apply every shipped forward schema conversion to an older snapshot before
+/// journal replay or database import. Returns whether `format_version` advanced.
+pub(super) fn upgrade_legacy_snapshot(snapshot: &mut RelaySnapshot) -> bool {
+    if snapshot.format_version < 23 {
+        seed_legacy_open_request(snapshot);
+    }
+    if snapshot.format_version < 24
+        && let Some(turn) = snapshot.harness_turn.as_mut()
+    {
+        turn.autonomous = snapshot.continuation.autonomous_turn_started == Some(turn.first_ordinal);
+    }
+    // This legacy field is read for the upgrade but is never serialized.
+    snapshot.continuation.autonomous_turn_started = None;
+    // An older worker recorded a withdrawn continuation only as the quota
+    // flag, so a retry stays blocked for a session already in that state at
+    // upgrade.
+    if snapshot.format_version < 25
+        && snapshot.continuation.quota_suppressed
+        && snapshot.continuation.withdrawn_ordinal.is_none()
+    {
+        snapshot.continuation.withdrawn_ordinal = Some(snapshot.latest_ordinal);
+    }
+    if snapshot.format_version < 27 {
+        seed_legacy_notification_stack(snapshot);
+    }
+    if snapshot.format_version < 28 {
+        // Old Moves had no explicit pins. Keep their acceptance receipts until
+        // the daemon has reconciled its durable operation owner.
+        snapshot.legacy_command_retention = true;
+    }
+    if snapshot.format_version < 32 {
+        mj_core::relay::seed_legacy_delegated_parent_instructions(snapshot);
+    }
+    if snapshot.format_version < 35 {
+        // These fields were not written before revision 35.
+        snapshot.review_open = false;
+        snapshot.recorded_handbacks.clear();
+        snapshot.locally_reported_finishes.clear();
+    }
+    seed_missing_notification_time(snapshot);
+    let upgraded = snapshot.format_version < RELAY_STATE_VERSION;
+    snapshot.format_version = RELAY_STATE_VERSION;
+    // Older snapshots can still identify a live turn, even though they did not
+    // retain its start through subsequent background work.
+    snapshot.activity_turn_started_at_ms = snapshot
+        .active_prompt
+        .as_ref()
+        .map(|prompt| prompt.started_at_ms)
+        .or_else(|| {
+            snapshot
+                .harness_turn
+                .as_ref()
+                .map(|turn| turn.started_at_ms)
+        })
+        .or(snapshot.activity_turn_started_at_ms);
+    upgraded
+}
+
+/// Convert a shipped command-bound retry record into the turn-owned assessment
+/// state machine once at upgrade/import time.
+pub(super) fn migrate_legacy_retry_assessment(snapshot: &mut RelaySnapshot) -> bool {
+    let migrated = snapshot.assessment.is_none() && snapshot.retry_assessment.is_some();
+    if migrated && let Some(old) = snapshot.retry_assessment.take() {
+        let completion = old.evidence.completion.clone().unwrap_or_else(|| {
+            mj_core::activity::verdict::CompletionEvidence::bounded("legacy_completed_turn", None)
+        });
+        let mut a = mj_core::assessment::TurnAssessment::pending(
+            old.command_id,
+            old.ordinal,
+            epoch_millis(),
+            completion,
+        );
+        a.evidence = Some(old.evidence);
+        snapshot.assessment = Some(std::sync::Arc::new(a));
+    }
+    migrated
+}
+
+/// Build the initial snapshot for a fresh or checkpoint-restored worker root.
+pub(super) fn snapshot_from_restored_seed(
+    root: &Path,
+    session_id: String,
+) -> Result<RelaySnapshot> {
+    let mut snapshot = RelaySnapshot::new(session_id);
+    if let Some(restored) = read_restored_relay_seed(root)? {
+        snapshot.assessment_context = None;
+        if let Some(value) = &restored.assessment_state {
+            let state = mj_core::assessment::Checkpoint::decode(value)?;
+            snapshot.assessment_context = state.context.map(Arc::new);
+            snapshot.assessment = state.assessment.map(std::sync::Arc::new);
+            snapshot.continuation = state.continuation;
+            snapshot.capacity_retry = state.capacity_retry;
+            snapshot.turn_completion = state.turn_completion;
+            if let Some(open) = state.open_request {
+                snapshot.request = open.request;
+                snapshot.person_input_through = open.person_input_through;
+            } else {
+                seed_legacy_open_request(&mut snapshot);
+            }
+        }
+        snapshot.latest_ordinal = restored.event_frontier;
+        if let Some(stack) = restored.notification_stack {
+            snapshot.notification_stack = Arc::new(stack);
+            seed_missing_notification_time(&mut snapshot);
+        } else {
+            seed_legacy_notification_stack(&mut snapshot);
+        }
+        snapshot.latest_digest = restored.event_frontier_digest.clone();
+        snapshot.acknowledged_through = restored.event_frontier;
+        snapshot.acknowledged_digest = restored.event_frontier_digest.clone();
+        snapshot.recovery_floor_ordinal = restored.event_frontier;
+        snapshot.recovery_floor_digest = restored.event_frontier_digest;
+        // The accepted model and effort the worker pins on its first bridge
+        // start, exactly as it does after a restart.
+        snapshot.config.extend(restored.accepted_config);
+        // The cut has settled or recovered the old dispatch. Its command
+        // attachment is local to that dispatch, not the seed.
+        snapshot.pending_prompt_context =
+            restored
+                .pending_prompt_context
+                .map(|text| PendingPromptContext {
+                    text,
+                    attached_command_id: None,
+                });
+        snapshot.restored_native_session_unused = restored.native_session_unused;
+        if let Some(evidence) = restored.native_use_evidence {
+            snapshot.native_session_used = evidence.usage == NativeSessionUse::Used;
+            snapshot.native_use_evidence = Some(evidence);
+        } else {
+            snapshot.record_native_use(if restored.native_session_unused {
+                NativeSessionUse::Unused
+            } else {
+                NativeSessionUse::Unknown
+            });
+        }
+        for queued in restored.queued_prompts {
+            anyhow::ensure!(
+                mj_core::continuation::valid_command_id(&queued.command_id),
+                "invalid restored queued command ID"
+            );
+            if queued.content.is_empty() {
+                bail!("restored queued command {} is empty", queued.command_id);
+            }
+            if snapshot.handled_commands.contains_key(&queued.command_id) {
+                bail!(
+                    "restored canonical session contains duplicate queued command {}",
+                    queued.command_id
+                );
+            }
+            let command = match queued.kind {
+                CanonicalQueuedCommandKind::Prompt => RelayCommand::Prompt {
+                    prompt: queued
+                        .content
+                        .into_iter()
+                        .map(serde_json::from_value)
+                        .collect::<serde_json::Result<Vec<ContentBlock>>>()
+                        .with_context(|| {
+                            format!(
+                                "decode ACP content for restored queued command {}",
+                                queued.command_id
+                            )
+                        })?,
+                },
+                CanonicalQueuedCommandKind::SetConfig { key, value } => {
+                    RelayCommand::SetConfig { key, value }
+                }
+            };
+            snapshot.handled_commands.insert(
+                queued.command_id.clone(),
+                HandledRelayCommand {
+                    terminal_identity: None,
+                    accepted_ordinal: restored.event_frontier,
+                    terminal_ordinal: None,
+                    outcome: None,
+                    failure: None,
+                },
+            );
+            snapshot.dispatches.insert(
+                queued.command_id.clone(),
+                RelayDispatchRecord {
+                    command,
+                    state: RelayDispatchState::Queued,
+                },
+            );
+            snapshot.queued_prompts.push(QueuedRelayPrompt {
+                command_id: queued.command_id,
+                created_at_ms: queued.queued_at_ms,
+            });
+        }
+        snapshot.steering =
+            restored
+                .uncertain_steering
+                .map(|s| mj_core::relay::SteeringOperation {
+                    command_id: s.command_id,
+                    active_prompt_id: s.active_prompt_id,
+                    queued_prompt_id: s.queued_prompt_id,
+                    status: mj_core::relay::SteeringStatus::Unconfirmed,
+                    message: s.message,
+                });
+        // The archived worker's mail, as the restore policy selected it. A
+        // claimed context may name a prompt the controller admits later under
+        // the same command ID; dispatch finds it there before that prompt
+        // starts.
+        if let Some(mailbox) = restored.mailbox {
+            snapshot.pending_mailbox_events = mailbox.pending_events;
+            snapshot.delivered_mailbox_event_keys = mailbox.delivered_event_keys;
+            snapshot.mailbox_prompt_contexts = mailbox.prompt_contexts;
+            snapshot.quota_interrupted_input = mailbox
+                .quota_input
+                .pending
+                .into_iter()
+                .map(serde_json::from_value)
+                .collect::<serde_json::Result<_>>()?;
+            snapshot.frozen_prompt_contexts = mailbox.quota_input.frozen_prompt_contexts;
+            snapshot.steered_prompt_contexts = mailbox
+                .quota_input
+                .steered
+                .into_iter()
+                .map(|(id, blocks)| {
+                    Ok((
+                        id,
+                        blocks
+                            .into_iter()
+                            .map(serde_json::from_value)
+                            .collect::<serde_json::Result<_>>()?,
+                    ))
+                })
+                .collect::<serde_json::Result<_>>()?;
+            snapshot.quota_prompt_contexts = mailbox
+                .quota_input
+                .claimed
+                .into_iter()
+                .map(|(id, blocks)| {
+                    Ok((
+                        id,
+                        blocks
+                            .into_iter()
+                            .map(serde_json::from_value)
+                            .collect::<serde_json::Result<_>>()?,
+                    ))
+                })
+                .collect::<serde_json::Result<_>>()?;
+        }
+    }
+    Ok(snapshot)
+}
 
 /// Seed once at the legacy persisted-format boundary, never during publication.
 fn seed_legacy_open_request(snapshot: &mut RelaySnapshot) {

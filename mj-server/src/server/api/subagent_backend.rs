@@ -23,6 +23,13 @@ impl UploadBody {
 /// The daemon's implementation lives in `server_runtime::api`; route tests
 /// supply a fake.
 pub trait SubagentBackend: Send + Sync {
+    fn live_checkpoint_published_at(
+        &self,
+        _session_id: String,
+    ) -> BoxFuture<'_, AnyResult<Option<String>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn dashboard_backend(&self) -> Option<Arc<dyn DashboardBackend>> {
         None
     }
@@ -704,7 +711,7 @@ pub trait SubagentBackend: Send + Sync {
         Box::pin(async move {
             let models = mj_profile_catalog::profile_config::advertised_models();
             mj_core::runtime::spawn_blocking(move || {
-                mj_store::database::load_session_usage_report(&query, models)
+                mj_store::database::load_session_usage_report(&query, models, Default::default())
             })
             .await?
         })

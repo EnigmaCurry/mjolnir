@@ -28,6 +28,9 @@ use crate::targets::CommandExecutor;
 /// What an in-place swap verified before it changes the record.
 struct InPlaceRestorePlan {
     verified_archive: super::VerifiedResumeArchive,
+    _transient_archive: Option<mj_checkpoint::mirror::TransientArchive>,
+    mirror_mailbox: Option<(mj_core::archive::CanonicalMailbox, u64)>,
+    resume_notices: Vec<String>,
     profile: mj_core::config::HarnessProfile,
     native_continuity: bool,
     retain_native: bool,
@@ -145,6 +148,10 @@ impl Controller {
         mode: InPlaceRestoreMode,
     ) -> Result<std::result::Result<MaterializedSession, InPlaceRestartError>> {
         crate::worker_lifecycle::run(session_id, "restore session in place", executor, async {
+            let owner = crate::worker_lifecycle::require(session_id)?;
+            let (gate, _) = owner.admission().gate_and_session();
+            let slot = gate.project_memory_sync_slot(session_id);
+            let sync_exclusion = slot.checkpoint().await;
             if let Err(error) = crate::worker_lifecycle::require(session_id)
                 .and_then(|owner| owner.verify_cached_target(&self.state))
             {
@@ -184,6 +191,7 @@ impl Controller {
                 target_template_id,
                 executor,
                 mode,
+                &sync_exclusion,
             ) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -192,6 +200,9 @@ impl Controller {
             };
             let InPlaceRestorePlan {
                 verified_archive,
+                _transient_archive,
+                mirror_mailbox,
+                resume_notices,
                 profile,
                 native_continuity,
                 retain_native,
@@ -242,6 +253,11 @@ impl Controller {
                 return Ok(Err(InPlaceRestartError::Cancelled(anyhow::anyhow!(
                     "restart cancelled before the worker reset"
                 ))));
+            }
+
+            // Pending re-offers are safe if the restore later fails: workers dedupe keys.
+            if let Some((mailbox, ordinal)) = &mirror_mailbox {
+                crate::database::reoffer_mirror_mailbox_events(session_id, mailbox, *ordinal)?;
             }
 
             // One record transition, and the crash boundary of the whole swap:
@@ -311,6 +327,7 @@ impl Controller {
                 // harness installed.
                 self.restore_into_target(
                     session_id,
+                    &sync_exclusion,
                     RestoreIntoTarget {
                         profile: &profile,
                         archive: &verified_archive,
@@ -332,7 +349,7 @@ impl Controller {
                         move_transfer: None,
                         utility_handoff,
                         projection_build,
-                        resume_notices: Vec::new(),
+                        resume_notices,
                         include_in_place_subagents,
                         // EC2-only, and in-place eligibility requires unchanged
                         // attached resources, so they are already on the instance.
@@ -391,6 +408,7 @@ impl Controller {
         target_template_id: &str,
         executor: &(impl CommandExecutor + Sync),
         mode: InPlaceRestoreMode,
+        sync_exclusion: &mj_core::recovery_gate::ProjectMemorySyncGuard,
     ) -> Result<InPlaceRestorePlan> {
         let session_id = previous.id.as_str();
         let locator = previous
@@ -402,12 +420,64 @@ impl Controller {
         } else {
             None
         };
-        let checkpoint = restart_intent
+        let mut transient_archive = None;
+        let mut mirror_mailbox = None;
+        let handoff = restart_intent
             .as_ref()
-            .and_then(|intent| intent.handoff.as_ref())
-            .or(previous.checkpoint.as_deref())
-            .context("session has no checkpoint")?;
-        let verified_archive = verify_resume_checkpoint(session_id, checkpoint)?;
+            .and_then(|intent| intent.handoff.as_ref());
+        let mut selection = if handoff.is_none() {
+            Some(super::select_restore_source(
+                previous,
+                &self.config,
+                super::RestoreScope::FullRestore,
+            )?)
+        } else {
+            None
+        };
+        let source = match handoff {
+            Some(checkpoint) => super::RestoreSource::LegacyArchive(checkpoint.clone()),
+            None => selection.as_mut().expect("selection exists").source.clone(),
+        };
+        if matches!(source, super::RestoreSource::None)
+            && let Some(selection) = &selection
+            && !selection.failures.is_empty()
+        {
+            anyhow::bail!(
+                "no recovery copy verifies: {}",
+                selection.failures.join("; ")
+            );
+        }
+        let verified_archive = match source {
+            super::RestoreSource::LegacyArchive(checkpoint) => {
+                match selection
+                    .as_mut()
+                    .and_then(|selection| selection.archive.take())
+                {
+                    Some(verified) => verified,
+                    None => verify_resume_checkpoint(session_id, &checkpoint)?,
+                }
+            }
+            super::RestoreSource::Mirror(generation) => {
+                let prepared = self.prepare_mirror_archive(
+                    previous,
+                    selection
+                        .as_ref()
+                        .context("selected mirror was not verified")?,
+                    sync_exclusion,
+                )?;
+                let metadata = mj_core::state::CheckpointMetadata {
+                    archive_path: prepared.archive.path.clone(),
+                    sha256: prepared.archive.sha256.clone(),
+                    created_at: generation.published_at,
+                    event_frontier: prepared.frontier,
+                };
+                let verified = verify_resume_checkpoint(session_id, &metadata)?;
+                mirror_mailbox = Some((prepared.mailbox, prepared.worker_fields_ordinal));
+                transient_archive = Some(prepared.archive);
+                verified
+            }
+            super::RestoreSource::None => anyhow::bail!("session has no checkpoint"),
+        };
         let profile = self.config.named_profile(profile_id)?.clone();
         let target_template = self
             .config
@@ -510,8 +580,29 @@ impl Controller {
                 )
             })?;
         let previous_profile_root = removable_profile_root(&backend, session_id, source_profile);
+        let resume_notices = selection
+            .as_ref()
+            .filter(|_| {
+                matches!(
+                    mode,
+                    InPlaceRestoreMode::LegacyRecovery {
+                        restore_repositories: true
+                    }
+                )
+            })
+            .filter(|selection| !selection.missing_repositories.is_empty())
+            .map(|selection| {
+                vec![format!(
+                    "The recovery copy did not restore these repositories: {}.",
+                    selection.missing_repositories.join(", ")
+                )]
+            })
+            .unwrap_or_default();
         Ok(InPlaceRestorePlan {
             verified_archive,
+            _transient_archive: transient_archive,
+            mirror_mailbox,
+            resume_notices,
             profile,
             native_continuity,
             retain_native,

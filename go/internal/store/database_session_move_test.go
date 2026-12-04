@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/BrokkAi/acp-go/jsonvalue"
@@ -98,6 +99,148 @@ func moveTestSet(value any, member any, keys ...string) any {
 	return object
 }
 
+// A dormant fenced in-place failure still owns the worker's hold, so it must
+// accept a cancellation request; a resolved or cross-target failure must
+// not.
+func TestRequestMoveCancellationCoversAFencedFailedMove(t *testing.T) {
+	const child = "MJ_TEST_FENCED_FAILED_CANCEL"
+	if _, ok := os.LookupEnv(child); !ok {
+		root := t.TempDir()
+		targets.NewIsolatedTest(targets.TestName(
+			"mj_store::database::session_move::tests",
+			"TestRequestMoveCancellationCoversAFencedFailedMove",
+		)).
+			Env(child, "1").
+			Env("MJ_INSTANCE", "fenced-failed-cancel").
+			IsolatedStore(root).
+			Run()
+		return
+	}
+	writer := InstallIsolatedTestWriter()
+	defer writer.Shutdown()
+	cancellationRequested := func(sessionID string) bool {
+		t.Helper()
+		saved := dtMust(LoadMoveOperation(sessionID))
+		if saved == nil {
+			t.Fatal("called unwrap on a None value")
+		}
+		return saved.CancellationRequested
+	}
+	record := session("fenced-failed", "project")
+	dtOK(t, SaveSession(&record))
+	fenced := moveTestOperation(&record)
+	fenced.OperationID = "move-fenced"
+	fenced.Phase = core.MovePhaseFailed
+	fenced.InPlace = true
+	fenced.InPlaceState.FenceDispatch("store-1")
+	dtOK(t, SaveMoveOperation(&fenced))
+	dtOK(t, RequestMoveCancellationForOperation(record.ID, "move-fenced"))
+	dtTrue(t, cancellationRequested(record.ID))
+
+	// The session-wide form covers the same fenced failure.
+	fencedSession := moveTestOperation(&record)
+	fencedSession.OperationID = "move-fenced-session"
+	fencedSession.Phase = core.MovePhaseFailed
+	fencedSession.InPlace = true
+	fencedSession.InPlaceState.FenceDispatch("store-1")
+	dtOK(t, SaveMoveOperation(&fencedSession))
+	dtOK(t, RequestMoveCancellation(record.ID))
+	dtTrue(t, cancellationRequested(record.ID))
+
+	// A cancel for session A never reaches a fenced failure stored for a
+	// different session, in either form.
+	other := session("fenced-other", "project")
+	dtOK(t, SaveSession(&other))
+	otherMove := moveTestOperation(&other)
+	otherMove.OperationID = "other-fenced"
+	otherMove.Phase = core.MovePhaseFailed
+	otherMove.InPlace = true
+	otherMove.InPlaceState.FenceDispatch("store-1")
+	dtOK(t, SaveMoveOperation(&otherMove))
+	dtOK(t, RequestMoveCancellation(record.ID))
+	dtOK(t, RequestMoveCancellationForOperation(record.ID, "move-fenced-session"))
+	dtTrue(t, !cancellationRequested(other.ID), "a cancel bound to session A must not touch session B")
+
+	// A resolved failure (no fence) and a cross-target failure keep their
+	// settled outcome.
+	for _, entry := range []struct {
+		operationID string
+		inPlace     bool
+		fence       *string
+	}{
+		{"move-unfenced", true, nil},
+		{"move-cross-target", false, dtPtr("store-1")},
+	} {
+		operation := moveTestOperation(&record)
+		operation.OperationID = entry.operationID
+		operation.Phase = core.MovePhaseFailed
+		operation.InPlace = entry.inPlace
+		if entry.fence != nil {
+			operation.InPlaceState.FenceDispatch(*entry.fence)
+		}
+		dtOK(t, SaveMoveOperation(&operation))
+		dtOK(t, RequestMoveCancellation(record.ID))
+		dtTrue(t, !cancellationRequested(record.ID), entry.operationID, " must stay untouched")
+	}
+}
+
+// Cancellation and close intent name exactly one operation, so a stale
+// caller can never mutate a newer row for the same session.
+func TestMoveCancellationAndCloseIntentAreScopedToOneOperation(t *testing.T) {
+	const child = "MJ_TEST_SCOPED_MOVE_CANCEL"
+	if _, ok := os.LookupEnv(child); !ok {
+		root := t.TempDir()
+		targets.NewIsolatedTest(targets.TestName(
+			"mj_store::database::session_move::tests",
+			"TestMoveCancellationAndCloseIntentAreScopedToOneOperation",
+		)).
+			Env(child, "1").
+			Env("MJ_INSTANCE", "scoped-move-cancel").
+			IsolatedStore(root).
+			Run()
+		return
+	}
+	writer := InstallIsolatedTestWriter()
+	defer writer.Shutdown()
+	record := session("scoped-move", "project")
+	dtOK(t, SaveSession(&record))
+	first := moveTestOperation(&record)
+	first.OperationID = "move-first"
+	first.Phase = core.MovePhaseCapturing
+	first.InPlace = true
+	dtOK(t, SaveMoveOperation(&first))
+	dtTrue(t, !dtMust(MoveHasCloseRequest(record.ID, "move-first")))
+
+	connection := dtOpenReader(t, DatabasePath())
+	dtMust(connection.Exec(`UPDATE session_moves SET close_requested_operation_id='move-first'
+                 WHERE session_id=?1`, record.ID))
+	dtTrue(t, dtMust(MoveHasCloseRequest(record.ID, "move-first")))
+	dtTrue(t, !dtMust(MoveHasCloseRequest(record.ID, "move-second")))
+
+	// A newer row replaces the old one; a stale cancellation must not flip
+	// the new row's flag.
+	second := moveTestOperation(&record)
+	second.OperationID = "move-second"
+	second.Phase = core.MovePhaseCapturing
+	second.InPlace = true
+	dtOK(t, SaveMoveOperation(&second))
+	dtOK(t, RequestMoveCancellationForOperation(record.ID, "move-first"))
+	saved := dtMust(LoadMoveOperation(record.ID))
+	if saved == nil {
+		t.Fatal("called unwrap on a None value")
+	}
+	dtEqual(t, saved.OperationID, "move-second")
+	dtTrue(t, !saved.CancellationRequested)
+	dtTrue(t, !dtMust(MoveHasCloseRequest(record.ID, "move-second")))
+
+	dtOK(t, RequestMoveCancellationForOperation(record.ID, "move-second"))
+	saved = dtMust(LoadMoveOperation(record.ID))
+	if saved == nil {
+		t.Fatal("called unwrap on a None value")
+	}
+	dtTrue(t, saved.CancellationRequested)
+}
+
 func TestSchemaPreservesLegacyMoveOrchestratorChoices(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy-move.sqlite")
 	source := session("source", "project")
@@ -111,7 +254,7 @@ func TestSchemaPreservesLegacyMoveOrchestratorChoices(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := insertSession(tx, &source); err != nil {
+	if err := insertSession(tx, &source, configuredSessionsRoot()); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -176,6 +319,122 @@ func TestSchemaPreservesLegacyMoveOrchestratorChoices(t *testing.T) {
 	}
 }
 
+func TestMigrationPreconditionsCarryTerminalMovesAndBlockActiveOrOwnedMoves(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "store.sqlite3")
+	source := session("source", "project")
+	schemaTestSaveSession(t, path, source)
+	connection := schemaTestOpen(t, path)
+	schemaTestExec(t, connection, "DELETE FROM session_targets")
+	intent := moveTestOperation(&source)
+	intent.RecoverySession = nil
+	intent.Phase = core.MovePhaseCompleted
+	encode := func(value any) string {
+		t.Helper()
+		encoded, err := core.SerdeJSON(value)
+		schemaTestMust(t, err)
+		return string(encoded)
+	}
+	schemaTestExec(t, connection, "INSERT INTO session_moves(session_id,operation_id,operation_json) VALUES (?1,?2,?3)",
+		source.ID, intent.OperationID, encode(intent))
+	inspect := func() MigrationPreconditions {
+		t.Helper()
+		result, err := InspectMigrationPreconditions(connection, root)
+		schemaTestMust(t, err)
+		return result
+	}
+	update := func(text string) {
+		t.Helper()
+		schemaTestExec(t, connection, "UPDATE session_moves SET operation_json=?1", text)
+	}
+	carried := inspect()
+	if carried.CarriedMoves != 1 || len(carried.Blockers) != 0 {
+		t.Fatalf("%+v", carried)
+	}
+	intent.Phase = core.MovePhaseFailed
+	update(encode(intent))
+	if got := inspect().CarriedMoves; got != 1 {
+		t.Fatalf("failed: %d carried", got)
+	}
+	intent.Phase = core.MovePhaseCancelled
+	intent.QueueAdmissionFinished = true
+	update(encode(intent))
+	if got := inspect().CarriedMoves; got != 1 {
+		t.Fatalf("cancelled: %d carried", got)
+	}
+	intent.Phase = core.MovePhaseCapturing
+	update(encode(intent))
+	if got := inspect().Blockers; len(got) != 1 {
+		t.Fatalf("capturing: %q", got)
+	}
+	intent.Phase = core.MovePhaseFailed
+	intent.InPlace = true
+	store := "worker-store"
+	intent.InPlaceState.FenceDispatch(store)
+	update(encode(intent))
+	if got := inspect().Blockers; len(got) != 1 {
+		t.Fatalf("in place: %q", got)
+	}
+	var legacy map[string]any
+	schemaTestMust(t, json.Unmarshal([]byte(encode(intent)), &legacy))
+	legacy["phase"] = "closing_source"
+	legacy["in_place"] = false
+	legacy["selection"] = nil
+	decoded, err := core.DecodeStoredMoveOperationJSON(encode(legacy))
+	schemaTestMust(t, err)
+	if decoded.Legacy == nil {
+		t.Fatal("the edited intent does not decode as a legacy Move")
+	}
+	update(encode(legacy))
+	if got := inspect().Blockers; len(got) != 1 {
+		t.Fatalf("legacy closing: %q", got)
+	}
+	legacy["phase"] = "completed"
+	update(encode(legacy))
+	if got := inspect().CarriedMoves; got != 1 {
+		t.Fatalf("legacy completed: %d carried", got)
+	}
+}
+
+func TestBorrowedMoveAndContainerUpgradeAreTransactionallyExclusive(t *testing.T) {
+	const name = "TestBorrowedMoveAndContainerUpgradeAreTransactionallyExclusive"
+	const marker = "MJ_TEST_MOVE_UPGRADE_FENCE"
+	if _, ok := os.LookupEnv(marker); !ok {
+		directory := t.TempDir()
+		targets.NewIsolatedTest(targets.TestName("mj_store::database::session_move::tests", name)).
+			Env(marker, "1").
+			IsolatedStore(directory).
+			Run()
+		return
+	}
+	writer := InstallIsolatedTestWriter()
+	defer writer.Shutdown()
+	parent := session("parent-session", "project")
+	parent.State = core.SessionStateRunning
+	dtOK(t, SaveSession(&parent))
+	child := session("borrower-session", "project")
+	child.State = core.SessionStateParked
+	relation := testSubagent(parent.ID, child.ID)
+	dtOK(t, SaveSubagentSession(&child, &relation))
+	moving := moveTestOperation(&child)
+	moving.InPlace = true
+	dtOK(t, AcceptMoveOperation(&moving))
+	dtMust(BeginContainerUpgrade(parent.ID, "upgrade", new(atomic.Bool), targets.ContainerUpgradeTestPlan(parent.ID), nil))
+	if dtMust(TryCommitContainerUpgrade(parent.ID, "upgrade")).IsCommitted() {
+		t.Fatal("the upgrade committed across an active borrowed Move")
+	}
+	moving.Phase = core.MovePhaseCompleted
+	dtOK(t, SaveMoveOperation(&moving))
+	if !dtMust(TryCommitContainerUpgrade(parent.ID, "upgrade")).IsCommitted() {
+		t.Fatal("the upgrade did not commit once the Move completed")
+	}
+	moving.Phase = core.MovePhaseCapturing
+	err := AcceptMoveOperation(&moving)
+	if err == nil || !strings.Contains(err.Error(), "being upgraded") {
+		t.Fatalf("accepting a Move during the upgrade: %v", err)
+	}
+}
+
 func TestMoveDestinationFencePurgesOnlySourceAndHistoricalClosedBorrowers(t *testing.T) {
 	const name = "TestMoveDestinationFencePurgesOnlySourceAndHistoricalClosedBorrowers"
 	const child = "MJ_TEST_MOVE_BORROWED_TRANSCRIPTS"
@@ -207,13 +466,13 @@ func TestMoveDestinationFencePurgesOnlySourceAndHistoricalClosedBorrowers(t *tes
 		}
 		dtOK(t, RegisterSubagentWithStartup(&record, &relation, []StartupDelivery{}, nil, nil, own))
 		body := string(dtMust(json.Marshal(core.TranscriptBody(core.TranscriptBodySystem{Text: id}))))
-		dtMust(AppendToolDetail(core.DataDir(), id, "detail", body))
+		dtMust(AppendToolDetail(core.CurrentDataLayout().Root(), id, "detail", body))
 	}
 	exists := func(id string) bool {
 		t.Helper()
 		row := dtMust(LoadSessionRecord(id)) != nil
 		// Rust's `is_file`: follows symlinks and accepts only a regular file.
-		info, err := os.Stat(filepath.Join(core.DataDir(), "tool-details", id+".mjtd"))
+		info, err := os.Stat(filepath.Join(core.CurrentDataLayout().ToolDetailsDir(), id+".mjtd"))
 		if file := err == nil && info.Mode().IsRegular(); row != file {
 			t.Fatalf("%s: row %v, tool details %v", id, row, file)
 		}
@@ -300,6 +559,133 @@ func TestMoveDestinationFencePurgesOnlySourceAndHistoricalClosedBorrowers(t *tes
 	}
 }
 
+func TestInPlaceMoveOutcomeDoesNotFailACloseOwnedRow(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "controller.sqlite")
+	record := session("moving", "project")
+	record.State = core.SessionStateClosing
+	moveTestSaveSession(t, path, &record)
+	connection := moveTestOpen(t, path)
+	intent := moveTestOperation(&record)
+	intent.InPlace = true
+	intent.Phase = core.MovePhaseCancelled
+	intent.CancellationRequested = true
+	moveTestSave(t, connection, &intent)
+	if _, err := connection.Exec("UPDATE session_moves SET close_requested_operation_id=operation_id WHERE session_id=?1", record.ID); err != nil {
+		t.Fatal(err)
+	}
+	failure := "failure"
+	stateOf := func() core.SessionState {
+		t.Helper()
+		state, err := LoadStateFrom(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return state.Sessions.Index(record.ID).State
+	}
+	failed, err := saveMoveOutcomeWith(connection, &intent, &failure, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failed {
+		t.Fatal("the Move failed a Close-owned row")
+	}
+	if state := stateOf(); state != core.SessionStateClosing {
+		t.Fatalf("state %s", state)
+	}
+	if _, err := connection.Exec("UPDATE session_moves SET close_requested_operation_id=NULL WHERE session_id=?1", record.ID); err != nil {
+		t.Fatal(err)
+	}
+	failed, err = saveMoveOutcomeWith(connection, &intent, &failure, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !failed {
+		t.Fatal("the Move did not fail its own Closing row")
+	}
+	if state := stateOf(); state != core.SessionStateError {
+		t.Fatalf("state %s", state)
+	}
+}
+
+// Hard-won: #1709: Move-owned Closing without durable Suspend consent was torn down on restart.
+func TestInPlaceMoveOutcomeRequiresDurableCloseAuthority(t *testing.T) {
+	for _, test := range []struct {
+		inPlace, resolved bool
+		marker            int
+		consent           bool
+		expectedError     bool
+	}{
+		{false, false, 1, false, true},
+		{true, false, 1, false, false},
+		{true, false, 0, false, true},
+		{true, false, 2, false, true},
+		{true, true, 1, false, false},
+		{true, true, 0, true, true},
+		{true, true, 2, true, true},
+		{true, true, 1, true, false},
+		{true, false, 1, true, false},
+		{true, false, 0, true, true},
+		{true, true, 0, false, true},
+	} {
+		label := fmt.Sprintf("in_place=%t resolved=%t marker=%d consent=%t", test.inPlace, test.resolved, test.marker, test.consent)
+		path := filepath.Join(t.TempDir(), "controller.sqlite")
+		record := session("moving", "project")
+		record.State = core.SessionStateClosing
+		moveTestSaveSession(t, path, &record)
+		connection := moveTestOpen(t, path)
+		intent := moveTestOperation(&record)
+		intent.InPlace = test.inPlace
+		intent.Phase = core.MovePhaseCancelled
+		intent.CancellationRequested = true
+		intent.QueueAdmissionStarted = false
+		intent.QueueAdmissionFinished = test.resolved
+		moveTestSave(t, connection, &intent)
+		switch test.marker {
+		case 1:
+			if _, err := connection.Exec("UPDATE session_moves SET close_requested_operation_id=operation_id WHERE session_id=?1", record.ID); err != nil {
+				t.Fatal(err)
+			}
+		case 2:
+			if _, err := connection.Exec("UPDATE session_moves SET close_requested_operation_id='stale-operation' WHERE session_id=?1", record.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if test.consent {
+			if _, err := connection.Exec("UPDATE sessions SET closing_consent='{}' WHERE session_id=?1", record.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		failure := "failure"
+		failed, err := saveMoveOutcomeWith(connection, &intent, &failure, true)
+		if err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		if failed != test.expectedError {
+			t.Fatalf("%s: failed %t", label, failed)
+		}
+		var state string
+		var savedConsent *string
+		if err := connection.QueryRow("SELECT state, closing_consent FROM sessions WHERE session_id=?1", record.ID).Scan(&state, &savedConsent); err != nil {
+			t.Fatal(err)
+		}
+		wantState := "closing"
+		if test.expectedError {
+			wantState = "error"
+		}
+		if state != wantState {
+			t.Fatalf("%s: state %s", label, state)
+		}
+		if test.consent && !test.expectedError {
+			if savedConsent == nil || *savedConsent != "{}" {
+				t.Fatalf("%s: consent %v", label, savedConsent)
+			}
+		} else if savedConsent != nil {
+			t.Fatalf("%s: consent %q", label, *savedConsent)
+		}
+		connection.Close()
+	}
+}
+
 func TestMoveOutcomeCommitsTheMessageWithTheResultAndRollsBackBothOnFailure(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "controller.sqlite")
 	record := session("moving", "project")
@@ -316,7 +702,7 @@ func TestMoveOutcomeCommitsTheMessageWithTheResultAndRollsBackBothOnFailure(t *t
 	intent.Phase = core.MovePhaseFailed
 	diagnostic, message := "private diagnostic", "public message"
 	intent.Error = &diagnostic
-	if saveMoveOutcomeWith(connection, &intent, &message, true) == nil {
+	if _, err := saveMoveOutcomeWith(connection, &intent, &message, true); err == nil {
 		t.Fatal("the refused message must fail the outcome")
 	}
 	if loaded := moveTestLoad(t, connection, record.ID); loaded == nil || loaded.Phase != core.MovePhaseCapturing {
@@ -332,7 +718,7 @@ func TestMoveOutcomeCommitsTheMessageWithTheResultAndRollsBackBothOnFailure(t *t
 	if _, err := connection.Exec("DROP TRIGGER refuse_move_message"); err != nil {
 		t.Fatal(err)
 	}
-	if err := saveMoveOutcomeWith(connection, &intent, &message, true); err != nil {
+	if _, err := saveMoveOutcomeWith(connection, &intent, &message, true); err != nil {
 		t.Fatal(err)
 	}
 	connection.Close()
@@ -809,7 +1195,7 @@ func TestDestinationRecordInstallKeepsDraftsAndTitlesEditedDuringMove(t *testing
 		}
 	}
 	applyRequests()
-	retained, err := loadSessionWith(writer, stale.ID)
+	retained, err := loadSessionWith(writer, stale.ID, configuredSessionsRoot())
 	if err != nil || retained == nil {
 		t.Fatalf("load retained: %v, %v", retained, err)
 	}
@@ -825,7 +1211,7 @@ func TestDestinationRecordInstallKeepsDraftsAndTitlesEditedDuringMove(t *testing
 	selection.ClearResourceAllocation = true
 	selection.AdditionalMounts = &[]core.AdditionalMount{}
 	applyRequests()
-	changed, err := loadSessionWith(writer, stale.ID)
+	changed, err := loadSessionWith(writer, stale.ID, configuredSessionsRoot())
 	if err != nil || changed == nil {
 		t.Fatalf("load changed: %v, %v", changed, err)
 	}

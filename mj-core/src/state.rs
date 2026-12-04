@@ -1,5 +1,8 @@
 //! Durable controller-side state for Hel-managed sessions.
 
+/// The delegation queue has not yet been read; its contents are unknown.
+pub const DELEGATION_QUEUE_CONNECTING: &str = "delegation queue is connecting";
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -1841,6 +1844,26 @@ pub struct SessionRecord {
     pub last_checkpoint_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<Box<CheckpointMetadata>>,
+    /// Committed mirror publication, loaded from the store and never persisted in session JSON.
+    #[serde(skip)]
+    pub published_mirror_at_ms: Option<i64>,
+}
+
+impl SessionRecord {
+    pub fn has_recovery_copy(&self) -> bool {
+        self.checkpoint.is_some() || self.published_mirror_at_ms.is_some()
+    }
+
+    /// Time of the newest recovery copy, the published mirror generation or
+    /// the legacy archive, whichever is later; Resume selects the same one.
+    pub fn latest_recovery_copy_at_ms(&self) -> Option<i64> {
+        let archive = self.checkpoint.as_ref().and_then(|checkpoint| {
+            chrono::DateTime::parse_from_rfc3339(&checkpoint.created_at)
+                .ok()
+                .map(|created| created.timestamp_millis())
+        });
+        self.published_mirror_at_ms.max(archive)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2132,6 +2155,8 @@ pub const DESTRUCTION_FAILURE_PREFIX: &str = "the destruction did not finish";
 
 pub const CLOSE_FAILURE_PREFIX: &str = "the suspension did not finish";
 
+pub const RESTART_FAILURE_PREFIX: &str = "Restart failed";
+
 pub const MOVE_FAILURE_PREFIX: &str = "the move did not finish";
 
 pub const CONTAINER_UPGRADE_FAILURE_PREFIX: &str =
@@ -2140,6 +2165,7 @@ pub const CONTAINER_UPGRADE_FAILURE_PREFIX: &str =
 /// Recognize safe lifecycle outcomes, including records saved before the rename.
 pub fn is_public_lifecycle_error(error: &str) -> bool {
     error.starts_with(CLOSE_FAILURE_PREFIX)
+        || error.starts_with(RESTART_FAILURE_PREFIX)
         || error.starts_with(MOVE_FAILURE_PREFIX)
         || error.starts_with(CONTAINER_UPGRADE_FAILURE_PREFIX)
         || error.starts_with(DESTRUCTION_FAILURE_PREFIX)
@@ -2741,7 +2767,7 @@ pub struct OperatorPresence {
     pub revision: u64,
 }
 
-/// The per-profile choices a new session starts from. The runtime feed flattens
+/// The remembered choices a new session starts from. The runtime feed flattens
 /// this into its metadata and [`State`] holds the same fields; every copy
 /// between them goes through [`State::launch_preferences`] and
 /// [`State::apply_launch_preferences`], whose exhaustive destructuring makes a
@@ -2754,7 +2780,7 @@ pub struct LaunchPreferences {
         deserialize_with = "crate::subagent::deserialize_policy_map"
     )]
     pub last_subagent_policies: BTreeMap<String, crate::subagent::SubagentPolicy>,
-    /// The most recent Oracle choice for each profile.
+    /// Oracle choices keyed by provider, with legacy profile keys.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub last_oracle_choices: BTreeMap<String, bool>,
 }
@@ -2770,7 +2796,7 @@ pub struct State {
         deserialize_with = "crate::subagent::deserialize_policy_map"
     )]
     pub last_subagent_policies: BTreeMap<String, crate::subagent::SubagentPolicy>,
-    /// The most recent Oracle choice for each profile.
+    /// Oracle choices keyed by provider, with legacy profile keys.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub last_oracle_choices: BTreeMap<String, bool>,
     pub version: u32,
@@ -2811,17 +2837,19 @@ impl State {
     /// The remembered choice for a profile, falling back to the legacy global
     /// choice and then the default when that profile has no saved choice.
     pub fn last_subagent_policy_for(&self, profile_id: &str) -> crate::subagent::SubagentPolicy {
-        self.remembered_subagent_policy_for(profile_id)
+        self.remembered_subagent_policy_for(profile_id, None)
             .unwrap_or_default()
     }
 
-    /// The saved profile choice or the legacy global choice.
+    /// A saved provider choice, then a legacy profile or global choice.
     pub fn remembered_subagent_policy_for(
         &self,
         profile_id: &str,
+        provider_key: Option<&str>,
     ) -> Option<crate::subagent::SubagentPolicy> {
-        self.last_subagent_policies
-            .get(profile_id)
+        provider_key
+            .and_then(|key| self.last_subagent_policies.get(key))
+            .or_else(|| self.last_subagent_policies.get(profile_id))
             .or_else(|| self.last_subagent_policies.get(""))
             .cloned()
     }
@@ -2854,12 +2882,16 @@ impl State {
         changed
     }
 
-    /// The remembered Oracle choice for a profile; enabled when it has none.
-    pub fn last_oracle_choice_for(&self, profile_id: &str) -> bool {
-        self.last_oracle_choices
-            .get(profile_id)
+    /// A saved provider Oracle choice, then a legacy profile choice.
+    pub fn remembered_oracle_choice_for(
+        &self,
+        profile_id: &str,
+        provider_key: Option<&str>,
+    ) -> Option<bool> {
+        provider_key
+            .and_then(|key| self.last_oracle_choices.get(key))
+            .or_else(|| self.last_oracle_choices.get(profile_id))
             .copied()
-            .unwrap_or(true)
     }
     /// Ordinary workers share the review choice of their environment owner.
     /// Oracles and reviewers retain the choice on their own record.

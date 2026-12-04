@@ -643,6 +643,7 @@ impl DashboardState {
         if self.served_attention.get(session_id) != Some(&attention) {
             self.served_attention
                 .insert(session_id.to_owned(), attention);
+            self.rebuild_resume_rows();
         }
     }
     pub fn set_form_holders(
@@ -691,10 +692,14 @@ impl DashboardState {
     ) {
         if self.served_attention != attention {
             *self.served_attention = attention;
+            self.rebuild_resume_rows();
         }
     }
     pub fn set_workspace_names(&mut self, names: BTreeMap<String, String>) {
-        self.workspace_names = names;
+        if self.workspace_names != names {
+            self.workspace_names = names;
+            self.rebuild_resume_rows();
+        }
         let workspace_name = self
             .active_workspace_id
             .as_deref()
@@ -740,6 +745,7 @@ impl DashboardState {
         };
         let profiles_changed = self.config.profiles != config.profiles;
         *self.config = config;
+        self.rebuild_resume_rows();
         if profiles_changed {
             self.invalidate_profile_login_statuses();
         } else {
@@ -752,6 +758,15 @@ impl DashboardState {
     }
 
     pub fn set_state(&mut self, mut state: State) {
+        for (id, verdict) in self.session_verdicts.iter() {
+            if let Some(record) = state.sessions.get(id)
+                && record.published_mirror_at_ms != verdict.published_mirror_at_ms
+            {
+                let mut record = record.clone();
+                record.published_mirror_at_ms = verdict.published_mirror_at_ms;
+                state.sessions.insert(id.clone(), record);
+            }
+        }
         let stopped_by_suspend = self.subagents_stopped_by_suspend(&state);
         let mut changed_ids = self
             .durable_records
@@ -1108,7 +1123,7 @@ impl DashboardState {
     }
 
     fn apply_operation_projection(&mut self) {
-        for (session_id, operation) in &self.session_operations {
+        for (session_id, operation) in self.session_operations.iter() {
             if let Some(placeholder) = &operation.placeholder {
                 self.state
                     .sessions
@@ -1327,6 +1342,7 @@ impl DashboardState {
         detail.pending_elicitations = prepared.pending_elicitations;
         detail.pending_elicitations_applied_event_ordinal = Some(prepared.applied_event_ordinal);
         detail.update_unread(through);
+        self.rebuild_resume_rows();
         true
     }
 
@@ -1368,6 +1384,7 @@ impl DashboardState {
         detail.interruption_event_ordinals = prepared.interruption_event_ordinals;
         detail.unread_interruptions = prepared.unread_interruptions;
         detail.update_unread(through);
+        self.rebuild_resume_rows();
         true
     }
 
@@ -1777,8 +1794,8 @@ impl DashboardState {
     }
 
     pub fn apply_checkpoint_archive_sizes(&mut self, sizes: BTreeMap<String, Option<u64>>) {
-        if self.checkpoint_archive_sizes != sizes {
-            self.checkpoint_archive_sizes = sizes;
+        if *self.checkpoint_archive_sizes != sizes {
+            self.checkpoint_archive_sizes = sizes.into();
             self.rebuild_resume_rows();
         }
     }

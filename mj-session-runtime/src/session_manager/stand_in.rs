@@ -52,6 +52,7 @@ pub fn leased_relay_target(relay_root: &std::path::Path) -> RelaySessionTarget {
 #[cfg(unix)]
 pub fn register_leased_relay_session() {
     crate::database::save_session(&mj_core::state::SessionRecord {
+        published_mirror_at_ms: None,
         oracle_choice: None,
         oracle: true,
         notifications_ignored: false,

@@ -759,6 +759,8 @@ func (s *SubagentConfig) UnmarshalJSON(data []byte) error {
 // save removes them by name: they are absent from both serializations it
 // compares, as a default the user wrote out is too. "*" matches any key.
 var retiredKeys = [][]string{
+	{"github", "watch", "local_inference"},
+	{"github", "watch", "use_gpu"},
 	{"show_stopped_sessions"},
 	{"continuation"},
 	{"mailbox"},
@@ -770,6 +772,7 @@ var retiredKeys = [][]string{
 	{"subagents", "use_same_on_all_targets"},
 	{"subagents", "yolo"},
 	{"quota", "runtime"},
+	{"quota", "prefer"},
 	{"profiles", "*", "muse_auto_review"},
 	{"profiles", "*", "subagents"},
 }
@@ -1079,12 +1082,11 @@ type QuotaConfig struct {
 	// Runtime is the retired runtime selector, accepted from older clients and
 	// files but ignored.
 	Runtime struct{} `json:"-" toml:"-"`
-	// Prefer lists the profiles chosen in the dashboard to win load balancing
-	// when their quota allows, most preferred first. `[quota] prefer = [...]`.
-	Prefer []string `json:"prefer,omitempty" toml:"prefer,omitempty"`
+	// Prefer is the retired preference order, accepted and ignored.
+	Prefer struct{} `json:"-" toml:"-"`
 }
 
-func (q QuotaConfig) isDefault() bool { return len(q.Prefer) == 0 }
+func (q QuotaConfig) isDefault() bool { return q == QuotaConfig{} }
 
 // legacyContinuationConfig is the legacy automatic-continuation switch, read
 // but never written. The feature was removed (#1532); an existing
@@ -1204,9 +1206,8 @@ func (c Config) SubagentDiscoveryInputs() map[string]ProfileDiscoveryInputs {
 // it.
 func (c Config) QuotaRecoveryEnabled() bool { return c.Jev.Enabled }
 
-// GithubEventsEnabled: the GitHub watcher uses Jev to classify activity, so
-// both switches must be enabled. Neither switch disables mailbox delivery.
-func (c Config) GithubEventsEnabled() bool { return c.Github.Watch.Enabled && c.Jev.Enabled }
+// GithubEventsEnabled: GitHub watching is independent of Jev.
+func (c Config) GithubEventsEnabled() bool { return c.Github.Watch.Enabled }
 
 // LegacyEC2TargetNotice: historical per-session EC2 records remain readable,
 // but new work uses a persistent SSH machine with a container runtime.
@@ -1233,20 +1234,7 @@ var ReleaseContainerImage = ContainerImageRepository + ":latest"
 
 // DefaultSessionImage is the session image used when neither its project nor
 // target selects one.
-const DefaultSessionImage = "docker.io/library/buildpack-deps:noble"
-
-// LegacyDefaultContainerImage is the image name every configuration up to
-// legacyDefaultImageLastVersion wrote into a container target a user had
-// touched.
-//
-// Loading such a file replaces this literal with DefaultSessionImage, so an
-// upgraded install follows the current default session image instead of
-// pinning whatever was current when the file was written.
-const LegacyDefaultContainerImage = "ghcr.io/brokkai/mjolnir/agent-dev:latest"
-
-// legacyDefaultImageLastVersion is the last configuration version that wrote
-// the default image into a file.
-const legacyDefaultImageLastVersion = 14
+const DefaultSessionImage = "ghcr.io/brokkai/mjolnir/session-base:latest"
 
 // ContainerImageFor is the rule ReleaseContainerImage is resolved from.
 //
@@ -1256,21 +1244,6 @@ func ContainerImageFor(version string, release bool) string {
 		return ContainerImageRepository + ":" + version
 	}
 	return ContainerImageRepository + ":latest"
-}
-
-// migrateLegacyDefaultImage moves a container target still carrying the
-// historical default image onto defaultImage.
-//
-// A target the user customized -- any other image -- is left alone. Split from
-// configFromStored to exercise legacy config migration directly.
-func migrateLegacyDefaultImage(target *TargetTemplate, defaultImage string) {
-	container := (*target).Container()
-	if container == nil || container.Image != LegacyDefaultContainerImage {
-		return
-	}
-	updated := *container
-	updated.Image = defaultImage
-	*target = (*target).withContainer(updated)
 }
 
 // refuseUnreadKeys refuses a configuration file that carries keys no setting
@@ -1353,7 +1326,9 @@ var settingInputs = map[reflect.Type]reflect.Type{
 // (discard_legacy_setting), which therefore count as read.
 var consumedSettings = map[reflect.Type][]string{
 	reflect.TypeFor[storedConfig](): {"startup"},
-	reflect.TypeFor[QuotaConfig]():  {"runtime"},
+	reflect.TypeFor[QuotaConfig]():  {"runtime", "prefer"},
+	// Rust's StoredGithubWatchConfig reads both retired keys.
+	reflect.TypeFor[GithubWatchConfig](): {"local_inference", "use_gpu"},
 }
 
 // walkUnreadSettings reports, as key paths, every key of value (a decoded
@@ -1583,7 +1558,7 @@ type Config struct {
 	Images        ImagesConfig
 	// Machines is the hosts runtimes run on. `local` is implied even when it
 	// is absent.
-	Machines map[string]Machine
+	Machines map[MachineID]Machine
 	Targets  map[string]TargetTemplate
 	// DefaultTargets is the ids in Targets that Config.WithLocalTargets
 	// inserted because the file names no target of that id. They are
@@ -1665,7 +1640,7 @@ type storedConfig struct {
 	Profiles      map[string]HarnessProfile `json:"profiles" toml:"profiles"`
 	Bundles       map[string]ProjectBundle  `json:"bundles" toml:"bundles"`
 	Images        ImagesConfig              `json:"images" toml:"images"`
-	Machines      map[string]Machine        `json:"machines" toml:"machines"`
+	Machines      map[MachineID]Machine     `json:"machines" toml:"machines"`
 	Targets       map[string]targetEntry    `json:"targets" toml:"targets"`
 }
 
@@ -1723,7 +1698,7 @@ func (s *storedConfig) UnmarshalJSON(data []byte) error {
 		Keys:         DefaultKeysConfig(),
 		Profiles:     map[string]HarnessProfile{},
 		Bundles:      map[string]ProjectBundle{},
-		Machines:     map[string]Machine{},
+		Machines:     map[MachineID]Machine{},
 		Targets:      map[string]targetEntry{},
 	}
 	if _, ok := fields["version"]; !ok {
@@ -1767,8 +1742,13 @@ func (s *storedConfig) UnmarshalJSON(data []byte) error {
 			if err = json.Unmarshal(raw, &machines); err != nil {
 				break
 			}
-			for id, encoded := range machines {
-				machine, machineErr := UnmarshalMachineJSON(encoded)
+			for _, text := range sortedKeys(machines) {
+				id, idErr := NewMachineID(text)
+				if idErr != nil {
+					err = idErr
+					break
+				}
+				machine, machineErr := UnmarshalMachineJSON(machines[text])
 				if machineErr != nil {
 					err = machineErr
 					break
@@ -2005,7 +1985,7 @@ func configFromStored(stored storedConfig) (Config, error) {
 		profile.InheritProviderKey()
 		profiles[id] = profile
 	}
-	machines := make(map[string]Machine, len(stored.Machines))
+	machines := make(map[MachineID]Machine, len(stored.Machines))
 	for id, machine := range stored.Machines {
 		machines[id] = machine
 	}
@@ -2077,15 +2057,6 @@ func configFromStored(stored storedConfig) (Config, error) {
 			return Config{}, err
 		}
 		resolved[id] = target
-	}
-	// Up to version 14, a container target the user had touched carried the
-	// then-current default image in the file. Move that literal back onto the
-	// current session default; a customized image is left alone.
-	if stored.Version <= legacyDefaultImageLastVersion {
-		for id, target := range resolved {
-			migrateLegacyDefaultImage(&target, DefaultSessionImage)
-			resolved[id] = target
-		}
 	}
 	// Versions 1 through 23 acquire this build's defaults in memory and
 	// upgrade on the next ordinary save. Version 12 splits machines from
@@ -2163,7 +2134,7 @@ func stripProjectCredentials(bundles map[string]ProjectBundle) {
 func storedConfigFrom(config Config) storedConfig {
 	config.Bundles = cloneProjectBundles(config.Bundles)
 	stripProjectCredentials(config.Bundles)
-	machines := make(map[string]Machine, len(config.Machines))
+	machines := make(map[MachineID]Machine, len(config.Machines))
 	for id, machine := range config.Machines {
 		machines[id] = machine
 	}
@@ -2228,7 +2199,7 @@ func DefaultConfig() Config {
 		Keys:            DefaultKeysConfig(),
 		Profiles:        map[string]HarnessProfile{},
 		Bundles:         map[string]ProjectBundle{},
-		Machines:        map[string]Machine{},
+		Machines:        map[MachineID]Machine{},
 		Targets:         map[string]TargetTemplate{},
 		DefaultTargets:  map[string]struct{}{},
 		DisabledTargets: map[string]struct{}{},
@@ -2278,12 +2249,12 @@ func (c Config) SessionTarget(bundleID *string, targetID, platform string) (Targ
 
 // configAdditions is the entries of discovered that existing does not hold
 // yet (by same), under collision-free ids derived from base.
-func configAdditions[T any](existing, discovered map[string]T, same func(T, T) bool, base func(string, T) string) map[string]T {
-	known := make(map[string]T, len(existing))
+func configAdditions[K ~string, T any](existing, discovered map[K]T, same func(T, T) bool, base func(string, T) string, key func(string) (K, error)) map[K]T {
+	known := make(map[K]T, len(existing))
 	for id, value := range existing {
 		known[id] = value
 	}
-	added := map[string]T{}
+	added := map[K]T{}
 	for _, id := range sortedKeys(discovered) {
 		value := discovered[id]
 		duplicate := false
@@ -2296,7 +2267,12 @@ func configAdditions[T any](existing, discovered map[string]T, same func(T, T) b
 		if duplicate {
 			continue
 		}
-		unique := UniqueConfigID(known, base(id, value))
+		// Derived ids are valid configuration ids, so this only skips a
+		// value whose id the key type refuses.
+		unique, err := key(UniqueConfigID(known, base(string(id), value)))
+		if err != nil {
+			continue
+		}
 		known[unique] = value
 		added[unique] = value
 	}
@@ -2309,14 +2285,15 @@ func configAdditions[T any](existing, discovered map[string]T, same func(T, T) b
 func (c Config) SetupAdditions(discovered Config) Config {
 	additions := DefaultConfig()
 	sameID := func(id string, _ any) string { return id }
+	text := func(id string) (string, error) { return id, nil }
 	additions.Profiles = configAdditions(c.Profiles, discovered.Profiles, HarnessProfile.SameInstallation,
-		func(id string, _ HarnessProfile) string { return id })
+		func(id string, _ HarnessProfile) string { return id }, text)
 	additions.Bundles = configAdditions(c.Bundles, discovered.Bundles, func(a, b ProjectBundle) bool { return serdeEqual(a, b) },
-		func(_ string, bundle ProjectBundle) string { return bundle.PrimaryRepo })
+		func(_ string, bundle ProjectBundle) string { return bundle.PrimaryRepo }, text)
 	additions.Machines = configAdditions(c.Machines, discovered.Machines, func(a, b Machine) bool { return serdeEqual(a, b) },
-		func(id string, machine Machine) string { return sameID(id, machine) })
+		func(id string, machine Machine) string { return sameID(id, machine) }, NewMachineID)
 	additions.Targets = configAdditions(c.Targets, discovered.Targets, func(a, b TargetTemplate) bool { return serdeEqual(a, b) },
-		func(id string, target TargetTemplate) string { return sameID(id, target) })
+		func(id string, target TargetTemplate) string { return sameID(id, target) }, text)
 	return additions
 }
 
@@ -2330,7 +2307,7 @@ func serdeEqual(a, b any) bool {
 }
 
 // MachineRuntimes is the runtimes that run on machine machineID, in id order.
-func (c Config) MachineRuntimes(machineID string) iter.Seq2[string, TargetTemplate] {
+func (c Config) MachineRuntimes(machineID MachineID) iter.Seq2[string, TargetTemplate] {
 	return func(yield func(string, TargetTemplate) bool) {
 		for _, id := range sortedKeys(c.Targets) {
 			target := c.Targets[id]
@@ -2344,10 +2321,22 @@ func (c Config) MachineRuntimes(machineID string) iter.Seq2[string, TargetTempla
 	}
 }
 
+// TemplateMachineID is the machine a placement made from the target
+// targetTemplateID runs on, or false when that target is gone or its machine
+// is no longer configured. This is the one place a placement's machine is
+// decided.
+func (c Config) TemplateMachineID(targetTemplateID string) (MachineID, bool) {
+	target, ok := c.Targets[targetTemplateID]
+	if !ok {
+		return "", false
+	}
+	return TargetMachineID(target, c.Machines)
+}
+
 // MachinesWithoutRuntimes is the SSH and EC2 machines no runtime runs on,
 // which no session can use until one does, in id order.
-func (c Config) MachinesWithoutRuntimes() iter.Seq2[string, Machine] {
-	return func(yield func(string, Machine) bool) {
+func (c Config) MachinesWithoutRuntimes() iter.Seq2[MachineID, Machine] {
+	return func(yield func(MachineID, Machine) bool) {
 		for _, id := range sortedKeys(c.Machines) {
 			machine := c.Machines[id]
 			if _, local := machine.(MachineLocal); local {
@@ -2375,7 +2364,7 @@ func (c Config) MachinesWithoutRuntimes() iter.Seq2[string, Machine] {
 // because what was found describes a host this configuration no longer names.
 // Every surface that adds a machine's runtimes, from the file under its lock
 // to the Settings draft, decides here.
-func (c Config) MachineRuntimeAdditions(machineID string, probed Machine, found iter.Seq2[string, TargetTemplate]) map[string]TargetTemplate {
+func (c Config) MachineRuntimeAdditions(machineID MachineID, probed Machine, found iter.Seq2[string, TargetTemplate]) map[string]TargetTemplate {
 	added := map[string]TargetTemplate{}
 	current, ok := c.Machines[machineID]
 	if !ok || !serdeEqual(current, probed) {
@@ -3930,4 +3919,155 @@ func serdeJSON(value any) ([]byte, error) {
 		}
 	}
 	return output, nil
+}
+
+// RoleAssignmentSnapshot is the global role choices retained for the usage
+// timeline.
+type RoleAssignmentSnapshot struct {
+	Primary         []SubagentChoice `json:"primary"`
+	Subtle          []SubagentChoice `json:"subtle"`
+	Straightforward []SubagentChoice `json:"straightforward"`
+	Oracle          []SubagentChoice `json:"oracle"`
+	Reviewers       []SubagentChoice `json:"reviewers"`
+	BriefWriter     *SubagentChoice  `json:"brief_writer"`
+}
+
+// MarshalJSON writes the snapshot as serde does: every list, empty or not.
+func (s RoleAssignmentSnapshot) MarshalJSON() ([]byte, error) {
+	type plain RoleAssignmentSnapshot
+	return SerdeJSON(SerdeCollections(plain(s)))
+}
+
+// UnmarshalJSON reads the snapshot as serde's derived Deserialize does: the
+// lists are required and brief_writer may be missing.
+func (s *RoleAssignmentSnapshot) UnmarshalJSON(data []byte) error {
+	type plain RoleAssignmentSnapshot
+	return SerdeDecodeStruct(data, (*plain)(s), false)
+}
+
+// RoleAssignmentSnapshotFromConfig is the role choices config makes.
+func RoleAssignmentSnapshotFromConfig(config *Config) RoleAssignmentSnapshot {
+	clone := func(choices []SubagentChoice) []SubagentChoice {
+		cloned := make([]SubagentChoice, 0, len(choices))
+		for _, choice := range choices {
+			cloned = append(cloned, SubagentChoice{Model: choice.Model, Effort: cloneStringPointer(choice.Effort)})
+		}
+		return cloned
+	}
+	reviewers := clone(config.Review.Reviewers)
+	if legacy := config.Review.Legacy; legacy != nil && legacy.Profile != nil {
+		reviewers = append(reviewers, SubagentChoice{
+			Model:  *legacy.Profile,
+			Effort: cloneStringPointer(legacy.Effort),
+		})
+	}
+	var briefWriter *SubagentChoice
+	if config.Review.BriefWriter != nil {
+		briefWriter = config.Review.BriefWriter.Choice()
+	}
+	return RoleAssignmentSnapshot{
+		Primary:         clone(config.Subagents.Primary),
+		Subtle:          clone(config.Subagents.Subtle),
+		Straightforward: clone(config.Subagents.Straightforward),
+		Oracle:          clone(config.Subagents.Oracle),
+		Reviewers:       reviewers,
+		BriefWriter:     briefWriter,
+	}
+}
+
+// Equal is RoleAssignmentSnapshot's PartialEq: a nil list equals an empty
+// one, as two empty Vecs are equal.
+func (s RoleAssignmentSnapshot) Equal(other RoleAssignmentSnapshot) bool {
+	return roleChoicesEqual(s.Primary, other.Primary) &&
+		roleChoicesEqual(s.Subtle, other.Subtle) &&
+		roleChoicesEqual(s.Straightforward, other.Straightforward) &&
+		roleChoicesEqual(s.Oracle, other.Oracle) &&
+		roleChoicesEqual(s.Reviewers, other.Reviewers) &&
+		roleChoicesEqual(roleChoiceSlice(s.BriefWriter), roleChoiceSlice(other.BriefWriter))
+}
+
+func roleChoicesEqual(a, b []SubagentChoice) bool {
+	return slices.EqualFunc(a, b, SubagentChoice.equal)
+}
+
+// roleChoiceSlice is Option::as_slice.
+func roleChoiceSlice(choice *SubagentChoice) []SubagentChoice {
+	if choice == nil {
+		return nil
+	}
+	return []SubagentChoice{*choice}
+}
+
+// DiffRoleAssignments describes what changed from old to new, one clause per
+// role, or false when nothing did.
+func DiffRoleAssignments(old, new *RoleAssignmentSnapshot) (string, bool) {
+	choice := func(c SubagentChoice) string {
+		if c.Effort != nil && *c.Effort != "" {
+			return fmt.Sprintf("%s (%s)", c.Model, *c.Effort)
+		}
+		return c.Model
+	}
+	diff := func(label string, old, new []SubagentChoice) (string, bool) {
+		if roleChoicesEqual(old, new) {
+			return "", false
+		}
+		a := make([]string, 0, len(old))
+		for _, c := range old {
+			a = append(a, choice(c))
+		}
+		b := make([]string, 0, len(new))
+		for _, c := range new {
+			b = append(b, choice(c))
+		}
+		formatList := func(v []string) string {
+			if len(v) == 0 {
+				return "off"
+			}
+			return strings.Join(v, ", ")
+		}
+		sortedA := slices.Sorted(slices.Values(a))
+		sortedB := slices.Sorted(slices.Values(b))
+		var detail string
+		switch {
+		case slices.Equal(sortedA, sortedB):
+			detail = fmt.Sprintf("reordered (%s)", strings.Join(b, ", "))
+		case len(a) <= 1 && len(b) <= 1:
+			detail = fmt.Sprintf("%s → %s", formatList(a), formatList(b))
+		default:
+			remainingOld := slices.Clone(a)
+			var added []string
+			for _, item := range b {
+				if index := slices.Index(remainingOld, item); index >= 0 {
+					remainingOld = slices.Delete(remainingOld, index, index+1)
+				} else {
+					added = append(added, "+"+item)
+				}
+			}
+			for _, item := range remainingOld {
+				added = append(added, "-"+item)
+			}
+			detail = strings.Join(added, ", ")
+		}
+		return fmt.Sprintf("%s: %s", label, detail), true
+	}
+	var changes []string
+	for _, entry := range []struct {
+		label    string
+		old, new []SubagentChoice
+	}{
+		{"Primary", old.Primary, new.Primary},
+		{"Subtle", old.Subtle, new.Subtle},
+		{"Straightforward", old.Straightforward, new.Straightforward},
+		{"Oracle", old.Oracle, new.Oracle},
+		{"Reviewers", old.Reviewers, new.Reviewers},
+		{"Brief writer", roleChoiceSlice(old.BriefWriter), roleChoiceSlice(new.BriefWriter)},
+	} {
+		if change, ok := diff(entry.label, entry.old, entry.new); ok {
+			changes = append(changes, change)
+		}
+	}
+	if len(changes) == 0 {
+		return "", false
+	}
+	return strings.Join(changes, "; "), true
 }

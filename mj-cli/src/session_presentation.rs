@@ -195,6 +195,7 @@ mod tests {
         state.sessions.insert(
             "session-1".into(),
             SessionRecord {
+                published_mirror_at_ms: None,
                 oracle_choice: None,
                 oracle: true,
                 notifications_ignored: false,

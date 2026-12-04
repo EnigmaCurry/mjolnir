@@ -17,6 +17,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -46,7 +47,7 @@ const (
 	// container start must not fail preparation, and the user can cancel it.
 	harnessCommandTimeout   = 10 * time.Minute
 	managedInstallTimeout   = 15 * time.Minute
-	defaultNodeDistURL      = "https://nodejs.org/dist"
+	defaultNodeDistURL      = NodeDistURL
 	artifactDownloadTimeout = 10 * time.Minute
 	maxArtifactBytes        = 512 * 1024 * 1024
 	maxArtifactRedirects    = 10
@@ -66,6 +67,10 @@ var (
 	claudePackageJSON []byte
 	//go:embed assets/harnesses/claude/package-lock.json
 	claudePackageLock []byte
+	//go:embed assets/harnesses/dsh/package.json
+	dshPackageJSON []byte
+	//go:embed assets/harnesses/dsh/package-lock.json
+	dshPackageLock []byte
 	//go:embed assets/antigravity/runtime.json
 	antigravityRuntimeJSON []byte
 	//go:embed assets/muse/runtime.json
@@ -91,10 +96,12 @@ type ManagedHarness struct {
 	// CLIEntrypoint is the harness command-line program installed beside an
 	// ACP adapter.
 	CLIEntrypoint string
-	LeasePath     string
-	CacheRoot     string
-	lease         *core.FileLock
-	managedNode   *ManagedNodeRuntime
+	// LeasePath and CacheRoot are nil for a baked installation, which holds
+	// no lease and lives outside any cache.
+	LeasePath   *string
+	CacheRoot   *string
+	lease       *core.FileLock
+	managedNode *ManagedNodeRuntime
 }
 
 // Release is Rust's Drop: it releases the installation's lease and the
@@ -113,7 +120,7 @@ func (m *ManagedHarness) Release() {
 // replacing files beneath a live session.
 type ManagedNodeRuntime struct {
 	path      string
-	leasePath string
+	leasePath *string
 	lease     *core.FileLock
 }
 
@@ -147,7 +154,8 @@ func (h ManagedNodeHealth) unusableReason() (string, bool) {
 
 func (r *ManagedNodeRuntime) Path() string { return r.path }
 
-func (r *ManagedNodeRuntime) LeasePath() string { return r.leasePath }
+// LeasePath is nil for a baked runtime, which holds no lease.
+func (r *ManagedNodeRuntime) LeasePath() *string { return r.leasePath }
 
 // SpawnGCOn starts the periodic collection of obsolete installations of
 // harness under root. It stops when ctx is cancelled; the returned channel
@@ -248,8 +256,11 @@ func Locate(ctx context.Context, policy core.HarnessRuntimePolicy, harness core.
 		hasBridge = false
 	}
 	builtIn := hasBridge || core.IsFallbackLaunch(harness, executionPolicy, command, args)
-	if harness == core.HarnessKindAntigravity && !builtIn {
+	if (harness == core.HarnessKindAntigravity || harness == core.HarnessKindDsh) && !builtIn {
 		return locatedUnchosen(command, args), nil
+	}
+	if builtIn {
+		bridge, hasBridge = core.NpmBridgeFor(harness)
 	}
 	managed := func() (Located, error) {
 		resolved, err := resolveWithEnvironment(ctx, harness, executionPolicy, environment)
@@ -262,10 +273,6 @@ func Locate(ctx context.Context, policy core.HarnessRuntimePolicy, harness core.
 	case policy == core.HarnessRuntimePolicyImage && builtIn:
 		return locateInImage(ctx, harness, executionPolicy, environment)
 	case policy == core.HarnessRuntimePolicyImage:
-		return locatedUnchosen(command, args), nil
-	// DSH has no managed installation: its launch script resolves a
-	// compatible target `dsh-acp` or fetches the pinned package through npx.
-	case harness == core.HarnessKindDsh:
 		return locatedUnchosen(command, args), nil
 	case policy == core.HarnessRuntimePolicyManaged:
 		return managed()
@@ -325,7 +332,18 @@ func Locate(ctx context.Context, policy core.HarnessRuntimePolicy, harness core.
 				return Located{}, err
 			}
 			if compatible {
-				return locatedUnchosen(found.path, nil), nil
+				located := locatedUnchosen(found.path, nil)
+				if harness == core.HarnessKindDsh {
+					launchEnvironment, err := core.DshLaunchEnvironment(environment)
+					if err != nil {
+						return Located{}, err
+					}
+					located.Environment = launchEnvironment
+					entrypoint, cli := found.path, found.path
+					located.Entrypoint = &entrypoint
+					located.CLIEntrypoint = &cli
+				}
+				return located, nil
 			}
 		}
 		slog.Info("target bridge is missing or incompatible; preparing the pinned installation", "harness", harness.ID())
@@ -458,27 +476,13 @@ func locateInImage(ctx context.Context, harness core.HarnessKind, executionPolic
 	var command string
 	var args []string
 	switch harness {
-	case core.HarnessKindCodex, core.HarnessKindClaude, core.HarnessKindMuse:
+	case core.HarnessKindCodex, core.HarnessKindClaude, core.HarnessKindMuse, core.HarnessKindDsh:
 		command, args = bridge, []string{}
 	case core.HarnessKindOpenCode:
 		// OpenCode imports the session's staged logins before its ACP server
 		// starts, as the managed launch does.
 		command = "sh"
 		args = []string{"-c", "opencode=\"$1\"; " + core.OpencodeACPScript(), "mj-opencode", bridge}
-	case core.HarnessKindDsh:
-		probe := exec.Command(bridge, "--version")
-		probe.Env = harnessEnvironmentList(environment)
-		output, err := core.RunBounded(ctx, probe, 4096, harnessCommandTimeout)
-		if err != nil {
-			return Located{}, fmt.Errorf("check the image's dsh-acp version: %w", err)
-		}
-		reported := strings.ToValidUTF8(string(output.Stdout), "�")
-		if !(output.Status != nil && output.Status.Success() && core.DshACPVersionSupportsNativeInstructions(reported)) {
-			return Located{}, fmt.Errorf("the daemon's image carries %s, which cannot load AGENTS.md; it needs dsh-acp %s or newer",
-				strings.TrimSpace(reported), core.DshACPVersion)
-		}
-		command = "sh"
-		args = []string{"-c", core.DshACPScript(), "mj-dsh", bridge}
 	case core.HarnessKindAntigravity:
 		matches, err := antigravityMatchesPin(ctx, bridge, environment)
 		if err != nil {
@@ -498,7 +502,11 @@ func locateInImage(ctx context.Context, harness core.HarnessKind, executionPolic
 		}
 	}
 	launchEnvironment := map[string]string{}
-	if harness == core.HarnessKindAntigravity {
+	if harness == core.HarnessKindDsh {
+		if launchEnvironment, err = core.DshLaunchEnvironment(environment); err != nil {
+			return Located{}, err
+		}
+	} else if harness == core.HarnessKindAntigravity {
 		launchEnvironment["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
 	}
 	return Located{
@@ -513,7 +521,7 @@ func locateInImage(ctx context.Context, harness core.HarnessKind, executionPolic
 // compatibleBridge checks the selected bridge version where worker-side
 // protocol handling requires the exact pin.
 func compatibleBridge(ctx context.Context, harness core.HarnessKind, bridge core.NpmBridge, selected string, environment map[string]string, policy core.HarnessRuntimePolicy) (bool, error) {
-	if harness != core.HarnessKindCodex && harness != core.HarnessKindClaude {
+	if harness != core.HarnessKindCodex && harness != core.HarnessKindClaude && harness != core.HarnessKindDsh {
 		return true, nil
 	}
 	// The version probe needs no session or home files. Use a stable cwd so
@@ -532,6 +540,10 @@ func compatibleBridge(ctx context.Context, harness core.HarnessKind, bridge core
 			return false, nil
 		}
 		return false, err
+	}
+	if harness == core.HarnessKindDsh {
+		return output.Status != nil && output.Status.Success() &&
+			core.DshACPVersionSupported(strings.ToValidUTF8(string(output.Stdout), "�")), nil
 	}
 	expected := bridge.Package + " " + bridge.Version
 	if harness == core.HarnessKindClaude {
@@ -666,14 +678,30 @@ func resolveAt(root string, harness core.HarnessKind, executionPolicy core.Execu
 // login shell; the caller already merged the login environment into
 // environment.
 func resolveWithEnvironment(ctx context.Context, harness core.HarnessKind, executionPolicy core.ExecutionPolicy, environment map[string]string) (*ManagedHarness, error) {
-	if harness == core.HarnessKindDsh {
-		return nil, fmt.Errorf("%s has no managed installation; launch it through its npx script", harness.DisplayName())
+	root, cacheErr := core.ManagedHarnessCacheRoot(environment["XDG_CACHE_HOME"], environment["HOME"])
+	if cacheErr == nil {
+		return resolveAtAsync(ctx, root, harness, executionPolicy, environment)
 	}
-	root, err := core.ManagedHarnessCacheRoot(environment["XDG_CACHE_HOME"], environment["HOME"])
+	// Without a cache, a baked install is the only managed one.
+	environment = maps2Clone(environment)
+	var managedNode *ManagedNodeRuntime
+	if core.HarnessUsesNodeRuntime(harness) {
+		var err error
+		if managedNode, err = EnsureNodeRuntimeFor(ctx, harness, environment); err != nil {
+			return nil, err
+		}
+	}
+	baked, err := tryBakedHarness(harness, executionPolicy, environment, &managedNode)
+	if managedNode != nil {
+		managedNode.Release()
+	}
 	if err != nil {
 		return nil, err
 	}
-	return resolveAtAsync(ctx, root, harness, executionPolicy, environment)
+	if baked == nil {
+		return nil, cacheErr
+	}
+	return baked, nil
 }
 
 func resolveAtAsync(ctx context.Context, root string, harness core.HarnessKind, executionPolicy core.ExecutionPolicy, environment map[string]string) (*ManagedHarness, error) {
@@ -681,7 +709,7 @@ func resolveAtAsync(ctx context.Context, root string, harness core.HarnessKind, 
 	var managedNode *ManagedNodeRuntime
 	if core.HarnessUsesNodeRuntime(harness) {
 		var err error
-		if managedNode, err = EnsureNodeRuntime(ctx, environment); err != nil {
+		if managedNode, err = EnsureNodeRuntimeFor(ctx, harness, environment); err != nil {
 			return nil, err
 		}
 	}
@@ -692,6 +720,20 @@ func resolveAtAsync(ctx context.Context, root string, harness core.HarnessKind, 
 		}
 	}()
 	selected := core.Pin(harness)
+	install := core.ManagedHarnessInstallDir(root, harness)
+	cachedComplete, err := completeInstall(install, harness, selected)
+	if err != nil {
+		return nil, err
+	}
+	if !cachedComplete {
+		baked, err := tryBakedHarness(harness, executionPolicy, environment, &managedNode)
+		if err != nil {
+			return nil, err
+		}
+		if baked != nil {
+			return baked, nil
+		}
+	}
 	harnessRoot := filepath.Join(root, harness.ID())
 	if err := os.MkdirAll(harnessRoot, 0o777); err != nil {
 		return nil, fmt.Errorf("create managed %s cache: %w", harness.DisplayName(), err)
@@ -709,12 +751,19 @@ func resolveAtAsync(ctx context.Context, root string, harness core.HarnessKind, 
 		return nil, err
 	}
 
-	install := core.ManagedHarnessInstallDir(root, harness)
 	complete, err := completeInstall(install, harness, selected)
 	if err != nil {
 		return nil, err
 	}
 	if !complete {
+		baked, err := tryBakedHarness(harness, executionPolicy, environment, &managedNode)
+		if err != nil {
+			return nil, err
+		}
+		if baked != nil {
+			installLock.Drop()
+			return baked, nil
+		}
 		if _, err := os.Lstat(install); err == nil {
 			if err := repairLocked(install, harnessRoot, "managed harness", func() error {
 				return fmt.Errorf("managed harness repair deferred: %s is still in use", install)
@@ -741,11 +790,58 @@ func resolveAtAsync(ctx context.Context, root string, harness core.HarnessKind, 
 	}
 	installLock.Drop()
 
+	cacheRoot := root
+	managed, err := buildManagedHarness(install, harness, executionPolicy, environment, managedNode, &leasePath, &cacheRoot, lease)
+	if err != nil {
+		return nil, err
+	}
+	keepNode = true
+	return managed, nil
+}
+
+// tryBakedHarness is the launch of the image's complete baked install of
+// harness, nil when there is none. On success it takes managedNode.
+func tryBakedHarness(harness core.HarnessKind, executionPolicy core.ExecutionPolicy, environment map[string]string, managedNode **ManagedNodeRuntime) (*ManagedHarness, error) {
+	root, ok := bakedHarnessStoreRoot(environment)
+	if !ok {
+		return nil, nil
+	}
+	baked := core.BakedHarnessInstallDir(root, harness)
+	complete, err := completeInstall(baked, harness, core.Pin(harness))
+	if err != nil || !complete {
+		return nil, err
+	}
+	managed, err := buildManagedHarness(baked, harness, executionPolicy, environment, *managedNode, nil, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	*managedNode = nil
+	return managed, nil
+}
+
+// buildManagedHarness is the launch of the installation at install; lease,
+// leasePath and cacheRoot are nil for a baked installation. On failure it
+// releases lease but not managedNode, which the caller owns.
+func buildManagedHarness(install string, harness core.HarnessKind, executionPolicy core.ExecutionPolicy, environment map[string]string, managedNode *ManagedNodeRuntime, leasePath, cacheRoot *string, lease *core.FileLock) (*ManagedHarness, error) {
+	selected := core.Pin(harness)
+	dropLease := func() {
+		if lease != nil {
+			lease.Drop()
+		}
+	}
 	launchEnvironment := map[string]string{}
+	if harness == core.HarnessKindDsh {
+		dshEnvironment, err := core.DshLaunchEnvironment(environment)
+		if err != nil {
+			dropLease()
+			return nil, err
+		}
+		maps.Copy(launchEnvironment, dshEnvironment)
+	}
 	if managedNode != nil {
 		path, ok := environment["PATH"]
 		if !ok {
-			lease.Drop()
+			dropLease()
 			return nil, errors.New("managed Node runtime did not produce PATH")
 		}
 		launchEnvironment["PATH"] = path
@@ -775,26 +871,28 @@ func resolveAtAsync(ctx context.Context, root string, harness core.HarnessKind, 
 	// own `muse-acp` when present, otherwise npx fetches the pinned package.
 	var command string
 	var args []string
-	switch harness {
-	case core.HarnessKindMuse:
+	switch {
+	case harness == core.HarnessKindMuse && EntrypointIsExecutable(filepath.Join(install, "node_modules/.bin/muse-acp")):
+		command, args = filepath.Join(install, "node_modules/.bin/muse-acp"), []string{}
+	case harness == core.HarnessKindMuse:
 		bridge, ok := core.NpmBridgeFor(harness)
 		if !ok {
 			panic("Muse installs its adapter from npm")
 		}
 		command, args = "sh", []string{"-c", bridge.BootstrapScript()}
-	case core.HarnessKindOpenCode:
+	case harness == core.HarnessKindOpenCode:
 		// OpenCode imports the session's staged logins before its ACP server
 		// starts; the script replaces itself with the pinned executable.
 		command = "sh"
 		args = []string{"-c", "opencode=\"$1\"; " + core.OpencodeACPScript(), "mj-opencode", filepath.Join(install, selected.Entrypoint)}
 	default:
 		command = filepath.Join(install, selected.Entrypoint)
+		var err error
 		if args, err = nativeACPArgs(harness, executionPolicy, environment); err != nil {
-			lease.Drop()
+			dropLease()
 			return nil, err
 		}
 	}
-	keepNode = true
 	return &ManagedHarness{
 		Command:       command,
 		Args:          args,
@@ -802,7 +900,7 @@ func resolveAtAsync(ctx context.Context, root string, harness core.HarnessKind, 
 		Entrypoint:    filepath.Join(install, selected.Entrypoint),
 		CLIEntrypoint: cliEntrypoint,
 		LeasePath:     leasePath,
-		CacheRoot:     root,
+		CacheRoot:     cacheRoot,
 		lease:         lease,
 		managedNode:   managedNode,
 	}, nil
@@ -864,6 +962,9 @@ func lockFile(ctx context.Context, file *os.File, shared bool, purpose string) (
 // will not go is reported and retried by the next resolution; it must not
 // block a launch, because nothing but this sweep ever looks at it.
 func removeAbandonedStaging(harnessRoot string) error {
+	// Collect before deleting: unlinking during a streaming readdir shifts
+	// offsets on fuse-overlayfs and can skip later abandoned installs
+	// (os.ReadDir reads the whole directory before returning).
 	entries, err := os.ReadDir(harnessRoot)
 	if err != nil {
 		return fmt.Errorf("scan managed harness staging in %s: %w", harnessRoot, err)
@@ -874,11 +975,22 @@ func removeAbandonedStaging(harnessRoot string) error {
 			continue
 		}
 		path := filepath.Join(harnessRoot, name)
-		if err := os.RemoveAll(path); err != nil {
-			slog.Warn("could not remove abandoned harness staging", "error", err, "path", path)
-		}
+		outcome, err := core.RemoveDirAll(path)
+		warnLeftoverTree(path, "abandoned harness staging", outcome, err)
 	}
 	return nil
+}
+
+// warnLeftoverTree reports a best-effort tree removal without failing the
+// caller. These caches and staging trees are collected again by the next
+// install or sweep, so a tree that still has entries is left for that pass.
+func warnLeftoverTree(path, what string, outcome core.RemoveOutcome, err error) {
+	switch {
+	case err != nil:
+		slog.Warn("could not remove "+what, "path", path, "error", err)
+	case outcome.IsLeftovers():
+		slog.Warn("could not empty "+what+"; the next sweep will retry", "path", outcome.LeftoversPath)
+	}
 }
 
 // setAsideIncomplete takes an unusable installation out of the way so a fresh
@@ -897,9 +1009,8 @@ func setAsideIncomplete(parent, install, what string) error {
 	if err := harnessRename(install, aside); err != nil {
 		return fmt.Errorf("set aside incomplete %s %s as %s: %w", what, install, aside, err)
 	}
-	if err := os.RemoveAll(aside); err != nil {
-		slog.Warn(fmt.Sprintf("could not remove incomplete %s; the next installation will retry", what), "error", err, "path", aside)
-	}
+	outcome, err := core.RemoveDirAll(aside)
+	warnLeftoverTree(aside, "incomplete "+what, outcome, err)
 	return nil
 }
 
@@ -930,7 +1041,7 @@ func installInto(ctx context.Context, harnessRoot, finalPath string, harness cor
 	case core.HarnessKindAntigravity:
 		err = installAntigravity(ctx, staging, environment)
 	case core.HarnessKindDsh:
-		panic("DSH has no managed installation; resolve returns before installing")
+		err = installNpm(ctx, staging, dshPackageJSON, dshPackageLock, harness, environment)
 	}
 	if err != nil {
 		return err
@@ -941,7 +1052,7 @@ func installInto(ctx context.Context, harnessRoot, finalPath string, harness cor
 	if err := validateEntrypoint(staging, selected, harness); err != nil {
 		return fmt.Errorf("install managed %s package: %w", harness.DisplayName(), err)
 	}
-	if harness == core.HarnessKindCodex || harness == core.HarnessKindClaude {
+	if harness == core.HarnessKindCodex || harness == core.HarnessKindClaude || harness == core.HarnessKindDsh {
 		cli := filepath.Join(staging, selected.CLIEntrypoint)
 		probe := exec.Command(cli, "--version")
 		probe.Dir = staging
@@ -976,9 +1087,8 @@ func installInto(ctx context.Context, harnessRoot, finalPath string, harness cor
 		return nil
 	}
 	if _, err := os.Lstat(finalPath); err == nil {
-		if err := os.RemoveAll(staging); err != nil {
-			return fmt.Errorf("remove losing harness staging %s: %w", staging, err)
-		}
+		outcome, err := core.RemoveDirAll(staging)
+		warnLeftoverTree(staging, "losing harness staging", outcome, err)
 		complete, err := completeInstall(finalPath, harness, selected)
 		if err != nil {
 			return err
@@ -994,6 +1104,9 @@ func installInto(ctx context.Context, harnessRoot, finalPath string, harness cor
 // staging survive its rename. Do not follow directory links or rewrite links
 // to external tools.
 func relativizeInternalLinks(root, directory string) error {
+	// Replacing links while the parent readdir is streaming can shift
+	// offsets on fuse-overlayfs; snapshot this level first (os.ReadDir reads
+	// it whole).
 	entries, err := os.ReadDir(directory)
 	if err != nil {
 		return err
@@ -1069,12 +1182,23 @@ func installNpm(ctx context.Context, staging string, packageJSON, packageLock []
 	if err := os.WriteFile(filepath.Join(staging, "package-lock.json"), packageLock, 0o666); err != nil {
 		return fmt.Errorf("write managed harness package-lock.json: %w", err)
 	}
-	command := harnessCommand("npm", []string{"ci", "--omit=dev", "--no-audit", "--no-fund"}, environment)
+	parent := filepath.Dir(staging)
+	if parent == staging {
+		parent = staging
+	}
+	npmCache, err := os.MkdirTemp(parent, ".install-npm-cache-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(npmCache)
+	npmEnvironment := maps2Clone(environment)
+	npmEnvironment["npm_config_cache"] = npmCache
+	command := harnessCommand("npm", []string{"ci", "--omit=dev", "--no-audit", "--no-fund", "--cache", npmCache}, npmEnvironment)
 	command.Dir = staging
 	if err := runBoundedCommandChecked(ctx, command, "install exact managed npm harness", managedInstallTimeout); err != nil {
 		return err
 	}
-	return verifyInstallScriptsRan(ctx, staging, harness, environment)
+	return verifyInstallScriptsRan(ctx, staging, harness, npmEnvironment)
 }
 
 // verifyInstallScriptsRan: npm 12 and later refuse dependency install scripts
@@ -1149,8 +1273,8 @@ func pendingInstallScripts(stdout string) ([]string, error) {
 // regardless of the worker's own compilation target. Metadata acquisition
 // also verified Google's SHA-512.
 func installAntigravity(ctx context.Context, staging string, environment map[string]string) error {
-	var metadata any
-	if err := json.Unmarshal(antigravityRuntimeJSON, &metadata); err != nil {
+	metadata, err := runtimeManifest("antigravity")
+	if err != nil {
 		return err
 	}
 	return installAntigravityFromMetadata(ctx, staging, environment, metadata)
@@ -1198,35 +1322,18 @@ func harnessMetadataString(metadata any, name, want string) bool {
 	return ok && value == want
 }
 
-// harnessArtifactField reads one string field of a platform entry.
-func harnessArtifactField(platform map[string]any, product, name string) (string, error) {
-	value, ok := platform[name].(string)
-	if !ok {
-		return "", fmt.Errorf("missing %s artifact field %s", product, name)
-	}
-	return value, nil
-}
-
 // installAntigravityFromMetadata takes metadata as decoded JSON (a
 // map[string]any tree).
 func installAntigravityFromMetadata(ctx context.Context, staging string, environment map[string]string, metadata any) error {
 	if !harnessMetadataString(metadata, "version", core.AntigravityVersion) {
 		return errors.New("Antigravity download metadata does not match the managed runtime pin")
 	}
-	platform, key, ok := harnessMetadataPlatform(metadata)
-	if !ok {
-		return fmt.Errorf("Antigravity has no managed runtime for %s", key)
-	}
-	url, err := harnessArtifactField(platform, "Antigravity", "url")
-	if err != nil {
-		return err
-	}
-	sha, err := harnessArtifactField(platform, "Antigravity", "sha256")
+	artifact, err := runtimeArtifactFromMetadata("antigravity", metadata, harnessPlatformKey())
 	if err != nil {
 		return err
 	}
 	archive := filepath.Join(staging, "agy.tar.gz")
-	if err := downloadVerifiedAsync(ctx, url, archive, sha, environment); err != nil {
+	if err := downloadVerifiedAsync(ctx, artifact.URL, archive, artifact.Sha256, environment); err != nil {
 		return err
 	}
 	bin := filepath.Join(staging, "bin")
@@ -1257,32 +1364,23 @@ func installAntigravityFromMetadata(ctx context.Context, staging string, environ
 // carries the adapter only; the `muse` executable it drives keeps its own
 // verified download.
 func installMuseNative(ctx context.Context, staging string, environment map[string]string) error {
-	var metadata any
-	if err := json.Unmarshal(museRuntimeJSON, &metadata); err != nil {
+	metadata, err := runtimeManifest("muse")
+	if err != nil {
 		return err
 	}
 	if !harnessMetadataString(metadata, "muse_version", core.MuseVersion) {
 		return errors.New("Muse download metadata does not match the managed runtime pin")
 	}
-	platform, key, ok := harnessMetadataPlatform(metadata)
-	if !ok {
-		return fmt.Errorf("Muse Code does not have a managed runtime for %s", key)
+	artifact, err := runtimeArtifactFromMetadata("muse", metadata, harnessPlatformKey())
+	if err != nil {
+		return err
 	}
 	bin := filepath.Join(staging, "bin")
 	if err := os.MkdirAll(bin, 0o777); err != nil {
 		return err
 	}
-	museTarget, err := harnessArtifactField(platform, "Muse", "muse_target")
-	if err != nil {
-		return err
-	}
-	url := fmt.Sprintf("https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=%s&file=muse-%s", core.MuseVersion, museTarget)
 	muse := filepath.Join(bin, "muse")
-	sha, err := harnessArtifactField(platform, "Muse", "muse_sha256")
-	if err != nil {
-		return err
-	}
-	if err := downloadVerifiedAsync(ctx, url, muse, sha, environment); err != nil {
+	if err := downloadVerifiedAsync(ctx, artifact.URL, muse, artifact.Sha256, environment); err != nil {
 		return err
 	}
 	return os.Chmod(muse, 0o755)
@@ -1293,29 +1391,19 @@ func installMuseNative(ctx context.Context, staging string, environment map[stri
 // archive: each `@opencode/cli-<target>` tarball holds the executable at
 // `package/bin/opencode`.
 func installOpencode(ctx context.Context, staging string, environment map[string]string) error {
-	var metadata any
-	if err := json.Unmarshal(opencodeRuntimeJSON, &metadata); err != nil {
+	metadata, err := runtimeManifest("opencode")
+	if err != nil {
 		return err
 	}
 	if !harnessMetadataString(metadata, "version", core.OpencodeVersion) {
 		return errors.New("OpenCode download metadata does not match the managed runtime pin")
 	}
-	platform, key, ok := harnessMetadataPlatform(metadata)
-	if !ok {
-		return fmt.Errorf("OpenCode does not have a managed runtime for %s", key)
-	}
-	target, err := harnessArtifactField(platform, "OpenCode", "target")
+	artifact, err := runtimeArtifactFromMetadata("opencode", metadata, harnessPlatformKey())
 	if err != nil {
 		return err
 	}
-	file := fmt.Sprintf("cli-%s-%s.tgz", target, core.OpencodeVersion)
-	url := fmt.Sprintf("https://registry.npmjs.org/@opencode/cli-%s/-/%s", target, file)
-	archive := filepath.Join(staging, file)
-	sha, err := harnessArtifactField(platform, "OpenCode", "sha256")
-	if err != nil {
-		return err
-	}
-	if err := downloadVerifiedAsync(ctx, url, archive, sha, environment); err != nil {
+	archive := filepath.Join(staging, "opencode.tgz")
+	if err := downloadVerifiedAsync(ctx, artifact.URL, archive, artifact.Sha256, environment); err != nil {
 		return err
 	}
 	entrypoint := filepath.Join(staging, "opencode")
@@ -1709,19 +1797,118 @@ func EnsureNodeRuntimeFor(ctx context.Context, harness core.HarnessKind, environ
 	return ensureNodeRuntimeWithMinimum(ctx, environment, core.HarnessNodeMinimumVersion(harness))
 }
 
-func ensureNodeRuntimeWithMinimum(ctx context.Context, environment map[string]string, minimumVersion string) (*ManagedNodeRuntime, error) {
-	if systemNodeIsCompatible(ctx, environment, minimumVersion) {
-		return nil, nil
+// bakedHarnessRootForTests is set by this package's own tests, as Rust's
+// cfg(test) is on only for the crate's own tests; other packages' tests read
+// the real root.
+var bakedHarnessRootForTests bool
+
+// bakedHarnessStoreRoot is where a session image bakes harnesses; this
+// package's tests point it at a fixture with MJ_TEST_BAKED_HARNESS_ROOT, or
+// have none.
+func bakedHarnessStoreRoot(environment map[string]string) (string, bool) {
+	if bakedHarnessRootForTests {
+		root := environment["MJ_TEST_BAKED_HARNESS_ROOT"]
+		return root, root != ""
 	}
-	root, err := core.ManagedNodeCacheRoot(environment["XDG_CACHE_HOME"], environment["HOME"])
+	return core.BakedHarnessRoot, true
+}
+
+// bakedNodeDir is where the image would bake the pinned Node.js for this
+// platform, if it bakes one.
+func bakedNodeDir(environment map[string]string, metadata any) (string, bool) {
+	root, ok := bakedHarnessStoreRoot(environment)
+	if !ok {
+		return "", false
+	}
+	object, _ := metadata.(map[string]any)
+	platforms, _ := object["platforms"].(map[string]any)
+	platform, _ := platforms[harnessPlatformKey()].(map[string]any)
+	target, ok := platform["target"].(string)
+	if !ok {
+		return "", false
+	}
+	return core.BakedNodeInstallDir(root, fmt.Sprintf("node-v%s-%s", core.NodeVersion, target)), true
+}
+
+func bakedNodeIsUsable(path, minimum string, metadata any) (bool, error) {
+	matches, err := core.BakedNodeManifestMatches(path, core.NodeVersion)
+	if err != nil {
+		return false, err
+	}
+	if !matches || !core.NodeVersionIsAtLeast(core.NodeVersion, minimum) {
+		return false, nil
+	}
+	for _, name := range []string{"node", "npm", "npx"} {
+		if !EntrypointIsExecutable(filepath.Join(path, "bin", name)) {
+			return false, nil
+		}
+	}
+	object, _ := metadata.(map[string]any)
+	platforms, _ := object["platforms"].(map[string]any)
+	return ensureNodeArtifactPlatform(platforms[harnessPlatformKey()]) == nil, nil
+}
+
+func ensureNodeRuntimeWithMinimum(ctx context.Context, environment map[string]string, minimumVersion string) (*ManagedNodeRuntime, error) {
+	metadata, err := runtimeManifest("node")
 	if err != nil {
 		return nil, err
 	}
-	var metadata any
-	if err := json.Unmarshal(nodeRuntimeJSON, &metadata); err != nil {
-		return nil, err
+	baked, hasBaked := bakedNodeDir(environment, metadata)
+	if hasBaked {
+		first := ""
+		if path, ok := environment["PATH"]; ok {
+			if entries := filepath.SplitList(path); len(entries) > 0 {
+				first = entries[0]
+			}
+		}
+		if first == filepath.Join(baked, "bin") {
+			usable, err := bakedNodeIsUsable(baked, minimumVersion, metadata)
+			if err != nil {
+				return nil, err
+			}
+			if usable {
+				return nil, nil
+			}
+		}
 	}
-	return installManagedNode(ctx, root, environment, metadata)
+	if systemNodeIsCompatible(ctx, environment, minimumVersion) {
+		return nil, nil
+	}
+	root, cacheErr := core.ManagedNodeCacheRoot(environment["XDG_CACHE_HOME"], environment["HOME"])
+	if cacheErr != nil {
+		if hasBaked {
+			usable, err := bakedNodeIsUsable(baked, minimumVersion, metadata)
+			if err != nil {
+				return nil, err
+			}
+			if usable {
+				if err := prependPath(environment, filepath.Join(baked, "bin")); err != nil {
+					return nil, err
+				}
+				return &ManagedNodeRuntime{path: baked}, nil
+			}
+		}
+		return nil, cacheErr
+	}
+	if hasBaked {
+		cached, err := managedNodeHealth(ctx, filepath.Join(root, filepath.Base(baked)), environment, minimumVersion)
+		if err != nil {
+			return nil, err
+		}
+		if cached.Kind != ManagedNodeHealthUsable {
+			usable, err := bakedNodeIsUsable(baked, minimumVersion, metadata)
+			if err != nil {
+				return nil, err
+			}
+			if usable {
+				if err := prependPath(environment, filepath.Join(baked, "bin")); err != nil {
+					return nil, err
+				}
+				return &ManagedNodeRuntime{path: baked}, nil
+			}
+		}
+	}
+	return installManagedNode(ctx, root, environment, metadata, minimumVersion)
 }
 
 // ensureNodeRuntimeFromMetadata is Rust's test-only
@@ -1730,10 +1917,10 @@ func ensureNodeRuntimeFromMetadata(ctx context.Context, root string, environment
 	if systemNodeIsCompatible(ctx, environment, core.NodeMinimumVersion) {
 		return nil, nil
 	}
-	return installManagedNode(ctx, root, environment, metadata)
+	return installManagedNode(ctx, root, environment, metadata, core.NodeMinimumVersion)
 }
 
-func installManagedNode(ctx context.Context, root string, environment map[string]string, metadata any) (*ManagedNodeRuntime, error) {
+func installManagedNode(ctx context.Context, root string, environment map[string]string, metadata any, minimumVersion string) (*ManagedNodeRuntime, error) {
 	if !harnessMetadataString(metadata, "version", core.NodeVersion) {
 		return nil, errors.New("Node.js download metadata does not match the managed runtime pin")
 	}
@@ -1741,11 +1928,11 @@ func installManagedNode(ctx context.Context, root string, environment map[string
 	if !ok {
 		return nil, fmt.Errorf("Node.js does not have a managed runtime for %s", key)
 	}
-	target, err := harnessArtifactField(platform, "Node.js", "target")
+	artifact, err := runtimeArtifactFromMetadata("node", metadata, key)
 	if err != nil {
 		return nil, err
 	}
-	folder := fmt.Sprintf("node-v%s-%s", core.NodeVersion, target)
+	folder := fmt.Sprintf("node-v%s-%s", core.NodeVersion, artifact.Target)
 	install := filepath.Join(root, folder)
 	if err := ensureNodeArtifactPlatform(platform); err != nil {
 		return nil, err
@@ -1767,11 +1954,24 @@ func installManagedNode(ctx context.Context, root string, environment map[string
 		return nil, err
 	}
 
-	cached, err := managedNodeHealth(ctx, install, environment)
+	cached, err := managedNodeHealth(ctx, install, environment, minimumVersion)
 	if err != nil {
 		return nil, err
 	}
 	if cached.Kind != ManagedNodeHealthUsable {
+		if baked, ok := bakedNodeDir(environment, metadata); ok {
+			usable, err := bakedNodeIsUsable(baked, minimumVersion, metadata)
+			if err != nil {
+				return nil, err
+			}
+			if usable {
+				installLock.Drop()
+				if err := prependPath(environment, filepath.Join(baked, "bin")); err != nil {
+					return nil, err
+				}
+				return &ManagedNodeRuntime{path: baked}, nil
+			}
+		}
 		if _, err := os.Lstat(install); err == nil {
 			reason, unusable := cached.unusableReason()
 			if !unusable {
@@ -1783,7 +1983,7 @@ func installManagedNode(ctx context.Context, root string, environment map[string
 				return nil, err
 			}
 		}
-		if err := publishManagedNode(ctx, root, install, folder, platform, environment); err != nil {
+		if err := publishManagedNode(ctx, root, install, folder, artifact, environment, minimumVersion); err != nil {
 			return nil, err
 		}
 	}
@@ -1806,28 +2006,24 @@ func installManagedNode(ctx context.Context, root string, environment map[string
 		lease.Drop()
 		return nil, err
 	}
-	return &ManagedNodeRuntime{path: install, leasePath: leasePath, lease: lease}, nil
+	return &ManagedNodeRuntime{path: install, leasePath: &leasePath, lease: lease}, nil
 }
 
 // publishManagedNode downloads, verifies and extracts the pinned Node.js
 // into a staging directory and publishes it at install.
-func publishManagedNode(ctx context.Context, root, install, folder string, platform map[string]any, environment map[string]string) error {
+func publishManagedNode(ctx context.Context, root, install, folder string, artifact RuntimeArtifact, environment map[string]string, minimumVersion string) error {
 	staging, err := os.MkdirTemp(root, ".install-")
 	if err != nil {
 		return fmt.Errorf("create Node.js staging directory in %s: %w", root, err)
 	}
 	defer os.RemoveAll(staging)
-	file := folder + ".tar.gz"
+	file := artifact.Filename
 	archive := filepath.Join(staging, file)
 	url, err := nodeDistributionURL(environment, file)
 	if err != nil {
 		return err
 	}
-	sha, err := harnessArtifactField(platform, "Node.js", "sha256")
-	if err != nil {
-		return err
-	}
-	if err := downloadVerifiedAsync(ctx, url, archive, sha, environment); err != nil {
+	if err := downloadVerifiedAsync(ctx, url, archive, artifact.Sha256, environment); err != nil {
 		return err
 	}
 	cancellation := core.PreparationCancellation(ctx)
@@ -1841,7 +2037,7 @@ func publishManagedNode(ctx context.Context, root, install, folder string, platf
 		return extractedErr
 	}
 	extracted := filepath.Join(staging, folder)
-	health, err := managedNodeHealth(ctx, extracted, environment)
+	health, err := managedNodeHealth(ctx, extracted, environment, minimumVersion)
 	if err != nil {
 		return err
 	}
@@ -1860,7 +2056,7 @@ func publishManagedNode(ctx context.Context, root, install, folder string, platf
 		return nil
 	}
 	if _, err := os.Lstat(install); err == nil {
-		health, err := managedNodeHealth(ctx, install, environment)
+		health, err := managedNodeHealth(ctx, install, environment, minimumVersion)
 		if err != nil {
 			return err
 		}
@@ -1879,6 +2075,9 @@ func gcNodeRoot(root, keep string) error {
 // gcLeasedDirectories removes every directory in root but keep (and hidden
 // ones) whose lease no process holds. The caller holds root's install lock.
 func gcLeasedDirectories(root, keep, what string) error {
+	// Collect first so deleting an obsolete install cannot hide a later
+	// entry from this scan on fuse-overlayfs (os.ReadDir reads the whole
+	// directory before returning).
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return fmt.Errorf("scan %s cache %s: %w", what, root, err)
@@ -1905,9 +2104,8 @@ func gcLeasedDirectories(root, keep, what string) error {
 			continue
 		}
 		lease := core.NewFileLock(leaseFile)
-		if err := os.RemoveAll(path); err != nil {
-			slog.Warn("could not remove obsolete "+what, "error", err, "path", path)
-		}
+		outcome, err := core.RemoveDirAll(path)
+		warnLeftoverTree(path, "obsolete "+what, outcome, err)
 		lease.Drop()
 	}
 	return nil
@@ -1969,7 +2167,9 @@ func systemNodeIsCompatible(ctx context.Context, environment map[string]string, 
 	if _, ok := FindProgramOnPath("node", path, hasPath); !ok {
 		return false
 	}
-	output, err := boundedEnvOutput(ctx, "node", []string{"--version"}, environment)
+	probe := harnessCommand("node", []string{"--version"}, environment)
+	probe.Dir = "/"
+	output, err := boundedCommandOutput(ctx, probe)
 	if err != nil {
 		slog.Warn("system Node.js exists but its version probe failed; using Mjolnir's managed runtime", "error", err)
 		return false
@@ -1985,7 +2185,9 @@ func systemNodeIsCompatible(ctx context.Context, environment map[string]string, 
 		if _, ok := FindProgramOnPath(command, path, hasPath); !ok {
 			return false
 		}
-		output, err := boundedEnvOutput(ctx, command, []string{"--version"}, environment)
+		probe := harnessCommand(command, []string{"--version"}, environment)
+		probe.Dir = "/"
+		output, err := boundedCommandOutput(ctx, probe)
 		if err != nil {
 			slog.Warn("system Node.js companion command exists but its probe failed; using Mjolnir's managed runtime", "command", command, "error", err)
 			return false
@@ -1998,7 +2200,7 @@ func systemNodeIsCompatible(ctx context.Context, environment map[string]string, 
 	return true
 }
 
-func managedNodeHealth(ctx context.Context, install string, environment map[string]string) (ManagedNodeHealth, error) {
+func managedNodeHealth(ctx context.Context, install string, environment map[string]string, minimumVersion string) (ManagedNodeHealth, error) {
 	info, err := os.Stat(install)
 	if err != nil {
 		return ManagedNodeHealth{Kind: ManagedNodeHealthMissing}, nil
@@ -2029,7 +2231,7 @@ func managedNodeHealth(ctx context.Context, install string, environment map[stri
 	if output.Status == nil || !output.Status.Success() {
 		return ManagedNodeHealth{Kind: ManagedNodeHealthUnusable, Reason: fmt.Sprintf("node --version exited with %s", harnessExitStatus(output.Status))}, nil
 	}
-	if !core.NodeVersionIsAtLeast(version, core.NodeMinimumVersion) {
+	if !core.NodeVersionIsAtLeast(version, minimumVersion) {
 		return ManagedNodeHealth{Kind: ManagedNodeHealthUnusable, Reason: fmt.Sprintf("node reports unsupported version %s", debugString(version))}, nil
 	}
 	for _, name := range []string{"npm", "npx"} {
@@ -2093,7 +2295,12 @@ func harnessExitStatus(state *os.ProcessState) string {
 // boundedEnvOutput runs command with exactly environment, through the
 // shared subprocess helpers.
 func boundedEnvOutput(ctx context.Context, program string, args []string, environment map[string]string) (*core.ProcessOutput, error) {
-	command := harnessCommand(program, args, environment)
+	return boundedCommandOutput(ctx, harnessCommand(program, args, environment))
+}
+
+// boundedCommandOutput is boundedEnvOutput for a command the caller built,
+// such as one that runs in a fixed working directory.
+func boundedCommandOutput(ctx context.Context, command *exec.Cmd) (*core.ProcessOutput, error) {
 	output, err := core.RunBounded(ctx, command, 64*1024, harnessCommandTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("probe Node.js runtime: %w", err)
@@ -2267,8 +2474,8 @@ func extractNodeArchive(cancellation context.Context, archive, destination, fold
 }
 
 func installKimi(ctx context.Context, staging string, environment map[string]string) error {
-	var metadata any
-	if err := json.Unmarshal(kimiRuntimeJSON, &metadata); err != nil {
+	metadata, err := runtimeManifest("kimi")
+	if err != nil {
 		return err
 	}
 	return installKimiFromMetadata(ctx, staging, environment, metadata)
@@ -2278,36 +2485,29 @@ func installKimiFromMetadata(ctx context.Context, staging string, environment ma
 	if !harnessMetadataString(metadata, "version", core.KimiVersion) {
 		return errors.New("Kimi Code download metadata does not match the managed runtime pin")
 	}
-	platform, key, ok := harnessMetadataPlatform(metadata)
-	if !ok {
-		return fmt.Errorf("Kimi Code does not have a managed runtime for %s", key)
-	}
-	filename, err := harnessArtifactField(platform, "Kimi Code", "filename")
+	artifact, err := runtimeArtifactFromMetadata("kimi", metadata, harnessPlatformKey())
 	if err != nil {
 		return err
 	}
+	filename := artifact.Filename
 	destinations := []string{
 		fmt.Sprintf("%s/%s/%s", strings.TrimRight(kimiArtifactBase(environment), "/"), core.KimiVersion, filename),
-		fmt.Sprintf("https://code.kimi.ai/kimi-code/binaries/%s/%s", core.KimiVersion, filename),
+		kimiFallbackURL(filename),
 	}
 	bin := filepath.Join(staging, "bin")
 	if err := os.MkdirAll(bin, 0o777); err != nil {
 		return err
 	}
 	entrypoint := filepath.Join(bin, "kimi")
-	sha, err := harnessArtifactField(platform, "Kimi Code", "sha256")
-	if err != nil {
-		return err
-	}
-	if err := downloadVerifiedFirstAsync(ctx, destinations, entrypoint, sha, environment); err != nil {
+	if err := downloadVerifiedFirstAsync(ctx, destinations, entrypoint, artifact.Sha256, environment); err != nil {
 		return err
 	}
 	return os.Chmod(entrypoint, 0o755)
 }
 
 func installGrok(ctx context.Context, staging string, environment map[string]string) error {
-	var metadata any
-	if err := json.Unmarshal(grokRuntimeJSON, &metadata); err != nil {
+	metadata, err := runtimeManifest("grok")
+	if err != nil {
 		return err
 	}
 	return installGrokFromMetadata(ctx, staging, environment, metadata)
@@ -2317,25 +2517,17 @@ func installGrokFromMetadata(ctx context.Context, staging string, environment ma
 	if !harnessMetadataString(metadata, "version", core.GrokVersion) {
 		return errors.New("Grok download metadata does not match the managed runtime pin")
 	}
-	platform, key, ok := harnessMetadataPlatform(metadata)
-	if !ok {
-		return fmt.Errorf("Grok does not have a managed runtime for %s", key)
-	}
-	target, err := harnessArtifactField(platform, "Grok", "target")
+	artifact, err := runtimeArtifactFromMetadata("grok", metadata, harnessPlatformKey())
 	if err != nil {
 		return err
 	}
-	filename := fmt.Sprintf("grok-%s-%s.zst", core.GrokVersion, target)
+	filename := artifact.Filename
 	destinations := []string{
 		fmt.Sprintf("%s/%s", strings.TrimRight(grokArtifactBase(environment), "/"), filename),
-		"https://storage.googleapis.com/grok-build-public-artifacts/cli/" + filename,
+		artifact.URL,
 	}
 	archive := filepath.Join(staging, filename)
-	sha, err := harnessArtifactField(platform, "Grok", "sha256")
-	if err != nil {
-		return err
-	}
-	if err := downloadVerifiedFirstAsync(ctx, destinations, archive, sha, environment); err != nil {
+	if err := downloadVerifiedFirstAsync(ctx, destinations, archive, artifact.Sha256, environment); err != nil {
 		return err
 	}
 	bin := filepath.Join(staging, "bin")
@@ -2407,14 +2599,14 @@ func kimiArtifactBase(environment map[string]string) string {
 	if base, ok := environment["MJ_TEST_KIMI_ARTIFACT_BASE"]; ok && testing.Testing() {
 		return base
 	}
-	return "https://code.kimi.com/kimi-code/binaries"
+	return KimiPrimaryBase
 }
 
 func grokArtifactBase(environment map[string]string) string {
 	if base, ok := environment["MJ_TEST_GROK_ARTIFACT_BASE"]; ok && testing.Testing() {
 		return base
 	}
-	return "https://x.ai/cli"
+	return GrokPrimaryBase
 }
 
 func downloadVerifiedFirstAsync(ctx context.Context, urls []string, destination, expected string, environment map[string]string) error {

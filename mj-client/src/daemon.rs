@@ -806,7 +806,8 @@ pub struct CreateSessionRequest {
     /// With `at`, start the workspace with `at`, `base` and their ancestors
     /// only: no `origin` remote, remote-tracking refs, tags, or clone-cache
     /// objects. `base` must then be a full commit object ID, and the bundle
-    /// must hold one repository. The session cannot be resumed or moved.
+    /// must hold one repository. Resume and Move keep this limit: the
+    /// workspace gets back only that history and the session's own work.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_later_history: bool,
     /// Omitted uses the selected profile's subagent setting.
@@ -1105,8 +1106,8 @@ pub struct ResumeCandidate {
     pub origin: String,
     pub project: String,
     pub has_checkpoint: bool,
-    /// The checkpoint's creation time, or the record's last update without
-    /// one; `None` when neither parses.
+    /// The latest published recovery copy's time, or the record's last update
+    /// without one; `None` when neither parses.
     pub last_activity_ms: Option<i64>,
     pub publication: Option<PublicationState>,
     /// The checkpoint archive whose size the row shows. Only a stopped
@@ -1139,11 +1140,9 @@ impl ResumeCandidate {
                 .collect(),
             origin: record.project_target(config, &record.target_template_id),
             project: record.project_name(config),
-            has_checkpoint: record.checkpoint.is_some(),
+            has_checkpoint: record.has_recovery_copy(),
             last_activity_ms: record
-                .checkpoint
-                .as_ref()
-                .and_then(|checkpoint| timestamp_ms(&checkpoint.created_at))
+                .latest_recovery_copy_at_ms()
                 .or_else(|| timestamp_ms(&record.updated_at)),
             publication: record.publication_state(),
             checkpoint_archive: record

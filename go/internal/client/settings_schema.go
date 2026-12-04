@@ -53,7 +53,6 @@ func Defaults(path []string, value any) any {
 			{Key: "github", Value: jsonvalue.Object{}},
 			{Key: "guardian", Value: jsonvalue.Object{}},
 			{Key: "jev", Value: jsonvalue.Object{}},
-			{Key: "quota", Value: jsonvalue.Object{}},
 			{Key: "daemon", Value: jsonvalue.Object{}},
 			{Key: "sessionwiki", Value: jsonvalue.Object{}},
 			{Key: "subagents", Value: jsonvalue.Object{}},
@@ -104,14 +103,11 @@ func Defaults(path []string, value any) any {
 		watch := core.DefaultGithubWatchConfig()
 		return jsonvalue.Object{
 			{Key: "enabled", Value: watch.Enabled},
-			{Key: "use_gpu", Value: watch.UseGPU},
 			{Key: "interval_seconds", Value: watch.IntervalSeconds},
 			{Key: "api_base", Value: watch.APIBase},
 		}
 	case first == "jev" && len(path) == 1:
 		return jsonvalue.Object{{Key: "enabled", Value: true}, {Key: "fastino_key", Value: nil}}
-	case first == "quota":
-		return jsonvalue.Object{}
 	case first == "daemon":
 		return jsonvalue.Object{{Key: "runtime", Value: "host"}, {Key: "image", Value: nil}, {Key: "mounts", Value: []any{}}}
 	case first == "sessionwiki":
@@ -407,10 +403,8 @@ var settingsLabels = map[string]string{
 	"phone":                              "Web Access",
 	"review":                             "Code Review",
 	"watch":                              "Watcher",
-	"use_gpu":                            "Use GPU for GitHub relevance",
 	"jev":                                "Jev (hosted service)",
 	"fastino_key":                        "Fastino key",
-	"quota":                              "Quota checks",
 	"daemon":                             "Daemon",
 	"mounts":                             "Extra host directories",
 	"runtime":                            "Run in",
@@ -497,8 +491,6 @@ func FieldLabel(path []string) string {
 		return "GitHub events"
 	case settingsPathIs(path, "guardian", "use_gpu"):
 		return "Use GPU for local classifier"
-	case settingsPathIs(path, "github", "watch", "use_gpu"):
-		return "Use GPU for GitHub relevance"
 	case settingsPathIs(path, "machines", "*", "build_cache", "scheduler", "cpus"):
 		return "Concurrent compile permits"
 	case settingsPathIs(path, "machines", "*", "build_cache", "scheduler", "memory"):
@@ -702,10 +694,6 @@ func SectionSummary(key string, draft any, theme func(value, draft any) string) 
 		switch {
 		case settingsEqual(settingsPath(section, "watch", "enabled"), false):
 			return "Off", true
-		case !jevEnabled(draft):
-			// Config.GithubEventsEnabled: GitHub items are classified by
-			// Jev, so the GitHub watcher is off.
-			return "Off · Jev is off (Privacy)", true
 		}
 		return "On · GitHub activity", true
 	case "guardian":
@@ -716,8 +704,6 @@ func SectionSummary(key string, draft any, theme func(value, draft any) string) 
 			return "On · utility/ACP only", true
 		}
 		return "On · local classifier", true
-	case "quota":
-		return "Host", true
 	case "daemon":
 		runtimeName, _ := settingsString(settingsGet(section, "runtime"))
 		switch runtimeName {
@@ -1037,14 +1023,8 @@ func Choices(path []string, draft any) []any {
 	return choices
 }
 
-// jevEnabled is whether the draft leaves the hosted Jev service on.
-func jevEnabled(draft any) bool {
-	return !settingsEqual(settingsPath(draft, "jev", "enabled"), false)
-}
-
 // PageHelp is the description drawn above the page path: its Help, except
-// where another setting in the draft changes what the page does. The GitHub
-// watcher cannot run while Jev is off, whatever its own box says.
+// where another setting in the draft changes what the page does.
 func PageHelp(path []string, draft any) string {
 	if help, ok := PageSpecificHelp(path, draft); ok {
 		return help
@@ -1061,10 +1041,6 @@ func PageSpecificHelp(path []string, draft any) (string, bool) {
 				return "Discovering available subagent models. Unset models remain None until you choose one.", true
 			}
 		}
-	}
-	if (len(path) == 1 || len(path) == 2) && path[0] == "github" &&
-		(path[len(path)-1] == "github" || path[len(path)-1] == "watch") && !jevEnabled(draft) {
-		return "Off because Jev is off: the GitHub watcher needs Jev to classify activity. Mailbox delivery and child reports remain available.", true
 	}
 	return SpecificHelp(path)
 }
@@ -1096,8 +1072,6 @@ func SpecificHelp(path []string) (string, bool) {
 	switch {
 	case settingsPathIs(path, "targets", "*", "memory_hard_limit"):
 		return "Refuse container launches that ask for more RAM than the host has left or when the RAM left is unknown. Turn off to allow RAM overcommit.", true
-	case settingsPathIs(path, "github", "watch", "use_gpu"):
-		return "Automatically use a GPU only when it runs faster than the CPU. Turn off for CPU-only GitHub relevance scoring. Device failures select CPU and report a notice.", true
 	case settingsPathIs(path, "guardian"):
 		return "Review permission requests using the local classifier and utility/ACP review path.", true
 	case settingsPathIs(path, "guardian", "enabled"):
@@ -1107,7 +1081,7 @@ func SpecificHelp(path []string) (string, bool) {
 	case settingsPathIs(path, "guardian", "use_gpu"):
 		return "Use a GPU for the local classifier. This takes effect when the background server next starts.", true
 	case settingsPathIs(path, "github"), settingsPathIs(path, "github", "watch"):
-		return "Receive GitHub activity selected by Jev. This switch controls only the GitHub event source. Mailbox hooks, peer messages and child reports remain available at tool boundaries and through idle wakes.", true
+		return "Receive activity on watched GitHub issues and pull requests. This switch controls only the GitHub event source. Mailbox hooks, peer messages and child reports remain available at tool boundaries and through idle wakes.", true
 	case settingsPathIs(path, "machines", "*", "build_cache", "scheduler"):
 		return "mbx shares this scheduler across all builds on the machine. Blank fields keep mbx's defaults.", true
 	case settingsPathIs(path, "machines", "*", "build_cache", "scheduler", "cpus"):
@@ -1166,8 +1140,6 @@ func SpecificHelp(path []string) (string, bool) {
 		return "Set either a local repository directory or a GitHub source for each repository.", true
 	case last == "review":
 		return "Reviewers for code review before push. With no reviewers, review is off.", true
-	case last == "quota":
-		return "Quota checks run on this machine, using an installed harness or Mjolnir's pinned installation.", true
 	case last == "daemon":
 		return "Where the background daemon runs. Saving a change moves it there; running sessions keep going.", true
 	case last == "runtime" && first == "daemon":

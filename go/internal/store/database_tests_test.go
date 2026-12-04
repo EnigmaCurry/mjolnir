@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -585,7 +586,7 @@ func TestCompatibleMigrationPreservesNewDataThroughExistingSessionWrites(t *test
 			return err
 		}
 		defer tx.Rollback()
-		if err := insertSession(tx, &updated); err != nil {
+		if err := insertSession(tx, &updated, configuredSessionsRoot()); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -763,6 +764,12 @@ func liveSessions(t testing.TB, database string, sessions [][2]string) {
 }
 
 // session is the store tests' session record (database.rs test_session).
+// fixtureArchive is a platform-absolute archive path outside every test data
+// directory.
+func fixtureArchive(name string) string {
+	return filepath.Join(os.TempDir(), "fixture", "sessions", name+".hel.zip")
+}
+
 func session(id, bundle string) core.SessionRecord {
 	return TestSession(id, bundle)
 }
@@ -814,6 +821,7 @@ func TestRemovingRuntimeIdentityUpgradesExistingSessionsAndPreservesReceiptHisto
 	restoreGithubV84Schema(t, connection)
 	restorePre101SubagentPreference(t, connection)
 	restoreReviewStateSchema(t, connection, 65)
+	restoreGithubV166Schema(t, connection)
 	restorePre153TranscriptLayout(t, connection)
 	dtExec(t, connection, `ALTER TABLE sessions ADD COLUMN expected_runtime_identity TEXT;
         UPDATE sessions SET expected_runtime_identity = 'mj-runtime-v1:saved';
@@ -836,6 +844,9 @@ func TestRemovingRuntimeIdentityUpgradesExistingSessionsAndPreservesReceiptHisto
 	dtOK(t, connection.Close())
 	forgetVerifiedSchema(path)
 
+	// The upgrade records `local` on a local placement.
+	local := core.MachineID(core.LocalMachineID)
+	record.MachineID = &local
 	dtEqual(t, dtSessionOf(dtMust(LoadStateFrom(path)), "old-session"), record)
 	opened := dtOpen(t, path)
 	dtTrue(t, !dtMust(tableHasColumn(opened, "sessions", "expected_runtime_identity")))
@@ -857,6 +868,7 @@ func TestExactCheckoutMigrationPreservesHistoryAndLifecycleUpdatesPreserveSelect
 	restoreGithubV84Schema(t, connection)
 	restorePre101SubagentPreference(t, connection)
 	restoreReviewStateSchema(t, connection, 53)
+	restoreGithubV166Schema(t, connection)
 	restorePre153TranscriptLayout(t, connection)
 	dtExec(t, connection, `ALTER TABLE sessions DROP COLUMN checkout_json;
         ALTER TABLE subagent_sessions DROP COLUMN notification_epoch; ALTER TABLE session_restart_intents DROP COLUMN automatic;
@@ -879,7 +891,7 @@ func TestExactCheckoutMigrationPreservesHistoryAndLifecycleUpdatesPreserveSelect
 	dtEqual(t, dtQuery[int64](t, opened, "PRAGMA user_version"), schemaVersion)
 	for _, table := range []string{
 		"github_watch_cursors",
-		"github_watch_classifications",
+		"github_watch_subscriptions",
 		"github_watch_items",
 		"mailbox_outbox",
 	} {
@@ -890,6 +902,9 @@ func TestExactCheckoutMigrationPreservesHistoryAndLifecycleUpdatesPreserveSelect
 	dtTrue(t, dtContains(watchColumns, "timeline_at"))
 	dtTrue(t, dtContains(watchColumns, "processed_at"))
 	dtEqual(t, dtQuery[int64](t, opened, "SELECT minimum_compatible_version FROM schema_compatibility"), minimumCompatibleVersion)
+	// The upgrade records `local` on a local placement.
+	local := core.MachineID(core.LocalMachineID)
+	record.MachineID = &local
 	dtEqual(t, dtSessionOf(dtMust(LoadStateFrom(path)), "old-session"), record)
 	record.Checkout = &core.ExactCheckout{
 		RepositoryID: "project",
@@ -928,6 +943,7 @@ func TestClonePublicationEvidenceRoundTripsAndMigrationPreservesOldRows(t *testi
 	restoreGithubV84Schema(t, connection)
 	restorePre101SubagentPreference(t, connection)
 	restoreReviewStateSchema(t, connection, 46)
+	restoreGithubV166Schema(t, connection)
 	restorePre153TranscriptLayout(t, connection)
 	dtExec(t, connection, `ALTER TABLE sessions DROP COLUMN publication_json;
          ALTER TABLE sessions DROP COLUMN launch_branch;

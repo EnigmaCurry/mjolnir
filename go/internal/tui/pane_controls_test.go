@@ -3,12 +3,15 @@
 package tui
 
 import (
+	"encoding/json"
 	"fmt"
+	"math"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
-	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	uv "github.com/charmbracelet/ultraviolet"
@@ -69,9 +72,8 @@ func paneControlsRenderMenu(d *DashboardState, width, height int) (*uv.Buffer, [
 	return buffer, chat.BufferLines(buffer)
 }
 
-// Right-clicking a Quota profile row offers Refresh, Usage…, Prefer and
-// Clear; Clear is disabled while no preference is set.
-func TestQuotaRowRightClickOffersLoadBalancingPreferenceAndClear(t *testing.T) {
+// Right-clicking a Quota profile row offers Refresh and Usage….
+func TestQuotaRowRightClickOffersRefreshAndUsage(t *testing.T) {
 	d := dashboardWithSession(runningSession())
 	openAI := slices.IndexFunc(d.quotaRows(), func(row QuotaRow) bool {
 		return row == QuotaRow(QuotaRowProviderText{Provider: core.QuotaProviderOpenAI{}})
@@ -94,12 +96,7 @@ func TestQuotaRowRightClickOffersLoadBalancingPreferenceAndClear(t *testing.T) {
 	if action := d.HandleMouse(mouseAt(tea.MouseClickMsg{Button: tea.MouseRight}, at)); !reflect.DeepEqual(action, DashboardAction(DashboardActionNone{})) {
 		t.Fatalf("right click = %#v, want None", action)
 	}
-	if labels := paneControlsMenuLabels(t, d); !slices.Equal(labels, []string{
-		"Refresh",
-		"Usage…",
-		"Prefer codex-1 in load balancing",
-		"Clear load balancing preferences",
-	}) {
+	if labels := paneControlsMenuLabels(t, d); !slices.Equal(labels, []string{"Refresh", "Usage…", "Pin as preferred"}) {
 		t.Fatalf("labels = %q", labels)
 	}
 	// Refresh probes just this profile.
@@ -121,38 +118,88 @@ func TestQuotaRowRightClickOffersLoadBalancingPreferenceAndClear(t *testing.T) {
 		t.Fatalf("usage profile = %v, want codex-1", usage.query.Profile)
 	}
 	d.CancelModal()
-	// Prefer runs from the row's menu.
-	d.beginQuotaRowMenu(profile, at)
-	d.handlePaneMenuEvent(key(tea.KeyDown))
-	d.handlePaneMenuEvent(key(tea.KeyDown))
-	want = DashboardActionPreferLoadBalancingProfile{ProfileID: "codex-1"}
-	if action := d.handlePaneMenuEvent(key(tea.KeyEnter)); !reflect.DeepEqual(action, want) {
-		t.Fatalf("Prefer = %#v, want %#v", action, want)
-	}
-	// With nothing preferred, Clear is disabled: clicking it keeps the menu.
-	d.beginQuotaRowMenu(profile, at)
-	_, rows := paneControlsRenderMenu(d, 140, 40)
-	clearY := slices.IndexFunc(rows, func(row string) bool { return strings.Contains(row, "Clear load balancing preferences") })
-	if clearY < 0 {
-		t.Fatal("Clear row")
-	}
-	clearX := utf8.RuneCountInString(rows[clearY][:strings.Index(rows[clearY], "Clear")])
-	for _, kind := range []tea.MouseMsg{tea.MouseClickMsg{Button: tea.MouseLeft}, tea.MouseReleaseMsg{Button: tea.MouseLeft}} {
-		if action := d.handlePaneMenuEvent(mouseAt(kind, uv.Pos(clearX, clearY))); !reflect.DeepEqual(action, DashboardAction(DashboardActionNone{})) {
-			t.Fatalf("Clear with no preference set = %#v, want None", action)
+}
+
+func TestQuotaPreferenceMenuEmitsPinAndUnpinActions(t *testing.T) {
+	d := dashboardWithSession(runningSession())
+	for _, preferred := range []bool{false, true} {
+		snapshot := client.QuotaSnapshot{}
+		if preferred {
+			snapshot.PreferredProfiles = map[string]struct{}{"codex-1": {}}
+		}
+		d.SetQuotaSnapshot(snapshot)
+		d.beginQuotaRowMenu("codex-1", uv.Pos(10, 10))
+		label := "Pin as preferred"
+		if preferred {
+			label = "Unpin preferred"
+		}
+		if labels := paneControlsMenuLabels(t, d); !slices.Equal(labels, []string{"Refresh", "Usage…", label}) {
+			t.Fatalf("labels = %q", labels)
+		}
+		want := DashboardAction(DashboardActionSetQuotaPreferredProfile{ProfileID: "codex-1", Preferred: !preferred})
+		if action := d.handlePaneMenuEvent(key('3')); !reflect.DeepEqual(action, want) {
+			t.Fatalf("action = %#v, want %#v", action, want)
 		}
 	}
-	if d.paneMenu == nil {
-		t.Fatal("the menu stayed open")
+}
+
+func TestQuotaPreferenceMenuExcludesIneligibleProfilesButAlwaysAllowsUnpin(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("testdata", "tests", "fixtures", "quota-provider-readings.json"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	// With a preference set, Clear empties it.
-	d.config.Mut().Quota.Prefer = []string{"codex-1"}
-	d.beginQuotaRowMenu(profile, at)
-	for range 3 {
-		d.handlePaneMenuEvent(key(tea.KeyDown))
+	var reports map[string]client.ProfileQuota
+	if err := json.Unmarshal(data, &reports); err != nil {
+		t.Fatal(err)
 	}
-	if action := d.handlePaneMenuEvent(key(tea.KeyEnter)); !reflect.DeepEqual(action, DashboardAction(DashboardActionClearLoadBalancingPreferences{})) {
-		t.Fatalf("Clear = %#v, want ClearLoadBalancingPreferences", action)
+	d := dashboardWithSession(runningSession())
+	report := reports["claude"]
+	report.ProfileID = "codex-1"
+	report.Harness = core.HarnessKindCodex
+	report.Windows = report.Windows[:1]
+	reset := int64(math.MaxInt64)
+	report.Windows[0].ResetsAtEpochSeconds = &reset
+	for _, name := range []string{"usage", "floor", "empty", "exact floor", "disabled"} {
+		quota := report
+		quota.Windows = slices.Clone(report.Windows)
+		fifty := uint8(50)
+		quota.Windows[0].RemainingPercent = &fifty
+		switch name {
+		case "usage":
+			quota.Windows = []client.QuotaWindow{}
+			apiLabel := client.APILabel
+			quota.Extra = &apiLabel
+		case "floor":
+			one := uint8(1)
+			quota.Windows[0].RemainingPercent = &one
+		case "empty":
+			zero := uint8(0)
+			quota.Windows[0].RemainingPercent = &zero
+		case "exact floor":
+			used, limit := int64(990), int64(1000)
+			quota.Windows[0].Used, quota.Windows[0].Limit = &used, &limit
+		case "disabled":
+		default:
+			t.Fatal("unreachable")
+		}
+		profile := d.config.Get().Profiles["codex-1"]
+		profile.Enabled = name != "disabled"
+		d.config.Mut().Profiles["codex-1"] = profile
+		d.quotas["codex-1"] = quota
+		d.QuotaPreferred = map[string]struct{}{}
+		d.beginQuotaRowMenu("codex-1", uv.Pos(10, 10))
+		if labels := paneControlsMenuLabels(t, d); !slices.Equal(labels, []string{"Refresh", "Usage…"}) {
+			t.Fatalf("%s: labels = %q", name, labels)
+		}
+		d.QuotaPreferred["codex-1"] = struct{}{}
+		d.beginQuotaRowMenu("codex-1", uv.Pos(10, 10))
+		if labels := paneControlsMenuLabels(t, d); labels[2] != "Unpin preferred" {
+			t.Fatalf("%s: labels = %q", name, labels)
+		}
+		want := DashboardAction(DashboardActionSetQuotaPreferredProfile{ProfileID: "codex-1", Preferred: false})
+		if action := d.handlePaneMenuEvent(key('3')); !reflect.DeepEqual(action, want) {
+			t.Fatalf("%s: action = %#v, want %#v", name, action, want)
+		}
 	}
 }
 
@@ -372,13 +419,15 @@ var paneControlsTitleMenus = []struct {
 // entry directly: 1 is Refresh, and 2 and 3 are Runtimes… and Machines… on
 // Targets. The keyboard path: `.` on the focused pane opens the same menu,
 // Enter runs the entry under the cursor, and Esc closes it without running
-// anything. Minimized, Targets and Profiles are the last two rows above the
-// footer, so neither has room for the menu under its title and the menu
-// opens upward, still starting at the title's first column.
+// anything. Minimized, with Notifications minimized as well, Targets and
+// Profiles are the last rows above the footer, so neither has room for the
+// menu under its title and the menu opens upward, still starting at the
+// title's first column. (A Standard Notifications band reserves its full
+// height below them, which would leave room for the menu to open down.)
 func TestAMinimizedPaneMenuOpensAboveItsRow(t *testing.T) {
 	for _, menu := range paneControlsTitleMenus {
 		d := dashboardWithSession(runningSession())
-		for _, pane := range []SupportPane{SupportPaneTargets, SupportPaneQuota} {
+		for _, pane := range []SupportPane{SupportPaneTargets, SupportPaneQuota, SupportPaneNotifications} {
 			d.SetPaneSize(pane, core.PaneSizeMinimized)
 		}
 		drawn(d, 140, 40)
@@ -403,7 +452,7 @@ func TestAMinimizedPaneMenuOpensAboveItsRow(t *testing.T) {
 		// The minimized row carries the same dropdown mark, and clicking it
 		// opens the same menu from the same cell.
 		d = dashboardWithSession(runningSession())
-		for _, pane := range []SupportPane{SupportPaneTargets, SupportPaneQuota} {
+		for _, pane := range []SupportPane{SupportPaneTargets, SupportPaneQuota, SupportPaneNotifications} {
 			d.SetPaneSize(pane, core.PaneSizeMinimized)
 		}
 		lines = drawn(d, 140, 40)

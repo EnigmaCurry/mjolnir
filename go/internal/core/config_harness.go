@@ -359,19 +359,6 @@ func (m *PermissionMode) UnmarshalText(text []byte) error {
 	return serdeUnknownVariant(string(text), "guardian", "yolo")
 }
 
-// GuardianReviewer is who answers a harness's tool approvals on a target that
-// keeps configured approvals. See HarnessKind.Guardian.
-type GuardianReviewer int
-
-const (
-	// GuardianReviewerHarness is the harness's own reviewer (Codex's
-	// guardian, Claude's Auto mode, ...).
-	GuardianReviewerHarness GuardianReviewer = iota
-	// GuardianReviewerMjolnir: the Mjolnir worker reviews each permission
-	// request the harness sends.
-	GuardianReviewerMjolnir
-)
-
 // ClaudePermissionMode is the Claude Code permission mode a Claude profile's
 // sessions run in on targets that keep configured approvals (localhost,
 // guardian SSH). Unconstrained targets always run Claude in
@@ -708,6 +695,10 @@ func (k HarnessKind) ConfigureHomeEnvironment(home string, environment map[strin
 		}
 	}
 	environment[k.HomeEnv()] = Text(configRoot)
+	if k == HarnessKindDsh {
+		environment["DSH_ACP_DSH_HOME"] = Text(Join(home, DshHomeDirectory))
+		environment["DSH_ACP_SYSTEM_PROMPT"] = ""
+	}
 	if k == HarnessKindAntigravity {
 		// The managed pin owns updates, including during login/discovery.
 		environment["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
@@ -764,13 +755,13 @@ func (k HarnessKind) IsDefaultHome(home string) bool {
 // Mjolnir, rather than the harness's own installation, as the owner of the
 // login and native data.
 func (k HarnessKind) ManagedProfileHome(profileID string) string {
-	return k.ManagedProfileHomeIn(ConfigDir(), profileID)
+	return k.ManagedProfileHomeIn(CurrentConfigLayout().Root(), profileID)
 }
 
 // ManagedProfileHomeIn is ManagedProfileHome with an explicit configuration
 // root for tests and callers that are already operating on another instance.
 func (k HarnessKind) ManagedProfileHomeIn(configRoot, profileID string) string {
-	return filepath.Join(configRoot, "profiles", profileID, k.ID())
+	return filepath.Join(ConfigLayoutAt(configRoot).ProfilesDir(), profileID, k.ID())
 }
 
 // IsOwnNestedHome reports whether home is the person's own home for a harness
@@ -1057,8 +1048,8 @@ func (k HarnessKind) AgentInstructionsFile() string {
 	if k == HarnessKindClaude {
 		return "CLAUDE.md"
 	}
-	// dsh-acp reads AGENTS.md from its data directory and workspace roots
-	// (DshACPScript).
+	// dsh-acp reads AGENTS.md from its data directory and workspace
+	// roots.
 	return "AGENTS.md"
 }
 
@@ -1138,7 +1129,7 @@ func (k HarnessKind) InstallAdvice() string {
 	case HarnessKindClaude:
 		return "Install it with `npm install -g @anthropic-ai/claude-code`"
 	case HarnessKindDsh:
-		return "Install it with `npm install -g @brokkai/dsh-acp` (Node.js 24.9 or newer); the package includes the pinned DSH runtime. A release archive needs @deepseek-ai/dsh 0.2.2-rc.5 installed separately: https://github.com/BrokkAi/dsh-acp/releases"
+		return "Mjolnir installs the managed @brokkai/dsh-acp package and its pinned DSH runtime"
 	}
 	return fmt.Sprintf("Install the %s CLI", k.DisplayName())
 }
@@ -1354,16 +1345,6 @@ func applyExecutionEnforcementEnvironment(enforcement ExecutionEnforcement, envi
 	}
 }
 
-// Guardian is whether the harness ships a native reviewer under configured
-// approvals. Kimi Code, OpenCode and DSH rely on Mjolnir's reviewer.
-func (k HarnessKind) Guardian() GuardianReviewer {
-	switch k {
-	case HarnessKindKimi, HarnessKindOpenCode, HarnessKindDsh:
-		return GuardianReviewerMjolnir
-	}
-	return GuardianReviewerHarness
-}
-
 // MjolnirGuardianReviews reports whether requests that reach Mjolnir are
 // eligible for its guardian.
 func (k HarnessKind) MjolnirGuardianReviews(policy ExecutionPolicy, choices ApprovalChoices) bool {
@@ -1419,10 +1400,12 @@ func (k HarnessKind) SupportsReviewGate() bool {
 }
 
 // HasNativeSubagents reports whether the harness has sub-agents of its own,
-// which the Native delegation choice keeps. dsh-acp has none, so Native would
-// do nothing for DSH and is not offered there.
+// which the Native delegation choice keeps. Antigravity has none that
+// Mjolnir offers, so Native would do nothing for it. DSH's runtime has its
+// own sub-agents; Mjolnir removes their plugins unless the session keeps
+// Native.
 func (k HarnessKind) HasNativeSubagents() bool {
-	return k != HarnessKindDsh && k != HarnessKindAntigravity
+	return k != HarnessKindAntigravity
 }
 
 // NativeSessionDirs is the harness-home-relative directories that hold its

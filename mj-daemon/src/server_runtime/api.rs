@@ -52,6 +52,16 @@ use mj_core::state::{
 use mj_core::suspend_consent::SuspendPreflight;
 use mj_core::targets::AdditionalMount;
 
+#[derive(Debug)]
+pub(crate) struct DelegationQueueConnecting;
+
+impl std::fmt::Display for DelegationQueueConnecting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(mj_core::state::DELEGATION_QUEUE_CONNECTING)
+    }
+}
+impl std::error::Error for DelegationQueueConnecting {}
+
 mod fetch_transfer;
 mod oracle;
 mod subagent_input;
@@ -70,6 +80,27 @@ pub type SessionStateSource = Arc<dyn Fn(&str) -> Option<SessionState> + Send + 
 /// built in a test without one. Startup admission and status also go through
 /// this runtime, keeping their durable owner shared by every control surface.
 pub trait ExportRuntime: Send + Sync {
+    fn checkpoint_for_export(
+        &self,
+        record: mj_core::state::SessionRecord,
+    ) -> BoxFuture<
+        '_,
+        Result<(
+            mj_core::state::SessionRecord,
+            Option<mj_checkpoint::mirror::TransientArchive>,
+        )>,
+    > {
+        Box::pin(async move { Ok((record, None)) })
+    }
+
+    fn subscribe_github(
+        self: Arc<Self>,
+        _session: String,
+        _target: String,
+        _requested_at_ms: i64,
+    ) -> BoxFuture<'static, Result<serde_json::Value>> {
+        Box::pin(async { anyhow::bail!("GitHub Watch is unavailable") })
+    }
     /// Fetch `path` of `session` into `parent` entirely on one remote SSH host,
     /// when both sessions run there. `Ok(None)` means they do not, so the caller
     /// moves the payload through the daemon. On success: the destination
@@ -465,6 +496,54 @@ pub trait ExportRuntime: Send + Sync {
 }
 
 impl ExportRuntime for RuntimeState {
+    fn checkpoint_for_export(
+        &self,
+        record: mj_core::state::SessionRecord,
+    ) -> BoxFuture<
+        '_,
+        Result<(
+            mj_core::state::SessionRecord,
+            Option<mj_checkpoint::mirror::TransientArchive>,
+        )>,
+    > {
+        Box::pin(async move {
+            let slot = self.session_gate().project_memory_sync_slot(&record.id);
+            let guard = slot.checkpoint().await;
+            let controller = self.with_controller(|controller| Controller {
+                config: controller.config.clone(),
+                state: controller.state.clone(),
+            });
+            let record = controller
+                .state
+                .sessions
+                .get(&record.id)
+                .cloned()
+                .context("session disappeared during export")?;
+            blocking("prepare checkpoint export", move || {
+                controller.checkpoint_for_export(&record, &guard)
+            })
+            .await
+        })
+    }
+
+    fn subscribe_github(
+        self: Arc<Self>,
+        session: String,
+        target: String,
+        requested_at_ms: i64,
+    ) -> BoxFuture<'static, Result<serde_json::Value>> {
+        Box::pin(async move {
+            Ok(serde_json::to_value(
+                mj_github_watch::service::subscribe_session_at(
+                    &self,
+                    &session,
+                    &target,
+                    (requested_at_ms > 0).then_some(requested_at_ms),
+                )
+                .await?,
+            )?)
+        })
+    }
     fn try_fetch_same_host(
         &self,
         parent: String,
@@ -1685,6 +1764,16 @@ impl ApiBackend {
         use mj_core::subagent::SubagentToolAction;
         let request_created_at_ms = request.created_at_ms;
         match &request.action {
+            SubagentToolAction::SubscribeGithub { target } => {
+                self.exports
+                    .clone()
+                    .subscribe_github(
+                        parent_session_id.to_owned(),
+                        target.clone(),
+                        request_created_at_ms,
+                    )
+                    .await
+            }
             SubagentToolAction::Fetch {
                 session_id,
                 path,
@@ -5426,6 +5515,19 @@ fn bundle_failure(error: QuickBundleFailure) -> crate::server::BundleFailure {
 }
 
 impl SubagentBackend for ApiBackend {
+    fn live_checkpoint_published_at(
+        &self,
+        session_id: String,
+    ) -> BoxFuture<'_, Result<Option<String>>> {
+        Box::pin(async move {
+            let record = mj_core::runtime::spawn_blocking(move || {
+                mj_controller::database::load_published_generation(&session_id)
+            })
+            .await??;
+            Ok(record.map(|record| record.published_at))
+        })
+    }
+
     fn dashboard_backend(&self) -> Option<Arc<dyn crate::server::api::DashboardBackend>> {
         self.exports.clone().dashboard_backend()
     }
@@ -5459,28 +5561,15 @@ impl SubagentBackend for ApiBackend {
                     .map_err(|_| anyhow!("profile quota reports lock poisoned"))?;
                 config
                     .enabled_profiles()
-                    .filter(|(id, _)| query.profile.as_deref().is_none_or(|wanted| wanted == *id))
                     .filter_map(|(id, _)| {
                         mj_controller::quota_telemetry::quota_usage_profile(id, reports.get(id))
                     })
                     .collect()
             };
             let models = mj_controller::profile_config::advertised_models();
-            let projections: Vec<_> = self
-                .exports
-                .published_quota_projections()
-                .into_iter()
-                .filter(|p| {
-                    query
-                        .profile
-                        .as_deref()
-                        .is_none_or(|wanted| wanted == p.profile_id)
-                })
-                .collect();
+            let projections = self.exports.published_quota_projections();
             mj_core::runtime::spawn_blocking(move || {
-                let mut report =
-                    mj_controller::database::load_session_usage_report(&query, models)?;
-                report.profile_providers = config
+                let profile_providers = config
                     .profiles
                     .iter()
                     .map(|(id, profile)| {
@@ -5490,10 +5579,23 @@ impl SubagentBackend for ApiBackend {
                         )
                     })
                     .collect();
-                report.quota_projections = projections;
+                let mut report = mj_controller::database::load_session_usage_report(
+                    &query,
+                    models,
+                    profile_providers,
+                )?;
+                let includes_profile =
+                    |id: &str| query.includes_profile(Some(id), &report.profile_providers);
+                report.quota_projections = projections
+                    .into_iter()
+                    .filter(|p| includes_profile(&p.profile_id))
+                    .collect();
                 // The store clipped the last selected interval to its snapshot time.
                 report.quota_usage = mj_controller::quota_telemetry::weekly_quota_usage(
-                    profiles,
+                    profiles
+                        .into_iter()
+                        .filter(|p| includes_profile(&p.profile_id))
+                        .collect(),
                     &query.selected_intervals(report.until_ms),
                 );
                 Ok::<_, anyhow::Error>(report)
@@ -6803,6 +6905,11 @@ impl SubagentBackend for ApiBackend {
                     notice: None,
                 });
             }
+            let (record, _archive) = self
+                .exports
+                .checkpoint_for_export(record)
+                .await
+                .map_err(ExportError::Failed)?;
             let patch = export_from_checkpoint(record, |record, executor| {
                 mj_controller::controller::checkpoint_patch(record, executor)
             })
@@ -6954,6 +7061,11 @@ impl SubagentBackend for ApiBackend {
             // A session with no checkout has only its stored checkpoint, which
             // is rebuilt into a scratch checkout and bundled from there.
             if mj_controller::controller::export_reads_checkpoint(&record) {
+                let (record, _archive) = self
+                    .exports
+                    .checkpoint_for_export(record)
+                    .await
+                    .map_err(ExportError::Failed)?;
                 return bundle_from_stored_checkpoint(record).await;
             }
             // A live session's committed history is in its checkout, so Git

@@ -1,6 +1,7 @@
 use agent_client_protocol::v1::schema::{
     ContentBlock, TextContent, ToolCallUpdate, ToolCallUpdateFields,
 };
+use mj_core::relay::legacy_apply::apply_relay_event;
 
 use super::*;
 use mj_core::relay::{RelayCommand, RelayCommandOutcome, RelayObservation, relay_event_digest};
@@ -4137,7 +4138,7 @@ fn an_autonomous_turn_settlement_carries_its_work_facts_into_the_outcome() {
 // Hard-won: 5c9e20e: live recovery replaced a provider's selectable replacement with a withdrawn accepted model.
 #[test]
 fn live_recovery_prefers_a_selectable_provider_model_over_the_previous_selection() {
-    use mj_core::relay::{LiveSessionBaseline, RelaySnapshot, apply_relay_event};
+    use mj_core::relay::{LiveSessionBaseline, RelaySnapshot};
     for (current, offered, expected) in [
         ("replacement", vec!["replacement"], "replacement"),
         (
@@ -4722,4 +4723,57 @@ fn mailbox_delivery_facts_cover_acceptance_wake_prompt_and_hook() {
             }
         ]
     );
+}
+
+#[test]
+fn mirror_canonical_restart_closes_an_idle_orphaned_stream() {
+    use agent_client_protocol::v1::schema::{ContentChunk, SessionUpdate};
+    let mut session = MaterializedSession::empty("orphan");
+    seed_older_open_tool_in_completed_turn(&mut session, "historical");
+    apply_observation(
+        &mut session,
+        RelayObservation::HarnessTurnStarted { started_at_ms: 100 },
+    );
+    apply_observation(
+        &mut session,
+        RelayObservation::SessionUpdate {
+            update: Box::new(SessionUpdate::ToolCall(
+                agent_client_protocol::v1::schema::ToolCall::new("orphan-tool", "work"),
+            )),
+        },
+    );
+    apply_observation(
+        &mut session,
+        RelayObservation::SessionUpdate {
+            update: Box::new(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                ContentBlock::from("unfinished"),
+            ))),
+        },
+    );
+    assert!(session.transcript.iter().any(|item| matches!(
+        &item.body,
+        TranscriptBody::Agent {
+            streaming: true,
+            ..
+        }
+    )));
+    session.execution = MaterializedExecutionState::Idle;
+    apply_observation(&mut session, RelayObservation::SessionRestarted);
+    let tool = session
+        .transcript
+        .iter()
+        .find(|item| item.stable_id == "tool:orphan-tool")
+        .unwrap();
+    let TranscriptBody::Tool { call, .. } = &tool.body else {
+        panic!("missing tool")
+    };
+    assert_eq!(call.raw_status(), Some("failed"));
+    assert_eq!(
+        projected_tool_status(&session, "historical"),
+        ToolCallStatus::Pending
+    );
+    canonical_session_from_materialized(&session)
+        .unwrap()
+        .validate()
+        .unwrap();
 }

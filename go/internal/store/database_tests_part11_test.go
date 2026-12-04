@@ -5,6 +5,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -71,7 +72,7 @@ func TestTargetAccessSurvivesLifecycleUpdatesAndChangesWithTheTarget(t *testing.
 	dtEqual(t, string(dtJSON(t, loadedRecord.Project)), projectJSON)
 	dtEqual(t, string(dtJSON(t, loadedRecord.TargetRuntime)), runtimeJSON)
 	interns := dtMust(sessionInternsFromState(&loaded))
-	refreshed := dtMust(loadSessionInternedWith(dtOpenReader(t, database), record.ID, interns))
+	refreshed := dtMust(loadSessionInternedWith(dtOpenReader(t, database), record.ID, interns, configuredSessionsRoot()))
 	dtTrue(t, refreshed != nil)
 	dtTrue(t, loadedRecord.Project == refreshed.Project, "the project snapshot is shared, not copied")
 	dtTrue(t, loadedRecord.TargetRuntime == refreshed.TargetRuntime, "the target runtime is shared, not copied")
@@ -209,6 +210,7 @@ func TestTheParkedStateMigrationKeepsEverySessionAndRefusesOlderBuilds(t *testin
 	restoreGithubV84Schema(t, raw)
 	restorePre101SubagentPreference(t, raw)
 	restoreReviewStateSchema(t, raw, 52)
+	restoreGithubV166Schema(t, raw)
 	restorePre153TranscriptLayout(t, raw)
 	dtExec(t, raw, `PRAGMA writable_schema = ON;
          UPDATE sqlite_schema
@@ -539,6 +541,7 @@ func TestObsoleteTurnReviewRowsAreRetiredBeforeRecovery(t *testing.T) {
 			row.id, row.group, row.forward)
 	}
 	dropEnvironmentSchema(t, connection)
+	restoreGithubV166Schema(t, connection)
 	restorePre153TranscriptLayout(t, connection)
 	dtExec(t, connection, `ALTER TABLE sessions DROP COLUMN no_github_credentials;
              DELETE FROM schema_migrations WHERE version >= 115;
@@ -1181,7 +1184,7 @@ func TestSuspendSettlementRollsBackTranscriptDeletesAndTemporaryClosePreservesTh
 	childRecord.State = core.SessionStateStopped
 	relation := testSubagent("parent", "child")
 	dtOK(t, SaveSubagentSession(&childRecord, &relation))
-	dataDir := core.DataDir()
+	dataDir := core.CurrentDataLayout().Root()
 	detail := filepath.Join(dataDir, "tool-details/child.mjtd")
 	dtMust(AppendToolDetail(dataDir, "child", "detail", "{}"))
 	exists := func(path string) bool {
@@ -1427,4 +1430,972 @@ func TestMaterializedForegroundToolSettlesAfterActorReload(t *testing.T) {
 	apply(core.RelayObservationSessionRestarted{})
 	dtEqual(t, stored("tool:active"), row{true, "failed"})
 	dtEqual(t, stored("tool:hel-terminal:detached"), row{false, "in_progress"})
+}
+
+// mailboxTurn is a completed turn of the mailbox delivery tests: accepted
+// and started one position before it completes.
+func mailboxTurn(id string, ordinal uint64, outcome core.TurnOutcomeKind) core.MaterializedTurnOutcome {
+	previous := ordinal - 1
+	start := ordinal - 1
+	return core.MaterializedTurnOutcome{
+		CommandID:         id,
+		AcceptedOrdinal:   &previous,
+		TurnStartPosition: &start,
+		CompletedOrdinal:  ordinal,
+		CompletedAtMs:     int64(ordinal),
+		Outcome:           outcome,
+	}
+}
+
+// mailboxInsertTurn is the tests' `INSERT INTO session_turn_usage VALUES
+// (?1,?2,?3,?4,?5)` of a turn.
+func mailboxInsertTurn(t testing.TB, connection Queryer, verb, sessionID string, turn core.MaterializedTurnOutcome) {
+	t.Helper()
+	dtExec(t, connection, verb+" INTO session_turn_usage VALUES (?1,?2,?3,?4,?5)",
+		sessionID, turn.CommandID, int64(turn.CompletedOrdinal), turn.TurnStartPosition, dtMust(serializeTurnOutcome(&turn)))
+}
+
+// mailboxStatusKeys is the keys of the deliveries in status, in order.
+func mailboxStatusKeys(deliveries []ProjectedMailboxDelivery, status core.ProjectedMailboxStatus) []string {
+	keys := []string{}
+	for _, delivery := range deliveries {
+		if delivery.Status == status {
+			keys = append(keys, delivery.EventKey)
+		}
+	}
+	return keys
+}
+
+// Hard-won: #1705: an unanswered mailbox wake replaced the child's earlier report.
+func TestUnansweredWakeReadsPriorTurnAndAllMessageKeysFromTheStore(t *testing.T) {
+	path := dtDatabase(t, "store.sqlite3")
+	record := session("session-1", "project-1")
+	dtOK(t, SaveSessionTo(path, &record))
+	connection := dtOpen(t, path)
+	for _, turn := range []core.MaterializedTurnOutcome{
+		mailboxTurn("original", 3, core.TurnOutcomeKindCompleted{StopReason: "EndTurn"}),
+		mailboxTurn("mailbox-wake-12345678", 6, core.TurnOutcomeKindCompleted{StopReason: core.PromptUnansweredStopReason}),
+	} {
+		mailboxInsertTurn(t, connection, "INSERT", "session-1", turn)
+	}
+	agent := core.TranscriptBodyAgent{
+		Chunks:    []json.RawMessage{json.RawMessage(`{"content":{"type":"text","text":"earlier report"}}`)},
+		Streaming: false,
+	}
+	dtExec(t, connection, "INSERT INTO materialized_transcript_items(session_id,stable_id,position,latest_content_event_ordinal,created_at_ms,last_changed_at_ms,item_kind,body_json) VALUES ('session-1','answer',3,3,3,3,'agent',?1)",
+		string(dtMust(databaseMarshalJSON(agent))))
+	for _, key := range []string{"parent-1", "parent-2"} {
+		dtExec(t, connection, "INSERT INTO mailbox_delivery_state(session_id,event_key,from_parent,delivery_path,carrier_command_id,updated_at_ms) VALUES ('session-1',?1,1,'wake','mailbox-wake-12345678',1)", key)
+	}
+	report := dtMust(LoadChildReportView(connection, "session-1"))
+	if report == nil {
+		t.Fatal("no report")
+	}
+	dtEqual(t, report.CommandID, "original")
+	dtEqual(t, report.FinalMessage, dtPtr("earlier report"))
+	deliveries := dtMust(LoadProjectedMailboxDeliveries(connection, "session-1"))
+	dtEqual(t, mailboxStatusKeys(deliveries, core.ProjectedMailboxStatusUnanswered), []string{"parent-1", "parent-2"})
+}
+
+func TestMailboxDeliveryStateReplayReplacementAndLargeOutbox(t *testing.T) {
+	path := dtDatabase(t, "store.sqlite3")
+	record := session("session-1", "project-1")
+	dtOK(t, SaveSessionTo(path, &record))
+	keys := make([]string, 0, 600)
+	for i := range 600 {
+		keys = append(keys, fmt.Sprintf("key-%d", i))
+	}
+	sender := "sender"
+	facts := make([]core.MaterializedMailboxDeliveryEvent, 0, len(keys)+1)
+	for _, key := range keys {
+		facts = append(facts, core.MaterializedMailboxDeliveryEventAccepted{
+			EventKey:        key,
+			SenderSessionID: &sender,
+			FromParent:      false,
+			Ordinal:         1,
+		})
+	}
+	facts = append(facts, core.MaterializedMailboxDeliveryEventClaimedByCommand{
+		EventKeys:        slices.Clone(keys),
+		CarrierCommandID: "old-wake",
+		Path:             core.ProjectedMailboxPathWake,
+		Ordinal:          1,
+	})
+	mutation := core.MaterializedSessionMutation{MailboxDeliveries: facts}
+	_, aborted := applyProjectionPageTo(path, "session-1", func(page *ProjectionPage) (core.ProjectionApplyOutcome, error) {
+		if _, err := page.Apply(1, core.RelayEventGenesisDigest, EventDigest(1), &mutation); err != nil {
+			return 0, err
+		}
+		return page.Apply(3, EventDigest(1), EventDigest(3), &core.MaterializedSessionMutation{})
+	})
+	dtErr(t, aborted)
+	connection := dtOpen(t, path)
+	dtEqual(t, dtQuery[int64](t, connection, "SELECT count(*) FROM mailbox_delivery_state"), int64(0))
+	connection.Close()
+	apply := func() (core.ProjectionApplyOutcome, error) {
+		return applyProjectionEventTo(path, "session-1", 1, core.RelayEventGenesisDigest, EventDigest(1), &mutation)
+	}
+	dtEqual(t, dtMust(apply()), core.ProjectionApplyOutcomeApplied)
+	dtEqual(t, dtMust(apply()), core.ProjectionApplyOutcomeAlreadyApplied)
+	connection = dtOpen(t, path)
+	for i := range 70 {
+		event := core.MailboxEvent{
+			Key:         fmt.Sprintf("outbox-%d", i),
+			Source:      "parent",
+			Wake:        true,
+			CreatedAtMs: 1,
+			Body:        core.MailboxEventBodyParentMessage{Text: "message"},
+		}
+		var acceptedAt *string
+		if i%2 == 0 {
+			acceptedAt = dtPtr("now")
+		}
+		dtExec(t, connection, "INSERT INTO mailbox_outbox(event_key,target_session_id,event_json,wake,created_at,accepted_at) VALUES (?1,'session-1',?2,1,'now',?3)",
+			event.Key, string(dtMust(databaseMarshalJSON(event))), acceptedAt)
+	}
+	deliveries := dtMust(LoadProjectedMailboxDeliveries(connection, "session-1"))
+	dtEqual(t, len(deliveries), 670)
+	dtEqual(t, len(mailboxStatusKeys(deliveries, core.ProjectedMailboxStatusSent)), 600)
+	dtEqual(t, len(mailboxStatusKeys(deliveries, core.ProjectedMailboxStatusUnknown)), 35)
+	dtEqual(t, len(mailboxStatusKeys(deliveries, core.ProjectedMailboxStatusQueued)), 35)
+	// A create retry resets the projection frontier but retains its lineage.
+	dtExec(t, connection, "UPDATE materialized_sessions SET applied_event_ordinal=0, applied_event_digest=?2 WHERE session_id=?1", "session-1", core.RelayEventGenesisDigest)
+	connection.Close()
+	redelivery := core.MaterializedSessionMutation{MailboxDeliveries: []core.MaterializedMailboxDeliveryEvent{
+		core.MaterializedMailboxDeliveryEventClaimedByCommand{
+			EventKeys:        []string{keys[0]},
+			CarrierCommandID: "new-wake",
+			Path:             core.ProjectedMailboxPathWake,
+			Ordinal:          1,
+		},
+	}}
+	dtMust(applyProjectionEventTo(path, "session-1", 1, core.RelayEventGenesisDigest, EventDigest(1), &redelivery))
+	connection = dtOpen(t, path)
+	deliveries = dtMust(LoadProjectedMailboxDeliveries(connection, "session-1"))
+	index := slices.IndexFunc(deliveries, func(delivery ProjectedMailboxDelivery) bool { return delivery.EventKey == keys[0] })
+	if index < 0 {
+		t.Fatal("the redelivered key is gone")
+	}
+	dtEqual(t, deliveries[index].CarrierCommandID, dtPtr("new-wake"))
+	dtEqual(t, deliveries[index].SenderSessionID, dtPtr("sender"))
+	dtEqual(t, len(deliveries), 670)
+}
+
+func TestMailboxDeliveryStateTurnHandbacksAndReportOrder(t *testing.T) {
+	path := dtDatabase(t, "store.sqlite3")
+	_, child := subagentPair(t, path)
+	wake := "mailbox-wake-12345678"
+	connection := dtOpen(t, path)
+	completed := func(reason string) core.TurnOutcomeKind { return core.TurnOutcomeKindCompleted{StopReason: reason} }
+	for _, turn := range []core.MaterializedTurnOutcome{
+		mailboxTurn("initial-prompt", 2, completed("EndTurn")),
+		mailboxTurn(wake, 4, completed(core.PromptUnansweredStopReason)),
+		mailboxTurn("newer-prompt", 6, completed("EndTurn")),
+	} {
+		mailboxInsertTurn(t, connection, "INSERT", child.ID, turn)
+	}
+	connection.Close()
+	delivery := core.MaterializedSessionMutation{MailboxDeliveries: []core.MaterializedMailboxDeliveryEvent{
+		core.MaterializedMailboxDeliveryEventClaimedByCommand{
+			EventKeys:        []string{"wake-key"},
+			CarrierCommandID: wake,
+			Path:             core.ProjectedMailboxPathWake,
+			Ordinal:          1,
+		},
+	}}
+	dtMust(applyProjectionEventTo(path, child.ID, 1, core.RelayEventGenesisDigest, EventDigest(1), &delivery))
+	report := func(commandID, message string, recordedAtMs int64) *core.SubagentHandback {
+		return &core.SubagentHandback{CommandID: commandID, Message: message, RecordedAtMs: recordedAtMs}
+	}
+	dtTrue(t, dtMust(recordSubagentHandbackTo(path, child.ID, report("newer-prompt", "new", 1))))
+	dtTrue(t, dtMust(recordSubagentHandbackTo(path, child.ID, report(wake, "old", 99))))
+	dtTrue(t, !dtMust(recordSubagentHandbackTo(path, child.ID, report(wake, "duplicate", 100))))
+	stored := dtMust(loadSubagentReportFrom(path, child.ID))
+	dtEqual(t, dtSome(stored.Handback).Message, "new")
+	connection = dtOpen(t, path)
+	dtEqual(t, dtMust(LoadProjectedMailboxDeliveries(connection, child.ID))[0].Status, core.ProjectedMailboxStatusAcknowledged)
+	view := dtMust(LoadChildReportView(connection, child.ID))
+	if view == nil {
+		t.Fatal("no report")
+	}
+	dtEqual(t, view.FinalMessage, dtPtr("new"))
+}
+
+func TestChildReportViewSkipsUnansweredAndInterruptedWakesButKeepsOrdinaryFailures(t *testing.T) {
+	path := dtDatabase(t, "store.sqlite3")
+	record := session("session-1", "project-1")
+	dtOK(t, SaveSessionTo(path, &record))
+	connection := dtOpen(t, path)
+	complete := func(stopReason string) core.TurnOutcomeKind {
+		return core.TurnOutcomeKindCompleted{StopReason: stopReason}
+	}
+	put := func(turn core.MaterializedTurnOutcome) {
+		t.Helper()
+		mailboxInsertTurn(t, connection, "INSERT OR REPLACE", "session-1", turn)
+	}
+	view := func() *ChildReportView {
+		t.Helper()
+		found := dtMust(LoadChildReportView(connection, "session-1"))
+		if found == nil {
+			t.Fatal("no report")
+		}
+		return found
+	}
+	put(mailboxTurn("ordinary-prompt", 2, complete("EndTurn")))
+	put(mailboxTurn("mailbox-wake-12345678", 4, complete(core.PromptUnansweredStopReason)))
+	put(mailboxTurn("mailbox-wake-87654321", 6, core.TurnOutcomeKindInterrupted{Message: "worker restarted", Reason: nil}))
+	dtEqual(t, view().CommandID, "ordinary-prompt")
+	dtExec(t, connection, "INSERT INTO subagent_handbacks(child_session_id,handback_command_id,handback_message,handback_recorded_at_ms) VALUES ('session-1','mailbox-wake-12345678','legacy answer',1)")
+	legacy := view()
+	dtEqual(t, legacy.CommandID, "mailbox-wake-12345678")
+	dtEqual(t, legacy.FinalMessage, dtPtr("legacy answer"))
+	put(mailboxTurn("ordinary-failure", 8, core.TurnOutcomeKindRejected{Message: "error", Reason: nil}))
+	failure := view()
+	dtEqual(t, failure.CommandID, "ordinary-failure")
+	if failure.FinalMessage != nil {
+		t.Fatalf("final message %q", *failure.FinalMessage)
+	}
+	put(mailboxTurn("thought-only", 10, complete("EndTurn")))
+	thought := core.TranscriptBodyThought{
+		Chunks:    []json.RawMessage{json.RawMessage(`{"content":{"type":"text","text":"thinking"}}`)},
+		Streaming: false,
+	}
+	dtExec(t, connection, "INSERT INTO materialized_transcript_items(session_id,stable_id,position,created_at_ms,last_changed_at_ms,item_kind,body_json) VALUES ('session-1','thought',10,10,10,'thought',?1)",
+		string(dtMust(databaseMarshalJSON(thought))))
+	thoughtOnly := view()
+	dtEqual(t, thoughtOnly.CommandID, "thought-only")
+	if thoughtOnly.FinalMessage != nil {
+		t.Fatalf("final message %q", *thoughtOnly.FinalMessage)
+	}
+}
+
+func TestSessionHandbackTurnOrderIncludesUnprojectedCurrentTurn(t *testing.T) {
+	directory := t.TempDir()
+	for _, test := range []struct {
+		name          string
+		olderFirst    bool
+		completeNewer bool
+	}{
+		{"ahead", true, false},
+		{"late-unprojected", false, false},
+		{"late-completed", false, true},
+	} {
+		path := filepath.Join(directory, test.name+".sqlite3")
+		_, child := subagentPair(t, path)
+		connection := dtOpen(t, path)
+		insert := func(id string, ordinal uint64) {
+			t.Helper()
+			mailboxInsertTurn(t, connection, "INSERT", child.ID, mailboxTurn(id, ordinal, core.TurnOutcomeKindCompleted{StopReason: "EndTurn"}))
+		}
+		insert("older-turn", 2)
+		if test.completeNewer {
+			insert("newer-turn", 4)
+		}
+		connection.Close()
+		handback := func(commandID, message string) *core.SubagentHandback {
+			return &core.SubagentHandback{CommandID: commandID, Message: message, RecordedAtMs: 1}
+		}
+		if test.olderFirst {
+			dtTrue(t, dtMust(recordSubagentHandbackTo(path, child.ID, handback("older-turn", "old"))))
+		}
+		dtTrue(t, dtMust(recordSubagentHandbackTo(path, child.ID, handback("newer-turn", "new"))))
+		if !test.olderFirst {
+			dtTrue(t, dtMust(recordSubagentHandbackTo(path, child.ID, handback("older-turn", "old"))))
+		}
+		stored := dtMust(loadSubagentReportFrom(path, child.ID))
+		dtEqual(t, dtSome(stored.Handback).Message, "new", test.name)
+	}
+}
+
+func TestMailboxDeliveryStateDerivesTurnOutcomesAndExplicitAcknowledgements(t *testing.T) {
+	path := dtDatabase(t, "store.sqlite3")
+	record := session("session-1", "project-1")
+	dtOK(t, SaveSessionTo(path, &record))
+	connection := dtOpen(t, path)
+	for _, turn := range []core.MaterializedTurnOutcome{
+		mailboxTurn("empty", 2, core.TurnOutcomeKindCompleted{StopReason: core.PromptUnansweredStopReason}),
+		mailboxTurn("success", 4, core.TurnOutcomeKindCompleted{StopReason: "EndTurn"}),
+		mailboxTurn("failure", 6, core.TurnOutcomeKindRejected{Message: "provider failed", Reason: nil}),
+		mailboxTurn("interrupted", 8, core.TurnOutcomeKindInterrupted{Message: "worker lost", Reason: nil}),
+	} {
+		mailboxInsertTurn(t, connection, "INSERT", "session-1", turn)
+	}
+	connection.Close()
+	facts := []core.MaterializedMailboxDeliveryEvent{
+		core.MaterializedMailboxDeliveryEventAccepted{EventKey: "accepted", SenderSessionID: nil, FromParent: true, Ordinal: 1},
+		core.MaterializedMailboxDeliveryEventExplicitlyAcknowledged{EventKeys: []string{"hook"}, Path: core.ProjectedMailboxPathToolHook, Ordinal: 1},
+		core.MaterializedMailboxDeliveryEventExplicitlyAcknowledged{EventKeys: []string{"toolhook"}, Path: core.ProjectedMailboxPathToolHook, Ordinal: 1},
+		core.MaterializedMailboxDeliveryEventExplicitlyAcknowledged{EventKeys: []string{"steering"}, Path: core.ProjectedMailboxPathSteering, Ordinal: 1},
+	}
+	for _, id := range []string{"empty", "success", "failure", "interrupted", "inflight"} {
+		facts = append(facts, core.MaterializedMailboxDeliveryEventClaimedByCommand{
+			EventKeys:        []string{id},
+			CarrierCommandID: id,
+			Path:             core.ProjectedMailboxPathPrompt,
+			Ordinal:          1,
+		})
+	}
+	facts = append(facts, core.MaterializedMailboxDeliveryEventClaimedByCommand{
+		EventKeys:        []string{"hook"},
+		CarrierCommandID: "inflight",
+		Path:             core.ProjectedMailboxPathWake,
+		Ordinal:          1,
+	})
+	dtMust(applyProjectionEventTo(path, "session-1", 1, core.RelayEventGenesisDigest, EventDigest(1),
+		&core.MaterializedSessionMutation{MailboxDeliveries: facts}))
+	connection = dtOpen(t, path)
+	byKey := map[string]ProjectedMailboxDelivery{}
+	for _, delivery := range dtMust(LoadProjectedMailboxDeliveries(connection, "session-1")) {
+		byKey[delivery.EventKey] = delivery
+	}
+	at := func(key string) ProjectedMailboxDelivery {
+		t.Helper()
+		delivery, ok := byKey[key]
+		if !ok {
+			t.Fatalf("no delivery %q", key)
+		}
+		return delivery
+	}
+	for _, entry := range []struct {
+		key    string
+		status core.ProjectedMailboxStatus
+	}{
+		{"accepted", core.ProjectedMailboxStatusAccepted},
+		{"empty", core.ProjectedMailboxStatusUnanswered},
+		{"success", core.ProjectedMailboxStatusAcknowledged},
+		{"failure", core.ProjectedMailboxStatusFailed},
+		{"interrupted", core.ProjectedMailboxStatusUnknown},
+		{"inflight", core.ProjectedMailboxStatusSent},
+		{"hook", core.ProjectedMailboxStatusAcknowledged},
+		{"toolhook", core.ProjectedMailboxStatusAcknowledged},
+		{"steering", core.ProjectedMailboxStatusAcknowledged},
+	} {
+		dtEqual(t, at(entry.key).Status, entry.status, entry.key)
+	}
+	dtEqual(t, at("hook").DeliveryPath, dtPtr(core.ProjectedMailboxPathWake))
+	dtEqual(t, at("toolhook").DeliveryPath, dtPtr(core.ProjectedMailboxPathToolHook))
+	dtEqual(t, at("steering").DeliveryPath, dtPtr(core.ProjectedMailboxPathSteering))
+	dtEqual(t, at("failure").Reason, dtPtr("provider failed"))
+}
+
+func TestMailboxDeliveryStateSurvivesCheckpointProjectionReplacement(t *testing.T) {
+	path := dtDatabase(t, "store.sqlite3")
+	record := session("session-1", "project-1")
+	dtOK(t, SaveSessionTo(path, &record))
+	wake := "mailbox-wake-12345678"
+	queued := []core.MaterializedQueuedPrompt{{
+		CommandID:       wake,
+		Kind:            core.QueuedCommandKindPrompt{},
+		Content:         []any{},
+		QueuedAtMs:      1,
+		AcceptedOrdinal: dtPtr(uint64(1)),
+	}}
+	mutation := core.MaterializedSessionMutation{
+		MailboxDeliveries: []core.MaterializedMailboxDeliveryEvent{
+			core.MaterializedMailboxDeliveryEventAccepted{EventKey: "key", SenderSessionID: nil, FromParent: true, Ordinal: 1},
+			core.MaterializedMailboxDeliveryEventClaimedByCommand{
+				EventKeys:        []string{"key"},
+				CarrierCommandID: wake,
+				Path:             core.ProjectedMailboxPathWake,
+				Ordinal:          1,
+			},
+		},
+		QueuedPrompts: &queued,
+	}
+	dtMust(applyProjectionEventTo(path, "session-1", 1, core.RelayEventGenesisDigest, EventDigest(1), &mutation))
+	snapshot := dtMust(LoadMaterializedSessionFrom(path, "session-1"))
+	if snapshot == nil {
+		t.Fatal("no projection")
+	}
+	canonical := dtMust(transcript.CanonicalSessionFromMaterialized(snapshot))
+	archiveBytes := dtMust(json.Marshal(canonical))
+	var restoredArchive core.CanonicalSessionSnapshot
+	dtOK(t, json.Unmarshal(archiveBytes, &restoredArchive))
+	restored := dtMust(transcript.MaterializedSessionFromCanonical("session-1", &restoredArchive))
+	dtEqual(t, restored.QueuedPrompts[0].CommandID, wake)
+	dtOK(t, SaveMaterializedSessionTo(path, &restored))
+	connection := dtOpen(t, path)
+	deliveries := dtMust(LoadProjectedMailboxDeliveries(connection, "session-1"))
+	if len(deliveries) == 0 {
+		t.Fatal("no delivery")
+	}
+	delivery := deliveries[len(deliveries)-1]
+	dtEqual(t, delivery.CarrierCommandID, dtPtr(wake))
+	dtEqual(t, delivery.Status, core.ProjectedMailboxStatusSent)
+}
+
+func TestSessionHandbackPreservesPre168AnswerWhenLatestIsReplaced(t *testing.T) {
+	path := dtDatabase(t, "store.sqlite3")
+	_, child := subagentPair(t, path)
+	connection := dtOpen(t, path)
+	dtExec(t, connection, "INSERT INTO subagent_handbacks(child_session_id,handback_command_id,handback_message,handback_recorded_at_ms) VALUES (?1,'mailbox-wake-12345678','legacy',1)", child.ID)
+	connection.Close()
+	next := core.SubagentHandback{CommandID: "next-turn", Message: "new", RecordedAtMs: 2}
+	dtTrue(t, dtMust(recordSubagentHandbackTo(path, child.ID, &next)))
+	connection = dtOpen(t, path)
+	dtEqual(t, dtQuery[string](t, connection, "SELECT message FROM subagent_turn_handbacks WHERE session_id=?1 AND root_command_id='mailbox-wake-12345678'", child.ID), "legacy")
+	connection.Close()
+	duplicate := core.SubagentHandback{CommandID: "mailbox-wake-12345678", Message: "duplicate", RecordedAtMs: 3}
+	dtTrue(t, !dtMust(recordSubagentHandbackTo(path, child.ID, &duplicate)))
+}
+
+func TestChildReportViewUsesSeededLatestTurnWithoutUsageHistory(t *testing.T) {
+	path := dtDatabase(t, "store.sqlite3")
+	record := session("session-1", "project-1")
+	dtOK(t, SaveSessionTo(path, &record))
+	projection := dtMust(LoadMaterializedSessionFrom(path, "session-1"))
+	if projection == nil {
+		t.Fatal("no projection")
+	}
+	one := uint64(1)
+	projection.LastTurnOutcome = &core.MaterializedTurnOutcome{
+		CommandID:         "ordinary-turn",
+		AcceptedOrdinal:   &one,
+		TurnStartPosition: &one,
+		CompletedOrdinal:  2,
+		CompletedAtMs:     2,
+		Outcome:           core.TurnOutcomeKindRejected{Message: "failed", Reason: nil},
+	}
+	projection.AppliedEventOrdinal = 2
+	projection.AppliedEventDigest = EventDigest(2)
+	dtOK(t, SaveMaterializedSessionTo(path, projection))
+	view := dtMust(ChildReportViewFrom(path, "session-1"))
+	if view == nil {
+		t.Fatal("no report")
+	}
+	dtEqual(t, view.CommandID, "ordinary-turn")
+	if _, ok := view.Outcome.(core.TurnOutcomeKindRejected); !ok {
+		t.Fatalf("outcome %#v", view.Outcome)
+	}
+}
+
+func TestMailboxDeliveryStateInterruptedWakeWithEmptyRestartIsUnknown(t *testing.T) {
+	path := dtDatabase(t, "store.sqlite3")
+	record := session("session-1", "project-1")
+	dtOK(t, SaveSessionTo(path, &record))
+	root := "mailbox-wake-12345678"
+	continuation := core.RestartContinuationID(root)
+	connection := dtOpen(t, path)
+	unansweredRoot := "mailbox-wake-87654321"
+	unansweredContinuation := core.RestartContinuationID(unansweredRoot)
+	unansweredEarlier2 := core.RestartContinuationID(unansweredContinuation)
+	unansweredEarlier3 := core.RestartContinuationID(unansweredEarlier2)
+	restarted := core.OutcomeReasonWorkerRestarted
+	for _, turn := range []core.MaterializedTurnOutcome{
+		mailboxTurn("ordinary-prompt", 2, core.TurnOutcomeKindCompleted{StopReason: "EndTurn"}),
+		mailboxTurn(root, 4, core.TurnOutcomeKindInterrupted{Message: "worker restarted", Reason: &restarted}),
+		mailboxTurn(continuation, 6, core.TurnOutcomeKindCompleted{StopReason: core.PromptUnansweredStopReason}),
+		// The same root with two older attempts is still an unanswered
+		// turn: neither earlier attempt was interrupted or cancelled.
+		mailboxTurn(unansweredEarlier2, 7, core.TurnOutcomeKindCompleted{StopReason: core.PromptUnansweredStopReason}),
+		mailboxTurn(unansweredEarlier3, 8, core.TurnOutcomeKindCompleted{StopReason: core.PromptUnansweredStopReason}),
+		mailboxTurn(unansweredContinuation, 10, core.TurnOutcomeKindCompleted{StopReason: core.PromptUnansweredStopReason}),
+	} {
+		mailboxInsertTurn(t, connection, "INSERT", "session-1", turn)
+	}
+	connection.Close()
+	mutation := core.MaterializedSessionMutation{MailboxDeliveries: []core.MaterializedMailboxDeliveryEvent{
+		core.MaterializedMailboxDeliveryEventClaimedByCommand{
+			EventKeys:        []string{"key"},
+			CarrierCommandID: root,
+			Path:             core.ProjectedMailboxPathWake,
+			Ordinal:          1,
+		},
+	}}
+	dtMust(applyProjectionEventTo(path, "session-1", 1, core.RelayEventGenesisDigest, EventDigest(1), &mutation))
+	mutation = core.MaterializedSessionMutation{MailboxDeliveries: []core.MaterializedMailboxDeliveryEvent{
+		core.MaterializedMailboxDeliveryEventClaimedByCommand{
+			EventKeys:        []string{"key-2"},
+			CarrierCommandID: unansweredRoot,
+			Path:             core.ProjectedMailboxPathWake,
+			Ordinal:          2,
+		},
+	}}
+	dtMust(applyProjectionEventTo(path, "session-1", 2, EventDigest(1), EventDigest(2), &mutation))
+	connection = dtOpen(t, path)
+	deliveries := dtMust(LoadProjectedMailboxDeliveries(connection, "session-1"))
+	status := func(key string) core.ProjectedMailboxStatus {
+		t.Helper()
+		index := slices.IndexFunc(deliveries, func(delivery ProjectedMailboxDelivery) bool { return delivery.EventKey == key })
+		if index < 0 {
+			t.Fatalf("no delivery %s", key)
+		}
+		return deliveries[index].Status
+	}
+	dtEqual(t, status("key"), core.ProjectedMailboxStatusUnknown)
+	dtEqual(t, status("key-2"), core.ProjectedMailboxStatusUnanswered)
+	view := dtMust(LoadChildReportView(connection, "session-1"))
+	if view == nil {
+		t.Fatal("no report")
+	}
+	dtEqual(t, view.CommandID, "ordinary-prompt")
+}
+
+func TestMailboxDeliveryStateProjectsWorkerOriginWakeWithoutOutbox(t *testing.T) {
+	path := dtDatabase(t, "store.sqlite3")
+	record := session("session-1", "project-1")
+	dtOK(t, SaveSessionTo(path, &record))
+	projection := core.MaterializedSessionEmpty("session-1")
+	wake := "mailbox-wake-12345678"
+	message := core.MailboxEvent{
+		Key:         "worker-origin",
+		Source:      "session_message",
+		Wake:        true,
+		CreatedAtMs: 1,
+		Body: core.MailboxEventBodySessionMessage{
+			From: core.Sender{Type: core.SenderSession, ID: "peer-id", Title: "peer"},
+			Text: "not stored in the sidecar",
+		},
+	}
+	event := core.RelayEvent{
+		Format:         core.RelayEventFormatV1,
+		Ordinal:        1,
+		PreviousDigest: core.RelayEventGenesisDigest,
+		Digest:         "",
+		RecordedAtMs:   1,
+		CommandID:      nil,
+		Observation: core.RelayObservationCommandQueued{
+			CommandID:     wake,
+			Command:       core.RelayCommandMailboxWake{Events: []core.MailboxEvent{message}},
+			CreatedAtMs:   1,
+			InsertAtFront: false,
+		},
+	}
+	event.Digest = dtMust(core.RelayEventDigest(&event))
+	mutation := dtMust(transcript.ProjectRelayEvent(&projection, &event)).Mutation
+	dtMust(applyProjectionEventTo(path, "session-1", 1, event.PreviousDigest, event.Digest, &mutation))
+	connection := dtOpen(t, path)
+	dtEqual(t, dtQuery[int64](t, connection, "SELECT count(*) FROM mailbox_outbox WHERE target_session_id='session-1'"), int64(0))
+	deliveries := dtMust(LoadProjectedMailboxDeliveries(connection, "session-1"))
+	if len(deliveries) == 0 {
+		t.Fatal("no delivery")
+	}
+	delivery := deliveries[len(deliveries)-1]
+	dtEqual(t, delivery.EventKey, "worker-origin")
+	dtEqual(t, delivery.SenderSessionID, dtPtr("peer-id"))
+	dtTrue(t, !delivery.FromParent)
+	dtEqual(t, delivery.DeliveryPath, dtPtr(core.ProjectedMailboxPathWake))
+	dtEqual(t, delivery.Status, core.ProjectedMailboxStatusSent)
+}
+
+func TestMailboxDeliveryStateClearDiscardsOnlyPendingAndAllowsNewClaims(t *testing.T) {
+	path := dtDatabase(t, "store.sqlite3")
+	record := session("session-1", "project-1")
+	dtOK(t, SaveSessionTo(path, &record))
+	accepted := func(key string, ordinal uint64) core.MaterializedMailboxDeliveryEvent {
+		return core.MaterializedMailboxDeliveryEventAccepted{EventKey: key, SenderSessionID: nil, FromParent: true, Ordinal: ordinal}
+	}
+	apply := func(ordinal uint64, mutation core.MaterializedSessionMutation) {
+		t.Helper()
+		previous := core.RelayEventGenesisDigest
+		if ordinal != 1 {
+			previous = EventDigest(ordinal - 1)
+		}
+		dtMust(applyProjectionEventTo(path, "session-1", ordinal, previous, EventDigest(ordinal), &mutation))
+	}
+	apply(1, core.MaterializedSessionMutation{MailboxDeliveries: []core.MaterializedMailboxDeliveryEvent{
+		accepted("pending", 1),
+		accepted("claimed", 1),
+		accepted("acknowledged", 1),
+		accepted("redelivered-claim", 1),
+		accepted("redelivered-ack", 1),
+		accepted("redelivered-unclaimed", 1),
+		core.MaterializedMailboxDeliveryEventClaimedByCommand{
+			EventKeys:        []string{"claimed"},
+			CarrierCommandID: "prompt",
+			Path:             core.ProjectedMailboxPathPrompt,
+			Ordinal:          1,
+		},
+		core.MaterializedMailboxDeliveryEventExplicitlyAcknowledged{
+			EventKeys: []string{"acknowledged"},
+			Path:      core.ProjectedMailboxPathToolHook,
+			Ordinal:   1,
+		},
+	}})
+	apply(2, core.MaterializedSessionMutation{ClearMailbox: true})
+	apply(3, core.MaterializedSessionMutation{MailboxDeliveries: []core.MaterializedMailboxDeliveryEvent{
+		accepted("new", 3),
+		accepted("redelivered-claim", 3),
+		accepted("redelivered-unclaimed", 3),
+		core.MaterializedMailboxDeliveryEventClaimedByCommand{
+			EventKeys:        []string{"redelivered-claim"},
+			CarrierCommandID: "new-prompt",
+			Path:             core.ProjectedMailboxPathPrompt,
+			Ordinal:          3,
+		},
+		core.MaterializedMailboxDeliveryEventExplicitlyAcknowledged{
+			EventKeys: []string{"redelivered-ack"},
+			Path:      core.ProjectedMailboxPathToolHook,
+			Ordinal:   3,
+		},
+	}})
+	connection := dtOpen(t, path)
+	// Replaying an old reset must not discard acceptances after that reset.
+	dtOK(t, clearMailboxWith(connection, "session-1", 2))
+	rows := map[string]ProjectedMailboxDelivery{}
+	for _, row := range dtMust(LoadProjectedMailboxDeliveries(connection, "session-1")) {
+		rows[row.EventKey] = row
+	}
+	at := func(key string) ProjectedMailboxDelivery {
+		t.Helper()
+		row, ok := rows[key]
+		if !ok {
+			t.Fatalf("no delivery %q", key)
+		}
+		return row
+	}
+	dtEqual(t, at("pending").Status, core.ProjectedMailboxStatusFailed)
+	dtEqual(t, at("pending").Reason, dtPtr(MailboxClearedReason))
+	dtEqual(t, at("claimed").Status, core.ProjectedMailboxStatusSent)
+	dtEqual(t, at("acknowledged").Status, core.ProjectedMailboxStatusAcknowledged)
+	dtEqual(t, at("new").Status, core.ProjectedMailboxStatusAccepted)
+	dtEqual(t, at("redelivered-unclaimed").Status, core.ProjectedMailboxStatusFailed)
+	dtEqual(t, at("redelivered-claim").Status, core.ProjectedMailboxStatusSent)
+	dtEqual(t, at("redelivered-ack").Status, core.ProjectedMailboxStatusAcknowledged)
+	for _, key := range []string{"claimed", "acknowledged", "new", "redelivered-claim", "redelivered-ack"} {
+		reason := dtQuery[*string](t, connection, "SELECT discarded_reason FROM mailbox_delivery_state WHERE session_id='session-1' AND event_key=?1", key)
+		if reason != nil {
+			t.Fatalf("%s: discarded %q", key, *reason)
+		}
+	}
+}
+
+func TestMailboxDeliveryStateRecoversPreUpgradeOutboxAttribution(t *testing.T) {
+	path := dtDatabase(t, "store.sqlite3")
+	record := session("session-1", "project-1")
+	dtOK(t, SaveSessionTo(path, &record))
+	connection := dtOpen(t, path)
+	for _, entry := range []struct {
+		key    string
+		parent bool
+	}{
+		{"parent-prompt", true},
+		{"parent-hook", true},
+		{"peer-prompt", false},
+		{"peer-hook", false},
+	} {
+		event := core.MailboxEvent{
+			Key:         entry.key,
+			Source:      "fixture",
+			Wake:        true,
+			CreatedAtMs: 1,
+		}
+		if entry.parent {
+			event.Body = core.MailboxEventBodyParentMessage{Text: "parent"}
+		} else {
+			event.Body = core.MailboxEventBodySessionMessage{
+				From: core.Sender{Type: core.SenderSession, ID: "peer", Title: "Peer"},
+				Text: "peer",
+			}
+		}
+		dtExec(t, connection, "INSERT INTO mailbox_outbox(event_key,target_session_id,event_json,wake,created_at,accepted_at,accepted_ordinal) VALUES (?1,'session-1',?2,1,'now','now',7)",
+			entry.key, string(dtMust(databaseMarshalJSON(event))))
+	}
+	connection.Close()
+	dtMust(applyProjectionEventTo(path, "session-1", 1, core.RelayEventGenesisDigest, EventDigest(1), &core.MaterializedSessionMutation{
+		MailboxDeliveries: []core.MaterializedMailboxDeliveryEvent{
+			core.MaterializedMailboxDeliveryEventClaimedByCommand{
+				EventKeys:        []string{"parent-prompt", "peer-prompt"},
+				CarrierCommandID: "prompt",
+				Path:             core.ProjectedMailboxPathPrompt,
+				Ordinal:          1,
+			},
+			core.MaterializedMailboxDeliveryEventExplicitlyAcknowledged{
+				EventKeys: []string{"parent-hook", "peer-hook"},
+				Path:      core.ProjectedMailboxPathToolHook,
+				Ordinal:   1,
+			},
+		},
+	}))
+	connection = dtOpen(t, path)
+	rows := map[string]ProjectedMailboxDelivery{}
+	for _, row := range dtMust(LoadProjectedMailboxDeliveries(connection, "session-1")) {
+		rows[row.EventKey] = row
+	}
+	for _, suffix := range []string{"prompt", "hook"} {
+		parent, ok := rows["parent-"+suffix]
+		if !ok {
+			t.Fatalf("no parent-%s", suffix)
+		}
+		dtTrue(t, parent.FromParent)
+		dtEqual(t, parent.AcceptedOrdinal, dtPtr(uint64(7)))
+		peer, ok := rows["peer-"+suffix]
+		if !ok {
+			t.Fatalf("no peer-%s", suffix)
+		}
+		dtTrue(t, !peer.FromParent)
+		dtEqual(t, peer.SenderSessionID, dtPtr("peer"))
+		dtEqual(t, peer.AcceptedOrdinal, dtPtr(uint64(7)))
+	}
+}
+
+// A correction belongs to the finish it names. A later clean local finish
+// replaces the mail record with its own exact key, and a daemon-recorded
+// finish with no mail record never falls back to an older correction.
+func TestReportMailFollowsTheCurrentFinishNotAnOlderCorrection(t *testing.T) {
+	const childEnv = "MJ_REPORT_MAIL_CURRENT_FINISH_TEST"
+	if _, ok := os.LookupEnv(childEnv); !ok {
+		root := t.TempDir()
+		targets.NewIsolatedTest(targets.TestName(
+			"mj_store::database::tests",
+			"TestReportMailFollowsTheCurrentFinishNotAnOlderCorrection",
+		)).
+			Env(childEnv, "1").
+			IsolatedStore(root).
+			Run()
+		return
+	}
+	writer := InstallIsolatedTestWriter()
+	defer writer.Shutdown()
+	parent := session("parent", "project")
+	parent.State = core.SessionStateRunning
+	dtOK(t, SaveSession(&parent))
+	child := session("child", "project")
+	child.State = core.SessionStateRunning
+	relation := testSubagent("parent", "child")
+	dtOK(t, SaveSubagentSession(&child, &relation))
+	identity := func(ordinal uint64) core.SubagentFinishIdentity {
+		start := uint64(0)
+		if ordinal > 0 {
+			start = ordinal - 1
+		}
+		return core.SubagentFinishIdentity{
+			Kind:             core.SubagentFinishIdentityTurn,
+			StartPosition:    start,
+			CompletedOrdinal: ordinal,
+			State:            "completed",
+		}
+	}
+	report := func(unanswered []string) core.SubagentFinishedReport {
+		body := dtMust(json.Marshal(map[string]any{
+			"child_session_id":      child.ID,
+			"task_name":             "probe",
+			"state":                 "completed",
+			"finished":              true,
+			"output":                "done",
+			"report_dir":            nil,
+			"unanswered_event_keys": unanswered,
+		}))
+		var decoded core.SubagentFinishedReport
+		dtOK(t, json.Unmarshal(body, &decoded))
+		return decoded
+	}
+	// Turn 1 delivered locally but left a parent message unanswered: the
+	// db-owned report is a correction under its own key.
+	reconcile := LocalFinishReconcile{PeerDeliveryPossible: map[string]struct{}{child.ID: {}}}
+	dtOK(t, EnqueueSubagentReportsWithLocallyReported(parent.ID,
+		[]SubagentFinishReport{{Identity: identity(9), Report: report([]string{"parent-mail-1"})}},
+		nil, reconcile))
+	nine := identity(9)
+	turnOneKey := core.SubagentUnansweredCorrectionKey(parent.ID, child.ID, &nine)
+	dtEqual(t, dtMust(LoadReportMail(parent.ID, child.ID)), &ReportMail{Key: turnOneKey})
+
+	// Turn 2 is a clean local finish the parent already accepted at ordinal
+	// 99; the daemon records an already-accepted row and the exact mail.
+	eleven := identity(11)
+	turnTwoKey := core.SubagentReportKey(parent.ID, child.ID, &eleven)
+	reconcile = LocalFinishReconcile{Confirmed: map[string]uint64{child.ID: 99}}
+	clean := report([]string{})
+	clean.MessageDeliveries = []json.RawMessage{json.RawMessage(`{"event_key":"parent-mail-1","status":"unanswered"}`)}
+	dtOK(t, EnqueueSubagentReportsWithLocallyReported(parent.ID,
+		[]SubagentFinishReport{{Identity: eleven, Report: clean}}, nil, reconcile))
+	dtEqual(t, dtMust(LoadReportMail(parent.ID, child.ID)), &ReportMail{Key: turnTwoKey, AcceptedOrdinal: dtPtr(uint64(99))},
+		"the current finish's mail wins over Turn 1's correction")
+	for _, row := range dtMust(PendingMailboxEvents(10)) {
+		dtTrue(t, row.EventKey != turnTwoKey, "an already-accepted local finish adds nothing pending")
+	}
+	connection := dtOpenReader(t, DatabasePath())
+	var acceptedAt *string
+	var acceptedOrdinal *int64
+	var eventJSON string
+	dtOK(t, connection.QueryRow("SELECT accepted_at, accepted_ordinal, event_json FROM mailbox_outbox WHERE event_key=?1", turnTwoKey).
+		Scan(&acceptedAt, &acceptedOrdinal, &eventJSON))
+	dtTrue(t, acceptedAt != nil, "the local finish is recorded as already accepted")
+	dtEqual(t, acceptedOrdinal, dtPtr(int64(99)))
+	var event core.MailboxEvent
+	dtOK(t, json.Unmarshal([]byte(eventJSON), &event))
+	finished, ok := event.Body.(core.MailboxEventBodySubagentFinished)
+	if !ok {
+		t.Fatal("wrong report")
+	}
+	dtTrue(t, len(finished.Report.MessageDeliveries) == 0, "the local finish carried no delivery details")
+
+	// A daemon-recorded finish that never wrote an outbox row must not
+	// resolve to the old correction.
+	nextIdentity := identity(13)
+	dtMust(submitDatabaseWrite("advance reported finish without mail", func(connection *Connection) (unitResult, error) {
+		var stored string
+		if err := connection.QueryRow("SELECT record_json FROM subagent_sessions WHERE child_session_id=?1", child.ID).Scan(&stored); err != nil {
+			return unitResult{}, err
+		}
+		var relation core.SubagentRecord
+		if err := json.Unmarshal([]byte(stored), &relation); err != nil {
+			return unitResult{}, err
+		}
+		relation.ReportedFinish = &nextIdentity
+		encoded, err := databaseMarshalJSON(relation)
+		if err != nil {
+			return unitResult{}, err
+		}
+		_, err = connection.Exec("UPDATE subagent_sessions SET record_json=?2 WHERE child_session_id=?1", child.ID, string(encoded))
+		return unitResult{}, err
+	}))
+	dtEqual(t, dtMust(LoadReportMail(parent.ID, child.ID)), (*ReportMail)(nil))
+}
+
+// A stale reconciliation of Turn 1 must not enqueue a second plain report or
+// move reported_finish back after Turn 2 advanced it, even though Turn 1's
+// unanswered keys were already advised by its correction row and are
+// therefore filtered out here as previously told.
+func TestAStaleReconciliationNeverReinsertsAFinishAlreadyAdvisedByItsCorrection(t *testing.T) {
+	const childEnv = "MJ_REPORT_MAIL_STALE_RECONCILE_TEST"
+	if _, ok := os.LookupEnv(childEnv); !ok {
+		root := t.TempDir()
+		targets.NewIsolatedTest(targets.TestName(
+			"mj_store::database::tests",
+			"TestAStaleReconciliationNeverReinsertsAFinishAlreadyAdvisedByItsCorrection",
+		)).
+			Env(childEnv, "1").
+			IsolatedStore(root).
+			Run()
+		return
+	}
+	writer := InstallIsolatedTestWriter()
+	defer writer.Shutdown()
+	parent := session("parent", "project")
+	parent.State = core.SessionStateRunning
+	dtOK(t, SaveSession(&parent))
+	child := session("child", "project")
+	child.State = core.SessionStateRunning
+	relation := testSubagent("parent", "child")
+	dtOK(t, SaveSubagentSession(&child, &relation))
+	identity := func(ordinal uint64) core.SubagentFinishIdentity {
+		start := uint64(0)
+		if ordinal > 0 {
+			start = ordinal - 1
+		}
+		return core.SubagentFinishIdentity{
+			Kind:             core.SubagentFinishIdentityTurn,
+			StartPosition:    start,
+			CompletedOrdinal: ordinal,
+			State:            "completed",
+		}
+	}
+	report := func(unanswered []string) core.SubagentFinishedReport {
+		body := dtMust(json.Marshal(map[string]any{
+			"child_session_id":      child.ID,
+			"task_name":             "probe",
+			"state":                 "completed",
+			"finished":              true,
+			"output":                "done",
+			"report_dir":            nil,
+			"unanswered_event_keys": unanswered,
+		}))
+		var decoded core.SubagentFinishedReport
+		dtOK(t, json.Unmarshal(body, &decoded))
+		return decoded
+	}
+	// Turn 1 delivered locally but left a parent message unanswered, so its
+	// correction row names that message under the correction key.
+	turnOne := identity(9)
+	turnOneCorrection := core.SubagentUnansweredCorrectionKey(parent.ID, child.ID, &turnOne)
+	dtOK(t, EnqueueSubagentReportsWithLocallyReported(parent.ID,
+		[]SubagentFinishReport{{Identity: turnOne, Report: report([]string{"parent-mail-1"})}},
+		nil, LocalFinishReconcile{PeerDeliveryPossible: map[string]struct{}{child.ID: {}}}))
+	dtTrue(t, slices.ContainsFunc(dtMust(PendingMailboxEvents(10)), func(row MailboxOutboxEntry) bool {
+		return row.EventKey == turnOneCorrection
+	}))
+
+	// Turn 2 advanced the stored marker with an accepted local finish.
+	turnTwo := identity(11)
+	turnTwoKey := core.SubagentReportKey(parent.ID, child.ID, &turnTwo)
+	dtOK(t, EnqueueSubagentReportsWithLocallyReported(parent.ID,
+		[]SubagentFinishReport{{Identity: turnTwo, Report: report([]string{})}},
+		nil, LocalFinishReconcile{Confirmed: map[string]uint64{child.ID: 99}}))
+	dtEqual(t, storedReportedFinish(t, child.ID), &turnTwo)
+
+	// The late Turn 1 reconciliation filters out the key its correction
+	// already advised, which would otherwise make it look like a plain,
+	// unenqueued report.
+	dtOK(t, EnqueueSubagentReportsWithLocallyReported(parent.ID,
+		[]SubagentFinishReport{{Identity: turnOne, Report: report([]string{"parent-mail-1"})}},
+		nil, LocalFinishReconcile{PeerDeliveryPossible: map[string]struct{}{child.ID: {}}}))
+
+	turnOnePlain := core.SubagentReportKey(parent.ID, child.ID, &turnOne)
+	dtTrue(t, !dtMust(MailboxEventExists(turnOnePlain)), "a stale reconciliation must not insert a plain Turn 1 report")
+	dtTrue(t, dtMust(MailboxEventExists(turnOneCorrection)), "Turn 1's correction row remains the only report for that finish")
+	dtEqual(t, storedReportedFinish(t, child.ID), &turnTwo, "the stale reconciliation must not move the marker back")
+	dtEqual(t, dtMust(LoadReportMail(parent.ID, child.ID)), &ReportMail{Key: turnTwoKey, AcceptedOrdinal: dtPtr(uint64(99))},
+		"the current finish's mail stays the accepted Turn 2 row")
+}
+
+func storedReportedFinish(t *testing.T, child string) *core.SubagentFinishIdentity {
+	t.Helper()
+	var stored string
+	dtOK(t, dtOpenReader(t, DatabasePath()).QueryRow("SELECT record_json FROM subagent_sessions WHERE child_session_id=?1", child).Scan(&stored))
+	var record core.SubagentRecord
+	dtOK(t, json.Unmarshal([]byte(stored), &record))
+	return record.ReportedFinish
+}
+
+// syncSubagentHandbacksTo is SyncSubagentHandbacks against the store at
+// path (Rust: cfg(test)).
+func syncSubagentHandbacksTo(path string, childSessionID string, handbacks []core.SubagentHandback) (int, error) {
+	missing, err := func() ([]core.SubagentHandback, error) {
+		reader, err := openReader(path)
+		if err != nil {
+			return nil, err
+		}
+		defer reader.Close()
+		return missingSubagentHandbacks(reader, childSessionID, handbacks)
+	}()
+	if err != nil {
+		return 0, err
+	}
+	if len(missing) == 0 {
+		return 0, nil
+	}
+	return writeMissingSubagentHandbacks(path, childSessionID, missing)
+}
+
+// Steady-state handback sweeps read first: a batch whose turns are already
+// stored opens no write transaction, and a mixed batch inserts only the
+// missing turns once, in one transaction.
+func TestSyncSubagentHandbacksWritesOnlyMissingTurnsAndReadsFirst(t *testing.T) {
+	path := dtDatabase(t, "sync-handbacks.sqlite3")
+	_, child := subagentPair(t, path)
+	handback := func(commandID, message string, recordedAtMs int64) core.SubagentHandback {
+		return core.SubagentHandback{CommandID: commandID, Message: message, RecordedAtMs: recordedAtMs}
+	}
+	first := handback("turn-a", "a", 1)
+	second := handback("turn-b", "b", 2)
+	// A restart continuation carries turn-a; it is not a new turn.
+	duplicate := handback("auto-continue-restart-1-turn-a", "duplicate", 3)
+	batch := []core.SubagentHandback{first, second, duplicate}
+	dtEqual(t, dtMust(syncSubagentHandbacksTo(path, child.ID, batch)), 2, "one row per carried turn")
+	rows := func() [][2]string {
+		connection := dtOpenReader(t, path)
+		return dtMust(valuesQueryMap(connection, "SELECT root_command_id, message FROM subagent_turn_handbacks WHERE session_id=?1 ORDER BY root_command_id",
+			[]any{child.ID}, func(rows *sql.Rows) ([2]string, error) {
+				var row [2]string
+				err := rows.Scan(&row[0], &row[1])
+				return row, err
+			}))
+	}()
+	dtEqual(t, rows, [][2]string{{"turn-a", "a"}, {"turn-b", "b"}})
+
+	dataVersion := func(path string) int64 {
+		var version int64
+		dtOK(t, dtOpenReader(t, path).QueryRow("PRAGMA data_version").Scan(&version))
+		return version
+	}
+	before := dataVersion(path)
+	dtEqual(t, dtMust(syncSubagentHandbacksTo(path, child.ID, batch)), 0, "an identical repeat records nothing")
+	dtEqual(t, dataVersion(path), before, "the steady-state repeat opens no write transaction")
+
+	// Only the new turn is written; an already-known turn in the same batch
+	// is skipped.
+	third := handback("turn-c", "c", 4)
+	dtEqual(t, dtMust(syncSubagentHandbacksTo(path, child.ID, []core.SubagentHandback{first, third})), 1)
+	dtEqual(t, dtMust(syncSubagentHandbacksTo(path, child.ID, []core.SubagentHandback{second})), 0)
 }

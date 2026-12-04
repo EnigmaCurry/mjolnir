@@ -5,9 +5,8 @@
 //! tool a user runs. Mjolnir links it as a library and registers
 //! [`MjolnirAdapter`] beside SessionWiki's built-in adapters, so a Mjolnir
 //! session is searchable next to a Claude Code or Codex one. The adapter is a
-//! "shared store" adapter: checkpoints are not one-file-per-session in a shape
-//! SessionWiki can parse, so the indexer enumerates sessions by key and asks
-//! this adapter to parse the ones whose checkpoint changed.
+//! "shared store" adapter: the indexer enumerates recorded sessions and asks
+//! this adapter to parse transcripts whose stored activity has changed.
 
 mod harness_tools;
 pub mod history;
@@ -60,7 +59,7 @@ const CONVERSATION_ROLES: &[Role] = &[Role::User, Role::Assistant];
 
 /// The low token slot identifies the `Session` projection format. Raising it
 /// makes rows indexed by older parse rules stale exactly once.
-const SESSION_PARSE_FORMAT_VERSION: i64 = 1;
+const SESSION_PARSE_FORMAT_VERSION: i64 = 3;
 const CHANGE_TOKEN_SLOT_BITS: u32 = 10;
 
 fn session_change_token(token: i64) -> i64 {
@@ -82,8 +81,7 @@ struct ArchiveFile {
 }
 
 /// What indexing needs from controller state: which sessions exist, which of
-/// them are sub-agent children, and which are still running with their
-/// conversation in the daemon's own database rather than in a checkpoint.
+/// them are sub-agent children, and which have a stored conversation.
 #[derive(Default)]
 struct Sessions {
     records: mj_core::snapshot_map::SnapshotMap<String, SessionRecord>,
@@ -94,15 +92,23 @@ struct Sessions {
     project_directories: BTreeMap<String, std::result::Result<Option<PathBuf>, String>>,
     /// Session id to change token, for sessions indexed from the projection.
     live: BTreeMap<String, i64>,
+    activity_error: bool,
 }
 
 impl Sessions {
     fn of(state: &State, config: Option<&Config>) -> Self {
+        let activity = live_tokens(state);
+        let activity_error = activity.is_err();
+        let live = activity.unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read session activity for SessionWiki");
+            BTreeMap::new()
+        });
         Self {
             records: state.sessions.clone(),
             ownership: top_level::Snapshot::from_state(state),
             project_directories: project_directories_of(state, config),
-            live: live_tokens(state),
+            live,
+            activity_error,
         }
     }
 }
@@ -178,29 +184,18 @@ pub fn indexed_project_directory(
     }
 }
 
-/// The change token of every session whose transcript is still only in the
-/// daemon's database: its activity watermark in whole seconds.
-///
-/// A stopped session keeps being indexed from its checkpoint, which never
-/// changes again. Everything else is indexed from the projection, so a running
-/// session is findable before it has ever been closed.
-fn live_tokens(state: &State) -> BTreeMap<String, i64> {
-    let activity = match crate::database::load_transcribed_session_activity() {
-        Ok(activity) => activity,
-        Err(error) => {
-            tracing::warn!(%error, "could not read session activity for SessionWiki");
-            return BTreeMap::new();
-        }
-    };
-    state
+/// Change tokens for sessions with stored transcripts, including stopped sessions.
+/// The activity query reads only session headers and indexed existence checks.
+fn live_tokens(state: &State) -> Result<BTreeMap<String, i64>> {
+    let activity = crate::database::load_transcribed_session_activity()?;
+    Ok(state
         .sessions
-        .iter()
-        .filter(|(_, record)| record.state != mj_core::state::SessionState::Stopped)
-        .filter_map(|(session_id, _)| {
+        .keys()
+        .filter_map(|session_id| {
             let watermark = activity.get(session_id)?;
             Some((session_id.clone(), watermark.unwrap_or_default() / 1000))
         })
-        .collect()
+        .collect())
 }
 
 /// Mjolnir's sessions, as SessionWiki sees them.
@@ -209,6 +204,8 @@ pub struct MjolnirAdapter {
     sessions: std::sync::Mutex<Sessions>,
     /// Re-read controller state when the indexer reaches this adapter.
     reload: bool,
+    #[cfg(test)]
+    database_path: Option<PathBuf>,
 }
 
 impl MjolnirAdapter {
@@ -219,6 +216,8 @@ impl MjolnirAdapter {
             sessions_dir: mj_core::config::DataLayout::current().sessions_dir(),
             sessions: std::sync::Mutex::new(Sessions::of(state, None)),
             reload: false,
+            #[cfg(test)]
+            database_path: None,
         }
     }
 
@@ -229,6 +228,8 @@ impl MjolnirAdapter {
             sessions_dir: mj_core::config::DataLayout::current().sessions_dir(),
             sessions: std::sync::Mutex::new(Sessions::of(state, Some(config))),
             reload: false,
+            #[cfg(test)]
+            database_path: None,
         }
     }
 
@@ -334,7 +335,26 @@ impl MjolnirAdapter {
                     index.terminals.standalone(record);
                     continue;
                 }
-                _ => continue,
+                // The transcript body is the reader's own text for these
+                // events; reuse the flatteners every other surface uses.
+                CanonicalTranscriptBody::Plan { .. }
+                | CanonicalTranscriptBody::PlanProposal { .. }
+                | CanonicalTranscriptBody::Thought { .. }
+                | CanonicalTranscriptBody::System { .. } => {
+                    let materialized =
+                        mj_transcript::projection::materialized_transcript_item_from_canonical(
+                            item,
+                        );
+                    (
+                        if matches!(&item.body, CanonicalTranscriptBody::System { .. }) {
+                            // Failure and recovery notices are not dialogue.
+                            Role::Tool
+                        } else {
+                            Role::Assistant
+                        },
+                        mj_transcript::transcript::transcript_item_text(&materialized),
+                    )
+                }
             };
             index.plain(item.position, item.created_at_ms, text);
         }
@@ -346,11 +366,17 @@ impl MjolnirAdapter {
         )
     }
 
-    /// The conversation of a session that has not stopped, read from the
-    /// daemon's own projection. It is the same conversation the checkpoint
+    /// The conversation of a session, read from the daemon's own projection. It is the same conversation the checkpoint
     /// would hold, minus whatever has not happened yet.
     fn projected_transcript(&self, session_id: &str) -> Result<IndexedTranscript> {
-        let projection = crate::database::load_materialized_session(session_id)
+        #[cfg(test)]
+        let projection = match &self.database_path {
+            Some(path) => crate::database::load_materialized_session_from(path, session_id),
+            None => crate::database::load_materialized_session(session_id),
+        };
+        #[cfg(not(test))]
+        let projection = crate::database::load_materialized_session(session_id);
+        let projection = projection
             .with_context(|| format!("read the stored transcript of session {session_id}"))?
             .with_context(|| format!("no stored transcript for session {session_id}"))?;
         Ok(projected_transcript(&projection))
@@ -505,7 +531,17 @@ fn projected_transcript(projection: &mj_core::state::MaterializedSession) -> Ind
                 index.terminals.standalone(record);
                 continue;
             }
-            _ => continue,
+            TranscriptBody::Plan { .. }
+            | TranscriptBody::PlanProposal { .. }
+            | TranscriptBody::Thought { .. } => (
+                Role::Assistant,
+                mj_transcript::transcript::transcript_item_text(item),
+            ),
+            TranscriptBody::System { .. } => (
+                // Failure and recovery notices are not dialogue.
+                Role::Tool,
+                mj_transcript::transcript::transcript_item_text(item),
+            ),
         };
         index.plain(item.position, item.created_at_ms, text);
     }
@@ -733,22 +769,31 @@ impl Adapter for MjolnirAdapter {
             .sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sessions.activity_error {
+            return Some(Store {
+                keys: Vec::new(),
+                files: Vec::new(),
+                had_error: true,
+            });
+        }
         for (session_id, archive) in newest {
-            if sessions.ownership.owns_session(&session_id) {
+            if !sessions.records.contains_key(&session_id)
+                || sessions.ownership.owns_session(&session_id)
+            {
                 continue;
             }
             tokens.insert(session_id, archive.token);
             files.push(archive.path);
         }
-        // A session that is still running is indexed from the projection, and
-        // its own token replaces any checkpoint token it has: the conversation
-        // has moved on since that checkpoint was written. Listing it also
-        // keeps reconciliation from archiving a running session.
+        // A stored projection is authoritative for both running and stopped
+        // sessions; archives remain a source for older records without one.
         tokens.extend(
             sessions
                 .live
                 .iter()
-                .filter(|(id, _)| !sessions.ownership.owns_session(id))
+                .filter(|(id, _)| {
+                    sessions.records.contains_key(*id) && !sessions.ownership.owns_session(id)
+                })
                 .map(|(id, token)| (id.clone(), *token)),
         );
         // A rename changes the record and not the conversation, so the
@@ -772,7 +817,7 @@ impl Adapter for MjolnirAdapter {
         Some(Store {
             keys,
             files,
-            had_error,
+            had_error: had_error || sessions.activity_error,
         })
     }
 
@@ -790,6 +835,10 @@ impl Adapter for MjolnirAdapter {
             .sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        anyhow::ensure!(
+            sessions.records.contains_key(session_id),
+            "session record is missing"
+        );
         anyhow::ensure!(
             !sessions.ownership.owns_session(session_id),
             "sub-agent sessions are not indexed"
@@ -1409,7 +1458,7 @@ fn native_adapters(config: &mj_core::config::Config) -> Vec<Box<dyn Adapter>> {
             HarnessKind::Dsh => {
                 adapters.push(Box::new(sessionwiki::adapters::Dsh::in_home(home)));
             }
-            HarnessKind::OpenCode => {}
+            HarnessKind::OpenCode | HarnessKind::Mcode => {}
             HarnessKind::Antigravity => {
                 adapters.push(Box::new(sessionwiki::adapters::Antigravity::cli_in_home(
                     home,
@@ -3229,6 +3278,7 @@ fn snapshot_of(
     let event_frontier = transcript.len() as u64;
     let last_activity_at_ms = transcript.last().map(|item| item.last_changed_at_ms);
     Ok(CanonicalSessionSnapshot {
+        uncertain_steering: None,
         command_ledger: None,
         assessment_state: None,
         notification_stack: None,
@@ -3611,16 +3661,17 @@ mod tests {
                     primary_repository: "project".into(),
                 },
                 canonical_session: CanonicalSessionSnapshot {
+                    uncertain_steering: None,
                     command_ledger: None,
                     assessment_state: None,
                     notification_stack: None,
                     native_use_evidence: None,
                     pending_prompt_context: None,
-                    event_frontier: 4,
+                    event_frontier: 7,
                     event_frontier_digest: "a".repeat(64),
                     session: CanonicalSessionState {
                         execution: CanonicalExecutionState::Idle,
-                        last_activity_at_ms: Some(1_700_000_000_004),
+                        last_activity_at_ms: Some(1_700_000_000_007),
                         session_title: Some("snapshot title".into()),
                         configuration: Default::default(),
                     },
@@ -3667,6 +3718,29 @@ mod tests {
                                 streaming: false,
                             },
                         ),
+                        item(
+                            5,
+                            CanonicalTranscriptBody::Plan {
+                                plan: serde_json::json!({"entries": [{
+                                    "content": "zephyr plan step",
+                                    "priority": "high",
+                                    "status": "in_progress"
+                                }]}),
+                            },
+                        ),
+                        item(
+                            6,
+                            CanonicalTranscriptBody::PlanProposal {
+                                proposal_id: "proposal-1".into(),
+                                plan: "Approve zephyr plan".into(),
+                            },
+                        ),
+                        item(
+                            7,
+                            CanonicalTranscriptBody::System {
+                                text: "zephyr history unavailable".into(),
+                            },
+                        ),
                     ],
                     queued_prompts: Vec::new(),
                     mailbox: None,
@@ -3692,10 +3766,21 @@ mod tests {
             id: session_id.into(),
             ..record_template()
         };
+        let mut records: mj_core::snapshot_map::SnapshotMap<String, SessionRecord> =
+            [(session_id.to_owned(), record)].into_iter().collect();
+        for id in live.keys() {
+            records.insert(
+                id.clone(),
+                SessionRecord {
+                    id: id.clone(),
+                    ..record_template()
+                },
+            );
+        }
         MjolnirAdapter {
             sessions_dir: directory.to_path_buf(),
             sessions: std::sync::Mutex::new(Sessions {
-                records: [(session_id.to_owned(), record)].into_iter().collect(),
+                records,
                 ownership: top_level::Snapshot::default(),
                 project_directories: [(
                     session_id.to_owned(),
@@ -3704,8 +3789,11 @@ mod tests {
                 .into_iter()
                 .collect(),
                 live,
+                activity_error: false,
             }),
             reload: false,
+            #[cfg(test)]
+            database_path: None,
         }
     }
 
@@ -3715,11 +3803,14 @@ mod tests {
             ownership: top_level::Snapshot::from_state(state),
             project_directories: project_directories_of(state, Some(config)),
             live: BTreeMap::new(),
+            activity_error: false,
         };
         MjolnirAdapter {
             sessions_dir: directory.to_path_buf(),
             sessions: std::sync::Mutex::new(sessions),
             reload: false,
+            #[cfg(test)]
+            database_path: None,
         }
     }
 
@@ -3793,6 +3884,7 @@ mod tests {
 
     fn record_template() -> SessionRecord {
         SessionRecord {
+            published_mirror_at_ms: None,
             oracle_choice: None,
             oracle: true,
             notifications_ignored: false,
@@ -3937,14 +4029,112 @@ mod tests {
         assert!(!session.subagent);
         assert_eq!(
             session.messages.iter().map(|m| m.role).collect::<Vec<_>>(),
-            vec![Role::User, Role::Tool, Role::Assistant]
+            vec![
+                Role::User,
+                Role::Assistant,
+                Role::Tool,
+                Role::Assistant,
+                Role::Assistant,
+                Role::Assistant,
+                Role::Tool
+            ]
         );
         assert_eq!(session.messages[0].text, "index this session");
+        assert_eq!(session.messages[1].text, "pondering");
         assert_eq!(
-            session.messages[1].text,
+            session.messages[2].text,
             "→ edit(Edit config.toml) ⇒ ok · 0 lines"
         );
-        assert_eq!(session.messages[2].text, "done");
+        assert_eq!(session.messages[3].text, "done");
+        assert_eq!(session.messages[4].text, "[running] zephyr plan step");
+        assert_eq!(session.messages[5].text, "Approve zephyr plan");
+        assert_eq!(session.messages[6].text, "zephyr history unavailable");
+    }
+
+    #[test]
+    fn stopped_mirror_and_legacy_transcripts_are_discovered_and_rendered() {
+        let _held = tags::testing::lock();
+        let directory = tempfile::tempdir().unwrap();
+        let mirror = "cdef0123456789abcdef0123456789ab";
+        let legacy = "abcdef0123456789abcdef0123456789";
+        let mirror_record = SessionRecord {
+            id: mirror.into(),
+            published_mirror_at_ms: Some(1_700_000_000_000),
+            ..record_template()
+        };
+        let legacy_record = SessionRecord {
+            id: legacy.into(),
+            ..record_template()
+        };
+        let database = directory.path().join("wiki-test.sqlite3");
+        crate::database::save_session_to(&database, &mirror_record).unwrap();
+        let mut projection = mj_core::state::MaterializedSession::empty(mirror);
+        projection.last_activity_at_ms = Some(1_900_000_000_000);
+        projection.applied_event_ordinal = 1;
+        projection.applied_event_digest = "a".repeat(64);
+        projection
+            .transcript
+            .push(Arc::new(mj_core::state::TranscriptItem {
+                stable_id: "mirror-prompt".into(),
+                position: 1,
+                latest_content_event_ordinal: None,
+                created_at_ms: 1000,
+                last_changed_at_ms: 1000,
+                body: TranscriptBody::User {
+                    content: vec![json!({"type":"text","text":"mirror conversation"})],
+                },
+            }));
+        crate::database::save_materialized_session_to(&database, &projection).unwrap();
+        write_archive(directory.path(), legacy, 1);
+        let state = State {
+            sessions: [
+                (mirror.to_owned(), mirror_record),
+                (legacy.to_owned(), legacy_record),
+            ]
+            .into_iter()
+            .collect(),
+            environment_owners: [
+                (mirror.to_owned(), mirror.to_owned()),
+                (legacy.to_owned(), legacy.to_owned()),
+            ]
+            .into_iter()
+            .collect(),
+            ..State::default()
+        };
+        let activity = crate::database::load_transcribed_session_activity_from(&database).unwrap();
+        let sessions = Sessions {
+            records: state.sessions.clone(),
+            ownership: top_level::Snapshot::from_state(&state),
+            project_directories: project_directories_of(&state, None),
+            live: activity
+                .into_iter()
+                .map(|(id, time)| (id, time.unwrap_or_default() / 1000))
+                .collect(),
+            activity_error: false,
+        };
+        let source = MjolnirAdapter {
+            sessions_dir: directory.path().into(),
+            sessions: std::sync::Mutex::new(sessions),
+            reload: false,
+            database_path: Some(database),
+        };
+        let store = source.store().unwrap();
+        assert!(
+            store
+                .keys
+                .iter()
+                .any(|(key, _)| key == &source.key_for(mirror))
+        );
+        assert!(
+            store
+                .keys
+                .iter()
+                .any(|(key, _)| key == &source.key_for(legacy))
+        );
+        let mirror_session = source.parse_key(&source.key_for(mirror)).unwrap();
+        assert_eq!(mirror_session.messages[0].text, "mirror conversation");
+        let legacy_session = source.parse_key(&source.key_for(legacy)).unwrap();
+        assert_eq!(legacy_session.messages[0].text, "index this session");
     }
 
     #[test]
@@ -4084,6 +4274,80 @@ mod tests {
                 assert_eq!(after.messages[0].text, before.messages[0].text);
             }
         }
+    }
+
+    #[test]
+    fn projected_transcript_indexes_plan_thoughts_and_system_notices() {
+        use mj_core::state::{MaterializedSession, TranscriptItem};
+
+        let mut projection = MaterializedSession::empty("transcript-events");
+        for (position, body) in [
+            (
+                1,
+                TranscriptBody::User {
+                    content: vec![json!({"type":"text","text":"plan the work"})],
+                },
+            ),
+            (
+                2,
+                TranscriptBody::Thought {
+                    chunks: vec![json!({
+                        "content": {"type": "text", "text": "consider zephyr"}
+                    })],
+                    streaming: false,
+                },
+            ),
+            (
+                3,
+                TranscriptBody::Plan {
+                    plan: json!({"entries": [{
+                        "content": "zephyr plan step",
+                        "priority": "high",
+                        "status": "in_progress"
+                    }]}),
+                },
+            ),
+            (
+                4,
+                TranscriptBody::PlanProposal {
+                    proposal_id: "proposal-1".into(),
+                    plan: "Approve zephyr plan".into(),
+                },
+            ),
+            (
+                5,
+                TranscriptBody::System {
+                    text: "zephyr history unavailable".into(),
+                },
+            ),
+        ] {
+            projection.transcript.push(Arc::new(TranscriptItem {
+                stable_id: format!("item-{position}"),
+                position,
+                latest_content_event_ordinal: None,
+                created_at_ms: i64::try_from(position).unwrap() * 1000,
+                last_changed_at_ms: i64::try_from(position).unwrap() * 1000,
+                body,
+            }));
+        }
+
+        let transcript = projected_transcript(&projection);
+
+        let messages: Vec<_> = transcript
+            .messages
+            .iter()
+            .map(|message| (message.role, message.text.as_str()))
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                (Role::User, "plan the work"),
+                (Role::Assistant, "consider zephyr"),
+                (Role::Assistant, "[running] zephyr plan step"),
+                (Role::Assistant, "Approve zephyr plan"),
+                (Role::Tool, "zephyr history unavailable"),
+            ]
+        );
     }
 
     #[test]
@@ -4317,6 +4581,36 @@ mod tests {
     }
 
     #[test]
+    fn history_search_finds_plan_thought_and_system_events() {
+        let _held = tags::testing::lock();
+        let (_index_dir, mut connection) = tags::testing::isolated_index();
+        let directory = tempfile::tempdir().unwrap();
+        let session_id = "0123456789abcdef0123456789abcdef";
+        write_archive(directory.path(), session_id, 1);
+        sync_adapter(
+            &mut connection,
+            &Arc::new(adapter(directory.path(), session_id)),
+        );
+
+        let finds = |query: &str, include_tool_matches: bool| {
+            query_rows_for_test(query, 10, include_tool_matches)
+                .expect("query the index")
+                .iter()
+                .any(|row| row.id == session_id)
+        };
+        // Plans, plan proposals, and thoughts are assistant content.
+        for query in ["pondering", "zephyr plan step", "Approve zephyr"] {
+            assert!(
+                finds(query, false),
+                "conversational search misses {query:?}"
+            );
+        }
+        // System notices are not dialogue, and the default search still finds them.
+        assert!(!finds("history unavailable", false));
+        assert!(finds("history unavailable", true));
+    }
+
+    #[test]
     fn a_raw_local_session_keeps_its_directory_when_indexed() {
         let _held = tags::testing::lock();
         let (_index_dir, mut connection) = tags::testing::isolated_index();
@@ -4353,11 +4647,18 @@ mod tests {
         write_archive(directory.path(), session_id, 1);
         let mut record = bundle_record(session_id);
         record.updated_at = "2099-01-01T00:00:00Z".into();
+        // The token a build with parse format 2 wrote for the same timestamp.
+        // Pinning it here makes a revert of SESSION_PARSE_FORMAT_VERSION stop
+        // the reparse this test expects.
+        const PREVIOUS_PARSE_FORMAT_VERSION: i64 = 2;
         let previous_token = parse_time(&record.updated_at)
             .unwrap()
             .timestamp()
-            .saturating_mul(1024)
-            .saturating_add(i64::from(mj_transcript::summary::SUMMARY_VERSION));
+            .saturating_mul(1_i64 << (CHANGE_TOKEN_SLOT_BITS * 2))
+            .saturating_add(
+                i64::from(mj_transcript::summary::SUMMARY_VERSION) << CHANGE_TOKEN_SLOT_BITS,
+            )
+            .saturating_add(PREVIOUS_PARSE_FORMAT_VERSION);
         let state = state_with_record(session_id, record);
         let source = Arc::new(adapter_for_state(
             directory.path(),
@@ -4839,6 +5140,7 @@ mod tests {
                     primary_repository: "workspace".into(),
                 },
                 canonical_session: CanonicalSessionSnapshot {
+                    uncertain_steering: None,
                     command_ledger: None,
                     assessment_state: None,
                     notification_stack: None,

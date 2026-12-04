@@ -5,9 +5,15 @@
 package core
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"math"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/BrokkAi/acp-go/jsonvalue"
 )
 
 const HourMs int64 = 3_600_000
@@ -48,8 +54,152 @@ type SessionUsageQuery struct {
 	Profile *string `json:"profile"`
 	// HourStartMs is the start of one clock hour (see HourStartMs) whose
 	// turns the rows cover. Nil covers every hour the graph shows.
-	HourStartMs      *int64 `json:"hour_start_ms"`
-	IncludeSuspended bool   `json:"include_suspended" serde:"default"`
+	HourStartMs *int64 `json:"hour_start_ms"`
+	// HourStartsMs is the selected clock hours; when present, it overrides
+	// HourStartMs. An empty set selects no hours.
+	HourStartsMs     *UsageHours `json:"hour_starts_ms,omitempty"`
+	IncludeSuspended bool        `json:"include_suspended" serde:"default"`
+}
+
+// UsageHours is a set of hour starts (Rust's BTreeSet<i64>): ascending,
+// without repeats. It is written as the decimal hours joined by commas,
+// and an empty string reads as the empty set.
+type UsageHours []int64
+
+// NewUsageHours is the set of the given hours.
+func NewUsageHours(hours ...int64) UsageHours {
+	// A set always exists, even when empty: never nil.
+	set := append(UsageHours{}, hours...)
+	slices.Sort(set)
+	return slices.Compact(set)
+}
+
+// String is the hours joined by commas, as the query writes them.
+func (h UsageHours) String() string {
+	parts := make([]string, len(h))
+	for index, hour := range h {
+		parts[index] = strconv.FormatInt(hour, 10)
+	}
+	return strings.Join(parts, ",")
+}
+
+// ParseUsageHours reads the comma-joined form.
+func ParseUsageHours(value string) (UsageHours, error) {
+	if value == "" {
+		return UsageHours{}, nil
+	}
+	var hours []int64
+	for part := range strings.SplitSeq(value, ",") {
+		hour, err := strconv.ParseInt(part, 10, 64)
+		if err != nil {
+			return nil, err
+		}
+		hours = append(hours, hour)
+	}
+	return NewUsageHours(hours...), nil
+}
+
+func (h UsageHours) MarshalJSON() ([]byte, error) {
+	return json.Marshal(h.String())
+}
+
+func (h *UsageHours) UnmarshalJSON(data []byte) error {
+	var value string
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	hours, err := ParseUsageHours(value)
+	if err != nil {
+		return err
+	}
+	*h = hours
+	return nil
+}
+
+// SelectedIntervals is the inclusive selected intervals, clipped to now.
+// Adjacent clock hours are merged so their shared boundary is not treated as
+// missing coverage.
+func (q *SessionUsageQuery) SelectedIntervals(nowMs int64) [][2]int64 {
+	var starts []int64
+	switch {
+	case q.HourStartsMs != nil:
+		for _, hour := range *q.HourStartsMs {
+			starts = append(starts, HourStartMs(hour))
+		}
+		starts = []int64(NewUsageHours(starts...))
+	case q.HourStartMs != nil:
+		starts = []int64{HourStartMs(*q.HourStartMs)}
+	default:
+		return [][2]int64{{GraphStartMs(nowMs), nowMs}}
+	}
+	var intervals [][2]int64
+	for _, start := range starts {
+		if start > nowMs {
+			break
+		}
+		end := min(nowMs, SaturatingAddInt64(start, HourMs-1))
+		if last := len(intervals) - 1; last >= 0 && start <= SaturatingAddInt64(intervals[last][1], 1) {
+			intervals[last][1] = max(intervals[last][1], end)
+		} else {
+			intervals = append(intervals, [2]int64{start, end})
+		}
+	}
+	return intervals
+}
+
+// SaturatingSubInt64 is Rust's i64::saturating_sub.
+func SaturatingSubInt64(a, b int64) int64 {
+	difference := a - b
+	if (b > 0 && difference > a) || (b < 0 && difference < a) {
+		if b > 0 {
+			return math.MinInt64
+		}
+		return math.MaxInt64
+	}
+	return difference
+}
+
+// SaturatingAddInt64 is Rust's i64::saturating_add.
+func SaturatingAddInt64(a, b int64) int64 {
+	sum := a + b
+	if (b > 0 && sum < a) || (b < 0 && sum > a) {
+		if b > 0 {
+			return math.MaxInt64
+		}
+		return math.MinInt64
+	}
+	return sum
+}
+
+// SaturatingMulInt64 is Rust's i64::saturating_mul.
+func SaturatingMulInt64(a, b int64) int64 {
+	if a == 0 || b == 0 {
+		return 0
+	}
+	product := a * b
+	if product/b != a || (a == -1 && b == math.MinInt64) || (b == -1 && a == math.MinInt64) {
+		if (a < 0) != (b < 0) {
+			return math.MinInt64
+		}
+		return math.MaxInt64
+	}
+	return product
+}
+
+// SaturatingAddUint64 is Rust's u64::saturating_add.
+func SaturatingAddUint64(a, b uint64) uint64 {
+	if a > math.MaxUint64-b {
+		return math.MaxUint64
+	}
+	return a + b
+}
+
+// SaturatingMulUint64 is Rust's u64::saturating_mul.
+func SaturatingMulUint64(a, b uint64) uint64 {
+	if a != 0 && b > math.MaxUint64/a {
+		return math.MaxUint64
+	}
+	return a * b
 }
 
 func (q *SessionUsageQuery) UnmarshalJSON(data []byte) error {
@@ -156,9 +306,14 @@ func DescendingCost(a, b CostUsdTicks) int {
 }
 
 type ModelUsageEstimate struct {
-	Model        *string                      `json:"model"`
-	Totals       map[string]UsageCounterTotal `json:"totals"`
-	CostUsdTicks CostUsdTicks                 `json:"cost_usd_ticks"`
+	Model  *string                      `json:"model"`
+	Totals map[string]UsageCounterTotal `json:"totals"`
+	// UnreportedTurns counts completed turns on this model whose usage was
+	// missing, unspecified, or last-request-only. Their cost is unknown, so
+	// CostUsdTicks is a lower bound: the known sum of full-turn reports,
+	// never poisoned to unknown by them.
+	UnreportedTurns uint64       `json:"unreported_turns" serde:"default"`
+	CostUsdTicks    CostUsdTicks `json:"cost_usd_ticks"`
 }
 
 func (e *ModelUsageEstimate) UnmarshalJSON(data []byte) error {
@@ -223,6 +378,11 @@ func (r UsageAgentRole) Label() string {
 	return "Unclassified subagents"
 }
 
+// Compare is UsageAgentRole's Ord: declaration order.
+func (r UsageAgentRole) Compare(other UsageAgentRole) int {
+	return cmp.Compare(r.usageAgentRoleOrder(), other.usageAgentRoleOrder())
+}
+
 // usageAgentRoleOrder is the Rust declaration order, which Ord follows.
 func (r UsageAgentRole) usageAgentRoleOrder() int {
 	switch r {
@@ -285,6 +445,7 @@ type ProfileQuotaUsage struct {
 	// estimate from the probes the history holds. Nil when no part of the
 	// span could be measured.
 	ConsumedBasisPoints *uint64 `json:"consumed_basis_points"`
+	CoveredSeconds      *uint64 `json:"covered_seconds,omitempty"`
 	// Partial: the probes did not cover the whole span (no reading before
 	// the start or after the end, a reset whose earlier use was lost, or an
 	// interval that could not be read), so the figure covers only part of
@@ -300,9 +461,99 @@ func (u *ProfileQuotaUsage) UnmarshalJSON(data []byte) error {
 	return transcriptStrictDecode(data, (*plain)(u), false)
 }
 
+// ProfileQuotaProjection is one quota window's burn-rate projection,
+// computed when quota refreshes.
+type ProfileQuotaProjection struct {
+	ProfileID                       string   `json:"profile_id"`
+	WindowLabel                     string   `json:"window_label"`
+	IsShortWindow                   bool     `json:"is_short_window" serde:"default"`
+	IsWeeklyWindow                  *bool    `json:"is_weekly_window,omitempty"`
+	RemainingPercent                uint8    `json:"remaining_percent"`
+	ResetsAtEpochSeconds            *int64   `json:"resets_at_epoch_seconds"`
+	ObservedPctPerHour              *float64 `json:"observed_pct_per_hour"`
+	SustainablePctPerHour           *float64 `json:"sustainable_pct_per_hour"`
+	PaceRatio                       *float64 `json:"pace_ratio"`
+	ProjectedExhaustionEpochSeconds *int64   `json:"projected_exhaustion_epoch_seconds"`
+	// ReservedPercent is the weekly percentage points reserved for
+	// subscription-only roles on this profile's physical pool at the last
+	// telemetry refresh. Nil for short windows, unreserved pools, and older
+	// daemons (additive wire field).
+	ReservedPercent *uint8 `json:"reserved_percent,omitempty"`
+}
+
+// MarshalJSON writes the f64 members as serde_json does, always with a
+// decimal point or an exponent.
+func (p ProfileQuotaProjection) MarshalJSON() ([]byte, error) {
+	optionalFloat := func(value *float64) any {
+		if value == nil {
+			return nil
+		}
+		return *value
+	}
+	optionalInt := func(value *int64) any {
+		if value == nil {
+			return nil
+		}
+		return *value
+	}
+	object := jsonvalue.Object{
+		{Key: "profile_id", Value: p.ProfileID},
+		{Key: "window_label", Value: p.WindowLabel},
+	}
+	// skip_serializing_if = "std::ops::Not::not"
+	if p.IsShortWindow {
+		object = append(object, jsonvalue.Member{Key: "is_short_window", Value: true})
+	}
+	// skip_serializing_if = "Option::is_none"
+	if p.IsWeeklyWindow != nil {
+		object = append(object, jsonvalue.Member{Key: "is_weekly_window", Value: *p.IsWeeklyWindow})
+	}
+	object = append(object, jsonvalue.Object{
+		{Key: "remaining_percent", Value: p.RemainingPercent},
+		{Key: "resets_at_epoch_seconds", Value: optionalInt(p.ResetsAtEpochSeconds)},
+		{Key: "observed_pct_per_hour", Value: optionalFloat(p.ObservedPctPerHour)},
+		{Key: "sustainable_pct_per_hour", Value: optionalFloat(p.SustainablePctPerHour)},
+		{Key: "pace_ratio", Value: optionalFloat(p.PaceRatio)},
+		{Key: "projected_exhaustion_epoch_seconds", Value: optionalInt(p.ProjectedExhaustionEpochSeconds)},
+	}...)
+	// skip_serializing_if = "Option::is_none"
+	if p.ReservedPercent != nil {
+		object = append(object, jsonvalue.Member{Key: "reserved_percent", Value: *p.ReservedPercent})
+	}
+	return jsonvalue.Marshal(object)
+}
+
+func (p *ProfileQuotaProjection) UnmarshalJSON(data []byte) error {
+	type plain ProfileQuotaProjection
+	return transcriptStrictDecode(data, (*plain)(p), false)
+}
+
+type ProfileRoleUsageEstimate struct {
+	Profile      *string              `json:"profile"`
+	Role         UsageAgentRole       `json:"role"`
+	Models       []ModelUsageEstimate `json:"models"`
+	CostUsdTicks CostUsdTicks         `json:"cost_usd_ticks"`
+}
+
+func (e *ProfileRoleUsageEstimate) UnmarshalJSON(data []byte) error {
+	type plain ProfileRoleUsageEstimate
+	return SerdeDecodeStruct(data, (*plain)(e), false)
+}
+
+type RoleAssignmentChange struct {
+	ID          int64  `json:"id"`
+	ChangedAtMs int64  `json:"changed_at_ms"`
+	Summary     string `json:"summary"`
+}
+
+func (c *RoleAssignmentChange) UnmarshalJSON(data []byte) error {
+	type plain RoleAssignmentChange
+	return SerdeDecodeStruct(data, (*plain)(c), false)
+}
+
 type SessionUsageReport struct {
-	// SinceMs and UntilMs are the span Sessions and AgentUsage cover: the
-	// selected hour, or every hour the graph shows.
+	// SinceMs and UntilMs are the enclosing bounds of the selected hours;
+	// gaps do not contribute usage.
 	SinceMs int64 `json:"since_ms"`
 	UntilMs int64 `json:"until_ms"`
 	// Hours has one bar per hour the graph shows, oldest first, for the
@@ -310,18 +561,22 @@ type SessionUsageReport struct {
 	Hours []HourlyUsage `json:"hours" serde:"default"`
 	// Profiles includes retained parent and turn profile names even if no
 	// longer configured.
-	Profiles []string               `json:"profiles"`
-	Sessions []SessionUsageEstimate `json:"sessions"`
+	Profiles         []string               `json:"profiles"`
+	ProfileProviders map[string]string      `json:"profile_providers,omitempty" serde:"default"`
+	Sessions         []SessionUsageEstimate `json:"sessions"`
 	// AgentUsage is filtered model totals grouped by each session's
 	// retained role. Children destroyed before kind retention was introduced
 	// remain unclassified.
 	AgentUsage []AgentUsageEstimate `json:"agent_usage" serde:"default"`
 	// ProfileUsage is the same turns grouped by the profile each was
 	// recorded on, which can differ from its parent session's profile.
-	ProfileUsage []ProfileUsageEstimate `json:"profile_usage" serde:"default"`
-	// QuotaUsage is the weekly quota consumed over SinceMs..UntilMs, per
-	// profile; filled by the daemon, not the store.
-	QuotaUsage []ProfileQuotaUsage `json:"quota_usage" serde:"default"`
+	ProfileUsage     []ProfileUsageEstimate     `json:"profile_usage" serde:"default"`
+	ProfileRoleUsage []ProfileRoleUsageEstimate `json:"profile_role_usage,omitempty" serde:"default"`
+	RoleChanges      []RoleAssignmentChange     `json:"role_changes,omitempty" serde:"default"`
+	// QuotaUsage is the weekly quota consumed in the selected intervals,
+	// filled by the daemon.
+	QuotaUsage       []ProfileQuotaUsage      `json:"quota_usage" serde:"default"`
+	QuotaProjections []ProfileQuotaProjection `json:"quota_projections,omitempty" serde:"default"`
 	// CostUsdTicks is the sum of Sessions; unknown when any session's cost
 	// is unknown.
 	CostUsdTicks CostUsdTicks `json:"cost_usd_ticks"`

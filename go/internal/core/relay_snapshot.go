@@ -109,8 +109,23 @@ func RelayCommandPromptBlocks(command RelayCommand) ([]acpschema.ContentBlock, b
 	return nil, false
 }
 
+// RelayCommandAcceptsPromptContext reports whether a prompt may receive
+// hidden mailbox and quota context.
+func RelayCommandAcceptsPromptContext(command RelayCommand) bool {
+	prompt, ok := RelayCommandPromptBlocks(command)
+	if !ok {
+		return false
+	}
+	if _, _, isContext := ContextCommandOf(prompt); isContext {
+		return false
+	}
+	return !PromptRequestsCompaction(prompt) && !PromptIsSlashCommand(prompt)
+}
+
 func RelayCommandMinimumProtocol(command RelayCommand) uint32 {
 	switch command := command.(type) {
+	case RelayCommandSetReviewOpen, RelayCommandRecordLocalHandback, RelayCommandRecordLocalFinish:
+		return RelayColocatedP2PProtocol
 	case RelayCommandDismissQuestion:
 		return RelayDismissQuestionProtocol
 	case RelayCommandClearNotifications, RelayCommandNotificationsRead:
@@ -202,7 +217,8 @@ func RelayCommandIsQueueEntry(command RelayCommand) bool {
 
 func RelayCommandIsRelayLocal(command RelayCommand) bool {
 	switch command.(type) {
-	case RelayCommandResolveSteering, RelayCommandSetSubagentWait, RelayCommandRemoveQueuedPrompt,
+	case RelayCommandSetReviewOpen, RelayCommandRecordLocalHandback, RelayCommandRecordLocalFinish,
+		RelayCommandResolveSteering, RelayCommandSetSubagentWait, RelayCommandRemoveQueuedPrompt,
 		RelayCommandClearQueuedPrompts, RelayCommandCompleteCheckpoint, RelayCommandReleaseCheckpoint,
 		RelayCommandAdvanceRecoveryFloor, RelayCommandRecordNotice, RelayCommandSetQuotaRecovery,
 		RelayCommandSeedAssessmentContext, RelayCommandDismissQuestion, RelayCommandClearNotifications,
@@ -274,7 +290,8 @@ func RelayCommandKindOf(command RelayCommand) RelayCommandKind {
 		return RelayCommandKindReleaseCheckpoint
 	case RelayCommandAdvanceRecoveryFloor:
 		return RelayCommandKindAdvanceRecoveryFloor
-	case RelayCommandRecordNotice, RelayCommandSetSubagentWait, RelayCommandSetQuotaRecovery,
+	case RelayCommandSetReviewOpen, RelayCommandRecordLocalHandback, RelayCommandRecordLocalFinish,
+		RelayCommandRecordNotice, RelayCommandSetSubagentWait, RelayCommandSetQuotaRecovery,
 		RelayCommandSeedAssessmentContext, RelayCommandDismissQuestion, RelayCommandClearNotifications,
 		RelayCommandNotificationsRead, RelayCommandInstallPromptContext, RelayCommandDeliverMailboxEvent:
 		return RelayCommandKindRecordNotice
@@ -653,6 +670,10 @@ func (h InPlaceMoveHold) MarshalJSON() ([]byte, error) {
 // they are plain values. Slices without omitempty must be non-nil to encode
 // as [] rather than null.
 type RelayOperationalState struct {
+	ReviewOpen              bool                 `json:"review_open,omitempty"`
+	RecordedHandbacks       []SubagentHandback   `json:"recorded_handbacks,omitempty"`
+	LocallyReportedFinishes []LocalFinishReceipt `json:"locally_reported_finishes,omitempty"`
+
 	InPlaceMoveHold *InPlaceMoveHold `json:"in_place_move_hold,omitempty"`
 	Assessment      *TurnAssessment  `json:"assessment,omitempty"`
 	OpenRequest     *OpenRequest     `json:"open_request,omitempty"`
@@ -1271,11 +1292,12 @@ type ClaimedSteeringPrompt struct {
 }
 
 type ClaimedRelayCommand struct {
-	CommandID           string                 `json:"command_id"`
-	AcceptedOrdinal     uint64                 `json:"accepted_ordinal"`
-	Command             RelayCommand           `json:"command"`
-	HiddenPromptContext *string                `json:"hidden_prompt_context,omitempty"`
-	SteeringPrompt      *ClaimedSteeringPrompt `json:"steering_prompt,omitempty"`
+	CommandID             string                   `json:"command_id"`
+	AcceptedOrdinal       uint64                   `json:"accepted_ordinal"`
+	Command               RelayCommand             `json:"command"`
+	HiddenPromptContext   *string                  `json:"hidden_prompt_context,omitempty"`
+	QuotaInterruptedInput []acpschema.ContentBlock `json:"quota_interrupted_input,omitempty"`
+	SteeringPrompt        *ClaimedSteeringPrompt   `json:"steering_prompt,omitempty"`
 }
 
 // UnmarshalJSON decodes Command through its variant table.
@@ -1299,6 +1321,18 @@ func (c *ClaimedRelayCommand) UnmarshalJSON(data []byte) error {
 type PendingPromptContext struct {
 	Text              string  `json:"text"`
 	AttachedCommandID *string `json:"attached_command_id,omitempty"`
+}
+
+// PrependPendingPromptContext returns interrupted prompt context ahead of
+// context that arrived later.
+func PrependPendingPromptContext(pending **PendingPromptContext, context string) {
+	if *pending != nil {
+		updated := **pending
+		updated.Text = context + "\n\n" + updated.Text
+		*pending = &updated
+		return
+	}
+	*pending = &PendingPromptContext{Text: context}
 }
 
 // UnmarshalJSON requires text, as serde does.
@@ -1610,6 +1644,27 @@ func (e *NativeSessionUseEvidence) UnmarshalJSON(data []byte) error {
 	return json.Unmarshal(data, (*plain)(e))
 }
 
+// AcceptedLaunch: see RelaySnapshot.AcceptedLaunch.
+type AcceptedLaunch struct {
+	Harness HarnessKind `json:"harness"`
+	// InitialModel is the last initial model a launch named. A launch that
+	// names none keeps this value, so a sub-agent whose spawn model was
+	// applied does not lose its accepted model when later launches omit it.
+	InitialModel *string `json:"initial_model,omitempty"`
+}
+
+// UnmarshalJSON is serde's deny_unknown_fields with a required harness.
+func (l *AcceptedLaunch) UnmarshalJSON(data []byte) error {
+	type plain AcceptedLaunch
+	if err := relayRejectUnknownFields(data, reflect.TypeFor[plain](), ""); err != nil {
+		return err
+	}
+	if err := relayRequireKeys(data, reflect.TypeFor[AcceptedLaunch](), "harness"); err != nil {
+		return err
+	}
+	return json.Unmarshal(data, (*plain)(l))
+}
+
 type NativeSessionUse string
 
 const (
@@ -1631,6 +1686,10 @@ func (u *NativeSessionUse) UnmarshalJSON(data []byte) error {
 // refused. Maps and slices without omitempty must be non-nil to encode as {}
 // or [] rather than null; NewRelaySnapshot makes them so.
 type RelaySnapshot struct {
+	ReviewOpen              bool                 `json:"review_open,omitempty"`
+	RecordedHandbacks       []SubagentHandback   `json:"recorded_handbacks,omitempty"`
+	LocallyReportedFinishes []LocalFinishReceipt `json:"locally_reported_finishes,omitempty"`
+
 	// Final reply of the latest completed turn, retained for its late assessment.
 	CompletedReplyMessage *string `json:"completed_reply_message,omitempty"`
 	ManagedSubagent       bool    `json:"managed_subagent"`
@@ -1663,11 +1722,14 @@ type RelaySnapshot struct {
 	DelegatedParentInstructionsOmitted bool                         `json:"delegated_parent_instructions_omitted,omitempty"`
 	PriorGuardianReviews               []PriorGuardianReview        `json:"prior_guardian_reviews,omitempty"`
 	// The latest prompt's completion identity; see TurnCompletion.
-	TurnCompletion     *TurnCompletion        `json:"turn_completion,omitempty"`
-	Continuation       ContinuationState      `json:"continuation"`
-	Steering           *SteeringOperation     `json:"steering,omitempty"`
-	CancellingPromptID *string                `json:"cancelling_prompt_id,omitempty"`
-	NativeAgents       map[string]NativeAgent `json:"native_agents,omitempty"`
+	TurnCompletion *TurnCompletion    `json:"turn_completion,omitempty"`
+	Continuation   ContinuationState  `json:"continuation"`
+	Steering       *SteeringOperation `json:"steering,omitempty"`
+	// Receiver of each accepted legacy Cancel, retained until that command
+	// settles.
+	CancelSteerReceivers map[string]string      `json:"cancel_steer_receivers,omitempty"`
+	CancellingPromptID   *string                `json:"cancelling_prompt_id,omitempty"`
+	NativeAgents         map[string]NativeAgent `json:"native_agents,omitempty"`
 	// Nil means None (serialized as null).
 	NativeAgentReplay       *map[string]NativeAgent `json:"native_agent_replay"`
 	Goal                    GoalState               `json:"goal"`
@@ -1740,10 +1802,15 @@ type RelaySnapshot struct {
 	Modes                       *acpschema.SessionModeState     `json:"modes,omitempty"`
 	AvailableCommands           []acpschema.AvailableCommand    `json:"available_commands"`
 	Config                      map[string]string               `json:"config"`
-	ActivePrompt                *ActiveRelayPrompt              `json:"active_prompt"`
-	QueuedPrompts               []QueuedRelayPrompt             `json:"queued_prompts"`
-	PendingPromptContext        *PendingPromptContext           `json:"pending_prompt_context,omitempty"`
-	PendingUserShellContexts    []PendingUserShellContext       `json:"pending_user_shell_contexts,omitempty"`
+	// AcceptedLaunch is the launch the accepted model and effort in Config
+	// belong to. A launch on another harness, or one naming another initial
+	// model, retires them before they are restored (#1704). nil in a journal
+	// written before the field existed.
+	AcceptedLaunch           *AcceptedLaunch           `json:"accepted_launch,omitempty"`
+	ActivePrompt             *ActiveRelayPrompt        `json:"active_prompt"`
+	QueuedPrompts            []QueuedRelayPrompt       `json:"queued_prompts"`
+	PendingPromptContext     *PendingPromptContext     `json:"pending_prompt_context,omitempty"`
+	PendingUserShellContexts []PendingUserShellContext `json:"pending_user_shell_contexts,omitempty"`
 	// Events waiting for a hook, prompt, or idle wake to claim them.
 	PendingMailboxEvents []MailboxEvent `json:"pending_mailbox_events,omitempty"`
 	// Events exposed to a hook whose output has not yet been acknowledged.
@@ -1753,8 +1820,17 @@ type RelaySnapshot struct {
 	DeliveredMailboxEventKeys map[string]uint64 `json:"delivered_mailbox_event_keys,omitempty"`
 	// Mailbox context already claimed for a prompt that has not yet reached
 	// a terminal dispatch state. This closes the journal/snapshot crash gap.
-	MailboxPromptContexts map[string]string          `json:"mailbox_prompt_contexts,omitempty"`
-	ActiveUserShells      map[string]ActiveUserShell `json:"active_user_shells,omitempty"`
+	MailboxPromptContexts map[string]string `json:"mailbox_prompt_contexts,omitempty"`
+	// Input owned by quota-stopped turns, awaiting the next eligible prompt.
+	QuotaInterruptedInput []acpschema.ContentBlock `json:"quota_interrupted_input,omitempty"`
+	// Retained input claimed by a started prompt, until it completes.
+	QuotaPromptContexts map[string][]acpschema.ContentBlock `json:"quota_prompt_contexts,omitempty"`
+	// Inputs confirmed injected into each still-owned turn, in injection
+	// order.
+	SteeredPromptContexts map[string][]acpschema.ContentBlock `json:"steered_prompt_contexts,omitempty"`
+	// Prompt and shell context frozen at turn start.
+	FrozenPromptContexts map[string]string          `json:"frozen_prompt_contexts,omitempty"`
+	ActiveUserShells     map[string]ActiveUserShell `json:"active_user_shells,omitempty"`
 	// Ignored. Protocol 26 workers persisted a Move seal here; the field
 	// stays so their stores still open after an upgrade.
 	CommandLedgerSeal             *string            `json:"command_ledger_seal,omitempty"`
@@ -2041,6 +2117,9 @@ func (s *RelaySnapshot) OperationalState() RelayOperationalState {
 		inPlaceMoveHold = &hold
 	}
 	return RelayOperationalState{
+		ReviewOpen:                    s.ReviewOpen,
+		RecordedHandbacks:             DeepClone(s.RecordedHandbacks),
+		LocallyReportedFinishes:       DeepClone(s.LocallyReportedFinishes),
 		InPlaceMoveHold:               inPlaceMoveHold,
 		Assessment:                    s.Assessment,
 		OpenRequest:                   openRequest,
@@ -2137,6 +2216,42 @@ func retainedEventOrdinal(protocol uint32, acknowledged, recoveryFloor uint64) u
 type RelayCommand interface {
 	json.Marshaler
 	isRelayCommand()
+}
+
+type RelayCommandSetReviewOpen struct {
+	Open bool `json:"open"`
+}
+
+func (RelayCommandSetReviewOpen) isRelayCommand() {}
+
+// MarshalJSON writes the serde-tagged form of RelayCommandSetReviewOpen.
+func (v RelayCommandSetReviewOpen) MarshalJSON() ([]byte, error) {
+	type plain RelayCommandSetReviewOpen
+	return relayAdjacentJSON("type", "data", "set_review_open", plain(v))
+}
+
+type RelayCommandRecordLocalHandback struct {
+	Handback SubagentHandback `json:"handback"`
+}
+
+func (RelayCommandRecordLocalHandback) isRelayCommand() {}
+
+// MarshalJSON writes the serde-tagged form of RelayCommandRecordLocalHandback.
+func (v RelayCommandRecordLocalHandback) MarshalJSON() ([]byte, error) {
+	type plain RelayCommandRecordLocalHandback
+	return relayAdjacentJSON("type", "data", "record_local_handback", plain(v))
+}
+
+type RelayCommandRecordLocalFinish struct {
+	Receipt LocalFinishReceipt `json:"receipt"`
+}
+
+func (RelayCommandRecordLocalFinish) isRelayCommand() {}
+
+// MarshalJSON writes the serde-tagged form of RelayCommandRecordLocalFinish.
+func (v RelayCommandRecordLocalFinish) MarshalJSON() ([]byte, error) {
+	type plain RelayCommandRecordLocalFinish
+	return relayAdjacentJSON("type", "data", "record_local_finish", plain(v))
 }
 
 // Durable installation of hidden context before the first prompt.
@@ -2635,6 +2750,9 @@ func (v RelayCommandRecordNotice) MarshalJSON() ([]byte, error) {
 
 // relayCommandVariants decodes each RelayCommand variant by its wire name.
 var relayCommandVariants = map[string]func(json.RawMessage) (RelayCommand, error){
+	"set_review_open":          relayContentVariant[RelayCommandSetReviewOpen, RelayCommand]("data", true),
+	"record_local_handback":    relayContentVariant[RelayCommandRecordLocalHandback, RelayCommand]("data", true),
+	"record_local_finish":      relayContentVariant[RelayCommandRecordLocalFinish, RelayCommand]("data", true),
 	"install_prompt_context":   relayVariant[RelayCommandInstallPromptContext, RelayCommand](true),
 	"seed_assessment_context":  relayVariant[RelayCommandSeedAssessmentContext, RelayCommand](true),
 	"dismiss_question":         relayVariant[RelayCommandDismissQuestion, RelayCommand](true),

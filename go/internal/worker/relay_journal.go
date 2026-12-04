@@ -246,7 +246,7 @@ func openRelayJournal(
 			continue
 		}
 		boundary := recoveredOrdinal
-		boundaryVerified := span.fileFirstOrdinal == journalSaturatingAddU64(boundary, 1)
+		boundaryVerified := span.fileFirstOrdinal == core.SaturatingAddUint64(boundary, 1)
 		_, err := visitRelayJournalFile(span.path, JournalReadModeStrict, func(event core.RelayEvent, _ int) (bool, error) {
 			if event.Ordinal < boundary {
 				return false, nil
@@ -373,13 +373,6 @@ func relayJournalCandidateOrder(a, b *RelayJournalSpan, active string) int {
 		return 0
 	}
 	return cmp.Or(cmp.Compare(a.fileLastOrdinal, b.fileLastOrdinal), cmp.Compare(isActive(a), isActive(b)))
-}
-
-func journalSaturatingAddU64(a, b uint64) uint64 {
-	if a > math.MaxUint64-b {
-		return math.MaxUint64
-	}
-	return a + b
 }
 
 func sealActiveRelaySegment(journal string, metadata *RelayJournalSpan) error {
@@ -897,6 +890,12 @@ func (r *DurableRelay) appendRelayEventAfterCheckpointHold(commandID *string, ob
 		// which RelayEventDigest already validated.
 		return 0, err
 	}
+	// The running turn's report span and last message follow the applied
+	// event, so a completion transition can decide reportability in this
+	// same lock.
+	r.observeLocalTurn(&event)
+	// A journaled event moves the frontier, which ends every cut.
+	r.checkpointMailboxText = nil
 	if update, ok := event.Observation.(core.RelayObservationSessionUpdate); ok {
 		r.observeCommittedTools(&update.Update, event.RecordedAtMs)
 	}
@@ -1184,11 +1183,26 @@ func (r *DurableRelay) persistSnapshot() error {
 // write of relay-state.json goes through here or persistSnapshot, so
 // unpersistedJournalBytes == 0 means the file matches memory.
 func (r *DurableRelay) commitSnapshot(nextSnapshot core.RelaySnapshot) error {
+	// These checkpoint fields can change without a journal event. A
+	// partially read cut must not combine their old and new values.
+	contextText := func(context *core.PendingPromptContext) *string {
+		if context == nil {
+			return nil
+		}
+		return &context.Text
+	}
+	cutChanged := r.snapshot.CheckpointReadyThrough != nil &&
+		(!reflect.DeepEqual(contextText(r.snapshot.PendingPromptContext), contextText(nextSnapshot.PendingPromptContext)) ||
+			!reflect.DeepEqual(r.snapshot.NativeUseEvidence, nextSnapshot.NativeUseEvidence))
 	if err := persistRelaySnapshot(r.root, &nextSnapshot); err != nil {
 		return err
 	}
 	r.snapshot = nextSnapshot
+	r.checkpointMailboxText = nil
 	r.unpersistedJournalBytes = 0
+	if cutChanged {
+		return r.spoilCheckpointCut()
+	}
 	return nil
 }
 

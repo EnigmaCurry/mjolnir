@@ -39,6 +39,13 @@ type dashboardIoUpdateProviderProfileSelection struct {
 
 type dashboardIoUpdateRuntimeConfirmationMissing struct{ message string }
 
+// dashboardIoUpdateMoveCancellationRequested is a dormant in-place Move
+// cancellation the dashboard asked the daemon to start or settle.
+type dashboardIoUpdateMoveCancellationRequested struct {
+	sessionID string
+	err       error
+}
+
 type dashboardIoUpdateOperatorAway struct {
 	away     bool
 	revision uint64
@@ -245,8 +252,6 @@ type dashboardIoUpdateNotificationsIgnored struct {
 	ignored bool
 	err     error
 }
-
-type dashboardIoUpdateQuotaPreferencesSaved struct{ err error }
 
 type dashboardIoUpdateChangeWorkspace struct {
 	sessionID     string
@@ -504,6 +509,10 @@ type dashboardIoUpdateArchiveSpacePreviewed struct {
 	err           error
 }
 
+type dashboardIoUpdateQuotaPreferredSaved struct {
+	err error
+}
+
 type dashboardIoUpdateSpinnerStyleSaved struct {
 	config core.Config
 	err    error
@@ -556,6 +565,18 @@ type dashboardIoUpdateSuspendPreflight struct {
 	sessionID string
 	requestID uint64
 	preflight core.SuspendPreflight
+	err       error
+}
+
+type dashboardIoUpdateSuspendBlockersResolved struct {
+	sessionID string
+	requestID uint64
+	result    core.ResolveSuspendBlockersResponse
+	err       error
+}
+
+type dashboardIoUpdateBlockerPromptSent struct {
+	sessionID string
 	err       error
 }
 
@@ -667,6 +688,7 @@ type dashboardIoUpdateClipboardWritten struct{ err error }
 
 func (dashboardIoUpdateProviderProfileSelection) isDashboardIoUpdate()      {}
 func (dashboardIoUpdateRuntimeConfirmationMissing) isDashboardIoUpdate()    {}
+func (dashboardIoUpdateMoveCancellationRequested) isDashboardIoUpdate()     {}
 func (dashboardIoUpdateOperatorAway) isDashboardIoUpdate()                  {}
 func (dashboardIoUpdateProfileHydration) isDashboardIoUpdate()              {}
 func (dashboardIoUpdateSessionUsageFinished) isDashboardIoUpdate()          {}
@@ -698,7 +720,6 @@ func (dashboardIoUpdateGoPrepared) isDashboardIoUpdate()                    {}
 func (dashboardIoUpdateRemotePreflight) isDashboardIoUpdate()               {}
 func (dashboardIoUpdateRenameSession) isDashboardIoUpdate()                 {}
 func (dashboardIoUpdateNotificationsIgnored) isDashboardIoUpdate()          {}
-func (dashboardIoUpdateQuotaPreferencesSaved) isDashboardIoUpdate()         {}
 func (dashboardIoUpdateChangeWorkspace) isDashboardIoUpdate()               {}
 func (dashboardIoUpdateMoveOriginPrepared) isDashboardIoUpdate()            {}
 func (dashboardIoUpdateStartupPromptOutcomes) isDashboardIoUpdate()         {}
@@ -736,6 +757,7 @@ func (dashboardIoUpdateAvailabilityCheckRequested) isDashboardIoUpdate()    {}
 func (dashboardIoUpdateBuildCachePreviewed) isDashboardIoUpdate()           {}
 func (dashboardIoUpdateMbxInstalled) isDashboardIoUpdate()                  {}
 func (dashboardIoUpdateArchiveSpacePreviewed) isDashboardIoUpdate()         {}
+func (dashboardIoUpdateQuotaPreferredSaved) isDashboardIoUpdate()           {}
 func (dashboardIoUpdateSpinnerStyleSaved) isDashboardIoUpdate()             {}
 func (dashboardIoUpdateTerminalDraft) isDashboardIoUpdate()                 {}
 func (dashboardIoUpdateReadReceipt) isDashboardIoUpdate()                   {}
@@ -746,6 +768,8 @@ func (dashboardIoUpdateLifecycleReloaded) isDashboardIoUpdate()             {}
 func (dashboardIoUpdateLifecycleCancellation) isDashboardIoUpdate()         {}
 func (dashboardIoUpdateContainerUpgradePreview) isDashboardIoUpdate()       {}
 func (dashboardIoUpdateSuspendPreflight) isDashboardIoUpdate()              {}
+func (dashboardIoUpdateSuspendBlockersResolved) isDashboardIoUpdate()       {}
+func (dashboardIoUpdateBlockerPromptSent) isDashboardIoUpdate()             {}
 func (dashboardIoUpdateContainerUpgradeQueued) isDashboardIoUpdate()        {}
 func (dashboardIoUpdateMovePrepared) isDashboardIoUpdate()                  {}
 func (dashboardIoUpdateCheckpointArchiveSizes) isDashboardIoUpdate()        {}

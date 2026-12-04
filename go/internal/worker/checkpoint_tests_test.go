@@ -12,6 +12,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -368,8 +370,94 @@ func TestAcceptedMailCrossesACheckpointIntoTheRestoredRelayExactlyOnce(t *testin
 	if _, ok := mailbox.DeliveredEventKeys["delivered"]; !ok {
 		t.Fatalf("delivered = %v", mailbox.DeliveredEventKeys)
 	}
-	// Mail accepted after the cut moves the relay past it, as it would refuse
-	// a Close there; the cut's mail can no longer be read.
+	// The paged read serves the same mail from one serialization of the cut.
+	readPageAtCut := func(relay *DurableRelay) core.RelayResponseBody {
+		return relay.Handle(relayRequest("read-mail-page", core.RelayRequestReadCheckpointMailboxPage{
+			BarrierCommandID: "suspend-barrier",
+			Cut:              cut,
+			Offset:           0,
+		})).Body
+	}
+	ok, isOk := readPageAtCut(source).(core.RelayResponseBodyOk)
+	page, isPage := ok.Payload.(core.RelayResponsePayloadCheckpointMailboxPage)
+	if !isOk || !isPage || page.NextOffset != nil {
+		t.Fatal("the relay refused to page its mail at the ready cut")
+	}
+	var paged core.CheckpointMailboxRead
+	checkpointTestsMust(t, json.Unmarshal([]byte(page.Page), &paged))
+	if got, want := checkpointTestsJSON(t, paged.Mailbox), checkpointTestsJSON(t, mailbox); got != want {
+		t.Fatalf("paged mailbox = %s, want %s", got, want)
+	}
+	// Mail submitted after the cut is refused until the barrier ends. The
+	// daemon's outbox retries it, so the cut keeps the mail it had and a Close
+	// still matches it.
+	refusedMail := source.Handle(relayRequest("deliver-late", core.RelayRequestSubmit{
+		CommandID: "deliver-late",
+		Command:   deliver(checkpointTestsParentMail("late", false)),
+	}))
+	mailFailure, isError := refusedMail.Body.(core.RelayResponseBodyError)
+	if !isError {
+		t.Fatal("the relay accepted mail after its checkpoint cut")
+	}
+	if mailFailure.Error.Code != core.RelayErrorCodeInvalidState {
+		t.Fatalf("code = %s", mailFailure.Error.Code)
+	}
+	if !mailFailure.Error.Retryable {
+		t.Fatal("the refusal of mail after the cut is not retryable")
+	}
+	heldResponse := readAtCut(source)
+	var held struct {
+		Type string `json:"type"`
+		Data struct {
+			Mailbox core.CanonicalMailbox `json:"mailbox"`
+		} `json:"data"`
+	}
+	if string(heldResponse["result"]) != `"ok"` || json.Unmarshal(heldResponse["payload"], &held) != nil || held.Type != "checkpoint_mailbox" {
+		t.Fatalf("mail submitted after the cut moved it: %s", heldResponse)
+	}
+	if got, want := checkpointTestsJSON(t, held.Data.Mailbox.PendingEvents), checkpointTestsJSON(t, pending); got != want {
+		t.Fatalf("held pending = %s, want %s", got, want)
+	}
+	// Another observation can also move the journal while the barrier stays
+	// active. The ready cut is now stale, so both cut-bound reads must refuse
+	// it; otherwise a Close could seal a cut the relay has already passed.
+	asked, err := source.RecordObservation(core.RelayObservationElicitationRequested{Request: core.ElicitationRequest{
+		ID:             "question-after-cut",
+		Message:        "May I continue?",
+		Title:          nil,
+		Description:    nil,
+		Fields:         []core.ElicitationField{},
+		ToolPermission: nil,
+	}})
+	checkpointTestsMust(t, err)
+	if asked <= cut.Ordinal {
+		t.Fatalf("asked at %d, cut %d", asked, cut.Ordinal)
+	}
+	stale := source.OperationalState()
+	if stale.CheckpointBarrier == nil || *stale.CheckpointBarrier != "suspend-barrier" {
+		t.Fatalf("barrier = %v", stale.CheckpointBarrier)
+	}
+	if stale.CheckpointReady == nil || !reflect.DeepEqual(*stale.CheckpointReady, cut) {
+		t.Fatalf("checkpoint ready = %#v, want %#v", stale.CheckpointReady, cut)
+	}
+	staleRead := readAtCut(source)
+	var staleFailure core.RelayProtocolError
+	if string(staleRead["result"]) != `"error"` || json.Unmarshal(staleRead["error"], &staleFailure) != nil {
+		t.Fatalf("the relay reported mail for a cut it has moved past: %s", staleRead)
+	}
+	if staleFailure.Code != core.RelayErrorCodeInvalidState {
+		t.Fatalf("code = %s", staleFailure.Code)
+	}
+	stalePage, isError := readPageAtCut(source).(core.RelayResponseBodyError)
+	if !isError {
+		t.Fatal("the relay paged mail for a cut it has moved past")
+	}
+	if stalePage.Error.Code != core.RelayErrorCodeInvalidState {
+		t.Fatalf("code = %s", stalePage.Error.Code)
+	}
+	// Releasing the barrier lets the outbox's retry in. The cut is still
+	// past, so neither read serves it; the barrier check now refuses first.
+	submitRelease(source, "release-late-mail", "suspend-barrier")
 	submitRelay(source, "deliver-late", deliver(checkpointTestsParentMail("late", false)))
 	refused := readAtCut(source)
 	var failure core.RelayProtocolError
@@ -379,19 +467,39 @@ func TestAcceptedMailCrossesACheckpointIntoTheRestoredRelayExactlyOnce(t *testin
 	if failure.Code != core.RelayErrorCodeInvalidState {
 		t.Fatalf("code = %s", failure.Code)
 	}
+	// The serialization the relay cached for the cut is not served past it.
+	pageFailure, isError := readPageAtCut(source).(core.RelayResponseBodyError)
+	if !isError {
+		t.Fatal("the relay paged mail for a cut it has moved past")
+	}
+	if pageFailure.Error.Code != core.RelayErrorCodeInvalidState {
+		t.Fatalf("code = %s", pageFailure.Error.Code)
+	}
 
 	// The fixture's queued prompt carries claimed mail, as a recovery prompt
 	// does after a worker restart.
 	spec, _ := checkpointTestsFixture(t, temp)
 	claimed := "claimed mail for the queued prompt"
+	textBlockValue := func(text string) json.RawMessage {
+		encoded, err := json.Marshal(relayTextBlock(text))
+		checkpointTestsMust(t, err)
+		return encoded
+	}
+	laterPendingContext := "later pending context"
+	spec.CanonicalSession.PendingPromptContext = &laterPendingContext
 	archived := mailbox
+	archived.QuotaInput = core.CanonicalQuotaInput{
+		FrozenPromptContexts: map[string]string{"queued-1": "frozen handoff"},
+		Pending:              []json.RawMessage{textBlockValue("newer quota input")},
+		Claimed:              map[string][]json.RawMessage{"queued-1": {textBlockValue("older quota input")}},
+	}
 	archived.PromptContexts = map[string]string{"queued-1": claimed}
 	spec.CanonicalSession.Mailbox = &archived
 	_, err = checkpoint.ExportCheckpoint(&spec)
 	checkpointTestsMust(t, err)
 	verified, err := checkpoint.ReadArchiveVerified(spec.OutputPath)
 	checkpointTestsMust(t, err)
-	if verified.Manifest.SchemaVersion != core.ArchiveSchemaVersionMailbox {
+	if verified.Manifest.SchemaVersion != core.ArchiveSchemaVersionQuotaInput {
 		t.Fatalf("schema = %d", verified.Manifest.SchemaVersion)
 	}
 	restore := func(name string, queuePolicy checkpoint.QueueRestorePolicy) *DurableRelay {
@@ -433,7 +541,14 @@ func TestAcceptedMailCrossesACheckpointIntoTheRestoredRelayExactlyOnce(t *testin
 	expectKeys(restored, "first", "second")
 	started, err := restored.ClaimPendingCommands(true)
 	checkpointTestsMust(t, err)
-	if started[0].CommandID != "queued-1" || !strings.Contains(hiddenContext(started[0]), claimed) {
+	if started[0].CommandID != "queued-1" {
+		t.Fatalf("started %+v", started[0])
+	}
+	if got, want := checkpointTestsJSON(t, started[0].QuotaInterruptedInput),
+		checkpointTestsJSON(t, []acpschema.ContentBlock{relayTextBlock("older quota input"), relayTextBlock("newer quota input")}); got != want {
+		t.Fatalf("quota input = %s, want %s", got, want)
+	}
+	if !strings.Contains(hiddenContext(started[0]), claimed) || !strings.Contains(hiddenContext(started[0]), "frozen handoff") {
 		t.Fatalf("started %+v", started[0])
 	}
 	submitRelay(restored, "retry-first", deliver(checkpointTestsParentMail("first", false)))
@@ -450,7 +565,7 @@ func TestAcceptedMailCrossesACheckpointIntoTheRestoredRelayExactlyOnce(t *testin
 	submitRelay(deferred, "queued-1", prompt("next"))
 	started, err = deferred.ClaimPendingCommands(true)
 	checkpointTestsMust(t, err)
-	if !strings.Contains(hiddenContext(started[0]), claimed) {
+	if !strings.Contains(hiddenContext(started[0]), claimed) || !strings.Contains(hiddenContext(started[0]), "frozen handoff") {
 		t.Fatalf("started %+v", started[0])
 	}
 	for _, event := range pending {
@@ -468,8 +583,12 @@ func TestAcceptedMailCrossesACheckpointIntoTheRestoredRelayExactlyOnce(t *testin
 	submitRelay(discarded, "queued-1", prompt("next"))
 	started, err = discarded.ClaimPendingCommands(true)
 	checkpointTestsMust(t, err)
-	if started[0].CommandID != "queued-1" || started[0].HiddenPromptContext != nil {
+	if started[0].CommandID != "queued-1" {
 		t.Fatalf("started %+v", started[0])
+	}
+	// Hard-won: 74e095a3a: queue discard lost the restart's frozen context.
+	if got := started[0].HiddenPromptContext; got == nil || *got != "frozen handoff\n\nlater pending context" {
+		t.Fatalf("hidden context %v", got)
 	}
 }
 
@@ -540,4 +659,90 @@ func TestWorkerSuspendPreflightReportsUntrackedKeepDirAndDryRun(t *testing.T) {
 	if result.DryRun.GitDeltaBytes == nil {
 		t.Fatal("no Git delta estimate")
 	}
+
+	rawRepo := &spec.Repositories[0]
+	rawRepo.Raw = true
+	rawRepo.ExcludeCommits = nil
+	rawRepo.KeepDir = nil
+	spec.DryRun = false
+	moduleSource := filepath.Join(temp, "module-source")
+	git("clone", ".", moduleSource)
+	git("-c", "protocol.file.allow=always", "submodule", "add", moduleSource, "module")
+	moduleFile := filepath.Join("module", "scratch.txt")
+	checkpointTestsMust(t, os.WriteFile(filepath.Join(repo, moduleFile), []byte("untracked in submodule\n"), 0o666))
+	if runtime.GOOS == "linux" {
+		checkpointTestsMust(t, os.WriteFile(filepath.Join(repo, "untracked-\xff"), []byte("untracked\n"), 0o666))
+	}
+	scratch := filepath.Join(repo, "scratch.txt")
+	result, err = RunSuspendPreflight(&spec, &removeAfterListing{path: scratch, runner: checkpoint.SystemGit{}})
+	checkpointTestsMust(t, err)
+	if !result.Raw {
+		t.Fatal("the preflight is not raw")
+	}
+	if _, err := os.Lstat(scratch); !os.IsNotExist(err) {
+		t.Fatalf("scratch.txt still exists: %v", err)
+	}
+	encoded, err := json.Marshal(result)
+	checkpointTestsMust(t, err)
+	var wire struct {
+		Untracked []struct {
+			Path string `json:"path"`
+		} `json:"untracked"`
+	}
+	checkpointTestsMust(t, json.Unmarshal(encoded, &wire))
+	if len(wire.Untracked) < 2 || wire.Untracked[0].Path != moduleFile || wire.Untracked[1].Path != "scratch.txt" {
+		t.Fatalf("untracked %+v", wire.Untracked)
+	}
+	if runtime.GOOS == "linux" && (len(wire.Untracked) < 3 || wire.Untracked[2].Path != `"untracked-\xFF"`) {
+		t.Fatalf("untracked %+v", wire.Untracked)
+	}
+	want := 2
+	if runtime.GOOS == "linux" {
+		want++
+	}
+	if len(wire.Untracked) != want {
+		t.Fatalf("untracked %+v, want %d", wire.Untracked, want)
+	}
+
+	checkpointTestsMust(t, os.WriteFile(scratch, []byte("untracked\n"), 0o666))
+	module := filepath.Join(repo, "module")
+	checkpointTestsMust(t, os.WriteFile(filepath.Join(module, ".git"), []byte("gitdir: missing\n"), 0o666))
+	assertParentOnly := func() {
+		t.Helper()
+		result, err := RunSuspendPreflight(&spec, checkpoint.SystemGit{})
+		checkpointTestsMust(t, err)
+		wantParent := 1
+		if runtime.GOOS == "linux" {
+			wantParent++
+		}
+		if len(result.Untracked) == 0 || result.Untracked[0].Path != "scratch.txt" || len(result.Untracked) != wantParent {
+			t.Fatalf("untracked %+v, want scratch.txt and %d in all", result.Untracked, wantParent)
+		}
+	}
+	assertParentOnly()
+
+	checkpointTestsMust(t, os.RemoveAll(module))
+	checkpointTestsMust(t, os.Symlink(repo, module))
+	assertParentOnly()
+}
+
+// removeAfterListing runs Git and then removes path once Git has listed the
+// untracked files of the directory that holds it, so the file vanishes
+// between enumeration and any later inspection.
+type removeAfterListing struct {
+	path   string
+	runner checkpoint.GitCommandRunner
+}
+
+func (r *removeAfterListing) Run(repository string, command *checkpoint.GitCommand) (checkpoint.GitOutput, error) {
+	output, err := r.runner.Run(repository, command)
+	if err != nil {
+		return checkpoint.GitOutput{}, err
+	}
+	if filepath.Dir(r.path) == repository && slices.Contains(command.Arguments, "--others") {
+		if err := os.Remove(r.path); err != nil {
+			return checkpoint.GitOutput{}, err
+		}
+	}
+	return output, nil
 }

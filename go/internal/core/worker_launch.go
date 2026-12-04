@@ -45,28 +45,35 @@ func InstalledHarnessHome(launchPath string) (home string, ok bool, err error) {
 	if err := json.Unmarshal(body, &launch); err != nil {
 		return "", false, err
 	}
+	home, ok = InstalledHarnessHomeFromJSON(launch)
+	return home, ok, nil
+}
+
+// InstalledHarnessHomeFromJSON decodes the home from a launch file read on
+// either host.
+func InstalledHarnessHomeFromJSON(launch any) (string, bool) {
 	fields, _ := launch.(map[string]any)
 	if stated, ok := fields["harness_home"].(string); ok && stated != "" {
-		return stated, true, nil
+		return stated, true
 	}
 	rawHarness, present := fields["harness"]
 	if !present {
-		return "", false, nil
+		return "", false
 	}
 	encoded, err := json.Marshal(rawHarness)
 	if err != nil {
-		return "", false, nil
+		return "", false
 	}
 	var harness HarnessKind
 	if err := json.Unmarshal(encoded, &harness); err != nil {
-		return "", false, nil
+		return "", false
 	}
 	environment, _ := fields["environment"].(map[string]any)
 	value, ok := environment[harness.HomeEnv()].(string)
 	if !ok {
-		return "", false, nil
+		return "", false
 	}
-	return harness.HomeFromEnvironment(value), true, nil
+	return harness.HomeFromEnvironment(value), true
 }
 
 // HarnessRuntimePolicy is where a worker's ACP adapter and harness executable
@@ -245,9 +252,36 @@ func (m *WorkerRunMode) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// WorkerPeerFile is the worker root's immutable peer metadata.
+const WorkerPeerFile = "peer.json"
+
+// DaemonReturnNoticeFile is a coalesced record of tool calls refused while
+// the daemon was not collecting this session's requests. It survives a
+// worker restart during an outage and is removed once the daemon-return
+// wake is delivered, or when the worker is parked.
+const DaemonReturnNoticeFile = "daemon-return-notice.json"
+
+// WorkerPeerInfo is what a colocated peer worker needs to know about this
+// session.
+type WorkerPeerInfo struct {
+	SessionID       string        `json:"session_id"`
+	ParentSessionID *string       `json:"parent_session_id,omitempty"`
+	SubagentKind    *SubagentKind `json:"subagent_kind,omitempty"`
+	Orchestrator    bool          `json:"orchestrator" serde:"default"`
+	Oracle          bool          `json:"oracle" serde:"default"`
+	TaskName        *string       `json:"task_name,omitempty"`
+	ReportDir       *string       `json:"report_dir,omitempty"`
+}
+
+func (i *WorkerPeerInfo) UnmarshalJSON(data []byte) error {
+	type plain WorkerPeerInfo
+	return SerdeDecodeStruct(data, (*plain)(i), false)
+}
+
 // WorkerLaunchConfig is serialized with deny_unknown_fields; see its
 // MarshalJSON and UnmarshalJSON for the defaults, aliases and omissions.
 type WorkerLaunchConfig struct {
+	ParkedMove                *ParkedMoveLaunch
 	AcceptedReloadOperationID *string
 	// CPUAccounting is chosen from the target locator, never from ambient
 	// container detection.
@@ -383,6 +417,7 @@ type WorkerLaunchConfig struct {
 }
 
 type workerLaunchConfigWireOut struct {
+	ParkedMove                *ParkedMoveLaunch          `json:"parked_move,omitempty"`
 	AcceptedReloadOperationID *string                    `json:"accepted_reload_operation_id,omitempty"`
 	CPUAccounting             *CpuAccountingMode         `json:"cpu_accounting,omitempty"`
 	NoGithubCredentials       bool                       `json:"no_github_credentials,omitempty"`
@@ -424,6 +459,7 @@ type workerLaunchConfigWireOut struct {
 
 func (c WorkerLaunchConfig) MarshalJSON() ([]byte, error) {
 	out := workerLaunchConfigWireOut{
+		ParkedMove:                c.ParkedMove,
 		AcceptedReloadOperationID: c.AcceptedReloadOperationID,
 		NoGithubCredentials:       c.NoGithubCredentials,
 		InitialCommands:           c.InitialCommands,
@@ -478,6 +514,7 @@ func (c WorkerLaunchConfig) MarshalJSON() ([]byte, error) {
 }
 
 type workerLaunchConfigWireIn struct {
+	ParkedMove                *ParkedMoveLaunch          `json:"parked_move"`
 	AcceptedReloadOperationID *string                    `json:"accepted_reload_operation_id"`
 	CPUAccounting             *CpuAccountingMode         `json:"cpu_accounting"`
 	NoGithubCredentials       bool                       `json:"no_github_credentials"`
@@ -511,7 +548,7 @@ type workerLaunchConfigWireIn struct {
 	ExcludedEnvironment       []string                   `json:"excluded_environment"`
 	Cwd                       *string                    `json:"cwd"`
 	AdditionalDirectories     []string                   `json:"additional_directories"`
-	WritableDirectories       []string                   `json:"writable_directories"`
+	WritableDirectories       json.RawMessage            `json:"writable_directories"`
 	NativeSessionID           *string                    `json:"native_session_id"`
 	ProjectMemory             *ProjectMemoryLaunchConfig `json:"project_memory"`
 	ExecutionPolicy           json.RawMessage            `json:"execution_policy"`
@@ -519,6 +556,36 @@ type workerLaunchConfigWireIn struct {
 	ClaudePermissionMode      *ClaudePermissionMode      `json:"claude_permission_mode"`
 	MjolnirGuardian           *bool                      `json:"mjolnir_guardian"`
 	ObservePolicy             json.RawMessage            `json:"observe_policy"`
+}
+
+// workerLaunchPathList reads a `#[serde(default)] Vec<PathBuf>`: absent is
+// empty, and serde refuses null for the list and for each path.
+func workerLaunchPathList(raw json.RawMessage, field string) ([]string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, fmt.Errorf("invalid type: null for field `%s`, expected a sequence", field)
+	}
+	var entries []json.RawMessage
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return nil, fmt.Errorf("field `%s`: %w", field, err)
+	}
+	paths := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if bytes.Equal(bytes.TrimSpace(entry), []byte("null")) {
+			return nil, fmt.Errorf("invalid type: null in field `%s`, expected a path string", field)
+		}
+		if err := SerdeStringLiteralError(entry); err != nil {
+			return nil, fmt.Errorf("field `%s`: %w", field, err)
+		}
+		var path string
+		if err := json.Unmarshal(entry, &path); err != nil {
+			return nil, fmt.Errorf("field `%s`: %w", field, err)
+		}
+		paths = append(paths, path)
+	}
+	return paths, nil
 }
 
 func (c *WorkerLaunchConfig) UnmarshalJSON(data []byte) error {
@@ -541,6 +608,10 @@ func (c *WorkerLaunchConfig) UnmarshalJSON(data []byte) error {
 		return fmt.Errorf("missing field `environment`")
 	case in.Cwd == nil:
 		return fmt.Errorf("missing field `cwd`")
+	}
+	writableDirectories, err := workerLaunchPathList(in.WritableDirectories, "writable_directories")
+	if err != nil {
+		return err
 	}
 	subagentsRaw := in.Subagents
 	if in.SubagentTools != nil {
@@ -571,6 +642,7 @@ func (c *WorkerLaunchConfig) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	out := WorkerLaunchConfig{
+		ParkedMove:                in.ParkedMove,
 		AcceptedReloadOperationID: in.AcceptedReloadOperationID,
 		CPUAccounting:             CpuAccountingModeProcessTree,
 		NoGithubCredentials:       in.NoGithubCredentials,
@@ -603,7 +675,7 @@ func (c *WorkerLaunchConfig) UnmarshalJSON(data []byte) error {
 		ExcludedEnvironment:       in.ExcludedEnvironment,
 		Cwd:                       *in.Cwd,
 		AdditionalDirectories:     in.AdditionalDirectories,
-		WritableDirectories:       in.WritableDirectories,
+		WritableDirectories:       writableDirectories,
 		NativeSessionID:           in.NativeSessionID,
 		ProjectMemory:             in.ProjectMemory,
 		ExecutionPolicy:           policy,
@@ -632,6 +704,39 @@ func (c *WorkerLaunchConfig) UnmarshalJSON(data []byte) error {
 		out.ObservePolicy = &struct{}{}
 	}
 	*c = out
+	return nil
+}
+
+// ParkedMoveLaunch is serialized with deny_unknown_fields.
+type ParkedMoveLaunch struct {
+	OperationID            string                `json:"operation_id"`
+	DiscardNativeSessionID *string               `json:"discard_native_session_id,omitempty"`
+	PromptContext          *string               `json:"prompt_context,omitempty"`
+	DiscardQueuedPrompts   bool                  `json:"discard_queued_prompts,omitempty"`
+	QuotaContinuation      *InitialWorkerCommand `json:"quota_continuation,omitempty"`
+}
+
+func (p *ParkedMoveLaunch) UnmarshalJSON(data []byte) error {
+	type wire ParkedMoveLaunch
+	structType := reflect.TypeFor[ParkedMoveLaunch]()
+	// serde refuses a repeated field, null for every field that is not an
+	// Option, and an unknown or differently cased member
+	// (deny_unknown_fields).
+	known, _ := transcriptFields(structType)
+	if _, err := serdeObjectMembers(data, known); err != nil {
+		return err
+	}
+	if err := relayRequireKeys(data, structType, "operation_id"); err != nil {
+		return err
+	}
+	if err := workerLaunchRequireExactKeys(data, structType); err != nil {
+		return err
+	}
+	var decoded wire
+	if err := workerLaunchDecodeStrict(data, &decoded); err != nil {
+		return err
+	}
+	*p = ParkedMoveLaunch(decoded)
 	return nil
 }
 
@@ -709,6 +814,12 @@ func (c *ProjectMemoryLaunchConfig) UnmarshalJSON(data []byte) error {
 	}
 	*c = ProjectMemoryLaunchConfig(value)
 	return nil
+}
+
+// ProjectMemorySeedRoot is the session's seed: a sibling of its baseline and
+// never part of a profile overlay.
+func ProjectMemorySeedRoot(baselineRoot string) string {
+	return filepath.Join(filepath.Dir(baselineRoot), ".hel-memory-seed")
 }
 
 type ProjectMemoryMcpDelivery int
@@ -1294,7 +1405,8 @@ const ReloadCandidateManifestFile = "manifest.json"
 // ValidateCandidateID refuses a reload candidate ID that could name anything
 // but one directory entry.
 func ValidateCandidateID(candidateID string) error {
-	if candidateID == "" || candidateID == "." || candidateID == ".." || strings.ContainsAny(candidateID, "/\\:\x00") {
+	if candidateID == "" || candidateID == "." || candidateID == ".." ||
+		strings.HasPrefix(candidateID, ".retired-") || strings.ContainsAny(candidateID, "/\\:\x00") {
 		return errors.New("unsafe reload candidate ID")
 	}
 	return nil

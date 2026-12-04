@@ -14,8 +14,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"reflect"
+	"runtime"
 	"slices"
+	"strings"
+	"unicode/utf8"
 )
 
 // ProjectionIntegrityError is a deterministic projection integrity
@@ -69,6 +73,65 @@ func (m StoreSchemaMismatch) Error() string {
 	return fmt.Sprintf("Mjolnir database schema %d does not match build schema %d", m.Found, m.Supported)
 }
 
+// StoreFenced is a store that `mj daemon fence` marked, so no daemon may
+// write it. The fence row travels with a copied database, so a copy refuses
+// too until someone unfences it there. IsCopy only chooses the wording: the
+// refusal is the same either way, so a host-name collision cannot weaken it.
+type StoreFenced struct {
+	Destination   string
+	FencedAt      string
+	FencedHost    string
+	FencedDataDir string
+	Note          *string
+	IsCopy        bool
+}
+
+// NewStoreFenced compares where the fence was written with where the store
+// is now.
+func NewStoreFenced(destination, fencedAt, fencedHost, fencedDataDir string, note *string, currentHost, currentDataDir string) StoreFenced {
+	isCopy := fencedHost != currentHost || !HostPathEqual(fencedDataDir, currentDataDir)
+	return StoreFenced{
+		Destination:   destination,
+		FencedAt:      fencedAt,
+		FencedHost:    fencedHost,
+		FencedDataDir: fencedDataDir,
+		Note:          note,
+		IsCopy:        isCopy,
+	}
+}
+
+func (f StoreFenced) Error() string {
+	var text strings.Builder
+	if f.IsCopy {
+		fmt.Fprintf(&text, "This Mjolnir store is a copy fenced on %s at %s. Finish editing it, then run `mj daemon unfence` to activate it here.",
+			f.FencedHost, f.FencedDataDir)
+	} else {
+		fmt.Fprintf(&text, "This Mjolnir store was moved to %s on %s. No daemon will start here.",
+			f.Destination, f.FencedAt)
+	}
+	if f.Note != nil {
+		fmt.Fprintf(&text, " Note: %s", *f.Note)
+	}
+	text.WriteString(" If you are an agent running inside a Mjolnir session, `mj` commands on this host no longer reach a daemon. Do not run `mj daemon unfence`; tell the user.")
+	return text.String()
+}
+
+// LocalHostName is this machine's host name, for recording where a fence was
+// written. `unknown` when the system does not report one. Like Rust, Windows
+// reads COMPUTERNAME and other systems ask the kernel.
+func LocalHostName() string {
+	if runtime.GOOS == "windows" {
+		if name := os.Getenv("COMPUTERNAME"); name != "" && utf8.ValidString(name) {
+			return name
+		}
+		return "unknown"
+	}
+	if name, err := os.Hostname(); err == nil && name != "" && utf8.ValidString(name) {
+		return name
+	}
+	return "unknown"
+}
+
 // HistoryScope is how far a prompt search reaches. Wider scopes list the
 // asking session's matches first, then the rest of the project's, then other
 // projects', each newest first.
@@ -110,6 +173,81 @@ type TranscriptMutationRemove struct{ StableID string }
 func (TranscriptMutationUpsert) isTranscriptMutation() {}
 func (TranscriptMutationRemove) isTranscriptMutation() {}
 
+// ProjectedMailboxPath is how a mailbox event reached the agent: mailbox
+// delivery facts derived from the relay journal.
+type ProjectedMailboxPath int
+
+const (
+	ProjectedMailboxPathWake ProjectedMailboxPath = iota
+	ProjectedMailboxPathPrompt
+	ProjectedMailboxPathToolHook
+	ProjectedMailboxPathSteering
+)
+
+// ProjectedMailboxStatus is a mailbox event's delivery and response state,
+// serialized in snake_case as serde does.
+type ProjectedMailboxStatus string
+
+const (
+	ProjectedMailboxStatusQueued       ProjectedMailboxStatus = "queued"
+	ProjectedMailboxStatusAccepted     ProjectedMailboxStatus = "accepted"
+	ProjectedMailboxStatusSent         ProjectedMailboxStatus = "sent"
+	ProjectedMailboxStatusAcknowledged ProjectedMailboxStatus = "acknowledged"
+	ProjectedMailboxStatusUnanswered   ProjectedMailboxStatus = "unanswered"
+	ProjectedMailboxStatusFailed       ProjectedMailboxStatus = "failed"
+	ProjectedMailboxStatusUnknown      ProjectedMailboxStatus = "unknown"
+)
+
+func (s *ProjectedMailboxStatus) UnmarshalJSON(data []byte) error {
+	var text string
+	if err := json.Unmarshal(data, &text); err != nil {
+		return err
+	}
+	switch status := ProjectedMailboxStatus(text); status {
+	case ProjectedMailboxStatusQueued, ProjectedMailboxStatusAccepted, ProjectedMailboxStatusSent,
+		ProjectedMailboxStatusAcknowledged, ProjectedMailboxStatusUnanswered, ProjectedMailboxStatusFailed,
+		ProjectedMailboxStatusUnknown:
+		*s = status
+		return nil
+	}
+	return fmt.Errorf("unknown variant `%s`, expected one of `queued`, `accepted`, `sent`, `acknowledged`, `unanswered`, `failed`, `unknown`", text)
+}
+
+// MaterializedMailboxDeliveryEvent is one mailbox delivery fact a relay
+// event establishes.
+type MaterializedMailboxDeliveryEvent interface {
+	isMaterializedMailboxDeliveryEvent()
+}
+
+// MaterializedMailboxDeliveryEventAccepted: the worker accepted the event.
+type MaterializedMailboxDeliveryEventAccepted struct {
+	EventKey        string
+	SenderSessionID *string
+	FromParent      bool
+	Ordinal         uint64
+}
+
+// MaterializedMailboxDeliveryEventClaimedByCommand: a wake or prompt
+// command carries the events to the agent.
+type MaterializedMailboxDeliveryEventClaimedByCommand struct {
+	EventKeys        []string
+	CarrierCommandID string
+	Path             ProjectedMailboxPath
+	Ordinal          uint64
+}
+
+// MaterializedMailboxDeliveryEventExplicitlyAcknowledged: a tool hook or
+// steering delivered the events inside a running turn.
+type MaterializedMailboxDeliveryEventExplicitlyAcknowledged struct {
+	EventKeys []string
+	Path      ProjectedMailboxPath
+	Ordinal   uint64
+}
+
+func (MaterializedMailboxDeliveryEventAccepted) isMaterializedMailboxDeliveryEvent()               {}
+func (MaterializedMailboxDeliveryEventClaimedByCommand) isMaterializedMailboxDeliveryEvent()       {}
+func (MaterializedMailboxDeliveryEventExplicitlyAcknowledged) isMaterializedMailboxDeliveryEvent() {}
+
 // MaterializedConfigResult is one entry of
 // MaterializedSessionMutation.ConfigResults: Rust's (String, Option<String>).
 type MaterializedConfigResult struct {
@@ -121,7 +259,8 @@ type MaterializedConfigResult struct {
 // nil leaves a scalar untouched; the double pointer on SessionTitle permits
 // explicitly clearing it.
 type MaterializedSessionMutation struct {
-	NativeAgent *RelayEvent
+	NativeAgent       *RelayEvent
+	MailboxDeliveries []MaterializedMailboxDeliveryEvent
 	// LastActivityAtMs is the relay receipt time for this event. Persistence
 	// and the actor cache both take a monotonic maximum so removing detail
 	// rows cannot move activity backwards.

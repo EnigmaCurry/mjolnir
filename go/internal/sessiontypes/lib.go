@@ -33,8 +33,37 @@ type RelaySessionTarget struct {
 	ProjectMemory  *ProjectMemorySyncTarget
 }
 
+// SameActorIdentity reports whether other keeps the live session actor: the
+// same session, command, project memory and recovery source target. Other
+// recovery plan changes are applied to the running actor in place.
+func (t *RelaySessionTarget) SameActorIdentity(other *RelaySessionTarget) bool {
+	return t.SessionID == other.SessionID &&
+		t.Spec.Equal(other.Spec) &&
+		projectMemorySyncTargetEqual(t.ProjectMemory, other.ProjectMemory) &&
+		core.ValueEqual(recoverySourceTarget(t.WorkerRecovery), recoverySourceTarget(other.WorkerRecovery))
+}
+
+// recoverySourceTarget is the plan's source target, nil without a plan
+// (Rust's `worker_recovery.as_ref().map(|plan| &plan.source_target)`).
+func recoverySourceTarget(plan *WorkerRecoveryPlan) *core.TargetLocator {
+	if plan == nil {
+		return nil
+	}
+	return &plan.SourceTarget
+}
+
 type ProjectMemorySyncTarget struct {
 	CanonicalRoot string
+	Relay         core.CommandSpec
+}
+
+// projectMemorySyncTargetEqual is Option<ProjectMemorySyncTarget>'s derived
+// PartialEq.
+func projectMemorySyncTargetEqual(left, right *ProjectMemorySyncTarget) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	return core.PathEqual(left.CanonicalRoot, right.CanonicalRoot) && left.Relay.Equal(right.Relay)
 }
 
 // WorkerWorkspace is the working directory a bare-target worker must be able
@@ -160,7 +189,7 @@ func (r LifecycleFailureReason) String() string {
 	case LifecycleFailureReasonRetainedMoveSource:
 		return "Suspension interrupted Move before the destination was ready; the source workspace was kept. Resume the session to repair its runtime, then retry suspension."
 	case LifecycleFailureReasonUnsealedMoveSource:
-		return "Suspension could not establish a sealed Move checkpoint. Resume the session to repair its runtime, then retry suspension; existing environments and recovery data were kept."
+		return "Suspension could not establish a sealed Move checkpoint. Resume the session with `mj resume` using its current profile and target, then retry suspension, or run `mj destroy --session <id>` to discard the session. Existing environments and recovery data were kept."
 	case LifecycleFailureReasonHarnessUnavailable:
 		return "Suspension could not save the session without its harness, which failed to open; the environment was kept. Resume the session to retry its harness, or destroy it."
 	}

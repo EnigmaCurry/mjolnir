@@ -39,6 +39,10 @@ use crate::pollers::{DashboardLifecycleFailure, DashboardLifecycleUpdate, Lifecy
 
 /// Everything the dashboard learns from a background job.
 pub(crate) enum DashboardIoUpdate {
+    ResumeRows {
+        generation: u64,
+        result: std::result::Result<mj_tui::ResumeRowsAnswer, String>,
+    },
     GuardianStats {
         generation: u64,
         result: std::result::Result<mj_core::guardian::GuardianStatsResponse, String>,
@@ -703,6 +707,7 @@ impl DashboardContext {
             return;
         }
         match update {
+            DashboardIoUpdate::ResumeRows { generation, result } => self.dashboard.apply_resume_rows_build(generation, result),
             DashboardIoUpdate::GuardianStats { generation, result } => self.dashboard.guardian_stats_finished(generation, result),
             DashboardIoUpdate::OperatorAway { away, revision, result } => {
                 self.dashboard.operator_away_request_finished(away, revision, result);
@@ -1377,17 +1382,11 @@ impl DashboardContext {
                 }
             }
             DashboardIoUpdate::WikiRows { request_id, result } => {
-                if self.dashboard.apply_wiki_search_result(request_id, result) {
-                    self.load_resume_preview();
-                }
+                self.dashboard.apply_wiki_search_result(request_id, result);
             }
             DashboardIoUpdate::ResumeTextMatches { request_id, result } => {
-                if self
-                    .dashboard
-                    .apply_resume_text_search_result(request_id, result.map(|page| page.matches))
-                {
-                    self.load_resume_preview();
-                }
+                self.dashboard
+                    .apply_resume_text_search_result(request_id, result.map(|page| page.matches));
             }
             DashboardIoUpdate::SessionTextMatches { request_id, result } => {
                 self.dashboard.apply_sessions_text(request_id, result.map(|page| page.matches));
@@ -1867,7 +1866,7 @@ impl DashboardContext {
         }
     }
 
-    fn load_resume_preview(&mut self) {
+    pub(crate) fn load_resume_preview(&mut self) {
         match self.dashboard.next_wiki_preview() {
             DashboardAction::LoadArchivedBrief { wiki_id } => {
                 spawn_wiki_brief(wiki_id, self.dashboard_io_tx.clone());
@@ -3015,6 +3014,7 @@ mod tests {
 
     fn lifecycle_session(id: &str, workspace_id: &str, state: SessionState) -> SessionRecord {
         SessionRecord {
+            published_mirror_at_ms: None,
             oracle_choice: None,
             oracle: true,
             notifications_ignored: false,

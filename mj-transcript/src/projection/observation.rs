@@ -908,8 +908,15 @@ pub(super) fn project_observation(
             if current.active_turn.is_none() {
                 let start = index
                     .running_turn_start(current)
+                    .or_else(|| {
+                        index
+                            .open_autonomous_turn_before(current, event.ordinal)
+                            .map(|start| index.adopted_autonomous_start(current, start))
+                    })
                     .unwrap_or_else(|| index.adopted_autonomous_start(current, event.ordinal));
                 settle_foreground_tools(index, mutation, Some(start), event);
+                // A crash can leave a stream open even after execution became idle.
+                close_streams(index, mutation, event.recorded_at_ms);
             }
             // A restart during a turn the harness started on its own leaves
             // nothing that can finish it. Without this the session stays
@@ -929,7 +936,6 @@ pub(super) fn project_observation(
                     ),
                     "Work interrupted by session restart",
                 );
-                close_streams(index, mutation, event.recorded_at_ms);
                 mutation.execution = Some(MaterializedExecutionState::Idle);
             }
         }

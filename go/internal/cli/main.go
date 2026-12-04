@@ -31,6 +31,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/BrokkAi/acp-go/jsonvalue"
+
 	"github.com/BrokkAi/mjolnir/go/internal/buildid"
 	"github.com/BrokkAi/mjolnir/go/internal/chat"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
@@ -204,7 +206,38 @@ func (args *daemonArgs) bind(cmd *cobra.Command, run func() error) {
 		args.command = daemonCommandRestart{}
 		return run()
 	})
+
+	var fence daemonFenceArgs
+	fenceCmd := subcommand("fence", "Stop the daemon and mark its store as moved to another machine, so no daemon starts on it and no client spawns one until `mj daemon unfence`. The mark travels with a copy of the database, so a copy refuses to start too until it is unfenced there. Fences only this instance's store: named instances (`--instance`) are separate stores and are not fenced")
+	meta.subcommand(fenceCmd)
+	fence.bind(fenceCmd, func() error {
+		args.command = daemonCommandFence{args: fence}
+		return run()
+	})
+
+	unfenceCmd := subcommand("unfence", "Remove the fence from this instance's store. Does not start a daemon")
+	meta.subcommand(unfenceCmd)
+	leaf(unfenceCmd, func() error {
+		args.command = daemonCommandUnfence{}
+		return run()
+	})
 	group(cmd, true, nil)
+}
+
+// daemonFenceArgs are the arguments of `mj daemon fence`.
+type daemonFenceArgs struct {
+	// to is where the store is going, for example `ssh://host`. Shown in
+	// the refusal on this host.
+	to string
+	// note is shown with the refusal.
+	note *string
+}
+
+func (args *daemonFenceArgs) bind(cmd *cobra.Command, run func() error) {
+	meta := clapOf(cmd)
+	meta.option("to", "Where the store is going, for example `ssh://host`. Shown in the refusal on this host", storeString(&args.to), required())
+	meta.option("note", "A note shown with the refusal", storeOptional(&args.note))
+	leaf(cmd, run)
 }
 
 // daemonCommand is a `mj daemon` subcommand.
@@ -235,11 +268,25 @@ type daemonCommandStop struct{ args daemonStopArgs }
 // build.
 type daemonCommandRestart struct{}
 
+// daemonCommandFence stops the daemon and marks its store as moved to
+// another machine, so no daemon starts on it and no client spawns one until
+// `mj daemon unfence`. The mark travels with a copy of the database, so a
+// copy refuses to start too until it is unfenced there. Fences only this
+// instance's store: named instances (`--instance`) are separate stores and
+// are not fenced.
+type daemonCommandFence struct{ args daemonFenceArgs }
+
+// daemonCommandUnfence removes the fence from this instance's store. It
+// does not start a daemon.
+type daemonCommandUnfence struct{}
+
 func (daemonCommandEndpoint) isDaemonCommand() {}
 func (daemonCommandAfk) isDaemonCommand()      {}
 func (daemonCommandStatus) isDaemonCommand()   {}
 func (daemonCommandStop) isDaemonCommand()     {}
 func (daemonCommandRestart) isDaemonCommand()  {}
+func (daemonCommandFence) isDaemonCommand()    {}
+func (daemonCommandUnfence) isDaemonCommand()  {}
 
 // afkCommand is a `mj daemon afk` subcommand.
 type afkCommand int
@@ -282,9 +329,11 @@ func (args *daemonStopArgs) bind(cmd *cobra.Command, run func() error) {
 // the checkout) plus scratch in `$MJ_KEEP_DIR`. Untracked files are lost
 // unless you `git add` them first; Git-ignored files are never kept.
 //
-// The group "destination" requires at least one of target, profile and
-// cpus.
+// The group "destination" holds target, profile and cpus.
 type moveArgs struct {
+	// cancel cancels a dormant Move whose lifecycle is no longer running. A
+	// Move that already released dispatch finishes rather than cancelling.
+	cancel bool
 	// subagents is the destination delegation policy: native, mjolnir, or
 	// none (no delegation tools). Omit to retain the session's policy, or
 	// the recorded policy when retrying a sealed Move.
@@ -361,6 +410,7 @@ type moveArgs struct {
 // bind declares the move options and the destination group on cmd.
 func (args *moveArgs) bind(cmd *cobra.Command, run func() error) {
 	meta := clapOf(cmd)
+	meta.flag(&args.cancel, "cancel", "Cancel a dormant Move whose lifecycle is no longer running. A Move that already released dispatch finishes rather than cancelling", conflictsWith("destination"))
 	meta.option("subagents", "Destination delegation policy: native, mjolnir, or none (no delegation tools). Omit to retain the session's policy, or the recorded policy when retrying a sealed Move", storeOptional(&args.subagents))
 	meta.option("oracle", "Oracle availability for this session", storeOptional(&args.oracle), possibleValues("enabled", "disabled"))
 	meta.flag(&args.orchestrators, "orchestrators", "Enable orchestrators (requires Mjolnir delegation)")
@@ -389,7 +439,7 @@ func (args *moveArgs) bind(cmd *cobra.Command, run func() error) {
 	meta.flag(&args.yes, "yes", "Confirm interruption and run without an interactive prompt")
 	meta.flag(&args.json, "json", "Print exactly one structured outcome to stdout")
 	meta.flag(&args.clearResources, "clear_resources", "Remove inherited container sizing: use a fixed host's resources, or the destination's default size for a container")
-	meta.group("destination", true, true, "target", "profile", "cpus")
+	meta.group("destination", false, true, "target", "profile", "cpus")
 	leaf(cmd, run)
 }
 
@@ -627,6 +677,9 @@ func runMain(parsed cli) error {
 	if waitExit, ok := parsed.command.(commandDaemonWaitExit); ok {
 		return waitExitRun(waitExit.args)
 	}
+	if pin, ok := parsed.command.(commandMigratePin); ok {
+		return runMigratePin(pin.args)
+	}
 	// First, before any child: every child inherits the limit.
 	core.RaiseOpenFileLimit()
 	core.Install(buildid.Identity())
@@ -634,6 +687,12 @@ func runMain(parsed cli) error {
 	// derives its directories from the instance environment, and the daemon
 	// child inherits it. This also covers `daemon-run`, which is this same
 	// binary, so a per-instance daemon validates its own environment on boot.
+	if receive, ok := parsed.command.(commandMigrateReceive); ok {
+		if err := applyMigrateReceiveEnv(receive.args, parsed.instance); err != nil {
+			return err
+		}
+		return runMigrateReceive(receive.args)
+	}
 	if err := core.ApplyInstanceFlag(parsed.instance); err != nil {
 		return err
 	}
@@ -653,9 +712,14 @@ func runMain(parsed cli) error {
 			return fmt.Errorf("set background working directory to %s: %w", home, err)
 		}
 	}
-	log, err := startControllerLog(commandName(parsed.command), processKindOf(parsed.command))
-	if err != nil {
-		return err
+	// A dry run of `mj migrate` starts no controller log.
+	var log *client.ControllerLog
+	if migrate, ok := parsed.command.(commandMigrate); !ok || !migrate.args.dryRun {
+		var err error
+		log, err = client.StartControllerLog(commandName(parsed.command), processKindOf(parsed.command))
+		if err != nil {
+			return err
+		}
 	}
 	result := runLoggingPanics(parsed)
 	if result != nil {
@@ -666,8 +730,8 @@ func runMain(parsed cli) error {
 	} else {
 		slog.Info("Mjolnir stopped")
 	}
-	if log != nil && log.writerGuard != nil {
-		log.writerGuard.Close()
+	if log != nil {
+		log.Close()
 	}
 	var owned *controller.StoreAlreadyOwnedError
 	if daemonRun && result != nil && errors.As(result, &owned) {
@@ -910,26 +974,26 @@ func suspendAllSessions(ctx context.Context, discardUntracked bool) (int, error)
 // Go has no process-wide panic hook; runLoggingPanics calls this for the
 // command's own goroutine before the panic goes on.
 func logPanic(recovered any) {
-	panicLog("Mjolnir panicked: " + core.PanicMessage(recovered))
+	client.PanicLog("Mjolnir panicked: " + core.PanicMessage(recovered))
 }
 
 // processKindOf classifies a command for log retention: the persistent
 // daemon and any terminal-owning interactive surface each get their own
 // retained window so short CLI invocations never push a long-running
-// process's log out of it. (Rust's process_kind; logging.go's type takes the
-// name processKind.)
-func processKindOf(parsed command) processKind {
+// process's log out of it. (Rust's process_kind; the client package's type
+// takes the name ProcessKind.)
+func processKindOf(parsed command) client.ProcessKind {
 	switch parsed := parsed.(type) {
 	case commandDaemonRun:
-		return processKindDaemon
+		return client.ProcessKindDaemon
 	case nil, commandGo, commandSimple:
-		return processKindTui
+		return client.ProcessKindTui
 	case commandWorkspaces:
 		if parsed.args.command == nil {
-			return processKindTui
+			return client.ProcessKindTui
 		}
 	}
-	return processKindCli
+	return client.ProcessKindCli
 }
 
 // commandName is the command's name as logging records it.
@@ -951,6 +1015,12 @@ func commandName(parsed command) string {
 		return "daemon-run"
 	case commandDaemonWaitExit:
 		return "daemon-wait-exit"
+	case commandMigrate:
+		return "migrate"
+	case commandMigrateReceive:
+		return "migrate-receive"
+	case commandMigratePin:
+		return "migrate-pin"
 	case commandAcp:
 		return "acp"
 	case commandDoctor:
@@ -1128,8 +1198,10 @@ func runCommand(ctx context.Context, parsed command, requestedWorkspace *string,
 		return runDaemonCommand(ctx, parsed.args)
 	case commandDaemonRun:
 		return fmt.Errorf("mj daemon-run: %w", errNotPorted)
-	case commandDaemonWaitExit:
-		panic("the waiter runs before anything else starts")
+	case commandDaemonWaitExit, commandMigrateReceive, commandMigratePin:
+		panic("internal command runs before anything else starts")
+	case commandMigrate:
+		return runMigrate(parsed.args)
 	case commandAcp:
 		return fmt.Errorf("mj acp: %w", errNotPorted)
 	case commandEc2:
@@ -1340,6 +1412,32 @@ func moveFailure(args *moveArgs, message string) core.MoveOutcome {
 // admitted, a lost CLI connection does not cancel the daemon operation; only
 // an explicit Ctrl-C does.
 func moveSession(ctx context.Context, args moveArgs) error {
+	if args.cancel {
+		daemon, err := ConnectOrStart(ctx)
+		if err != nil {
+			return fmt.Errorf("connect to move daemon: %w", err)
+		}
+		defer daemon.Close()
+		if err := daemon.CancelMove(ctx, args.session, nil); err != nil {
+			return err
+		}
+		if args.json {
+			encoded, err := jsonvalue.Marshal(jsonvalue.Object{
+				{Key: "session_id", Value: args.session},
+				{Key: "outcome", Value: "cancel-requested"},
+			})
+			if err != nil {
+				return err
+			}
+			fmt.Println(string(encoded))
+		} else {
+			fmt.Printf("Move cancellation requested for %s. If its dispatch release was already committed, the Move is finishing rather than cancelling.\n", args.session)
+		}
+		return nil
+	}
+	if args.target == nil && args.profile == nil && args.cpus == nil {
+		return errors.New("name a destination with --target, --profile, or --cpus/--memory-gib; or pass --cancel to cancel a dormant Move")
+	}
 	subagents, err := subagentPolicy(args.subagents, args.subagentStraightforward, args.subagentStraightforwardEffort,
 		args.subagentSubtle, args.subagentSubtleEffort, args.subagentModel, args.subagentEffort, args.orchestrators)
 	if err != nil {
@@ -1400,6 +1498,7 @@ func moveSession(ctx context.Context, args moveArgs) error {
 		Consent: core.SuspendConsent{
 			WithoutCheckpoint:   false,
 			ConfirmNoCheckpoint: false,
+			HistoryOnly:         false,
 		},
 		SkipKeepPaths:           slices.Clone(args.skipKeepPaths),
 		SessionID:               args.session,
@@ -1982,7 +2081,11 @@ func formatMoveDryRun(route *core.RoutePreview, skipKeepSizes []core.SkipKeepSiz
 		if preflight.HasBlockers() {
 			out.WriteString("Blockers:\n")
 			for _, blocker := range preflight.Blockers {
-				fmt.Fprintf(&out, "  - %s\n", blocker.Remedy)
+				fmt.Fprintf(&out, "  %s\n", blocker.Title())
+				for _, path := range blocker.Paths {
+					fmt.Fprintf(&out, "    - %s\n", path)
+				}
+				fmt.Fprintf(&out, "    fix: %s\n", blocker.Remedy)
 			}
 		}
 	}
@@ -2020,6 +2123,17 @@ func printMoveHuman(outcome *core.MoveOutcome) {
 	case "unchanged":
 		fmt.Printf("%s is already on %s; unchanged. (operation %s)\n", outcome.SessionID, destination, outcome.OperationID)
 	case "interrupted":
+		if outcome.Error != nil || outcome.Recovery != nil {
+			detail, recovery := "", ""
+			if outcome.Error != nil {
+				detail = ": " + *outcome.Error
+			}
+			if outcome.Recovery != nil {
+				recovery = " Recovery: " + *outcome.Recovery
+			}
+			fmt.Printf("Move interrupted for %s (operation %s)%s%s\n", outcome.SessionID, outcome.OperationID, detail, recovery)
+			return
+		}
 		fmt.Printf("Move for %s will continue after daemon upgrade. (operation %s)\n", outcome.SessionID, outcome.OperationID)
 	default:
 		detail, recovery := "", ""
@@ -2307,7 +2421,7 @@ func suggestedWorkspaceName(workspaces []core.WorkspaceRecord) (string, error) {
 // subcommand type takes the name daemonCommand).
 func runDaemonCommand(ctx context.Context, args daemonArgs) error {
 	switch args.command.(type) {
-	case daemonCommandStatus, daemonCommandStop, daemonCommandRestart:
+	case daemonCommandStatus, daemonCommandStop, daemonCommandRestart, daemonCommandFence, daemonCommandUnfence:
 		forwarded, err := runWhereDaemonLives(ctx, daemonForwardedArgs(), false)
 		if err != nil {
 			return err
@@ -2371,6 +2485,11 @@ func runDaemonCommand(ctx context.Context, args daemonArgs) error {
 			// No endpoint file is the ordinary stopped state.
 			if stopped, ok := client.DaemonNotRunningOf(err); ok {
 				fmt.Printf("Mjolnir daemon is stopped (no %s).\n", stopped.MetadataPath)
+				if fence, err := readStoreFence(); err != nil {
+					fmt.Printf("Could not read the store fence: %s\n", strings.Join(core.ErrorChain(err), ": "))
+				} else if fence != nil {
+					fmt.Printf("The store is fenced. %s\n", fence.Refusal(core.CurrentDataLayout().Root()).Error())
+				}
 				return nil
 			}
 			return fmt.Errorf("Mjolnir daemon is not answering: %w", err)
@@ -2398,6 +2517,11 @@ func runDaemonCommand(ctx context.Context, args daemonArgs) error {
 		}
 		fmt.Printf("Mjolnir daemon %s (version %s) started %s; %d attached client%s; web viewer %s\n",
 			location, version, status.StartedAt, status.AttachedClients, plural, status.PhoneStatus)
+		if identity.Placement.Kind == client.DaemonPlacementKindHost {
+			if worker, ok := core.FindWorkerAncestor(status.Pid); ok {
+				fmt.Println(core.DaemonAncestryWarning(&worker))
+			}
+		}
 		// Two builds can report the same version, so the version line
 		// cannot answer "is my rebuilt code running?". The build identity
 		// the daemon reports can, and it is the question a development
@@ -2424,7 +2548,7 @@ func runDaemonCommand(ctx context.Context, args daemonArgs) error {
 		}
 	case daemonCommandStop:
 		stop := command.args
-		if err := core.EnsureMayControlStore(core.DataDir(), "stop the Mjolnir daemon"); err != nil {
+		if err := core.EnsureMayControlStore(core.CurrentDataLayout().Root(), "stop the Mjolnir daemon"); err != nil {
 			return err
 		}
 		if stop.suspendSessions {
@@ -2458,6 +2582,30 @@ func runDaemonCommand(ctx context.Context, args daemonArgs) error {
 			return nil
 		}
 		fmt.Printf("Mjolnir daemon stopped; detached workers remain active. `%s` suspends them too.\n", mjCommand("daemon stop --suspend-sessions"))
+	case daemonCommandFence:
+		outcome, err := fenceStore(ctx, command.args.to, command.args.note)
+		if err != nil {
+			return err
+		}
+		if outcome.stoppedDaemon {
+			fmt.Println("Stopped the Mjolnir daemon.")
+		}
+		if outcome.replaced != nil {
+			fmt.Printf("Replaced an earlier fence to %s.\n", outcome.replaced.Destination)
+		}
+		fmt.Printf("Fenced the store in %s to %s. No daemon will start on it, and clients will not "+
+			"spawn one, until `%s`. Detached workers keep running.\n",
+			outcome.fence.FencedDataDir, outcome.fence.Destination, mjCommand("daemon unfence"))
+	case daemonCommandUnfence:
+		previous, err := unfenceStore(ctx)
+		if err != nil {
+			return err
+		}
+		if previous != nil {
+			fmt.Printf("Removed the fence to %s. The next `mj` command starts a daemon on this store.\n", previous.Destination)
+		} else {
+			fmt.Println("The store is not fenced.")
+		}
 	case daemonCommandRestart:
 		restarted, err := RestartDaemon(ctx)
 		if err != nil {
@@ -2682,7 +2830,9 @@ const catalogWait = 10 * time.Second
 // a daemon that is already running; doctor never starts one) returns
 // mj-setup's doctor::Catalogs and is declared when mj-setup is ported.
 
-// doctor runs `mj doctor`'s prerequisite checks, which are mj-setup's.
+// doctor runs `mj doctor`'s prerequisite checks, which are mj-setup's. Its
+// "daemon.ancestry" warning (core.DaemonAncestryWarning for a running host
+// daemon with a worker ancestor) lands with them.
 func doctor(ctx context.Context, args doctorArgs) error {
 	return fmt.Errorf("mj doctor: the prerequisite checks are mj-setup's: %w", errNotPorted)
 }

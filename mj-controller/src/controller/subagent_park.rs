@@ -710,10 +710,10 @@ impl Controller {
                 {
                     let marker = format!("parked-move:{}", parked.operation_id);
                     let started = format!("parked-move-started:{}", parked.operation_id);
-                    match super::lifecycle::origin_delta::read_wire::<mj_core::relay::RelaySnapshot>(
-                        &backend, session_id, &worker_root, mj_core::relay::RELAY_STATE_FILE, executor,
+                    match super::worker_binary::inspect_worker_receipts(
+                        executor, &backend, session_id, &worker_root, &[marker.clone(), started.clone()],
                     ) {
-                        Ok(snapshot) if snapshot.as_ref().is_none_or(|snapshot| !snapshot.handled_commands.contains_key(&marker) && !snapshot.handled_commands.contains_key(&started)) => {}
+                        Ok(receipts) if !receipts[&marker] && !receipts[&started] => {}
                         Ok(_) => return Err(error),
                         Err(probe_error) => {
                             tracing::warn!(session_id, error = format!("{probe_error:#}"), "could not prove the failed parked Move boot left its journal uncommitted");
@@ -939,6 +939,8 @@ pub(in crate::controller) mod tests {
         Started,
         Present,
         Unreadable,
+        Fence,
+        InUse,
     }
 
     impl WakeTarget {
@@ -1035,7 +1037,32 @@ pub(in crate::controller) mod tests {
                     "newer draft",
                 )?;
             }
-            let stdout = if command.purpose == "detect target platform" {
+            let stdout = if command.purpose == "inspect worker command receipts" {
+                let (_, marker) = self.failed_boot_journal.as_ref().unwrap();
+                if matches!(marker, FailedBootMarker::Unreadable) {
+                    return Err(anyhow::anyhow!("unreadable relay"));
+                }
+                if matches!(marker, FailedBootMarker::Fence | FailedBootMarker::InUse) {
+                    return Ok(CommandOutput {
+                        status: if matches!(marker, FailedBootMarker::InUse) {
+                            42
+                        } else {
+                            1
+                        },
+                        stdout: if matches!(marker, FailedBootMarker::InUse) {
+                            br#"{"error":"root_in_use_by_live_worker"}"#.to_vec()
+                        } else {
+                            br#"{"error":"unsupported_schema_version","format_version":1036}"#
+                                .to_vec()
+                        },
+                        stderr: Vec::new(),
+                    });
+                }
+                serde_json::to_vec(&serde_json::json!({"handled_commands": {
+                    "parked-move:failed-boot-move": matches!(marker, FailedBootMarker::Present),
+                    "parked-move-started:failed-boot-move": matches!(marker, FailedBootMarker::Started),
+                }}))?
+            } else if command.purpose == "detect target platform" {
                 format!(
                     "{} {}\n",
                     if cfg!(target_os = "macos") {
@@ -1092,7 +1119,6 @@ pub(in crate::controller) mod tests {
     }
 
     fn waking_controller(root: &std::path::Path, startup_delay_ms: u64) -> Controller {
-        use std::os::unix::fs::PermissionsExt;
         register_child(root);
         let mut parent = crate::database::read_durable_session_record("parent-1")
             .unwrap()
@@ -1129,8 +1155,11 @@ pub(in crate::controller) mod tests {
             ),
         ));
         let worker = worker_root.join("hel");
-        std::fs::write(&worker, script).unwrap();
-        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mj_core::test_hooks::install_script_only_fake(
+            worker.parent().unwrap(),
+            worker.file_name().unwrap().to_str().unwrap(),
+            &script,
+        );
         let mut controller = loaded_controller();
         controller.config = crate::controller::test_support::resume_compatibility_config();
         let home = root.join("profile");
@@ -1285,10 +1314,7 @@ pub(in crate::controller) mod tests {
                 .unwrap()
                 .is_none()
         );
-        let snapshot: mj_core::relay::RelaySnapshot = serde_json::from_slice(
-            &std::fs::read(root.path().join(mj_core::relay::RELAY_STATE_FILE)).unwrap(),
-        )
-        .unwrap();
+        let snapshot = mj_worker::stand_in_relay::read_relay_snapshot(root.path()).unwrap();
         assert_eq!(
             snapshot.active_prompt.unwrap().command_id,
             "seed-running-prompt"
@@ -1715,6 +1741,22 @@ pub(in crate::controller) mod tests {
         failed_parked_boot_case(FailedBootMarker::Unreadable).await;
     }
 
+    #[tokio::test]
+    async fn failed_parked_move_with_schema_fence_keeps_destination() {
+        if !isolated("failed_parked_move_with_schema_fence_keeps_destination") {
+            return;
+        }
+        failed_parked_boot_case(FailedBootMarker::Fence).await;
+    }
+
+    #[tokio::test]
+    async fn failed_parked_move_with_live_root_keeps_destination() {
+        if !isolated("failed_parked_move_with_live_root_keeps_destination") {
+            return;
+        }
+        failed_parked_boot_case(FailedBootMarker::InUse).await;
+    }
+
     async fn failed_parked_boot_case(marker: FailedBootMarker) {
         let _writer = crate::database::install_isolated_test_writer();
         let root = tempfile::tempdir().unwrap();
@@ -1980,11 +2022,8 @@ pub(in crate::controller) mod tests {
             .unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if std::fs::read(root.path().join(mj_core::relay::RELAY_STATE_FILE))
+                if mj_worker::stand_in_relay::read_relay_snapshot(root.path())
                     .ok()
-                    .and_then(|bytes| {
-                        serde_json::from_slice::<mj_core::relay::RelaySnapshot>(&bytes).ok()
-                    })
                     .is_some_and(|snapshot| snapshot.active_prompt.is_some())
                 {
                     break;
@@ -2018,10 +2057,7 @@ pub(in crate::controller) mod tests {
             .unwrap()
             .target
             .unwrap();
-        let snapshot: mj_core::relay::RelaySnapshot = serde_json::from_slice(
-            &std::fs::read(root.path().join(mj_core::relay::RELAY_STATE_FILE)).unwrap(),
-        )
-        .unwrap();
+        let snapshot = mj_worker::stand_in_relay::read_relay_snapshot(root.path()).unwrap();
         assert_eq!(
             snapshot.active_prompt.unwrap().command_id,
             "seed-running-prompt"

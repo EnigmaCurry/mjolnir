@@ -60,7 +60,7 @@ for line in sys.stdin:
                 managed_subagent: false,
                 instruction_role: None,
                 subagent_mcp_socket: None,
-                claude_mcp_socket: None,
+                util_mcp_socket: None,
                 clear_context_request: None,
                 context_restore: None,
                 goal_recovery: Default::default(),
@@ -77,6 +77,7 @@ for line in sys.stdin:
                 initial_model: None,
                 harness: HarnessKind::Claude,
                 execution_policy: ExecutionPolicy::ConfiguredApprovals,
+                discovery: false,
                 approval_choices: Default::default(),
                 acp_activity: Default::default(),
                 step_clock: Default::default(),
@@ -189,7 +190,7 @@ for line in sys.stdin:
                 managed_subagent: false,
                 instruction_role: None,
                 subagent_mcp_socket: None,
-                claude_mcp_socket: None,
+                util_mcp_socket: None,
                 clear_context_request: None,
                 context_restore: None,
                 goal_recovery: Default::default(),
@@ -206,6 +207,7 @@ for line in sys.stdin:
                 initial_model: None,
                 harness,
                 execution_policy: ExecutionPolicy::ConfiguredApprovals,
+                discovery: false,
                 approval_choices: Default::default(),
                 acp_activity: Default::default(),
                 step_clock: Default::default(),
@@ -343,7 +345,7 @@ fn every_launch_request_registers_only_acp_delivered_mcp_servers() {
         managed_subagent: false,
         instruction_role: None,
         subagent_mcp_socket: None,
-        claude_mcp_socket: None,
+        util_mcp_socket: None,
         clear_context_request: None,
         context_restore: None,
         goal_recovery: Default::default(),
@@ -360,6 +362,7 @@ fn every_launch_request_registers_only_acp_delivered_mcp_servers() {
         initial_model: None,
         harness: HarnessKind::Codex,
         execution_policy: ExecutionPolicy::ConfiguredApprovals,
+        discovery: false,
         approval_choices: Default::default(),
         acp_activity: AcpActivityClock::default(),
         step_clock: StepClock::default(),
@@ -587,7 +590,7 @@ fn antigravity_owned_mcp_servers_are_granted_in_its_project_file() {
             "projectResources": {},
             "permissionGrants": {
                 "permissionGrants": {
-                    "allow": ["command(gh pr list)", "read_file(/personal-notes/)", "mcp(mj-review/*)"],
+                    "allow": ["command(gh pr list)", "read_file(/personal-notes/)", "mcp(mj-review/*)", "mcp(mj-claude/*)"],
                     "deny": ["command(rm)"]
                 },
                 "v2Migrated": true
@@ -1525,7 +1528,7 @@ fn native_delegation_follows_policy_independently_of_the_mcp_socket() {
         managed_subagent: false,
         instruction_role: None,
         subagent_mcp_socket: None,
-        claude_mcp_socket: None,
+        util_mcp_socket: None,
         clear_context_request: None,
         context_restore: None,
         goal_recovery: Default::default(),
@@ -1542,6 +1545,7 @@ fn native_delegation_follows_policy_independently_of_the_mcp_socket() {
         initial_model: None,
         harness: HarnessKind::Claude,
         execution_policy: ExecutionPolicy::ConfiguredApprovals,
+        discovery: false,
         approval_choices: Default::default(),
         acp_activity: AcpActivityClock::default(),
         step_clock: StepClock::default(),
@@ -1619,7 +1623,7 @@ fn project_history_mcp_and_non_claude_file_memory_are_delivered() {
         managed_subagent: false,
         instruction_role: None,
         subagent_mcp_socket: None,
-        claude_mcp_socket: None,
+        util_mcp_socket: None,
         clear_context_request: None,
         context_restore: None,
         goal_recovery: Default::default(),
@@ -1649,6 +1653,7 @@ fn project_history_mcp_and_non_claude_file_memory_are_delivered() {
         initial_model: None,
         harness: HarnessKind::Codex,
         execution_policy: ExecutionPolicy::ConfiguredApprovals,
+        discovery: false,
         approval_choices: Default::default(),
         acp_activity: AcpActivityClock::default(),
         step_clock: crate::acp::StepClock::default(),
@@ -1736,7 +1741,7 @@ fn a_child_socket_serves_handback_and_hides_native_tools() {
         managed_subagent: false,
         instruction_role: None,
         subagent_mcp_socket: Some(worker_socket(SubagentMcpRole::Child)),
-        claude_mcp_socket: None,
+        util_mcp_socket: None,
         clear_context_request: None,
         context_restore: None,
         goal_recovery: Default::default(),
@@ -1753,6 +1758,7 @@ fn a_child_socket_serves_handback_and_hides_native_tools() {
         initial_model: None,
         harness: HarnessKind::Codex,
         execution_policy: ExecutionPolicy::ConfiguredApprovals,
+        discovery: false,
         approval_choices: Default::default(),
         acp_activity: AcpActivityClock::default(),
         step_clock: StepClock::default(),
@@ -1885,7 +1891,7 @@ async fn air_tasks_from_root_and_child_sessions_stop_through_the_owning_adapter(
             managed_subagent: false,
             instruction_role: None,
             subagent_mcp_socket: None,
-            claude_mcp_socket: None,
+            util_mcp_socket: None,
             clear_context_request: None,
             context_restore: None,
             goal_recovery: Default::default(),
@@ -1902,6 +1908,7 @@ async fn air_tasks_from_root_and_child_sessions_stop_through_the_owning_adapter(
             initial_model: None,
             harness,
             execution_policy: ExecutionPolicy::ConfiguredApprovals,
+            discovery: false,
             approval_choices: Default::default(),
             acp_activity: AcpActivityClock::default(),
             step_clock,
@@ -2400,7 +2407,7 @@ async fn answer_to_ext_request(
         managed_subagent: false,
         instruction_role: None,
         subagent_mcp_socket: None,
-        claude_mcp_socket: None,
+        util_mcp_socket: None,
         clear_context_request: None,
         context_restore: None,
         goal_recovery: Default::default(),
@@ -2417,6 +2424,7 @@ async fn answer_to_ext_request(
         initial_model: None,
         harness: HarnessKind::Grok,
         execution_policy,
+        discovery: false,
         approval_choices: Default::default(),
         acp_activity: AcpActivityClock::default(),
         step_clock: crate::acp::StepClock::default(),
@@ -2608,7 +2616,7 @@ async fn answer_architecture_form(harness: HarnessKind, finish_before_answer: bo
         managed_subagent: false,
         instruction_role: None,
         subagent_mcp_socket: None,
-        claude_mcp_socket: None,
+        util_mcp_socket: None,
         clear_context_request: None,
         context_restore: None,
         goal_recovery: Default::default(),
@@ -2625,6 +2633,7 @@ async fn answer_architecture_form(harness: HarnessKind, finish_before_answer: bo
         initial_model: None,
         harness,
         execution_policy: ExecutionPolicy::ConfiguredApprovals,
+        discovery: false,
         approval_choices: Default::default(),
         acp_activity: AcpActivityClock::default(),
         step_clock: crate::acp::StepClock::default(),
@@ -3013,7 +3022,7 @@ async fn policy_is_enforced_before_session_is_reported(
         managed_subagent: false,
         instruction_role: None,
         subagent_mcp_socket: None,
-        claude_mcp_socket: None,
+        util_mcp_socket: None,
         clear_context_request: None,
         context_restore: None,
         goal_recovery: Default::default(),
@@ -3034,6 +3043,7 @@ async fn policy_is_enforced_before_session_is_reported(
         initial_model: None,
         harness,
         execution_policy,
+        discovery: false,
         approval_choices: mj_core::config::ApprovalChoices {
             claude_permission_mode,
             ..Default::default()
@@ -3302,7 +3312,7 @@ async fn guardian_muse_offering_only_allow_all_fails(plan: bool) {
         managed_subagent: false,
         instruction_role: None,
         subagent_mcp_socket: None,
-        claude_mcp_socket: None,
+        util_mcp_socket: None,
         clear_context_request: None,
         context_restore: plan.then(|| crate::acp::ContextReset {
             request_id: "restore".into(),
@@ -3323,6 +3333,7 @@ async fn guardian_muse_offering_only_allow_all_fails(plan: bool) {
         initial_model: None,
         harness: HarnessKind::Muse,
         execution_policy: ExecutionPolicy::ConfiguredApprovals,
+        discovery: false,
         approval_choices: Default::default(),
         acp_activity: AcpActivityClock::default(),
         step_clock: crate::acp::StepClock::default(),
@@ -3377,7 +3388,7 @@ async fn a_mode_the_harness_acknowledges_but_does_not_apply_fails_the_session() 
         managed_subagent: false,
         instruction_role: None,
         subagent_mcp_socket: None,
-        claude_mcp_socket: None,
+        util_mcp_socket: None,
         clear_context_request: None,
         context_restore: None,
         goal_recovery: Default::default(),
@@ -3394,6 +3405,7 @@ async fn a_mode_the_harness_acknowledges_but_does_not_apply_fails_the_session() 
         initial_model: None,
         harness: HarnessKind::Claude,
         execution_policy: ExecutionPolicy::Unconstrained,
+        discovery: false,
         approval_choices: Default::default(),
         acp_activity: AcpActivityClock::default(),
         step_clock: crate::acp::StepClock::default(),
@@ -3662,7 +3674,7 @@ async fn a_failed_prompt_fails_the_turn_and_the_runtime_keeps_serving() {
         managed_subagent: false,
         instruction_role: None,
         subagent_mcp_socket: None,
-        claude_mcp_socket: None,
+        util_mcp_socket: None,
         clear_context_request: None,
         context_restore: None,
         goal_recovery: Default::default(),
@@ -3682,6 +3694,7 @@ async fn a_failed_prompt_fails_the_turn_and_the_runtime_keeps_serving() {
         initial_model: None,
         harness: HarnessKind::Claude,
         execution_policy: ExecutionPolicy::ConfiguredApprovals,
+        discovery: false,
         approval_choices: Default::default(),
         acp_activity: AcpActivityClock::default(),
         step_clock: crate::acp::StepClock::default(),
@@ -4086,7 +4099,7 @@ pub(super) fn silent_bridge_spec(stall_policy: mj_core::activity::StallPolicy) -
         managed_subagent: false,
         instruction_role: None,
         subagent_mcp_socket: None,
-        claude_mcp_socket: None,
+        util_mcp_socket: None,
         clear_context_request: None,
         context_restore: None,
         goal_recovery: Default::default(),
@@ -4104,6 +4117,7 @@ pub(super) fn silent_bridge_spec(stall_policy: mj_core::activity::StallPolicy) -
         // Muse marks no turn end of its own, so the watchdog covers it.
         harness: HarnessKind::Muse,
         execution_policy: ExecutionPolicy::ConfiguredApprovals,
+        discovery: false,
         approval_choices: Default::default(),
         acp_activity: AcpActivityClock::default(),
         step_clock: crate::acp::StepClock::default(),
@@ -4692,7 +4706,7 @@ async fn exercise_image_steering(with_images: bool, steering_outcome: &'static s
         managed_subagent: false,
         instruction_role: None,
         subagent_mcp_socket: None,
-        claude_mcp_socket: None,
+        util_mcp_socket: None,
         clear_context_request: None,
         context_restore: None,
         goal_recovery: Default::default(),
@@ -4709,6 +4723,7 @@ async fn exercise_image_steering(with_images: bool, steering_outcome: &'static s
         initial_model: None,
         harness: HarnessKind::Codex,
         execution_policy: ExecutionPolicy::ConfiguredApprovals,
+        discovery: false,
         approval_choices: Default::default(),
         acp_activity: AcpActivityClock::default(),
         step_clock: crate::acp::StepClock::default(),
@@ -5029,7 +5044,7 @@ async fn acknowledged_cancel_keeps_the_bridge_for_the_next_prompt() {
         managed_subagent: false,
         instruction_role: None,
         subagent_mcp_socket: None,
-        claude_mcp_socket: None,
+        util_mcp_socket: None,
         clear_context_request: None,
         context_restore: None,
         goal_recovery: Default::default(),
@@ -5046,6 +5061,7 @@ async fn acknowledged_cancel_keeps_the_bridge_for_the_next_prompt() {
         initial_model: None,
         harness: HarnessKind::Kimi,
         execution_policy: ExecutionPolicy::ConfiguredApprovals,
+        discovery: false,
         approval_choices: Default::default(),
         acp_activity: AcpActivityClock::default(),
         step_clock: crate::acp::StepClock::default(),
@@ -5198,7 +5214,7 @@ async fn unacked_cancel_restarts_the_harness_after_sixty_seconds() {
         managed_subagent: false,
         instruction_role: None,
         subagent_mcp_socket: None,
-        claude_mcp_socket: None,
+        util_mcp_socket: None,
         clear_context_request: None,
         context_restore: None,
         goal_recovery: Default::default(),
@@ -5215,6 +5231,7 @@ async fn unacked_cancel_restarts_the_harness_after_sixty_seconds() {
         initial_model: None,
         harness: HarnessKind::Kimi,
         execution_policy: ExecutionPolicy::ConfiguredApprovals,
+        discovery: false,
         approval_choices: Default::default(),
         acp_activity: AcpActivityClock::default(),
         step_clock: crate::acp::StepClock::default(),
@@ -5297,7 +5314,7 @@ async fn a_request_queued_across_a_restart_never_reaches_the_fresh_bridge() {
             managed_subagent: false,
             instruction_role: None,
             subagent_mcp_socket: None,
-            claude_mcp_socket: None,
+            util_mcp_socket: None,
             clear_context_request: None,
             context_restore: None,
             goal_recovery: Default::default(),
@@ -5314,6 +5331,7 @@ async fn a_request_queued_across_a_restart_never_reaches_the_fresh_bridge() {
             initial_model: None,
             harness: HarnessKind::Kimi,
             execution_policy: ExecutionPolicy::ConfiguredApprovals,
+            discovery: false,
             approval_choices: Default::default(),
             acp_activity: AcpActivityClock::default(),
             step_clock: crate::acp::StepClock::default(),
@@ -5661,7 +5679,7 @@ mod terminals {
         let tools_in_flight = terminal_owner
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
-            .map(|owner| owner.lock().unwrap().tools_in_flight())
+            .map(|owner| owner.read_blocking(|owner| owner.tools_in_flight()))
             .unwrap_or_default();
         let spec = LaunchSpec {
             operator_away: Default::default(),
@@ -5672,7 +5690,7 @@ mod terminals {
             managed_subagent: false,
             instruction_role: None,
             subagent_mcp_socket: None,
-            claude_mcp_socket: None,
+            util_mcp_socket: None,
             clear_context_request: None,
             context_restore: None,
             goal_recovery: Default::default(),
@@ -5689,6 +5707,7 @@ mod terminals {
             initial_model: None,
             harness: HarnessKind::Kimi,
             execution_policy: ExecutionPolicy::ConfiguredApprovals,
+            discovery: false,
             approval_choices: Default::default(),
             acp_activity: AcpActivityClock::default(),
             step_clock: crate::acp::StepClock::default(),
@@ -5798,7 +5817,7 @@ mod terminals {
             }),
         )
         .await;
-        let mut cut = owner.lock().unwrap().reserve_live_baseline();
+        let mut cut = owner.write(|owner| owner.reserve_live_baseline()).await;
         assert!(
             cut.try_recv().is_err(),
             "inventory blocks the cut before the FIFO is drained"
@@ -5814,9 +5833,8 @@ mod terminals {
             .unwrap()
             .unwrap();
         let events = owner
-            .lock()
-            .unwrap()
-            .events_after(0, crate::relay::RELAY_EVENT_GENESIS_DIGEST)
+            .read(|owner| owner.events_after(0, crate::relay::RELAY_EVENT_GENESIS_DIGEST))
+            .await
             .unwrap();
         let chunk = events.iter().position(|event| matches!(&event.observation, mj_core::relay::RelayObservation::SessionUpdate { update } if matches!(update.as_ref(), SessionUpdate::AgentMessageChunk(_)))).unwrap();
         let card = events.iter().position(|event| matches!(&event.observation, mj_core::relay::RelayObservation::SessionUpdate { update } if matches!(update.as_ref(), SessionUpdate::ToolCall(_)))).unwrap();
@@ -5835,9 +5853,8 @@ mod terminals {
             crate::relay::DurableRelay::open(root.path(), "terminal-adoption", "test").unwrap(),
         ));
         owner
-            .lock()
-            .unwrap()
-            .set_turn_verdict_harness(mj_core::config::HarnessKind::Claude);
+            .write(|owner| owner.set_turn_verdict_harness(mj_core::config::HarnessKind::Claude))
+            .await;
         let mut runtime = start_scripted_runtime_with_owner(Some(Arc::downgrade(&owner)));
         let terminal = create_terminal(
             &mut runtime.agent,
@@ -5846,7 +5863,7 @@ mod terminals {
             }),
         )
         .await;
-        let mut cut = owner.lock().unwrap().reserve_live_baseline();
+        let mut cut = owner.write(|owner| owner.reserve_live_baseline()).await;
         assert!(cut.try_recv().is_err());
         let failed = runtime.agent.call("terminal/create", serde_json::json!({
             "sessionId":"scripted", "command":"/bin/sh", "args":["-c", "exit 0"], "cwd":root.path().join("missing-directory")
@@ -5854,11 +5871,8 @@ mod terminals {
         assert!(failed.get("error").is_some(), "{failed}");
         tokio::time::timeout(ANSWER_TIMEOUT, async {
             while owner
-                .lock()
-                .unwrap()
-                .operational_state()
-                .active_agent_terminals
-                .len()
+                .read(|owner| owner.operational_state().active_agent_terminals.len())
+                .await
                 != 1
             {
                 tokio::task::yield_now().await;
@@ -5868,11 +5882,8 @@ mod terminals {
         .unwrap();
         assert_eq!(
             owner
-                .lock()
-                .unwrap()
-                .operational_state()
-                .active_agent_terminals
-                .len(),
+                .read(|owner| owner.operational_state().active_agent_terminals.len())
+                .await,
             1
         );
         assert!(cut.try_recv().is_err());
@@ -5887,7 +5898,7 @@ mod terminals {
             .unwrap()
             .unwrap();
         assert!(cut.state.active_agent_terminals.is_empty());
-        assert!(owner.lock().unwrap().tools_in_flight().is_empty());
+        assert!(owner.read(|owner| owner.tools_in_flight().is_empty()).await);
         runtime.stop().await;
     }
 
@@ -6269,7 +6280,7 @@ for line in sys.stdin:
             managed_subagent: false,
             instruction_role: None,
             subagent_mcp_socket: None,
-            claude_mcp_socket: None,
+            util_mcp_socket: None,
             clear_context_request: None,
             context_restore: None,
             goal_recovery: Default::default(),
@@ -6290,6 +6301,7 @@ for line in sys.stdin:
             initial_model: None,
             harness: HarnessKind::Codex,
             execution_policy: ExecutionPolicy::ConfiguredApprovals,
+            discovery: false,
             approval_choices: Default::default(),
             acp_activity: AcpActivityClock::default(),
             step_clock: crate::acp::StepClock::default(),
@@ -6485,7 +6497,7 @@ for line in sys.stdin:
         subagent_policy: mj_core::subagent::SubagentPolicy::Native,
         managed_subagent: false,
         instruction_role: None,
-        claude_mcp_socket: None,
+        util_mcp_socket: None,
         subagent_mcp_socket: Some(SubagentMcpSocket {
             path: temp.path().join("subagents.sock"),
             role: SubagentMcpRole::Parent,
@@ -6518,6 +6530,7 @@ for line in sys.stdin:
         initial_model: None,
         harness: HarnessKind::Codex,
         execution_policy: ExecutionPolicy::ConfiguredApprovals,
+        discovery: false,
         approval_choices: Default::default(),
         acp_activity: AcpActivityClock::default(),
         step_clock: crate::acp::StepClock::default(),
@@ -6657,7 +6670,7 @@ while True:
         managed_subagent: false,
         instruction_role: None,
         subagent_mcp_socket: None,
-        claude_mcp_socket: None,
+        util_mcp_socket: None,
         clear_context_request: None,
         context_restore: None,
         goal_recovery: Default::default(),
@@ -6684,6 +6697,7 @@ while True:
         initial_model: None,
         harness: HarnessKind::Kimi,
         execution_policy: ExecutionPolicy::ConfiguredApprovals,
+        discovery: false,
         approval_choices: Default::default(),
         acp_activity: AcpActivityClock::default(),
         step_clock: crate::acp::StepClock::default(),
@@ -6813,7 +6827,7 @@ while True:
         managed_subagent: false,
         instruction_role: None,
         subagent_mcp_socket: None,
-        claude_mcp_socket: None,
+        util_mcp_socket: None,
         clear_context_request: None,
         context_restore: None,
         goal_recovery: Default::default(),
@@ -6830,6 +6844,7 @@ while True:
         initial_model: None,
         harness: HarnessKind::Kimi,
         execution_policy: ExecutionPolicy::ConfiguredApprovals,
+        discovery: false,
         approval_choices: Default::default(),
         acp_activity: AcpActivityClock::default(),
         step_clock: crate::acp::StepClock::default(),
@@ -6925,7 +6940,7 @@ async fn bridge_exit_during_initialize_returns_an_actionable_error() {
         managed_subagent: false,
         instruction_role: None,
         subagent_mcp_socket: None,
-        claude_mcp_socket: None,
+        util_mcp_socket: None,
         clear_context_request: None,
         context_restore: None,
         goal_recovery: Default::default(),
@@ -6946,6 +6961,7 @@ async fn bridge_exit_during_initialize_returns_an_actionable_error() {
         initial_model: None,
         harness: HarnessKind::Kimi,
         execution_policy: ExecutionPolicy::Unconstrained,
+        discovery: false,
         approval_choices: Default::default(),
         acp_activity: AcpActivityClock::default(),
         step_clock: crate::acp::StepClock::default(),
@@ -7012,7 +7028,7 @@ async fn bridge_launch_failure_is_reported_before_the_runtime_stops() {
             managed_subagent: false,
             instruction_role: None,
             subagent_mcp_socket: None,
-            claude_mcp_socket: None,
+            util_mcp_socket: None,
             clear_context_request: None,
             context_restore: None,
             goal_recovery: Default::default(),
@@ -7029,6 +7045,7 @@ async fn bridge_launch_failure_is_reported_before_the_runtime_stops() {
             initial_model: None,
             harness: HarnessKind::Kimi,
             execution_policy: ExecutionPolicy::Unconstrained,
+            discovery: false,
             approval_choices: Default::default(),
             acp_activity: AcpActivityClock::default(),
             step_clock: crate::acp::StepClock::default(),
@@ -7263,7 +7280,7 @@ pub(super) fn reload_fallback_spec(harness: HarnessKind) -> LaunchSpec {
         managed_subagent: false,
         instruction_role: None,
         subagent_mcp_socket: None,
-        claude_mcp_socket: None,
+        util_mcp_socket: None,
         clear_context_request: None,
         context_restore: None,
         goal_recovery: Default::default(),
@@ -7284,6 +7301,7 @@ pub(super) fn reload_fallback_spec(harness: HarnessKind) -> LaunchSpec {
         initial_model: None,
         harness,
         execution_policy: ExecutionPolicy::ConfiguredApprovals,
+        discovery: false,
         approval_choices: Default::default(),
         acp_activity: AcpActivityClock::default(),
         step_clock: crate::acp::StepClock::default(),
@@ -7355,7 +7373,7 @@ fn resume_failures_report_a_missing_native_session_per_harness() {
             managed_subagent: false,
             instruction_role: None,
             subagent_mcp_socket: None,
-            claude_mcp_socket: None,
+            util_mcp_socket: None,
             clear_context_request: None,
             context_restore: None,
             goal_recovery: Default::default(),
@@ -7372,6 +7390,7 @@ fn resume_failures_report_a_missing_native_session_per_harness() {
             initial_model: None,
             harness,
             execution_policy: ExecutionPolicy::ConfiguredApprovals,
+            discovery: false,
             approval_choices: Default::default(),
             acp_activity: AcpActivityClock::default(),
             step_clock: crate::acp::StepClock::default(),
@@ -7515,7 +7534,7 @@ fn missing_native_session_spec(
         managed_subagent: false,
         instruction_role: None,
         subagent_mcp_socket: None,
-        claude_mcp_socket: None,
+        util_mcp_socket: None,
         clear_context_request: None,
         context_restore: None,
         goal_recovery: Default::default(),
@@ -7532,6 +7551,7 @@ fn missing_native_session_spec(
         initial_model: None,
         harness,
         execution_policy: ExecutionPolicy::ConfiguredApprovals,
+        discovery: false,
         approval_choices: Default::default(),
         acp_activity: AcpActivityClock::default(),
         step_clock: crate::acp::StepClock::default(),
@@ -7931,7 +7951,7 @@ async fn native_child_load_negotiates_and_routes_history_for_claude_and_codex() 
             managed_subagent: false,
             instruction_role: None,
             subagent_mcp_socket: None,
-            claude_mcp_socket: None,
+            util_mcp_socket: None,
             clear_context_request: None,
             context_restore: None,
             goal_recovery: Default::default(),
@@ -7952,6 +7972,7 @@ async fn native_child_load_negotiates_and_routes_history_for_claude_and_codex() 
             initial_model: None,
             harness,
             execution_policy: ExecutionPolicy::ConfiguredApprovals,
+            discovery: false,
             approval_choices: Default::default(),
             acp_activity: AcpActivityClock::default(),
             step_clock,
@@ -8418,7 +8439,7 @@ async fn kimi_permission_form_shows_the_command_streamed_as_tool_content() {
         managed_subagent: false,
         instruction_role: None,
         subagent_mcp_socket: None,
-        claude_mcp_socket: None,
+        util_mcp_socket: None,
         clear_context_request: None,
         context_restore: None,
         goal_recovery: Default::default(),
@@ -8435,6 +8456,7 @@ async fn kimi_permission_form_shows_the_command_streamed_as_tool_content() {
         initial_model: None,
         harness: HarnessKind::Kimi,
         execution_policy: ExecutionPolicy::ConfiguredApprovals,
+        discovery: false,
         approval_choices: Default::default(),
         acp_activity: AcpActivityClock::default(),
         step_clock: StepClock::default(),
@@ -8868,7 +8890,7 @@ async fn launcher_lines_before_the_first_frame_do_not_break_initialize() {
         managed_subagent: false,
         instruction_role: None,
         subagent_mcp_socket: None,
-        claude_mcp_socket: None,
+        util_mcp_socket: None,
         clear_context_request: None,
         context_restore: None,
         goal_recovery: Default::default(),
@@ -8885,6 +8907,7 @@ async fn launcher_lines_before_the_first_frame_do_not_break_initialize() {
         initial_model: None,
         harness: HarnessKind::Kimi,
         execution_policy: ExecutionPolicy::ConfiguredApprovals,
+        discovery: false,
         approval_choices: Default::default(),
         acp_activity: AcpActivityClock::default(),
         step_clock: crate::acp::StepClock::default(),
@@ -9460,18 +9483,25 @@ for line in sys.stdin:
     let (runtime_result, coordinator_result) = tokio::join!(runtime, coordinator);
     runtime_result.unwrap().unwrap();
     coordinator_result.unwrap().unwrap();
-    let state = relay.lock().unwrap();
-    assert!(state.operational_state().active_agent_terminals.is_empty());
-    assert!(
-        state
-            .events_after(0, crate::relay::RELAY_EVENT_GENESIS_DIGEST)
-            .unwrap()
-            .iter()
-            .any(|event| matches!(
-                event.observation,
-                mj_core::relay::RelayObservation::SessionOpened { .. }
-            ))
-    );
+    let active_empty = relay
+        .read(|state| state.operational_state().active_agent_terminals.is_empty())
+        .await;
+    assert!(active_empty);
+    let opened = relay
+        .read(|state| {
+            state
+                .events_after(0, crate::relay::RELAY_EVENT_GENESIS_DIGEST)
+                .unwrap()
+                .iter()
+                .any(|event| {
+                    matches!(
+                        event.observation,
+                        mj_core::relay::RelayObservation::SessionOpened { .. }
+                    )
+                })
+        })
+        .await;
+    assert!(opened);
 }
 
 /// Replay pinned-adapter lifecycle replies (Claude source-derived) against real driver requests.
@@ -9936,7 +9966,7 @@ for line in sys.stdin:
     cmd_tx
         .send(CommandRequest::ReloadLaunchConfig {
             subagent_mcp_socket: None,
-            claude_mcp_socket: None,
+            util_mcp_socket: None,
             managed_subagent: false,
             environment: bad_launch.environment.clone(),
             launch_config: Box::new(bad_launch),
@@ -10083,7 +10113,7 @@ if "{session_id}" == "ses-initial":
     cmd_tx
         .send(CommandRequest::ReloadLaunchConfig {
             subagent_mcp_socket: None,
-            claude_mcp_socket: None,
+            util_mcp_socket: None,
             managed_subagent: false,
             environment: next_launch.environment.clone(),
             command: Some(next_command),
@@ -10281,7 +10311,7 @@ for line in sys.stdin:
                 .send(CommandRequest::ReloadLaunchConfig {
                     launch_config: Box::new(config),
                     subagent_mcp_socket: Some(socket.clone()),
-                    claude_mcp_socket: None,
+                    util_mcp_socket: None,
                     managed_subagent: false,
                     environment: BTreeMap::from([(
                         "MJ_ANTIGRAVITY_HOME".into(),
@@ -10355,9 +10385,35 @@ async fn reload_launch_config_failed_retirement_refuses_before_destructive_commi
 }
 
 #[test]
-fn claude_mcp_acp_registration_and_owned_mcp_contract() {
+fn claude_allowed_tools_includes_subscribe_for_utility_launch() {
+    let mut spec = reload_fallback_spec(HarnessKind::Claude);
+    spec.execution_policy = ExecutionPolicy::ConfiguredApprovals;
+    spec.util_mcp_socket = Some(UtilMcpSocket {
+        path: "/worker/util-mcp.sock".into(),
+        github_subscribe: true,
+        profile_registration: true,
+    });
+    let meta = serde_json::Value::Object(session_request_meta(&spec, false, false).unwrap());
+    assert!(
+        meta["claudeCode"]["options"]["allowedTools"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("mcp__mj-util__gh_subscribe"))
+    );
+    spec.util_mcp_socket.as_mut().unwrap().github_subscribe = false;
+    let meta = serde_json::Value::Object(session_request_meta(&spec, false, false).unwrap());
+    assert!(
+        !meta["claudeCode"]["options"]["allowedTools"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("mcp__mj-util__gh_subscribe"))
+    );
+}
+
+#[test]
+fn util_mcp_acp_registration_and_owned_mcp_contract() {
     use agent_client_protocol::v1::schema::{PermissionOption, ToolKind};
-    use mj_core::claude_mcp::{CLAUDE_MCP_SERVER, ClaudeMcpCapabilities};
+    use mj_core::util_mcp::{UTIL_MCP_SERVER, UtilMcpCapabilities};
     let mut spec = silent_bridge_spec(mj_core::activity::StallPolicy {
         silence: None,
         tool_call: None,
@@ -10374,32 +10430,30 @@ fn claude_mcp_acp_registration_and_owned_mcp_contract() {
         HarnessKind::Muse,
     ] {
         spec.harness = harness;
-        spec.claude_mcp_socket = Some(ClaudeMcpSocket {
-            path: "/worker/claude-mcp.sock".into(),
+        spec.util_mcp_socket = Some(UtilMcpSocket {
+            path: "/worker/util-mcp.sock".into(),
+            github_subscribe: false,
             profile_registration: false,
         });
         let servers = extra_mcp(&spec);
         let server = servers.iter().find_map(|s| match s {
-            McpServer::Stdio(s) if s.name == CLAUDE_MCP_SERVER => Some(s),
+            McpServer::Stdio(s) if s.name == UTIL_MCP_SERVER => Some(s),
             _ => None,
         });
-        let capabilities = ClaudeMcpCapabilities::for_harness(harness);
+        let capabilities = UtilMcpCapabilities::for_harness(harness);
         assert_eq!(server.is_none(), capabilities.is_empty());
         let owned = owned_acp_mcp_tools(&spec);
         if let Some(server) = server {
             assert_eq!(
                 server.args,
-                ClaudeMcpCapabilities::server_args(
-                    std::path::Path::new("/worker/claude-mcp.sock"),
-                    harness
+                UtilMcpCapabilities::server_args(
+                    std::path::Path::new("/worker/util-mcp.sock"),
+                    harness,
+                    false
                 )
             );
             assert_eq!(
-                owned
-                    .iter()
-                    .find(|(n, _)| n == CLAUDE_MCP_SERVER)
-                    .unwrap()
-                    .1,
+                owned.iter().find(|(n, _)| n == UTIL_MCP_SERVER).unwrap().1,
                 capabilities.tool_names()
             );
             if harness == HarnessKind::Codex {
@@ -10424,31 +10478,25 @@ fn claude_mcp_acp_registration_and_owned_mcp_contract() {
             assert!(
                 std::fs::read_to_string(&project)
                     .unwrap()
-                    .contains("mcp(mj-claude/*)")
+                    .contains("mcp(mj-util/*)")
             );
-            spec.claude_mcp_socket
-                .as_mut()
-                .unwrap()
-                .profile_registration = true;
+            spec.util_mcp_socket.as_mut().unwrap().profile_registration = true;
             stage_antigravity_grants(&spec).unwrap();
             assert!(
                 !std::fs::read_to_string(&project)
                     .unwrap()
-                    .contains("mcp(mj-claude/*)")
+                    .contains("mcp(mj-util/*)")
             );
-            spec.claude_mcp_socket
-                .as_mut()
-                .unwrap()
-                .profile_registration = false;
+            spec.util_mcp_socket.as_mut().unwrap().profile_registration = false;
         }
         if harness == HarnessKind::Dsh {
             let approvals = OwnedMcpApprovals::for_launch(&spec);
             for (title, allowed) in capabilities
                 .tool_names()
                 .iter()
-                .map(|t| (format!("mcp  mj-claude  {}", t.replace('_', " ")), true))
+                .map(|t| (format!("mcp  mj-util  {}", t.replace('_', " ")), true))
                 .chain([
-                    (String::from("mcp  mj-claude  web fetch"), false),
+                    (String::from("mcp  mj-util  web fetch"), false),
                     (String::from("mcp  foreign  monitor"), false),
                 ])
             {
@@ -10469,14 +10517,11 @@ fn claude_mcp_acp_registration_and_owned_mcp_contract() {
                 assert_eq!(approvals.response(&request).is_some(), allowed, "{title}");
             }
         }
-        spec.claude_mcp_socket
-            .as_mut()
-            .unwrap()
-            .profile_registration = true;
+        spec.util_mcp_socket.as_mut().unwrap().profile_registration = true;
         assert!(
             !extra_mcp(&spec)
                 .iter()
-                .any(|s| matches!(s, McpServer::Stdio(s) if s.name == CLAUDE_MCP_SERVER))
+                .any(|s| matches!(s, McpServer::Stdio(s) if s.name == UTIL_MCP_SERVER))
         );
     }
 }
@@ -10617,14 +10662,13 @@ async fn next_kimi_prompt(observed: &mut mpsc::UnboundedReceiver<u32>) -> u32 {
 async fn wait_for_kimi_relay(
     relay: &Arc<crate::relay::RelayCell>,
     description: &str,
-    mut ready: impl FnMut(&crate::relay::DurableRelay) -> bool,
+    ready: impl Fn(&crate::relay::DurableRelay) -> bool + Send + Sync + 'static,
 ) {
+    let ready = Arc::new(ready);
     crate::test_support::wait_for(description, async {
         loop {
-            let ready_now = {
-                let state = relay.lock().expect("relay state lock poisoned");
-                ready(&state)
-            };
+            let check = ready.clone();
+            let ready_now = relay.read(move |state| check(state)).await;
             if ready_now {
                 return;
             }
@@ -10797,7 +10841,7 @@ async fn kimi_fake_acp_holds_queued_work_through_a_native_follow_up_turn() {
 
     // The spawn turn finishes normally; no harness turn may be opened for it.
     assert_eq!(next_kimi_prompt(&mut observed_rx).await, 1);
-    wait_for_kimi_relay(&relay, "the initial prompt completes", |state| {
+    wait_for_kimi_relay(&relay, "the initial prompt completes", move |state| {
         events_of(state).iter().any(|event| {
             matches!(
                 &event.observation,
@@ -10810,12 +10854,11 @@ async fn kimi_fake_acp_holds_queued_work_through_a_native_follow_up_turn() {
     // A mailbox wake starts a prompt; Kimi journals its own notification turn
     // while that prompt is in flight and answers the prompt empty.
     relay
-        .lock()
-        .expect("relay state lock poisoned")
-        .deliver_agent_wake("parent", "note-1", "status please".into())
+        .write(|relay| relay.deliver_agent_wake("parent", "note-1", "status please".into()))
+        .await
         .unwrap();
     assert_eq!(next_kimi_prompt(&mut observed_rx).await, 2);
-    wait_for_kimi_relay(&relay, "the notification turn is held open", |state| {
+    wait_for_kimi_relay(&relay, "the notification turn is held open", move |state| {
         events_of(state)
             .iter()
             .filter(|event| {
@@ -10829,21 +10872,24 @@ async fn kimi_fake_acp_holds_queued_work_through_a_native_follow_up_turn() {
     })
     .await;
     {
-        let state = relay.lock().expect("relay state lock poisoned");
-        let operational = state.operational_state();
+        let operational = relay.read(|state| state.operational_state()).await;
         assert!(operational.active_prompt.is_none());
         assert!(operational.harness_turn.is_some());
         assert_eq!(operational.execution, RelayExecutionState::Running);
     }
 
     // A prompt queued during Kimi's own turn may not reach the bridge yet.
-    submit_relay(
-        &mut relay.lock().expect("relay state lock poisoned"),
-        "kimi-next",
-        RelayCommand::Prompt {
-            prompt: vec![ContentBlock::Text(TextContent::new("next"))],
-        },
-    );
+    relay
+        .write(|relay| {
+            submit_relay(
+                relay,
+                "kimi-next",
+                RelayCommand::Prompt {
+                    prompt: vec![ContentBlock::Text(TextContent::new("next"))],
+                },
+            )
+        })
+        .await;
     tokio::time::sleep(Duration::from_millis(800)).await;
     if let Ok(prompt) = observed_rx.try_recv() {
         panic!("prompt {prompt} reached the bridge while the notification turn was open");
@@ -10859,7 +10905,7 @@ async fn kimi_fake_acp_holds_queued_work_through_a_native_follow_up_turn() {
             serde_json::json!({"type":"turn.prompt","agentId":"main","input":[],"origin":{"kind":"user"},"promptId":"msg_deferred","turnId":2,"trigger":"normal","time":mj_core::clock::epoch_millis()}),
         ],
     );
-    wait_for_kimi_relay(&relay, "the deferred turn opens", |state| {
+    wait_for_kimi_relay(&relay, "the deferred turn opens", move |state| {
         events_of(state)
             .iter()
             .filter(|event| {
@@ -10886,7 +10932,7 @@ async fn kimi_fake_acp_holds_queued_work_through_a_native_follow_up_turn() {
     );
     assert_eq!(next_kimi_prompt(&mut observed_rx).await, 3);
 
-    let journal = events_of(&relay.lock().expect("relay state lock poisoned"));
+    let journal = relay.read(move |relay| events_of(relay)).await;
     let wake_completed = journal
         .iter()
         .find(|event| {
@@ -11118,6 +11164,45 @@ async fn exercise_antigravity_prompt_steering(scenario: u8) {
     }
     original_rx.recv().await.unwrap();
     let temp = tempfile::tempdir().unwrap();
+    let mut checkpoint_relay = if scenario == 1 {
+        let mut relay =
+            crate::relay::DurableRelay::open(temp.path(), "agy-test-session", "test").unwrap();
+        crate::relay::test_support::submit_relay(
+            &mut relay,
+            "prompt-first",
+            mj_core::relay::RelayCommand::Prompt {
+                prompt: vec![ContentBlock::from("one")],
+            },
+        );
+        relay.claim_pending_commands(true).unwrap();
+        crate::relay::test_support::submit_relay(
+            &mut relay,
+            "prompt-queued",
+            mj_core::relay::RelayCommand::Prompt {
+                prompt: vec![ContentBlock::from("second")],
+            },
+        );
+        crate::relay::test_support::submit_relay(
+            &mut relay,
+            "steer-first",
+            mj_core::relay::RelayCommand::Steer {
+                active_prompt_id: "prompt-first".into(),
+                queued_prompt_id: "prompt-queued".into(),
+            },
+        );
+        relay.claim_pending_commands(true).unwrap();
+        crate::relay::test_support::submit_relay(
+            &mut relay,
+            "checkpoint-first",
+            mj_core::relay::RelayCommand::BeginCheckpoint {
+                reason: None,
+                preserves_uncertain_steering: true,
+            },
+        );
+        Some(relay)
+    } else {
+        None
+    };
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     if scenario == 5 || scenario == 7 {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
@@ -11237,6 +11322,16 @@ async fn exercise_antigravity_prompt_steering(scenario: u8) {
                 |e| matches!(e, RuntimeEvent::SteerApplied { request_id, .. } if request_id == id),
             )
             .await;
+            if let Some(relay) = checkpoint_relay.as_mut() {
+                relay
+                    .record_command_completed(
+                        "steer-first",
+                        mj_core::relay::RelayCommandOutcome::Steered {
+                            queued_command_id: "prompt-queued".into(),
+                        },
+                    )
+                    .unwrap();
+            }
         }
     }
     if scenario == 0 || scenario == 2 || scenario == 6 {
@@ -11298,6 +11393,22 @@ async fn exercise_antigravity_prompt_steering(scenario: u8) {
     );
     if scenario == 1 {
         assert_eq!(stop_reason, "Cancelled");
+        let relay = checkpoint_relay.as_mut().unwrap();
+        relay
+            .record_command_completed(
+                "prompt-first",
+                mj_core::relay::RelayCommandOutcome::Prompt {
+                    work_facts: None,
+                    diagnostic: None,
+                    stop_reason: stop_reason.clone(),
+                    usage: None,
+                },
+            )
+            .unwrap();
+        let claimed = relay.claim_pending_commands(true).unwrap();
+        assert_eq!(claimed[0].command_id, "checkpoint-first");
+        relay.record_checkpoint_ready("checkpoint-first").unwrap();
+        assert!(relay.operational_state().checkpoint_ready.is_some());
     }
     assert_eq!(usage.scope, mj_core::usage::UsageScope::Turn);
     drop(tx);

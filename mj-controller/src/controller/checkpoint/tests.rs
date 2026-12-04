@@ -1105,7 +1105,10 @@ async fn latch_a_live_checkpoint(
     connection
         .submit(
             barrier_command_id.clone(),
-            RelayCommand::BeginCheckpoint { reason: None },
+            RelayCommand::BeginCheckpoint {
+                reason: None,
+                preserves_uncertain_steering: false,
+            },
         )
         .await
         .unwrap();
@@ -1206,6 +1209,42 @@ async fn worker_upgrade_defers_a_busy_turn_and_keeps_steering_on_the_same_connec
         1,
         "busy deferral must return without detaching or restarting the connection"
     );
+    let mut lease = handle
+        .lease_connection(&crate::controller::test_support::session_admission(
+            handle.session_id(),
+        ))
+        .await
+        .unwrap();
+    let connection = lease.connection_mut();
+    let barrier_id = new_command_id("checkpoint").unwrap();
+    connection
+        .submit(
+            barrier_id.clone(),
+            RelayCommand::BeginCheckpoint {
+                reason: None,
+                preserves_uncertain_steering: false,
+            },
+        )
+        .await
+        .unwrap();
+    let cut = wait_for_checkpoint_barrier(
+        connection,
+        LATCH_RELAY_SESSION,
+        &barrier_id,
+        CHECKPOINT_BARRIER_TIMEOUT,
+        BarrierBusyPolicy::InterruptWhileRunning,
+        HarnessKind::Codex,
+    )
+    .await
+    .unwrap();
+    assert!(cut.operational.checkpoint_ready.is_some());
+    assert!(
+        cut.operational
+            .queued_prompts
+            .iter()
+            .any(|p| p.command_id == "steering-input")
+    );
+    lease.release();
     channels.shutdown.shutdown().await.unwrap();
 }
 
@@ -2289,24 +2328,27 @@ async fn a_checkpoint_archives_a_queued_mailbox_wake_from_the_worker_queue() {
     // Exercise the paged cut read with input larger than one relay frame.
     let quota_text = "東京".repeat(mj_core::relay::MAX_FRAME_BYTES / 6 + 1000);
     if protocol >= mj_core::relay::RELAY_CHECKPOINT_QUOTA_INPUT_PROTOCOL {
-        let path = relay_root.join(mj_core::relay::RELAY_STATE_FILE);
-        let mut snapshot: mj_core::relay::RelaySnapshot =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        snapshot.quota_interrupted_input =
-            vec![agent_client_protocol::v1::schema::ContentBlock::from(
-                quota_text.clone(),
-            )];
-        let queued_id = snapshot.queued_prompts[0].command_id.clone();
-        snapshot.steered_prompt_contexts.insert(
-            queued_id.clone(),
-            vec![agent_client_protocol::v1::schema::ContentBlock::from(
-                "saved injected steering",
-            )],
-        );
-        snapshot
-            .mailbox_prompt_contexts
-            .insert(queued_id, claimed_context.clone());
-        std::fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        mj_worker::stand_in_relay::mutate_relay_snapshot(
+            &relay_root,
+            LATCH_RELAY_SESSION,
+            |snapshot| {
+                snapshot.quota_interrupted_input =
+                    vec![agent_client_protocol::v1::schema::ContentBlock::from(
+                        quota_text.clone(),
+                    )];
+                let queued_id = snapshot.queued_prompts[0].command_id.clone();
+                snapshot.steered_prompt_contexts.insert(
+                    queued_id.clone(),
+                    vec![agent_client_protocol::v1::schema::ContentBlock::from(
+                        "saved injected steering",
+                    )],
+                );
+                snapshot
+                    .mailbox_prompt_contexts
+                    .insert(queued_id, claimed_context.clone());
+            },
+        )
+        .unwrap();
     }
 
     let mut session = checkpoint_test_session(LATCH_RELAY_SESSION);
@@ -2396,10 +2438,7 @@ async fn a_checkpoint_archives_a_queued_mailbox_wake_from_the_worker_queue() {
             std::fs::read(worker_root.join("launch.json")).unwrap(),
             launch
         );
-        let retained: mj_core::relay::RelaySnapshot = serde_json::from_slice(
-            &std::fs::read(relay_root.join(mj_core::relay::RELAY_STATE_FILE)).unwrap(),
-        )
-        .unwrap();
+        let retained = mj_worker::stand_in_relay::read_relay_snapshot(&relay_root).unwrap();
         assert!(
             retained
                 .frozen_prompt_contexts
@@ -2969,9 +3008,8 @@ async fn a_close_latch_reuses_an_unchanged_archive_and_exports_after_new_content
     let after = connection.connection_mut().sync().await.unwrap();
     assert_eq!(after.operational.execution, RelayExecutionState::Running);
     assert!(after.operational.checkpoint_barrier.is_none());
-    let journal = std::fs::read_to_string(relay_root.join("relay-journal/active.jsonl")).unwrap();
-    for line in journal.lines() {
-        let event: mj_core::relay::RelayEvent = serde_json::from_str(line).unwrap();
+    let journal = mj_worker::stand_in_relay::read_relay_events(&relay_root).unwrap();
+    for event in journal {
         if event.ordinal > before.operational.latest_ordinal {
             assert!(
                 !matches!(
@@ -3129,6 +3167,10 @@ async fn a_deferred_routine_checkpoint_leaves_no_stage_on_its_target() {
         );
         IsolatedTest::new(test_name)
             .env(STAGE_CLEANUP_TEST_CHILD, "1")
+            .env(
+                LATCH_RELAY_MAX_PROTOCOL,
+                mj_core::relay::RELAY_PROTOCOL_VERSION.to_string(),
+            )
             .env("MJ_DATA_DIR", directory.path())
             .run();
         return;
@@ -3278,11 +3320,31 @@ async fn a_deferred_routine_checkpoint_leaves_no_stage_on_its_target() {
             true,
         )])
         .unwrap();
-    channels
+    let handle = channels
         .control
         .wait_for_session(LATCH_RELAY_SESSION, Duration::from_secs(10))
         .await
         .unwrap();
+    handle
+        .submit(
+            "steering-input".into(),
+            RelayCommand::Prompt {
+                prompt: vec![ContentBlock::from("change direction")],
+            },
+        )
+        .await
+        .unwrap();
+    handle
+        .submit(
+            "steer-running".into(),
+            RelayCommand::Steer {
+                active_prompt_id: "seed-running-prompt".into(),
+                queued_prompt_id: "steering-input".into(),
+            },
+        )
+        .await
+        .unwrap();
+    handle.sync_now().await.unwrap();
 
     let executor = StagingExecutor::default();
     let deferred = controller
@@ -3303,6 +3365,10 @@ async fn a_deferred_routine_checkpoint_leaves_no_stage_on_its_target() {
         panic!("a working session was checkpointed");
     };
     assert!(checkpoint_was_deferred(&error), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("steering delivery is still settling"),
+        "{error:#}"
+    );
     assert!(
         executor
             .purposes()
@@ -3604,8 +3670,11 @@ const IN_PLACE_CLOSE_CHILD: &str = "MJ_TEST_IN_PLACE_CLOSE_CHILD";
 /// overwriting the session's existing suspend checkpoint or tearing down the
 /// source environment before `DestinationOwns` commits.
 #[cfg(unix)]
-#[tokio::test]
-async fn a_cross_target_move_capture_keeps_the_source_target_and_preserves_session_checkpoint() {
+// Hard-won: live Move overflowed the default worker stack during relay sync.
+#[test]
+fn a_cross_target_move_capture_keeps_the_source_target_and_preserves_session_checkpoint() {
+    let runtime = mj_core::runtime::daemon_runtime_builder(1).build().unwrap();
+    runtime.block_on(async {
     if std::env::var_os(IN_PLACE_CLOSE_CHILD).is_none() {
         let directory = tempfile::tempdir().unwrap();
         let name = format!(
@@ -3862,19 +3931,25 @@ async fn a_cross_target_move_capture_keeps_the_source_target_and_preserves_sessi
         )])
         .unwrap();
     let executor = RecordingExecutor::default();
-    let deferred = controller
-        .suspend_session_for_move(
-            &crate::controller::test_support::session_admission(LATCH_RELAY_SESSION),
-            LATCH_RELAY_SESSION,
-            &executor,
-            &channels.control,
-            &mut operation,
-            None,
-            crate::controller::lifecycle::SourceTargetDisposition::RetainForInPlaceSwap,
-            crate::controller::move_session::MoveSourceRelay::default(),
-        )
+    let (deferred, controller, operation, channels, executor) =
+        mj_core::runtime::spawn(async move {
+            let deferred = controller
+                .suspend_session_for_move(
+                    &crate::controller::test_support::session_admission(LATCH_RELAY_SESSION),
+                    LATCH_RELAY_SESSION,
+                    &executor,
+                    &channels.control,
+                    &mut operation,
+                    None,
+                    crate::controller::lifecycle::SourceTargetDisposition::RetainForInPlaceSwap,
+                    crate::controller::move_session::MoveSourceRelay::default(),
+                )
+                .await
+                .unwrap();
+            (deferred, controller, operation, channels, executor)
+        })
         .await
-        .unwrap();
+        .expect("checkpoint task panicked");
     channels.shutdown.shutdown().await.unwrap();
 
     assert!(
@@ -3919,6 +3994,7 @@ async fn a_cross_target_move_capture_keeps_the_source_target_and_preserves_sessi
         !purposes.iter().any(|purpose| purpose.contains("podman")),
         "no container command ran at all: {purposes:?}"
     );
+    });
 }
 
 /// Run `test_name` in its own process with its own store, behind a scripted

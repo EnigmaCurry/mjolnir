@@ -154,6 +154,12 @@ async fn run_remote_session_actor_inner(
                     reply: remote_reply,
                 }
             }
+            ActorCommand::FinalLiveSync { reply, .. } => {
+                let _ = reply.send(Err(anyhow::anyhow!(
+                    "final live sync requires the controller daemon"
+                )));
+                continue;
+            }
             ActorCommand::Sync { reply } => RemoteSessionRequest::Sync {
                 session_id: session_id.clone(),
                 reply,
@@ -516,6 +522,7 @@ pub fn spawn_remote_session_manager() -> Result<RemoteSessionManagerChannels> {
             harness_failure: Default::default(),
             guardian_stage1: Default::default(),
             guardian_stats: Default::default(),
+            sync_repositories: Default::default(),
             model_policies: watch::channel(BTreeMap::new()).0,
             commands: commands_tx,
             launches: launches_tx,

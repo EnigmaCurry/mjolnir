@@ -832,6 +832,7 @@ func refreshProfileWithCacheRoot(ctx context.Context, logger *slog.Logger, reque
 				report.PaidCredits = codex.PaidCredits
 				report.MonthlyPriceUsd = codex.MonthlyPriceUsd
 				report.BankedResets = codex.BankedResets
+				report.AccountIdentityHash = codex.AccountIdentityHash
 			}
 		}
 	case core.HarnessKindClaude:
@@ -884,6 +885,7 @@ func refreshProfileWithCacheRoot(ctx context.Context, logger *slog.Logger, reque
 		report.PaidCredits = claude.PaidCredits
 		report.MonthlyPriceUsd = claude.MonthlyPriceUsd
 		report.BankedResets = claude.BankedResets
+		report.AccountIdentityHash = claude.AccountIdentityHash
 	case core.HarnessKindKimi:
 		var windows []client.QuotaWindow
 		var extra *string
@@ -1164,10 +1166,10 @@ func codexLoginNeedsRefresh(expiryMillis *int64, lastRefreshMillis *int64, nowMi
 	expiry := *expiryMillis
 	var lifetime int64
 	if lastRefreshMillis != nil {
-		lifetime = quotaSaturatingSubInt64(expiry, *lastRefreshMillis)
+		lifetime = core.SaturatingSubInt64(expiry, *lastRefreshMillis)
 	}
 	margin := max(codexMinimumRefreshMarginMs, lifetime/10)
-	return quotaSaturatingSubInt64(expiry, nowMillis) < margin
+	return core.SaturatingSubInt64(expiry, nowMillis) < margin
 }
 
 func credentialMarkerFingerprint(ctx context.Context, path string) (*string, error) {
@@ -1597,11 +1599,11 @@ func kimiLimitLabel(item any, index int) string {
 		seconds := *duration
 		switch unit {
 		case "TIME_UNIT_MINUTE", "MINUTE", "MINUTES":
-			seconds = quotaSaturatingMulInt64(seconds, 60)
+			seconds = core.SaturatingMulInt64(seconds, 60)
 		case "TIME_UNIT_HOUR", "HOUR", "HOURS":
-			seconds = quotaSaturatingMulInt64(seconds, 3_600)
+			seconds = core.SaturatingMulInt64(seconds, 3_600)
 		case "TIME_UNIT_DAY", "DAY", "DAYS":
-			seconds = quotaSaturatingMulInt64(seconds, 86_400)
+			seconds = core.SaturatingMulInt64(seconds, 86_400)
 		}
 		switch seconds {
 		case 18_000:
@@ -1677,7 +1679,7 @@ func parseKimiRatioWindow(value any, label string) *client.QuotaWindow {
 		return nil
 	}
 	usedRatio = min(max(usedRatio, 0), 1)
-	usedPercent := quotaF64ToUint8(min(max(math.Ceil(usedRatio*100), 0), 100))
+	usedPercent := quotaF64ToUint8(min(max(math.Ceil(float64(usedRatio*100)), 0), 100))
 	remaining := 100 - usedPercent
 	window := &client.QuotaWindow{
 		Label:            label,
@@ -1691,7 +1693,7 @@ func parseKimiRatioWindow(value any, label string) *client.QuotaWindow {
 }
 
 func canonicalKimiLabel(label string) string {
-	lowercase := quotaASCIILower(label)
+	lowercase := core.ASCIILowercase(label)
 	switch {
 	case strings.Contains(lowercase, "5h") || strings.Contains(lowercase, "5-hour") || strings.Contains(lowercase, "5 hour"):
 		return "5H"
@@ -1790,28 +1792,17 @@ func FormatResetLocal(epoch float64) *string {
 // zone's offset at that instant (Rust's `Local.timestamp_opt(seconds, 0)`
 // then `fixed_offset()`); false outside chrono's representable dates.
 func quotaLocalTimestamp(seconds int64) (time.Time, bool) {
-	if seconds < quotaChronoMinTimestamp || seconds > quotaChronoMaxTimestamp {
+	if seconds < core.ChronoMinUnix || seconds > core.ChronoMaxUnix {
 		return time.Time{}, false
 	}
 	local := time.Unix(seconds, 0).In(time.Local)
 	_, offset := local.Zone()
 	fixed := local.In(time.FixedZone("", offset))
-	if year := fixed.Year(); year < quotaChronoMinYear || year > quotaChronoMaxYear {
+	if year := fixed.Year(); year < core.ChronoMinYear || year > core.ChronoMaxYear {
 		return time.Time{}, false
 	}
 	return fixed, true
 }
-
-// chrono's NaiveDate range: years -262144 through 262143.
-const (
-	quotaChronoMinYear = -262144
-	quotaChronoMaxYear = 262143
-)
-
-var (
-	quotaChronoMinTimestamp = time.Date(quotaChronoMinYear, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
-	quotaChronoMaxTimestamp = time.Date(quotaChronoMaxYear, 12, 31, 23, 59, 59, 0, time.UTC).Unix()
-)
 
 func FormatResetLocalSeconds(epoch int64) *string {
 	return FormatResetLocal(float64(epoch))
@@ -1912,7 +1903,7 @@ func NormalizeResetAt(value string, now time.Time) (time.Time, bool) {
 		var year int
 		var month time.Month
 		var day int
-		switch quotaASCIILower(date) {
+		switch core.ASCIILowercase(date) {
 		case "today":
 			year, month, day = now.Date()
 		case "tomorrow":
@@ -2031,7 +2022,7 @@ func quotaParseClock(value string) (int, int, bool) {
 			return -1
 		}
 		return r
-	}, quotaASCIILower(value))
+	}, core.ASCIILowercase(value))
 	for _, suffix := range []string{"am", "pm"} {
 		if hour, ok := strings.CutSuffix(value, suffix); ok {
 			if !strings.Contains(hour, ":") {
@@ -2098,7 +2089,7 @@ func quotaParseClock(value string) (int, int, bool) {
 // quotaParseMonthDay reads `Aug 14` or `August 14` (chrono's `%b %e` with
 // year appended), case-insensitively; false for a date that does not exist.
 func quotaParseMonthDay(text string, year int) (int, time.Month, int, bool) {
-	lower := quotaASCIILower(text)
+	lower := core.ASCIILowercase(text)
 	for month := time.January; month <= time.December; month++ {
 		long := strings.ToLower(month.String())
 		rest, ok := strings.CutPrefix(lower, long)
@@ -2139,29 +2130,6 @@ func quotaLocalFixedNow() time.Time {
 	return now.In(time.FixedZone("", offset))
 }
 
-// quotaSaturatingSubInt64 is Rust's i64::saturating_sub.
-func quotaSaturatingSubInt64(a, b int64) int64 {
-	difference := a - b
-	if b > 0 && difference > a {
-		return math.MinInt64
-	}
-	if b < 0 && difference < a {
-		return math.MaxInt64
-	}
-	return difference
-}
-
-// quotaASCIILower is Rust's str::to_ascii_lowercase: only ASCII letters
-// change.
-func quotaASCIILower(text string) string {
-	return strings.Map(func(r rune) rune {
-		if 'A' <= r && r <= 'Z' {
-			return r + ('a' - 'A')
-		}
-		return r
-	}, text)
-}
-
 // quotaASCIIUpper is Rust's str::to_ascii_uppercase.
 func quotaASCIIUpper(text string) string {
 	return strings.Map(func(r rune) rune {
@@ -2178,21 +2146,6 @@ func quotaSaturatingSubUint64(a, b uint64) uint64 {
 		return 0
 	}
 	return a - b
-}
-
-// quotaSaturatingMulInt64 is Rust's i64::saturating_mul.
-func quotaSaturatingMulInt64(a, b int64) int64 {
-	if a == 0 || b == 0 {
-		return 0
-	}
-	product := a * b
-	if product/b != a || (a == -1 && b == math.MinInt64) || (b == -1 && a == math.MinInt64) {
-		if (a < 0) != (b < 0) {
-			return math.MinInt64
-		}
-		return math.MaxInt64
-	}
-	return product
 }
 
 // quotaF64ToInt64 is Rust's `f64 as i64`: saturating, NaN as zero.
@@ -2227,7 +2180,7 @@ func quotaParseF64(text string) (float64, bool) {
 	if strings.HasPrefix(body, "+") || strings.HasPrefix(body, "-") {
 		body = body[1:]
 	}
-	if strings.ContainsRune(body, '_') || strings.HasPrefix(quotaASCIILower(body), "0x") {
+	if strings.ContainsRune(body, '_') || strings.HasPrefix(core.ASCIILowercase(body), "0x") {
 		return 0, false
 	}
 	value, err := strconv.ParseFloat(text, 64)

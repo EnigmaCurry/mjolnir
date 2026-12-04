@@ -151,7 +151,7 @@ func TestStoppingAnAbsentDaemonWaitsForALaunchInProgress(t *testing.T) {
 	if rerunInIsolatedChild(t, "MJ_TEST_STOP_WAITS_FOR_DAEMON_LAUNCH") {
 		return
 	}
-	startup, err := acquireStartGuard(context.Background(), filepath.Join(core.DataDir(), "daemon-start.lock"))
+	startup, err := acquireStartGuard(context.Background(), core.CurrentDataLayout().DaemonStartLock())
 	check(t, err)
 	if pathExists(client.MetadataPath()) {
 		t.Fatal("this isolated store starts without a daemon")
@@ -226,7 +226,7 @@ func TestStartupLockRetriesAndAbortsItsPendingBlockerQuery(t *testing.T) {
 		return
 	}
 	ctx := context.Background()
-	path := filepath.Join(core.DataDir(), "daemon-start.lock")
+	path := core.CurrentDataLayout().DaemonStartLock()
 	held, err := acquireStartGuard(ctx, path)
 	check(t, err)
 	listener, metadata := fakeDaemon(t, uint32(os.Getpid()))
@@ -713,7 +713,7 @@ func TestSplashRefreshesBlockersEachSecondForReplacingAndQueuedClients(t *testin
 	}()
 	route, notices := openStartupNoticeRoute()
 	defer route.Close()
-	path := filepath.Join(core.DataDir(), "daemon-start.lock")
+	path := core.CurrentDataLayout().DaemonStartLock()
 	held, err := acquireStartGuard(context.Background(), path)
 	check(t, err)
 	for _, queued := range []bool{false, true} {
@@ -855,11 +855,11 @@ func TestFailedHostLoginPreparationNeverRequestsHandoff(t *testing.T) {
 	}
 	listener, metadata := fakeDaemon(t, uint32(os.Getpid()))
 	defer listener.Close()
-	startup, err := acquireStartGuard(context.Background(), filepath.Join(core.DataDir(), "daemon-start.lock"))
+	startup, err := acquireStartGuard(context.Background(), core.CurrentDataLayout().DaemonStartLock())
 	check(t, err)
 	defer startup.release()
 	prepared := &preparedDaemonLaunch{}
-	err = replaceDaemonWithResolver(context.Background(), startup, &metadata,
+	err = replaceDaemonWithResolver(context.Background(), heldStartLock(startup), &metadata,
 		&client.DaemonPlacement{Kind: client.DaemonPlacementKindHost}, prepared,
 		func() (map[string]string, bool, error) {
 			return nil, false, errors.New("simulated login discovery failure")
@@ -886,6 +886,64 @@ func TestHostLaunchReusesPreparedLoginEnvironment(t *testing.T) {
 	check(t, err)
 	if !slices.Contains(command.Env, "MJ_TEST_PREPARED_LOGIN=restored") {
 		t.Fatalf("environment %q", command.Env)
+	}
+}
+
+func TestSessionIndicatorsAcceptEachMarkerAndWorkerAncestor(t *testing.T) {
+	markerSuffices := func() bool { panic("marker suffices") }
+	if !sessionIndicators(true, false, markerSuffices) || !sessionIndicators(false, true, markerSuffices) {
+		t.Fatal("each marker identifies a session")
+	}
+	if !sessionIndicators(false, false, func() bool { return true }) {
+		t.Fatal("a worker ancestor identifies a session")
+	}
+	if sessionIndicators(false, false, func() bool { return false }) {
+		t.Fatal("no marker and no worker is no session")
+	}
+}
+
+func TestFallbackWaitsForTheInstanceStoreOwnerAfterItsWaiterExits(t *testing.T) {
+	if rerunInIsolatedChild(t, "MJ_TEST_FALLBACK_STORE_OWNER") {
+		return
+	}
+	owner, err := controller.ControllerStoreGuardAcquire()
+	check(t, err)
+	launched := &launchedDaemon{pid: 0, logOffset: 0, container: nil, serviceUnit: nil, racingOwner: true}
+	if !launched.isAlive(context.Background()) {
+		t.Fatal("the store owner keeps a racing launch alive")
+	}
+	owner.Drop()
+	if launched.isAlive(context.Background()) {
+		t.Fatal("a racing launch without the store owner is gone")
+	}
+}
+
+// hostDaemonCommand is Rust's test-only host_daemon_command: the host
+// daemon command with the scope this client would choose.
+func hostDaemonCommand(loginEnvironment map[string]string, found bool) (*exec.Cmd, error) {
+	return hostDaemonCommandWithScope(loginEnvironment, found, daemonScopeLauncher(loginEnvironment, found), systemdOomSupport{})
+}
+
+func TestHostDaemonCommandRemovesSessionEnvironmentEvenFromLogin(t *testing.T) {
+	environment := map[string]string{}
+	for _, name := range []string{
+		"MJ_SESSION_ID",
+		"MJ_SESSION_BASH_ENV",
+		core.SessionNitroMbxEnv,
+		core.SessionGitConfigIncludePath,
+		core.SessionManagedSubagentEnv,
+		core.SessionRawLaunchRecordEnv,
+		core.SessionMessageMCPEnv,
+		core.SessionProjectToolsRoots,
+	} {
+		environment[name] = "session"
+	}
+	command, err := hostDaemonCommand(environment, true)
+	check(t, err)
+	for _, entry := range command.Env {
+		if strings.HasPrefix(entry, "MJ_SESSION_") {
+			t.Fatalf("session variable %q survived", entry)
+		}
 	}
 }
 
@@ -919,7 +977,8 @@ func TestHostDaemonEnvironmentRestoresLoginAndPreservesInstance(t *testing.T) {
 				t.Fatalf("%s = %q (present %t), want %q", name, got, present, expected)
 			}
 		}
-		if mode == "session" {
+		_, underWorker := core.FindWorkerAncestor(uint32(os.Getpid()))
+		if mode == "session" || underWorker {
 			for _, name := range []string{"MJ_SESSION_ID", "MJ_SESSION_BASH_ENV", "MJ_PROFILE_CUSTOM", "BASH_ENV"} {
 				if _, present := seen[name]; present {
 					t.Fatalf("leaked %s", name)

@@ -52,8 +52,12 @@ func mailboxDeliveryStateWith(conn Queryer, sessionID, eventKey string) (Mailbox
 	var accepted bool
 	var ordinal *uint64
 	var failure *string
-	if err := conn.QueryRow(`SELECT accepted_at IS NOT NULL, accepted_ordinal, failure FROM mailbox_outbox
-             WHERE event_key=?1 AND target_session_id=?2`, eventKey, sessionID).Scan(&accepted, &ordinal, &failure); err != nil {
+	if err := conn.QueryRow(`SELECT o.accepted_at IS NOT NULL, o.accepted_ordinal,
+                    COALESCE(o.failure, s.discarded_reason)
+             FROM mailbox_outbox AS o
+             LEFT JOIN mailbox_delivery_state AS s
+               ON s.session_id=o.target_session_id AND s.event_key=o.event_key
+             WHERE o.event_key=?1 AND o.target_session_id=?2`, eventKey, sessionID).Scan(&accepted, &ordinal, &failure); err != nil {
 		return nil, fmt.Errorf("read mailbox delivery %s for session %s: %w", eventKey, sessionID, err)
 	}
 	switch {
@@ -72,7 +76,7 @@ func mailboxDeliveryStateWith(conn Queryer, sessionID, eventKey string) (Mailbox
 
 // clearMailboxWith records a /clear receipt. The receipt survives projection
 // rebuilds. Cleanup and its completion frontier commit together, so
-// historical replay cannot discard newer mail.
+// historical replay cannot discard newer mail or GitHub subscriptions.
 func clearMailboxWith(conn Queryer, sessionID string, ordinal uint64) error {
 	result, err := conn.Exec(`INSERT INTO mailbox_reset_frontiers(session_id, through_ordinal) VALUES (?1, ?2)
          ON CONFLICT(session_id) DO UPDATE SET through_ordinal=excluded.through_ordinal
@@ -85,6 +89,15 @@ func clearMailboxWith(conn Queryer, sessionID string, ordinal uint64) error {
 		return err
 	}
 	if changed > 0 {
+		if err := clearGithubSubscriptionsWith(conn, sessionID, ordinal); err != nil {
+			return err
+		}
+		if _, err := conn.Exec(`UPDATE mailbox_delivery_state SET discarded_reason=?2
+             WHERE session_id=?1 AND carrier_command_id IS NULL
+               AND explicitly_acknowledged=0 AND discarded_reason IS NULL`,
+			sessionID, MailboxClearedReason); err != nil {
+			return err
+		}
 		if _, err := conn.Exec(`UPDATE mailbox_outbox SET accepted_at=?2, failure=?3
              WHERE target_session_id=?1 AND accepted_at IS NULL`,
 			sessionID, core.FormatChronoRFC3339(time.Now()), MailboxClearedReason); err != nil {

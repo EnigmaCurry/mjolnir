@@ -602,10 +602,12 @@ func newCliCommand(parsed *cli) *cobra.Command {
 	var proxy workerCommandProxy
 	var acpSupervisor workerCommandAcpSupervisor
 	var exportCheckpoint workerCommandExportCheckpoint
+	var resolveSuspendBlockers workerCommandResolveSuspendBlockers
 	var suspendPreflight workerCommandSuspendPreflight
 	var restoreCheckpoint workerCommandRestoreCheckpoint
 	var discardQueued workerCommandDiscardQueuedPrompts
 	var installResource workerCommandInstallResource
+	var claudeMcp workerCommandClaudeMcp
 	var memoryMcp workerCommandMemoryMcp
 	mailboxHook := workerCommandMailboxHook{format: mailboxHookFormats[0]}
 	var mailboxRequest workerCommandMailboxRequest
@@ -686,6 +688,10 @@ func newCliCommand(parsed *cli) *cobra.Command {
 			func(flags *pflag.FlagSet) {
 				path(flags, &exportCheckpoint.spec, "spec", "Export specification path, or `-` to read it from standard input")
 			}, func() workerCommand { return exportCheckpoint }),
+		leaf("resolve-suspend-blockers", "Clear hidden index flags and move eligible external worktrees inside the clone", false,
+			func(flags *pflag.FlagSet) {
+				path(flags, &resolveSuspendBlockers.spec, "spec", "")
+			}, func() workerCommand { return resolveSuspendBlockers }),
 		leaf("suspend-preflight", "Run read-only workspace inventory and optional dry-run size estimate on the target", false,
 			func(flags *pflag.FlagSet) {
 				path(flags, &suspendPreflight.spec, "spec", "Preflight specification path, or `-` to read it from standard input")
@@ -718,6 +724,13 @@ func newCliCommand(parsed *cli) *cobra.Command {
 		leaf("install-resource", "Install one streamed resource directory on a remote target", false,
 			func(flags *pflag.FlagSet) { path(flags, &installResource.destination, "destination", "") },
 			func() workerCommand { return installResource }),
+		leaf("claude-mcp", "Serve selective worker utility tools over MCP stdio", false,
+			func(flags *pflag.FlagSet) {
+				path(flags, &claudeMcp.socket, "socket", "")
+				addClapArg(flags, clapParsedValue[core.HarnessKind]{&claudeMcp.harness, core.ParseHarnessKind}, clapArgSpec{
+					id: "harness", long: "harness", action: clapSet, required: true,
+				})
+			}, func() workerCommand { return claudeMcp }),
 		leaf("memory-mcp", "Serve project history tools over MCP stdio", false,
 			func(flags *pflag.FlagSet) {
 				addClapArg(flags, clapOptionValue[string]{&memoryMcp.root, parsePathValue}, clapArgSpec{

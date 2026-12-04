@@ -31,7 +31,8 @@ use mj_core::workspace::{
     new_workspace_id, normalize_workspace_name,
 };
 
-const SCHEMA_VERSION: i64 = 171;
+const MIRROR_SEAL_REVISION: i64 = 173;
+const SCHEMA_VERSION: i64 = 175;
 /// The schema revision this build reads and writes, for migration peers to compare.
 pub const STORE_SCHEMA_VERSION: i64 = SCHEMA_VERSION;
 
@@ -98,6 +99,8 @@ pub use client_state::*;
 mod operator_away;
 mod state_io;
 pub use state_io::*;
+mod session_mirrors;
+pub use session_mirrors::*;
 mod sessions;
 pub use sessions::*;
 mod native_agents;
@@ -114,6 +117,9 @@ pub use review_delivery::partial_review_events;
 mod startup;
 pub use startup::StartFollowup;
 pub use startup::*;
+
+mod notices;
+pub use notices::*;
 mod delegation;
 pub use delegation::*;
 mod worker_restart;
@@ -136,6 +142,7 @@ mod tests;
 #[doc(hidden)]
 pub fn test_session(id: &str, bundle: &str) -> SessionRecord {
     SessionRecord {
+        published_mirror_at_ms: None,
         oracle_choice: None,
         oracle: true,
         notifications_ignored: false,

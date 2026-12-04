@@ -130,26 +130,36 @@ the one writing agent may move it.
 
 4. Build and test once per batch, not per commit. Write the Go for every
    Rust commit of the batch first, committing each as its own Go commit, with
-   no build, vet or test in between; run only `gofmt -w` on the files you
-   touched. Every `go build` recompiles most of the module, because almost
+   no vet or test in between; run `gofmt -w` on the files you touched. When a
+   commit rewrites one package heavily, `go -C go build ./internal/<pkg>/` on
+   that package alone (seconds) keeps compile errors from piling up across
+   commits; do not build the whole module. Every `go build` recompiles most of the module, because almost
    every commit touches `go/internal/core`, which every package imports; one
    build takes about a minute, and building after every commit cost a third
    of a batch's time. When the batch's code is written, from the repository
    root with `LC_ALL=C.UTF-8 LANGUAGE=en` set, run once:
 
        gofmt -l go/internal go/cmd            must print nothing
+       go -C go/scripts/fmacheck run . ../..  must print nothing (see below)
        go -C go build ./...
        go -C go vet <the packages the batch changed>
        go -C go test <the packages the batch changed, and those that use an
                      exported name you changed>
 
-   The packages `worker`, `tui` and `store` are slow (`worker` and `tui` each
-   take longer than Go's default ten-minute test timeout); for those, pass
-   `-run` with the tests the batch touches and the tests of the functions it
-   changes, in one invocation per package. The coordinator runs them whole on
+   The packages `worker` and `store` are slow (`worker` takes about ten
+   minutes, Go's default test timeout); for those, pass `-run` with the tests
+   the batch touches and the tests of the functions it changes, in one
+   invocation per package. `tui` takes about two minutes since `SnapshotMap`
+   stopped copying itself on every edit; run it whole, with `TZ=UTC`. The coordinator runs them whole on
    your pushed commits in a separate checkout and sends you failures. Fix what
    the batch run finds in follow-up commits titled
    `go port: fix <what> (rust <sha>)`, then rerun only the failing tests.
+
+   `fmacheck` lists floating-point products Go may fuse with an addition or
+   subtraction (arm64, and amd64 at GOAMD64=v3), where Rust always rounds the
+   product first. Wrap each in a conversion to its own type,
+   `float64(x*y) + z`; `run . -fix ../..` does it for you. This holds for
+   test files too.
 
    Run any command that may take longer than two minutes with a longer tool
    timeout or in the background, so it does not hang until the tool's

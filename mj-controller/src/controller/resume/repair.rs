@@ -6,6 +6,545 @@ use crate::controller::worker_restart::{InstalledWorkerRestart, WorkerRestartMes
 use mj_core::targets::SshTrafficClass;
 use sha2::Digest;
 
+#[cfg(test)]
+mod mirror_tests {
+    use super::*;
+    use crate::controller::test_support::{
+        IsolatedTest, checkpoint_test_session, local_bundle, test_name,
+    };
+    use mj_core::relay::{GitCapture, SyncType};
+
+    // Hard-won: retained-container recovery submitted a receipt path as a relay command ID.
+    #[test]
+    fn mirror_restore_retained_container_notice_id_is_valid_and_stable() {
+        let source = RestoreSourceId::Mirror {
+            build_dir: format!("/session-mirrors/{}/generation", "a".repeat(200)),
+            manifest_sha256: "b".repeat(64),
+        };
+        for prefix in ["resume-parent-recovery", "resume-checkout-recovery"] {
+            let id = recovery_notice_id(prefix, &source);
+            assert!(mj_core::continuation::valid_command_id(&id));
+            assert_eq!(id, recovery_notice_id(prefix, &source));
+            let mut changed = source.clone();
+            if let RestoreSourceId::Mirror {
+                manifest_sha256, ..
+            } = &mut changed
+            {
+                *manifest_sha256 = "c".repeat(64);
+            }
+            assert_ne!(id, recovery_notice_id(prefix, &changed));
+        }
+    }
+
+    #[test]
+    fn mirror_restore_checkout_retry_preserves_parent_state() {
+        const CHILD: &str = "MJ_MIRROR_CHECKOUT_RETRY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            IsolatedTest::new(test_name(
+                module_path!(),
+                "mirror_restore_checkout_retry_preserves_parent_state",
+            ))
+            .env(CHILD, "1")
+            .isolated_store(dir.path())
+            .run();
+            return;
+        }
+        let _writer = crate::database::install_isolated_test_writer();
+        let temp = tempfile::tempdir().unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let origin = temp.path().join("origin.git");
+        git(temp.path(), &["init", "--bare", origin.to_str().unwrap()]);
+        git(temp.path(), &["clone", origin.to_str().unwrap(), "source"]);
+        let source = temp.path().join("source");
+        git(&source, &["config", "user.email", "test@example.com"]);
+        git(&source, &["config", "user.name", "Test"]);
+        std::fs::write(source.join("tracked"), b"base\n").unwrap();
+        git(&source, &["add", "tracked"]);
+        git(&source, &["commit", "-m", "base"]);
+        git(&source, &["push", "origin", "HEAD"]);
+        std::fs::write(source.join("tracked"), b"commit\n").unwrap();
+        git(&source, &["commit", "-am", "unpushed"]);
+        let head = git(&source, &["rev-parse", "HEAD"]);
+        std::fs::write(source.join("tracked"), b"edited\n").unwrap();
+        let session = checkpoint_test_session("mirror-checkout-retry");
+        crate::database::save_session(&session).unwrap();
+        let mut projection = mj_core::state::MaterializedSession::empty(&session.id);
+        projection.session_title = Some("retained projection".into());
+        crate::database::save_materialized_session(&projection).unwrap();
+        let mut config = mj_core::config::Config::default();
+        config
+            .bundles
+            .insert(session.bundle_id.clone(), local_bundle(&origin));
+        let mut state = mj_core::state::State::default();
+        state
+            .environment_owners
+            .insert(session.id.clone(), session.id.clone());
+        state.sessions.insert(session.id.clone(), session.clone());
+        let mut controller = Controller { config, state };
+        let root = mj_core::config::DataLayout::current().session_mirror_build_dir(&session.id, "");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut snapshot = mj_checkpoint::snapshot::capture_live_workspace_snapshot(
+            &SystemGit,
+            &source,
+            &root.join("pack"),
+            None,
+            None,
+        )
+        .unwrap();
+        if let Some(pack) = &snapshot.pack {
+            std::fs::copy(pack, root.join("pack")).unwrap();
+        }
+        snapshot.metadata.origin_url = Some("https://example.com/repo.git".into());
+        std::fs::write(
+            root.join("metadata"),
+            serde_json::to_vec(&snapshot.metadata).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(root.join("checkout"), br#"{"checkout_subdirectory":null}"#).unwrap();
+        let mut files = Vec::new();
+        for (path, storage) in [
+            ("git/metadata.json", "metadata"),
+            ("git/checkout.json", "checkout"),
+            ("git/pack", "pack"),
+        ] {
+            let bytes = std::fs::read(root.join(storage)).unwrap();
+            files.push(mj_checkpoint::mirror::ManifestFile {
+                path: path.into(),
+                sync_type: SyncType::WholeFile,
+                inode: None,
+                storage: storage.into(),
+                len: bytes.len() as u64,
+                sha256: Some(mj_core::hex::lower_hex(sha2::Sha256::digest(&bytes))),
+                chunk_hashes: vec![],
+                tail_sha256: None,
+                page_size: None,
+                page_hashes: vec![],
+                patches: vec![],
+            });
+        }
+        files.push(mj_checkpoint::mirror::ManifestFile {
+            path: "native/corrupt".into(),
+            sync_type: SyncType::WholeFile,
+            inode: None,
+            storage: "missing-native".into(),
+            len: 1,
+            sha256: None,
+            chunk_hashes: vec![],
+            tail_sha256: None,
+            page_size: None,
+            page_hashes: vec![],
+            patches: vec![],
+        });
+        let manifest = mj_checkpoint::mirror::Manifest {
+            files,
+            repositories_covered: vec!["project".into()],
+            primary_repository: None,
+            worker_fields_ordinal: 0,
+            trigger: "test".into(),
+            git: GitCapture::Captured,
+            git_ordinal: None,
+            git_ordinals: Default::default(),
+            git_capture_times: None,
+            git_notices: vec![],
+        };
+        crate::database::publish_generation(
+            &session.id,
+            1,
+            0,
+            "build",
+            &serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        let generation = crate::database::load_published_generation(&session.id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            select_restore_source(&session, &controller.config, RestoreScope::FullRestore)
+                .unwrap()
+                .into_source()
+                .is_err()
+        );
+        assert!(matches!(
+            select_restore_source(&session, &controller.config, RestoreScope::GitOnly)
+                .unwrap()
+                .into_source()
+                .unwrap(),
+            RestoreSource::Mirror(_)
+        ));
+        let git_selection =
+            select_restore_source(&session, &controller.config, RestoreScope::GitOnly).unwrap();
+        let receipt = RestoreSource::Mirror(SelectedMirror::from(&generation))
+            .id()
+            .unwrap()
+            .receipt_key();
+        let first = controller
+            .mirror_repair_archive_selected(
+                &session,
+                &SelectedMirror::from(&generation),
+                true,
+                &git_selection,
+            )
+            .unwrap();
+        let stale = first.path.clone();
+        drop(first);
+        assert!(!stale.exists());
+        let stage = temp.path().join("stage");
+        std::fs::create_dir(&stage).unwrap();
+        git(&stage, &["clone", origin.to_str().unwrap(), "project"]);
+        let relay = temp.path().join("relay");
+        std::fs::create_dir(&relay).unwrap();
+        let mut durable =
+            mj_worker::relay::DurableRelay::open(&relay, &session.id, "test").unwrap();
+        durable
+            .record_observation(mj_core::relay::RelayObservation::Warning {
+                message: "retained journal".into(),
+            })
+            .unwrap();
+        let journal_ordinal = durable.latest_ordinal();
+        let journal_digest = durable.latest_digest().to_owned();
+        drop(durable);
+        let mut spec = mj_checkpoint::checkpoint::CheckoutRecoverySpec {
+            version: 1,
+            checkpoint_sha256: receipt.clone(),
+            staging_root: stage.clone(),
+            staged_checkout: stage.join("project"),
+            destination_checkout: temp.path().join("restored/project"),
+            additional_checkouts: vec![],
+            restore: mj_checkpoint::checkpoint::CheckpointRestoreSpec {
+                archive_path: stale.clone(),
+                workspace_root: stage.clone(),
+                report_root: None,
+                relay_root: relay,
+                harness_home: temp.path().join("home"),
+                restore_repositories: true,
+                restore_native: false,
+                queue_policy: mj_checkpoint::checkpoint::QueueRestorePolicy::Restore,
+                primary_repository_root: None,
+            },
+        };
+        let spec_path = temp.path().join("recovery.json");
+        std::fs::write(&spec_path, serde_json::to_vec(&spec).unwrap()).unwrap();
+        assert!(mj_worker::checkpoint::restore_checkout_from_spec_file(&spec_path).is_err());
+        // Completion reselects after the staged attempt; corrupt native data
+        // must not change the source identity recorded in the receipt.
+        let retry_selection =
+            select_restore_source(&session, &controller.config, RestoreScope::GitOnly).unwrap();
+        assert_eq!(retry_selection.source.id().unwrap().receipt_key(), receipt);
+        let retry = controller
+            .mirror_repair_archive_selected(
+                &session,
+                &SelectedMirror::from(&generation),
+                true,
+                &retry_selection,
+            )
+            .unwrap();
+        assert_ne!(stale, retry.path);
+        assert_eq!(
+            receipt,
+            RestoreSource::Mirror(SelectedMirror::from(&generation))
+                .id()
+                .unwrap()
+                .receipt_key()
+        );
+        spec.restore.archive_path = retry.path.clone();
+        std::fs::write(&spec_path, serde_json::to_vec(&spec).unwrap()).unwrap();
+        mj_worker::checkpoint::restore_checkout_from_spec_file(&spec_path).unwrap();
+        assert_eq!(
+            git(&spec.destination_checkout, &["rev-parse", "HEAD"]),
+            head
+        );
+        assert_eq!(
+            std::fs::read(spec.destination_checkout.join("tracked")).unwrap(),
+            b"edited\n"
+        );
+        let durable =
+            mj_worker::relay::DurableRelay::open(&spec.restore.relay_root, &session.id, "test")
+                .unwrap();
+        assert_eq!(durable.latest_ordinal(), journal_ordinal);
+        assert_eq!(durable.latest_digest(), journal_digest);
+        assert_eq!(
+            crate::database::load_materialized_session(&session.id)
+                .unwrap()
+                .unwrap(),
+            projection
+        );
+        assert_eq!(
+            std::fs::read_to_string(stage.join(".mj-checkouts-restored")).unwrap(),
+            receipt
+        );
+
+        // A manifest can report a repository whose Git files were never captured.
+        // Resume must synthesize and restore the captured repository and name the other.
+        let mut partial = manifest.clone();
+        partial.files.retain(|file| file.path.starts_with("git/"));
+        partial.repositories_covered.push("second".into());
+        let mut orphan = partial
+            .files
+            .iter()
+            .find(|file| file.path == "git/metadata.json")
+            .unwrap()
+            .clone();
+        orphan.path = "git/second/metadata.json".into();
+        partial.files.push(orphan);
+        let fields = mj_core::relay::SyncWorkerFields {
+            ordinal: 0,
+            assessment_state: None,
+            notification_stack: None,
+            mailbox: mj_core::relay::CheckpointMailboxRead {
+                mailbox: Default::default(),
+                wake_prompts: Default::default(),
+            },
+            native_use_evidence: None,
+            pending_prompt_context: None,
+        };
+        let bytes = serde_json::to_vec(&fields).unwrap();
+        std::fs::write(root.join("fields"), &bytes).unwrap();
+        partial.files.push(mj_checkpoint::mirror::ManifestFile {
+            path: "fields.json".into(),
+            sync_type: SyncType::WholeFile,
+            inode: None,
+            storage: "fields".into(),
+            len: bytes.len() as u64,
+            sha256: Some(mj_core::hex::lower_hex(sha2::Sha256::digest(&bytes))),
+            chunk_hashes: vec![],
+            tail_sha256: None,
+            page_size: None,
+            page_hashes: vec![],
+            patches: vec![],
+        });
+        let bundle = controller
+            .config
+            .bundles
+            .get_mut(&session.bundle_id)
+            .unwrap();
+        let mut second = bundle.repositories[0].clone();
+        second.id = "second".into();
+        second.destination = "second".into();
+        bundle.repositories.push(second);
+        crate::database::publish_generation(
+            &session.id,
+            2,
+            0,
+            "partial",
+            &serde_json::to_string(&partial).unwrap(),
+        )
+        .unwrap();
+        let selection =
+            select_restore_source(&session, &controller.config, RestoreScope::FullRestore).unwrap();
+        assert_eq!(selection.missing_repositories, ["second"]);
+        controller.config.targets.insert(
+            "preflight-test".into(),
+            mj_core::config::TargetTemplate::LocalPodman {
+                container: mj_core::config::ContainerTemplate {
+                    gpus: None,
+                    shm_size: None,
+                    memory_hard_limit: None,
+                    build_cache: None,
+                    image: "example.invalid/test".into(),
+                    pull_policy: Default::default(),
+                    platform: None,
+                    cpus: None,
+                    memory: None,
+                    environment: Default::default(),
+                    workspace_storage: Default::default(),
+                },
+            },
+        );
+        controller
+            .preflight_repository_sources_with_source(
+                &session.id,
+                "preflight-test",
+                false,
+                None,
+                &crate::controller::test_support::RefusingExecutor("mirror preflight"),
+                Some(&selection),
+            )
+            .unwrap();
+        // Checkout repair preflights the Git-only selection even when native data is corrupt.
+        let mut corrupt_native = partial.clone();
+        corrupt_native.files.push(
+            manifest
+                .files
+                .iter()
+                .find(|file| file.path == "native/corrupt")
+                .unwrap()
+                .clone(),
+        );
+        crate::database::publish_generation(
+            &session.id,
+            3,
+            0,
+            "corrupt-native",
+            &serde_json::to_string(&corrupt_native).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            select_restore_source(&session, &controller.config, RestoreScope::FullRestore)
+                .unwrap()
+                .into_source()
+                .is_err()
+        );
+        let checkout_selection =
+            select_restore_source(&session, &controller.config, RestoreScope::GitOnly).unwrap();
+        controller
+            .preflight_repository_sources_with_source(
+                &session.id,
+                "preflight-test",
+                false,
+                None,
+                &crate::controller::test_support::RefusingExecutor("checkout preflight"),
+                Some(&checkout_selection),
+            )
+            .unwrap();
+        assert_eq!(
+            mirror_missing_repositories_notice(&selection.missing_repositories).as_deref(),
+            Some("The mirror did not restore these repositories: second.")
+        );
+        let slot = std::sync::Arc::new(mj_core::recovery_gate::ProjectMemorySyncSlot::default());
+        let guard = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(slot.checkpoint());
+        let prepared = controller
+            .prepare_mirror_archive(&session, &selection, &guard)
+            .unwrap();
+        let workspace = temp.path().join("partial-workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        git(&workspace, &["clone", origin.to_str().unwrap(), "project"]);
+        mj_checkpoint::checkpoint::restore_repositories(
+            &prepared.archive.path,
+            &workspace,
+            &SystemGit,
+        )
+        .unwrap();
+        assert_eq!(
+            git(&workspace.join("project"), &["rev-parse", "HEAD"]),
+            head
+        );
+        assert_eq!(
+            std::fs::read(workspace.join("project/tracked")).unwrap(),
+            b"edited\n"
+        );
+        assert!(!workspace.join("second").exists());
+    }
+
+    #[test]
+    fn mirror_restore_native_repair_resynthesizes_after_failure() {
+        const CHILD: &str = "MJ_MIRROR_REPAIR_SYNTHESIS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            IsolatedTest::new(test_name(
+                module_path!(),
+                "mirror_restore_native_repair_resynthesizes_after_failure",
+            ))
+            .env(CHILD, "1")
+            .isolated_store(dir.path())
+            .run();
+            return;
+        }
+        let _writer = crate::database::install_isolated_test_writer();
+        let session = checkpoint_test_session("mirror-repair-synthesis");
+        let mut config = mj_core::config::Config::default();
+        config.bundles.insert(
+            session.bundle_id.clone(),
+            local_bundle(std::path::Path::new("/project")),
+        );
+        let mut state = mj_core::state::State::default();
+        state
+            .environment_owners
+            .insert(session.id.clone(), session.id.clone());
+        state.sessions.insert(session.id.clone(), session.clone());
+        let controller = Controller { config, state };
+        let root = mj_core::config::DataLayout::current().session_mirror_build_dir(&session.id, "");
+        std::fs::create_dir_all(&root).unwrap();
+        let data = b"complete\npartial";
+        let file = mj_checkpoint::mirror::ManifestFile {
+            path: "native/session.jsonl".into(),
+            sync_type: SyncType::AppendLog,
+            inode: None,
+            storage: "log".into(),
+            len: data.len() as u64,
+            sha256: None,
+            chunk_hashes: vec![mj_core::hex::lower_hex(sha2::Sha256::digest(data))],
+            tail_sha256: None,
+            page_size: None,
+            page_hashes: vec![],
+            patches: vec![],
+        };
+        let manifest = mj_checkpoint::mirror::Manifest {
+            files: vec![file],
+            repositories_covered: vec![],
+            primary_repository: None,
+            worker_fields_ordinal: 0,
+            trigger: "test".into(),
+            git: GitCapture::Borrowed,
+            git_ordinal: None,
+            git_ordinals: Default::default(),
+            git_capture_times: None,
+            git_notices: vec![],
+        };
+        let generation = crate::database::SessionMirrorRecord {
+            session_id: session.id.clone(),
+            generation: 1,
+            capture_ordinal: 0,
+            published_at: "2026-01-01T00:00:00Z".into(),
+            build_dir: "one".into(),
+            manifest_json: serde_json::to_string(&manifest).unwrap(),
+            is_sealed: false,
+        };
+        assert!(
+            controller
+                .mirror_repair_archive(&session, &generation, false)
+                .is_err()
+        );
+        std::fs::write(root.join("log"), data).unwrap();
+        let first = controller
+            .mirror_repair_archive(&session, &generation, false)
+            .unwrap();
+        let first_path = first.path.clone();
+        let archive = mj_checkpoint::archive::read_archive_verified(&first_path).unwrap();
+        assert_eq!(archive.payloads["native/session.jsonl"], b"complete\n");
+        drop(first);
+        assert!(!first_path.exists());
+        let second = controller
+            .mirror_repair_archive(&session, &generation, false)
+            .unwrap();
+        assert_ne!(first_path, second.path);
+        assert_eq!(
+            mj_checkpoint::archive::read_archive_verified(&second.path)
+                .unwrap()
+                .payloads["native/session.jsonl"],
+            b"complete\n"
+        );
+        let second_path = second.path.clone();
+        drop(second);
+        assert!(!second_path.exists());
+    }
+}
+
+// Receipt keys contain paths and punctuation and are not relay command IDs.
+// Hash the complete source identity so retries deduplicate the same notice.
+fn recovery_notice_id(prefix: &str, source: &RestoreSourceId) -> String {
+    format!(
+        "{prefix}-{}",
+        mj_core::hex::lower_hex(sha2::Sha256::digest(source.receipt_key().as_bytes()))
+    )
+}
+
 /// Installation is a completed action under the lifecycle owner, not another
 /// platform/build probe against a second snapshot of the same target.
 pub(in crate::controller) enum RetainedWorker {
@@ -570,7 +1109,15 @@ impl Controller {
     ) -> Result<MaterializedSession> {
         let record = self.state.sessions[session_id].clone();
         let (backend, _) = self.worker_placement(session_id)?;
-        if record.checkpoint.is_none() {
+        let selection = select_restore_source(&record, &self.config, RestoreScope::FullRestore)?;
+        let source = selection.source.clone();
+        if matches!(source, RestoreSource::None) && !selection.failures.is_empty() {
+            bail!(
+                "no recovery copy verifies: {}",
+                selection.failures.join("; ")
+            );
+        }
+        if matches!(source, RestoreSource::None) {
             let profile = self.config.named_profile(&record.last_profile)?;
             let home = super::super::target_profile_home(&backend, session_id, profile);
             if super::super::environment::directory_available(&backend, &home, executor)? {
@@ -581,11 +1128,26 @@ impl Controller {
             let message = without_checkpoint_message(self, &record, &backend);
             return Err(self.persist_missing_native_history(session_id, message)?);
         }
-        let checkpoint = record
-            .checkpoint
-            .as_ref()
-            .expect("checkpoint checked above");
-        let archive = verify_resume_checkpoint(session_id, checkpoint)?;
+        let mut _transient = None;
+        let archive = match &source {
+            RestoreSource::LegacyArchive(checkpoint) => {
+                verify_resume_checkpoint(session_id, checkpoint)?
+            }
+            RestoreSource::Mirror(generation) => {
+                let generated =
+                    self.mirror_repair_archive_selected(&record, generation, false, &selection)?;
+                let checkpoint = mj_core::state::CheckpointMetadata {
+                    archive_path: generated.path.clone(),
+                    sha256: generated.sha256.clone(),
+                    created_at: generation.published_at.clone(),
+                    event_frontier: 0,
+                };
+                let verified = verify_resume_checkpoint(session_id, &checkpoint)?;
+                _transient = Some(generated);
+                verified
+            }
+            RestoreSource::None => unreachable!(),
+        };
         if record
             .native_session_id
             .as_deref()
@@ -644,6 +1206,7 @@ impl Controller {
         )?;
         let remote_archive = format!("{root}/resume-parent-recovery.hel.zip");
         let remote_spec = format!("{root}/resume-parent-recovery.json");
+        let remote_source = format!("{root}/resume-parent-recovery-source.json");
         let remote_seed = format!("{root}/resume-parent-current-seed.json");
         let spec = CheckpointRestoreSpec {
             archive_path: restore_archive_path(
@@ -667,6 +1230,23 @@ impl Controller {
             primary_repository_root: Some(target_path(Path::new(&checkout))),
         };
         let staging = tempfile::tempdir()?;
+        let local_source = staging.path().join("resume-parent-recovery-source.json");
+        std::fs::write(
+            &local_source,
+            serde_json::to_vec(
+                &source
+                    .id()
+                    .context("recovery source disappeared")?
+                    .receipt_key(),
+            )?,
+        )?;
+        super::super::checkpoint::upload_checkpoint_spec(
+            executor,
+            &backend,
+            session_id,
+            &local_source,
+            &remote_source,
+        )?;
         let local_spec = staging.path().join("resume-parent-recovery.json");
         std::fs::write(&local_spec, serde_json::to_vec(&spec)?)?;
         super::super::checkpoint::upload_checkpoint_spec(
@@ -690,7 +1270,8 @@ impl Controller {
         // completed since that archive was captured.
         let (canonical, lost_wakes) = current_parent_projection(
             session_id,
-            Some(&archive.canonical_session),
+            matches!(source, RestoreSource::LegacyArchive(_))
+                .then_some(archive.canonical_session.as_ref()),
             spec.queue_policy,
         )?;
         let seed =
@@ -710,7 +1291,13 @@ impl Controller {
             &backend,
             &root,
             executor,
-            super::super::worker_binary::LaunchHistory::Restored(&archive.canonical_session),
+            super::super::worker_binary::LaunchHistory::Restored(
+                if matches!(source, RestoreSource::Mirror(_)) {
+                    &canonical
+                } else {
+                    &archive.canonical_session
+                },
+            ),
         )?;
         // Build the argv before SSH/container wrapping. Old workers reject
         // this explicit mode rather than treating it as a whole restore.
@@ -780,6 +1367,64 @@ impl Controller {
                 _ => return Ok(recorded),
             };
             let checkpoint = self.state.sessions[session_id].checkpoint.as_ref();
+            let parent_source = if kind == "partial" {
+                Some(
+                    select_restore_source(
+                        &self.state.sessions[session_id],
+                        &self.config,
+                        RestoreScope::FullRestore,
+                    )?
+                    .into_source()?,
+                )
+            } else {
+                None
+            };
+            if matches!(parent_source, Some(RestoreSource::Mirror(_))) {
+                let receipt = execute_checked(
+                    executor,
+                    targets::command_on_locator(
+                        SshTrafficClass::Control,
+                        backend,
+                        session_id,
+                        vec![
+                            "cat".into(),
+                            format!("{root}/resume-parent-recovery-source.json"),
+                        ],
+                        "read parent recovery source receipt",
+                    )?,
+                )?;
+                let receipt: String = serde_json::from_slice(&receipt.stdout)?;
+                ensure!(
+                    parent_source
+                        .as_ref()
+                        .and_then(RestoreSource::id)
+                        .map(|id| id.receipt_key())
+                        .as_deref()
+                        == Some(receipt.as_str()),
+                    "the session's checkpoint changed; run Resume again"
+                );
+            }
+            let checkout_selection = if kind == "checkout-partial" {
+                Some(select_restore_source(
+                    &self.state.sessions[session_id],
+                    &self.config,
+                    RestoreScope::GitOnly,
+                )?)
+            } else {
+                None
+            };
+            if let Some(selection) = &checkout_selection
+                && matches!(selection.source, RestoreSource::None)
+                && !selection.failures.is_empty()
+            {
+                bail!(
+                    "no recovery copy verifies: {}",
+                    selection.failures.join("; ")
+                );
+            }
+            let checkout_source = checkout_selection
+                .as_ref()
+                .map(|selection| selection.source.clone());
             let seed = if kind == "partial" {
                 let output = execute_checked(
                     executor,
@@ -852,8 +1497,13 @@ impl Controller {
             } else {
                 None
             };
-            let text = if kind == "partial" {
-                if let Some(checkpoint) = checkpoint {
+            let mut text = if kind == "partial" {
+                if let Some(RestoreSource::Mirror(generation)) = parent_source.as_ref() {
+                    format!(
+                        "Native history was restored from the recovery copy taken at {} where it was missing; files are current, existing native files and live children were kept.",
+                        generation.published_at
+                    )
+                } else if let Some(checkpoint) = checkpoint {
                     format!(
                         "Native history was restored from the recovery copy taken at {} where it was missing; files are current, existing native files and live children were kept.",
                         checkpoint.created_at
@@ -862,13 +1512,38 @@ impl Controller {
                     "The missing parent runtime was rebuilt from durable state; native history, current files and live children were kept.".to_owned()
                 }
             } else {
-                let checkpoint = checkpoint.context("recovery copy disappeared")?;
+                let created_at = match checkout_source
+                    .as_ref()
+                    .context("recovery copy disappeared")?
+                {
+                    RestoreSource::LegacyArchive(checkpoint) => &checkpoint.created_at,
+                    RestoreSource::Mirror(generation) => &generation.published_at,
+                    RestoreSource::None => bail!("recovery copy disappeared"),
+                };
                 format!(
                     "Checkout recovery completed using the recovery copy taken at {}; any current files and parent history were kept.",
-                    checkpoint.created_at
+                    created_at
                 )
             };
-            let notice_id = if let Some(checkpoint) = checkpoint {
+            if let Some(selection) = &checkout_selection
+                && !selection.missing_repositories.is_empty()
+            {
+                text.push_str(&format!(
+                    " The recovery copy did not restore these repositories: {}.",
+                    selection.missing_repositories.join(", ")
+                ));
+            }
+            let notice_id = if let Some(source) = checkout_source.as_ref() {
+                recovery_notice_id(prefix, &source.id().context("recovery copy disappeared")?)
+            } else if let Some(RestoreSource::Mirror(_)) = parent_source.as_ref() {
+                recovery_notice_id(
+                    prefix,
+                    &parent_source
+                        .as_ref()
+                        .and_then(RestoreSource::id)
+                        .context("recovery copy disappeared")?,
+                )
+            } else if let Some(checkpoint) = checkpoint {
                 format!("{prefix}-{}", checkpoint.sha256)
             } else {
                 format!(
@@ -883,7 +1558,11 @@ impl Controller {
                 .submit(notice_id, RelayCommand::RecordNotice { text })
                 .await?;
             if kind == "checkout-partial" {
-                let checkpoint = checkpoint.context("recovery copy disappeared")?;
+                let source_id = checkout_source
+                    .as_ref()
+                    .and_then(RestoreSource::id)
+                    .context("recovery copy disappeared")?
+                    .receipt_key();
                 let output = execute_checked(
                     executor,
                     targets::command_on_locator(
@@ -906,7 +1585,11 @@ impl Controller {
                     .unwrap_or(&recovery.destination_checkout);
                 ensure!(
                     recovery.version == 1
-                        && recovery.checkpoint_sha256 == checkpoint.sha256
+                        && (recovery.checkpoint_sha256 == source_id
+                            || (matches!(checkout_source, Some(RestoreSource::LegacyArchive(_)))
+                                && checkpoint
+                                    .is_some_and(|checkpoint| recovery.checkpoint_sha256
+                                        == checkpoint.sha256)))
                         && stage.parent()
                             == self
                                 .state
@@ -965,6 +1648,23 @@ impl Controller {
                     "finish recovery receipt",
                 )?,
             )?;
+            if kind == "partial" {
+                execute_checked(
+                    executor,
+                    targets::command_on_locator(
+                        SshTrafficClass::Control,
+                        backend,
+                        session_id,
+                        vec![
+                            "rm".into(),
+                            "-f".into(),
+                            "--".into(),
+                            format!("{root}/resume-parent-recovery-source.json"),
+                        ],
+                        "finish parent recovery source receipt",
+                    )?,
+                )?;
+            }
             // Each iteration removes its durable retry input. A crash before
             // removal replays the same notice command ID, never another line.
             recorded = true;
@@ -978,12 +1678,42 @@ impl Controller {
         session_id: &str,
         discard_queue: bool,
         executor: &(impl CommandExecutor + Sync),
+        selection: &RestoreSelection,
     ) -> Result<MaterializedSession> {
         use mj_checkpoint::checkpoint::{CheckoutRecoveryPublication, CheckoutRecoverySpec};
         let record = self.state.sessions[session_id].clone();
-        let checkpoint = record.checkpoint.as_ref().context(
-            "The parent history was kept but its checkout is missing and no recovery archive holds the files. Supply a recovery archive or restore the checkout, then retry Resume.")?;
-        let archive = verify_resume_checkpoint(session_id, checkpoint)?;
+        if matches!(selection.source, RestoreSource::None) && !selection.failures.is_empty() {
+            bail!(
+                "no recovery copy verifies: {}",
+                selection.failures.join("; ")
+            );
+        }
+        let source = selection.source.clone();
+        let source_id = source.id().context("The parent history was kept but its checkout is missing and no recovery copy holds the files.")?.receipt_key();
+        let mut _transient = None;
+        let generated_archive;
+        let archive = match &source {
+            RestoreSource::LegacyArchive(_) => selection
+                .archive
+                .as_ref()
+                .context("selected archive was not verified")?,
+            RestoreSource::Mirror(generation) => {
+                let generated =
+                    self.mirror_repair_archive_selected(&record, generation, true, selection)?;
+                let checkpoint = mj_core::state::CheckpointMetadata {
+                    archive_path: generated.path.clone(),
+                    sha256: generated.sha256.clone(),
+                    created_at: generation.published_at.clone(),
+                    event_frontier: 0,
+                };
+                generated_archive = verify_resume_checkpoint(session_id, &checkpoint)?;
+                _transient = Some(generated);
+                &generated_archive
+            }
+            RestoreSource::None => bail!(
+                "The parent history was kept but its checkout is missing and no recovery copy holds the files."
+            ),
+        };
         ensure!(
             !archive
                 .manifest
@@ -996,12 +1726,13 @@ impl Controller {
             .github_token_for_repository_preflight(session_id)
             .await?;
         if let ResumeRepositorySourcePreflight::RepositoryMoved(_) = self
-            .preflight_repository_sources(
+            .preflight_repository_sources_with_source(
                 session_id,
                 &record.target_template_id,
                 false,
                 github_token.as_deref(),
                 executor,
+                Some(selection),
             )?
         {
             bail!(
@@ -1057,7 +1788,7 @@ impl Controller {
             "cannot inspect checkout recovery; everything was kept"
         );
         let remote_spec = format!("{root}/resume-checkout-recovery.json");
-        let recovery: CheckoutRecoverySpec =
+        let mut recovery: CheckoutRecoverySpec =
             if String::from_utf8_lossy(&pending.stdout).trim() == "checkout-partial" {
                 let output = execute_checked(
                     executor,
@@ -1116,7 +1847,7 @@ impl Controller {
                 let profile = self.config.named_profile(&record.last_profile)?;
                 CheckoutRecoverySpec {
                     version: 1,
-                    checkpoint_sha256: checkpoint.sha256.clone(),
+                    checkpoint_sha256: source_id.clone(),
                     staging_root: target_path(&stage),
                     staged_checkout: target_path(&staged_checkout),
                     destination_checkout: target_path(&destination),
@@ -1204,7 +1935,12 @@ impl Controller {
             .context("checkout has no parent")?;
         ensure!(
             recovery.version == 1
-                && recovery.checkpoint_sha256 == checkpoint.sha256
+                && (recovery.checkpoint_sha256 == source_id
+                    || record
+                        .checkpoint
+                        .as_ref()
+                        .is_some_and(|checkpoint| recovery.checkpoint_sha256 == checkpoint.sha256
+                            && matches!(source, RestoreSource::LegacyArchive(_))))
                 && allowed_destination
                 && recovery.staging_root.parent() == Some(target_path(stage_parent).as_path())
                 && recovery.staging_root.file_name().is_some_and(|name| name
@@ -1226,6 +1962,17 @@ impl Controller {
                     .any(|part| part == std::path::Component::ParentDir)),
             "pending checkout recovery identity changed; all files were kept"
         );
+        if matches!(source, RestoreSource::Mirror(_)) {
+            // A prior attempt's transient archive is gone. The source ID
+            // above binds this retry; pass this attempt's fresh archive path.
+            recovery.restore.archive_path = restore_archive_path(
+                &backend,
+                &archive.archive_path,
+                &target_path(Path::new(&format!(
+                    "{root}/resume-checkout-recovery.hel.zip"
+                ))),
+            );
+        }
         execute_checked(
             executor,
             targets::command_on_locator(
@@ -1376,7 +2123,7 @@ impl Controller {
 /// keeps no payload for a queued wake, and the worker that held it is gone:
 /// take it from the recovery copy when that holds it, and otherwise leave the
 /// wake out. The caller reports those once its restore has succeeded.
-fn current_parent_projection(
+pub(super) fn current_parent_projection(
     session_id: &str,
     archived: Option<&CanonicalSessionSnapshot>,
     queue_policy: mj_checkpoint::checkpoint::QueueRestorePolicy,
@@ -1413,6 +2160,41 @@ fn current_parent_projection(
         lost.push(queued.command_id.clone());
         false
     });
+    // The recovery copy's hold describes the frontier it was cut at, which can
+    // be older than the queue restored from the projection. Use the steering
+    // the projection recorded for this exact frontier when it has one; fall
+    // back to the copy only when no projection covered that frontier.
+    let projected = crate::database::load_session_steering(session_id)?;
+    let projected = projected.filter(|steering| {
+        steering.through_ordinal == canonical.event_frontier
+            && steering.through_digest == canonical.event_frontier_digest
+    });
+    canonical.uncertain_steering = match projected {
+        Some(projected) => projected
+            .steering
+            .filter(mj_core::relay::SteeringOperation::holds_queue)
+            .filter(|steering| {
+                canonical
+                    .queued_prompts
+                    .iter()
+                    .any(|queued| queued.command_id == steering.queued_prompt_id)
+            })
+            .map(|steering| mj_core::archive::CanonicalUncertainSteering {
+                command_id: steering.command_id,
+                active_prompt_id: steering.active_prompt_id,
+                queued_prompt_id: steering.queued_prompt_id,
+                message: steering.message,
+            }),
+        None => archived
+            .and_then(|archive| archive.uncertain_steering.as_ref())
+            .filter(|steering| {
+                canonical
+                    .queued_prompts
+                    .iter()
+                    .any(|queued| queued.command_id == steering.queued_prompt_id)
+            })
+            .cloned(),
+    };
     Ok((canonical, lost))
 }
 
@@ -1544,4 +2326,57 @@ impl Controller {
         ))
         .await
     }
+}
+
+#[cfg(test)]
+// Hard-won: live restore rejected per-repository Git metadata during preflight.
+#[test]
+fn mirror_restore_preflight_reads_repository_parts() {
+    use mj_core::relay::{GitCapture, SyncType};
+    let dir = tempfile::tempdir().unwrap();
+    let mut files = Vec::new();
+    let metadata = br#"{"origin_url":"https://example.com/repo.git","object_format":"sha1","notices":[],"head":{"Detached":"abc"},"refs":{},"branch_tracking":{},"stash":[],"working_state":null,"working_state_skipped":false,"has_uncommitted_state":false,"worktrees":[],"initialized_submodules":[],"index_gitlinks":[],"remote_refs_stale":false,"prerequisites":[]}"#;
+    for id in ["origin", "second"] {
+        for (name, bytes) in [
+            ("metadata.json", metadata.as_slice()),
+            (
+                "checkout.json",
+                br#"{"checkout_subdirectory":null}"#.as_slice(),
+            ),
+        ] {
+            let storage = format!("{id}-{name}");
+            std::fs::write(dir.path().join(&storage), bytes).unwrap();
+            files.push(mj_checkpoint::mirror::ManifestFile {
+                path: format!("git/{id}/{name}"),
+                sync_type: SyncType::WholeFile,
+                inode: None,
+                storage: storage.into(),
+                len: bytes.len() as u64,
+                sha256: None,
+                chunk_hashes: vec![],
+                tail_sha256: None,
+                page_size: None,
+                page_hashes: vec![],
+                patches: vec![],
+            });
+        }
+    }
+    let manifest = mj_checkpoint::mirror::Manifest {
+        files,
+        repositories_covered: vec!["origin".into(), "second".into()],
+        primary_repository: Some("origin".into()),
+        worker_fields_ordinal: 1,
+        trigger: "test".into(),
+        git: GitCapture::Captured,
+        git_ordinal: Some(1),
+        git_ordinals: Default::default(),
+        git_capture_times: None,
+        git_notices: vec![],
+    };
+    validate_mirror_git_preflight(dir.path(), &manifest).unwrap();
+    let mut incomplete = manifest.clone();
+    incomplete
+        .files
+        .retain(|f| f.path != "git/second/checkout.json");
+    assert!(validate_mirror_git_preflight(dir.path(), &incomplete).is_err());
 }

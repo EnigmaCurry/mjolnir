@@ -16,18 +16,23 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 )
 
 const (
-	ManifestFile        = "mj-harness.json"
-	LeaseFile           = ".lease"
-	CodexCLIEntrypoint  = "node_modules/.bin/codex"
-	managedRuntimesDir  = "mjolnir"
-	managedHarnessesDir = "harnesses"
-	managedNodeDir      = "node"
+	ManifestFile = "mj-harness.json"
+	// BakedHarnessRoot is where a session image keeps its baked harnesses
+	// and Node.js runtime.
+	BakedHarnessRoot      = "/opt/mj-harnesses"
+	BakedNodeManifestFile = "mj-node.json"
+	LeaseFile             = ".lease"
+	CodexCLIEntrypoint    = "node_modules/.bin/codex"
+	managedRuntimesDir    = "mjolnir"
+	managedHarnessesDir   = "harnesses"
+	managedNodeDir        = "node"
 )
 
 // NodeVersion is the exact Node.js release Mjolnir installs when the target
@@ -125,6 +130,54 @@ func managedCacheBase(xdgCacheHome, home string) (string, error) {
 	return filepath.Join(base, managedRuntimesDir), nil
 }
 
+// BakedNodeManifest is the receipt a baked Node.js runtime carries.
+type BakedNodeManifest struct {
+	Schema  uint32 `json:"schema"`
+	Version string `json:"version"`
+}
+
+// BakedNodeManifestCurrent is the receipt for the pinned Node.js runtime.
+func BakedNodeManifestCurrent() BakedNodeManifest {
+	return BakedNodeManifest{Schema: 1, Version: NodeVersion}
+}
+
+// BakedNodeManifestMatches checks that path carries the baked Node.js receipt
+// for version. A missing or unreadable receipt does not match; an I/O error
+// other than a missing file is an error.
+func BakedNodeManifestMatches(path, version string) (bool, error) {
+	file := filepath.Join(path, BakedNodeManifestFile)
+	body, err := os.ReadFile(file)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read %s: %w", file, err)
+	}
+	var manifest BakedNodeManifest
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&manifest); err != nil || decoder.More() {
+		return false, nil
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil || fields["schema"] == nil || fields["version"] == nil {
+		return false, nil
+	}
+	return manifest.Schema == 1 && manifest.Version == version, nil
+}
+
+// BakedHarnessInstallDir is a baked harness's install directory under a
+// baked root.
+func BakedHarnessInstallDir(root string, harness HarnessKind) string {
+	return ManagedHarnessInstallDir(filepath.Join(root, "harnesses"), harness)
+}
+
+// BakedNodeInstallDir is a baked Node.js runtime's directory under a baked
+// root.
+func BakedNodeInstallDir(root, folder string) string {
+	return filepath.Join(root, "node", folder)
+}
+
 // ManagedHarnessInstallDir resolves the pinned install directory under a
 // managed-harness cache root.
 func ManagedHarnessInstallDir(cacheRoot string, harness HarnessKind) string {
@@ -152,20 +205,21 @@ func ManagedHarnessManifestMatches(path string, harness HarnessKind, installID s
 }
 
 const (
-	CodexACPPackage    = "@brokkai/codex-acp"
-	CodexACPVersion    = "1.15.1"
-	CodexCLIVersion    = "0.170.0"
-	ClaudeACPVersion   = "0.108.0"
-	ClaudeCLIVersion   = "2.1.326"
-	KimiVersion        = "2.6.3"
-	GrokVersion        = "1.0.89"
-	MuseACPPackage     = "@brokkai/muse-acp"
-	MuseACPVersion     = "0.26.0"
-	MuseVersion        = "1.4.25-R9361.1"
-	OpencodeVersion    = "2.2.7"
-	DshACPVersion      = "0.8.0"
-	DshACPPackage      = "@brokkai/dsh-acp"
-	AntigravityVersion = "1.5.15"
+	CodexACPPackage  = "@brokkai/codex-acp"
+	CodexACPVersion  = "1.15.1"
+	CodexCLIVersion  = "0.170.0"
+	ClaudeACPVersion = "0.108.0"
+	ClaudeCLIVersion = "2.1.326"
+	KimiVersion      = "2.6.3"
+	GrokVersion      = "1.0.89"
+	MuseACPPackage   = "@brokkai/muse-acp"
+	MuseACPVersion   = "0.26.0"
+	MuseVersion      = "1.4.25-R9361.1"
+	OpencodeVersion  = "2.2.7"
+	DshACPVersion    = "0.8.2"
+	DshACPPackage    = "@brokkai/dsh-acp"
+	// Do not upgrade past 1.5.16 until https://github.com/google-antigravity/antigravity-cli/issues/1890 is fixed.
+	AntigravityVersion = "1.5.16"
 )
 
 // HarnessNodeMinimumVersion is the oldest Node.js the harness runs on.
@@ -339,87 +393,165 @@ func FindUndeliverableDshInstructions(path string) (UndeliverableDshInstructions
 	return UndeliverableDshInstructionsNotUtf8{Line: bytes.Count(contents[:validUpTo], []byte{'\n'}) + 1}, nil
 }
 
-// DshACPScript is the shell commands that start dsh-acp, which the positional
-// arguments name (`"$@"`), for bare and container targets alike.
-//
-// dsh-acp reads HarnessKind.AgentInstructionsFile from its data directory,
-// the session working directory and each additional workspace root,
-// rebuilding that prompt whenever a session is opened. The command points
-// DSH at a private `dsh-home` inside the staged data directory, then clears
-// `DSH_ACP_SYSTEM_PROMPT` so a value from the target's login shell cannot add
-// a second prompt beside the staged file. Without `DSH_ACP_DATA_DIR` dsh-acp
-// would keep its sessions in a `.dsh-acp` directory inside the repository and
-// DSH would use the target account's `~/.dsh`, so the command refuses to
-// start.
-func DshACPScript() string {
+// DshHomeDirectory is the native DSH state directory beneath dsh-acp's data
+// directory.
+const DshHomeDirectory = "dsh-home"
+
+// DshHomePatchFile is the home-level patch layer DSH applies over every
+// profile's composition.
+const DshHomePatchFile = "cordis.patch.yml"
+
+// DshNativeSubagentPluginRows are the DSH base-bundle rows that provide
+// native sub-agents, their tools, the identity prompt and the delegation
+// features built on them. DSH loads them for every profile, so a session
+// that must not delegate natively removes them with DshNativeSubagentsPatch.
+// The ids are the pinned DSH base bundle's;
+// `tests/e2e/dsh_native_subagent_patch.py` checks them against the pinned
+// dsh-acp installation.
+var DshNativeSubagentPluginRows = []string{
+	"subagent",
+	"agent-team",
+	"tool-agent-team",
+	"subagent-spawn-in-process",
+	"subagent-fork-in-process",
+	"tool-subagent-control",
+	"tool-subagent",
+	"tool-subagent-fork",
+	"workflow-ptc",
+	"tool-workflow",
+}
+
+// DshNativeSubagentsPatch is the DSH home patch for one launch.
+// suppressNativeSubagents comes from the session's effective delegation
+// policy (SubagentPolicy.SuppressesNative), so this file applies exactly the
+// decision the harness-neutral launchers make. A native session gets an
+// empty patch rather than no file, so a retained home cannot keep an older
+// launch's suppression.
+func DshNativeSubagentsPatch(suppressNativeSubagents bool) string {
+	if !suppressNativeSubagents {
+		return "[]\n"
+	}
+	var patch strings.Builder
+	patch.WriteString("# Mjolnir suppresses DSH's own delegation plugins for this session.\n" +
+		"# The ids are the pinned DSH base bundle's native-delegation rows.\n")
+	for _, id := range DshNativeSubagentPluginRows {
+		fmt.Fprintf(&patch, "- id: %s\n  disabled: true\n", id)
+	}
+	return patch.String()
+}
+
+// DshLaunchEnvironment is the environment dsh-acp launches with: DSH's
+// private home inside the staged data directory, and an empty
+// `DSH_ACP_SYSTEM_PROMPT`.
+func DshLaunchEnvironment(environment map[string]string) (map[string]string, error) {
+	data, ok := environment[HarnessKindDsh.HomeEnv()]
+	if !ok || data == "" {
+		return nil, errors.New("Mjolnir requires DSH_ACP_DATA_DIR to keep dsh-acp sessions outside the workspace")
+	}
+	return map[string]string{
+		"DSH_ACP_DSH_HOME":      Text(Join(data, DshHomeDirectory)),
+		"DSH_ACP_SYSTEM_PROMPT": "",
+	}, nil
+}
+
+func legacyDshHomeScript() string {
 	data := HarnessKindDsh.HomeEnv()
 	return fmt.Sprintf(
-		"if [ -z \"${%s:-}\" ]; then echo 'Mjolnir requires %s to keep dsh-acp sessions outside the workspace' >&2; exit 1; fi; DSH_ACP_DSH_HOME=\"${%s}/dsh-home\"; export DSH_ACP_DSH_HOME; DSH_ACP_SYSTEM_PROMPT=; export DSH_ACP_SYSTEM_PROMPT; exec \"$@\"",
-		data, data, data,
+		"if [ -z \"${%s:-}\" ]; then echo 'Mjolnir requires %s to keep dsh-acp sessions outside the workspace' >&2; exit 1; fi; DSH_ACP_DSH_HOME=\"${%s}/%s\"; export DSH_ACP_DSH_HOME; DSH_ACP_SYSTEM_PROMPT=; export DSH_ACP_SYSTEM_PROMPT; exec \"$@\"",
+		data, data, data, DshHomeDirectory,
 	)
 }
 
-func dshACPRequiredMajorMinor() (uint64, uint64) {
-	major, rest, ok := strings.Cut(DshACPVersion, ".")
-	minor, _, _ := strings.Cut(rest, ".")
-	majorValue, majorErr := strconv.ParseUint(major, 10, 64)
-	minorValue, minorErr := strconv.ParseUint(minor, 10, 64)
-	if !ok || majorErr != nil || minorErr != nil {
-		panic("DSH_ACP_VERSION starts with numeric major and minor versions")
+// parseDshACPVersion splits `major.minor.patch` into numbers. Any further
+// components are ignored; a missing or non-numeric component (a prerelease
+// such as `0.9.0-rc.1` included) makes the version unparsable.
+func parseDshACPVersion(version string) ([3]uint64, bool) {
+	parts := strings.Split(version, ".")
+	if len(parts) < 3 {
+		return [3]uint64{}, false
 	}
-	return majorValue, minorValue
+	var parsed [3]uint64
+	for index := range parsed {
+		value, ok := parseRustUnsigned(parts[index])
+		if !ok {
+			return [3]uint64{}, false
+		}
+		parsed[index] = value
+	}
+	return parsed, true
 }
 
-// DshACPVersionSupportsNativeInstructions reports whether `dsh-acp --version`
-// output names a release that loads staged instructions from its data
-// directory.
-func DshACPVersionSupportsNativeInstructions(versionOutput string) bool {
+// dshACPRequiredVersion is the pinned release, the oldest a target's own
+// `dsh-acp` may be: earlier patch releases of the same minor carry defects
+// the pin fixes (0.8.0 fails every turn longer than 180 s).
+func dshACPRequiredVersion() [3]uint64 {
+	version, ok := parseDshACPVersion(DshACPVersion)
+	if !ok {
+		panic("DSH_ACP_VERSION is numeric major.minor.patch")
+	}
+	return version
+}
+
+// dshACPVersionLess orders versions as Rust's tuple comparison does.
+func dshACPVersionLess(left, right [3]uint64) bool {
+	for index := range left {
+		if left[index] != right[index] {
+			return left[index] < right[index]
+		}
+	}
+	return false
+}
+
+// DshACPVersionSupported reports whether `dsh-acp --version` output names a
+// release at least as new as DshACPVersion. Unparsable output is
+// unsupported.
+func DshACPVersionSupported(versionOutput string) bool {
 	version, ok := strings.CutPrefix(versionOutput, "dsh-acp ")
 	if !ok {
 		return false
 	}
-	parts := strings.Split(strings.TrimSpace(version), ".")
-	if len(parts) < 2 {
+	parsed, ok := parseDshACPVersion(strings.TrimSpace(version))
+	if !ok {
 		return false
 	}
-	major, err := strconv.ParseUint(parts[0], 10, 64)
-	if err != nil {
-		return false
+	required := dshACPRequiredVersion()
+	for index := range parsed {
+		if parsed[index] != required[index] {
+			return parsed[index] > required[index]
+		}
 	}
-	minor, err := strconv.ParseUint(parts[1], 10, 64)
-	if err != nil {
-		return false
-	}
-	requiredMajor, requiredMinor := dshACPRequiredMajorMinor()
-	return major > requiredMajor || (major == requiredMajor && minor >= requiredMinor)
+	return true
 }
 
-// DshACPVersionSupportedScript is a POSIX shell command that succeeds when
-// the `dsh-acp` on `PATH` can load staged instructions from its data
-// directory. The caller checks that the command exists first.
-func DshACPVersionSupportedScript() string {
-	major, minor := dshACPRequiredMajorMinor()
+func dshACPVersionSupportedScriptFor(required [3]uint64) string {
+	major, minor, patch := required[0], required[1], required[2]
 	return fmt.Sprintf(
-		"{ reported=\"$(dsh-acp --version 2>/dev/null)\" || reported=; case \"$reported\" in 'dsh-acp '*) reported=\"${reported#dsh-acp }\" ;; *) reported= ;; esac; major=\"${reported%%%%.*}\"; rest=\"${reported#*.}\"; minor=\"${rest%%%%.*}\"; case \"$major\" in ''|*[!0-9]*) major= ;; esac; case \"$minor\" in ''|*[!0-9]*) minor= ;; esac; [ -n \"$major\" ] && [ -n \"$minor\" ] && { [ \"$major\" -gt %d ] || { [ \"$major\" -eq %d ] && [ \"$minor\" -ge %d ]; }; }; }",
-		major, major, minor,
+		"{ reported=\"$(dsh-acp --version 2>/dev/null)\" || reported=; case \"$reported\" in 'dsh-acp '*.*.*) reported=\"${reported#dsh-acp }\" ;; *) reported= ;; esac; found_major=\"${reported%%%%.*}\"; rest=\"${reported#*.}\"; found_minor=\"${rest%%%%.*}\"; rest=\"${rest#*.}\"; found_patch=\"${rest%%%%.*}\"; case \"$found_major\" in ''|*[!0-9]*) found_major= ;; esac; case \"$found_minor\" in ''|*[!0-9]*) found_minor= ;; esac; case \"$found_patch\" in ''|*[!0-9]*) found_patch= ;; esac; [ -n \"$found_major\" ] && [ -n \"$found_minor\" ] && [ -n \"$found_patch\" ] && { [ \"$found_major\" -gt %[1]d ] || { [ \"$found_major\" -eq %[1]d ] && { [ \"$found_minor\" -gt %[2]d ] || { [ \"$found_minor\" -eq %[2]d ] && [ \"$found_patch\" -ge %[3]d ]; }; }; }; }; }",
+		major, minor, patch,
 	)
 }
 
-// DshACPLaunchScript is the shell commands that start dsh-acp on any target:
-// the target's own `dsh-acp` when its version supports native instruction
-// loading, otherwise the pinned npm package through `npx`, running
-// DshACPScript with the resolved command as its positional arguments. DSH has
-// no managed installation — the npm package bundles the native bridge and
-// pinned DSH runtime — so this one script is the whole launch path for bare
-// and container targets alike, and for the model discovery probe.
-func DshACPLaunchScript() string {
+// dshACPLaunchScriptForVersion is the launch script a release pinned to
+// version generated; false unless version is exactly canonical
+// major.minor.patch.
+func dshACPLaunchScriptForVersion(version string, includeBaked bool) (string, bool) {
+	required, ok := parseDshACPVersion(version)
+	if !ok || version != fmt.Sprintf("%d.%d.%d", required[0], required[1], required[2]) {
+		return "", false
+	}
 	nodeCheck := NodeVersionCheckScript(DshACPMinimumNodeVersion)
-	return "if command -v dsh-acp >/dev/null 2>&1 && command -v node >/dev/null 2>&1 && " + nodeCheck + " && " + DshACPVersionSupportedScript() + "; then " +
+	bakedCheck := ""
+	if includeBaked {
+		baked := Text(filepath.Join(BakedHarnessRoot, managedHarnessesDir, HarnessKindDsh.ID(), "dsh-acp-"+version, "dsh-acp"))
+		bakedCheck = "elif [ -x '" + baked + "' ] && command -v node >/dev/null 2>&1 && " + nodeCheck + "; then set -- '" + baked + "'; "
+	}
+	return "if command -v dsh-acp >/dev/null 2>&1 && command -v node >/dev/null 2>&1 && " + nodeCheck + " && " + dshACPVersionSupportedScriptFor(required) + "; then " +
 		"set -- dsh-acp; " +
+		bakedCheck +
 		"elif command -v node >/dev/null 2>&1 && " + nodeCheck + " && command -v npm >/dev/null 2>&1 && command -v npx >/dev/null 2>&1; then " +
-		"set -- npx -y " + DshACPPackage + "@" + DshACPVersion + "; " +
-		"else echo 'Mjolnir requires dsh-acp " + DshACPVersion + " or newer with Node.js " + DshACPMinimumNodeVersion + "+; install or upgrade dsh-acp, Node.js, npm, and npx in the target environment' >&2; exit 127; fi; " +
-		DshACPScript()
+		"set -- npx -y " + DshACPPackage + "@" + version + "; " +
+		"else echo 'Mjolnir requires dsh-acp " + version + " or newer with Node.js " + DshACPMinimumNodeVersion + "+; install or upgrade dsh-acp, Node.js, npm, and npx in the target environment' >&2; exit 127; fi; " +
+		legacyDshHomeScript(), true
 }
 
 // FallbackLaunch is the shell launcher used by container targets when
@@ -437,6 +569,12 @@ func FallbackLaunch(harness HarnessKind, policy ExecutionPolicy) (string, []stri
 			panic("npm harness has a bridge")
 		}
 		return "sh", []string{"-c", bridge.BootstrapScript()}
+	case HarnessKindDsh:
+		script, ok := dshACPLaunchScriptForVersion(DshACPVersion, true)
+		if !ok {
+			panic("DSH_ACP_VERSION is numeric major.minor.patch")
+		}
+		return "sh", []string{"-c", script}
 	case HarnessKindKimi:
 		return "sh", []string{"-c", "if command -v kimi >/dev/null 2>&1; then exec kimi acp; elif [ -x \"$HOME/.kimi-code/bin/kimi\" ]; then exec \"$HOME/.kimi-code/bin/kimi\" acp; else echo 'Mjolnir needs compatible Kimi Code on PATH or a Mjolnir-managed installation' >&2; exit 127; fi"}
 	case HarnessKindGrok:
@@ -444,8 +582,6 @@ func FallbackLaunch(harness HarnessKind, policy ExecutionPolicy) (string, []stri
 		return "sh", []string{"-c", fmt.Sprintf("if command -v grok >/dev/null 2>&1; then exec grok %s; elif [ -x \"$GROK_HOME/bin/grok\" ]; then exec \"$GROK_HOME/bin/grok\" %s; elif [ -x \"$HOME/.grok/bin/grok\" ]; then exec \"$HOME/.grok/bin/grok\" %s; else echo 'Mjolnir needs compatible Grok Build on PATH or a Mjolnir-managed installation' >&2; exit 127; fi", acp, acp, acp)}
 	case HarnessKindOpenCode:
 		return "sh", []string{"-c", "if command -v opencode >/dev/null 2>&1; then opencode=opencode; elif [ -x \"$HOME/.opencode/bin/opencode\" ]; then opencode=\"$HOME/.opencode/bin/opencode\"; else echo 'Mjolnir needs compatible OpenCode on PATH or a Mjolnir-managed installation' >&2; exit 127; fi; " + OpencodeACPScript()}
-	case HarnessKindDsh:
-		return "sh", []string{"-c", DshACPLaunchScript()}
 	}
 	panic(fmt.Sprintf("unknown harness kind %v", harness))
 }
@@ -455,15 +591,76 @@ func FallbackLaunch(harness HarnessKind, policy ExecutionPolicy) (string, []stri
 // caller.
 func IsFallbackLaunch(harness HarnessKind, policy ExecutionPolicy, command string, args []string) bool {
 	expectedCommand, expectedArgs := FallbackLaunch(harness, policy)
-	if command != expectedCommand || len(args) != len(expectedArgs) {
+	if command == expectedCommand && slices.Equal(args, expectedArgs) {
+		return true
+	}
+	return harness == HarnessKindDsh && isDshFallbackLaunch(command, args)
+}
+
+// isDshFallbackLaunch recognizes generated DSH launch scripts from current
+// and prior pin releases so upgraded workers replace saved launch
+// descriptions with the new pin while leaving custom shell wrappers
+// untouched.
+func isDshFallbackLaunch(command string, args []string) bool {
+	if command != "sh" || len(args) != 2 || args[0] != "-c" {
 		return false
 	}
-	for i := range args {
-		if args[i] != expectedArgs[i] {
-			return false
+	_, rest, ok := strings.Cut(args[1], "set -- npx -y "+DshACPPackage+"@")
+	if !ok {
+		return false
+	}
+	version, _, ok := strings.Cut(rest, ";")
+	if !ok {
+		return false
+	}
+	const v276 = "if command -v dsh-acp >/dev/null 2>&1 && command -v node >/dev/null 2>&1 && node -e 'const [major, minor] = process.versions.node.split(\".\").map(Number); process.exit(major > 24 || (major === 24 && minor >= 9) ? 0 : 1)' && { reported=\"$(dsh-acp --version 2>/dev/null)\" || reported=; case \"$reported\" in 'dsh-acp '*) reported=\"${reported#dsh-acp }\" ;; *) reported= ;; esac; major=\"${reported%%.*}\"; rest=\"${reported#*.}\"; minor=\"${rest%%.*}\"; case \"$major\" in ''|*[!0-9]*) major= ;; esac; case \"$minor\" in ''|*[!0-9]*) minor= ;; esac; [ -n \"$major\" ] && [ -n \"$minor\" ] && { [ \"$major\" -gt 0 ] || { [ \"$major\" -eq 0 ] && [ \"$minor\" -ge 8 ]; }; }; }; then set -- dsh-acp; elif [ -x '/opt/mj-harnesses/harnesses/dsh/dsh-acp-0.8.0/dsh-acp' ] && command -v node >/dev/null 2>&1 && node -e 'const [major, minor] = process.versions.node.split(\".\").map(Number); process.exit(major > 24 || (major === 24 && minor >= 9) ? 0 : 1)'; then set -- '/opt/mj-harnesses/harnesses/dsh/dsh-acp-0.8.0/dsh-acp'; elif command -v node >/dev/null 2>&1 && node -e 'const [major, minor] = process.versions.node.split(\".\").map(Number); process.exit(major > 24 || (major === 24 && minor >= 9) ? 0 : 1)' && command -v npm >/dev/null 2>&1 && command -v npx >/dev/null 2>&1; then set -- npx -y @brokkai/dsh-acp@0.8.0; else echo 'Mjolnir requires dsh-acp 0.8.0 or newer with Node.js 24.9.0+; install or upgrade dsh-acp, Node.js, npm, and npx in the target environment' >&2; exit 127; fi; if [ -z \"${DSH_ACP_DATA_DIR:-}\" ]; then echo 'Mjolnir requires DSH_ACP_DATA_DIR to keep dsh-acp sessions outside the workspace' >&2; exit 1; fi; DSH_ACP_DSH_HOME=\"${DSH_ACP_DATA_DIR}/dsh-home\"; export DSH_ACP_DSH_HOME; DSH_ACP_SYSTEM_PROMPT=; export DSH_ACP_SYSTEM_PROMPT; exec \"$@\""
+	if parsed, ok := parseDshACPVersion(version); ok && parsed[0] == 0 && parsed[1] >= 4 && parsed[1] <= 8 &&
+		(parsed[1] < 8 || parsed[2] == 0) {
+		minor := parsed[1]
+		baked := strings.ReplaceAll(strings.ReplaceAll(v276, "0.8.0", version),
+			"[ \"$minor\" -ge 8 ]", fmt.Sprintf("[ \"$minor\" -ge %d ]", minor))
+		if args[1] == baked {
+			return true
+		}
+		// Earlier pre-image releases used a nested PATH check and did not
+		// yet require a Node version probe or an isolated DSH home.
+		if minor <= 7 {
+			gateStart := strings.Index(baked, "{ reported=\"")
+			gateEnd := strings.Index(baked, "; then set -- dsh-acp;")
+			if gateStart < 0 {
+				panic("legacy version gate")
+			}
+			if gateEnd < 0 {
+				panic("legacy gate end")
+			}
+			gate := baked[gateStart:gateEnd]
+			home := legacyDshHomeScript()
+			oldHome := strings.ReplaceAll(home, "DSH_ACP_DSH_HOME=\"${DSH_ACP_DATA_DIR}/dsh-home\"; export DSH_ACP_DSH_HOME; ", "")
+			for _, suffix := range []string{home, oldHome} {
+				expected := "if command -v dsh-acp >/dev/null 2>&1; then if " + gate + "; then set -- dsh-acp; elif command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 && command -v npx >/dev/null 2>&1; then set -- npx -y " + DshACPPackage + "@" + version + "; else echo 'Mjolnir requires dsh-acp " + version + " or newer to load AGENTS.md; upgrade it or install Node.js 22+, npm, and npx to use the pinned release' >&2; exit 127; fi; elif command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 && command -v npx >/dev/null 2>&1; then set -- npx -y " + DshACPPackage + "@" + version + "; else echo 'Mjolnir needs dsh-acp or Node.js, npm, and npx on PATH; install one in the target environment' >&2; exit 127; fi; " + suffix
+				if args[1] == expected {
+					return true
+				}
+			}
+		}
+		start := strings.Index(baked, "elif [ -x '/opt/mj-harnesses/")
+		end := strings.Index(baked, "elif command -v node")
+		if start >= 0 && end >= 0 {
+			preBaked := baked[:start] + baked[end:]
+			if args[1] == preBaked {
+				return true
+			}
 		}
 	}
-	return true
+	if parsed, ok := parseDshACPVersion(version); !ok || dshACPVersionLess(parsed, [3]uint64{0, 8, 1}) {
+		return false
+	}
+	for _, includeBaked := range []bool{true, false} {
+		if expected, ok := dshACPLaunchScriptForVersion(version, includeBaked); ok && args[1] == expected {
+			return true
+		}
+	}
+	return false
 }
 
 // NpmBridge is the built-in npm launcher, selected on the worker before ACP
@@ -482,6 +679,8 @@ func NpmBridgeFor(kind HarnessKind) (NpmBridge, bool) {
 		return NpmBridge{Command: "codex-acp", Package: CodexACPPackage, Version: CodexACPVersion}, true
 	case HarnessKindClaude:
 		return NpmBridge{Command: "claude-agent-acp", Package: "@agentclientprotocol/claude-agent-acp", Version: ClaudeACPVersion}, true
+	case HarnessKindDsh:
+		return NpmBridge{Command: "dsh-acp", Package: DshACPPackage, Version: DshACPVersion}, true
 	case HarnessKindMuse:
 		// The npm package carries the adapter only; the native Muse server
 		// keeps its own verified download.
@@ -494,8 +693,7 @@ func NpmBridgeFor(kind HarnessKind) (NpmBridge, bool) {
 // Node.js, npm, and npx.
 //
 // Kimi, Grok, and OpenCode install and launch native executables. Codex,
-// Claude, and Muse install npm packages or adapters. DSH itself is not
-// managed, but its fallback fetches the pinned package through npx.
+// Claude, Muse, and DSH install npm packages or adapters.
 func HarnessUsesNodeRuntime(kind HarnessKind) bool {
 	switch kind {
 	case HarnessKindCodex, HarnessKindClaude, HarnessKindMuse, HarnessKindDsh:
@@ -568,7 +766,7 @@ type HarnessPin struct {
 func Pin(kind HarnessKind) HarnessPin {
 	switch kind {
 	case HarnessKindAntigravity:
-		return HarnessPin{InstallID: "antigravity-1.5.15", DisplayVersion: AntigravityVersion, Entrypoint: "bin/agy", CLIEntrypoint: "bin/agy"}
+		return HarnessPin{InstallID: "antigravity-1.5.16", DisplayVersion: AntigravityVersion, Entrypoint: "bin/agy", CLIEntrypoint: "bin/agy"}
 	case HarnessKindMuse:
 		return HarnessPin{InstallID: "muse-acp-0.26.0_muse-1.4.25-R9361.1", DisplayVersion: "muse-acp 0.26.0 + Muse Code 1.4.25-R9361.1", Entrypoint: "bin/muse", CLIEntrypoint: "bin/muse"}
 	case HarnessKindCodex:
@@ -585,7 +783,7 @@ func Pin(kind HarnessKind) HarnessPin {
 	case HarnessKindOpenCode:
 		return HarnessPin{InstallID: "opencode-2.2.7", DisplayVersion: "OpenCode 2.2.7", Entrypoint: "opencode", CLIEntrypoint: "opencode"}
 	case HarnessKindDsh:
-		return HarnessPin{InstallID: "dsh-acp-0.8.0", DisplayVersion: "dsh-acp 0.8.0", Entrypoint: "dsh-acp", CLIEntrypoint: "dsh-acp"}
+		return HarnessPin{InstallID: "dsh-acp-0.8.2_pkg2", DisplayVersion: "dsh-acp 0.8.2", Entrypoint: "node_modules/.bin/dsh-acp", CLIEntrypoint: "node_modules/.bin/dsh-acp"}
 	}
 	panic(fmt.Sprintf("unknown harness kind %v", kind))
 }

@@ -96,6 +96,13 @@ type sharedSubagents struct {
 	endpoint *SubagentEndpoint
 	guard    *subagentSocketGuard
 	closed   bool
+	// presence is the worker's daemon presence, nil in tests that start
+	// the socket without one.
+	presence *DaemonPresence
+}
+
+func newSharedSubagents(presence *DaemonPresence) *sharedSubagents {
+	return &sharedSubagents{presence: presence}
 }
 
 // currentEndpoint is the served endpoint, nil before the socket starts.
@@ -108,7 +115,7 @@ func (s *sharedSubagents) currentEndpoint() *SubagentEndpoint {
 // ensureServing starts the socket unless it already serves, and publishes a
 // newly started endpoint in the preparation's services, so connected clients
 // and their waits see it at once.
-func (s *sharedSubagents) ensureServing(runtime *core.Runtime, root string, relay *RelayCell, harness core.HarnessKind, subagentKind *core.SubagentKind, preparation *core.Watch[preparationSnapshot]) (*SubagentEndpoint, error) {
+func (s *sharedSubagents) ensureServing(runtime *core.Runtime, root string, relay *RelayCell, harness core.HarnessKind, subagentKind *core.SubagentKind, handbackTool bool, preparation *core.Watch[preparationSnapshot]) (*SubagentEndpoint, error) {
 	endpoint, err := func() (*SubagentEndpoint, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -118,7 +125,7 @@ func (s *sharedSubagents) ensureServing(runtime *core.Runtime, root string, rela
 		if s.closed {
 			return nil, errors.New("worker is closing; cannot start sub-agent socket")
 		}
-		endpoint, guard, err := subagentsServe(runtime, root, relay, harness, subagentKind)
+		endpoint, guard, err := subagentsServe(runtime, root, relay, harness, subagentKind, handbackTool, s.presence)
 		if err != nil {
 			return nil, err
 		}
@@ -168,6 +175,7 @@ type runningHarness struct {
 	commands            *commandChannel
 	reviewer            *reviewCapture
 	subagentSocketGuard *sharedSubagentsShutdownGuard
+	claudeMCPGuard      *claudeMCPControllerGuard
 	subagents           *SubagentEndpoint
 	// harnessGC aborts the managed harness garbage collector; nil when none
 	// runs.
@@ -230,6 +238,7 @@ func (preparationStopFailed) isPreparationStop()    {}
 
 // harnessPreparationSetup is everything the harness preparation owns.
 type harnessPreparationSetup struct {
+	dispatchWake    *dispatchWakeChannel
 	sharedSubagents *sharedSubagents
 	// antigravityRefresh is the receiving side of the idle reservations'
 	// refresh requests, handed to the coordinator the harness starts.
@@ -321,6 +330,7 @@ func preparationDurationDebug(duration time.Duration) string {
 
 // acpPreparationSetup is what building the ACP setup consumes.
 type acpPreparationSetup struct {
+	dispatchWake       *dispatchWakeChannel
 	sharedSubagents    *sharedSubagents
 	root               string
 	config             core.WorkerLaunchConfig
@@ -353,6 +363,7 @@ type preparedAcpSetup struct {
 	reviewer            *reviewCapture
 	subagents           *SubagentEndpoint
 	subagentSocketGuard *sharedSubagentsShutdownGuard
+	claudeMCPGuard      *claudeMCPControllerGuard
 	acpSpec             LaunchSpec
 	shellCleanup        *sync.WaitGroup
 	managedCacheRoot    *string
@@ -370,6 +381,7 @@ type startedBridgeTasks struct {
 	commands            *commandChannel
 	reviewer            *reviewCapture
 	subagentSocketGuard *sharedSubagentsShutdownGuard
+	claudeMCPGuard      *claudeMCPControllerGuard
 	subagents           *SubagentEndpoint
 	shellCleanup        *sync.WaitGroup
 }
@@ -395,7 +407,7 @@ func (t *startedBridgeTasks) intoRunning() *runningHarness {
 		acpShutdown: t.acpShutdown, acpTask: t.acpTask,
 		eventTask: t.eventTask, eventAbort: t.eventAbort,
 		harnessGC: t.harnessGC, commands: t.commands, reviewer: t.reviewer,
-		subagentSocketGuard: t.subagentSocketGuard, subagents: t.subagents,
+		subagentSocketGuard: t.subagentSocketGuard, claudeMCPGuard: t.claudeMCPGuard, subagents: t.subagents,
 		shellCleanup: t.shellCleanup,
 	}
 	*t = startedBridgeTasks{}
@@ -414,7 +426,8 @@ func (t *startedBridgeTasks) Close() {
 	if t.harnessGC != nil {
 		t.harnessGC()
 	}
-	t.acpTask, t.eventTask, t.eventAbort, t.harnessGC = nil, nil, nil, nil
+	t.claudeMCPGuard.Shutdown()
+	t.acpTask, t.eventTask, t.eventAbort, t.harnessGC, t.claudeMCPGuard = nil, nil, nil, nil, nil
 }
 
 // buildACPSetup writes the ACP supervisor spec and builds the launch the
@@ -433,9 +446,13 @@ func buildACPSetup(setup acpPreparationSetup) (*preparedAcpSetup, error) {
 	events := newRuntimeEventQueue(acpEventChannelCapacity)
 	userShells := NewUserShellRegistry(config.Cwd, maps.Clone(setup.sessionEnvironment), events)
 	guard := relay.Lock()
-	state := guard.OperationalState()
+	// Any committed reload has rolled forward into config by now.
+	if err := guard.AdoptLaunch(&config); err != nil {
+		guard.Unlock()
+		return nil, err
+	}
+	acceptedConfig := acceptedConfigForBoot(&config, guard.DurableRelay, setup.resumeSession)
 	guard.Unlock()
-	acceptedConfig := core.AcceptedSessionConfigFromConfiguration(state.Config, state.ConfigOptions)
 	supervisorPath := filepath.Join(root, "acp-supervisor.json")
 	if err := setup.supervisorSpec.writeSpec(supervisorPath); err != nil {
 		return nil, err
@@ -454,6 +471,12 @@ func buildACPSetup(setup acpPreparationSetup) (*preparedAcpSetup, error) {
 		AdditionalDirectories: reviewerWorkspaceDirectories(&config),
 		PrimaryRelay:          relay,
 	}
+	controller := newClaudeMCPController(root, config.Cwd, relay, setup.dispatchWake)
+	claudeMCPActive, err := controller.reconcile(config.Harness, setup.sessionEnvironment)
+	if err != nil {
+		return nil, err
+	}
+	claudeMCPGuard := &claudeMCPControllerGuard{controller: controller}
 	// The guard stops the shared owner unless the setup is handed on, as
 	// Rust drops it with the setup.
 	subagentGuard := &sharedSubagentsShutdownGuard{owner: setup.sharedSubagents}
@@ -461,11 +484,12 @@ func buildACPSetup(setup acpPreparationSetup) (*preparedAcpSetup, error) {
 	defer func() {
 		if !guardHandedOn {
 			subagentGuard.Release()
+			claudeMCPGuard.Shutdown()
 		}
 	}()
 	var subagents *SubagentEndpoint
 	if setup.subagentRole != nil {
-		subagents, err = setup.sharedSubagents.ensureServing(setup.runtime, root, relay, config.Harness, config.SubagentKind, nil)
+		subagents, err = setup.sharedSubagents.ensureServing(setup.runtime, root, relay, config.Harness, config.SubagentKind, config.HandbackTool, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -478,8 +502,13 @@ func buildACPSetup(setup acpPreparationSetup) (*preparedAcpSetup, error) {
 	turnContext := guard.TurnContext()
 	loginIdentity := guard.loginIdentity
 	operatorAway := guard.operatorAway
+	accepted := guard.AcceptedConfig()
 	guard.Unlock()
-	accepted := NewShared(acceptedConfig)
+	{
+		shared, unlock := accepted.Lock()
+		*shared = acceptedConfig
+		unlock()
+	}
 	shellCleanup := userShells.completionTracker()
 	if request := config.GoalResumeRequest; request != nil {
 		if err := func() error {
@@ -520,6 +549,10 @@ func buildACPSetup(setup acpPreparationSetup) (*preparedAcpSetup, error) {
 	})
 	additionalDirectories := acpSessionDirectories(&config, setup.sessionEnvironment)
 	terminalOwner := weak.Make(relay)
+	var claudeSocket *ClaudeMcpSocket
+	if claudeMCPActive {
+		claudeSocket = launchClaudeMcpSocket(root, config.Harness, setup.profileRegistration)
+	}
 	acpSpec := LaunchSpec{
 		OperatorAway:  operatorAway,
 		LoginIdentity: loginIdentity,
@@ -540,6 +573,7 @@ func buildACPSetup(setup acpPreparationSetup) (*preparedAcpSetup, error) {
 		SubagentPolicy:        launchSubagentPolicy(&config),
 		ManagedSubagent:       setup.managedSubagent,
 		InstructionRole:       core.InstructionRoleFromLaunch(&config),
+		ClaudeMCPSocket:       claudeSocket,
 		SubagentMCPSocket:     launchSubagentMcpSocket(root, &config, setup.subagentRole, setup.profileRegistration),
 		ProjectMemory:         config.ProjectMemory,
 		ResumeSession:         setup.resumeSession,
@@ -570,6 +604,7 @@ func buildACPSetup(setup acpPreparationSetup) (*preparedAcpSetup, error) {
 		reviewer:            reviewer,
 		subagents:           subagents,
 		subagentSocketGuard: subagentGuard,
+		claudeMCPGuard:      claudeMCPGuard,
 		acpSpec:             acpSpec,
 		shellCleanup:        shellCleanup,
 		managedCacheRoot:    setup.managedCacheRoot,
@@ -715,6 +750,9 @@ func startBridge(ctx context.Context, cancel context.CancelFunc, setup *prepared
 	if err != nil {
 		return nil, err
 	}
+	if setup.claudeMCPGuard != nil && monitors != nil {
+		monitors.claudeMCP = setup.claudeMCPGuard.controller
+	}
 	// The bridge and its coordinator outlive the preparation that started
 	// them, so neither runs under the preparation's token.
 	acpContext, acpShutdown := context.WithCancel(context.Background())
@@ -723,6 +761,7 @@ func startBridge(ctx context.Context, cancel context.CancelFunc, setup *prepared
 		commands:            setup.commandsTx,
 		reviewer:            setup.reviewer,
 		subagentSocketGuard: setup.subagentSocketGuard,
+		claudeMCPGuard:      setup.claudeMCPGuard,
 		subagents:           setup.subagents,
 		shellCleanup:        setup.shellCleanup,
 	}
@@ -753,7 +792,7 @@ func spawnEventCoordinator(setup *preparedAcpSetup, relay *RelayCell, wakes *dis
 		// when Rust drops the receiver with the coordinator.
 		defer events.closeReceiver()
 		return runRelayCoordinatorWithShells(eventContext, relay, setup.eventsRx, wakes, setup.commandsTx,
-			setup.userShells, monitors, capture, newHarnessStartup(), antigravityRefresh)
+			setup.userShells, monitors, capture, newHarnessStartup(), antigravityRefresh, setup.subagents)
 	})
 	return task, eventAbort
 }
@@ -952,18 +991,22 @@ func unavailableRequest(envelope core.RelayRequestEnvelope, message string) core
 // projectMemoryEndpoint is a connection's project memory and history
 // service.
 type projectMemoryEndpoint struct {
-	config *core.ProjectMemoryLaunchConfig
-	// io serializes project memory I/O: a one-slot semaphore, held by
-	// sending into it.
-	io chan struct{}
-	// ioRequested, ioDisconnected and ioBlock are test instrumentation
-	// (Rust: cfg(test) fields). The two notifications hold one pending
-	// signal each, as tokio's Notify::notify_one does.
-	ioRequested    chan struct{}
-	ioDisconnected chan struct{}
-	ioBlock        *projectMemoryIoBlock
-	history        *historyEndpoint
-	cwd            string
+	// config is shared by every copy of the endpoint (Rust's
+	// Arc<RwLock<..>>); a live reload publishes the next one while it holds
+	// io.
+	config *projectMemoryConfig
+	// io serializes project memory I/O and live reload: Rust's one-permit
+	// semaphore.
+	io *projectMemoryPermit
+	// ioRequested, reloadIoRequested, ioDisconnected and ioBlock are test
+	// instrumentation (Rust: cfg(test) fields). The notifications hold one
+	// pending signal each, as tokio's Notify::notify_one does.
+	ioRequested       chan struct{}
+	reloadIoRequested chan struct{}
+	ioDisconnected    chan struct{}
+	ioBlock           *projectMemoryIoBlock
+	history           *historyEndpoint
+	cwd               string
 }
 
 // projectMemoryIoBlock holds a project memory operation in tests (Rust:
@@ -976,13 +1019,91 @@ type projectMemoryIoBlock struct {
 	panicAfterRelease bool
 }
 
+// projectMemoryPermit is tokio's Semaphore with one permit: waiters are
+// admitted in the order they queued, and a waiter whose context ends leaves
+// the queue. Go channels admit blocked senders in order too, but a test
+// cannot tell when a sender is in line; acquire reports that through queued.
+type projectMemoryPermit struct {
+	mu      sync.Mutex
+	held    bool
+	waiters []chan struct{}
+}
+
+// acquire waits for the permit. queued, when not nil, runs once the caller
+// holds the permit or has its place in line (test instrumentation).
+func (p *projectMemoryPermit) acquire(ctx context.Context, queued func()) error {
+	p.mu.Lock()
+	if !p.held {
+		p.held = true
+		p.mu.Unlock()
+		if queued != nil {
+			queued()
+		}
+		return nil
+	}
+	turn := make(chan struct{})
+	p.waiters = append(p.waiters, turn)
+	p.mu.Unlock()
+	if queued != nil {
+		queued()
+	}
+	select {
+	case <-turn:
+		return nil
+	case <-ctx.Done():
+	}
+	p.mu.Lock()
+	if index := slices.Index(p.waiters, turn); index >= 0 {
+		p.waiters = slices.Delete(p.waiters, index, index+1)
+		p.mu.Unlock()
+		return ctx.Err()
+	}
+	p.mu.Unlock()
+	// The permit was handed over as the context ended; pass it on.
+	p.release()
+	return ctx.Err()
+}
+
+// release returns the permit to the first waiter in line, or frees it.
+func (p *projectMemoryPermit) release() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.waiters) > 0 {
+		turn := p.waiters[0]
+		p.waiters = p.waiters[1:]
+		close(turn)
+		return
+	}
+	p.held = false
+}
+
+// projectMemoryConfig is the endpoint's current project memory
+// configuration; nil when the session has none.
+type projectMemoryConfig struct {
+	mu    sync.RWMutex
+	value *core.ProjectMemoryLaunchConfig
+}
+
+func (c *projectMemoryConfig) get() *core.ProjectMemoryLaunchConfig {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.value
+}
+
+func (c *projectMemoryConfig) set(value *core.ProjectMemoryLaunchConfig) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.value = value
+}
+
 func newProjectMemoryEndpoint(config *core.ProjectMemoryLaunchConfig) projectMemoryEndpoint {
 	return projectMemoryEndpoint{
-		config:         config,
-		io:             make(chan struct{}, 1),
-		ioRequested:    make(chan struct{}, 1),
-		ioDisconnected: make(chan struct{}, 1),
-		history:        defaultHistoryEndpoint(),
+		config:            &projectMemoryConfig{value: config},
+		io:                &projectMemoryPermit{},
+		ioRequested:       make(chan struct{}, 1),
+		reloadIoRequested: make(chan struct{}, 1),
+		ioDisconnected:    make(chan struct{}, 1),
+		history:           defaultHistoryEndpoint(),
 	}
 }
 
@@ -1206,7 +1327,7 @@ func RunDaemonOwned(ctx context.Context, owner *WorkerRootOwner, config core.Wor
 	if checkpointOnly {
 		durableRelay, err = DurableRelayOpenForCheckpointWithInitialCommands(root, config.SessionID, core.PackageVersion, config.InitialCommands)
 	} else {
-		durableRelay, err = DurableRelayOpenForHarness(root, config.SessionID, core.PackageVersion, config.Harness, config.InitialCommands)
+		durableRelay, err = DurableRelayOpenForHarnessWithParkedMove(root, config.SessionID, core.PackageVersion, config.Harness, config.InitialCommands, config.ParkedMove)
 	}
 	if err != nil {
 		return err
@@ -1215,6 +1336,11 @@ func RunDaemonOwned(ctx context.Context, owner *WorkerRootOwner, config core.Wor
 	// records queued until then are written before the daemon returns, and
 	// a task that outlives it can write none.
 	defer durableRelay.Shutdown()
+	if config.ProjectMemory != nil {
+		if err := prepareProjectMemory(config.ProjectMemory, config.SessionID); err != nil {
+			return err
+		}
+	}
 	if operationID := config.AcceptedReloadOperationID; operationID != nil {
 		if err := durableRelay.reconcileCommittedReload(*operationID); err != nil {
 			return err
@@ -1296,6 +1422,11 @@ func RunDaemonOwned(ctx context.Context, owner *WorkerRootOwner, config core.Wor
 		}
 	}
 	relay := NewRelayCell(durableRelay)
+	// One presence state machine owns every connection's view of the
+	// daemon, and loads a notice left by a worker this one replaced
+	// mid-outage.
+	presence := openDaemonPresence(root)
+	projectMemory.history.setPresence(presence)
 	if credentials.err == nil && credentials.endpoint.Harness != core.HarnessKindClaude {
 		endpoint := credentials.endpoint
 		go func() {
@@ -1375,6 +1506,7 @@ func RunDaemonOwned(ctx context.Context, owner *WorkerRootOwner, config core.Wor
 		runtime := defaultConnectionRuntime()
 		runtime.projectMemory = projectMemory
 		runtime.cpu = cpu
+		runtime.presence = presence
 		served := make(chan error, 1)
 		serveContext, stopServing := context.WithCancel(context.Background())
 		defer stopServing()
@@ -1456,14 +1588,17 @@ func RunDaemonOwned(ctx context.Context, owner *WorkerRootOwner, config core.Wor
 	runtime := defaultConnectionRuntime()
 	runtime.projectMemory = projectMemory
 	runtime.cpu = cpu
-	sharedSubagents := &sharedSubagents{}
+	sharedSubagents := newSharedSubagents(presence)
 	runtime.sharedSubagents = sharedSubagents
 	runtime.preparation = preparationStatus
 	runtime.preparationCancel = preparationCancel
 	runtime.hasSubagentTools = hasSubagentRole
+	runtime.presence = presence
 	antigravityRefresh := newAntigravityRefreshChannel()
 	runtime.antigravityRefresh = antigravityRefresh
 	monitors := newTaskMonitors(config.Harness, credentials)
+	monitorsProjectMemory := projectMemory
+	monitors.projectMemory = &monitorsProjectMemory
 	sharedCredentials := newSharedCredentials(credentials)
 	clientContext, abortClients := context.WithCancel(context.Background())
 	clientTask := core.Spawn(func() error {
@@ -1492,6 +1627,7 @@ func RunDaemonOwned(ctx context.Context, owner *WorkerRootOwner, config core.Wor
 	}
 
 	preparationSetup := harnessPreparationSetup{
+		dispatchWake:         dispatchWake,
 		sharedSubagents:      sharedSubagents,
 		antigravityRefresh:   antigravityRefresh,
 		root:                 root,
@@ -1665,6 +1801,7 @@ func RunDaemonOwned(ctx context.Context, owner *WorkerRootOwner, config core.Wor
 	if running.subagentSocketGuard != nil {
 		running.subagentSocketGuard.Release()
 	}
+	running.claudeMCPGuard.Shutdown()
 	if running.harnessGC != nil {
 		running.harnessGC()
 	}
@@ -2434,10 +2571,7 @@ func applyProfileConfiguration(
 			return false, false, nil, fmt.Errorf("prepare Antigravity profile: %w", err)
 		}
 		boundaryMailboxHookAvailable = available
-		mode := core.MailboxDeliveryModeTurnBoundary
-		if available {
-			mode = core.MailboxDeliveryModeToolBoundary
-		}
+		mode := core.MailboxDeliveryModeToolBoundary
 		mailboxDeliveryMode = &mode
 		// Antigravity receives its MCP servers through ACP.
 		profileRegistration = false
@@ -2473,7 +2607,31 @@ func applyProfileConfiguration(
 		}
 		// OpenCode receives its MCP servers through ACP.
 		profileRegistration = false
-	case config.Harness == core.HarnessKindKimi && subagentRole != nil:
+	case config.Harness == core.HarnessKindKimi:
+		budget, err := preparationStep(ctx, root, status, "harness-profile", localPreparationStepTimeout)
+		if err != nil {
+			return false, false, nil, err
+		}
+		home, err := credentialHome()
+		if err != nil {
+			return false, false, nil, err
+		}
+		if privateStagedHome(root, config.SessionID, home) {
+			sessionID := config.SessionID
+			role := subagentRole
+			if _, err := boundedBlockingPreparationStep(ctx, &budget, func(stepCtx context.Context) (struct{}, error) {
+				if stepCtx.Err() != nil {
+					return struct{}{}, errors.New("preparation cancelled before configuring the Kimi profile")
+				}
+				return struct{}{}, configureKimiSubagentMCP(root, sessionID, home, role, reviewTools)
+			}); err != nil {
+				return false, false, nil, err
+			}
+			profileRegistration = true
+		} else {
+			profileRegistration = false
+		}
+	case config.Harness == core.HarnessKindDsh:
 		budget, err := preparationStep(ctx, root, status, "harness-profile", localPreparationStepTimeout)
 		if err != nil {
 			return false, false, nil, err
@@ -2483,16 +2641,17 @@ func applyProfileConfiguration(
 			return false, false, nil, err
 		}
 		sessionID := config.SessionID
-		role := *subagentRole
+		suppressNative := config.Subagents.SuppressesNative()
 		if _, err := boundedBlockingPreparationStep(ctx, &budget, func(stepCtx context.Context) (struct{}, error) {
 			if stepCtx.Err() != nil {
-				return struct{}{}, errors.New("preparation cancelled before configuring the Kimi profile")
+				return struct{}{}, errors.New("preparation cancelled before configuring the DSH profile")
 			}
-			return struct{}{}, configureKimiSubagentMCP(root, sessionID, home, role, reviewTools)
+			return struct{}{}, configureDshNativeSubagents(root, sessionID, home, suppressNative)
 		}); err != nil {
-			return false, false, nil, err
+			return false, false, nil, fmt.Errorf("prepare DSH profile: %w", err)
 		}
-		profileRegistration = true
+		// DSH receives its MCP servers through ACP.
+		profileRegistration = false
 	}
 	cacheEnvironment := maps.Clone(baseEnvironment)
 	if cacheEnvironment == nil {
@@ -2953,8 +3112,7 @@ func prepareAndStartHarness(ctx context.Context, cancel context.CancelFunc, setu
 	}
 	var managedCacheRoot *string
 	if preparedHarness.managed != nil {
-		cacheRoot := preparedHarness.managed.CacheRoot
-		managedCacheRoot = &cacheRoot
+		managedCacheRoot = preparedHarness.managed.CacheRoot
 	}
 
 	acpBudget, err := preparationStep(ctx, root, status, "acp-setup", localPreparationStepTimeout)
@@ -2962,6 +3120,7 @@ func prepareAndStartHarness(ctx context.Context, cancel context.CancelFunc, setu
 		return nil, err
 	}
 	acpSetup := acpPreparationSetup{
+		dispatchWake:         setup.dispatchWake,
 		sharedSubagents:      setup.sharedSubagents,
 		root:                 root,
 		config:               config,
@@ -2995,6 +3154,7 @@ func prepareAndStartHarness(ctx context.Context, cancel context.CancelFunc, setu
 		if preparedACP.subagentSocketGuard != nil {
 			preparedACP.subagentSocketGuard.Release()
 		}
+		preparedACP.claudeMCPGuard.Shutdown()
 		return nil, err
 	}
 	// This stage only schedules prepared tasks; it performs no filesystem or
@@ -3004,6 +3164,7 @@ func prepareAndStartHarness(ctx context.Context, cancel context.CancelFunc, setu
 		if preparedACP.subagentSocketGuard != nil {
 			preparedACP.subagentSocketGuard.Release()
 		}
+		preparedACP.claudeMCPGuard.Shutdown()
 		return nil, err
 	}
 	refreshHandedOff = true
@@ -3040,6 +3201,7 @@ func shutdownRunningHarness(ctx context.Context, running *runningHarness) {
 	if running.subagentSocketGuard != nil {
 		running.subagentSocketGuard.Release()
 	}
+	running.claudeMCPGuard.Shutdown()
 	if running.harnessGC != nil {
 		running.harnessGC()
 	}
@@ -3124,6 +3286,10 @@ type connectionRuntime struct {
 	// preparationCancel cancels the harness preparation; nil without one.
 	preparationCancel context.CancelFunc
 	hasSubagentTools  bool
+	// presence is the shared daemon-queue presence. Connections register
+	// here so refusals, withdrawals, and the return wake read one state
+	// machine.
+	presence *DaemonPresence
 }
 
 func defaultConnectionRuntime() connectionRuntime {
@@ -3161,6 +3327,95 @@ func serveClientWithMemory(ctx context.Context, stream *net.UnixConn, relay *Rel
 	return serveClientWithSharedCredentials(ctx, stream, relay, dispatchWake, newSharedCredentials(credentials), runtime, fatal)
 }
 
+// claimSubagentRequestsBody answers ClaimSubagentRequests from the same
+// serialized queue decision the socket handler uses. Kept separate so tests
+// exercise the exact mapping.
+func claimSubagentRequestsBody(endpoint *SubagentEndpoint, requestIDs []string) core.RelayResponseBody {
+	if endpoint == nil {
+		return core.RelayResponseBodyOk{Payload: core.RelayResponsePayloadSubagentRequestsClaimed{Claimed: []string{}}}
+	}
+	claimed, err := endpoint.claimRequests(requestIDs)
+	var inFlight *claimRequestsPeerSendInFlight
+	switch {
+	case err == nil:
+		return core.RelayResponseBodyOk{Payload: core.RelayResponsePayloadSubagentRequestsClaimed{
+			Claimed:                claimed.claimed,
+			PeerAcceptedRequestIDs: claimed.peerAcceptedRequestIDs,
+		}}
+	case errors.As(err, &inFlight):
+		// A peer submission owns these IDs. Refusing as a retryable protocol
+		// error makes the dispatcher retry instead of retiring them as
+		// withdrawn.
+		return core.RelayResponseBodyError{Error: core.RelayProtocolError{
+			Code:      core.RelayErrorCodeInvalidState,
+			Message:   "sub-agent requests are being submitted to a colocated peer; retry the claim: " + strings.Join(inFlight.ids, ", "),
+			Retryable: true,
+		}}
+	default:
+		return compactionError(core.RelayErrorCodeInternal, "persist sub-agent claims: "+err.Error())
+	}
+}
+
+// daemonReturnNoticeText is the wake text for an armed incident.
+//
+// A call refused before execution is safe to retry; a call the daemon
+// already claimed has an unknown outcome and must be inspected first.
+// Keeping the two lists in separate sentences is what stops an agent from
+// blindly repeating a claimed spawn_worker or send_message.
+func daemonReturnNoticeText(notice *DaemonReturnNotice) string {
+	text := "Mjolnir is collecting this session's requests again."
+	if len(notice.BlockedTools) > 0 {
+		text += fmt.Sprintf(" These calls were not queued or executed while the daemon was away and can now be retried: %s.",
+			strings.Join(notice.BlockedTools, ", "))
+	}
+	if len(notice.UnknownOutcomeTools) > 0 {
+		text += fmt.Sprintf(" These calls were claimed before collection stopped and stayed queued, so their outcome is unknown; check state (for example with list_agents) before retrying a mutation: %s.",
+			strings.Join(notice.UnknownOutcomeTools, ", "))
+	}
+	return text
+}
+
+// deliverDaemonReturnNotice delivers the one coalesced wake owed to a
+// session whose requests were refused while the daemon was away, once every
+// queue it depends on resumed.
+//
+// The incident was taken under the presence lock before this call, so
+// exactly one connection journals this wake even when two resume at once.
+func deliverDaemonReturnNotice(presence *DaemonPresence, notice *DaemonReturnNotice, relay *RelayCell, dispatchWake *dispatchWakeChannel) {
+	if notice == nil {
+		return
+	}
+	text := daemonReturnNoticeText(notice)
+	guard := relay.Lock()
+	err := guard.DeliverAgentWake("mjolnir", "daemon-returned-"+notice.IncidentID, text)
+	guard.Unlock()
+	if err != nil {
+		slog.Warn("could not journal the daemon-return wake", "error", err.Error())
+		presence.restoreNotice(notice)
+		return
+	}
+	// The wake is journaled; removal is safe only if no newer incident was
+	// armed while it wrote.
+	_ = dispatchWake.trySend()
+	presence.noticeFlushed()
+}
+
+// daemonQueueResumed records a successful drain of the sub-agent queue (or,
+// when queue is false, of history) on a registered connection, and delivers
+// a wake it makes due.
+func daemonQueueResumed(presence *DaemonPresence, connectionID uint64, queue bool, relay *RelayCell, dispatchWake *dispatchWakeChannel) {
+	if presence == nil {
+		return
+	}
+	var notice *DaemonReturnNotice
+	if queue {
+		notice = presence.queueDrained(connectionID)
+	} else {
+		notice = presence.historyDrained(connectionID)
+	}
+	deliverDaemonReturnNotice(presence, notice, relay, dispatchWake)
+}
+
 // serveClientWithSharedCredentials serves one relay connection with the
 // worker-wide credential endpoint until it closes.
 //
@@ -3182,6 +3437,7 @@ func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn,
 	preparation := runtime.preparation
 	preparationCancel := runtime.preparationCancel
 	hasSubagentTools := runtime.hasSubagentTools
+	presence := runtime.presence
 
 	guard := relay.Lock()
 	relayRoot := guard.Root()
@@ -3189,6 +3445,14 @@ func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn,
 	guard = relay.Lock()
 	sessionID := guard.OperationalState().SessionID
 	guard.Unlock()
+	// Closing this registration is the one place a link becomes
+	// disconnected.
+	var connectionID uint64
+	if presence != nil {
+		registration := presence.connect()
+		defer registration.Close()
+		connectionID = registration.ConnectionID()
+	}
 
 	// One goroutine reads the connection's frames. A frame that arrives
 	// while a request is in progress is what Rust's fill_buf observes: the
@@ -3240,6 +3504,12 @@ func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn,
 			}
 			if !frame.ok {
 				return nil
+			}
+			// Any request on the connection that established history
+			// presence refreshes it, including the Attach pages of a long
+			// replay.
+			if presence != nil {
+				presence.requestSeen(connectionID)
 			}
 			// One decoder owns this boundary: an unknown method is a
 			// protocol error the controller can act on, and an unreadable
@@ -3298,7 +3568,42 @@ func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn,
 			}
 			switch request := envelope.Request.(type) {
 			case core.RelayRequestWaitForChange:
-				body, err := waitForChange(ctx, relay, preparation, requestSubagents, &feed, &guardianGeneration, request.AfterOrdinal, request.StateDigest)
+				if presence != nil {
+					presence.queueWaitSeen(connectionID)
+				}
+				// A wait holds the connection, so a clean peer close must end
+				// it at once instead of leaving the worker serving a dead
+				// socket until the wait's own bound expires.
+				type waited struct {
+					body core.RelayResponseBody
+					err  error
+				}
+				waitCtx, stopWait := context.WithCancel(ctx)
+				changed := make(chan waited, 1)
+				go func() {
+					body, err := waitForChange(waitCtx, relay, preparation, requestSubagents, &feed, &guardianGeneration, request.AfterOrdinal, request.StateDigest)
+					changed <- waited{body: body, err: err}
+				}()
+				var outcome waited
+				select {
+				case outcome = <-changed:
+					stopWait()
+				case frame := <-frames:
+					stopWait()
+					<-changed
+					ended, err := frame.disconnected()
+					if err != nil {
+						return err
+					}
+					if ended {
+						return nil
+					}
+					return errors.New("protocol error: received a request before the wait_for_change response")
+				}
+				if presence != nil {
+					presence.queueWaitSeen(connectionID)
+				}
+				body, err := outcome.body, outcome.err
 				if err != nil && ctx.Err() != nil {
 					// Aborted: Rust drops the wait at its await.
 					return ctx.Err()
@@ -3603,8 +3908,11 @@ func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn,
 				operation := core.RelayRequestMethodName(envelope.Request)
 				memoryCtx, cancelMemory := context.WithCancel(ctx)
 				responses := make(chan *core.RelayResponseEnvelope, 1)
+				guard := relay.Lock()
+				tools := guard.ToolsInFlight()
+				guard.Unlock()
 				go func() {
-					responses <- projectMemoryResponse(memoryCtx, envelope, &projectMemory, &transfer)
+					responses <- projectMemoryResponse(memoryCtx, envelope, &projectMemory, &transfer, sessionID, tools)
 				}()
 				// The relay protocol is strictly request-then-response per
 				// connection.
@@ -3663,12 +3971,14 @@ func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn,
 				var err error
 				switch request := request.(type) {
 				case core.RelayRequestHistoryRequests:
-					payload = core.RelayResponsePayloadHistoryRequests{Requests: projectMemory.history.RequestsForProtocol(envelope.ProtocolVersion)}
+					requests := projectMemory.history.RequestsForProtocol(envelope.ProtocolVersion)
+					daemonQueueResumed(presence, connectionID, false, relay, dispatchWake)
+					payload = core.RelayResponsePayloadHistoryRequests{Requests: requests}
 				case core.RelayRequestCompleteHistoryRequest:
 					projectMemory.history.Complete(request.Result)
 					payload = core.RelayResponsePayloadHistoryRequestCompleted{}
 				case core.RelayRequestHistoryQuery:
-					if projectMemory.config == nil || projectMemory.config.HistorySocket == nil {
+					if config := projectMemory.config.get(); config == nil || config.HistorySocket == nil {
 						err = errors.New("history tools are unavailable in this worker; resume with a current controller")
 						break
 					}
@@ -3703,7 +4013,17 @@ func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn,
 				}
 				var body core.RelayResponseBody = core.RelayResponseBodyOk{Payload: payload}
 				if err != nil {
-					body = compactionError(core.RelayErrorCodeInternal, err.Error())
+					// A history refusal is a structured result the model can
+					// act on, not a controller failure; keep it out of the
+					// relay error channel so mj-memory renders it as-is.
+					var unavailable *core.HistoryDaemonUnavailable
+					if errors.As(err, &unavailable) {
+						body = core.RelayResponseBodyOk{Payload: core.RelayResponsePayloadHistoryResult{
+							Result: unavailable.Result(envelope.RequestID),
+						}}
+					} else {
+						body = compactionError(core.RelayErrorCodeInternal, err.Error())
+					}
 				}
 				if err := respond(body, operation); err != nil {
 					return err
@@ -3729,7 +4049,8 @@ func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn,
 				}
 				continue
 			case core.RelayRequestSubagentRequests, core.RelayRequestPollSubagentQueue,
-				core.RelayRequestCompleteSubagentRequest, core.RelayRequestSetSubagentAdmission:
+				core.RelayRequestCompleteSubagentRequest, core.RelayRequestSetSubagentAdmission,
+				core.RelayRequestClaimSubagentRequests:
 				operation := core.RelayRequestMethodName(envelope.Request)
 				var body core.RelayResponseBody
 				if message, unavailable := preparationError(&prepSnapshot, "sub-agent requests"); unavailable && hasSubagentTools {
@@ -3737,10 +4058,18 @@ func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn,
 				} else {
 					switch request := request.(type) {
 					case core.RelayRequestPollSubagentQueue:
+						// Publish that this connection is draining before the
+						// poll takes the queue lock, so a withdrawal decision
+						// serialized behind that lock sees a live daemon and
+						// waits instead of withdrawing a visible request.
+						if presence != nil {
+							presence.queuePollStarted(connectionID)
+						}
 						page, err := feed.Poll(requestSubagents, request.Acknowledged)
 						if err != nil {
 							body = compactionError(core.RelayErrorCodeInternal, "poll sub-agent queue: "+err.Error())
 						} else {
+							daemonQueueResumed(presence, connectionID, true, relay, dispatchWake)
 							body = core.RelayResponseBodyOk{Payload: core.RelayResponsePayloadSubagentQueue{Page: page}}
 						}
 					case core.RelayRequestSubagentRequests:
@@ -3762,6 +4091,8 @@ func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn,
 						default:
 							body = core.RelayResponseBodyOk{Payload: core.RelayResponsePayloadSubagentRequestCompleted{}}
 						}
+					case core.RelayRequestClaimSubagentRequests:
+						body = claimSubagentRequestsBody(requestSubagents, request.RequestIDs)
 					case core.RelayRequestSetSubagentAdmission:
 						if requestSubagents == nil {
 							body = compactionError(core.RelayErrorCodeInvalidRequest, "this session has no Mjolnir sub-agent tools")
@@ -3822,7 +4153,8 @@ func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn,
 			}
 			wakesDispatch, hookActivityChanged := false, false
 			switch envelope.Request.(type) {
-			case core.RelayRequestSubmit, core.RelayRequestReserveIdle, core.RelayRequestReleaseInPlaceMoveDispatch:
+			case core.RelayRequestSubmit, core.RelayRequestSubmitPeerMailbox, core.RelayRequestReserveIdle,
+				core.RelayRequestReleaseInPlaceMoveDispatch:
 				wakesDispatch = true
 			case core.RelayRequestDrainMailbox, core.RelayRequestAckMailbox, core.RelayRequestAntigravityStop:
 				hookActivityChanged = true
@@ -3933,7 +4265,7 @@ func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn,
 			accepted := false
 			if ok, isOk := response.Body.(core.RelayResponseBodyOk); isOk {
 				switch payload := ok.Payload.(type) {
-				case core.RelayResponsePayloadAccepted:
+				case core.RelayResponsePayloadAccepted, core.RelayResponsePayloadPeerMailboxAccepted:
 					accepted = true
 				case core.RelayResponsePayloadIdleReservation:
 					accepted = payload.Ordinal != nil
@@ -4295,6 +4627,10 @@ func harnessTurnPolicyFor(harness core.HarnessKind) HarnessTurnPolicy {
 		return HarnessTurnPolicyCodexAdapter
 	case core.HarnessKindAntigravity:
 		return HarnessTurnPolicyAntigravity
+	// Kimi reports its own follow-up turns in the native journal, fed by
+	// KimiTaskMonitor; there is no ACP signal for them (#1705).
+	case core.HarnessKindKimi:
+		return HarnessTurnPolicyKimiNative
 	}
 	return HarnessTurnPolicyDisabled
 }
@@ -4372,6 +4708,40 @@ func restartHarnessInPlaceResponse(ctx context.Context, envelope core.RelayReque
 			return answer(compactionError(core.RelayErrorCodeInvalidState, validation.Error()))
 		}
 	}
+	var candidatesDir *os.File
+	if staged {
+		path := filepath.Join(relayRoot, core.ReloadCandidatesDir)
+		if dir, err := core.OpenDirNoFollow(path); err != nil {
+			// The candidate can still be retired; the startup sweep will
+			// reclaim it without a live handle.
+			slog.Warn("could not anchor the reload candidates directory for cleanup", "path", path, "error", err.Error())
+		} else {
+			candidatesDir = dir
+		}
+	}
+	candidatesHanded := false
+	defer func() {
+		if candidatesDir != nil && !candidatesHanded {
+			candidatesDir.Close()
+		}
+	}()
+	// sweepRetired: a committed reload renames the candidate before the
+	// replacement bridge starts. Sweep it for every outcome after the
+	// commit, including a startup failure or an unknown resolution; before a
+	// commit this is a no-op. The deletion belongs to this worker's GC, never
+	// to the committed reload. It runs detached, so a stalled delete never
+	// holds the worker open; the startup sweep retries anything it loses.
+	sweepRetired := func() {
+		if candidatesDir == nil || request.CandidateID == nil {
+			return
+		}
+		candidatesHanded = true
+		candidates, candidateID := candidatesDir, *request.CandidateID
+		go func() {
+			defer candidates.Close()
+			sweepRetiredCandidateIn(candidates, candidateID)
+		}()
+	}
 	writer, busy := tryAcquirePreparationWriter(relay.preparationWriter, "in-place harness restart "+restartGuard.operationID)
 	if busy != nil {
 		return answer(core.RelayResponseBodyError{Error: *busy})
@@ -4413,7 +4783,7 @@ func restartHarnessInPlaceResponse(ctx context.Context, envelope core.RelayReque
 	// launch is prepared, so a reload that brings in sub-agent tools finds it.
 	if environment.subagentRole != nil {
 		if _, err := shared.ensureServing(core.CurrentRuntime(), relayRoot, relay, launchConfig.Harness,
-			launchConfig.SubagentKind, preparationStatus); err != nil {
+			launchConfig.SubagentKind, launchConfig.HandbackTool, preparationStatus); err != nil {
 			prepared.Release()
 			if environment.gitSetup != nil {
 				environment.gitSetup.remove()
@@ -4467,6 +4837,9 @@ func restartHarnessInPlaceResponse(ctx context.Context, envelope core.RelayReque
 	writer.gate.setStep("reload harness", time.Now())
 	resolved := make(chan ReloadResolution, 1)
 	reload := CommandRequestReloadLaunchConfig{
+		// The coordinator reconciles the service at committed reload
+		// admission.
+		ClaudeMCPSocket: nil,
 		SubagentMCPSocket: launchSubagentMcpSocket(relayRoot, &launchConfig, environment.subagentRole,
 			environment.profileRegistration),
 		ManagedSubagent:       environment.managedSubagent,
@@ -4481,6 +4854,7 @@ func restartHarnessInPlaceResponse(ctx context.Context, envelope core.RelayReque
 	if err := commands.send(ctx, reload); err != nil {
 		prepared.Release()
 		action.discard()
+		sweepRetired()
 		return answer(reloadErrorResponse(relay, restartGuard.operationID, "ACP runtime is unavailable for in-place harness restart"))
 	}
 	var resolution ReloadResolution
@@ -4499,10 +4873,13 @@ func restartHarnessInPlaceResponse(ctx context.Context, envelope core.RelayReque
 		if resolutionOK {
 			message = resolution.Message
 		}
+		sweepRetired()
 		return answer(reloadErrorResponse(relay, restartGuard.operationID, message))
 	}
 	if err := restartGuard.complete(); err != nil {
+		sweepRetired()
 		return answer(compactionError(core.RelayErrorCodeInternal, fmt.Sprintf("persist in-place harness restart state: %v", err)))
 	}
+	sweepRetired()
 	return answer(core.RelayResponseBodyOk{Payload: core.RelayResponsePayloadHarnessRestartedInPlace{}})
 }

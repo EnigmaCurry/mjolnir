@@ -551,6 +551,13 @@ type DashboardActionResumeMove struct {
 	Operation core.MoveOperation
 }
 
+// DashboardActionCancelMove cancels a dormant in-place Move whose lifecycle
+// is no longer running.
+type DashboardActionCancelMove struct {
+	SessionID   string
+	OperationID string
+}
+
 type DashboardActionPreflightResumeRepositories struct {
 	Launch DashboardAction
 }
@@ -581,6 +588,16 @@ type DashboardActionCreateBundle struct {
 
 type DashboardActionRemoveBundle struct {
 	BundleID string
+}
+
+type DashboardActionResolveSuspendBlockers struct {
+	SessionID string
+	RequestID uint64
+}
+
+type DashboardActionPromptSession struct {
+	SessionID string
+	Text      string
 }
 
 type DashboardActionSuspendPreflight struct {
@@ -706,19 +723,17 @@ type DashboardActionSetSessionNotificationsIgnored struct {
 	Ignored   bool
 }
 
-// DashboardActionPreferLoadBalancingProfile moves a profile to the front of
-// `[quota] prefer`.
-type DashboardActionPreferLoadBalancingProfile struct {
-	ProfileID string
-}
-
-// DashboardActionClearLoadBalancingPreferences empties `[quota] prefer`.
-type DashboardActionClearLoadBalancingPreferences struct{}
-
 // DashboardActionProbeQuotaProfile probes one profile's quota now, even a
 // disabled profile's.
 type DashboardActionProbeQuotaProfile struct {
 	ProfileID string
+}
+
+// DashboardActionSetQuotaPreferredProfile pins or unpins a profile as
+// preferred for load balancing until weekly quota hits the floor.
+type DashboardActionSetQuotaPreferredProfile struct {
+	ProfileID string
+	Preferred bool
 }
 
 type DashboardActionOpenResumeDialog struct{}
@@ -787,7 +802,7 @@ type DashboardActionDiscoverSetup struct {
 	Scope      DetectScope
 	// Machines are the SSH and EC2 machines in the Settings draft, whose
 	// runtimes a runtime detection probes as well as this machine's.
-	Machines []client.DaemonPair[string, core.Machine]
+	Machines []client.DaemonPair[core.MachineID, core.Machine]
 }
 
 type DashboardActionSaveSetup struct {
@@ -962,12 +977,15 @@ func (DashboardActionResumeSession) isDashboardAction()                  {}
 func (DashboardActionMoveSession) isDashboardAction()                    {}
 func (DashboardActionRetryMove) isDashboardAction()                      {}
 func (DashboardActionResumeMove) isDashboardAction()                     {}
+func (DashboardActionCancelMove) isDashboardAction()                     {}
 func (DashboardActionPreflightResumeRepositories) isDashboardAction()    {}
 func (DashboardActionConfirmRawConversion) isDashboardAction()           {}
 func (DashboardActionReplaceResumeRepositoryOrigin) isDashboardAction()  {}
 func (DashboardActionCancelOperation) isDashboardAction()                {}
 func (DashboardActionCreateBundle) isDashboardAction()                   {}
 func (DashboardActionRemoveBundle) isDashboardAction()                   {}
+func (DashboardActionResolveSuspendBlockers) isDashboardAction()         {}
+func (DashboardActionPromptSession) isDashboardAction()                  {}
 func (DashboardActionSuspendPreflight) isDashboardAction()               {}
 func (DashboardActionSuspend) isDashboardAction()                        {}
 func (DashboardActionDestroyStopped) isDashboardAction()                 {}
@@ -995,9 +1013,8 @@ func (DashboardActionMarkAllRead) isDashboardAction()                    {}
 func (DashboardActionDismissNotification) isDashboardAction()            {}
 func (DashboardActionDismissNotifications) isDashboardAction()           {}
 func (DashboardActionSetSessionNotificationsIgnored) isDashboardAction() {}
-func (DashboardActionPreferLoadBalancingProfile) isDashboardAction()     {}
-func (DashboardActionClearLoadBalancingPreferences) isDashboardAction()  {}
 func (DashboardActionProbeQuotaProfile) isDashboardAction()              {}
+func (DashboardActionSetQuotaPreferredProfile) isDashboardAction()       {}
 func (DashboardActionOpenResumeDialog) isDashboardAction()               {}
 func (DashboardActionOpenFilteredResumeDialog) isDashboardAction()       {}
 func (DashboardActionImportSession) isDashboardAction()                  {}
@@ -1343,7 +1360,16 @@ type workspaceScrollSelection struct {
 // The fields wrapped in Tracked are the inputs the session facts and the
 // Sessions pane's order are derived from (see session_view.go).
 type DashboardState struct {
-	// notificationCards is nil until the daemon publishes cards.
+	// conversationsOnScreen is the conversations the user is reading, as the
+	// last frame drew them. A card entry for one of these is read even before
+	// its receipt catches up.
+	conversationsOnScreen map[string]struct{}
+	// publishedCards is the daemon's cards as published; nil until the
+	// daemon publishes cards. Readers use notificationCards.
+	publishedCards *core.SnapshotMap[string, client.NotificationCard]
+	// notificationCards is publishedCards read through this client's own
+	// read frontier (see refreshNotificationCards). Every reader of cards
+	// uses this map.
 	notificationCards      *core.SnapshotMap[string, client.NotificationCard]
 	formHolders            core.SnapshotMap[string, string]
 	unreadFrontiers        core.SnapshotMap[string, uint64]
@@ -1403,6 +1429,7 @@ type DashboardState struct {
 	state           Tracked[core.StateState]
 	quotas          map[string]client.ProfileQuota
 	quotaRefreshing map[string]struct{}
+	QuotaPreferred  map[string]struct{}
 	sessionDetails  Tracked[map[string]*SessionDetail]
 	// unreachableSessions are sessions whose relay worker the controller
 	// currently cannot reach. Their summary band renders red so an
@@ -1799,6 +1826,7 @@ func NewDashboardState(config core.Config, state core.StateState, quotas map[str
 		state:                      NewTracked(state),
 		quotas:                     quotas,
 		quotaRefreshing:            map[string]struct{}{},
+		QuotaPreferred:             map[string]struct{}{},
 		sessionDetails:             NewTracked(map[string]*SessionDetail{}),
 		unreachableSessions:        NewTracked(map[string]struct{}{}),
 		sessionReviewsField:        NewTracked(map[string][]client.RuntimeReviewView{}),

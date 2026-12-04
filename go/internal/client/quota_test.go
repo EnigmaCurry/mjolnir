@@ -7,7 +7,48 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/BrokkAi/mjolnir/go/internal/core"
 )
+
+func TestQuotaSnapshotAcceptsOlderWireDataAndRoundTripsPreferences(t *testing.T) {
+	var snapshot QuotaSnapshot
+	if err := json.Unmarshal([]byte(`{"reports": {}, "probing": [], "cycles": 7}`), &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.PreferredProfiles) != 0 {
+		t.Fatalf("preferred = %v", snapshot.PreferredProfiles)
+	}
+	encoded, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var value map[string]any
+	if err := json.Unmarshal(encoded, &value); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := value["preferred_profiles"]; present {
+		t.Fatalf("an empty set is written: %s", encoded)
+	}
+	snapshot.PreferredProfiles = sortedStringSet{"pinned": {}}
+	wire, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(wire, &value); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := json.Marshal(value["preferred_profiles"]); string(got) != `["pinned"]` {
+		t.Fatalf("preferred_profiles = %s", got)
+	}
+	var decoded QuotaSnapshot
+	if err := json.Unmarshal(wire, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !core.ValueEqual(decoded, snapshot) {
+		t.Fatalf("decoded %+v != %+v", decoded, snapshot)
+	}
+}
 
 func TestResetDisplayMatchesSharedBrowserCases(t *testing.T) {
 	data, err := os.ReadFile("testdata/quota/reset_display_cases.json")
@@ -79,6 +120,50 @@ func TestARefusedCheckReadsAsMinutesUntilTheNextCheckAndEndsWithIt(t *testing.T)
 	}
 	if strings.Contains(string(encoded), "rate_limited_until_epoch_seconds") {
 		t.Errorf("an absent hold was written: %s", encoded)
+	}
+}
+
+func TestAccountIdentityHashesNormalizeAndKeepNoRawIdentifier(t *testing.T) {
+	first := HashAccountIdentity(core.HarnessKindCodex, "User@Example.com ")
+	second := HashAccountIdentity(core.HarnessKindCodex, "user@example.com")
+	if first != second {
+		t.Fatalf("%s != %s", first, second)
+	}
+	for _, ch := range first {
+		if !strings.ContainsRune("0123456789abcdefABCDEF", ch) {
+			t.Fatalf("%q is not hex", first)
+		}
+	}
+	if strings.Contains(first, "user@example.com") {
+		t.Fatalf("%q keeps the raw identifier", first)
+	}
+	// The harness is part of the key: a shared identifier string on two
+	// providers never coalesces accounts that are not shared.
+	if first == HashAccountIdentity(core.HarnessKindClaude, "user@example.com") {
+		t.Fatal("two harnesses hash one identifier alike")
+	}
+	// Older reports without the field still decode, and `None` stays out
+	// of the serialized form.
+	var quota ProfileQuota
+	if err := json.Unmarshal([]byte(`{
+		"profile_id": "codex", "harness": "codex", "windows": [],
+		"extra": null, "error": null, "refreshed_at_epoch_seconds": 0
+	}`), &quota); err != nil {
+		t.Fatal(err)
+	}
+	if quota.AccountIdentityHash != nil {
+		t.Fatalf("hash = %v", *quota.AccountIdentityHash)
+	}
+	encoded, err := json.Marshal(quota)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fields["account_identity_hash"]; ok {
+		t.Fatalf("an absent hash was written: %s", encoded)
 	}
 }
 

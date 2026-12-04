@@ -71,6 +71,7 @@ fn authentication_recovery_survives_restart_and_never_retries_the_same_login() {
         }
         let through = relay.latest_ordinal();
         acknowledge_relay(&mut relay, "ack-auth-notices", through);
+        relay.flush_for_clean_shutdown().unwrap();
         assert!(
             !relay
                 .snapshot
@@ -147,6 +148,7 @@ fn authentication_recovery_yields_to_new_input_cancellation_and_checkpoints() {
         "removed input",
         "cancel",
         "checkpoint",
+        "uncertain steer",
         "harness turn",
         "question",
         "paused goal",
@@ -180,8 +182,22 @@ fn authentication_recovery_yields_to_new_input_cancellation_and_checkpoints() {
                 submit_relay(
                     &mut relay,
                     "checkpoint-request",
-                    RelayCommand::BeginCheckpoint { reason: None },
+                    RelayCommand::BeginCheckpoint {
+                        reason: None,
+                        preserves_uncertain_steering: false,
+                    },
                 );
+            }
+            "uncertain steer" => {
+                // The steer holds the queue until the person retries or
+                // removes the prompt, without counting as queued work.
+                relay.snapshot.steering = Some(mj_core::relay::SteeringOperation {
+                    command_id: "steer-held".into(),
+                    active_prompt_id: "user-request".into(),
+                    queued_prompt_id: "held-prompt".into(),
+                    status: mj_core::relay::SteeringStatus::Unconfirmed,
+                    message: Some("connection lost".into()),
+                });
             }
             "harness turn" => {
                 relay
@@ -223,9 +239,19 @@ fn authentication_recovery_yields_to_new_input_cancellation_and_checkpoints() {
                 .operational_state()
                 .authentication_retry_intent
                 .as_deref(),
-            (intervention == "checkpoint").then_some("old-access-hash"),
+            matches!(intervention, "checkpoint" | "uncertain steer").then_some("old-access-hash"),
             "{intervention}"
         );
+        if intervention == "uncertain steer" {
+            // The hold delays the submit; once resolved the retry can run.
+            relay.snapshot.steering = None;
+            assert!(
+                relay
+                    .submit_authentication_retry(ordinal, "new-access-hash")
+                    .unwrap(),
+                "{intervention}"
+            );
+        }
         if intervention == "checkpoint" {
             relay.claim_pending_commands(true).unwrap();
             relay.record_checkpoint_ready("checkpoint-request").unwrap();
@@ -276,7 +302,7 @@ fn a_revision_24_snapshot_with_the_quota_flag_keeps_the_auth_retry_blocked() {
         .as_object_mut()
         .unwrap()
         .remove("withdrawn_ordinal");
-    drop(relay);
+    crate::relay::test_support::export_legacy_root(relay);
     std::fs::write(
         root.path().join(mj_core::relay::RELAY_STATE_FILE),
         serde_json::to_vec(&legacy).unwrap(),

@@ -24,7 +24,7 @@ func periodSeconds(window *client.QuotaWindow) int64 {
 	if window.DurationSeconds != nil {
 		return *window.DurationSeconds
 	}
-	switch quotaPoolsASCIILower(window.Label) {
+	switch core.ASCIILowercase(window.Label) {
 	case "5h", "5-hour", "5 hour":
 		return 18000
 	case "week", "weekly", "7d":
@@ -33,17 +33,6 @@ func periodSeconds(window *client.QuotaWindow) int64 {
 		return 2_592_000
 	}
 	return 0
-}
-
-// quotaPoolsASCIILower is Rust's str::to_ascii_lowercase: only ASCII letters
-// change.
-func quotaPoolsASCIILower(text string) string {
-	return strings.Map(func(r rune) rune {
-		if r >= 'A' && r <= 'Z' {
-			return r + ('a' - 'A')
-		}
-		return r
-	}, text)
 }
 
 // readableWindows is a profile's pooled allowances: its Week window and its
@@ -429,7 +418,7 @@ func comparePoolPeriods(a, b PoolPeriod) int {
 // poolPeriodOf is PoolPeriod::of: the period a window's allowance belongs
 // to.
 func poolPeriodOf(window *client.QuotaWindow) PoolPeriod {
-	label := quotaPoolsASCIILower(window.Label)
+	label := core.ASCIILowercase(window.Label)
 	seconds := window.DurationSeconds
 	switch {
 	case (label == "week" || label == "weekly" || label == "7d") && (seconds == nil || *seconds == 604800):
@@ -704,7 +693,7 @@ func (p *QuotaPool) reportedWeight() float64 {
 func (p *QuotaPool) availableCapacity() float64 {
 	total := 0.0
 	for _, member := range p.reportedMembers() {
-		total += member.Weight * float64(member.Remaining)
+		total += float64(member.Weight * float64(member.Remaining))
 	}
 	return total
 }
@@ -1147,7 +1136,7 @@ func refillWidths(available float64, refills []float64, total float64, cells int
 	widths := make([]int, 0, len(capacities))
 	fractions := make([]fraction, 0, len(capacities))
 	for index, capacity := range capacities {
-		exact := float64(cells) * capacity / total
+		exact := float64(float64(cells)*capacity) / total
 		widths = append(widths, saturatingInt(math.Floor(exact)))
 		fractions = append(fractions, fraction{index, exact - math.Trunc(exact)})
 	}

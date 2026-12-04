@@ -367,6 +367,7 @@ pub(crate) fn render_new_wizard(
                 in_place_move: false,
                 destination_checks_pending: false,
                 source_unavailable: false,
+                source_recovery: None,
                 stopped_subagents: 0,
                 subagents: Some(&wizard.subagents),
                 clear_resource_allocation: false,
@@ -787,7 +788,7 @@ pub(crate) struct ReviewWizardView<'a> {
     submit_label: &'a str,
     moving: bool,
     preparing: bool,
-    preparation_error: Option<&'a str>,
+    preparation_error: Option<&'a PreparationIssue>,
     submit_enabled: bool,
     active_interruption: bool,
     /// True when the prepared move keeps the environment and replaces only the
@@ -795,6 +796,7 @@ pub(crate) struct ReviewWizardView<'a> {
     in_place_move: bool,
     destination_checks_pending: bool,
     source_unavailable: bool,
+    source_recovery: Option<&'a mj_core::state::MoveRecoveryNotice>,
     /// Sub-agents the Move stops that had not handed back; idle ones are
     /// stopped without a word, as a suspend stops them.
     stopped_subagents: usize,
@@ -841,6 +843,7 @@ pub(crate) fn render_review_wizard(
         in_place_move,
         destination_checks_pending,
         source_unavailable,
+        source_recovery,
         stopped_subagents,
         subagents,
         clear_resource_allocation,
@@ -889,7 +892,15 @@ pub(crate) fn render_review_wizard(
             Span::raw(resource_allocation_description(allocation)),
         ]),
     ];
-    if moving && source_unavailable {
+    if moving && let Some(recovery) = source_recovery {
+        let kind = if recovery.live_checkpoint {
+            "live checkpoint"
+        } else {
+            "checkpoint archive"
+        };
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(format!("Source host is gone. Restore from the {kind} taken at {}; later work is not included.", recovery.created_at), Style::default().fg(theme::palette().warning)));
+    } else if moving && source_unavailable {
         lines.push(Line::raw(""));
         lines.push(Line::styled(
             "Source is unavailable; Move will recover its saved data without starting its old harness.",
@@ -924,7 +935,7 @@ pub(crate) fn render_review_wizard(
             Style::default().fg(theme::palette().warning),
         ));
     }
-    if moving && active_interruption {
+    if moving && active_interruption && preparation_error.is_none() {
         lines.push(Line::raw(""));
         lines.push(Line::styled(
             if in_place_move {
@@ -960,10 +971,16 @@ pub(crate) fn render_review_wizard(
                 "Checking move destination…",
                 Style::default().fg(theme::palette().muted),
             ));
-        } else if let Some(error) = preparation_error {
+        } else if let Some(issue) = preparation_error {
             lines.push(Line::raw(""));
+            let message = match issue {
+                PreparationIssue::Failed(error) => {
+                    format!("Move preparation failed: {error}")
+                }
+                PreparationIssue::RecoveryHint(hint) => hint.clone(),
+            };
             lines.push(Line::styled(
-                format!("Move preparation failed: {error}"),
+                message,
                 Style::default().fg(theme::palette().error),
             ));
             lines.push(Line::raw(""));
@@ -1170,8 +1187,12 @@ pub(crate) fn render_review_wizard(
                 WizardControl::Oracle,
                 "Oracle",
                 oracle_row,
-                vec!["enabled".to_owned(), "disabled".to_owned()],
-                usize::from(!wizard.oracle),
+                wizard
+                    .oracle_options()
+                    .iter()
+                    .map(|option| (*option).to_owned())
+                    .collect(),
+                wizard.oracle_index(),
                 true,
             ));
         }
@@ -1794,7 +1815,7 @@ pub(crate) fn render_resume_wizard(
                 },
                 moving: wizard.moving,
                 preparing: wizard.preparing,
-                preparation_error: wizard.preparation_error.as_deref(),
+                preparation_error: wizard.preparation_error.as_ref(),
                 submit_enabled: (wizard.subagent_change(dashboard).is_none()
                     || wizard.subagents.error().is_none())
                     && (!wizard.moving
@@ -1804,6 +1825,10 @@ pub(crate) fn render_resume_wizard(
                     .preparation
                     .as_ref()
                     .is_some_and(|p| p.source_unavailable),
+                source_recovery: wizard
+                    .preparation
+                    .as_ref()
+                    .and_then(|p| p.source_recovery.as_ref()),
                 subagents: wizard
                     .subagent_choice_applies(dashboard)
                     .then_some(&*wizard.subagents),

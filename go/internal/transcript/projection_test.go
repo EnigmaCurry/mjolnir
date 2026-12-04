@@ -1093,11 +1093,17 @@ func TestAPostToolBatchSteerHasTheSameTurnProjectionAsACPSteering(t *testing.T) 
 	projectionStartPromptAndQueueASteer(t, &session)
 	hookEvent, leaseID := "PostToolBatch", "hook-lease"
 	delivery := projectionEvent(t, &session, core.RelayObservationMailboxEventsDelivered{
-		EventKeys: []string{},
+		EventKeys: []string{"parent-key"},
 		Path:      core.MailboxDeliveryPathToolHook,
 		HookEvent: &hookEvent,
-		Events:    []core.MailboxEvent{},
-		LeaseID:   &leaseID,
+		Events: []core.MailboxEvent{{
+			Key:         "parent-key",
+			Source:      "parent",
+			Wake:        true,
+			CreatedAtMs: 1,
+			Body:        core.MailboxEventBodyParentMessage{Text: "message"},
+		}},
+		LeaseID: &leaseID,
 		Steering: &core.MailboxHookSteering{
 			CommandID:      "steer-1",
 			ActivePromptID: "prompt-1",
@@ -1107,6 +1113,21 @@ func TestAPostToolBatchSteerHasTheSameTurnProjectionAsACPSteering(t *testing.T) 
 	projected, err := ProjectRelayEvent(&session, &delivery)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if want := []core.MaterializedMailboxDeliveryEvent{
+		core.MaterializedMailboxDeliveryEventAccepted{
+			EventKey:        "parent-key",
+			SenderSessionID: nil,
+			FromParent:      true,
+			Ordinal:         delivery.Ordinal,
+		},
+		core.MaterializedMailboxDeliveryEventExplicitlyAcknowledged{
+			EventKeys: []string{"parent-key"},
+			Path:      core.ProjectedMailboxPathSteering,
+			Ordinal:   delivery.Ordinal,
+		},
+	}; !reflect.DeepEqual(projected.Mutation.MailboxDeliveries, want) {
+		t.Fatalf("mailbox deliveries = %#v", projected.Mutation.MailboxDeliveries)
 	}
 	events := projected.Mutation.APIEvents
 	if len(events) < 2 {
@@ -2844,6 +2865,13 @@ func TestLiveRecoveryPrefersASelectableProviderModelOverThePreviousSelection(t *
 				{Key: "type", Value: "select"},
 				{Key: "currentValue", Value: check.current},
 				{Key: "options", Value: options},
+			}, jsonvalue.Object{
+				{Key: "id", Value: "reasoning_effort"},
+				{Key: "name", Value: "Effort"},
+				{Key: "category", Value: "thought_level"},
+				{Key: "type", Value: "select"},
+				{Key: "currentValue", Value: "high"},
+				{Key: "options", Value: []any{jsonvalue.Object{{Key: "value", Value: "high"}, {Key: "name", Value: "High"}}}},
 			}}},
 		})
 		next := projectionEvent(t, &replay, projectionUpdateJSON(t, string(update)))
@@ -2859,6 +2887,12 @@ func TestLiveRecoveryPrefersASelectableProviderModelOverThePreviousSelection(t *
 		if recovered.Configuration.Values["model"] != check.expected {
 			t.Fatalf("%s: recovered model = %#v", check.current, recovered.Configuration.Values["model"])
 		}
+		if recovered.Configuration.Values["reasoning_effort"] != "high" {
+			t.Fatalf("%s: recovered reasoning_effort = %#v", check.current, recovered.Configuration.Values["reasoning_effort"])
+		}
+		if recovered.Configuration.Values["effort"] != "high" {
+			t.Fatalf("%s: recovered effort = %#v", check.current, recovered.Configuration.Values["effort"])
+		}
 		if check.current == "replacement" && recovered.Configuration.Values["model"] != replay.Configuration.Values["model"] {
 			t.Fatalf("recovered %#v, replayed %#v", recovered.Configuration.Values["model"], replay.Configuration.Values["model"])
 		}
@@ -2873,6 +2907,37 @@ func TestLiveRecoveryPrefersASelectableProviderModelOverThePreviousSelection(t *
 		if restored.Configuration.Values["model"] != check.expected {
 			t.Fatalf("restored model = %#v", restored.Configuration.Values["model"])
 		}
+	}
+
+	// Non-select options carrying a canonical category (such as a boolean
+	// thought_level toggle) keep their raw provider value during live
+	// recovery.
+	replay := core.MaterializedSessionEmpty("boolean-effort-recovery")
+	worker := core.NewRelaySnapshot("boolean-effort-recovery")
+	update := projectionRawJSON(t, jsonvalue.Object{
+		{Key: "sessionUpdate", Value: "config_option_update"},
+		{Key: "configOptions", Value: []any{jsonvalue.Object{
+			{Key: "id", Value: "thinking"},
+			{Key: "name", Value: "Thinking"},
+			{Key: "category", Value: "thought_level"},
+			{Key: "type", Value: "boolean"},
+			{Key: "currentValue", Value: true},
+		}}},
+	})
+	next := projectionEvent(t, &replay, projectionUpdateJSON(t, string(update)))
+	if err := core.ApplyRelayEvent(&worker, &next); err != nil {
+		t.Fatal(err)
+	}
+	baseline := core.LiveSessionBaseline{State: worker.OperationalState()}
+	recovered, err := MaterializedSessionFromLiveBaseline(&baseline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recovered.Configuration.Values["thinking"] != true {
+		t.Fatalf("thinking = %#v", recovered.Configuration.Values["thinking"])
+	}
+	if recovered.Configuration.Values["effort"] != true {
+		t.Fatalf("effort = %#v", recovered.Configuration.Values["effort"])
 	}
 }
 
@@ -3181,4 +3246,89 @@ func TestClearingContextSettlesAutonomousToolsAfterTheClearNotice(t *testing.T) 
 	if !projectionIsIdle(&session) {
 		t.Fatalf("execution = %#v", session.Execution)
 	}
+}
+
+func TestMailboxDeliveryFactsCoverAcceptanceWakePromptAndHook(t *testing.T) {
+	session := core.MaterializedSessionEmpty("mailbox")
+	message := core.MailboxEvent{
+		Key:         "key",
+		Source:      "peer",
+		Wake:        true,
+		CreatedAtMs: 1,
+		Body: core.MailboxEventBodySessionMessage{
+			From: core.Sender{Type: core.SenderSession, ID: "sender", Title: "peer"},
+			Text: "secret",
+		},
+	}
+	project := func(observation core.RelayObservation) []core.MaterializedMailboxDeliveryEvent {
+		t.Helper()
+		event := projectionEvent(t, &session, observation)
+		projected, err := ProjectRelayEvent(&session, &event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return projected.Mutation.MailboxDeliveries
+	}
+	sender := "sender"
+	accepted := core.MaterializedMailboxDeliveryEventAccepted{
+		EventKey:        "key",
+		SenderSessionID: &sender,
+		FromParent:      false,
+		Ordinal:         1,
+	}
+	expect := func(got, want []core.MaterializedMailboxDeliveryEvent) {
+		t.Helper()
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("mailbox deliveries = %#v, want %#v", got, want)
+		}
+	}
+	expect(project(core.RelayObservationCommandQueued{
+		CommandID:     "delivery",
+		Command:       core.RelayCommandDeliverMailboxEvent{Event: message},
+		CreatedAtMs:   1,
+		InsertAtFront: false,
+	}), []core.MaterializedMailboxDeliveryEvent{accepted})
+	expect(project(core.RelayObservationCommandQueued{
+		CommandID:     "auto-continue-restart-1-mailbox-wake-12345678",
+		Command:       core.RelayCommandMailboxWake{Events: []core.MailboxEvent{message}},
+		CreatedAtMs:   1,
+		InsertAtFront: false,
+	}), []core.MaterializedMailboxDeliveryEvent{
+		accepted,
+		core.MaterializedMailboxDeliveryEventClaimedByCommand{
+			EventKeys:        []string{"key"},
+			CarrierCommandID: "mailbox-wake-12345678",
+			Path:             core.ProjectedMailboxPathWake,
+			Ordinal:          1,
+		},
+	})
+	delivered := func(path core.MailboxDeliveryPath, promptCommandID *string) core.RelayObservation {
+		return core.RelayObservationMailboxEventsDelivered{
+			EventKeys:       []string{"key"},
+			Path:            path,
+			PromptCommandID: promptCommandID,
+			HookEvent:       nil,
+			Events:          []core.MailboxEvent{message},
+			LeaseID:         nil,
+			Steering:        nil,
+		}
+	}
+	prompt := "auto-continue-restart-1-prompt-id"
+	expect(project(delivered(core.MailboxDeliveryPathPrompt, &prompt)), []core.MaterializedMailboxDeliveryEvent{
+		accepted,
+		core.MaterializedMailboxDeliveryEventClaimedByCommand{
+			EventKeys:        []string{"key"},
+			CarrierCommandID: "prompt-id",
+			Path:             core.ProjectedMailboxPathPrompt,
+			Ordinal:          1,
+		},
+	})
+	expect(project(delivered(core.MailboxDeliveryPathToolHook, nil)), []core.MaterializedMailboxDeliveryEvent{
+		accepted,
+		core.MaterializedMailboxDeliveryEventExplicitlyAcknowledged{
+			EventKeys: []string{"key"},
+			Path:      core.ProjectedMailboxPathToolHook,
+			Ordinal:   1,
+		},
+	})
 }

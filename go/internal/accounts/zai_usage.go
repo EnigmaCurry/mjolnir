@@ -147,13 +147,13 @@ func parseZaiLimit(limit zaiLimit) *ZaiUsageWindow {
 	switch {
 	case limit.CurrentValue != nil && limit.Remaining != nil &&
 		*limit.CurrentValue >= 0 && *limit.Remaining >= 0 &&
-		zaiSaturatingAdd(*limit.CurrentValue, *limit.Remaining) > 0:
-		sum := zaiSaturatingAdd(*limit.CurrentValue, *limit.Remaining)
-		percent := saturatingU8(math.Round(float64(*limit.Remaining) / float64(sum) * 100.0))
+		core.SaturatingAddInt64(*limit.CurrentValue, *limit.Remaining) > 0:
+		sum := core.SaturatingAddInt64(*limit.CurrentValue, *limit.Remaining)
+		percent := saturatingU8(math.Round(float64(float64(*limit.Remaining) / float64(sum) * 100.0)))
 		used, total, remainingPercent = limit.CurrentValue, &sum, min(percent, 100)
 	case limit.CurrentValue != nil && limit.Remaining != nil &&
 		*limit.CurrentValue >= 0 && limit.Usage != nil && *limit.Usage > 0:
-		percent := saturatingU8(math.Round(100.0 - float64(*limit.CurrentValue)/float64(*limit.Usage)*100.0))
+		percent := saturatingU8(math.Round(100.0 - float64(float64(*limit.CurrentValue)/float64(*limit.Usage)*100.0)))
 		used, total, remainingPercent = limit.CurrentValue, limit.Usage, min(percent, 100)
 	default:
 		if limit.Percentage == nil {
@@ -201,16 +201,4 @@ func zaiReadBounded(response *http.Response) ([]byte, error) {
 		return nil, errors.New("Coding Plan quota response is too large")
 	}
 	return body, nil
-}
-
-// zaiSaturatingAdd is Rust's `i64::saturating_add`.
-func zaiSaturatingAdd(a, b int64) int64 {
-	sum := a + b
-	if a > 0 && b > 0 && sum < 0 {
-		return math.MaxInt64
-	}
-	if a < 0 && b < 0 && sum >= 0 {
-		return math.MinInt64
-	}
-	return sum
 }

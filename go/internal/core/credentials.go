@@ -92,7 +92,7 @@ func ClaudeEnvironmentFlag(environment map[string]string, name string) bool {
 	if !ok {
 		return false
 	}
-	switch asciiLowercase(strings.TrimSpace(value)) {
+	switch ASCIILowercase(strings.TrimSpace(value)) {
 	case "1", "true", "yes", "on":
 		return true
 	}
@@ -251,7 +251,7 @@ const ClaudeOauthTokenEnv = "CLAUDE_CODE_OAUTH_TOKEN"
 // It sits beside the configuration rather than inside the profile home, so
 // profile staging never copies it into a session home or a container.
 func ClaudeOauthTokenPath(profileID string) string {
-	return filepath.Join(ConfigDir(), "profiles", profileID, "claude-oauth-token")
+	return filepath.Join(CurrentConfigLayout().ProfilesDir(), profileID, "claude-oauth-token")
 }
 
 func ValidateClaudeOauthToken(bytes []byte) (string, error) {
@@ -847,7 +847,7 @@ func containsASCIIIdentifier(text, identifier string) bool {
 }
 
 func containsAuthFailureSignature(text string) bool {
-	normalized := credentialsASCIILower(text)
+	normalized := ASCIILowercase(text)
 	for _, phrase := range authFailurePhrases {
 		if strings.Contains(normalized, phrase) {
 			return true
@@ -2050,21 +2050,9 @@ func credentialCheckedMillis(seconds int64) (int64, bool) {
 	return seconds * 1000, true
 }
 
-// credentialsASCIILower lowers ASCII letters only, as Rust's
-// to_ascii_lowercase does.
-func credentialsASCIILower(text string) string {
-	lowered := []byte(text)
-	for index, b := range lowered {
-		if b >= 'A' && b <= 'Z' {
-			lowered[index] = b + ('a' - 'A')
-		}
-	}
-	return string(lowered)
-}
-
 // credentialsASCIIEqualFold is Rust's eq_ignore_ascii_case.
 func credentialsASCIIEqualFold(left, right string) bool {
-	return len(left) == len(right) && credentialsASCIILower(left) == credentialsASCIILower(right)
+	return len(left) == len(right) && ASCIILowercase(left) == ASCIILowercase(right)
 }
 
 func credentialsCloneString(value *string) *string {
@@ -2127,6 +2115,13 @@ func sessionUpdateCredentialSyncReason(update *acpschema.SessionUpdate) (Credent
 		}
 	}
 	return "", false
+}
+
+// ValueEqual compares two values as Rust's derived PartialEq does (see
+// credentialsValueEqual). Only for types that hold no functions or channels,
+// which have no value equality.
+func ValueEqual(left, right any) bool {
+	return credentialsValueEqual(reflect.ValueOf(left), reflect.ValueOf(right))
 }
 
 // credentialsValueEqual compares two values as Rust's derived PartialEq
@@ -2372,7 +2367,7 @@ func serdeStructMember(members map[string]json.RawMessage, name string, into any
 // String is Rust's Debug, which leaves the login out.
 func (s RetiredLoginSnapshot) String() string {
 	return fmt.Sprintf("RetiredLoginSnapshot { id: %s, profile_id: %s, harness: %s, .. }",
-		RustDebugString(s.ID), RustDebugString(s.ProfileID), harnessKindDebug(s.Harness))
+		RustDebugString(s.ID), RustDebugString(s.ProfileID), HarnessKindDebug(s.Harness))
 }
 
 // GoString keeps %#v from printing the login.

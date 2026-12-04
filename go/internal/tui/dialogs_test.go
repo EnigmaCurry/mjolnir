@@ -154,11 +154,12 @@ func dialogsDebugConsent(consent core.SuspendConsent) string {
 		}
 	}
 	return fmt.Sprintf(
-		"SuspendConsent { discard_untracked: %s, abort_operations: %s, without_checkpoint: %t, confirm_no_checkpoint: %t }",
+		"SuspendConsent { discard_untracked: %s, abort_operations: %s, without_checkpoint: %t, confirm_no_checkpoint: %t, history_only: %t }",
 		kind(consent.DiscardUntracked.Kind, consent.DiscardUntracked.Shown),
 		kind(consent.AbortOperations.Kind, consent.AbortOperations.Shown),
 		consent.WithoutCheckpoint,
 		consent.ConfirmNoCheckpoint,
+		consent.HistoryOnly,
 	)
 }
 
@@ -983,8 +984,6 @@ func TestGoldenDashboardDialogs(t *testing.T) {
 		fmt.Fprintf(&output, "action: %s\n", dialogsDebugAction(action))
 	}
 
-	// Suspend dialog with untracked files, in-progress operation, and raw
-	// checkout.
 	untracked := make([]core.UntrackedPath, 0, 7)
 	for index := 1; index <= 7; index++ {
 		untracked = append(untracked, core.UntrackedPath{
@@ -1006,7 +1005,21 @@ func TestGoldenDashboardDialogs(t *testing.T) {
 				Kind:     core.GitOperationKindRebase,
 			}},
 		}},
-		{"suspend dialog with raw checkout", core.SuspendPreflight{SessionID: "session-1", Raw: true}},
+		{"suspend dialog with raw checkout", core.SuspendPreflight{SessionID: "session-1", Raw: true, Untracked: untracked}},
+		{"suspend dialog with blockers", core.SuspendPreflight{
+			SessionID: "session-1",
+			Blockers: []core.SuspendBlocker{{
+				Kind: "hidden_tracked_edits",
+				Paths: func() []string {
+					var paths []string
+					for i := 1; i <= 7; i++ {
+						paths = append(paths, fmt.Sprintf("linked/file-%d.txt", i))
+					}
+					return paths
+				}(),
+				Remedy: "Clear index flags in the linked checkout before suspending.",
+			}},
+		}},
 		// Hard-won: #1679: backend-only warnings showed Continue anyway without a reason.
 		{"suspend dialog with backend-only warnings", core.SuspendPreflight{
 			SessionID:             "session-1",
@@ -1022,6 +1035,8 @@ func TestGoldenDashboardDialogs(t *testing.T) {
 			ChildWarningTitles:  []string{},
 			Preflight:           nil,
 			ViewingAllUntracked: false,
+			ResolvingBlockers:   false,
+			CanPrompt:           true,
 		})
 		dashboard.mode = ModeConfirm{&dialog}
 		if action := dashboard.ApplySuspendPreflight(requestID, preflight.preflight); !reflect.DeepEqual(action, DashboardAction(DashboardActionNone{})) {
@@ -1029,6 +1044,38 @@ func TestGoldenDashboardDialogs(t *testing.T) {
 		}
 		lines := drawn(dashboard, 100, 28)
 		appendDialogRender(&output, preflight.label, 100, 28, lines)
+		if preflight.label == "suspend dialog with raw checkout" {
+			dashboard.HandleKey(key('v'))
+			appendDialogRender(&output, "raw checkout files expanded", 100, 28, drawn(dashboard, 100, 28))
+			action := dashboard.HandleKey(key('s'))
+			if !reflect.DeepEqual(action, DashboardAction(DashboardActionSuspend{SessionID: "session-1", Consent: core.SuspendConsent{}})) {
+				t.Fatalf("%#v", action)
+			}
+		}
+		if preflight.label == "suspend dialog with blockers" {
+			dashboard.HandleKey(key('v'))
+			lines := drawn(dashboard, 100, 28)
+			appendDialogRender(&output, "suspend blockers expanded", 100, 28, lines)
+			confirm, ok := dashboard.mode.(ModeConfirm)
+			if !ok {
+				t.Fatal("confirmation")
+			}
+			history := slices.Index(confirmationButtons(confirm.confirmation), "Suspend (history only)…")
+			if history < 0 {
+				t.Fatalf("%q", confirmationButtons(confirm.confirmation))
+			}
+			dashboard.activateConfirmationButton(confirm.confirmation, history)
+			appendDialogRender(&output, "history-only external worktree warning", 100, 28, drawn(dashboard, 100, 28))
+			confirm, ok = dashboard.mode.(ModeConfirm)
+			if !ok {
+				t.Fatal("confirmation")
+			}
+			dashboard.activateConfirmationButton(confirm.confirmation, 0)
+			prompt, ok := dashboard.HandleKey(key('a')).(DashboardActionPromptSession)
+			if !ok || !strings.Contains(prompt.Text, "linked/file-7.txt") || !strings.Contains(prompt.Text, "Clear index flags") {
+				t.Fatalf("%#v", prompt)
+			}
+		}
 	}
 
 	targets := dashboardWithSession(runningSession())
@@ -1217,7 +1264,7 @@ func TestGoldenDashboardDialogs(t *testing.T) {
 	usageConfig.Profiles = usageProfiles
 	usage.quotaProviders = providerDiscoveryStart(usage.config.Get())
 	usage.HandleKey(key('3'))
-	appendDialogRender(&output, "Usage by session loading", 120, 36, drawn(usage, 120, 36))
+	appendDialogRender(&output, "Usage Dashboard loading", 120, 36, drawn(usage, 120, 36))
 	first, query, ok := usage.SessionUsageRequest()
 	if !ok {
 		t.Fatal("the usage report asks for its rows")
@@ -1226,6 +1273,11 @@ func TestGoldenDashboardDialogs(t *testing.T) {
 		t.Fatalf("query %#v", query)
 	}
 	model := func(name string) *string { return &name }
+	deepseekFlash := core.ModelUsageEstimate{
+		Model:           model("deepseek-flash"),
+		UnreportedTurns: 2,
+		CostUsdTicks:    core.KnownCost(0),
+	}
 	report := core.SessionUsageReport{
 		Profiles:     []string{"claude", "codex"},
 		CostUsdTicks: core.CostUsdTicks{Unknown: true},
@@ -1237,7 +1289,14 @@ func TestGoldenDashboardDialogs(t *testing.T) {
 				CostUsdTicks: core.KnownCost(82_000_000_000),
 				Models: []core.ModelUsageEstimate{
 					{Model: model("claude-opus-5-5"), CostUsdTicks: core.KnownCost(62_000_000_000)},
-					{Model: model("gpt-6.1-sol"), CostUsdTicks: core.KnownCost(20_000_000_000)},
+					{
+						Model: model("gpt-6.1-sol"),
+						Totals: map[string]core.UsageCounterTotal{
+							"total_tokens": {Tokens: 1_100_000, ReportedTurns: 1},
+						},
+						UnreportedTurns: 1,
+						CostUsdTicks:    core.KnownCost(20_000_000_000),
+					},
 				},
 				Coverage: core.UsageCoverage{RecordedTurns: 5, FullTurnReports: 3, MissingReports: 2},
 			},
@@ -1253,8 +1312,9 @@ func TestGoldenDashboardDialogs(t *testing.T) {
 					{Model: model("claude-opus-5-5"), CostUsdTicks: core.KnownCost(71_000_000_000)},
 					{Model: model("gpt-6-luna"), CostUsdTicks: core.KnownCost(1_050_000_000)},
 					{Model: model("custom-model"), CostUsdTicks: core.CostUsdTicks{Unknown: true}},
+					deepseekFlash,
 				},
-				Coverage: core.UsageCoverage{RecordedTurns: 4, FullTurnReports: 4},
+				Coverage: core.UsageCoverage{RecordedTurns: 6, FullTurnReports: 4, MissingReports: 2},
 			},
 		},
 	}
@@ -1274,7 +1334,11 @@ func TestGoldenDashboardDialogs(t *testing.T) {
 			CostUsdTicks: core.KnownCost(72_000_000_000),
 		},
 		roleModel(core.UsageAgentRoleOrchestrator, splitSol(20_000_000_000)),
-		roleModel(core.UsageAgentRoleSubtle, splitSol(15_000_000_000)),
+		{
+			Role:         core.UsageAgentRoleSubtle,
+			Models:       []core.ModelUsageEstimate{splitSol(15_000_000_000), deepseekFlash},
+			CostUsdTicks: core.KnownCost(15_000_000_000),
+		},
 		roleModel(core.UsageAgentRoleStraightforward, splitSol(10_000_000_000)),
 		roleModel(core.UsageAgentRoleOracle, splitSol(5_000_000_000)),
 		roleModel(core.UsageAgentRoleReviewer, codexModels[2]),
@@ -1289,9 +1353,9 @@ func TestGoldenDashboardDialogs(t *testing.T) {
 		{Profile: &codexName, CostUsdTicks: core.CostUsdTicks{Unknown: true}},
 	}
 	report.QuotaUsage = []core.ProfileQuotaUsage{
-		{Profile: "claude", ConsumedBasisPoints: u64(1000), Partial: false, MonthlyPriceUsd: u32(200)},
-		{Profile: "claude-idle", ConsumedBasisPoints: u64(0), Partial: false, MonthlyPriceUsd: u32(100)},
-		{Profile: "codex", ConsumedBasisPoints: u64(2000), Partial: false, MonthlyPriceUsd: u32(200)},
+		{Profile: "claude", ConsumedBasisPoints: u64(1000), CoveredSeconds: u64(86_400), Partial: false, MonthlyPriceUsd: u32(200)},
+		{Profile: "claude-idle", ConsumedBasisPoints: u64(0), CoveredSeconds: u64(86_400), Partial: false, MonthlyPriceUsd: u32(100)},
+		{Profile: "codex", ConsumedBasisPoints: u64(2000), CoveredSeconds: u64(86_400), Partial: false, MonthlyPriceUsd: u32(200)},
 	}
 	// usageReportCopy is report.clone(): the per-profile lists are its own.
 	usageReportCopy := func(report core.SessionUsageReport) core.SessionUsageReport {
@@ -1346,24 +1410,100 @@ func TestGoldenDashboardDialogs(t *testing.T) {
 	appendDialogRender(&output, "Usage unresolved and retained provider labels", 120, 36, drawn(usage, 120, 36))
 	appendDialogRender(&output, "Usage unresolved and retained providers", 70, 17, drawn(usage, 70, 17))
 	usage.quotaProviders = providerDiscoveryStart(usage.config.Get())
+	now := int64(core.EpochSeconds())
+	forecastReport := report
+	resets, exhausts := now+54*3600+30, now+28*3600+30
+	observed, sustainable, pace := 1.0, 0.625, 1.6
+	forecastReport.QuotaProjections = []core.ProfileQuotaProjection{{
+		ProfileID:                       "codex4",
+		WindowLabel:                     "Week",
+		IsShortWindow:                   false,
+		RemainingPercent:                38,
+		ResetsAtEpochSeconds:            &resets,
+		ObservedPctPerHour:              &observed,
+		SustainablePctPerHour:           &sustainable,
+		PaceRatio:                       &pace,
+		ProjectedExhaustionEpochSeconds: &exhausts,
+	}}
+	usage.ApplySessionUsageResult(first, forecastReport, nil)
+	appendDialogRender(&output, "Usage quota forecast", 120, 36, drawn(usage, 120, 36))
 	usage.ApplySessionUsageResult(first, report, nil)
-	appendDialogRender(&output, "Usage by session All with model costs", 120, 36, drawn(usage, 120, 36))
-	// Hard-won: #1501: a wrapped fixed header clipped models and crowded out sessions.
-	for range 3 {
-		usage.HandleKey(key(tea.KeyTab))
+	appendDialogRender(&output, "Usage Dashboard All with model costs", 120, 36, drawn(usage, 120, 36))
+	screen := drawn(usage, 120, 36)
+	locate := func(text string) int {
+		t.Helper()
+		row := slices.IndexFunc(screen, func(line string) bool { return strings.Contains(line, text) })
+		if row < 0 {
+			t.Fatalf("missing %q:\n%s", text, strings.Join(screen, "\n"))
+		}
+		return row
+	}
+	if !(locate("$0 ") < locate("Total ")) || !(locate("Total ") < locate("Weekly Pace")) ||
+		!(locate("Weekly Pace") < locate("Write release notes")) {
+		t.Fatalf("layout order:\n%s", strings.Join(screen, "\n"))
+	}
+	hasLine := func(screen []string, text string) bool {
+		return slices.ContainsFunc(screen, func(line string) bool { return strings.Contains(line, text) })
+	}
+	if !hasLine(screen, "▸ Write release notes") {
+		t.Fatalf("no collapsed session:\n%s", strings.Join(screen, "\n"))
+	}
+	pressAt := func(position uv.Position) {
+		for _, kind := range []tea.MouseMsg{dialogsLeftDown, dialogsLeftUp} {
+			usage.HandleMouse(mouseAt(kind, position))
+		}
+	}
+	headerY := locate("▾ Weekly Pace")
+	pressAt(uv.Pos(slices.Index([]rune(screen[headerY]), '▾'), headerY))
+	if collapsed := drawn(usage, 120, 36); !hasLine(collapsed, "▸ Weekly Pace · Forecast: OpenAI over pace, Anthropic slack · ~53% unused") {
+		t.Fatalf("provider pace did not collapse:\n%s", strings.Join(collapsed, "\n"))
+	}
+	usage.HandleKey(key(tea.KeyRight))
+	drawn(usage, 120, 36)
+	if mode, ok := usage.mode.(ModeSessionUsageReport); ok {
+		mode.form.Focus(UsageControlRows)
 	}
 	usage.HandleKey(key(tea.KeyHome))
-	for range 15 {
+	drawn(usage, 120, 36)
+	usage.HandleKey(key(tea.KeyRight))
+	if !hasLine(drawn(usage, 120, 36), "▾ Write release notes") {
+		t.Fatal("Right did not expand the session")
+	}
+	usage.HandleKey(key(tea.KeyLeft))
+	if !hasLine(drawn(usage, 120, 36), "▸ Write release notes") {
+		t.Fatal("Left did not collapse the session")
+	}
+	usage.HandleKey(key(tea.KeyEnter))
+	if !hasLine(drawn(usage, 120, 36), "▾ Write release notes") {
+		t.Fatal("Enter did not expand the session")
+	}
+	usage.HandleKey(key(' '))
+	screen = drawn(usage, 120, 36)
+	sessionY := locate("▸ Write release notes")
+	pressAt(uv.Pos(slices.Index([]rune(screen[sessionY]), '▸'), sessionY))
+	if !hasLine(drawn(usage, 120, 36), "▾ Write release notes") {
+		t.Fatal("a click did not expand the session")
+	}
+	usage.HandleKey(key(tea.KeyLeft))
+	drawn(usage, 120, 36)
+	// Hard-won: #1501: a wrapped fixed header clipped models and crowded out sessions.
+	if mode, ok := usage.mode.(ModeSessionUsageReport); ok {
+		mode.form.Focus(UsageControlRows)
+	}
+	usage.HandleKey(key(tea.KeyHome))
+	// Down five times keeps the selection inside the rows list: one more
+	// Down past the last row moves focus to the action buttons, and End
+	// there would select an hour and reload the report.
+	for range 5 {
 		usage.HandleKey(key(tea.KeyDown))
 	}
-	appendDialogRender(&output, "Usage by session All with remaining agent roles", 120, 36, drawn(usage, 120, 36))
-	appendDialogRender(&output, "Usage narrow last model total", 70, 22, drawn(usage, 70, 22))
+	appendDialogRender(&output, "Usage Dashboard All with sessions", 120, 36, drawn(usage, 120, 36))
+	appendDialogRender(&output, "Usage narrow session list", 70, 22, drawn(usage, 70, 22))
 	usage.HandleKey(key(tea.KeyEnd))
 	appendDialogRender(&output, "Usage narrow last session", 70, 22, drawn(usage, 70, 22))
 	usage.HandleKey(key(tea.KeyHome))
-	backTab := tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift}
-	for range 3 {
-		usage.HandleKey(backTab)
+	if mode, ok := usage.mode.(ModeSessionUsageReport); ok {
+		mode.form.Focus(UsageControlProfile)
 	}
 	drawn(usage, 120, 36)
 	usage.HandleKey(key(tea.KeyEnter))
@@ -1401,7 +1541,11 @@ func TestGoldenDashboardDialogs(t *testing.T) {
 	codexReport.AgentUsage = []core.AgentUsageEstimate{
 		roleModel(core.UsageAgentRolePrimary, codexModels[1]),
 		roleModel(core.UsageAgentRoleOrchestrator, splitSol(10_000_000_000)),
-		roleModel(core.UsageAgentRoleSubtle, splitSol(10_000_000_000)),
+		{
+			Role:         core.UsageAgentRoleSubtle,
+			Models:       []core.ModelUsageEstimate{splitSol(10_000_000_000), deepseekFlash},
+			CostUsdTicks: core.KnownCost(10_000_000_000),
+		},
 		roleModel(core.UsageAgentRoleStraightforward, splitSol(5_000_000_000)),
 		roleModel(core.UsageAgentRoleOracle, splitSol(5_000_000_000)),
 		{Role: core.UsageAgentRoleReviewer, Models: []core.ModelUsageEstimate{}, CostUsdTicks: core.KnownCost(0)},
@@ -1410,7 +1554,7 @@ func TestGoldenDashboardDialogs(t *testing.T) {
 	}
 	usage.ApplySessionUsageResult(profileRequest, codexReport, nil)
 	// Hard-won: #1501: unknown totals hid the known per-model sums in both views.
-	appendDialogRender(&output, "Usage Codex with model totals", 120, 36, drawn(usage, 120, 36))
+	appendDialogRender(&output, "Usage Codex with session models", 120, 36, drawn(usage, 120, 36))
 	// Clicking the first bar with cost selects its hour, and the rows reload.
 	lines = drawn(usage, 120, 36)
 	baseRow := slices.IndexFunc(lines, func(line string) bool { return strings.Contains(line, "$0 ") })
@@ -1418,16 +1562,46 @@ func TestGoldenDashboardDialogs(t *testing.T) {
 		t.Fatal("no graph base row")
 	}
 	column := slices.Index([]rune(lines[baseRow]), '▂')
-	click := func(usage *DashboardState) {
+	nextColumn := slices.Index([]rune(lines[baseRow]), '▆')
+	if column < 0 || nextColumn < 0 {
+		t.Fatalf("no ▂ or ▆ bar on the graph base row %q", lines[baseRow])
+	}
+	pitch := nextColumn - column
+	click := func(usage *DashboardState, position uv.Position, modifiers tea.KeyMod) {
 		for _, kind := range []tea.MouseMsg{dialogsLeftDown, dialogsLeftUp} {
-			usage.HandleMouse(mouseAt(kind, uv.Pos(column, baseRow)))
+			mouse := mouseAt(kind, position).Mouse()
+			mouse.Mod = modifiers
+			usage.HandleMouse(mouseLike(kind, mouse))
 		}
 	}
-	click(usage)
-	hourRequest, query, _ := usage.SessionUsageRequest()
-	if query.HourStartMs == nil || *query.HourStartMs != (490_000+2)*core.HourMs {
-		t.Fatalf("hour %v", query.HourStartMs)
+	at := func(index int) uv.Position { return uv.Pos(column+(index-2)*pitch, baseRow) }
+	hour := func(index int64) int64 { return (490_000 + index) * core.HourMs }
+	// expectSelected checks the selected hours: nil for All, otherwise the
+	// set of the given bars (an empty set selects no hours).
+	expectSelected := func(query core.SessionUsageQuery, indexes []int64) {
+		t.Helper()
+		if indexes == nil {
+			if query.HourStartsMs != nil {
+				t.Fatalf("hours %v, want all", *query.HourStartsMs)
+			}
+			return
+		}
+		want := make([]int64, 0, len(indexes))
+		for _, index := range indexes {
+			want = append(want, hour(index))
+		}
+		want = []int64(core.NewUsageHours(want...))
+		if query.HourStartsMs == nil || !slices.Equal([]int64(*query.HourStartsMs), want) {
+			t.Fatalf("hours %v, want %v", query.HourStartsMs, want)
+		}
 	}
+	request := func() core.SessionUsageQuery {
+		_, query, _ := usage.SessionUsageRequest()
+		return query
+	}
+	click(usage, at(2), 0)
+	hourRequest, query, _ := usage.SessionUsageRequest()
+	expectSelected(query, []int64{2})
 	hourReport := usageReportCopy(codexReport)
 	for index := range hourReport.QuotaUsage {
 		hourReport.QuotaUsage[index].ConsumedBasisPoints = u64(125)
@@ -1435,33 +1609,190 @@ func TestGoldenDashboardDialogs(t *testing.T) {
 	}
 	usage.ApplySessionUsageResult(hourRequest, hourReport, nil)
 	appendDialogRender(&output, "Usage one hour selected", 120, 36, drawn(usage, 120, 36))
-	// Clicking the selected hour again goes back to all hours.
-	click(usage)
-	if _, query, _ := usage.SessionUsageRequest(); query.HourStartMs != nil {
-		t.Fatalf("hour %d", *query.HourStartMs)
+	// A plain click on the only selected hour returns to all hours.
+	click(usage, at(2), 0)
+	expectSelected(request(), nil)
+	click(usage, at(2), 0)
+	click(usage, at(7), tea.ModCtrl)
+	multiRequest, query, _ := usage.SessionUsageRequest()
+	expectSelected(query, []int64{2, 7})
+	usage.ApplySessionUsageResult(multiRequest, codexReport, nil)
+	appendDialogRender(&output, "Usage discontiguous hours selected", 120, 36, drawn(usage, 120, 36))
+	// The text golden cannot show bar colors, so check both selected bars and the gap.
+	colored := newDialogsTerminal(120, 36)
+	colored.draw(usage)
+	styleAt := func(index int) *uv.Style {
+		position := at(index)
+		return &colored.buffer.CellAt(position.X, position.Y).Style
 	}
-	allRequest, _, _ := usage.SessionUsageRequest()
-	usage.ApplySessionUsageResult(allRequest, codexReport, nil)
+	if !styleAt(2).Equal(styleAt(7)) {
+		t.Fatal("the two selected bars are drawn differently")
+	}
+	if styleAt(2).Equal(styleAt(3)) {
+		t.Fatal("the gap between the selected bars is drawn as selected")
+	}
+	// Shift retains the Ctrl-click anchor while replacing the range.
+	click(usage, at(5), tea.ModShift)
+	expectSelected(request(), []int64{5, 6, 7})
+	click(usage, at(3), tea.ModShift)
+	expectSelected(request(), []int64{3, 4, 5, 6, 7})
+	click(usage, at(9), tea.ModCtrl|tea.ModShift)
+	rangeRequest, query, _ := usage.SessionUsageRequest()
+	expectSelected(query, []int64{3, 4, 5, 6, 7, 8, 9})
+	usage.ApplySessionUsageResult(rangeRequest, codexReport, nil)
+	appendDialogRender(&output, "Usage range added", 120, 36, drawn(usage, 120, 36))
+	// Deselecting the only selected hour returns to All.
+	click(usage, at(2), 0)
+	click(usage, at(2), tea.ModCtrl)
+	emptyRequest, query, _ := usage.SessionUsageRequest()
+	expectSelected(query, nil)
+	emptyReport := usageReportCopy(codexReport)
+	emptyReport.CostUsdTicks = core.KnownCost(0)
+	emptyReport.AgentUsage = []core.AgentUsageEstimate{}
+	emptyReport.ProfileUsage = []core.ProfileUsageEstimate{}
+	emptyReport.Sessions = slices.Clone(codexReport.Sessions)
+	for index := range emptyReport.Sessions {
+		emptyReport.Sessions[index].CostUsdTicks = core.KnownCost(0)
+		emptyReport.Sessions[index].Models = []core.ModelUsageEstimate{}
+		emptyReport.Sessions[index].Coverage = core.UsageCoverage{}
+	}
+	for index := range emptyReport.QuotaUsage {
+		emptyReport.QuotaUsage[index].ConsumedBasisPoints = u64(0)
+		emptyReport.QuotaUsage[index].Partial = false
+	}
+	usage.ApplySessionUsageResult(emptyRequest, emptyReport, nil)
+	appendDialogRender(&output, "Usage all hours after deselection", 120, 36, drawn(usage, 120, 36))
+	usage.HandleKey(key(tea.KeyEnter))
+	expectSelected(request(), nil)
+	// Ctrl from All starts with every displayed graph hour.
+	click(usage, at(2), tea.ModCtrl)
+	var everyOther []int64
+	for index := range int64(24) {
+		if index != 2 {
+			everyOther = append(everyOther, index)
+		}
+	}
+	expectSelected(request(), everyOther)
+	usage.HandleKey(key(tea.KeyEnter))
+	// A first Shift-click after reset establishes a new anchor.
+	click(usage, at(7), tea.ModShift)
+	expectSelected(request(), []int64{7})
+	click(usage, at(2), 0)
 	// The arrow keys move from the clicked bar to its neighbour; Enter goes
 	// back to all hours.
 	usage.HandleKey(key(tea.KeyLeft))
-	if _, query, _ := usage.SessionUsageRequest(); query.HourStartMs == nil || *query.HourStartMs != (490_000+1)*core.HourMs {
-		t.Fatalf("hour %v", query.HourStartMs)
-	}
+	expectSelected(request(), []int64{1})
 	// Holding an arrow past the oldest hour stays on it instead of clearing
 	// the choice.
 	for range 30 {
 		usage.HandleKey(key(tea.KeyLeft))
 	}
-	if _, query, _ := usage.SessionUsageRequest(); query.HourStartMs == nil || *query.HourStartMs != 490_000*core.HourMs {
-		t.Fatalf("hour %v", query.HourStartMs)
-	}
+	expectSelected(request(), []int64{0})
 	usage.HandleKey(key(tea.KeyEnter))
-	if _, query, _ := usage.SessionUsageRequest(); query.HourStartMs != nil {
+	if query := request(); query.HourStartMs != nil {
 		t.Fatalf("hour %d", *query.HourStartMs)
 	}
+	expectSelected(request(), nil)
+	// Enter resets the cursor immediately, even before another render.
+	usage.HandleKey(key(tea.KeyLeft))
+	expectSelected(request(), []int64{22})
+	usage.HandleKey(key(tea.KeyEnter))
+
+	// A refreshed graph can expire selected hours and their range anchor.
+	reportLoaded := func() bool {
+		t.Helper()
+		dialog, ok := usage.mode.(ModeSessionUsageReport)
+		if !ok {
+			t.Fatalf("mode %T", usage.mode)
+		}
+		return dialog.report != nil
+	}
+	currentRequest := func() uint64 {
+		generation, _, _ := usage.SessionUsageRequest()
+		return generation
+	}
+	oldest := uv.Pos(column-2*pitch, baseRow)
+	roll := func(report core.SessionUsageReport, newestHour int64) core.SessionUsageReport {
+		hours := slices.Clone(report.Hours[1:])
+		newest := hours[len(hours)-1]
+		newest.StartMs = hour(newestHour)
+		report.Hours = append(hours, newest)
+		return report
+	}
+	click(usage, at(2), 0)
+	click(usage, oldest, tea.ModCtrl)
+	oldRequest, query, _ := usage.SessionUsageRequest()
+	expectSelected(query, []int64{0, 2})
+	rolled := roll(usageReportCopy(codexReport), 24)
+	usage.ApplySessionUsageResult(oldRequest, rolled, nil)
+	replacement, query, _ := usage.SessionUsageRequest()
+	if replacement == oldRequest {
+		t.Fatal("expiring a selected hour asks again under a new request")
+	}
+	expectSelected(query, []int64{2})
+	if reportLoaded() {
+		t.Fatal("the report with expired hours was applied")
+	}
+	usage.ApplySessionUsageResult(oldRequest, codexReport, nil)
+	if reportLoaded() {
+		t.Fatal("a stale report was applied")
+	}
+	usage.ApplySessionUsageResult(replacement, rolled, nil)
+	if currentRequest() != replacement || !reportLoaded() {
+		t.Fatal("the replacement report was not applied")
+	}
 	drawn(usage, 120, 36)
-	usage.HandleKey(backTab)
+	// The expired anchor is cleared: Shift establishes a new singleton.
+	click(usage, at(2), tea.ModShift)
+	expectSelected(request(), []int64{3})
+	click(usage, oldest, tea.ModCtrl)
+	expectSelected(request(), []int64{1, 3})
+	// Expiring the last member returns to all hours.
+	click(usage, oldest, 0)
+	oldRequest, _, _ = usage.SessionUsageRequest()
+	rolled = roll(rolled, 25)
+	usage.ApplySessionUsageResult(oldRequest, rolled, nil)
+	replacement, query, _ = usage.SessionUsageRequest()
+	if replacement == oldRequest {
+		t.Fatal("expiring the last selected hour asks again under a new request")
+	}
+	expectSelected(query, nil)
+	if reportLoaded() {
+		t.Fatal("the report with the expired hour was applied")
+	}
+	usage.ApplySessionUsageResult(replacement, rolled, nil)
+	if currentRequest() != replacement {
+		t.Fatal("the replacement request changed")
+	}
+	drawn(usage, 120, 36)
+	click(usage, oldest, 0)
+	expectSelected(request(), []int64{2})
+	usage.HandleKey(key(tea.KeyEnter))
+	allRequest, _, _ := usage.SessionUsageRequest()
+	usage.ApplySessionUsageResult(allRequest, codexReport, nil)
+	// The full dashboard requires 60 columns; render the modal by itself to
+	// exercise hidden-hour mapping at a width where bars actually disappear.
+	narrowBuffer := uv.NewBuffer(28, 36)
+	renderModal(chat.NewFrame(narrowBuffer), narrowBuffer.Bounds(), usage)
+	narrow := bufferLines(narrowBuffer)
+	narrowRow := slices.IndexFunc(narrow, func(line string) bool { return strings.Contains(line, "$0 ") })
+	if narrowRow < 0 {
+		t.Fatal("no narrow graph base row")
+	}
+	lastBar := -1
+	for index, glyph := range []rune(narrow[narrowRow]) {
+		if strings.ContainsRune("▁▂▃▄▅▆▇█░", glyph) {
+			lastBar = index
+		}
+	}
+	if lastBar < 0 {
+		t.Fatal("no bar in the narrow graph")
+	}
+	click(usage, uv.Pos(lastBar, narrowRow), 0)
+	expectSelected(request(), []int64{23})
+	usage.HandleKey(key(tea.KeyEnter))
+	drawn(usage, 120, 36)
+	usage.HandleKey(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
 	usage.HandleKey(key(' '))
 	weeklyRequest, query, _ := usage.SessionUsageRequest()
 	if !query.IncludeSuspended {
@@ -1648,10 +1979,10 @@ func TestGoldenTuiContainerEditorDetails(t *testing.T) {
 		SessionID:         "session-1",
 		SourceContainerID: "existing-container",
 		Warning:           core.ContainerUpgradeWarning,
-		CurrentImage:      "ghcr.io/brokkai/mjolnir/agent-dev:2.51.0",
+		CurrentImage:      "ghcr.io/brokkai/mjolnir/session-base:2.51.0",
 		CurrentImageID:    "sha256:previous",
 		TargetImageID:     &selectedImage,
-		TargetImage:       "ghcr.io/brokkai/mjolnir/agent-dev:2.52.0",
+		TargetImage:       "ghcr.io/brokkai/mjolnir/session-base:2.52.0",
 		Available:         true,
 		RetainedMounts:    []string{"/workspace", "/cache", "/tmp"},
 	}
@@ -1946,5 +2277,484 @@ func TestLaunchFailureSurvivesNoticesAndRetriesOriginalSettingsOnce(t *testing.T
 	}
 	if _, ok := dashboard.mode.(ModeConfirm); ok {
 		t.Fatal("the retry closes the dialog")
+	}
+}
+
+func TestSuspendSafeFixEntersPendingStateAndRefreshRequiresConfirmation(t *testing.T) {
+	dashboard := dashboardWithSession(runningSession())
+	requestID := uint64(77)
+	dialog := newConfirmDialog(ConfirmationSuspendSession{
+		SessionID:          "session-1",
+		RequestID:          requestID,
+		ChildWarningTitles: []string{},
+		CanPrompt:          true,
+	})
+	dashboard.mode = ModeConfirm{&dialog}
+	dashboard.ApplySuspendPreflight(requestID, core.SuspendPreflight{
+		SessionID: "session-1",
+		Blockers: []core.SuspendBlocker{{
+			Kind:   "hidden_tracked_edits",
+			Paths:  []string{"file"},
+			Remedy: "Clear flags.",
+		}},
+	})
+	_ = drawn(dashboard, 100, 28)
+	action := dashboard.HandleKey(key('f'))
+	if !reflect.DeepEqual(action, DashboardAction(DashboardActionResolveSuspendBlockers{SessionID: "session-1", RequestID: requestID})) {
+		t.Fatalf("%#v", action)
+	}
+	pending := func() ConfirmationSuspendSession {
+		t.Helper()
+		confirm, ok := dashboard.mode.(ModeConfirm)
+		if !ok {
+			t.Fatalf("mode %#v", dashboard.mode)
+		}
+		suspend, ok := confirm.confirmation.(ConfirmationSuspendSession)
+		if !ok {
+			t.Fatalf("%#v", confirm.confirmation)
+		}
+		return suspend
+	}
+	if suspend := pending(); !suspend.ResolvingBlockers || suspend.Preflight != nil {
+		t.Fatalf("%+v", suspend)
+	}
+	action = dashboard.ApplySuspendPreflight(requestID, core.SuspendPreflight{SessionID: "session-1"})
+	if !reflect.DeepEqual(action, DashboardAction(DashboardActionNone{})) {
+		t.Fatalf("%#v", action)
+	}
+	if suspend := pending(); suspend.ResolvingBlockers || suspend.Preflight == nil {
+		t.Fatalf("%+v", suspend)
+	}
+	confirm, ok := dashboard.mode.(ModeConfirm)
+	if !ok {
+		t.Fatal("confirmation")
+	}
+	if buttons := confirmationButtons(confirm.confirmation); !reflect.DeepEqual(buttons, []string{"Cancel", "Suspend"}) {
+		t.Fatalf("%#v", buttons)
+	}
+}
+
+func TestSuspendHistoryOnlyRequiresSecondConfirmationAndBackReturnsToBlockers(t *testing.T) {
+	dashboard := dashboardWithSession(runningSession())
+	confirmation := ConfirmationSuspendSession{
+		SessionID:          "session-1",
+		RequestID:          77,
+		ChildWarningTitles: []string{"child"},
+		Preflight: &core.SuspendPreflight{
+			Blockers: []core.SuspendBlocker{{
+				Kind:   "hidden_tracked_edits",
+				Paths:  []string{"file"},
+				Remedy: "Clear flags",
+			}},
+			Interrupting: true,
+		},
+		CanPrompt: true,
+	}
+	dashboard.activateConfirmationButton(confirmation, 0)
+	if _, ok := dashboard.mode.(ModeDashboard); !ok {
+		t.Fatalf("mode %#v", dashboard.mode)
+	}
+	index := slices.Index(confirmationButtons(confirmation), "Suspend (history only)…")
+	if index < 0 {
+		t.Fatalf("%q", confirmationButtons(confirmation))
+	}
+	if action := dashboard.activateConfirmationButton(confirmation, index); !reflect.DeepEqual(action, DashboardAction(DashboardActionNone{})) {
+		t.Fatalf("%#v", action)
+	}
+	rendered := strings.Join(drawn(dashboard, 100, 28), " ")
+	if !strings.Contains(rendered, "Discard workspace Git changes") || strings.Contains(rendered, "Save a recovery copy") {
+		t.Fatal(rendered)
+	}
+	current := func(what string) Confirmation {
+		t.Helper()
+		confirm, ok := dashboard.mode.(ModeConfirm)
+		if !ok {
+			t.Fatalf("%s: mode %#v", what, dashboard.mode)
+		}
+		return confirm.confirmation
+	}
+	if buttons := confirmationButtons(current("confirmation")); !reflect.DeepEqual(buttons, []string{"Back", "Suspend with history only"}) {
+		t.Fatalf("%q", buttons)
+	}
+	dashboard.activateConfirmationButton(current("confirmation"), 0)
+	if !slices.Contains(confirmationButtons(current("blockers")), "Suspend (history only)…") {
+		t.Fatalf("%q", confirmationButtons(current("blockers")))
+	}
+	dashboard.activateConfirmationButton(current("blockers"), index)
+	action := dashboard.activateConfirmationButton(current("confirmation"), 1)
+	want := DashboardAction(DashboardActionSuspend{
+		SessionID: "session-1",
+		Consent:   core.SuspendConsent{HistoryOnly: true},
+	})
+	if !reflect.DeepEqual(action, want) {
+		t.Fatalf("%#v", action)
+	}
+}
+
+func TestUsageTimelineRangeAndProviderInteractions(t *testing.T) {
+	usage := dashboardWithSession(runningSession())
+	timelineConfig := usage.config.Mut()
+	timelineProfiles := maps.Clone(timelineConfig.Profiles)
+	codexProfile := timelineProfiles["codex-1"]
+	timelineProfiles["codex"] = codexProfile
+	timelineProfiles["payg-codex"] = codexProfile
+	timelineConfig.Profiles = timelineProfiles
+	usage.quotaProviders = providerDiscoveryStart(usage.config.Get())
+	usage.quotaProviders.settle()
+	usage.beginSessionUsageReport(nil)
+	first, _, ok := usage.SessionUsageRequest()
+	if !ok {
+		t.Fatal("the usage report asks for its rows")
+	}
+	hours := make([]core.HourlyUsage, 24)
+	for i := range hours {
+		hours[i] = core.HourlyUsage{
+			StartMs:           (490_000 + int64(i)) * core.HourMs,
+			KnownCostUsdTicks: 10_000_000_000,
+			HasUnknownCost:    false,
+		}
+	}
+	u64 := func(value uint64) *uint64 { return &value }
+	u32 := func(value uint32) *uint32 { return &value }
+	report := core.SessionUsageReport{
+		SinceMs: hours[0].StartMs,
+		UntilMs: hours[23].StartMs + core.HourMs,
+		Hours:   slices.Clone(hours),
+		QuotaUsage: []core.ProfileQuotaUsage{{
+			Profile:             "codex",
+			ConsumedBasisPoints: u64(2000),
+			CoveredSeconds:      u64(86_400),
+			Partial:             false,
+			MonthlyPriceUsd:     u32(100),
+		}},
+		QuotaProjections: []core.ProfileQuotaProjection{{
+			ProfileID:        "codex",
+			WindowLabel:      "5h",
+			IsShortWindow:    true,
+			RemainingPercent: 1,
+		}},
+		RoleChanges: []core.RoleAssignmentChange{{
+			ID:          1,
+			ChangedAtMs: hours[8].StartMs + 1234,
+			Summary:     "Reviewers changed",
+		}},
+		CostUsdTicks: core.KnownCost(0),
+	}
+	// timelineReportCopy is report.clone(): the lists are its own.
+	timelineReportCopy := func(report core.SessionUsageReport) core.SessionUsageReport {
+		report.Hours = slices.Clone(report.Hours)
+		report.QuotaUsage = slices.Clone(report.QuotaUsage)
+		report.QuotaProjections = slices.Clone(report.QuotaProjections)
+		report.ProfileRoleUsage = slices.Clone(report.ProfileRoleUsage)
+		report.RoleChanges = slices.Clone(report.RoleChanges)
+		return report
+	}
+	usage.ApplySessionUsageResult(first, timelineReportCopy(report), nil)
+	contains := func(screen []string, needle string) bool {
+		return slices.ContainsFunc(screen, func(line string) bool { return strings.Contains(line, needle) })
+	}
+	screen := drawn(usage, 120, 36)
+	if !contains(screen, "▲①") {
+		t.Fatalf("no change marker:\n%s", strings.Join(screen, "\n"))
+	}
+	row := func(text string) int {
+		t.Helper()
+		index := slices.IndexFunc(screen, func(line string) bool { return strings.Contains(line, text) })
+		if index < 0 {
+			t.Fatalf("missing %q:\n%s", text, strings.Join(screen, "\n"))
+		}
+		return index
+	}
+	blank := func(line string) bool { return strings.Trim(line, " │") == "" }
+	totalY, paceRowY, sessionsY := row("Total "), row("Weekly Pace"), row("No sessions match")
+	if paceRowY != totalY+2 {
+		t.Fatalf("Weekly Pace at %d, Total at %d", paceRowY, totalY)
+	}
+	if !blank(screen[paceRowY-1]) || !blank(screen[sessionsY-1]) {
+		t.Fatalf("no section gaps:\n%s", strings.Join(screen, "\n"))
+	}
+	noPaceReport := timelineReportCopy(report)
+	noPaceReport.QuotaUsage[0].ConsumedBasisPoints = u64(0)
+	usage.ApplySessionUsageResult(first, noPaceReport, nil)
+	screen = drawn(usage, 120, 36)
+	paceY := slices.IndexFunc(screen, func(line string) bool { return strings.Contains(line, "▾ Weekly Pace") })
+	if paceY < 0 {
+		t.Fatalf("no Weekly Pace heading:\n%s", strings.Join(screen, "\n"))
+	}
+	paceX := slices.Index([]rune(screen[paceY]), '▾')
+	for _, kind := range []tea.MouseMsg{dialogsLeftDown, dialogsLeftUp} {
+		usage.HandleMouse(mouseAt(kind, uv.Pos(paceX, paceY)))
+	}
+	if collapsed := drawn(usage, 120, 36); !contains(collapsed, "▸ Weekly Pace · Forecast: OpenAI idle") {
+		t.Fatalf("provider pace did not collapse:\n%s", strings.Join(collapsed, "\n"))
+	}
+	usage.HandleKey(key(tea.KeyRight))
+	usage.ApplySessionUsageResult(first, timelineReportCopy(report), nil)
+	screen = drawn(usage, 120, 36)
+	providerY := slices.IndexFunc(screen, func(line string) bool { return strings.Contains(line, "▸") })
+	if providerY < 0 {
+		t.Fatalf("no provider row:\n%s", strings.Join(screen, "\n"))
+	}
+	providerX := slices.Index([]rune(screen[providerY]), '▸')
+	click := func(usage *DashboardState, position uv.Position, down, up tea.KeyMod) {
+		for _, step := range []struct {
+			kind tea.MouseMsg
+			mods tea.KeyMod
+		}{{dialogsLeftDown, down}, {dialogsLeftUp, up}} {
+			mouse := mouseAt(step.kind, position).Mouse()
+			mouse.Mod = step.mods
+			usage.HandleMouse(mouseLike(step.kind, mouse))
+		}
+	}
+	usage.HandleMouse(mouseAt(tea.MouseWheelMsg{Button: tea.MouseWheelDown}, uv.Pos(providerX, providerY)))
+	if !contains(drawn(usage, 120, 36), "▸") {
+		t.Fatal("a wheel scroll over the provider rows hid them")
+	}
+	click(usage, uv.Pos(providerX, providerY), 0, 0)
+	screen = drawn(usage, 120, 36)
+	if !contains(screen, "External / untracked") {
+		t.Fatalf("the provider did not expand:\n%s", strings.Join(screen, "\n"))
+	}
+	if contains(screen, "1% left") {
+		t.Fatalf("the five-hour window counted as the tank:\n%s", strings.Join(screen, "\n"))
+	}
+	usage.HandleKey(key(tea.KeyLeft))
+	screen = drawn(usage, 120, 36)
+	if contains(screen, "External / untracked") {
+		t.Fatalf("Left did not collapse the provider:\n%s", strings.Join(screen, "\n"))
+	}
+	withRoles := timelineReportCopy(report)
+	withRoles.ProfileRoleUsage = nil
+	codex := "codex"
+	modelA := "model-a"
+	for _, entry := range []struct {
+		role core.UsageAgentRole
+		cost uint64
+	}{{core.UsageAgentRolePrimary, 3}, {core.UsageAgentRoleReviewer, 1}} {
+		withRoles.ProfileRoleUsage = append(withRoles.ProfileRoleUsage, core.ProfileRoleUsageEstimate{
+			Profile: &codex,
+			Role:    entry.role,
+			Models: []core.ModelUsageEstimate{{
+				Model:        &modelA,
+				CostUsdTicks: core.KnownCost(entry.cost),
+			}},
+			CostUsdTicks: core.KnownCost(entry.cost),
+		})
+	}
+	usage.ApplySessionUsageResult(first, withRoles, nil)
+	drawn(usage, 120, 36)
+	click(usage, uv.Pos(providerX, providerY), 0, 0)
+	expanded := drawn(usage, 120, 36)
+	if !slices.ContainsFunc(expanded, func(line string) bool {
+		return strings.Contains(line, "Primary agents") && strings.Contains(line, "105%") && strings.Contains(line, "75% share")
+	}) {
+		t.Fatalf("no primary role row:\n%s", strings.Join(expanded, "\n"))
+	}
+	if !slices.ContainsFunc(expanded, func(line string) bool {
+		return strings.Contains(line, "Reviewers") && strings.Contains(line, "35%") && strings.Contains(line, "25% share")
+	}) {
+		t.Fatalf("no reviewer role row:\n%s", strings.Join(expanded, "\n"))
+	}
+	// Hard-won: review-group-3e97d4ef: usage-billed turns stole subscription pace.
+	mixed := timelineReportCopy(report)
+	mixed.ProfileRoleUsage = nil
+	for _, entry := range []struct {
+		profile string
+		role    core.UsageAgentRole
+		cost    uint64
+	}{{"codex", core.UsageAgentRolePrimary, 3}, {"payg-codex", core.UsageAgentRoleReviewer, 1}} {
+		profile := entry.profile
+		mixed.ProfileRoleUsage = append(mixed.ProfileRoleUsage, core.ProfileRoleUsageEstimate{
+			Profile:      &profile,
+			Role:         entry.role,
+			Models:       []core.ModelUsageEstimate{{CostUsdTicks: core.KnownCost(entry.cost)}},
+			CostUsdTicks: core.KnownCost(entry.cost),
+		})
+	}
+	usage.ApplySessionUsageResult(first, timelineReportCopy(mixed), nil)
+	mixedScreen := drawn(usage, 120, 36)
+	if !slices.ContainsFunc(mixedScreen, func(line string) bool {
+		return strings.Contains(line, "Primary agents") && strings.Contains(line, "140%")
+	}) {
+		t.Fatalf("no subscription primary pace:\n%s", strings.Join(mixedScreen, "\n"))
+	}
+	if !slices.ContainsFunc(mixedScreen, func(line string) bool {
+		return strings.Contains(line, "Reviewers") && strings.Contains(line, "0%") && strings.Contains(line, "25% share")
+	}) {
+		t.Fatalf("no usage-billed reviewer row:\n%s", strings.Join(mixedScreen, "\n"))
+	}
+	mixed.QuotaUsage = nil
+	mixed.QuotaProjections = nil
+	usage.ApplySessionUsageResult(first, timelineReportCopy(mixed), nil)
+	paygScreen := drawn(usage, 120, 36)
+	if !slices.ContainsFunc(paygScreen, func(line string) bool {
+		return strings.Contains(line, "Primary agents") && strings.Contains(line, "payg") && strings.Contains(line, "┄")
+	}) {
+		t.Fatalf("no payg primary row:\n%s", strings.Join(paygScreen, "\n"))
+	}
+	usage.HandleKey(key(tea.KeyLeft))
+	usage.ApplySessionUsageResult(first, timelineReportCopy(report), nil)
+	screen = drawn(usage, 120, 36)
+	changeY := slices.IndexFunc(screen, func(line string) bool { return strings.Contains(line, "Reviewers changed") })
+	if changeY < 0 {
+		t.Fatalf("no role change row:\n%s", strings.Join(screen, "\n"))
+	}
+	changeX := slices.Index([]rune(screen[changeY]), '①')
+	if changeX < 0 {
+		t.Fatalf("no badge on %q", screen[changeY])
+	}
+	click(usage, uv.Pos(changeX, changeY), 0, 0)
+	starts := func(from, through int) core.UsageHours {
+		var values []int64
+		for _, hour := range hours[from : through+1] {
+			values = append(values, hour.StartMs)
+		}
+		return core.NewUsageHours(values...)
+	}
+	expectHours := func(query core.SessionUsageQuery, want core.UsageHours) {
+		t.Helper()
+		if query.HourStartsMs == nil || !slices.Equal(*query.HourStartsMs, want) {
+			t.Fatalf("hours %v, want %v", query.HourStartsMs, want)
+		}
+	}
+	generation, query, _ := usage.SessionUsageRequest()
+	expectHours(query, starts(8, 23))
+	usage.ApplySessionUsageResult(generation, timelineReportCopy(report), nil)
+	screen = drawn(usage, 120, 36)
+	barY := slices.IndexFunc(screen, func(line string) bool { return strings.Contains(line, "$0 ") })
+	if barY < 0 {
+		t.Fatalf("no graph base row:\n%s", strings.Join(screen, "\n"))
+	}
+	barX := slices.Index([]rune(screen[barY]), '█')
+	if barX < 0 {
+		t.Fatalf("no bar on %q", screen[barY])
+	}
+	const pitch = 4
+	at := func(i int) uv.Position { return uv.Pos(barX+i*pitch, barY) }
+	click(usage, at(2), 0, 0)
+	generation, _, _ = usage.SessionUsageRequest()
+	usage.ApplySessionUsageResult(generation, timelineReportCopy(report), nil)
+	drawn(usage, 120, 36)
+	click(usage, at(5), tea.ModShift, 0)
+	generation, query, _ = usage.SessionUsageRequest()
+	expectHours(query, starts(2, 5))
+	usage.ApplySessionUsageResult(generation, timelineReportCopy(report), nil)
+	drawn(usage, 120, 36)
+	usage.HandleKey(tea.KeyPressMsg{Code: tea.KeyRight, Mod: tea.ModShift})
+	generation, query, _ = usage.SessionUsageRequest()
+	expectHours(query, starts(2, 6))
+	usage.ApplySessionUsageResult(generation, timelineReportCopy(report), nil)
+	drawn(usage, 120, 36)
+	usage.HandleMouse(mouseAt(dialogsLeftDown, at(3)))
+	usage.HandleMouse(mouseAt(tea.MouseMotionMsg{Button: tea.MouseLeft}, at(9)))
+	if current, _, _ := usage.SessionUsageRequest(); current != generation {
+		t.Fatalf("a drag reloaded before the release: %d, want %d", current, generation)
+	}
+	usage.HandleMouse(mouseAt(dialogsLeftUp, at(9)))
+	after, query, _ := usage.SessionUsageRequest()
+	if after != generation+1 {
+		t.Fatalf("generation %d, want %d", after, generation+1)
+	}
+	expectHours(query, starts(3, 9))
+}
+
+// A drag across the hour chart only previews its range; releasing outside
+// the chart discards the preview without touching the report query.
+// Hard-won: review-group-e0d8539b: the drag mutated the live query, and a release off the chart still committed it.
+func TestUsageHourDragReleasedOutsideTheChartKeepsTheQuery(t *testing.T) {
+	usage := dashboardWithSession(runningSession())
+	usage.beginSessionUsageReport(nil)
+	first, _, _ := usage.SessionUsageRequest()
+	hours := make([]core.HourlyUsage, 24)
+	for i := range hours {
+		hours[i] = core.HourlyUsage{
+			StartMs:           (490_000 + int64(i)) * core.HourMs,
+			KnownCostUsdTicks: 10_000_000_000,
+			HasUnknownCost:    false,
+		}
+	}
+	report := core.SessionUsageReport{
+		SinceMs:      hours[0].StartMs,
+		UntilMs:      hours[23].StartMs + core.HourMs,
+		Hours:        slices.Clone(hours),
+		CostUsdTicks: core.KnownCost(0),
+	}
+	usage.ApplySessionUsageResult(first, report, nil)
+	screen := drawn(usage, 120, 36)
+	barY := slices.IndexFunc(screen, func(line string) bool { return strings.Contains(line, "$0 ") })
+	if barY < 0 {
+		t.Fatalf("no graph base row:\n%s", strings.Join(screen, "\n"))
+	}
+	barX := slices.Index([]rune(screen[barY]), '█')
+	if barX < 0 {
+		t.Fatalf("no bar on %q", screen[barY])
+	}
+	const pitch = 4
+	at := func(i int) uv.Position { return uv.Pos(barX+i*pitch, barY) }
+	usage.HandleMouse(mouseAt(dialogsLeftDown, at(2)))
+	usage.HandleMouse(mouseAt(dialogsLeftUp, at(2)))
+	generation, query, _ := usage.SessionUsageRequest()
+	if query.HourStartsMs == nil {
+		t.Fatal("no hour selected")
+	}
+	selected := slices.Clone(*query.HourStartsMs)
+	if want := core.NewUsageHours(hours[2].StartMs); !slices.Equal(selected, want) {
+		t.Fatalf("selected %v, want %v", selected, want)
+	}
+	usage.ApplySessionUsageResult(generation, report, nil)
+	drawn(usage, 120, 36)
+
+	usage.HandleMouse(mouseAt(dialogsLeftDown, at(3)))
+	usage.HandleMouse(mouseAt(tea.MouseMotionMsg{Button: tea.MouseLeft}, at(9)))
+	during, query, _ := usage.SessionUsageRequest()
+	if during != generation {
+		t.Fatalf("a drag must not reload the report: %d, want %d", during, generation)
+	}
+	if query.HourStartsMs == nil || !slices.Equal(*query.HourStartsMs, selected) {
+		t.Fatalf("a drag previews its range without changing the query: %v", query.HourStartsMs)
+	}
+	usage.HandleMouse(mouseAt(dialogsLeftUp, uv.Pos(at(9).X, barY+5)))
+	after, query, _ := usage.SessionUsageRequest()
+	if after != generation {
+		t.Fatalf("a release outside the chart commits nothing: %d, want %d", after, generation)
+	}
+	if query.HourStartsMs == nil || !slices.Equal(*query.HourStartsMs, selected) {
+		t.Fatalf("hours %v, want %v", query.HourStartsMs, selected)
+	}
+}
+
+// Exhaustion ahead of the reset is a warning even at a "safe" weekly pace.
+// Hard-won: review-group-e0d8539b: "dry in ..." at pace ≤ 105% rendered like "on pace · safe".
+func TestUsageDryForecastAtASafePaceIsStyledAsAWarning(t *testing.T) {
+	usage := dashboardWithSession(runningSession())
+	usage.beginSessionUsageReport(nil)
+	first, _, _ := usage.SessionUsageRequest()
+	now := int64(core.EpochSeconds())
+	u64 := func(value uint64) *uint64 { return &value }
+	u32 := func(value uint32) *uint32 { return &value }
+	resets := now + 3*86_400
+	report := core.SessionUsageReport{
+		QuotaUsage: []core.ProfileQuotaUsage{
+			// Anthropic sorts ahead of OpenAI so OpenAI is not the selected
+			// row (row 0) whose selection highlight overrides cell
+			// foreground.
+			{Profile: "claude", ConsumedBasisPoints: u64(5_000), CoveredSeconds: u64(604_800), Partial: false, MonthlyPriceUsd: u32(100)},
+			{Profile: "codex", ConsumedBasisPoints: u64(10_000), CoveredSeconds: u64(604_800), Partial: false, MonthlyPriceUsd: u32(100)},
+		},
+		QuotaProjections: []core.ProfileQuotaProjection{{
+			ProfileID:            "codex",
+			WindowLabel:          "Week",
+			IsShortWindow:        false,
+			RemainingPercent:     10,
+			ResetsAtEpochSeconds: &resets,
+		}},
+		CostUsdTicks: core.KnownCost(0),
+	}
+	usage.ApplySessionUsageResult(first, report, nil)
+	terminal := newDialogsTerminal(120, 36)
+	terminal.draw(usage)
+	position := point(bufferLines(terminal.buffer), "dry in")
+	if got, want := chat.CellStyle(terminal.buffer.CellAt(position.X, position.Y)).Fg, chat.ThemePalette().Warning; got != want {
+		t.Fatalf("dry forecast foreground %v, want %v", got, want)
 	}
 }

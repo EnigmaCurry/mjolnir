@@ -5,9 +5,9 @@ use serde_json::Value;
 use super::*;
 use crate::relay::test_support::*;
 use crate::relay::{
-    ClaimedRelayCommand, RELAY_EVENT_FORMAT_V1, RELAY_EVENT_GENESIS_DIGEST, RelayCommandKind,
-    RelayCommandOutcome, RelayCursor, RelayErrorCode, RelayErrorDetail, RelayExecutionState,
-    RelayProtocolError, RelayRequest, RelayResponseBody, RelayResponsePayload, TurnInterruptTarget,
+    ClaimedRelayCommand, RELAY_EVENT_GENESIS_DIGEST, RelayCommandKind, RelayCommandOutcome,
+    RelayCursor, RelayErrorCode, RelayErrorDetail, RelayExecutionState, RelayProtocolError,
+    RelayRequest, RelayResponseBody, RelayResponsePayload, TurnInterruptTarget,
 };
 
 #[test]
@@ -49,7 +49,7 @@ fn guardian_reviews_survive_journal_replay_without_duplicating_pending_verdicts(
     }
     assert_eq!(relay.snapshot.prior_guardian_reviews(), expected);
 
-    drop(relay);
+    export_legacy_root(relay);
     std::fs::remove_file(temp.path().join(RELAY_STATE_FILE)).unwrap();
     let mut relay = DurableRelay::open(temp.path(), SESSION, "test").unwrap();
     assert_eq!(relay.turn_context().prior_guardian_reviews(), expected);
@@ -118,6 +118,7 @@ fn current_turn_work_receipt_survives_acknowledged_control_flood_and_restart() {
     }
     let through = relay.latest_ordinal();
     acknowledge_relay(&mut relay, "ack-work-notices", through);
+    relay.flush_for_clean_shutdown().unwrap();
     assert!(
         !relay
             .snapshot
@@ -127,217 +128,6 @@ fn current_turn_work_receipt_survives_acknowledged_control_flood_and_restart() {
     drop(relay);
     let relay = DurableRelay::open(temp.path(), SESSION, "new").unwrap();
     assert_eq!(relay.watched_work().unwrap().1, vec![process]);
-}
-
-// Hard-won: 806b123: a crash during ACK cleanup left sealed history below the durable cut.
-#[test]
-fn acknowledged_worker_reopens_after_interrupted_sealed_segment_cleanup() {
-    for replacement_installed in [false, true] {
-        let temp = tempfile::tempdir().unwrap();
-        let mut relay = DurableRelay::open(temp.path(), SESSION, "new").unwrap();
-        for _ in 0..40 {
-            relay
-                .record_observation(RelayObservation::Warning {
-                    message: "x".repeat(64 * 1024),
-                })
-                .unwrap();
-        }
-        let old_segment = relay.journal_spans.first().unwrap().path.clone();
-        assert_eq!(old_segment.extension().unwrap(), "gz");
-        let leftover = fs::read(&old_segment).unwrap();
-        let old_active = fs::read(
-            temp.path()
-                .join(RELAY_JOURNAL_DIR)
-                .join(RELAY_ACTIVE_SEGMENT),
-        )
-        .unwrap();
-        let frontier = relay.latest_ordinal();
-        let digest = relay.latest_digest().to_owned();
-        let response = acknowledge_relay(&mut relay, "collect-before-crash", frontier);
-        assert!(matches!(
-            response.body,
-            RelayResponseBody::Ok {
-                payload: RelayResponsePayload::Acknowledged { .. }
-            }
-        ));
-        assert_eq!(
-            fs::metadata(
-                temp.path()
-                    .join(RELAY_JOURNAL_DIR)
-                    .join(RELAY_ACTIVE_SEGMENT)
-            )
-            .unwrap()
-            .len(),
-            0
-        );
-        drop(relay);
-        // The snapshot and empty active replacement are durable, but deletion of
-        // this already covered sealed file did not finish before the worker died.
-        fs::write(&old_segment, leftover).unwrap();
-        if !replacement_installed {
-            fs::write(
-                temp.path()
-                    .join(RELAY_JOURNAL_DIR)
-                    .join(RELAY_ACTIVE_SEGMENT),
-                old_active,
-            )
-            .unwrap();
-        }
-        let mut relay = DurableRelay::open(temp.path(), SESSION, "new").unwrap();
-        assert_eq!(relay.latest_ordinal(), frontier);
-        assert_eq!(relay.latest_digest(), digest);
-        let retried = acknowledge_relay(&mut relay, "retry-identical-ack", frontier);
-        assert!(matches!(
-            retried.body,
-            RelayResponseBody::Ok {
-                payload: RelayResponsePayload::Acknowledged { .. }
-            }
-        ));
-        assert!(
-            !old_segment.exists(),
-            "the same ACK must remove physical leftovers after reopen"
-        );
-        assert_eq!(
-            fs::metadata(
-                temp.path()
-                    .join(RELAY_JOURNAL_DIR)
-                    .join(RELAY_ACTIVE_SEGMENT)
-            )
-            .unwrap()
-            .len(),
-            0
-        );
-        relay
-            .record_observation(RelayObservation::Warning {
-                message: "after restart".into(),
-            })
-            .unwrap();
-        assert_eq!(
-            relay.events_after(frontier, &digest).unwrap()[0].ordinal,
-            frontier + 1
-        );
-    }
-}
-
-// Hard-won: 581ae9e: catch-up ACK decompressed damaged segments already covered by its cursor.
-#[test]
-fn acknowledgement_discards_unreadable_covered_segments_without_reading_them() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut relay = DurableRelay::open(temp.path(), SESSION, "new").unwrap();
-    for _ in 0..80 {
-        relay
-            .record_observation(RelayObservation::Warning {
-                message: "x".repeat(64 * 1024),
-            })
-            .unwrap();
-    }
-    let covered = relay.journal_spans.first().unwrap();
-    assert_eq!(covered.path.extension().unwrap(), "gz");
-    let through = relay.latest_ordinal() - 1;
-    let digest = relay.digest_at(through).unwrap().unwrap();
-    fs::write(&covered.path, b"damaged compressed history").unwrap();
-    let response = relay.handle(relay_request(
-        "ack-damaged-prefix",
-        RelayRequest::Acknowledge {
-            through_ordinal: through,
-            through_digest: digest.clone(),
-        },
-    ));
-    assert!(
-        matches!(
-            response.body,
-            RelayResponseBody::Ok {
-                payload: RelayResponsePayload::Acknowledged { .. }
-            }
-        ),
-        "{response:?}"
-    );
-    drop(relay);
-    let relay = DurableRelay::open(temp.path(), SESSION, "new").unwrap();
-    let events = relay.events_after(through, &digest).unwrap();
-    assert_eq!(events.first().unwrap().ordinal, through + 1);
-    assert_eq!(events.last().unwrap().ordinal, 80);
-}
-
-/// Streamed chunk cost, measured both ways in one process so a loaded
-/// machine cannot flatter either policy. Run with
-/// `cargo test --lib worker::journal::tests::streamed_chunk_append_cost
-/// -- --ignored --nocapture`.
-#[test]
-#[ignore = "timing measurement, not a behavior assertion"]
-fn streamed_chunk_append_cost() {
-    const BACKLOG: usize = 40;
-    const CHUNKS: usize = 200;
-    const ROUNDS: u32 = 3;
-
-    fn stream_chunks(stage_every_append: bool) -> (std::time::Duration, usize) {
-        let temp = tempfile::tempdir().unwrap();
-        let mut relay = DurableRelay::open(temp.path(), SESSION, "1.0.0").unwrap();
-        // Give the snapshot the weight a real session carries: a queue of
-        // prompts the checkpoint has not pruned yet.
-        for index in 0..BACKLOG {
-            submit_relay(
-                &mut relay,
-                &format!("backlog-command-{index:04}"),
-                prompt(&"q".repeat(4096)),
-            );
-        }
-        let snapshot_bytes = fs::read(temp.path().join(RELAY_STATE_FILE)).unwrap().len();
-        relay.stage_snapshot_every_append = stage_every_append;
-
-        let chunk = "token ".repeat(40);
-        let started = std::time::Instant::now();
-        for _ in 0..CHUNKS {
-            relay
-                .record_session_update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
-                    ContentBlock::from(chunk.clone()),
-                )))
-                .unwrap();
-        }
-        (started.elapsed(), snapshot_bytes)
-    }
-
-    let mut amortized = std::time::Duration::ZERO;
-    let mut every_append = std::time::Duration::ZERO;
-    let mut snapshot_bytes = 0;
-    for _ in 0..ROUNDS {
-        let (elapsed, bytes) = stream_chunks(false);
-        amortized += elapsed;
-        snapshot_bytes = bytes;
-        every_append += stream_chunks(true).0;
-    }
-
-    // What one redundant snapshot write costs: the collection that follows
-    // an advancing acknowledgement used to pay exactly this.
-    let temp = tempfile::tempdir().unwrap();
-    let mut relay = DurableRelay::open(temp.path(), SESSION, "1.0.0").unwrap();
-    for index in 0..BACKLOG {
-        submit_relay(
-            &mut relay,
-            &format!("backlog-command-{index:04}"),
-            prompt(&"q".repeat(4096)),
-        );
-    }
-    let started = std::time::Instant::now();
-    for _ in 0..CHUNKS {
-        relay.persist_snapshot().unwrap();
-    }
-    let persists = started.elapsed();
-
-    let appends = CHUNKS as u32 * ROUNDS;
-    println!(
-        "snapshot {snapshot_bytes} bytes, {appends} chunk appends per policy\n  \
-             snapshot per append: {every_append:?} ({:?}/append)\n  \
-             amortized:           {amortized:?} ({:?}/append)\n  \
-             one snapshot write:  {:?}",
-        every_append / appends,
-        amortized / appends,
-        persists / u32::try_from(CHUNKS).unwrap(),
-    );
-}
-
-fn persisted_relay_snapshot(root: &Path) -> RelaySnapshot {
-    serde_json::from_slice(&fs::read(root.join(RELAY_STATE_FILE)).unwrap()).unwrap()
 }
 
 #[test]
@@ -475,7 +265,7 @@ fn revision_16_snapshot_and_journal_replay_legacy_mailbox_text() {
 }
 
 /// A relay that dies mid-turn keeps every chunk it acknowledged, and the
-/// relay that reopens republishes the frontier it replayed.
+/// relay that reopens recovers its committed frontier.
 // Hard-won: ce467bc6f: restoring tails closed an open reply and lost its prefix on the next chunk.
 #[test]
 fn a_relay_that_dies_mid_stream_recovers_its_unpersisted_chunks() {
@@ -492,6 +282,7 @@ fn a_relay_that_dies_mid_stream_recovers_its_unpersisted_chunks() {
             )))
             .unwrap();
     }
+    relay.flush_pending_text_chunk().unwrap();
     let frontier = relay.latest_ordinal();
     let digest = relay.latest_digest().to_owned();
     // No teardown: the process is gone before anything else is written.
@@ -507,16 +298,12 @@ fn a_relay_that_dies_mid_stream_recovers_its_unpersisted_chunks() {
             .len(),
         usize::try_from(frontier).unwrap()
     );
-    assert_eq!(
-        persisted_relay_snapshot(temp.path()).latest_ordinal,
-        frontier,
-        "recovery must republish the frontier it replayed"
-    );
     reopened
         .record_session_update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
             ContentBlock::from("chunk 8"),
         )))
         .unwrap();
+    reopened.flush_pending_text_chunk().unwrap();
     let evidence = reopened.turn_context().evidence(
         mj_core::config::HarnessKind::Codex,
         mj_core::activity::verdict::TurnPhase::Running,
@@ -557,9 +344,7 @@ fn an_acknowledgement_with_nothing_to_collect_does_not_rewrite_the_snapshot() {
     acknowledge_relay(&mut relay, "ack-catch-up", through);
 
     // From here any snapshot write fails, so a redundant one is visible.
-    let state_path = temp.path().join(RELAY_STATE_FILE);
-    fs::remove_file(&state_path).unwrap();
-    fs::create_dir(&state_path).unwrap();
+    relay.inject_commit_write_fault();
     let repeated = acknowledge_relay(&mut relay, "ack-catch-up-again", through);
     assert!(
         matches!(
@@ -918,7 +703,7 @@ fn restart_adopts_a_config_accepted_outside_the_durable_queue() {
     // it active instead of interrupting it.
     submit_relay(&mut relay, "active-prompt", prompt("running"));
     submit_relay(&mut relay, "config-queued", set_config("model", "sonnet"));
-    drop(relay);
+    export_legacy_root(relay);
 
     // Rewrite the durable snapshot the way an older relay wrote it: the
     // configuration change is accepted, but not in the command queue.
@@ -1013,379 +798,6 @@ fn acknowledgement_garbage_collects_without_a_checkpoint() {
 }
 
 #[test]
-fn relay_recovers_an_event_fsynced_before_its_snapshot() {
-    let temp = tempfile::tempdir().unwrap();
-    let relay = DurableRelay::open(temp.path(), SESSION, "1.0.0").unwrap();
-    drop(relay);
-    let event = RelayEvent {
-        format: RELAY_EVENT_FORMAT_V1,
-        ordinal: 1,
-        previous_digest: RELAY_EVENT_GENESIS_DIGEST.to_owned(),
-        digest: String::new(),
-        recorded_at_ms: epoch_millis(),
-        command_id: None,
-        observation: RelayObservation::Warning {
-            message: "after journal fsync".into(),
-        },
-    };
-    let event = RelayEvent {
-        digest: relay_event_digest(&event).unwrap(),
-        ..event
-    };
-    let path = temp
-        .path()
-        .join(RELAY_JOURNAL_DIR)
-        .join(RELAY_ACTIVE_SEGMENT);
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .unwrap();
-    serde_json::to_writer(&mut file, &event).unwrap();
-    file.write_all(b"\n").unwrap();
-    file.sync_all().unwrap();
-
-    let relay = DurableRelay::open(temp.path(), SESSION, "1.0.0").unwrap();
-    assert_eq!(relay.latest_ordinal(), 1);
-    assert_eq!(
-        relay.events_after(0, RELAY_EVENT_GENESIS_DIGEST).unwrap(),
-        vec![event]
-    );
-}
-
-// Hard-won: #1608: retrying after a short write joined the next event to the torn record.
-#[test]
-fn failed_journal_append_restores_the_boundary_before_retry() {
-    for fault in [
-        JournalAppendFault::PartialWrite {
-            fail_rollback: false,
-        },
-        JournalAppendFault::DirectorySync,
-    ] {
-        let temp = tempfile::tempdir().unwrap();
-        let mut relay = DurableRelay::open(temp.path(), SESSION, "1.0.0").unwrap();
-        let active = temp
-            .path()
-            .join(RELAY_JOURNAL_DIR)
-            .join(RELAY_ACTIVE_SEGMENT);
-        let observation = RelayObservation::Warning {
-            message: "retryable observation".into(),
-        };
-        let (before, operation, failures) = match fault {
-            JournalAppendFault::PartialWrite { .. } => {
-                relay.record_observation(observation.clone()).unwrap();
-                (fs::read(&active).unwrap(), "write record", 1)
-            }
-            // Check that an empty file left by the first rollback still needs
-            // a directory sync on the second attempt.
-            JournalAppendFault::DirectorySync => (Vec::new(), "sync journal directory", 2),
-        };
-        let frontier = relay.latest_ordinal();
-        let digest = relay.latest_digest().to_owned();
-
-        for _ in 0..failures {
-            relay.journal_append_fault = Some(fault);
-            let error = relay.record_observation(observation.clone()).unwrap_err();
-            assert_eq!(
-                error.downcast_ref::<std::io::Error>().unwrap().kind(),
-                std::io::ErrorKind::StorageFull
-            );
-            assert!(format!("{error:#}").contains(&format!(
-                "append relay event {} to {}: {operation}",
-                frontier + 1,
-                active.display()
-            )));
-            assert_eq!(fs::read(&active).unwrap(), before);
-            assert_eq!(relay.latest_ordinal(), frontier);
-            assert_eq!(relay.latest_digest(), digest);
-        }
-
-        assert_eq!(relay.record_observation(observation).unwrap(), frontier + 1);
-        assert_eq!(
-            relay
-                .record_observation(RelayObservation::Warning {
-                    message: "after retry".into(),
-                })
-                .unwrap(),
-            frontier + 2
-        );
-        let len_after_append = active.metadata().unwrap().len();
-        drop(relay);
-
-        let mut relay = DurableRelay::open(temp.path(), SESSION, "1.0.0").unwrap();
-        let attach = attach_relay(&mut relay, "attach-after-append-failure", 0);
-        let RelayResponseBody::Ok {
-            payload: RelayResponsePayload::Attached { events, .. },
-        } = attach.body
-        else {
-            panic!("expected attach to succeed, got {:?}", attach.body);
-        };
-        assert_eq!(
-            events.iter().map(|event| event.ordinal).collect::<Vec<_>>(),
-            (1..=frontier + 2).collect::<Vec<_>>()
-        );
-        assert_eq!(active.metadata().unwrap().len(), len_after_append);
-    }
-}
-
-// Hard-won: #1608: an unknown journal boundary after failed rollback must fence the writer.
-#[test]
-fn failed_journal_append_rollback_fences_later_appends() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut relay = DurableRelay::open(temp.path(), SESSION, "1.0.0").unwrap();
-    let observation = RelayObservation::Warning {
-        message: "journal observation".into(),
-    };
-    relay.record_observation(observation.clone()).unwrap();
-    let active = temp
-        .path()
-        .join(RELAY_JOURNAL_DIR)
-        .join(RELAY_ACTIVE_SEGMENT);
-    let before = fs::read(&active).unwrap();
-    let frontier = relay.latest_ordinal();
-    relay.journal_append_fault = Some(JournalAppendFault::PartialWrite {
-        fail_rollback: true,
-    });
-    let error = relay.record_observation(observation.clone()).unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<std::io::Error>().unwrap().kind(),
-        std::io::ErrorKind::StorageFull
-    );
-    let failure = format!("{error:#}");
-    assert!(failure.contains("rollback failed"));
-    assert!(failure.contains("truncate active segment: permission denied"));
-    let torn = fs::read(&active).unwrap();
-    assert!(torn.starts_with(&before) && torn.len() > before.len());
-    assert!(!torn.ends_with(b"\n"));
-
-    let error = relay.record_observation(observation).unwrap_err();
-    assert!(error.to_string().contains("appends disabled"));
-    assert!(error.to_string().contains(&failure));
-    assert_eq!(fs::read(&active).unwrap(), torn);
-    assert_eq!(relay.latest_ordinal(), frontier);
-}
-
-#[test]
-fn relay_truncates_a_torn_active_tail_before_appending_again() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut relay = DurableRelay::open(temp.path(), SESSION, "1.0.0").unwrap();
-    relay
-        .record_observation(RelayObservation::Warning {
-            message: "durable prefix".into(),
-        })
-        .unwrap();
-    let active = temp
-        .path()
-        .join(RELAY_JOURNAL_DIR)
-        .join(RELAY_ACTIVE_SEGMENT);
-    let durable_len = active.metadata().unwrap().len();
-    drop(relay);
-
-    let mut file = OpenOptions::new().append(true).open(&active).unwrap();
-    file.write_all(br#"{"ordinal":2,"previous_digest":"#)
-        .unwrap();
-    file.sync_all().unwrap();
-    drop(file);
-    assert!(active.metadata().unwrap().len() > durable_len);
-
-    let mut relay = DurableRelay::open(temp.path(), SESSION, "1.0.0").unwrap();
-    assert_eq!(relay.latest_ordinal(), 1);
-    assert_eq!(active.metadata().unwrap().len(), durable_len);
-    relay
-        .record_observation(RelayObservation::Warning {
-            message: "after repair".into(),
-        })
-        .unwrap();
-    drop(relay);
-
-    let relay = DurableRelay::open(temp.path(), SESSION, "1.0.0").unwrap();
-    assert_eq!(relay.latest_ordinal(), 2);
-    assert_eq!(retained_events(&relay).len(), 2);
-}
-
-// Hard-won: 97bd9199: a torn writer append previously aborted read-only attach replay.
-#[test]
-fn a_read_only_replay_tolerates_a_torn_active_tail_and_serves_the_newest_record() {
-    // An attach serving the hot segment can read it while the worker is
-    // mid-append, catching a final record with no trailing newline. That
-    // partial write must not fail the replay: every complete record —
-    // including the most recent — has to be delivered, and the live file
-    // must be left untouched for the writer to finish.
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join(RELAY_ACTIVE_SEGMENT);
-    let mut file = File::create(&path).unwrap();
-    let mut previous_digest = RELAY_EVENT_GENESIS_DIGEST.to_owned();
-    for ordinal in 1..=3 {
-        let event = RelayEvent {
-            format: RELAY_EVENT_FORMAT_V1,
-            ordinal,
-            previous_digest: previous_digest.clone(),
-            digest: String::new(),
-            recorded_at_ms: epoch_millis(),
-            command_id: None,
-            observation: RelayObservation::Warning {
-                message: format!("event {ordinal}"),
-            },
-        };
-        let event = RelayEvent {
-            digest: relay_event_digest(&event).unwrap(),
-            ..event
-        };
-        previous_digest = event.digest.clone();
-        serde_json::to_writer(&mut file, &event).unwrap();
-        file.write_all(b"\n").unwrap();
-    }
-    // A torn, in-flight fourth record: content began but the closing bytes
-    // and newline are not on disk yet.
-    file.write_all(br#"{"ordinal":4,"previous_digest":"#)
-        .unwrap();
-    file.sync_all().unwrap();
-    let len_before = path.metadata().unwrap().len();
-
-    let mut seen = Vec::new();
-    visit_relay_journal_file(&path, JournalReadMode::Strict, |event, _| {
-        seen.push(event.ordinal);
-        Ok(ControlFlow::Continue(()))
-    })
-    .expect("a read-only replay must tolerate a torn tail");
-
-    assert_eq!(
-        seen,
-        vec![1, 2, 3],
-        "every complete record, including the most recent, must be served"
-    );
-    assert_eq!(
-        path.metadata().unwrap().len(),
-        len_before,
-        "a read-only replay must not truncate the live segment"
-    );
-}
-
-#[test]
-fn recover_mode_skips_a_corrupt_record_and_recovers_its_neighbours() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join(RELAY_ACTIVE_SEGMENT);
-    fn write_event(file: &mut File, ordinal: u64, previous_digest: &mut String) {
-        let event = RelayEvent {
-            format: RELAY_EVENT_FORMAT_V1,
-            ordinal,
-            previous_digest: previous_digest.clone(),
-            digest: String::new(),
-            recorded_at_ms: ordinal as i64,
-            command_id: None,
-            observation: RelayObservation::Warning {
-                message: format!("event {ordinal}"),
-            },
-        };
-        let event = RelayEvent {
-            digest: relay_event_digest(&event).unwrap(),
-            ..event
-        };
-        *previous_digest = event.digest.clone();
-        serde_json::to_writer(&mut *file, &event).unwrap();
-        file.write_all(b"\n").unwrap();
-    }
-
-    let mut file = File::create(&path).unwrap();
-    let mut previous_digest = RELAY_EVENT_GENESIS_DIGEST.to_owned();
-    write_event(&mut file, 1, &mut previous_digest);
-    let corrupt_offset = file.metadata().unwrap().len();
-    // A corrupt interior record: terminated (has its newline) but not valid
-    // JSON, so its bytes are unrecoverable.
-    file.write_all(br#"{"ordinal":2,"observation": BROKEN"#)
-        .unwrap();
-    file.write_all(b"\n").unwrap();
-    write_event(&mut file, 3, &mut previous_digest);
-    file.sync_all().unwrap();
-
-    // Strict aborts on the corrupt record.
-    let strict = visit_relay_journal_file(&path, JournalReadMode::Strict, |_, _| {
-        Ok(ControlFlow::Continue(()))
-    });
-    let error = strict.expect_err("strict reads must not pass a corrupt record");
-    assert!(error.to_string().contains(&format!(
-        "parse relay journal {} at byte offset {corrupt_offset}",
-        path.display()
-    )));
-
-    // Recover skips it and delivers both intact neighbours, reporting one gap.
-    let mut seen = Vec::new();
-    let gaps = visit_relay_journal_file(&path, JournalReadMode::Recover, |event, _| {
-        seen.push(event.ordinal);
-        Ok(ControlFlow::Continue(()))
-    })
-    .expect("recovery must not fail on a corrupt record");
-    assert_eq!(
-        seen,
-        vec![1, 3],
-        "records either side of the corruption must be recovered"
-    );
-    assert_eq!(gaps.len(), 1, "the one corrupt record is reported as a gap");
-}
-
-#[test]
-fn recovery_isolates_a_corrupt_record_at_every_position() {
-    // "Recover everything that isn't actively corrupted": whichever single
-    // record is corrupt, all the others come back and exactly one gap is
-    // reported.
-    const COUNT: u64 = 6;
-    for corrupt_index in 1..=COUNT {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join(RELAY_ACTIVE_SEGMENT);
-        let mut file = File::create(&path).unwrap();
-        let mut previous_digest = RELAY_EVENT_GENESIS_DIGEST.to_owned();
-        for ordinal in 1..=COUNT {
-            if ordinal == corrupt_index {
-                file.write_all(br#"{"ordinal":0,"observation": BROKEN"#)
-                    .unwrap();
-                file.write_all(b"\n").unwrap();
-                continue;
-            }
-            let event = RelayEvent {
-                format: RELAY_EVENT_FORMAT_V2,
-                ordinal,
-                previous_digest: String::new(),
-                digest: String::new(),
-                recorded_at_ms: ordinal as i64,
-                command_id: None,
-                observation: RelayObservation::Warning {
-                    message: format!("event {ordinal}"),
-                },
-            };
-            let event = RelayEvent {
-                digest: relay_event_digest(&event).unwrap(),
-                ..event
-            };
-            // v2 records self-hash; keep a running frontier only to mimic
-            // the writer, though v2 does not fold it in.
-            previous_digest = event.digest.clone();
-            serde_json::to_writer(&mut file, &event).unwrap();
-            file.write_all(b"\n").unwrap();
-        }
-        file.sync_all().unwrap();
-        let _ = &previous_digest;
-
-        let mut seen = Vec::new();
-        let gaps = visit_relay_journal_file(&path, JournalReadMode::Recover, |event, _| {
-            validate_relay_event_self(&event).unwrap();
-            seen.push(event.ordinal);
-            Ok(ControlFlow::Continue(()))
-        })
-        .expect("recovery must not fail on a corrupt record");
-        let expected: Vec<u64> = (1..=COUNT).filter(|o| *o != corrupt_index).collect();
-        assert_eq!(
-            seen, expected,
-            "every intact record must survive corruption at index {corrupt_index}"
-        );
-        assert_eq!(
-            gaps.len(),
-            1,
-            "one gap for corruption at index {corrupt_index}"
-        );
-    }
-}
-
-#[test]
 fn failed_gc_persistence_keeps_command_idempotency_in_memory() {
     let temp = tempfile::tempdir().unwrap();
     let mut relay = DurableRelay::open(temp.path(), SESSION, "1.0.0").unwrap();
@@ -1400,13 +812,11 @@ fn failed_gc_persistence_keeps_command_idempotency_in_memory() {
     relay.snapshot.acknowledged_digest.clone_from(&digest);
     relay.snapshot.recovery_floor_ordinal = terminal;
     relay.snapshot.recovery_floor_digest = digest;
-    relay.persist_snapshot().unwrap();
+    relay.acknowledgement_gc_pending = true;
 
-    let state_path = temp.path().join(RELAY_STATE_FILE);
-    fs::remove_file(&state_path).unwrap();
-    fs::create_dir(&state_path).unwrap();
+    relay.inject_commit_write_fault();
     let error = relay.garbage_collect_relay_history().unwrap_err();
-    assert!(format!("{error:#}").contains("relay-state.json"));
+    assert!(!format!("{error:#}").is_empty());
     assert!(
         relay
             .snapshot
@@ -1423,9 +833,7 @@ fn failed_gc_persistence_keeps_command_idempotency_in_memory() {
 fn retry_resumes_a_relay_local_command_after_snapshot_persistence_failure() {
     let temp = tempfile::tempdir().unwrap();
     let mut relay = DurableRelay::open(temp.path(), SESSION, "1.0.0").unwrap();
-    let state_path = temp.path().join(RELAY_STATE_FILE);
-    fs::remove_file(&state_path).unwrap();
-    fs::create_dir(&state_path).unwrap();
+    relay.inject_commit_write_fault();
     let command = RelayCommand::ClearQueuedPrompts;
 
     let failed = relay.handle(relay_request(
@@ -1444,16 +852,9 @@ fn retry_resumes_a_relay_local_command_after_snapshot_persistence_failure() {
             }
         }
     ));
-    assert_eq!(
-        relay.snapshot.dispatches["retry-local"].state,
-        RelayDispatchState::Queued
-    );
-    assert!(retained_events(&relay).iter().any(|event| {
-        event.command_id.as_deref() == Some("retry-local")
-            && matches!(event.observation, RelayObservation::CommandQueued { .. })
-    }));
+    assert!(!relay.snapshot.dispatches.contains_key("retry-local"));
+    assert!(!relay.snapshot.handled_commands.contains_key("retry-local"));
 
-    fs::remove_dir(&state_path).unwrap();
     let retried = relay.handle(relay_request(
         "retry-local-attempt",
         RelayRequest::Submit {
@@ -1476,114 +877,24 @@ fn retry_resumes_a_relay_local_command_after_snapshot_persistence_failure() {
 }
 
 #[test]
-fn duplicate_acknowledgement_retries_incomplete_journal_gc() {
+fn failed_ack_persistence_does_not_advance_durable_cursor() {
     let temp = tempfile::tempdir().unwrap();
     let mut relay = DurableRelay::open(temp.path(), SESSION, "1.0.0").unwrap();
     relay
         .record_observation(RelayObservation::Warning {
-            message: "collect after retry".into(),
+            message: "retain until durable".into(),
         })
         .unwrap();
     let through = relay.latest_ordinal();
-    let digest = relay.latest_digest().to_owned();
-    relay.snapshot.acknowledged_through = through;
-    relay.snapshot.acknowledged_digest.clone_from(&digest);
-    relay.snapshot.recovery_floor_ordinal = through;
-    relay.snapshot.recovery_floor_digest.clone_from(&digest);
-    // The snapshot stays unpersisted, so the collection below has to make
-    // the retained frontier durable before it drops history under it.
-
-    let state_path = temp.path().join(RELAY_STATE_FILE);
-    fs::remove_file(&state_path).unwrap();
-    fs::create_dir(&state_path).unwrap();
-    let failed = relay.handle(relay_request(
-        "gc-fails-after-ack",
-        RelayRequest::Acknowledge {
-            through_ordinal: through,
-            through_digest: digest.clone(),
-        },
-    ));
-    assert!(matches!(
-        failed.body,
-        RelayResponseBody::Error {
-            error: RelayProtocolError {
-                code: RelayErrorCode::Internal,
-                ..
-            }
-        }
-    ));
-
-    fs::remove_dir(&state_path).unwrap();
-    let retried = relay.handle(relay_request(
-        "gc-retry-after-ack",
-        RelayRequest::Acknowledge {
-            through_ordinal: through,
-            through_digest: digest.clone(),
-        },
-    ));
-    assert!(matches!(
-        retried.body,
-        RelayResponseBody::Ok {
-            payload: RelayResponsePayload::Acknowledged {
-                through_ordinal,
-                ..
-            }
-        } if through_ordinal == through
-    ));
+    acknowledge_relay(&mut relay, "deferred-ack", through);
+    relay.inject_commit_write_fault();
+    assert!(relay.flush_for_clean_shutdown().is_err());
+    assert_eq!(relay.durable_acknowledged_through, 0);
+    assert_eq!(relay.hot_events.len(), 1);
+    acknowledge_relay(&mut relay, "retry-ack", through);
+    relay.flush_for_clean_shutdown().unwrap();
+    assert_eq!(relay.durable_acknowledged_through, through);
     assert_eq!(relay.retained_event_body_count(), 0);
-    assert!(relay.events_after(through, &digest).unwrap().is_empty());
-}
-
-#[test]
-fn failed_ack_persistence_does_not_advance_the_live_cursor() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut relay = DurableRelay::open(temp.path(), SESSION, "1.0.0").unwrap();
-    relay
-        .record_observation(RelayObservation::Warning {
-            message: "retain until ACK is durable".into(),
-        })
-        .unwrap();
-    let digest = relay.latest_digest().to_owned();
-    let state_path = temp.path().join(RELAY_STATE_FILE);
-    fs::remove_file(&state_path).unwrap();
-    fs::create_dir(&state_path).unwrap();
-
-    let failed = relay.handle(relay_request(
-        "ack-persistence-fails",
-        RelayRequest::Acknowledge {
-            through_ordinal: 1,
-            through_digest: digest.clone(),
-        },
-    ));
-    assert!(matches!(
-        failed.body,
-        RelayResponseBody::Error {
-            error: RelayProtocolError {
-                code: RelayErrorCode::Internal,
-                ..
-            }
-        }
-    ));
-    assert_eq!(relay.acknowledged_through(), 0);
-    assert_eq!(retained_events(&relay).len(), 1);
-
-    fs::remove_dir(&state_path).unwrap();
-    let retry = relay.handle(relay_request(
-        "ack-persistence-retry",
-        RelayRequest::Acknowledge {
-            through_ordinal: 1,
-            through_digest: digest,
-        },
-    ));
-    assert!(matches!(
-        retry.body,
-        RelayResponseBody::Ok {
-            payload: RelayResponsePayload::Acknowledged {
-                through_ordinal: 1,
-                ..
-            }
-        }
-    ));
 }
 
 #[test]
@@ -1595,9 +906,7 @@ fn failed_claim_persistence_leaves_the_command_claimable() {
         relay.snapshot.dispatches["claim-retry"].state,
         RelayDispatchState::Pending
     );
-    let state_path = temp.path().join(RELAY_STATE_FILE);
-    fs::remove_file(&state_path).unwrap();
-    fs::create_dir(&state_path).unwrap();
+    relay.inject_commit_write_fault();
 
     assert!(relay.claim_pending_commands(true).is_err());
     assert_eq!(
@@ -1605,7 +914,6 @@ fn failed_claim_persistence_leaves_the_command_claimable() {
         RelayDispatchState::Pending
     );
 
-    fs::remove_dir(&state_path).unwrap();
     let claimed = relay.claim_pending_commands(true).unwrap();
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].command_id, "claim-retry");
@@ -1641,158 +949,26 @@ fn relay_journal_files_and_directories_are_owner_only() {
     use std::os::unix::fs::PermissionsExt;
 
     let temp = tempfile::tempdir().unwrap();
-    let mut relay = DurableRelay::open(temp.path(), SESSION, "1.0.0").unwrap();
+    let root = temp.path().join("worker");
+    let mut relay = DurableRelay::open(&root, SESSION, "1.0.0").unwrap();
     relay
         .record_observation(RelayObservation::Warning {
             message: "transcript content".into(),
         })
         .unwrap();
 
-    let journal = temp.path().join(RELAY_JOURNAL_DIR);
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode(&journal), 0o700);
-    assert_eq!(mode(&journal.join(RELAY_ACTIVE_SEGMENT)), 0o600);
-    assert_eq!(mode(&temp.path().join(RELAY_STATE_FILE)), 0o600);
-
-    let mut metadata = relay
-        .journal_spans
-        .iter()
-        .find(|span| span.path.ends_with(RELAY_ACTIVE_SEGMENT))
-        .unwrap()
-        .clone();
-    seal_active_relay_segment(&journal, &mut metadata).unwrap();
-    assert_eq!(mode(&metadata.path), 0o600);
-    assert_eq!(mode(&journal.join(RELAY_ACTIVE_SEGMENT)), 0o600);
-}
-
-#[test]
-fn sealed_relay_segments_replay_and_are_removed_after_acknowledgement() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut relay = DurableRelay::open(temp.path(), SESSION, "1.0.0").unwrap();
-    relay
-        .record_observation(RelayObservation::Warning {
-            message: "sealed".into(),
-        })
-        .unwrap();
-    let mut metadata = relay
-        .journal_spans
-        .iter()
-        .find(|span| span.path.ends_with(RELAY_ACTIVE_SEGMENT))
-        .unwrap()
-        .clone();
-    seal_active_relay_segment(&temp.path().join(RELAY_JOURNAL_DIR), &mut metadata).unwrap();
-    assert!(
-        fs::read_dir(temp.path().join(RELAY_JOURNAL_DIR))
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .any(|entry| entry
-                .path()
-                .extension()
-                .is_some_and(|extension| extension == "gz"))
-    );
-    drop(relay);
-
-    let mut relay = DurableRelay::open(temp.path(), SESSION, "1.0.0").unwrap();
-    assert_eq!(
-        relay
-            .events_after(0, RELAY_EVENT_GENESIS_DIGEST)
-            .unwrap()
-            .len(),
-        1
-    );
-    let _ = attach_relay(&mut relay, "attach-sealed", 0);
-    let _ = acknowledge_relay(&mut relay, "ack-sealed", 1);
-    assert!(
-        !fs::read_dir(temp.path().join(RELAY_JOURNAL_DIR))
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .any(|entry| entry
-                .path()
-                .extension()
-                .is_some_and(|extension| extension == "gz"))
-    );
-}
-
-#[test]
-fn reopening_preserves_a_stale_active_copy_before_appending() {
-    let temp = tempfile::tempdir().unwrap();
-    let journal = temp.path().join(RELAY_JOURNAL_DIR);
-    let active = journal.join(RELAY_ACTIVE_SEGMENT);
-    let mut relay = DurableRelay::open(temp.path(), SESSION, "1.0.0").unwrap();
-    for message in ["first", "second"] {
-        relay
-            .record_observation(RelayObservation::Warning {
-                message: message.into(),
-            })
-            .unwrap();
-    }
-    relay.persist_snapshot().unwrap();
-    drop(relay);
-
-    let active_bytes = fs::read(&active).unwrap();
-    let first_line_end = active_bytes.iter().position(|byte| *byte == b'\n').unwrap() + 1;
-    let stale_bytes = active_bytes[..first_line_end].to_vec();
-    let mut metadata = inspect_relay_journal_file(&active, false).unwrap().unwrap();
-    seal_active_relay_segment(&journal, &mut metadata).unwrap();
-    fs::write(&active, &stale_bytes).unwrap();
-
-    let mut relay = DurableRelay::open(temp.path(), SESSION, "1.0.0").unwrap();
-    assert_eq!(relay.latest_ordinal(), 2);
-    assert!(fs::read(&active).unwrap().is_empty());
-    let archived = fs::read_dir(&journal)
-        .unwrap()
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .find(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("stale-active-"))
-        })
-        .expect("stale active journal was not preserved");
-    assert_eq!(fs::read(archived).unwrap(), stale_bytes);
-
-    relay
-        .record_observation(RelayObservation::Warning {
-            message: "third".into(),
-        })
-        .unwrap();
-    assert_eq!(relay.latest_ordinal(), 3);
-}
-
-#[test]
-fn replay_lazily_resolves_an_old_sealed_segment_boundary() {
-    let temp = tempfile::tempdir().unwrap();
-    let journal = temp.path().join(RELAY_JOURNAL_DIR);
-    let active = journal.join(RELAY_ACTIVE_SEGMENT);
-    let mut relay = DurableRelay::open(temp.path(), SESSION, "1.0.0").unwrap();
-    let mut first_digest = None;
-    for index in 0..=RELAY_HOT_EVENT_CAPACITY {
-        relay
-            .record_observation(RelayObservation::Warning {
-                message: format!("event {index}"),
-            })
-            .unwrap();
-        if index == 0 {
-            first_digest = Some(relay.latest_digest().to_owned());
+    assert_eq!(mode(&root), 0o700);
+    for name in ["relay.db", "relay.db-wal", RELAY_STATE_FILE] {
+        let path = root.join(name);
+        if name != "relay.db-wal" || path.exists() {
+            assert_eq!(mode(&path) & 0o077, 0, "{}", path.display());
         }
-        let span = relay
-            .journal_spans
-            .iter_mut()
-            .find(|span| span.path == active)
-            .unwrap();
-        seal_active_relay_segment(&journal, span).unwrap();
     }
-    relay.persist_snapshot().unwrap();
-    drop(relay);
-
-    let relay = DurableRelay::open(temp.path(), SESSION, "1.0.0").unwrap();
-    let events = relay
-        .events_after(1, &first_digest.unwrap())
-        .expect("old segment boundary should resolve from the next sealed segment");
-    assert_eq!(events.first().unwrap().ordinal, 2);
 }
 
 #[test]
-fn large_relay_history_stays_disk_backed_and_replays_across_segments() {
+fn large_relay_history_stays_disk_backed_and_replays_across_pages() {
     const EVENT_COUNT: usize = 80;
     const MESSAGE_BYTES: usize = 64 * 1024;
 
@@ -1806,15 +982,6 @@ fn large_relay_history_stays_disk_backed_and_replays_across_segments() {
             .unwrap();
     }
     assert_eq!(relay.retained_event_body_count(), RELAY_HOT_EVENT_CAPACITY);
-    assert!(
-        fs::read_dir(temp.path().join(RELAY_JOURNAL_DIR))
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "gz"))
-            .count()
-            >= 2,
-        "test history did not cross multiple sealed journal files"
-    );
     let expected_latest = relay.latest_ordinal();
     let expected_digest = relay.latest_digest().to_owned();
     drop(relay);
@@ -1865,70 +1032,6 @@ fn large_relay_history_stays_disk_backed_and_replays_across_segments() {
     assert_eq!(replayed, EVENT_COUNT);
     assert!(pages >= 2, "history unexpectedly fit in one replay page");
     assert_eq!(cursor.digest, expected_digest);
-}
-
-#[test]
-fn reopening_does_not_decompress_historical_sealed_segments() {
-    const EVENT_COUNT: usize = 80;
-    const MESSAGE_BYTES: usize = 64 * 1024;
-
-    let temp = tempfile::tempdir().unwrap();
-    let mut relay = DurableRelay::open(temp.path(), SESSION, "1.0.0").unwrap();
-    for index in 0..EVENT_COUNT {
-        relay
-            .record_observation(RelayObservation::Warning {
-                message: format!("{index:04}:{}", "x".repeat(MESSAGE_BYTES)),
-            })
-            .unwrap();
-    }
-    drop(relay);
-
-    let mut sealed = fs::read_dir(temp.path().join(RELAY_JOURNAL_DIR))
-        .unwrap()
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.extension().is_some_and(|extension| extension == "gz"))
-        .collect::<Vec<_>>();
-    sealed.sort();
-    assert!(
-        sealed.len() >= 3,
-        "test history did not seal enough segments"
-    );
-    fs::write(&sealed[0], b"not a gzip stream").unwrap();
-
-    let mut relay = DurableRelay::open(temp.path(), SESSION, "1.0.0")
-        .expect("current snapshot should open without reading old transcript segments");
-    let response = relay.handle(relay_request(
-        "attach-corrupt-history",
-        RelayRequest::Attach {
-            after_ordinal: 0,
-            after_digest: RELAY_EVENT_GENESIS_DIGEST.into(),
-            known_state_digest: None,
-        },
-    ));
-    let RelayResponseBody::Error { error } = response.body else {
-        panic!("corrupt history was served: {response:?}");
-    };
-    // Corrupt history is never served as valid data. Because readable
-    // history exists past the corrupt segment, the relay answers with a
-    // recovery cursor so the controller resynchronizes forward instead of
-    // retrying the unreadable bytes forever.
-    assert_eq!(error.code, RelayErrorCode::Desynchronized);
-    let Some(RelayErrorDetail::Desynchronized {
-        earliest_available,
-        latest,
-        ..
-    }) = error.detail
-    else {
-        panic!("expected a desync recovery cursor: {error:?}");
-    };
-    assert!(
-        earliest_available > 0,
-        "recovery cursor must skip the corrupt segment, got {earliest_available}"
-    );
-    assert!(
-        earliest_available < latest,
-        "newer readable history must remain available: {earliest_available} < {latest}"
-    );
 }
 
 // Hard-won: ce467bc6f: absent restored assessment history erased evidence replayed from the journal.
@@ -2028,6 +1131,7 @@ fn restored_relay_continues_after_canonical_event_frontier() {
         )))
         .unwrap();
     assert!(relay.snapshot.assessment_context.is_none());
+    relay.flush_pending_text_chunk().unwrap();
     drop(relay);
     let relay = DurableRelay::open(temp.path(), SESSION, "reopened-without-assessment").unwrap();
     let evidence = relay.turn_context().evidence(
@@ -2106,8 +1210,6 @@ fn relay_writes_fail_instead_of_recreating_a_deleted_worker_root() {
     let digest = relay.latest_digest().to_owned();
     fs::remove_dir_all(&root).unwrap();
 
-    // Acknowledging writes the snapshot and nothing else, so this is the
-    // path that used to recreate the root behind teardown's back.
     let acknowledged = relay.handle(relay_request(
         "acknowledge-after-teardown",
         RelayRequest::Acknowledge {
@@ -2115,19 +1217,8 @@ fn relay_writes_fail_instead_of_recreating_a_deleted_worker_root() {
             through_digest: digest,
         },
     ));
-    assert!(
-        matches!(
-            acknowledged.body,
-            RelayResponseBody::Error {
-                error: RelayProtocolError {
-                    code: RelayErrorCode::Internal,
-                    ..
-                }
-            }
-        ),
-        "acknowledging into a removed root must fail: {:?}",
-        acknowledged.body
-    );
+    assert!(matches!(acknowledged.body, RelayResponseBody::Ok { .. }));
+    assert!(relay.flush_for_clean_shutdown().is_err());
     assert!(!root.exists(), "the snapshot write resurrected the root");
 
     assert!(
@@ -2226,13 +1317,13 @@ fn revision_29_migrates_live_payloads_and_legacy_receipts_through_replay() {
     let path = temp.path().join(RELAY_STATE_FILE);
     let mut relay = DurableRelay::open(temp.path(), SESSION, "test").unwrap();
     // An otherwise unchanged open still commits the migration.
+    export_legacy_root(relay);
     let mut idle: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     idle["format_version"] = serde_json::json!(29);
-    drop(relay);
     fs::write(&path, serde_json::to_vec(&idle).unwrap()).unwrap();
     relay = DurableRelay::open(temp.path(), SESSION, "test").unwrap();
     assert_eq!(
-        persisted_relay_snapshot(temp.path()).format_version,
+        relay.snapshot.format_version,
         mj_core::relay::RELAY_STATE_VERSION
     );
 
@@ -2288,7 +1379,7 @@ fn revision_29_migrates_live_payloads_and_legacy_receipts_through_replay() {
             message: "journal record after the legacy snapshot".into(),
         })
         .unwrap();
-    drop(relay);
+    export_legacy_root(relay);
     fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
 
     let mut relay = DurableRelay::open(temp.path(), SESSION, "test").unwrap();
@@ -2297,8 +1388,8 @@ fn revision_29_migrates_live_payloads_and_legacy_receipts_through_replay() {
         queued_command_ids(&relay),
         ["queued-prompt", "queued-config"]
     );
-    let stored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    let snapshot = persisted_relay_snapshot(temp.path());
+    let stored: Value = serde_json::to_value(&relay.snapshot).unwrap();
+    let snapshot = relay.snapshot.clone();
     assert_eq!(snapshot.format_version, mj_core::relay::RELAY_STATE_VERSION);
     assert_eq!(snapshot.latest_ordinal, tail_ordinal);
     assert_eq!(snapshot.active_prompt.unwrap().command_id, "active-prompt");
@@ -2771,9 +1862,11 @@ fn restart_continuation_moves_a_maximum_request_with_more_than_16_mib_queued() {
         );
     }
     assert!(
-        fs::metadata(temp.path().join(RELAY_STATE_FILE))
-            .unwrap()
-            .len()
+        ["relay.db", "relay.db-wal"]
+            .iter()
+            .filter_map(|name| fs::metadata(temp.path().join(name)).ok())
+            .map(|metadata| metadata.len())
+            .sum::<u64>()
             > 16 * 1024 * 1024
     );
     // Claim is durable, but ACP never received this request.
@@ -3082,4 +2175,315 @@ fn restart_continuation_preserves_slash_command_routing() {
         );
         assert!(mj_core::acp::prompt_is_slash_command(&blocks));
     }
+}
+
+#[test]
+fn acknowledge_defers_persistence_and_coalescing_ignores_attach() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut relay = DurableRelay::open(temp.path(), SESSION, "test").unwrap();
+    relay
+        .record_observation(RelayObservation::Warning {
+            message: "first".into(),
+        })
+        .unwrap();
+    let through = relay.latest_ordinal();
+    relay.persist_snapshot().unwrap();
+    let before = relay.timing.snapshot_persists;
+    acknowledge_relay(&mut relay, "ack", through);
+    assert_eq!(relay.timing.snapshot_persists, before);
+    assert_eq!(relay.durable_acknowledged_through, 0);
+    assert_eq!(relay.retained_event_body_count(), 1);
+    for _ in 0..100 {
+        relay
+            .record_session_update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                ContentBlock::from("a"),
+            )))
+            .unwrap();
+    }
+    let before = relay.latest_ordinal();
+    assert!(relay.pending_text_chunk_deadline().is_some());
+    relay.handle(relay_request("status", RelayRequest::Status));
+    relay.handle(relay_request(
+        "attach",
+        RelayRequest::Attach {
+            after_ordinal: through,
+            after_digest: relay.latest_digest().to_owned(),
+            known_state_digest: None,
+        },
+    ));
+    assert_eq!(relay.latest_ordinal(), before);
+    assert_eq!(relay.durable_acknowledged_through, 0);
+    assert!(relay.pending_text_chunk.is_some());
+    relay.flush_for_clean_shutdown().unwrap();
+    assert_eq!(relay.durable_acknowledged_through, through);
+    assert_eq!(relay.latest_ordinal(), before + 1);
+    let last = relay.hot_events.back().unwrap();
+    let RelayObservation::SessionUpdate { update } = &last.observation else {
+        panic!("expected chunk")
+    };
+    let SessionUpdate::AgentMessageChunk(chunk) = update.as_ref() else {
+        panic!("expected message")
+    };
+    let ContentBlock::Text(text) = &chunk.content else {
+        panic!("expected text")
+    };
+    assert_eq!(text.text, "a".repeat(100));
+    drop(relay);
+    let reopened = DurableRelay::open(temp.path(), SESSION, "test").unwrap();
+    assert_eq!(reopened.snapshot.acknowledged_through, through);
+    assert_eq!(reopened.latest_ordinal(), before + 1);
+}
+
+#[test]
+fn coalescing_flushes_on_size_and_nonmergeable_boundary() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut relay = DurableRelay::open(temp.path(), SESSION, "test").unwrap();
+    relay
+        .record_session_update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+            ContentBlock::from("a".repeat(16 * 1024)),
+        )))
+        .unwrap();
+    assert!(relay.pending_text_chunk.is_none());
+    let first = relay.latest_ordinal();
+    relay
+        .record_session_update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+            ContentBlock::from("message"),
+        )))
+        .unwrap();
+    relay
+        .record_session_update(SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+            ContentBlock::from("thought"),
+        )))
+        .unwrap();
+    assert_eq!(relay.latest_ordinal(), first + 1);
+    // An expired pending chunk flushes immediately even when another mergeable
+    // chunk arrives continuously without a quiet pause.
+    relay.pending_text_chunk.as_mut().unwrap().first_buffered_at -=
+        std::time::Duration::from_millis(60);
+    relay
+        .record_session_update(SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+            ContentBlock::from(" continued"),
+        )))
+        .unwrap();
+    assert!(relay.pending_text_chunk.is_none());
+    assert_eq!(relay.latest_ordinal(), first + 2);
+}
+
+#[test]
+fn seed_assessment_context_flushes_buffered_text_before_cursor_check() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut relay = DurableRelay::open(temp.path(), SESSION, "test").unwrap();
+    submit_relay(&mut relay, "seed-prompt-1", prompt("hello"));
+    relay.claim_pending_commands(true).unwrap();
+    let stale_cursor = RelayCursor {
+        ordinal: relay.latest_ordinal(),
+        digest: relay.latest_digest().to_owned(),
+    };
+    relay
+        .record_session_update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+            ContentBlock::from("buffered reply"),
+        )))
+        .unwrap();
+    assert!(relay.pending_text_chunk.is_some());
+    let mut seed_context = mj_core::assessment::ContextHistory::default();
+    seed_context.user("seed-prompt-1", &[ContentBlock::from("hello")]);
+    seed_context.assistant(None, stale_cursor.ordinal, "older reply");
+    let rejected = relay.handle(relay_request(
+        "seed-stale-cursor",
+        RelayRequest::Submit {
+            command_id: "seed-assessment-stale".into(),
+            command: RelayCommand::SeedAssessmentContext {
+                expected: stale_cursor,
+                context: Box::new(seed_context),
+            },
+        },
+    ));
+    assert!(matches!(
+        rejected.body,
+        RelayResponseBody::Error {
+            error: RelayProtocolError {
+                code: RelayErrorCode::InvalidState,
+                ..
+            }
+        }
+    ));
+    assert!(relay.pending_text_chunk.is_none());
+    assert!(
+        relay
+            .snapshot
+            .authorization_context()
+            .unwrap()
+            .messages
+            .iter()
+            .any(|m| m.role == "assistant" && m.text.contains("buffered reply"))
+    );
+}
+
+#[test]
+fn routine_prepare_pending_assessment_does_not_flush_buffered_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut relay = DurableRelay::open(temp.path(), SESSION, "test").unwrap();
+    relay.set_turn_verdict_harness(mj_core::config::HarnessKind::Claude);
+    let before = relay.latest_ordinal();
+    relay
+        .record_observation(RelayObservation::SessionUpdate {
+            update: Box::new(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                ContentBlock::from("hello"),
+            ))),
+        })
+        .unwrap();
+    assert_eq!(relay.latest_ordinal(), before);
+    assert_eq!(relay.durable_acknowledged_through, 0);
+    assert!(relay.pending_text_chunk.is_some());
+    relay.prepare_pending_assessment().unwrap();
+    assert_eq!(
+        relay.latest_ordinal(),
+        before,
+        "routine assessment polling during streaming must not flush buffered chunks"
+    );
+    assert!(relay.pending_text_chunk.is_some());
+}
+
+#[test]
+fn frontier_only_events_commit_without_staging_and_restore_ack_on_write_failure() {
+    use agent_client_protocol::v1::schema::ToolCall;
+    use mj_core::native_agent::NativeAgentEvent;
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut relay = DurableRelay::open(temp.path(), SESSION, "test").unwrap();
+    let updates = [
+        RelayObservation::SessionUpdate {
+            update: Box::new(SessionUpdate::ToolCall(ToolCall::new(
+                "frontier-tool",
+                "build",
+            ))),
+        },
+        RelayObservation::Notice {
+            message: "notice".into(),
+        },
+        RelayObservation::NativeAgent {
+            event: NativeAgentEvent::Update {
+                session_id: "child".into(),
+                update: Box::new(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                    ContentBlock::from("child output"),
+                ))),
+            },
+        },
+    ];
+    for (index, observation) in updates.into_iter().enumerate() {
+        let previous_digest = relay.snapshot.latest_digest.clone();
+        relay.record_observation(observation).unwrap();
+        assert_eq!(relay.snapshot.latest_ordinal, index as u64 + 1);
+        assert_ne!(relay.snapshot.latest_digest, previous_digest);
+        assert_eq!(*relay.db.committed_snapshot(), relay.snapshot);
+    }
+    assert!(!relay.foreground_tools.snapshot().is_empty());
+    assert_eq!(relay.timing.stage_clone_us, 0);
+    assert_eq!(relay.timing.budget_serialize_us, 0);
+    let expected_ordinal = relay.snapshot.latest_ordinal;
+    let expected_digest = relay.snapshot.latest_digest.clone();
+    drop(relay);
+    let mut relay = DurableRelay::open(temp.path(), SESSION, "test").unwrap();
+    assert_eq!(relay.snapshot.latest_ordinal, expected_ordinal);
+    assert_eq!(relay.snapshot.latest_digest, expected_digest);
+    let through = relay.latest_ordinal();
+    let digest = relay.latest_digest().to_owned();
+    acknowledge_relay(&mut relay, "frontier-ack", through);
+    assert_eq!(relay.snapshot.acknowledged_through, through);
+    assert_eq!(relay.snapshot.acknowledged_digest, digest);
+    relay.inject_commit_write_fault();
+    assert!(
+        relay
+            .record_observation(RelayObservation::Notice {
+                message: "must roll back".into()
+            })
+            .is_err()
+    );
+    assert_eq!(relay.snapshot.latest_ordinal, through);
+    assert_eq!(relay.snapshot.latest_digest, digest);
+    assert_eq!(relay.snapshot.acknowledged_through, through);
+    assert_eq!(relay.snapshot.acknowledged_digest, digest);
+}
+
+#[test]
+fn frontier_commit_syncs_committed_cache_when_checkpoint_hold_flushes_dirty_native_use() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut relay = DurableRelay::open(temp.path(), SESSION, "test").unwrap();
+    relay
+        .record_observation(RelayObservation::SessionOpened {
+            native_session_id: "native-1".into(),
+            resumed: false,
+            native_continuity_lost: false,
+            replaced_unused_native_session_id: None,
+        })
+        .unwrap();
+    submit_relay(
+        &mut relay,
+        "checkpoint-1",
+        RelayCommand::BeginCheckpoint {
+            reason: Some("checkpoint".into()),
+            preserves_uncertain_steering: false,
+        },
+    );
+    let claimed = relay.claim_pending_commands(true).unwrap();
+    assert_eq!(claimed.len(), 1);
+    relay.record_checkpoint_ready("checkpoint-1").unwrap();
+    assert!(relay.snapshot.checkpoint_ready_through.is_some());
+
+    // Queue a frontier-only notice behind the ready checkpoint hold.
+    relay
+        .record_observation(RelayObservation::Notice {
+            message: "buffered during checkpoint hold".into(),
+        })
+        .unwrap();
+    // Mutating native-use evidence spoils the cut and replays the buffered notice
+    // before the explicit snapshot save; the committed cache must capture both.
+    relay.mark_native_session_used().unwrap();
+    assert!(relay.snapshot.native_session_used);
+    assert_eq!(
+        relay
+            .snapshot
+            .native_use_evidence
+            .as_ref()
+            .map(|evidence| evidence.usage),
+        Some(mj_core::relay::NativeSessionUse::Used)
+    );
+    assert_eq!(*relay.db.committed_snapshot(), relay.snapshot);
+
+    // Both a rolled-back write and a fatal sync failure afterward must preserve
+    // the committed native-use evidence.
+    relay.inject_commit_write_fault();
+    assert!(
+        relay
+            .record_observation(RelayObservation::Notice {
+                message: "rolled back after native use".into(),
+            })
+            .is_err()
+    );
+    assert!(relay.snapshot.native_session_used);
+    assert_eq!(
+        relay
+            .snapshot
+            .native_use_evidence
+            .as_ref()
+            .map(|evidence| evidence.usage),
+        Some(mj_core::relay::NativeSessionUse::Used)
+    );
+    relay.inject_commit_sync_fault();
+    assert!(
+        relay
+            .record_observation(RelayObservation::Notice {
+                message: "sync failure after native use".into(),
+            })
+            .is_err()
+    );
+    assert!(relay.snapshot.native_session_used);
+    assert_eq!(
+        relay
+            .snapshot
+            .native_use_evidence
+            .as_ref()
+            .map(|evidence| evidence.usage),
+        Some(mj_core::relay::NativeSessionUse::Used)
+    );
 }

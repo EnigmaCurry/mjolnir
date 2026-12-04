@@ -80,6 +80,7 @@ func (v *AbandonedPromptRequest) UnmarshalJSON(data []byte) error {
 type SuspendPreflightRequest struct {
 	DryRun            bool `json:"dry_run"`
 	WithoutCheckpoint bool `json:"without_checkpoint"`
+	HistoryOnly       bool `json:"history_only" serde:"default"`
 }
 
 func (v *SuspendPreflightRequest) UnmarshalJSON(data []byte) error {
@@ -94,6 +95,18 @@ type RestartSessionRequest struct {
 func (v *RestartSessionRequest) UnmarshalJSON(data []byte) error {
 	type plain RestartSessionRequest
 	return daemonDecodeStruct(data, (*plain)(v), false)
+}
+
+// CancelMoveRequest names the exact Move a move-scoped cancel may stop. The
+// daemon refuses a stale operation id instead of cancelling whatever owns
+// the session now. Unknown fields are refused.
+type CancelMoveRequest struct {
+	OperationID *string `json:"operation_id,omitempty"`
+}
+
+func (v *CancelMoveRequest) UnmarshalJSON(data []byte) error {
+	type plain CancelMoveRequest
+	return daemonDecodeStruct(data, (*plain)(v), true)
 }
 
 type MoveSourcesRequest struct {
@@ -344,6 +357,14 @@ func (c *HttpDaemonClient) SuspendPreflight(ctx context.Context, sessionID strin
 	return HttpPostJSON[core.SuspendPreflight](ctx, c, path, request)
 }
 
+func (c *HttpDaemonClient) ResolveSuspendBlockers(ctx context.Context, sessionID string) (core.ResolveSuspendBlockersResponse, error) {
+	path, err := sessionPath(sessionID, "/suspend-resolve-blockers")
+	if err != nil {
+		return core.ResolveSuspendBlockersResponse{}, err
+	}
+	return HttpPostJSON[core.ResolveSuspendBlockersResponse](ctx, c, path, map[string]any{})
+}
+
 func (c *HttpDaemonClient) SuspendSessionWithConsent(ctx context.Context, sessionID string, request core.SuspendConsent) error {
 	path, err := sessionPath(sessionID, "/lifecycle/suspend")
 	if err != nil {
@@ -420,6 +441,20 @@ func (c *HttpDaemonClient) CancelLifecycle(ctx context.Context, sessionID string
 	path, err := sessionPath(sessionID, "/lifecycle/cancel")
 	if err != nil {
 		return err
+	}
+	return c.PostEmptyNoContent(ctx, path)
+}
+
+// CancelMove cancels only a Move. A dedicated endpoint makes an older
+// daemon fail visibly with 404 instead of ignoring the scope and cancelling
+// whatever unrelated lifecycle happens to be running.
+func (c *HttpDaemonClient) CancelMove(ctx context.Context, sessionID string, operationID *string) error {
+	path, err := sessionPath(sessionID, "/move/cancel")
+	if err != nil {
+		return err
+	}
+	if operationID != nil {
+		return c.PostJSONNoContent(ctx, path, &CancelMoveRequest{OperationID: operationID})
 	}
 	return c.PostEmptyNoContent(ctx, path)
 }

@@ -262,8 +262,13 @@ async fn a_relay_proxy_dropped_before_authentication_still_warns() {
 /// A proxy that fails for its own reasons is reported on the first
 /// attempt, keeping the existing hello error and its stderr tail.
 #[cfg(unix)]
-#[tokio::test]
-async fn a_relay_proxy_that_fails_for_another_reason_is_not_retried() {
+#[test]
+fn a_relay_proxy_that_fails_for_another_reason_is_not_retried() {
+    let Some(log) =
+        global_log_in_isolated_child("a_relay_proxy_that_fails_for_another_reason_is_not_retried")
+    else {
+        return;
+    };
     mj_core::targets::set_ssh_retry_backoff_for_test(Some(Duration::from_millis(5)));
     let directory = tempfile::tempdir().expect("temp dir");
     let counter = directory.path().join("attempts");
@@ -283,11 +288,7 @@ exit 1
         .ssh_destination("build@10.0.0.1")
         .purpose("broken relay fixture");
 
-    let log = CapturedLog::default();
-    let connected = {
-        let _default = tracing::subscriber::set_default(log.clone());
-        RelayClient::connect_with_timeout(&spec, SESSION_ID, Duration::from_secs(10)).await
-    };
+    let connected = connect_and_let_reapers_report(&spec);
     let Err(error) = connected else {
         panic!("a proxy that exits 1 is a real failure");
     };
@@ -7014,6 +7015,7 @@ async fn readiness_long_poll_keeps_the_worker_hold_in_its_deadline() {
                     state_digest: "same".into(),
                     subagent_queue_changed: false,
                     guardian_queue_changed: false,
+                    git_refs_changed: false,
                 },
             },
         })
@@ -7055,4 +7057,1091 @@ fn canonical_skills_for_secondary_profile_uses_layered_sources() {
         .unwrap();
     let paths: Vec<_> = archive.entries().iter().map(|e| e.path.as_str()).collect();
     assert_eq!(paths, ["skills/one/file", "skills/two/file"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn final_live_sync_real_worker_bulk_publishes_and_disconnect_releases_staging() {
+    const CHILD: &str = "MJ_TEST_LIVE_SYNC_REAL_WORKER";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        crate::test_isolation::IsolatedTest::new(crate::test_isolation::test_name(
+            module_path!(),
+            "final_live_sync_real_worker_bulk_publishes_and_disconnect_releases_staging",
+        ))
+        .env(CHILD, "1")
+        .env("MJ_INSTANCE", "live-sync-real-worker")
+        .isolated_store(root.path())
+        .run();
+        return;
+    }
+    let _writer = crate::database::install_isolated_test_writer();
+    crate::database::save_session(&crate::database::test_fixtures::checkpoint_test_session(
+        SESSION_ID,
+    ))
+    .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("worker");
+    let repo = temp.path().join("repo");
+    let origin = temp.path().join("origin.git");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |cwd: &std::path::Path, args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    git(temp.path(), &["init", "--bare", origin.to_str().unwrap()]);
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.org"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(
+        &repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    std::fs::write(repo.join("file"), vec![b'x'; 128 * 1024]).unwrap();
+    git(&repo, &["add", "file"]);
+    git(&repo, &["commit", "-m", "initial"]);
+    git(&repo, &["push", "origin", "main"]);
+    let second_repo = temp.path().join("second-repo");
+    git(
+        temp.path(),
+        &[
+            "clone",
+            "--branch",
+            "main",
+            origin.to_str().unwrap(),
+            second_repo.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(second_repo.join("file"), b"second tracked edit").unwrap();
+    // Keep the delta incompressible so this exercises more than one pipe buffer.
+    let mut random = 0x1234_5678_u32;
+    let bytes: Vec<u8> = (0..128 * 1024)
+        .map(|_| {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            random as u8
+        })
+        .collect();
+    std::fs::write(repo.join("file"), bytes).unwrap();
+    let native_dir = temp.path().join("sessions/2026/08/10");
+    std::fs::create_dir_all(&native_dir).unwrap();
+    std::fs::write(
+        native_dir.join("rollout-native.jsonl"),
+        b"{\"type\":\"session_meta\",\"payload\":{\"session_id\":\"native-session\"}}\n",
+    )
+    .unwrap();
+    let mut durable = DurableRelay::open(&root, SESSION_ID, "test").unwrap();
+    durable
+        .record_observation(RelayObservation::SessionOpened {
+            native_session_id: "native-session".into(),
+            resumed: false,
+            native_continuity_lost: false,
+            replaced_unused_native_session_id: None,
+        })
+        .unwrap();
+    durable
+        .record_observation(RelayObservation::Closed)
+        .unwrap();
+    drop(durable);
+    let launch = serde_json::json!({
+        "session_id": SESSION_ID, "harness": "codex", "harness_home": temp.path(),
+        "bridge_command": "/usr/bin/false", "bridge_args": [], "environment": {},
+        "cwd": repo, "execution_policy": true
+    });
+    std::fs::write(
+        root.join("launch.json"),
+        serde_json::to_vec(&launch).unwrap(),
+    )
+    .unwrap();
+    let config: mj_core::worker_launch::WorkerLaunchConfig =
+        serde_json::from_value(launch).unwrap();
+    let daemon =
+        mj_core::runtime::spawn(mj_worker::worker_runtime::run_daemon(root.clone(), config));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !root.join("control.sock").exists() {
+            assert!(!daemon.is_finished(), "real worker exited before accepting");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let proxy = r#"import os,select,socket,sys
+s=socket.socket(socket.AF_UNIX);s.connect(sys.argv[1])
+while True:
+    ready,_,_=select.select([0,s],[],[])
+    for source in ready:
+        data=os.read(0,65536) if source==0 else s.recv(65536)
+        if not data: sys.exit(0)
+        if source==0: s.sendall(data)
+        else:
+            while data:
+                n=os.write(1,data);data=data[n:]
+"#;
+    let spec = CommandSpec::new(
+        "python3",
+        [
+            "-u".to_owned(),
+            "-c".to_owned(),
+            proxy.to_owned(),
+            root.join("control.sock").to_string_lossy().into_owned(),
+        ],
+    );
+    let target = crate::session_manager::RelaySessionTarget {
+        session_id: SESSION_ID.into(),
+        spec: spec.clone(),
+        worker_recovery: None,
+        project_memory: None,
+    };
+    let slot = std::sync::Arc::new(mj_core::recovery_gate::ProjectMemorySyncSlot::default());
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *crate::session_manager::live_sync_run::PUBLISH_HOOK
+        .lock()
+        .unwrap() = Some((started_tx, release_rx));
+    let repositories = vec![
+        mj_core::relay::SyncRepository {
+            id: "primary".into(),
+            checkout: repo.clone(),
+            primary: true,
+            origin_override: None,
+            cutoff: None,
+        },
+        mj_core::relay::SyncRepository {
+            id: "second".into(),
+            checkout: second_repo,
+            primary: false,
+            origin_override: None,
+            cutoff: None,
+        },
+    ];
+    let (task_tx, task_rx) = tokio::sync::oneshot::channel();
+    let actor = mj_core::runtime::spawn({
+        let slot = slot.clone();
+        let target = target.clone();
+        async move {
+            let mut task = None;
+            let mut cancel = None;
+            let mut pending = Some("test");
+            crate::session_manager::actor::schedule_live_sync(
+                (&target, Some(mj_core::relay::RELAY_LIVE_SYNC_PROTOCOL)),
+                &slot,
+                &mut task,
+                &mut cancel,
+                &mut pending,
+                &std::sync::Arc::new(std::sync::Mutex::new(None)),
+                move |target, guard, trigger, cancel| async move {
+                    crate::session_manager::run_live_sync(
+                        &target,
+                        &guard,
+                        trigger.into(),
+                        cancel,
+                        repositories,
+                    )
+                    .await
+                    .map(|_| ())
+                },
+            );
+            let _cancel_on_drop = cancel.unwrap().drop_guard();
+            task_tx.send(task.unwrap()).unwrap();
+            std::future::pending::<()>().await;
+        }
+    });
+    let mut task = task_rx.await.unwrap();
+    let mut started = mj_core::runtime::spawn_blocking(move || started_rx.recv());
+    tokio::select! {
+        result = &mut task => {
+            // If sync fails before reaching the hook, drop its sender so the
+            // blocking receiver can exit instead of hanging the test process.
+            crate::session_manager::live_sync_run::PUBLISH_HOOK.lock().unwrap().take();
+            started.await.unwrap().unwrap_err();
+            panic!("live sync ended before publication: {result:?}");
+        }
+        result = &mut started => result.unwrap().unwrap(),
+    }
+    actor.abort();
+    assert!(actor.await.unwrap_err().is_cancelled());
+    assert!(slot.start_turn().is_none());
+    let waiter = mj_core::runtime::spawn({
+        let slot = slot.clone();
+        async move { slot.checkpoint().await }
+    });
+    tokio::task::yield_now().await;
+    assert!(!waiter.is_finished());
+    release_tx.send(()).unwrap();
+    task.await.unwrap();
+    let guard = waiter.await.unwrap();
+    let record = crate::database::load_published_generation(SESSION_ID)
+        .unwrap()
+        .unwrap();
+    let manifest: mj_checkpoint::mirror::Manifest =
+        serde_json::from_str(&record.manifest_json).unwrap();
+    let mirror = mj_core::config::DataLayout::current().session_mirror_build_dir(SESSION_ID, "");
+    assert!(
+        manifest
+            .files
+            .iter()
+            .any(|file| file.storage.starts_with("live"))
+    );
+    for file in &manifest.files {
+        if file.storage.starts_with("live") {
+            assert_eq!(
+                std::fs::metadata(mirror.join(&file.storage)).unwrap().len(),
+                file.len,
+                "{}",
+                file.path
+            );
+        }
+    }
+    assert!(manifest.files.iter().any(|file| file.path == "fields.json"));
+    assert_eq!(manifest.repositories_covered, vec!["primary", "second"]);
+    for id in ["primary", "second"] {
+        for name in ["metadata.json", "checkout.json", "pack"] {
+            assert!(
+                manifest
+                    .files
+                    .iter()
+                    .any(|file| file.path == format!("git/{id}/{name}"))
+            );
+        }
+    }
+    assert!(
+        manifest
+            .files
+            .iter()
+            .any(|file| file.path == "git/primary/metadata.json")
+    );
+    assert!(
+        manifest
+            .files
+            .iter()
+            .any(|file| file.path == "git/primary/pack" && file.len > 64 * 1024)
+    );
+    // An empty repository list publishes only native state.
+    crate::session_manager::run_live_sync(
+        &target,
+        &guard,
+        "unresolved".into(),
+        tokio_util::sync::CancellationToken::new(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let next = crate::database::load_published_generation(SESSION_ID)
+        .unwrap()
+        .unwrap();
+    let next: mj_checkpoint::mirror::Manifest = serde_json::from_str(&next.manifest_json).unwrap();
+    assert!(next.repositories_covered.is_empty());
+    assert!(next.git_ordinals.is_empty());
+    assert!(next.files.iter().all(|file| !file.path.starts_with("git/")));
+    let mut client = RelayClient::connect(&spec, SESSION_ID).await.unwrap();
+    let RelayResponsePayload::SyncPrepared { prepare_id, .. } = client
+        .call(RelayRequest::PrepareSync {
+            known: vec![],
+            repositories: vec![],
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("prepare response")
+    };
+    let envelope = RelayRequestEnvelope {
+        request_id: "disconnecting-read".into(),
+        protocol_version: mj_core::relay::RELAY_PROTOCOL_VERSION,
+        request: RelayRequest::ReadSyncRange {
+            prepare_id,
+            file: "fields.json".into(),
+            offset: 0,
+            len: 1,
+        },
+    };
+    let mut request = serde_json::to_vec(&envelope).unwrap();
+    request.push(b'\n');
+    client
+        .input
+        .as_mut()
+        .unwrap()
+        .write_all(&request)
+        .await
+        .unwrap();
+    client.input.as_mut().unwrap().flush().await.unwrap();
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut next = RelayClient::connect(&spec, SESSION_ID).await.unwrap();
+            match next
+                .call(RelayRequest::PrepareSync {
+                    known: vec![],
+                    repositories: vec![],
+                })
+                .await
+            {
+                Ok(RelayResponsePayload::SyncPrepared { prepare_id, .. }) => {
+                    assert!(matches!(
+                        next.call(RelayRequest::ReleaseSync { prepare_id })
+                            .await
+                            .unwrap(),
+                        RelayResponsePayload::SyncReleased
+                    ));
+                    break;
+                }
+                _ => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    {
+        // A failed projection rendezvous must leave the published generation alone.
+        let before = crate::database::load_published_generation(SESSION_ID)
+            .unwrap()
+            .unwrap()
+            .generation;
+        let (projection, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let final_run = crate::session_manager::live_sync_run::run_final_live_sync(
+            &target,
+            &guard,
+            "projection-test".into(),
+            tokio_util::sync::CancellationToken::new(),
+            vec![],
+            projection,
+        );
+        tokio::pin!(final_run);
+        let (ordinal, reply) = tokio::select! {
+            request = requests.recv() => request.unwrap(),
+            result = &mut final_run => panic!("published before projection rendezvous: {result:?}"),
+        };
+        assert!(ordinal > 0);
+        assert_eq!(
+            crate::database::load_published_generation(SESSION_ID)
+                .unwrap()
+                .unwrap()
+                .generation,
+            before
+        );
+        reply
+            .send(Err(anyhow::anyhow!(
+                "projection cannot reach required ordinal"
+            )))
+            .unwrap();
+        let error = final_run.await.unwrap_err();
+        assert!(format!("{error:#}").contains("projection cannot reach required ordinal"));
+        assert_eq!(
+            crate::database::load_published_generation(SESSION_ID)
+                .unwrap()
+                .unwrap()
+                .generation,
+            before
+        );
+    }
+    drop(guard);
+    // Hold the actor's sync slot until its final request has been processed.
+    use crate::session_manager::test_internals::ActorCommand;
+    use crate::session_manager::{ManagedSessionView, coalesced_update_channel};
+    let (updates, _updates_rx) = coalesced_update_channel();
+    updates
+        .sync_repositories
+        .set(std::sync::Arc::new(|_| Ok(Vec::new())))
+        .ok()
+        .unwrap();
+    let actor_slot = updates.session_gate.project_memory_sync_slot(SESSION_ID);
+    let hold = actor_slot.checkpoint().await;
+    let (commands, command_rx) = tokio::sync::mpsc::channel(4);
+    let (_returns, return_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (retirement, retired) = tokio::sync::watch::channel(false);
+    let (view, mut views) = tokio::sync::watch::channel(ManagedSessionView::default());
+    let recovery = tokio::sync::watch::channel(None).1;
+    let actor = mj_core::runtime::spawn(crate::session_manager::actor::run_session_actor(
+        target.clone(),
+        command_rx,
+        return_rx,
+        retired,
+        view,
+        updates,
+        recovery,
+    ));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !views.borrow().connected {
+            views.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *crate::session_manager::live_sync_run::PUBLISH_HOOK
+        .lock()
+        .unwrap() = Some((started_tx, release_rx));
+    let (reply, response) = tokio::sync::oneshot::channel();
+    commands
+        .send(ActorCommand::FinalLiveSync {
+            trigger: "final-test",
+            reply,
+        })
+        .await
+        .unwrap();
+    let (sync_reply, sync_response) = tokio::sync::oneshot::channel();
+    commands
+        .send(ActorCommand::Sync { reply: sync_reply })
+        .await
+        .unwrap();
+    sync_response.await.unwrap().unwrap();
+    drop(hold);
+    mj_core::runtime::spawn_blocking(move || started_rx.recv().unwrap())
+        .await
+        .unwrap();
+    let current = crate::database::load_published_generation(SESSION_ID)
+        .unwrap()
+        .unwrap();
+    let outcome = crate::database::publish_generation(
+        SESSION_ID,
+        current.generation + 1,
+        current.capture_ordinal,
+        &current.build_dir,
+        &current.manifest_json,
+    )
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        crate::database::PublishOutcome::Published { .. }
+    ));
+    release_tx.send(()).unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(10), response)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("publication was stale"),
+        "{error:#}"
+    );
+    retirement.send(true).unwrap();
+    actor.await.unwrap();
+
+    // A request arriving during the initial periodic sync needs a later run.
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *crate::session_manager::live_sync_run::PUBLISH_HOOK
+        .lock()
+        .unwrap() = Some((started_tx, release_rx));
+    let before = crate::database::load_published_generation(SESSION_ID)
+        .unwrap()
+        .unwrap()
+        .generation;
+    let (updates, _updates_rx) = coalesced_update_channel();
+    updates
+        .sync_repositories
+        .set(std::sync::Arc::new(|_| Ok(Vec::new())))
+        .ok()
+        .unwrap();
+    let actor_slot = updates.session_gate.project_memory_sync_slot(SESSION_ID);
+    let (commands, command_rx) = tokio::sync::mpsc::channel(4);
+    let (returns, return_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (retirement, retired) = tokio::sync::watch::channel(false);
+    let (view, _views) = tokio::sync::watch::channel(ManagedSessionView::default());
+    let recovery = tokio::sync::watch::channel(None).1;
+    let actor = mj_core::runtime::spawn(crate::session_manager::actor::run_session_actor(
+        target.clone(),
+        command_rx,
+        return_rx,
+        retired,
+        view,
+        updates,
+        recovery,
+    ));
+    mj_core::runtime::spawn_blocking(move || started_rx.recv().unwrap())
+        .await
+        .unwrap();
+    let (reply, response) = tokio::sync::oneshot::channel();
+    commands
+        .send(ActorCommand::FinalLiveSync {
+            trigger: "after-periodic",
+            reply,
+        })
+        .await
+        .unwrap();
+    let (sync_reply, sync_response) = tokio::sync::oneshot::channel();
+    commands
+        .send(ActorCommand::Sync { reply: sync_reply })
+        .await
+        .unwrap();
+    sync_response.await.unwrap().unwrap();
+    release_tx.send(()).unwrap();
+    let receipt = tokio::time::timeout(Duration::from_secs(10), response)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        receipt.generation > before + 1,
+        "final receipt must follow the in-flight publication"
+    );
+    let current = crate::database::load_published_generation(SESSION_ID)
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.generation, receipt.generation);
+    let manifest: mj_checkpoint::mirror::Manifest =
+        serde_json::from_str(&current.manifest_json).unwrap();
+    assert_eq!(manifest.trigger, "after-periodic");
+
+    // Return a freshly attached connection after a final request was queued.
+    // Its ordinary attach trigger must not displace the final trigger.
+    let hold = actor_slot.checkpoint().await;
+    let (lease_reply, lease_response) = tokio::sync::oneshot::channel();
+    commands
+        .send(ActorCommand::Lease {
+            admission: crate::database::test_fixtures::relay_admission(SESSION_ID),
+            returns: returns.clone(),
+            idle_replacement: None,
+            reply: lease_reply,
+        })
+        .await
+        .unwrap();
+    let mut lease = lease_response.await.unwrap().unwrap();
+    let (reply, response) = tokio::sync::oneshot::channel();
+    commands
+        .send(ActorCommand::FinalLiveSync {
+            trigger: "survives-attach",
+            reply,
+        })
+        .await
+        .unwrap();
+    let (sync_reply, sync_response) = tokio::sync::oneshot::channel();
+    commands
+        .send(ActorCommand::Sync { reply: sync_reply })
+        .await
+        .unwrap();
+    assert!(sync_response.await.unwrap().is_err());
+    lease.replace_connection(
+        crate::session_manager::StandaloneSession::connect(&target)
+            .await
+            .unwrap(),
+    );
+    lease.release();
+    let (sync_reply, sync_response) = tokio::sync::oneshot::channel();
+    commands
+        .send(ActorCommand::Sync { reply: sync_reply })
+        .await
+        .unwrap();
+    sync_response.await.unwrap().unwrap();
+    drop(hold);
+    let receipt = tokio::time::timeout(Duration::from_secs(10), response)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let record = crate::database::load_published_generation(SESSION_ID)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.generation, receipt.generation);
+    let manifest: mj_checkpoint::mirror::Manifest =
+        serde_json::from_str(&record.manifest_json).unwrap();
+    assert_eq!(manifest.trigger, "survives-attach");
+    let (projection, _) = crate::database::load_materialized_actor_projection(SESSION_ID)
+        .unwrap()
+        .unwrap();
+    assert!(projection.applied_event_ordinal >= receipt.worker_fields_ordinal);
+    retirement.send(true).unwrap();
+    actor.await.unwrap();
+    daemon.abort();
+    assert!(daemon.await.unwrap_err().is_cancelled());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "measures live-sync I/O on large native files"]
+async fn live_sync_measure_large() {
+    use std::io::Write as _;
+    const CHILD: &str = "MJ_TEST_LIVE_SYNC_MEASURE_LARGE";
+    if std::env::var_os(CHILD).is_none() {
+        let workspace_target = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&workspace_target).unwrap();
+        let root = tempfile::tempdir_in(&workspace_target).unwrap();
+        let output = crate::test_isolation::IsolatedTest::new(crate::test_isolation::test_name(
+            module_path!(),
+            "live_sync_measure_large",
+        ))
+        .include_ignored()
+        .env(CHILD, "1")
+        .env("MJ_INSTANCE", "live-sync-measure-large")
+        .isolated_store(root.path())
+        .output();
+        assert!(
+            output.status.success(),
+            "stderr:\n{}\nstdout:\n{}",
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout),
+        );
+        print!("{}", String::from_utf8_lossy(&output.stdout));
+        return;
+    }
+
+    let _writer = crate::database::install_isolated_test_writer();
+    crate::database::save_session(&crate::database::test_fixtures::checkpoint_test_session(
+        SESSION_ID,
+    ))
+    .unwrap();
+    let target_dir = std::env::current_dir().unwrap().join("target");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    let temp = tempfile::tempdir_in(&target_dir).unwrap();
+    let root_storage = temp.path().join("worker");
+    std::fs::create_dir_all(&root_storage).unwrap();
+    let root = std::env::temp_dir().join(format!("mjls-{}", std::process::id()));
+    let _ = std::fs::remove_file(&root);
+    std::os::unix::fs::symlink(&root_storage, &root).unwrap();
+    struct RemoveWorkerRoot(std::path::PathBuf);
+    impl Drop for RemoveWorkerRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _remove_worker_root = RemoveWorkerRoot(root.clone());
+    let home = temp.path().join("agy-home");
+    let repo = temp.path().join("repo");
+    let origin = temp.path().join("origin.git");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |cwd: &std::path::Path, args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    git(temp.path(), &["init", "--bare", origin.to_str().unwrap()]);
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.org"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(
+        &repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    std::fs::write(repo.join("file"), b"measurement fixture\n").unwrap();
+    git(&repo, &["add", "file"]);
+    git(&repo, &["commit", "-m", "initial"]);
+    git(&repo, &["push", "origin", "main"]);
+
+    let mut durable = DurableRelay::open(&root, SESSION_ID, "measure").unwrap();
+    durable
+        .record_observation(RelayObservation::SessionOpened {
+            native_session_id: SESSION_ID.into(),
+            resumed: false,
+            native_continuity_lost: false,
+            replaced_unused_native_session_id: None,
+        })
+        .unwrap();
+    durable
+        .record_observation(RelayObservation::Closed)
+        .unwrap();
+    drop(durable);
+    let launch = serde_json::json!({
+        "session_id": SESSION_ID, "harness": "antigravity", "harness_home": home,
+        "bridge_command": "/bin/sleep", "bridge_args": ["3600"],
+        "environment": { "MJ_ANTIGRAVITY_HOME": home.to_string_lossy() },
+        "cwd": repo, "execution_policy": "configured_approvals"
+    });
+    std::fs::write(
+        root.join("launch.json"),
+        serde_json::to_vec(&launch).unwrap(),
+    )
+    .unwrap();
+    let config: mj_core::worker_launch::WorkerLaunchConfig =
+        serde_json::from_value(launch).unwrap();
+    let daemon =
+        mj_core::runtime::spawn(mj_worker::worker_runtime::run_daemon(root.clone(), config));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !root.join("control.sock").exists() {
+            assert!(!daemon.is_finished(), "real worker exited before accepting");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let proxy = r#"import os,select,socket,sys
+s=socket.socket(socket.AF_UNIX);s.connect(sys.argv[1]); total=0
+while True:
+    ready,_,_=select.select([0,s],[],[])
+    for source in ready:
+        data=os.read(0,65536) if source==0 else s.recv(65536)
+        if not data:
+            with open(sys.argv[2],'a') as f: f.write(str(total)+'\n')
+            sys.exit(0)
+        if source==0: s.sendall(data); total+=len(data)
+        else:
+            while data:
+                n=os.write(1,data);total+=n;data=data[n:]
+"#;
+    let wire_log = temp.path().join("wire-bytes");
+    let spec = CommandSpec::new(
+        "python3",
+        [
+            "-u".to_owned(),
+            "-c".to_owned(),
+            proxy.to_owned(),
+            root.join("control.sock").to_string_lossy().into_owned(),
+            wire_log.to_string_lossy().into_owned(),
+        ],
+    );
+    let target = crate::session_manager::RelaySessionTarget {
+        session_id: SESSION_ID.into(),
+        spec,
+        worker_recovery: None,
+        project_memory: None,
+    };
+    let slot = std::sync::Arc::new(mj_core::recovery_gate::ProjectMemorySyncSlot::default());
+    let guard = slot.checkpoint().await;
+    let transcript = home
+        .join("antigravity-cli/brain")
+        .join(SESSION_ID)
+        .join(".system_generated/logs")
+        .join("transcript.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    let file = std::fs::File::create(&transcript).unwrap();
+    let mut writer = std::io::BufWriter::with_capacity(1024 * 1024, file);
+    let mut rng = 0x49a2_73d1_u32;
+    for index in 0..(410 * 1024) {
+        let mut text = String::with_capacity(980);
+        for _ in 0..960 {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            text.push(char::from(b'a' + (rng % 26) as u8));
+        }
+        writeln!(
+            writer,
+            "{{\"type\":\"message\",\"id\":{index},\"text\":\"{text}\"}}"
+        )
+        .unwrap();
+    }
+    writer.flush().unwrap();
+    let transcript_bytes = std::fs::metadata(&transcript).unwrap().len();
+    assert!((395..=405).contains(&(transcript_bytes / (1024 * 1024))));
+
+    async fn print_sync(
+        label: &str,
+        target: &crate::session_manager::RelaySessionTarget,
+        guard: &mj_core::recovery_gate::ProjectMemorySyncGuard,
+        wire_log: &std::path::Path,
+    ) {
+        let _ = std::fs::remove_file(wire_log);
+        let started = std::time::Instant::now();
+        let m = crate::session_manager::run_live_sync_measured(
+            target,
+            guard,
+            label.to_owned(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let wire = std::fs::read_to_string(wire_log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.parse::<u64>().ok())
+            .sum::<u64>();
+        println!(
+            "{label}: payload={} base64_payload={} wire_socket={} worker_read={} materializer_payload_writes={:?} prepare_ms={} transfer_ms={} materialize_ms={} publish_ms={} total_ms={}",
+            m.payload_bytes,
+            m.base64_bytes,
+            wire,
+            m.worker_read_bytes,
+            m.materializer_written_by_type,
+            m.prepare.as_millis(),
+            m.transfer.as_millis(),
+            m.materialize.as_millis(),
+            m.publish.as_millis(),
+            started.elapsed().as_millis()
+        );
+    }
+    print_sync("append-full", &target, &guard, &wire_log).await;
+    for n in 1..=3 {
+        let old_len = std::fs::metadata(&transcript).unwrap().len();
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        let mut writer = std::io::BufWriter::new(file);
+        let mut text = String::new();
+        for i in 0..(50 * 1024) {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            text.push(char::from(b'a' + (rng % 26) as u8));
+            if text.len() == 900 {
+                writeln!(writer, "{{\"type\":\"message\",\"text\":\"{text}\"}}").unwrap();
+                text.clear();
+            }
+            if i % 900 == 899 && !text.is_empty() {
+                text.clear();
+            }
+        }
+        writer.flush().unwrap();
+        let append_bytes = std::fs::metadata(&transcript).unwrap().len() - old_len;
+        assert!((45 * 1024..=55 * 1024).contains(&append_bytes));
+        print_sync(
+            &format!("append-incremental-{n}"),
+            &target,
+            &guard,
+            &wire_log,
+        )
+        .await;
+    }
+
+    let db_path = home
+        .join("antigravity-cli/conversations")
+        .join(format!("{SESSION_ID}.db"));
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch("PRAGMA page_size=32768; VACUUM; CREATE TABLE conversation (id INTEGER PRIMARY KEY, body BLOB NOT NULL);").unwrap();
+    let page_size: i64 = db
+        .pragma_query_value(None, "page_size", |row| row.get(0))
+        .unwrap();
+    assert_eq!(page_size, 32 * 1024);
+    let mut blob = vec![0u8; 32_000];
+    let tx = db.unchecked_transaction().unwrap();
+    {
+        let mut insert = tx
+            .prepare("INSERT INTO conversation(body) VALUES (?1)")
+            .unwrap();
+        for row in 0..15_800 {
+            for byte in &mut blob {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                *byte = rng as u8;
+            }
+            insert.execute([&blob]).unwrap();
+            if row % 1000 == 0 {
+                println!("sqlite fixture rows: {row}");
+            }
+        }
+    }
+    tx.commit().unwrap();
+    drop(db);
+    let db_bytes = std::fs::metadata(&db_path).unwrap().len();
+    assert!((480..=520).contains(&(db_bytes / (1024 * 1024))));
+    print_sync("sqlite-full", &target, &guard, &wire_log).await;
+    for n in 1..=3 {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        {
+            let mut insert = tx
+                .prepare("INSERT INTO conversation(body) VALUES (?1)")
+                .unwrap();
+            for _ in 0..32 {
+                for byte in &mut blob {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 17;
+                    rng ^= rng << 5;
+                    *byte = rng as u8;
+                }
+                insert.execute([&blob]).unwrap();
+            }
+        }
+        {
+            let mut update = tx
+                .prepare("UPDATE conversation SET body=?1 WHERE id=?2")
+                .unwrap();
+            for id in [2i64, 11, 42, 99] {
+                for byte in &mut blob {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 17;
+                    rng ^= rng << 5;
+                    *byte = rng as u8;
+                }
+                update.execute(rusqlite::params![&blob, id]).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        drop(db);
+        print_sync(
+            &format!("sqlite-incremental-{n}"),
+            &target,
+            &guard,
+            &wire_log,
+        )
+        .await;
+    }
+    drop(guard);
+    daemon.abort();
+    assert!(daemon.await.unwrap_err().is_cancelled());
+}
+
+#[cfg(unix)]
+fn live_sync_protocol_104_peer(failed: bool) -> crate::session_manager::RelaySessionTarget {
+    let script = r#"import json,sys
+failed = sys.argv[1] == 'failed'
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req['request']['method']
+    if method == 'hello':
+        payload = {'type':'hello','data':{'negotiated':104,'relay_version':'old-worker','session_id':sys.argv[2]}}
+    elif method == 'prepare_sync':
+        repos = req['request']['params']['repositories']
+        if failed:
+            assert [r['id'] for r in repos] == ['primary', 'broken']
+            git = [{'id':'primary','capture':{'type':'borrowed'}},{'id':'broken','capture':{'type':'failed','error':'capture exploded'}}]
+        else:
+            assert repos == []
+            git = [{'id':'','capture':{'type':'borrowed'}}]
+        files = [] if failed else [{'path':'git/metadata.json','sync_type':'whole_file','inode':None,'delta':{'type':'unchanged'}}]
+        payload = {'type':'sync_prepared','data':{'prepare_id':'fixture','files':files,'worker_fields_ordinal':1,'git':git}}
+    elif method == 'release_sync':
+        payload = {'type':'sync_released'}
+    else:
+        raise RuntimeError(method)
+    print(json.dumps({'request_id':req['request_id'],'protocol_version':104,'result':'ok','payload':payload}),flush=True)
+"#;
+    crate::session_manager::RelaySessionTarget {
+        session_id: SESSION_ID.into(),
+        spec: CommandSpec::new(
+            "python3",
+            [
+                "-u",
+                "-c",
+                script,
+                if failed { "failed" } else { "legacy" },
+                SESSION_ID,
+            ],
+        ),
+        worker_recovery: None,
+        project_memory: None,
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_sync_protocol_104_legacy_empty_repository_capture() {
+    const CHILD: &str = "MJ_TEST_LIVE_SYNC_LEGACY_104";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        crate::test_isolation::IsolatedTest::new(crate::test_isolation::test_name(
+            module_path!(),
+            "live_sync_protocol_104_legacy_empty_repository_capture",
+        ))
+        .env(CHILD, "1")
+        .env("MJ_INSTANCE", "live-sync-legacy-104")
+        .isolated_store(root.path())
+        .run();
+        return;
+    }
+    let _writer = crate::database::install_isolated_test_writer();
+    crate::database::save_session(&crate::database::test_fixtures::checkpoint_test_session(
+        SESSION_ID,
+    ))
+    .unwrap();
+    let slot = std::sync::Arc::new(mj_core::recovery_gate::ProjectMemorySyncSlot::default());
+    let guard = slot.checkpoint().await;
+    crate::session_manager::run_live_sync(
+        &live_sync_protocol_104_peer(false),
+        &guard,
+        "legacy".into(),
+        tokio_util::sync::CancellationToken::new(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let record = crate::database::load_published_generation(SESSION_ID)
+        .unwrap()
+        .unwrap();
+    let manifest: mj_checkpoint::mirror::Manifest =
+        serde_json::from_str(&record.manifest_json).unwrap();
+    assert!(manifest.repositories_covered.is_empty());
+    assert!(manifest.git_ordinals.is_empty());
+    assert!(
+        manifest
+            .files
+            .iter()
+            .all(|file| !file.path.starts_with("git/"))
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn final_live_sync_failed_repository_does_not_publish() {
+    const CHILD: &str = "MJ_TEST_FINAL_SYNC_FAILED_CAPTURE";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        crate::test_isolation::IsolatedTest::new(crate::test_isolation::test_name(
+            module_path!(),
+            "final_live_sync_failed_repository_does_not_publish",
+        ))
+        .env(CHILD, "1")
+        .env("MJ_INSTANCE", "final-sync-failed-capture")
+        .isolated_store(root.path())
+        .run();
+        return;
+    }
+    let _writer = crate::database::install_isolated_test_writer();
+    crate::database::save_session(&crate::database::test_fixtures::checkpoint_test_session(
+        SESSION_ID,
+    ))
+    .unwrap();
+    let slot = std::sync::Arc::new(mj_core::recovery_gate::ProjectMemorySyncSlot::default());
+    let guard = slot.checkpoint().await;
+    crate::session_manager::run_live_sync(
+        &live_sync_protocol_104_peer(false),
+        &guard,
+        "initial".into(),
+        tokio_util::sync::CancellationToken::new(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let before = crate::database::load_published_generation(SESSION_ID)
+        .unwrap()
+        .unwrap()
+        .generation;
+    let repositories = ["primary", "broken"]
+        .into_iter()
+        .map(|id| mj_core::relay::SyncRepository {
+            id: id.into(),
+            checkout: id.into(),
+            primary: id == "primary",
+            origin_override: None,
+            cutoff: None,
+        })
+        .collect();
+    let (projection, mut requests) = tokio::sync::mpsc::unbounded_channel::<
+        crate::session_manager::live_sync_run::ProjectionRequest,
+    >();
+    let responder = mj_core::runtime::spawn(async move {
+        if let Some((_, reply)) = requests.recv().await {
+            let _ = reply.send(Ok(()));
+        }
+    });
+    let error = crate::session_manager::live_sync_run::run_final_live_sync(
+        &live_sync_protocol_104_peer(true),
+        &guard,
+        "final".into(),
+        tokio_util::sync::CancellationToken::new(),
+        repositories,
+        projection,
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("broken"), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("capture exploded"),
+        "{error:#}"
+    );
+    assert_eq!(
+        crate::database::load_published_generation(SESSION_ID)
+            .unwrap()
+            .unwrap()
+            .generation,
+        before
+    );
+    responder.abort();
 }

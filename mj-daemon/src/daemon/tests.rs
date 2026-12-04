@@ -253,6 +253,61 @@ async fn restart_target_probe_only_allows_fallback_for_a_proven_missing_target()
 }
 
 // Hard-won: 7b694803: Alt-X cancelled target teardown after its verified-checkpoint gate.
+// A failed lifecycle commits its conversation notice before the result is
+// visible, so a following operation can replace the worker without losing it.
+#[tokio::test]
+async fn a_failed_lifecycle_persists_its_conversation_notice() {
+    const CHILD: &str = "MJ_NOTICE_PERSISTENCE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        mj_controller::controller::test_support::IsolatedTest::new(
+            mj_controller::controller::test_support::test_name(
+                module_path!(),
+                "a_failed_lifecycle_persists_its_conversation_notice",
+            ),
+        )
+        .env(CHILD, "1")
+        .env("MJ_INSTANCE", "notice-persistence")
+        .isolated_store(directory.path())
+        .run();
+        return;
+    }
+    let _writer = mj_controller::database::install_isolated_test_writer();
+    let state = test_runtime_state();
+    let session = runtime_test_session("notice-session", "default", SessionState::Running);
+    mj_controller::database::save_session(&session).unwrap();
+    state.owner().edit_sessions(|sessions| {
+        sessions.insert("notice-session".into(), session);
+    });
+    let started = state
+        .start_restart_session("notice-session".into(), false, None)
+        .await
+        .expect("a restart for a stored session starts");
+    let result = started.wait().await;
+    assert!(
+        result.is_err(),
+        "the restart has no target to use: {result:?}"
+    );
+    let notices = mj_controller::database::load_session_notices("notice-session").unwrap();
+    assert_eq!(notices.len(), 1, "the failed restart left one notice");
+    assert!(
+        notices[0].text.starts_with("Restart failed:"),
+        "{}",
+        notices[0].text
+    );
+    assert!(notices[0].command_id.starts_with("action-notice-"));
+    assert_eq!(notices[0].session_id, "notice-session");
+    // No worker is attached, so a delivery round must keep the row.
+    super::notices::deliver_pending_notices_with(Arc::clone(&state), "notice-session".into(), 1)
+        .await;
+    assert_eq!(
+        mj_controller::database::load_session_notices("notice-session")
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
 #[tokio::test]
 async fn a_close_past_its_verified_checkpoint_cannot_be_cancelled() {
     // Whether a person may cancel an operation admitted on a record in this
@@ -1711,6 +1766,7 @@ pub(crate) fn runtime_test_session(
     state: SessionState,
 ) -> SessionRecord {
     SessionRecord {
+        published_mirror_at_ms: None,
         oracle_choice: None,
         oracle: true,
         notifications_ignored: false,
@@ -1891,6 +1947,374 @@ async fn daemon_records_definitive_missing_workspaces_without_an_attached_surfac
         sessions.get_mut(&session.id).unwrap().state = SessionState::Error;
     });
     assert!(state.missing_target_record(&session.id, &view).is_none());
+}
+
+#[tokio::test]
+async fn attached_running_session_skips_target_loss_classification() {
+    let manager = TestRemoteManager::for_session("session-1").await;
+    manager
+        .publisher
+        .publish(
+            "session-1".into(),
+            ManagedSessionView {
+                connected: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if manager
+                .control
+                .find_session("session-1")
+                .await
+                .unwrap()
+                .is_some_and(|handle| handle.view().connected)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let recovery = manager.control.session_gate.clone();
+    let upgrades =
+        crate::worker_upgrade::WorkerUpgradeCoordinator::spawn(manager.control.clone(), &recovery);
+    let state = Arc::new(RuntimeState::new_with_controller_loader(
+        manager.control.clone(),
+        Controller {
+            config: Config::default(),
+            state: Default::default(),
+        },
+        recovery,
+        upgrades.observer(),
+        Vec::new(),
+        empty_test_controller,
+    ));
+    // This target is deliberately absent. Querying it would fail, so None
+    // proves attachment short-circuited before target classification.
+    let session = runtime_test_session("session-1", "workspace", SessionState::Running);
+    assert!(
+        state
+            .inspect_disconnected_target(&session, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn attached_child_prevents_owner_target_loss() {
+    const NAME: &str = "attached_child_prevents_owner_target_loss";
+    if !in_isolated_parked_test(NAME) {
+        return;
+    }
+    let _writer = mj_controller::database::install_isolated_test_writer();
+    let workspace = mj_controller::database::create_workspace("Shared host").unwrap();
+    let mut owner = runtime_test_session(
+        "11111111111111111111111111111111",
+        &workspace.id,
+        SessionState::Running,
+    );
+    owner.machine_id = Some(mj_core::config::MachineId::new("gone").unwrap());
+    owner.target = Some(Box::new(mj_core::state::TargetLocator::SshBare {
+        host: "gone.test".into(),
+        workspace: format!("/workspace/{}", owner.id).into(),
+        worker_id: None,
+    }));
+    mj_controller::database::save_session(&owner).unwrap();
+    let mut child = owner.clone();
+    child.id = "22222222222222222222222222222222".into();
+    child.target = Some(Box::new(mj_core::state::TargetLocator::SshBare {
+        host: "gone.test".into(),
+        workspace: format!("/workspace/{}", child.id).into(),
+        worker_id: None,
+    }));
+    mj_controller::database::register_subagent_with_startup(
+        &child,
+        &runtime_test_subagent(&child.id, &owner.id),
+        vec![],
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    let manager = TestRemoteManager::for_session(&child.id).await;
+    manager
+        .publisher
+        .publish(
+            child.id.clone(),
+            ManagedSessionView {
+                connected: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if manager
+                .control
+                .find_session(&child.id)
+                .await
+                .unwrap()
+                .is_some_and(|handle| handle.view().connected)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let recovery = manager.control.session_gate.clone();
+    let upgrades =
+        crate::worker_upgrade::WorkerUpgradeCoordinator::spawn(manager.control.clone(), &recovery);
+    let state = Arc::new(RuntimeState::new_with_controller_loader(
+        manager.control.clone(),
+        Controller::load().unwrap(),
+        recovery,
+        upgrades.observer(),
+        Vec::new(),
+        Controller::load,
+    ));
+    assert!(
+        state
+            .loss_affected_worker_is_attached(&owner.id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        state
+            .inspect_disconnected_target(&owner, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn running_local_resume_succeeds_while_worker_reconnects() {
+    const NAME: &str = "running_local_resume_succeeds_while_worker_reconnects";
+    if !in_isolated_parked_test(NAME) {
+        return;
+    }
+    let _writer = mj_controller::database::install_isolated_test_writer();
+    let workspace = mj_controller::database::create_workspace("Reconnecting local").unwrap();
+    let session = runtime_test_session(
+        "11111111111111111111111111111111",
+        &workspace.id,
+        SessionState::Running,
+    );
+    mj_controller::database::save_session(&session).unwrap();
+    let (state, _manager, _upgrades) = store_runtime_with_manager(&["other-session"]).await;
+    state
+        .resume_session(ResumeSessionRequest {
+            session_id: session.id,
+            workspace_id: workspace.id,
+            profile_id: "missing-profile".into(),
+            target_template_id: "missing-target".into(),
+            additional_mounts: None,
+            resource_allocation: None,
+            discard_queue: false,
+            repository_preflight: None,
+        })
+        .await
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn disconnected_local_resume_does_not_return_early() {
+    const NAME: &str = "disconnected_local_resume_does_not_return_early";
+    if !in_isolated_parked_test(NAME) {
+        return;
+    }
+    let _writer = mj_controller::database::install_isolated_test_writer();
+    let workspace = mj_controller::database::create_workspace("Disconnected local").unwrap();
+    let session = runtime_test_session(
+        "11111111111111111111111111111111",
+        &workspace.id,
+        SessionState::Disconnected,
+    );
+    mj_controller::database::save_session(&session).unwrap();
+    let state = test_runtime_state_loading_the_store();
+    let result = state
+        .resume_session(ResumeSessionRequest {
+            session_id: session.id,
+            workspace_id: workspace.id,
+            profile_id: "missing-profile".into(),
+            target_template_id: "missing-target".into(),
+            additional_mounts: None,
+            resource_allocation: None,
+            discard_queue: false,
+            repository_preflight: None,
+        })
+        .await;
+    assert!(
+        result.is_err(),
+        "resume should reach preflight, not return success for a disconnected local session"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn removed_host_observation_preserves_checkpoint_as_error() {
+    const CHILD: &str = "MJ_TEST_REMOVED_HOST_OBSERVATION";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        mj_controller::controller::test_support::IsolatedTest::new(
+            mj_controller::controller::test_support::test_name(
+                module_path!(),
+                "removed_host_observation_preserves_checkpoint_as_error",
+            ),
+        )
+        .env(CHILD, "1")
+        .isolated_store(directory.path())
+        .run();
+        return;
+    }
+    let _writer = mj_controller::database::install_isolated_test_writer();
+    let workspace = mj_controller::database::create_workspace("Removed host").unwrap();
+    let mut session = runtime_test_session("removed-host", &workspace.id, SessionState::Running);
+    session.target_template_id = "removed".into();
+    session.machine_id = Some(mj_core::config::MachineId::new("removed").unwrap());
+    session.target = Some(Box::new(mj_core::state::TargetLocator::SshBare {
+        host: "removed.example.test".into(),
+        workspace: format!("/workspace/{}", session.id).into(),
+        worker_id: None,
+    }));
+    session.checkpoint = Some(Box::new(mj_core::state::CheckpointMetadata {
+        archive_path: "/isolated/recovery.zip".into(),
+        sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        created_at: "2026-09-03T00:00:00Z".into(),
+        event_frontier: 1,
+    }));
+    mj_controller::database::save_session(&session).unwrap();
+    let mut without_payload = session.clone();
+    without_payload.id = "removed-without-payload".into();
+    without_payload.checkpoint = None;
+    without_payload.target = Some(Box::new(mj_core::state::TargetLocator::SshBare {
+        host: "removed.example.test".into(),
+        workspace: format!("/workspace/{}", without_payload.id).into(),
+        worker_id: None,
+    }));
+    mj_controller::database::save_session(&without_payload).unwrap();
+    assert_eq!(
+        mj_controller::database::mark_session_target_missing_if_current(
+            &without_payload.id,
+            "Session target was removed from configuration",
+            "2026-12-03T00:00:00Z",
+            &without_payload.updated_at,
+        )
+        .unwrap(),
+        Some(SessionState::Lost)
+    );
+    let (state, _manager, _upgrades) = store_runtime_with_manager(&[&session.id]).await;
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut inflight = std::collections::HashSet::new();
+    let config_path = mj_core::config::config_path();
+    std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    std::fs::write(&config_path, "invalid = [").unwrap();
+    super::process::enqueue_removed_hosts(&state, &mut tasks, &mut inflight);
+    assert_eq!(tasks.len(), 1);
+    tasks.join_next().await.unwrap().unwrap();
+    assert_eq!(
+        mj_controller::database::read_durable_session_record(&session.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        SessionState::Running
+    );
+    inflight.clear();
+    std::fs::write(&config_path, "version = 1\n[machines.removed]\nkind = \"ssh\"\nhost = \"removed.example.test\"\n[targets.removed]\nkind = \"bare\"\nmachine = \"removed\"\n").unwrap();
+    super::process::enqueue_removed_hosts(&state, &mut tasks, &mut inflight);
+    tasks.join_next().await.unwrap().unwrap();
+    assert_eq!(
+        mj_controller::database::read_durable_session_record(&session.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        SessionState::Running
+    );
+    inflight.clear();
+    std::fs::write(
+        &config_path,
+        "version = 1\n[machines.renamed]\nkind = \"ssh\"\nhost = \"removed.example.test\"\n",
+    )
+    .unwrap();
+    state.reload_controller().await.unwrap();
+    super::process::enqueue_removed_hosts(&state, &mut tasks, &mut inflight);
+    assert!(tasks.is_empty());
+    std::fs::write(&config_path, "").unwrap();
+    state.reload_controller().await.unwrap();
+    let admission = state
+        .session_gate
+        .try_enter_foreground(
+            &session.id,
+            "concurrent resume",
+            mj_controller::recovery_gate::LifecycleOrigin::Person,
+        )
+        .unwrap();
+    super::process::enqueue_removed_hosts(&state, &mut tasks, &mut inflight);
+    assert_eq!(tasks.len(), 1);
+    tasks.join_next().await.unwrap().unwrap();
+    assert_eq!(
+        mj_controller::database::read_durable_session_record(&session.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        SessionState::Running
+    );
+    drop(admission);
+    inflight.clear();
+    super::process::enqueue_removed_hosts(&state, &mut tasks, &mut inflight);
+    tasks.join_next().await.unwrap().unwrap();
+    assert_eq!(
+        state.owner().controller().state.sessions[&session.id].state,
+        SessionState::Error
+    );
+    let mut disposable = session.clone();
+    disposable.id = "removed-disposable".into();
+    disposable.checkpoint = None;
+    disposable.target = Some(Box::new(mj_core::state::TargetLocator::SshBare {
+        host: "removed.example.test".into(),
+        workspace: format!("/workspace/{}", disposable.id).into(),
+        worker_id: None,
+    }));
+    mj_controller::database::save_session(&disposable).unwrap();
+    state.reload_controller().await.unwrap();
+    inflight.clear();
+    super::process::enqueue_removed_hosts(&state, &mut tasks, &mut inflight);
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap();
+    }
+    assert_eq!(
+        mj_controller::database::read_durable_session_record(&disposable.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        SessionState::Lost
+    );
+    state.discard_lost_session(disposable.id.clone()).await;
+    assert!(
+        mj_controller::database::read_durable_session_record(&disposable.id)
+            .unwrap()
+            .is_some()
+    );
+    state
+        .force_destroy_session(disposable.id.clone(), BranchDisposition::Keep)
+        .await
+        .unwrap();
+    assert!(
+        mj_controller::database::read_durable_session_record(&disposable.id)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[cfg(unix)]
@@ -3042,6 +3466,18 @@ fn start_deferred_cleanup_test(
         persist_controller_fixture, stopped_podman_cleanup_controller,
     };
     let mut controller = stopped_podman_cleanup_controller(DEFERRED_CLEANUP_TEST_SESSION);
+    controller
+        .state
+        .sessions
+        .get_mut(DEFERRED_CLEANUP_TEST_SESSION)
+        .unwrap()
+        .checkpoint = Some(Box::new(
+        mj_controller::controller::test_support::write_network_checkpoint_archive(
+            root,
+            DEFERRED_CLEANUP_TEST_SESSION,
+            7,
+        ),
+    ));
     controller.config.save().unwrap();
     persist_controller_fixture(&mut controller);
     fs::write(root.join("volume"), "").unwrap();
@@ -3171,7 +3607,7 @@ async fn deferred_cleanup_serializes_queued_destroy_and_archive_without_holding_
     let mut input = mj_controller::controller::test_support::checkpoint_archive_input(
         id,
         1,
-        Vec::new(),
+        vec![mj_controller::controller::test_support::network_checkpoint_repository(id)],
         Vec::new(),
     );
     input
@@ -3276,7 +3712,7 @@ async fn deferred_cleanup_inside_archive_yields_handoff_without_destroying_sessi
     let mut input = mj_controller::controller::test_support::checkpoint_archive_input(
         id,
         1,
-        Vec::new(),
+        vec![mj_controller::controller::test_support::network_checkpoint_repository(id)],
         Vec::new(),
     );
     input
@@ -6017,6 +6453,7 @@ async fn restart_intent_checks_cancellation_and_records_its_sealed_checkpoint() 
 /// The smallest archived snapshot a hand-off step can carry.
 fn empty_archive_snapshot() -> mj_core::archive::CanonicalSessionSnapshot {
     mj_core::archive::CanonicalSessionSnapshot {
+        uncertain_steering: None,
         command_ledger: None,
         assessment_state: None,
         notification_stack: None,
@@ -6996,7 +7433,7 @@ async fn discarding_a_lost_session_removes_its_record_but_keeps_a_dirty_checkout
     let dirty_checkout = repository.path().join(".mj/worktrees").join(dirty_id);
     std::fs::write(dirty_checkout.join("unsaved.txt"), "work in progress\n").unwrap();
 
-    let state = test_runtime_state_loading_the_store();
+    let (state, _manager, _upgrades) = store_runtime_with_manager(&[clean_id, dirty_id]).await;
     for session in &lost {
         state.discard_lost_session(session.id.clone()).await;
     }
@@ -7416,6 +7853,29 @@ pub(crate) async fn start_test_dashboard_http_api_on(
     (http, shutdown, task)
 }
 
+#[cfg(unix)]
+async fn store_runtime_with_manager(
+    ids: &[&str],
+) -> (
+    Arc<RuntimeState>,
+    TestRemoteManager,
+    crate::worker_upgrade::WorkerUpgradeCoordinator,
+) {
+    let manager = TestRemoteManager::for_sessions(ids).await;
+    let gate = manager.control.session_gate.clone();
+    let upgrades =
+        crate::worker_upgrade::WorkerUpgradeCoordinator::spawn(manager.control.clone(), &gate);
+    let state = Arc::new(RuntimeState::new_with_controller_loader(
+        manager.control.clone(),
+        Controller::load().unwrap(),
+        gate,
+        upgrades.observer(),
+        Vec::new(),
+        Controller::load,
+    ));
+    (state, manager, upgrades)
+}
+
 /// A runtime whose controller comes from the real store, for the tests that
 /// exercise a daemon operation end to end in an isolated data directory.
 pub(crate) fn test_runtime_state_loading_the_store() -> Arc<RuntimeState> {
@@ -7556,7 +8016,7 @@ async fn a_create_stopped_for_shutdown_before_publication_leaves_nothing_to_resu
         &workspace.id,
         SessionState::Provisioning,
     );
-    mj_controller::database::save_new_session(&session, None, false, false).unwrap();
+    mj_controller::database::save_new_session(&session, None, None, false).unwrap();
     assert_eq!(
         mj_controller::database::load_session_create_intents()
             .unwrap()
@@ -7888,7 +8348,7 @@ async fn a_create_wait_is_answered_from_the_intent_row_and_the_record() {
     let workspace = mj_controller::database::create_workspace("Wait create").unwrap();
     for id in ["wait-finishes", "wait-fails"] {
         let creating = runtime_test_session(id, &workspace.id, SessionState::Provisioning);
-        mj_controller::database::save_new_session(&creating, None, false, false).unwrap();
+        mj_controller::database::save_new_session(&creating, None, None, false).unwrap();
     }
     // A finished session whose worker dropped holds no create intent.
     let dropped = runtime_test_session("wait-dropped", &workspace.id, SessionState::Disconnected);
@@ -10072,8 +10532,8 @@ fn in_isolated_live_parent_test(name: &str) -> bool {
     .env("XDG_CONFIG_HOME", home.join(".config"));
     if matches!(
         name,
-        "suspend_recovery_preserves_a_clones_unpushed_work"
-            | "suspend_recovery_preserves_a_published_clones_durable_review_refs"
+        "legacy_archive_restore_preserves_a_clones_unpushed_work"
+            | "legacy_archive_restore_preserves_a_published_clones_durable_review_refs"
             | "a_suspend_whose_checkpoint_fails_leaves_the_sub_agents_running"
             | "a_suspend_stops_the_sub_agents_once_the_parents_checkpoint_is_verified"
             | "accepted_suspend_failure_is_published_without_an_observer"
@@ -10110,7 +10570,10 @@ struct LiveParent {
 #[cfg(unix)]
 impl LiveParent {
     fn relay_state(&self) -> String {
-        std::fs::read_to_string(self.relay_root.join(mj_core::relay::RELAY_STATE_FILE)).unwrap()
+        serde_json::to_string(
+            &mj_worker::stand_in_relay::read_relay_snapshot(&self.relay_root).unwrap(),
+        )
+        .unwrap()
     }
 
     /// The daemon's projected transcript. The worker collects journal files
@@ -10133,16 +10596,12 @@ impl LiveParent {
 /// journal cannot answer this, because acknowledged files are collected.
 #[cfg(unix)]
 fn relay_sealed(relay_root: &Path) -> bool {
-    let state: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(relay_root.join(mj_core::relay::RELAY_STATE_FILE)).unwrap(),
-    )
-    .unwrap();
+    let state = mj_worker::stand_in_relay::read_relay_snapshot(relay_root).unwrap();
     [
         mj_core::relay::RelayExecutionState::Closing,
         mj_core::relay::RelayExecutionState::Closed,
     ]
-    .iter()
-    .any(|sealed| state["execution"] == serde_json::to_value(sealed).unwrap())
+    .contains(&state.execution)
 }
 
 /// A live parent with one Mjolnir sub-agent at work ("Review the docs"),
@@ -10154,7 +10613,6 @@ async fn live_parent_with_a_working_sub_agent(recovery_copy: ParentRecoveryCopy)
     use mj_controller::controller::checkpoint::stand_in::{
         LATCH_RELAY_MAX_PROTOCOL, LATCH_RELAY_SESSION, current_latch_archive_metadata,
     };
-    use std::os::unix::fs::PermissionsExt;
 
     let directory = tempfile::tempdir().unwrap();
     // A LocalBare worker root ends in its session id.
@@ -10167,9 +10625,10 @@ async fn live_parent_with_a_working_sub_agent(recovery_copy: ParentRecoveryCopy)
     }
     seed_live_session(directory.path(), &relay_root);
     let hel = worker_root.join("hel");
-    std::fs::write(
-        &hel,
-        format!(
+    mj_core::test_hooks::install_script_only_fake(
+        hel.parent().unwrap(),
+        hel.file_name().unwrap().to_str().unwrap(),
+        &format!(
             "#!/bin/sh\n[ \"$2\" = stop ] && exit 0\n\
              [ \"$2\" = proxy ] && {{ {proxy}; exit 0; }}\n\
              cat >/dev/null\necho 'No space left on device' >&2\nexit 1\n",
@@ -10177,9 +10636,7 @@ async fn live_parent_with_a_working_sub_agent(recovery_copy: ParentRecoveryCopy)
                 &relay_root
             ),
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&hel, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let workspace = mj_controller::database::create_workspace("Parent suspension").unwrap();
     let mut parent =
@@ -10210,7 +10667,11 @@ async fn live_parent_with_a_working_sub_agent(recovery_copy: ParentRecoveryCopy)
         let mut input = mj_controller::controller::test_support::checkpoint_archive_input(
             LATCH_RELAY_SESSION,
             2,
-            Vec::new(),
+            vec![
+                mj_controller::controller::test_support::network_checkpoint_repository(
+                    LATCH_RELAY_SESSION,
+                ),
+            ],
             Vec::new(),
         );
         if current_relay {
@@ -10382,32 +10843,42 @@ struct LiveClone {
 
 #[cfg(unix)]
 impl LiveClone {
-    /// Recover suspension, then restore the checkpoint into a clean origin seed.
-    async fn suspend_and_restore(&self, workspace: &Path) -> PathBuf {
+    /// Export a legacy archive directly, then restore it into a clean origin seed.
+    async fn restore_legacy_archive(&self, workspace: &Path) -> PathBuf {
+        use mj_checkpoint::checkpoint::{
+            CHECKPOINT_ORIGIN_DELTA_EXPORT_PROTOCOL_VERSION, CheckpointExportSpec,
+            CheckpointRepositoryCapture, CheckpointRepositorySpec,
+        };
         use mj_controller::controller::checkpoint::stand_in::LATCH_RELAY_SESSION;
-        use mj_controller::controller::test_support::test_git;
+        use mj_controller::controller::test_support::{checkpoint_archive_input, test_git};
 
-        tokio::time::timeout(
-            Duration::from_secs(60),
-            self.state.recover_suspension(LATCH_RELAY_SESSION.into()),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let record = mj_controller::database::load_session_record(LATCH_RELAY_SESSION)
-            .unwrap()
-            .unwrap();
-        assert_eq!(record.state, SessionState::Stopped, "{record:?}");
-        assert!(record.target.is_none());
-        assert!(relay_sealed(&self.relay_root));
-        assert!(
-            !self.checkout.exists(),
-            "suspend must release the original clone"
-        );
-
-        let checkpoint = record.checkpoint.unwrap();
-        let archive =
-            mj_checkpoint::archive::read_checkpoint_manifest(&checkpoint.archive_path).unwrap();
+        let input = checkpoint_archive_input(LATCH_RELAY_SESSION, 0, Vec::new(), Vec::new());
+        let worker_root = self._directory.path().join(LATCH_RELAY_SESSION);
+        let output_path = worker_root.join("legacy-checkpoint.zip");
+        let repository_name = self.checkout.file_name().unwrap();
+        let spec = CheckpointExportSpec {
+            protocol_version: CHECKPOINT_ORIGIN_DELTA_EXPORT_PROTOCOL_VERSION,
+            consent: Default::default(),
+            session: input.session,
+            target: input.target,
+            bundle: input.bundle,
+            relay_root: worker_root.clone(),
+            harness_home: worker_root.join("profile"),
+            workspace_root: self.checkout.parent().unwrap().to_path_buf(),
+            repositories: vec![CheckpointRepositorySpec {
+                id: "project".into(),
+                relative_destination: repository_name.into(),
+                capture: CheckpointRepositoryCapture::OriginDelta,
+                origin_override: Some(self.origin.to_string_lossy().into_owned()),
+            }],
+            report_directories: None,
+            canonical_session: input.canonical_session,
+            output_path: output_path.clone(),
+        };
+        let bytes = serde_json::to_vec(&spec).unwrap();
+        let checkpoint =
+            mj_worker::checkpoint::export_from_spec_reader(&mut bytes.as_slice()).unwrap();
+        let archive = mj_checkpoint::archive::read_checkpoint_manifest(&checkpoint.path).unwrap();
         let [repository] = archive.repositories.as_slice() else {
             panic!("expected a single archived repository");
         };
@@ -10423,7 +10894,7 @@ impl LiveClone {
             ],
         );
         mj_checkpoint::checkpoint::restore_repositories(
-            &checkpoint.archive_path,
+            &checkpoint.path,
             workspace,
             &mj_checkpoint::archive::SystemGit,
         )
@@ -10442,7 +10913,6 @@ async fn quiesced_clone_with_an_unpushed_commit() -> LiveClone {
     };
     use mj_controller::controller::test_support::{committed_repository, test_git};
     use mj_core::worker_suspend as wire;
-    use std::os::unix::fs::PermissionsExt;
 
     let directory = tempfile::tempdir().unwrap();
     // A LocalBare worker root ends in its session id, and its harness home is
@@ -10469,9 +10939,10 @@ async fn quiesced_clone_with_an_unpushed_commit() -> LiveClone {
         .unwrap();
     }
     let hel = worker_root.join("hel");
-    std::fs::write(
-        &hel,
-        format!(
+    mj_core::test_hooks::install_script_only_fake(
+        hel.parent().unwrap(),
+        hel.file_name().unwrap().to_str().unwrap(),
+        &format!(
             "#!/bin/sh\n\
              [ \"$2\" = stop ] && exit 0\n\
              [ \"$2\" = liveness ] && {{\n\
@@ -10493,9 +10964,7 @@ async fn quiesced_clone_with_an_unpushed_commit() -> LiveClone {
                 "stand_in_worker_exports_a_checkpoint",
             ),
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&hel, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     // The project's `master` is on its origin, and the session's clone has one
     // commit of its own that is not.
@@ -10793,18 +11262,18 @@ async fn repeated_error_close_preserves_error_and_resume_repairs() {
     channels.shutdown.shutdown().await.unwrap();
 }
 
-/// Suspend must preserve commits available only in the session clone.
+/// Legacy archives preserve commits available only in the session clone.
 #[cfg(unix)]
 #[tokio::test]
-async fn suspend_recovery_preserves_a_clones_unpushed_work() {
+async fn legacy_archive_restore_preserves_a_clones_unpushed_work() {
     use mj_controller::controller::test_support::test_git;
-    if !in_isolated_live_parent_test("suspend_recovery_preserves_a_clones_unpushed_work") {
+    if !in_isolated_live_parent_test("legacy_archive_restore_preserves_a_clones_unpushed_work") {
         return;
     }
     let _writer = mj_controller::database::install_isolated_test_writer();
     let clone = quiesced_clone_with_an_unpushed_commit().await;
     let workspace = tempfile::tempdir().unwrap();
-    let restored = clone.suspend_and_restore(workspace.path()).await;
+    let restored = clone.restore_legacy_archive(workspace.path()).await;
     assert_eq!(
         test_git(&restored, &["rev-parse", "HEAD"]),
         clone.unpushed_commit
@@ -10846,7 +11315,10 @@ async fn sealed_suspend_retains_its_checkpoint_when_capture_contact_fails() {
     relay
         .submit(
             barrier.clone(),
-            RelayCommand::BeginCheckpoint { reason: None },
+            RelayCommand::BeginCheckpoint {
+                reason: None,
+                preserves_uncertain_steering: false,
+            },
         )
         .await
         .unwrap();
@@ -10991,14 +11463,14 @@ async fn sealed_suspend_retains_its_checkpoint_when_capture_contact_fails() {
     clone.channels.shutdown.shutdown().await.unwrap();
 }
 
-/// A published clone can suspend with private review refs. Durable review
-/// refs return on restore, while the obsolete review-baseline pin is omitted.
+/// Legacy archives restore durable review refs while omitting the obsolete
+/// review-baseline pin.
 #[cfg(unix)]
 #[tokio::test]
-async fn suspend_recovery_preserves_a_published_clones_durable_review_refs() {
+async fn legacy_archive_restore_preserves_a_published_clones_durable_review_refs() {
     use mj_controller::controller::test_support::test_git;
     if !in_isolated_live_parent_test(
-        "suspend_recovery_preserves_a_published_clones_durable_review_refs",
+        "legacy_archive_restore_preserves_a_published_clones_durable_review_refs",
     ) {
         return;
     }
@@ -11020,7 +11492,7 @@ async fn suspend_recovery_preserves_a_published_clones_durable_review_refs() {
     );
 
     let workspace = tempfile::tempdir().unwrap();
-    let restored = clone.suspend_and_restore(workspace.path()).await;
+    let restored = clone.restore_legacy_archive(workspace.path()).await;
     assert_eq!(
         test_git(&restored, &["rev-parse", &reviewed]),
         clone.unpushed_commit
@@ -11431,12 +11903,56 @@ async fn accepted_suspend_failure_is_published_without_an_observer() {
     );
     let outcome = parent.state.wait_session_lifecycle(receipt).await.unwrap();
     assert!(
-        matches!(outcome, LifecycleCompletion::LifecycleFailed(detail) if detail.contains("held child teardown diagnostic"))
+        matches!(outcome, LifecycleCompletion::LifecycleFailed(detail) if detail.contains("suspension did not finish") && !detail.contains("held child teardown diagnostic"))
     );
     assert_eq!(
         parent.state.owner().controller().state.sessions[LATCH_RELAY_SESSION].last_error,
         retained.last_error
     );
+    // An accepted Restart failure is recorded once in the conversation, with
+    // actionable relay guidance and without the private error chain.
+    let restart = parent
+        .state
+        .start_or_join_lifecycle(
+            LATCH_RELAY_SESSION.into(),
+            LifecycleKind::Restart,
+            |_, _, _, _| async {
+                Err(
+                    anyhow::Error::new(mj_controller::worker_client::RelayRejected(
+                        mj_core::relay::RelayProtocolError {
+                            code: mj_core::relay::RelayErrorCode::InvalidState,
+                            message: mj_core::relay::public_refusal::UNCERTAIN_STEERING.into(),
+                            retryable: false,
+                            detail: None,
+                        },
+                    ))
+                    .context(mj_controller::controller::LifecycleFailureReason::RestartCheckpoint)
+                    .context("private path /secret"),
+                )
+            },
+        )
+        .await
+        .unwrap();
+    assert!(RuntimeState::wait_lifecycle_result(restart).await.is_err());
+    let transcript = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let transcript = parent.transcript();
+            if transcript.contains(mj_core::relay::public_refusal::UNCERTAIN_STEERING) {
+                break transcript;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("Restart failure notice was not projected");
+    assert_eq!(
+        transcript
+            .matches(mj_core::relay::public_refusal::UNCERTAIN_STEERING)
+            .count(),
+        1
+    );
+    assert!(transcript.contains("Restart failed: Environment kept"));
+    assert!(!transcript.contains("/secret"));
     parent.channels.shutdown.shutdown().await.unwrap();
 }
 
@@ -11820,19 +12336,17 @@ fn in_isolated_parked_test(name: &str) -> bool {
 /// `hel` that records any attempt to start it in `root/started`.
 #[cfg(unix)]
 fn parked_child(root: &Path, child_id: &str, parent_id: &str, workspace_id: &str) -> SessionRecord {
-    use std::os::unix::fs::PermissionsExt;
     let worker_root = root.join(child_id);
     std::fs::create_dir_all(&worker_root).unwrap();
     let hel = worker_root.join("hel");
-    std::fs::write(
-        &hel,
-        format!(
+    mj_core::test_hooks::install_script_only_fake(
+        hel.parent().unwrap(),
+        hel.file_name().unwrap().to_str().unwrap(),
+        &format!(
             "#!/bin/sh\n[ \"$2\" = stop ] && exit 0\necho started >> {}\n",
             root.join("started").display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&hel, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let mut child = runtime_test_session(child_id, workspace_id, SessionState::Parked);
     child.target = Some(Box::new(mj_core::state::TargetLocator::LocalBare {
         worker_root,
@@ -12613,10 +13127,12 @@ async fn unreachable_child_keeps_its_private_journal_until_worker_death_is_prove
     let root = tempfile::tempdir().unwrap();
     let child_root = root.path().join(LATCH_RELAY_SESSION);
     seed_live_session(root.path(), &child_root);
-    use std::os::unix::fs::PermissionsExt;
     let proxy = child_root.join("hel");
-    std::fs::write(&proxy, "#!/bin/sh\n[ \"$2\" = stop ] && exit 0\nexit 1\n").unwrap();
-    std::fs::set_permissions(&proxy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    mj_core::test_hooks::install_script_only_fake(
+        proxy.parent().unwrap(),
+        proxy.file_name().unwrap().to_str().unwrap(),
+        "#!/bin/sh\n[ \"$2\" = stop ] && exit 0\nexit 1\n",
+    );
     let last_event = "journal-only child output ".repeat(4096);
     let mut journal =
         mj_worker::relay::DurableRelay::open(&child_root, LATCH_RELAY_SESSION, "1.0.0").unwrap();
@@ -12667,6 +13183,7 @@ async fn unreachable_child_keeps_its_private_journal_until_worker_death_is_prove
     );
     assert_eq!(stored.sessions[LATCH_RELAY_SESSION].target, child.target);
     assert!(child_root.join(mj_core::relay::RELAY_STATE_FILE).exists());
+    assert!(child_root.join("relay.db").exists());
     assert_eq!(stored.sessions[parent_id], parent);
     assert_eq!(
         std::fs::read_to_string(parent_dir.join("parent-work")).unwrap(),
@@ -13341,6 +13858,7 @@ async fn stuck_cancelled_in_place_move() {
         assert_eq!(kept.target, child.target);
         assert!(child_root.exists());
         assert!(child_root.join(mj_core::relay::RELAY_STATE_FILE).exists());
+        assert!(child_root.join("relay.db").exists());
         assert!(
             !interrupted_suspend_session_ids(&Controller::load().unwrap())
                 .contains(&LATCH_RELAY_SESSION.to_string())
@@ -14068,8 +14586,6 @@ async fn initial_worker_receipts_settle_after_the_first_turn_has_already_parked(
 #[cfg(unix)]
 #[tokio::test]
 async fn child_startup_failure_waits_for_confirmed_worker_death() {
-    use std::os::unix::fs::PermissionsExt;
-
     use mj_controller::controller::checkpoint::stand_in::LATCH_RELAY_SESSION as CHILD;
     use mj_controller::session_manager::{
         WorkerRecoveryOutcome, WorkerRecoveryPlan, recover_worker_controlled,
@@ -14149,8 +14665,9 @@ async fn child_startup_failure_waits_for_confirmed_worker_death() {
 
     // A legacy readiness failure can set Error with the worker still running.
     let hel = root.join("hel");
-    std::fs::write(
-        &hel,
+    mj_core::test_hooks::install_script_only_fake(
+        hel.parent().unwrap(),
+        hel.file_name().unwrap().to_str().unwrap(),
         r#"#!/bin/sh
 if [ "$3" = --help ]; then exit 0; fi
 printf '%s\n' "$2" >> "$4/control.log"
@@ -14160,9 +14677,7 @@ case "$2" in
     *) exit 2 ;;
 esac
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&hel, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let live = root.join("worker-live");
     std::fs::write(&live, "").unwrap();
 
@@ -15983,6 +16498,7 @@ async fn startup_retry_exhaustion_preserves_uncertain_command_identity() {
     state.cancel_and_join_startup_prompts().await.unwrap();
 }
 
+// Hard-won: 8c1ac6387: a failed Move notice held the lifecycle result indefinitely.
 #[tokio::test]
 async fn startup_without_move_origin_ignores_historical_failed_move_after_resume() {
     const NAME: &str = "startup_without_move_origin_ignores_historical_failed_move_after_resume";
@@ -16111,8 +16627,99 @@ async fn startup_without_move_origin_ignores_historical_failed_move_after_resume
     assert_eq!(session_draft_input(&state), "");
     assert!(control.request_cancel("test cancellation"));
     release.notify_one();
-    assert!(RuntimeState::wait_lifecycle_result(watch).await.is_err());
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            RuntimeState::wait_lifecycle_result(watch)
+        )
+        .await
+        .expect("lifecycle result must not wait for notice acceptance")
+        .is_err()
+    );
+    let RemoteSessionRequest::Submit { command, reply, .. } =
+        manager.requests.recv().await.unwrap()
+    else {
+        panic!("expected failure notice");
+    };
+    assert!(matches!(command, RelayCommand::RecordNotice { .. }));
+    reply.send(Ok(92)).unwrap();
     assert_eq!(session_draft_input(&state), "matching active retry");
+    state.cancel_and_join_startup_prompts().await.unwrap();
+}
+
+/// A queued turn starting on the retained worker can clear the session's
+/// `last_error` before the daemon records a failed Move's notice. The sentence
+/// the Move published must survive that.
+#[tokio::test]
+async fn failed_move_notice_uses_the_sentence_the_outcome_carried() {
+    const NAME: &str = "failed_move_notice_uses_the_sentence_the_outcome_carried";
+    let Some(_writer) = startup_prompt_test_store(NAME) else {
+        return;
+    };
+    let mut manager = TestRemoteManager::new().await;
+    let state = test_runtime_state_with_manager(&manager);
+    insert_starting_session(&state, "");
+    // The session record no longer holds the failure, as a queued turn would
+    // have cleared it.
+    let mut session = state.session_record("session-1").unwrap();
+    session.last_error = None;
+    mj_controller::database::save_session(&session).unwrap();
+
+    let sentence = "Move failed: the destination profile was refused; retry after fixing it";
+    let watch = state
+        .admit_lifecycle(
+            "session-1".into(),
+            LifecycleKind::Move,
+            super::lifecycle::LifecycleStart {
+                origin: super::lifecycle::LifecycleOrigin::Automatic,
+                resume_workspace_id: None,
+                request_key: None,
+                control: None,
+                phase: LifecyclePhase::Executing,
+                move_operation_id: None,
+                deferrable_admission: None,
+                holds_through_drain: false,
+            },
+            move |_, _, _, _session_admission| async move {
+                Ok(DaemonLifecycleResult::Move(mj_core::state::MoveOutcome {
+                    operation_id: "move-operation".into(),
+                    session_id: "session-1".into(),
+                    profile_id: "destination".into(),
+                    target_template_id: "local".into(),
+                    outcome: "failed".into(),
+                    error: Some("technical detail".into()),
+                    public_error: Some(
+                        "Move failed: the destination profile was refused; retry after fixing it"
+                            .into(),
+                    ),
+                    recovery: Some("Retry the Move.".into()),
+                }))
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            RuntimeState::wait_lifecycle_result(watch)
+        )
+        .await
+        .unwrap()
+        .is_ok()
+    );
+    let RemoteSessionRequest::Submit { command, reply, .. } =
+        tokio::time::timeout(Duration::from_secs(5), manager.requests.recv())
+            .await
+            .expect("the failed Move notice is delivered")
+            .unwrap()
+    else {
+        panic!("expected the failed Move notice");
+    };
+    assert!(
+        matches!(command, RelayCommand::RecordNotice { text } if text == sentence),
+        "notice must be the sentence the Move published"
+    );
+    reply.send(Ok(93)).unwrap();
     state.cancel_and_join_startup_prompts().await.unwrap();
 }
 
@@ -16449,10 +17056,12 @@ async fn daemon_api_exchange() {
         fs::create_dir_all(&bin).unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             let probe = bin.join("sw_vers");
-            fs::write(&probe, "#!/bin/sh\nprintf '25.0\\n'\n").unwrap();
-            fs::set_permissions(probe, fs::Permissions::from_mode(0o755)).unwrap();
+            mj_core::test_hooks::install_script_only_fake(
+                probe.parent().unwrap(),
+                probe.file_name().unwrap().to_str().unwrap(),
+                "#!/bin/sh\nprintf '25.0\\n'\n",
+            );
         }
         let mut child = mj_controller::controller::test_support::IsolatedTest::new(
             mj_controller::controller::test_support::test_name(
@@ -17500,6 +18109,10 @@ esac
                 .unwrap(),
         },
     );
+    config.bundles.insert(
+        "project".into(),
+        mj_controller::controller::test_support::local_bundle(Path::new("/project")),
+    );
     config.save().unwrap();
     let mut session = runtime_test_session(
         "queued-resume",
@@ -17513,6 +18126,14 @@ esac
         container_id: container.clone(),
         workspace_storage: mj_core::state::PodmanWorkspaceLocator::ContainerLayer,
     }));
+    let archive_dir = tempfile::tempdir().unwrap();
+    session.checkpoint = Some(Box::new(
+        mj_controller::controller::test_support::write_network_checkpoint_archive(
+            archive_dir.path(),
+            &session.id,
+            7,
+        ),
+    ));
     mj_controller::database::save_session(&session).unwrap();
     let state = test_runtime_state_loading_the_store();
     let release = Arc::new(tokio::sync::Notify::new());
@@ -18715,7 +19336,7 @@ async fn parent_suspend_records_only_children_it_stops_and_resume_keeps_failed_c
         true,
     )
     .unwrap();
-    let state = test_runtime_state_loading_the_store();
+    let (state, manager, _upgrades) = store_runtime_with_manager(&[parent_id]).await;
     state.suspend_session(parent_id.into()).await.unwrap();
     let load_flag = |id| {
         mj_controller::database::load_subagent(id)
@@ -18741,6 +19362,33 @@ async fn parent_suspend_records_only_children_it_stops_and_resume_keeps_failed_c
 
     // An already-running parent must retry a child's Resume. With no recovery
     // archive, the failure leaves its eligibility available on the next retry.
+    manager
+        .publisher
+        .publish(
+            parent_id.into(),
+            ManagedSessionView {
+                connected: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if manager
+                .control
+                .find_session(parent_id)
+                .await
+                .unwrap()
+                .is_some_and(|handle| handle.view().connected)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     parent.state = SessionState::Running;
     mj_controller::database::save_lifecycle_session(&parent).unwrap();
     let request = ResumeSessionRequest {
@@ -19035,8 +19683,6 @@ async fn spawn_orchestrator_close_clears_resume_for_an_already_stopped_owner() {
 #[cfg(unix)]
 #[tokio::test]
 async fn close_of_parked_owning_child_rolls_back_after_checkpoint_only_start_fails() {
-    use std::os::unix::fs::PermissionsExt;
-
     const NAME: &str = "close_of_parked_owning_child_rolls_back_after_checkpoint_only_start_fails";
     if !in_isolated_parked_test(NAME) {
         return;
@@ -19078,15 +19724,14 @@ async fn close_of_parked_owning_child_rolls_back_after_checkpoint_only_start_fai
     record.project_directory = Some(project);
     let worker = worker_root.join("hel");
     let start_marker = root.path().join("started");
-    std::fs::write(
-        &worker,
-        format!(
+    mj_core::test_hooks::install_script_only_fake(
+        worker.parent().unwrap(),
+        worker.file_name().unwrap().to_str().unwrap(),
+        &format!(
             "#!/bin/sh\n[ \"$2\" = stop ] && exit 0\nprintf '%s\\n' \"$*\" >> {}\n",
             start_marker.display(),
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     mj_controller::database::register_subagent_with_startup(
         &record,
         &runtime_test_subagent(child, parent),
@@ -19294,7 +19939,6 @@ async fn retired_harness_stop_keeps_independent_descendants() {
     use mj_controller::database::{self, test_fixtures};
     use mj_controller::test_isolation::{IsolatedTest, test_name};
     use mj_core::state::TargetLocator;
-    use std::os::unix::fs::PermissionsExt as _;
 
     const TEST: &str = "retired_harness_stop_keeps_independent_descendants";
     const CHILD: &str = "MJ_TEST_RETIRED_HARNESS_INDEPENDENT_DESCENDANTS";
@@ -19334,12 +19978,11 @@ async fn retired_harness_stop_keeps_independent_descendants() {
             let dir = worker_root(id);
             std::fs::create_dir_all(&dir).unwrap();
             let worker = dir.join("hel");
-            std::fs::write(
-                &worker,
+            mj_core::test_hooks::install_script_only_fake(
+                worker.parent().unwrap(),
+                worker.file_name().unwrap().to_str().unwrap(),
                 "#!/bin/sh\n[ \"$3\" != --help ] || exit 0\ntouch \"$4.stopped\"\n",
-            )
-            .unwrap();
-            std::fs::set_permissions(worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+            );
         }
         let data = worker_root(&independent.id).join("work");
         std::fs::write(&data, b"independent work").unwrap();
@@ -19994,7 +20637,7 @@ async fn first_worker_target_publication_excludes_an_owned_interrupted_create() 
         record.target = Some(Box::new(mj_core::state::TargetLocator::LocalBare {
             worker_root: format!("/mj-test/workers/{id}").into(),
         }));
-        mj_controller::database::save_new_session(&record, None, false, false).unwrap();
+        mj_controller::database::save_new_session(&record, None, None, false).unwrap();
     }
     let controller = Controller::load().unwrap();
     let mut state = test_runtime_state_with(controller);
@@ -20121,4 +20764,68 @@ async fn preferred_profile_mutations_persist_and_publish_to_the_runtime_feed() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn live_sync_destroy_cancels_writer_before_removing_mirrors() {
+    const CHILD: &str = "MJ_TEST_LIVE_SYNC_DESTROY";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        mj_controller::controller::test_support::IsolatedTest::new(
+            mj_controller::controller::test_support::test_name(
+                module_path!(),
+                "live_sync_destroy_cancels_writer_before_removing_mirrors",
+            ),
+        )
+        .env(CHILD, "1")
+        .env("MJ_INSTANCE", "live-sync-destroy")
+        .isolated_store(directory.path())
+        .env("HOME", directory.path())
+        .env(
+            mj_core::config::SESSION_INDEX_ENV,
+            directory.path().join("sessionwiki"),
+        )
+        .run();
+        return;
+    }
+    let _writer = mj_controller::database::install_isolated_test_writer();
+    for (id, state_value, stopped) in [
+        (
+            "0123456789abcdef0123456789abcdef",
+            SessionState::Running,
+            false,
+        ),
+        (
+            "abcdef0123456789abcdef0123456789",
+            SessionState::Stopped,
+            true,
+        ),
+    ] {
+        let session =
+            runtime_test_session(id, mj_core::workspace::DEFAULT_WORKSPACE_ID, state_value);
+        mj_controller::database::save_session(&session).unwrap();
+        let state = test_runtime_state_loading_the_store();
+        let dir = mj_core::config::DataLayout::current().session_mirror_build_dir(id, "build-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("incomplete"), b"partial").unwrap();
+        let slot = state
+            .session_manager
+            .session_gate
+            .project_memory_sync_slot(id);
+        let (guard, cancel) = slot.start_turn().unwrap();
+        let writer = mj_core::runtime::spawn(async move {
+            cancel.cancelled().await;
+            drop(guard);
+        });
+        if stopped {
+            state.archive_stopped_session(id.to_owned()).await.unwrap();
+        } else {
+            state
+                .force_destroy_session(id.to_owned(), BranchDisposition::Keep)
+                .await
+                .unwrap();
+        }
+        writer.await.unwrap();
+        assert!(!dir.parent().unwrap().exists());
+    }
 }

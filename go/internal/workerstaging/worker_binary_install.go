@@ -487,11 +487,11 @@ const mbxConfigScript = `set -eu
 directory=$1
 shift
 mkdir -p -- "$directory"
-chmod 700 -- "$directory"
+chmod -- 700 "$directory"
 temporary=$(mktemp "$directory/.config.XXXXXX")
 trap 'rm -f -- "$temporary"' EXIT HUP INT TERM
 cat > "$temporary"
-chmod 600 -- "$temporary"
+chmod -- 600 "$temporary"
 mv -f -- "$temporary" "$directory/config.toml"
 trap - EXIT HUP INT TERM
 for root in "$HOME/.config" "$@"; do
@@ -545,7 +545,7 @@ write_shim() {
         printf '%s\n' '#!/bin/sh' '# mjolnir-mbx-shim'
         printf '%s\n' "$body"
     } >"$temporary"
-    chmod 755 -- "$temporary"
+    chmod -- 755 "$temporary"
     mv -f -- "$temporary" "$target"
     trap - EXIT HUP INT TERM
 }
@@ -1098,6 +1098,7 @@ func InstallWorkerFiles(executor core.CommandExecutor, locator *core.TargetsTarg
 // ownership marker and profile on the session's target.
 func InstallWorkerProfileFiles(executor core.CommandExecutor, locator *core.TargetsTargetLocator, sessionID string, workerRoot string, profileHome string, staged StagedWorkerProfile) error {
 	launchConfig, ownership, profileStage := staged.Launch, staged.Ownership, staged.Profile
+	peer := filepath.Join(filepath.Dir(ownership), core.WorkerPeerFile)
 	switch locator.Kind {
 	case core.TargetsTargetLocatorLocalBare:
 		if info, err := os.Stat(profileStage); err == nil && info.IsDir() {
@@ -1124,12 +1125,19 @@ func InstallWorkerProfileFiles(executor core.CommandExecutor, locator *core.Targ
 				WithPurpose("install local worker launch configuration"),
 			core.NewCommandSpec("cp", []string{ownership, workerRoot + "/ownership.json"}).
 				WithPurpose("install local worker ownership marker"),
+			core.NewCommandSpec("cp", []string{peer, workerRoot + "/peer.json"}).
+				WithPurpose("install local worker peer metadata"),
 		} {
 			if _, err := targets.ExecuteChecked(executor, command); err != nil {
 				return err
 			}
 		}
 		return nil
+	case core.TargetsTargetLocatorSshHostBare:
+		if err := UnlinkHostBareProfileHome(executor, locator, sessionID, profileHome); err != nil {
+			return err
+		}
+		return InstallWorkerOverSSH(executor, locator.SSH, workerRoot, profileHome, launchConfig, ownership, profileStage, staged.SharedPaths)
 	case core.TargetsTargetLocatorAwsEc2, core.TargetsTargetLocatorSshBare:
 		return InstallWorkerOverSSH(executor, locator.SSH, workerRoot, profileHome, launchConfig, ownership, profileStage, staged.SharedPaths)
 	}
@@ -1157,6 +1165,7 @@ func InstallWorkerProfileFiles(executor core.CommandExecutor, locator *core.Targ
 
 	launchInstalled := workerRoot + "/launch.json"
 	ownershipInstalled := workerRoot + "/ownership.json"
+	peerInstalled := workerRoot + "/peer.json"
 	copyInto := func(source, destination string) core.CommandSpec {
 		return core.NewCommandSpec(engine, []string{"cp", source, containerID + ":" + destination})
 	}
@@ -1188,9 +1197,11 @@ func InstallWorkerProfileFiles(executor core.CommandExecutor, locator *core.Targ
 			WithPurpose("upload worker launch configuration"),
 		copyInto(stagedFile(ownership, "ownership.json"), ownershipInstalled).
 			WithPurpose("upload worker ownership marker"),
+		copyInto(stagedFile(peer, "peer.json"), peerInstalled).
+			WithPurpose("upload worker peer metadata"),
 		profileCopy.WithPurpose("upload harness profile allowlist"),
 		core.NewCommandSpec(engine, ContainerUploadOwnershipArgs(engine, containerID, workerRoot,
-			[]string{launchInstalled, ownershipInstalled, profileHome})).
+			[]string{launchInstalled, ownershipInstalled, peerInstalled, profileHome})).
 			WithPurpose("match uploaded files to the worker directory owner"),
 		containerExec("chmod", "-R", "go-rwx", profileHome).
 			WithPurpose("restrict harness profile permissions"),
@@ -1202,6 +1213,7 @@ func InstallWorkerProfileFiles(executor core.CommandExecutor, locator *core.Targ
 		workerFiles, err := workerFilesArchive([]workerFile{
 			{"launch.json", launchConfig},
 			{"ownership.json", ownership},
+			{"peer.json", peer},
 		})
 		if err != nil {
 			return err
@@ -1271,6 +1283,26 @@ func workerFilesArchive(files []workerFile) ([]byte, error) {
 	return buffer.Bytes(), nil
 }
 
+// UnlinkHostBareProfileHome replaces a whole-home link without traversing
+// its personal-home target.
+func UnlinkHostBareProfileHome(executor core.CommandExecutor, locator *core.TargetsTargetLocator, sessionID string, home string) error {
+	if locator.Kind != core.TargetsTargetLocatorSshHostBare {
+		return nil
+	}
+	command, err := core.CommandOnLocator(core.SshTrafficClassControl, locator, sessionID, []string{
+		"sh",
+		"-c",
+		`if [ -L "$1" ]; then rm -f -- "$1"; fi`,
+		"mj-unlink-profile",
+		home,
+	}, "unlink a shared host-bare profile home")
+	if err != nil {
+		return err
+	}
+	_, err = targets.ExecuteChecked(executor, command)
+	return err
+}
+
 // ClearProfileConfiguration refreshes configuration without removing native
 // history or skills the harness maintains itself. Absent destination
 // settings must not inherit the source's.
@@ -1278,6 +1310,9 @@ func ClearProfileConfiguration(executor core.CommandExecutor, locator *core.Targ
 	paths, protectedPaths := ProfileClearSpec(harness)
 	var script strings.Builder
 	script.WriteString("set -eu\n")
+	if locator.Kind == core.TargetsTargetLocatorSshHostBare {
+		fmt.Fprintf(&script, "if [ -L %s ]; then echo 'shared profile home' >&2; exit 1; fi\n", core.PosixQuote(home))
+	}
 	for _, relative := range paths {
 		path := core.Join(home, relative)
 		quoted := core.PosixQuote(core.Text(path))
@@ -1405,6 +1440,7 @@ func InstallWorkerOverSSH(executor core.CommandExecutor, ssh *core.SshTarget, wo
 	for _, file := range []struct{ source, remote string }{
 		{launchConfig, workerRoot + "/launch.json"},
 		{ownership, workerRoot + "/ownership.json"},
+		{filepath.Join(filepath.Dir(ownership), core.WorkerPeerFile), workerRoot + "/peer.json"},
 	} {
 		if err := UploadWorkerFile(executor, ssh, file.source, file.remote, "upload SSH worker file"); err != nil {
 			return err

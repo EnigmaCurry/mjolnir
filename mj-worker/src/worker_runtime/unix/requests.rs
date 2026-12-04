@@ -1,6 +1,162 @@
 use super::*;
 use tracing::{Instrument, instrument::WithSubscriber};
 
+pub(super) fn is_empty_drain(relay: &RelayCell, envelope: &RelayRequestEnvelope) -> bool {
+    if envelope.protocol_version != mj_core::relay::RELAY_PROTOCOL_VERSION
+        || envelope.request_id.trim().is_empty()
+        || envelope.request_id.len() > 256
+    {
+        return false;
+    }
+    if let RelayRequest::DrainMailbox {
+        hook_event,
+        conversation_id,
+        ..
+    } = &envelope.request
+    {
+        !crate::relay::view::drain_needs_lock(
+            &relay.drain_gate(),
+            hook_event,
+            conversation_id.as_deref(),
+        )
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn handle_request(
+    relay: &Arc<RelayCell>,
+    envelope: RelayRequestEnvelope,
+    harness_preparation: Option<mj_core::relay::HarnessPreparation>,
+) -> Result<RelayResponseEnvelope> {
+    let empty_drain = is_empty_drain(relay, &envelope);
+    handle_request_with_gate(relay, envelope, harness_preparation, empty_drain).await
+}
+
+pub(super) async fn live_sync_response(
+    relay: &Arc<RelayCell>,
+    envelope: RelayRequestEnvelope,
+    active: &mut Option<super::live_sync::PreparedSync>,
+) -> RelayResponseEnvelope {
+    let code = if matches!(envelope.request, RelayRequest::PrepareSync { .. }) {
+        RelayErrorCode::InvalidState
+    } else {
+        RelayErrorCode::InvalidRequest
+    };
+    let request = envelope.clone();
+    let rejection = relay
+        .read(move |relay| relay.envelope_rejection(&request))
+        .await;
+    let body = if let Some(body) = rejection {
+        body
+    } else {
+        let result = match envelope.request {
+            RelayRequest::PrepareSync {
+                known,
+                repositories,
+            } => match relay.live_sync.clone().try_lock_owned() {
+                Err(_) => Err(anyhow::anyhow!("a live sync is already prepared")),
+                Ok(permit) => {
+                    let capture = relay
+                        .read(|guard| {
+                            guard.live_sync_fields().map(|fields| {
+                                (
+                                    guard.root().to_owned(),
+                                    guard.operational_state().native_session_id,
+                                    fields,
+                                )
+                            })
+                        })
+                        .await;
+                    match capture {
+                        Err(error) => Err(error),
+                        Ok((root, native_id, fields)) => {
+                            match mj_core::runtime::spawn_blocking(move || {
+                                super::live_sync::prepare(
+                                    &root,
+                                    known,
+                                    repositories,
+                                    fields,
+                                    native_id,
+                                    permit,
+                                )
+                            })
+                            .await
+                            {
+                                Ok(Ok((prepared, response))) => {
+                                    *active = Some(prepared);
+                                    Ok(response)
+                                }
+                                Ok(Err(error)) => Err(error),
+                                Err(error) => Err(error.into()),
+                            }
+                        }
+                    }
+                }
+            },
+            RelayRequest::ReadSyncRange {
+                prepare_id,
+                file,
+                offset,
+                len,
+            } => {
+                if let Some(prepared) = active.take() {
+                    match mj_core::runtime::spawn_blocking(move || {
+                        let result =
+                            super::live_sync::read(&prepared, &prepare_id, &file, offset, len);
+                        (prepared, result)
+                    })
+                    .await
+                    {
+                        Ok((prepared, result)) => {
+                            *active = Some(prepared);
+                            result
+                        }
+                        Err(error) => Err(error.into()),
+                    }
+                } else {
+                    Err(anyhow::anyhow!("unknown prepare id"))
+                }
+            }
+            RelayRequest::ReleaseSync { prepare_id } => {
+                if let Some(prepared) = active.take() {
+                    match mj_core::runtime::spawn_blocking(move || {
+                        let result = super::live_sync::release(&prepared, &prepare_id);
+                        let retained = if result.is_err() {
+                            Some(prepared)
+                        } else {
+                            drop(prepared);
+                            None
+                        };
+                        (retained, result)
+                    })
+                    .await
+                    {
+                        Ok((retained, result)) => {
+                            *active = retained;
+                            result
+                        }
+                        Err(error) => Err(error.into()),
+                    }
+                } else {
+                    Err(anyhow::anyhow!("unknown prepare id"))
+                }
+            }
+            _ => unreachable!(),
+        };
+        match result {
+            Ok(payload) => RelayResponseBody::Ok { payload },
+            Err(error) => compaction_error(code, &format!("{error:#}")),
+        }
+    };
+    RelayResponseEnvelope {
+        request_id: envelope.request_id,
+        protocol_version: envelope.protocol_version,
+        body,
+    }
+}
+
 /// Answer one relay request, keeping the relay lock for exactly as long as
 /// the request needs it.
 ///
@@ -13,55 +169,166 @@ use tracing::{Instrument, instrument::WithSubscriber};
 /// `record_runtime_event`, and once its bounded event channel fills the
 /// agent's turn stalls with it. So attach captures a plan under the lock
 /// and does its reading on a blocking thread with the lock released.
-pub(crate) async fn handle_request(
+pub(crate) async fn handle_request_with_gate(
     relay: &Arc<RelayCell>,
     envelope: RelayRequestEnvelope,
     harness_preparation: Option<mj_core::relay::HarnessPreparation>,
+    empty_drain: bool,
 ) -> Result<RelayResponseEnvelope> {
-    // Sealing and garbage collection can move the segments a plan named
-    // while it is being read. That is not the controller's fault and not
-    // its problem: plan again against the journal as it now stands. The
-    // journal only moves that way once per sealed megabyte or per
-    // acknowledgement, so a couple of attempts always outrun it.
-    const REPLAN_ATTEMPTS: usize = 3;
-
-    let mut deferred = {
-        let mut guard = relay.lock().expect("relay state lock poisoned");
-        match guard.take_deferred_attach(&envelope) {
-            Some(deferred) => deferred,
-            None => return Ok(guard.handle(envelope)),
-        }
-    };
-    for _ in 0..REPLAN_ATTEMPTS {
-        deferred.set_harness_preparation(harness_preparation.clone());
-        let generation = deferred.journal_generation();
-        let response = mj_core::runtime::spawn_blocking(move || deferred.finish())
-            .await
-            .context("assemble relay replay page")?;
-        if !matches!(response.body, RelayResponseBody::Error { .. }) {
-            let mut guard = relay.lock().expect("relay state lock poisoned");
-            if guard.journal_generation() == generation {
-                guard.remember_replay_cursor(&response);
-            }
-            return Ok(response);
-        }
-        let replanned = {
-            let guard = relay.lock().expect("relay state lock poisoned");
-            if guard.journal_generation() == generation {
-                // The journal never moved, so this really is the answer.
-                return Ok(response);
-            }
-            guard.take_deferred_attach(&envelope)
-        };
-        match replanned {
-            Some(next) => deferred = next,
-            None => break,
-        }
+    let started = std::time::Instant::now();
+    let method = envelope.request.method_name();
+    if empty_drain {
+        tracing::debug!(
+            method,
+            lock_wait_us = 0u64,
+            total_us = started.elapsed().as_micros() as u64,
+            "relay request timing"
+        );
+        return Ok(RelayResponseEnvelope {
+            request_id: envelope.request_id,
+            protocol_version: envelope.protocol_version,
+            body: RelayResponseBody::Ok {
+                payload: RelayResponsePayload::MailboxDrained {
+                    lease_id: None,
+                    text: None,
+                    count: 0,
+                    contexts: Vec::new(),
+                },
+            },
+        });
     }
-    Ok(DeferredRelayAttach::stale_journal_response(
-        envelope.request_id,
-        envelope.protocol_version,
-    ))
+
+    let attach_envelope = envelope.clone();
+    let lock_started = std::time::Instant::now();
+    let (lock_wait_us, raw, response, before, after) = relay
+        .write(move |guard| {
+            let waited_us = lock_started.elapsed().as_micros() as u64;
+            let before = guard.timing;
+            match guard.take_raw_attach(&envelope, harness_preparation.clone()) {
+                Ok(Some(raw)) => (waited_us, Some(raw), None, before, guard.timing),
+                Ok(None) => {
+                    let response =
+                        guard.handle_with_preparation(envelope, None, harness_preparation);
+                    (waited_us, None, Some(response), before, guard.timing)
+                }
+                Err(error) => {
+                    let protocol_error = if let (
+                        Some(corrupt),
+                        RelayRequest::Attach {
+                            after_ordinal,
+                            after_digest,
+                            ..
+                        },
+                    ) = (
+                        error.downcast_ref::<crate::relay::db::UnreadableRelayOutbox>(),
+                        &envelope.request,
+                    ) {
+                        guard
+                            .desynchronized_after_unreadable_outbox(
+                                *after_ordinal,
+                                after_digest,
+                                corrupt.recover_after,
+                                corrupt.detail.clone(),
+                            )
+                            .unwrap_or_else(internal_relay_error)
+                    } else {
+                        internal_relay_error(error)
+                    };
+                    (
+                        waited_us,
+                        None,
+                        Some(RelayResponseEnvelope {
+                            request_id: envelope.request_id,
+                            protocol_version: envelope.protocol_version,
+                            body: RelayResponseBody::Error {
+                                error: protocol_error,
+                            },
+                        }),
+                        before,
+                        guard.timing,
+                    )
+                }
+            }
+        })
+        .await;
+    let response = match raw {
+        Some(raw) => match mj_core::runtime::spawn_blocking(move || raw.finish())
+            .await
+            .context("assemble relay replay page")?
+        {
+            Ok(response) => response,
+            Err(error) => {
+                let protocol_error = if let (
+                    Some(corrupt),
+                    RelayRequest::Attach {
+                        after_ordinal,
+                        after_digest,
+                        ..
+                    },
+                ) = (
+                    error.downcast_ref::<crate::relay::db::UnreadableRelayOutbox>(),
+                    &attach_envelope.request,
+                ) {
+                    let recover_after = corrupt.recover_after;
+                    let detail = corrupt.detail.clone();
+                    let after_ordinal = *after_ordinal;
+                    let after_digest = after_digest.clone();
+                    relay
+                        .read(move |r| {
+                            r.desynchronized_after_unreadable_outbox(
+                                after_ordinal,
+                                &after_digest,
+                                recover_after,
+                                detail,
+                            )
+                        })
+                        .await
+                        .unwrap_or_else(internal_relay_error)
+                } else {
+                    internal_relay_error(error)
+                };
+                RelayResponseEnvelope {
+                    request_id: attach_envelope.request_id,
+                    protocol_version: attach_envelope.protocol_version,
+                    body: RelayResponseBody::Error {
+                        error: protocol_error,
+                    },
+                }
+            }
+        },
+        None => response.expect("raw attach or direct response"),
+    };
+    let total_us = started.elapsed().as_micros() as u64;
+    let error = matches!(response.body, RelayResponseBody::Error { .. });
+    macro_rules! log_timing {
+        ($level:ident) => {
+            tracing::$level!(
+                method,
+                total_us,
+                lock_wait_us,
+                stage_clone_us = (after.stage_clone_us - before.stage_clone_us) as u64,
+                budget_serialize_us =
+                    (after.budget_serialize_us - before.budget_serialize_us) as u64,
+                journal_sync_us = (after.journal_sync_us - before.journal_sync_us) as u64,
+                snapshot_persist_us =
+                    (after.snapshot_persist_us - before.snapshot_persist_us) as u64,
+                journal_appends = after.journal_appends,
+                snapshot_persists = after.snapshot_persists,
+                acknowledge_snapshot_persists = after.acknowledge_snapshot_persists,
+                drain_mailbox_persists = after.drain_mailbox_persists,
+                ack_mailbox_persists = after.ack_mailbox_persists,
+                agent_message_chunk_appends = after.agent_message_chunk_appends,
+                error,
+                "relay request timing"
+            );
+        };
+    }
+    if total_us >= 100_000 || error {
+        log_timing!(info);
+    } else {
+        log_timing!(debug);
+    }
+    Ok(response)
 }
 
 pub(crate) async fn review_capture_response(
@@ -163,10 +430,10 @@ pub(crate) async fn background_task_stop_response(
     let RelayRequest::StopBackgroundTask { background_task_id } = envelope.request else {
         unreachable!("background_task_stop_response only serves task stops")
     };
+    let task_id = background_task_id.clone();
     let target = relay
-        .lock()
-        .expect("relay state lock poisoned")
-        .background_task_stop_target(&background_task_id);
+        .write(move |relay| relay.background_task_stop_target(&task_id))
+        .await;
     let body = match (commands, target) {
         (None, _) => compaction_error(
             RelayErrorCode::InvalidState,
@@ -183,12 +450,11 @@ pub(crate) async fn background_task_stop_response(
                 } => Some((session_id.clone(), task_id.clone())),
                 _ => None,
             };
-            let stop_not_sent = || {
-                if let Some((session_id, task_id)) = &claude_task_id {
+            let stop_not_sent = || async {
+                if let Some((session_id, task_id)) = claude_task_id.clone() {
                     relay
-                        .lock()
-                        .expect("relay state lock poisoned")
-                        .claude_stop_not_sent(session_id, task_id);
+                        .write(move |relay| relay.claude_stop_not_sent(&session_id, &task_id))
+                        .await;
                 }
             };
             let (resolved, resolution) = tokio::sync::oneshot::channel();
@@ -203,11 +469,11 @@ pub(crate) async fn background_task_stop_response(
                         },
                     },
                     Ok(Err(message)) => {
-                        stop_not_sent();
+                        stop_not_sent().await;
                         compaction_error(RelayErrorCode::InvalidState, &message)
                     }
                     Err(_) => {
-                        stop_not_sent();
+                        stop_not_sent().await;
                         compaction_error(
                             RelayErrorCode::Internal,
                             "ACP runtime stopped before resolving the background task stop",
@@ -215,7 +481,7 @@ pub(crate) async fn background_task_stop_response(
                     }
                 },
                 Err(_) => {
-                    stop_not_sent();
+                    stop_not_sent().await;
                     compaction_error(
                         RelayErrorCode::Internal,
                         "ACP runtime stopped before accepting the background task stop",
@@ -1165,6 +1431,15 @@ pub(crate) async fn write_logged_response(
         );
     }
     write_response(writer, response).await
+}
+
+fn internal_relay_error(error: anyhow::Error) -> RelayProtocolError {
+    RelayProtocolError {
+        code: RelayErrorCode::Internal,
+        message: format!("{error:#}"),
+        retryable: true,
+        detail: None,
+    }
 }
 
 #[cfg(test)]

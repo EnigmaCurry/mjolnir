@@ -87,7 +87,7 @@ func CaptureCheckpointWithNativeState(spec *CheckpointCaptureSpec, git GitComman
 		if captured != nil {
 			return *captured, nil
 		}
-		if err := os.RemoveAll(resolved.StagePath); err != nil {
+		if err := core.RemoveDirAllChecked(resolved.StagePath); err != nil {
 			return CapturedCheckpoint{}, fmt.Errorf("remove stale checkpoint prestage %s: %w", resolved.StagePath, err)
 		}
 	}
@@ -253,7 +253,7 @@ func refreshCheckpointStage(spec *CheckpointCaptureSpec, sourceFingerprintBefore
 	}
 	repositoriesRoot := core.Join(spec.StagePath, "repositories")
 	if checkpointExists(repositoriesRoot) {
-		if err := os.RemoveAll(repositoriesRoot); err != nil {
+		if err := core.RemoveDirAllChecked(repositoriesRoot); err != nil {
 			return nil, fmt.Errorf("replace prestaged repository state %s: %w", repositoriesRoot, err)
 		}
 	}
@@ -521,15 +521,6 @@ func checkpointReportSources(workspaceRoot string, directories *[]string) ([]che
 	return roots, nil
 }
 
-// checkpointSaturatingAdd is u64::saturating_add.
-func checkpointSaturatingAdd(left, right uint64) uint64 {
-	sum, carry := bits.Add64(left, right, 0)
-	if carry != 0 {
-		return math.MaxUint64
-	}
-	return sum
-}
-
 // collectSubagentReports returns the newest regular report files that fit,
 // plus metadata about the files left out.
 func collectSubagentReports(workspaceRoot string, reportDirectories *[]string) ([]core.NativeArtifact, CheckpointReportOmissions, error) {
@@ -577,7 +568,7 @@ func collectSubagentReports(workspaceRoot string, reportDirectories *[]string) (
 				relative := core.Join(next.prefix, stripped)
 				if parent, ok := checkpointParent(relative); ok && parent != "" {
 					child := checkpointLossy([]byte(checkpointComponents(relative)[0].text))
-					directories[child] = checkpointSaturatingAdd(directories[child], uint64(info.Size()))
+					directories[child] = core.SaturatingAddUint64(directories[child], uint64(info.Size()))
 				}
 				files = append(files, reportFile{modified: info.ModTime(), size: uint64(info.Size()), path: path, relative: relative})
 			}
@@ -593,9 +584,9 @@ func collectSubagentReports(workspaceRoot string, reportDirectories *[]string) (
 	artifacts := []core.NativeArtifact{}
 	var omitted CheckpointReportOmissions
 	for _, report := range files {
-		if checkpointSaturatingAdd(total, report.size) > core.MaxCheckpointReportBytes {
+		if core.SaturatingAddUint64(total, report.size) > core.MaxCheckpointReportBytes {
 			omitted.Files++
-			omitted.Bytes = checkpointSaturatingAdd(omitted.Bytes, report.size)
+			omitted.Bytes = core.SaturatingAddUint64(omitted.Bytes, report.size)
 			continue
 		}
 		data, grown, err := readSubagentReport(report.path, core.MaxCheckpointReportBytes-total+1, total)
@@ -607,7 +598,7 @@ func collectSubagentReports(workspaceRoot string, reportDirectories *[]string) (
 		// generation.
 		if grown != nil {
 			omitted.Files++
-			omitted.Bytes = checkpointSaturatingAdd(omitted.Bytes, *grown)
+			omitted.Bytes = core.SaturatingAddUint64(omitted.Bytes, *grown)
 			continue
 		}
 		total += uint64(len(data))
@@ -655,7 +646,7 @@ func readSubagentReport(path string, limit uint64, total uint64) (data []byte, g
 	if err != nil {
 		return nil, nil, fmt.Errorf("read sub-agent report %s: %w", path, err)
 	}
-	if checkpointSaturatingAdd(total, uint64(len(data))) > core.MaxCheckpointReportBytes {
+	if core.SaturatingAddUint64(total, uint64(len(data))) > core.MaxCheckpointReportBytes {
 		info, err := file.Stat()
 		if err != nil {
 			return nil, nil, fmt.Errorf("inspect growing report %s: %w", path, err)
@@ -755,7 +746,7 @@ func PackCheckpoint(spec *CheckpointPackSpec) (TargetCheckpoint, error) {
 	}
 
 	result, resultErr := packStagedCheckpoint(spec, stagePath, outputPath, started)
-	if cleanupErr := os.RemoveAll(stagePath); cleanupErr != nil && !errors.Is(cleanupErr, fs.ErrNotExist) {
+	if cleanupErr := core.RemoveDirAllChecked(stagePath); cleanupErr != nil {
 		if resultErr == nil {
 			return TargetCheckpoint{}, fmt.Errorf("remove consumed checkpoint stage %s: %w", stagePath, cleanupErr)
 		}
@@ -1656,8 +1647,22 @@ func collectCheckpointNativeArtifactsWithReports(session *core.SessionManifest, 
 				return nil, CheckpointReportOmissions{}, errors.New("project memory replica is outside the harness home")
 			}
 			if checkpointIsDir(root) {
-				if err := collectClaudeMemoryTree(harnessHome, root, &artifacts); err != nil {
+				if err := collectProjectMemoryTree(harnessHome, root, &artifacts); err != nil {
 					return nil, CheckpointReportOmissions{}, err
+				}
+			}
+			if baseline := launch.ProjectMemory.BaselineRoot; baseline != nil && *baseline != "" {
+				baseline, err := resolveHomeRelativeTargetPath(*baseline)
+				if err != nil {
+					return nil, CheckpointReportOmissions{}, err
+				}
+				if !checkpointPathStartsWith(baseline, harnessHome) {
+					return nil, CheckpointReportOmissions{}, errors.New("project memory baseline is outside the harness home")
+				}
+				if checkpointIsDir(baseline) {
+					if err := collectProjectMemoryTree(harnessHome, baseline, &artifacts); err != nil {
+						return nil, CheckpointReportOmissions{}, err
+					}
 				}
 			}
 		}
@@ -1670,6 +1675,28 @@ func collectCheckpointNativeArtifactsWithReports(session *core.SessionManifest, 
 		return checkpointPathEqual(left.RelativePath, right.RelativePath)
 	})
 	return artifacts, omittedReports, nil
+}
+
+// collectProjectMemoryTree collects a memory tree. Native archives store
+// files, so retain an empty memory root with a hidden marker. Memory
+// snapshots ignore hidden entries, including this marker.
+func collectProjectMemoryTree(home, root string, artifacts *[]core.NativeArtifact) error {
+	before := len(*artifacts)
+	if err := collectClaudeMemoryTree(home, root, artifacts); err != nil {
+		return err
+	}
+	if len(*artifacts) == before {
+		relative, ok := checkpointStripPrefix(root, home)
+		if !ok {
+			return errCheckpointPrefixNotFound
+		}
+		*artifacts = append(*artifacts, core.NativeArtifact{
+			RelativePath: core.Join(relative, ".mj-checkpoint-empty"),
+			Data:         core.NativeArtifactDataBytes([]byte{}),
+			Mode:         0o600,
+		})
+	}
+	return nil
 }
 
 // projectMemoryCheckpointLaunch: checkpoint exporters can be refreshed
@@ -1688,7 +1715,8 @@ func (l *projectMemoryCheckpointLaunch) UnmarshalJSON(data []byte) error {
 }
 
 type projectMemoryCheckpointEndpoint struct {
-	Root string `json:"root"`
+	Root         string  `json:"root"`
+	BaselineRoot *string `json:"baseline_root" serde:"default"`
 }
 
 // UnmarshalJSON requires root and accepts unknown fields, as serde does for

@@ -806,7 +806,7 @@ func TestAMissingSecretIsNamedInOneLineWhereItsProfileIsUsed(t *testing.T) {
 func TestASaveKeepsSettingsWrittenAtTheirDefaultAndRemovesRetiredKeys(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.toml")
 	kept := fmt.Sprintf("version = %d\ntheme = \"auto\"\n\n[daemon]\nruntime = \"host\"\n\n[phone]\nenabled = false\n", ConfigVersion)
-	configTestWrite(t, path, kept+"\n[subagents]\nmax_concurrent = 6\nenabled = true\n\n[sessionwiki]\nenabled = true\n")
+	configTestWrite(t, path, kept+"\n[subagents]\nmax_concurrent = 6\nenabled = true\n\n[quota]\nprefer = [\"codex\"]\n\n[sessionwiki]\nenabled = true\n")
 	configTestSave(t, configTestLoad(t, path), path)
 	// The written default stays beside the removed key; a table that held
 	// only a retired key goes with it.
@@ -1457,8 +1457,6 @@ func TestGithubAppConfigurationIsOptionalAndRoundTrips(t *testing.T) {
 	configured.Github.Watch.IntervalSeconds = 30
 	configured.Github.Watch.APIBase = "http://127.0.0.1:9411"
 	configured.Github.Watch.Enabled = false
-	configured.Github.Watch.LocalInference = true
-	configured.Github.Watch.UseGPU = false
 	if configured.GithubEventsEnabled() {
 		t.Fatal("events are off")
 	}
@@ -1480,9 +1478,16 @@ func TestGithubAppConfigurationIsOptionalAndRoundTrips(t *testing.T) {
 
 	jevOff := DefaultConfig()
 	jevOff.Jev.Enabled = false
-	if jevOff.GithubEventsEnabled() {
-		t.Fatal("Jev off turns events off")
+	if !jevOff.GithubEventsEnabled() {
+		t.Fatal("GitHub events do not depend on Jev")
 	}
+
+	configTestWrite(t, path, "version = 1\n[github.watch]\nlocal_inference = true\nuse_gpu = false\n")
+	legacyWatch := configTestLoad(t, path)
+	configTestSave(t, legacyWatch, path)
+	saved := configTestReadFile(t, path)
+	configTestLacks(t, saved, "local_inference")
+	configTestLacks(t, saved, "use_gpu")
 
 	for _, test := range []struct {
 		legacy, current *bool
@@ -2092,7 +2097,7 @@ machine = "builder"
 		if configTestReadFile(t, path) != source {
 			t.Fatal("load is read-only")
 		}
-		for _, id := range []string{"local", "builder", "other"} {
+		for _, id := range []MachineID{"local", "builder", "other"} {
 			cache := configTestMachineCache(t, config.Machines[id])
 			if cache == nil || cache.Enabled == nil || *cache.Enabled {
 				t.Fatalf("%s cache %+v", id, cache)
@@ -2185,7 +2190,7 @@ enabled = true
 
 func TestLegacyGlobalCacheOptOutIsAppliedAfterFusedTargetConversion(t *testing.T) {
 	config := configTestFromTOML(t, configTestVersionTenConfig+"\n[build_cache]\nenabled = false\n")
-	for _, id := range []string{"local", "builder.example.com"} {
+	for _, id := range []MachineID{"local", "builder.example.com"} {
 		if cache := configTestMachineCache(t, config.Machines[id]); cache == nil || cache.Enabled == nil || *cache.Enabled {
 			t.Fatalf("%s cache %+v", id, cache)
 		}
@@ -2704,7 +2709,7 @@ func TestAVersionTenConfigBecomesMachinesAndRuntimesOnTheNextSave(t *testing.T) 
 	if config.Version != ConfigVersion {
 		t.Fatal(config.Version)
 	}
-	if got := sortedKeys(config.Machines); !slices.Equal(got, []string{"aws", "builder.example.com", "local"}) {
+	if got := sortedKeys(config.Machines); !slices.Equal(got, []MachineID{"aws", "builder.example.com", "local"}) {
 		t.Fatalf("machines %v", got)
 	}
 	cache := TargetBuildCache{MaxTotalSize: configTestPtr("50GiB")}
@@ -2909,49 +2914,6 @@ func TestAReleasePinsItsVersionAndADevelopmentBuildUsesLatest(t *testing.T) {
 	if got := ContainerImageFor(version, false); got != "ghcr.io/brokkai/mjolnir/daemon:latest" {
 		t.Fatal(got)
 	}
-}
-
-func configTestContainerTarget(image string) TargetTemplate {
-	return TargetTemplateLocalDocker{ContainerTemplate: ContainerTemplate{
-		Image:            image,
-		PullPolicy:       ImagePullPolicyAuto,
-		WorkspaceStorage: PodmanWorkspaceStoragePodmanVolume{},
-	}}
-}
-
-func TestMigratingTheLegacyDefaultImageRewritesOnlyTheDefault(t *testing.T) {
-	sessionDefault := DefaultSessionImage
-	defaultTarget := configTestContainerTarget(LegacyDefaultContainerImage)
-	migrateLegacyDefaultImage(&defaultTarget, sessionDefault)
-	if defaultTarget.Container().Image != sessionDefault {
-		t.Fatal(defaultTarget.Container().Image)
-	}
-
-	custom := configTestContainerTarget("example.invalid/agent:1")
-	migrateLegacyDefaultImage(&custom, sessionDefault)
-	if custom.Container().Image != "example.invalid/agent:1" {
-		t.Fatal(custom.Container().Image)
-	}
-}
-
-// A file written before the running build's default image existed must
-// follow that build instead of pinning the image that was current when it was
-// written.
-func TestAVersion14FileFollowsTheRunningBuildsDefaultImage(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.toml")
-	configTestWrite(t, path, fmt.Sprintf("version = 14\n"+
-		"[targets.podman]\nkind = \"podman\"\nimage = \"%s\"\n"+
-		"[targets.custom]\nkind = \"docker\"\nimage = \"example.invalid/agent:1\"\n", LegacyDefaultContainerImage))
-	config := configTestLoad(t, path)
-	if config.Version != ConfigVersion || config.Targets["podman"].Container().Image != DefaultSessionImage {
-		t.Fatal("the legacy default image follows the build")
-	}
-	configTestSave(t, config, path)
-	saved := configTestReadFile(t, path)
-	configTestContains(t, saved, fmt.Sprintf("version = %d", ConfigVersion))
-	// The default is implicit now; only the customized image stays pinned.
-	configTestLacks(t, saved, fmt.Sprintf("image = \"%s\"", LegacyDefaultContainerImage))
-	configTestContains(t, saved, "example.invalid/agent:1")
 }
 
 func TestLegacyProfileSubagentsLoadWithoutMigrationAndDisappearOnSave(t *testing.T) {
@@ -3534,4 +3496,41 @@ func unmarshalJSONGeneric(data []byte, value any) error {
 		return errors.New(err.Error())
 	}
 	return nil
+}
+
+func TestRoleDiffDescribesOrderAndMultipleChanges(t *testing.T) {
+	choice := func(model string) SubagentChoice { return SubagentChoice{Model: model} }
+	defaults := DefaultConfig()
+	old := RoleAssignmentSnapshotFromConfig(&defaults)
+	diff := func(old, new RoleAssignmentSnapshot) *string {
+		if summary, ok := DiffRoleAssignments(&old, &new); ok {
+			return &summary
+		}
+		return nil
+	}
+	check := func(got *string, want string) {
+		t.Helper()
+		if got == nil || *got != want {
+			t.Fatalf("got %v, want %q", got, want)
+		}
+	}
+	if got := diff(old, old); got != nil {
+		t.Fatalf("got %q, want none", *got)
+	}
+	a := old
+	a.Primary = []SubagentChoice{choice("a")}
+	check(diff(old, a), "Primary: off → a")
+	b := a
+	b.Primary = []SubagentChoice{choice("b")}
+	check(diff(a, b), "Primary: a → b")
+	a.Subtle = []SubagentChoice{choice("a"), choice("b")}
+	b = a
+	b.Subtle = []SubagentChoice{choice("b"), choice("c")}
+	check(diff(a, b), "Subtle: +c, -a")
+	b.Subtle = []SubagentChoice{choice("b"), choice("a")}
+	check(diff(a, b), "Subtle: reordered (b, a)")
+	writer := choice("writer")
+	b.BriefWriter = &writer
+	check(diff(a, b), "Subtle: reordered (b, a); Brief writer: off → writer")
+	check(diff(b, a), "Subtle: reordered (a, b); Brief writer: writer → off")
 }

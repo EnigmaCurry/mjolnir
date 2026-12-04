@@ -555,6 +555,7 @@ func TestPushCompatibleMigrationBaselinesFirstAuthoritativeMap(t *testing.T) {
 	if err := pushSubscribeWith(db, subscription); err != nil {
 		t.Fatal(err)
 	}
+	restoreGithubV166Schema(t, db)
 	restorePre153TranscriptLayout(t, db)
 	if _, err := db.Exec(`DROP TABLE push_entry_deliveries;
              DROP TABLE push_entries;
@@ -573,7 +574,7 @@ func TestPushCompatibleMigrationBaselinesFirstAuthoritativeMap(t *testing.T) {
 	if _, err := db.Exec("INSERT INTO push_deliveries(endpoint,episode,payload,accepted) VALUES(?1,'legacy','{}',0)", subscription.Endpoint); err != nil {
 		t.Fatal(err)
 	}
-	err = migrateSchema(db)
+	err = migrateSchema(db, nil)
 	if err == nil || !strings.Contains(err.Error(), "fixture boundary after push ledger") {
 		t.Fatalf("migration = %v", err)
 	}
@@ -593,7 +594,7 @@ func TestPushCompatibleMigrationBaselinesFirstAuthoritativeMap(t *testing.T) {
 
 	// Test the remaining compatible revisions before the separate fence for
 	// checkpoint mail.
-	err = migrateSchema(db)
+	err = migrateSchema(db, nil)
 	if err == nil || !strings.Contains(err.Error(), "fixture boundary before mail fence") {
 		t.Fatalf("migration = %v", err)
 	}
@@ -610,7 +611,7 @@ func TestPushCompatibleMigrationBaselinesFirstAuthoritativeMap(t *testing.T) {
 	if err := beforeMail.ensureSupportedBy(137); err != nil {
 		t.Fatal(err)
 	}
-	if err := migrateSchema(db); err != nil {
+	if err := migrateSchema(db, nil); err != nil {
 		t.Fatal(err)
 	}
 

@@ -58,7 +58,7 @@ func SaveImportedSession(session *core.SessionRecord, materialized *core.Materia
 		if exists {
 			return unitResult{}, errors.New("imported session already exists")
 		}
-		if err := insertSession(tx, &sessionCopy); err != nil {
+		if err := insertSession(tx, &sessionCopy, configuredSessionsRoot()); err != nil {
 			return unitResult{}, err
 		}
 		if err := writeMaterializedSession(tx, &materializedCopy); err != nil {
@@ -133,7 +133,7 @@ func saveNewSessionWithPreferencesTo(path string, session *core.SessionRecord, c
 	if session.LastProfile == "" {
 		return errors.New("a session profile id cannot use the reserved legacy preference key")
 	}
-	if err := insertSession(tx, session); err != nil {
+	if err := insertSession(tx, session, sessionsRootFor(path)); err != nil {
 		return err
 	}
 	if _, err := insertCreateIntent(tx, session, preferences.RememberLaunchChoices); err != nil {
@@ -275,7 +275,7 @@ func RegisterSubagentWithStartupAdmitted(session *core.SessionRecord, subagent *
 			parentID := subagentCopy.ParentSessionID
 			parent = &parentID
 		}
-		if err := insertSessionWithParent(tx, &sessionCopy, parent); err != nil {
+		if err := insertSessionWithParent(tx, &sessionCopy, parent, configuredSessionsRoot()); err != nil {
 			return unitResult{}, err
 		}
 		if _, err := insertCreateIntent(tx, &sessionCopy, false); err != nil {
@@ -353,8 +353,12 @@ func LoadSubagent(childSessionID string) (*core.SubagentRecord, error) {
 		return nil, err
 	}
 	defer connection.Close()
+	return loadSubagentWith(connection, childSessionID)
+}
+
+func loadSubagentWith(connection Queryer, childSessionID string) (*core.SubagentRecord, error) {
 	var stored string
-	err = connection.QueryRow("SELECT record_json FROM subagent_sessions WHERE child_session_id = ?1", childSessionID).Scan(&stored)
+	err := connection.QueryRow("SELECT record_json FROM subagent_sessions WHERE child_session_id = ?1", childSessionID).Scan(&stored)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -710,12 +714,51 @@ func recordSubagentReportDirTo(path string, childSessionID string, reportDir str
 	return recordSubagentReportDirWith(connection, childSessionID, reportDir)
 }
 
+// recordSubagentReportDirWith: one writer owns both facts: the child's
+// report directory and the environment's obligation to capture and remove
+// that directory. Recording the same directory again is the same fact, so
+// the environment row is present already and is left alone; the check and
+// both writes share one transaction (the caller's, or its own when
+// connection is a *Connection outside one, as Rust checks is_autocommit).
 func recordSubagentReportDirWith(connection Queryer, childSessionID string, reportDir string) error {
-	_, err := connection.Exec(`INSERT INTO subagent_handbacks(child_session_id, report_dir)
+	if outer, ok := connection.(*Connection); ok && outer.isAutocommit() {
+		tx, err := outer.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := recordSubagentReportDirRows(tx, childSessionID, reportDir); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	return recordSubagentReportDirRows(connection, childSessionID, reportDir)
+}
+
+func recordSubagentReportDirRows(connection Queryer, childSessionID string, reportDir string) error {
+	if _, err := connection.Exec(`INSERT INTO subagent_handbacks(child_session_id, report_dir)
          SELECT ?1, ?2 WHERE EXISTS (
              SELECT 1 FROM subagent_sessions WHERE child_session_id = ?1
          )
          ON CONFLICT(child_session_id) DO UPDATE SET report_dir = excluded.report_dir`,
+		childSessionID, reportDir); err != nil {
+		return err
+	}
+	// The environment ledger is keyed by exactly this fact. A report
+	// directory recorded again under the same environment is the row that is
+	// already there, so it is not inserted twice, and no conflict resolution
+	// is left for a trigger to raise.
+	_, err := connection.Exec(`INSERT INTO environment_reports(environment_id, child_session_id, report_dir)
+         SELECT b.environment_id, ?1, ?2
+           FROM environment_bindings b
+          WHERE b.session_id = ?1
+            AND EXISTS (SELECT 1 FROM subagent_sessions WHERE child_session_id = ?1)
+            AND NOT EXISTS (
+                SELECT 1 FROM environment_reports r
+                 WHERE r.environment_id = b.environment_id
+                   AND r.child_session_id = ?1
+                   AND r.report_dir = ?2
+            )`,
 		childSessionID, reportDir)
 	return err
 }
@@ -771,28 +814,206 @@ func recordSubagentHandbackTo(path string, childSessionID string, handback *core
 		return false, err
 	}
 	defer tx.Rollback()
-	var recordedFor *string
-	err = tx.QueryRow("SELECT handback_command_id FROM subagent_handbacks WHERE child_session_id = ?1", childSessionID).Scan(&recordedFor)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return false, err
-	}
-	// The first report for a turn wins, including when a restart
-	// continuation of that turn reports again under its own command ID.
-	if recordedFor != nil && core.ReportAnswers(*recordedFor, handback.CommandID) {
-		return false, nil
-	}
-	if _, err := tx.Exec(`INSERT INTO subagent_handbacks(
-             child_session_id, handback_command_id, handback_message, handback_recorded_at_ms
-         ) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(child_session_id) DO UPDATE SET
-             handback_command_id = excluded.handback_command_id,
-             handback_message = excluded.handback_message,
-             handback_recorded_at_ms = excluded.handback_recorded_at_ms`,
-		childSessionID, handback.CommandID, handback.Message, handback.RecordedAtMs); err != nil {
+	inserted, err := insertSubagentHandbackIn(tx, childSessionID, handback)
+	if err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return false, err
+	}
+	return inserted, nil
+}
+
+// SyncSubagentHandbacks records every handback whose carried turn is not
+// stored yet, in one write.
+//
+// A steady-state sweep usually has nothing new to record, so the existing
+// turns are read first and an empty difference costs no write transaction.
+func SyncSubagentHandbacks(childSessionID string, handbacks []core.SubagentHandback) (int, error) {
+	if len(handbacks) == 0 {
+		return 0, nil
+	}
+	missing, err := func() ([]core.SubagentHandback, error) {
+		reader, err := openReader(DatabasePath())
+		if err != nil {
+			return nil, err
+		}
+		defer reader.Close()
+		return missingSubagentHandbacks(reader, childSessionID, handbacks)
+	}()
+	if err != nil {
+		return 0, err
+	}
+	if len(missing) == 0 {
+		return 0, nil
+	}
+	return submitDatabaseWrite("sync_subagent_handbacks", func(*Connection) (int, error) {
+		return writeMissingSubagentHandbacks(DatabasePath(), childSessionID, missing)
+	})
+}
+
+// missingSubagentHandbacks is the handbacks whose carried turn is absent
+// from the store, deduplicated by carried root within the slice.
+func missingSubagentHandbacks(connection Queryer, childSessionID string, handbacks []core.SubagentHandback) ([]core.SubagentHandback, error) {
+	existing := map[string]struct{}{}
+	roots, err := valuesQueryMap(connection, "SELECT root_command_id FROM subagent_turn_handbacks WHERE session_id=?1",
+		[]any{childSessionID}, func(rows *sql.Rows) (string, error) {
+			var root string
+			err := rows.Scan(&root)
+			return root, err
+		})
+	if err != nil {
+		return nil, err
+	}
+	for _, root := range roots {
+		existing[core.CarriedCommand(root)] = struct{}{}
+	}
+	var latest string
+	err = connection.QueryRow(`SELECT handback_command_id FROM subagent_handbacks
+              WHERE child_session_id=?1 AND handback_command_id IS NOT NULL`, childSessionID).Scan(&latest)
+	switch {
+	case err == nil:
+		existing[core.CarriedCommand(latest)] = struct{}{}
+	case !errors.Is(err, sql.ErrNoRows):
+		return nil, err
+	}
+	missing := []core.SubagentHandback{}
+	for _, handback := range handbacks {
+		root := core.CarriedCommand(handback.CommandID)
+		if _, known := existing[root]; known {
+			continue
+		}
+		existing[root] = struct{}{}
+		missing = append(missing, handback)
+	}
+	return missing, nil
+}
+
+func writeMissingSubagentHandbacks(path string, childSessionID string, handbacks []core.SubagentHandback) (int, error) {
+	connection, err := open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer connection.Close()
+	tx, err := connection.BeginWith(TransactionImmediate)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	inserted := 0
+	for index := range handbacks {
+		recorded, err := insertSubagentHandbackIn(tx, childSessionID, &handbacks[index])
+		if err != nil {
+			return 0, err
+		}
+		if recorded {
+			inserted++
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return inserted, nil
+}
+
+// insertSubagentHandbackIn inserts one handback inside an open immediate
+// transaction, with the same per-turn idempotency and turn-order guard every
+// caller uses. Returns whether this call recorded the turn.
+func insertSubagentHandbackIn(tx *Transaction, childSessionID string, handback *core.SubagentHandback) (bool, error) {
+	root := core.CarriedCommand(handback.CommandID)
+	var recordedFor *string
+	err := tx.QueryRow("SELECT handback_command_id FROM subagent_handbacks WHERE child_session_id = ?1", childSessionID).Scan(&recordedFor)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	var exists bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM subagent_turn_handbacks WHERE session_id=?1 AND root_command_id=?2)",
+		childSessionID, root).Scan(&exists); err != nil {
+		return false, err
+	}
+	if exists || (recordedFor != nil && core.CarriedCommand(*recordedFor) == root) {
+		return false, nil
+	}
+	if _, err := tx.Exec("INSERT INTO subagent_turn_handbacks(session_id,root_command_id,message,recorded_at_ms) VALUES (?1,?2,?3,?4)",
+		childSessionID, root, handback.Message, handback.RecordedAtMs); err != nil {
+		return false, err
+	}
+	// The active turn is newer than all completed turns. Otherwise compare
+	// completed turn order, never the arrival time of a handback.
+	var active *string
+	err = tx.QueryRow("SELECT active_turn_json FROM materialized_sessions WHERE session_id=?1", childSessionID).Scan(&active)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	var activeRoot *string
+	if active != nil {
+		var turn core.MaterializedTurn
+		if err := json.Unmarshal([]byte(*active), &turn); err != nil {
+			return false, err
+		}
+		carried := core.CarriedCommand(turn.CommandID)
+		activeRoot = &carried
+	}
+	type completedTurn struct {
+		commandID string
+		ordinal   uint64
+	}
+	ordered, err := valuesQueryMap(tx,
+		"SELECT command_id, completed_ordinal FROM session_turn_usage WHERE session_id=?1 ORDER BY completed_ordinal DESC",
+		[]any{childSessionID}, func(rows *sql.Rows) (completedTurn, error) {
+			var turn completedTurn
+			err := rows.Scan(&turn.commandID, &turn.ordinal)
+			return turn, err
+		})
+	if err != nil {
+		return false, err
+	}
+	rank := func(id string) (uint64, bool) {
+		for _, turn := range ordered {
+			if core.CarriedCommand(turn.commandID) == id {
+				return turn.ordinal, true
+			}
+		}
+		return 0, false
+	}
+	updateLatest := true
+	if recordedFor != nil {
+		old := core.CarriedCommand(*recordedFor)
+		switch {
+		case activeRoot != nil && *activeRoot == root:
+			updateLatest = true
+		case activeRoot != nil && *activeRoot == old:
+			updateLatest = false
+		default:
+			newRank, newRanked := rank(root)
+			oldRank, oldRanked := rank(old)
+			switch {
+			case newRanked && oldRanked:
+				updateLatest = newRank >= oldRank
+			case !newRanked && oldRanked:
+				updateLatest = true
+			case newRanked && !oldRanked:
+				updateLatest = false
+			default:
+				updateLatest = true
+			}
+		}
+	}
+	if updateLatest {
+		// Preserve a pre-168 latest report before its only copy is replaced.
+		if recordedFor != nil {
+			if _, err := tx.Exec("INSERT OR IGNORE INTO subagent_turn_handbacks(session_id,root_command_id,message,recorded_at_ms) SELECT child_session_id,?2,handback_message,handback_recorded_at_ms FROM subagent_handbacks WHERE child_session_id=?1 AND handback_message IS NOT NULL AND handback_recorded_at_ms IS NOT NULL",
+				childSessionID, core.CarriedCommand(*recordedFor)); err != nil {
+				return false, err
+			}
+		}
+		if _, err := tx.Exec(`INSERT INTO subagent_handbacks(child_session_id, handback_command_id, handback_message, handback_recorded_at_ms)
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT(child_session_id) DO UPDATE SET
+             handback_command_id=excluded.handback_command_id, handback_message=excluded.handback_message,
+             handback_recorded_at_ms=excluded.handback_recorded_at_ms`,
+			childSessionID, handback.CommandID, handback.Message, handback.RecordedAtMs); err != nil {
+			return false, err
+		}
 	}
 	return true, nil
 }
@@ -982,7 +1203,7 @@ func saveResumedSessionInEnvironmentTo(path string, session *core.SessionRecord,
 		session.LaunchBase, session.LaunchBranch, checkout); err != nil {
 		return err
 	}
-	if err := replaceCheckpoint(tx, session); err != nil {
+	if err := replaceCheckpoint(tx, session, sessionsRootFor(path)); err != nil {
 		return err
 	}
 	if containerSize != nil {
@@ -1069,7 +1290,7 @@ func installAdoptedSessionWith(connection *Connection, expected core.SessionReco
 			return core.SessionRecord{}, fmt.Errorf("worker is already named by session %s", id)
 		}
 	}
-	current, err := loadSessionWith(tx, expected.ID)
+	current, err := loadSessionWith(tx, expected.ID, configuredSessionsRoot())
 	if err != nil {
 		return core.SessionRecord{}, err
 	}
@@ -1082,7 +1303,7 @@ func installAdoptedSessionWith(connection *Connection, expected core.SessionReco
 		if err := validateSessionRecord(&expected); err != nil {
 			return core.SessionRecord{}, err
 		}
-		if err := insertSession(tx, &expected); err != nil {
+		if err := insertSession(tx, &expected, configuredSessionsRoot()); err != nil {
 			return core.SessionRecord{}, err
 		}
 	}
@@ -1098,7 +1319,7 @@ func installAdoptedSessionWith(connection *Connection, expected core.SessionReco
 		expected.ID, updatedAt); err != nil {
 		return core.SessionRecord{}, err
 	}
-	current, err = loadSessionWith(tx, expected.ID)
+	current, err = loadSessionWith(tx, expected.ID, configuredSessionsRoot())
 	if err != nil {
 		return core.SessionRecord{}, err
 	}
@@ -1129,7 +1350,7 @@ func publishAdoptionConnectedWith(connection *Connection, expected *core.Session
 		return core.SessionRecord{}, err
 	}
 	defer tx.Rollback()
-	current, err := loadSessionWith(tx, expected.ID)
+	current, err := loadSessionWith(tx, expected.ID, configuredSessionsRoot())
 	if err != nil {
 		return core.SessionRecord{}, err
 	}
@@ -1148,7 +1369,7 @@ func publishAdoptionConnectedWith(connection *Connection, expected *core.Session
 			return core.SessionRecord{}, err
 		}
 	}
-	current, err = loadSessionWith(tx, expected.ID)
+	current, err = loadSessionWith(tx, expected.ID, configuredSessionsRoot())
 	if err != nil {
 		return core.SessionRecord{}, err
 	}
@@ -1176,7 +1397,7 @@ func refuseAdoptionWith(connection *Connection, expected *core.SessionRecord, de
 		return core.SessionRecord{}, err
 	}
 	defer tx.Rollback()
-	current, err := loadSessionWith(tx, expected.ID)
+	current, err := loadSessionWith(tx, expected.ID, configuredSessionsRoot())
 	if err != nil {
 		return core.SessionRecord{}, err
 	}
@@ -1214,7 +1435,7 @@ func refuseAdoptionWith(connection *Connection, expected *core.SessionRecord, de
 	if err := replaceTargets(tx, current); err != nil {
 		return core.SessionRecord{}, err
 	}
-	refused, err := loadSessionWith(tx, expected.ID)
+	refused, err := loadSessionWith(tx, expected.ID, configuredSessionsRoot())
 	if err != nil {
 		return core.SessionRecord{}, err
 	}
@@ -1248,7 +1469,7 @@ func recordAdoptionFailureIfCurrentTo(path string, expected *core.SessionRecord,
 		return nil, err
 	}
 	defer tx.Rollback()
-	current, err := loadSessionWith(tx, expected.ID)
+	current, err := loadSessionWith(tx, expected.ID, sessionsRootFor(path))
 	if err != nil || current == nil {
 		return nil, err
 	}
@@ -1280,7 +1501,7 @@ func FailUnreadySession(sessionID string, cause string, observedState core.Sessi
 			return nil, err
 		}
 		defer tx.Rollback()
-		record, err := loadSessionWith(tx, sessionID)
+		record, err := loadSessionWith(tx, sessionID, configuredSessionsRoot())
 		if err != nil || record == nil {
 			return nil, err
 		}
@@ -1305,6 +1526,11 @@ func FailUnreadySession(sessionID string, cause string, observedState core.Sessi
 // Closing publication.
 func SaveSuspensionIntent(session *core.SessionRecord, readyMove *core.MoveOperation, consent *core.SuspendConsent) error {
 	sessionCopy := *session
+	if consent != nil {
+		if err := consent.Validate(); err != nil {
+			return err
+		}
+	}
 	consentJSON, err := optionalJSONColumn(consent)
 	if err != nil {
 		return err
@@ -1601,27 +1827,32 @@ func ClearRecordedLifecycleFailure(previous *core.SessionRecord, updatedAt strin
 // write is left alone. An illegal digest is an error from the table's check
 // constraint.
 func ReplaceCheckpointArchiveIfCurrent(sessionID string, expectedArchivePath string, expectedSha256 string, replacement *core.CheckpointMetadata) (bool, error) {
-	expectedArchive := pathToBlob(expectedArchivePath)
-	archivePath := pathToBlob(replacement.ArchivePath)
-	sha256 := replacement.Sha256
+	replacementCopy := *replacement
 	return submitDatabaseWrite("replace_checkpoint_archive_if_current", func(connection *Connection) (bool, error) {
-		tx, err := connection.BeginWith(TransactionImmediate)
-		if err != nil {
-			return false, err
-		}
-		defer tx.Rollback()
-		changed, err := changedRows(tx.Exec(`UPDATE session_checkpoints
-                 SET archive_path = ?3, sha256 = ?4
-                 WHERE session_id = ?1 AND archive_path = ?2 AND sha256 = ?5`,
-			sessionID, expectedArchive, archivePath, sha256, expectedSha256))
-		if err != nil {
-			return false, err
-		}
-		if err := tx.Commit(); err != nil {
-			return false, err
-		}
-		return changed == 1, nil
+		return replaceCheckpointArchiveIfCurrentOn(connection, sessionID, expectedArchivePath, expectedSha256, &replacementCopy, configuredSessionsRoot())
 	})
+}
+
+func replaceCheckpointArchiveIfCurrentOn(connection *Connection, sessionID string, expectedArchivePath string, expectedSha256 string, replacement *core.CheckpointMetadata, sessionsRoot string) (bool, error) {
+	tx, err := connection.BeginWith(TransactionImmediate)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	// Every managed row is stored relative, and callers hold decoded paths.
+	expectedArchive := checkpointArchiveBlob(expectedArchivePath, sessionsRoot)
+	archivePath := checkpointArchiveBlob(replacement.ArchivePath, sessionsRoot)
+	changed, err := changedRows(tx.Exec(`UPDATE session_checkpoints
+             SET archive_path = ?3, sha256 = ?4
+             WHERE session_id = ?1 AND archive_path = ?2 AND sha256 = ?5`,
+		sessionID, expectedArchive, archivePath, replacement.Sha256, expectedSha256))
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return changed == 1, nil
 }
 
 func SaveCheckpointedSession(session *core.SessionRecord) error {
@@ -1705,6 +1936,13 @@ func renameProfileReferencesAt(path string, oldID string, newID string) (int, er
 		return 0, err
 	}
 	if _, err := tx.Exec("DELETE FROM oracle_preference WHERE profile_id = ?1", oldID); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO quota_preferred_profiles(profile_id)
+         SELECT ?2 FROM quota_preferred_profiles WHERE profile_id = ?1`, oldID, newID); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec("DELETE FROM quota_preferred_profiles WHERE profile_id = ?1", oldID); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -2271,7 +2509,7 @@ func saveSessionWithContainerSizeTo(path string, session *core.SessionRecord, co
 			return err
 		}
 	}
-	if err := insertSession(tx, &merged); err != nil {
+	if err := insertSession(tx, &merged, sessionsRootFor(path)); err != nil {
 		return err
 	}
 	if containerSize != nil {
@@ -2363,7 +2601,7 @@ func saveCheckpointedSessionTo(path string, session *core.SessionRecord) error {
 	if _, err := tx.Exec("UPDATE sessions SET native_session_id = ?2 WHERE session_id = ?1", session.ID, session.NativeSessionID); err != nil {
 		return err
 	}
-	if err := replaceCheckpoint(tx, session); err != nil {
+	if err := replaceCheckpoint(tx, session, sessionsRootFor(path)); err != nil {
 		return err
 	}
 	return tx.Commit()

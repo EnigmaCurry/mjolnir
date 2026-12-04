@@ -3,12 +3,10 @@
 package store
 
 import (
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
-	"reflect"
 	"testing"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
@@ -253,11 +251,7 @@ func mailboxCompleteClear(path string, fail bool) error {
 	return err
 }
 
-// Hard-won: 2b74434f9: queued daemon events survived /clear and historical resets could discard newer mail.
-//
-// A session's mailbox and GitHub rows go in the transaction that removes the
-// session, whether it is deleted or destroyed, and a late write for a session
-// that is gone stores nothing. No sweep is left to race writers.
+// Hard-won: session cleanup: deleted and destroyed sessions must not retain subscriptions.
 func TestRowsOfAGoneSessionCannotOutliveIt(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "mj.sqlite3")
 	for _, id := range []string{"deleted", "destroyed", "kept"} {
@@ -271,161 +265,89 @@ func TestRowsOfAGoneSessionCannotOutliveIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer connection.Close()
-	rows := func(sessionID string) int64 {
-		var count int64
-		if err := connection.QueryRow(`SELECT (SELECT count(*) FROM mailbox_outbox WHERE target_session_id = ?1)
-                          + (SELECT count(*) FROM github_watch_items WHERE creator_session_id = ?1)
-                          + (SELECT count(*) FROM github_watch_classifications WHERE session_id = ?1)`, sessionID).Scan(&count); err != nil {
-			t.Fatal(err)
-		}
-		return count
-	}
 	for number, sessionID := range []string{"deleted", "destroyed", "kept"} {
 		mailboxTestEnqueue(t, connection, sessionID, "message-"+sessionID)
-		mailboxTestExec(t, connection, `INSERT INTO github_watch_items(owner, repo, number, creator_session_id, kind,
-                         title, url, created_at, timeline_at, timeline_id, review_comments_at,
-                         review_comments_id, processed_at)
-                     VALUES ('acme', 'repo', ?1, ?2, 'issue', 't', 'u', 'c', 'c', 0, 'c', 0, 'c')`, int64(number), sessionID)
-		mailboxTestExec(t, connection, `INSERT INTO github_watch_classifications(owner, repo, number, session_id,
-                         kind, title, url, created_at, interested, created)
-                     VALUES ('acme', 'repo', ?1, ?2, 'issue', 't', 'u', 'c', 1, 1)`, int64(number), sessionID)
-		if got := rows(sessionID); got != 3 {
-			t.Fatalf("%s: %d rows", sessionID, got)
-		}
+		mailboxTestExec(t, connection, "INSERT INTO github_watch_items(owner,repo,number,kind,title,url,created_at) VALUES ('a','b',?1,'issue','t','u','c')", int64(number))
+		mailboxTestExec(t, connection, "INSERT INTO github_watch_subscriptions VALUES ('a','b',?1,?2,'creator','c')", int64(number), sessionID)
 	}
-
-	mailboxTestExec(t, connection, "DELETE FROM sessions WHERE session_id = 'deleted'")
-	mailboxTestExec(t, connection, "UPDATE sessions SET state = 'destroyed-with-data-loss' WHERE session_id = 'destroyed'")
-	if got := rows("deleted"); got != 0 {
-		t.Fatalf("deleted: %d rows", got)
-	}
-	if got := rows("destroyed"); got != 0 {
-		t.Fatalf("destroyed: %d rows", got)
-	}
-	if got := rows("kept"); got != 3 {
-		t.Fatalf("kept: %d rows", got)
-	}
-
-	event := core.MailboxEvent{
-		Key:         "late",
-		Source:      "test",
-		Wake:        false,
-		CreatedAtMs: 1,
-		Body:        core.MailboxEventBodyPlainText{Text: "late"},
-	}
+	mailboxTestExec(t, connection, "DELETE FROM sessions WHERE session_id='deleted'")
+	mailboxTestExec(t, connection, "UPDATE sessions SET state='destroyed-with-data-loss' WHERE session_id='destroyed'")
 	for _, gone := range []string{"deleted", "destroyed", "never-existed"} {
-		inserted, err := EnqueueMailboxEventWith(connection, "late", gone, mailboxTestEventJSON(t, event), false, false)
+		var count int64
+		if err := connection.QueryRow("SELECT (SELECT count(*) FROM mailbox_outbox WHERE target_session_id=?1)+(SELECT count(*) FROM github_watch_subscriptions WHERE session_id=?1)", gone).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 0 {
+			t.Fatalf("%s: %d rows", gone, count)
+		}
+		result, err := connection.Exec("INSERT INTO github_watch_subscriptions VALUES ('a','b',5,?1,'participant','c')", gone)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if inserted != (EnqueuedTargetGone{}) {
-			t.Fatalf("%s: %#v", gone, inserted)
+		if changed, err := result.RowsAffected(); err != nil || changed != 0 {
+			t.Fatalf("%s: inserted %d, %v", gone, changed, err)
 		}
-		if got := rows(gone); got != 0 {
-			t.Fatalf("%s: %d rows", gone, got)
-		}
+	}
+	var watches int64
+	if err := connection.QueryRow("SELECT count(*) FROM github_watch_items").Scan(&watches); err != nil {
+		t.Fatal(err)
+	}
+	if watches != 1 {
+		t.Fatalf("watches %d", watches)
 	}
 }
 
-// Revision 130: a watch outlives its creator while a live session is
-// interested in the item, and goes with its last follower.
-func TestAWatchOutlivesItsCreatorWhileALiveSessionIsInterested(t *testing.T) {
+func TestClearGithubSubscriptionsCommitsWithProjectionAndReplayPreservesNewerInterest(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "mj.sqlite3")
-	for _, id := range []string{"creator", "creator-alone", "follower", "second", "idle"} {
+	for _, id := range []string{"cleared", "other"} {
 		record := session(id, "project")
 		if err := SaveSessionTo(path, &record); err != nil {
 			t.Fatal(err)
 		}
 	}
-	connection, err := open(path)
+	c, err := open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer connection.Close()
-	watch := func(number int64, creator *string) {
-		mailboxTestExec(t, connection, `INSERT INTO github_watch_items(owner, repo, number, creator_session_id, kind,
-                         title, url, created_at, timeline_at, timeline_id, review_comments_at,
-                         review_comments_id, processed_at)
-                     VALUES ('acme', 'repo', ?1, ?2, 'pull_request', 't', 'u', 'c', 'c', 0, 'c', 0, 'c')`, number, creator)
-	}
-	classify := func(number int64, sessionID string, created bool) {
-		mailboxTestExec(t, connection, `INSERT INTO github_watch_classifications(owner, repo, number, session_id,
-                         kind, title, url, created_at, interested, created)
-                     VALUES ('acme', 'repo', ?1, ?2, 'pull_request', 't', 'u', 'c', 1, ?3)`, number, sessionID, created)
-	}
-	// creatorOf is the watch's creator: found reports whether the watch
-	// exists, creator is nil for a creator-less one.
-	type creatorOf struct {
-		found   bool
-		creator *string
-	}
-	creator := func(number int64) creatorOf {
-		var result creatorOf
-		err := connection.QueryRow("SELECT creator_session_id FROM github_watch_items WHERE number = ?1", number).Scan(&result.creator)
-		if errors.Is(err, sql.ErrNoRows) {
-			return creatorOf{}
-		}
-		if err != nil {
+	defer c.Close()
+	mailboxTestExec(t, c, "INSERT INTO github_watch_items(owner,repo,number,kind,title,url,created_at) VALUES ('a','b',1,'issue','t','u','c'),('a','b',2,'issue','t','u','c'); INSERT INTO github_watch_subscriptions VALUES ('a','b',1,'cleared','creator','c'),('a','b',2,'cleared','participant','c'),('a','b',2,'other','creator','c');")
+	count := func(query string) int64 {
+		t.Helper()
+		var value int64
+		if err := c.QueryRow(query).Scan(&value); err != nil {
 			t.Fatal(err)
 		}
-		result.found = true
-		return result
+		return value
 	}
-	noCreator := creatorOf{found: true}
-	gone := creatorOf{}
-	name := func(text string) *string { return &text }
-	// 1: a creator and a follower. 2: a creator and nobody else.
-	// 3: no creator, two followers. 4: no creator, one follower.
-	watch(1, name("creator"))
-	classify(1, "creator", true)
-	classify(1, "follower", false)
-	watch(2, name("creator-alone"))
-	classify(2, "creator-alone", true)
-	watch(3, nil)
-	classify(3, "follower", false)
-	classify(3, "second", false)
-	watch(4, nil)
-	classify(4, "second", false)
-
-	// Deleted: the follower keeps watch 1; watch 2 has no one left.
-	mailboxTestExec(t, connection, "DELETE FROM sessions WHERE session_id = 'creator'")
-	if got := creator(1); !reflect.DeepEqual(got, noCreator) {
-		t.Fatalf("watch 1: %#v", got)
+	if err := mailboxCompleteClear(path, true); err == nil {
+		t.Fatal("the injected rollback did not fail the clear")
 	}
-	mailboxTestExec(t, connection, "UPDATE sessions SET state = 'destroyed-with-data-loss' WHERE session_id = 'creator-alone'")
-	if got := creator(2); !reflect.DeepEqual(got, gone) {
-		t.Fatalf("watch 2: %#v", got)
+	if got := count("SELECT count(*) FROM github_watch_subscriptions"); got != 3 {
+		t.Fatalf("subscriptions %d", got)
 	}
-
-	// Destroyed: a creator-less watch stays while one follower is left and
-	// goes with the last one.
-	mailboxTestExec(t, connection, "UPDATE sessions SET state = 'destroyed-with-data-loss' WHERE session_id = 'second'")
-	if got := creator(3); !reflect.DeepEqual(got, noCreator) {
-		t.Fatalf("the other follower is still live: %#v", got)
+	if err := mailboxCompleteClear(path, false); err != nil {
+		t.Fatal(err)
 	}
-	if got := creator(4); !reflect.DeepEqual(got, gone) {
-		t.Fatalf("its only follower is gone: %#v", got)
+	if got := count("SELECT count(*) FROM github_watch_items"); got != 1 {
+		t.Fatalf("watches %d", got)
 	}
-	mailboxTestExec(t, connection, "DELETE FROM sessions WHERE session_id = 'follower'")
-	if got := creator(1); !reflect.DeepEqual(got, gone) {
-		t.Fatalf("watch 1: %#v", got)
+	if got := count("SELECT count(*) FROM github_watch_subscriptions WHERE session_id='cleared'"); got != 0 {
+		t.Fatalf("cleared subscriptions %d", got)
 	}
-	if got := creator(3); !reflect.DeepEqual(got, gone) {
-		t.Fatalf("watch 3: %#v", got)
+	mailboxTestExec(t, c, "INSERT INTO github_watch_subscriptions VALUES ('a','b',2,'cleared','participant','c')")
+	empty := core.MaterializedSessionEmpty("cleared")
+	if err := SaveMaterializedSessionTo(path, &empty); err != nil {
+		t.Fatal(err)
 	}
-
-	// A watch with no creator can still be inserted; one for a creator that
-	// is gone cannot.
-	watch(5, nil)
-	watch(6, name("creator"))
-	if got := creator(5); !reflect.DeepEqual(got, noCreator) {
-		t.Fatalf("watch 5: %#v", got)
+	if err := mailboxCompleteClear(path, false); err != nil {
+		t.Fatal(err)
 	}
-	if got := creator(6); !reflect.DeepEqual(got, gone) {
-		t.Fatalf("watch 6: %#v", got)
+	if got := count("SELECT count(*) FROM github_watch_subscriptions WHERE session_id='cleared'"); got != 1 {
+		t.Fatalf("cleared subscriptions %d", got)
 	}
 }
 
+// Hard-won: 2b74434f9: queued daemon events survived /clear and historical resets could discard newer mail.
 func TestClearMailboxCommitsWithProjectionAndReplayPreservesNewerEvents(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "mj.sqlite3")
 	for _, id := range []string{"cleared", "other"} {
@@ -440,6 +362,16 @@ func TestClearMailboxCommitsWithProjectionAndReplayPreservesNewerEvents(t *testi
 	}
 	mailboxTestEnqueue(t, connection, "cleared", "before")
 	mailboxTestEnqueue(t, connection, "cleared", "during")
+	mailboxTestEnqueue(t, connection, "cleared", "accepted-before-clear")
+	if err := markMailboxEventAcceptedWith(connection, "accepted-before-clear", "delivery", 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := connection.Exec("INSERT INTO mailbox_delivery_state(session_id,event_key,accepted_ordinal,updated_at_ms) VALUES ('cleared','accepted-before-clear',1,1)"); err != nil {
+		t.Fatal(err)
+	}
+	if state := mailboxTestState(t, connection, "cleared", "accepted-before-clear"); state != (MailboxDeliveryStateAccepted{Value: 1}) {
+		t.Fatalf("accepted-before-clear: %#v", state)
+	}
 	mailboxTestEnqueue(t, connection, "other", "other-message")
 	if err := mailboxCompleteClear(path, true); err == nil {
 		t.Fatal("the injected failure must roll the clear back")
@@ -449,6 +381,16 @@ func TestClearMailboxCommitsWithProjectionAndReplayPreservesNewerEvents(t *testi
 	}
 	if err := mailboxCompleteClear(path, false); err != nil {
 		t.Fatal(err)
+	}
+	if state := mailboxTestState(t, connection, "cleared", "accepted-before-clear"); state != (MailboxDeliveryStateDiscarded{}) {
+		t.Fatalf("accepted-before-clear after clear: %#v", state)
+	}
+	var acceptedFailure *string
+	if err := connection.QueryRow("SELECT failure FROM mailbox_outbox WHERE event_key='accepted-before-clear'").Scan(&acceptedFailure); err != nil {
+		t.Fatal(err)
+	}
+	if acceptedFailure != nil {
+		t.Fatalf("failure %q", *acceptedFailure)
 	}
 	for _, key := range []string{"before", "during"} {
 		if state := mailboxTestState(t, connection, "cleared", key); state != (MailboxDeliveryStateDiscarded{}) {

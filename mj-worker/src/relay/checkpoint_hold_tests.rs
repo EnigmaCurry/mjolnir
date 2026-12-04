@@ -267,31 +267,32 @@ fn a_runtime_event_that_journals_nothing_leaves_the_cut_held() {
     )
     .unwrap();
 
-    let mut durable = relay.lock().unwrap();
-    assert!(durable.worker_writes_held());
-    assert_eq!(durable.operational_state().latest_ordinal, cut.ordinal);
+    relay.write_blocking(|durable| {
+        assert!(durable.worker_writes_held());
+        assert_eq!(durable.operational_state().latest_ordinal, cut.ordinal);
 
-    submit_relay(
-        &mut durable,
-        "close-command",
-        RelayCommand::Close {
-            barrier_command_id: "cancelled-turn-barrier".into(),
-            expected: cut,
-        },
-    );
-    submit_relay(
-        &mut durable,
-        "close-checkpoint-complete",
-        RelayCommand::CompleteCheckpoint {
-            barrier_command_id: "cancelled-turn-barrier".into(),
-        },
-    );
-    assert!(!durable.worker_writes_held());
-    assert!(
-        !journal(&durable)
-            .iter()
-            .any(|event| matches!(event.observation, RelayObservation::SessionUpdate { .. }))
-    );
+        submit_relay(
+            durable,
+            "close-command",
+            RelayCommand::Close {
+                barrier_command_id: "cancelled-turn-barrier".into(),
+                expected: cut,
+            },
+        );
+        submit_relay(
+            durable,
+            "close-checkpoint-complete",
+            RelayCommand::CompleteCheckpoint {
+                barrier_command_id: "cancelled-turn-barrier".into(),
+            },
+        );
+        assert!(!durable.worker_writes_held());
+        assert!(
+            !journal(durable)
+                .iter()
+                .any(|event| matches!(event.observation, RelayObservation::SessionUpdate { .. }))
+        );
+    });
 }
 
 /// A background task the adapter announces after the barrier became ready
@@ -323,23 +324,24 @@ fn background_work_started_after_the_cut_refuses_the_close() {
     )
     .unwrap();
 
-    let mut durable = relay.lock().unwrap();
-    assert_eq!(durable.operational_state().latest_ordinal, cut.ordinal);
-    let response = durable.handle(relay_request(
-        "request-close",
-        RelayRequest::Submit {
-            command_id: "close-command".into(),
-            command: RelayCommand::Close {
-                barrier_command_id: "spoiled-barrier".into(),
-                expected: cut,
+    relay.write_blocking(|durable| {
+        assert_eq!(durable.operational_state().latest_ordinal, cut.ordinal);
+        let response = durable.handle(relay_request(
+            "request-close",
+            RelayRequest::Submit {
+                command_id: "close-command".into(),
+                command: RelayCommand::Close {
+                    barrier_command_id: "spoiled-barrier".into(),
+                    expected: cut,
+                },
             },
-        },
-    ));
-    let refusal = format!("{:?}", response.body);
-    assert!(
-        refusal.contains("background work started after the checkpoint cut"),
-        "{refusal}"
-    );
+        ));
+        let refusal = format!("{:?}", response.body);
+        assert!(
+            refusal.contains("background work started after the checkpoint cut"),
+            "{refusal}"
+        );
+    });
 }
 
 /// The checkpoint's own memory sync enqueues a project-memory notice while
@@ -411,4 +413,28 @@ fn a_project_memory_notice_cannot_move_a_ready_checkpoint_cut() {
         state.undelivered_mailbox_event_keys,
         ["project-memory:session:before:after:nonce"]
     );
+}
+
+#[test]
+fn checkpoint_hold_replayed_text_precedes_event_that_ends_hold() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut relay = configured(&temp);
+    let cut = ready_checkpoint(&mut relay, "buffered-hold");
+    relay
+        .record_session_update(agent_output("held text"))
+        .unwrap();
+    assert_eq!(relay.latest_ordinal(), cut.ordinal);
+    relay
+        .append_relay_event(None, RelayObservation::SessionRestarted)
+        .unwrap();
+    let events = journal(&relay);
+    let text = events
+        .iter()
+        .position(|event| matches!(&event.observation, RelayObservation::SessionUpdate { .. }))
+        .unwrap();
+    let restart = events
+        .iter()
+        .position(|event| matches!(&event.observation, RelayObservation::SessionRestarted))
+        .unwrap();
+    assert!(text < restart);
 }

@@ -132,6 +132,93 @@ func stagedReloadLiveBytes(t *testing.T, root string) [][]byte {
 	return live
 }
 
+func TestReloadAndMemoryRequestsShareTheReplicaPermit(t *testing.T) {
+	root := t.TempDir()
+	_, launch, store := stagedReloadSetup(t, root)
+	memory := core.ProjectMemoryLaunchConfig{
+		ProjectKey:   "test",
+		Root:         filepath.Join(root, "home/projects/replica/memory"),
+		BaselineRoot: filepath.Join(root, "home/projects/replica/.hel-memory-baseline"),
+	}
+	if err := os.MkdirAll(memory.Root, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(memory.Root, "note.md"), []byte("retained"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	launchMemory := memory
+	launch.ProjectMemory = &launchMemory
+	stagedReloadStage(t, root, launch, store)
+	pending := core.PendingInPlaceReload{
+		OperationID:     "move",
+		ExpectedStoreID: store,
+		CandidateID:     "candidate",
+	}
+	if err := commitPendingReload(root, &pending); err != nil {
+		t.Fatal(err)
+	}
+	// Queue reload first, then a relay request while the baseline is absent.
+	// The request must resolve its endpoint only after reload publishes it.
+	endpoint := newProjectMemoryEndpoint(nil)
+	if err := endpoint.io.acquire(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	nextMemory := memory
+	reload := core.SpawnBlocking(func() error {
+		return applyReloadWithProjectMemory(context.Background(), endpoint, root, pending, &nextMemory)
+	})
+	<-endpoint.reloadIoRequested
+	requestEndpoint := endpoint
+	response := core.SpawnBlocking(func() *core.RelayResponseEnvelope {
+		head := core.ProjectMemorySnapshot{}
+		return projectMemoryResponse(context.Background(), stagedReloadRequest(core.RelayRequestProjectMemoryTransfer{
+			Action: core.ProjectMemoryTransferActionBeginTurnSnapshot{Absorbed: nil, HeadVersion: head.Version()},
+		}), &requestEndpoint, &connectionProjectMemoryTransfer{}, "session-1", &core.ToolsInFlight{})
+	})
+	<-endpoint.ioRequested
+	if _, err := os.Stat(memory.BaselineRoot); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the baseline exists before the reload: %v", err)
+	}
+	select {
+	case <-reload.Done():
+		t.Fatal("the reload finished without the permit")
+	default:
+	}
+	select {
+	case <-response.Done():
+		t.Fatal("the request finished without the permit")
+	default:
+	}
+	endpoint.io.release()
+	applied, err := reload.Join(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if applied != nil {
+		t.Fatal(applied)
+	}
+	answered, err := response.Join(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if answered == nil {
+		t.Fatal("no response")
+	}
+	if _, ok := answered.Body.(core.RelayResponseBodyOk); !ok {
+		t.Fatalf("%#v", answered)
+	}
+	if _, err := os.Stat(filepath.Join(memory.BaselineRoot, "note.md")); err != nil {
+		t.Fatal(err)
+	}
+	retained, err := os.ReadFile(filepath.Join(memory.Root, "note.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(retained) != "retained" {
+		t.Fatalf("%q", retained)
+	}
+}
+
 func TestReloadCommitWalRenameIsPostcommitEvenWhenRelayPersistenceFails(t *testing.T) {
 	root := t.TempDir()
 	relay, launch, store := stagedReloadSetup(t, root)
@@ -320,7 +407,7 @@ func TestReloadCommitSessionFaultReturnsTypedFailureAndWorkerStartupExit(t *test
 		startup := newHarnessStartup()
 		if _, err := observeAndRecord(context.Background(), relay, map[string]core.RelayCommand{},
 			core.RuntimeEventHarnessRestarting{Message: "reload", Reload: harnessReload},
-			eventQueue.receiver(), &[]core.RuntimeEvent{}, &configuration, shells, &taskMonitors{}, nil, &startup); err != nil {
+			eventQueue.receiver(), &[]core.RuntimeEvent{}, &configuration, shells, &taskMonitors{}, nil, &startup, nil); err != nil {
 			return err
 		}
 		outcome := <-applied
@@ -377,6 +464,73 @@ func TestReloadCommitSessionFaultReturnsTypedFailureAndWorkerStartupExit(t *test
 	guard.Unlock()
 	if hold == nil || hold.ReloadPhase == nil || hold.ReloadPhase.Phase != core.InPlaceReloadPhaseFailedAfterCommit {
 		t.Fatalf("hold = %#v", hold)
+	}
+}
+
+// Hard-won: in-place Move: boot configuration promoted a terminal reload failure.
+func TestFailedAfterCommitSurvivesBootAndLaterErrorResponse(t *testing.T) {
+	root := t.TempDir()
+	durable, err := DurableRelayOpen(root, "session-1", "1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := *durable.OperationalState().StoreID
+	durable.Handle(core.RelayRequestEnvelope{
+		RequestID:       "hold",
+		ProtocolVersion: core.RelayProtocolVersion,
+		Request:         core.RelayRequestHoldInPlaceMoveDispatch{OperationID: "move", ExpectedStoreID: store},
+	})
+	if err := durable.markInPlaceHarnessFailedAfterCommit("move", store, "original failure"); err != nil {
+		t.Fatal(err)
+	}
+	durable.Shutdown()
+	reopened, err := DurableRelayOpen(root, "session-1", "1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay := NewRelayCell(reopened)
+	configuration := sessionConfigurationOpening
+	startup := newHarnessStartup()
+	if _, err := recordRuntimeEventWithStartup(relay, map[string]core.RelayCommand{},
+		core.RuntimeEventSessionConfigured{ConfigOptions: []acpschema.SessionConfigOption{}}, &configuration, nil, &startup); err != nil {
+		t.Fatal(err)
+	}
+	failedAfterCommit := func(hold *core.InPlaceMoveHold) bool {
+		return hold.ReloadPhase != nil &&
+			hold.ReloadPhase.Phase == core.InPlaceReloadPhaseFailedAfterCommit &&
+			hold.ReloadPhase.Message == "original failure"
+	}
+	guard := relay.Lock()
+	hold := guard.OperationalState().InPlaceMoveHold
+	guard.Unlock()
+	if hold == nil {
+		t.Fatal("the hold is gone")
+	}
+	if hold.HarnessRestarted {
+		t.Fatal("boot configuration recorded a restart")
+	}
+	if !failedAfterCommit(hold) {
+		t.Fatalf("phase = %#v", hold.ReloadPhase)
+	}
+	response := reloadErrorResponse(relay, "move", "later error")
+	body, ok := response.(core.RelayResponseBodyError)
+	if !ok {
+		t.Fatalf("expected error, got %#v", response)
+	}
+	if body.Error.Message != "original failure" {
+		t.Fatalf("message = %q", body.Error.Message)
+	}
+	if _, ok := body.Error.Detail.(core.RelayErrorDetailReloadFailedAfterCommit); !ok {
+		t.Fatalf("detail = %#v", body.Error.Detail)
+	}
+	guard = relay.Lock()
+	hold = guard.OperationalState().InPlaceMoveHold
+	guard.Unlock()
+	if hold == nil {
+		t.Fatal("the hold is gone")
+	}
+	if !failedAfterCommit(hold) {
+		t.Fatalf("phase = %#v", hold.ReloadPhase)
 	}
 }
 

@@ -1116,7 +1116,7 @@ impl Drop for MovePhaseTimer<'_> {
 /// Confirmation is an inspector, not transport for attachment bytes: every
 /// surface that shows a move preparation sees a placeholder for each queued
 /// image. Replay always reads the verified archive after destination readiness.
-fn replace_queued_images_with_placeholders(
+pub fn replace_queued_images_with_placeholders(
     queued_commands: &mut [mj_core::state::MaterializedQueuedPrompt],
 ) {
     for block in queued_commands
@@ -1854,9 +1854,10 @@ impl Controller {
     pub async fn prepare_move_session_controlled(
         &self,
         catalog: &std::sync::Arc<crate::profile_catalog::ProfileCatalog>,
-        mut selection: MoveSelection,
+        selection: MoveSelection,
         executor: &(impl CommandExecutor + Sync),
     ) -> Result<MovePreparation> {
+        let mut selection = selection;
         let source = self
             .state
             .sessions
@@ -2093,6 +2094,26 @@ impl Controller {
             &target_id,
         )
         .map_err(anyhow::Error::msg)?;
+        let (size, mounts, destination_notice) = super::resume::destination_settings(
+            target,
+            if selection.clear_resource_allocation {
+                None
+            } else {
+                source.resource_allocation.clone()
+            },
+            source.additional_mounts.clone(),
+            selection.resource_allocation.clone(),
+            selection.additional_mounts.clone(),
+        );
+        if destination_notice.is_some() {
+            if size.is_none() {
+                selection.clear_resource_allocation = true;
+            }
+            selection.additional_mounts = Some(mounts);
+        }
+        if let Some(notice) = destination_notice {
+            executor.notify_notice(&notice);
+        }
         // The environment decision and the destination size are one decision,
         // so one function makes both and the sealed selection is what it
         // decided from.
@@ -2302,6 +2323,7 @@ impl Controller {
             suspend_preflight,
             skip_keep_sizes,
             source_unavailable: false,
+            source_recovery: None,
             in_place,
             // Recreating the environment can stop native children too; retain
             // that warning even when no managed child is recorded yet.
@@ -2836,13 +2858,20 @@ impl Controller {
         if failed_closing_source {
             record.state = SessionState::Error;
         }
-        Ok(outcome(
+        let public_error = record.public_error().map(str::to_owned);
+        let mut outcome = outcome(
             &operation.operation_id,
             &operation.selection,
             status,
             error,
             recovery,
-        ))
+        );
+        // Carry the sentence published with the failed Move: a queued turn
+        // starting on the retained worker may clear the session's last_error
+        // before the daemon records the failure notice. Raw worker diagnostics,
+        // such as a settled post-commit reload failure, are not published.
+        outcome.public_error = public_error;
+        Ok(outcome)
     }
 
     /// Whether the session's worker exposes the durable sub-agent request
@@ -3645,7 +3674,9 @@ impl Controller {
                         && self.state.sessions[&id].state == SessionState::Stopped
                         && self.state.sessions[&id].target.is_some()
                     {
-                        self.cleanup_stopped_target(&id, &cleanup)?;
+                        let (gate, _) = admission.gate_and_session();
+                        let sync_exclusion = gate.project_memory_sync_slot(&id).checkpoint().await;
+                        self.cleanup_stopped_target(&id, &cleanup, &sync_exclusion)?;
                     }
                     let reopened = matches!(
                         self.state.sessions[&id].state,
@@ -3847,7 +3878,9 @@ impl Controller {
                     }
                     operation.checkpoint = self.state.sessions[&id].checkpoint.clone().map(|v| *v);
                     if !operation.retains_source_environment() && self.state.sessions[&id].state == SessionState::Stopped && self.state.sessions[&id].target.is_some() {
-                        self.cleanup_stopped_target(&id, executor)?;
+                        let (gate, _) = admission.gate_and_session();
+                        let sync_exclusion = gate.project_memory_sync_slot(&id).checkpoint().await;
+                        self.cleanup_stopped_target(&id, executor, &sync_exclusion)?;
                     }
                     if !operation.in_place
                         && operation.is_active()
@@ -5265,7 +5298,16 @@ impl Controller {
                     tracing::info!(session_id = %id, %error, "worker rejected superseded child quota continuation");
                 }
             }
+            let held_prompt = relay
+                .snapshot()
+                .operational
+                .steering
+                .as_ref()
+                .and_then(|s| s.uncertain_held_prompt().map(str::to_owned));
             for queued in queued_prompts {
+                if held_prompt.as_deref() == Some(queued.command_id.as_str()) {
+                    continue;
+                }
                 ensure!(
                     !executor.cancellation_requested(),
                     "move cancelled during queue admission; destination retained"
@@ -6372,6 +6414,7 @@ fn outcome(
         target_template_id: selection.target_template_id.clone().unwrap_or_default(),
         outcome: status.into(),
         error,
+        public_error: None,
         recovery,
     }
 }

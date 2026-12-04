@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -75,12 +76,25 @@ func TestClosingALocalSessionRemovesItsStagedHomeAndMemoryReplica(t *testing.T) 
 
 		// Stage and install as prepare_worker_files does on this machine.
 		canonical := CanonicalMemoryRoot(memory.ProjectKey)
-		writeFixture(t, filepath.Join(canonical, "MEMORY.md"), []byte("- a remembered fact\n"))
+		state, err := core.ReadCanonicalState(canonical)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tree := core.ProjectMemorySnapshot{Files: maps.Clone(state.Tree.Files)}
+		if tree.Files == nil {
+			tree.Files = map[string]string{}
+		}
+		tree.Files["/MEMORY.md"] = "- a remembered fact\n"
+		if outcome, err := core.CommitCanonical(canonical, &state, sessionID, &tree, nil); err != nil || outcome != core.SwapOutcomeSwapped {
+			t.Fatalf("commit = %v, %v", outcome, err)
+		}
 		stage := t.TempDir()
 		if err := StageProfile(&profile, stage); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := StageMemoryReplica(memory, targetHome, stage); err != nil {
+		seedStage := t.TempDir()
+		seed := filepath.Join(seedStage, "seed")
+		if err := StageMemorySeed(memory, seed); err != nil {
 			t.Fatal(err)
 		}
 		makeFixtureDir(t, workerRoot)
@@ -92,6 +106,10 @@ func TestClosingALocalSessionRemovesItsStagedHomeAndMemoryReplica(t *testing.T) 
 			if err := CopyProfileEntry(filepath.Join(stage, entry.Name()), filepath.Join(targetHome, entry.Name())); err != nil {
 				t.Fatal(err)
 			}
+		}
+		// Seeding happens in the worker, after profile installation.
+		if err := CopyProfileEntry(seed, memory.Root); err != nil {
+			t.Fatal(err)
 		}
 		if !isFile(filepath.Join(memory.Root, "MEMORY.md")) {
 			t.Fatalf("%v: no replica", kind)

@@ -878,7 +878,9 @@ impl Controller {
             )
             .await?
         {
-            self.cleanup_stopped_target(session_id, executor)?;
+            let (gate, _) = admission.gate_and_session();
+            let sync_exclusion = gate.project_memory_sync_slot(session_id).checkpoint().await;
+            self.cleanup_stopped_target(session_id, executor, &sync_exclusion)?;
         }
         Ok(())
     }
@@ -974,11 +976,14 @@ impl Controller {
         consent.validate()?;
         if consent.without_checkpoint {
             return crate::worker_lifecycle::run_admitted(admission, session_id, async {
-                self.verify_existing_checkpoint_for_without_checkpoint(
-                    session_id,
-                    consent.confirm_no_checkpoint,
-                    executor,
-                )?;
+                {
+                    let _sync_exclusion = manager.hold_live_sync(session_id).await?;
+                    self.verify_existing_checkpoint_for_without_checkpoint(
+                        session_id,
+                        consent.confirm_no_checkpoint,
+                        executor,
+                    )?;
+                }
                 if let Some(before_close) = before_close
                     && let Err(error) = before_close.await
                 {
@@ -991,6 +996,7 @@ impl Controller {
                     tracing::warn!(session_id, warning, "suspend without checkpoint warning");
                     executor.notify_notice(&warning);
                 }
+                let _sync_exclusion = manager.hold_live_sync(session_id).await?;
                 let outcome = self.suspend_without_checkpoint_with(
                     session_id,
                     consent.confirm_no_checkpoint,
@@ -1164,6 +1170,12 @@ impl Controller {
         let owning_suspend = settlement == SuspendSettlement::Suspend
             && move_intent.is_none()
             && disposition == SourceTargetDisposition::Destroy;
+        let mirror_suspend = move_intent.is_none()
+            && disposition == SourceTargetDisposition::Destroy
+            && matches!(
+                checkpoint_export_policy,
+                CheckpointExportPolicy::OriginDelta | CheckpointExportPolicy::OriginDeltaCutoff
+            );
         let result = crate::worker_lifecycle::run_admitted(admission, session_id, async {
             crate::worker_lifecycle::require(session_id)?.verify_cached_target(&self.state)?;
         let previous = self
@@ -1172,6 +1184,10 @@ impl Controller {
             .get(session_id)
             .with_context(|| format!("unknown session {session_id}"))?
             .clone();
+        // A preexisting Closing row without a mirror intent may belong to an
+        // older daemon that already sealed an archive relay.
+        let legacy_mirror_recovery = mirror_suspend && previous.state == SessionState::Closing
+            && crate::database::load_suspend_generation(session_id)?.is_none();
         let is_origin_delta = previous.state == SessionState::Parked
             || matches!(
                 checkpoint_export_policy,
@@ -1276,11 +1292,21 @@ impl Controller {
         // exit anywhere below must leave enough state for the next controller
         // to retry the close, even when no checkpoint has been installed yet.
         apply_close_checkpoint_started(record, now());
-        self.persist_session_transition_or_restore(
-            session_id,
-            &previous,
-            "persist closing state before checkpointing the session",
-        )?;
+        if mirror_suspend && !legacy_mirror_recovery {
+            persist_session_record_transition_or_restore(
+                &mut self.state, session_id, &previous,
+                "persist closing state before final suspend sync",
+                &|record| if record.state == SessionState::Closing {
+                    crate::database::begin_mirror_suspend(record)
+                } else {
+                    crate::database::save_lifecycle_session(record)
+                },
+            )?;
+        } else {
+            self.persist_session_transition_or_restore(
+                session_id, &previous, "persist closing state before checkpointing the session",
+            )?;
+        }
 
         let restart_reason = |attempt: &OriginDeltaSuspend| -> Result<Option<String>> {
             if !user_cancelled() {
@@ -1339,7 +1365,17 @@ impl Controller {
                         })?;
                     }
                     let stopped = async {
-                        if !attempt.worker_capable(executor)? {
+                        let mut needs_upgrade = !attempt.worker_capable(executor)?;
+                        if mirror_suspend && !needs_upgrade && let Some(manager) = manager {
+                            if held_relay.is_none() {
+                                let handle = manager.wait_for_session(session_id, Duration::from_secs(5)).await?;
+                                let lease = handle.lease_connection(admission).await?;
+                                held_relay = Some(ControllerRelayLease::Managed { handle, lease: Some(lease) });
+                            }
+                            needs_upgrade = held_relay.as_mut().unwrap().connection_mut().protocol_version()
+                                < mj_core::relay::RELAY_LIVE_SYNC_PROTOCOL;
+                        }
+                        if needs_upgrade {
                             // Compatibility upgrades only operate on live harness workers.
                             if let Some(relay) = held_relay.take() {
                                 relay.release();
@@ -1352,12 +1388,16 @@ impl Controller {
                             {
                                 // Reattach a live replacement without starting a harness
                                 // if it has exited since the liveness observation.
-                                attempt.start_worker(
+                                let mut relay = attempt.start_worker(
                                     self, admission, session_id, executor, Some(manager),
                                     WorkerRunMode::Harness, true,
-                                ).await?.release();
+                                ).await?;
+                                needs_upgrade = !attempt.worker_capable(executor)?
+                                    || (mirror_suspend && relay.connection_mut().protocol_version()
+                                        < mj_core::relay::RELAY_LIVE_SYNC_PROTOCOL);
+                                relay.release();
                             }
-                            if !attempt.worker_capable(executor)? {
+                            if needs_upgrade {
                                 self.upgrade_session_worker_for_suspend(admission, session_id, executor, manager)
                                     .await?;
                                 ensure!(
@@ -1374,6 +1414,10 @@ impl Controller {
                                 handle,
                                 lease: Some(lease),
                             });
+                        }
+                        if mirror_suspend && let Some(relay) = held_relay.as_mut() {
+                            ensure!(relay.connection_mut().protocol_version() >= mj_core::relay::RELAY_LIVE_SYNC_PROTOCOL,
+                                "upgraded worker does not support final live sync");
                         }
                         if let Some(relay) = held_relay.as_mut()
                             && relay.sync_snapshot().await?.operational.execution == RelayExecutionState::Running
@@ -1472,7 +1516,7 @@ impl Controller {
                 } else {
                     WorkerRunMode::CheckpointOnly
                 };
-                let capture_manager = if attempt.already_quiescent() { None } else { manager };
+                let capture_manager = if attempt.already_quiescent() && !mirror_suspend { None } else { manager };
                 // `start_worker` brackets its own admission yields, on either
                 // executor; bracketing it here would readmit twice.
                 let relay = if user_cancelled() {
@@ -1528,6 +1572,70 @@ impl Controller {
                     admission, session_id, executor, manager, attempt, &previous, anyhow::anyhow!(reason),
                 ).await);
             }
+        }
+
+        if mirror_suspend {
+            if legacy_mirror_recovery {
+                crate::database::begin_mirror_suspend(&self.state.sessions[session_id])?;
+            }
+            let attempt = origin_delta.as_ref().context("final suspend sync requires quiescence")?;
+            let Some(manager) = manager else {
+                let error = anyhow::anyhow!("final suspend sync requires a session manager");
+                return Err(self.restart_after_refused_origin_delta(
+                    admission, session_id, executor, None, attempt, &previous, error,
+                ).await.context(LifecycleFailureReason::Checkpoint));
+            };
+            // A standalone capture relay was not registered with the actor and
+            // therefore cannot serve its final sync.
+            if matches!(held_relay, Some(ControllerRelayLease::Standalone(_))) {
+                drop(held_relay.take());
+                let error = anyhow::anyhow!("final suspend worker could not be registered with its session actor");
+                return Err(self.restart_after_refused_origin_delta(
+                    admission, session_id, executor, Some(manager), attempt, &previous, error,
+                ).await.context(LifecycleFailureReason::Checkpoint));
+            }
+            // The actor needs its relay connection to project through the final frontier.
+            if let Some(relay) = held_relay.take() {
+                relay.release();
+            }
+            executor.begin_resumable_work()?;
+            let sync = manager.final_live_sync(session_id, "suspend").await;
+            executor.end_resumable_work("record final suspend sync")?;
+            let receipt = match sync {
+                Ok(receipt) => receipt,
+                Err(error) => return Err(self.restart_after_refused_origin_delta(
+                    admission, session_id, executor, Some(manager), attempt, &previous, error.context("final suspend live sync failed"),
+                ).await.context(LifecycleFailureReason::Checkpoint)),
+            };
+            let sync_exclusion = manager.hold_live_sync(session_id).await?;
+            if let Err(error) = crate::database::record_suspend_generation(session_id, receipt.generation) {
+                return Err(self.restart_after_refused_origin_delta(
+                    admission, session_id, executor, Some(manager), attempt, &previous, error,
+                ).await.context(LifecycleFailureReason::Checkpoint));
+            }
+            if let Some(before_close) = before_close
+                && let Err(error) = before_close.await
+            {
+                return Err(self.restart_after_refused_origin_delta(
+                    admission, session_id, executor, Some(manager), attempt, &previous, error,
+                ).await);
+            }
+            // Once a stop may have been accepted, recovery owns the decision.
+            relay_sealed = true;
+            let (backend, root) = self.worker_placement(session_id)?;
+            let owner = crate::worker_lifecycle::require(session_id)?;
+            executor.begin_resumable_work()?;
+            let stopped = mj_core::runtime::off_async_worker(|| {
+                super::worker_binary::stop_worker(&owner, executor, &backend, &root)
+            });
+            executor.end_resumable_work("record final suspend worker stop")?;
+            if let Err(error) = stopped {
+                self.record_interrupted_close(session_id, &error)?;
+                return Err(error.context(LifecycleFailureReason::SuspendPending));
+            }
+            return self.destroy_after_verified_generation(
+                session_id, receipt.generation, executor, settlement, &sync_exclusion,
+            ).context(LifecycleFailureReason::Cleanup);
         }
 
         let yield_capture = origin_delta.is_some() || move_intent.is_some();
@@ -1596,6 +1704,8 @@ impl Controller {
                     self.persist_failed_checkpoint_state_or_restore(session_id, &previous, error)
                         .context(if harness_failure.is_some() {
                             LifecycleFailureReason::HarnessUnavailable
+                        } else if disposition == SourceTargetDisposition::RetainForInPlaceSwap {
+                            LifecycleFailureReason::RestartCheckpoint
                         } else {
                             LifecycleFailureReason::Checkpoint
                         })
@@ -1664,7 +1774,7 @@ impl Controller {
         if preserves_session_checkpoint {
             if let Some((operation, _)) = move_intent.as_mut() {
                 if artifact.on_source_target {
-                    let (queued_prompts, mailbox) =
+                    let (queued_prompts, mailbox, uncertain_steering) =
                         artifact.captured_queue.clone().unwrap_or_default();
                     operation.source_snapshot = Some(Box::new(mj_core::state::MoveSourceSnapshot {
                         archive_path: artifact.metadata.archive_path.clone(),
@@ -1672,6 +1782,7 @@ impl Controller {
                         manifest: artifact.manifest.clone(),
                         queued_prompts,
                         mailbox,
+                        uncertain_steering,
                     }));
                     operation.checkpoint = None;
                 } else {
@@ -2208,11 +2319,14 @@ impl Controller {
         consent.validate()?;
         if consent.without_checkpoint {
             return crate::worker_lifecycle::run_admitted(admission, session_id, async {
-                self.verify_existing_checkpoint_for_without_checkpoint(
-                    session_id,
-                    consent.confirm_no_checkpoint,
-                    executor,
-                )?;
+                {
+                    let _sync_exclusion = manager.hold_live_sync(session_id).await?;
+                    self.verify_existing_checkpoint_for_without_checkpoint(
+                        session_id,
+                        consent.confirm_no_checkpoint,
+                        executor,
+                    )?;
+                }
                 if let Some(before_close) = before_close
                     && let Err(error) = before_close.await
                 {
@@ -2225,6 +2339,7 @@ impl Controller {
                     tracing::warn!(session_id, warning, "suspend without checkpoint warning");
                     executor.notify_notice(&warning);
                 }
+                let _sync_exclusion = manager.hold_live_sync(session_id).await?;
                 let outcome = self.suspend_without_checkpoint_with(
                     session_id,
                     consent.confirm_no_checkpoint,
@@ -2255,6 +2370,129 @@ impl Controller {
             );
             (session.state, session.checkpoint.clone())
         };
+        if let Some(intent) = crate::database::load_suspend_generation(session_id)? {
+            let mut generation = match intent {
+                crate::database::SuspendGeneration::Published(generation) => generation,
+                crate::database::SuspendGeneration::Pending => {
+                    // A dropped final-sync waiter does not cancel its owner's run.
+                    // Wait for that owner before restarting the retained worker.
+                    let _sync_exclusion = manager.hold_live_sync(session_id).await?;
+                    ensure!(state == SessionState::Closing,
+                        "suspend did not publish before teardown; resume the session or destroy it explicitly");
+                    let previous = self.state.sessions[session_id].clone();
+                    let cleanup = executor.shutdown_only();
+                    let cancelled = executor.cancellation_requested() && !executor.shutdown_interrupted();
+                    let attempt = if cancelled {
+                        OriginDeltaSuspend::load(self, session_id, &cleanup)?
+                    } else {
+                        OriginDeltaSuspend::load(self, session_id, executor)?
+                    };
+                    if attempt.request_recorded() {
+                        attempt.wait_for_stop(executor).await?;
+                    }
+                    let (restart, receipt) = if cancelled {
+                        attempt.restart_and_receipt(&cleanup, true)?
+                    } else {
+                        attempt.restart_and_receipt(executor, true)?
+                    };
+                    let error = if let Some(reason) = receipt.and_then(|receipt| receipt.error) {
+                        anyhow::Error::from(mj_core::refusal::Refusal::precondition(reason))
+                    } else if let Some(reason) = restart {
+                        anyhow::anyhow!(reason)
+                    } else {
+                        anyhow::anyhow!("suspend was interrupted before final sync published")
+                    };
+                    let worker_still_running = if attempt.request_recorded() || attempt.already_quiescent() {
+                        false
+                    } else if cancelled {
+                        attempt.live_worker_mode(&cleanup)? == Some(WorkerRunMode::Harness)
+                    } else {
+                        attempt.live_worker_mode(executor)? == Some(WorkerRunMode::Harness)
+                    };
+                    if !worker_still_running {
+                        return Err(self.restart_after_refused_origin_delta(
+                            admission, session_id, executor, Some(manager), &attempt, &previous, error,
+                        ).await.context(LifecycleFailureReason::SuspendPending));
+                    }
+                    if attempt.accepted() {
+                        attempt.clear_after_restart(executor)
+                            .context("clear unstarted suspend acceptance")?;
+                    }
+                    let record = self.state.sessions.get_mut(session_id).unwrap();
+                    apply_close_checkpoint_failure(record, &previous, &error, now(), None);
+                    return Err(self.persist_failed_checkpoint_state_or_restore(session_id, &previous, error));
+                }
+            };
+            let sync_exclusion = manager.hold_live_sync(session_id).await?;
+            if state == SessionState::Closing && self.state.sessions[session_id].target.is_some() {
+                let attempt = OriginDeltaSuspend::load(self, session_id, executor)?;
+                if let Some(reason) = attempt.restart_reason(executor)? {
+                    let previous = self.state.sessions[session_id].clone();
+                    return Err(self.restart_after_refused_origin_delta(
+                        admission, session_id, executor, Some(manager), &attempt, &previous,
+                        anyhow::anyhow!(reason),
+                    ).await.context(LifecycleFailureReason::SuspendPending));
+                }
+            }
+            let current = crate::database::load_published_generation(session_id)?;
+            if state == SessionState::Destroying {
+                let recovery_message = || {
+                    let archive = self.state.sessions[session_id].checkpoint.as_deref()
+                        .filter(|archive| verify_installed_checkpoint_gate(session_id, archive).is_ok());
+                    match archive {
+                        Some(archive) => format!("cleanup cannot verify the live checkpoint; a checkpoint archive from {} still exists; mj destroy will remove the session", archive.created_at),
+                        None => "cleanup cannot verify the live checkpoint; no verified checkpoint archive exists; use mj destroy to remove the session".to_owned(),
+                    }
+                };
+                let mirror = current.with_context(recovery_message)?;
+                ensure!(mirror.generation >= generation, "{}", recovery_message());
+                verify_published_suspend_mirror(
+                    session_id,
+                    &self.state.sessions[session_id],
+                    &self.config,
+                    &mirror,
+                )
+                .with_context(recovery_message)?;
+                if mirror.generation > generation {
+                    generation = mirror.generation;
+                    crate::database::record_suspend_generation(session_id, generation)?;
+                }
+            } else if let Some(error) = match current.as_ref() {
+                Some(mirror) if mirror.generation == generation => verify_published_suspend_mirror(
+                    session_id,
+                    &self.state.sessions[session_id],
+                    &self.config,
+                    mirror,
+                )
+                .err()
+                .map(|error| anyhow::anyhow!("suspend recovery copy failed verification: {error:#}")),
+                _ => Some(anyhow::anyhow!("suspend recovery copy changed before teardown")),
+            } {
+                let previous = self.state.sessions[session_id].clone();
+                let attempt = OriginDeltaSuspend::load(self, session_id, executor)?;
+                let worker_still_running = !attempt.request_recorded()
+                    && !attempt.already_quiescent()
+                    && attempt.live_worker_mode(executor)? == Some(WorkerRunMode::Harness);
+                if !worker_still_running {
+                    return Err(self.restart_after_refused_origin_delta(
+                        admission, session_id, executor, Some(manager), &attempt, &previous, error,
+                    ).await);
+                }
+                if attempt.accepted() {
+                    attempt.clear_after_restart(executor)
+                        .context("clear unstarted suspend acceptance")?;
+                }
+                let record = self.state.sessions.get_mut(session_id).unwrap();
+                apply_close_checkpoint_failure(record, &previous, &error, now(), None);
+                return Err(self.persist_failed_checkpoint_state_or_restore(session_id, &previous, error));
+            }
+            if let Some(before_close) = before_close {
+                before_close.await?;
+            }
+            return self.destroy_after_verified_generation(
+                session_id, generation, executor, settlement, &sync_exclusion,
+            ).context(LifecycleFailureReason::Cleanup);
+        }
         if state == SessionState::Destroying {
             let verified = verified.context("destroying session has no verified checkpoint")?;
             if let Some(before_close) = before_close {
@@ -2723,12 +2961,14 @@ impl Controller {
         session_id: &str,
         confirm_no_checkpoint: bool,
         executor: &(impl CommandExecutor + Sync),
+        guard: &mj_core::recovery_gate::ProjectMemorySyncGuard,
     ) -> Result<SuspendWithoutCheckpointOutcome> {
         self.stop_without_checkpoint(
             session_id,
             confirm_no_checkpoint,
             executor,
             SuspendSettlement::Suspend,
+            guard,
         )
     }
 
@@ -2738,6 +2978,7 @@ impl Controller {
         confirm_no_checkpoint: bool,
         executor: &(impl CommandExecutor + Sync),
         settlement: SuspendSettlement,
+        _sync_exclusion: &mj_core::recovery_gate::ProjectMemorySyncGuard,
     ) -> Result<SuspendWithoutCheckpointOutcome> {
         self.suspend_without_checkpoint_with(
             session_id,
@@ -2752,6 +2993,7 @@ impl Controller {
         session_id: &str,
         confirm_no_checkpoint: bool,
         executor: &(impl CommandExecutor + Sync),
+        _sync_exclusion: &mj_core::recovery_gate::ProjectMemorySyncGuard,
     ) -> Result<()> {
         self.verify_existing_checkpoint_for_without_checkpoint(
             session_id,
@@ -2779,27 +3021,33 @@ impl Controller {
             session.state.is_active(),
             "session {session_id} is already inactive"
         );
-        let (verified_checkpoint, clone_prerequisite) = match session.checkpoint.as_deref() {
-            Some(checkpoint) => {
-                let verified = {
-                    let _verifying = ProvisionStageGuard::new(executor, ProvisionStage::Verifying);
-                    verify_installed_checkpoint_gate(session_id, checkpoint).is_ok()
-                };
-                if verified {
-                    let prereq =
-                        super::worktree::clone_retirement_prerequisite_for_checkpoint(checkpoint);
-                    (Some(checkpoint.clone()), prereq)
+        let _verifying = ProvisionStageGuard::new(executor, ProvisionStage::Verifying);
+        let selection = super::resume::select_restore_source(
+            session,
+            &self.config,
+            super::resume::RestoreScope::FullRestore,
+        )?;
+        let complete = selection.missing_repositories.is_empty();
+        let has_verified_source =
+            complete && !matches!(selection.source, super::resume::RestoreSource::None);
+        let (verified_checkpoint, clone_prerequisite) = match selection.source {
+            super::resume::RestoreSource::Mirror(_) => (
+                session.checkpoint.as_deref().cloned(),
+                super::worktree::CloneRetirementPrerequisite::None,
+            ),
+            super::resume::RestoreSource::LegacyArchive(checkpoint) => {
+                let prereq = if complete {
+                    super::worktree::clone_retirement_prerequisite_for_checkpoint(&checkpoint)
                 } else {
-                    tracing::warn!(
-                        session_id,
-                        "existing checkpoint failed verification during suspend --without-checkpoint; clearing it so Resume will not offer it"
-                    );
-                    (None, super::worktree::CloneRetirementPrerequisite::None)
-                }
+                    super::worktree::CloneRetirementPrerequisite::None
+                };
+                (Some(checkpoint), prereq)
             }
-            None => (None, super::worktree::CloneRetirementPrerequisite::None),
+            super::resume::RestoreSource::None => {
+                (None, super::worktree::CloneRetirementPrerequisite::None)
+            }
         };
-        if verified_checkpoint.is_none() && !confirm_no_checkpoint {
+        if !has_verified_source && !confirm_no_checkpoint {
             return Err(mj_core::refusal::Refusal::precondition(
                 "No verified checkpoint exists for this session; suspending without a checkpoint cannot be resumed. Confirm explicitly (CLI: pass --yes) to proceed.",
             )
@@ -2935,10 +3183,41 @@ impl Controller {
         })
     }
 
+    fn destroy_after_verified_generation(
+        &mut self,
+        session_id: &str,
+        generation: i64,
+        executor: &(impl CommandExecutor + Sync),
+        settlement: SuspendSettlement,
+        _sync_exclusion: &mj_core::recovery_gate::ProjectMemorySyncGuard,
+    ) -> Result<bool> {
+        self.destroy_after_verified_source_with(
+            session_id,
+            VerifiedSuspendSource::Mirror(generation),
+            executor,
+            |record| settlement.with_checkpoint(record),
+        )
+    }
+
     pub fn destroy_after_verified_checkpoint_with(
         &mut self,
         session_id: &str,
         verified: &CheckpointMetadata,
+        executor: &(impl CommandExecutor + Sync),
+        persist: impl Fn(&SessionRecord) -> Result<()>,
+    ) -> Result<bool> {
+        self.destroy_after_verified_source_with(
+            session_id,
+            VerifiedSuspendSource::Archive(verified),
+            executor,
+            persist,
+        )
+    }
+
+    fn destroy_after_verified_source_with(
+        &mut self,
+        session_id: &str,
+        verified: VerifiedSuspendSource<'_>,
         executor: &(impl CommandExecutor + Sync),
         persist: impl Fn(&SessionRecord) -> Result<()>,
     ) -> Result<bool> {
@@ -2960,10 +3239,24 @@ impl Controller {
                     ),
                     "refusing to destroy session {session_id}: it is not closing or destroying"
                 );
-                ensure!(
-                    session.checkpoint.as_deref() == Some(verified),
-                    "refusing to destroy session {session_id}: verified checkpoint gate is stale"
-                );
+                match verified {
+                    VerifiedSuspendSource::Archive(checkpoint) => ensure!(
+                        session.checkpoint.as_deref() == Some(checkpoint),
+                        "refusing to destroy session {session_id}: verified checkpoint gate is stale"
+                    ),
+                    VerifiedSuspendSource::Mirror(generation) => {
+                        ensure!(
+                            crate::database::load_suspend_generation(session_id)?
+                                == Some(crate::database::SuspendGeneration::Published(generation)),
+                            "refusing to destroy session {session_id}: suspend generation intent is stale"
+                        );
+                        ensure!(
+                            crate::database::load_published_generation(session_id)?
+                                .is_some_and(|mirror| mirror.generation == generation),
+                            "refusing to destroy session {session_id}: suspend generation is no longer published"
+                        );
+                    }
+                }
                 if session.state == SessionState::Closing {
                     let record = self.state.sessions.get_mut(session_id).unwrap();
                     record.state = SessionState::Destroying;
@@ -2986,7 +3279,9 @@ impl Controller {
                     .clone();
                 {
                     let _verifying = ProvisionStageGuard::new(executor, ProvisionStage::Verifying);
-                    verify_installed_checkpoint_gate(session_id, verified)?;
+                    if let VerifiedSuspendSource::Archive(checkpoint) = verified {
+                        verify_installed_checkpoint_gate(session_id, checkpoint)?;
+                    }
                 }
                 let owns_environment = self
                     .state
@@ -2997,7 +3292,16 @@ impl Controller {
                     &self.config,
                     executor,
                     owns_environment,
-                    super::worktree::clone_retirement_prerequisite_for_checkpoint(verified),
+                    match verified {
+                        VerifiedSuspendSource::Archive(checkpoint) => {
+                            super::worktree::clone_retirement_prerequisite_for_checkpoint(
+                                checkpoint,
+                            )
+                        }
+                        VerifiedSuspendSource::Mirror(_) => {
+                            super::worktree::CloneRetirementPrerequisite::None
+                        }
+                    },
                 )?;
                 let record = self.state.sessions.get_mut(session_id).unwrap();
                 record.state = SessionState::Stopped;
@@ -3025,6 +3329,7 @@ impl Controller {
         &mut self,
         session_id: &str,
         executor: &(impl CommandExecutor + Sync),
+        _sync_exclusion: &mj_core::recovery_gate::ProjectMemorySyncGuard,
     ) -> Result<()> {
         self.cleanup_stopped_target_with(
             session_id,
@@ -3039,6 +3344,7 @@ impl Controller {
         &mut self,
         session_id: &str,
         executor: &(impl CommandExecutor + Sync),
+        _sync_exclusion: &mj_core::recovery_gate::ProjectMemorySyncGuard,
     ) -> Result<()> {
         self.cleanup_stopped_target_with(session_id, executor, |record| {
             executor.end_resumable_work("settle deferred cleanup")?;
@@ -3079,15 +3385,36 @@ impl Controller {
                     targets::quiesce_plan(&backend, session_id)?.is_some(),
                     "session {session_id} retained a non-Podman target after stopping"
                 );
-                let clone_prerequisite = previous.checkpoint.as_deref().map_or(
-                    super::worktree::CloneRetirementPrerequisite::None,
-                    super::worktree::clone_retirement_prerequisite_for_checkpoint,
-                );
                 ensure!(
                     self.state.owns_environment(session_id) == Some(true),
                     "only an environment owner can retire a deferred target"
                 );
-                if let Err(error) =
+                let cleanup = || -> Result<()> {
+                    let selection = super::resume::select_restore_source(
+                        &previous,
+                        &self.config,
+                        super::resume::RestoreScope::FullRestore,
+                    )?;
+                    ensure!(
+                        selection.missing_repositories.is_empty(),
+                        "deferred target cleanup kept the checkout: recovery copy is missing repositories: {}",
+                        selection.missing_repositories.join(", ")
+                    );
+                    let clone_prerequisite = match selection.source {
+                        super::resume::RestoreSource::LegacyArchive(checkpoint) => {
+                            super::worktree::clone_retirement_prerequisite_for_checkpoint(
+                                &checkpoint,
+                            )
+                        }
+                        super::resume::RestoreSource::Mirror(_) => {
+                            super::worktree::CloneRetirementPrerequisite::None
+                        }
+                        super::resume::RestoreSource::None => {
+                            anyhow::bail!(
+                                "deferred target cleanup kept the checkout: no verified recovery copy exists"
+                            )
+                        }
+                    };
                     super::environment::retire_session_environment_with_clone_prerequisite(
                         &previous,
                         &self.config,
@@ -3095,7 +3422,8 @@ impl Controller {
                         BranchDisposition::Keep,
                         clone_prerequisite,
                     )
-                {
+                };
+                if let Err(error) = cleanup() {
                     let record = self.state.sessions.get_mut(session_id).unwrap();
                     record.updated_at = now();
                     record.last_error = Some(format!("deferred target cleanup failed: {error:#}"));
@@ -3219,11 +3547,24 @@ impl Controller {
         branch: BranchDisposition,
         checkout: CheckoutDisposition,
     ) -> Result<Option<PathBuf>> {
+        self.destroy_session_controlled_with_checkout_and_loss(
+            session_id, executor, branch, checkout, None,
+        )
+    }
+
+    pub fn destroy_session_controlled_with_checkout_and_loss(
+        &mut self,
+        session_id: &str,
+        executor: &(impl CommandExecutor + Sync),
+        branch: BranchDisposition,
+        checkout: CheckoutDisposition,
+        loss: Option<&super::environment::ConfirmedTargetLoss>,
+    ) -> Result<Option<PathBuf>> {
         crate::worker_lifecycle::run_blocking(
             session_id,
             "destroy stopped session",
             executor,
-            || self.destroy_stopped_session_steps(session_id, executor, branch, checkout),
+            || self.destroy_stopped_session_steps(session_id, executor, branch, checkout, loss),
         )
     }
 
@@ -3233,6 +3574,7 @@ impl Controller {
         executor: &(impl CommandExecutor + Sync),
         branch: BranchDisposition,
         checkout: CheckoutDisposition,
+        loss: Option<&super::environment::ConfirmedTargetLoss>,
     ) -> Result<Option<PathBuf>> {
         let session = self
             .state
@@ -3261,6 +3603,7 @@ impl Controller {
                 executor,
                 branch,
                 checkout,
+                loss,
             )?
         };
         if let Err(error) = self.remove_raw_launch_record(&session, executor) {
@@ -3276,6 +3619,7 @@ impl Controller {
             session_id,
             session.checkpoint.as_deref(),
         )?;
+        remove_session_mirror_data(session_id)?;
         mj_core::attachment::AttachmentStore::controller(session_id)?
             .remove_session_data()
             .context("remove session image attachments")?;
@@ -3317,6 +3661,26 @@ impl Controller {
         )
     }
 
+    pub fn force_destroy_session_with_loss(
+        &mut self,
+        session_id: &str,
+        executor: &(impl CommandExecutor + Sync),
+        branch: BranchDisposition,
+        loss: Option<&super::environment::ConfirmedTargetLoss>,
+    ) -> Result<DestroyOutcome> {
+        if loss.is_none() {
+            return self.force_destroy_session(session_id, executor, branch);
+        }
+        self.destroy_session_with_cleanup(
+            session_id,
+            executor,
+            branch,
+            crate::database::delete_session,
+            DestroyCleanup::BestEffort,
+            loss,
+        )
+    }
+
     fn destroy_retired_harness_session(
         &self,
         session_id: &str,
@@ -3345,6 +3709,7 @@ impl Controller {
                         ))?;
                         WorkerPermit::acquire(&id, &admission)?
                     };
+                    let _sync_exclusion = hold_live_sync_on_blocking_thread(&permit)?;
                     permit
                         .scope_blocking(|| -> Result<()> {
                             let Some(retired) = crate::database::load_retired_harness_session(&id)? else {
@@ -3392,6 +3757,8 @@ impl Controller {
     ) -> Result<()> {
         let id = &retired.session_id;
         crate::worker_lifecycle::run_blocking(id, "stop retired sub-agent", executor, || {
+            let owner = crate::worker_lifecycle::require(id)?;
+            let _sync_exclusion = hold_live_sync_on_blocking_thread(&owner)?;
             let environments = crate::database::worker_environments(id)?;
             super::environment::stop_workers_in_environments(
                 id,
@@ -3517,6 +3884,7 @@ impl Controller {
             branch,
             delete,
             DestroyCleanup::BestEffort,
+            None,
         )
     }
 
@@ -3538,6 +3906,7 @@ impl Controller {
             BranchDisposition::Keep,
             crate::database::delete_session,
             DestroyCleanup::Required,
+            None,
         )
     }
 
@@ -3548,9 +3917,10 @@ impl Controller {
         branch: BranchDisposition,
         delete: impl Fn(&str) -> Result<()>,
         cleanup: DestroyCleanup,
+        loss: Option<&super::environment::ConfirmedTargetLoss>,
     ) -> Result<DestroyOutcome> {
         let result =
-            self.force_destroy_session_steps(session_id, executor, branch, delete, cleanup);
+            self.force_destroy_session_steps(session_id, executor, branch, delete, cleanup, loss);
         if result.is_err() {
             self.settle_failed_destroy(session_id);
         }
@@ -3595,13 +3965,16 @@ impl Controller {
         branch: BranchDisposition,
         delete: impl Fn(&str) -> Result<()>,
         cleanup: DestroyCleanup,
+        loss: Option<&super::environment::ConfirmedTargetLoss>,
     ) -> Result<DestroyOutcome> {
         crate::worker_lifecycle::run_blocking(
             session_id,
             "force destroy session steps",
             executor,
             || {
-                crate::worker_lifecycle::require(session_id)?.verify_cached_target(&self.state)?;
+                let owner = crate::worker_lifecycle::require(session_id)?;
+                let _sync_exclusion = hold_live_sync_on_blocking_thread(&owner)?;
+                owner.verify_cached_target(&self.state)?;
                 let session = self
                     .state
                     .sessions
@@ -3609,7 +3982,12 @@ impl Controller {
                     .with_context(|| format!("unknown session {session_id}"))?
                     .clone();
                 // Reachable workers may still hold the last refreshed source grant.
+                let placement_gone =
+                    loss.is_some_and(|loss| loss.still_matches(&session, &self.config));
                 let retired = (|| -> Result<()> {
+                    if placement_gone {
+                        return Ok(());
+                    }
                     let pending = crate::database::pending_retired_logins(session_id)?;
                     if pending.is_empty() {
                         return Ok(());
@@ -3654,12 +4032,24 @@ impl Controller {
                     {
                         super::environment::stop_borrower(session_id, &self.config, executor)
                     } else {
-                        super::environment::destroy_session_environments(
-                            &session,
-                            &self.config,
-                            executor,
-                            branch,
-                        )
+                        if loss.is_some() {
+                            super::environment::retire_inactive_environments(
+                                &session,
+                                &self.config,
+                                executor,
+                                branch,
+                                CheckoutDisposition::Remove,
+                                loss,
+                            )
+                            .map(|_| ())
+                        } else {
+                            super::environment::destroy_session_environments(
+                                &session,
+                                &self.config,
+                                executor,
+                                branch,
+                            )
+                        }
                     },
                     &session,
                     "session environment",
@@ -3689,6 +4079,7 @@ impl Controller {
                         );
                     }
                 }
+                remove_session_mirror_data(session_id)?;
                 mj_core::attachment::AttachmentStore::controller(session_id)?
                     .remove_session_data()
                     .context("remove session image attachments")?;
@@ -3779,6 +4170,36 @@ impl Controller {
     }
 }
 
+fn verify_published_suspend_mirror(
+    session_id: &str,
+    record: &mj_core::state::SessionRecord,
+    config: &mj_core::config::Config,
+    mirror: &crate::database::SessionMirrorRecord,
+) -> Result<()> {
+    ensure!(
+        super::resume::mirror_missing_repositories(record, config, mirror)?.is_empty(),
+        "mirror is missing repositories"
+    );
+    let verified = super::resume::verify_published_mirror(session_id, mirror)?;
+    let manifest = verified.manifest();
+    let directory = mj_core::config::DataLayout::current().session_mirror_build_dir(session_id, "");
+    let fields = super::resume::mirror_canonical::read_mirror_worker_fields(&directory, manifest)?;
+    let projection = crate::database::load_materialized_session(session_id)?
+        .context("mirror session projection is missing")?;
+    ensure!(
+        projection.applied_event_ordinal >= fields.ordinal,
+        "mirror projection does not cover worker fields"
+    );
+    super::resume::validate_mirror_git_preflight(&directory, manifest)?;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum VerifiedSuspendSource<'a> {
+    Archive(&'a CheckpointMetadata),
+    Mirror(i64),
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SuspendWithoutCheckpointOutcome {
     pub deferred: bool,
@@ -3865,6 +4286,30 @@ pub fn has_nothing_to_checkpoint(session: &SessionRecord) -> bool {
     }
 }
 
+fn hold_live_sync_on_blocking_thread(
+    owner: &crate::worker_lifecycle::WorkerPermit,
+) -> Result<mj_core::recovery_gate::ProjectMemorySyncGuard> {
+    let (gate, session_id) = owner.admission().gate_and_session();
+    let slot = gate.project_memory_sync_slot(session_id);
+    // Force-destroy runs on the daemon's blocking pool, after lifecycle
+    // admission. Synchronous controller fixtures may run without a runtime.
+    Ok(match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle.block_on(slot.checkpoint()),
+        Err(_) => futures::executor::block_on(slot.checkpoint()),
+    })
+}
+
+fn remove_session_mirror_data(session_id: &str) -> Result<()> {
+    let path = mj_core::config::DataLayout::current().session_mirror_build_dir(session_id, "");
+    match std::fs::remove_dir_all(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            Err(error).with_context(|| format!("remove session mirror {}", path.display()))
+        }
+    }
+}
+
 fn finish_retired_session_destroy(session_id: &str) -> Result<()> {
     let checkpoint = crate::database::load_session_checkpoint(session_id)?;
     super::checkpoint::remove_session_checkpoint_archives(
@@ -3872,6 +4317,7 @@ fn finish_retired_session_destroy(session_id: &str) -> Result<()> {
         session_id,
         checkpoint.as_ref(),
     )?;
+    remove_session_mirror_data(session_id)?;
     mj_core::attachment::AttachmentStore::controller(session_id)?
         .remove_session_data()
         .context("remove retired-harness session image attachments")?;

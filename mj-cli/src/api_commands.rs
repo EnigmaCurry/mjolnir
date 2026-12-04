@@ -121,8 +121,9 @@ pub(crate) struct NewArgs {
     at: Option<String>,
     /// With --at, give the workspace the full history up to that commit and
     /// --base, and nothing later: no later commits, branches, tags, or origin
-    /// remote. --base must then be a full commit ID. The session cannot be
-    /// resumed or moved.
+    /// remote. --base must then be a full commit ID. Resume and Move keep this
+    /// limit: the workspace gets back only that history and the session's own
+    /// work.
     #[arg(long, requires = "at")]
     no_later_history: bool,
     /// With --at, the new branch to create there; otherwise the existing branch to check out.
@@ -3092,12 +3093,18 @@ pub(crate) async fn interrupt_turn(args: SessionArgs) -> Result<()> {
 }
 
 pub(crate) async fn restart_session(args: SessionArgs) -> Result<()> {
-    let client = ApiClient::connect().await?;
-    let payload = client.restart_session(&args.session).await?;
+    let mut client = crate::daemon::connect_or_start().await?;
+    let receipt = client
+        .start_session_lifecycle(mj_client::daemon::SessionLifecycleRequest::Restart {
+            session_id: args.session.clone(),
+            acknowledge_container_recreation: false,
+        })
+        .await?;
+    client.wait_session_lifecycle(receipt).await?;
     match args.json {
-        true => print_json(&payload),
+        true => print_json(&serde_json::json!({ "session_id": args.session, "restarted": true })),
         false => {
-            println!("restarting agent for {}", args.session);
+            println!("restarted agent for {}", args.session);
             Ok(())
         }
     }

@@ -81,7 +81,8 @@ const CLAUDE_MAILBOX_HOOK_MARKER: &str = "MJOLNIR_MAILBOX_HOOK=1 ";
 /// person's own, so it is never edited: a delegating parent or a child cannot
 /// start without its tools there, while a message-only session starts without
 /// `send_message`. Returns whether the role servers were registered.
-pub(super) fn configure_claude_subagent_mcp(
+#[allow(clippy::too_many_arguments)] // The staged profile mirrors launch policy.
+pub(super) fn configure_claude_subagent_mcp_with_github(
     root: &Path,
     session_id: &str,
     home: &Path,
@@ -89,6 +90,7 @@ pub(super) fn configure_claude_subagent_mcp(
     capabilities: (bool, bool),
     subtle_subagents: bool,
     review_tools: bool,
+    github_subscribe: bool,
 ) -> Result<bool> {
     use mj_core::subagent::{
         REVIEW_MCP_SERVER, REVIEW_MCP_TOOLS, SUBAGENT_MCP_SERVER, SubagentMcpRole,
@@ -123,7 +125,7 @@ pub(super) fn configure_claude_subagent_mcp(
     }
 
     edit_profile_json(&config_path, "staged Claude configuration", |config| {
-        if role.is_none() && !config.contains_key("mcpServers") {
+        if role.is_none() && !github_subscribe && !config.contains_key("mcpServers") {
             return Ok(());
         }
         let servers = config
@@ -136,7 +138,11 @@ pub(super) fn configure_claude_subagent_mcp(
                     config_path.display()
                 )
             })?;
-        servers.remove(mj_core::claude_mcp::CLAUDE_MCP_SERVER);
+        servers.remove(mj_core::util_mcp::UTIL_MCP_SERVER);
+        servers.remove(mj_core::util_mcp::LEGACY_CLAUDE_MCP_SERVER);
+        if github_subscribe {
+            servers.insert(mj_core::util_mcp::UTIL_MCP_SERVER.into(), serde_json::json!({"type":"stdio", "command":root.join("hel"), "args":mj_core::util_mcp::UtilMcpCapabilities::server_args(&root.join(super::util_mcp::UTIL_MCP_SOCKET), mj_core::config::HarnessKind::Claude, true)}));
+        }
         let Some(role) = role else {
             servers.remove(SUBAGENT_MCP_SERVER);
             servers.remove(REVIEW_MCP_SERVER);
@@ -188,9 +194,9 @@ pub(super) fn configure_claude_subagent_mcp(
         Ok(())
     })?;
 
-    let Some(role) = role else {
+    if role.is_none() && !github_subscribe && !settings_path.exists() {
         return Ok(false);
-    };
+    }
     // In any mode but Auto, Claude would otherwise ask a person before a
     // child's mandatory `handback` or a parent's `spawn` (R11-1).
     edit_profile_json(&settings_path, "staged Claude settings", |settings| {
@@ -213,12 +219,13 @@ pub(super) fn configure_claude_subagent_mcp(
                     settings_path.display()
                 )
             })?;
+        allow.retain(|rule| rule.as_str() != Some("mcp__mj-util__gh_subscribe"));
         let (oracle, orchestrators_enabled) = capabilities;
         let agents = role
-            .tool_names(oracle, orchestrators_enabled)
             .into_iter()
+            .flat_map(|role| role.tool_names(oracle, orchestrators_enabled))
             .map(|tool| format!("mcp__{SUBAGENT_MCP_SERVER}__{tool}"));
-        let review = review_tools
+        let review = (review_tools && role.is_some())
             .then(|| {
                 REVIEW_MCP_TOOLS
                     .iter()
@@ -226,7 +233,8 @@ pub(super) fn configure_claude_subagent_mcp(
             })
             .into_iter()
             .flatten();
-        for rule in agents.chain(review) {
+        let utility = github_subscribe.then_some("mcp__mj-util__gh_subscribe".to_owned());
+        for rule in agents.chain(review).chain(utility) {
             let rule = serde_json::Value::from(rule);
             if !allow.contains(&rule) {
                 allow.push(rule);
@@ -234,7 +242,29 @@ pub(super) fn configure_claude_subagent_mcp(
         }
         Ok(())
     })?;
-    Ok(true)
+    Ok(role.is_some() || github_subscribe)
+}
+
+#[cfg(test)]
+fn configure_claude_subagent_mcp(
+    root: &Path,
+    session_id: &str,
+    home: &Path,
+    role: Option<mj_core::subagent::SubagentMcpRole>,
+    capabilities: (bool, bool),
+    subtle_subagents: bool,
+    review_tools: bool,
+) -> Result<bool> {
+    configure_claude_subagent_mcp_with_github(
+        root,
+        session_id,
+        home,
+        role,
+        capabilities,
+        subtle_subagents,
+        review_tools,
+        false,
+    )
 }
 
 /// DSH composes every profile over a home-level `cordis.patch.yml`, the
@@ -265,13 +295,78 @@ pub(super) fn configure_dsh_native_subagents(
         .with_context(|| format!("write DSH home patch {}", path.display()))
 }
 
+pub(super) fn configure_mcode_native_subagents(
+    root: &Path,
+    session_id: &str,
+    home: &Path,
+    suppress_native: bool,
+) -> Result<()> {
+    use yaml_rust2::{Yaml, YamlEmitter, YamlLoader, yaml::Hash};
+
+    if !private_staged_home(root, session_id, home) {
+        return Ok(());
+    }
+    let path = home.join("config.yaml");
+    anyhow::ensure!(
+        regular_file_or_absent(&path),
+        "mcode configuration is not a regular file"
+    );
+    let input = std::fs::read_to_string(&path)
+        .with_context(|| format!("read mcode configuration {}", path.display()))?;
+    let mut docs = YamlLoader::load_from_str(&input).context("parse mcode configuration")?;
+    anyhow::ensure!(
+        docs.len() == 1,
+        "mcode configuration must contain one document"
+    );
+    let mut node = &mut docs[0];
+    for key in ["agents", "default", "features"] {
+        let Yaml::Hash(map) = node else {
+            anyhow::bail!("mcode configuration must contain mappings")
+        };
+        node = map
+            .entry(Yaml::String(key.to_owned()))
+            .or_insert_with(|| Yaml::Hash(Hash::new()));
+    }
+    let Yaml::Hash(features) = node else {
+        anyhow::bail!("mcode features must be a mapping")
+    };
+    // `delegation` gates task and task_append; `mavis` gates session_create,
+    // the assignment tools and cron/self_reminder scheduling, which start work
+    // outside Mjolnir's child lifecycle too. task_query, task_output and
+    // task_stop stay: they also manage background shell commands.
+    for feature in ["delegation", "mavis"] {
+        features.insert(
+            Yaml::String(feature.into()),
+            Yaml::Boolean(!suppress_native),
+        );
+    }
+    let mut output = String::new();
+    YamlEmitter::new(&mut output)
+        .dump(&docs[0])
+        .context("render mcode configuration")?;
+    mj_core::config::atomic_write(&path, output.as_bytes())
+        .with_context(|| format!("write mcode configuration {}", path.display()))
+}
+
 /// Kimi binds stdio servers to a runtime through its private MCP profile.
-pub(super) fn configure_kimi_subagent_mcp(
+#[cfg(test)]
+fn configure_kimi_subagent_mcp(
     root: &Path,
     session_id: &str,
     home: &Path,
     role: Option<mj_core::subagent::SubagentMcpRole>,
     review_tools: bool,
+) -> Result<()> {
+    configure_kimi_subagent_mcp_with_github(root, session_id, home, role, review_tools, false)
+}
+
+pub(super) fn configure_kimi_subagent_mcp_with_github(
+    root: &Path,
+    session_id: &str,
+    home: &Path,
+    role: Option<mj_core::subagent::SubagentMcpRole>,
+    review_tools: bool,
+    github_subscribe: bool,
 ) -> Result<()> {
     use mj_core::subagent::{REVIEW_MCP_SERVER, SUBAGENT_MCP_SERVER};
     let path = home.join("mcp.json");
@@ -295,7 +390,8 @@ pub(super) fn configure_kimi_subagent_mcp(
             .or_insert_with(|| serde_json::json!({}))
             .as_object_mut()
             .context("Kimi mcpServers must be an object")?;
-        servers.insert(mj_core::claude_mcp::CLAUDE_MCP_SERVER.into(), serde_json::json!({"transport":"stdio", "command":command, "args":mj_core::claude_mcp::ClaudeMcpCapabilities::server_args(&root.join(super::claude_mcp::CLAUDE_MCP_SOCKET), mj_core::config::HarnessKind::Kimi), "runtime_id":"local"}));
+        servers.remove(mj_core::util_mcp::LEGACY_CLAUDE_MCP_SERVER);
+        servers.insert(mj_core::util_mcp::UTIL_MCP_SERVER.into(), serde_json::json!({"transport":"stdio", "command":command, "args":mj_core::util_mcp::UtilMcpCapabilities::server_args(&root.join(super::util_mcp::UTIL_MCP_SOCKET), mj_core::config::HarnessKind::Kimi, github_subscribe), "runtime_id":"local"}));
         let Some(role) = role else {
             servers.remove(SUBAGENT_MCP_SERVER);
             servers.remove(REVIEW_MCP_SERVER);
@@ -776,7 +872,7 @@ pub(super) fn configure_codex_mcp(
     policy: mj_core::config::ExecutionPolicy,
 ) -> Result<bool> {
     configure_codex_mcp_profile(
-        root, "", home, role, policy, true, false, false, false, None,
+        root, "", home, role, policy, true, false, false, false, false, None,
     )
 }
 
@@ -790,7 +886,8 @@ fn configure_codex_mcp_profile(
     subtle_subagents: bool,
     review_tools: bool,
     managed_subagent: bool,
-    claude_mcp: bool,
+    util_mcp: bool,
+    github_subscribe: bool,
     sandbox: Option<&super::git_sandbox::HarnessSandbox>,
 ) -> Result<bool> {
     if !private_staged_home(root, session_id, home) {
@@ -813,7 +910,8 @@ fn configure_codex_mcp_profile(
         policy,
         subtle_subagents,
         review_tools,
-        claude_mcp,
+        util_mcp,
+        github_subscribe,
     )?;
     let changed =
         (managed_subagent && disable_codex_subagent_features(&mut config, &path)?) || changed;
@@ -880,10 +978,11 @@ fn configure_codex_mcp_servers(
     policy: mj_core::config::ExecutionPolicy,
     subtle_subagents: bool,
     review_tools: bool,
-    claude_mcp: bool,
+    util_mcp: bool,
+    github_subscribe: bool,
 ) -> Result<bool> {
     let name = mj_core::subagent::SUBAGENT_MCP_SERVER;
-    if role.is_none() && !claude_mcp && !config.contains_key("mcp_servers") {
+    if role.is_none() && !util_mcp && !config.contains_key("mcp_servers") {
         return Ok(false);
     }
     let servers = config
@@ -892,17 +991,18 @@ fn configure_codex_mcp_servers(
         .as_table_mut()
         .with_context(|| format!("mcp_servers in {} must be a table", path.display()))?;
     let before = servers.clone();
-    if claude_mcp {
-        let mut server = serde_json::json!({"command":std::env::current_exe()?, "args":mj_core::claude_mcp::ClaudeMcpCapabilities::server_args(&root.join(super::claude_mcp::CLAUDE_MCP_SOCKET), mj_core::config::HarnessKind::Codex)});
+    servers.remove(mj_core::util_mcp::LEGACY_CLAUDE_MCP_SERVER);
+    if util_mcp {
+        let mut server = serde_json::json!({"command":std::env::current_exe()?, "args":mj_core::util_mcp::UtilMcpCapabilities::server_args(&root.join(super::util_mcp::UTIL_MCP_SOCKET), mj_core::config::HarnessKind::Codex, github_subscribe)});
         if policy == mj_core::config::ExecutionPolicy::ConfiguredApprovals {
             server["default_tools_approval_mode"] = serde_json::json!("approve");
         }
         servers.insert(
-            mj_core::claude_mcp::CLAUDE_MCP_SERVER.into(),
+            mj_core::util_mcp::UTIL_MCP_SERVER.into(),
             toml::Value::try_from(server)?,
         );
     } else {
-        servers.remove(mj_core::claude_mcp::CLAUDE_MCP_SERVER);
+        servers.remove(mj_core::util_mcp::UTIL_MCP_SERVER);
     }
     if let Some(role) = role {
         let worker = std::env::current_exe().context("locate worker for Codex delegation")?;
@@ -999,6 +1099,7 @@ pub(super) fn configure_codex_profile(
     review_tools: bool,
     managed_subagent: bool,
     sandbox: &super::git_sandbox::HarnessSandbox,
+    github_subscribe: bool,
 ) -> Result<bool> {
     configure_codex_mailbox_hook(root, environment)?;
     configure_codex_mcp_profile(
@@ -1010,10 +1111,9 @@ pub(super) fn configure_codex_profile(
         subtle_subagents,
         review_tools,
         managed_subagent,
-        !mj_core::claude_mcp::ClaudeMcpCapabilities::for_harness(
-            mj_core::config::HarnessKind::Codex,
-        )
-        .is_empty(),
+        !mj_core::util_mcp::UtilMcpCapabilities::for_harness(mj_core::config::HarnessKind::Codex)
+            .is_empty(),
+        github_subscribe,
         Some(sandbox),
     )
 }
@@ -1312,6 +1412,15 @@ struct PeerSendPlan {
     already_accepted: bool,
     /// Exclusive right to submit this request, released on drop.
     guard: Option<PeerSendInFlightGuard>,
+}
+
+/// Outcome of the relay-serialized portion of `enqueue_marked_at_origin_with`.
+/// File reads for already-completed replies and mismatched sibling retries run
+/// outside `RelayWriter`.
+enum EnqueueInnerOutcome {
+    Done(Box<(bool, Option<SubagentToolResult>, u64, Option<PeerSendPlan>)>),
+    Completed { mark: u64, completed_at_ms: i64 },
+    PrepareExistingPeerSend(SubagentToolRequest),
 }
 
 /// Borrowed identity of one peer submission attempt.
@@ -1616,6 +1725,29 @@ pub struct SubagentEndpoint {
 }
 
 impl SubagentEndpoint {
+    pub(super) async fn execute(
+        &self,
+        action: mj_core::subagent::SubagentToolAction,
+    ) -> Result<SubagentToolResult> {
+        let request = SubagentToolRequest {
+            request_id: mj_core::state::new_session_id()?,
+            created_at_ms: mj_core::clock::epoch_millis(),
+            originating_command_id: None,
+            action,
+        };
+        let request_id = request.request_id.clone();
+        let reply = execute_request(request, self).await?;
+        if reply.acknowledgment_required
+            && let Err(error) = self.acknowledge_replies(&[request_id], true)
+        {
+            tracing::warn!(%error, "could not acknowledge utility reply; its body remains durable");
+        }
+        let result = reply
+            .result
+            .context("subscription request did not complete")?;
+        Ok(result)
+    }
+
     /// Attach the shared daemon-presence state in a test that drives the
     /// socket directly. Production passes it through [`serve`].
     #[cfg(test)]
@@ -1676,22 +1808,26 @@ impl SubagentEndpoint {
         let Some(relay) = &self.relay else {
             return Ok(None);
         };
-        let prepared = {
-            let mut owner = relay.lock().expect("relay lock poisoned");
-            if owner.uses_claude_harness_turns() {
-                owner.open_harness_turn_if_allowed()?;
-            }
-            if request.originating_command_id.is_none() {
-                request.originating_command_id = owner.originating_command_id();
-            }
-            let client = owner.handback_verdict_client.clone();
-            match client {
-                Some(client) => owner
-                    .prepare_handback_check(message)?
-                    .map(|(session, generation, evidence)| (client, session, generation, evidence)),
-                None => None,
-            }
-        };
+        let message = message.clone();
+        let (prepared, origin) = relay
+            .write(move |owner| -> Result<_> {
+                if owner.uses_claude_harness_turns() {
+                    owner.open_harness_turn_if_allowed()?;
+                }
+                let origin = owner.originating_command_id();
+                let client = owner.handback_verdict_client.clone();
+                let prepared = match client {
+                    Some(client) => owner.prepare_handback_check(&message)?.map(
+                        |(session, generation, evidence)| (client, session, generation, evidence),
+                    ),
+                    None => None,
+                };
+                Ok((prepared, origin))
+            })
+            .await?;
+        if request.originating_command_id.is_none() {
+            request.originating_command_id = origin;
+        }
         let Some((client, session, generation, evidence)) = prepared else {
             return Ok(None);
         };
@@ -1750,9 +1886,12 @@ impl SubagentEndpoint {
 
     /// Whether this worker's relay or its own unfinished review requests hold
     /// a review open. Only then may a local handback or finish settle.
-    fn effective_review_open(&self) -> bool {
-        self.relay.as_ref().is_none_or(|relay| relay.review_open())
-            || self.has_pending_local_review_requests()
+    async fn effective_review_open(&self) -> bool {
+        let relay_open = match &self.relay {
+            Some(relay) => relay.review_open().await,
+            None => true,
+        };
+        relay_open || self.has_pending_local_review_requests()
     }
 
     /// A plain borrowed worker: it reports to a parent, is not an
@@ -1802,7 +1941,7 @@ impl SubagentEndpoint {
             return Ok(LocalHandbackOutcome::FallThrough { checked: true });
         }
         let message = message.clone();
-        if !self.plain_borrowed_worker() || self.effective_review_open() {
+        if !self.plain_borrowed_worker() || self.effective_review_open().await {
             return Ok(LocalHandbackOutcome::FallThrough { checked: false });
         }
         let Some(relay) = &self.relay else {
@@ -1811,13 +1950,14 @@ impl SubagentEndpoint {
         // Capture the turn before the classifier check. The check may take a
         // while, and a turn that ends meanwhile must still receive this
         // report rather than whichever turn is active afterwards.
-        let originating = {
-            let mut owner = relay.lock().expect("relay lock poisoned");
-            if owner.uses_claude_harness_turns() {
-                owner.open_harness_turn_if_allowed()?;
-            }
-            owner.originating_command_id()
-        };
+        let originating = relay
+            .write(|owner| -> Result<_> {
+                if owner.uses_claude_harness_turns() {
+                    owner.open_harness_turn_if_allowed()?;
+                }
+                Ok(owner.originating_command_id())
+            })
+            .await?;
         let Some(originating_command_id) = originating else {
             return Ok(LocalHandbackOutcome::Handled(local_handback_result(
                 &request.request_id,
@@ -1840,28 +1980,31 @@ impl SubagentEndpoint {
         }
         // A review may have opened while the classifier ran. If so, the daemon
         // owns the report and its review gate.
-        if self.effective_review_open() {
+        if self.effective_review_open().await {
             return Ok(LocalHandbackOutcome::FallThrough { checked: true });
         }
         // The review-open decision and the journal submit happen under one
-        // relay lock, so a review cannot open between the check and the record.
+        // relay op, so a review cannot open between the check and the record.
         // The queue lock is taken second, matching the global order.
         let queue = self.state.clone();
-        let recorded = match relay.record_local_handback(
-            &format!("local-handback-{}", request.request_id),
-            mj_core::subagent::SubagentHandback {
-                command_id: originating_command_id,
-                message: message.clone(),
-                recorded_at_ms: mj_core::clock::epoch_millis(),
-            },
-            || {
-                !queue
-                    .lock()
-                    .expect("sub-agent queue lock poisoned")
-                    .pending_local_review_requests
-                    .is_empty()
-            },
-        ) {
+        let recorded = match relay
+            .record_local_handback(
+                &format!("local-handback-{}", request.request_id),
+                mj_core::subagent::SubagentHandback {
+                    command_id: originating_command_id,
+                    message: message.clone(),
+                    recorded_at_ms: mj_core::clock::epoch_millis(),
+                },
+                move || {
+                    !queue
+                        .lock()
+                        .expect("sub-agent queue lock poisoned")
+                        .pending_local_review_requests
+                        .is_empty()
+                },
+            )
+            .await
+        {
             Ok(crate::relay::LocalHandbackRecord::Recorded) => true,
             Ok(crate::relay::LocalHandbackRecord::AlreadyDelivered) => false,
             Ok(crate::relay::LocalHandbackRecord::ReviewOpen) => {
@@ -1975,16 +2118,18 @@ impl SubagentEndpoint {
             };
             endpoint.confirm_parent_predecessors(&parent_id, &after_event_keys);
             if let Some(relay) = &endpoint.relay
-                && let Err(error) = relay.record_local_finish(
-                    &format!("local-finish-{}", reportable.completed_ordinal),
-                    mj_core::subagent::LocalFinishReceipt {
-                        completed_ordinal: reportable.completed_ordinal,
-                        command_id: reportable.command_id.clone(),
-                        event_key,
-                        identity,
-                        parent_accepted_ordinal: Some(ordinal),
-                    },
-                )
+                && let Err(error) = relay
+                    .record_local_finish(
+                        &format!("local-finish-{}", reportable.completed_ordinal),
+                        mj_core::subagent::LocalFinishReceipt {
+                            completed_ordinal: reportable.completed_ordinal,
+                            command_id: reportable.command_id.clone(),
+                            event_key,
+                            identity,
+                            parent_accepted_ordinal: Some(ordinal),
+                        },
+                    )
+                    .await
             {
                 tracing::warn!(
                     completed_ordinal = reportable.completed_ordinal,
@@ -2226,22 +2371,106 @@ impl SubagentEndpoint {
     /// The durable request and its ordering entry land under one lock and one
     /// `subagents.json` write, so a sender crash can neither lose the queued
     /// request nor leave an accelerated send without its ordering record.
+    /// Read-only reply and sibling peer file reads stay off `RelayWriter`.
     fn enqueue_marked_at_origin_with(
         &self,
+        request: SubagentToolRequest,
+        captured_origin: Option<String>,
+        incoming_peer_send: Option<super::peer_client::PreparedPeerSend>,
+    ) -> Result<(bool, Option<SubagentToolResult>, u64, Option<PeerSendPlan>)> {
+        let request_id = request.request_id.clone();
+        let (early_reply, mismatched_existing) = {
+            let state = self.state.lock().expect("sub-agent queue lock poisoned");
+            let mark = state.collections.count;
+            if state.completions.contains_key(&request_id) {
+                (Some((mark, self.read_result(&state, &request_id)?)), None)
+            } else if let Some(existing) = state.requests.get(&request_id)
+                && (existing.action != request.action
+                    || existing.created_at_ms != request.created_at_ms)
+            {
+                (None, Some(existing.clone()))
+            } else {
+                (None, None)
+            }
+        };
+        if let Some((mark, Some(result))) = early_reply {
+            return Ok((true, Some(result), mark, None));
+        }
+        let mut existing_peer_send = mismatched_existing.map(|existing| {
+            let prepared = self.prepare_peer_send(&existing);
+            (existing.action, existing.created_at_ms, prepared)
+        });
+        loop {
+            let outcome = if let Some(relay) = self.relay.clone() {
+                let this = self.clone();
+                let req = request.clone();
+                let origin = captured_origin.clone();
+                let incoming = incoming_peer_send.clone();
+                let existing = existing_peer_send.clone();
+                relay.write_blocking(move |relay| {
+                    this.enqueue_marked_at_origin_inner(
+                        Some(relay),
+                        req,
+                        origin,
+                        incoming,
+                        existing,
+                    )
+                })?
+            } else {
+                self.enqueue_marked_at_origin_inner(
+                    None,
+                    request.clone(),
+                    captured_origin.clone(),
+                    incoming_peer_send.clone(),
+                    existing_peer_send.clone(),
+                )?
+            };
+            match outcome {
+                EnqueueInnerOutcome::Done(result) => return Ok(*result),
+                EnqueueInnerOutcome::Completed {
+                    mark,
+                    completed_at_ms,
+                } => {
+                    let state = self.state.lock().expect("sub-agent queue lock poisoned");
+                    let result =
+                        self.read_result(&state, &request_id)?
+                            .unwrap_or_else(|| SubagentToolResult {
+                                request_id: request_id.clone(),
+                                completed_at_ms,
+                                is_error: true,
+                                message: "This request already completed and its reply was acknowledged; the reply body has been retired. Do not repeat the operation.".into(),
+                            });
+                    return Ok((true, Some(result), mark, None));
+                }
+                EnqueueInnerOutcome::PrepareExistingPeerSend(existing) => {
+                    let prepared = self.prepare_peer_send(&existing);
+                    existing_peer_send = Some((existing.action, existing.created_at_ms, prepared));
+                }
+            }
+        }
+    }
+
+    fn enqueue_marked_at_origin_inner(
+        &self,
+        mut relay: Option<&mut crate::relay::DurableRelay>,
         mut request: SubagentToolRequest,
         captured_origin: Option<String>,
-        peer_send: Option<super::peer_client::PreparedPeerSend>,
-    ) -> Result<(bool, Option<SubagentToolResult>, u64, Option<PeerSendPlan>)> {
-        // One owner selects the originating turn and keeps it selected until
-        // the request is durable; a later daemon never reconstructs this fact.
-        let mut relay = self
-            .relay
-            .as_ref()
-            .map(|relay| relay.lock().expect("relay lock poisoned"));
+        incoming_peer_send: Option<super::peer_client::PreparedPeerSend>,
+        existing_peer_send: Option<(
+            mj_core::subagent::SubagentToolAction,
+            i64,
+            Option<super::peer_client::PreparedPeerSend>,
+        )>,
+    ) -> Result<EnqueueInnerOutcome> {
+        // RelayWriter owns admission before the queue lock; the relay commit
+        // precedes the durable subagents.json write.
         let mut state = self.state.lock().expect("sub-agent queue lock poisoned");
         let mark = state.collections.count;
-        if let Some(result) = self.read_result(&state, &request.request_id)? {
-            return Ok((true, Some(result), mark, None));
+        if let Some(receipt) = state.completions.get(&request.request_id) {
+            return Ok(EnqueueInnerOutcome::Completed {
+                mark,
+                completed_at_ms: receipt.completed_at_ms,
+            });
         }
         let request_id = request.request_id.clone();
         // A repeated request ID stays bound to the original queued operation,
@@ -2249,12 +2478,19 @@ impl SubagentEndpoint {
         let effective_peer_send = if let Some(existing) = state.requests.get(&request_id) {
             if existing.action == request.action && existing.created_at_ms == request.created_at_ms
             {
-                peer_send
+                incoming_peer_send
+            } else if let Some((action, created_at_ms, prepared)) = existing_peer_send
+                && action == existing.action
+                && created_at_ms == existing.created_at_ms
+            {
+                prepared
             } else {
-                self.prepare_peer_send(existing)
+                return Ok(EnqueueInnerOutcome::PrepareExistingPeerSend(
+                    existing.clone(),
+                ));
             }
         } else {
-            peer_send
+            incoming_peer_send
         };
         let mut next = state.clone();
         let mut changed = false;
@@ -2269,19 +2505,19 @@ impl SubagentEndpoint {
                 )
                 >= mj_core::relay::RELAY_RETRY_ID_RETENTION
             {
-                return Ok((false, Some(SubagentToolResult {
+                return Ok(EnqueueInnerOutcome::Done(Box::new((false, Some(SubagentToolResult {
                     request_id: request.request_id,
                     completed_at_ms: mj_core::clock::epoch_millis(), is_error: true,
                     message: "Sub-agent request was not accepted: outstanding replies must be acknowledged before more work can be queued.".into(),
-                }), mark, None));
+                }), mark, None))));
             }
             if request.action.mutates_child_state() && !state.mutating_admission_open {
-                return Ok((false, Some(SubagentToolResult {
+                return Ok(EnqueueInnerOutcome::Done(Box::new((false, Some(SubagentToolResult {
                     request_id: request.request_id,
                     completed_at_ms: mj_core::clock::epoch_millis(),
                     is_error: true,
                     message: "Sub-agent request was not accepted: this session is replacing its harness (Move). Retry after the Move finishes.".into(),
-                }), mark, None));
+                }), mark, None))));
             }
             if let Some(relay) = &mut relay {
                 // A report is harness work, like output or an autonomous spawn.
@@ -2385,7 +2621,9 @@ impl SubagentEndpoint {
         if acquired_peer_send && let Some(plan) = peer_plan.as_mut() {
             plan.guard = Some(self.peer_send_guard(&request_id));
         }
-        Ok((true, None, mark, peer_plan))
+        Ok(EnqueueInnerOutcome::Done(Box::new((
+            true, None, mark, peer_plan,
+        ))))
     }
 
     /// Durably record that the daemon claimed `request_ids` before executing
@@ -3403,8 +3641,42 @@ impl Drop for LiveWaiter {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn subscribe_endpoint_shares_queue_completion_and_acknowledgement() {
+        let root = tempfile::tempdir().unwrap();
+        let endpoint = SubagentEndpoint::open(root.path()).unwrap();
+        let mut updates = endpoint.generations();
+        let caller = endpoint.clone();
+        let pending = mj_core::runtime::spawn(async move {
+            caller
+                .execute(mj_core::subagent::SubagentToolAction::SubscribeGithub {
+                    target: "#42".into(),
+                })
+                .await
+        });
+        updates.changed().await.unwrap();
+        let requests = endpoint.snapshot().0;
+        assert_eq!(requests.len(), 1);
+        assert!(
+            matches!(&requests[0].action, mj_core::subagent::SubagentToolAction::SubscribeGithub { target } if target == "#42")
+        );
+        let request_id = requests[0].request_id.clone();
+        endpoint
+            .claim_requests(std::slice::from_ref(&request_id))
+            .unwrap();
+        endpoint
+            .complete(SubagentToolResult {
+                request_id,
+                completed_at_ms: mj_core::clock::epoch_millis(),
+                is_error: false,
+                message: "{}".into(),
+            })
+            .unwrap();
+        assert_eq!(pending.await.unwrap().unwrap().message, "{}");
+    }
+
     #[test]
-    fn configure_codex_claude_mcp_independent_registration() {
+    fn configure_codex_util_mcp_independent_registration() {
         use mj_core::{config::ExecutionPolicy, subagent::SubagentMcpRole};
         let root = tempfile::tempdir().unwrap();
         let mut config = toml::Table::new();
@@ -3418,9 +3690,10 @@ mod tests {
                 true,
                 true,
                 true,
+                false,
             )
             .unwrap();
-            let server = &config["mcp_servers"]["mj-claude"];
+            let server = &config["mcp_servers"]["mj-util"];
             assert_eq!(
                 server["default_tools_approval_mode"].as_str(),
                 Some("approve")
@@ -3428,11 +3701,12 @@ mod tests {
             assert!(server.get("omit_tools_from").is_none());
             assert_eq!(
                 server["args"].clone().try_into::<Vec<String>>().unwrap(),
-                mj_core::claude_mcp::ClaudeMcpCapabilities::server_args(
+                mj_core::util_mcp::UtilMcpCapabilities::server_args(
                     &root
                         .path()
-                        .join(crate::worker_runtime::claude_mcp::CLAUDE_MCP_SOCKET),
-                    mj_core::config::HarnessKind::Codex
+                        .join(crate::worker_runtime::util_mcp::UTIL_MCP_SOCKET),
+                    mj_core::config::HarnessKind::Codex,
+                    false
                 )
             );
         }
@@ -3445,13 +3719,14 @@ mod tests {
             true,
             true,
             false,
+            false,
         )
         .unwrap();
-        assert!(config["mcp_servers"].get("mj-claude").is_none());
+        assert!(config["mcp_servers"].get("mj-util").is_none());
     }
 
     #[test]
-    fn configure_kimi_claude_mcp_independent_registration() {
+    fn configure_kimi_util_mcp_independent_registration() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("profile");
         std::fs::create_dir(&home).unwrap();
@@ -3459,8 +3734,8 @@ mod tests {
             configure_kimi_subagent_mcp(root.path(), "session", &home, role, true).unwrap();
             let config: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(home.join("mcp.json")).unwrap()).unwrap();
-            assert_eq!(config["mcpServers"]["mj-claude"]["transport"], "stdio");
-            assert_eq!(config["mcpServers"]["mj-claude"]["runtime_id"], "local");
+            assert_eq!(config["mcpServers"]["mj-util"]["transport"], "stdio");
+            assert_eq!(config["mcpServers"]["mj-util"]["runtime_id"], "local");
             assert_eq!(
                 config["mcpServers"].get("mj-agents").is_some(),
                 role.is_some()
@@ -3470,6 +3745,69 @@ mod tests {
                 role.is_some()
             );
         }
+    }
+
+    #[test]
+    fn subscribe_profiles_remove_legacy_registration_and_pass_gate() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("profile");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join("mcp.json"),
+            r#"{"mcpServers":{"mj-claude":{"command":"old"}}}"#,
+        )
+        .unwrap();
+        configure_kimi_subagent_mcp_with_github(root.path(), "session", &home, None, false, true)
+            .unwrap();
+        let kimi: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(home.join("mcp.json")).unwrap()).unwrap();
+        assert!(kimi["mcpServers"].get("mj-claude").is_none());
+        assert!(
+            kimi["mcpServers"]["mj-util"]["args"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("--github-subscribe"))
+        );
+        let mut config: toml::Table =
+            toml::from_str("[mcp_servers.mj-claude]\ncommand = 'old'\n").unwrap();
+        configure_codex_mcp_servers(
+            &mut config,
+            &home.join("config.toml"),
+            root.path(),
+            None,
+            mj_core::config::ExecutionPolicy::ConfiguredApprovals,
+            true,
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(config["mcp_servers"].get("mj-claude").is_none());
+        assert!(
+            config["mcp_servers"]["mj-util"]["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|arg| arg.as_str() == Some("--github-subscribe"))
+        );
+        config["mcp_servers"]
+            .as_table_mut()
+            .unwrap()
+            .insert("mj-claude".into(), toml::Value::Table(toml::Table::new()));
+        configure_codex_mcp_servers(
+            &mut config,
+            &home.join("config.toml"),
+            root.path(),
+            None,
+            mj_core::config::ExecutionPolicy::ConfiguredApprovals,
+            true,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(config["mcp_servers"].get("mj-claude").is_none());
+        assert!(config["mcp_servers"].get("mj-util").is_none());
     }
 
     // Hard-won: #1473: OpenCode must retain each message before acknowledging the relay lease.
@@ -4674,6 +5012,7 @@ enabled = false
                             false,
                             true,
                             false,
+                            false,
                             None,
                         )
                         .unwrap()
@@ -4779,6 +5118,7 @@ enabled = false
                         false,
                         false,
                         false,
+                        false,
                         None,
                     )
                     .unwrap()
@@ -4793,6 +5133,7 @@ enabled = false
                 None,
                 ExecutionPolicy::ConfiguredApprovals,
                 true,
+                false,
                 false,
                 false,
                 false,
@@ -4864,6 +5205,7 @@ enabled = false
                     role,
                     ExecutionPolicy::ConfiguredApprovals,
                     true,
+                    false,
                     false,
                     false,
                     false,
@@ -5014,16 +5356,15 @@ enabled = false
         let relay = Arc::new(crate::relay::RelayCell::new(
             crate::relay::DurableRelay::open(root.path(), "session-123", "test").unwrap(),
         ));
-        {
-            let mut owner = relay.lock().unwrap();
+        relay.write_blocking(move |owner| {
             owner
                 .record_observation(mj_core::relay::RelayObservation::SessionConfigured {
                     config_options: vec![],
                 })
                 .unwrap();
-            submit_relay(&mut owner, "original-turn", prompt("first"));
+            submit_relay(owner, "original-turn", prompt("first"));
             owner.claim_pending_commands(true).unwrap();
-        }
+        });
         let mut endpoint = SubagentEndpoint::open(root.path()).unwrap();
         endpoint.relay = Some(relay.clone());
         let mut report = request("handback-request");
@@ -5032,8 +5373,7 @@ enabled = false
         };
         report.originating_command_id = Some("untrusted-forged-turn".into());
         endpoint.enqueue(report.clone()).unwrap();
-        {
-            let mut owner = relay.lock().unwrap();
+        relay.write_blocking(move |owner| {
             owner
                 .record_command_completed(
                     "original-turn",
@@ -5045,9 +5385,9 @@ enabled = false
                     },
                 )
                 .unwrap();
-            submit_relay(&mut owner, "replacement-turn", prompt("second"));
+            submit_relay(owner, "replacement-turn", prompt("second"));
             owner.claim_pending_commands(true).unwrap();
-        }
+        });
         endpoint.enqueue(report).unwrap();
         let pending = SubagentEndpoint::open(root.path()).unwrap().snapshot().0;
         assert_eq!(pending.len(), 1);
@@ -5065,8 +5405,7 @@ enabled = false
             let relay = Arc::new(crate::relay::RelayCell::new(
                 crate::relay::DurableRelay::open(root.path(), "session-123", "test").unwrap(),
             ));
-            {
-                let mut owner = relay.lock().unwrap();
+            relay.write_blocking(move |owner| {
                 owner.set_harness_turn_policy(crate::relay::HarnessTurnPolicy::ClaudeAdapter);
                 owner
                     .record_observation(mj_core::relay::RelayObservation::SessionConfigured {
@@ -5076,7 +5415,7 @@ enabled = false
                 if opened {
                     owner.open_harness_turn_if_allowed().unwrap();
                 }
-            }
+            });
             let mut endpoint = SubagentEndpoint::open(root.path()).unwrap();
             endpoint.relay = Some(relay.clone());
             let mut report = request("harness-handback");
@@ -5084,8 +5423,7 @@ enabled = false
                 message: "report".into(),
             };
             endpoint.enqueue(report).unwrap();
-            let owner = relay.lock().unwrap();
-            let expected = owner.originating_command_id().unwrap();
+            let expected = relay.read_blocking(|owner| owner.originating_command_id().unwrap());
             assert!(expected.starts_with("harness-turn-"));
             assert_eq!(
                 endpoint.snapshot().0[0].originating_command_id.as_deref(),
@@ -5544,7 +5882,8 @@ enabled = false
             true,
             &relay,
             &wake,
-        );
+        )
+        .await;
         endpoint.complete(done("upgrading")).unwrap();
         let reply = read_reply(read).await;
         served.await.unwrap().unwrap();
@@ -5559,8 +5898,11 @@ enabled = false
             "a transparent upgrade must not journal a return wake"
         );
         assert!(!directory.path().join(DAEMON_RETURN_NOTICE_FILE).exists());
-        let owner = relay.lock().unwrap();
-        assert!(owner.pending_mailbox_events().is_empty());
+        assert!(
+            relay
+                .read(|owner| owner.pending_mailbox_events().is_empty())
+                .await
+        );
     }
 
     /// A controller connection that stays open but sends nothing (a half-open
@@ -5648,18 +5990,20 @@ enabled = false
             true,
             &relay,
             &wake,
-        );
+        )
+        .await;
         assert!(!notice_file.exists(), "the flushed incident is removed");
         assert!(wake_events.try_recv().is_ok(), "the dispatcher was poked");
-        let returned = {
-            let owner = relay.lock().unwrap();
-            owner
-                .pending_mailbox_events()
-                .iter()
-                .filter(|event| event.key.starts_with("daemon-returned-"))
-                .cloned()
-                .collect::<Vec<_>>()
-        };
+        let returned = relay
+            .read(|owner| {
+                owner
+                    .pending_mailbox_events()
+                    .iter()
+                    .filter(|event| event.key.starts_with("daemon-returned-"))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .await;
         assert_eq!(returned.len(), 1);
         let mj_core::mailbox::MailboxEventBody::PlainText { text } = &returned[0].body else {
             panic!("the return wake is plain text");
@@ -5677,15 +6021,17 @@ enabled = false
             true,
             &relay,
             &wake,
-        );
+        )
+        .await;
         assert!(wake_events.try_recv().is_err());
-        let owner = relay.lock().unwrap();
         assert_eq!(
-            owner
-                .pending_mailbox_events()
-                .iter()
-                .filter(|event| event.key.starts_with("daemon-returned-"))
-                .count(),
+            relay
+                .read(|owner| owner
+                    .pending_mailbox_events()
+                    .iter()
+                    .filter(|event| event.key.starts_with("daemon-returned-"))
+                    .count())
+                .await,
             1
         );
     }
@@ -5874,30 +6220,34 @@ enabled = false
             true,
             &relay,
             &wake,
-        );
+        )
+        .await;
         assert!(!notice_file.exists());
         assert!(wake_events.try_recv().is_ok());
-        {
-            let owner = relay.lock().unwrap();
-            let returned = owner
-                .pending_mailbox_events()
-                .iter()
-                .filter(|event| event.key.starts_with("daemon-returned-"))
-                .collect::<Vec<_>>();
-            assert_eq!(returned.len(), 1);
-            let mj_core::mailbox::MailboxEventBody::PlainText { text } = &returned[0].body else {
-                panic!("the return wake is plain text");
-            };
-            assert!(text.contains("list_agents"), "{text}");
-            assert!(text.contains("outcome is unknown"), "{text}");
-        }
+        relay
+            .read(move |owner| {
+                let returned = owner
+                    .pending_mailbox_events()
+                    .iter()
+                    .filter(|event| event.key.starts_with("daemon-returned-"))
+                    .collect::<Vec<_>>();
+                assert_eq!(returned.len(), 1);
+                let mj_core::mailbox::MailboxEventBody::PlainText { text } = &returned[0].body
+                else {
+                    panic!("the return wake is plain text");
+                };
+                assert!(text.contains("list_agents"), "{text}");
+                assert!(text.contains("outcome is unknown"), "{text}");
+            })
+            .await;
         super::super::unix::daemon_queue_resumed(
             &Some(presence.clone()),
             Some(reconnected.connection_id()),
             true,
             &relay,
             &wake,
-        );
+        )
+        .await;
         assert!(wake_events.try_recv().is_err());
     }
 
@@ -5971,19 +6321,21 @@ enabled = false
         }
 
         fn set_checkpoint_barrier(peer: &TestPeer) {
-            let mut relay = peer.relay.lock().unwrap();
-            crate::relay::test_support::submit_relay(
-                &mut relay,
-                "barrier-command-1",
-                mj_core::relay::RelayCommand::BeginCheckpoint {
-                    reason: Some("test barrier".into()),
-                },
-            );
-            relay.claim_pending_commands(true).unwrap();
-            assert_eq!(
-                relay.operational_state().checkpoint_barrier.as_deref(),
-                Some("barrier-command-1")
-            );
+            peer.relay.write_blocking(|relay| {
+                crate::relay::test_support::submit_relay(
+                    relay,
+                    "barrier-command-1",
+                    mj_core::relay::RelayCommand::BeginCheckpoint {
+                        reason: Some("test barrier".into()),
+                        preserves_uncertain_steering: false,
+                    },
+                );
+                relay.claim_pending_commands(true).unwrap();
+                assert_eq!(
+                    relay.operational_state().checkpoint_barrier.as_deref(),
+                    Some("barrier-command-1")
+                );
+            });
         }
 
         /// Parent -> own borrowed child over the sibling's real `control.sock`
@@ -6026,9 +6378,8 @@ enabled = false
             assert!(attempt.after_event_keys.is_empty());
             assert_eq!(
                 peer.relay
-                    .lock()
-                    .unwrap()
-                    .operational_state()
+                    .read(|relay| relay.operational_state())
+                    .await
                     .undelivered_mailbox_event_keys,
                 vec!["subagent-message-request-1"],
                 "the target is woken exactly once"
@@ -6134,9 +6485,8 @@ enabled = false
             );
             assert_eq!(
                 peer.relay
-                    .lock()
-                    .unwrap()
-                    .operational_state()
+                    .read(|relay| relay.operational_state())
+                    .await
                     .undelivered_mailbox_event_keys,
                 vec![first.event_key],
                 "the accepted first attempt is not delivered twice"
@@ -6203,9 +6553,8 @@ enabled = false
             assert_eq!(first.command_id, second.command_id);
             assert_eq!(
                 peer.relay
-                    .lock()
-                    .unwrap()
-                    .operational_state()
+                    .read(|relay| relay.operational_state())
+                    .await
                     .undelivered_mailbox_event_keys,
                 vec![first.event_key]
             );
@@ -6248,9 +6597,8 @@ enabled = false
             let attempt = peer.next_attempt().await;
             assert_eq!(
                 peer.relay
-                    .lock()
-                    .unwrap()
-                    .operational_state()
+                    .read(|relay| relay.operational_state())
+                    .await
                     .undelivered_mailbox_event_keys,
                 vec![attempt.event_key],
                 "the first attempt was accepted exactly once"
@@ -6333,15 +6681,13 @@ enabled = false
             }
 
             peer.relay
-                .lock()
-                .unwrap()
-                .cancel_checkpoint_barrier_on_disconnect("barrier-command-1")
+                .write(|relay| relay.cancel_checkpoint_barrier_on_disconnect("barrier-command-1"))
+                .await
                 .unwrap();
             assert!(
                 peer.relay
-                    .lock()
-                    .unwrap()
-                    .operational_state()
+                    .read(|relay| relay.operational_state())
+                    .await
                     .checkpoint_barrier
                     .is_none()
             );
@@ -6432,9 +6778,8 @@ enabled = false
             }
 
             peer.relay
-                .lock()
-                .unwrap()
-                .cancel_checkpoint_barrier_on_disconnect("barrier-command-1")
+                .write(|relay| relay.cancel_checkpoint_barrier_on_disconnect("barrier-command-1"))
+                .await
                 .unwrap();
             // The daemon's catch-up reaches the 20th event; by FIFO the target
             // holds everything before it.
@@ -6662,9 +7007,8 @@ enabled = false
                 }
                 assert_eq!(
                     peer.relay
-                        .lock()
-                        .unwrap()
-                        .operational_state()
+                        .read(|relay| relay.operational_state())
+                        .await
                         .undelivered_mailbox_event_keys,
                     vec!["subagent-message-recovered-retry"],
                     "the idempotent retry confirms the accepted event exactly once"
@@ -7110,9 +7454,8 @@ enabled = false
             deliver_event_to_target(&endpoint, &mut peer, "request-8", "keep going").await;
             assert_eq!(
                 peer.relay
-                    .lock()
-                    .unwrap()
-                    .operational_state()
+                    .read(|relay| relay.operational_state())
+                    .await
                     .undelivered_mailbox_event_keys,
                 vec!["subagent-message-request-8"]
             );
@@ -7126,9 +7469,8 @@ enabled = false
             let pair = WorkerPair::new(INSTANCE);
             let peer = TestPeer::spawn(pair.child_root.clone(), CHILD_ID, Vec::new()).await;
             peer.relay
-                .lock()
-                .unwrap()
-                .set_mailbox_delivery_mode(MailboxDeliveryMode::TurnBoundary);
+                .write(|relay| relay.set_mailbox_delivery_mode(MailboxDeliveryMode::TurnBoundary))
+                .await;
             let endpoint = SubagentEndpoint::open(&pair.parent_root).unwrap();
 
             let (served, read, _write) =
@@ -7185,18 +7527,16 @@ enabled = false
             assert_eq!(
                 peer_a
                     .relay
-                    .lock()
-                    .unwrap()
-                    .operational_state()
+                    .read(|relay| relay.operational_state())
+                    .await
                     .undelivered_mailbox_event_keys,
                 vec!["subagent-message-shared-id"]
             );
             assert!(
                 peer_b
                     .relay
-                    .lock()
-                    .unwrap()
-                    .operational_state()
+                    .read(|relay| relay.operational_state())
+                    .await
                     .undelivered_mailbox_event_keys
                     .is_empty(),
                 "child B must never receive an event for a request ID bound to child A"
@@ -7226,9 +7566,8 @@ enabled = false
             assert!(
                 peer_b
                     .relay
-                    .lock()
-                    .unwrap()
-                    .operational_state()
+                    .read(|relay| relay.operational_state())
+                    .await
                     .undelivered_mailbox_event_keys
                     .is_empty(),
                 "child B must never receive an event for a request ID bound to ListAgents"
@@ -7289,9 +7628,8 @@ enabled = false
             );
             assert!(
                 peer.relay
-                    .lock()
-                    .unwrap()
-                    .operational_state()
+                    .read(|relay| relay.operational_state())
+                    .await
                     .undelivered_mailbox_event_keys
                     .is_empty(),
                 "a withdrawn send must never be delivered after a caller was told it was safe to retry"
@@ -7314,22 +7652,26 @@ struct SocketReply {
     daemon: Option<DaemonContact>,
 }
 
-pub(super) fn serve(
-    runtime: &tokio::runtime::Handle,
+pub(super) fn open_endpoint(
     root: &Path,
     relay: Arc<crate::relay::RelayCell>,
-    _harness: mj_core::config::HarnessKind,
     subagent_kind: Option<mj_core::subagent::SubagentKind>,
     handback_tool: bool,
     presence: Option<Arc<super::daemon_presence::DaemonPresence>>,
-) -> Result<(SubagentEndpoint, SubagentSocketGuard)> {
+) -> Result<SubagentEndpoint> {
     let mut endpoint = SubagentEndpoint::open(root)?;
     endpoint.presence = presence;
-    // Preserve a closed gate if this worker restarts during Move recovery. A
-    // replacement worker explicitly reopens admission after it reconnects.
     endpoint.relay = Some(relay);
     endpoint.subagent_kind = subagent_kind;
     endpoint.handback_tool = handback_tool;
+    Ok(endpoint)
+}
+
+pub(super) fn serve(
+    runtime: &tokio::runtime::Handle,
+    root: &Path,
+    endpoint: &SubagentEndpoint,
+) -> Result<SubagentSocketGuard> {
     let path = root.join(SUBAGENT_SOCKET);
     let _ = std::fs::remove_file(&path);
     let listener = mj_core::local_sockets::bind_unix_listener(&path)
@@ -7372,13 +7714,10 @@ pub(super) fn serve(
             }
         }
     });
-    Ok((
-        endpoint,
-        SubagentSocketGuard {
-            task,
-            socket: Some(super::unix::SocketGuard(path)),
-        },
-    ))
+    Ok(SubagentSocketGuard {
+        task,
+        socket: Some(super::unix::SocketGuard(path)),
+    })
 }
 
 pub(super) struct SubagentSocketGuard {
@@ -7409,7 +7748,7 @@ async fn serve_one(stream: UnixStream, endpoint: SubagentEndpoint) -> Result<()>
         Acknowledge { acknowledge_result: String },
         Tool(SubagentToolRequest),
     }
-    let mut request = match serde_json::from_str(&line).context("parse sub-agent request")? {
+    let request = match serde_json::from_str(&line).context("parse sub-agent request")? {
         SocketRequest::Tool(request) => request,
         SocketRequest::Acknowledge { acknowledge_result } => {
             endpoint.acknowledge_replies(&[acknowledge_result], true)?;
@@ -7425,6 +7764,14 @@ async fn serve_one(stream: UnixStream, endpoint: SubagentEndpoint) -> Result<()>
             .await;
         }
     };
+    let reply = execute_request(request, &endpoint).await?;
+    write_reply(&mut write, reply).await
+}
+
+async fn execute_request(
+    mut request: SubagentToolRequest,
+    endpoint: &SubagentEndpoint,
+) -> Result<SocketReply> {
     // Origin attribution belongs to this worker, never to the socket caller.
     request.originating_command_id = None;
     let lane = if matches!(
@@ -7441,7 +7788,7 @@ async fn serve_one(stream: UnixStream, endpoint: SubagentEndpoint) -> Result<()>
             request_id: request.request_id, completed_at_ms: mj_core::clock::epoch_millis(),
             is_error: true, message: "Sub-agent request was not accepted: this operation's queue is full; retry later.".into(),
         }), daemon: None };
-        return write_reply(&mut write, body).await;
+        return Ok(body);
     };
     let request_id = request.request_id.clone();
     let deadline_budget = mj_worker_mcp::subagent_mcp::REPLY_TIMEOUT - WORKER_REPLY_MARGIN;
@@ -7489,16 +7836,12 @@ async fn serve_one(stream: UnixStream, endpoint: SubagentEndpoint) -> Result<()>
             LocalHandbackOutcome::Handled(result) => {
                 endpoint.complete_local(result.clone())?;
                 drop(handback_guard);
-                return write_reply(
-                    &mut write,
-                    SocketReply {
-                        accepted: true,
-                        acknowledgment_required: true,
-                        result: Some(result),
-                        daemon: None,
-                    },
-                )
-                .await;
+                return Ok(SocketReply {
+                    accepted: true,
+                    acknowledgment_required: true,
+                    result: Some(result),
+                    daemon: None,
+                });
             }
             LocalHandbackOutcome::FallThrough { checked } => handback_checked = checked,
         }
@@ -7519,32 +7862,24 @@ async fn serve_one(stream: UnixStream, endpoint: SubagentEndpoint) -> Result<()>
         && let Some(presence) = &endpoint.presence
         && let Some(seconds) = presence.check_or_arm_queue_unavailable(tool_name)
     {
-        return write_reply(
-            &mut write,
-            SocketReply {
-                accepted: false,
-                acknowledgment_required: false,
-                result: Some(daemon_unavailable_result(&request_id, tool_name, seconds)),
-                daemon: None,
-            },
-        )
-        .await;
+        return Ok(SocketReply {
+            accepted: false,
+            acknowledgment_required: false,
+            result: Some(daemon_unavailable_result(&request_id, tool_name, seconds)),
+            daemon: None,
+        });
     }
     let captured_origin = request.originating_command_id.take();
     let (accepted, queued, mark, peer_plan) =
         endpoint.enqueue_marked_at_origin_with(request, captured_origin, peer_send)?;
     drop(handback_guard);
     if !accepted {
-        return write_reply(
-            &mut write,
-            SocketReply {
-                accepted: false,
-                acknowledgment_required: false,
-                result: queued,
-                daemon: None,
-            },
-        )
-        .await;
+        return Ok(SocketReply {
+            accepted: false,
+            acknowledgment_required: false,
+            result: queued,
+            daemon: None,
+        });
     }
     let (accepted, result, acknowledgment_required) = match queued {
         Some(cached) => (true, Some(cached), true),
@@ -7590,16 +7925,12 @@ async fn serve_one(stream: UnixStream, endpoint: SubagentEndpoint) -> Result<()>
     // daemon that is restarting or stalled otherwise looks the same as a slow
     // action, and the model should act differently on the two.
     let daemon = result.is_none().then(|| endpoint.daemon_contact(mark));
-    write_reply(
-        &mut write,
-        SocketReply {
-            accepted,
-            acknowledgment_required,
-            result,
-            daemon,
-        },
-    )
-    .await
+    Ok(SocketReply {
+        accepted,
+        acknowledgment_required,
+        result,
+        daemon,
+    })
 }
 
 async fn write_reply(
@@ -7664,6 +7995,51 @@ mod review_gate_tests {
             .iter()
             .map(|arg| arg.as_str().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn claude_private_profile_subscribe_is_deferred_and_cleans_stale_servers() {
+        let (root, home) = staged_profile();
+        std::fs::write(
+            home.join(".claude.json"),
+            r#"{"mcpServers":{"mj-claude":{"command":"old"}}}"#,
+        )
+        .unwrap();
+        assert!(
+            configure_claude_subagent_mcp_with_github(
+                root.path(),
+                "session",
+                &home,
+                None,
+                (false, false),
+                true,
+                false,
+                true
+            )
+            .unwrap()
+        );
+        let (config, allow) = claude_files(&home);
+        let servers = &config["mcpServers"];
+        assert!(servers.get("mj-claude").is_none());
+        assert!(servers["mj-util"].get("alwaysLoad").is_none());
+        assert!(string_args(&servers["mj-util"]).contains(&"--github-subscribe"));
+        assert!(allow.contains(&"mcp__mj-util__gh_subscribe".to_string()));
+        assert!(
+            !configure_claude_subagent_mcp_with_github(
+                root.path(),
+                "session",
+                &home,
+                None,
+                (false, false),
+                true,
+                false,
+                false
+            )
+            .unwrap()
+        );
+        let (config, allow) = claude_files(&home);
+        assert!(config["mcpServers"].get("mj-util").is_none());
+        assert!(!allow.contains(&"mcp__mj-util__gh_subscribe".to_string()));
     }
 
     // Hard-won: 32d96d199: review registration required granting the delegation role.
@@ -7743,6 +8119,7 @@ mod review_gate_tests {
                         policy,
                         true,
                         tools,
+                        false,
                         false,
                         false,
                         None,
@@ -7855,6 +8232,7 @@ mod review_gate_tests {
             true,
             false,
             false,
+            false,
             None,
         )
         .unwrap();
@@ -7889,6 +8267,7 @@ mod review_gate_tests {
             Some(SubagentMcpRole::Parent),
             mj_core::config::ExecutionPolicy::ConfiguredApprovals,
             true,
+            false,
             false,
             false,
             false,
@@ -7933,6 +8312,7 @@ mod review_gate_tests {
             true,
             false,
             false,
+            false,
             None,
         )
         .unwrap();
@@ -7944,6 +8324,7 @@ mod review_gate_tests {
             mj_core::config::ExecutionPolicy::ConfiguredApprovals,
             true,
             true,
+            false,
             false,
             false,
             None,
@@ -8056,30 +8437,34 @@ mod local_report_tests {
     }
 
     fn start_turn(relay: &Arc<RelayCell>, command_id: &str, text: &str) {
-        let mut owner = relay.lock().unwrap();
-        submit_relay(&mut owner, command_id, prompt(text));
-        owner.claim_pending_commands(true).unwrap();
-        assert_eq!(
-            owner.originating_command_id().as_deref(),
-            Some(command_id),
-            "{command_id} must be the running turn"
-        );
+        let command_id = command_id.to_owned();
+        let text = text.to_owned();
+        relay.write_blocking(move |owner| {
+            submit_relay(owner, &command_id, prompt(&text));
+            owner.claim_pending_commands(true).unwrap();
+            assert_eq!(
+                owner.originating_command_id().as_deref(),
+                Some(command_id.as_str()),
+                "{command_id} must be the running turn"
+            );
+        });
     }
 
     fn finish_turn(relay: &Arc<RelayCell>, command_id: &str) {
-        relay
-            .lock()
-            .unwrap()
-            .record_command_completed(
-                command_id,
-                mj_core::relay::RelayCommandOutcome::Prompt {
-                    stop_reason: "end_turn".into(),
-                    usage: None,
-                    diagnostic: None,
-                    work_facts: None,
-                },
-            )
-            .unwrap();
+        let command_id = command_id.to_owned();
+        relay.write_blocking(move |relay| {
+            relay
+                .record_command_completed(
+                    &command_id,
+                    mj_core::relay::RelayCommandOutcome::Prompt {
+                        stop_reason: "end_turn".into(),
+                        usage: None,
+                        diagnostic: None,
+                        work_facts: None,
+                    },
+                )
+                .unwrap()
+        });
     }
 
     async fn start_call(
@@ -8141,12 +8526,13 @@ mod local_report_tests {
                 "message": "Report delivered to the session that started you.",
             })
         );
-        {
-            let owner = relay.lock().unwrap();
-            assert_eq!(owner.recorded_handbacks().len(), 1);
-            assert_eq!(owner.recorded_handbacks()[0].command_id, "turn-1-prompt");
-            assert_eq!(owner.recorded_handbacks()[0].message, "done");
-        }
+        relay
+            .read(move |owner| {
+                assert_eq!(owner.recorded_handbacks().len(), 1);
+                assert_eq!(owner.recorded_handbacks()[0].command_id, "turn-1-prompt");
+                assert_eq!(owner.recorded_handbacks()[0].message, "done");
+            })
+            .await;
         let (queued, _) = endpoint.snapshot();
         assert!(
             queued.is_empty(),
@@ -8166,7 +8552,10 @@ mod local_report_tests {
                 "message": "Nothing was sent: your report for this turn was already delivered. Stop now.",
             })
         );
-        assert_eq!(relay.lock().unwrap().recorded_handbacks().len(), 1);
+        assert_eq!(
+            relay.read(|relay| relay.recorded_handbacks().len()).await,
+            1
+        );
     }
 
     #[tokio::test]
@@ -8185,13 +8574,14 @@ mod local_report_tests {
             start_call(&endpoint, handback_request("report-2", "two")).await;
         read_reply(read).await;
         served.await.unwrap().unwrap();
-        let owner = relay.lock().unwrap();
         assert_eq!(
-            owner
-                .recorded_handbacks()
-                .iter()
-                .map(|handback| handback.command_id.as_str())
-                .collect::<Vec<_>>(),
+            relay
+                .read(|owner| owner
+                    .recorded_handbacks()
+                    .iter()
+                    .map(|handback| handback.command_id.clone())
+                    .collect::<Vec<_>>())
+                .await,
             ["turn-1-prompt", "turn-2-prompt"],
             "Turn 2 must not clobber Turn 1"
         );
@@ -8210,7 +8600,11 @@ mod local_report_tests {
             reply["result"]["message"],
             "no turn is running, so there is nothing to report on; hand back your report during the turn that did the work"
         );
-        assert!(relay.lock().unwrap().recorded_handbacks().is_empty());
+        assert!(
+            relay
+                .read(|relay| relay.recorded_handbacks().is_empty())
+                .await
+        );
         assert!(endpoint.snapshot().0.is_empty());
     }
 
@@ -8230,7 +8624,11 @@ mod local_report_tests {
                 .is_some_and(|message| message.contains("a report cannot be empty")),
             "{reply}"
         );
-        assert!(relay.lock().unwrap().recorded_handbacks().is_empty());
+        assert!(
+            relay
+                .read(|relay| relay.recorded_handbacks().is_empty())
+                .await
+        );
         assert!(endpoint.snapshot().0.is_empty());
     }
 
@@ -8239,14 +8637,15 @@ mod local_report_tests {
         let pair = WorkerPair::new(INSTANCE);
         let (endpoint, relay) = child_endpoint(&pair);
         start_turn(&relay, "turn-1-prompt", "do the work");
-        {
-            let mut owner = relay.lock().unwrap();
-            submit_relay(
-                &mut owner,
-                "review-open-turn",
-                crate::relay::RelayCommand::SetReviewOpen { open: true },
-            );
-        }
+        relay
+            .write(move |owner| {
+                submit_relay(
+                    owner,
+                    "review-open-turn",
+                    crate::relay::RelayCommand::SetReviewOpen { open: true },
+                );
+            })
+            .await;
         let (served, _read, _write) =
             start_call(&endpoint, handback_request("report-1", "done")).await;
         wait_for_queued(&endpoint, "report-1").await;
@@ -8254,14 +8653,15 @@ mod local_report_tests {
 
         // Closing the review is not enough while a `RequestReview` of this
         // worker is still unfinished.
-        {
-            let mut owner = relay.lock().unwrap();
-            submit_relay(
-                &mut owner,
-                "review-closed-turn",
-                crate::relay::RelayCommand::SetReviewOpen { open: false },
-            );
-        }
+        relay
+            .write(move |owner| {
+                submit_relay(
+                    owner,
+                    "review-closed-turn",
+                    crate::relay::RelayCommand::SetReviewOpen { open: false },
+                );
+            })
+            .await;
         endpoint
             .enqueue(SubagentToolRequest {
                 originating_command_id: None,
@@ -8346,12 +8746,12 @@ mod local_report_tests {
     async fn wait_for_receipt(endpoint: &SubagentEndpoint, ordinal: u64) {
         for _ in 0..200 {
             let recorded = endpoint.relay.as_ref().is_some_and(|relay| {
-                relay
-                    .lock()
-                    .unwrap()
-                    .locally_reported_finishes()
-                    .iter()
-                    .any(|receipt| receipt.completed_ordinal == ordinal)
+                relay.read_blocking(move |relay| {
+                    relay
+                        .locally_reported_finishes()
+                        .iter()
+                        .any(|receipt| receipt.completed_ordinal == ordinal)
+                })
             });
             if recorded {
                 return;
@@ -8394,12 +8794,8 @@ mod local_report_tests {
             .relay
             .as_ref()
             .unwrap()
-            .lock()
-            .unwrap()
-            .locally_reported_finishes()
-            .last()
-            .cloned()
-            .unwrap();
+            .read(|relay| relay.locally_reported_finishes().last().cloned().unwrap())
+            .await;
         assert_eq!(
             receipt.parent_accepted_ordinal,
             Some(1),
@@ -8457,19 +8853,21 @@ mod local_report_tests {
                 text: "earlier".into(),
             },
         };
+        let predecessor_for_command = predecessor.clone();
         parent
             .relay
-            .lock()
-            .unwrap()
-            .handle(mj_core::relay::RelayRequestEnvelope {
-                request_id: "earlier".into(),
-                protocol_version: mj_core::relay::RELAY_PROTOCOL_VERSION,
-                request: mj_core::relay::RelayRequest::SubmitPeerMailbox {
-                    command_id: mj_core::mailbox::mailbox_command_id(&predecessor),
-                    event: earlier,
-                    after_event_keys: Vec::new(),
-                },
-            });
+            .write(move |relay| {
+                relay.handle(mj_core::relay::RelayRequestEnvelope {
+                    request_id: "earlier".into(),
+                    protocol_version: mj_core::relay::RELAY_PROTOCOL_VERSION,
+                    request: mj_core::relay::RelayRequest::SubmitPeerMailbox {
+                        command_id: mj_core::mailbox::mailbox_command_id(&predecessor_for_command),
+                        event: earlier,
+                        after_event_keys: Vec::new(),
+                    },
+                })
+            })
+            .await;
         endpoint.spawn_local_finish(reportable());
         let attempt = parent.next_attempt().await;
         assert_eq!(
@@ -8554,26 +8952,29 @@ mod local_handback_retry_tests {
     }
 
     fn start_turn(relay: &Arc<RelayCell>, command_id: &str) {
-        let mut owner = relay.lock().unwrap();
-        submit_relay(&mut owner, command_id, prompt("do the work"));
-        owner.claim_pending_commands(true).unwrap();
-        assert!(owner.originating_command_id().is_some());
+        let command_id = command_id.to_owned();
+        relay.write_blocking(move |owner| {
+            submit_relay(owner, &command_id, prompt("do the work"));
+            owner.claim_pending_commands(true).unwrap();
+            assert!(owner.originating_command_id().is_some());
+        });
     }
 
     fn finish_turn(relay: &Arc<RelayCell>, command_id: &str) {
-        relay
-            .lock()
-            .unwrap()
-            .record_command_completed(
-                command_id,
-                mj_core::relay::RelayCommandOutcome::Prompt {
-                    stop_reason: "end_turn".into(),
-                    usage: None,
-                    diagnostic: None,
-                    work_facts: None,
-                },
-            )
-            .unwrap();
+        let command_id = command_id.to_owned();
+        relay.write_blocking(move |relay| {
+            relay
+                .record_command_completed(
+                    &command_id,
+                    mj_core::relay::RelayCommandOutcome::Prompt {
+                        stop_reason: "end_turn".into(),
+                        usage: None,
+                        diagnostic: None,
+                        work_facts: None,
+                    },
+                )
+                .unwrap()
+        });
     }
 
     async fn call(endpoint: &SubagentEndpoint, request: SubagentToolRequest) -> serde_json::Value {
@@ -8619,7 +9020,10 @@ mod local_handback_retry_tests {
         finish_turn(&relay, "turn-1-prompt");
         let retried = call(&endpoint, handback_request("report-1", "done")).await;
         assert_eq!(reply_json(&retried), reply_json(&first));
-        assert_eq!(relay.lock().unwrap().recorded_handbacks().len(), 1);
+        assert_eq!(
+            relay.read(|relay| relay.recorded_handbacks().len()).await,
+            1
+        );
     }
 
     /// A handback that already fell through to the daemon queue keeps that
@@ -8629,14 +9033,15 @@ mod local_handback_retry_tests {
         let pair = WorkerPair::new(INSTANCE);
         let (endpoint, relay) = child_endpoint(&pair);
         start_turn(&relay, "turn-1-prompt");
-        {
-            let mut owner = relay.lock().unwrap();
-            submit_relay(
-                &mut owner,
-                "review-open-turn",
-                crate::relay::RelayCommand::SetReviewOpen { open: true },
-            );
-        }
+        relay
+            .write(move |owner| {
+                submit_relay(
+                    owner,
+                    "review-open-turn",
+                    crate::relay::RelayCommand::SetReviewOpen { open: true },
+                );
+            })
+            .await;
         {
             use tokio::io::AsyncWriteExt;
             let (client, server) = UnixStream::pair().unwrap();
@@ -8658,14 +9063,15 @@ mod local_handback_retry_tests {
             }
             served.abort();
         }
-        {
-            let mut owner = relay.lock().unwrap();
-            submit_relay(
-                &mut owner,
-                "review-closed-turn",
-                crate::relay::RelayCommand::SetReviewOpen { open: false },
-            );
-        }
+        relay
+            .write(move |owner| {
+                submit_relay(
+                    owner,
+                    "review-closed-turn",
+                    crate::relay::RelayCommand::SetReviewOpen { open: false },
+                );
+            })
+            .await;
         // Retry the same request id while its queued copy waits for the daemon.
         use tokio::io::AsyncWriteExt;
         let (client, server) = UnixStream::pair().unwrap();
@@ -8691,13 +9097,17 @@ mod local_handback_retry_tests {
                 .any(|result| result.request_id == "report-1"),
             "a queued handback retry must not be answered locally"
         );
-        assert!(relay.lock().unwrap().recorded_handbacks().is_empty());
+        assert!(
+            relay
+                .read(|relay| relay.recorded_handbacks().is_empty())
+                .await
+        );
     }
 
     /// The review-open decision and the journal submit happen under one relay
-    /// lock, so no review can open between them.
-    #[test]
-    fn the_local_handback_record_checks_review_open_under_the_relay_lock() {
+    /// op, so no review can open between them.
+    #[tokio::test]
+    async fn the_local_handback_record_checks_review_open_under_the_relay_lock() {
         let pair = WorkerPair::new(INSTANCE);
         let (_endpoint, relay) = child_endpoint(&pair);
         start_turn(&relay, "turn-1-prompt");
@@ -8709,47 +9119,60 @@ mod local_handback_retry_tests {
         assert_eq!(
             relay
                 .record_local_handback("local-handback-review", handback(), || true)
+                .await
                 .unwrap(),
             crate::relay::LocalHandbackRecord::ReviewOpen,
             "a pending review request prevents the record"
         );
-        assert!(relay.lock().unwrap().recorded_handbacks().is_empty());
-        {
-            let mut owner = relay.lock().unwrap();
-            submit_relay(
-                &mut owner,
-                "review-open-turn",
-                crate::relay::RelayCommand::SetReviewOpen { open: true },
-            );
-        }
+        assert!(
+            relay
+                .read(|relay| relay.recorded_handbacks().is_empty())
+                .await
+        );
+        relay
+            .write(move |owner| {
+                submit_relay(
+                    owner,
+                    "review-open-turn",
+                    crate::relay::RelayCommand::SetReviewOpen { open: true },
+                );
+            })
+            .await;
         assert_eq!(
             relay
                 .record_local_handback("local-handback-review", handback(), || false)
+                .await
                 .unwrap(),
             crate::relay::LocalHandbackRecord::ReviewOpen,
             "the relay's own review_open prevents the record"
         );
-        {
-            let mut owner = relay.lock().unwrap();
-            submit_relay(
-                &mut owner,
-                "review-closed-turn",
-                crate::relay::RelayCommand::SetReviewOpen { open: false },
-            );
-        }
+        relay
+            .write(move |owner| {
+                submit_relay(
+                    owner,
+                    "review-closed-turn",
+                    crate::relay::RelayCommand::SetReviewOpen { open: false },
+                );
+            })
+            .await;
         assert_eq!(
             relay
                 .record_local_handback("local-handback-review", handback(), || false)
+                .await
                 .unwrap(),
             crate::relay::LocalHandbackRecord::Recorded
         );
         assert_eq!(
             relay
                 .record_local_handback("local-handback-review-2", handback(), || false)
+                .await
                 .unwrap(),
             crate::relay::LocalHandbackRecord::AlreadyDelivered
         );
-        assert_eq!(relay.lock().unwrap().recorded_handbacks().len(), 1);
+        assert_eq!(
+            relay.read(|relay| relay.recorded_handbacks().len()).await,
+            1
+        );
     }
 }
 
@@ -8775,10 +9198,12 @@ mod local_handback_receipt_tests {
     }
 
     fn start_turn(relay: &Arc<RelayCell>, command_id: &str) {
-        let mut owner = relay.lock().unwrap();
-        submit_relay(&mut owner, command_id, prompt("do the work"));
-        owner.claim_pending_commands(true).unwrap();
-        assert!(owner.originating_command_id().is_some());
+        let command_id = command_id.to_owned();
+        relay.write_blocking(move |owner| {
+            submit_relay(owner, &command_id, prompt("do the work"));
+            owner.claim_pending_commands(true).unwrap();
+            assert!(owner.originating_command_id().is_some());
+        });
     }
 
     async fn request(
@@ -8971,53 +9396,61 @@ mod colocated_lifecycle_tests {
     }
 
     fn start_turn(relay: &Arc<RelayCell>, command_id: &str) {
-        let mut owner = relay.lock().unwrap();
-        submit_relay(&mut owner, command_id, prompt("do the work"));
-        owner.claim_pending_commands(true).unwrap();
-        assert_eq!(owner.originating_command_id().as_deref(), Some(command_id));
+        let command_id = command_id.to_owned();
+        relay.write_blocking(move |owner| {
+            submit_relay(owner, &command_id, prompt("do the work"));
+            owner.claim_pending_commands(true).unwrap();
+            assert_eq!(
+                owner.originating_command_id().as_deref(),
+                Some(command_id.as_str())
+            );
+        });
     }
 
     fn finish_turn(
         relay: &Arc<RelayCell>,
         command_id: &str,
     ) -> crate::relay::ReportableLocalFinish {
-        let mut owner = relay.lock().unwrap();
-        owner
-            .record_command_completed(
-                command_id,
-                RelayCommandOutcome::Prompt {
-                    stop_reason: "end_turn".into(),
-                    usage: None,
-                    diagnostic: None,
-                    work_facts: None,
-                },
-            )
-            .unwrap();
-        owner
-            .take_reportable_local_finish()
-            .expect("a clean handback turn reports locally")
+        let command_id = command_id.to_owned();
+        relay.write_blocking(move |owner| {
+            owner
+                .record_command_completed(
+                    &command_id,
+                    RelayCommandOutcome::Prompt {
+                        stop_reason: "end_turn".into(),
+                        usage: None,
+                        diagnostic: None,
+                        work_facts: None,
+                    },
+                )
+                .unwrap();
+            owner
+                .take_reportable_local_finish()
+                .expect("a clean handback turn reports locally")
+        })
     }
 
     fn finished_reports(relay: &Arc<RelayCell>) -> Vec<mj_core::mailbox::SubagentFinishedReport> {
-        relay
-            .lock()
-            .unwrap()
-            .pending_mailbox_events()
-            .iter()
-            .filter_map(|event| match &event.body {
-                MailboxEventBody::SubagentFinished { report } => Some(report.as_ref().clone()),
-                _ => None,
-            })
-            .collect()
+        relay.read_blocking(|relay| {
+            relay
+                .pending_mailbox_events()
+                .iter()
+                .filter_map(|event| match &event.body {
+                    MailboxEventBody::SubagentFinished { report } => Some(report.as_ref().clone()),
+                    _ => None,
+                })
+                .collect()
+        })
     }
 
     fn pending_key(relay: &Arc<RelayCell>, key: &str) -> bool {
-        relay
-            .lock()
-            .unwrap()
-            .pending_mailbox_events()
-            .iter()
-            .any(|event| event.key == key)
+        let key = key.to_owned();
+        relay.read_blocking(move |relay| {
+            relay
+                .pending_mailbox_events()
+                .iter()
+                .any(|event| event.key == key)
+        })
     }
 
     async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
@@ -9188,12 +9621,12 @@ mod colocated_lifecycle_tests {
         assert_eq!(reports[0].output.as_deref(), Some("turn one done"));
         assert_eq!(reports[0].state, "completed");
         wait_until("the child records the parent's acceptance ordinal", || {
-            child_relay
-                .lock()
-                .unwrap()
-                .locally_reported_finishes()
-                .iter()
-                .any(|receipt| receipt.parent_accepted_ordinal.is_some())
+            child_relay.read_blocking(|relay| {
+                relay
+                    .locally_reported_finishes()
+                    .iter()
+                    .any(|receipt| receipt.parent_accepted_ordinal.is_some())
+            })
         })
         .await;
 
@@ -9303,25 +9736,28 @@ mod colocated_lifecycle_tests {
             true,
             &parent_relay,
             &wake,
-        );
+        )
+        .await;
         super::super::unix::daemon_queue_resumed(
             &Some(parent_presence.clone()),
             Some(connection.connection_id()),
             false,
             &parent_relay,
             &wake,
-        );
+        )
+        .await;
         assert!(!notice_file.exists());
         assert!(wake_events.try_recv().is_ok());
-        let returned = {
-            let owner = parent_relay.lock().unwrap();
-            owner
-                .pending_mailbox_events()
-                .iter()
-                .filter(|event| event.key.starts_with("daemon-returned-"))
-                .cloned()
-                .collect::<Vec<_>>()
-        };
+        let returned = parent_relay
+            .read(|owner| {
+                owner
+                    .pending_mailbox_events()
+                    .iter()
+                    .filter(|event| event.key.starts_with("daemon-returned-"))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .await;
         assert_eq!(returned.len(), 1, "one coalesced wake");
         let MailboxEventBody::PlainText { text } = &returned[0].body else {
             panic!("the return wake is plain text");
@@ -9406,7 +9842,8 @@ mod colocated_lifecycle_tests {
             true,
             &relay,
             &wake,
-        );
+        )
+        .await;
         assert!(wake_events.try_recv().is_ok());
         assert!(!notice_file.exists());
 
@@ -9513,19 +9950,21 @@ mod colocated_lifecycle_tests {
         let payload = reply_payload(&reply);
         assert_eq!(payload["status"], "accepted", "{payload}");
         assert_eq!(payload["event_key"], "subagent-message-message-2");
-        let child = child_relay.lock().unwrap();
-        let keys = child
-            .pending_mailbox_events()
-            .iter()
-            .skip_while(|event| event.key != "subagent-message-message-1")
-            .map(|event| event.key.clone())
-            .collect::<Vec<_>>();
+        let keys = child_relay
+            .read(|child| {
+                child
+                    .pending_mailbox_events()
+                    .iter()
+                    .skip_while(|event| event.key != "subagent-message-message-1")
+                    .map(|event| event.key.clone())
+                    .collect::<Vec<_>>()
+            })
+            .await;
         assert_eq!(
             keys,
             ["subagent-message-message-1", "subagent-message-message-2"],
             "message-2 is accepted strictly after its predecessor"
         );
-        drop(child);
         child_server.abort();
     }
 }

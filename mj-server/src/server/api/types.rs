@@ -112,6 +112,9 @@ pub struct DiffOptions {
 /// needs something new.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiSession {
+    /// Time at which the daemon published the latest live checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_checkpoint_published_at: Option<String>,
     #[serde(default)]
     pub attention: mj_core::attention::SessionAttention,
     /// Tasks currently observed by the daemon, including their stop capability.
@@ -203,6 +206,7 @@ pub struct ApiSession {
 impl From<&ViewerSession> for ApiSession {
     fn from(session: &ViewerSession) -> Self {
         Self {
+            live_checkpoint_published_at: None,
             attention: session.attention,
             background_tasks: session.background_tasks.clone(),
             assessment: None,
@@ -307,7 +311,8 @@ pub struct StartSessionRequest {
     /// With `at`, start the workspace with `at`, `base` and their ancestors
     /// only: no `origin` remote, remote-tracking refs, tags, or clone-cache
     /// objects. `base` must then be a full commit object ID, and the bundle
-    /// must hold one repository. The session cannot be resumed or moved.
+    /// must hold one repository. Resume and Move keep this limit: the
+    /// workspace gets back only that history and the session's own work.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_later_history: bool,
     /// Omitted tries Mjolnir and may fall back to the selected harness's default.

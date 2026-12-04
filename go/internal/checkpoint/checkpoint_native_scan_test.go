@@ -12,6 +12,15 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 )
 
+// antigravityBrain is the directory per conversation beside the databases.
+const antigravityBrain = "antigravity-cli/brain"
+
+// antigravityScratch is the agent's own working directory inside a
+// conversation's `brain`.
+func antigravityScratch(sessionID string) string {
+	return core.Join(core.Join(antigravityBrain, sessionID), "scratch")
+}
+
 func TestAntigravityCaptureRequiresItsOwnConversationAndKeepsLegacyPayload(t *testing.T) {
 	home := t.TempDir()
 	id := "literal-id"
@@ -36,6 +45,15 @@ func TestAntigravityCaptureRequiresItsOwnConversationAndKeepsLegacyPayload(t *te
 
 	conversation := core.Join(antigravityConversations, id+".pb")
 	if err := os.WriteFile(filepath.Join(home, conversation), []byte("legacy conversation"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	scratch := filepath.Join(home, antigravityScratch(id), "copy")
+	if err := os.MkdirAll(scratch, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Hard-won: suspend failed with "archive manifest is too large" when
+	// an agent's scratch held 260,000 files, each captured as a payload.
+	if err := os.WriteFile(filepath.Join(scratch, "Cargo.lock"), []byte("throwaway copy"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	artifacts := checkpointMust(CollectNativeArtifacts(core.HarnessKindAntigravity, home, id, false))(t)

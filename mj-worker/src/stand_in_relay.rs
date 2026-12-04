@@ -21,188 +21,133 @@ use mj_core::relay::RelayCommandOutcome;
 use mj_core::test_hooks::latch_relay::*;
 use mj_core::test_hooks::leased_relay::*;
 
-/// Relay server half of the checkpoint latch test.
-///
-/// A durable relay only reports a checkpoint barrier ready once a dispatch
-/// driver claims it, so this also runs the one step the worker runtime
-/// performs for a barrier. It does nothing unless a parent test points it
-/// at a relay journal root.
-pub fn serve_latch_relay() {
-    let Some(root) = std::env::var_os(LATCH_RELAY_ROOT) else {
-        return;
-    };
-    // With `--nocapture` libtest writes `test <name> ... ` without a
-    // trailing newline before the body runs. End that line first so it
-    // cannot glue itself onto the first protocol frame.
-    println!();
-    let mut resume_discarded = false;
-    let checkpoint_only = std::env::var_os(LATCH_CHECKPOINT_ONLY).is_some();
-    // Queue-only connections never own or write the control journal.
-    let mut relay: Option<crate::relay::DurableRelay> = None;
-    let ready_at = Instant::now()
-        + Duration::from_millis(
-            std::env::var(LATCH_RELAY_STARTUP_DELAY_MS)
+enum LatchFrameOutcome {
+    Continue,
+    Break,
+    ExitAfterFlush,
+    StallAndExit,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct StandInPeerConfig {
+    checkpoint_only: bool,
+    max_protocol: Option<u32>,
+    startup_delay_ms: u64,
+    reject_release: bool,
+    #[cfg(unix)]
+    late_write: Option<String>,
+    #[cfg(unix)]
+    running: bool,
+    #[cfg(unix)]
+    answer_prompts: bool,
+    fresh_native: Option<String>,
+    replaced_unused: Option<String>,
+    quota_barrier_race: bool,
+    record_subagent_admission: bool,
+    drop_admission_close_reply: bool,
+}
+
+impl StandInPeerConfig {
+    fn from_env() -> Self {
+        Self {
+            checkpoint_only: std::env::var_os(LATCH_CHECKPOINT_ONLY).is_some(),
+            max_protocol: latch_max_protocol(),
+            startup_delay_ms: std::env::var(LATCH_RELAY_STARTUP_DELAY_MS)
                 .ok()
-                .map(|value| value.parse::<u64>().unwrap())
+                .map(|v| v.parse().unwrap())
                 .unwrap_or(0),
-        );
-    let reject_release = std::env::var_os(LATCH_RELAY_REJECT_RELEASE).is_some();
-    #[cfg(unix)]
-    let late_write = std::env::var(LATCH_RELAY_JOURNALS_BEFORE_CLOSE).ok();
-    #[cfg(unix)]
-    let journals_before_close = late_write.is_some();
-    #[cfg(unix)]
-    let running = std::env::var_os(LATCH_RELAY_RUNNING).is_some();
-    #[cfg(unix)]
-    let answer_prompts = std::env::var_os(LATCH_RELAY_ANSWER_PROMPTS).is_some();
-    let mut reader = std::io::stdin().lock();
-    let mut writer = std::io::stdout().lock();
-    let mut configured = false;
-    while let Some(request) =
-        mj_core::relay::read_relay_frame(&mut reader).expect("read a relay request")
-    {
-        if std::env::var_os(LATCH_REJECT_PROJECT_MEMORY).is_some() {
+            reject_release: std::env::var_os(LATCH_RELAY_REJECT_RELEASE).is_some(),
+            #[cfg(unix)]
+            late_write: std::env::var(LATCH_RELAY_JOURNALS_BEFORE_CLOSE).ok(),
+            #[cfg(unix)]
+            running: std::env::var_os(LATCH_RELAY_RUNNING).is_some(),
+            #[cfg(unix)]
+            answer_prompts: std::env::var_os(LATCH_RELAY_ANSWER_PROMPTS).is_some(),
+            fresh_native: std::env::var(LATCH_RELAY_FRESH_NATIVE).ok(),
+            replaced_unused: std::env::var(LATCH_RELAY_REPLACED_UNUSED).ok(),
+            quota_barrier_race: std::env::var("MJ_TEST_QUOTA_BARRIER_RACE").as_deref() == Ok("1"),
+            record_subagent_admission: std::env::var_os(LATCH_RECORD_SUBAGENT_ADMISSION).is_some(),
+            drop_admission_close_reply: std::env::var_os(LATCH_DROP_ADMISSION_CLOSE_REPLY)
+                .is_some(),
+        }
+    }
+}
+
+struct LatchRelayState {
+    root: PathBuf,
+    resume_discarded: bool,
+    /// Open relay tagged with the `checkpoint_only` mode it was opened in.
+    relay: Option<(bool, crate::relay::DurableRelay)>,
+    configured: bool,
+}
+
+impl Drop for LatchRelayState {
+    fn drop(&mut self) {
+        if let Some((_, relay)) = self.relay.as_mut() {
+            let _ = relay.flush_for_clean_shutdown();
+        }
+    }
+}
+
+impl LatchRelayState {
+    fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            resume_discarded: false,
+            relay: None,
+            configured: false,
+        }
+    }
+
+    fn handle_relay_request(
+        &mut self,
+        request: mj_core::relay::RelayRequestEnvelope,
+        cfg: &StandInPeerConfig,
+        ready_at: Instant,
+        writer: &mut impl std::io::Write,
+    ) -> LatchFrameOutcome {
+        let root = self.root.clone();
+        let checkpoint_only = cfg.checkpoint_only;
+        let max_protocol = cfg.max_protocol;
+        let reject_release = cfg.reject_release;
+        #[cfg(unix)]
+        let late_write = cfg.late_write.clone();
+        #[cfg(unix)]
+        let journals_before_close = cfg.late_write.is_some();
+        #[cfg(unix)]
+        let running = cfg.running;
+        #[cfg(unix)]
+        let answer_prompts = cfg.answer_prompts;
+        if self
+            .relay
+            .as_ref()
+            .is_some_and(|(open_checkpoint_only, _)| *open_checkpoint_only != checkpoint_only)
+            && let Some((_, mut relay)) = self.relay.take()
+        {
+            relay
+                .flush_for_clean_shutdown()
+                .expect("flush stand-in relay");
+            self.configured = false;
+        }
+        if root.join("upgrade-goal-peer").exists()
+            && max_protocol
+                .is_some_and(|version| version < mj_core::relay::RELAY_IDLE_GOAL_INTENT_PROTOCOL)
+            && let mj_core::relay::RelayRequest::ReserveIdle { command_id } = &request.request
+        {
             assert!(
-                !request.request.method_name().contains("project_memory"),
-                "idle worker upgrade must not require a project-memory transfer"
+                self.relay.as_ref().is_some_and(|(_, relay)| relay
+                    .operational_state()
+                    .checkpoint_barrier
+                    .as_deref()
+                    == Some(command_id.as_str())),
+                "old worker's initial ReserveIdle rejects goal intent; only accepted-barrier confirmation is valid"
             );
         }
-        let max_protocol = std::env::var(LATCH_RELAY_MAX_PROTOCOL)
-            .ok()
-            .and_then(|value| value.parse::<u32>().ok())
-            .or(Some(mj_core::relay::RELAY_CHANGE_WAIT_PROTOCOL));
-        if Path::new(&root).join("upgrade-goal-peer").exists() {
-            use std::io::Write as _;
-            let name = match &request.request {
-                mj_core::relay::RelayRequest::Submit {
-                    command: RelayCommand::BeginCheckpoint { .. },
-                    ..
-                } => "begin_checkpoint",
-                mj_core::relay::RelayRequest::Submit {
-                    command: RelayCommand::CancelTurn,
-                    ..
-                } => "cancel_turn",
-                _ => request.request.method_name(),
-            };
-            let mut log = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(Path::new(&root).join("upgrade-requests.log"))
-                .unwrap();
-            writeln!(log, "{name}").unwrap();
-            if max_protocol
-                .is_some_and(|version| version < mj_core::relay::RELAY_IDLE_GOAL_INTENT_PROTOCOL)
-                && let mj_core::relay::RelayRequest::ReserveIdle { command_id } = &request.request
-            {
-                assert!(
-                    relay.as_ref().is_some_and(|relay| relay
-                        .operational_state()
-                        .checkpoint_barrier
-                        .as_deref()
-                        == Some(command_id.as_str())),
-                    "old worker's initial ReserveIdle rejects goal intent; only accepted-barrier confirmation is valid"
-                );
-            }
-        }
-        if std::env::var_os("MJ_TEST_RECORD_IN_PLACE_MOVE_REQUESTS").is_some()
-            && matches!(
-                &request.request,
-                mj_core::relay::RelayRequest::HoldInPlaceMoveDispatch { .. }
-                    | mj_core::relay::RelayRequest::RestartHarnessInPlace { .. }
-                    | mj_core::relay::RelayRequest::DiscardHeldMoveCommands { .. }
-                    | mj_core::relay::RelayRequest::SubmitFront { .. }
-                    | mj_core::relay::RelayRequest::ReleaseInPlaceMoveDispatch { .. }
-                    | mj_core::relay::RelayRequest::Submit {
-                        command: mj_core::relay::RelayCommand::InstallPromptContext { .. },
-                        ..
-                    }
-            )
-        {
-            use std::io::Write as _;
-            let mut log = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(Path::new(&root).join("in-place-move-requests.log"))
-                .unwrap();
-            let name = match &request.request {
-                mj_core::relay::RelayRequest::Submit {
-                    command: mj_core::relay::RelayCommand::InstallPromptContext { .. },
-                    ..
-                } => "install_prompt_context",
-                other => other.method_name(),
-            };
-            writeln!(log, "{name}").unwrap();
-        }
-        let payload = match &request.request {
-            mj_core::relay::RelayRequest::Hello { supported, .. } => {
-                let negotiated = max_protocol
-                    .unwrap_or(mj_core::relay::RELAY_PROTOCOL_VERSION)
-                    .min(supported.max);
-                Some(mj_core::relay::RelayResponsePayload::Hello {
-                    negotiated,
-                    relay_version: if max_protocol.is_some() {
-                        "older-protocol-test"
-                    } else {
-                        "1.0.0"
-                    }
-                    .into(),
-                    session_id: LATCH_RELAY_SESSION.into(),
-                    worker_build: None,
-                })
-            }
-            mj_core::relay::RelayRequest::PollSubagentQueue { .. }
-            | mj_core::relay::RelayRequest::WaitForChange { .. }
-            | mj_core::relay::RelayRequest::SubagentRequests => {
-                subagent_connection_response(&request).map(|response| match response.body {
-                    mj_core::relay::RelayResponseBody::Ok { payload } => payload,
-                    _ => unreachable!(),
-                })
-            }
-            _ => None,
-        };
-        if let Some(payload) = payload {
-            let protocol_version = match &payload {
-                mj_core::relay::RelayResponsePayload::Hello { negotiated, .. } => *negotiated,
-                _ => request.protocol_version,
-            };
-            mj_core::relay::write_relay_frame(
-                &mut writer,
-                &mj_core::relay::RelayResponseEnvelope {
-                    request_id: request.request_id,
-                    protocol_version,
-                    body: mj_core::relay::RelayResponseBody::Ok { payload },
-                },
-            )
-            .expect("answer a queue or hello request");
-            continue;
-        }
-        // A checkpoint carries project memory on a second connection while
-        // the first still owns the control journal.
-        if let Some(refusal) = project_memory_refusal(&request) {
-            mj_core::relay::write_relay_frame(&mut writer, &refusal)
-                .expect("answer a project-memory request");
-            continue;
-        }
-        let relay = relay.get_or_insert_with(|| {
-            // Record this start so a parent test can tell a reconnect from a reused
-            // connection.
-            if let Some(starts) = std::env::var_os(LATCH_RELAY_STARTS) {
-                use std::io::Write;
-                let mut log = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(starts)
-                    .expect("open the relay start log");
-                writeln!(log, "{}", std::process::id()).expect("record this relay start");
-            }
+        let (_, relay) = self.relay.get_or_insert_with(|| {
             let mut relay = if checkpoint_only {
-                crate::relay::DurableRelay::open_for_checkpoint(
-                    Path::new(&root),
-                    LATCH_RELAY_SESSION,
-                    "1.0.0",
-                )
+                crate::relay::DurableRelay::open_for_checkpoint(&root, LATCH_RELAY_SESSION, "1.0.0")
             } else {
-                crate::relay::DurableRelay::open(Path::new(&root), LATCH_RELAY_SESSION, "1.0.0")
+                crate::relay::DurableRelay::open(&root, LATCH_RELAY_SESSION, "1.0.0")
             }
             .expect("open the test relay journal");
             relay.set_turn_verdict_harness(HarnessKind::Codex);
@@ -210,14 +155,12 @@ pub fn serve_latch_relay() {
                 // A launch that names no native session has nothing to load,
                 // so the worker opens a new one and has nothing to report.
                 let launch_names_native = || {
-                    mj_core::worker_launch::WorkerLaunchConfig::read(
-                        &Path::new(&root).join("launch.json"),
-                    )
-                    .expect("read the stand-in worker's launch configuration")
-                    .native_session_id
-                    .is_some()
+                    mj_core::worker_launch::WorkerLaunchConfig::read(&root.join("launch.json"))
+                        .expect("read the stand-in worker's launch configuration")
+                        .native_session_id
+                        .is_some()
                 };
-                let fresh = std::env::var(LATCH_RELAY_FRESH_NATIVE).ok();
+                let fresh = cfg.fresh_native.clone();
                 if let Some(fresh) = fresh.clone().filter(|_| !launch_names_native()) {
                     relay
                         .record_observation(mj_core::relay::RelayObservation::SessionOpened {
@@ -228,7 +171,7 @@ pub fn serve_latch_relay() {
                         })
                         .unwrap();
                 } else if let Some(fresh) = fresh {
-                    let replaced = std::env::var(LATCH_RELAY_REPLACED_UNUSED).ok();
+                    let replaced = cfg.replaced_unused.clone();
                     // What a worker restored from a checkpoint journals when the
                     // harness cannot reload the archived native session and this
                     // session never used it.
@@ -262,13 +205,20 @@ pub fn serve_latch_relay() {
                 }
             }
             if !relay.operational_state().goal.synchronized() && !checkpoint_only {
-                relay.record_session_update(serde_json::from_value(serde_json::json!({
-                "sessionUpdate":"session_info_update", "_meta":{"goal":null,"execution":{"version":1,"status":"idle"}}
-            })).unwrap()).unwrap();
+                relay
+                    .record_session_update(
+                        serde_json::from_value(serde_json::json!({
+                            "sessionUpdate":"session_info_update",
+                            "_meta":{"goal":null,"execution":{"version":1,"status":"idle"}}
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap();
             }
             #[cfg(unix)]
-            if running && relay.operational_state().active_prompt.is_none()
-                && !Path::new(&root).join("cancellation-accepted").exists()
+            if running
+                && relay.operational_state().active_prompt.is_none()
+                && !root.join("cancellation-accepted").exists()
             {
                 let response = relay.handle(mj_core::relay::RelayRequestEnvelope {
                     request_id: "seed-running-request".into(),
@@ -292,23 +242,21 @@ pub fn serve_latch_relay() {
                 assert_eq!(claimed.len(), 1);
                 assert_eq!(claimed[0].command_id, "seed-running-prompt");
             }
-            relay
+            (checkpoint_only, relay)
         });
         if matches!(&request.request, mj_core::relay::RelayRequest::Submit { command_id, command: RelayCommand::ClearQueuedPrompts } if command_id == "discard-before-ready")
         {
-            resume_discarded = true;
+            self.resume_discarded = true;
         }
-        let discard_ready = !Path::new(&root)
-            .join("resume-discard-before-ready")
-            .exists()
-            || resume_discarded;
-        if !checkpoint_only && !configured && Instant::now() >= ready_at && discard_ready {
+        let discard_ready =
+            !root.join("resume-discard-before-ready").exists() || self.resume_discarded;
+        if !checkpoint_only && !self.configured && Instant::now() >= ready_at && discard_ready {
             relay
                 .record_observation(mj_core::relay::RelayObservation::SessionConfigured {
                     config_options: Vec::new(),
                 })
                 .unwrap();
-            configured = true;
+            self.configured = true;
         }
         if matches!(
             &request.request,
@@ -322,7 +270,7 @@ pub fn serve_latch_relay() {
                 "checkpoint submitted before current ACP startup finished"
             );
         }
-        if std::env::var("MJ_TEST_QUOTA_BARRIER_RACE").as_deref() == Ok("1") {
+        if cfg.quota_barrier_race {
             if matches!(
                 &request.request,
                 mj_core::relay::RelayRequest::Submit {
@@ -368,8 +316,6 @@ pub fn serve_latch_relay() {
                 })
                 .unwrap();
         }
-        #[cfg(unix)]
-        hold_named_relay_command(&request.request);
         // The harness keeps talking while a checkpoint barrier holds: this
         // lands one write of its own after the daemon's last look and before
         // its Close, through the same relay calls the worker runtime uses.
@@ -413,17 +359,14 @@ pub fn serve_latch_relay() {
                 None => {}
             }
         }
-        if std::env::var_os(LATCH_RECORD_SUBAGENT_ADMISSION).is_some()
+        if cfg.record_subagent_admission
             && let mj_core::relay::RelayRequest::SetSubagentAdmission { open } = &request.request
         {
             record_test_subagent_admission(Path::new(&root), *open);
             let marker = Path::new(&root).join("drop-admission-close-reply-once");
-            if !open
-                && std::env::var_os(LATCH_DROP_ADMISSION_CLOSE_REPLY).is_some()
-                && !marker.exists()
-            {
+            if !open && cfg.drop_admission_close_reply && !marker.exists() {
                 std::fs::write(marker, b"dropped").expect("record the dropped close reply");
-                break;
+                return LatchFrameOutcome::Break;
             }
         }
         let response = if Path::new(&root).join("upgrade-held-reviewer").exists()
@@ -541,7 +484,7 @@ pub fn serve_latch_relay() {
                 let lost = Path::new(&root).join("lose-in-place-hold-reply");
                 if lost.exists() {
                     std::fs::remove_file(&lost).unwrap();
-                    std::process::exit(0);
+                    return LatchFrameOutcome::ExitAfterFlush;
                 }
                 std::fs::remove_file(Path::new(&root).join("internal-in-place-hold")).unwrap();
                 response.body = mj_core::relay::RelayResponseBody::Error {
@@ -647,15 +590,14 @@ pub fn serve_latch_relay() {
                                     let lost = Path::new(&root).join("lose-in-place-restart-reply");
                                     if lost.exists() {
                                         std::fs::remove_file(lost).unwrap();
-                                        std::process::exit(0);
+                                        return LatchFrameOutcome::ExitAfterFlush;
                                     }
                                     // The reply is still coming when the controller leaves.
                                     let stalled =
                                         Path::new(&root).join("stall-in-place-restart-reply");
                                     if stalled.exists() {
                                         std::fs::remove_file(stalled).unwrap();
-                                        std::thread::sleep(std::time::Duration::from_secs(3));
-                                        std::process::exit(0);
+                                        return LatchFrameOutcome::StallAndExit;
                                     }
                                     mj_core::relay::RelayResponseBody::Ok { payload: mj_core::relay::RelayResponsePayload::HarnessRestartedInPlace }
                                 }
@@ -693,7 +635,7 @@ pub fn serve_latch_relay() {
             }
             response
         };
-        mj_core::relay::write_relay_frame(&mut writer, &response).expect("answer a relay request");
+        let disconnected = mj_core::relay::write_relay_frame(writer, &response).is_err();
         if checkpoint_only {
             relay.dispatch_checkpoint_only().unwrap();
         }
@@ -755,6 +697,20 @@ pub fn serve_latch_relay() {
                             .unwrap();
                         continue;
                     }
+                    if let Some(steering) = relay
+                        .operational_state()
+                        .steering
+                        .filter(|s| s.status == mj_core::relay::SteeringStatus::Pending)
+                    {
+                        relay
+                            .record_command_completed(
+                                &steering.command_id,
+                                RelayCommandOutcome::SteeringReturned {
+                                    queued_command_id: steering.queued_prompt_id,
+                                },
+                            )
+                            .expect("return the pending steer");
+                    }
                     relay
                         .record_command_completed(
                             &prompt_id,
@@ -768,6 +724,497 @@ pub fn serve_latch_relay() {
                         .expect("complete the cancelled prompt");
                 }
                 _ => {}
+            }
+        }
+        if disconnected {
+            LatchFrameOutcome::Break
+        } else {
+            LatchFrameOutcome::Continue
+        }
+    }
+}
+
+fn latch_max_protocol() -> Option<u32> {
+    std::env::var(LATCH_RELAY_MAX_PROTOCOL)
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .or(Some(mj_core::relay::RELAY_CHANGE_WAIT_PROTOCOL))
+}
+
+fn handle_pre_relay_request(
+    root: &Path,
+    request: &mj_core::relay::RelayRequestEnvelope,
+    max_protocol: Option<u32>,
+    writer: &mut impl std::io::Write,
+) -> bool {
+    if std::env::var_os(LATCH_REJECT_PROJECT_MEMORY).is_some() {
+        assert!(
+            !request.request.method_name().contains("project_memory"),
+            "idle worker upgrade must not require a project-memory transfer"
+        );
+    }
+    if root.join("upgrade-goal-peer").exists() {
+        use std::io::Write as _;
+        let name = match &request.request {
+            mj_core::relay::RelayRequest::Submit {
+                command: RelayCommand::BeginCheckpoint { .. },
+                ..
+            } => "begin_checkpoint",
+            mj_core::relay::RelayRequest::Submit {
+                command: RelayCommand::CancelTurn,
+                ..
+            } => "cancel_turn",
+            _ => request.request.method_name(),
+        };
+        let mut log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join("upgrade-requests.log"))
+            .unwrap();
+        writeln!(log, "{name}").unwrap();
+    }
+    if std::env::var_os("MJ_TEST_RECORD_IN_PLACE_MOVE_REQUESTS").is_some()
+        && matches!(
+            &request.request,
+            mj_core::relay::RelayRequest::HoldInPlaceMoveDispatch { .. }
+                | mj_core::relay::RelayRequest::RestartHarnessInPlace { .. }
+                | mj_core::relay::RelayRequest::DiscardHeldMoveCommands { .. }
+                | mj_core::relay::RelayRequest::SubmitFront { .. }
+                | mj_core::relay::RelayRequest::ReleaseInPlaceMoveDispatch { .. }
+                | mj_core::relay::RelayRequest::Submit {
+                    command: mj_core::relay::RelayCommand::InstallPromptContext { .. },
+                    ..
+                }
+        )
+    {
+        use std::io::Write as _;
+        let mut log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join("in-place-move-requests.log"))
+            .unwrap();
+        let name = match &request.request {
+            mj_core::relay::RelayRequest::Submit {
+                command: mj_core::relay::RelayCommand::InstallPromptContext { .. },
+                ..
+            } => "install_prompt_context",
+            other => other.method_name(),
+        };
+        writeln!(log, "{name}").unwrap();
+    }
+    let payload = match &request.request {
+        mj_core::relay::RelayRequest::Hello { supported, .. } => {
+            let negotiated = max_protocol
+                .unwrap_or(mj_core::relay::RELAY_PROTOCOL_VERSION)
+                .min(supported.max);
+            Some(mj_core::relay::RelayResponsePayload::Hello {
+                negotiated,
+                relay_version: if max_protocol.is_some() {
+                    "older-protocol-test"
+                } else {
+                    "1.0.0"
+                }
+                .into(),
+                session_id: LATCH_RELAY_SESSION.into(),
+                worker_build: None,
+            })
+        }
+        mj_core::relay::RelayRequest::PollSubagentQueue { .. }
+        | mj_core::relay::RelayRequest::WaitForChange { .. }
+        | mj_core::relay::RelayRequest::SubagentRequests => subagent_connection_response(request)
+            .map(|response| match response.body {
+                mj_core::relay::RelayResponseBody::Ok { payload } => payload,
+                _ => unreachable!(),
+            }),
+        _ => None,
+    };
+    if let Some(payload) = payload {
+        let protocol_version = match &payload {
+            mj_core::relay::RelayResponsePayload::Hello { negotiated, .. } => *negotiated,
+            _ => request.protocol_version,
+        };
+        mj_core::relay::write_relay_frame(
+            writer,
+            &mj_core::relay::RelayResponseEnvelope {
+                request_id: request.request_id.clone(),
+                protocol_version,
+                body: mj_core::relay::RelayResponseBody::Ok { payload },
+            },
+        )
+        .expect("answer a queue or hello request");
+        return true;
+    }
+    // Connection-only requests must not open another journal owner while
+    // the control connection holds the relay.
+    if let Some(refusal) = connection_only_refusal(request) {
+        mj_core::relay::write_relay_frame(writer, &refusal)
+            .expect("answer a connection-only request");
+        return true;
+    }
+    false
+}
+
+#[cfg(unix)]
+const STAND_IN_RELAY_LOCK: &str = "s.lock";
+#[cfg(unix)]
+const STAND_IN_LATCH_DAEMON_ENV: &str = "MJ_STAND_IN_LATCH_DAEMON";
+
+/// Keep the stand-in socket path well under macOS's 104-byte `sun_path` limit
+/// regardless of how deep the test fixture root is.
+#[cfg(unix)]
+fn stand_in_relay_sock_path(root: &Path) -> PathBuf {
+    use sha2::{Digest as _, Sha256};
+    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    std::env::temp_dir().join(format!("mjl-{hex}.sock"))
+}
+
+/// Relay server half of the checkpoint latch test.
+///
+/// A durable relay only reports a checkpoint barrier ready once a dispatch
+/// driver claims it, so this also runs the one step the worker runtime
+/// performs for a barrier. It does nothing unless a parent test points it
+/// at a relay journal root.
+pub fn serve_latch_relay() {
+    let Some(root) = std::env::var_os(LATCH_RELAY_ROOT) else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    #[cfg(unix)]
+    if std::env::var_os(STAND_IN_LATCH_DAEMON_ENV).is_some() {
+        run_latch_relay_daemon(root);
+        return;
+    }
+    // With `--nocapture` libtest writes `test <name> ... ` without a
+    // trailing newline before the body runs. End that line first so it
+    // cannot glue itself onto the first protocol frame.
+    println!();
+    let mut reader = std::io::stdin().lock();
+    let mut writer = std::io::stdout().lock();
+
+    #[cfg(not(unix))]
+    {
+        let mut recorded_start = false;
+        let cfg = StandInPeerConfig::from_env();
+        let ready_at = Instant::now() + Duration::from_millis(cfg.startup_delay_ms);
+        let mut state = LatchRelayState::new(root.clone());
+        while let Some(request) =
+            mj_core::relay::read_relay_frame(&mut reader).expect("read a relay request")
+        {
+            let max_protocol = cfg.max_protocol;
+            if handle_pre_relay_request(&root, &request, max_protocol, &mut writer) {
+                continue;
+            }
+            if !recorded_start {
+                recorded_start = true;
+                record_latch_relay_start();
+            }
+            match state.handle_relay_request(request, &cfg, ready_at, &mut writer) {
+                LatchFrameOutcome::Continue => {}
+                LatchFrameOutcome::Break => break,
+                LatchFrameOutcome::ExitAfterFlush => {
+                    drop(state);
+                    std::process::exit(0);
+                }
+                LatchFrameOutcome::StallAndExit => {
+                    drop(state);
+                    std::thread::sleep(Duration::from_secs(3));
+                    std::process::exit(0);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    serve_latch_relay_unix(root, &mut reader, &mut writer);
+}
+
+fn record_latch_relay_start() {
+    if let Some(starts) = std::env::var_os(LATCH_RELAY_STARTS) {
+        use std::io::Write;
+        let mut log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(starts)
+            .expect("open the relay start log");
+        writeln!(log, "{}", std::process::id()).expect("record this relay start");
+    }
+}
+
+#[cfg(unix)]
+fn run_latch_relay_daemon(root: PathBuf) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    struct DaemonPeers {
+        active: usize,
+        seen_any: bool,
+        shutting_down: bool,
+    }
+    struct PeerGuard {
+        peers: Arc<(Mutex<DaemonPeers>, Condvar)>,
+    }
+    impl Drop for PeerGuard {
+        fn drop(&mut self) {
+            let (guard, cv) = &*self.peers;
+            let mut status = guard.lock().unwrap_or_else(|e| e.into_inner());
+            status.active -= 1;
+            if status.active == 0 {
+                cv.notify_all();
+            }
+        }
+    }
+
+    let lock_path = root.join(STAND_IN_RELAY_LOCK);
+    let sock_path = stand_in_relay_sock_path(&root);
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("open stand-in relay daemon lock");
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            if std::os::unix::net::UnixStream::connect(&sock_path).is_ok() {
+                return;
+            }
+            lock.lock()
+                .expect("wait for retiring stand-in relay daemon");
+            if std::os::unix::net::UnixStream::connect(&sock_path).is_ok() {
+                return;
+            }
+        }
+        Err(std::fs::TryLockError::Error(error)) => {
+            panic!("acquire stand-in relay daemon lock: {error}");
+        }
+    }
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).expect("bind stand-in relay socket");
+    let state = Arc::new(Mutex::new(LatchRelayState::new(root)));
+    let peers = Arc::new((
+        Mutex::new(DaemonPeers {
+            active: 0,
+            seen_any: false,
+            shutting_down: false,
+        }),
+        Condvar::new(),
+    ));
+    let accept_state = Arc::clone(&state);
+    let accept_peers = Arc::clone(&peers);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { break };
+            let state = Arc::clone(&accept_state);
+            let peers = Arc::clone(&accept_peers);
+            {
+                let (guard, _) = &*peers;
+                let mut status = guard.lock().unwrap_or_else(|e| e.into_inner());
+                if status.shutting_down {
+                    drop(stream);
+                    break;
+                }
+                status.active += 1;
+            }
+            std::thread::spawn(move || {
+                let peer_guard = PeerGuard { peers };
+                let Ok(mut peer_writer) = stream.try_clone() else {
+                    return;
+                };
+                let mut peer_reader = BufReader::new(stream);
+                let mut line = String::new();
+                if peer_reader
+                    .read_line(&mut line)
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .is_none()
+                {
+                    return;
+                }
+                let Ok(peer_cfg) = serde_json::from_str::<StandInPeerConfig>(&line) else {
+                    return;
+                };
+                {
+                    let (guard, _) = &*peer_guard.peers;
+                    let mut status = guard.lock().unwrap_or_else(|e| e.into_inner());
+                    if status.shutting_down {
+                        return;
+                    }
+                    status.seen_any = true;
+                }
+                let ready_at = Instant::now() + Duration::from_millis(peer_cfg.startup_delay_ms);
+                if peer_writer
+                    .write_all(b"OK\n")
+                    .and_then(|()| peer_writer.flush())
+                    .is_err()
+                {
+                    return;
+                }
+                while let Ok(Some(peer_req)) = mj_core::relay::read_relay_frame(&mut peer_reader) {
+                    let outcome = state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .handle_relay_request(peer_req, &peer_cfg, ready_at, &mut peer_writer);
+                    match outcome {
+                        LatchFrameOutcome::Continue => {}
+                        LatchFrameOutcome::Break => break,
+                        LatchFrameOutcome::ExitAfterFlush => {
+                            if let Some((_, relay)) = state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .relay
+                                .as_mut()
+                            {
+                                let _ = relay.flush_for_clean_shutdown();
+                            }
+                            break;
+                        }
+                        LatchFrameOutcome::StallAndExit => {
+                            if let Some((_, relay)) = state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .relay
+                                .as_mut()
+                            {
+                                let _ = relay.flush_for_clean_shutdown();
+                            }
+                            std::thread::sleep(Duration::from_secs(3));
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let (guard, cv) = &*peers;
+    let started = Instant::now();
+    let mut status = guard.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if status.active == 0 && (status.seen_any || started.elapsed() >= Duration::from_secs(10)) {
+            status.shutting_down = true;
+            let _ = std::fs::remove_file(&sock_path);
+            break;
+        }
+        let (next, _) = cv
+            .wait_timeout(status, Duration::from_millis(100))
+            .unwrap_or_else(|e| e.into_inner());
+        status = next;
+    }
+    drop(status);
+    if let Some((_, mut relay)) = state.lock().unwrap_or_else(|e| e.into_inner()).relay.take() {
+        let _ = relay.flush_for_clean_shutdown();
+    }
+    drop(lock);
+    std::process::exit(0);
+}
+
+#[cfg(unix)]
+fn connect_latch_relay_daemon(
+    root: &Path,
+    config: &StandInPeerConfig,
+) -> (
+    std::io::BufReader<std::os::unix::net::UnixStream>,
+    std::os::unix::net::UnixStream,
+) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+
+    let sock_path = stand_in_relay_sock_path(root);
+    let mut spawned = false;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(stream) = UnixStream::connect(&sock_path) {
+            let mut peer_writer = stream.try_clone().expect("clone stand-in proxy stream");
+            let mut peer_reader = BufReader::new(stream);
+            let mut line = String::new();
+            if serde_json::to_writer(&mut peer_writer, config).is_ok()
+                && peer_writer.write_all(b"\n").is_ok()
+                && peer_writer.flush().is_ok()
+                && peer_reader.read_line(&mut line).is_ok()
+                && line.trim_end() == "OK"
+            {
+                return (peer_reader, peer_writer);
+            }
+            spawned = false;
+        }
+        if !spawned {
+            spawned = true;
+            let exe = std::env::current_exe().expect("resolve stand-in test binary");
+            let args: Vec<_> = std::env::args_os().skip(1).collect();
+            let mut command = Command::new(exe);
+            command
+                .args(args)
+                .env(STAND_IN_LATCH_DAEMON_ENV, "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .process_group(0);
+            let mut child = command.spawn().expect("spawn stand-in relay daemon");
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        assert!(
+            Instant::now() < deadline,
+            "stand-in relay daemon at {} did not accept connections",
+            sock_path.display()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(unix)]
+fn serve_latch_relay_unix(
+    root: PathBuf,
+    reader: &mut impl std::io::BufRead,
+    writer: &mut impl std::io::Write,
+) {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::UnixStream;
+
+    let mut proxy: Option<(BufReader<UnixStream>, UnixStream)> = None;
+    let config = StandInPeerConfig::from_env();
+    while let Some(request) =
+        mj_core::relay::read_relay_frame(reader).expect("read a relay request")
+    {
+        let max_protocol = latch_max_protocol();
+        if handle_pre_relay_request(&root, &request, max_protocol, writer) {
+            continue;
+        }
+        // Wait on any test command hold outside the shared relay daemon so
+        // concurrent proxy connections do not stall behind a held command.
+        hold_named_relay_command(&request.request);
+
+        let (proxy_reader, proxy_writer) = proxy.get_or_insert_with(|| {
+            record_latch_relay_start();
+            connect_latch_relay_daemon(&root, &config)
+        });
+        if serde_json::to_writer(&mut *proxy_writer, &request).is_err()
+            || proxy_writer.write_all(b"\n").is_err()
+            || proxy_writer.flush().is_err()
+        {
+            break;
+        }
+        let mut line = String::new();
+        match proxy_reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                writer
+                    .write_all(line.as_bytes())
+                    .expect("write forwarded stand-in relay response");
+                writer
+                    .flush()
+                    .expect("flush forwarded stand-in relay response");
             }
         }
     }
@@ -840,12 +1287,13 @@ fn record_test_subagent_admission(relay_root: &Path, open: bool) {
         .expect("persist fake worker sub-agent admission");
 }
 
-/// A project-memory connection runs beside the session's own, which owns the
-/// control journal. A worker serves memory at the connection layer, without
-/// the journal; these stand-ins have no memory endpoint, so they answer as
-/// `DurableRelay` does without opening a second journal writer. Opening one
-/// is not read-only: it saves the snapshot and settles interrupted work.
-fn project_memory_refusal(
+/// Project-memory and live-sync connections run beside the session's own,
+/// which owns the control journal. A worker serves them at the connection
+/// layer, without the journal; these stand-ins have no such endpoints, so they
+/// answer as `DurableRelay` does without opening a second journal writer.
+/// Opening one is not read-only: it saves the snapshot and settles interrupted
+/// work, so its journal diverges from the control connection's.
+fn connection_only_refusal(
     request: &mj_core::relay::RelayRequestEnvelope,
 ) -> Option<mj_core::relay::RelayResponseEnvelope> {
     use mj_core::relay::RelayRequest;
@@ -855,6 +1303,9 @@ fn project_memory_refusal(
             | RelayRequest::ProjectMemoryTransfer { .. }
             | RelayRequest::InstallProjectMemorySnapshot { .. }
             | RelayRequest::ReplaceProjectMemoryTree { .. }
+            | RelayRequest::PrepareSync { .. }
+            | RelayRequest::ReadSyncRange { .. }
+            | RelayRequest::ReleaseSync { .. }
     )
     .then(|| mj_core::relay::RelayResponseEnvelope {
         request_id: request.request_id.clone(),
@@ -977,6 +1428,7 @@ fn subagent_connection_response(
                 state_digest: state_digest.clone().unwrap_or_default(),
                 subagent_queue_changed: !requests().is_empty() || !results().is_empty(),
                 guardian_queue_changed: false,
+                git_refs_changed: false,
             }
         }
         _ => return None,
@@ -1171,6 +1623,7 @@ pub fn serve_leased_relay() {
                                 state_digest: state_digest.clone().unwrap_or_default(),
                                 subagent_queue_changed: queue_changed,
                                 guardian_queue_changed,
+                                git_refs_changed: false,
                             },
                         },
                     },
@@ -1369,7 +1822,7 @@ pub fn serve_leased_relay() {
                 .unwrap();
                 continue;
             }
-            if let Some(refusal) = project_memory_refusal(&request) {
+            if let Some(refusal) = connection_only_refusal(&request) {
                 mj_core::relay::write_relay_frame(&mut output, &refusal).unwrap();
                 continue;
             }
@@ -1640,4 +2093,71 @@ pub fn keep_question_live(
     question: mj_core::elicitation::ElicitationRequest,
 ) -> Box<dyn Send> {
     relay.operator_away.keep_fixture_question_live(question)
+}
+
+fn inspect_relay_with_live_retry(
+    root: &Path,
+    include_events: bool,
+) -> anyhow::Result<
+    Option<(
+        mj_core::relay::RelaySnapshot,
+        Vec<mj_core::relay::RelayEvent>,
+    )>,
+> {
+    for attempt in 0..10 {
+        match crate::relay::db::inspect_read_only(root, include_events) {
+            Ok(value) => return Ok(value),
+            Err(crate::relay::inspect::InspectError::Unsupported(version)) => {
+                anyhow::bail!("unsupported relay schema version {version}");
+            }
+            Err(crate::relay::inspect::InspectError::InUse) => {
+                anyhow::bail!("relay root is in use");
+            }
+            Err(crate::relay::inspect::InspectError::Other(error)) => {
+                if attempt < 9 && root.join(mj_core::relay::RELAY_DB_FILE).exists() {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+    }
+    unreachable!()
+}
+
+/// Read the authoritative relay snapshot from a worker root (SQLite `relay.db`
+/// with read-only WAL copy support, falling back to legacy `relay-state.json`).
+pub fn read_relay_snapshot(root: &Path) -> anyhow::Result<mj_core::relay::RelaySnapshot> {
+    if let Some((snapshot, _)) = inspect_relay_with_live_retry(root, false)? {
+        return Ok(snapshot);
+    }
+    let bytes = std::fs::read(root.join(mj_core::relay::RELAY_STATE_FILE))?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Read retained relay events from a worker root (SQLite `outbox_events` with
+/// read-only WAL copy support, falling back to legacy `relay-journal/active.jsonl`).
+pub fn read_relay_events(root: &Path) -> anyhow::Result<Vec<mj_core::relay::RelayEvent>> {
+    if let Some((_, events)) = inspect_relay_with_live_retry(root, true)? {
+        return Ok(events);
+    }
+    let text = std::fs::read_to_string(
+        root.join(mj_core::relay::RELAY_JOURNAL_DIR)
+            .join("active.jsonl"),
+    )?;
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| Ok(serde_json::from_str(line)?))
+        .collect()
+}
+
+/// Open the relay at `root`, apply a test mutation to its snapshot, and persist
+/// it durably through the active storage engine.
+pub fn mutate_relay_snapshot(
+    root: &Path,
+    session_id: &str,
+    mutate: impl FnOnce(&mut mj_core::relay::RelaySnapshot),
+) -> anyhow::Result<()> {
+    let mut relay = crate::relay::DurableRelay::open(root, session_id, "1.0.0")?;
+    relay.mutate_snapshot_for_stand_in(mutate)
 }

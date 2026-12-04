@@ -696,11 +696,17 @@ const MAX_RUNTIME_THREADS: usize = 16;
 
 fn run(cli: Cli) -> Result<()> {
     let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(cores.min(MAX_RUNTIME_THREADS))
-        .enable_all()
-        .build()
-        .context("build Tokio runtime")?;
+    let daemon = matches!(cli.command, Some(Command::DaemonRun));
+    let workers = cores.min(MAX_RUNTIME_THREADS);
+    let runtime = if daemon {
+        mj_core::runtime::daemon_runtime_builder(workers).build()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .enable_all()
+            .build()
+    }
+    .context("build Tokio runtime")?;
     let update_notice = if matches!(
         cli.command,
         None | Some(Command::Workspaces(WorkspacesArgs { command: None }))
@@ -716,7 +722,6 @@ fn run(cli: Cli) -> Result<()> {
     } else {
         None
     };
-    let daemon = matches!(cli.command, Some(Command::DaemonRun));
     let result = runtime.block_on(run_command(
         cli.command,
         cli.workspace,
@@ -1501,6 +1506,7 @@ async fn move_session(args: MoveArgs) -> Result<()> {
                 target_template_id: args.target.clone().unwrap_or_default(),
                 outcome: "failed".to_owned(),
                 error: Some(error.to_string()),
+                public_error: None,
                 recovery: None,
             })?;
         }
@@ -1517,6 +1523,7 @@ async fn move_session(args: MoveArgs) -> Result<()> {
                     target_template_id: args.target.clone().unwrap_or_default(),
                     outcome: "failed".to_owned(),
                     error: Some(format!("{error:#}")),
+                    public_error: None,
                     recovery: None,
                 })?;
             }
@@ -1537,6 +1544,7 @@ async fn move_session(args: MoveArgs) -> Result<()> {
                             target_template_id: args.target.clone().unwrap_or_default(),
                             outcome: "failed".to_owned(),
                             error: Some(error.to_string()),
+                            public_error: None,
                             recovery: None,
                         })?;
                     }
@@ -1613,12 +1621,19 @@ async fn move_session(args: MoveArgs) -> Result<()> {
                     target_template_id: args.target.clone().unwrap_or_default(),
                     outcome: "failed".to_owned(),
                     error: Some(format!("{error:#}")),
+                    public_error: None,
                     recovery: None,
                 })?;
             }
             return Err(with_clear_resources_hint(error, sized_by_flags)).context("prepare move");
         }
     };
+    if let Some(hint) = preparation.recovery_hint() {
+        if args.json {
+            print_move_json(&move_error_outcome(&preparation, hint.clone()))?;
+        }
+        anyhow::bail!("{hint}");
+    }
     if args.dry_run {
         if args.json {
             println!("{}", serde_json::to_string_pretty(&preparation)?);
@@ -1767,6 +1782,7 @@ async fn move_session(args: MoveArgs) -> Result<()> {
                 target_template_id: preparation.selection.target_template_id.clone().unwrap_or_else(|| preparation.source_target_template_id.clone()),
                 outcome: "cancelled".to_owned(),
                 error: Some(error.to_string()),
+                public_error: None,
                 recovery: Some("Reconnect to observe the daemon-owned move operation.".to_owned()),
             };
             if args.json {
@@ -2136,6 +2152,7 @@ fn move_error_outcome(
             .unwrap_or_else(|| preparation.source_target_template_id.clone()),
         outcome: "failed".to_owned(),
         error: Some(error),
+        public_error: None,
         recovery: None,
     }
 }
@@ -3508,6 +3525,7 @@ mod tests {
         state.sessions.insert(
             session_id.into(),
             SessionRecord {
+                published_mirror_at_ms: None,
                 oracle_choice: None,
                 oracle: true,
                 notifications_ignored: false,

@@ -34,31 +34,49 @@ pub fn save_session(session: &SessionRecord) -> Result<()> {
 pub fn save_new_session(
     session: &SessionRecord,
     container_size: Option<(String, HostContainerSize)>,
-    remember_launch_choices: bool,
+    preference_key: Option<&str>,
     remember_container_size: bool,
 ) -> Result<()> {
     save_new_session_with_preferences(
         session,
         container_size,
         NewSessionPreferences {
-            remember_launch_choices,
+            remember_launch_choices: preference_key.is_some(),
             remember_container_size,
-            remember_subagent_policy: remember_launch_choices,
+            subagent_policy: SubagentPreferenceWrite::Replace,
+            replace_oracle: true,
+            preference_key: preference_key.map(str::to_owned),
         },
     )
+    .map(|_| ())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SubagentPreferenceWrite {
+    Skip,
+    IfAbsent,
+    Replace,
 }
 
 pub struct NewSessionPreferences {
     pub remember_launch_choices: bool,
     pub remember_container_size: bool,
-    pub remember_subagent_policy: bool,
+    pub subagent_policy: SubagentPreferenceWrite,
+    pub replace_oracle: bool,
+    pub preference_key: Option<String>,
+}
+
+#[derive(Default)]
+pub struct SavedLaunchPreferences {
+    pub subagent_policy: bool,
+    pub oracle: bool,
 }
 
 pub fn save_new_session_with_preferences(
     session: &SessionRecord,
     container_size: Option<(String, HostContainerSize)>,
     preferences: NewSessionPreferences,
-) -> Result<()> {
+) -> Result<SavedLaunchPreferences> {
     let session = session.clone();
     submit_database_write("save_new_session", move |_| {
         save_new_session_with_preferences_to(
@@ -85,9 +103,12 @@ pub(super) fn save_new_session_to(
         NewSessionPreferences {
             remember_launch_choices,
             remember_container_size,
-            remember_subagent_policy: remember_launch_choices,
+            subagent_policy: SubagentPreferenceWrite::Replace,
+            replace_oracle: true,
+            preference_key: remember_launch_choices.then(|| session.last_profile.clone()),
         },
     )
+    .map(|_| ())
 }
 
 fn save_new_session_with_preferences_to(
@@ -95,11 +116,13 @@ fn save_new_session_with_preferences_to(
     session: &SessionRecord,
     container_size: Option<(String, HostContainerSize)>,
     preferences: NewSessionPreferences,
-) -> Result<()> {
+) -> Result<SavedLaunchPreferences> {
     let NewSessionPreferences {
         remember_launch_choices,
         remember_container_size,
-        remember_subagent_policy,
+        subagent_policy,
+        replace_oracle,
+        preference_key,
     } = preferences;
     let mut connection = open(path)?;
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -114,31 +137,31 @@ fn save_new_session_with_preferences_to(
         write_host_container_size(&tx, &host, size)?;
     }
     let policy = session.subagents.clone().unwrap_or_default();
-    if remember_subagent_policy && policy.updates_remembered_choice(session.harness_kind) {
-        save_subagent_preference(&tx, &session.last_profile, policy)?;
-    }
-    if remember_launch_choices {
-        tx.execute(
+    let mut saved = SavedLaunchPreferences::default();
+    if let Some(key) = preference_key {
+        if subagent_policy != SubagentPreferenceWrite::Skip
+            && policy.updates_remembered_choice(session.harness_kind)
+        {
+            // An implicit choice was read before validation. The writer tests
+            // whether any explicit choice already owns this key at commit time.
+            saved.subagent_policy = tx.execute(
+                "INSERT INTO subagent_preference(profile_id, policy) VALUES(?1, ?2)
+                 ON CONFLICT(profile_id) DO UPDATE SET policy = excluded.policy WHERE ?3",
+                params![
+                    key,
+                    serde_json::to_string(&policy)?,
+                    subagent_policy == SubagentPreferenceWrite::Replace,
+                ],
+            )? != 0;
+        }
+        saved.oracle = tx.execute(
             "INSERT INTO oracle_preference(profile_id, enabled) VALUES(?1, ?2)
-             ON CONFLICT(profile_id) DO UPDATE SET enabled = excluded.enabled",
-            params![session.last_profile, session.oracle],
-        )?;
+             ON CONFLICT(profile_id) DO UPDATE SET enabled = excluded.enabled WHERE ?3",
+            params![key, session.oracle, replace_oracle],
+        )? != 0;
     }
     tx.commit()?;
-    Ok(())
-}
-
-fn save_subagent_preference(
-    tx: &Transaction<'_>,
-    profile: &str,
-    policy: mj_core::subagent::SubagentPolicy,
-) -> Result<()> {
-    tx.execute(
-        "INSERT INTO subagent_preference(profile_id, policy) VALUES(?1, ?2)
-         ON CONFLICT(profile_id) DO UPDATE SET policy = excluded.policy",
-        params![profile, serde_json::to_string(&policy)?],
-    )?;
-    Ok(())
+    Ok(saved)
 }
 
 /// Update publication evidence only while the exact stopped checkpoint is
@@ -1410,7 +1433,11 @@ fn refuse_adoption_with(
     );
     let previous_error = super::events::previous_session_error(&tx, &current.id)?;
     current.target = None;
-    current.state = SessionState::Lost;
+    current.state = if current.has_recovery_copy() {
+        SessionState::Error
+    } else {
+        SessionState::Lost
+    };
     current.last_error = Some(match current.last_error {
         Some(previous) => format!("{previous}\n{detail}"),
         None => detail.to_owned(),
@@ -1672,6 +1699,29 @@ fn save_closed_session_with(session: &SessionRecord, suspended: bool) -> Result<
             }
             _ => None,
         };
+        if session.state == SessionState::Stopped {
+            let generation: Option<i64> = tx
+                .query_row(
+                    "SELECT generation FROM session_suspend_generations WHERE session_id=?1",
+                    [&session.id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(generation) = generation {
+                ensure!(
+                    generation != super::session_mirrors::PENDING_SUSPEND_GENERATION,
+                    "final suspend sync did not publish"
+                );
+                ensure!(
+                    super::session_mirrors::seal_published_generation(
+                        &tx,
+                        &session.id,
+                        generation
+                    )?,
+                    "suspend generation is no longer published"
+                );
+            }
+        }
         update_lifecycle_fields(&tx, &session)?;
         if let Some(operation) = ready_move {
             super::session_move::resolve_cancelled_move_for_close_with(
@@ -2015,6 +2065,30 @@ pub fn mark_session_target_missing_if_current(
     })
 }
 
+/// Reconfirm an Error placement for an explicit Resume while its caller holds
+/// the configuration lock. Background observations never use this entry point.
+pub fn reconfirm_session_target_missing_if_current(
+    session_id: &str,
+    detail: &str,
+    updated_at: &str,
+    observed_updated_at: &str,
+) -> Result<Option<SessionState>> {
+    let session_id = session_id.to_owned();
+    let detail = detail.to_owned();
+    let updated_at = updated_at.to_owned();
+    let observed_updated_at = observed_updated_at.to_owned();
+    submit_database_write("reconfirm_session_target_missing_if_current", move |_| {
+        mark_session_target_missing_if_current_with_error_to(
+            &database_path(),
+            &session_id,
+            &detail,
+            &updated_at,
+            Some(&observed_updated_at),
+            true,
+        )
+    })
+}
+
 pub(super) fn mark_session_target_missing_if_current_to(
     path: &Path,
     session_id: &str,
@@ -2022,27 +2096,47 @@ pub(super) fn mark_session_target_missing_if_current_to(
     updated_at: &str,
     observed_updated_at: Option<&str>,
 ) -> Result<Option<SessionState>> {
+    mark_session_target_missing_if_current_with_error_to(
+        path,
+        session_id,
+        detail,
+        updated_at,
+        observed_updated_at,
+        false,
+    )
+}
+
+pub(super) fn mark_session_target_missing_if_current_with_error_to(
+    path: &Path,
+    session_id: &str,
+    detail: &str,
+    updated_at: &str,
+    observed_updated_at: Option<&str>,
+    include_error: bool,
+) -> Result<Option<SessionState>> {
     let mut connection = open(path)?;
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if super::session_restart::container_upgrade_owns_target_with(&tx, session_id)? {
         return Ok(None);
     }
     let previous_error = super::events::previous_session_error(&tx, session_id)?;
+    let has_checkpoint = super::session_mirrors::has_checkpoint_with(&tx, session_id)?;
     let changed = tx.execute(
         "UPDATE sessions
-         SET state = CASE
-                 WHEN EXISTS(
-                     SELECT 1 FROM session_checkpoints
-                     WHERE session_checkpoints.session_id = sessions.session_id
-                 ) THEN 'error'
-                 ELSE 'lost'
-             END,
+         SET state = CASE WHEN ?5 THEN 'error' ELSE 'lost' END,
              last_error = ?2,
              updated_at = ?3
          WHERE session_id = ?1
            AND (?4 IS NULL OR updated_at = ?4)
-           AND state IN ('running', 'disconnected')",
-        params![session_id, detail, updated_at, observed_updated_at],
+           AND (state IN ('running', 'disconnected') OR (?6 AND state = 'error'))",
+        params![
+            session_id,
+            detail,
+            updated_at,
+            observed_updated_at,
+            has_checkpoint,
+            include_error
+        ],
     )?;
     ensure!(changed <= 1, "updated {changed} sessions for {session_id}");
     let state = if changed == 1 {
@@ -2556,6 +2650,28 @@ pub(super) fn save_lifecycle_session_to(path: &Path, session: &SessionRecord) ->
     Ok(())
 }
 
+/// Mark an absent session lost only if neither checkpoint form exists at commit.
+pub fn save_lost_if_no_checkpoint(session: &SessionRecord) -> Result<bool> {
+    let session = session.clone();
+    submit_database_write("mark absent session lost", move |connection| {
+        save_lost_if_no_checkpoint_with(connection, &session)
+    })
+}
+
+fn save_lost_if_no_checkpoint_with(
+    connection: &mut Connection,
+    session: &SessionRecord,
+) -> Result<bool> {
+    validate_session_record(session)?;
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if super::session_mirrors::has_checkpoint_with(&tx, &session.id)? {
+        return Ok(false);
+    }
+    update_lifecycle_fields(&tx, session)?;
+    tx.commit()?;
+    Ok(true)
+}
+
 /// Settle teardown and archive failed children in the same owner transaction.
 pub fn save_startup_cleanup_outcome(session: &SessionRecord, archive: bool) -> Result<()> {
     let session = session.clone();
@@ -2822,6 +2938,84 @@ mod ownership_tests {
         );
     }
 
+    #[test]
+    fn session_mirror_loss_writers_preserve_checkpoints() {
+        for kind in ["none", "mirror", "legacy"] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("store.sqlite");
+            let mut session = super::super::tests::session("session", "project");
+            session.state = SessionState::Disconnected;
+            session.native_session_id = None;
+            session.checkpoint = None;
+            save_session_to(&path, &session).unwrap();
+            let mut connection = open(&path).unwrap();
+            if kind == "mirror" {
+                connection.execute("INSERT INTO session_mirrors VALUES ('session', 1, 1, '2026-01-01T00:00:00Z', 'build', '{}')", []).unwrap();
+            } else if kind == "legacy" {
+                connection.execute("INSERT INTO session_checkpoints(session_id, archive_path, sha256, created_at, event_frontier) VALUES ('session', CAST('archive' AS BLOB), 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'now', 1)", []).unwrap();
+            }
+            let mut lost = session.clone();
+            lost.state = SessionState::Lost;
+            lost.target = None;
+            assert_eq!(
+                save_lost_if_no_checkpoint_with(&mut connection, &lost).unwrap(),
+                kind == "none"
+            );
+            let state: String = connection
+                .query_row(
+                    "SELECT state FROM sessions WHERE session_id='session'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                state,
+                if kind == "none" {
+                    "lost"
+                } else {
+                    "disconnected"
+                }
+            );
+            connection
+                .execute(
+                    "UPDATE sessions SET state='disconnected' WHERE session_id='session'",
+                    [],
+                )
+                .unwrap();
+            let expected = if kind == "none" {
+                SessionState::Lost
+            } else {
+                SessionState::Error
+            };
+            assert_eq!(
+                mark_session_target_missing_to(&path, "session", "absent", "now").unwrap(),
+                Some(expected)
+            );
+            connection
+                .execute(
+                    "UPDATE sessions SET state='disconnected' WHERE session_id='session'",
+                    [],
+                )
+                .unwrap();
+            let current = super::super::state_io::load_session_with(
+                &connection,
+                "session",
+                &crate::database::state_io::configured_sessions_root(),
+            )
+            .unwrap()
+            .unwrap();
+            let refused = refuse_adoption_with(
+                &mut connection,
+                &current,
+                "absent",
+                "now",
+                &crate::database::state_io::configured_sessions_root(),
+            )
+            .unwrap();
+            assert_eq!(refused.state, expected);
+        }
+    }
+
     // Hard-won: b8acf76: a legacy refusal rewrote concurrent title/notification edits from a stale record.
     #[test]
     fn legacy_adoption_refusal_preserves_concurrent_edits_and_resource_ownership() {
@@ -2830,6 +3024,7 @@ mod ownership_tests {
         let mut expected = super::super::tests::session("legacy-owner", "project");
         expected.state = SessionState::Disconnected;
         expected.native_session_id = None;
+        expected.checkpoint = None;
         expected.last_error = Some("previous diagnosis".into());
         expected.target = Some(Box::new(TargetLocator::LocalBare {
             worker_root: PathBuf::from(format!("/workers/{}", expected.id)),

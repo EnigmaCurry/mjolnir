@@ -59,6 +59,71 @@ fn schedule_memory_sync(
     }));
 }
 
+pub(crate) fn schedule_live_sync<F, Fut>(
+    worker: (&RelaySessionTarget, Option<u32>),
+    slot: &Arc<mj_core::recovery_gate::ProjectMemorySyncSlot>,
+    task: &mut Option<tokio::task::JoinHandle<()>>,
+    active_cancel: &mut Option<tokio_util::sync::CancellationToken>,
+    pending: &mut Option<&'static str>,
+    last_error: &Arc<Mutex<Option<String>>>,
+    run: F,
+) where
+    F: FnOnce(
+            RelaySessionTarget,
+            mj_core::recovery_gate::ProjectMemorySyncGuard,
+            &'static str,
+            tokio_util::sync::CancellationToken,
+        ) -> Fut
+        + Send
+        + 'static,
+    Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+{
+    let (target, protocol) = worker;
+    if pending.is_none() || task.is_some() {
+        return;
+    }
+    let Some(protocol) = protocol else {
+        return;
+    };
+    if protocol < mj_core::relay::RELAY_LIVE_SYNC_PROTOCOL {
+        *pending = None;
+        return;
+    }
+    let Some((guard, cancel)) = slot.start_turn() else {
+        return;
+    };
+    let trigger = pending.take().expect("live sync pending");
+    *active_cancel = Some(cancel.clone());
+    let target = target.clone();
+    let last_error = last_error.clone();
+    *task = Some(mj_core::runtime::spawn(async move {
+        let session_id = target.session_id.clone();
+        let work = mj_core::runtime::spawn(async move {
+            let result = run(target.clone(), guard, trigger, cancel.clone()).await;
+            if !cancel.is_cancelled() {
+                let mut previous = last_error
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match result {
+                    Ok(()) => *previous = None,
+                    Err(error) => {
+                        let detail = format!("{error:#}");
+                        if previous.as_ref() != Some(&detail) {
+                            tracing::warn!(session_id = %target.session_id, error = %detail, "live sync failed");
+                            *previous = Some(detail);
+                        }
+                    }
+                }
+            } else if let Err(error) = result {
+                tracing::warn!(session_id = %target.session_id, error = %format!("{error:#}"), "cancelled live sync ended with an error");
+            }
+        });
+        if let Err(error) = work.await {
+            tracing::warn!(%session_id, %error, "live synchronization task failed");
+        }
+    }));
+}
+
 /// Whether a session's durable state means its relay actor should stop.
 ///
 /// `Closing` and `Destroying` are still in flight and their owners need the
@@ -112,6 +177,35 @@ async fn durable_session_outcome(
     .await
     .ok()
     .flatten()
+}
+
+// Classification is observational: it must not reserve the session while
+// the record is read, or prevent a foreground operation from starting.
+async fn reachability_warnable(
+    gate: &crate::recovery_gate::RecoveryGate,
+    session_id: &str,
+    integrity: bool,
+    outcome: impl std::future::Future<Output = Option<(mj_core::state::SessionState, Option<String>)>>,
+) -> bool {
+    if integrity {
+        return true;
+    }
+    let outcome = outcome.await;
+    gate.background_refusal(
+        session_id,
+        crate::recovery_gate::BackgroundWork::WorkerObservation,
+    )
+    .is_none_or(|refusal| {
+        refusal.cause == crate::recovery_gate::RefusalCause::SessionHeld && !refusal.worker_owned
+    }) && outcome.as_ref().is_some_and(|(state, _)| {
+        !terminal_for_reconnect(*state)
+            && matches!(
+                state,
+                mj_core::state::SessionState::Running
+                    | mj_core::state::SessionState::Disconnected
+                    | mj_core::state::SessionState::Error
+            )
+    })
 }
 
 /// What an unreachable session on a full disk says: the disk first, because
@@ -198,6 +292,70 @@ fn apply_worker_recovery_update(
 mod recovery_update_tests {
     use super::*;
     use mj_core::targets::CommandPlan;
+
+    #[tokio::test]
+    async fn reachability_classification_does_not_block_foreground_admission() {
+        let gate = Arc::new(crate::recovery_gate::RecoveryGate::default());
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let classification = reachability_warnable(&gate, "session", false, async {
+            receive.await.unwrap();
+            Some((mj_core::state::SessionState::Running, None))
+        });
+        tokio::pin!(classification);
+        assert!(futures::poll!(&mut classification).is_pending());
+        let admission = gate
+            .try_enter_foreground(
+                "session",
+                "test foreground",
+                crate::recovery_gate::LifecycleOrigin::Person,
+            )
+            .expect("classification must not claim the session");
+        send.send(()).unwrap();
+        assert!(!classification.await, "foreground owner is observed");
+        assert!(
+            reachability_warnable(&gate, "session", true, async {
+                Some((mj_core::state::SessionState::Running, None))
+            })
+            .await,
+            "integrity failures remain warnings under a lifecycle owner"
+        );
+        drop(admission);
+        let quota = gate
+            .try_start(
+                "session",
+                crate::recovery_gate::BackgroundWork::QuotaScheduling,
+            )
+            .unwrap();
+        assert!(
+            reachability_warnable(&gate, "session", false, async {
+                Some((mj_core::state::SessionState::Running, None))
+            })
+            .await,
+            "quota scheduling does not own the worker"
+        );
+        drop(quota);
+        let replacement = gate
+            .try_start(
+                "session",
+                crate::recovery_gate::BackgroundWork::WorkerReplacement,
+            )
+            .unwrap();
+        assert!(
+            !reachability_warnable(&gate, "session", false, async {
+                Some((mj_core::state::SessionState::Running, None))
+            })
+            .await,
+            "worker replacement owns the worker"
+        );
+        drop(replacement);
+        assert!(
+            !reachability_warnable(&gate, "session", false, async {
+                Some((mj_core::state::SessionState::Error, None))
+            })
+            .await,
+            "terminal errors have already been reported"
+        );
+    }
 
     // Hard-won: 39b578023: a watch wake could consume a plan update without releasing storage wait.
     #[tokio::test]
@@ -344,6 +502,8 @@ async fn run_session_actor_inner(
     let mut profile_connection_usable = false;
     let mut failures = 0_u32;
     let mut unreachable = false;
+    let mut unreachable_warned = false;
+    let mut integrity_warned = false;
     let mut harness_readiness = HarnessStartupWatch::default();
     let mut next_cpu_read = tokio::time::Instant::now();
     let mut last_recovery_probe = None;
@@ -371,13 +531,23 @@ async fn run_session_actor_inner(
         .session_gate
         .project_memory_sync_slot(&target.session_id);
     let mut memory_task: Option<tokio::task::JoinHandle<()>> = None;
+    // Dropping the actor requests cancellation; the task retains the slot
+    // until all already-started blocking filesystem work has completed.
+    let mut cancel_on_drop = None;
     let mut memory_cancel = None;
     let mut memory_pending = false;
+    let mut live_pending = None;
+    let mut final_pending: Vec<oneshot::Sender<Result<FinalSyncReceipt>>> = Vec::new();
+    let mut final_active: Vec<oneshot::Sender<Result<FinalSyncReceipt>>> = Vec::new();
+    let mut live_result = None;
+    let (projection_tx, mut projection_rx) = mpsc::unbounded_channel();
+    let live_last_error = Arc::new(Mutex::new(None));
     enum Event {
         Returned(Option<Box<ReturnedConnection>>),
         Reviewer(Option<std::result::Result<(), tokio::task::JoinError>>),
         Memory(std::result::Result<(), tokio::task::JoinError>),
         MemoryReady,
+        Projection(super::live_sync_run::ProjectionRequest),
         Tick,
         ConnectionActivity(ConnectionActivity),
         Policy,
@@ -400,6 +570,11 @@ async fn run_session_actor_inner(
         );
         if let Some(connection) = connection.as_mut() {
             memory_pending |= std::mem::take(&mut connection.memory_sync_trigger);
+            if let Some(trigger) = connection.live_sync_trigger.take()
+                && final_pending.is_empty()
+            {
+                live_pending = Some(trigger);
+            }
         }
         schedule_memory_sync(
             &target,
@@ -409,6 +584,74 @@ async fn run_session_actor_inner(
             &mut memory_cancel,
             &mut memory_pending,
         );
+        let was_idle = memory_task.is_none();
+        let repository_provider = updates.sync_repositories.get().cloned();
+        if connection
+            .as_ref()
+            .is_some_and(|c| c.protocol_version() < mj_core::relay::RELAY_LIVE_SYNC_PROTOCOL)
+            && !final_pending.is_empty()
+        {
+            for reply in final_pending.drain(..) {
+                let _ = reply.send(Err(anyhow::anyhow!(
+                    "worker does not support live sync (protocol too old)"
+                )));
+            }
+            live_pending = None;
+        }
+        let (result_tx, result_rx) = oneshot::channel();
+        let projection = (!final_pending.is_empty()).then(|| projection_tx.clone());
+        schedule_live_sync(
+            (
+                &target,
+                connection.as_ref().map(StandaloneSession::protocol_version),
+            ),
+            &memory_slot,
+            &mut memory_task,
+            &mut memory_cancel,
+            &mut live_pending,
+            &live_last_error,
+            move |target, guard, trigger, cancel| async move {
+                let result = async {
+                    let id = target.session_id.clone();
+                    let provider = repository_provider
+                        .context("live sync repository provider is unavailable")?;
+                    let repositories =
+                        mj_core::runtime::spawn_blocking(move || provider(&id)).await??;
+                    if let Some(projection) = projection {
+                        super::live_sync_run::run_final_live_sync(
+                            &target,
+                            &guard,
+                            trigger.into(),
+                            cancel,
+                            repositories,
+                            projection,
+                        )
+                        .await
+                    } else {
+                        super::live_sync_run::run_live_sync(
+                            &target,
+                            &guard,
+                            trigger.into(),
+                            cancel,
+                            repositories,
+                        )
+                        .await
+                    }
+                }
+                .await;
+                let logged = result
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|e| anyhow::anyhow!(format!("{e:#}")));
+                let _ = result_tx.send(result);
+                logged
+            },
+        );
+        if was_idle && memory_task.is_some() {
+            live_result = Some(result_rx);
+            final_active = std::mem::take(&mut final_pending);
+            cancel_on_drop = memory_cancel.clone().map(|cancel| cancel.drop_guard());
+        }
         let usable = connection.is_some() && !lifecycle.is_leased();
         if usable != profile_connection_usable {
             updates
@@ -445,7 +688,8 @@ async fn run_session_actor_inner(
                 tokio::select! {
                     completed = reviewer_tasks.join_next(), if !reviewer_tasks.is_empty() => Event::Reviewer(completed),
                     completed = async { memory_task.as_mut().expect("memory task exists").await }, if memory_task.is_some() => Event::Memory(completed),
-                    () = memory_slot.wait_available(), if memory_pending && memory_task.is_none() && connection.is_some() => Event::MemoryReady,
+                    Some(request) = projection_rx.recv() => Event::Projection(request),
+                    () = memory_slot.wait_available(), if (memory_pending || live_pending.is_some()) && memory_task.is_none() && connection.is_some() => Event::MemoryReady,
                     // A definitive missing target has no relay to poll.
                     // A changed recovery plan clears the error and retries;
                     // a changed actor identity starts a fresh actor.
@@ -482,7 +726,33 @@ async fn run_session_actor_inner(
             } => event,
         };
         match event {
-            Event::ConnectionActivity(ConnectionActivity::RelayChanged { guardian }) => {
+            Event::Projection((ordinal, reply)) => {
+                let result = async {
+                    ensure!(
+                        !lifecycle.is_leased(),
+                        "session connection is leased during final live sync"
+                    );
+                    let connection = connection
+                        .as_mut()
+                        .context("session connection is unavailable during final live sync")?;
+                    connection
+                        .sync_in_place()
+                        .await
+                        .context("catch up projection for final live sync")?;
+                    ensure!(
+                        connection.materialized.applied_event_ordinal >= ordinal,
+                        "projection reached ordinal {} but final live sync requires {ordinal}",
+                        connection.materialized.applied_event_ordinal
+                    );
+                    Ok(())
+                }
+                .await;
+                let _ = reply.send(result);
+            }
+            Event::ConnectionActivity(ConnectionActivity::RelayChanged { guardian, refs }) => {
+                if refs && final_pending.is_empty() {
+                    live_pending = Some("refs_changed");
+                }
                 if guardian
                     || connection
                         .as_ref()
@@ -724,7 +994,20 @@ async fn run_session_actor_inner(
             }
             Event::Memory(completed) => {
                 memory_task = None;
+                if let Some(mut result) = live_result.take() {
+                    let result = result.try_recv().unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!("live sync task ended without a result"))
+                    });
+                    for reply in final_active.drain(..) {
+                        let answer = result
+                            .as_ref()
+                            .map(Clone::clone)
+                            .map_err(|e| anyhow::anyhow!("final live sync failed: {e:#}"));
+                        let _ = reply.send(answer);
+                    }
+                }
                 memory_cancel = None;
+                cancel_on_drop = None;
                 if let Err(error) = completed {
                     tracing::warn!(session_id = %target.session_id, %error, "project-memory synchronization task failed");
                 }
@@ -797,8 +1080,13 @@ async fn run_session_actor_inner(
                 match result {
                     Ok((snapshot, observed_at)) => {
                         if std::mem::replace(&mut unreachable, false) {
-                            tracing::warn!(session_id = %target.session_id, "session worker is reachable again");
+                            if std::mem::replace(&mut unreachable_warned, false) {
+                                tracing::info!(session_id = %target.session_id, "session worker is reachable again");
+                            } else {
+                                tracing::debug!(session_id = %target.session_id, "session worker is reachable again");
+                            }
                         }
+                        integrity_warned = false;
                         failures = 0;
                         recovery_waiting = None;
                         // A repair deferred by an owning lifecycle retries when
@@ -900,13 +1188,30 @@ async fn run_session_actor_inner(
                         // the unreachable threshold.
                         let integrity = projection_integrity_failure(&error);
                         if !std::mem::replace(&mut unreachable, true) {
-                            tracing::warn!(session_id = %target.session_id,
-                                projection_integrity = integrity,
-                                error = %format!("{error:#}"), "session worker is unreachable");
+                            tracing::debug!(session_id = %target.session_id,
+                                error = %format!("{error:#}"), "session worker connection lost");
                         } else {
                             tracing::debug!(session_id = %target.session_id,
                                 consecutive_failures = failures,
                                 error = %format!("{error:#}"), "session relay sync retry failed");
+                        }
+                        // This is a snapshot for logging, not an admission to act.
+                        if (!unreachable_warned || (integrity && !integrity_warned))
+                            && (integrity || !*retirement.borrow())
+                            && reachability_warnable(
+                                &updates.session_gate,
+                                &target.session_id,
+                                integrity,
+                                durable_session_outcome(&target.session_id),
+                            )
+                            .await
+                            && (integrity || !*retirement.borrow())
+                        {
+                            tracing::warn!(session_id = %target.session_id,
+                                projection_integrity = integrity,
+                                error = %format!("{error:#}"), "session worker is unreachable");
+                            unreachable_warned = true;
+                            integrity_warned |= integrity;
                         }
                         let recovery_eligible = !integrity
                             && recovery_waiting.is_none()
@@ -1192,20 +1497,29 @@ async fn run_session_actor_inner(
                                     // a fresh failure count, bypassing reconnect backoff.
                                     schedule.after(reconnect_delay(failures));
                                 }
-                                Ok(WorkerRecoveryOutcome::TargetMissing) => {
-                                    let snapshot = view_tx.borrow().snapshot.clone();
-                                    publish_view(&target.session_id, ManagedSessionView {
-                                        attention: Default::default(),
-                                        snapshot,
-                                        connected: false,
-                                        connection_generation: 0,
-                                        error: Some(ViewError::TargetMissing(
+                                Ok(
+                                    outcome @ (WorkerRecoveryOutcome::TargetMissing
+                                    | WorkerRecoveryOutcome::WorkspaceMissing(_)),
+                                ) => {
+                                    let detail = match outcome {
+                                        WorkerRecoveryOutcome::TargetMissing => {
                                             "the managed Podman session container no longer exists"
-                                                .into(),
-                                        )),
-                                    }, &view_tx, &updates);
-                                }
-                                Ok(WorkerRecoveryOutcome::WorkspaceMissing(directory)) => {
+                                                .to_owned()
+                                        }
+                                        WorkerRecoveryOutcome::WorkspaceMissing(directory) => {
+                                            format!(
+                                                "the worker working directory {} is missing; resume this session from its recovery archive to restore it",
+                                                directory.display(),
+                                            )
+                                        }
+                                        _ => unreachable!(),
+                                    };
+                                    for reply in final_pending.drain(..) {
+                                        let _ = reply.send(Err(anyhow::anyhow!(
+                                            "the session's target is missing; {detail}"
+                                        )));
+                                    }
+                                    live_pending = None;
                                     let snapshot = view_tx.borrow().snapshot.clone();
                                     publish_view(
                                         &target.session_id,
@@ -1214,10 +1528,7 @@ async fn run_session_actor_inner(
                                             snapshot,
                                             connected: false,
                                             connection_generation: 0,
-                                            error: Some(ViewError::TargetMissing(format!(
-                                                "the worker working directory {} is missing; resume this session from its recovery archive to restore it",
-                                                directory.display(),
-                                            ))),
+                                            error: Some(ViewError::TargetMissing(detail)),
                                         },
                                         &view_tx,
                                         &updates,
@@ -1301,6 +1612,12 @@ async fn run_session_actor_inner(
                     continue;
                 }
                 match command {
+                    ActorCommand::FinalLiveSync { trigger, reply } => {
+                        if final_pending.is_empty() {
+                            live_pending = Some(trigger);
+                        }
+                        final_pending.push(reply);
+                    }
                     ActorCommand::Submit {
                         queued_at,
                         command_id,
@@ -1852,10 +2169,11 @@ async fn run_session_actor_inner(
     if let Some(cancel) = memory_cancel {
         cancel.cancel();
     }
+    drop(cancel_on_drop);
     if let Some(task) = memory_task {
         mj_core::runtime::spawn(async move {
             if let Err(error) = task.await {
-                tracing::warn!(%error, "retired project-memory synchronization task failed");
+                tracing::warn!(%error, "retired synchronization task failed");
             }
         });
     }
@@ -2790,4 +3108,162 @@ pub async fn load_projection(
     })
     .await
     .context("controller projection load task failed")?
+}
+
+#[cfg(test)]
+mod live_sync_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct FakeWorker {
+        started: AtomicUsize,
+        active: AtomicUsize,
+        max_active: AtomicUsize,
+        started_notify: Notify,
+        release: Notify,
+    }
+
+    impl FakeWorker {
+        async fn sync(
+            self: Arc<Self>,
+            _guard: mj_core::recovery_gate::ProjectMemorySyncGuard,
+        ) -> Result<()> {
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(active, Ordering::SeqCst);
+            self.started.fetch_add(1, Ordering::SeqCst);
+            self.started_notify.notify_one();
+            self.release.notified().await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn live_sync_actor_drop_keeps_slot_until_task_exits() {
+        let slot = Arc::new(mj_core::recovery_gate::ProjectMemorySyncSlot::default());
+        let target = RelaySessionTarget {
+            session_id: "test".into(),
+            spec: CommandSpec::new("false", [] as [&str; 0]),
+            worker_recovery: None,
+            project_memory: None,
+        };
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (actor_tx, actor_rx) = oneshot::channel();
+        let actor_slot = slot.clone();
+        let actor = mj_core::runtime::spawn(async move {
+            let mut task = None;
+            let mut cancel = None;
+            let mut pending = Some("attach");
+            schedule_live_sync(
+                (&target, Some(mj_core::relay::RELAY_LIVE_SYNC_PROTOCOL)),
+                &actor_slot,
+                &mut task,
+                &mut cancel,
+                &mut pending,
+                &Arc::new(Mutex::new(None)),
+                move |_, guard, _, _| async move {
+                    let _guard = guard;
+                    mj_core::runtime::spawn_blocking(move || {
+                        let _ = started_tx.send(());
+                        release_rx.recv().unwrap();
+                    })
+                    .await?;
+                    Ok(())
+                },
+            );
+            let _cancel_on_drop = cancel.unwrap().drop_guard();
+            actor_tx.send(task.unwrap()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        let task = actor_rx.await.unwrap();
+        started_rx.await.unwrap();
+        actor.abort();
+        assert!(actor.await.unwrap_err().is_cancelled());
+        assert!(slot.start_turn().is_none());
+        let waiter = mj_core::runtime::spawn({
+            let slot = slot.clone();
+            async move { slot.checkpoint().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        release_tx.send(()).unwrap();
+        task.await.unwrap();
+        drop(waiter.await.unwrap());
+        assert!(slot.start_turn().is_some());
+    }
+
+    #[tokio::test]
+    async fn live_sync_cancellation_releases_slot_during_transfer() {
+        let slot = Arc::new(mj_core::recovery_gate::ProjectMemorySyncSlot::default());
+        let (guard, cancel) = slot.start_turn().unwrap();
+        let task = mj_core::runtime::spawn(async move {
+            let _guard = guard;
+            cancel.cancelled().await;
+        });
+        let acquired = tokio::time::timeout(std::time::Duration::from_secs(2), slot.checkpoint())
+            .await
+            .unwrap();
+        task.await.unwrap();
+        drop(acquired);
+        assert!(slot.start_turn().is_some());
+    }
+
+    #[tokio::test]
+    async fn live_sync_coalesces_triggers_and_rejects_old_workers() {
+        let target = RelaySessionTarget {
+            session_id: "test".into(),
+            spec: CommandSpec::new("false", [] as [&str; 0]),
+            worker_recovery: None,
+            project_memory: None,
+        };
+        let slot = Arc::new(mj_core::recovery_gate::ProjectMemorySyncSlot::default());
+        let worker = Arc::new(FakeWorker::default());
+        let errors = Arc::new(Mutex::new(None));
+        let mut task = None;
+        let mut cancel = None;
+        let mut pending = Some("attach");
+        let protocol = Some(mj_core::relay::RELAY_LIVE_SYNC_PROTOCOL);
+        let start = |task: &mut _, cancel: &mut _, pending: &mut _, protocol| {
+            let worker = worker.clone();
+            schedule_live_sync(
+                (&target, protocol),
+                &slot,
+                task,
+                cancel,
+                pending,
+                &errors,
+                move |_, guard, _, _| async move { worker.sync(guard).await },
+            );
+        };
+        start(&mut task, &mut cancel, &mut pending, protocol);
+        worker.started_notify.notified().await;
+        for _ in 0..3 {
+            pending = Some("turn_settled");
+            start(&mut task, &mut cancel, &mut pending, protocol);
+        }
+        assert_eq!(worker.started.load(Ordering::SeqCst), 1);
+        worker.release.notify_one();
+        task.take().unwrap().await.unwrap();
+        cancel = None;
+        start(&mut task, &mut cancel, &mut pending, protocol);
+        worker.started_notify.notified().await;
+        assert_eq!(worker.started.load(Ordering::SeqCst), 2);
+        assert_eq!(worker.max_active.load(Ordering::SeqCst), 1);
+        worker.release.notify_one();
+        task.take().unwrap().await.unwrap();
+        cancel = None;
+        pending = Some("attach");
+        start(
+            &mut task,
+            &mut cancel,
+            &mut pending,
+            Some(mj_core::relay::RELAY_LIVE_SYNC_PROTOCOL - 1),
+        );
+        assert!(task.is_none());
+        assert!(pending.is_none());
+        assert_eq!(worker.started.load(Ordering::SeqCst), 2);
+    }
 }

@@ -79,8 +79,8 @@ const (
 )
 
 // OpenConnection is rusqlite's Connection::open: path read-write, created
-// when missing, with SQLite's defaults (deferred transactions, no busy
-// timeout).
+// when missing, with the defaults of Rust's bundled SQLite (deferred
+// transactions, no busy timeout, foreign keys enforced).
 func OpenConnection(path string) (*Connection, error) {
 	return openConnectionWith(path, "mode=rwc")
 }
@@ -89,9 +89,12 @@ func OpenConnection(path string) (*Connection, error) {
 // SQLite URI parameters (mode=ro, mode=rwc). Every connection is opened with
 // modernc.org/sqlite's `_txlock=immediate`, under which a transaction begun
 // with sql.TxOptions{ReadOnly: true} still issues a plain BEGIN, so Begin
-// and BeginWith choose the behaviour per transaction as rusqlite does.
+// and BeginWith choose the behaviour per transaction as rusqlite does. Every
+// connection enforces foreign keys from the start: Rust's bundled SQLite is
+// compiled with SQLITE_DEFAULT_FOREIGN_KEYS=1 (libsqlite3-sys 0.40.0
+// build.rs:171), so every rusqlite connection does.
 func openConnectionWith(path string, query string) (*Connection, error) {
-	db, err := sql.Open("sqlite", sqliteURI(path, query+"&_txlock=immediate"))
+	db, err := sql.Open("sqlite", sqliteURI(path, query+"&_txlock=immediate&_pragma=foreign_keys(1)"))
 	if err != nil {
 		return nil, err
 	}
@@ -391,7 +394,7 @@ func readSchemaState(connection *Connection) (schemaState, error) {
 }
 
 func DatabasePath() string {
-	return filepath.Join(core.DataDir(), "mj.sqlite3")
+	return core.CurrentDataLayout().Database()
 }
 
 // CheckReadCompatibility verifies that this client can read the daemon's
@@ -439,7 +442,40 @@ func schemaPathParent(path string) (string, bool) {
 // storeBusyTimeout is rusqlite's busy_timeout(Duration::from_secs(5)).
 const storeBusyTimeout = "PRAGMA busy_timeout = 5000;"
 
+// readStoreFenceAt is the fence recorded in the store at path, read without
+// creating, migrating, or writing anything. A missing database is unfenced.
+// This reads the table directly, with no schema check, so any build can see
+// a fence.
+func readStoreFenceAt(path string) (*StoreFenceRecord, error) {
+	if _, err := os.Stat(path); err != nil {
+		return nil, nil
+	}
+	connection, err := openConnectionWith(path, "mode=ro")
+	if err != nil {
+		return nil, fmt.Errorf("open Mjolnir database read-only %s: %w", path, err)
+	}
+	defer connection.Close()
+	if _, err := connection.Exec(storeBusyTimeout); err != nil {
+		return nil, err
+	}
+	if _, err := connection.Exec("PRAGMA query_only = ON;"); err != nil {
+		return nil, err
+	}
+	return readStoreFence(connection)
+}
+
 func openWritable(path string) (*Connection, error) {
+	return openWritableCheckingFence(path, true)
+}
+
+// openWritableIgnoringFence is openWritable for `mj daemon fence` and
+// `unfence`, which write the fence itself and so must open a fenced store.
+// Migrates it like any writable open.
+func openWritableIgnoringFence(path string) (*Connection, error) {
+	return openWritableCheckingFence(path, false)
+}
+
+func openWritableCheckingFence(path string, refuseFenced bool) (*Connection, error) {
 	// A writable open migrates the store, so this is where the decision
 	// belongs: test binaries reach it without the controller lock.
 	if store, ok := schemaPathParent(path); ok {
@@ -463,6 +499,19 @@ func openWritable(path string) (*Connection, error) {
 		if _, err := connection.Exec(`PRAGMA foreign_keys = ON;
          PRAGMA synchronous = FULL;`); err != nil {
 			return err
+		}
+		// Before the schema is verified, because verifying migrates: a newer
+		// build must refuse a fenced store without advancing it. A store
+		// without the fence table is unfenced.
+		if refuseFenced {
+			fence, err := readStoreFence(connection)
+			if err != nil {
+				return err
+			}
+			if fence != nil {
+				dataDir, _ := schemaPathParent(path)
+				return fence.Refusal(dataDir)
+			}
 		}
 		if err := verifySchemaOnce(path, connection); err != nil {
 			return err
@@ -699,7 +748,8 @@ func verifySchemaOnce(path string, connection *Connection) error {
 	}
 	// Holding the lock across the ladder keeps two first opens of the same
 	// database from running the additive migration steps against each other.
-	if err := migrateSchema(connection); err != nil {
+	root := sessionsRootFor(path)
+	if err := migrateSchema(connection, &root); err != nil {
 		return err
 	}
 	state, err = readSchemaState(connection)
@@ -1656,7 +1706,10 @@ func migrateTranscriptMetadataV153(connection *Connection) error {
 	return nil
 }
 
-func migrateSchema(connection *Connection) error {
+// migrateSchema migrates the store. sessionsRoot is the managed archive
+// directory derived from the path the store was opened with; nil for
+// databases with no data directory.
+func migrateSchema(connection *Connection, sessionsRoot *string) error {
 	state, err := readSchemaState(connection)
 	if err != nil {
 		return err
@@ -4598,6 +4651,343 @@ func migrateSchema(connection *Connection) error {
 			return err
 		}
 	}
+	// Revision 159 is breaking: sessions.closing_consent JSON may include
+	// history_only, which older daemons reject via deny_unknown_fields
+	// during crash recovery. O(1): only compatibility metadata changes; no
+	// session rows are scanned.
+	if version < 159 {
+		if err := func() error {
+			transaction, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer transaction.Rollback()
+			if _, err := transaction.Exec(`UPDATE schema_compatibility SET minimum_compatible_version = 159 WHERE singleton = 1;
+             INSERT INTO schema_migrations(version, applied_at)
+                 VALUES (159, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+             PRAGMA user_version=159;`); err != nil {
+				return err
+			}
+			return transaction.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+	// Revision 160 is breaking: session_checkpoints.archive_path holds a bare
+	// file name for archives under sessions/ so the store resolves them in
+	// whatever directory it now lives in. Older binaries read the column
+	// verbatim and reject a relative archive path on resume.
+	// O(1) on large tables: session_checkpoints has one small row per
+	// suspended session.
+	if version < 160 {
+		if err := func() error {
+			transaction, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer transaction.Rollback()
+			if sessionsRoot != nil {
+				if err := relativizeCheckpointArchivePaths(transaction, *sessionsRoot); err != nil {
+					return err
+				}
+			}
+			if _, err := transaction.Exec(`UPDATE schema_compatibility SET minimum_compatible_version = 160 WHERE singleton = 1;
+             INSERT INTO schema_migrations(version, applied_at)
+                 VALUES (160, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+             PRAGMA user_version=160;`); err != nil {
+				return err
+			}
+			return transaction.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+	// Revision 161 is breaking: it adds the nullable `machine_id` placement
+	// column to `session_targets` and `environment_workers`. Older binaries
+	// rewrite `session_targets` with DELETE plus INSERT and would drop the
+	// column on every session save. `environment_workers` alone would be
+	// compatible, because its writer upserts named columns and keeps the rest.
+	// O(1) DDL plus an update of the two small placement tables: local rows
+	// get `'local'` here; SSH and legacy EC2 rows stay NULL until the daemon
+	// fills them from the target template at load.
+	if version < 161 {
+		if err := func() error {
+			transaction, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer transaction.Rollback()
+			for _, table := range []string{"session_targets", "environment_workers"} {
+				present, err := tableHasColumn(transaction, table, "machine_id")
+				if err != nil {
+					return err
+				}
+				if !present {
+					if _, err := transaction.Exec("ALTER TABLE " + table + " ADD COLUMN machine_id TEXT;"); err != nil {
+						return err
+					}
+				}
+			}
+			if _, err := transaction.Exec(`UPDATE session_targets SET machine_id = 'local'
+                 WHERE machine_id IS NULL
+                   AND kind IN ('local-bare','local-podman','local-docker','apple-container');
+             UPDATE environment_workers SET machine_id = 'local'
+                 WHERE machine_id IS NULL
+                   AND kind IN ('local-bare','local-podman','local-docker','apple-container');
+             UPDATE schema_compatibility SET minimum_compatible_version = 161 WHERE singleton = 1;
+             INSERT INTO schema_migrations(version, applied_at)
+                 VALUES (161, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+             PRAGMA user_version=161;`); err != nil {
+				return err
+			}
+			return transaction.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+	// Revision 162 is breaking: store_fence marks a store that was moved to
+	// another machine. Older binaries do not read it and would start a daemon
+	// on a fenced store, so the floor rises in the same transaction.
+	// O(1): one new empty table; no existing row is touched.
+	if version < 162 {
+		if err := func() error {
+			transaction, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer transaction.Rollback()
+			if _, err := transaction.Exec(`CREATE TABLE IF NOT EXISTS store_fence (
+                 singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                 destination TEXT NOT NULL,
+                 fenced_at TEXT NOT NULL,
+                 fenced_host TEXT NOT NULL,
+                 fenced_data_dir BLOB NOT NULL,
+                 note TEXT
+             ) STRICT;
+             UPDATE schema_compatibility SET minimum_compatible_version = 162 WHERE singleton = 1;
+             INSERT INTO schema_migrations(version, applied_at)
+                 VALUES (162, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+             PRAGMA user_version=162;`); err != nil {
+				return err
+			}
+			return transaction.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+	// Revision 163 is breaking: older readers cannot decode host-bare
+	// placements, and older writers would discard their additional fields.
+	if version < 163 {
+		if err := migrateHostBareTargetKind(connection); err != nil {
+			return err
+		}
+	}
+	// Revision 164 is breaking: older readers ignore pinned legacy
+	// project-memory identities and compute different directories after
+	// migration. O(1) DDL.
+	if version < 164 {
+		if err := func() error {
+			transaction, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer transaction.Rollback()
+			if _, err := transaction.Exec(`CREATE TABLE IF NOT EXISTS session_memory_keys (
+                 session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+                 memory_key TEXT NOT NULL CHECK(length(trim(memory_key)) > 0)
+             ) STRICT;
+             UPDATE schema_compatibility SET minimum_compatible_version = 164 WHERE singleton = 1;
+             INSERT INTO schema_migrations(version, applied_at)
+                 VALUES (164, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+             PRAGMA user_version=164;`); err != nil {
+				return err
+			}
+			return transaction.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+	// Revision 165 is breaking: the report triggers that mirrored a child's
+	// recorded report directory into its environment are removed. An older
+	// writer would record the child's directory but, with no trigger, stop
+	// recording the environment's obligation to capture and remove it, so its
+	// writes would silently lose data the next writer reads.
+	if version < 165 {
+		if err := func() error {
+			transaction, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer transaction.Rollback()
+			// The existing ledger rows name the environment that was bound
+			// when each report directory was written. Re-deriving them from
+			// today's bindings would move an old path into a new environment
+			// whose target never held it.
+			if _, err := transaction.Exec(`DROP TRIGGER IF EXISTS environment_report_registered;
+             DROP TRIGGER IF EXISTS environment_report_updated;
+             UPDATE schema_compatibility SET minimum_compatible_version = 165 WHERE singleton = 1;
+             INSERT INTO schema_migrations(version, applied_at)
+                 VALUES (165, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+             PRAGMA user_version=165;`); err != nil {
+				return err
+			}
+			return transaction.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+	// Revision 166 is compatible: additive sidecar tables are ignored by 165
+	// readers and writers; creation is O(1) DDL.
+	if version < 166 {
+		if err := func() error {
+			transaction, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer transaction.Rollback()
+			if _, err := transaction.Exec(`CREATE TABLE IF NOT EXISTS role_assignment_state (id INTEGER PRIMARY KEY CHECK (id = 1), snapshot_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS role_assignment_changes (id INTEGER PRIMARY KEY AUTOINCREMENT, changed_at_ms INTEGER NOT NULL, summary TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_role_assignment_changes_time ON role_assignment_changes (changed_at_ms);
+            INSERT INTO schema_migrations(version, applied_at) VALUES (166, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+            PRAGMA user_version=166;`); err != nil {
+				return err
+			}
+			return transaction.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+	// Breaking: removes classifications and creator/lifecycle columns,
+	// replacing them with per-session subscriptions, tool cursors and
+	// self-actions.
+	if version < 167 {
+		if err := func() error {
+			transaction, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer transaction.Rollback()
+			deleted := goneSessionRowsV167SQL("OLD")
+			destroyed := goneSessionRowsV167SQL("NEW")
+			if _, err := transaction.Exec(`
+            CREATE TABLE github_watch_subscriptions(owner TEXT NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL, session_id TEXT NOT NULL, role TEXT NOT NULL, subscribed_at TEXT NOT NULL, PRIMARY KEY(owner, repo, number, session_id)) STRICT;
+            CREATE INDEX github_watch_subscriptions_session ON github_watch_subscriptions(session_id);
+            CREATE TABLE github_watch_tool_cursors(session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE, scanned_update_ordinal INTEGER NOT NULL DEFAULT -1, clear_ordinal INTEGER NOT NULL DEFAULT 0) STRICT;
+            CREATE TABLE github_watch_self_actions(owner TEXT NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL, session_id TEXT NOT NULL, tool_stable_id TEXT NOT NULL, github_event_kind TEXT, github_event_id INTEGER, started_at_ms INTEGER NOT NULL, completed_at_ms INTEGER NOT NULL, PRIMARY KEY(owner, repo, number, session_id, tool_stable_id)) STRICT;
+            CREATE INDEX github_watch_self_actions_item ON github_watch_self_actions(owner, repo, number);
+            CREATE INDEX github_watch_self_actions_session ON github_watch_self_actions(session_id);
+            INSERT OR IGNORE INTO github_watch_subscriptions SELECT w.owner, w.repo, w.number, w.creator_session_id, 'creator', w.created_at FROM github_watch_items w JOIN sessions s ON s.session_id = w.creator_session_id WHERE w.creator_session_id IS NOT NULL AND s.state <> 'destroyed-with-data-loss';
+            DROP TRIGGER IF EXISTS session_rows_deleted;
+            DROP TRIGGER IF EXISTS session_rows_destroyed;
+            DROP TRIGGER IF EXISTS github_watch_items_live_creator;
+            DROP TRIGGER IF EXISTS github_watch_classifications_live_session;
+            DROP TRIGGER IF EXISTS github_watch_classification_failures_live_session;
+            DROP INDEX IF EXISTS github_watch_items_creator;
+            DROP INDEX IF EXISTS github_watch_classifications_session;
+            DROP INDEX IF EXISTS github_watch_classification_failures_session;
+            CREATE TABLE github_watch_items_v167(owner TEXT NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL, created_at TEXT NOT NULL, timeline_at TEXT NOT NULL DEFAULT '', timeline_id INTEGER NOT NULL DEFAULT 0, review_comments_at TEXT NOT NULL DEFAULT '', review_comments_id INTEGER NOT NULL DEFAULT 0, processed_at TEXT NOT NULL DEFAULT '', PRIMARY KEY(owner, repo, number)) STRICT;
+            INSERT INTO github_watch_items_v167 SELECT w.owner, w.repo, w.number, w.kind, w.title, w.url, w.created_at, w.timeline_at, w.timeline_id, w.review_comments_at, w.review_comments_id, w.processed_at FROM github_watch_items w WHERE EXISTS (SELECT 1 FROM github_watch_subscriptions s WHERE s.owner=w.owner AND s.repo=w.repo AND s.number=w.number);
+            DROP TABLE github_watch_items;
+            ALTER TABLE github_watch_items_v167 RENAME TO github_watch_items;
+            DROP TABLE github_watch_classifications;
+            DROP TABLE github_watch_classification_failures;
+            INSERT OR IGNORE INTO github_watch_tool_cursors(session_id, scanned_update_ordinal, clear_ordinal) SELECT s.session_id, COALESCE(m.applied_event_ordinal, 0), COALESCE(f.through_ordinal, 0) FROM sessions s LEFT JOIN materialized_sessions m ON m.session_id = s.session_id LEFT JOIN mailbox_reset_frontiers f ON f.session_id = s.session_id WHERE s.state <> 'destroyed-with-data-loss';
+            CREATE TRIGGER session_rows_deleted AFTER DELETE ON sessions BEGIN ` + deleted + ` END;
+            CREATE TRIGGER session_rows_destroyed AFTER UPDATE OF state ON sessions WHEN NEW.state = 'destroyed-with-data-loss' BEGIN ` + destroyed + ` END;
+            CREATE TRIGGER github_watch_subscriptions_live_session BEFORE INSERT ON github_watch_subscriptions WHEN NOT EXISTS (SELECT 1 FROM sessions WHERE session_id=NEW.session_id AND state <> 'destroyed-with-data-loss') BEGIN SELECT RAISE(IGNORE); END;
+            CREATE TRIGGER github_watch_self_actions_live_session BEFORE INSERT ON github_watch_self_actions WHEN NOT EXISTS (SELECT 1 FROM sessions WHERE session_id=NEW.session_id AND state <> 'destroyed-with-data-loss') BEGIN SELECT RAISE(IGNORE); END;
+            UPDATE schema_compatibility SET minimum_compatible_version = 167 WHERE singleton = 1;
+            INSERT INTO schema_migrations(version, applied_at) VALUES (167, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+            PRAGMA user_version=167;
+        `); err != nil {
+				return err
+			}
+			return transaction.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+
+	// Breaking: older writers would advance projections without the mailbox
+	// sidecar.
+	if version < 168 {
+		if err := func() error {
+			transaction, err := connection.Begin()
+			if err != nil {
+				return err
+			}
+			defer transaction.Rollback()
+			if _, err := transaction.Exec(`
+            CREATE TABLE IF NOT EXISTS mailbox_delivery_state (
+                session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+                event_key TEXT NOT NULL, sender_session_id TEXT, from_parent INTEGER NOT NULL DEFAULT 0,
+                delivery_path TEXT, carrier_command_id TEXT, explicitly_acknowledged INTEGER NOT NULL DEFAULT 0,
+                accepted_ordinal INTEGER, claimed_ordinal INTEGER, updated_at_ms INTEGER NOT NULL,
+                discarded_reason TEXT,
+                PRIMARY KEY(session_id, event_key)
+            ) STRICT;
+            CREATE TABLE IF NOT EXISTS subagent_turn_handbacks (
+                session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+                root_command_id TEXT NOT NULL, message TEXT NOT NULL, recorded_at_ms INTEGER NOT NULL,
+                PRIMARY KEY(session_id, root_command_id)
+            ) STRICT;
+            UPDATE schema_compatibility SET minimum_compatible_version = 168 WHERE singleton = 1;
+            INSERT INTO schema_migrations(version, applied_at) VALUES (168, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+            PRAGMA user_version=168;
+        `); err != nil {
+				return err
+			}
+			return transaction.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+	// Revision 169 is breaking: session_moves.operation_json may include
+	// `in_place_destination_committed` when a cross-harness in-place Move
+	// commits on disk before transcript handoff completes. Older daemons
+	// reject that field via `deny_unknown_fields` and would skip the
+	// unresolved Move and lose dispatch-fence ownership.
+	// O(1): only compatibility metadata changes; no Move rows are scanned.
+	if version < 169 {
+		if err := func() error {
+			transaction, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer transaction.Rollback()
+			if _, err := transaction.Exec(`UPDATE schema_compatibility SET minimum_compatible_version = 169 WHERE singleton = 1;
+             INSERT INTO schema_migrations(version, applied_at)
+                 VALUES (169, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+             PRAGMA user_version=169;`); err != nil {
+				return err
+			}
+			return transaction.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+	// Revision 170 is compatible: an additive preference table that older
+	// readers and writers leave untouched.
+	if version < 170 {
+		if err := func() error {
+			transaction, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer transaction.Rollback()
+			if _, err := transaction.Exec(`CREATE TABLE IF NOT EXISTS quota_preferred_profiles (
+                 profile_id TEXT PRIMARY KEY NOT NULL
+             );
+             INSERT INTO schema_migrations(version, applied_at)
+                 VALUES (170, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+             PRAGMA user_version=170;`); err != nil {
+				return err
+			}
+			return transaction.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
 
 	/// Trigger body that removes a gone session's rows. `gone` is `OLD` or `NEW`.
 	///
@@ -4630,36 +5020,39 @@ func migrateSchema(connection *Connection) error {
 	return nil
 }
 
-// goneSessionRowsSQL is the trigger body that removes a gone session's rows.
-// gone is `OLD` or `NEW`.
+// goneSessionRowsV130SQL is the trigger body migration 130 installs to
+// remove a gone session's rows. gone is `OLD` or `NEW`.
 //
 // A watch the session created keeps going with no creator while another
 // live session is interested in the item, and a creator-less watch the
 // session was following is deleted with its last follower. The
 // classification rows are deleted last because the follower tests read them.
-func goneSessionRowsSQL(gone string) string {
+func goneSessionRowsV130SQL(gone string) string {
 	id := gone + ".session_id"
-	otherLiveFollower := `EXISTS (SELECT 1 FROM github_watch_classifications c
-                     JOIN sessions s ON s.session_id = c.session_id
-                     WHERE c.owner = github_watch_items.owner
-                       AND c.repo = github_watch_items.repo
-                       AND c.number = github_watch_items.number
-                       AND c.interested = 1 AND c.created = 0
-                       AND c.session_id <> ` + id + `
-                       AND s.state <> 'destroyed-with-data-loss')`
+	watches := `DELETE FROM github_watch_items
+        WHERE (creator_session_id = ` + id + ` OR (creator_session_id IS NULL AND EXISTS
+            (SELECT 1 FROM github_watch_classifications f WHERE f.owner = github_watch_items.owner
+             AND f.repo = github_watch_items.repo AND f.number = github_watch_items.number AND f.session_id = ` + id + `)))
+        AND NOT EXISTS (SELECT 1 FROM github_watch_classifications c JOIN sessions s ON s.session_id = c.session_id
+            WHERE c.owner = github_watch_items.owner AND c.repo = github_watch_items.repo
+            AND c.number = github_watch_items.number AND c.interested = 1 AND c.created = 0
+            AND c.session_id <> ` + id + ` AND s.state <> 'destroyed-with-data-loss');
+        UPDATE github_watch_items SET creator_session_id = NULL WHERE creator_session_id = ` + id + `;`
 	return `DELETE FROM mailbox_outbox WHERE target_session_id = ` + id + `;
-             DELETE FROM github_watch_items
-                 WHERE (creator_session_id = ` + id + `
-                        OR (creator_session_id IS NULL
-                            AND EXISTS (SELECT 1 FROM github_watch_classifications f
-                                        WHERE f.owner = github_watch_items.owner
-                                          AND f.repo = github_watch_items.repo
-                                          AND f.number = github_watch_items.number
-                                          AND f.session_id = ` + id + `)))
-                   AND NOT ` + otherLiveFollower + `;
-             UPDATE github_watch_items SET creator_session_id = NULL WHERE creator_session_id = ` + id + `;
+             ` + watches + `
              DELETE FROM github_watch_classifications WHERE session_id = ` + id + `;
              DELETE FROM github_watch_classification_failures WHERE session_id = ` + id + `;`
+}
+
+// goneSessionRowsV167SQL is the trigger body migration 167 installs to
+// remove a gone session's rows. gone is `OLD` or `NEW`.
+func goneSessionRowsV167SQL(gone string) string {
+	id := gone + ".session_id"
+	return `DELETE FROM mailbox_outbox WHERE target_session_id = ` + id + `;
+        DELETE FROM github_watch_subscriptions WHERE session_id = ` + id + `;
+        DELETE FROM github_watch_self_actions WHERE session_id = ` + id + `;
+        DELETE FROM github_watch_tool_cursors WHERE session_id = ` + id + `;
+        DELETE FROM github_watch_items WHERE NOT EXISTS (SELECT 1 FROM github_watch_subscriptions s WHERE s.owner = github_watch_items.owner AND s.repo = github_watch_items.repo AND s.number = github_watch_items.number);`
 }
 
 // migrateGithubWatchFollowers is migration 130: a PR watch may have no
@@ -4687,8 +5080,8 @@ func migrateGithubWatchFollowers(connection *Connection) error {
 		return err
 	}
 	defer transaction.Rollback()
-	deleted := goneSessionRowsSQL("OLD")
-	destroyed := goneSessionRowsSQL("NEW")
+	deleted := goneSessionRowsV130SQL("OLD")
+	destroyed := goneSessionRowsV130SQL("NEW")
 	if _, err := transaction.Exec(`DROP TRIGGER IF EXISTS session_rows_deleted;
          DROP TRIGGER IF EXISTS session_rows_destroyed;
          DROP TRIGGER IF EXISTS github_watch_items_live_creator;
@@ -4780,6 +5173,61 @@ func schemaWithoutForeignKeys(connection *Connection, migrationContext string, r
 func schemaForeignKeysHold(transaction *Transaction, rebuiltTables ...string) (bool, error) {
 	violated, err := hasForeignKeyViolationForTables(transaction, rebuiltTables)
 	return !violated, err
+}
+
+// migrateHostBareTargetKind is revision 163: it moves evolving target-kind
+// checks into Rust decoding.
+func migrateHostBareTargetKind(connection *Connection) (err error) {
+	if _, err := connection.Exec("PRAGMA foreign_keys = OFF;"); err != nil {
+		return err
+	}
+	defer func() {
+		if _, restoreErr := connection.Exec("PRAGMA foreign_keys = ON;"); restoreErr != nil {
+			slog.Error("failed to restore foreign key enforcement", "error", restoreErr)
+		}
+	}()
+	transaction, err := connection.BeginWith(TransactionImmediate)
+	if err != nil {
+		return err
+	}
+	defer transaction.Rollback()
+	if _, err := transaction.Exec(`CREATE TABLE session_targets_v163 (
+             session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+             kind TEXT NOT NULL, host TEXT, resource_id TEXT, address TEXT, workspace BLOB,
+             worker_id TEXT, workspace_storage TEXT, borrowed_from TEXT, machine_id TEXT,
+             data_root BLOB
+         ) STRICT;
+         INSERT INTO session_targets_v163(session_id,kind,host,resource_id,address,workspace,worker_id,workspace_storage,borrowed_from,machine_id)
+             SELECT session_id,kind,host,resource_id,address,workspace,worker_id,workspace_storage,borrowed_from,machine_id FROM session_targets;
+         DROP TABLE session_targets;
+         ALTER TABLE session_targets_v163 RENAME TO session_targets;
+         CREATE TABLE environment_workers_v163 (
+             lease_id TEXT PRIMARY KEY,
+             environment_id TEXT NOT NULL REFERENCES environments(environment_id) ON DELETE CASCADE,
+             worker_session_id TEXT NOT NULL, kind TEXT NOT NULL, host TEXT, resource_id TEXT,
+             address TEXT, workspace BLOB, worker_id TEXT, workspace_storage TEXT, borrowed_from TEXT,
+             target_template_id TEXT NOT NULL, machine_id TEXT, data_root BLOB,
+             runtime_json TEXT CHECK(runtime_json IS NULL OR json_valid(runtime_json))
+         ) STRICT;
+         INSERT INTO environment_workers_v163(lease_id,environment_id,worker_session_id,kind,host,resource_id,address,workspace,worker_id,workspace_storage,borrowed_from,target_template_id,runtime_json,machine_id)
+             SELECT lease_id,environment_id,worker_session_id,kind,host,resource_id,address,workspace,worker_id,workspace_storage,borrowed_from,target_template_id,runtime_json,machine_id FROM environment_workers;
+         DROP TABLE environment_workers;
+         ALTER TABLE environment_workers_v163 RENAME TO environment_workers;
+         CREATE INDEX environment_worker_identity ON environment_workers(worker_session_id);
+         CREATE INDEX environment_workers_environment ON environment_workers(environment_id, worker_session_id, lease_id);`); err != nil {
+		return err
+	}
+	if hold, err := schemaForeignKeysHold(transaction, "session_targets", "environment_workers"); err != nil {
+		return err
+	} else if !hold {
+		return errors.New("foreign key violation in host-bare migration")
+	}
+	if _, err := transaction.Exec(`UPDATE schema_compatibility SET minimum_compatible_version = 163 WHERE singleton = 1;
+         INSERT INTO schema_migrations(version, applied_at) VALUES (163, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+         PRAGMA user_version=163;`); err != nil {
+		return err
+	}
+	return transaction.Commit()
 }
 
 // migrateNitroTargetKind is migration 124: admit `'ssh-nitro'` in the

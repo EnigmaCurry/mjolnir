@@ -36,7 +36,7 @@ import (
 // The errno names count only as words of their own: `/work/enospc-repro` in
 // an unrelated error is a path, not a full disk.
 func ReportsNoSpace(text string) bool {
-	lower := asciiLowercase(text)
+	lower := ASCIILowercase(text)
 	if strings.Contains(lower, "no space left on device") ||
 		strings.Contains(lower, "os error 28)") ||
 		strings.Contains(lower, "disk quota exceeded") {
@@ -205,6 +205,14 @@ func SessionStoragePathsOf(locator TargetLocator, sessionID string, projectDirec
 		}
 		paths.WorkerRoot = RemoteWorkersDirectory + "/" + sessionID
 		paths.Others = []string{".local/share/hel/workspaces/" + sessionID, remoteProfile, TemporaryDirectory}
+	case TargetLocatorSshHostBare:
+		layout := DataLayoutAt(locator.DataRoot)
+		paths.Host = SSHHostName(locator.Host)
+		paths.WorkerRoot = layout.WorkerRoot(sessionID)
+		if projectDirectory != nil {
+			paths.Others = append(paths.Others, *projectDirectory)
+		}
+		paths.Others = append(paths.Others, filepath.Join(layout.ProfilesDir(), sessionID), TemporaryDirectory)
 	case TargetLocatorSshBare:
 		paths.Host = SSHHostName(locator.Host)
 		worker := sessionID

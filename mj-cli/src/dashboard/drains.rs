@@ -106,6 +106,7 @@ impl DashboardContext {
         let composer_completed = self.collect_prepared_startup_prompts();
         self.startup_prompts.poll(&self.dashboard_io_tx);
         let pending_completed = self.drain_dashboard_io();
+        self.load_resume_preview();
         // Collected rather than short-circuited: every feed's flag has to be
         // cleared for the next drain.
         [
@@ -721,8 +722,16 @@ impl DashboardContext {
     }
 
     pub(crate) fn drain_import_profiles(&mut self) {
+        let mut updates = std::collections::BTreeMap::new();
         while let Some((discovery_id, profile)) = self.import_profiles.next_ready() {
-            self.dashboard.apply_resume_profile(discovery_id, profile);
+            updates.insert((discovery_id, profile.profile_id.clone()), profile);
+        }
+        let mut grouped = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for ((discovery_id, _), profile) in updates {
+            grouped.entry(discovery_id).or_default().push(profile);
+        }
+        for (discovery_id, profiles) in grouped {
+            self.dashboard.apply_resume_profiles(discovery_id, profiles);
         }
     }
 

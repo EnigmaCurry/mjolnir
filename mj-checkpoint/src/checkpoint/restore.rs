@@ -67,6 +67,10 @@ pub fn relay_seed_for_restore(
         }
     }
     let seed = mj_core::relay::RestoredRelaySeed {
+        uncertain_steering: queue_policy
+            .keeps_queue()
+            .then(|| canonical.uncertain_steering.clone())
+            .flatten(),
         command_ledger: None,
         assessment_state: native_continuity
             .then(|| canonical.assessment_state.clone())
@@ -78,6 +82,18 @@ pub fn relay_seed_for_restore(
         event_frontier_digest: canonical.event_frontier_digest.clone(),
         queued_prompts: if queue_policy == QueueRestorePolicy::Restore {
             canonical.queued_prompts.clone()
+        } else if queue_policy == QueueRestorePolicy::Defer {
+            canonical
+                .queued_prompts
+                .iter()
+                .filter(|p| {
+                    canonical
+                        .uncertain_steering
+                        .as_ref()
+                        .is_some_and(|s| s.queued_prompt_id == p.command_id)
+                })
+                .cloned()
+                .collect()
         } else {
             Vec::new()
         },
@@ -215,9 +231,8 @@ pub fn restore_checkpoint_with_notices(
     // means either a leaked worker still writing here or an unfinished
     // teardown, and the seed would be ignored in favour of the stale
     // snapshot, leaving a frontier no journal can support.
-    let existing_relay_state = spec.relay_root.join(mj_core::relay::RELAY_STATE_FILE);
     ensure!(
-        !existing_relay_state.exists(),
+        parent_relay_missing(&spec.relay_root)?,
         "relay state already present in {}; a previous worker may still be running, \
          refusing to restore over it",
         spec.relay_root.display()
@@ -432,8 +447,12 @@ pub fn restore_missing_parent_checkpoint(
 }
 
 fn parent_relay_missing(root: &Path) -> Result<bool> {
-    Ok(!root.join(mj_core::relay::RELAY_STATE_FILE).try_exists()?
-        && !root.join(mj_core::relay::RELAY_JOURNAL_DIR).try_exists()?)
+    for artifact in mj_core::relay::RELAY_ROOT_DURABLE_ARTIFACTS {
+        if root.join(artifact).try_exists()? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn restore_missing_parent_relay(
@@ -1248,7 +1267,8 @@ pub(super) fn restored_native_relative_path(
         | HarnessKind::Muse
         | HarnessKind::OpenCode
         | HarnessKind::Dsh
-        | HarnessKind::Antigravity => Ok(relative_path.to_path_buf()),
+        | HarnessKind::Antigravity
+        | HarnessKind::Mcode => Ok(relative_path.to_path_buf()),
     }
 }
 
@@ -1269,6 +1289,7 @@ enum NativeRelocation {
     DshNativeLog,
     Antigravity,
     OpenCode,
+    Mcode,
     GrokSummary,
     KimiRegistry,
     KimiIndex,
@@ -1292,6 +1313,9 @@ fn native_artifact_relocation(harness: HarnessKind, path: &Path) -> Option<Nativ
         }
         HarnessKind::OpenCode if super::native_scan::is_sqlite_native_database(harness, path) => {
             Some(NativeRelocation::OpenCode)
+        }
+        HarnessKind::Mcode if super::native_scan::is_sqlite_native_database(harness, path) => {
+            Some(NativeRelocation::Mcode)
         }
         HarnessKind::Grok if is_grok_session_summary(path) => Some(NativeRelocation::GrokSummary),
         HarnessKind::Kimi if path == Path::new("workspaces.json") => {
@@ -1340,6 +1364,15 @@ pub(super) fn restored_native_artifact_bytes(
                 .with_context(|| {
                     format!(
                         "relocate OpenCode session {native_session_id} to {}",
+                        target_cwd.display()
+                    )
+                });
+        }
+        Some(NativeRelocation::Mcode) => {
+            return crate::native::mcode::relocate(data, native_session_id, target_cwd)
+                .with_context(|| {
+                    format!(
+                        "relocate MiniMax Code session {native_session_id} to {}",
                         target_cwd.display()
                     )
                 });
@@ -1659,6 +1692,24 @@ fn publish_missing_private_file(
 mod publication_tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn restore_treats_database_artifacts_as_existing_relay_state() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(parent_relay_missing(root.path()).unwrap());
+        for artifact in mj_core::relay::RELAY_ROOT_DURABLE_ARTIFACTS {
+            let path = root.path().join(artifact);
+            fs::write(&path, b"state").unwrap();
+            assert!(!parent_relay_missing(root.path()).unwrap(), "{artifact}");
+            fs::remove_file(path).unwrap();
+        }
+        fs::write(
+            root.path().join(mj_core::relay::RESTORED_RELAY_SEED_FILE),
+            b"seed",
+        )
+        .unwrap();
+        assert!(parent_relay_missing(root.path()).unwrap());
+    }
 
     // Hard-won: 337bc5e review: an interrupted missing-only write became permanent truncated history.
     #[test]

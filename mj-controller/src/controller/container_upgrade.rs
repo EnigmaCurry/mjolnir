@@ -195,14 +195,20 @@ impl Controller {
             .get(session_id)
             .context("session missing")?
             .clone();
-        if let Some(checkpoint) = &record.checkpoint {
+        let source = super::resume::select_restore_source(
+            &record,
+            &self.config,
+            super::resume::RestoreScope::FullRestore,
+        )?
+        .into_source()?;
+        if let super::resume::RestoreSource::LegacyArchive(checkpoint) = &source {
             super::resume::verify_resume_checkpoint(session_id, checkpoint)?;
-        } else {
-            ensure!(
-                for_resume && record.native_session_id.is_none(),
-                "The retained workspace was kept but no recovery copy holds the missing parent history. Supply a recovery archive and retry Resume."
-            );
         }
+        ensure!(
+            !matches!(source, super::resume::RestoreSource::None)
+                || (for_resume && record.native_session_id.is_none()),
+            "The retained workspace was kept but no recovery copy holds the missing parent history. Supply a recovery archive and retry Resume."
+        );
         let resolved = backend::session_target(
             &self.config,
             &record.bundle_id,
@@ -332,10 +338,16 @@ impl Controller {
                 "retained workspace disappeared while replacing its container; recovery copy and any remaining storage were kept"
             );
             match super::environment::classify_resume_environment(self, session_id, executor) {
-                super::environment::ResumeEnvironment::CheckoutMissing => self
-                    .recover_missing_checkout(session_id, discard_queue, executor)
-                    .await
-                    .map(|_| ()),
+                super::environment::ResumeEnvironment::CheckoutMissing => {
+                    let selection = super::resume::select_restore_source(
+                        &record,
+                        &self.config,
+                        super::resume::RestoreScope::GitOnly,
+                    )?;
+                    self.recover_missing_checkout(session_id, discard_queue, executor, &selection)
+                        .await
+                        .map(|_| ())
+                }
                 super::environment::ResumeEnvironment::WorkerMissing
                     if record.native_session_id.is_none() =>
                 {

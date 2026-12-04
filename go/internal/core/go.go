@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"strings"
 	"unicode"
 )
@@ -38,7 +37,7 @@ func (r GoRecipe) MarshalJSON() ([]byte, error) {
 	if r.AdditionalMounts == nil {
 		r.AdditionalMounts = []AdditionalMount{}
 	}
-	return marshalSerdeJSON(wire(r))
+	return SerdeJSON(wire(r))
 }
 
 // UnmarshalJSON follows serde: `subagents` has the alias `mjolnir_subagents`
@@ -156,7 +155,7 @@ func (p GoPreferences) MarshalJSON() ([]byte, error) {
 	if workspaces == nil {
 		workspaces = []GoWorkspace{}
 	}
-	return marshalSerdeJSON(goPreferencesWire{
+	return SerdeJSON(goPreferencesWire{
 		Version:    p.version,
 		Default:    p.Default,
 		Recent:     p.Recent,
@@ -270,7 +269,7 @@ func goPreferencesUpdate(path string, edit func(*GoPreferences)) error {
 
 // goPreferencesWrite stores preferences as serde_json::to_vec_pretty does.
 func goPreferencesWrite(path string, preferences *GoPreferences) error {
-	body, err := marshalSerdeJSONPretty(preferences)
+	body, err := SerdeJSONPretty(preferences)
 	if err != nil {
 		return err
 	}
@@ -318,7 +317,7 @@ func GoPreferencesWorkspaceName(directory string) string {
 }
 
 func GoPreferencesPath() string {
-	return filepath.Join(filepath.Dir(ConfigPath()), "go.json")
+	return CurrentConfigLayout().GoJSON()
 }
 
 func GoPreferencesLoad(path string) (GoPreferences, error) {

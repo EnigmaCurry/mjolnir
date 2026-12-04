@@ -404,8 +404,52 @@ func TestShellSummaryRemovesStructuralLoopAndGroupSeparators(t *testing.T) {
 func TestShellSummaryHandlesALoopWithALeadingPipelineAndNice(t *testing.T) {
 	transcriptAssertCommandSummaries(t, [][2]string{
 		{"cd /tmp && for spec in a b; do set -- $spec; rm \"$spec\"; mkdir -p \"$spec\"; nice -n 10 ./bin/bifrost \"$spec\"; echo \"$spec\"; done; python3 script.py",
-			"cd && set ; rm ; mkdir ; nice ./bin/bifrost ; echo ; python3"},
+			"cd && set ; rm ; mkdir ; nice bifrost ; echo ; python3"},
 	})
+}
+
+func TestShellSummaryUsesExecutableBasename(t *testing.T) {
+	for _, entry := range []struct {
+		command  any
+		expected string
+	}{
+		{"/home/jonathan/Projects/i2m-simple/.venv/bin/python script.py", "python"},
+		{[]string{"/home/jonathan/Projects/i2m-simple/.venv/bin/python", "-m", "pytest"}, "python"},
+		{"./.venv/bin/python script.py", "python"},
+		{"/usr/local/bin/git -C repo status", "git status"},
+		{"/bin/bash -lc '/home/jonathan/Projects/i2m-simple/.venv/bin/python a.py'", "python"},
+		{`'C:\Users\dev\.venv\Scripts\python.exe' script.py`, "python.exe"},
+		{`'/tmp/tools/report\python' script.py`, `report\python`},
+		{`'/tmp/tools/my\bash' -c 'echo hi'`, `my\bash`},
+		{`/opt/bin/my\ script arg`, `my\ script`},
+		{`my\ script arg`, `my\ script`},
+		{"/foo/bar/ arg", "bar"},
+		{"/ arg", "/"},
+	} {
+		call := newTranscriptTestCall("basename", "Bash").kind(acp.ToolKindExecute).
+			rawInput(transcriptCommand(entry.command)).build()
+		if got := ToolCallPresentation(call).Summary; got != entry.expected {
+			t.Fatalf("command: %v: summary %q, want %q", entry.command, got, entry.expected)
+		}
+	}
+
+	source := "/home/jonathan/Projects/i2m-simple/.venv/bin/python script.py"
+	call := newTranscriptTestCall("cached-path", "Bash").kind(acp.ToolKindExecute).
+		rawInput(transcriptCommand(source)).build()
+	stale := core.ToolCallPresentation{
+		Summary:        "/home/jonathan/Projects/i2m-simple/.venv/bin/python",
+		Source:         core.NewPackedText(source),
+		SourceKind:     core.ToolSummarySourceKindRawInput,
+		ToolKind:       acp.ToolKindExecute,
+		SummaryVersion: 12,
+	}
+	repaired := MaterializedToolCallPresentation(&stale, call)
+	if repaired.Summary != "python" {
+		t.Fatalf("summary %q", repaired.Summary)
+	}
+	if repaired.SummaryVersion != ToolSummaryVersion {
+		t.Fatalf("summary version %d", repaired.SummaryVersion)
+	}
 }
 
 func TestShellSummaryInsertsASeparatorAfterAHeredoc(t *testing.T) {
@@ -593,7 +637,7 @@ func TestGoldenTranscriptToolRowSummary(t *testing.T) {
 
 	for _, row := range []struct {
 		label   string
-		command []string
+		command any
 	}{
 		{"git registered verb", []string{"git", "--no-pager", "status", "--short"}},
 		{"cargo registered verb", []string{"cargo", "+nightly", "test", "--package", "hel"}},
@@ -603,7 +647,20 @@ func TestGoldenTranscriptToolRowSummary(t *testing.T) {
 		{"uv registered namespace", []string{"uv", "--project", "app", "pip", "install", "ruff"}},
 		{"rustup registered namespace", []string{"rustup", "toolchain", "list"}},
 		{"npm registered namespace", []string{"npm", "--prefix", "web", "run", "build"}},
+		{"mj ec2 shell command", "mj --instance transcript-depth ec2 list --json"},
+		{"mj ec2 argv command", []string{"mj", "ec2", "destroy", "builder"}},
+		{"mj ec2 global option before action", "mj ec2 --instance transcript-depth list"},
+		{"mj image global options before action", []string{"mj", "image", "-itranscript-depth", "--no-splash", "status"}},
+		{"mj ui scoped global option before action", "mj ui --json show abc123"},
+		{"mj unknown option before action", "mj ec2 --mystery staging list"},
+		{"mj image shell command", "mj image build --target builder"},
+		{"mj ui argv command", []string{"mj", "-itranscript-depth", "ui", "show", "abc123"}},
+		{"mj doctor shell command", "mj doctor instructions --platform linux"},
+		{"mj group without subcommand", "mj doctor --json"},
+		{"mj dynamic subcommand", `mj ec2 "$action" builder`},
+		{"mj positional argument", "mj message --session abc123 'check the build'"},
 	} {
+		// Hard-won: 152a6e7b6: global options between the group and action hid the action.
 		transcriptAppendToolRow(&output, row.label,
 			newTranscriptTestCall("argv", "Bash").kind(acp.ToolKindExecute).rawInput(transcriptCommand(row.command)).build())
 	}
@@ -714,6 +771,7 @@ func TestGoldenTranscriptToolRowSummary(t *testing.T) {
 	}{
 		{"cached wrapper summary", "nice -n 10 timeout 30 git status", "nice timeout", 4},
 		{"cached ssh summary", "ssh builder 'git status'", "ssh", 5},
+		{"cached mj ec2 summary", "mj ec2 tune builder", "mj ec2", 11},
 	} {
 		cached := newTranscriptTestCall("cached-wrapper", "Bash").kind(acp.ToolKindExecute).
 			rawInput(transcriptCommand(row.command)).build()

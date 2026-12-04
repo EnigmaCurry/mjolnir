@@ -281,6 +281,7 @@ fn a_running_session_reports_no_completed_turn() {
 
 fn sample_state() -> State {
     let session = SessionRecord {
+        published_mirror_at_ms: None,
         oracle_choice: None,
         oracle: true,
         notifications_ignored: false,
@@ -604,6 +605,8 @@ fn sample_config() -> Config {
             "podman".into(),
             TargetTemplate::LocalPodman {
                 container: ContainerTemplate {
+                    gpus: None,
+                    shm_size: None,
                     memory_hard_limit: None,
                     build_cache: None,
                     image: "ubuntu:24.04".into(),

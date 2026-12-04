@@ -1231,6 +1231,13 @@ type suspendArgs struct {
 	abortOperation bool
 	// withoutCheckpoint stops the session without taking a fresh checkpoint.
 	withoutCheckpoint bool
+	// fixBlockers clears hidden index flags and moves eligible worktrees
+	// inside the clone first.
+	fixBlockers bool
+	// historyOnly saves conversation history and resumes into a fresh
+	// checkout. Tearing down a managed clone also removes the shared .git
+	// directory used by any external linked worktrees.
+	historyOnly bool
 	// yes confirms `--without-checkpoint` when no verified checkpoint exists
 	// to resume from.
 	yes bool
@@ -1244,6 +1251,8 @@ type suspendArgs struct {
 // bind declares the suspend options on cmd.
 func (args *suspendArgs) bind(cmd *cobra.Command, run func() error) {
 	meta := clapOf(cmd)
+	meta.flag(&args.historyOnly, "history_only", "Save conversation history and resume into a fresh checkout. Tearing down a managed clone also removes the shared .git directory used by any external linked worktrees", conflictsWith("without_checkpoint", "fix_blockers"))
+	meta.flag(&args.fixBlockers, "fix_blockers", "Clear hidden index flags and move eligible worktrees inside the clone", conflictsWith("without_checkpoint", "dry_run"))
 	meta.option("session", sessionIDHelp, storeOptional(&args.session))
 	meta.positional("misplaced_session", "Taken only so the command can explain itself. `mj suspend <id>` is a common mistake, and every session command in this CLI names its session with `--session`, so clap's \"unexpected argument\" would leave the person guessing which option it wanted", storeOptional(&args.misplacedSession), withValueName("SESSION"), hidden())
 	meta.flag(&args.discardUntracked, "discard_untracked", "Discard untracked files, nested repositories, untracked stashes, and `.mj/keep/` contents")
@@ -2955,8 +2964,18 @@ func suspend(ctx context.Context, args suspendArgs) error {
 	if err != nil {
 		return err
 	}
+	if args.fixBlockers && !args.dryRun {
+		result, err := api.resolveSuspendBlockers(ctx, session)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(os.Stderr, result.Summary())
+		if result.Preflight.HasBlockers() && !args.dryRun {
+			return fmt.Errorf("Blockers remain after safe remediation:\n%s", formatSuspendDryRun(&result.Preflight))
+		}
+	}
 	if args.dryRun {
-		preflight, err := api.suspendPreflight(ctx, session, true, args.withoutCheckpoint)
+		preflight, err := api.suspendPreflight(ctx, session, true, args.withoutCheckpoint, args.historyOnly)
 		if err != nil {
 			return err
 		}
@@ -2967,7 +2986,7 @@ func suspend(ctx context.Context, args suspendArgs) error {
 		return nil
 	}
 	if args.withoutCheckpoint {
-		preflight, err := api.suspendPreflight(ctx, session, false, true)
+		preflight, err := api.suspendPreflight(ctx, session, false, true, false)
 		if err != nil {
 			return err
 		}
@@ -2976,7 +2995,7 @@ func suspend(ctx context.Context, args suspendArgs) error {
 			return fmt.Errorf("Session %s has no verified checkpoint, so suspending without a checkpoint cannot be resumed. The session is still running; pass `--yes` to confirm stopping %s with no resumable checkpoint.", session, session)
 		}
 	}
-	consent := core.SuspendConsent{WithoutCheckpoint: args.withoutCheckpoint, ConfirmNoCheckpoint: args.yes}
+	consent := core.SuspendConsent{WithoutCheckpoint: args.withoutCheckpoint, ConfirmNoCheckpoint: args.yes, HistoryOnly: args.historyOnly}
 	if args.discardUntracked {
 		consent.DiscardUntracked = core.UntrackedConsent{Kind: core.ConsentAny}
 	}
@@ -3173,7 +3192,11 @@ func formatSuspendDryRun(preflight *core.SuspendPreflight) string {
 	if len(preflight.Blockers) > 0 {
 		out.WriteString("blockers:\n")
 		for _, blocker := range preflight.Blockers {
-			fmt.Fprintf(&out, "  - %s: %s\n", blocker.Kind, blocker.Remedy)
+			fmt.Fprintf(&out, "  %s\n", blocker.Title())
+			for _, path := range blocker.Paths {
+				fmt.Fprintf(&out, "    - %s\n", path)
+			}
+			fmt.Fprintf(&out, "    fix: %s\n", blocker.Remedy)
 		}
 	}
 	if len(preflight.Operations) > 0 {
@@ -3182,9 +3205,13 @@ func formatSuspendDryRun(preflight *core.SuspendPreflight) string {
 			fmt.Fprintf(&out, "  - %s (%s)\n", operation.Kind, operation.Checkout.RepositoryID)
 		}
 	}
-	if lost := preflight.UntrackedDisplayPaths(); len(lost) > 0 {
-		out.WriteString("would be lost (ignored files are never kept):\n")
-		for _, path := range lost {
+	if untracked := preflight.UntrackedDisplayPaths(); len(untracked) > 0 {
+		heading := "would be lost (ignored files are never kept):"
+		if preflight.Raw {
+			heading = "untracked items staying in the raw checkout:"
+		}
+		fmt.Fprintf(&out, "%s\n", heading)
+		for _, path := range untracked {
 			fmt.Fprintf(&out, "  - %s\n", path)
 		}
 	}
@@ -4324,17 +4351,21 @@ func quotaRow(id string, profile *core.HarnessProfile, snapshot *client.QuotaSna
 			parts := make([]string, 0, len(report.Windows))
 			for index := range report.Windows {
 				window := &report.Windows[index]
+				label := report.WindowLabel(window)
 				var usage string
 				switch {
 				case window.RemainingPercent != nil:
-					usage = fmt.Sprintf("%d%% left", *window.RemainingPercent)
+					if reserved, ok := reservedPercentFor(snapshot, id, label); ok {
+						usage = fmt.Sprintf("%d%% left (%d%% reserved)", *window.RemainingPercent, reserved)
+					} else {
+						usage = fmt.Sprintf("%d%% left", *window.RemainingPercent)
+					}
 				case window.Used != nil && window.Limit != nil:
 					usage = fmt.Sprintf("%d/%d used", *window.Used, *window.Limit)
 				default:
 					usage = "available"
 				}
 				reset := window.ResetDisplay(now, report.BankedResetsForWindow(window))
-				label := report.WindowLabel(window)
 				if reset == "" {
 					parts = append(parts, fmt.Sprintf("%s %s", label, usage))
 				} else {
@@ -4391,6 +4422,20 @@ func rustNumber(value any) (string, error) {
 	return string(encoded), nil
 }
 
+// reservedPercentFor is the weekly reserve percentage the daemon published
+// for one window, when it is nonzero. Short windows never carry one.
+func reservedPercentFor(snapshot *client.QuotaSnapshot, profileID, windowLabel string) (uint8, bool) {
+	for _, projection := range snapshot.QuotaProjections {
+		if projection.ProfileID == profileID && !projection.IsShortWindow && projection.WindowLabel == windowLabel {
+			if projection.ReservedPercent != nil && *projection.ReservedPercent > 0 {
+				return *projection.ReservedPercent, true
+			}
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
 // quotaAge is a compact age for a reading: `45s`, `4m`, `2h`, `3d`.
 func quotaAge(now, epochSeconds uint64) string {
 	var age uint64
@@ -4439,12 +4484,25 @@ func renderQuotaAt(metadata *client.RuntimeMetadata, only *string, withDisabled,
 		}
 		return "", fmt.Errorf("no enabled profile %s", core.RustDebugString(*only))
 	}
+	var projections []core.ProfileQuotaProjection
+	for _, projection := range snapshot.QuotaProjections {
+		if only == nil || projection.ProfileID == *only {
+			projections = append(projections, projection)
+		}
+	}
 	if json {
 		profiles := make([]any, 0, len(rows))
 		for _, row := range rows {
 			profiles = append(profiles, row.entry)
 		}
-		encoded, err := core.SerdeJSONPretty(jsonvalue.Object{{Key: "cycles", Value: snapshot.Cycles}, {Key: "profiles", Value: profiles}})
+		value := jsonvalue.Object{{Key: "cycles", Value: snapshot.Cycles}, {Key: "profiles", Value: profiles}}
+		if len(projections) > 0 {
+			value = append(value, jsonvalue.Member{Key: "quota_projections", Value: projections})
+		}
+		if reason := snapshot.ReserveSolverError; reason != nil {
+			value = append(value, jsonvalue.Member{Key: "reserve_solver_error", Value: *reason})
+		}
+		encoded, err := core.SerdeJSONPretty(value)
 		if err != nil {
 			return "", fmt.Errorf("serialize quota reports: %w", err)
 		}
@@ -4455,9 +4513,51 @@ func renderQuotaAt(metadata *client.RuntimeMetadata, only *string, withDisabled,
 	}
 	texts := make([]string, 0, len(rows))
 	for _, row := range rows {
-		texts = append(texts, row.text)
+		id, ok := "", false
+		if value, present := row.entry.Get("profile_id"); present {
+			id, ok = value.(string)
+		}
+		if !ok {
+			if value, present := row.entry.Get("profile"); present {
+				id, ok = value.(string)
+			}
+		}
+		var notes []string
+		for _, projection := range projections {
+			if !ok || projection.ProfileID != id || projection.PaceRatio == nil || !(*projection.PaceRatio > 1.0) {
+				continue
+			}
+			exhaustion := int64(now)
+			if projection.ProjectedExhaustionEpochSeconds != nil {
+				exhaustion = *projection.ProjectedExhaustionEpochSeconds
+			}
+			notes = append(notes, fmt.Sprintf("%s: %.1f× pace, exhausts in %s",
+				projection.WindowLabel, *projection.PaceRatio, quotaForecastDuration(core.SaturatingSubInt64(exhaustion, int64(now)))))
+		}
+		if len(notes) == 0 {
+			texts = append(texts, row.text)
+		} else {
+			texts = append(texts, fmt.Sprintf("%s (%s)", row.text, strings.Join(notes, "; ")))
+		}
 	}
-	return strings.Join(texts, "\n"), nil
+	rendered := strings.Join(texts, "\n")
+	if reason := snapshot.ReserveSolverError; reason != nil {
+		rendered += "\nWarning: weekly cross-role reserve inactive: " + *reason
+	}
+	return rendered, nil
+}
+
+// quotaForecastDuration writes the seconds until a forecast quota
+// exhaustion as days and hours, hours, or at least one minute.
+func quotaForecastDuration(secs int64) string {
+	hours := secs / 3600
+	switch {
+	case hours >= 24:
+		return fmt.Sprintf("%dd %dh", hours/24, hours%24)
+	case hours >= 1:
+		return fmt.Sprintf("%dh", hours)
+	}
+	return fmt.Sprintf("%dm", max(secs/60, 1))
 }
 
 // hostsArgs are the arguments of `mj hosts`.

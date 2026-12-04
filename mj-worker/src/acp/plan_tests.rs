@@ -636,7 +636,7 @@ impl PlanProbe {
             managed_subagent,
             instruction_role: None,
             subagent_mcp_socket: None,
-            claude_mcp_socket: None,
+            util_mcp_socket: None,
             clear_context_request: None,
             context_restore: None,
             goal_recovery: Default::default(),
@@ -654,6 +654,7 @@ impl PlanProbe {
             harness,
             execution_policy: policy,
             // These probes exercise the person's permission form.
+            discovery: false,
             approval_choices: mj_core::config::ApprovalChoices {
                 mjolnir_guardian: false,
                 ..Default::default()

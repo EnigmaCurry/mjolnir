@@ -327,6 +327,7 @@ impl DurableRelay {
             || !self.snapshot.queued_prompts.is_empty()
             || self.snapshot.active_prompt.is_some()
             || self.snapshot.mailbox_hook_lease.is_some()
+            || self.active_hook_lease.is_some()
             || self
                 .snapshot
                 .pending_mailbox_events
@@ -425,67 +426,104 @@ pub(crate) enum LocalHandbackRecord {
 impl RelayCell {
     /// Whether the worker's relay currently considers a review open.
     #[cfg(unix)]
-    pub(crate) fn review_open(&self) -> bool {
-        self.observe()
-            .map(|relay| relay.review_open())
+    pub(crate) async fn review_open(&self) -> bool {
+        self.try_read(|relay| relay.review_open())
+            .await
             .unwrap_or(true)
     }
 
     /// Record a handback this worker delivered to its parent, deciding under
-    /// one relay lock whether the report may settle locally at all.
+    /// one relay op whether the report may settle locally at all.
     ///
-    /// `pending_review_requests` runs while the relay lock is held and must
-    /// only take the queue lock, matching the global order (`relay` first,
-    /// queue second) used by `enqueue_marked_at_origin_with`. Checking
-    /// review-open here, atomically with the journal submit, closes the
-    /// window in which a review could open between the check and the record.
+    /// `pending_review_requests` runs on the relay writer and must only take
+    /// the queue lock, matching the global order (`relay` first, queue second)
+    /// used by `enqueue_marked_at_origin_with`. Checking review-open here,
+    /// atomically with the journal submit, closes the window in which a review
+    /// could open between the check and the record.
     #[cfg(unix)]
-    pub(crate) fn record_local_handback(
+    pub(crate) async fn record_local_handback(
         &self,
         command_id: &str,
         handback: mj_core::subagent::SubagentHandback,
-        pending_review_requests: impl FnOnce() -> bool,
+        pending_review_requests: impl FnOnce() -> bool + Send + 'static,
     ) -> Result<LocalHandbackRecord> {
-        let mut relay = self.lock().expect("relay state lock poisoned");
-        if relay.snapshot.review_open || pending_review_requests() {
-            return Ok(LocalHandbackRecord::ReviewOpen);
-        }
-        if relay.snapshot.recorded_handbacks.iter().any(|existing| {
-            mj_core::subagent::report_answers(&existing.command_id, &handback.command_id)
-        }) {
-            return Ok(LocalHandbackRecord::AlreadyDelivered);
-        }
-        relay
-            .submit_command(
-                command_id,
-                RelayCommand::RecordLocalHandback {
-                    handback: handback.clone(),
-                },
-            )?
-            .map_err(|error| anyhow!("record local handback: {error:?}"))?;
-        Ok(LocalHandbackRecord::Recorded)
+        let command_id = command_id.to_owned();
+        self.write(move |relay| {
+            if relay.snapshot.review_open || pending_review_requests() {
+                return Ok(LocalHandbackRecord::ReviewOpen);
+            }
+            if relay.snapshot.recorded_handbacks.iter().any(|existing| {
+                mj_core::subagent::report_answers(&existing.command_id, &handback.command_id)
+            }) {
+                return Ok(LocalHandbackRecord::AlreadyDelivered);
+            }
+            relay
+                .submit_command(
+                    &command_id,
+                    RelayCommand::RecordLocalHandback {
+                        handback: handback.clone(),
+                    },
+                )?
+                .map_err(|error| anyhow!("record local handback: {error:?}"))?;
+            Ok(LocalHandbackRecord::Recorded)
+        })
+        .await
     }
 
     /// Durably record that this worker delivered a completed turn's report
     /// straight to its parent.
     #[cfg(unix)]
-    pub(crate) fn record_local_finish(
+    pub(crate) async fn record_local_finish(
         &self,
         command_id: &str,
         receipt: mj_core::subagent::LocalFinishReceipt,
     ) -> Result<()> {
-        let mut relay = self.lock().expect("relay state lock poisoned");
-        if relay
-            .snapshot
-            .locally_reported_finishes
-            .iter()
-            .any(|existing| existing.completed_ordinal == receipt.completed_ordinal)
-        {
-            return Ok(());
-        }
-        relay
-            .submit_command(command_id, RelayCommand::RecordLocalFinish { receipt })?
-            .map_err(|error| anyhow!("record local finish: {error:?}"))?;
-        Ok(())
+        let command_id = command_id.to_owned();
+        self.write(move |relay| {
+            if relay
+                .snapshot
+                .locally_reported_finishes
+                .iter()
+                .any(|existing| existing.completed_ordinal == receipt.completed_ordinal)
+            {
+                return Ok(());
+            }
+            relay
+                .submit_command(&command_id, RelayCommand::RecordLocalFinish { receipt })?
+                .map_err(|error| anyhow!("record local finish: {error:?}"))?;
+            Ok(())
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod hook_lease_tests {
+    use super::*;
+
+    #[test]
+    fn reporting_blocks_steering_only_mailbox_hook_lease() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut relay = DurableRelay::open(temp.path(), "reporting-lease", "test").unwrap();
+        let reportable = |relay: &DurableRelay| {
+            relay
+                .reportable_local_finish(1, 2, "prompt", None, "end_turn", None, None)
+                .is_some()
+        };
+        assert!(reportable(&relay));
+        relay.active_hook_lease = Some(mj_core::relay::MailboxHookLease {
+            lease_id: "steering-only".into(),
+            events: Vec::new(),
+            hook_event: "PostToolBatch".into(),
+            expires_at_ms: i64::MAX,
+            steering: Some(mj_core::relay::MailboxHookSteering {
+                command_id: "steer".into(),
+                active_prompt_id: "active".into(),
+                queued_prompt_id: "queued".into(),
+            }),
+        });
+        assert!(!reportable(&relay));
+        relay.active_hook_lease = None;
+        assert!(reportable(&relay));
     }
 }

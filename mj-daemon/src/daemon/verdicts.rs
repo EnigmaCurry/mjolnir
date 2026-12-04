@@ -363,7 +363,7 @@ fn own_verdict(
     } else if !matches!(
         state,
         SessionState::Lost | SessionState::DestroyedWithDataLoss
-    ) && (record.checkpoint.is_some()
+    ) && (record.has_recovery_copy()
         || (state == SessionState::Error && record.target.is_some()))
     {
         Ready
@@ -374,6 +374,9 @@ fn own_verdict(
     SessionVerdict {
         transition,
         transition_failure,
+        recovery_available: record.has_recovery_copy()
+            || (state == SessionState::Error && record.target.is_some()),
+        published_mirror_at_ms: record.published_mirror_at_ms,
         live_dashboard: !record.archived && (state.is_active() || transition.is_some()),
         move_queue_held: queue_held,
         idle: transition.is_none()
@@ -399,7 +402,7 @@ fn own_verdict(
         } else {
             Hidden
         },
-        restart: if state.is_active() || record.checkpoint.is_some() {
+        restart: if state.is_active() || record.has_recovery_copy() {
             operation
         } else {
             NoRecoveryCopy
@@ -1296,6 +1299,55 @@ mod tests {
             assert!(!capture.verdicts["parent"].active_work);
             assert!(!capture.verdicts["parent"].unfinished);
         }
+    }
+
+    #[test]
+    fn mirror_only_error_session_offers_recovery() {
+        let mut capture = RuntimeProjection::default();
+        let mut record =
+            super::super::tests::runtime_test_session("mirror", "default", SessionState::Error);
+        record.target = None;
+        record.checkpoint = None;
+        capture.records.insert("mirror".into(), record);
+        project(&mut capture, &Default::default(), None, None);
+        assert_eq!(
+            capture.verdicts["mirror"].resume,
+            SessionOffer::NoRecoveryCopy
+        );
+        let before = capture.clone();
+        capture
+            .records
+            .get_mut("mirror")
+            .unwrap()
+            .published_mirror_at_ms = Some(0);
+        project(&mut capture, &before, None, None);
+        assert_eq!(capture.verdicts["mirror"].resume, SessionOffer::Ready);
+        assert_eq!(capture.verdicts["mirror"].restart, SessionOffer::Ready);
+        let wire = serde_json::to_value(&capture).unwrap();
+        assert_eq!(wire["verdicts"]["mirror"]["published_mirror_at_ms"], 0);
+        assert_eq!(wire["verdicts"]["mirror"]["recovery_available"], true);
+        assert!(
+            wire["records"]["mirror"]
+                .get("published_mirror_at_ms")
+                .is_none()
+        );
+        let decoded: RuntimeProjection = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded.verdicts["mirror"].published_mirror_at_ms, Some(0));
+        let before = capture.clone();
+        capture.records.get_mut("mirror").unwrap().state = SessionState::Stopped;
+        project(&mut capture, &before, None, None);
+        assert_eq!(capture.verdicts["mirror"].restart, SessionOffer::Ready);
+        let before = capture.clone();
+        capture
+            .records
+            .get_mut("mirror")
+            .unwrap()
+            .published_mirror_at_ms = None;
+        project(&mut capture, &before, None, None);
+        assert_eq!(
+            capture.verdicts["mirror"].restart,
+            SessionOffer::NoRecoveryCopy
+        );
     }
 
     fn insert_running_session(capture: &mut RuntimeProjection, id: &str) {

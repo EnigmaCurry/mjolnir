@@ -300,7 +300,7 @@ async fn usage_report_http_contract_preserves_filters_and_requires_authenticatio
     assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
     for path in [
         "/api/v1/usage/report",
-        "/api/v1/usage/report?profile=account%2Bapi&hour_start_ms=7200000&include_suspended=true",
+        "/api/v1/usage/report?provider=OpenAI&profile=account%2Bapi&hour_start_ms=7200000&include_suspended=true",
         "/api/v1/usage/report?hour_start_ms=1&hour_starts_ms=7200001%2C0%2C7200001",
         "/api/v1/usage/report?hour_start_ms=7200000&hour_starts_ms=",
         // A client from before the hour graph still sends a period.
@@ -342,6 +342,7 @@ async fn usage_report_http_contract_preserves_filters_and_requires_authenticatio
         vec![
             mj_core::usage::SessionUsageQuery::default(),
             mj_core::usage::SessionUsageQuery {
+                provider: Some("OpenAI".into()),
                 profile: Some("account+api".into()),
                 hour_start_ms: Some(7_200_000),
                 include_suspended: true,
@@ -1498,6 +1499,7 @@ type FakeToolDetails =
 
 #[derive(Default)]
 struct FakeBackend {
+    live_checkpoint_published_at: Option<String>,
     profile_backend: bool,
     preferred_profiles: terminal_operations::test_profile_backend::RecordedPreferredProfiles,
     cancel_moves: terminal_operations::test_profile_backend::RecordedCancelMoves,
@@ -1594,6 +1596,13 @@ impl FakeBackend {
 }
 
 impl SubagentBackend for FakeBackend {
+    fn live_checkpoint_published_at(
+        &self,
+        _session_id: String,
+    ) -> BoxFuture<'_, AnyResult<Option<String>>> {
+        let published_at = self.live_checkpoint_published_at.clone();
+        Box::pin(async move { Ok(published_at) })
+    }
     fn dashboard_backend(&self) -> Option<Arc<dyn DashboardBackend>> {
         self.profile_backend.then(|| {
             Arc::new(terminal_operations::test_profile_backend::ProfileBackend {
@@ -2307,6 +2316,29 @@ fn live_view(model: &str, efforts: &[&str]) -> ManagedSessionView {
         connection_generation: 1,
         error: None,
     }
+}
+
+#[tokio::test]
+async fn live_sync_session_detail_reports_published_time() {
+    let backend = Arc::new(FakeBackend {
+        live_checkpoint_published_at: Some("2026-12-03T20:00:00Z".into()),
+        ..FakeBackend::default()
+    });
+    let (app, _actions, _snapshot_tx, _bundles) = api_app(backend, |_| {});
+    let response = app
+        .oneshot(
+            bearer(Request::get("/api/v1/sessions/session-1"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let detail = json_body(response).await;
+    assert_eq!(
+        detail["live_checkpoint_published_at"],
+        "2026-12-03T20:00:00Z"
+    );
 }
 
 // Hard-won: d01553c0: successful configuration changes disappeared while the session snapshot lagged.
@@ -7263,23 +7295,63 @@ async fn resume_response_waits_until_a_stale_stopped_snapshot_shows_the_operatio
 }
 
 #[tokio::test]
-async fn resuming_a_running_session_is_refused_with_the_reason() {
-    let (app, _actions, _snapshot_tx, _bundles) = api_app(Arc::new(FakeBackend::default()), |_| {});
-    let response = app
-        .oneshot(
-            bearer(Request::post("/api/v1/sessions/session-1/resume"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CONFLICT);
-    let body = json_body(response).await;
-    let error = body["error"].as_str().unwrap().to_owned();
-    assert!(
-        error.contains("already running") && !error.contains("close"),
-        "unexpected refusal: {error}"
-    );
+async fn resume_defers_running_and_failed_sessions_to_daemon() {
+    for state in ["running", "disconnected", "error"] {
+        let (app, mut actions, snapshot_tx, _) =
+            api_app(backend_holding_the_session_workspace(), |snapshot| {
+                let session = &mut snapshot.sessions[0];
+                session.state = state.into();
+                session.capabilities.resume = false;
+                if state == "error" {
+                    session.lifecycle = ViewerLifecycleCategory::Failed;
+                    session.move_recovery = Some(Box::new(crate::server::ViewerMoveRecovery {
+                        failure_notice: None,
+                        oracle: None,
+                        oracle_choice: None,
+                        operation_id: "move-a".into(),
+                        source_profile_id: "destination".into(),
+                        source_target_template_id: "destination".into(),
+                        destination_profile_id: "fake".into(),
+                        destination_target_template_id: "localhost".into(),
+                        phase: "failed".into(),
+                        queue: "discard".into(),
+                        clear_resource_allocation: false,
+                        source_additional_mounts: Vec::new(),
+                        source_resource_allocation: None,
+                        destination_additional_mounts: Vec::new(),
+                        destination_resource_allocation: None,
+                        checkpoint_retained: true,
+                        environment_retained: true,
+                        destination_ready: false,
+                        queue_admission_started: false,
+                        queue_admission_finished: false,
+                    }));
+                }
+            });
+        let response = mj_core::runtime::spawn(
+            app.oneshot(
+                bearer(Request::post("/api/v1/sessions/session-1/resume"))
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+        );
+        let request = actions.recv().await.unwrap();
+        assert!(matches!(request.action, ControllerAction::Resume { .. }));
+        snapshot_tx.send_modify(|snapshot| {
+            snapshot.sessions[0].lifecycle = ViewerLifecycleCategory::Live;
+        });
+        request
+            .reply
+            .send(ActionOutcome::Accepted {
+                session_id: None,
+                notice: None,
+            })
+            .unwrap();
+        assert_eq!(
+            response.await.unwrap().unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+    }
 }
 
 /// `close` is gone (2e3077d9). A resume refused because the session is
@@ -7421,6 +7493,19 @@ fn a_published_session_says_whether_it_has_a_checkpoint() {
     assert!(record.checkpoint.is_none());
     let snapshot = ViewerSnapshot::from_config_state(&config, &state, 1);
     assert!(!snapshot.sessions[0].has_checkpoint);
+
+    state
+        .sessions
+        .get_mut("session-1")
+        .unwrap()
+        .published_mirror_at_ms = Some(1_700_000_000_000);
+    let snapshot = ViewerSnapshot::from_config_state(&config, &state, 1);
+    assert!(snapshot.sessions[0].has_checkpoint);
+    state
+        .sessions
+        .get_mut("session-1")
+        .unwrap()
+        .published_mirror_at_ms = None;
 
     state.sessions.get_mut("session-1").unwrap().checkpoint =
         Some(Box::new(mj_core::state::CheckpointMetadata {

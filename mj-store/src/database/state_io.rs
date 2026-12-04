@@ -456,6 +456,12 @@ pub(super) fn write_materialized_session(
                 .transpose()?,
         ],
     )?;
+    // A full replacement invalidates the steering state projected with the old
+    // rows; a later page writes the new frontier's state.
+    tx.execute(
+        "DELETE FROM session_steering WHERE session_id = ?1",
+        [&materialized.session_id],
+    )?;
     // Repair and restore can reinstall the exact compact summary from an archive.
     // Keep that row unchanged so its already-persisted full detail remains reachable.
     let mut matched_spills = BTreeSet::new();
@@ -923,6 +929,7 @@ pub(super) fn update_lifecycle_fields(tx: &Transaction<'_>, session: &SessionRec
         draft_input: _,
         // Written by `replace_checkpoint`.
         checkpoint: _,
+        published_mirror_at_ms: _,
     } = session;
     let changed = tx.execute(
         // The detach ordinal only ever moves forward, so a transition that
@@ -995,6 +1002,15 @@ pub(super) fn update_lifecycle_fields(tx: &Transaction<'_>, session: &SessionRec
         "UPDATE session_contexts SET profile_id = ?2 WHERE session_id = ?1",
         params![id, last_profile],
     )?;
+    if !matches!(
+        session.state,
+        SessionState::Closing | SessionState::Destroying
+    ) {
+        tx.execute(
+            "DELETE FROM session_suspend_generations WHERE session_id=?1",
+            [&session.id],
+        )?;
+    }
     super::events::record_session_fault_transition(tx, session, previous_error)?;
     super::session_create::settle_create_intent(tx, session)?;
     replace_targets(tx, session)
@@ -1975,7 +1991,7 @@ const SESSION_QUERY: &str =
                 s.launch_branch, s.publication_json, s.checkout_json, s.project_json,
                 s.review_json, s.no_project_memory, s.no_mailbox, s.oracle, s.oracle_choice,
                 s.no_github_credentials, s.notifications_ignored, s.dismissed_failure_json, s.failure_generation,
-                s.staged_aws_profile
+                s.staged_aws_profile, (SELECT m.published_at FROM session_mirrors m WHERE m.session_id=s.session_id) AS published_mirror_at
          FROM sessions s JOIN session_contexts c USING(session_id)";
 
 fn decode_session(
@@ -2118,6 +2134,20 @@ fn decode_session(
             })?,
         last_checkpoint_error: row.get(15)?,
         checkpoint: None,
+        published_mirror_at_ms: row
+            .get::<_, Option<String>>("published_mirror_at")?
+            .map(|time| {
+                chrono::DateTime::parse_from_rfc3339(&time)
+                    .map(|time| time.timestamp_millis())
+                    .map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })
+            })
+            .transpose()?,
     }))
 }
 
