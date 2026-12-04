@@ -96,6 +96,12 @@ with the view hidden while it is open. A `/reload` is back in pi, attached to
 nothing. (`THREAD_VIEW` in `mj.ts`: false gives back the attachment in pi's
 chat that the rest of this section describes.)
 
+**A console of one session.** With `MJ_PI_ROOT=SESSION-ID` in pi's
+environment, pi is that session's console: it attaches to it as it starts,
+what is typed at pi's own prompt (detached) goes to it too, and neither it
+nor its workspace can be destroyed or removed from the map. agent-face's
+`agent-construct` runs pi so, for Glyph Construct's own session.
+
 While attached, anything typed that is not a `/command` is a prompt for the
 attached session, not for pi. When Mjolnir reads the agent's last reply as a
 question for you, a line under it says so: type your answer, or `/mj dismiss`

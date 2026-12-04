@@ -259,6 +259,14 @@ const sleep = (ms: number, signal?: AbortSignal) =>
     });
   });
 
+/**
+ * The one session this pi is the console of (MJ_PI_ROOT, its id): attached
+ * to from the start, what is typed at pi's own prompt is for it, and
+ * neither it nor its workspace is destroyed from here. agent-face's
+ * `agent-construct` sets it: Glyph Construct's own session.
+ */
+const ROOT = (process.env.MJ_PI_ROOT ?? "").trim();
+
 class Daemon {
   private endpoint: Promise<Endpoint> | undefined;
 
@@ -1666,6 +1674,7 @@ export default function (pi: ExtensionAPI) {
   async function destroy(ctx: ExtensionContext, ref: string): Promise<void> {
     const row = await chosen(ctx, ref, "Destroy which session?");
     if (!row) return;
+    if (row.id === ROOT) return ctx.ui.notify("mj: this is the console's root session: it is not destroyed from here", "warning");
     if (!ctx.hasUI) return ctx.ui.notify("mj: destroy asks first, and there is no UI to ask in", "error");
     const children = [...sessions.values()].filter((r) => r.subagent_parent_id === row.id).length;
     // A menu, not confirm(): confirm's cursor starts on Yes, and one stray
@@ -1697,6 +1706,7 @@ export default function (pi: ExtensionAPI) {
    * refuses it anyway while one is active.
    */
   async function removeWorkspace(ctx: ExtensionContext, id: string, name: string): Promise<void> {
+    if (ROOT && sessions.get(ROOT)?.workspace_id === id) return ctx.ui.notify(`mj: ${name} holds the console's root session: it is not removed from here`, "warning");
     if (!ctx.hasUI) return ctx.ui.notify("mj: removing a workspace asks first, and there is no UI to ask in", "error");
     if ([...sessions.values()].some((r) => r.workspace_id === id)) {
       return ctx.ui.notify(`mj: ${name} holds sessions again: destroy them first`, "warning");
@@ -3796,9 +3806,22 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("input", async (event, ctx) => {
-    if (!attached || event.source !== "interactive") return { action: "continue" };
+    if (event.source !== "interactive") return { action: "continue" };
     const text = event.text.trim();
     if (!text || text.startsWith("/") || text.startsWith("!")) return { action: "continue" };
+    // (A console of one session has no agent of pi's own to talk to: what is
+    // typed at pi's prompt is for the root session, which it attaches to again.)
+    if (!attached && ROOT) {
+      ui = ctx;
+      if (!sessions.has(ROOT)) {
+        ctx.ui.notify(`mj: the root session ${short(ROOT)} is gone: nothing was sent`, "warning");
+        return { action: "handled" };
+      }
+      await follow(ctx, ROOT, false);
+      await say(ctx, event.text);
+      return { action: "handled" };
+    }
+    if (!attached) return { action: "continue" };
     ui = ctx;
     await say(ctx, event.text);
     return { action: "handled" };
@@ -3985,6 +4008,20 @@ export default function (pi: ExtensionAPI) {
       id = carried.id;
       written.set(id, carried.committedThrough ?? 0);
       pi.appendEntry("mj-state", { attached: id });
+    }
+    // A console of one session (MJ_PI_ROOT): attached to it from the start.
+    if (ROOT && THREAD_VIEW && !attached) {
+      void (async () => {
+        ensureFeed();
+        try {
+          await waitForSnapshot();
+        } catch (e) {
+          return ctx.ui.notify(`mj: could not attach to the root session: ${(e as Error).message}`, "warning");
+        }
+        if (!sessions.has(ROOT)) return ctx.ui.notify(`mj: the root session ${short(ROOT)} is gone`, "warning");
+        await follow(ctx, ROOT, false);
+      })();
+      return;
     }
     if (!id || THREAD_VIEW) return;
     const committedThrough = written.get(id) ?? 0;
