@@ -30,7 +30,10 @@ export const FOLD_KEEP = 3;
 export function activityGroup(r: OrderRow): number {
   // Waiting on the person (a question, a permission, a failure) before
   // working: a turn that waits on you is not getting on by itself.
-  if (r.attention === "needs_input" || r.attention === "failed" || r.attention === "unreachable") return NEEDS_YOU;
+  if (r.attention === "needs_input") return NEEDS_YOU;
+  // A failure needs you only while the session is live; a suspended or
+  // stopped one that failed is stale, and sorts (and folds) with the stopped.
+  if ((r.attention === "failed" || r.attention === "unreachable") && r.lifecycle === "live" && !r.transitioning) return NEEDS_YOU;
   // A lifecycle operation under way (suspending, moving, ...) is activity too.
   if (r.transitioning) return WORKING;
   // A sub-agent that finished its task waits, parked, for its parent.

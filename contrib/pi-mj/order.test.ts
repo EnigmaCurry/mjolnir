@@ -26,7 +26,7 @@ test("siblings go working, needing you, idle, parked, stopped; newest first with
     row("new-parked", parked, 80),
     row("asks", asks, 20),
     row("worker", working, 30),
-    row("failed", { attention: "failed", lifecycle: "failed" }, 40),
+    row("failed", { attention: "failed" }, 40),
   ];
   const stamps: Stamps = new Map();
   stampRows(rows, stamps, 1000);
@@ -74,6 +74,23 @@ test("more than five inactive children fold to the three newest, the active ones
   const kept = foldChildren(ordered, false, (r) => r.id === "p7");
   assert.ok(kept.shown.some((r) => r.id === "p7"));
   assert.deepEqual(kept.folded.map((r) => r.id), ["p3", "p4", "p5", "p6", "s"]);
+});
+
+test("a failed or unreachable session needs you only while live: suspended or stopped, it is stale and folds with the stopped", () => {
+  const rows = [
+    row("live-failed", { attention: "failed" }, 10),
+    row("live-unreachable", { attention: "unreachable" }, 20),
+    row("stale-failed", { attention: "failed", lifecycle: "suspended" }, 90),
+    row("stale-unreachable", { attention: "unreachable", lifecycle: "stopped" }, 80),
+    row("idle", {}, 50),
+  ];
+  const stamps: Stamps = new Map();
+  stampRows(rows, stamps, 1000);
+  assert.deepEqual(orderRows(rows, stamps).map((r) => r.id), ["live-unreachable", "live-failed", "idle", "stale-failed", "stale-unreachable"]);
+
+  const kids = [row("w", working), ...Array.from({ length: 6 }, (_, i) => row(`f${i}`, { attention: "failed", lifecycle: "suspended" }, 100 - i))];
+  const { folded } = foldChildren(orderRows(kids, new Map()), false);
+  assert.deepEqual(folded.map((r) => r.id), ["f3", "f4", "f5"]);
 });
 
 test("five inactive children or fewer do not fold", () => {
