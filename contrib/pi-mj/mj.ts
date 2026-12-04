@@ -3113,7 +3113,7 @@ export default function (pi: ExtensionAPI) {
           if (a.pending.length) body.push(theme.fg("dim", `${a.pending.length} prompt${a.pending.length > 1 ? "s" : ""} waiting to be sent`));
           if (a.problem) body.push(...wrapIndented(a.problem, width, "").map((p) => theme.fg("error", p)));
           const input = editor.render(width);
-          const leave = atHome ? "/quit ends the console (it goes on)" : ROOT ? "esc back to the console's session (it goes on)" : "esc back to pi (it goes on)";
+          const leave = atHome ? "/quit ends the console (it goes on)" : ROOT ? "esc or ctrl+d back to the console's session (it goes on)" : "esc or ctrl+d back to pi (it goes on)";
           const help = theme.fg("dim", `enter send · !cmd runs in the session · /answer · pgup/pgdn scroll · ${leave} · F1 map · F2 rooms · F3 post`);
           const room = Math.max(1, rows - 2 - input.length - 2);
           scroll = Math.min(scroll, Math.max(0, body.length - room));
@@ -3130,7 +3130,8 @@ export default function (pi: ExtensionAPI) {
         },
         handleInput(data: string): void {
           if (matchesKey(data, "escape")) return atHome ? undefined : end("back");
-          if (atHome && matchesKey(data, "ctrl+d") && !editor.getText()) return quit();
+          // Ctrl+D on an empty line: ends the console at home, elsewhere is Esc.
+          if (matchesKey(data, "ctrl+d") && !editor.getText()) return atHome ? quit() : end("back");
           if (matchesKey(data, "f1")) return end("map");
           if (matchesKey(data, "f2")) return handOver("ship:rooms", "", "F2");
           if (matchesKey(data, "f3")) return handOver("ship:post", "", "F3");

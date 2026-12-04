@@ -81,8 +81,8 @@ the line came). Without agent-face, nothing changes.
 pi's chat, with an input line of its own: the session's conversation (from its
 last context clear), its officer, state, questions and problems. pi's chat
 stays pi's own agent's thread: nothing of the session is written into it, and
-pi's agent goes on working underneath while the view is up. Esc (or
-`/detach`) pops out: back to pi, the session going on in the background as it
+pi's agent goes on working underneath while the view is up. Esc (or Ctrl+D
+on an empty input line, or `/detach`) pops out: back to pi, the session going on in the background as it
 always does. F1 (or `/map`) pops out to the map. In the view, Enter sends what
 is typed to the session, slash commands too (`/compact`, `/clear`), but
 `/answer`, which answers its question form, and `/face ...`, which is
@@ -98,8 +98,8 @@ chat that the rest of this section describes.)
 
 **A console of one session.** With `MJ_PI_ROOT=SESSION-ID` in pi's
 environment, pi is that session's console: it attaches to it as it starts,
-and that session's view is home. Esc does nothing there; Esc in another
-session's view, closing the map, and `/mj detach` all come back to it,
+and that session's view is home. Esc does nothing there; Esc (or Ctrl+D on
+an empty line) in another session's view, closing the map, and `/mj detach` all come back to it,
 never to pi's own prompt, and the map has no line for pi. `/quit` (or
 `/exit`, or Ctrl+D on an empty line) ends the console; the session goes on.
 Neither it nor its workspace can be destroyed or removed from the map. agent-face's
