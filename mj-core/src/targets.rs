@@ -4940,6 +4940,67 @@ mod executor_tests {
         }
     }
 
+    /// A command that detaches leaves its descendants running when it
+    /// completes, even one that still holds its output pipes: the ssh master
+    /// opener's jump-host helper is such a descendant, and the master dies
+    /// with it.
+    // Hard-won: a ProxyJump helper killed with the opener's group took every shared SSH master behind a jump host with it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detached_commands_keep_descendants_that_hold_the_pipes() {
+        for streamed in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let pid_file = temp.path().join("helper");
+            // The stand-in helper keeps stderr, as `ssh -W` does for `ssh -f`.
+            let mut command = CommandSpec::new(
+                "sh",
+                [
+                    "-c".to_owned(),
+                    "sleep 300 </dev/null >/dev/null & echo $! > \"$1\"; exit 0".to_owned(),
+                    "jump-helper".to_owned(),
+                    pid_file.display().to_string(),
+                ],
+            );
+            command.detaches = true;
+            let executor = CancellableProcessExecutor::with_timeout(Duration::from_secs(30));
+            let started = Instant::now();
+            let output = if streamed {
+                executor.execute_with_stdin(&command, &mut std::io::Cursor::new(b"input".to_vec()))
+            } else {
+                executor.execute(&command)
+            }
+            .unwrap();
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "streamed={streamed} took {:?}",
+                started.elapsed()
+            );
+            assert_eq!(output.status, 0);
+            let pid: i32 = fs::read_to_string(pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            // Give a group kill, had there been one, time to land.
+            std::thread::sleep(Duration::from_millis(300));
+            let alive = fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .is_some_and(|state| {
+                    state
+                        .rsplit_once(") ")
+                        .is_some_and(|(_, fields)| !fields.starts_with('Z'))
+                });
+            // SAFETY: cleans up this test's own fixture.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+            assert!(
+                alive,
+                "a detached command's helper {pid} was killed (streamed={streamed})"
+            );
+        }
+    }
+
     #[test]
     fn streamed_deadline_survives_leader_exit_and_inherited_pipes() {
         let command = CommandSpec::new(

@@ -2198,6 +2198,17 @@ fn master_check_command(ssh: &SshTarget, socket: &Path) -> CommandSpec {
 /// [`MASTER_KEEPALIVE`] makes the master give up on a silent host within
 /// about a minute, which fails each of its sessions with status 255. The
 /// user's own `ssh_args` come first and so still win.
+///
+/// The command detaches: the master it starts outlives it by design. `-f`
+/// moves the master itself into a session of its own, but a jump host
+/// (`ProxyJump`, `-J`, or a `ProxyCommand`) is a helper process that `ssh`
+/// starts before it forks, in the opener's process group, and the master's
+/// connection runs through it for the master's whole life. Killing the
+/// opener's group when it exits, as the executor does for an ordinary
+/// command, killed that helper and with it the master that had just been
+/// opened, so every host behind a jump failed with "could not open a shared
+/// SSH connection". Nothing is leaked by not killing it: `ssh` stops its
+/// proxy helper when it exits, and the master exits by `ControlPersist`.
 #[cfg(unix)]
 fn master_open_command(ssh: &SshTarget, socket: &Path) -> CommandSpec {
     let mut args = ssh.ssh_args.clone();
@@ -2220,9 +2231,11 @@ fn master_open_command(ssh: &SshTarget, socket: &Path) -> CommandSpec {
         format!("ControlPersist={CONTROL_PERSIST}"),
         ssh.destination.clone(),
     ]);
-    CommandSpec::new("ssh", args)
+    let mut command = CommandSpec::new("ssh", args)
         .ssh_destination(ssh.destination.clone())
-        .purpose("open a shared SSH connection")
+        .purpose("open a shared SSH connection");
+    command.detaches = true;
+    command
 }
 
 /// The shard a lease was placed on.
@@ -4696,6 +4709,23 @@ printf done > "$1""#,
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("timed out"), "{stderr}");
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_master_opener_detaches_so_a_jump_helper_survives_it() {
+        let ssh = SshTarget {
+            destination: "user@behind-a-jump".into(),
+            ssh_args: vec!["-J".into(), "root@jump".into()],
+        };
+        let command = master_open_command(&ssh, Path::new("/tmp/master"));
+        assert!(
+            command.detaches,
+            "the opener's process group holds the ProxyJump helper the master runs through"
+        );
+        // Only the opener detaches: commands run on the master are owned.
+        let check = master_check_command(&ssh, Path::new("/tmp/master"));
+        assert!(!check.detaches);
     }
 
     #[test]

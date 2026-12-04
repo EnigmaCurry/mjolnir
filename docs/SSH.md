@@ -164,7 +164,7 @@ sharing to you. A `-J` jump host in `extra_args` is used when a master is
 opened. To turn sharing off entirely, set `MJ_SSH_CONTROL_MASTER=0` (`off`,
 `false`, and `no` also work) in the daemon's environment; every command then
 opens its own connection. Sharing is unix-only; Windows OpenSSH does not
-implement it.
+implement it. A jump host, from `extra_args` or from `ProxyJump` or `ProxyCommand` in your SSH configuration, is a helper process that `ssh` starts before it forks the master into the background; the master's connection runs through it, so Mjolnir lets the opener's process group live on when the opener exits, as it does for a launched worker, and `ssh` stops the helper when the master exits.
 
 ## Connection concurrency
 
