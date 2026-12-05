@@ -3135,6 +3135,11 @@ export default function (pi: ExtensionAPI) {
           end("gone");
           return void pi.sendUserMessage("/mj reload", { expandPromptTemplates: true });
         }
+        // /new, /reset and /clear mean what they mean at pi's prompt: a fresh
+        // context for this session (Mjolnir knows only /clear). It is cleared
+        // in place: the view stays up and starts again at Mjolnir's "Context
+        // cleared" mark (sinceClear), so no new pi session is needed.
+        if (["/new", "/reset", "/clear"].includes(text)) return void say(ctx, "/clear");
         if (text === "/answer" || text === "/mj answer") return void answer(ctx, a.id);
         if (text === "/map" || text === "/mj") return end("map");
         // `/face ...` is agent-face's own command in this pi (face mode, and

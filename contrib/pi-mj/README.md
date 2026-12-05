@@ -123,13 +123,16 @@ open) stays listed under the session until `/mj answer`. Anything typed while
 a turn runs is queued and sent when the turn ends; pi says so. The footer
 says where input goes and how each session stands.
 
-`/new`, `/clear` and `/reset` mean the same: a new pi session, with a clear
-screen. While attached, the session's agent also starts with a fresh context
-(Mjolnir's `/clear`), and the new pi session stays attached to it, beginning
-with Mjolnir's "Context cleared" (the attachment is handed over through
-`~/.local/state/pi-mj/new-PID.json`, since pi writes no session file before
-its first message). pi's `/compact`, typed while attached, compacts the
-session's context instead of pi's.
+`/new`, `/clear` and `/reset` mean the same. Typed in a session's view
+(and so in a console of one session), they give that session's agent a fresh
+context (Mjolnir's `/clear`) in place: the view stays up and starts again at
+Mjolnir's "Context cleared — a new conversation starts here." At pi's prompt
+they start a new pi session, with a clear screen; while attached, the
+session's agent also starts with a fresh context, and the new pi session
+stays attached to it, beginning with Mjolnir's "Context cleared" (the
+attachment is handed over through `~/.local/state/pi-mj/new-PID.json`, since
+pi writes no session file before its first message). pi's `/compact`, typed
+while attached, compacts the session's context instead of pi's.
 
 `!command` (and `!!command`) also runs in the attached session, not on this
 machine: in its checkout, inside its container for a container target, as the
