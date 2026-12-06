@@ -58,6 +58,12 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
+import {
+  isElicitationStillOpen,
+  runGuardedElicitation,
+  type ElicitationClient,
+  type ElicitationWatch,
+} from "./elicitation.ts";
 import { foldChildren, foldText, isInactive, orderRows, stampRows, type Stamps } from "./order.ts";
 
 // ---------------------------------------------------------------------------
@@ -105,6 +111,12 @@ interface Row {
   queued_prompt_count?: number;
   /** ...and a full row (a running one) lists it (web/src/api/types.ts). */
   queued_prompts?: { id: string; text: string }[];
+  /** False on a summary row (stopped/suspended/not open); absent on a full row. */
+  detail?: boolean;
+  /** Full rows carry the live open question forms (omitted when empty). */
+  pending_elicitations?: ElicitationRequest[];
+  /** Summary rows carry only the ids of open question forms. */
+  pending_elicitation_ids?: string[];
   subagent_parent_id?: string | null;
   activity?: string;
   /** Changes whenever the session's config options (model, effort, ...) do. */
@@ -331,7 +343,7 @@ class Daemon {
           signal,
         });
       } catch (e) {
-        this.forget();
+        if (!signal?.aborted) this.forget();
         throw e;
       }
       if (res.status === 503 && res.headers.get("x-mj-upgrade") === "pending") {
@@ -966,6 +978,7 @@ export default function (pi: ExtensionAPI) {
   /** Forms already put to the person on their own (once each), and whether a form is open. */
   const formsAsked = new Set<string>();
   let answering = false;
+  let activeFormWatch: ElicitationWatch | undefined;
 
   /**
    * The attached session asks with a form: put its questions to the person
@@ -1092,6 +1105,7 @@ export default function (pi: ExtensionAPI) {
             if (link !== "live") {
               link = "live";
               delay = 250;
+              activeFormWatch?.sync();
               refresh();
             }
           }
@@ -1101,6 +1115,7 @@ export default function (pi: ExtensionAPI) {
         if (signal.aborted) return;
         if (!(e instanceof Error && e.message.startsWith("events:"))) daemon.forget();
         link = `reconnecting (${(e as Error).message})`;
+        activeFormWatch?.sync();
         refresh();
       } finally {
         conn.abort();
@@ -1152,6 +1167,7 @@ export default function (pi: ExtensionAPI) {
       }
     }
     cursor = frame.cursor;
+    activeFormWatch?.sync();
     for (const [id, version] of Object.entries(frame.conversation_versions ?? {})) {
       versions.set(id, version.latest_seq);
     }
@@ -2459,10 +2475,27 @@ export default function (pi: ExtensionAPI) {
   ];
 
   /** A checklist: Space toggles, Enter accepts, Esc skips (resolves undefined). */
-  function checklist(ctx: ExtensionContext, title: string, items: string[], escape = "skip"): Promise<boolean[] | undefined> {
+  function checklist(
+    ctx: ExtensionContext,
+    title: string,
+    items: string[],
+    escape = "skip",
+    signal?: AbortSignal,
+  ): Promise<boolean[] | undefined> {
+    if (signal?.aborted) return Promise.resolve(undefined);
     return ctx.ui.custom<boolean[] | undefined>((tui, theme, keybindings, done) => {
       const checked = items.map(() => false);
       let at = 0;
+      let finished = false;
+      const finish = (value: boolean[] | undefined): void => {
+        if (finished) return;
+        finished = true;
+        signal?.removeEventListener("abort", onAbort);
+        done(value);
+      };
+      const onAbort = () => finish(undefined);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) queueMicrotask(onAbort);
       return {
         invalidate() {},
         render(width: number): string[] {
@@ -2479,10 +2512,13 @@ export default function (pi: ExtensionAPI) {
           if (keybindings.matches(data, "tui.select.up")) at = Math.max(0, at - 1);
           else if (keybindings.matches(data, "tui.select.down")) at = Math.min(items.length - 1, at + 1);
           else if (data === " ") checked[at] = !checked[at];
-          else if (keybindings.matches(data, "tui.select.confirm")) return done(checked);
-          else if (keybindings.matches(data, "tui.select.cancel")) return done(undefined);
+          else if (keybindings.matches(data, "tui.select.confirm")) return finish(checked);
+          else if (keybindings.matches(data, "tui.select.cancel")) return finish(undefined);
           else return;
           tui.requestRender();
+        },
+        dispose() {
+          signal?.removeEventListener("abort", onAbort);
         },
       };
     });
@@ -2701,6 +2737,14 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
+  const elicitationClient: ElicitationClient = {
+    list: async (sessionId, signal) =>
+      (await daemon.request<ElicitationRequest[]>("GET", `/sessions/${sessionId}/elicitations`, undefined, signal)) ?? [],
+    respond: async (sessionId, requestId, response) => {
+      await daemon.request("POST", `/sessions/${sessionId}/elicitations/${encodeURIComponent(requestId)}`, response);
+    },
+  };
+
   async function answerNow(ctx: ExtensionContext, ref: string): Promise<void> {
     const row = await chosen(ctx, ref, "Answer which session's question?");
     if (!row) return;
@@ -2719,17 +2763,44 @@ export default function (pi: ExtensionAPI) {
         "info",
       );
     }
-    for (const request of requests) {
-      // Esc in any of its dialogs (undefined) declines the form, as its
-      // "Decline to answer" choice does; the turn then goes on.
-      const filled = (await fillForm(ctx, row.title, request, row.id)) ?? "decline";
-      const response = filled === "decline" ? { action: "decline" } : { action: "accept", content: filled };
+    for (let i = 0; i < requests.length; i++) {
+      const request = requests[i];
+      if (i > 0) {
+        try {
+          if (!(await isElicitationStillOpen(elicitationClient.list, holder, request.id))) {
+            ctx.ui.notify(`mj: ${row.title}'s question was answered elsewhere`, "info");
+            continue;
+          }
+        } catch (e) {
+          return ctx.ui.notify(`mj: could not check ${row.title}'s question: ${(e as Error).message}`, "error");
+        }
+      }
       try {
-        await daemon.request("POST", `/sessions/${holder}/elicitations/${encodeURIComponent(request.id)}`, response);
+        // Esc in any of its dialogs (undefined) declines the form, as its
+        // "Decline to answer" choice does; the turn then goes on. If the
+        // request is resolved elsewhere while open, the dialog closes itself
+        // and nothing is sent.
+        const outcome = await runGuardedElicitation({
+          client: elicitationClient,
+          sessionId: holder,
+          requestId: request.id,
+          getRow: () => sessions.get(holder),
+          isFeedLive: () => link === "live",
+          onWatch: (watch) => {
+            activeFormWatch = watch;
+          },
+          fill: (signal) => fillForm(ctx, row.title, request, row.id, signal),
+        });
+        if (outcome.kind === "answered_elsewhere") {
+          ctx.ui.notify(`mj: ${row.title}'s question was answered elsewhere`, "info");
+        } else if (outcome.kind === "already_resolved") {
+          ctx.ui.notify(`mj: ${row.title}'s question was already resolved`, "info");
+        } else {
+          ctx.ui.notify(`mj: ${outcome.kind === "declined" ? "declined" : "answered"} ${row.title}'s question`, "info");
+        }
       } catch (e) {
         return ctx.ui.notify(`mj: the answer was not taken: ${(e as Error).message}`, "error");
       }
-      ctx.ui.notify(`mj: ${filled === "decline" ? "declined" : "answered"} ${row.title}'s question`, "info");
     }
   }
 
@@ -2740,14 +2811,16 @@ export default function (pi: ExtensionAPI) {
    * One dialog per question. A select's companion text field (the first text
    * field naming it, as mj-core decides) is offered as "Type your own
    * answer…", or after picking the option it details. Only answered fields
-   * are sent, as the web viewer does. Undefined: Esc, leave it open.
+   * are sent, as the web viewer does. Undefined: Esc, decline it; "closed":
+   * aborted because the request closed elsewhere.
    */
   async function fillForm(
     ctx: ExtensionContext,
     title: string,
     request: ElicitationRequest,
     sessionId?: string,
-  ): Promise<Record<string, string | number | boolean | string[]> | "decline" | undefined> {
+    signal?: AbortSignal,
+  ): Promise<Record<string, string | number | boolean | string[]> | "decline" | "closed" | undefined> {
     const content: Record<string, string | number | boolean | string[]> = {};
     const fields = request.fields ?? [];
     const companions = new Map<string, ElicitationField>();
@@ -2779,13 +2852,19 @@ export default function (pi: ExtensionAPI) {
     const SKIP = "(leave it unanswered)";
     const DECLINE = "Decline to answer";
     const text = async (f: ElicitationField, optional: boolean): Promise<string | undefined> => {
-      const got = await ctx.ui.input(`${f.title}${f.description ? `: ${f.description}` : ""}${optional ? " (Enter to skip)" : ""}`, "");
+      if (signal?.aborted) return undefined;
+      const got = await ctx.ui.input(
+        `${f.title}${f.description ? `: ${f.description}` : ""}${optional ? " (Enter to skip)" : ""}`,
+        "",
+        { signal },
+      );
       return got?.trim();
     };
     // Which question of how many, when there are several; whether one may
     // be left unanswered shows as the "(leave it unanswered)" choice.
     const asked = fields.filter((f) => !companionIds.has(f.id));
     for (const f of fields) {
+      if (signal?.aborted) return "closed";
       if (companionIds.has(f.id)) continue;
       const count = asked.length > 1 ? `${asked.indexOf(f) + 1} of ${asked.length}: ` : "";
       const question = `${head}\n\n${count}${f.title}${f.description ? `: ${f.description}` : ""}`;
@@ -2796,12 +2875,14 @@ export default function (pi: ExtensionAPI) {
       if (f.kind === "single_select" || f.kind === "boolean") {
         const choices = f.kind === "boolean" ? ["Yes", "No"] : labels;
         const extra = [...(companion && !detail ? [OWN] : []), ...(f.required ? [] : [SKIP]), DECLINE];
-        const picked = await ctx.ui.select(question, [...choices, ...extra]);
+        const picked = await ctx.ui.select(question, [...choices, ...extra], { signal });
+        if (signal?.aborted) return "closed";
         if (picked === undefined) return undefined;
         if (picked === DECLINE) return "decline";
         if (picked === SKIP) continue;
         if (picked === OWN) {
           const own = await text(companion!, false);
+          if (signal?.aborted) return "closed";
           if (own === undefined) return undefined;
           if (own) content[companion!.id] = own;
           continue;
@@ -2814,22 +2895,27 @@ export default function (pi: ExtensionAPI) {
         content[f.id] = option.value;
         if (companion && detail && companion.custom_answer_option === option.value) {
           const more = await text(companion, true);
+          if (signal?.aborted) return "closed";
           if (more === undefined) return undefined;
           if (more) content[companion.id] = more;
         }
       } else if (f.kind === "multi_select") {
-        const checked = await checklist(ctx, question, labels, "decline to answer");
+        const checked = await checklist(ctx, question, labels, "decline to answer", signal);
+        if (signal?.aborted) return "closed";
         if (checked === undefined) return undefined;
         const values = opts.filter((_, i) => checked[i]).map((o) => o.value);
         if (values.length) content[f.id] = values;
         if (companion && !detail) {
           const own = await text(companion, true);
+          if (signal?.aborted) return "closed";
           if (own === undefined) return undefined;
           if (own) content[companion.id] = own;
         }
       } else if (f.kind === "integer" || f.kind === "number") {
         for (;;) {
-          const raw = await ctx.ui.input(question, f.required ? "" : "Enter to skip");
+          if (signal?.aborted) return "closed";
+          const raw = await ctx.ui.input(question, f.required ? "" : "Enter to skip", { signal });
+          if (signal?.aborted) return "closed";
           if (raw === undefined) return undefined;
           if (!raw.trim() && !f.required) break;
           const n = Number(raw.trim());
@@ -2844,11 +2930,13 @@ export default function (pi: ExtensionAPI) {
             `${f.minimum !== undefined ? ` from ${f.minimum}` : ""}${f.maximum !== undefined ? ` to ${f.maximum}` : ""}`, "warning");
         }
       } else {
-        const got = await ctx.ui.input(question, f.required ? "" : "Enter to skip");
+        const got = await ctx.ui.input(question, f.required ? "" : "Enter to skip", { signal });
+        if (signal?.aborted) return "closed";
         if (got === undefined) return undefined;
         if (got.trim()) content[f.id] = got.trim();
       }
     }
+    if (signal?.aborted) return "closed";
     return content;
   }
 
@@ -4250,6 +4338,8 @@ export default function (pi: ExtensionAPI) {
     alertTimers.clear();
     for (const q of quiet.values()) if (q.timer) clearTimeout(q.timer);
     quiet.clear();
+    activeFormWatch?.stop();
+    activeFormWatch = undefined;
     for (const shell of shells.values()) shell.fail(new Error("pi's session was replaced"));
     feed?.abort();
     feed = undefined;
