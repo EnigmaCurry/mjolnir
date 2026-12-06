@@ -5,7 +5,9 @@ import {
   applyScrollDelta,
   buildCopyPickChoices,
   buildVisibleConversation,
+  compactLinesForCopyAll,
   copyToClipboard,
+  detectMultiplexer,
   earlierEntriesBanner,
   formatCopyNotice,
   historyItemToEntry,
@@ -13,10 +15,12 @@ import {
   mergeHistoryPage,
   osc52Sequence,
   parseCopyCommand,
+  reconcileHistoryOnTranscript,
   routeThreadMouse,
   SAFE_OSC52_ENCODED_BYTES,
   selectCopyTarget,
   type HistoryItem,
+  type HistoryPagingState,
   type ThreadEntry,
   type ThreadMouseEvent,
 } from "./thread.ts";
@@ -416,4 +420,166 @@ test("earlierEntriesBanner stays quiet on short sessions and reports loading, er
     earlierEntriesBanner({ title: "S", hiddenLocal: 0, loadingHistory: false, confirmedMoreHistory: true }),
     "… earlier entries of S available (scroll up to load)",
   );
+});
+
+test("OSC 52 wraps in tmux and GNU screen DCS passthrough and surfaces honest passthrough notices", async () => {
+  const b64 = Buffer.from("hello", "utf8").toString("base64");
+
+  // tmux wraps with \x1bPtmux; ... \x1b\\ and doubles every inner \x1b.
+  assert.equal(detectMultiplexer({ TMUX: "/tmp/tmux-1000/default,123,0" }), "tmux");
+  assert.equal(
+    osc52Sequence("hello", { TMUX: "/tmp/tmux-1000/default,123,0" }),
+    `\x1bPtmux;\x1b\x1b]52;c;${b64}\x07\x1b\\`,
+  );
+
+  // GNU screen wraps with \x1bP ... \x1b\\ and chunks long payloads <= 512 bytes per DCS block.
+  assert.equal(detectMultiplexer({ STY: "1234.pts-0.host" }), "screen");
+  assert.equal(
+    osc52Sequence("hello", { STY: "1234.pts-0.host" }),
+    `\x1bP\x1b]52;c;${b64}\x07\x1b\\`,
+  );
+  const longText = "Z".repeat(900);
+  const screenLong = osc52Sequence(longText, { STY: "1234.pts-0.host" });
+  const chunks = screenLong.match(/\x1bP[\s\S]*?\x1b\\/g) ?? [];
+  assert.ok(chunks.length >= 3, `expected >=3 screen DCS chunks, got ${chunks.length}`);
+  const unwrapped = chunks.map((c) => c.slice(2, -2)).join("");
+  assert.equal(unwrapped, osc52Sequence(longText));
+
+  // SSH + tmux: emits wrapped OSC 52, sets multiplexer: "tmux", and flash says "sent" + "allow-passthrough" rather than claiming "copied".
+  const tmuxOut: string[] = [];
+  const tmuxRes = await copyToClipboard("secret-free answer", {
+    platform: "linux",
+    env: { SSH_TTY: "/dev/pts/1", TMUX: "/tmp/tmux-1000/default,123,0" },
+    isTTY: true,
+    writeStdout: (s) => tmuxOut.push(s),
+    runCommand: async () => {
+      throw new Error("should not call local clipboard over SSH");
+    },
+  });
+  assert.equal(tmuxRes.ok, true);
+  assert.equal(tmuxRes.multiplexer, "tmux");
+  assert.deepEqual(tmuxOut, [osc52Sequence("secret-free answer", { TMUX: "1" })]);
+  const tmuxNotice = formatCopyNotice("last reply", tmuxRes);
+  assert.match(tmuxNotice, /^sent last reply via tmux OSC 52 passthrough/);
+  assert.match(tmuxNotice, /allow-passthrough/);
+
+  // SSH + screen: emits screen DCS passthrough and honest notice.
+  const screenOut: string[] = [];
+  const screenRes = await copyToClipboard("hello screen", {
+    platform: "linux",
+    env: { SSH_CONNECTION: "1.2.3.4 1 5.6.7.8 22", STY: "99.pts-0.host" },
+    isTTY: true,
+    writeStdout: (s) => screenOut.push(s),
+    runCommand: async () => false,
+  });
+  assert.equal(screenRes.ok, true);
+  assert.equal(screenRes.multiplexer, "screen");
+  assert.deepEqual(screenOut, [osc52Sequence("hello screen", { STY: "99.pts-0.host" })]);
+  assert.match(formatCopyNotice("last reply", screenRes), /^sent last reply via screen OSC 52 passthrough/);
+
+  // Local Wayland inside tmux: wl-copy succeeds directly (no multiplexer caveat on result), secondary OSC 52 is still tmux-wrapped.
+  const localMuxOut: string[] = [];
+  const localMuxRes = await copyToClipboard("hi", {
+    platform: "linux",
+    env: { WAYLAND_DISPLAY: "wayland-1", TMUX: "/tmp/tmux-1000/default,123,0" },
+    isTTY: true,
+    writeStdout: (s) => localMuxOut.push(s),
+    runCommand: async () => true,
+  });
+  assert.equal(localMuxRes.ok, true);
+  assert.equal(localMuxRes.via, "wl-copy");
+  assert.equal(localMuxRes.multiplexer, undefined);
+  assert.deepEqual(localMuxOut, [osc52Sequence("hi", { TMUX: "1" })]);
+  assert.match(formatCopyNotice("last reply", localMuxRes), /^copied last reply .* via wl-copy\)$/);
+});
+
+test("/copy all compacts tool, terminal, thought, and mailbox evidence blocks while keeping full replies", () => {
+  const entries: ThreadEntry[] = [
+    makeEntry(1, "user", ["Summarize the diff"]),
+    makeEntry(2, "thought", Array.from({ length: 12 }, (_, i) => `thought ${i + 1}`), "Thinking"),
+    makeEntry(3, "tool", Array.from({ length: 20 }, (_, i) => `tool line ${i + 1}`), "Tool · done"),
+    makeEntry(4, "terminal", Array.from({ length: 15 }, (_, i) => `term line ${i + 1}`), "Terminal"),
+    makeEntry(5, "user", [
+      "Mailbox events:",
+      "  - Child task abc completed",
+      "    State: parked",
+      "    Report directory: /tmp/report",
+      "    Line 1",
+      "    Line 2",
+      "    Line 3",
+      "    Line 4",
+      "    Line 5",
+      "    Line 6",
+      "    Line 7 secret",
+    ]),
+    makeEntry(6, "agent", Array.from({ length: 15 }, (_, i) => `reply line ${i + 1}`)),
+  ];
+
+  assert.equal(compactLinesForCopyAll(entries[1]).length, 7);
+  assert.equal(compactLinesForCopyAll(entries[2])[6], "… 14 more lines");
+  assert.equal(compactLinesForCopyAll(entries[3])[6], "… 9 more lines");
+
+  const all = selectCopyTarget(entries, { kind: "all" });
+  assert.ok(!("error" in all));
+  assert.match(all.description, /loaded thread since clear \(6 entries, compacted\)/);
+  assert.doesNotMatch(all.text, /thought 12/);
+  assert.doesNotMatch(all.text, /tool line 20/);
+  assert.doesNotMatch(all.text, /term line 15/);
+  assert.doesNotMatch(all.text, /State: parked/);
+  assert.doesNotMatch(all.text, /Line 7 secret/);
+  assert.match(all.text, /reply line 15/);
+});
+
+test("reconcileHistoryOnTranscript clears olderEntries/cursor/hasMoreHistory on /clear and resets cleanly on server reset", () => {
+  const state: HistoryPagingState = {
+    olderEntries: [makeEntry(10, "user", ["old"]), makeEntry(11, "agent", ["old reply"])],
+    historyCursor: { position: 10, stable_id: "h10" },
+    hasMoreHistory: true,
+    loadingHistory: true,
+    historyError: "503",
+    historyGeneration: 0,
+    liveClearId: null,
+  };
+
+  // Normal delta with no clear mark leaves loaded older history intact.
+  const live: ThreadEntry[] = [makeEntry(50, "user", ["hi"]), makeEntry(51, "agent", ["hello"])];
+  assert.equal(reconcileHistoryOnTranscript(state, live, false), false);
+  assert.equal(state.olderEntries.length, 2);
+  assert.equal(state.hasMoreHistory, true);
+  assert.equal(state.historyGeneration, 0);
+
+  // /clear arrives in live entries: drops olderEntries/cursor/error/loading, sets hasMoreHistory = false, bumps generation.
+  live.push(makeEntry(60, "system", ["Context cleared — a new conversation starts here."]));
+  assert.equal(reconcileHistoryOnTranscript(state, live, false), true);
+  assert.deepEqual(state.olderEntries, []);
+  assert.equal(state.historyCursor, null);
+  assert.equal(state.hasMoreHistory, false);
+  assert.equal(state.loadingHistory, false);
+  assert.equal(state.historyError, undefined);
+  assert.equal(state.historyGeneration, 1);
+  assert.equal(state.liveClearId, 60);
+
+  // Subsequent delta after the same /clear does NOT reset again.
+  live.push(makeEntry(61, "user", ["fresh prompt"]));
+  assert.equal(reconcileHistoryOnTranscript(state, live, false), false);
+  assert.equal(state.historyGeneration, 1);
+  assert.equal(state.hasMoreHistory, false);
+
+  // A second /clear at id=80 resets again and bumps generation.
+  live.push(makeEntry(80, "system", ["Context cleared — a new conversation starts here."]));
+  assert.equal(reconcileHistoryOnTranscript(state, live, false), true);
+  assert.equal(state.liveClearId, 80);
+  assert.equal(state.historyGeneration, 2);
+  assert.equal(state.hasMoreHistory, false);
+
+  // Server transcript reset without any live clear mark clears stale cache and re-arms hasMoreHistory.
+  state.olderEntries = [makeEntry(5, "user", ["stale"])];
+  state.historyCursor = { position: 5, stable_id: "h5" };
+  const afterReset = [makeEntry(90, "user", ["restarted window"])];
+  assert.equal(reconcileHistoryOnTranscript(state, afterReset, true), true);
+  assert.deepEqual(state.olderEntries, []);
+  assert.equal(state.historyCursor, null);
+  assert.equal(state.hasMoreHistory, true);
+  assert.equal(state.liveClearId, null);
+  assert.equal(state.historyGeneration, 3);
 });

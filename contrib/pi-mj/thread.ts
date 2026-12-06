@@ -160,6 +160,71 @@ export function entriesSinceClear<T extends Pick<ThreadEntry, "role" | "lines">>
   return entries;
 }
 
+/** Highest `Context cleared` entry id in `entries`, or `null` if none is present. */
+export function newestClearMarkId(entries: Iterable<Pick<ThreadEntry, "id" | "role" | "lines">>): number | null {
+  let latest: number | null = null;
+  for (const entry of entries) {
+    if (isClearMarkEntry(entry) && (latest === null || entry.id > latest)) latest = entry.id;
+  }
+  return latest;
+}
+
+/** Mutable history-paging fields on an attached session, reconciled when live entries update. */
+export interface HistoryPagingState<T extends ThreadEntry = ThreadEntry> {
+  olderEntries: T[];
+  historyCursor: HistoryCursor | null;
+  hasMoreHistory: boolean;
+  loadingHistory: boolean;
+  historyError?: string;
+  /** Incremented whenever older history is discarded so stale in-flight fetches are ignored. */
+  historyGeneration: number;
+  /** Highest live `Context cleared` entry id already reconciled. */
+  liveClearId: number | null;
+}
+
+/**
+ * Reconcile stored history state after a `GET /conversations/{id}` update.
+ *
+ * - When a new `Context cleared` entry appears in the live entries (from `/clear`,
+ *   `/new`, `/reset`, or another surface), discards `olderEntries`, clears
+ *   `historyCursor`/`historyError`/`loadingHistory`, sets `hasMoreHistory = false`
+ *   (nothing before the clear belongs to this conversation), and bumps
+ *   `historyGeneration` so any in-flight `/sessions/{id}/history` fetch is dropped.
+ * - When the server forces a transcript `reset` without a live clear mark, clears
+ *   stale cached `olderEntries`/`historyCursor` and re-arms `hasMoreHistory = true`
+ *   against the new live window.
+ *
+ * Returns `true` if history state was reset.
+ */
+export function reconcileHistoryOnTranscript<T extends ThreadEntry>(
+  state: HistoryPagingState<T>,
+  liveEntries: Iterable<T>,
+  reset: boolean,
+): boolean {
+  const clearId = newestClearMarkId(liveEntries);
+  if (clearId !== null && clearId !== state.liveClearId) {
+    state.liveClearId = clearId;
+    state.olderEntries = [];
+    state.historyCursor = null;
+    state.hasMoreHistory = false;
+    state.loadingHistory = false;
+    state.historyError = undefined;
+    state.historyGeneration += 1;
+    return true;
+  }
+  if (reset && clearId === null) {
+    state.liveClearId = null;
+    state.olderEntries = [];
+    state.historyCursor = null;
+    state.hasMoreHistory = true;
+    state.loadingHistory = false;
+    state.historyError = undefined;
+    state.historyGeneration += 1;
+    return true;
+  }
+  return false;
+}
+
 /** Convert a stored `HistoryItem` from `/sessions/{id}/history` into a `ThreadEntry`. */
 export function historyItemToEntry(item: HistoryItem): ThreadEntry {
   const role = item.role === "plan_proposal" ? "plan-proposal" : item.role;
@@ -383,11 +448,59 @@ export function entryPlainText(entry: Pick<ThreadEntry, "lines">): string {
   return entry.lines.join("\n");
 }
 
+/**
+ * A child's hand-back in a "Mailbox events:" entry, as its event line and
+ * the child's own report, without Mjolnir's evidence block (state, the
+ * observation note, processes, working tree, changes, report directory).
+ * Other events stay as they are.
+ */
+export function compactMailboxLines(lines: string[]): string[] {
+  if (lines[0] !== "Mailbox events:") return lines;
+  const out: string[] = [];
+  let event: string[] = [];
+  const flush = () => {
+    if (!event.length) return;
+    const at = event.findIndex((l) => /^\s*Report directory:/.test(l));
+    if (at < 0) {
+      out.push(...event.map((l) => l.replace(/^ {2}/, "")));
+    } else {
+      const head = event[0].replace(/^\s*-\s*/, "").replace(/^Child task /, "");
+      const report = event.slice(at + 1).map((l) => l.replace(/^ {4}/, ""));
+      while (report.length && !report[0].trim()) report.shift();
+      out.push(`↳ ${head}`, ...report.slice(0, 6).map((l) => `  ${l}`));
+      if (report.length > 6) out.push(`  … ${report.length - 6} more lines (Ctrl+O)`);
+    }
+    event = [];
+  };
+  for (const line of lines.slice(1)) {
+    if (/^ {2}- /.test(line)) {
+      flush();
+      event = [line];
+    } else event.push(line);
+  }
+  flush();
+  return out;
+}
+
+/**
+ * Compact an entry for `/copy all` so it matches the compacted view instead of
+ * dumping megabytes of raw tool output, terminal logs, reasoning traces, or
+ * mailbox evidence blocks. Individual entries copied via `/copy [N]` or
+ * `/copy pick` still copy full raw text.
+ */
+export function compactLinesForCopyAll(entry: Pick<ThreadEntry, "role" | "lines">): string[] {
+  let lines = compactMailboxLines(entry.lines);
+  if ((entry.role === "tool" || entry.role === "terminal" || entry.role === "thought") && lines.length > 6) {
+    lines = [...lines.slice(0, 6), `… ${lines.length - 6} more lines`];
+  }
+  return lines;
+}
+
 export function formatAllEntriesText(entries: ThreadEntry[], officerTitle?: string): string {
   const blocks: string[] = [];
   for (const entry of entries) {
     const label = officerTitle && entry.role === "agent" ? officerTitle : entry.label;
-    const body = entryPlainText(entry);
+    const body = compactLinesForCopyAll(entry).join("\n");
     blocks.push(body ? `${entry.glyph} ${label}\n${body}` : `${entry.glyph} ${label}`);
   }
   return blocks.join("\n\n");
@@ -399,8 +512,9 @@ export interface CopySelection {
 }
 
 /**
- * Pick the full raw text for a `/copy` request from `entries` (oldest first,
- * already filtered with `entriesSinceClear`).
+ * Pick the text for a `/copy` request from `entries` (oldest first, already
+ * filtered with `entriesSinceClear`). Individual replies copy full raw text;
+ * `/copy all` copies the loaded conversation in compacted form.
  */
 export function selectCopyTarget(
   entries: ThreadEntry[],
@@ -413,7 +527,7 @@ export function selectCopyTarget(
   if (request.kind === "all") {
     return {
       text: formatAllEntriesText(entries, officerTitle),
-      description: `conversation (${entries.length} ${entries.length === 1 ? "entry" : "entries"})`,
+      description: `loaded thread since clear (${entries.length} ${entries.length === 1 ? "entry" : "entries"}, compacted)`,
     };
   }
 
@@ -467,12 +581,40 @@ export function formatByteSize(bytes: number): string {
  */
 export const SAFE_OSC52_ENCODED_BYTES = 100_000;
 
+export type TerminalMultiplexer = "tmux" | "screen";
+
+export function detectMultiplexer(env: Record<string, string | undefined>): TerminalMultiplexer | undefined {
+  if (env.TMUX) return "tmux";
+  if (env.STY) return "screen";
+  return undefined;
+}
+
 export function isRemoteTerminal(env: Record<string, string | undefined>): boolean {
   return Boolean(env.SSH_TTY || env.SSH_CLIENT || env.SSH_CONNECTION);
 }
 
-export function osc52Sequence(text: string): string {
-  return `\x1b]52;c;${Buffer.from(text, "utf8").toString("base64")}\x07`;
+/** GNU screen's internal DCS string buffer is 768 bytes; chunk safely below it. */
+const SCREEN_DCS_CHUNK = 512;
+
+/**
+ * Build an OSC 52 clipboard sequence, wrapped in DCS passthrough when inside
+ * tmux (`$TMUX`) or GNU screen (`$STY`) so the multiplexer can forward it to
+ * the outer terminal.
+ */
+export function osc52Sequence(text: string, env: Record<string, string | undefined> = {}): string {
+  const raw = `\x1b]52;c;${Buffer.from(text, "utf8").toString("base64")}\x07`;
+  const mux = detectMultiplexer(env);
+  if (mux === "tmux") {
+    return `\x1bPtmux;${raw.replaceAll("\x1b", "\x1b\x1b")}\x1b\\`;
+  }
+  if (mux === "screen") {
+    let out = "";
+    for (let i = 0; i < raw.length; i += SCREEN_DCS_CHUNK) {
+      out += `\x1bP${raw.slice(i, i + SCREEN_DCS_CHUNK)}\x1b\\`;
+    }
+    return out;
+  }
+  return raw;
 }
 
 export function localClipboardCommands(
@@ -504,12 +646,19 @@ export interface CopyResult {
   bytes: number;
   lines: number;
   largeOsc52?: boolean;
+  /** Set when delivery relied on OSC 52 passthrough inside tmux/screen (unverifiable). */
+  multiplexer?: TerminalMultiplexer;
   error?: string;
 }
 
 /**
- * Spawn a local clipboard command without hanging on background daemons like
- * `wl-copy` (which fork and inherit stdout/stderr if piped).
+ * Spawn a local clipboard command (`wl-copy`, `xclip`, `xsel`, `pbcopy`, etc.).
+ *
+ * Intentionally detached (`detached: true` + `unref()`) with stdout/stderr
+ * ignored: on Wayland and X11, `wl-copy` and `xclip` fork a background
+ * selection-owner daemon that MUST outlive pi/this process to keep serving
+ * paste requests until another application replaces the clipboard; ignoring
+ * stdout/stderr prevents the spawn from blocking on the daemon's inherited fds.
  */
 export function runDetachedClipboardCommand(command: string, args: string[], input: string, timeoutMs = 5000): Promise<boolean> {
   return new Promise((resolve) => {
@@ -551,8 +700,9 @@ export function runDetachedClipboardCommand(command: string, args: string[], inp
 
 /**
  * Copy arbitrarily long text to the user's clipboard:
- * - Over SSH: emits OSC 52 to the controlling terminal (never writes to the
- *   remote host's local clipboard) with no artificial refusal cap.
+ * - Over SSH: emits OSC 52 to the controlling terminal (wrapped in tmux/screen
+ *   DCS passthrough when `$TMUX`/`$STY` is set; never writes to the remote
+ *   host's local clipboard) with no artificial refusal cap.
  * - Locally: uses the system clipboard tool (`wl-copy`, `xclip`/`xsel`,
  *   `pbcopy`, `clip`) which handles any size, plus OSC 52 when within the
  *   conservative 100 KB encoded threshold (or as a fallback if no local tool
@@ -569,6 +719,7 @@ export async function copyToClipboard(text: string, deps: ClipboardDeps = {}): P
   const lines = text.length === 0 ? 0 : text.split("\n").length;
   const remote = isRemoteTerminal(env);
   const encodedLength = Math.ceil(bytes / 3) * 4;
+  const multiplexer = detectMultiplexer(env);
 
   if (!remote) {
     for (const [cmd, args] of localClipboardCommands(platform, env)) {
@@ -577,7 +728,7 @@ export async function copyToClipboard(text: string, deps: ClipboardDeps = {}): P
         // but skip huge OSC 52 so a terminal with a smaller OSC 52 buffer
         // cannot overwrite the full payload we just sent to wl-copy/pbcopy.
         if (isTTY && encodedLength <= SAFE_OSC52_ENCODED_BYTES) {
-          writeStdout(osc52Sequence(text));
+          writeStdout(osc52Sequence(text, env));
         }
         return { ok: true, via: cmd, bytes, lines };
       }
@@ -585,13 +736,14 @@ export async function copyToClipboard(text: string, deps: ClipboardDeps = {}): P
   }
 
   if (isTTY) {
-    writeStdout(osc52Sequence(text));
+    writeStdout(osc52Sequence(text, env));
     return {
       ok: true,
       via: "OSC 52",
       bytes,
       lines,
       largeOsc52: encodedLength > SAFE_OSC52_ENCODED_BYTES,
+      ...(multiplexer ? { multiplexer } : {}),
     };
   }
 
@@ -605,7 +757,20 @@ export async function copyToClipboard(text: string, deps: ClipboardDeps = {}): P
 
 export function formatCopyNotice(description: string, result: CopyResult): string {
   if (!result.ok) return `could not copy ${description}: ${result.error ?? "clipboard unavailable"}`;
-  const base = `copied ${description} (${result.lines} ${result.lines === 1 ? "line" : "lines"}, ${formatByteSize(result.bytes)} via ${result.via})`;
+  const size = `${result.lines} ${result.lines === 1 ? "line" : "lines"}, ${formatByteSize(result.bytes)}`;
+  if (result.multiplexer === "tmux") {
+    const caveat = result.largeOsc52
+      ? "requires tmux allow-passthrough on; over 75 KB may truncate"
+      : "requires tmux allow-passthrough on (or set-clipboard)";
+    return `sent ${description} via tmux OSC 52 passthrough (${size} — ${caveat})`;
+  }
+  if (result.multiplexer === "screen") {
+    const caveat = result.largeOsc52
+      ? "requires outer terminal OSC 52; over 75 KB may truncate"
+      : "requires outer terminal OSC 52 support";
+    return `sent ${description} via screen OSC 52 passthrough (${size} — ${caveat})`;
+  }
+  const base = `copied ${description} (${size} via ${result.via})`;
   return result.largeOsc52
     ? `${base} — over 75 KB; terminals with a small OSC 52 limit may truncate`
     : base;

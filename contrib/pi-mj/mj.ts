@@ -69,6 +69,7 @@ import {
   applyScrollDelta,
   buildCopyPickChoices,
   buildVisibleConversation,
+  compactMailboxLines,
   copyToClipboard,
   earlierEntriesBanner,
   entryPlainText,
@@ -76,6 +77,7 @@ import {
   HistoryWindow,
   mergeHistoryPage,
   parseCopyCommand,
+  reconcileHistoryOnTranscript,
   routeThreadMouse,
   selectCopyTarget,
   type HistoryCursor,
@@ -434,6 +436,10 @@ interface Attached {
   loadingHistory: boolean;
   /** Last error from loading earlier history (cleared on next attempt). */
   historyError?: string;
+  /** Bumped when history state is reset (e.g. /clear) so stale in-flight fetches are ignored. */
+  historyGeneration: number;
+  /** Highest live `Context cleared` entry id already reconciled. */
+  liveClearId: number | null;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -629,31 +635,7 @@ export default function (pi: ExtensionAPI) {
    * Ctrl+O shows it all. Other events stay as they are.
    */
   function compactMailbox(lines: string[]): string[] {
-    if (lines[0] !== "Mailbox events:") return lines;
-    const out: string[] = [];
-    let event: string[] = [];
-    const flush = () => {
-      if (!event.length) return;
-      const at = event.findIndex((l) => /^\s*Report directory:/.test(l));
-      if (at < 0) {
-        out.push(...event.map((l) => l.replace(/^ {2}/, "")));
-      } else {
-        const head = event[0].replace(/^\s*-\s*/, "").replace(/^Child task /, "");
-        const report = event.slice(at + 1).map((l) => l.replace(/^ {4}/, ""));
-        while (report.length && !report[0].trim()) report.shift();
-        out.push(`↳ ${head}`, ...report.slice(0, 6).map((l) => `  ${l}`));
-        if (report.length > 6) out.push(`  … ${report.length - 6} more lines (Ctrl+O)`);
-      }
-      event = [];
-    };
-    for (const line of lines.slice(1)) {
-      if (/^ {2}- /.test(line)) {
-        flush();
-        event = [line];
-      } else event.push(line);
-    }
-    flush();
-    return out;
+    return compactMailboxLines(lines);
   }
 
   function note(lines: string[]): void {
@@ -1255,6 +1237,7 @@ export default function (pi: ExtensionAPI) {
           a.entries.set(entry.id, entry);
           if (entry.command_id) shells.get(entry.command_id)?.update(entry);
         }
+        reconcileHistoryOnTranscript(a, a.entries.values(), Boolean(t.reset));
         a.afterSeq = t.latest_seq;
         a.presentationKey = t.presentation_key;
         if (a.wanted < t.latest_seq) a.wanted = t.latest_seq;
@@ -1817,6 +1800,8 @@ export default function (pi: ExtensionAPI) {
       historyCursor: null,
       hasMoreHistory: true,
       loadingHistory: false,
+      historyGeneration: 0,
+      liveClearId: null,
     };
     attached = a;
     announce();
@@ -3189,26 +3174,27 @@ export default function (pi: ExtensionAPI) {
       a.hasMoreHistory = false;
       return;
     }
+    const gen = a.historyGeneration;
     a.loadingHistory = true;
     a.historyError = undefined;
     threadRedraw?.();
     try {
       const qs = `?before_position=${before.position}&before_id=${encodeURIComponent(before.stable_id)}`;
       const page = await daemon.request<HistoryPage>("GET", `/sessions/${a.id}/history${qs}`, undefined, feed?.signal);
-      if (attached !== a) return;
+      if (attached !== a || a.historyGeneration !== gen) return;
       const merged = mergeHistoryPage(a.olderEntries, page.items ?? [], oldestLiveId);
       a.olderEntries = merged.olderEntries;
       a.historyCursor = page.before ?? null;
       a.hasMoreHistory = !merged.hitClear && page.before !== null;
     } catch (e) {
-      if (attached !== a) return;
+      if (attached !== a || a.historyGeneration !== gen) return;
       if (e instanceof HttpError && e.status === 404) {
         a.hasMoreHistory = false;
       } else {
         a.historyError = (e as Error).message;
       }
     } finally {
-      a.loadingHistory = false;
+      if (a.historyGeneration === gen) a.loadingHistory = false;
       threadRedraw?.();
     }
   }
@@ -3315,7 +3301,7 @@ export default function (pi: ExtensionAPI) {
           if (!picked) return;
           const who = officerTitle && picked.entry.role === "agent" ? officerTitle : picked.entry.label;
           const res = await copyToClipboard(entryPlainText(picked.entry));
-          showFlash(formatCopyNotice(who, res), res.ok ? "accent" : "error");
+          showFlash(formatCopyNotice(who, res), !res.ok ? "error" : res.multiplexer ? "warning" : "accent");
           return;
         }
         const target = selectCopyTarget(all, req, officerTitle);
@@ -3324,7 +3310,7 @@ export default function (pi: ExtensionAPI) {
           return;
         }
         const res = await copyToClipboard(target.text);
-        showFlash(formatCopyNotice(target.description, res), res.ok ? "accent" : "error");
+        showFlash(formatCopyNotice(target.description, res), !res.ok ? "error" : res.multiplexer ? "warning" : "accent");
       };
       // Something of agent-face's in this pi (its `/face`, the helm's F2, an
       // officer's F3), asked for from the view: handed to it on `event`, the
