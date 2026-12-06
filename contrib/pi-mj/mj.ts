@@ -65,6 +65,25 @@ import {
   type ElicitationWatch,
 } from "./elicitation.ts";
 import { foldChildren, foldText, isInactive, orderRows, stampRows, type Stamps } from "./order.ts";
+import {
+  applyScrollDelta,
+  buildCopyPickChoices,
+  buildVisibleConversation,
+  copyToClipboard,
+  earlierEntriesBanner,
+  entryPlainText,
+  formatCopyNotice,
+  HistoryWindow,
+  mergeHistoryPage,
+  parseCopyCommand,
+  routeThreadMouse,
+  selectCopyTarget,
+  type HistoryCursor,
+  type HistoryPage,
+  type ThreadMouseEvent,
+  type ThreadMouseResult,
+  type TopScrollAction,
+} from "./thread.ts";
 
 // ---------------------------------------------------------------------------
 // Wire types (the subset this console reads; see web/src/api/types.ts)
@@ -405,6 +424,16 @@ interface Attached {
   problem?: string;
   /** What pi-mj itself says of it while its view is up (notes, shell lines sent), newest last. */
   notes: string[][];
+  /** Older entries loaded on demand from `GET /sessions/{id}/history`, ascending by position. */
+  olderEntries: Entry[];
+  /** Cursor for the next older `/sessions/{id}/history` page (`null` until first fetch or exhausted). */
+  historyCursor: HistoryCursor | null;
+  /** Whether `/sessions/{id}/history` may still hold entries before the oldest loaded one. */
+  hasMoreHistory: boolean;
+  /** A `/sessions/{id}/history` request is currently in flight. */
+  loadingHistory: boolean;
+  /** Last error from loading earlier history (cleared on next attempt). */
+  historyError?: string;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -1301,7 +1330,7 @@ export default function (pi: ExtensionAPI) {
     // conversation any more: an attach starts at the clear.
     if (a.first) shown = sinceClear(ready);
     if (a.first && shown.length > ATTACH_HISTORY) {
-      note([`… ${shown.length - ATTACH_HISTORY} earlier entries of ${a.title} not shown`]);
+      if (!THREAD_VIEW) note([`… ${shown.length - ATTACH_HISTORY} earlier entries of ${a.title} not shown`]);
       shown = shown.slice(-ATTACH_HISTORY);
     }
     a.first = false;
@@ -1784,6 +1813,10 @@ export default function (pi: ExtensionAPI) {
       pending: [],
       sending: false,
       notes: [],
+      olderEntries: [],
+      historyCursor: null,
+      hasMoreHistory: true,
+      loadingHistory: false,
     };
     attached = a;
     announce();
@@ -3148,6 +3181,38 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
+  /** Load one older page of stored transcript history from `GET /sessions/{id}/history`. */
+  async function loadOlderHistory(a: Attached, oldestLiveId: number | null): Promise<void> {
+    if (a.loadingHistory || !a.hasMoreHistory) return;
+    const before = a.historyCursor ?? (oldestLiveId !== null ? { position: oldestLiveId, stable_id: "" } : null);
+    if (!before) {
+      a.hasMoreHistory = false;
+      return;
+    }
+    a.loadingHistory = true;
+    a.historyError = undefined;
+    threadRedraw?.();
+    try {
+      const qs = `?before_position=${before.position}&before_id=${encodeURIComponent(before.stable_id)}`;
+      const page = await daemon.request<HistoryPage>("GET", `/sessions/${a.id}/history${qs}`, undefined, feed?.signal);
+      if (attached !== a) return;
+      const merged = mergeHistoryPage(a.olderEntries, page.items ?? [], oldestLiveId);
+      a.olderEntries = merged.olderEntries;
+      a.historyCursor = page.before ?? null;
+      a.hasMoreHistory = !merged.hitClear && page.before !== null;
+    } catch (e) {
+      if (attached !== a) return;
+      if (e instanceof HttpError && e.status === 404) {
+        a.hasMoreHistory = false;
+      } else {
+        a.historyError = (e as Error).message;
+      }
+    } finally {
+      a.loadingHistory = false;
+      threadRedraw?.();
+    }
+  }
+
   function showThread(ctx: ExtensionContext): void {
     const a = attached;
     if (!ctx.hasUI || !a || threadClose) return;
@@ -3173,9 +3238,37 @@ export default function (pi: ExtensionAPI) {
       const editor = new Editor(tui, editorTheme);
       /** Lines scrolled up from the newest. */
       let scroll = 0;
+      let lastMaxScroll = 0;
+      let editorStartRow = 0;
+      let editorHeight = 0;
+      let lastAllLength = 0;
+      let lastHasClearMark = false;
+      let lastOldestLiveId: number | null = null;
+      const historyWindow = new HistoryWindow(ATTACH_HISTORY);
+      let renderCacheWidth = 0;
+      let renderCacheOfficer: string | undefined;
+      const renderedEntries = new Map<number, { seq: number; lines: string[] }>();
+      let flash: { text: string; tone: "accent" | "warning" | "error" } | undefined;
+      let flashTimer: ReturnType<typeof setTimeout> | undefined;
+      const showFlash = (text: string, tone: "accent" | "warning" | "error" = "accent"): void => {
+        if (closed) return;
+        flash = { text, tone };
+        if (flashTimer) clearTimeout(flashTimer);
+        flashTimer = setTimeout(() => {
+          flashTimer = undefined;
+          if (!closed) {
+            flash = undefined;
+            tui.requestRender();
+          }
+        }, 4000);
+        flashTimer.unref?.();
+        tui.requestRender();
+      };
       const end = (how: "back" | "map" | "gone") => {
         if (closed) return;
         closed = true;
+        if (flashTimer) clearTimeout(flashTimer);
+        flashTimer = undefined;
         threadRedraw = undefined;
         threadClose = undefined;
         threadHandle = undefined;
@@ -3188,6 +3281,50 @@ export default function (pi: ExtensionAPI) {
       const quit = (): void => {
         end("gone");
         ctx.shutdown();
+      };
+      const onScrollPastTop = (): TopScrollAction => {
+        if (historyWindow.revealMore(lastAllLength, ATTACH_HISTORY)) return "expanded";
+        if (!lastHasClearMark && a.hasMoreHistory && !a.loadingHistory && lastOldestLiveId !== null) {
+          void loadOlderHistory(a, lastOldestLiveId);
+          return "loading";
+        }
+        return "none";
+      };
+      const stepScroll = (deltaUp: number): boolean => {
+        const res = applyScrollDelta(scroll, deltaUp, lastMaxScroll, onScrollPastTop);
+        scroll = res.scroll;
+        return res.changed;
+      };
+      const runCopy = async (raw: string): Promise<void> => {
+        const req = parseCopyCommand(raw);
+        if (!req || req.kind === "usage") {
+          showFlash("usage: /copy [N | all | pick] — copy last reply, Nth from last, whole thread, or pick", "warning");
+          return;
+        }
+        const officerTitle = officerOf(a.id)?.title;
+        const { all } = buildVisibleConversation(a.entries.values(), a.olderEntries, Number.MAX_SAFE_INTEGER);
+        if (req.kind === "pick") {
+          const choices = buildCopyPickChoices(all, officerTitle);
+          if (!choices.length) {
+            showFlash("nothing in this conversation to copy yet", "warning");
+            return;
+          }
+          const chosenLabel = await aside(() => ctx.ui.select("Copy which entry?", choices.map((c) => c.label)));
+          if (!chosenLabel) return;
+          const picked = choices.find((c) => c.label === chosenLabel);
+          if (!picked) return;
+          const who = officerTitle && picked.entry.role === "agent" ? officerTitle : picked.entry.label;
+          const res = await copyToClipboard(entryPlainText(picked.entry));
+          showFlash(formatCopyNotice(who, res), res.ok ? "accent" : "error");
+          return;
+        }
+        const target = selectCopyTarget(all, req, officerTitle);
+        if ("error" in target) {
+          showFlash(target.error, "warning");
+          return;
+        }
+        const res = await copyToClipboard(target.text);
+        showFlash(formatCopyNotice(target.description, res), res.ok ? "accent" : "error");
       };
       // Something of agent-face's in this pi (its `/face`, the helm's F2, an
       // officer's F3), asked for from the view: handed to it on `event`, the
@@ -3207,10 +3344,18 @@ export default function (pi: ExtensionAPI) {
       editor.onSubmit = (value: string) => {
         const text = value.trim();
         editor.setText("");
+        if (!text) {
+          tui.requestRender();
+          return;
+        }
+        if (attached !== a) return end("gone");
+        // /copy preserves the current scroll position so reading older replies is uninterrupted.
+        if (parseCopyCommand(text)) {
+          tui.requestRender();
+          return void runCopy(text);
+        }
         scroll = 0;
         tui.requestRender();
-        if (!text) return;
-        if (attached !== a) return end("gone");
         if (atHome && ["/quit", "/exit"].includes(text)) return quit();
         if (["/detach", "/back", "/mj detach", "/exit"].includes(text)) {
           if (atHome) return void note(["this is the console's own session: /quit (or Ctrl+D) ends the console, and it goes on"]);
@@ -3251,6 +3396,7 @@ export default function (pi: ExtensionAPI) {
           (editor as unknown as { focused: boolean }).focused = v;
         },
         invalidate() {
+          renderedEntries.clear();
           editor.invalidate?.();
         },
         render(width: number): string[] {
@@ -3263,11 +3409,47 @@ export default function (pi: ExtensionAPI) {
             (officer?.place ? theme.fg("dim", ` · ${officer.place}`) : "") +
             (officer?.machine ? theme.fg("dim", ` · ${officer.machine}`) : "");
           const rule = theme.fg("dim", "─".repeat(width));
-          // The conversation, from its last context clear.
+          // The conversation, from its last context clear (with any earlier pages loaded on demand).
           const body: string[] = [];
-          const entries = sinceClear([...a.entries.values()].sort((x, y) => x.id - y.id));
-          for (const entry of entries.slice(-200)) body.push(...entryLines(entry, theme, width, undefined, false, officer?.title), "");
-          if (!entries.length) body.push(theme.fg("dim", a.problem ? "" : "… reading its conversation"));
+          const conv = buildVisibleConversation(a.entries.values(), a.olderEntries, historyWindow.visibleCount);
+          const oldestVisibleId = conv.all.length ? conv.all[0].id : null;
+          const limit = historyWindow.sync(conv.all.length, conv.clearMarkId, oldestVisibleId);
+          const hiddenLocal = Math.max(0, conv.all.length - limit);
+          const visible = hiddenLocal > 0 ? conv.all.slice(-limit) : conv.all;
+          lastAllLength = conv.all.length;
+          lastHasClearMark = conv.hasClearMark;
+          lastOldestLiveId = conv.oldestLiveId;
+          const banner = earlierEntriesBanner({
+            title: a.title,
+            hiddenLocal,
+            loadingHistory: a.loadingHistory,
+            historyError: a.historyError,
+            confirmedMoreHistory: !conv.hasClearMark && a.hasMoreHistory && a.historyCursor !== null,
+          });
+          if (banner) {
+            body.push(...wrapIndented(banner, width, "").map((p) => theme.fg("dim", p)), "");
+          }
+          if (width !== renderCacheWidth || officer?.title !== renderCacheOfficer) {
+            renderedEntries.clear();
+            renderCacheWidth = width;
+            renderCacheOfficer = officer?.title;
+          }
+          for (const entry of visible) {
+            const cached = renderedEntries.get(entry.id);
+            let lines: string[];
+            if (cached && cached.seq === entry.updated_seq) {
+              lines = cached.lines;
+            } else {
+              lines = entryLines(entry, theme, width, undefined, false, officer?.title);
+              renderedEntries.set(entry.id, { seq: entry.updated_seq, lines });
+            }
+            body.push(...lines, "");
+          }
+          if (renderedEntries.size > visible.length + 100) {
+            const keep = new Set(visible.map((e) => e.id));
+            for (const id of renderedEntries.keys()) if (!keep.has(id)) renderedEntries.delete(id);
+          }
+          if (!conv.all.length) body.push(theme.fg("dim", a.problem ? "" : "… reading its conversation"));
           if (row?.attention === "needs_input" && !answering) {
             const form = row.notification_card?.form;
             const asks = form
@@ -3280,9 +3462,14 @@ export default function (pi: ExtensionAPI) {
           if (a.problem) body.push(...wrapIndented(a.problem, width, "").map((p) => theme.fg("error", p)));
           const input = editor.render(width);
           const leave = atHome ? "/quit ends the console (it goes on)" : ROOT ? "esc or ctrl+d back to the console's session (it goes on)" : "esc or ctrl+d back to pi (it goes on)";
-          const help = theme.fg("dim", `enter send · !cmd runs in the session · /answer · pgup/pgdn scroll · ${leave} · F1 map · F2 rooms · F3 post`);
+          const help = flash
+            ? theme.fg(flash.tone, flash.text)
+            : theme.fg("dim", `enter send · !cmd · /answer · /copy · wheel/pgup/pgdn scroll · ${leave} · F1 map · F2 rooms · F3 post`);
           const room = Math.max(1, rows - 2 - input.length - 2);
-          scroll = Math.min(scroll, Math.max(0, body.length - room));
+          editorStartRow = 2 + room + 1;
+          editorHeight = input.length;
+          lastMaxScroll = Math.max(0, body.length - room);
+          scroll = Math.min(scroll, lastMaxScroll);
           const from = Math.max(0, body.length - room - scroll);
           const shown = body.slice(from, from + room);
           const top = from > 0 ? theme.fg("dim", `… ${from} lines above`) : "";
@@ -3294,6 +3481,17 @@ export default function (pi: ExtensionAPI) {
           };
           return [head, rule, ...shown, rule, ...input, help].map(fit).slice(0, rows);
         },
+        handleMouse(event: ThreadMouseEvent): ThreadMouseResult | undefined {
+          const editorMouse = (editor as unknown as { handleMouse?: (e: ThreadMouseEvent) => ThreadMouseResult | undefined }).handleMouse;
+          return routeThreadMouse(
+            event,
+            { editorStartRow, editorHeight },
+            {
+              forwardToEditor: editorMouse ? (e) => editorMouse.call(editor, e) : undefined,
+              onWheel: (deltaUp) => stepScroll(deltaUp),
+            },
+          );
+        },
         handleInput(data: string): void {
           if (matchesKey(data, "escape")) return atHome ? undefined : end("back");
           // Ctrl+D on an empty line: ends the console at home, elsewhere is Esc.
@@ -3301,8 +3499,17 @@ export default function (pi: ExtensionAPI) {
           if (matchesKey(data, "f1")) return end("map");
           if (matchesKey(data, "f2")) return handOver("ship:rooms", "", "F2");
           if (matchesKey(data, "f3")) return handOver("ship:post", "", "F3");
-          if (matchesKey(data, "pageUp")) scroll += 10;
-          else if (matchesKey(data, "pageDown")) scroll = Math.max(0, scroll - 10);
+          if (keybindings.matches(data, "app.message.copy")) {
+            const t = tui as unknown as {
+              hasActiveSelection?: () => boolean;
+              copyActiveSelectionToClipboard?: () => Promise<boolean>;
+            };
+            if (t.hasActiveSelection?.()) void t.copyActiveSelectionToClipboard?.();
+            else void runCopy("/copy");
+            return;
+          }
+          if (matchesKey(data, "pageUp")) stepScroll(10);
+          else if (matchesKey(data, "pageDown")) stepScroll(-10);
           else editor.handleInput(data);
           tui.requestRender();
         },
