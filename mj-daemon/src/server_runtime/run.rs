@@ -603,7 +603,9 @@ pub(crate) async fn start_api(
                             }, prefix).await;
                         }
                         let notice = match (&result, notice_action, &session_id) {
-                            (Err(failure), Some(action), Some(session_id)) => {
+                            (Err(failure), Some(action), Some(session_id))
+                                if !failure.is_elicitation_already_resolved() =>
+                            {
                                 Some((session_id.clone(), failure.conversation_notice(action, action_id)))
                             }
                             _ => None,
@@ -747,17 +749,32 @@ pub(crate) async fn start_api(
                             error: result.as_ref().err().map(|failure| failure.detail.clone()),
                         });
                     if let Err(failure) = &result {
-                        tracing::warn!(
-                            action_id,
-                            reference,
-                            session_id = session_id.as_deref(),
-                            error = %failure.detail,
-                            "phone action failed"
-                        );
+                        if failure.is_elicitation_already_resolved() {
+                            tracing::debug!(
+                                action_id,
+                                reference,
+                                session_id = session_id.as_deref(),
+                                error = %failure.detail,
+                                "elicitation answer arrived after question was already resolved"
+                            );
+                        } else {
+                            tracing::warn!(
+                                action_id,
+                                reference,
+                                session_id = session_id.as_deref(),
+                                error = %failure.detail,
+                                "phone action failed"
+                            );
+                        }
                     }
+                    let recorded_error = result
+                        .as_ref()
+                        .err()
+                        .filter(|failure| !failure.is_elicitation_already_resolved())
+                        .map(|failure| failure.detail.as_str());
                     daemon_runtime.record_browser_action(
                         session_id.as_deref(),
-                        result.as_ref().err().map(|failure| failure.detail.as_str()),
+                        recorded_error,
                         launch_failure,
                     );
                     request_daemon_controller_reload(

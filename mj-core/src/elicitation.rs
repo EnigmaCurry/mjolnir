@@ -19,6 +19,25 @@ pub const OPERATOR_AWAY_ACTION: &str = "away";
 /// Worker-owned permission forms use this namespace in durable resolution records.
 pub const TOOL_PERMISSION_ID_PREFIX: &str = "tool-permission-";
 
+/// Refusal code when an elicitation answer arrives after the question was
+/// already answered, withdrawn, or cancelled elsewhere.
+pub const ELICITATION_ALREADY_RESOLVED_CODE: &str = "elicitation_already_resolved";
+
+/// Refusal returned when a question is no longer pending. Maps to HTTP 409
+/// Conflict with [`ELICITATION_ALREADY_RESOLVED_CODE`].
+#[must_use]
+pub fn elicitation_already_resolved_refusal() -> crate::refusal::Refusal {
+    crate::refusal::Refusal::precondition("that question was already resolved")
+        .with_code(ELICITATION_ALREADY_RESOLVED_CODE)
+}
+
+/// Whether `error` carries [`ELICITATION_ALREADY_RESOLVED_CODE`].
+#[must_use]
+pub fn is_elicitation_already_resolved(error: &anyhow::Error) -> bool {
+    crate::refusal::Refusal::of(error)
+        .is_some_and(|refusal| refusal.code() == Some(ELICITATION_ALREADY_RESOLVED_CODE))
+}
+
 pub const MAX_ELICITATION_BYTES: usize = 64 * 1024;
 const MAX_FIELDS: usize = 32;
 const MAX_OPTIONS: usize = 100;
@@ -1673,5 +1692,25 @@ mod tests {
                 .validate_response(&with_targets(vec!["plan9"]))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn already_resolved_refusal_survives_error_context() {
+        let wrapped = anyhow::anyhow!("elicitation \"q1\" is no longer pending")
+            .context(elicitation_already_resolved_refusal())
+            .context("answer elicitation");
+        assert!(is_elicitation_already_resolved(&wrapped));
+        let refusal = crate::refusal::Refusal::of(&wrapped).expect("refusal present");
+        assert_eq!(refusal.kind(), crate::refusal::RefusalKind::Precondition);
+        assert_eq!(refusal.code(), Some(ELICITATION_ALREADY_RESOLVED_CODE));
+        assert_eq!(refusal.message(), "that question was already resolved");
+
+        let other_refusal = anyhow::Error::new(
+            crate::refusal::Refusal::precondition("something else").with_code("other_code"),
+        );
+        assert!(!is_elicitation_already_resolved(&other_refusal));
+        assert!(!is_elicitation_already_resolved(&anyhow::anyhow!(
+            "relay disconnected"
+        )));
     }
 }

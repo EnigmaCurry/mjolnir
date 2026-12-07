@@ -703,8 +703,7 @@ pub(super) async fn forward_remote_session_request(request: RemoteSessionRequest
                     .respond_elicitation(session_id, elicitation_id, response)
                     .await
             }
-            .await
-            .map_err(|error| format!("{error:#}"));
+            .await;
             let _ = reply.send(result);
         }
         RemoteSessionRequest::StopBackgroundTask {

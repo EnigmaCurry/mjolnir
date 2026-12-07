@@ -225,7 +225,9 @@ impl TerminalOperations for RuntimeState {
                 None if mj_client::review::parse_reviewer_question_id(&elicitation_id)
                     .is_some() =>
                 {
-                    anyhow::bail!("that reviewer question is no longer active")
+                    return Err(anyhow::Error::new(
+                        mj_core::elicitation::elicitation_already_resolved_refusal(),
+                    ));
                 }
                 None => (session_id, elicitation_id),
             };

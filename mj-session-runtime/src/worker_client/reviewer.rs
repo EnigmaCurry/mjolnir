@@ -142,14 +142,15 @@ impl RelayClient {
             elicitation_id: elicitation_id.clone(),
             response,
         };
-        match self.call(request).await? {
-            RelayResponsePayload::ElicitationResolved {
+        match self.call(request).await {
+            Ok(RelayResponsePayload::ElicitationResolved {
                 elicitation_id: resolved,
-            } if resolved == elicitation_id => Ok(()),
-            RelayResponsePayload::ElicitationResolved {
+            }) if resolved == elicitation_id => Ok(()),
+            Ok(RelayResponsePayload::ElicitationResolved {
                 elicitation_id: resolved,
-            } => bail!("relay resolved elicitation {resolved:?}, expected {elicitation_id:?}"),
-            _ => bail!("relay returned an unexpected elicitation response"),
+            }) => bail!("relay resolved elicitation {resolved:?}, expected {elicitation_id:?}"),
+            Ok(_) => bail!("relay returned an unexpected elicitation response"),
+            Err(error) => Err(classify_elicitation_rejection(error)),
         }
     }
 
@@ -533,6 +534,24 @@ fn subagent_completion_delivery(payload: RelayResponsePayload) -> Result<bool> {
     }
 }
 
+fn classify_elicitation_rejection(error: anyhow::Error) -> anyhow::Error {
+    let already_resolved = error
+        .downcast_ref::<RelayRejected>()
+        .is_some_and(|rejected| {
+            rejected.0.code == RelayErrorCode::InvalidState
+                && (rejected.0.message.ends_with(" is no longer pending")
+                    || rejected
+                        .0
+                        .message
+                        .ends_with(" was cancelled before it was answered"))
+        });
+    if already_resolved {
+        error.context(mj_core::elicitation::elicitation_already_resolved_refusal())
+    } else {
+        error
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -550,6 +569,42 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn no_longer_pending_elicitation_rejection_carries_refusal_and_keeps_relay_rejected() {
+        for message in [
+            "elicitation \"q1\" is no longer pending",
+            "elicitation \"q1\" was cancelled before it was answered",
+        ] {
+            let raw = anyhow::Error::new(RelayRejected(mj_core::relay::relay_protocol_error(
+                RelayErrorCode::InvalidState,
+                message,
+                false,
+                None,
+            )));
+            let classified = classify_elicitation_rejection(raw);
+            assert!(
+                mj_core::elicitation::is_elicitation_already_resolved(&classified),
+                "expected already-resolved refusal for {message:?}"
+            );
+            assert!(
+                classified
+                    .downcast_ref::<RelayRejected>()
+                    .is_some_and(|rejected| !rejected.is_retryable()),
+                "RelayRejected must stay on the chain so the session actor keeps its connection"
+            );
+        }
+
+        let validation = anyhow::Error::new(RelayRejected(mj_core::relay::relay_protocol_error(
+            RelayErrorCode::InvalidState,
+            "required field 'choice' is missing",
+            false,
+            None,
+        )));
+        assert!(!mj_core::elicitation::is_elicitation_already_resolved(
+            &classify_elicitation_rejection(validation)
+        ));
     }
 }
 

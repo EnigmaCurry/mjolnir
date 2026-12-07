@@ -89,7 +89,7 @@ pub enum RemoteSessionRequest {
         session_id: String,
         elicitation_id: String,
         response: ElicitationResponse,
-        reply: oneshot::Sender<std::result::Result<(), String>>,
+        reply: oneshot::Sender<Result<()>>,
     },
     StopBackgroundTask {
         session_id: String,
@@ -172,7 +172,10 @@ impl RemoteSessionRequest {
             Self::Sync { reply, .. } => {
                 let _ = reply.send(Err(anyhow::anyhow!(message.to_owned())));
             }
-            Self::RespondElicitation { reply, .. } | Self::StopBackgroundTask { reply, .. } => {
+            Self::RespondElicitation { reply, .. } => {
+                let _ = reply.send(Err(anyhow::anyhow!(message.to_owned())));
+            }
+            Self::StopBackgroundTask { reply, .. } => {
                 let _ = reply.send(Err(message.to_owned()));
             }
             Self::Reviewer { reply, .. } => {

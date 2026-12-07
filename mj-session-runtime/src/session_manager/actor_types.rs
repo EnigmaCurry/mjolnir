@@ -52,7 +52,7 @@ pub enum ActorCommand {
     RespondElicitation {
         elicitation_id: String,
         response: ElicitationResponse,
-        reply: oneshot::Sender<std::result::Result<(), String>>,
+        reply: oneshot::Sender<Result<()>>,
     },
     StopBackgroundTask {
         background_task_id: String,
@@ -220,7 +220,10 @@ impl ActorCommand {
                 }
             }
             Self::RespondElicitation { reply, .. } => {
-                if reply.send(Err(message.to_owned())).is_err() {
+                if reply
+                    .send(Err(anyhow::anyhow!(message.to_owned())))
+                    .is_err()
+                {
                     tracing::debug!(
                         %session_id,
                         operation = "respond_elicitation",

@@ -224,8 +224,12 @@ async fn run_remote_session_actor_inner(
                         "controller daemon request bridge stopped"
                     )));
                 }
-                RemoteSessionRequest::RespondElicitation { reply, .. }
-                | RemoteSessionRequest::StopBackgroundTask { reply, .. } => {
+                RemoteSessionRequest::RespondElicitation { reply, .. } => {
+                    let _ = reply.send(Err(anyhow::anyhow!(
+                        "controller daemon request bridge stopped"
+                    )));
+                }
+                RemoteSessionRequest::StopBackgroundTask { reply, .. } => {
                     let _ = reply.send(Err("controller daemon request bridge stopped".into()));
                 }
                 RemoteSessionRequest::Reviewer { reply, .. } => {
