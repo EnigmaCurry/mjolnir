@@ -325,6 +325,38 @@ export function sanitizeTerminalLine(text: string): string {
 }
 
 /**
+ * Sanitize an agent-reply or notification notice to one safe terminal line,
+ * truncated to `maxChars`. Returns `""` when nothing printable remains.
+ */
+export function formatNoticeGist(text: string, maxChars = 240): string {
+  const line = sanitizeTerminalLine(text);
+  return line.length > maxChars ? `${line.slice(0, maxChars - 1)}…` : line;
+}
+
+/**
+ * Sanitize a session failure (`failure.last_error` or `launch_error`) for
+ * single-line display in notifications, the F1 map, and status banners.
+ */
+export function formatFailureSummary(
+  lastError: string | undefined,
+  opts: { maxLines?: number; dropCloningLines?: boolean } = {},
+): string | undefined {
+  if (!lastError) return undefined;
+  const maxLines = opts.maxLines ?? 2;
+  const dropCloningLines = opts.dropCloningLines ?? false;
+  const cleaned = sanitizeTerminalText(lastError, { preserveNewlines: true });
+  const joined = cleaned
+    .split("\n")
+    .map((line) => sanitizeTerminalLine(line))
+    .filter((line) => line && !line.startsWith("; full diagnostic") && (!dropCloningLines || !line.startsWith("Cloning into")))
+    .slice(0, maxLines)
+    .join(" ")
+    .replace(/Cloning into '[^']*'\.\.\.\s*/g, "");
+  const summary = sanitizeTerminalLine(joined);
+  return summary || undefined;
+}
+
+/**
  * Build single-line, sanitized, unique display labels for `options` that never
  * collide with each other or with reserved dialog action labels (`Decline to
  * answer`, `Type your own answer…`, etc.), so `labels.indexOf(picked)` always

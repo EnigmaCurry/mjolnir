@@ -5,6 +5,8 @@ import {
   buildOptionLabels,
   createAutoAskTracker,
   createThreadOverlayGate,
+  formatFailureSummary,
+  formatNoticeGist,
   formatOptionPreviews,
   isAlreadyResolvedError,
   isElicitationOpenInRow,
@@ -797,4 +799,41 @@ test("ThreadOverlayGate rolls back asideDepth if handle.setHidden throws", async
   assert.equal(gate.isAside, false);
   assert.equal(gate.canAutoAsk(true), true);
   assert.equal(calls, 2);
+});
+
+test("formatNoticeGist strips terminal controls and bidi from agent-reply notices and truncates cleanly", () => {
+  const poisoned =
+    "Can you confirm?\x1b]52;c;cHdu\x07\n\x1b[31mReady\x1b[0m \u202eSPOOF\u202c\x00\x07\x9b2J\tplease";
+  const out = formatNoticeGist(poisoned);
+  assert.equal(out, "Can you confirm? Ready SPOOF please");
+  assert.equal(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(out), false);
+
+  assert.equal(formatNoticeGist("\x1b]0;only-esc\x07\u202e\x07"), "");
+
+  const long = "a".repeat(250);
+  const cut = formatNoticeGist(long);
+  assert.equal(cut.length, 240);
+  assert.equal(cut.endsWith("…"), true);
+});
+
+test("formatFailureSummary strips ESC/OSC/C0/C1/bidi from failure.last_error and launch_error", () => {
+  const err = [
+    "\x1b]0;evil-title\x07Cloning into '/tmp/repo'... \x1b[31mfatal:\x1b[0m auth failed\u202e",
+    "; full diagnostic at /tmp/diag.log",
+    "permission \x1b]52;c;ZGF0YQ==\x07denied\x07",
+    "third line ignored",
+  ].join("\n");
+
+  const summary = formatFailureSummary(err);
+  assert.equal(summary, "fatal: auth failed permission denied");
+  assert.equal(/[\x00-\x1f\x7f-\x9f\u202a-\u202e]/.test(summary!), false);
+
+  const launch = formatFailureSummary(
+    "Cloning into 'foo'\n\x1b[31merror:\x1b[0m missing binary\nsecond\nthird\nfourth",
+    { maxLines: 3, dropCloningLines: true },
+  );
+  assert.equal(launch, "error: missing binary second third");
+
+  assert.equal(formatFailureSummary("\x1b]52;c;abc\x07\x00\u202e"), undefined);
+  assert.equal(formatFailureSummary(undefined), undefined);
 });

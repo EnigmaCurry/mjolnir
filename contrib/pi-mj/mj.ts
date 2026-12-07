@@ -62,6 +62,8 @@ import {
   buildOptionLabels,
   createAutoAskTracker,
   createThreadOverlayGate,
+  formatFailureSummary,
+  formatNoticeGist,
   formatOptionPreviews,
   isElicitationStillOpen,
   pendingFormsInRow,
@@ -856,7 +858,9 @@ export default function (pi: ExtensionAPI) {
   function noticeText(r: Row): string | undefined {
     const card = r.notification_card;
     if (!card) return undefined;
-    if (card.form?.message) return gist([sanitizeTerminalLine(card.form.message.split("\n")[0]), ...formQuestions(r)].join(" "));
+    if (card.form?.message) {
+      return gist([sanitizeTerminalLine(card.form.message.split("\n")[0]), ...formQuestions(r)].join(" ")) || undefined;
+    }
     const newest = card.entries?.[card.entries.length - 1];
     const selector: Record<string, string | number> | undefined =
       card.form?.raised_at_ms != null
@@ -883,7 +887,8 @@ export default function (pi: ExtensionAPI) {
       );
     }
     const text = notices.get(key);
-    return text ? gist(text) : undefined;
+    if (!text) return undefined;
+    return gist(text) || undefined;
   }
 
   /** attentionText, once the card's text has been read. */
@@ -894,12 +899,12 @@ export default function (pi: ExtensionAPI) {
   }
 
   /**
-   * A message on one line, cut short. Mjolnir marks the whole reply as the
-   * question; the question itself can be anywhere in it, with or without "?".
+   * A message on one line, cut short and stripped of terminal controls. Mjolnir
+   * marks the whole reply as the question; the question itself can be anywhere
+   * in it, with or without "?".
    */
   function gist(text: string): string {
-    const line = text.replace(/\s+/g, " ").trim();
-    return line.length > 240 ? `${line.slice(0, 239)}…` : line;
+    return formatNoticeGist(text);
   }
 
   /** The words of a session's notification: its card's message, or its failure. */
@@ -907,16 +912,7 @@ export default function (pi: ExtensionAPI) {
     const notice = noticeText(r);
     if (notice) return notice;
     const failure = (r.notification_dismissal as { failure?: { last_error?: string } } | null)?.failure;
-    if (failure?.last_error) {
-      return failure.last_error
-        .split("\n")
-        .map((line) => line.trim())
-        .filter((line) => line && !line.startsWith("; full diagnostic"))
-        .slice(0, 2)
-        .join(" ")
-        .replace(/Cloning into '[^']*'\.\.\.\s*/g, "");
-    }
-    return undefined;
+    return formatFailureSummary(failure?.last_error);
   }
 
   /** What dismissing this session's notification sends, as the Inbox does. */
@@ -976,8 +972,9 @@ export default function (pi: ExtensionAPI) {
                 ? "failed"
                 : "is unreachable";
         const text = attentionText(now);
+        const safeTitle = sanitizeTerminalLine(now.title) || short(now.id);
         ui.ui.notify(
-          `mj: ${now.title} ${what}${text ? `: ${truncateToWidth(text, 160)}` : ""} (F1)`,
+          `mj: ${safeTitle} ${what}${text ? `: ${truncateToWidth(text, 160)}` : ""} (F1)`,
           now.attention === "failed" || now.attention === "unreachable" ? "error" : "warning",
         );
         refresh();
@@ -1880,13 +1877,7 @@ export default function (pi: ExtensionAPI) {
   async function explainFailure(a: Attached): Promise<void> {
     try {
       const { row } = await daemon.request<{ row: { launch_error?: string } }>("GET", `/sessions/${a.id}/row`);
-      const why = (row.launch_error ?? "")
-        .split("\n")
-        .map((line) => line.trim())
-        .filter((line) => line && !line.startsWith("Cloning into") && !line.startsWith("; full diagnostic"))
-        .slice(0, 3)
-        .join(" ")
-        .replace(/Cloning into '[^']*'\.\.\.\s*/g, "");
+      const why = formatFailureSummary(row.launch_error, { maxLines: 3, dropCloningLines: true });
       if (attached === a && why) {
         a.problem = `failed while starting: ${why}`;
         refresh();
