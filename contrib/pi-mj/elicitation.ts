@@ -9,10 +9,32 @@ export interface ElicitationRow {
   id: string;
   /** False on a summary row (stopped/suspended/not open); absent/true on a full row. */
   detail?: boolean;
+  /** Non-null on a managed sub-agent session. */
+  subagent_parent_id?: string | null;
   /** Full rows carry the live list (omitted on the wire when empty). */
-  pending_elicitations?: { id: string }[];
+  pending_elicitations?: { id: string; message?: string }[];
   /** Summary rows carry only the ids. */
   pending_elicitation_ids?: string[];
+  /** Notification card, when published (omitted when muted or masked by a failure). */
+  notification_card?: {
+    holder?: string | null;
+    form?: { request_id: string; raised_at_ms?: number; message?: string } | null;
+  } | null;
+}
+
+/** An open person-owned question form discovered on a viewer/events Row. */
+export interface PendingFormTarget {
+  requestId: string;
+  /** Session id whose `/sessions/{holder}/elicitations` owns this request. */
+  holder: string;
+  message?: string;
+}
+
+export interface ElicitationOptionLike {
+  value: string;
+  title: string;
+  description?: string;
+  preview?: string;
 }
 
 export interface ElicitationSummary {
@@ -50,6 +72,289 @@ export function isElicitationOpenInRow(row: ElicitationRow | undefined, requestI
     return Array.isArray(row.pending_elicitation_ids) && row.pending_elicitation_ids.includes(requestId);
   }
   return Array.isArray(row.pending_elicitations) && row.pending_elicitations.some((r) => r.id === requestId);
+}
+
+/**
+ * List open person-owned question forms advertised on `row`, deduplicated by
+ * `requestId`.
+ *
+ * Reads both `notification_card.form` (which also carries delegated child or
+ * native-agent forms via `notification_card.holder`) and — for top-level
+ * sessions — the authoritative `pending_elicitations` / `pending_elicitation_ids`
+ * wire fields so questions still surface when `notification_card` is omitted
+ * (muted notifications, undismissed failure, or multiple concurrent forms).
+ * Managed sub-agents only surface forms explicitly placed in `notification_card`
+ * because their own ordinary questions route to their parent agent instead.
+ */
+export function pendingFormsInRow(row: ElicitationRow | undefined): PendingFormTarget[] {
+  if (!row) return [];
+  const out: PendingFormTarget[] = [];
+  const seen = new Set<string>();
+  const add = (target: PendingFormTarget): void => {
+    if (!target.requestId || seen.has(target.requestId)) return;
+    seen.add(target.requestId);
+    out.push(target);
+  };
+  const card = row.notification_card;
+  if (card?.form?.request_id) {
+    add({
+      requestId: card.form.request_id,
+      holder: card.holder ?? row.id,
+      message: card.form.message,
+    });
+  }
+  if (!row.subagent_parent_id) {
+    if (row.detail === false) {
+      for (const id of row.pending_elicitation_ids ?? []) {
+        add({ requestId: id, holder: row.id });
+      }
+    } else {
+      for (const req of row.pending_elicitations ?? []) {
+        add({ requestId: req.id, holder: row.id, message: req.message });
+      }
+    }
+  }
+  return out;
+}
+
+export interface ThreadOverlayHandle {
+  setHidden(hidden: boolean): void;
+  focus?(): void;
+}
+
+export interface ThreadOverlayGateOptions {
+  /** Called after the overlay is restored to the foreground (e.g. redraw). */
+  onRestore?: () => void;
+  /** Called when the screen becomes ready to auto-show a pending question form. */
+  onReadyToAsk?: () => void;
+  /** Scheduler for `onReadyToAsk` (defaults to `queueMicrotask`). */
+  schedule?: (fn: () => void) => void;
+}
+
+export interface ThreadOverlayGate {
+  readonly isMounted: boolean;
+  readonly isAside: boolean;
+  /**
+   * Whether `askAttachedForm` may open a modal dialog right now. When
+   * `threadView` is true, requires the thread overlay handle to be mounted so
+   * `aside()` can hide it before `ctx.ui.select()` opens — preventing the
+   * fullscreen thread overlay from mounting on top of an open dialog.
+   */
+  canAutoAsk(threadView: boolean): boolean;
+  /** Register the mounted fullscreen thread overlay handle. */
+  mount(handle: ThreadOverlayHandle): void;
+  /** Clear the thread overlay handle when the thread view closes. */
+  unmount(handle?: ThreadOverlayHandle): void;
+  /**
+   * Run `fn` as a modal dialog outside the fullscreen thread overlay. Hides the
+   * thread overlay for the full duration (even if the overlay mounts mid-dialog)
+   * and notifies `onReadyToAsk` once the outermost `aside()` finishes.
+   */
+  aside<T>(fn: () => Promise<T>): Promise<T>;
+}
+
+/**
+ * Single owner of fullscreen-thread-overlay visibility vs modal dialogs
+ * (`answer`, F2 `/rooms`, F3 `/post`, `/face`, `/copy pick`, `offerResume`).
+ *
+ * Makes two classes of missed-question bugs structurally impossible:
+ * 1. Startup / `/reload` / closing F1 map calling `askAttachedForm()` before
+ *    `showThread()` has mounted its handle, causing the 100% overlay to mount
+ *    over `ctx.ui.select()` (hiding the question and letting Esc silently
+ *    decline it).
+ * 2. A question arriving while F2/F3/`/face`/`/copy pick` holds `aside()`,
+ *    then never opening once that dialog closes because nothing re-checked.
+ */
+export function createThreadOverlayGate(opts: ThreadOverlayGateOptions = {}): ThreadOverlayGate {
+  const schedule = opts.schedule ?? ((fn: () => void) => queueMicrotask(fn));
+  let handle: ThreadOverlayHandle | undefined;
+  let asideDepth = 0;
+
+  const notifyReady = (): void => {
+    if (!opts.onReadyToAsk) return;
+    schedule(() => {
+      if (asideDepth === 0) opts.onReadyToAsk?.();
+    });
+  };
+
+  return {
+    get isMounted() {
+      return handle !== undefined;
+    },
+    get isAside() {
+      return asideDepth > 0;
+    },
+    canAutoAsk(threadView: boolean): boolean {
+      if (asideDepth > 0) return false;
+      return !threadView || handle !== undefined;
+    },
+    mount(next: ThreadOverlayHandle): void {
+      handle = next;
+      if (asideDepth > 0) {
+        next.setHidden(true);
+      } else {
+        notifyReady();
+      }
+    },
+    unmount(target?: ThreadOverlayHandle): void {
+      if (target && handle !== target) return;
+      handle = undefined;
+    },
+    async aside<T>(fn: () => Promise<T>): Promise<T> {
+      asideDepth++;
+      if (asideDepth === 1 && handle) {
+        handle.setHidden(true);
+      }
+      try {
+        return await fn();
+      } finally {
+        asideDepth = Math.max(0, asideDepth - 1);
+        if (asideDepth === 0) {
+          if (handle) {
+            handle.setHidden(false);
+            handle.focus?.();
+            opts.onRestore?.();
+          }
+          notifyReady();
+        }
+      }
+    },
+  };
+}
+
+export interface AutoAskTracker {
+  /** Pick the first pending form not already presented and not in retry cooldown. */
+  pickNext(forms: readonly PendingFormTarget[], nowMs?: number): PendingFormTarget | undefined;
+  /** Mark a form as presented to the user so it is not auto-reopened. */
+  markAsked(requestId: string): void;
+  /** Temporarily defer retrying `requestId` after a transient read failure or empty race. */
+  markRetryAfter(requestId: string, untilMs: number): void;
+  /** Earliest pending retry timestamp among `forms`, if any are currently in cooldown. */
+  nextRetryAt(forms: readonly PendingFormTarget[], nowMs?: number): number | undefined;
+  hasAsked(requestId: string): boolean;
+  clear(): void;
+}
+
+/**
+ * Tracks which elicitation requests have already been presented automatically
+ * vs temporarily deferred after a transient fetch failure, so a transient GET
+ * error never permanently suppresses a question and never tight-loops.
+ */
+export function createAutoAskTracker(): AutoAskTracker {
+  const asked = new Set<string>();
+  const retryAfter = new Map<string, number>();
+
+  return {
+    pickNext(forms, nowMs = Date.now()) {
+      for (const form of forms) {
+        if (asked.has(form.requestId)) continue;
+        const until = retryAfter.get(form.requestId);
+        if (until !== undefined && nowMs < until) continue;
+        if (until !== undefined) retryAfter.delete(form.requestId);
+        return form;
+      }
+      return undefined;
+    },
+    markAsked(requestId) {
+      asked.add(requestId);
+      retryAfter.delete(requestId);
+    },
+    markRetryAfter(requestId, untilMs) {
+      if (asked.has(requestId)) return;
+      retryAfter.set(requestId, untilMs);
+    },
+    nextRetryAt(forms, nowMs = Date.now()) {
+      let earliest: number | undefined;
+      for (const form of forms) {
+        if (asked.has(form.requestId)) continue;
+        const until = retryAfter.get(form.requestId);
+        if (until !== undefined && until > nowMs) {
+          earliest = earliest === undefined ? until : Math.min(earliest, until);
+        }
+      }
+      return earliest;
+    },
+    hasAsked(requestId) {
+      return asked.has(requestId);
+    },
+    clear() {
+      asked.clear();
+      retryAfter.clear();
+    },
+  };
+}
+
+const oneLine = (text: string): string => text.replace(/\s*\r?\n\s*/g, " ").trim();
+
+/**
+ * Build single-line, unique display labels for `options` that never collide
+ * with each other or with reserved dialog action labels (`Decline to answer`,
+ * `Type your own answer…`, etc.), so `labels.indexOf(picked)` always maps back
+ * to the exact option.
+ */
+export function buildOptionLabels(
+  options: readonly ElicitationOptionLike[],
+  reserved: readonly string[] = [],
+): string[] {
+  const taken = new Set(reserved);
+  return options.map((o, index) => {
+    const title = oneLine(o.title) || oneLine(o.value) || `Option ${index + 1}`;
+    const desc = o.description ? oneLine(o.description) : "";
+    const base = desc ? `${title}: ${desc}` : title;
+    let label = base;
+    if (taken.has(label)) {
+      const valueTag = oneLine(o.value);
+      label = valueTag && valueTag !== title ? `${base} [${valueTag}]` : `${base} (#${index + 1})`;
+      let suffix = 2;
+      while (taken.has(label)) {
+        label = `${base} (#${index + 1}.${suffix++})`;
+      }
+    }
+    taken.add(label);
+    return label;
+  });
+}
+
+export interface FormattedPreviews {
+  /** Plain text block for inlining in a dialog header (`inline: true`) or Markdown for `mj-form` (`inline: false`). */
+  text: string;
+  /** True when short enough to show directly in the select/checklist header. */
+  inline: boolean;
+}
+
+/**
+ * Format option `preview` blocks (e.g. Claude Code `AskUserQuestion` previews)
+ * so pi displays them before the user picks. Short previews inline cleanly into
+ * the dialog header; long ones format as Markdown for an `mj-form` entry above
+ * the dialog so choices stay on screen.
+ */
+export function formatOptionPreviews(
+  options: readonly ElicitationOptionLike[],
+  limits: { maxInlineLines?: number; maxInlineChars?: number } = {},
+): FormattedPreviews | undefined {
+  const withPreviews = options.filter((o) => typeof o.preview === "string" && o.preview.trim().length > 0);
+  if (!withPreviews.length) return undefined;
+  const maxInlineLines = limits.maxInlineLines ?? 12;
+  const maxInlineChars = limits.maxInlineChars ?? 600;
+
+  const plainBlocks = withPreviews.map((o) => {
+    const title = oneLine(o.title) || oneLine(o.value);
+    const body = o.preview!.trimEnd().split(/\r?\n/).map((line) => `  ${line}`).join("\n");
+    return `• ${title}\n${body}`;
+  });
+  const plainText = `Previews:\n${plainBlocks.join("\n\n")}`;
+  const lineCount = plainText.split("\n").length;
+  if (lineCount <= maxInlineLines && plainText.length <= maxInlineChars) {
+    return { text: plainText, inline: true };
+  }
+
+  const mdBlocks = withPreviews.map((o) => {
+    const title = oneLine(o.title) || oneLine(o.value);
+    const body = o.preview!.trimEnd();
+    const fence = body.includes("```") ? "~~~~" : "```";
+    return `**${title}**\n\n${fence}\n${body}\n${fence}`;
+  });
+  return { text: mdBlocks.join("\n\n"), inline: false };
 }
 
 /**

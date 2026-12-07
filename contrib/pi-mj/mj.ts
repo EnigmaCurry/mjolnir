@@ -59,10 +59,16 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import {
+  buildOptionLabels,
+  createAutoAskTracker,
+  createThreadOverlayGate,
+  formatOptionPreviews,
   isElicitationStillOpen,
+  pendingFormsInRow,
   runGuardedElicitation,
   type ElicitationClient,
   type ElicitationWatch,
+  type ThreadOverlayHandle,
 } from "./elicitation.ts";
 import { foldChildren, foldText, isInactive, orderRows, stampRows, type Stamps } from "./order.ts";
 import {
@@ -245,7 +251,7 @@ interface ElicitationField {
   /** Absent: Alternative; ALONGSIDE: Alongside; else Detail, for that one option. */
   custom_answer_option?: string;
   kind: "text" | "single_select" | "multi_select" | "boolean" | "integer" | "number";
-  options?: { value: string; title: string; description?: string }[];
+  options?: { value: string; title: string; description?: string; preview?: string }[];
   minimum?: number;
   maximum?: number;
 }
@@ -808,19 +814,24 @@ export default function (pi: ExtensionAPI) {
    * the holder's row the first time; empty until then.
    */
   function formQuestions(r: Row): string[] {
-    const card = r.notification_card;
-    const id = card?.form?.request_id;
-    if (!card || !id) return [];
+    const target = pendingFormsInRow(r)[0];
+    if (!target) return [];
+    const id = target.requestId;
     if (!forms.has(id)) {
-      forms.set(id, null);
-      daemon
-        .request<ElicitationRequest[]>("GET", `/sessions/${card.holder ?? r.id}/elicitations`)
-        .then((got) => {
-          for (const request of got ?? []) forms.set(request.id, request);
-          refresh();
-          mapRedraw?.();
-        })
-        .catch(() => forms.delete(id));
+      const inline = r.pending_elicitations?.find((req) => req.id === id);
+      if (inline?.fields) {
+        forms.set(id, inline);
+      } else {
+        forms.set(id, null);
+        daemon
+          .request<ElicitationRequest[]>("GET", `/sessions/${target.holder}/elicitations`)
+          .then((got) => {
+            for (const request of got ?? []) forms.set(request.id, request);
+            refresh();
+            mapRedraw?.();
+          })
+          .catch(() => forms.delete(id));
+      }
     }
     const request = forms.get(id);
     if (!request) return [];
@@ -986,21 +997,49 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  /** Forms already put to the person on their own (once each), and whether a form is open. */
-  const formsAsked = new Set<string>();
+  /** Forms already put to the person on their own (once each), retry cooldowns, and whether a form is open. */
+  const autoAsk = createAutoAskTracker();
+  let autoAskRetryTimer: ReturnType<typeof setTimeout> | undefined;
   let answering = false;
   let activeFormWatch: ElicitationWatch | undefined;
 
+  function clearAutoAskRetry(): void {
+    if (autoAskRetryTimer !== undefined) {
+      clearTimeout(autoAskRetryTimer);
+      autoAskRetryTimer = undefined;
+    }
+  }
+
   /**
    * The attached session asks with a form: put its questions to the person
-   * at once, once per form (not over the map; Esc leaves it for /mj answer).
+   * at once, once per form (not over the map, not over another modal, and not
+   * before `showThread` has mounted its handle so the overlay never covers the
+   * dialog).
    */
   function askAttachedForm(): void {
     const a = attached;
-    const form = a && sessions.get(a.id)?.notification_card?.form;
-    if (!a || !form || !ui?.hasUI || answering || mapRedraw || threadHidden || formsAsked.has(form.request_id)) return;
-    formsAsked.add(form.request_id);
-    void answer(ui, a.id);
+    const row = a ? sessions.get(a.id) : undefined;
+    if (!a || !row || !ui?.hasUI || answering || mapRedraw || !overlayGate.canAutoAsk(THREAD_VIEW)) return;
+    const pending = pendingFormsInRow(row);
+    if (!pending.length) {
+      clearAutoAskRetry();
+      return;
+    }
+    const now = Date.now();
+    const next = autoAsk.pickNext(pending, now);
+    if (next) {
+      clearAutoAskRetry();
+      void answer(ui, a.id, { holder: next.holder, targetRequestId: next.requestId, auto: true });
+      return;
+    }
+    const retryAt = autoAsk.nextRetryAt(pending, now);
+    if (retryAt !== undefined && autoAskRetryTimer === undefined) {
+      autoAskRetryTimer = setTimeout(() => {
+        autoAskRetryTimer = undefined;
+        if (live) askAttachedForm();
+      }, Math.max(50, retryAt - now));
+      autoAskRetryTimer.unref?.();
+    }
   }
 
   function refresh(): void {
@@ -1044,13 +1083,13 @@ export default function (pi: ExtensionAPI) {
         .sort((x, y) => x.id - y.id);
       for (const entry of pending) out.push(...entryLines(entry, theme, width, undefined, false, officerOf(a.id)?.title));
       // While its dialogs are open they ask the questions: no list of them too.
-      if (row?.attention === "needs_input" && !(answering && row.notification_card?.form)) {
+      const pendingForm = row ? pendingFormsInRow(row)[0] : undefined;
+      if ((row?.attention === "needs_input" || pendingForm) && !(answering && pendingForm)) {
         // The reply it asks in is in the chat just above; a form is not.
-        const form = row.notification_card?.form;
-        const lines = form
+        const lines = pendingForm
           ? [
-              `? ${truncateToWidth((form.message ?? "the agent has a question for you").split("\n")[0], 200)} (/mj answer to answer it)`,
-              ...formQuestions(row).map((q) => `  · ${q}`),
+              `? ${truncateToWidth((pendingForm.message ?? "the agent has a question for you").split("\n")[0], 200)} (/mj answer to answer it)`,
+              ...formQuestions(row!).map((q) => `  · ${q}`),
             ]
           : ["? the agent's reply above asks you something: type your answer, or /mj dismiss to clear this"];
         for (const line of lines) out.push(...wrapIndented(line, width, "").map((part) => theme.fg("warning", part)));
@@ -1356,6 +1395,7 @@ export default function (pi: ExtensionAPI) {
 
   /** Leave the attached session, keeping what the widget showed in pi's chat. */
   function release(): void {
+    clearAutoAskRetry();
     const a = attached;
     attached = undefined;
     announce();
@@ -2518,13 +2558,16 @@ export default function (pi: ExtensionAPI) {
         invalidate() {},
         render(width: number): string[] {
           return [
-            ...title.split("\n").map((line) => theme.fg("accent", line)),
+            ...title.split("\n").flatMap((line) => wrapIndented(line, width, "").map((part) => theme.fg("accent", part))),
             ...items.map(
               (item, i) =>
-                (i === at ? theme.fg("accent", "› ") : "  ") + (checked[i] ? theme.fg("accent", "[x] ") : "[ ] ") + item,
+                truncateToWidth(
+                  (i === at ? theme.fg("accent", "› ") : "  ") + (checked[i] ? theme.fg("accent", "[x] ") : "[ ] ") + item,
+                  width,
+                ),
             ),
-            theme.fg("dim", `↑↓ move · space toggle · enter accept · esc ${escape}`),
-          ].map((line) => truncateToWidth(line, width));
+            truncateToWidth(theme.fg("dim", `↑↓ move · space toggle · enter accept · esc ${escape}`), width),
+          ];
         },
         handleInput(data: string): void {
           if (keybindings.matches(data, "tui.select.up")) at = Math.max(0, at - 1);
@@ -2736,6 +2779,12 @@ export default function (pi: ExtensionAPI) {
 
   // ---- structured questions ----------------------------------------------------
 
+  interface AnswerOptions {
+    holder?: string;
+    targetRequestId?: string;
+    auto?: boolean;
+  }
+
   /**
    * Answer a session's open question form (an elicitation: the agent's
    * AskUserQuestion, a permission request) with pi's dialogs, field by field,
@@ -2743,12 +2792,15 @@ export default function (pi: ExtensionAPI) {
    * question asked in a reply's text has no form: the
    * answer to it is a prompt.
    */
-  async function answer(ctx: ExtensionContext, ref: string): Promise<void> {
-    if (answering) return ctx.ui.notify("mj: a question form is already open", "info");
+  async function answer(ctx: ExtensionContext, ref: string, opts: AnswerOptions = {}): Promise<void> {
+    if (answering) {
+      if (!opts.auto) ctx.ui.notify("mj: a question form is already open", "info");
+      return;
+    }
     answering = true;
     refresh();
     try {
-      await aside(() => answerNow(ctx, ref));
+      await aside(() => answerNow(ctx, ref, opts));
     } finally {
       answering = false;
       refresh();
@@ -2763,17 +2815,31 @@ export default function (pi: ExtensionAPI) {
     },
   };
 
-  async function answerNow(ctx: ExtensionContext, ref: string): Promise<void> {
+  async function answerNow(ctx: ExtensionContext, ref: string, opts: AnswerOptions = {}): Promise<void> {
     const row = await chosen(ctx, ref, "Answer which session's question?");
     if (!row) return;
-    const holder = row.notification_card?.holder ?? row.id;
+    const pendingInRow = pendingFormsInRow(row);
+    let holder = opts.holder ?? pendingInRow[0]?.holder ?? row.notification_card?.holder ?? row.id;
     let requests: ElicitationRequest[];
     try {
       requests = (await daemon.request<ElicitationRequest[]>("GET", `/sessions/${holder}/elicitations`)) ?? [];
+      if (!requests.length && holder !== row.id && pendingInRow.some((f) => f.holder === row.id)) {
+        holder = row.id;
+        requests = (await daemon.request<ElicitationRequest[]>("GET", `/sessions/${holder}/elicitations`)) ?? [];
+      }
     } catch (e) {
-      return ctx.ui.notify(`mj: could not read ${row.title}'s question: ${(e as Error).message}`, "error");
+      if (opts.auto && opts.targetRequestId) {
+        autoAsk.markRetryAfter(opts.targetRequestId, Date.now() + 2_000);
+      }
+      const msg = `mj: could not read ${row.title}'s question: ${(e as Error).message}`;
+      if (THREAD_VIEW && attached?.id === row.id) note([msg]);
+      return ctx.ui.notify(msg, "error");
     }
     if (!requests.length) {
+      if (opts.auto) {
+        if (opts.targetRequestId) autoAsk.markRetryAfter(opts.targetRequestId, Date.now() + 1_500);
+        return;
+      }
       return ctx.ui.notify(
         row.attention === "needs_input"
           ? `mj: ${row.title} asks in its last reply, not in a form: attach and type your answer (/mj dismiss clears it)`
@@ -2786,13 +2852,17 @@ export default function (pi: ExtensionAPI) {
       if (i > 0) {
         try {
           if (!(await isElicitationStillOpen(elicitationClient.list, holder, request.id))) {
+            autoAsk.markAsked(request.id);
             ctx.ui.notify(`mj: ${row.title}'s question was answered elsewhere`, "info");
             continue;
           }
         } catch (e) {
-          return ctx.ui.notify(`mj: could not check ${row.title}'s question: ${(e as Error).message}`, "error");
+          const msg = `mj: could not check ${row.title}'s question: ${(e as Error).message}`;
+          if (THREAD_VIEW && attached?.id === row.id) note([msg]);
+          return ctx.ui.notify(msg, "error");
         }
       }
+      autoAsk.markAsked(request.id);
       try {
         // Esc in any of its dialogs (undefined) declines the form, as its
         // "Decline to answer" choice does; the turn then goes on. If the
@@ -2817,7 +2887,9 @@ export default function (pi: ExtensionAPI) {
           ctx.ui.notify(`mj: ${outcome.kind === "declined" ? "declined" : "answered"} ${row.title}'s question`, "info");
         }
       } catch (e) {
-        return ctx.ui.notify(`mj: the answer was not taken: ${(e as Error).message}`, "error");
+        const msg = `mj: the answer was not taken: ${(e as Error).message}`;
+        if (THREAD_VIEW && attached?.id === row.id) note([msg]);
+        return ctx.ui.notify(msg, "error");
       }
     }
   }
@@ -2885,11 +2957,25 @@ export default function (pi: ExtensionAPI) {
       if (signal?.aborted) return "closed";
       if (companionIds.has(f.id)) continue;
       const count = asked.length > 1 ? `${asked.indexOf(f) + 1} of ${asked.length}: ` : "";
-      const question = `${head}\n\n${count}${f.title}${f.description ? `: ${f.description}` : ""}`;
       const companion = companions.get(f.id);
       const detail = companion?.custom_answer_option != null && companion.custom_answer_option !== ALONGSIDE_OPTION;
       const opts = f.options ?? [];
-      const labels = opts.map((o) => (o.description ? `${o.title}: ${o.description}` : o.title));
+      const labels = buildOptionLabels(opts, [OWN, SKIP, DECLINE]);
+      const previews = formatOptionPreviews(opts);
+      let previewHint = "";
+      if (previews) {
+        if (previews.inline) {
+          previewHint = `\n\n${previews.text}`;
+        } else {
+          const previewKey = `${request.id}:${f.id}:previews`;
+          if (!formsWritten.has(previewKey)) {
+            formsWritten.add(previewKey);
+            if (live) pi.appendEntry("mj-form", { title, heading: `${f.title} — option previews`, text: previews.text });
+          }
+          previewHint = " (see option previews above)";
+        }
+      }
+      const question = `${head}\n\n${count}${f.title}${f.description ? `: ${f.description}` : ""}${previewHint}`;
       if (f.kind === "single_select" || f.kind === "boolean") {
         const choices = f.kind === "boolean" ? ["Yes", "No"] : labels;
         const extra = [...(companion && !detail ? [OWN] : []), ...(f.required ? [] : [SKIP]), DECLINE];
@@ -2909,7 +2995,9 @@ export default function (pi: ExtensionAPI) {
           content[f.id] = picked === "Yes";
           continue;
         }
-        const option = opts[labels.indexOf(picked)];
+        const idx = labels.indexOf(picked);
+        if (idx < 0) return undefined;
+        const option = opts[idx];
         content[f.id] = option.value;
         if (companion && detail && companion.custom_answer_option === option.value) {
           const more = await text(companion, true);
@@ -3134,26 +3222,16 @@ export default function (pi: ExtensionAPI) {
   const THREAD_VIEW = true;
   let threadRedraw: (() => void) | undefined;
   let threadClose: (() => void) | undefined;
-  let threadHandle: { setHidden(hidden: boolean): void; focus?(): void } | undefined;
-  /** The view is hidden for a dialog put over it (`aside`). */
-  let threadHidden = false;
+  const overlayGate = createThreadOverlayGate({
+    onRestore: () => threadRedraw?.(),
+    onReadyToAsk: () => {
+      if (live) askAttachedForm();
+    },
+  });
 
-  /** A dialog over the view: the view is hidden while it is open. */
-  async function aside<T>(fn: () => Promise<T>): Promise<T> {
-    const h = threadClose ? threadHandle : undefined;
-    if (!h || threadHidden) return fn();
-    threadHidden = true;
-    h.setHidden(true);
-    try {
-      return await fn();
-    } finally {
-      threadHidden = false;
-      if (threadClose) {
-        h.setHidden(false);
-        h.focus?.();
-        threadRedraw?.();
-      }
-    }
+  /** A dialog over the view: the view is hidden while it is open, and any question that arrived meanwhile opens once it closes. */
+  function aside<T>(fn: () => Promise<T>): Promise<T> {
+    return overlayGate.aside(fn);
   }
 
   /** Run a shell line in the attached session: its block shows in the conversation. */
@@ -3203,11 +3281,14 @@ export default function (pi: ExtensionAPI) {
     const a = attached;
     if (!ctx.hasUI || !a || threadClose) return;
     let closed = false;
+    let handle: ThreadOverlayHandle | undefined;
     const options = {
       overlay: true,
       overlayOptions: { anchor: "center", width: "100%", maxHeight: "100%" },
-      onHandle: (h: { setHidden(hidden: boolean): void; focus?(): void }) => {
-        threadHandle = h;
+      onHandle: (h: ThreadOverlayHandle) => {
+        if (closed) return;
+        handle = h;
+        overlayGate.mount(h);
       },
     };
     const done = ctx.ui.custom<"back" | "map" | "gone">((tui, theme, keybindings, finish) => {
@@ -3257,7 +3338,8 @@ export default function (pi: ExtensionAPI) {
         flashTimer = undefined;
         threadRedraw = undefined;
         threadClose = undefined;
-        threadHandle = undefined;
+        overlayGate.unmount(handle);
+        handle = undefined;
         finish(how);
       };
       threadRedraw = () => tui.requestRender();
@@ -3436,10 +3518,10 @@ export default function (pi: ExtensionAPI) {
             for (const id of renderedEntries.keys()) if (!keep.has(id)) renderedEntries.delete(id);
           }
           if (!conv.all.length) body.push(theme.fg("dim", a.problem ? "" : "… reading its conversation"));
-          if (row?.attention === "needs_input" && !answering) {
-            const form = row.notification_card?.form;
-            const asks = form
-              ? [`? ${(form.message ?? "the agent has a question for you").split("\n")[0]} (/answer to answer it)`, ...formQuestions(row).map((q) => `  · ${q}`)]
+          const pendingForm = row ? pendingFormsInRow(row)[0] : undefined;
+          if ((row?.attention === "needs_input" || pendingForm) && !answering) {
+            const asks = pendingForm
+              ? [`? ${(pendingForm.message ?? "the agent has a question for you").split("\n")[0]} (/answer to answer it)`, ...formQuestions(row!).map((q) => `  · ${q}`)]
               : ["? its reply above asks you something: type your answer"];
             for (const line of asks) body.push(...wrapIndented(line, width, "").map((p) => theme.fg("warning", p)));
           }
@@ -4531,8 +4613,10 @@ export default function (pi: ExtensionAPI) {
     alertTimers.clear();
     for (const q of quiet.values()) if (q.timer) clearTimeout(q.timer);
     quiet.clear();
+    clearAutoAskRetry();
     activeFormWatch?.stop();
     activeFormWatch = undefined;
+    overlayGate.unmount();
     for (const shell of shells.values()) shell.fail(new Error("pi's session was replaced"));
     feed?.abort();
     feed = undefined;

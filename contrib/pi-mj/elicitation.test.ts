@@ -2,8 +2,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  buildOptionLabels,
+  createAutoAskTracker,
+  createThreadOverlayGate,
+  formatOptionPreviews,
   isAlreadyResolvedError,
   isElicitationOpenInRow,
+  pendingFormsInRow,
   runGuardedElicitation,
   submitElicitationIfOpen,
   watchOpenElicitation,
@@ -456,4 +461,254 @@ test("non-gone POST errors (e.g. 400 or 500) are still surfaced to the caller", 
       (err: unknown) => err instanceof FakeHttpError && err.status === status,
     );
   }
+});
+
+test("ThreadOverlayGate waits for mount before auto-asking (startup / returning from F1 map) and hides the overlay while answering", async () => {
+  const events: string[] = [];
+  const scheduled: (() => void)[] = [];
+  let hidden = false;
+  let focused = 0;
+
+  const gate = createThreadOverlayGate({
+    onRestore: () => events.push("restore"),
+    onReadyToAsk: () => events.push("ready"),
+    schedule: (fn) => scheduled.push(fn),
+  });
+
+  // Before showThread mounts its overlay handle, auto-ask must wait so the
+  // fullscreen overlay cannot mount on top of ctx.ui.select().
+  assert.equal(gate.isMounted, false);
+  assert.equal(gate.canAutoAsk(true), false);
+  assert.equal(gate.canAutoAsk(false), true);
+
+  const handle = {
+    setHidden(v: boolean) {
+      hidden = v;
+      events.push(v ? "hide" : "show");
+    },
+    focus() {
+      focused++;
+      events.push("focus");
+    },
+  };
+
+  gate.mount(handle);
+  assert.equal(gate.isMounted, true);
+  assert.equal(gate.canAutoAsk(true), true);
+  assert.equal(scheduled.length, 1);
+
+  // Scheduled onReadyToAsk opens the pending question under aside().
+  scheduled.shift()!();
+  assert.deepEqual(events, ["ready"]);
+
+  await gate.aside(async () => {
+    assert.equal(hidden, true, "overlay is hidden before dialog renders");
+    assert.equal(gate.isAside, true);
+    assert.equal(gate.canAutoAsk(true), false);
+  });
+
+  assert.equal(hidden, false, "overlay is restored after dialog closes");
+  assert.equal(focused, 1);
+  assert.equal(gate.isAside, false);
+  assert.equal(gate.canAutoAsk(true), true);
+  assert.deepEqual(events, ["ready", "hide", "show", "focus", "restore"]);
+  // Closing aside also schedules onReadyToAsk so a queued question can open.
+  assert.equal(scheduled.length, 1);
+});
+
+test("ThreadOverlayGate hides a thread overlay that mounts mid-aside and wakes pending questions when another aside closes", async () => {
+  const events: string[] = [];
+  const scheduled: (() => void)[] = [];
+  const gate = createThreadOverlayGate({
+    onRestore: () => events.push("restore"),
+    onReadyToAsk: () => events.push("ready"),
+    schedule: (fn) => scheduled.push(fn),
+  });
+
+  let releaseOuter!: () => void;
+  const outer = gate.aside(
+    () =>
+      new Promise<void>((resolve) => {
+        releaseOuter = resolve;
+      }),
+  );
+
+  assert.equal(gate.isAside, true);
+  let hidden = false;
+  const handle = {
+    setHidden(v: boolean) {
+      hidden = v;
+      events.push(v ? "hide" : "show");
+    },
+    focus() {
+      events.push("focus");
+    },
+  };
+
+  // Overlay mounts while an aside modal is already open -> immediately hidden.
+  gate.mount(handle);
+  assert.equal(hidden, true);
+  assert.equal(scheduled.length, 0, "must not auto-ask while aside is active");
+
+  // Nested aside (e.g. confirm inside F2/F3) must not restore early.
+  await gate.aside(async () => {
+    assert.equal(hidden, true);
+  });
+  assert.equal(hidden, true);
+  assert.equal(gate.isAside, true);
+
+  // Outer aside (F2/F3/copy-pick) finishes -> overlay restores and triggers onReadyToAsk.
+  releaseOuter();
+  await outer;
+  assert.equal(hidden, false);
+  assert.equal(gate.isAside, false);
+  assert.equal(scheduled.length, 1);
+  scheduled.shift()!();
+  assert.deepEqual(events, ["hide", "show", "focus", "restore", "ready"]);
+
+  // Stale unmount of an old handle does not clobber a newer handle.
+  const newer = { setHidden() {} };
+  gate.mount(newer);
+  gate.unmount(handle);
+  assert.equal(gate.isMounted, true);
+  gate.unmount(newer);
+  assert.equal(gate.isMounted, false);
+});
+
+test("pendingFormsInRow finds elicitations with or without notification_card and respects sub-agent ownership", () => {
+  assert.deepEqual(pendingFormsInRow(undefined), []);
+
+  // Full row with notification_card omitted (muted or masked by failure):
+  assert.deepEqual(
+    pendingFormsInRow({
+      id: "s1",
+      notification_card: null,
+      pending_elicitations: [
+        { id: "q1", message: "First?" },
+        { id: "q2", message: "Second?" },
+      ],
+    }),
+    [
+      { requestId: "q1", holder: "s1", message: "First?" },
+      { requestId: "q2", holder: "s1", message: "Second?" },
+    ],
+  );
+
+  // Summary row with notification_card omitted:
+  assert.deepEqual(
+    pendingFormsInRow({
+      id: "s1",
+      detail: false,
+      notification_card: null,
+      pending_elicitation_ids: ["q1"],
+    }),
+    [{ requestId: "q1", holder: "s1" }],
+  );
+
+  // Delegated form via notification_card.holder + own pending form, deduplicated:
+  assert.deepEqual(
+    pendingFormsInRow({
+      id: "parent",
+      notification_card: {
+        holder: "child",
+        form: { request_id: "q-child", message: "Allow?" },
+      },
+      pending_elicitations: [{ id: "q-child", message: "Allow?" }, { id: "q-own", message: "Own?" }],
+    }),
+    [
+      { requestId: "q-child", holder: "child", message: "Allow?" },
+      { requestId: "q-own", holder: "parent", message: "Own?" },
+    ],
+  );
+
+  // Managed sub-agent: ordinary pending_elicitations belong to its parent agent,
+  // not to auto-pop in pi unless explicitly published in notification_card.form.
+  assert.deepEqual(
+    pendingFormsInRow({
+      id: "child",
+      subagent_parent_id: "parent",
+      notification_card: null,
+      pending_elicitations: [{ id: "q-for-parent", message: "Ask parent" }],
+    }),
+    [],
+  );
+  assert.deepEqual(
+    pendingFormsInRow({
+      id: "child",
+      subagent_parent_id: "parent",
+      notification_card: { holder: "child", form: { request_id: "q-perm", message: "Permission?" } },
+      pending_elicitations: [{ id: "q-perm", message: "Permission?" }],
+    }),
+    [{ requestId: "q-perm", holder: "child", message: "Permission?" }],
+  );
+});
+
+test("AutoAskTracker retries after transient fetch errors and advances across multiple questions in a row", () => {
+  const tracker = createAutoAskTracker();
+  const q1 = { requestId: "q1", holder: "s1" };
+  const q2 = { requestId: "q2", holder: "s1" };
+
+  // First pick selects q1.
+  assert.deepEqual(tracker.pickNext([q1], 1000), q1);
+
+  // Transient GET error defers q1 without permanently suppressing it.
+  tracker.markRetryAfter("q1", 3000);
+  assert.equal(tracker.hasAsked("q1"), false);
+  assert.equal(tracker.pickNext([q1], 1500), undefined);
+  assert.equal(tracker.nextRetryAt([q1], 1500), 3000);
+
+  // Once cooldown elapses, q1 is retried automatically.
+  assert.deepEqual(tracker.pickNext([q1], 3000), q1);
+  assert.equal(tracker.nextRetryAt([q1], 3000), undefined);
+
+  // Once actually presented, q1 is marked asked and q2 is picked next.
+  tracker.markAsked("q1");
+  assert.equal(tracker.hasAsked("q1"), true);
+  assert.equal(tracker.pickNext([q1], 5000), undefined);
+  assert.deepEqual(tracker.pickNext([q1, q2], 5000), q2);
+});
+
+test("buildOptionLabels normalizes multiline text and avoids collisions with duplicates or reserved choices", () => {
+  const reserved = ["Type your own answer…", "(leave it unanswered)", "Decline to answer"];
+  const labels = buildOptionLabels(
+    [
+      { value: "v1", title: "Native\n+ framed", description: "Line 1\n  Line 2" },
+      { value: "v2", title: "Same", description: "Desc" },
+      { value: "v3", title: "Same", description: "Desc" },
+      { value: "v4", title: "Decline to answer" },
+    ],
+    reserved,
+  );
+  assert.deepEqual(labels, [
+    "Native + framed: Line 1 Line 2",
+    "Same: Desc",
+    "Same: Desc [v3]",
+    "Decline to answer [v4]",
+  ]);
+  assert.equal(new Set(labels).size, labels.length);
+  for (const l of labels) {
+    assert.equal(l.includes("\n"), false);
+    assert.equal(reserved.includes(l), false);
+  }
+});
+
+test("formatOptionPreviews inlines short previews and formats long previews as Markdown", () => {
+  assert.equal(formatOptionPreviews([{ value: "a", title: "A" }]), undefined);
+
+  const short = formatOptionPreviews([
+    { value: "a", title: "Framed", preview: "+------+\n| 2400 |\n+------+" },
+    { value: "b", title: "Crop" },
+  ]);
+  assert.ok(short);
+  assert.equal(short.inline, true);
+  assert.match(short.text, /Previews:/);
+  assert.match(short.text, /• Framed/);
+  assert.match(short.text, /\| 2400 \|/);
+
+  const longBody = Array.from({ length: 15 }, (_, i) => `row ${i + 1} with \`\`\`fence\`\`\``).join("\n");
+  const long = formatOptionPreviews([{ value: "a", title: "Big", preview: longBody }]);
+  assert.ok(long);
+  assert.equal(long.inline, false);
+  assert.match(long.text, /\*\*Big\*\*/);
+  assert.match(long.text, /~~~~/);
 });
