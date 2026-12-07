@@ -539,11 +539,9 @@ fn classify_elicitation_rejection(error: anyhow::Error) -> anyhow::Error {
         .downcast_ref::<RelayRejected>()
         .is_some_and(|rejected| {
             rejected.0.code == RelayErrorCode::InvalidState
-                && (rejected.0.message.ends_with(" is no longer pending")
-                    || rejected
-                        .0
-                        .message
-                        .ends_with(" was cancelled before it was answered"))
+                && mj_core::elicitation::is_elicitation_already_resolved_message(
+                    &rejected.0.message,
+                )
         });
     if already_resolved {
         error.context(mj_core::elicitation::elicitation_already_resolved_refusal())
@@ -605,6 +603,37 @@ mod tests {
         assert!(!mj_core::elicitation::is_elicitation_already_resolved(
             &classify_elicitation_rejection(validation)
         ));
+    }
+
+    #[test]
+    fn go_worker_elicitation_already_resolved_strings_match_classifier() {
+        let go_worker = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../go/internal/worker/acp_operator_away.go");
+        if !go_worker.exists() {
+            return;
+        }
+        let source = std::fs::read_to_string(&go_worker)
+            .unwrap_or_else(|error| panic!("read {}: {error}", go_worker.display()));
+        let resolve_start = source
+            .find("func (p PendingElicitations) resolve(")
+            .expect("Go PendingElicitations.resolve must exist");
+        let resolve_body = &source[resolve_start..];
+        let resolve_end = resolve_body
+            .find("\n}\n")
+            .expect("Go PendingElicitations.resolve closing brace");
+        let resolve_fn = &resolve_body[..resolve_end];
+
+        for suffix in [
+            mj_core::elicitation::ELICITATION_NO_LONGER_PENDING_SUFFIX,
+            mj_core::elicitation::ELICITATION_CANCELLED_BEFORE_ANSWERED_SUFFIX,
+        ] {
+            let expected_fmt = format!("elicitation %s{suffix}");
+            assert!(
+                resolve_fn.contains(&expected_fmt),
+                "Go worker {} must keep format string {expected_fmt:?} so daemon classifies it as 409",
+                go_worker.display()
+            );
+        }
     }
 }
 

@@ -637,13 +637,23 @@ impl PendingElicitations {
                     && entry.question.id == id
                     && entry.responder.acp_identity().is_some()
             })
-            .ok_or_else(|| format!("elicitation {id:?} is no longer pending"))?;
+            .ok_or_else(|| {
+                format!(
+                    "elicitation {id:?}{}",
+                    mj_core::elicitation::ELICITATION_NO_LONGER_PENDING_SUFFIX
+                )
+            })?;
         let response = state.pending[index].question.harness_response(response)?;
         let entry = state.pending.remove(index);
         match entry.responder {
-            PendingResponder::Acp { answer, .. } => answer
-                .send(PendingAnswer::Human(response))
-                .map_err(|_| format!("elicitation {id:?} was cancelled before it was answered")),
+            PendingResponder::Acp { answer, .. } => {
+                answer.send(PendingAnswer::Human(response)).map_err(|_| {
+                    format!(
+                        "elicitation {id:?}{}",
+                        mj_core::elicitation::ELICITATION_CANCELLED_BEFORE_ANSWERED_SUFFIX
+                    )
+                })
+            }
             PendingResponder::CommandLoop(_) => {
                 Err(format!("elicitation {id:?} belongs to the command loop"))
             }
@@ -1402,5 +1412,31 @@ mod tests {
             .resolve("two", ElicitationResponse::Decline)
             .unwrap();
         assert!(matches!(two.await.unwrap(), Some(PendingAnswer::Human(_))));
+    }
+
+    #[test]
+    fn resolve_already_resolved_and_cancelled_strings_match_classifier() {
+        let pending = PendingElicitations::default();
+
+        let missing = pending
+            .resolve("missing-q", ElicitationResponse::Decline)
+            .unwrap_err();
+        assert_eq!(missing, "elicitation \"missing-q\" is no longer pending");
+        assert!(mj_core::elicitation::is_elicitation_already_resolved_message(&missing));
+
+        let answer = pending.register(
+            question("cancelled-q", "Still there?"),
+            String::new(),
+            AwayRequest::Question,
+        );
+        drop(answer);
+        let cancelled = pending
+            .resolve("cancelled-q", ElicitationResponse::Decline)
+            .unwrap_err();
+        assert_eq!(
+            cancelled,
+            "elicitation \"cancelled-q\" was cancelled before it was answered"
+        );
+        assert!(mj_core::elicitation::is_elicitation_already_resolved_message(&cancelled));
     }
 }

@@ -23,6 +23,23 @@ pub const TOOL_PERMISSION_ID_PREFIX: &str = "tool-permission-";
 /// already answered, withdrawn, or cancelled elsewhere.
 pub const ELICITATION_ALREADY_RESOLVED_CODE: &str = "elicitation_already_resolved";
 
+/// Worker relay `InvalidState` message suffixes returned when an elicitation
+/// answer arrives after the question was resolved or cancelled. Shared by the
+/// worker (`mj-worker/src/acp/operator_away.rs`) and daemon relay classifier
+/// (`mj-session-runtime/src/worker_client/reviewer.rs`) so rewording cannot
+/// silently turn 409 already-resolved back into HTTP 500.
+pub const ELICITATION_NO_LONGER_PENDING_SUFFIX: &str = " is no longer pending";
+pub const ELICITATION_CANCELLED_BEFORE_ANSWERED_SUFFIX: &str =
+    " was cancelled before it was answered";
+
+/// Whether a worker relay `InvalidState` error message means the elicitation
+/// was already resolved or cancelled before the answer arrived.
+#[must_use]
+pub fn is_elicitation_already_resolved_message(message: &str) -> bool {
+    message.ends_with(ELICITATION_NO_LONGER_PENDING_SUFFIX)
+        || message.ends_with(ELICITATION_CANCELLED_BEFORE_ANSWERED_SUFFIX)
+}
+
 /// Refusal returned when a question is no longer pending. Maps to HTTP 409
 /// Conflict with [`ELICITATION_ALREADY_RESOLVED_CODE`].
 #[must_use]
@@ -1712,5 +1729,14 @@ mod tests {
         assert!(!is_elicitation_already_resolved(&anyhow::anyhow!(
             "relay disconnected"
         )));
+        assert!(is_elicitation_already_resolved_message(
+            "elicitation \"q1\" is no longer pending"
+        ));
+        assert!(is_elicitation_already_resolved_message(
+            "elicitation \"q1\" was cancelled before it was answered"
+        ));
+        assert!(!is_elicitation_already_resolved_message(
+            "required field 'choice' is missing"
+        ));
     }
 }
