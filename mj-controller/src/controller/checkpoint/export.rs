@@ -484,7 +484,13 @@ mod tests {
         let source = temp.path().join("source");
         test_git(
             temp.path(),
-            &["clone", &origin_url, source.to_str().unwrap()],
+            &[
+                "clone",
+                "-c",
+                "core.autocrlf=false",
+                &origin_url,
+                source.to_str().unwrap(),
+            ],
         );
         test_git(&source, &["config", "user.name", "Test"]);
         test_git(&source, &["config", "user.email", "test@example.com"]);
@@ -497,7 +503,16 @@ mod tests {
         let base = test_git(&source, &["rev-parse", "HEAD"]);
 
         let work = temp.path().join("work");
-        test_git(temp.path(), &["clone", &origin_url, work.to_str().unwrap()]);
+        test_git(
+            temp.path(),
+            &[
+                "clone",
+                "-c",
+                "core.autocrlf=false",
+                &origin_url,
+                work.to_str().unwrap(),
+            ],
+        );
         test_git(&work, &["config", "user.name", "Test"]);
         test_git(&work, &["config", "user.email", "test@example.com"]);
         test_git(&work, &["checkout", "-b", "feature/export"]);
@@ -1083,7 +1098,9 @@ mod tests {
             git: GitCapture::Captured,
             git_ordinal: None,
             git_ordinals: Default::default(),
+            retained_checkouts: Default::default(),
             git_capture_times: None,
+            history_only: false,
             git_notices: vec![],
         };
         crate::database::publish_generation(
@@ -1092,12 +1109,14 @@ mod tests {
             0,
             "build",
             &serde_json::to_string(&manifest).unwrap(),
+            false,
         )
         .unwrap();
         let selected = crate::controller::resume::select_restore_source(
             &record,
             &controller.config,
             crate::controller::resume::RestoreScope::FullRestore,
+            None,
         )
         .unwrap();
         assert!(matches!(
@@ -1110,14 +1129,20 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let guard = runtime.block_on(slot.checkpoint());
         let prepared = controller
-            .prepare_mirror_archive(&record, &selected, &guard)
+            .prepare_mirror_archive(&record, &selected, false, None, &guard)
             .unwrap();
         let workspace = fixture.temp.path().join("partial-restore");
         std::fs::create_dir(&workspace).unwrap();
         let checkout = workspace.join("source");
         test_git(
             &workspace,
-            &["clone", &fixture.origin_url, checkout.to_str().unwrap()],
+            &[
+                "clone",
+                "-c",
+                "core.autocrlf=false",
+                &fixture.origin_url,
+                checkout.to_str().unwrap(),
+            ],
         );
         mj_checkpoint::checkpoint::restore_repositories(
             &prepared.archive.path,

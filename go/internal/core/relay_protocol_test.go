@@ -135,6 +135,8 @@ func TestRelayWireWritesEmptyCollectionsAsSerdeDoes(t *testing.T) {
 		"peer_mailbox_accepted":     `{"command_id":"","ordinal":0}`,
 		"subagent_requests_claimed": `{"claimed":[]}`,
 		"set_review_open":           `{"open":false}`,
+		"sync_prepared":             `{"prepare_id":"","files":[],"worker_fields_ordinal":0,"git":[]}`,
+		"sync_range":                `{"data":""}`,
 		"record_local_handback":     `{"handback":{"command_id":"","message":"","recorded_at_ms":0}}`,
 		"record_local_finish":       `{"receipt":{"completed_ordinal":0,"command_id":"","event_key":"","identity":{"kind":"turn","start_position":0,"completed_ordinal":0,"state":""}}}`,
 	}
@@ -305,6 +307,69 @@ func TestColocatedP2PVariantsRefuseNullAndMissingFields(t *testing.T) {
 	}
 }
 
+func TestLiveSyncProtocolRequiresNewWorker(t *testing.T) {
+	for _, request := range []RelayRequest{
+		RelayRequestPrepareSync{
+			Known: []KnownFile{},
+			Repositories: []SyncRepository{{
+				ID:             "secondary",
+				Checkout:       "/workspace/secondary",
+				Primary:        false,
+				OriginOverride: relayTestString("https://example.test/repo"),
+				Cutoff:         &[]string{"abc"},
+			}},
+		},
+		RelayRequestReadSyncRange{PrepareID: "p", File: "f", Offset: 0, Len: 1},
+		RelayRequestReleaseSync{PrepareID: "p"},
+	} {
+		if got := RelayRequestMinimumProtocol(request); got != RelayLiveSyncProtocol {
+			t.Fatalf("%T: minimum protocol %d, want %d", request, got, RelayLiveSyncProtocol)
+		}
+		if RelayRequestSupportedAt(request, RelayLiveSyncProtocol-1) {
+			t.Fatalf("%T: supported before protocol %d", request, RelayLiveSyncProtocol)
+		}
+		if !RelayRequestSupportedAt(request, RelayLiveSyncProtocol) {
+			t.Fatalf("%T: unsupported at protocol %d", request, RelayLiveSyncProtocol)
+		}
+		encoded, err := json.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := UnmarshalRelayRequestJSON(encoded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(decoded, request) {
+			t.Fatalf("%s decoded as %#v, want %#v", encoded, decoded, request)
+		}
+	}
+}
+
+func TestMultiRepoLiveProtocolResponseRoundtrip(t *testing.T) {
+	answer := RelayResponsePayloadSyncPrepared{
+		PrepareID:           "p",
+		Files:               []SyncFile{},
+		WorkerFieldsOrdinal: 7,
+		Git: []RepositoryGitCapture{
+			{ID: "a", Capture: GitCaptureCaptured{}},
+			{ID: "b", Capture: GitCaptureFailed{Error: "failure"}},
+		},
+	}
+	encoded, err := json.Marshal(answer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := UnmarshalRelayResponsePayloadJSON(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(decoded, answer) {
+		t.Fatalf("%s decoded as %#v, want %#v", encoded, decoded, answer)
+	}
+}
+
+func relayTestString(text string) *string { return &text }
+
 // Not a Rust test: serde requires every field of the project memory turn
 // sync variants that is not an Option, so a body missing one is refused
 // (review of batch 34).
@@ -339,5 +404,349 @@ func TestProjectMemoryTurnSyncVariantsRequireTheirFields(t *testing.T) {
 	}
 	if want := (ProjectMemoryTransferActionBeginTurnSnapshot{HeadVersion: "v"}); action != want {
 		t.Fatalf("%+v, want %+v", action, want)
+	}
+}
+
+// The expected texts are what a compiled Rust 1.99.1 prints for
+// `format!("{:?}", text)`: the space separators, the spacing marks and
+// default-ignorable letters its escape_debug does not consider printable or
+// grapheme-extending, and the characters it prints as they are.
+func TestRustDebugStringMatchesWhatRustPrints(t *testing.T) {
+	for _, test := range []struct{ text, want string }{
+		{"no\u00a0break", `"no\u{a0}break"`},
+		{"ogham\u1680space", `"ogham\u{1680}space"`},
+		{"en\u2000quad em\u2003space hair\u200aspace", `"en\u{2000}quad em\u{2003}space hair\u{200a}space"`},
+		{"narrow\u202fnbsp medium\u205fmath ideographic\u3000space", `"narrow\u{202f}nbsp medium\u{205f}math ideographic\u{3000}space"`},
+		{"line\u2028sep para\u2029sep", `"line\u{2028}sep para\u{2029}sep"`},
+		{"zero\u200bwidth bom\ufeff soft\u00adhyphen", `"zero\u{200b}width bom\u{feff} soft\u{ad}hyphen"`},
+		{"fill\u3164er \u115f\u1160 half\uffa0", `"fill\u{3164}er \u{115f}\u{1160} half\u{ffa0}"`},
+		{"bengali\u09be musical\U0001d165", `"bengali\u{9be} musical\u{1d165}"`},
+		{"kana\uff9e\uff9f cafe\u0301 \U0001F600 it's \"q\" back\\slash tab\t nul\x00", "\"kana\uff9e\uff9f cafe\\u{301} \U0001F600 it's \\\"q\\\" back\\\\slash tab\\t nul\\0\""},
+		{"\ue000private \u0378unassigned", `"\u{e000}private \u{378}unassigned"`},
+	} {
+		if got := RustDebugString(test.text); got != test.want {
+			t.Errorf("%q: %s, want %s", test.text, got, test.want)
+		}
+	}
+}
+
+// Go: reflect.Copy panicked on an array of one pointer-shaped element (a map
+// or a pointer) that serdeCollectionsValue had to change.
+func TestSerdeCollectionsWalksArraysOfPointerShapedElements(t *testing.T) {
+	type holder struct {
+		Items []string `json:"items"`
+	}
+	for name, test := range map[string]struct {
+		value any
+		want  string
+	}{
+		"a nil map becomes {}":           {[1]map[string]int{nil}, `[{}]`},
+		"a pointer to a nil slice":       {[1]*holder{{}}, `[{"items":[]}]`},
+		"a nil pointer stays null":       {[1]*holder{nil}, `[null]`},
+		"a nil slice in a larger array":  {[2][]int{{1}, nil}, `[[1],[]]`},
+		"an array already complete":      {[2]string{"a", "b"}, `["a","b"]`},
+		"a nested map in an array's map": {[1]map[string]map[string]int{{"k": nil}}, `[{"k":{}}]`},
+	} {
+		encoded, err := SerdeJSON(test.value)
+		if err != nil || string(encoded) != test.want {
+			t.Errorf("%s: %s, %v; want %s", name, encoded, err, test.want)
+		}
+	}
+}
+
+// relayTestObject is value's serde_json::to_value: its wire form as a decoded
+// JSON object.
+func relayTestObject(t *testing.T, value any) map[string]any {
+	t.Helper()
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var object map[string]any
+	if err := json.Unmarshal(encoded, &object); err != nil {
+		t.Fatal(err)
+	}
+	return object
+}
+
+func TestPrepareSyncReportDirectoriesAreBackwardCompatible(t *testing.T) {
+	old := `{"method":"prepare_sync","params":{"known":[],"repositories":[]}}`
+	decoded, err := UnmarshalRelayRequestJSON([]byte(old))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prepare, ok := decoded.(RelayRequestPrepareSync); !ok || prepare.ReportDirectories != nil {
+		t.Fatalf("decoded %#v", decoded)
+	}
+	var wantOld map[string]any
+	if err := json.Unmarshal([]byte(old), &wantOld); err != nil {
+		t.Fatal(err)
+	}
+	if got := relayTestObject(t, decoded); !reflect.DeepEqual(got, wantOld) {
+		t.Fatalf("re-encoded as %#v, want %#v", got, wantOld)
+	}
+	unmanaged := SyncRepository{ID: "raw", Checkout: "/raw"}
+	wire := relayTestObject(t, unmanaged)
+	if _, present := wire["managed"]; present {
+		t.Fatalf("an unmanaged repository wrote managed: %#v", wire)
+	}
+	encoded, err := json.Marshal(unmanaged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var roundTripped SyncRepository
+	if err := json.Unmarshal(encoded, &roundTripped); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(roundTripped, unmanaged) {
+		t.Fatalf("decoded %#v, want %#v", roundTripped, unmanaged)
+	}
+	managed := unmanaged
+	managed.Managed = true
+	encoded, err = json.Marshal(managed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wire := relayTestObject(t, managed); wire["managed"] != true {
+		t.Fatalf("managed = %v", wire["managed"])
+	}
+	roundTripped = SyncRepository{}
+	if err := json.Unmarshal(encoded, &roundTripped); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(roundTripped, managed) {
+		t.Fatalf("decoded %#v, want %#v", roundTripped, managed)
+	}
+	current := RelayRequestPrepareSync{
+		Known: []KnownFile{},
+		Repositories: []SyncRepository{{
+			ID:             "repo",
+			Checkout:       "/repo",
+			Primary:        true,
+			AcceptedOrigin: AcceptedOrigin{Kind: AcceptedOriginKindNoOrigin},
+		}},
+		ReportDirectories: &[]string{"/reports/child"},
+	}
+	encoded, err = json.Marshal(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var params struct {
+		Params struct {
+			ReportDirectories []string `json:"report_directories"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(encoded, &params); err != nil || params.Params.ReportDirectories[0] != "/reports/child" {
+		t.Fatalf("%s: %v", encoded, err)
+	}
+	decodedCurrent, err := UnmarshalRelayRequestJSON(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(decodedCurrent, current) {
+		t.Fatalf("decoded %#v, want %#v", decodedCurrent, current)
+	}
+	legacy := RelayRequestEnvelope{RequestID: "old-worker", ProtocolVersion: RelayLiveSyncProtocol, Request: current}
+	encoded, err = json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacyWire struct {
+		Request struct {
+			Params map[string]json.RawMessage `json:"params"`
+		} `json:"request"`
+	}
+	if err := json.Unmarshal(encoded, &legacyWire); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := legacyWire.Request.Params["report_directories"]; present {
+		t.Fatalf("an old worker was sent report_directories: %s", encoded)
+	}
+	var repositories []map[string]json.RawMessage
+	if err := json.Unmarshal(legacyWire.Request.Params["repositories"], &repositories); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := repositories[0]["accepted_origin"]; present {
+		t.Fatalf("an old worker was sent accepted_origin: %s", encoded)
+	}
+}
+
+func TestManagedSyncRepositoryIsVersioned(t *testing.T) {
+	for _, version := range []uint32{RelayManagedWorktreeSyncProtocol - 1, RelayManagedWorktreeSyncProtocol} {
+		envelope := RelayRequestEnvelope{
+			RequestID:       "test",
+			ProtocolVersion: version,
+			Request: RelayRequestPrepareSync{
+				Known:        []KnownFile{},
+				Repositories: []SyncRepository{{ID: "repo", Checkout: "/repo", Primary: true, Managed: true}},
+			},
+		}
+		encoded, err := json.Marshal(envelope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire struct {
+			Request struct {
+				Params struct {
+					Repositories []map[string]json.RawMessage `json:"repositories"`
+				} `json:"params"`
+			} `json:"request"`
+		}
+		if err := json.Unmarshal(encoded, &wire); err != nil {
+			t.Fatal(err)
+		}
+		_, present := wire.Request.Params.Repositories[0]["managed"]
+		if present != (version >= RelayManagedWorktreeSyncProtocol) {
+			t.Fatalf("protocol %d wrote managed = %v: %s", version, present, encoded)
+		}
+	}
+}
+
+// Not a Rust test: serde_json's Map::remove, which the protocol downgrade of
+// a PrepareSync envelope uses, swaps the last member into the removed
+// member's place when serde_json keeps insertion order, so the bytes an older
+// worker reads are in that order.
+func TestAProtocolDowngradeRemovesMembersAsSerdeJSONDoes(t *testing.T) {
+	envelope := RelayRequestEnvelope{
+		RequestID:       "old-worker",
+		ProtocolVersion: RelayLiveSyncProtocol,
+		Request: RelayRequestPrepareSync{
+			Known: []KnownFile{},
+			Repositories: []SyncRepository{{
+				ID:             "repo",
+				Checkout:       "/repo",
+				Primary:        true,
+				Managed:        true,
+				AcceptedOrigin: AcceptedOrigin{Kind: AcceptedOriginKindNoOrigin},
+				Cutoff:         &[]string{"abc"},
+			}},
+			ReportDirectories: &[]string{"/reports/child"},
+		},
+	}
+	encoded, err := json.Marshal(envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"request_id":"old-worker","protocol_version":104,"request":{"method":"prepare_sync","params":` +
+		`{"known":[],"repositories":[{"id":"repo","checkout":"/repo","primary":true,"cutoff":["abc"],"origin_override":null}]}}}`
+	if string(encoded) != want {
+		t.Fatalf("wrote\n%s\nwant\n%s", encoded, want)
+	}
+}
+
+func TestQuiescenceRequestRequiresProtocol107(t *testing.T) {
+	request := RelayRequestRequestQuiesce{
+		Operation:        "operation",
+		Checkout:         "/checkout",
+		ChildSessions:    []string{"child"},
+		BarrierCommandID: "barrier",
+		Expected:         RelayCursor{Ordinal: 7, Digest: "digest"},
+	}
+	if RelayRequestSupportedAt(request, 106) {
+		t.Fatal("supported at protocol 106")
+	}
+	if !RelayRequestSupportedAt(request, 107) {
+		t.Fatal("unsupported at protocol 107")
+	}
+	encoded, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := UnmarshalRelayRequestJSON(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(decoded, request) {
+		t.Fatalf("decoded %#v, want %#v", decoded, request)
+	}
+}
+
+func TestAtomicSuspendWireAndProtocolVersion(t *testing.T) {
+	request := RelayRequestReserveSuspendIdle{CommandID: "c"}
+	if got := RelayRequestMethodName(request); got != "reserve_suspend_idle" {
+		t.Fatalf("method %q", got)
+	}
+	if got := RelayRequestMinimumProtocol(request); got != RelayAtomicSuspendProtocol {
+		t.Fatalf("minimum protocol %d", got)
+	}
+	encoded, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := UnmarshalRelayRequestJSON(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := decoded.(RelayRequestReserveSuspendIdle); !ok || got.CommandID != "c" {
+		t.Fatalf("decoded %#v", decoded)
+	}
+	description := "monitor"
+	payload := RelayResponsePayloadSuspendReservation{
+		Refused: SuspendBusyReasonLiveMonitor{Count: 1, Description: &description},
+	}
+	encoded, err = json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decodedPayload, err := UnmarshalRelayResponsePayloadJSON(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reservation, ok := decodedPayload.(RelayResponsePayloadSuspendReservation)
+	if !ok {
+		t.Fatalf("decoded %#v", decodedPayload)
+	}
+	if monitor, ok := reservation.Refused.(SuspendBusyReasonLiveMonitor); !ok || monitor.Count != 1 {
+		t.Fatalf("refused %#v", reservation.Refused)
+	}
+}
+
+// Not a Rust test: serde writes AcceptedOrigin adjacently tagged (type, url)
+// and SyncRepository skips the default, and the retained capture is a
+// "retained" variant carrying the checkout.
+func TestAcceptedOriginAndRetainedCaptureWireForms(t *testing.T) {
+	for _, origin := range []struct {
+		value AcceptedOrigin
+		wire  string
+	}{
+		{AcceptedOrigin{}, `{"type":"not_accepted"}`},
+		{AcceptedOrigin{Kind: AcceptedOriginKindURL, URL: "https://example.test/repo"}, `{"type":"url","url":"https://example.test/repo"}`},
+		{AcceptedOrigin{Kind: AcceptedOriginKindNoOrigin}, `{"type":"no_origin"}`},
+		{AcceptedOrigin{Kind: AcceptedOriginKindPresentURLUnknown}, `{"type":"present_url_unknown"}`},
+	} {
+		encoded, err := json.Marshal(origin.value)
+		if err != nil || string(encoded) != origin.wire {
+			t.Fatalf("wrote %s (%v), want %s", encoded, err, origin.wire)
+		}
+		var decoded AcceptedOrigin
+		if err := json.Unmarshal([]byte(origin.wire), &decoded); err != nil || decoded != origin.value {
+			t.Fatalf("%s decoded as %#v (%v)", origin.wire, decoded, err)
+		}
+	}
+	for _, refused := range []string{`{"type":"url"}`, `{"type":"url","url":null}`, `{"type":"no_origin","url":"x"}`, `{"type":"other"}`, `null`} {
+		var decoded AcceptedOrigin
+		if err := json.Unmarshal([]byte(refused), &decoded); err == nil {
+			t.Fatalf("%s decoded as %#v", refused, decoded)
+		}
+	}
+	encoded, err := json.Marshal(SyncRepository{ID: "r", Checkout: "/r", AcceptedOrigin: AcceptedOrigin{Kind: AcceptedOriginKindNoOrigin}})
+	const wantRepository = `{"id":"r","checkout":"/r","primary":false,"origin_override":null,"accepted_origin":{"type":"no_origin"},"cutoff":null}`
+	if err != nil || string(encoded) != wantRepository {
+		t.Fatalf("wrote %s (%v), want %s", encoded, err, wantRepository)
+	}
+	var withNull SyncRepository
+	if err := json.Unmarshal([]byte(`{"id":"r","checkout":"/r","primary":false,"origin_override":null,"accepted_origin":null,"cutoff":null}`), &withNull); err == nil {
+		t.Fatal("a null accepted_origin decoded")
+	}
+
+	retained := RepositoryGitCapture{ID: "a", Capture: GitCaptureRetained{Checkout: "/retained"}}
+	encoded, err = json.Marshal(retained)
+	const wantCapture = `{"id":"a","capture":{"type":"retained","checkout":"/retained"}}`
+	if err != nil || string(encoded) != wantCapture {
+		t.Fatalf("wrote %s (%v), want %s", encoded, err, wantCapture)
+	}
+	var decodedCapture RepositoryGitCapture
+	if err := json.Unmarshal(encoded, &decodedCapture); err != nil || !reflect.DeepEqual(decodedCapture, retained) {
+		t.Fatalf("decoded %#v (%v)", decodedCapture, err)
 	}
 }

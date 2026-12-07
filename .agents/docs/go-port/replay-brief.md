@@ -110,6 +110,13 @@ the one writing agent may move it.
      does. Do not go looking for other decoders that accept malformed input
      serde rejects: that is a known gap with its own planned fix (see the
      plan), not part of a replay.
+   - Library and std behaviour: when Go must reproduce what a Rust crate
+     or std does (an escaping rule, a decoder's tolerance, an ordering), read
+     that crate's source in the offline cargo registry or the toolchain's std
+     source, and where the bytes matter compile a small Rust program and
+     compare outputs. Reviews found defects where a port assumed the
+     behaviour (`OsStr` Debug escaping `'`; reqwest decoding past the first
+     compressed stream).
    - A new Rust dependency: use the Go equivalent from the plan's table. Add a
      Go module only when the commit needs one, and name it in your report.
    - Already there: an earlier Go commit may have carried part of this change.
@@ -149,9 +156,11 @@ the one writing agent may move it.
    The packages `worker` and `store` are slow (`worker` takes about ten
    minutes, Go's default test timeout); for those, pass `-run` with the tests
    the batch touches and the tests of the functions it changes, in one
-   invocation per package. `tui` takes about two minutes since `SnapshotMap`
-   stopped copying itself on every edit; run it whole, with `TZ=UTC`. The coordinator runs them whole on
-   your pushed commits in a separate checkout and sends you failures. Fix what
+   invocation per package; never run them whole. `tui` takes about two
+   minutes since `SnapshotMap` stopped copying itself on every edit; run it
+   whole, with `TZ=UTC`. The coordinator runs worker and store whole on your
+   pushed commits in a separate checkout and sends you failures. Do not
+   stress-test or investigate flaky tests inside a batch; report them. Fix what
    the batch run finds in follow-up commits titled
    `go port: fix <what> (rust <sha>)`, then rerun only the failing tests.
 

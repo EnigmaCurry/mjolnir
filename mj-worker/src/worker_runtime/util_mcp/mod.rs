@@ -5,6 +5,7 @@ mod web_fetch;
 use crate::relay::RelayCell;
 use anyhow::{Context, Result};
 use mj_core::config::HarnessKind;
+use mj_core::runtime::JoinHandle;
 use mj_core::util_mcp::{
     UTIL_MCP_SERVER, UtilMcpCapabilities, UtilMcpRpcRequest, UtilMcpRpcResponse,
 };
@@ -21,7 +22,6 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     sync::mpsc,
-    task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
 pub const UTIL_MCP_SOCKET: &str = "util-mcp.sock";
@@ -46,6 +46,13 @@ struct Service {
     dispatch: mpsc::Sender<()>,
     cancel: CancellationToken,
     monitors: Mutex<BTreeMap<String, monitor::Monitor>>,
+    #[cfg(test)]
+    monitor_before_spawn: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
     jobs: Mutex<BTreeMap<String, cron::Job>>,
     wakeup: Mutex<Option<(u64, JoinHandle<()>)>>,
     fetch_cache: web_fetch::FetchCache,
@@ -237,7 +244,7 @@ impl UtilMcpController {
 pub struct UtilMcpShutdownGuard {
     service: Arc<Service>,
     listener: JoinHandle<()>,
-    path: PathBuf,
+    socket: Mutex<Option<mj_core::local_sockets::SocketGuard>>,
 }
 impl UtilMcpShutdownGuard {
     pub fn update_runtime(
@@ -263,11 +270,7 @@ impl UtilMcpShutdownGuard {
             job.task.abort();
         }
         self.listener.abort();
-        if let Err(error) = std::fs::remove_file(&self.path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(%error,"unlink utility socket");
-        }
+        self.socket.lock().unwrap().take();
     }
 }
 impl Drop for UtilMcpShutdownGuard {
@@ -309,18 +312,14 @@ fn start_service(
     dispatch_wake: mpsc::Sender<()>,
     runtime: &tokio::runtime::Handle,
 ) -> Result<UtilMcpShutdownGuard> {
-    use std::os::unix::fs::PermissionsExt;
     let path = worker_root.join(UTIL_MCP_SOCKET);
     match std::fs::remove_file(&path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    let listener = mj_core::local_sockets::bind_unix_listener(&path)?;
-    listener.set_nonblocking(true)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     let _entered = runtime.enter();
-    let listener = tokio::net::UnixListener::from_std(listener)?;
+    let (listener, socket) = mj_core::local_sockets::bind_owned_local_listener(&path)?;
     let service = Arc::new(Service {
         cwd,
         environment: Mutex::new(environment),
@@ -333,41 +332,46 @@ fn start_service(
         dispatch: dispatch_wake,
         cancel: CancellationToken::new(),
         monitors: Mutex::new(BTreeMap::new()),
+        #[cfg(test)]
+        monitor_before_spawn: Mutex::new(None),
         jobs: Mutex::new(BTreeMap::new()),
         wakeup: Mutex::new(None),
         fetch_cache: web_fetch::FetchCache::default(),
     });
     let s = service.clone();
-    let task=runtime.spawn(async move {
-        let mut clients=tokio::task::JoinSet::new();
-        loop { tokio::select! {
-            _=s.cancel.cancelled()=>break,
-            result=clients.join_next(),if !clients.is_empty()=>{if let Some(Err(error))=result {tracing::error!(%error,"utility client task failed");}},
-            result=listener.accept()=>match result {
-                Ok((stream,_))=>{let s=s.clone();clients.spawn(async move {
-                    let result=async {
-                        let (read,mut write)=stream.into_split();let mut line=String::new();
-                        BufReader::new(read).read_line(&mut line).await?;
-                        let req:UtilMcpRpcRequest=serde_json::from_str(&line)?;
-                        let result=s.call(req).await;
-                        let response=match result {Ok(v)=>UtilMcpRpcResponse{ok:true,result:Some(v),error:None},Err(e)=>UtilMcpRpcResponse{ok:false,result:None,error:Some(format!("{e:#}"))}};
-                        let mut bytes=serde_json::to_vec(&response)?;bytes.push(b'\n');write.write_all(&bytes).await?;
-                        Ok::<_,anyhow::Error>(())
-                    }.await;
-                    if let Err(error)=result {tracing::warn!(%error,"utility RPC failed");}
-                });},
-                Err(error)=>{tracing::error!(%error,"utility accept failed");break;}
+    let task = mj_core::runtime::spawn_on(runtime, async move {
+        let mut clients = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _=s.cancel.cancelled()=>break,
+                result=clients.join_next(),if !clients.is_empty()=>{if let Some(Err(error))=result {tracing::error!(%error,"utility client task failed");}},
+                result=listener.accept_pending()=>match result {
+                    Ok(pending)=>{let s=s.clone();clients.spawn(async move {
+                        let result=async {
+                            let stream = pending.finish().await?;
+                            let (read,mut write)=stream.into_split();let mut line=String::new();
+                            BufReader::new(read).read_line(&mut line).await?;
+                            let req:UtilMcpRpcRequest=serde_json::from_str(&line)?;
+                            let result=s.call(req).await;
+                            let response=match result {Ok(v)=>UtilMcpRpcResponse{ok:true,result:Some(v),error:None},Err(e)=>UtilMcpRpcResponse{ok:false,result:None,error:Some(format!("{e:#}"))}};
+                            let mut bytes=serde_json::to_vec(&response)?;bytes.push(b'\n');write.write_all(&bytes).await?;
+                            Ok::<_,anyhow::Error>(())
+                        }.await;
+                        if let Err(error)=result {tracing::warn!(%error,"utility RPC failed");}
+                    });},
+                    Err(error)=>{tracing::error!(%error,"utility accept failed");break;}
+                }
             }
-        }}
+        }
     });
     Ok(UtilMcpShutdownGuard {
         service,
         listener: task,
-        path,
+        socket: Mutex::new(Some(socket)),
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     async fn rpc(path: &Path, tool: &str, arguments: Value) -> Value {

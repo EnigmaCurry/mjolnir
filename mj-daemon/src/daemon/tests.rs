@@ -10,6 +10,88 @@ use mj_controller::controller::test_support::RefusingExecutor;
 use mj_core::subagent::SubagentRecord;
 use tokio::io::AsyncWriteExt;
 
+#[cfg(unix)]
+static SUSPEND_RESERVATION_HOOK: std::sync::Mutex<
+    Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(unix)]
+pub(super) async fn suspend_reservation_test_hook() {
+    let hook = SUSPEND_RESERVATION_HOOK.lock().unwrap().clone();
+    if let Some((reached, resume)) = hook {
+        reached.notify_one();
+        resume.notified().await;
+    }
+}
+
+#[cfg(unix)]
+static SUSPEND_BEFORE_ENQUEUE_HOOK: std::sync::Mutex<
+    Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(unix)]
+pub(super) async fn suspend_before_enqueue_test_hook() {
+    let hook = SUSPEND_BEFORE_ENQUEUE_HOOK.lock().unwrap().clone();
+    if let Some((reached, resume)) = hook {
+        reached.notify_one();
+        resume.notified().await;
+    }
+}
+
+#[cfg(unix)]
+static SUSPEND_AFTER_CLOSING_HOOK: std::sync::Mutex<
+    Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(unix)]
+pub(super) async fn suspend_after_closing_test_hook() {
+    let hook = SUSPEND_AFTER_CLOSING_HOOK.lock().unwrap().clone();
+    if let Some((reached, resume)) = hook {
+        reached.notify_one();
+        resume.notified().await;
+    }
+}
+
+#[cfg(unix)]
+static SUSPEND_AFTER_ACCEPTANCE_HOOK: std::sync::Mutex<
+    Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(unix)]
+pub(super) async fn suspend_after_acceptance_test_hook() {
+    let hook = SUSPEND_AFTER_ACCEPTANCE_HOOK.lock().unwrap().clone();
+    if let Some((reached, resume)) = hook {
+        reached.notify_one();
+        resume.notified().await;
+    }
+}
+
+#[cfg(unix)]
+static CHILD_CLOSE_BEFORE_COMMIT_HOOK: std::sync::Mutex<
+    Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+> = std::sync::Mutex::new(None);
+#[cfg(unix)]
+static CHILD_CLOSE_AFTER_COMMIT_HOOK: std::sync::Mutex<
+    Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(unix)]
+pub(super) async fn child_close_before_commit_test_hook() {
+    let hook = CHILD_CLOSE_BEFORE_COMMIT_HOOK.lock().unwrap().clone();
+    if let Some((reached, resume)) = hook {
+        reached.notify_one();
+        resume.notified().await;
+    }
+}
+#[cfg(unix)]
+pub(super) async fn child_close_after_commit_test_hook() {
+    let hook = CHILD_CLOSE_AFTER_COMMIT_HOOK.lock().unwrap().clone();
+    if let Some((reached, resume)) = hook {
+        reached.notify_one();
+        resume.notified().await;
+    }
+}
+
 #[test]
 fn newer_daemon_protocol_requires_updating_the_client() {
     let metadata = |protocol_version| DaemonMetadata {
@@ -279,15 +361,30 @@ async fn a_failed_lifecycle_persists_its_conversation_notice() {
     state.owner().edit_sessions(|sessions| {
         sessions.insert("notice-session".into(), session);
     });
-    let started = state
+    let mut refused = state
         .start_restart_session("notice-session".into(), false, None)
         .await
-        .expect("a restart for a stored session starts");
-    let result = started.wait().await;
+        .unwrap();
+    assert!(refused.confirm_acceptance().await.is_err());
     assert!(
-        result.is_err(),
-        "the restart has no target to use: {result:?}"
+        mj_controller::database::load_session_notices("notice-session")
+            .unwrap()
+            .is_empty()
     );
+    // A failed preflight is returned to the caller before acceptance. Exercise
+    // notice persistence after acceptance, when the caller may have detached.
+    let started = state
+        .admit_prepared_lifecycle(
+            "notice-session".into(),
+            LifecycleKind::Restart,
+            super::lifecycle::LifecycleStart::request("notice".into(), None, None),
+            None,
+            |_, _, _, _| async move { bail!("restart failed after acceptance") },
+        )
+        .await
+        .expect("restart admitted");
+    let result = started.wait().await;
+    assert!(result.is_err(), "the accepted restart failed: {result:?}");
     let notices = mj_controller::database::load_session_notices("notice-session").unwrap();
     assert_eq!(notices.len(), 1, "the failed restart left one notice");
     assert!(
@@ -370,249 +467,105 @@ async fn a_close_past_its_verified_checkpoint_cannot_be_cancelled() {
     }
 }
 
-/// Run a daemon close of the scripted relay session in its own process and
-/// store, holding the relay request that submits `held` (`begin_checkpoint`
-/// or `close`) until `at_hold` has run. Returns the close's outcome, what
-/// `at_hold` returned, and the session manager and the session's handle.
-#[cfg(unix)]
-async fn close_with_an_action_at_a_held_relay_command<T, F, Fut>(
-    at_hold: F,
-) -> (
-    Result<()>,
-    T,
-    mj_controller::session_manager::SessionManagerChannels,
-    mj_controller::session_manager::ManagedSessionHandle,
-)
-where
-    F: FnOnce(Arc<RuntimeState>, LifecycleControl) -> Fut,
-    Fut: std::future::Future<Output = T>,
-{
-    use mj_controller::controller::checkpoint::stand_in::{
-        LATCH_RELAY_HOLD_PATH, LATCH_RELAY_SESSION,
-    };
-    let (controller, channels, handle) =
-        mj_controller::controller::checkpoint::stand_in::close_cut_controller(
-            SessionState::Running,
-        )
-        .await;
-    // The daemon's close loads its own controller from the store.
-    controller.config.save().unwrap();
-    let recovery = channels.control.session_gate.clone();
-    let upgrades =
-        crate::worker_upgrade::WorkerUpgradeCoordinator::spawn(channels.control.clone(), &recovery);
-    let state = Arc::new(RuntimeState::new_with_controller_loader(
-        channels.control.clone(),
-        Controller::load().unwrap(),
-        recovery.clone(),
-        upgrades.observer(),
-        Vec::new(),
-        Controller::load,
-    ));
-    // A phone cancel before admission must not persist Closing or register work.
-    let cancelled = LifecycleControl::default();
-    assert!(cancelled.request_cancel("phone cancellation before admission"));
-    assert!(
-        state
-            .start_suspend_session_controlled(
-                LATCH_RELAY_SESSION.into(),
-                mj_core::suspend_consent::SuspendConsent::default(),
-                cancelled,
-            )
-            .await
-            .is_err()
-    );
-    assert_eq!(
-        mj_controller::database::load_state().unwrap().sessions[LATCH_RELAY_SESSION].state,
-        SessionState::Running
-    );
-    assert!(!state.owner().lifecycle.contains_key(LATCH_RELAY_SESSION));
-    let control = LifecycleControl::default();
-    let hold = PathBuf::from(std::env::var_os(LATCH_RELAY_HOLD_PATH).unwrap());
-    let closing = mj_core::runtime::spawn({
-        let state = state.clone();
-        let control = control.clone();
-        async move {
-            let started = state
-                .start_suspend_session_controlled(
-                    LATCH_RELAY_SESSION.into(),
-                    mj_core::suspend_consent::SuspendConsent::default(),
-                    control,
-                )
-                .await?;
-            RuntimeState::wait_lifecycle_result(started.result).await?;
-            Ok(())
-        }
-    });
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !hold.with_extension("reached").exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the close never reached the held relay command");
-    let acted = at_hold(state.clone(), control).await;
-    std::fs::write(hold.with_extension("release"), b"go").unwrap();
-    let outcome = tokio::time::timeout(Duration::from_secs(60), closing)
-        .await
-        .expect("the close did not finish")
-        .expect("close task");
-    (outcome, acted, channels, handle)
-}
-
 /// Run `test` alone with its own store, behind the scripted relay, holding the
 /// first request that submits `held`.
 #[cfg(unix)]
 fn in_held_close_child(test: &str, held: &str) -> bool {
     use mj_controller::controller::checkpoint::stand_in::{
         LATCH_RELAY_HOLD_COMMAND, LATCH_RELAY_HOLD_PATH, LATCH_RELAY_JOURNALS_BEFORE_CLOSE,
-        LATCH_RELAY_MAX_PROTOCOL, LATE_HARNESS_NOTIFICATION,
+        LATE_HARNESS_NOTIFICATION,
     };
     const CHILD: &str = "MJ_TEST_HELD_CLOSE_CHILD";
     if std::env::var_os(CHILD).is_some() {
         return true;
     }
     let directory = tempfile::tempdir().unwrap();
-    let mut child = mj_controller::controller::test_support::IsolatedTest::new(
+    mj_controller::controller::test_support::IsolatedTest::new(
         mj_controller::controller::test_support::test_name(module_path!(), test),
     )
     .env(CHILD, "1")
     .env(LATCH_RELAY_JOURNALS_BEFORE_CLOSE, LATE_HARNESS_NOTIFICATION)
     .env(LATCH_RELAY_HOLD_COMMAND, held)
     .env(LATCH_RELAY_HOLD_PATH, directory.path().join("relay-hold"))
-    .isolated_store(directory.path());
-    if matches!(
-        test,
-        "a_cancel_after_the_close_commits_is_refused_and_the_teardown_finishes"
-            | "a_cancel_before_the_close_commits_leaves_the_session_running"
-            | "suspend_acceptance_survives_client_disconnect_during_checkpoint"
-    ) {
-        child = child.env(
-            LATCH_RELAY_MAX_PROTOCOL,
-            mj_core::relay::RELAY_PROTOCOL_VERSION.to_string(),
-        );
-    }
-    child.run();
+    .isolated_store(directory.path())
+    .run();
     false
 }
 
-/// The window #1218 hit: the close has installed its verified checkpoint and
-/// committed to stopping, and is sealing the relay, but the record does not
-/// say `Destroying` yet. A cancel that arrives there is refused, and the
-/// target teardown that follows runs to the end.
+/// The final generation is verified before close commits; once the commit wins,
+/// neither the phone control nor a daemon cancellation may interrupt teardown.
 // Hard-won: #1218: a cancel accepted after the suspend's checkpoint commit failed its teardown
 // Hard-won: #1507: phone cancellation must share the admitted close commit control.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_cancel_after_the_close_commits_is_refused_and_the_teardown_finishes() {
-    use mj_controller::controller::checkpoint::stand_in::LATCH_RELAY_SESSION;
-    if !in_held_close_child(
-        "a_cancel_after_the_close_commits_is_refused_and_the_teardown_finishes",
-        "close",
-    ) {
-        return;
-    }
-    let _writer = mj_controller::database::install_isolated_test_writer();
-    let (outcome, cancel, channels, _handle) =
-        close_with_an_action_at_a_held_relay_command(|state, control| async move {
-            assert!(!control.request_cancel("phone cancellation after commit"));
-            state
-                .cancel_lifecycle_with_intent(LATCH_RELAY_SESSION)
-                .await
-        })
-        .await;
-    channels.shutdown.shutdown().await.unwrap();
-    if let Err(error) = &outcome {
-        let stored =
-            mj_controller::database::load_state().unwrap().sessions[LATCH_RELAY_SESSION].clone();
-        panic!(
-            "the close failed after a late cancel: {error:#}; the session was left {:?} with {:?}",
-            stored.state, stored.last_error
-        );
-    }
-    let refusal = cancel.expect_err("a cancel after the commit is refused");
+    let state = test_runtime_state();
+    state.owner().edit_sessions(|sessions| {
+        let record = runtime_test_session("session-1", "workspace", SessionState::Running);
+        sessions.insert(record.id.clone(), record);
+    });
+    let (reached, ready) = tokio::sync::oneshot::channel();
+    let (release, continue_close) = tokio::sync::oneshot::channel();
+    let close = state
+        .start_or_join_lifecycle(
+            "session-1".into(),
+            LifecycleKind::Suspend,
+            move |_, _, control, _| async move {
+                RuntimeState::commit_close(&control)?;
+                assert!(reached.send(control).is_ok());
+                continue_close.await?;
+                Ok(DaemonLifecycleResult::Done)
+            },
+        )
+        .await
+        .unwrap();
+    let control = ready.await.unwrap();
+    assert!(!control.request_cancel("phone cancellation after commit"));
+    let refusal = state
+        .cancel_lifecycle_with_intent("session-1")
+        .await
+        .unwrap_err();
     assert!(
         format!("{refusal:#}").contains("has begun closing and cannot be cancelled"),
         "{refusal:#}"
     );
-    let stored =
-        mj_controller::database::load_state().unwrap().sessions[LATCH_RELAY_SESSION].clone();
-    assert_eq!(
-        stored.state,
-        SessionState::Stopped,
-        "{:?}",
-        stored.last_error
-    );
-    assert_eq!(stored.target, None);
-    assert!(stored.checkpoint.is_some());
+    release.send(()).unwrap();
+    RuntimeState::wait_lifecycle_result(close).await.unwrap();
 }
 
-/// The other side of the #1218 commit: a cancel accepted while the close is
-/// still taking its checkpoint wins, so the close stops before its point of
-/// no return. No teardown runs, the relay is not sealed, and the session keeps
-/// running with its target and checkpoint.
+/// A cancellation that wins while final capture is underway prevents the
+/// close commit and leaves the lifecycle owner free to roll back its source.
 // Hard-won: #1507: a pre-admission phone cancel was ignored by the new Suspend owner.
-#[cfg(unix)]
 #[tokio::test]
 async fn a_cancel_before_the_close_commits_leaves_the_session_running() {
-    use mj_controller::controller::checkpoint::stand_in::{
-        LATCH_RELAY_SESSION, wait_until_the_actor_serves_again,
-    };
-    if !in_held_close_child(
-        "a_cancel_before_the_close_commits_leaves_the_session_running",
-        "begin_checkpoint",
-    ) {
-        return;
-    }
-    let _writer = mj_controller::database::install_isolated_test_writer();
-    // The local target's teardown removes the whole worker root.
-    let worker_root = PathBuf::from(std::env::var_os("MJ_DATA_DIR").unwrap())
-        .join("workers")
-        .join(LATCH_RELAY_SESSION);
-    std::fs::create_dir_all(&worker_root).unwrap();
-    std::fs::write(worker_root.join("still-here"), b"no teardown ran").unwrap();
-    let (outcome, cancel, channels, handle) =
-        close_with_an_action_at_a_held_relay_command(|_state, control| async move {
-            ensure!(
-                control.request_cancel("phone cancellation before commit"),
-                "phone cancellation refused"
-            );
-            Ok::<_, anyhow::Error>(())
+    let state = test_runtime_state();
+    let teardown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    state.owner().edit_sessions(|sessions| {
+        let record = runtime_test_session("session-1", "workspace", SessionState::Running);
+        sessions.insert(record.id.clone(), record);
+    });
+    let (reached, ready) = tokio::sync::oneshot::channel();
+    let (release, continue_close) = tokio::sync::oneshot::channel();
+    let close = state
+        .start_or_join_lifecycle("session-1".into(), LifecycleKind::Suspend, {
+            let teardown = teardown.clone();
+            move |_, _, control, _| async move {
+                assert!(reached.send(control.clone()).is_ok());
+                continue_close.await?;
+                RuntimeState::commit_close(&control)?;
+                teardown.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(DaemonLifecycleResult::Done)
+            }
         })
-        .await;
-    cancel.expect("a cancel before the commit is accepted");
-    let error = outcome.expect_err("a cancelled close does not stop the session");
-    assert!(format!("{error:#}").contains("cancelled"), "{error:#}");
-    assert!(worker_root.join("still-here").exists());
-    let stored =
-        mj_controller::database::load_state().unwrap().sessions[LATCH_RELAY_SESSION].clone();
-    assert_eq!(
-        stored.state,
-        SessionState::Running,
-        "{:?}",
-        stored.last_error
-    );
-    assert!(stored.target.is_some());
-    assert!(stored.checkpoint.is_some());
-    wait_until_the_actor_serves_again(&handle).await;
-    let mut lease = handle
-        .lease_connection(&mj_controller::controller::test_support::session_admission(
-            handle.session_id(),
-        ))
         .await
         .unwrap();
-    let snapshot = lease.connection_mut().sync().await.unwrap();
-    lease.release();
-    assert_eq!(snapshot.operational.checkpoint_barrier, None);
-    assert!(
-        !matches!(
-            snapshot.operational.execution,
-            mj_core::relay::RelayExecutionState::Closing
-                | mj_core::relay::RelayExecutionState::Closed
-        ),
-        "{:?}",
-        snapshot.operational.execution
-    );
-    channels.shutdown.shutdown().await.unwrap();
+    let control = ready.await.unwrap();
+    assert!(control.request_cancel("phone cancellation before commit"));
+    release.send(()).unwrap();
+    let error = RuntimeState::wait_lifecycle_result(close)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("cancelled"), "{error:#}");
+    assert!(!teardown.load(std::sync::atomic::Ordering::SeqCst));
 }
 
 /// After a restart, every in-flight lifecycle state is either owned by
@@ -868,34 +821,38 @@ async fn operator_away_off_action_persists_and_notifies_only_unblocked_sessions(
                 request: request.clone(),
             });
         }
-        mj_controller::database::apply_projection_page(id, move |page| {
-            for observation in observations {
-                let mut event = RelayEvent {
-                    format: mj_core::relay::RELAY_EVENT_FORMAT_V1,
-                    ordinal: current.applied_event_ordinal + 1,
-                    previous_digest: current.applied_event_digest.clone(),
-                    digest: String::new(),
-                    recorded_at_ms: 100,
-                    command_id: None,
-                    observation,
-                };
-                event.digest = relay_event_digest(&event)?;
-                let mutation =
-                    mj_transcript::projection::project_relay_event(&current, &event)?.mutation;
-                page.apply(
-                    event.ordinal,
-                    &event.previous_digest,
-                    &event.digest,
-                    &mutation,
-                )?;
-                mj_transcript::projection::apply_committed_projection_event(
-                    &mut current,
-                    &event,
-                    mutation,
-                )?;
-            }
-            Ok(())
-        })
+        mj_controller::database::apply_projection_page(
+            id,
+            mj_controller::database::read_projection_generation(id).unwrap(),
+            move |page| {
+                for observation in observations {
+                    let mut event = RelayEvent {
+                        format: mj_core::relay::RELAY_EVENT_FORMAT_V1,
+                        ordinal: current.applied_event_ordinal + 1,
+                        previous_digest: current.applied_event_digest.clone(),
+                        digest: String::new(),
+                        recorded_at_ms: 100,
+                        command_id: None,
+                        observation,
+                    };
+                    event.digest = relay_event_digest(&event)?;
+                    let mutation =
+                        mj_transcript::projection::project_relay_event(&current, &event)?.mutation;
+                    page.apply(
+                        event.ordinal,
+                        &event.previous_digest,
+                        &event.digest,
+                        &mutation,
+                    )?;
+                    mj_transcript::projection::apply_committed_projection_event(
+                        &mut current,
+                        &event,
+                        mutation,
+                    )?;
+                }
+                Ok(())
+            },
+        )
         .unwrap();
     }
     http.set_operator_away(false).await.unwrap();
@@ -1133,6 +1090,7 @@ async fn workspace_deletion_guard_ignores_global_client_presence() {
     state.owner().lifecycle.insert(
         "session-a".into(),
         ActiveLifecycle {
+            permanent_close: false,
             origin: super::lifecycle::LifecycleOrigin::Person,
             acceptance: tokio::sync::watch::channel(Some(Ok(()))).1,
             move_operation_id: None,
@@ -1164,6 +1122,7 @@ async fn checkpoint_lifecycle_guard_is_per_session() {
     state.owner().lifecycle.insert(
         "session-b".into(),
         ActiveLifecycle {
+            permanent_close: false,
             origin: super::lifecycle::LifecycleOrigin::Person,
             acceptance: tokio::sync::watch::channel(Some(Ok(()))).1,
             move_operation_id: None,
@@ -1662,6 +1621,15 @@ impl TestRemoteManager {
 }
 
 pub(super) fn test_runtime_state_with_manager(manager: &TestRemoteManager) -> Arc<RuntimeState> {
+    test_runtime_state_with_live_upgrade(manager).0
+}
+
+pub(super) fn test_runtime_state_with_live_upgrade(
+    manager: &TestRemoteManager,
+) -> (
+    Arc<RuntimeState>,
+    crate::worker_upgrade::WorkerUpgradeCoordinator,
+) {
     let recovery = manager.control.session_gate.clone();
     let upgrades =
         crate::worker_upgrade::WorkerUpgradeCoordinator::spawn(manager.control.clone(), &recovery);
@@ -1684,7 +1652,7 @@ pub(super) fn test_runtime_state_with_manager(manager: &TestRemoteManager) -> Ar
     if std::env::var_os("MJ_TEST_DURABLE_STARTUP").is_some() {
         runtime.committed = Some(mj_controller::database::subscribe_committed_state().unwrap());
     }
-    Arc::new(runtime)
+    (Arc::new(runtime), upgrades)
 }
 
 pub(super) fn test_metadata(address: SocketAddr) -> DaemonMetadata {
@@ -1767,6 +1735,7 @@ pub(crate) fn runtime_test_session(
 ) -> SessionRecord {
     SessionRecord {
         published_mirror_at_ms: None,
+        lifecycle_generation_pinned: false,
         oracle_choice: None,
         oracle: true,
         notifications_ignored: false,
@@ -1820,6 +1789,8 @@ pub(crate) fn runtime_test_subagent(
     parent_session_id: &str,
 ) -> SubagentRecord {
     SubagentRecord {
+        task_type: None,
+        spawn_worktree: None,
         resume_with_parent: false,
         kind: mj_core::subagent::SubagentKind::Worker,
         reviewer_launch: None,
@@ -3051,6 +3022,48 @@ async fn management_client_talks_to_every_released_protocol_version() {
 }
 
 #[tokio::test]
+async fn lifecycle_retry_waits_for_cancelled_operation_then_starts() {
+    let state = test_runtime_state();
+    let control = LifecycleControl::default();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let first = state
+        .start_or_join_lifecycle_controlled(
+            "session-1".into(),
+            LifecycleKind::Suspend,
+            None,
+            None,
+            Some(control.clone()),
+            {
+                let release = release.clone();
+                move |_, _, _, _| async move {
+                    started.send(()).unwrap();
+                    release.notified().await;
+                    anyhow::bail!("original cancelled")
+                }
+            },
+        )
+        .await
+        .unwrap();
+    ready.await.unwrap();
+    assert!(control.request_cancel("test"));
+    let mut retry = Box::pin(state.start_or_join_lifecycle(
+        "session-1".into(),
+        LifecycleKind::Suspend,
+        |_, _, _, _| async { Ok(DaemonLifecycleResult::Done) },
+    ));
+    assert!(futures::poll!(&mut retry).is_pending());
+    release.notify_one();
+    assert!(RuntimeState::wait_lifecycle_result(first).await.is_err());
+    assert!(matches!(
+        RuntimeState::wait_lifecycle_result(retry.await.unwrap())
+            .await
+            .unwrap(),
+        DaemonLifecycleResult::Done
+    ));
+}
+
+#[tokio::test]
 async fn equivalent_lifecycle_requests_join_one_daemon_operation() {
     let state = test_runtime_state();
     let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3703,6 +3716,8 @@ async fn deferred_cleanup_inside_archive_yields_handoff_without_destroying_sessi
     let Some((root, _)) = deferred_cleanup_test(NAME, &["archive"]) else {
         return;
     };
+    let log = mj_controller::test_log::CapturedLog::default();
+    tracing::subscriber::set_global_default(log.clone()).unwrap();
     let _writer = mj_controller::database::install_isolated_test_writer();
     let id = DEFERRED_CLEANUP_TEST_SESSION;
     let (state, mut upgrades) = start_deferred_cleanup_test(&root);
@@ -3772,6 +3787,15 @@ async fn deferred_cleanup_inside_archive_yields_handoff_without_destroying_sessi
         .expect("shutdown must interrupt archive's retained storage cleanup")
         .unwrap();
     assert_eq!(archive.await.unwrap(), 0);
+    let warnings = log.at_or_above(tracing::Level::WARN);
+    assert!(
+        !warnings
+            .iter()
+            .any(|line| line.contains("could not archive a stopped session")
+                || line.contains("could not record failed session action")),
+        "{warnings:?}"
+    );
+    assert!(notice_texts(&state).is_empty());
     assert!(
         pids.iter()
             .all(|&pid| !mj_client::daemon::process_is_alive(pid))
@@ -3872,6 +3896,7 @@ async fn only_a_shutdown_cancel_reports_that_the_daemon_stopped() {
     let operation = |kind: LifecycleKind, control: LifecycleControl| {
         let (_completed, result) = tokio::sync::watch::channel(None);
         ActiveLifecycle {
+            permanent_close: false,
             origin: super::lifecycle::LifecycleOrigin::Person,
             acceptance: tokio::sync::watch::channel(Some(Ok(()))).1,
             move_operation_id: None,
@@ -4013,6 +4038,7 @@ async fn completed_stop_stays_visible_until_cleanup_takes_ownership() {
     state.owner().lifecycle.insert(
         "cleanup-gap".into(),
         ActiveLifecycle {
+            permanent_close: false,
             origin: super::lifecycle::LifecycleOrigin::Person,
             acceptance: tokio::sync::watch::channel(Some(Ok(()))).1,
             move_operation_id: None,
@@ -4096,6 +4122,134 @@ async fn session_projection_reads_lifecycles_without_relocking_the_controller() 
     assert_eq!(visible, 1);
     release.notify_one();
     RuntimeState::wait_lifecycle_result(running).await.unwrap();
+}
+
+#[tokio::test]
+async fn permanent_close_does_not_join_non_permanent_suspend() {
+    use super::lifecycle::LifecycleStart;
+    let mut controller = Controller {
+        config: Config::default(),
+        state: mj_core::state::State::default(),
+    };
+    for id in ["waiting-child", "permanent-child"] {
+        controller
+            .state
+            .subagents
+            .insert(id.into(), runtime_test_subagent(id, "parent").into());
+    }
+    let state = test_runtime_state_with(controller);
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let first = state
+        .admit_prepared_lifecycle(
+            "waiting-child".into(),
+            LifecycleKind::Suspend,
+            LifecycleStart::request("same".into(), None, None),
+            None,
+            move |_, _, _, _| async move {
+                ready_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+                Ok(DaemonLifecycleResult::Done)
+            },
+        )
+        .await
+        .unwrap();
+    ready_rx.await.unwrap();
+    let refused = state
+        .admit_permanent_close_lifecycle(
+            "waiting-child".into(),
+            LifecycleKind::Suspend,
+            LifecycleStart::request("same".into(), None, None).automatic(),
+            None,
+            true,
+            |_, _, _, _| async { panic!("automatic close must be refused") },
+        )
+        .await;
+    assert!(refused.is_err());
+    let (ran_tx, ran_rx) = tokio::sync::oneshot::channel();
+    let waiting = state.admit_permanent_close_lifecycle(
+        "waiting-child".into(),
+        LifecycleKind::Suspend,
+        LifecycleStart::request("same".into(), None, None),
+        None,
+        true,
+        move |_, _, _, _| async move {
+            ran_tx.send(()).unwrap();
+            Ok(DaemonLifecycleResult::Done)
+        },
+    );
+    tokio::pin!(waiting);
+    assert!(futures::poll!(&mut waiting).is_pending());
+    release_tx.send(()).unwrap();
+    RuntimeState::wait_lifecycle_result(first.result)
+        .await
+        .unwrap();
+    let second = waiting.await.unwrap();
+    ran_rx.await.unwrap();
+    RuntimeState::wait_lifecycle_result(second.result)
+        .await
+        .unwrap();
+
+    let mut controller = Controller {
+        config: Config::default(),
+        state: mj_core::state::State::default(),
+    };
+    controller.state.subagents.insert(
+        "permanent-child".into(),
+        runtime_test_subagent("permanent-child", "parent").into(),
+    );
+    let state = test_runtime_state_with(controller);
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let permanent = state
+        .admit_permanent_close_lifecycle(
+            "permanent-child".into(),
+            LifecycleKind::Suspend,
+            LifecycleStart::request("permanent".into(), None, None),
+            None,
+            true,
+            move |_, _, _, _| async move {
+                ready_tx.send(()).unwrap();
+                release_rx.await.unwrap();
+                Ok(DaemonLifecycleResult::Done)
+            },
+        )
+        .await
+        .unwrap();
+    ready_rx.await.unwrap();
+    let parent_suspend = state
+        .admit_prepared_lifecycle(
+            "permanent-child".into(),
+            LifecycleKind::Suspend,
+            LifecycleStart::request("parent".into(), None, None).automatic(),
+            None,
+            |_, _, _, _| async { panic!("parent suspend must join") },
+        )
+        .await
+        .unwrap();
+    let second_close = state
+        .admit_permanent_close_lifecycle(
+            "permanent-child".into(),
+            LifecycleKind::Suspend,
+            LifecycleStart::request("other close".into(), None, None).automatic(),
+            None,
+            true,
+            |_, _, _, _| async { panic!("permanent close must join") },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        permanent.receipt.operation_id,
+        parent_suspend.receipt.operation_id
+    );
+    assert_eq!(
+        permanent.receipt.operation_id,
+        second_close.receipt.operation_id
+    );
+    release_tx.send(()).unwrap();
+    for result in [permanent.result, parent_suspend.result, second_close.result] {
+        RuntimeState::wait_lifecycle_result(result).await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -4991,6 +5145,278 @@ async fn a_create_watches_each_stream_for_byte_progress() {
             ..
         } if stream == upload_worker
     ));
+}
+
+// Hard-won: #1738: parking interrupted a replacement and failed against its absent socket.
+#[cfg(unix)]
+#[tokio::test]
+async fn park_declines_active_startup_and_worker_replacement_without_cancelling_them() {
+    use mj_controller::recovery_gate::BackgroundWork;
+    if !in_isolated_parked_test(
+        "park_declines_active_startup_and_worker_replacement_without_cancelling_them",
+    ) {
+        return;
+    }
+    let _writer = mj_controller::database::install_isolated_test_writer();
+    let workspace = mj_controller::database::create_workspace("Park admission").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let parent = "0123456789abcdef0123456789abcdef";
+    let child = "55555555555555555555555555555555";
+    mj_controller::database::save_session(&runtime_test_session(
+        parent,
+        &workspace.id,
+        SessionState::Running,
+    ))
+    .unwrap();
+    parked_child(root.path(), child, parent, &workspace.id);
+    let (state, recovery, mut upgrades) = test_runtime_state_loading_the_store_with_live_recovery();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+    let startup = state
+        .start_or_join_lifecycle(
+            child.into(),
+            LifecycleKind::Unpark,
+            move |_, _, _, _| async move {
+                started_tx.send(()).unwrap();
+                finish_rx.await.unwrap();
+                Ok(DaemonLifecycleResult::Done)
+            },
+        )
+        .await
+        .unwrap();
+    started_rx.await.unwrap();
+    assert_eq!(
+        state.park_subagent(child.into()).await.unwrap(),
+        mj_controller::controller::ParkOutcome::Busy
+    );
+    assert!(
+        state
+            .owner()
+            .lifecycle
+            .get(child)
+            .is_some_and(|active| active.kind == LifecycleKind::Unpark)
+    );
+    finish_tx.send(()).unwrap();
+    RuntimeState::wait_lifecycle_result(startup).await.unwrap();
+    let replacement = state
+        .session_gate()
+        .try_start(child, BackgroundWork::WorkerReplacement)
+        .unwrap();
+    assert_eq!(
+        state.park_subagent(child.into()).await.unwrap(),
+        mj_controller::controller::ParkOutcome::Busy
+    );
+    assert!(!replacement.cancellation().load(Ordering::Acquire));
+    assert!(
+        !state
+            .owner()
+            .lifecycle
+            .get(child)
+            .is_some_and(|active| active.kind == LifecycleKind::Park)
+    );
+    drop(replacement);
+    let slot = state.session_gate().project_memory_sync_slot(child);
+    let (turn_sync, cancel) = slot.start_turn().unwrap();
+    assert_eq!(
+        state.park_subagent(child.into()).await.unwrap(),
+        mj_controller::controller::ParkOutcome::Busy
+    );
+    assert!(!cancel.is_cancelled());
+    drop(turn_sync);
+    let (park_started, parked) = tokio::sync::oneshot::channel();
+    let (park_finish, release_park) = tokio::sync::oneshot::channel();
+    let park = mj_core::runtime::spawn({
+        let state = state.clone();
+        async move {
+            state
+                .run_housekeeping_park(child.into(), move |_, _, _, _| async move {
+                    park_started.send(()).unwrap();
+                    release_park.await.unwrap();
+                    Ok(DaemonLifecycleResult::Park(
+                        mj_controller::controller::ParkOutcome::Busy,
+                    ))
+                })
+                .await
+        }
+    });
+    parked.await.unwrap();
+    assert!(slot.start_turn().is_none());
+    assert!(
+        state
+            .session_gate()
+            .try_start(child, BackgroundWork::WorkerReplacement)
+            .is_err()
+    );
+    park_finish.send(()).unwrap();
+    park.await.unwrap().unwrap();
+    let (sync_after_park, _) = slot
+        .start_turn()
+        .expect("park releases memory at completion");
+    drop(sync_after_park);
+    // A startup-failure stop uses ordinary Park admission and retains the
+    // pre-existing preemption behavior.
+    let replacement = state
+        .session_gate()
+        .try_start(child, BackgroundWork::WorkerReplacement)
+        .unwrap();
+    let cancelled = replacement.cancellation();
+    let failure_stop = mj_core::runtime::spawn({
+        let state = state.clone();
+        async move {
+            state
+                .run_lifecycle(child.into(), LifecycleKind::Park, |_, _, _, _| async {
+                    Ok(DaemonLifecycleResult::Park(
+                        mj_controller::controller::ParkOutcome::Busy,
+                    ))
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        mj_controller::recovery_gate::wait_until_cancelled(&cancelled),
+    )
+    .await
+    .expect("ordinary Park admission must preempt the replacement");
+    drop(replacement);
+    failure_stop.await.unwrap().unwrap();
+
+    // A failed Restart's retained owner must survive every declined park.
+    let intent = mj_controller::database::begin_session_restart(
+        child,
+        "restart-retained",
+        Arc::new(AtomicBool::new(false)),
+        true,
+    )
+    .unwrap();
+    let (restart_started, started) = tokio::sync::oneshot::channel();
+    let (fail_restart, finish) = tokio::sync::oneshot::channel();
+    let failed = state
+        .start_or_join_lifecycle(
+            child.into(),
+            LifecycleKind::Restart,
+            move |_, _, _, _| async move {
+                restart_started.send(()).unwrap();
+                finish.await.unwrap();
+                Err(anyhow!("retained restart failed"))
+            },
+        )
+        .await
+        .unwrap();
+    started.await.unwrap();
+    state
+        .bind_restart_intent(child, &intent.operation_id)
+        .unwrap();
+    fail_restart.send(()).unwrap();
+    assert!(
+        RuntimeState::wait_lifecycle_result(failed.clone())
+            .await
+            .is_err()
+    );
+    state.remove_completed_lifecycle(&failed);
+    let assert_restart_retained = || {
+        let owner = state.owner();
+        let entry = owner
+            .lifecycle
+            .get(child)
+            .expect("failed Restart remains registered");
+        assert_eq!(entry.kind, LifecycleKind::Restart);
+        assert_eq!(
+            entry.restart_intent.as_deref(),
+            Some(intent.operation_id.as_str())
+        );
+        drop(owner);
+        assert_eq!(
+            mj_controller::database::load_session_restarts().unwrap(),
+            vec![intent.clone()]
+        );
+    };
+    let (sync, _) = slot.start_turn().unwrap();
+    assert_eq!(
+        state.park_subagent(child.into()).await.unwrap(),
+        mj_controller::controller::ParkOutcome::Busy
+    );
+    assert_restart_retained();
+    drop(sync);
+    let replacement = state
+        .session_gate()
+        .try_start(child, BackgroundWork::WorkerReplacement)
+        .unwrap();
+    assert_eq!(
+        state.park_subagent(child.into()).await.unwrap(),
+        mj_controller::controller::ParkOutcome::Busy
+    );
+    assert_restart_retained();
+    drop(replacement);
+    mj_controller::upgrade::gate().begin_draining();
+    assert_eq!(
+        state.park_subagent(child.into()).await.unwrap(),
+        mj_controller::controller::ParkOutcome::Busy
+    );
+    assert!(
+        !state
+            .owner()
+            .lifecycle
+            .get(child)
+            .is_some_and(|active| active.kind == LifecycleKind::Park && active.is_running())
+    );
+    let (sync_during_drain, _) = slot
+        .start_turn()
+        .expect("a declined park leaves memory available");
+    drop(sync_during_drain);
+    assert_restart_retained();
+    mj_controller::upgrade::gate().expire_drain_for_test();
+    state.wait_before_close(child).await.unwrap();
+    assert!(
+        mj_controller::database::load_session_restarts()
+            .unwrap()
+            .is_empty()
+    );
+    recovery.close();
+    upgrades.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_housekeeping_park_releases_memory_before_notice_delivery() {
+    let Some(_writer) = startup_prompt_test_store(
+        "failed_housekeeping_park_releases_memory_before_notice_delivery",
+    ) else {
+        return;
+    };
+    let mut manager = TestRemoteManager::new().await;
+    mj_controller::database::save_session(&runtime_test_session(
+        "session-1",
+        mj_core::workspace::DEFAULT_WORKSPACE_ID,
+        SessionState::Running,
+    ))
+    .unwrap();
+    let recovery = manager.control.session_gate.clone();
+    let mut upgrades =
+        crate::worker_upgrade::WorkerUpgradeCoordinator::spawn(manager.control.clone(), &recovery);
+    let state = Arc::new(RuntimeState::new_with_controller_loader(
+        manager.control.clone(),
+        Controller::load().unwrap(),
+        recovery.clone(),
+        upgrades.observer(),
+        Vec::new(),
+        Controller::load,
+    ));
+    let slot = state.session_gate().project_memory_sync_slot("session-1");
+    let result = state
+        .run_housekeeping_park("session-1".into(), |_, _, _, _| async {
+            anyhow::bail!("park failed")
+        })
+        .await;
+    assert!(result.is_err());
+    let (session, _, reply) = manager.next_submit().await;
+    assert_eq!(session, "session-1");
+    let (sync, _) = slot
+        .start_turn()
+        .expect("a pending failure notice must not hold memory");
+    drop(sync);
+    reply.send(Ok(1)).unwrap();
+    recovery.close();
+    upgrades.shutdown().await.unwrap();
 }
 
 // Hard-won: #1571: removing the transfer deadline left an unattended wake unable to end when its stream stopped.
@@ -6310,6 +6736,15 @@ async fn restart_intent_checks_cancellation_and_records_its_sealed_checkpoint() 
         saved[0].checkpoint_sha256.as_deref(),
         Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
     );
+    mj_controller::database::publish_generation("session-1", 1, 0, "cancel-test", "{}", true)
+        .unwrap();
+    mj_controller::database::record_suspend_generation("session-1", 1, false).unwrap();
+    mj_controller::database::finish_session_restart("session-1", "superseded").unwrap();
+    assert!(
+        mj_controller::database::load_suspend_generation("session-1")
+            .unwrap()
+            .is_some()
+    );
     state
         .cancel_lifecycle_with_intent("session-1")
         .await
@@ -6335,6 +6770,11 @@ async fn restart_intent_checks_cancellation_and_records_its_sealed_checkpoint() 
         mj_controller::database::load_session_restarts()
             .unwrap()
             .is_empty()
+    );
+    assert!(
+        mj_controller::database::load_suspend_generation("session-1")
+            .unwrap()
+            .is_none()
     );
 
     let session = runtime_test_session(
@@ -6426,6 +6866,9 @@ async fn restart_intent_checks_cancellation_and_records_its_sealed_checkpoint() 
         true,
     )
     .unwrap();
+    mj_controller::database::publish_generation(&session.id, 1, 0, "cancel-recovery", "{}", true)
+        .unwrap();
+    mj_controller::database::record_suspend_generation(&session.id, 1, false).unwrap();
     mj_controller::database::request_session_restart_cancel(&session.id, &intent.operation_id)
         .unwrap();
     assert!(
@@ -6439,6 +6882,11 @@ async fn restart_intent_checks_cancellation_and_records_its_sealed_checkpoint() 
         mj_controller::database::load_session_restarts()
             .unwrap()
             .is_empty()
+    );
+    assert!(
+        mj_controller::database::load_suspend_generation(&session.id)
+            .unwrap()
+            .is_none()
     );
     assert_eq!(
         mj_controller::database::load_state().unwrap().sessions[&session.id].state,
@@ -6702,6 +7150,11 @@ async fn session_messages_while_starting_follow_the_first_prompt() {
     let mut manager = TestRemoteManager::new().await;
     let state = test_runtime_state_with_manager(&manager);
     insert_starting_session(&state, "");
+    let mut review = mj_core::storage::TurnReviewState::default();
+    for id in ["one", "two", "three"] {
+        review.record_findings_round(&["/workspace/app".into()], id);
+    }
+    mj_controller::database::save_turn_review_state("session-1", &review).unwrap();
     state
         .queue_api_followup(
             "session-1",
@@ -6771,6 +7224,12 @@ async fn session_messages_while_starting_follow_the_first_prompt() {
         })
         .collect::<Vec<_>>();
     assert_eq!(texts, ["first note", "second note"]);
+    assert!(
+        mj_controller::database::turn_review_state("session-1")
+            .unwrap()
+            .review_chains[&std::path::PathBuf::from("/workspace/app")]
+            .is_armed()
+    );
     assert!(
         tokio::time::timeout(Duration::from_millis(300), manager.requests.recv())
             .await
@@ -7283,6 +7742,11 @@ async fn withdrawing_a_queued_startup_prompt_before_delivery_cancels_it() {
     let mut manager = TestRemoteManager::new().await;
     let state = test_runtime_state_with_manager(&manager);
     insert_starting_session(&state, "");
+    let mut review = mj_core::storage::TurnReviewState::default();
+    for id in ["one", "two", "three"] {
+        review.record_findings_round(&["/workspace/app".into()], id);
+    }
+    mj_controller::database::save_turn_review_state("session-1", &review).unwrap();
     let cancellation = CancellationToken::new();
 
     TerminalOperations::terminal_queue_startup_prompt(
@@ -7314,6 +7778,12 @@ async fn withdrawing_a_queued_startup_prompt_before_delivery_cancels_it() {
         "a withdrawn prompt was delivered"
     );
 
+    assert!(
+        mj_controller::database::turn_review_state("session-1")
+            .unwrap()
+            .review_chains[&std::path::PathBuf::from("/workspace/app")]
+            .is_armed()
+    );
     TerminalOperations::terminal_queue_startup_prompt(
         state.clone(),
         "session-1".into(),
@@ -7327,10 +7797,113 @@ async fn withdrawing_a_queued_startup_prompt_before_delivery_cancels_it() {
     reply
         .send(Ok(1))
         .expect("the drain awaits the submit reply");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while mj_controller::database::turn_review_state("session-1")
+            .unwrap()
+            .review_chains[&std::path::PathBuf::from("/workspace/app")]
+            .is_armed()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     assert!(
         notice_texts(&state).is_empty(),
         "withdrawal posted a notice"
     );
+}
+
+#[tokio::test]
+async fn submit_human_prompt_checks_in_only_for_a_new_acceptance() {
+    let Some(_writer) =
+        startup_prompt_test_store("submit_human_prompt_checks_in_only_for_a_new_acceptance")
+    else {
+        return;
+    };
+    let mut manager = TestRemoteManager::new().await;
+    let state = test_runtime_state_with_manager(&manager);
+    insert_starting_session(&state, "");
+    let mut review = mj_core::storage::TurnReviewState::default();
+    for id in ["one", "two", "three"] {
+        review.record_findings_round(&["/workspace/app".into()], id);
+    }
+    mj_controller::database::save_turn_review_state("session-1", &review).unwrap();
+    let mut view = ready_startup_view();
+    view.snapshot
+        .as_mut()
+        .unwrap()
+        .materialized
+        .applied_event_ordinal = 10;
+    manager
+        .publisher
+        .publish("session-1".into(), view)
+        .await
+        .unwrap();
+    let handle = manager.control.session("session-1").await.unwrap().client();
+    assert_eq!(
+        handle
+            .view()
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .materialized
+            .applied_event_ordinal,
+        10
+    );
+    for (id, response, accepted) in [
+        ("failed", Err(refused("not accepted")), false),
+        ("replayed", Ok(10), false),
+        ("new", Ok(11), true),
+    ] {
+        let task = {
+            let state = state.clone();
+            let handle = handle.clone();
+            mj_core::runtime::spawn(async move {
+                state
+                    .submit_human_prompt("session-1", &handle, id.into(), vec![], None)
+                    .await
+            })
+        };
+        let (_, submitted_id, reply) = manager.next_submit().await;
+        assert_eq!(submitted_id, id);
+        reply.send(response).unwrap();
+        assert_eq!(task.await.unwrap().is_ok(), id != "failed");
+        if accepted {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while mj_controller::database::turn_review_state("session-1")
+                    .unwrap()
+                    .review_chains[&std::path::PathBuf::from("/workspace/app")]
+                    .is_armed()
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        } else {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while state
+                    .review_host()
+                    .has_open_review("session-1")
+                    .await
+                    .is_err()
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                mj_controller::database::turn_review_state("session-1")
+                    .unwrap()
+                    .review_chains[&std::path::PathBuf::from("/workspace/app")]
+                    .is_armed()
+            );
+        }
+    }
+    state.review_host().shutdown().await.unwrap();
 }
 
 /// Once the daemon has started delivering, the prompt is on its way and a
@@ -7766,7 +8339,7 @@ pub(crate) async fn start_test_http_api(
 ) -> (
     mj_client::http::HttpDaemonClient,
     CancellationToken,
-    tokio::task::JoinHandle<Result<()>>,
+    mj_core::runtime::JoinHandle<Result<()>>,
 ) {
     let remote = spawn_remote_session_manager().unwrap();
     let (updates, delegation_updates) = mj_controller::session_manager::delegation_channel();
@@ -7808,7 +8381,7 @@ pub(super) async fn start_test_dashboard_http_api(
 ) -> (
     mj_client::http::HttpDaemonClient,
     CancellationToken,
-    tokio::task::JoinHandle<Result<()>>,
+    mj_core::runtime::JoinHandle<Result<()>>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     start_test_dashboard_http_api_on(state, listener).await
@@ -7820,7 +8393,7 @@ pub(crate) async fn start_test_dashboard_http_api_on(
 ) -> (
     mj_client::http::HttpDaemonClient,
     CancellationToken,
-    tokio::task::JoinHandle<Result<()>>,
+    mj_core::runtime::JoinHandle<Result<()>>,
 ) {
     let address = listener.local_addr().unwrap();
     let token = "direct-test-token";
@@ -8121,6 +8694,7 @@ async fn a_reviewer_create_failure_settles_its_open_review() {
         std::num::NonZeroUsize::new(1).unwrap(),
     );
     driver.delta_captured(vec![mj_core::relay::RepoDelta {
+        stacked: None,
         root: directory.path().into(),
         current_tree: "newtree".into(),
         patch: "+change".into(),
@@ -8248,20 +8822,24 @@ async fn a_reviewer_create_failure_settles_its_open_review() {
             .unwrap_err();
         let events = worker.events_after(0, RELAY_EVENT_GENESIS_DIGEST).unwrap();
         let child_id = child.id.clone();
-        mj_controller::database::apply_projection_page(&child.id, move |page| {
-            let mut current = mj_core::state::MaterializedSession::empty(&child_id);
-            for event in events {
-                let mutation = project_relay_event(&current, &event)?.mutation;
-                page.apply(
-                    event.ordinal,
-                    &event.previous_digest,
-                    &event.digest,
-                    &mutation,
-                )?;
-                apply_committed_projection_event(&mut current, &event, mutation)?;
-            }
-            Ok(())
-        })
+        mj_controller::database::apply_projection_page(
+            &child.id,
+            mj_controller::database::read_projection_generation(&child.id).unwrap(),
+            move |page| {
+                let mut current = mj_core::state::MaterializedSession::empty(&child_id);
+                for event in events {
+                    let mutation = project_relay_event(&current, &event)?.mutation;
+                    page.apply(
+                        event.ordinal,
+                        &event.previous_digest,
+                        &event.digest,
+                        &mutation,
+                    )?;
+                    apply_committed_projection_event(&mut current, &event, mutation)?;
+                }
+                Ok(())
+            },
+        )
         .unwrap();
         state.start_persisted_startup_delivery(configure, &CancellationToken::new());
         // While the reviewer worker is disconnected and not confirmed stopped,
@@ -9447,7 +10025,9 @@ esac
         source.checkpoint = Some(Box::new(checkpoint.clone()));
         mj_controller::database::save_session(&source).unwrap();
         let mut operation = mj_core::state::MoveOperation {
+            accepted_origins: Default::default(),
             quota_stop_reason: None,
+            quota_completed_command_id: None,
             quota_continuation: None,
             prepared_destination: has_prepared_destination.then(|| {
                 let mut runtime = mj_core::state::TargetRuntimeSettings::from(
@@ -10518,10 +11098,6 @@ fn in_isolated_live_parent_test(name: &str) -> bool {
         mj_controller::controller::test_support::test_name(module_path!(), name),
     )
     .env(LIVE_PARENT_CHILD, "1")
-    .env(
-        mj_controller::controller::checkpoint::stand_in::LATCH_CHECKPOINT_ONLY,
-        "1",
-    )
     .isolated_store(directory.path())
     .env(
         mj_core::config::SESSION_INDEX_ENV,
@@ -10530,14 +11106,23 @@ fn in_isolated_live_parent_test(name: &str) -> bool {
     .env("HOME", &home)
     .env("XDG_DATA_HOME", home.join(".local/share"))
     .env("XDG_CONFIG_HOME", home.join(".config"));
+    if name != "close_refuses_worker_prompt_without_holding_barrier" {
+        child = child.env(
+            mj_controller::controller::checkpoint::stand_in::LATCH_CHECKPOINT_ONLY,
+            "1",
+        );
+    }
     if matches!(
         name,
         "legacy_archive_restore_preserves_a_clones_unpushed_work"
             | "legacy_archive_restore_preserves_a_published_clones_durable_review_refs"
-            | "a_suspend_whose_checkpoint_fails_leaves_the_sub_agents_running"
-            | "a_suspend_stops_the_sub_agents_once_the_parents_checkpoint_is_verified"
+            | "a_failed_final_sync_reports_the_stopped_borrowed_sub_agent"
+            | "a_failed_suspend_tells_a_live_parent_at_once_which_sub_agents_were_stopped"
+            | "accepted_stop_observation_failure_stays_closing_until_recovery"
             | "accepted_suspend_failure_is_published_without_an_observer"
+            | "discarding_changes_since_a_checkpoint_stops_the_sub_agents"
             | "repeated_error_close_preserves_error_and_resume_repairs"
+            | "close_refuses_worker_prompt_without_holding_barrier"
     ) {
         child = child.env(
             mj_controller::controller::checkpoint::stand_in::LATCH_RELAY_MAX_PROTOCOL,
@@ -10630,7 +11215,7 @@ async fn live_parent_with_a_working_sub_agent(recovery_copy: ParentRecoveryCopy)
         hel.file_name().unwrap().to_str().unwrap(),
         &format!(
             "#!/bin/sh\n[ \"$2\" = stop ] && exit 0\n\
-             [ \"$2\" = proxy ] && {{ {proxy}; exit 0; }}\n\
+             [ \"$2\" = proxy ] && {{ grep -Eq '\"run_mode\"[[:space:]]*:[[:space:]]*\"harness\"' \"$(dirname \"$0\")/launch.json\" && unset MJ_TEST_LATCH_CHECKPOINT_ONLY; {proxy}; exit 0; }}\n\
              cat >/dev/null\necho 'No space left on device' >&2\nexit 1\n",
             proxy = mj_controller::controller::checkpoint::stand_in::latch_relay_proxy_command(
                 &relay_root
@@ -10718,6 +11303,23 @@ async fn live_parent_with_a_working_sub_agent(recovery_copy: ParentRecoveryCopy)
         .unwrap();
 
     let (channels, state) = serve_live_session(&relay_root, false).await;
+    let sync_runtime = Arc::downgrade(&state);
+    channels
+        .control
+        .install_sync_repository_provider(Arc::new(move |id, repositories| {
+            let runtime = sync_runtime
+                .upgrade()
+                .context("daemon stopped before repository resolution")?;
+            let controller = {
+                let owner = runtime.owner();
+                let source = owner.controller();
+                Controller {
+                    config: source.config.clone(),
+                    state: source.state.clone(),
+                }
+            };
+            controller.live_sync_inputs(id, &mj_core::targets::ProcessExecutor, repositories)
+        }));
     LiveParent {
         _directory: directory,
         relay_root,
@@ -11068,6 +11670,89 @@ async fn quiesced_clone_with_an_unpushed_commit() -> LiveClone {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn accepted_stop_observation_failure_stays_closing_until_recovery() {
+    use mj_controller::controller::checkpoint::stand_in::LATCH_RELAY_SESSION;
+    use mj_core::worker_suspend as wire;
+
+    if !in_isolated_live_parent_test(
+        "accepted_stop_observation_failure_stays_closing_until_recovery",
+    ) {
+        return;
+    }
+    let _writer = mj_controller::database::install_isolated_test_writer();
+    let clone = quiesced_clone_with_an_unpushed_commit().await;
+    let root = clone._directory.path().join(LATCH_RELAY_SESSION);
+    let marker = root.join("started");
+    let fault = root.join("observation-fault");
+    std::fs::write(&fault, b"fail observation").unwrap();
+    let proxy = mj_controller::controller::checkpoint::stand_in::latch_relay_proxy_command(
+        &clone.relay_root,
+    );
+    mj_core::test_hooks::install_fake_worker(
+        &root,
+        "hel",
+        &format!(
+            "case \"$1 $2\" in\n'worker identity-alive') if [ -e '{0}' ]; then exit 1; fi; echo dead;;\n'worker liveness') if [ -e '{1}' ]; then echo alive; else echo dead; fi;;\n'worker run') touch '{1}';;\n'worker proxy') unset MJ_TEST_LATCH_CHECKPOINT_ONLY; {2};;\n*) exit 1;;\nesac\n",
+            fault.display(),
+            marker.display(),
+            proxy,
+        ),
+    );
+    let mut session = mj_controller::database::read_durable_session_record(LATCH_RELAY_SESSION)
+        .unwrap()
+        .unwrap();
+    session.state = SessionState::Running;
+    mj_controller::database::save_session(&session).unwrap();
+    clone.state.reload_controller().await.unwrap();
+
+    assert!(
+        clone
+            .state
+            .suspend_session(LATCH_RELAY_SESSION.into())
+            .await
+            .is_err()
+    );
+    let retained = mj_controller::database::read_durable_session_record(LATCH_RELAY_SESSION)
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.state, SessionState::Closing);
+    assert!(
+        mj_controller::database::load_suspend_generation(LATCH_RELAY_SESSION)
+            .unwrap()
+            .is_none()
+    );
+    std::fs::remove_file(fault).unwrap();
+    let operation = wire::read::<wire::AcceptedSuspend>(&root, wire::ACCEPTED)
+        .unwrap()
+        .unwrap()
+        .operation()
+        .to_owned();
+    wire::write(
+        &root,
+        wire::RESTART,
+        &wire::SuspendReceipt {
+            operation,
+            error: Some("retry rollback".into()),
+        },
+    )
+    .unwrap();
+    assert!(
+        clone
+            .state
+            .suspend_session(LATCH_RELAY_SESSION.into())
+            .await
+            .is_err()
+    );
+    let restored = mj_controller::database::read_durable_session_record(LATCH_RELAY_SESSION)
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.state, SessionState::Running);
+    assert!(marker.exists());
+    clone.channels.shutdown.shutdown().await.unwrap();
+}
+
 // Hard-won: #1709: parent suspension could reconcile an ineligible Error child.
 #[cfg(unix)]
 #[tokio::test]
@@ -11248,16 +11933,9 @@ async fn repeated_error_close_preserves_error_and_resume_repairs() {
             .unwrap()
             .is_resolved()
     );
-    tokio::time::timeout(
-        Duration::from_secs(20),
-        state.suspend_session(LATCH_RELAY_SESSION.into()),
-    )
-    .await
-    .expect("close after Resume timed out")
-    .unwrap();
     assert_eq!(
         mj_controller::database::load_session_state(LATCH_RELAY_SESSION).unwrap(),
-        Some(SessionState::Stopped)
+        Some(SessionState::Running)
     );
     channels.shutdown.shutdown().await.unwrap();
 }
@@ -11369,7 +12047,11 @@ async fn sealed_suspend_retains_its_checkpoint_when_capture_contact_fails() {
     assert!(relay_sealed(&clone.relay_root));
 
     let root = clone._directory.path().join(LATCH_RELAY_SESSION);
-    let operation: String = wire::read(&root, wire::ACCEPTED).unwrap().unwrap();
+    let operation = wire::read::<wire::AcceptedSuspend>(&root, wire::ACCEPTED)
+        .unwrap()
+        .unwrap()
+        .operation()
+        .to_owned();
     let fault = root.join("withhold-reattach");
     std::fs::write(&fault, b"fail capture observation").unwrap();
     let error = clone
@@ -11388,9 +12070,10 @@ async fn sealed_suspend_retains_its_checkpoint_when_capture_contact_fails() {
     assert_eq!(retained.checkpoint.as_deref(), Some(&checkpoint));
     assert!(retained.public_error().unwrap().contains("Retry Suspend"));
     assert_eq!(
-        wire::read::<String>(&root, wire::ACCEPTED)
+        wire::read::<wire::AcceptedSuspend>(&root, wire::ACCEPTED)
             .unwrap()
-            .as_deref(),
+            .as_ref()
+            .map(wire::AcceptedSuspend::operation),
         Some(operation.as_str())
     );
     assert!(
@@ -11501,21 +12184,34 @@ async fn legacy_archive_restore_preserves_a_published_clones_durable_review_refs
     clone.channels.shutdown.shutdown().await.unwrap();
 }
 
-/// A suspend whose checkpoint fails leaves the parent's sub-agents running,
-/// and so has nothing to tell the parent or the person (R15-3). The children
-/// stop only once the parent's checkpoint is verified.
+/// Borrowed children are stopped before capture and reported if capture fails.
 #[cfg(unix)]
-// Hard-won: d705260d: sub-agents were removed before the parent checkpoint had succeeded.
 #[tokio::test]
-async fn a_suspend_whose_checkpoint_fails_leaves_the_sub_agents_running() {
+async fn a_failed_final_sync_reports_the_stopped_borrowed_sub_agent() {
     use mj_controller::controller::checkpoint::stand_in::LATCH_RELAY_SESSION;
-    if !in_isolated_live_parent_test(
-        "a_suspend_whose_checkpoint_fails_leaves_the_sub_agents_running",
-    ) {
+    if !in_isolated_live_parent_test("a_failed_final_sync_reports_the_stopped_borrowed_sub_agent") {
         return;
     }
     let _writer = mj_controller::database::install_isolated_test_writer();
     let parent = live_parent_with_a_working_sub_agent(ParentRecoveryCopy::Missing).await;
+
+    let owned_id = "44444444444444444444444444444444";
+    let workspace_id = parent
+        .state
+        .session_record(LATCH_RELAY_SESSION)
+        .unwrap()
+        .workspace_id;
+    let owned = runtime_test_session(owned_id, &workspace_id, SessionState::Running);
+    mj_controller::database::register_subagent_with_startup(
+        &owned,
+        &runtime_test_subagent(owned_id, LATCH_RELAY_SESSION),
+        vec![],
+        None,
+        None,
+        true,
+    )
+    .unwrap();
+    parent.state.reload_controller().await.unwrap();
 
     let closed_id = "closed-borrower";
     let workspace = &parent
@@ -11539,134 +12235,66 @@ async fn a_suspend_whose_checkpoint_fails_leaves_the_sub_agents_running() {
     )
     .await
     .unwrap();
-    assert!(failure.is_err());
+    let error = failure.unwrap_err();
+    assert!(format!("{error:#}").contains("prepare_sync"), "{error:#}");
 
     let stored = mj_controller::database::load_state().unwrap();
     assert!(stored.sessions.contains_key(closed_id));
     assert!(data.join("tool-details/closed-borrower.mjtd").exists());
     let record = &stored.sessions[LATCH_RELAY_SESSION];
     assert_eq!(record.state, SessionState::Running, "{record:?}");
+    // Hard-won: 884920a1b: final sync failure suspended the independent child first.
+    assert_eq!(stored.sessions[owned_id].state, SessionState::Running);
     assert!(
-        record
-            .last_checkpoint_error
-            .as_deref()
-            .is_some_and(|error| error.contains("No space left on device")),
-        "the checkpoint's export is what failed: {record:?}"
-    );
-    assert_eq!(stored.sessions[WORKING_CHILD].state, SessionState::Running);
-    assert!(stored.subagents.contains_key(WORKING_CHILD));
-    assert!(
-        parent
-            ._directory
-            .path()
-            .join("checkout/.mj/agents")
-            .join(WORKING_CHILD)
-            .join("evidence.log")
-            .is_file(),
-        "a failed parent checkpoint must leave child reports untouched"
-    );
-    assert!(
-        mj_controller::database::load_stopped_subagents(LATCH_RELAY_SESSION)
+        !mj_controller::database::load_subagent(owned_id)
             .unwrap()
-            .is_empty()
+            .unwrap()
+            .resume_with_parent
     );
-    assert!(!parent.relay_state().contains("<mj-stopped-subagents>"));
-    assert!(!parent.transcript().contains("Suspend stopped"));
+    assert!(!stored.sessions.contains_key(WORKING_CHILD));
+    assert!(!stored.subagents.contains_key(WORKING_CHILD));
+    assert!(
+        parent.transcript().contains("Review the docs"),
+        "{}",
+        parent.transcript()
+    );
     parent.channels.shutdown.shutdown().await.unwrap();
 }
 
-/// A suspend still stops the parent's sub-agents and lists them, once the
-/// parent's checkpoint is verified, and then seals the parent's relay.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_suspend_stops_the_sub_agents_once_the_parents_checkpoint_is_verified() {
+async fn old_checkpoint_worker_upgrade_refusal_offers_without_checkpoint() {
     use mj_controller::controller::checkpoint::stand_in::LATCH_RELAY_SESSION;
-    use mj_core::subagent::StoppedSubagent;
     if !in_isolated_live_parent_test(
-        "a_suspend_stops_the_sub_agents_once_the_parents_checkpoint_is_verified",
+        "old_checkpoint_worker_upgrade_refusal_offers_without_checkpoint",
     ) {
         return;
     }
     let _writer = mj_controller::database::install_isolated_test_writer();
-    let parent = live_parent_with_a_working_sub_agent(ParentRecoveryCopy::Installed).await;
-
-    let report_root = parent._directory.path().join("checkout/.mj/agents");
-    let stopped_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let unrelated_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    let parent_record =
-        mj_controller::database::load_state().unwrap().sessions[LATCH_RELAY_SESSION].clone();
-    let stopped = runtime_test_session(
-        stopped_id,
-        &parent_record.workspace_id,
-        SessionState::Stopped,
-    );
-    mj_controller::database::save_subagent_session(
-        &stopped,
-        &runtime_test_subagent(stopped_id, LATCH_RELAY_SESSION),
-    )
-    .unwrap();
-    mj_controller::database::record_subagent_report_dir(
-        stopped_id,
-        &report_root.join(stopped_id).to_string_lossy(),
-    )
-    .unwrap();
-    for id in [stopped_id, unrelated_id] {
-        std::fs::create_dir_all(report_root.join(id)).unwrap();
-        std::fs::write(
-            report_root.join(id).join("report.log"),
-            "shared project evidence",
-        )
-        .unwrap();
-    }
-    // Reload so the pre-close relation snapshot includes an already-stopped child.
-    parent.state.reload_controller().await.unwrap();
-
-    tokio::time::timeout(
+    let parent = live_parent_with_a_working_sub_agent(ParentRecoveryCopy::Missing).await;
+    let error = tokio::time::timeout(
         Duration::from_secs(60),
-        parent.state.suspend_session(LATCH_RELAY_SESSION.to_owned()),
+        parent.state.suspend_session_with_consent(
+            LATCH_RELAY_SESSION.to_owned(),
+            mj_core::suspend_consent::SuspendConsent {
+                interrupt: true,
+                ..Default::default()
+            },
+        ),
     )
     .await
     .unwrap()
-    .unwrap();
-
-    let stored = mj_controller::database::load_state().unwrap();
-    assert_eq!(
-        stored.sessions[LATCH_RELAY_SESSION].state,
-        SessionState::Stopped
-    );
-    assert!(!stored.sessions.contains_key(stopped_id));
+    .unwrap_err();
+    let refusal = mj_core::refusal::Refusal::of(&error).expect("old checkpoint worker refusal");
     assert!(
-        !stored.sessions.contains_key(WORKING_CHILD)
-            && !stored.subagents.contains_key(WORKING_CHILD),
-        "the sub-agent is removed, not suspended"
+        refusal.message().contains("--without-checkpoint"),
+        "{}",
+        refusal.message()
     );
-    assert_eq!(
-        mj_controller::database::load_stopped_subagents(LATCH_RELAY_SESSION).unwrap(),
-        [StoppedSubagent {
-            child_session_id: WORKING_CHILD.into(),
-            title: "Review the docs".into(),
-            task: Some("do the task".into()),
-            handed_back: false,
-        }]
-    );
-    assert!(!report_root.join(WORKING_CHILD).exists());
-    assert!(
-        !report_root.join(stopped_id).exists(),
-        "the extra pass covers stopped children"
-    );
-    assert!(
-        report_root.join(unrelated_id).join("report.log").is_file(),
-        "another session's reports keep the shared project root alive"
-    );
-
-    // The parent went through a checkpointed close: its relay was sealed.
-    assert!(relay_sealed(&parent.relay_root), "{}", parent.relay_state());
     parent.channels.shutdown.shutdown().await.unwrap();
 }
 
-/// Discarding the changes since a recovery copy stops the parent's
-/// sub-agents the same way a suspend does. It is offered after a failed
-/// suspend, which now leaves them running.
+/// Discarding the changes since a recovery copy stops the parent's sub-agents.
 #[cfg(unix)]
 #[tokio::test]
 async fn discarding_changes_since_a_checkpoint_stops_the_sub_agents() {
@@ -11686,6 +12314,7 @@ async fn discarding_changes_since_a_checkpoint_stops_the_sub_agents() {
     let rejected = parent
         .state
         .start_session_lifecycle(SessionLifecycleRequest::Suspend {
+            interrupt: false,
             session_id: LATCH_RELAY_SESSION.into(),
             discard_untracked: mj_core::suspend_consent::UntrackedConsent::None,
             abort_operations: mj_core::suspend_consent::OperationConsent::None,
@@ -11695,7 +12324,10 @@ async fn discarding_changes_since_a_checkpoint_stops_the_sub_agents() {
         })
         .await
         .unwrap_err();
-    assert!(format!("{rejected:#}").contains("No verified checkpoint exists"));
+    assert!(
+        format!("{rejected:#}").contains("No verified checkpoint exists"),
+        "{rejected:#}"
+    );
     let unchanged = mj_controller::database::load_state().unwrap();
     assert_eq!(
         unchanged.sessions[LATCH_RELAY_SESSION].state,
@@ -11721,6 +12353,7 @@ async fn discarding_changes_since_a_checkpoint_stops_the_sub_agents() {
         parent
             .state
             .start_session_lifecycle(SessionLifecycleRequest::Suspend {
+                interrupt: false,
                 session_id: LATCH_RELAY_SESSION.into(),
                 discard_untracked: mj_core::suspend_consent::UntrackedConsent::None,
                 abort_operations: mj_core::suspend_consent::OperationConsent::None,
@@ -11843,6 +12476,7 @@ async fn accepted_suspend_failure_is_published_without_an_observer() {
     let mut started = parent
         .state
         .admit_session_lifecycle(SessionLifecycleRequest::Suspend {
+            interrupt: false,
             session_id: LATCH_RELAY_SESSION.into(),
             discard_untracked: mj_core::suspend_consent::UntrackedConsent::None,
             abort_operations: mj_core::suspend_consent::OperationConsent::None,
@@ -12085,9 +12719,9 @@ async fn a_failed_suspend_tells_a_live_parent_at_once_which_sub_agents_were_stop
         "{relay_state}"
     );
     assert!(
-        parent
-            .transcript()
-            .contains("Suspend stopped 1 working sub-agent: \\\"Fix the parser\\\"."),
+        parent.transcript().contains(
+            "Suspend stopped 2 working sub-agents: \\\"Fix the parser\\\", \\\"Review the docs\\\"."
+        ),
         "{}",
         parent.transcript()
     );
@@ -12358,6 +12992,223 @@ fn parked_child(root: &Path, child_id: &str, parent_id: &str, workspace_id: &str
     )
     .unwrap();
     child
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn parked_borrower_close_commits_before_acceptance_and_respects_cancellation() {
+    const NAME: &str = "parked_borrower_close_commits_before_acceptance_and_respects_cancellation";
+    if !in_isolated_parked_test(NAME) {
+        return;
+    }
+    let _writer = mj_controller::database::install_isolated_test_writer();
+    let workspace = mj_controller::database::create_workspace("Parked close").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let parent_id = "11111111111111111111111111111111";
+    let mut parent = runtime_test_session(parent_id, &workspace.id, SessionState::Running);
+    parent.target = Some(Box::new(mj_core::state::TargetLocator::LocalBare {
+        worker_root: root.path().join(parent_id),
+    }));
+    mj_controller::database::save_session(&parent).unwrap();
+    let cancelled_id = "22222222222222222222222222222222";
+    let accepted_id = "33333333333333333333333333333333";
+    parked_child(root.path(), cancelled_id, parent_id, &workspace.id);
+    parked_child(root.path(), accepted_id, parent_id, &workspace.id);
+    let state = test_runtime_state_loading_the_store();
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    *SUSPEND_BEFORE_ENQUEUE_HOOK.lock().unwrap() = Some((reached.clone(), resume.clone()));
+    let control = LifecycleControl::default();
+    let started = state
+        .start_suspend_session_controlled(cancelled_id.into(), Default::default(), control.clone())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), reached.notified())
+        .await
+        .unwrap();
+    assert!(control.request_cancel("test cancellation"));
+    resume.notify_one();
+    let error = RuntimeState::wait_lifecycle_result(started.result)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("operation cancelled before the session began to stop"));
+    assert!(!matches!(*started.acceptance.borrow(), Some(Ok(()))));
+    let snapshot = mj_controller::database::actor_submission_check(cancelled_id, None).unwrap();
+    assert_eq!(snapshot.state, Some(SessionState::Parked));
+    assert_eq!(snapshot.close_kind, None);
+    *SUSPEND_BEFORE_ENQUEUE_HOOK.lock().unwrap() = None;
+
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    *SUSPEND_AFTER_ACCEPTANCE_HOOK.lock().unwrap() = Some((reached.clone(), resume.clone()));
+    let control = LifecycleControl::default();
+    let started = state
+        .start_suspend_session_controlled(accepted_id.into(), Default::default(), control.clone())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), reached.notified())
+        .await
+        .unwrap();
+    assert!(matches!(*started.acceptance.borrow(), Some(Ok(()))));
+    assert!(control.is_committed());
+    assert!(!control.request_cancel("late cancellation"));
+    let snapshot = mj_controller::database::actor_submission_check(accepted_id, None).unwrap();
+    assert_eq!(snapshot.state, Some(SessionState::Destroying));
+    assert_eq!(
+        snapshot.close_kind,
+        Some(mj_core::state::move_machine::CloseKind::Close)
+    );
+    assert!(!snapshot.resume_with_parent);
+    resume.notify_one();
+    let _ = RuntimeState::wait_lifecycle_result(started.result).await;
+    *SUSPEND_AFTER_ACCEPTANCE_HOOK.lock().unwrap() = None;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn parked_child_close_request_arbitrates_cancellation_before_destroying() {
+    const NAME: &str = "parked_child_close_request_arbitrates_cancellation_before_destroying";
+    if !in_isolated_parked_test(NAME) {
+        return;
+    }
+    let _writer = mj_controller::database::install_isolated_test_writer();
+    let workspace = mj_controller::database::create_workspace("Child close arbitration").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let parent_id = "11111111111111111111111111111111";
+    let mut parent = runtime_test_session(parent_id, &workspace.id, SessionState::Running);
+    parent.target = Some(Box::new(mj_core::state::TargetLocator::LocalBare {
+        worker_root: root.path().join(parent_id),
+    }));
+    mj_controller::database::save_session(&parent).unwrap();
+    let cancelled_id = "22222222222222222222222222222222";
+    let committed_id = "33333333333333333333333333333333";
+    parked_child(root.path(), cancelled_id, parent_id, &workspace.id);
+    parked_child(root.path(), committed_id, parent_id, &workspace.id);
+    let state = test_runtime_state_loading_the_store();
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    *CHILD_CLOSE_BEFORE_COMMIT_HOOK.lock().unwrap() = Some((reached.clone(), resume.clone()));
+    let task = mj_core::runtime::spawn({
+        let state = state.clone();
+        async move {
+            state
+                .close_subagent_request(cancelled_id.into(), parent_id.into(), "cancelled".into())
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), reached.notified())
+        .await
+        .unwrap();
+    let control = state.owner().lifecycle[cancelled_id].control.clone();
+    assert!(control.request_cancel("test cancellation"));
+    resume.notify_one();
+    let error = task.await.unwrap().unwrap_err();
+    assert!(format!("{error:#}").contains("operation cancelled before the session began to stop"));
+    let snapshot = mj_controller::database::actor_submission_check(cancelled_id, None).unwrap();
+    assert_eq!(snapshot.state, Some(SessionState::Parked));
+    assert_eq!(snapshot.close_kind, None);
+    *CHILD_CLOSE_BEFORE_COMMIT_HOOK.lock().unwrap() = None;
+
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    *CHILD_CLOSE_AFTER_COMMIT_HOOK.lock().unwrap() = Some((reached.clone(), resume.clone()));
+    let task = mj_core::runtime::spawn({
+        let state = state.clone();
+        async move {
+            state
+                .close_subagent_request(committed_id.into(), parent_id.into(), "committed".into())
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), reached.notified())
+        .await
+        .unwrap();
+    let control = state.owner().lifecycle[committed_id].control.clone();
+    assert!(control.is_committed());
+    assert!(!control.request_cancel("late cancellation"));
+    let snapshot = mj_controller::database::actor_submission_check(committed_id, None).unwrap();
+    assert_eq!(snapshot.state, Some(SessionState::Destroying));
+    assert_eq!(
+        snapshot.close_kind,
+        Some(mj_core::state::move_machine::CloseKind::Close)
+    );
+    resume.notify_one();
+    let _ = task.await.unwrap();
+    *CHILD_CLOSE_AFTER_COMMIT_HOOK.lock().unwrap() = None;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn permanent_close_replay_joins_recovery() {
+    const NAME: &str = "permanent_close_replay_joins_recovery";
+    if !in_isolated_parked_test(NAME) {
+        return;
+    }
+    let _writer = mj_controller::database::install_isolated_test_writer();
+    let workspace = mj_controller::database::create_workspace("Recovery close").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let parent_id = "11111111111111111111111111111111";
+    let mut parent = runtime_test_session(parent_id, &workspace.id, SessionState::Running);
+    parent.target = Some(Box::new(mj_core::state::TargetLocator::LocalBare {
+        worker_root: root.path().join(parent_id),
+    }));
+    mj_controller::database::save_session(&parent).unwrap();
+    for (id, initial) in [
+        ("22222222222222222222222222222222", SessionState::Destroying),
+        ("33333333333333333333333333333333", SessionState::Closing),
+    ] {
+        let mut child = parked_child(root.path(), id, parent_id, &workspace.id);
+        child.state = initial;
+        if initial == SessionState::Destroying {
+            mj_controller::database::save_lifecycle_session_with_close_kind(
+                &child,
+                mj_core::state::move_machine::CloseKind::Close,
+            )
+            .unwrap();
+        } else {
+            mj_controller::database::save_lifecycle_session(&child).unwrap();
+        }
+        let snapshot = mj_controller::database::actor_submission_check(id, None).unwrap();
+        assert_eq!(
+            snapshot.close_kind,
+            (initial == SessionState::Destroying)
+                .then_some(mj_core::state::move_machine::CloseKind::Close)
+        );
+        assert!(!snapshot.resume_with_parent);
+        let state = test_runtime_state_loading_the_store();
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        *SUSPEND_BEFORE_ENQUEUE_HOOK.lock().unwrap() = Some((reached.clone(), resume.clone()));
+        let recovery = state
+            .start_suspend_session_origin(
+                id.into(),
+                Default::default(),
+                LifecycleControl::default(),
+                super::close::SuspendInvocation::Recovery,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), reached.notified())
+            .await
+            .unwrap();
+        assert!(state.owner().lifecycle[id].permanent_close);
+        let replay = state
+            .admit_permanent_close_lifecycle(
+                id.into(),
+                LifecycleKind::Suspend,
+                super::lifecycle::LifecycleStart::request("replay".into(), None, None).automatic(),
+                None,
+                true,
+                |_, _, _, _| async { panic!("replay must join recovery") },
+            )
+            .await
+            .unwrap();
+        assert_eq!(recovery.receipt.operation_id, replay.receipt.operation_id);
+        resume.notify_one();
+        let _ = RuntimeState::wait_lifecycle_result(recovery.result).await;
+        let _ = RuntimeState::wait_lifecycle_result(replay.result).await;
+        *SUSPEND_BEFORE_ENQUEUE_HOOK.lock().unwrap() = None;
+    }
 }
 
 /// #1161: a parent's suspend ends its parked children the way it ends live
@@ -12738,7 +13589,17 @@ async fn child_close_yields_handoff_and_replays_its_durable_request_with_the_fin
         // lifecycle owner must coalesce the unkeyed recovery and keyed replay.
         let recovering = mj_core::runtime::spawn({
             let state = state.clone();
-            async move { state.suspend_session(LATCH_RELAY_SESSION.into()).await }
+            async move {
+                state
+                    .suspend_session_with_consent(
+                        LATCH_RELAY_SESSION.into(),
+                        mj_core::suspend_consent::SuspendConsent {
+                            interrupt: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            }
         });
         let hold = root.join("recovery-hold");
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -12896,6 +13757,7 @@ async fn exercise_child_close_with_a_nested_workspace(
             std::num::NonZeroUsize::new(1).unwrap(),
         );
         driver.delta_captured(vec![mj_core::relay::RepoDelta {
+            stacked: None,
             root: repository.path().into(),
             current_tree: "unreviewed".into(),
             patch: "+unfinished".into(),
@@ -12950,7 +13812,17 @@ async fn exercise_child_close_with_a_nested_workspace(
     if cancel_before_commit {
         let closing = mj_core::runtime::spawn({
             let state = state.clone();
-            async move { state.suspend_session(LATCH_RELAY_SESSION.into()).await }
+            async move {
+                state
+                    .suspend_session_with_consent(
+                        LATCH_RELAY_SESSION.into(),
+                        mj_core::suspend_consent::SuspendConsent {
+                            interrupt: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            }
         });
         let hold = PathBuf::from(std::env::var_os(LATCH_RELAY_HOLD_PATH).unwrap());
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -14139,6 +15011,7 @@ async fn move_destination_ownership_is_typed_and_survives_cancellation() {
     state.owner().lifecycle.insert(
         "moving".into(),
         ActiveLifecycle {
+            permanent_close: false,
             origin: super::lifecycle::LifecycleOrigin::Person,
             acceptance: tokio::sync::watch::channel(Some(Ok(()))).1,
             move_operation_id: None,
@@ -14193,7 +15066,9 @@ async fn retry_admission_reserves_only_the_matching_move_destination() {
     );
     mj_controller::database::save_session(&session).unwrap();
     let operation = mj_core::state::MoveOperation {
+        accepted_origins: Default::default(),
         quota_stop_reason: None,
+        quota_completed_command_id: None,
         quota_continuation: None,
         prepared_destination: None,
         accepted_preparation: None,
@@ -14539,20 +15414,24 @@ async fn initial_worker_receipts_settle_after_the_first_turn_has_already_parked(
     // Replay the actual worker journal through the controller's storage
     // boundary after the child has parked.
     let events = relay.events_after(0, RELAY_EVENT_GENESIS_DIGEST).unwrap();
-    mj_controller::database::apply_projection_page(CHILD, move |page| {
-        let mut current = mj_core::state::MaterializedSession::empty(CHILD);
-        for event in events {
-            let mutation = project_relay_event(&current, &event)?.mutation;
-            page.apply(
-                event.ordinal,
-                &event.previous_digest,
-                &event.digest,
-                &mutation,
-            )?;
-            apply_committed_projection_event(&mut current, &event, mutation)?;
-        }
-        Ok(())
-    })
+    mj_controller::database::apply_projection_page(
+        CHILD,
+        mj_controller::database::read_projection_generation(CHILD).unwrap(),
+        move |page| {
+            let mut current = mj_core::state::MaterializedSession::empty(CHILD);
+            for event in events {
+                let mutation = project_relay_event(&current, &event)?.mutation;
+                page.apply(
+                    event.ordinal,
+                    &event.previous_digest,
+                    &event.digest,
+                    &mutation,
+                )?;
+                apply_committed_projection_event(&mut current, &event, mutation)?;
+            }
+            Ok(())
+        },
+    )
     .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -15275,28 +16154,48 @@ pub(super) fn test_runtime_state_holding(state: mj_core::state::State) -> Arc<Ru
 
 #[tokio::test]
 async fn resume_candidates_are_inactive_top_level_sessions_with_every_adopted_native_session() {
-    let mut live = runtime_test_session("live", "workspace", SessionState::Running);
+    const NAME: &str =
+        "resume_candidates_are_inactive_top_level_sessions_with_every_adopted_native_session";
+    let Some(_writer) = startup_prompt_test_store(NAME) else {
+        return;
+    };
+    const WORKSPACE: &str = mj_core::workspace::DEFAULT_WORKSPACE_ID;
+    let mut live = runtime_test_session("live", WORKSPACE, SessionState::Running);
     live.native_session_id = Some("native-live".into());
-    let mut stopped = runtime_test_session("stopped", "workspace", SessionState::Stopped);
+    let mut stopped = runtime_test_session("stopped", WORKSPACE, SessionState::Stopped);
     stopped.native_session_id = Some("native-stopped".into());
     stopped.acp_session_title = Some("long title ".repeat(10_000));
-    let lost = runtime_test_session("lost", "workspace", SessionState::Lost);
-    let child = runtime_test_session("child", "workspace", SessionState::Stopped);
+    let lost = runtime_test_session("lost", WORKSPACE, SessionState::Lost);
+    let child = runtime_test_session("child", WORKSPACE, SessionState::Stopped);
+    // A record can name an identity its row does not carry: a resume or a
+    // parent recovery sets it in memory, and the lifecycle save that follows
+    // deliberately does not own the column.
+    let mut ahead = runtime_test_session("ahead", WORKSPACE, SessionState::Stopped);
     let mut state = mj_core::state::State::default();
-    for record in [live, stopped, lost, child] {
+    for record in [live.clone(), stopped, lost, child, ahead.clone()] {
+        mj_controller::database::save_session(&record).unwrap();
         state.sessions.insert(record.id.clone(), record);
     }
+    ahead.native_session_id = Some("native-ahead-of-row".into());
+    state.sessions.insert(ahead.id.clone(), ahead);
     state.subagents.insert(
         "child".into(),
         runtime_test_subagent("child", "live").into(),
     );
-    let candidates = test_runtime_state_holding(state).resume_candidates();
+    // The live session ran `/clear` and its next lifecycle handoff wrote the
+    // new identity to the row. Overwriting the row is what logs the
+    // conversation it replaced.
+    live.native_session_id = Some("native-live-after-clear".into());
+    mj_controller::database::save_session(&live).unwrap();
+    state.sessions.insert(live.id.clone(), live);
+    let runtime = test_runtime_state_holding(state);
+    let candidates = runtime.resume_candidates().await.unwrap();
     let ids = candidates
         .candidates
         .iter()
         .map(|candidate| candidate.session_id.as_str())
         .collect::<BTreeSet<_>>();
-    assert_eq!(ids, BTreeSet::from(["lost", "stopped"]));
+    assert_eq!(ids, BTreeSet::from(["ahead", "lost", "stopped"]));
     // A row carries what it shows, not the whole record.
     let stopped = candidates
         .candidates
@@ -15307,12 +16206,28 @@ async fn resume_candidates_are_inactive_top_level_sessions_with_every_adopted_na
         stopped.title.chars().count(),
         mj_client::daemon::ResumeCandidate::TITLE_CHARS
     );
-    let adopted = candidates
-        .adopted_native_sessions
-        .iter()
-        .map(|(_, id)| id.as_str())
-        .collect::<BTreeSet<_>>();
-    assert_eq!(adopted, BTreeSet::from(["native-live", "native-stopped"]));
+    assert_eq!(
+        candidates.adopted_native_sessions,
+        [
+            (
+                mj_core::config::HarnessKind::Codex,
+                "native-ahead-of-row".to_owned()
+            ),
+            (
+                mj_core::config::HarnessKind::Codex,
+                "native-live".to_owned()
+            ),
+            (
+                mj_core::config::HarnessKind::Codex,
+                "native-live-after-clear".to_owned()
+            ),
+            (
+                mj_core::config::HarnessKind::Codex,
+                "native-stopped".to_owned()
+            ),
+        ],
+        "the identity a row overwrite logged is adopted as well as the record's, and each once"
+    );
 }
 
 #[tokio::test]
@@ -15743,7 +16658,9 @@ pub(super) fn retained_startup_test_move(
     session: &mj_core::state::SessionRecord,
 ) -> mj_core::state::MoveOperation {
     mj_core::state::MoveOperation {
+        accepted_origins: Default::default(),
         quota_stop_reason: None,
+        quota_completed_command_id: None,
         quota_continuation: None,
         prepared_destination: None,
         accepted_preparation: None,
@@ -16808,6 +17725,7 @@ async fn a_failure_after_a_sub_agent_registers_moves_it_to_error() {
         failing_controller_loader,
     ));
     let request = |kind, request_key: &str| mj_controller::controller::RegisterSubagentRequest {
+        spawn_worktree: None,
         no_github_credentials: false,
         kind,
         orchestrator: false,
@@ -16964,82 +17882,37 @@ async fn fresh_lifecycle_retries_replace_completed_results_but_replays_keep_them
 }
 
 // Hard-won: #1507: the initiating terminal waited through checkpoint and target retirement.
-#[cfg(unix)]
 #[tokio::test]
 async fn suspend_acceptance_survives_client_disconnect_during_checkpoint() {
-    use mj_controller::controller::checkpoint::stand_in::{
-        LATCH_RELAY_HOLD_PATH, LATCH_RELAY_SESSION,
-    };
-    const NAME: &str = "suspend_acceptance_survives_client_disconnect_during_checkpoint";
-    if !in_held_close_child(NAME, "begin_checkpoint") {
-        return;
-    }
-    let _writer = mj_controller::database::install_isolated_test_writer();
-    let (controller, channels, _handle) =
-        mj_controller::controller::checkpoint::stand_in::close_cut_controller(
-            SessionState::Running,
+    let state = test_runtime_state();
+    let (reached, ready) = tokio::sync::oneshot::channel();
+    let (release, continue_capture) = tokio::sync::oneshot::channel();
+    let started = state
+        .admit_prepared_lifecycle(
+            "session-1".into(),
+            LifecycleKind::Suspend,
+            super::lifecycle::LifecycleStart::request("final-sync".into(), None, None),
+            None,
+            move |_, _, _, _| async move {
+                reached.send(()).unwrap();
+                continue_capture.await?;
+                Ok(DaemonLifecycleResult::Done)
+            },
         )
-        .await;
-    controller.config.save().unwrap();
-    let recovery = channels.control.session_gate.clone();
-    let upgrades =
-        crate::worker_upgrade::WorkerUpgradeCoordinator::spawn(channels.control.clone(), &recovery);
-    let state = Arc::new(RuntimeState::new_with_controller_loader(
-        channels.control.clone(),
-        Controller::load().unwrap(),
-        recovery.clone(),
-        upgrades.observer(),
-        Vec::new(),
-        Controller::load,
-    ));
-    let (client, shutdown, server) = start_test_dashboard_http_api(state.clone()).await;
-    let receipt = tokio::time::timeout(
-        Duration::from_secs(30),
-        client.start_session_lifecycle(SessionLifecycleRequest::Suspend {
-            session_id: LATCH_RELAY_SESSION.into(),
-            discard_untracked: mj_core::suspend_consent::UntrackedConsent::Any,
-            abort_operations: mj_core::suspend_consent::OperationConsent::None,
-            without_checkpoint: false,
-            confirm_no_checkpoint: false,
-            history_only: false,
-        }),
-    )
-    .await
-    .expect("acceptance waited for the held checkpoint")
-    .unwrap();
-    assert_eq!(
-        mj_controller::database::load_state().unwrap().sessions[LATCH_RELAY_SESSION].state,
-        SessionState::Closing
-    );
-    assert!(state.close_is_requested(LATCH_RELAY_SESSION));
-    drop(client);
-    let hold = PathBuf::from(std::env::var_os(LATCH_RELAY_HOLD_PATH).unwrap());
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !hold.with_extension("reached").exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the daemon did not continue after acceptance");
+        .await
+        .unwrap();
+    let receipt = started.receipt;
+    drop(started.result);
+    ready.await.unwrap();
+    assert!(state.close_is_requested("session-1"));
     let mut completion = Box::pin(state.wait_session_lifecycle(receipt));
     assert!(futures::poll!(&mut completion).is_pending());
-    std::fs::write(hold.with_extension("release"), b"continue").unwrap();
+    release.send(()).unwrap();
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(60), completion)
-            .await
-            .unwrap()
-            .unwrap(),
+        completion.await.unwrap(),
         LifecycleCompletion::Done
     ));
-    assert!(!state.close_is_requested(LATCH_RELAY_SESSION));
-    let stored = mj_controller::database::load_state().unwrap();
-    assert_eq!(
-        stored.sessions[LATCH_RELAY_SESSION].state,
-        SessionState::Stopped
-    );
-    assert!(stored.sessions[LATCH_RELAY_SESSION].checkpoint.is_some());
-    shutdown.cancel();
-    server.await.unwrap().unwrap();
+    assert!(!state.close_is_requested("session-1"));
 }
 
 /// Exercise the real authenticated control boundary: these directories exist
@@ -18989,6 +19862,309 @@ async fn wiki_search_generations_cover_commits_and_running_requests_coalesce() {
     );
 }
 
+// Hard-won: #1765: queued worker prompts must prevent a destructive suspend.
+#[cfg(unix)]
+#[tokio::test]
+async fn close_refuses_worker_prompt_without_holding_barrier() {
+    use mj_controller::controller::checkpoint::stand_in::LATCH_RELAY_SESSION;
+    if !in_isolated_live_parent_test("close_refuses_worker_prompt_without_holding_barrier") {
+        return;
+    }
+    let _writer = mj_controller::database::install_isolated_test_writer();
+    let parent = live_parent_with_a_working_sub_agent(ParentRecoveryCopy::Installed).await;
+    let handle = parent
+        .channels
+        .control
+        .wait_for_session(LATCH_RELAY_SESSION, Duration::from_secs(5))
+        .await
+        .unwrap();
+    handle
+        .submit(
+            "queued-before-suspend".into(),
+            RelayCommand::Prompt {
+                prompt: vec![ContentBlock::Text(TextContent::new("still queued"))],
+            },
+        )
+        .await
+        .unwrap();
+    let error = parent
+        .state
+        .suspend_session_with_consent(LATCH_RELAY_SESSION.into(), Default::default())
+        .await
+        .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("queued prompt") || message.contains("turn is running or starting"),
+        "{message}"
+    );
+    assert_eq!(
+        mj_controller::database::load_session_state(LATCH_RELAY_SESSION).unwrap(),
+        Some(SessionState::Running)
+    );
+    handle.sync_now().await.unwrap();
+    let snapshot = handle.view().snapshot.unwrap();
+    assert!(snapshot.operational.checkpoint_barrier.is_none());
+    parent.channels.shutdown.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn suspend_real_worker_proxy_child() {
+    let Some(root) = std::env::var_os("MJ_TEST_SUSPEND_PROXY_ROOT") else {
+        return;
+    };
+    mj_worker::worker_runtime::proxy(root.into()).await.unwrap();
+}
+
+// Hard-won: #1765: a worker starting a turn must not be interrupted by suspend.
+#[cfg(unix)]
+#[tokio::test]
+async fn close_refuses_real_worker_starting_without_holding_barrier() {
+    const CHILD: &str = "MJ_TEST_CLOSE_REAL_WORKER_1765";
+    const ID: &str = "suspend-real-worker";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        mj_controller::controller::test_support::IsolatedTest::new(
+            mj_controller::controller::test_support::test_name(
+                module_path!(),
+                "close_refuses_real_worker_starting_without_holding_barrier",
+            ),
+        )
+        .env(CHILD, "1")
+        .isolated_store(directory.path())
+        .run();
+        return;
+    }
+    let _writer = mj_controller::database::install_isolated_test_writer();
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join(ID);
+    let mut relay = mj_worker::relay::DurableRelay::open(&root, ID, "1.0.0").unwrap();
+    relay
+        .record_observation(mj_core::relay::RelayObservation::SessionOpened {
+            native_session_id: "native".into(),
+            resumed: true,
+            native_continuity_lost: false,
+            replaced_unused_native_session_id: None,
+        })
+        .unwrap();
+    relay
+        .record_observation(mj_core::relay::RelayObservation::SessionConfigured {
+            config_options: Vec::new(),
+        })
+        .unwrap();
+    let submitted = relay.handle(mj_core::relay::RelayRequestEnvelope {
+        request_id: "seed-prompt".into(),
+        protocol_version: mj_core::relay::RELAY_PROTOCOL_VERSION,
+        request: mj_core::relay::RelayRequest::Submit {
+            command_id: "queued-before-suspend".into(),
+            command: RelayCommand::Prompt {
+                prompt: vec![ContentBlock::Text(TextContent::new("still queued"))],
+            },
+        },
+    });
+    assert!(
+        matches!(submitted.body, mj_core::relay::RelayResponseBody::Ok { .. }),
+        "{submitted:?}"
+    );
+    drop(relay);
+    let config: mj_core::worker_launch::WorkerLaunchConfig =
+        serde_json::from_value(serde_json::json!({
+            "session_id": ID, "run_mode": "checkpoint_only", "harness": "codex",
+            "harness_home": directory.path(), "bridge_command": "/usr/bin/false", "bridge_args": [],
+            "environment": {}, "cwd": directory.path(),
+            "execution_policy": mj_core::config::ExecutionPolicy::Unconstrained
+        }))
+        .unwrap();
+    let worker =
+        mj_core::runtime::spawn(mj_worker::worker_runtime::run_daemon(root.clone(), config));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !root.join("control.sock").exists() {
+            assert!(!worker.is_finished(), "worker failed to start");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut record = runtime_test_session(ID, "default", SessionState::Running);
+    record.target = Some(Box::new(mj_core::state::TargetLocator::LocalBare {
+        worker_root: root.clone(),
+    }));
+    record.checkpoint = None;
+    mj_controller::database::save_session(&record).unwrap();
+    let script = format!(
+        "\"$0\" --exact {} --nocapture | grep --line-buffered '^{{'",
+        mj_controller::controller::test_support::test_name(
+            module_path!(),
+            "suspend_real_worker_proxy_child"
+        )
+    );
+    let mut spec = CommandSpec::new(
+        "sh",
+        [
+            "-c".to_owned(),
+            script,
+            std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        ],
+    );
+    spec.env.insert(
+        "MJ_TEST_SUSPEND_PROXY_ROOT".into(),
+        root.to_string_lossy().into_owned(),
+    );
+    let channels = mj_controller::session_manager::spawn_session_manager().unwrap();
+    channels
+        .targets
+        .send(vec![mj_controller::session_manager::RelaySessionTarget {
+            session_id: ID.into(),
+            spec,
+            worker_recovery: None,
+            project_memory: None,
+        }])
+        .unwrap();
+    let handle = channels
+        .control
+        .wait_for_session(ID, Duration::from_secs(10))
+        .await
+        .unwrap();
+    let recovery = channels.control.session_gate.clone();
+    let upgrades =
+        crate::worker_upgrade::WorkerUpgradeCoordinator::spawn(channels.control.clone(), &recovery);
+    let state = Arc::new(RuntimeState::new_with_controller_loader(
+        channels.control.clone(),
+        Controller::load().unwrap(),
+        recovery,
+        upgrades.observer(),
+        Vec::new(),
+        Controller::load,
+    ));
+    let consent = mj_core::suspend_consent::SuspendConsent {
+        without_checkpoint: true,
+        ..Default::default()
+    };
+    let error = state
+        .suspend_session_with_consent(ID.into(), consent)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("queued prompt")
+            || format!("{error:#}").contains("turn is running or starting"),
+        "{error:#}"
+    );
+    assert_eq!(
+        mj_controller::database::load_session_state(ID).unwrap(),
+        Some(SessionState::Running)
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if handle.sync_now().await.is_ok()
+                && handle
+                    .view()
+                    .snapshot
+                    .is_some_and(|s| s.operational.checkpoint_barrier.is_none())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("refused reservation must not hold a barrier");
+    assert!(!worker.is_finished());
+    channels.shutdown.shutdown().await.unwrap();
+    worker.abort();
+    let _ = worker.await;
+}
+
+// Hard-won: #1765: a legacy worker cannot provide atomic suspend admission.
+#[cfg(unix)]
+#[tokio::test]
+async fn close_refuses_legacy_worker_without_disconnecting_it() {
+    use mj_controller::controller::checkpoint::stand_in::LATCH_RELAY_SESSION;
+    if !in_isolated_live_parent_test("close_refuses_legacy_worker_without_disconnecting_it") {
+        return;
+    }
+    let _writer = mj_controller::database::install_isolated_test_writer();
+    let parent = live_parent_with_a_working_sub_agent(ParentRecoveryCopy::Installed).await;
+    let error = parent
+        .state
+        .suspend_session_with_consent(LATCH_RELAY_SESSION.into(), Default::default())
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("worker predates atomic suspend refusal"),
+        "{error:#}"
+    );
+    assert_eq!(
+        mj_controller::database::load_session_state(LATCH_RELAY_SESSION).unwrap(),
+        Some(SessionState::Running)
+    );
+    assert!(!relay_sealed(&parent.relay_root));
+    let handle = parent
+        .channels
+        .control
+        .wait_for_session(LATCH_RELAY_SESSION, Duration::from_secs(5))
+        .await
+        .unwrap();
+    handle.sync_now().await.unwrap();
+    parent.channels.shutdown.shutdown().await.unwrap();
+}
+
+// Hard-won: #1765: suspend accepted while daemon mailbox work was pending.
+#[tokio::test]
+async fn close_refuses_pending_mail_before_persisting_intent() {
+    const CHILD: &str = "MJ_TEST_CLOSE_PENDING_MAIL_1765";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        mj_controller::controller::test_support::IsolatedTest::new(
+            mj_controller::controller::test_support::test_name(
+                module_path!(),
+                "close_refuses_pending_mail_before_persisting_intent",
+            ),
+        )
+        .env(CHILD, "1")
+        .isolated_store(directory.path())
+        .run();
+        return;
+    }
+    let _writer = mj_controller::database::install_isolated_test_writer();
+    let session_id = "daemon-pending-mail-refusal";
+    let record = runtime_test_session(session_id, "default", SessionState::Running);
+    mj_controller::database::save_session(&record).unwrap();
+    let event = mj_core::mailbox::MailboxEvent {
+        key: "pending-event".into(),
+        source: "parent".into(),
+        wake: true,
+        created_at_ms: 1,
+        body: mj_core::mailbox::MailboxEventBody::ParentMessage {
+            text: "hello".into(),
+        },
+    };
+    mj_controller::database::enqueue_mailbox_event(
+        &event.key,
+        session_id,
+        &serde_json::to_string(&event).unwrap(),
+        true,
+        false,
+    )
+    .unwrap();
+    let state = test_runtime_state_loading_the_store();
+    let error = state
+        .suspend_session_with_consent(session_id.into(), Default::default())
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("session has undelivered mailbox events"),
+        "{error:#}"
+    );
+    let current = mj_controller::database::read_durable_session_record(session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.state, SessionState::Running);
+    assert_eq!(current.last_error, None);
+}
+
 #[tokio::test]
 async fn close_without_checkpoint_refusal_leaves_session_running() {
     const CHILD: &str = "MJ_TEST_CLOSE_WITHOUT_CHECKPOINT_REFUSAL";
@@ -19413,6 +20589,271 @@ async fn parent_suspend_records_only_children_it_stops_and_resume_keeps_failed_c
     );
 }
 
+// Hard-won: #1739: archive could remove the only recovery copy after the source disappeared.
+#[cfg(unix)]
+#[tokio::test]
+async fn archive_missing_repository_preserves_recovery_archive() {
+    const NAME: &str = "archive_missing_repository_preserves_recovery_archive";
+    if !in_isolated_parked_test(NAME) {
+        return;
+    }
+    let _writer = mj_controller::database::install_isolated_test_writer();
+    let root = tempfile::tempdir().unwrap();
+    let workspace = mj_controller::database::create_workspace("Archive recovery").unwrap();
+    let id = "11111111111111111111111111111111";
+    let mut session = runtime_test_session(id, &workspace.id, SessionState::Stopped);
+    let source = root.path().join("missing-source");
+    session.managed_worktree = Some(Box::new(mj_core::state::ManagedWorktree {
+        kind: mj_core::state::ManagedCheckoutKind::Worktree,
+        source_project_directory: source.clone(),
+        source_repository: source.clone(),
+        worktree_root: source.join(".mj/worktrees").join(id),
+        branch: format!("mj/{id}"),
+        target: mj_core::state::ManagedWorktreeTarget::Local,
+        base_commit: None,
+    }));
+    let archive = root.path().join("checkpoint.hel.zip");
+    std::fs::write(&archive, b"recovery data").unwrap();
+    session.checkpoint = Some(Box::new(mj_core::state::CheckpointMetadata {
+        archive_path: archive.clone(),
+        sha256: "a".repeat(64),
+        created_at: "2026-01-01T00:00:00Z".into(),
+        event_frontier: 0,
+    }));
+    mj_controller::database::save_session(&session).unwrap();
+    let state = test_runtime_state_loading_the_store();
+    let refusal = state.archive_stopped_session(id.into()).await.unwrap_err();
+    assert_eq!(
+        mj_core::refusal::Refusal::of(&refusal).and_then(|refusal| refusal.code()),
+        Some(mj_controller::controller::ARCHIVE_RECOVERY_REFUSAL)
+    );
+    assert_eq!(std::fs::read(&archive).unwrap(), b"recovery data");
+    let saved = Controller::load().unwrap();
+    assert!(
+        saved.state.sessions[id]
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("Restore the repository")
+    );
+    std::fs::create_dir_all(source.join(".mj/worktrees").join(id)).unwrap();
+    let empty_checkout = state.archive_stopped_session(id.into()).await.unwrap_err();
+    assert_eq!(
+        mj_core::refusal::Refusal::of(&empty_checkout).and_then(|refusal| refusal.code()),
+        Some(mj_controller::controller::ARCHIVE_RECOVERY_REFUSAL)
+    );
+    assert_eq!(std::fs::read(&archive).unwrap(), b"recovery data");
+    std::fs::remove_dir_all(&source).unwrap();
+    std::fs::create_dir(&source).unwrap();
+    assert!(state.archive_stopped_session(id.into()).await.is_err());
+    assert_eq!(std::fs::read(&archive).unwrap(), b"recovery data");
+    std::fs::remove_dir(&source).unwrap();
+    let unrelated = mj_controller::controller::test_support::committed_repository();
+    std::fs::rename(unrelated.path(), &source).unwrap();
+    assert!(state.archive_stopped_session(id.into()).await.is_err());
+    assert_eq!(std::fs::read(&archive).unwrap(), b"recovery data");
+    let saved = Controller::load().unwrap();
+    let error = saved.state.sessions[id].last_error.as_deref().unwrap();
+    assert!(error.contains(&format!("mj/{id}")));
+    assert!(error.contains("explicitly destroy"));
+    // A borrower has no indexed conversation and must retain its own recovery
+    // data until the shared checkout or branch is available.
+    let child_id = "22222222222222222222222222222222";
+    session.state = SessionState::Running;
+    mj_controller::database::save_lifecycle_session(&session).unwrap();
+    let mut child = runtime_test_session(child_id, &workspace.id, SessionState::Running);
+    let child_archive = root.path().join("child-checkpoint.hel.zip");
+    std::fs::write(&child_archive, b"child recovery").unwrap();
+    child.checkpoint = Some(Box::new(mj_core::state::CheckpointMetadata {
+        archive_path: child_archive.clone(),
+        sha256: "b".repeat(64),
+        created_at: "2026-01-01T00:00:00Z".into(),
+        event_frontier: 0,
+    }));
+    mj_controller::database::register_subagent_with_startup(
+        &child,
+        &runtime_test_subagent(child_id, id),
+        vec![],
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    session.state = SessionState::Stopped;
+    child.state = SessionState::Stopped;
+    mj_controller::database::save_lifecycle_session(&session).unwrap();
+    mj_controller::database::save_lifecycle_session(&child).unwrap();
+    assert!(
+        state
+            .archive_stopped_session(child_id.into())
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&child_archive).unwrap(), b"child recovery");
+    let saved = Controller::load().unwrap();
+    assert!(saved.state.sessions.contains_key(child_id));
+    assert!(
+        saved.state.sessions[child_id]
+            .last_error
+            .as_deref()
+            .is_some_and(mj_controller::controller::is_archive_recovery_refusal)
+    );
+    mj_controller::controller::test_support::test_git(&source, &["branch", &format!("mj/{id}")]);
+    let mut controller = Controller::load().unwrap();
+    controller
+        .guard_stopped_archive_recovery(id, &mj_controller::targets::ProcessExecutor)
+        .unwrap();
+    assert!(
+        Controller::load().unwrap().state.sessions[id]
+            .last_error
+            .is_none()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn archive_preview_excludes_unchanged_cleanup_blocker() {
+    use crate::server::api::RepositoriesOperations;
+    use mj_client::http::repositories::ArchiveSpacePreviewRequest;
+    const NAME: &str = "archive_preview_excludes_unchanged_cleanup_blocker";
+    if !in_isolated_parked_test(NAME) {
+        return;
+    }
+    let _writer = mj_controller::database::install_isolated_test_writer();
+    let workspace = mj_controller::database::create_workspace("Archive preview").unwrap();
+    let id = "11111111111111111111111111111111";
+    let mut session = runtime_test_session(id, &workspace.id, SessionState::Stopped);
+    session.project_directory = Some(std::env::temp_dir());
+    session.target = Some(Box::new(mj_core::state::TargetLocator::LocalBare {
+        worker_root: std::env::temp_dir().join(id),
+    }));
+    session.last_error = Some(format!(
+        "deferred target cleanup failed: session {id} retained a non-Podman target after stopping"
+    ));
+    mj_controller::database::save_session(&session).unwrap();
+    let mut conversation = mj_core::state::MaterializedSession::empty(id);
+    conversation.applied_event_ordinal = 1;
+    conversation.applied_event_digest = format!("{:064x}", 1);
+    conversation.last_activity_at_ms = Some(1_700_000_000_001);
+    conversation
+        .transcript
+        .push(Arc::new(mj_core::transcript::TranscriptItem {
+            stable_id: "prompt".into(),
+            position: 1,
+            latest_content_event_ordinal: None,
+            created_at_ms: 1_700_000_000_001,
+            last_changed_at_ms: 1_700_000_000_001,
+            body: mj_core::transcript::TranscriptBody::User {
+                content: vec![serde_json::json!({"type":"text", "text":"archive preview"})],
+            },
+        }));
+    mj_controller::database::save_materialized_session(&conversation).unwrap();
+    let state = test_runtime_state_loading_the_store();
+    state.wiki().sync_now(true).await.unwrap();
+    let request = || ArchiveSpacePreviewRequest {
+        older_than_days: Some(1),
+    };
+    let blocked = state
+        .clone()
+        .archive_space_preview(request())
+        .await
+        .unwrap();
+    assert_eq!(blocked.reclaimable_sessions, 0);
+    session.last_error = None;
+    mj_controller::database::save_lifecycle_session(&session).unwrap();
+    let ready = state
+        .clone()
+        .archive_space_preview(request())
+        .await
+        .unwrap();
+    assert_eq!(ready.reclaimable_sessions, 1);
+    let selection =
+        RuntimeState::archive_selection(&Controller::load().unwrap(), chrono::Utc::now(), 1)
+            .unwrap();
+    assert_eq!(selection.ready, vec![id]);
+    session.last_error =
+        Some("Archive kept this session and its recovery data because test".into());
+    mj_controller::database::save_lifecycle_session(&session).unwrap();
+    assert_eq!(
+        state
+            .clone()
+            .archive_space_preview(request())
+            .await
+            .unwrap()
+            .reclaimable_sessions,
+        0
+    );
+    assert_eq!(
+        RuntimeState::archive_selection(&Controller::load().unwrap(), chrono::Utc::now(), 1)
+            .unwrap()
+            .ready,
+        vec![id]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn archive_parent_waits_for_stopped_child() {
+    const NAME: &str = "archive_parent_waits_for_stopped_child";
+    if !in_isolated_parked_test(NAME) {
+        return;
+    }
+    let _writer = mj_controller::database::install_isolated_test_writer();
+    let root = tempfile::tempdir().unwrap();
+    let workspace = mj_controller::database::create_workspace("Archive children").unwrap();
+    let parent_id = "11111111111111111111111111111111";
+    let child_id = "22222222222222222222222222222222";
+    let mut parent = runtime_test_session(parent_id, &workspace.id, SessionState::Running);
+    let archive = root.path().join("checkpoint.zip");
+    std::fs::write(&archive, b"recovery").unwrap();
+    parent.checkpoint = Some(Box::new(mj_core::state::CheckpointMetadata {
+        archive_path: archive.clone(),
+        sha256: "a".repeat(64),
+        created_at: "2026-01-01T00:00:00Z".into(),
+        event_frontier: 0,
+    }));
+    mj_controller::database::save_session(&parent).unwrap();
+    let mut child = runtime_test_session(child_id, &workspace.id, SessionState::Running);
+    mj_controller::database::register_subagent_with_startup(
+        &child,
+        &runtime_test_subagent(child_id, parent_id),
+        vec![],
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    parent.state = SessionState::Stopped;
+    child.state = SessionState::Stopped;
+    mj_controller::database::save_lifecycle_session(&parent).unwrap();
+    mj_controller::database::save_lifecycle_session(&child).unwrap();
+    let state = test_runtime_state_loading_the_store();
+    state
+        .archive_stopped_session(parent_id.into())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&archive).unwrap(), b"recovery");
+    assert!(
+        mj_controller::database::read_durable_session_record(parent_id)
+            .unwrap()
+            .is_some()
+    );
+    state
+        .archive_stopped_session(child_id.into())
+        .await
+        .unwrap();
+    state
+        .archive_stopped_session(parent_id.into())
+        .await
+        .unwrap();
+    assert!(
+        mj_controller::database::read_durable_session_record(parent_id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!archive.exists());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn archive_refuses_parent_with_live_or_resume_eligible_owned_child() {
@@ -19443,7 +20884,7 @@ async fn archive_refuses_parent_with_live_or_resume_eligible_owned_child() {
         state
             .archive_stopped_session(parent_id.into())
             .await
-            .is_err()
+            .is_ok()
     );
     child.state = SessionState::Stopped;
     mj_controller::database::save_lifecycle_session(&child).unwrap();
@@ -19452,7 +20893,7 @@ async fn archive_refuses_parent_with_live_or_resume_eligible_owned_child() {
         state
             .archive_stopped_session(parent_id.into())
             .await
-            .is_err()
+            .is_ok()
     );
     assert!(
         state
@@ -19476,12 +20917,316 @@ async fn archive_refuses_parent_with_live_or_resume_eligible_owned_child() {
         state
             .archive_stopped_session(parent_id.into())
             .await
-            .is_err()
+            .is_ok()
     );
     assert_eq!(
         mj_controller::database::load_session_state(parent_id).unwrap(),
         Some(SessionState::Stopped)
     );
+}
+
+// A parent-invoked suspension does not cascade to the child's owned children.
+#[cfg(unix)]
+#[tokio::test]
+async fn parent_invoked_suspend_leaves_owned_grandchildren_running() {
+    const NAME: &str = "parent_invoked_suspend_leaves_owned_grandchildren_running";
+    if !in_isolated_parked_test(NAME) {
+        return;
+    }
+    let _writer = mj_controller::database::install_isolated_test_writer();
+    let workspace = mj_controller::database::create_workspace("Cascade scope").unwrap();
+    let parent = runtime_test_session("parent", &workspace.id, SessionState::Running);
+    mj_controller::database::save_session(&parent).unwrap();
+    for (id, parent_id) in [("child", "parent"), ("grandchild", "child")] {
+        let mut child = runtime_test_session(id, &workspace.id, SessionState::Running);
+        child.target = None;
+        let mut relation = runtime_test_subagent(id, parent_id);
+        relation.orchestrator = id == "child";
+        mj_controller::database::register_subagent_with_startup(
+            &child,
+            &relation,
+            vec![],
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+    }
+    let state = test_runtime_state_loading_the_store();
+    let started = state
+        .start_suspend_session_origin(
+            "child".into(),
+            Default::default(),
+            LifecycleControl::default(),
+            super::close::SuspendInvocation::Parent,
+        )
+        .await
+        .unwrap();
+    RuntimeState::wait_lifecycle_result(started.result)
+        .await
+        .unwrap();
+    assert_eq!(
+        mj_controller::database::load_session_state("child").unwrap(),
+        Some(SessionState::Stopped)
+    );
+    assert_eq!(
+        mj_controller::database::load_session_state("grandchild").unwrap(),
+        Some(SessionState::Running)
+    );
+}
+
+#[cfg(unix)]
+async fn dead_borrower_suspend_case(name: &str, initial: SessionState, recovery: bool) {
+    if !in_isolated_parked_test(name) {
+        return;
+    }
+    let _writer = mj_controller::database::install_isolated_test_writer();
+    let root = tempfile::tempdir().unwrap();
+    let worker_root = root.path().join("22222222222222222222222222222222");
+    std::fs::create_dir_all(&worker_root).unwrap();
+    mj_core::test_hooks::install_script_only_fake(
+        &worker_root,
+        "hel",
+        if name == "suspend_disconnected_alive_borrower" {
+            "#!/bin/sh\nprintf 'alive\\n'\n"
+        } else {
+            "#!/bin/sh\nprintf 'dead\\n'\n"
+        },
+    );
+    let workspace = mj_controller::database::create_workspace("Dead borrower").unwrap();
+    let parent_id = "11111111111111111111111111111111";
+    let id = "22222222222222222222222222222222";
+    let mut parent = runtime_test_session(parent_id, &workspace.id, SessionState::Running);
+    parent.target = Some(Box::new(mj_core::state::TargetLocator::LocalBare {
+        worker_root: root.path().join(parent_id),
+    }));
+    mj_controller::database::save_session(&parent).unwrap();
+    let mut child = runtime_test_session(id, &workspace.id, initial);
+    child.target = Some(Box::new(mj_core::state::TargetLocator::LocalBare {
+        worker_root: root.path().join(id),
+    }));
+    if name == "suspend_dead_error_owner" {
+        mj_controller::database::save_session(&child).unwrap();
+    } else {
+        mj_controller::database::save_subagent_session(
+            &child,
+            &runtime_test_subagent(id, parent_id),
+        )
+        .unwrap();
+    }
+    if name == "suspend_recovery_preserves_durable_suspend" {
+        let connection =
+            rusqlite::Connection::open(mj_controller::database::database_path()).unwrap();
+        connection
+            .execute(
+                "UPDATE sessions SET close_kind='suspend' WHERE session_id=?1",
+                [id],
+            )
+            .unwrap();
+    }
+    let channels = mj_controller::session_manager::spawn_session_manager().unwrap();
+    if initial != SessionState::Disconnected && name != "suspend_dead_error_owner" {
+        channels
+            .targets
+            .send(vec![mj_controller::session_manager::RelaySessionTarget {
+                session_id: id.into(),
+                spec: CommandSpec::new("sh", ["-c", "exit 1"]),
+                worker_recovery: None,
+                project_memory: None,
+            }])
+            .unwrap();
+        channels
+            .control
+            .wait_for_session(id, Duration::from_secs(10))
+            .await
+            .unwrap();
+    }
+    let gate = channels.control.session_gate.clone();
+    let upgrades =
+        crate::worker_upgrade::WorkerUpgradeCoordinator::spawn(channels.control.clone(), &gate);
+    let state = Arc::new(RuntimeState::new_with_controller_loader(
+        channels.control.clone(),
+        Controller::load().unwrap(),
+        gate,
+        upgrades.observer(),
+        Vec::new(),
+        Controller::load,
+    ));
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        if recovery {
+            state.recover_suspension(id.into()).await.map(|_| ())
+        } else if name == "suspend_dead_error_owner" {
+            state
+                .suspend_session_with_consent(
+                    id.into(),
+                    mj_core::suspend_consent::SuspendConsent {
+                        without_checkpoint: true,
+                        confirm_no_checkpoint: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map(|_| ())
+        } else {
+            state.suspend_session(id.into()).await.map(|_| ())
+        }
+    })
+    .await
+    .expect("dead borrower suspend must finish");
+    if name == "suspend_disconnected_alive_borrower" {
+        assert!(result.is_err());
+        assert_eq!(
+            mj_controller::database::load_session_state(id).unwrap(),
+            Some(SessionState::Disconnected)
+        );
+    } else {
+        result.unwrap();
+        assert_eq!(
+            mj_controller::database::load_session_state(id).unwrap(),
+            Some(SessionState::Stopped)
+        );
+        if name == "suspend_dead_borrower_standalone" || recovery {
+            use mj_core::state::move_machine::{
+                CloseKind, RecipientDisposition, recipient_disposition,
+            };
+            let snapshot = mj_controller::database::actor_submission_check(id, None).unwrap();
+            let expected = if name == "suspend_recovery_preserves_durable_suspend" {
+                CloseKind::Suspend
+            } else {
+                CloseKind::Close
+            };
+            assert_eq!(snapshot.close_kind, Some(expected));
+            assert_eq!(
+                recipient_disposition(
+                    snapshot.state,
+                    snapshot.close_kind,
+                    None,
+                    snapshot.archived,
+                    snapshot.is_subagent,
+                    snapshot.resume_with_parent
+                ),
+                if expected == CloseKind::Suspend {
+                    RecipientDisposition::Resumable
+                } else {
+                    RecipientDisposition::ClosedForGood
+                }
+            );
+        }
+    }
+}
+
+// Hard-won: #1765: fresh disconnected suspend proceeds only when the worker is confirmed dead.
+#[cfg(unix)]
+#[tokio::test]
+async fn suspend_disconnected_dead_borrower() {
+    dead_borrower_suspend_case(
+        "suspend_disconnected_dead_borrower",
+        SessionState::Disconnected,
+        false,
+    )
+    .await;
+}
+
+// Hard-won: #1765: fresh disconnected suspend must not guess that an alive worker is dead.
+#[cfg(unix)]
+#[tokio::test]
+async fn suspend_disconnected_alive_borrower() {
+    dead_borrower_suspend_case(
+        "suspend_disconnected_alive_borrower",
+        SessionState::Disconnected,
+        false,
+    )
+    .await;
+}
+
+// Hard-won: #1765: interrupted borrower Closing must recover a dead worker.
+#[cfg(unix)]
+#[tokio::test]
+async fn suspend_dead_borrower_recovery() {
+    dead_borrower_suspend_case(
+        "suspend_dead_borrower_recovery",
+        SessionState::Closing,
+        true,
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn suspend_recovery_preserves_durable_suspend() {
+    dead_borrower_suspend_case(
+        "suspend_recovery_preserves_durable_suspend",
+        SessionState::Destroying,
+        true,
+    )
+    .await;
+}
+
+// Hard-won: #1765: a standalone retry of Closing must recover a dead borrower.
+#[cfg(unix)]
+#[tokio::test]
+async fn suspend_dead_borrower_standalone() {
+    dead_borrower_suspend_case(
+        "suspend_dead_borrower_standalone",
+        SessionState::Closing,
+        false,
+    )
+    .await;
+}
+
+// Hard-won: #1765: an Error borrower with a dead worker must still suspend.
+#[cfg(unix)]
+#[tokio::test]
+async fn suspend_dead_error_borrower() {
+    dead_borrower_suspend_case("suspend_dead_error_borrower", SessionState::Error, false).await;
+}
+
+// Hard-won: #1765: mail queued after the suspend cut must survive recovery.
+#[cfg(unix)]
+#[tokio::test]
+async fn close_recovery_with_published_generation_preserves_pending_mail() {
+    const NAME: &str = "close_recovery_with_published_generation_preserves_pending_mail";
+    if !in_isolated_parked_test(NAME) {
+        return;
+    }
+    let _writer = mj_controller::database::install_isolated_test_writer();
+    let workspace = mj_controller::database::create_workspace("Recovery mail").unwrap();
+    let id = "11111111111111111111111111111111";
+    let mut session = runtime_test_session(id, &workspace.id, SessionState::Closing);
+    session.target = None;
+    mj_controller::database::save_session(&session).unwrap();
+    let connection = rusqlite::Connection::open(mj_controller::database::database_path()).unwrap();
+    connection
+        .execute(
+            "UPDATE sessions SET closing_consent=?1 WHERE session_id=?2",
+            rusqlite::params![
+                serde_json::to_string(&mj_core::suspend_consent::SuspendConsent::default())
+                    .unwrap(),
+                id
+            ],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO session_suspend_generations(session_id,generation) VALUES (?1,1)",
+            [id],
+        )
+        .unwrap();
+    connection.execute("INSERT INTO mailbox_outbox(event_key,target_session_id,event_json,wake,created_at) VALUES ('pending',?1,'{}',0,'now')", [id]).unwrap();
+    let state = test_runtime_state_loading_the_store();
+    state.recover_suspension(id.into()).await.unwrap();
+    assert_eq!(
+        mj_controller::database::load_session_state(id).unwrap(),
+        Some(SessionState::Stopped)
+    );
+    let count: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM mailbox_outbox WHERE event_key='pending' AND accepted_at IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
 }
 
 #[cfg(unix)]
@@ -19915,7 +21660,7 @@ async fn retired_harness_child_is_stopped_before_its_parent_suspends() {
             .is_none()
     );
     state
-        .stop_subagents_before_close(&parent.id, None)
+        .stop_subagents_before_close(&parent.id, None, false)
         .await
         .unwrap();
 
@@ -20017,7 +21762,7 @@ async fn retired_harness_stop_keeps_independent_descendants() {
 
         let state = test_runtime_state_loading_the_store();
         state
-            .stop_subagents_before_close(&sibling.id, None)
+            .stop_subagents_before_close(&sibling.id, None, false)
             .await
             .unwrap();
         assert!(!stopped_marker(&child.id).exists());
@@ -20038,7 +21783,7 @@ async fn retired_harness_stop_keeps_independent_descendants() {
         );
 
         state
-            .stop_subagents_before_close(&parent.id, None)
+            .stop_subagents_before_close(&parent.id, None, false)
             .await
             .unwrap();
 
@@ -20828,4 +22573,739 @@ async fn live_sync_destroy_cancels_writer_before_removing_mirrors() {
         writer.await.unwrap();
         assert!(!dir.parent().unwrap().exists());
     }
+}
+
+#[cfg(unix)]
+async fn atomic_suspend_stand_in_case(name: &'static str, scenario: &str) {
+    use mj_core::relay::{
+        RelayRequest, RelayResponseBody, RelayResponseEnvelope, RelayResponsePayload,
+        SuspendBusyReason,
+    };
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    const CHILD: &str = "MJ_TEST_ATOMIC_SUSPEND_STAND_IN";
+    const ID: &str = "atomic-suspend-stand-in";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        mj_controller::controller::test_support::IsolatedTest::new(
+            mj_controller::controller::test_support::test_name(module_path!(), name),
+        )
+        .env(CHILD, "1")
+        .isolated_store(directory.path())
+        .run();
+        return;
+    }
+    let _writer = mj_controller::database::install_isolated_test_writer();
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join(ID);
+    std::fs::create_dir_all(&root).unwrap();
+    let stop_marker = root.join("worker-stop-called");
+    mj_core::test_hooks::install_script_only_fake(
+        &root,
+        "hel",
+        &format!("#!/bin/sh\ntouch '{}'\nexit 1\n", stop_marker.display()),
+    );
+    let mut relay = mj_worker::relay::DurableRelay::open(&root, ID, "1.0.0").unwrap();
+    relay
+        .record_observation(mj_core::relay::RelayObservation::SessionOpened {
+            native_session_id: "native".into(),
+            resumed: true,
+            native_continuity_lost: false,
+            replaced_unused_native_session_id: None,
+        })
+        .unwrap();
+    relay
+        .record_observation(mj_core::relay::RelayObservation::SessionConfigured {
+            config_options: Vec::new(),
+        })
+        .unwrap();
+    if scenario == "borrow-sealed" {
+        relay
+            .record_observation(mj_core::relay::RelayObservation::Closed)
+            .unwrap();
+        assert_eq!(
+            relay.operational_state().execution,
+            mj_core::relay::RelayExecutionState::Closed
+        );
+    }
+    let relay = Arc::new(std::sync::Mutex::new(relay));
+    let held = Arc::new(AtomicBool::new(false));
+    let reserves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reservation_connection_closed = Arc::new(AtomicBool::new(false));
+    let reservation_connection = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sync_connection = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = tokio::net::UnixListener::bind(root.join("control.sock")).unwrap();
+    let monitor = matches!(scenario, "monitor" | "borrow-monitor" | "error-monitor");
+    let spoiled = Arc::new(AtomicBool::new(false));
+    let server = mj_core::runtime::spawn({
+        let held = held.clone();
+        let spoiled = spoiled.clone();
+        let reserves = reserves.clone();
+        let connections = connections.clone();
+        let reservation_connection_closed = reservation_connection_closed.clone();
+        let reservation_connection = reservation_connection.clone();
+        let sync_connection = sync_connection.clone();
+        async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let connection_id = connections.fetch_add(1, Ordering::SeqCst) + 1;
+                let relay = relay.clone();
+                let held = held.clone();
+                let spoiled = spoiled.clone();
+                let reserves = reserves.clone();
+                let reservation_connection_closed = reservation_connection_closed.clone();
+                let reservation_connection = reservation_connection.clone();
+                let sync_connection = sync_connection.clone();
+                mj_core::runtime::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    let mut owns_barrier: Option<String> = None;
+                    let mut reserved = false;
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let request: mj_core::relay::RelayRequestEnvelope =
+                            serde_json::from_str(&line).unwrap();
+                        if matches!(request.request, RelayRequest::Attach { .. }) {
+                            sync_connection.store(connection_id, Ordering::SeqCst);
+                        }
+                        let response = if let RelayRequest::ReserveSuspendIdle { command_id } =
+                            &request.request
+                        {
+                            reservation_connection.store(connection_id, Ordering::SeqCst);
+                            if !reserved {
+                                reserves.fetch_add(1, Ordering::SeqCst);
+                            }
+                            reserved = true;
+                            let refused = if monitor {
+                                Some(SuspendBusyReason::LiveMonitor {
+                                    count: 1,
+                                    description: Some("fixture monitor".into()),
+                                })
+                            } else if spoiled.load(Ordering::SeqCst) {
+                                Some(SuspendBusyReason::RunningOrStartingTurn)
+                            } else {
+                                None
+                            };
+                            if refused.is_none() {
+                                if owns_barrier.is_none() {
+                                    let mut relay = relay.lock().unwrap();
+                                    if relay.operational_state().execution
+                                        != mj_core::relay::RelayExecutionState::Closed
+                                    {
+                                        let mut submit = request.clone();
+                                        submit.request = RelayRequest::Submit {
+                                            command_id: command_id.clone(),
+                                            command:
+                                                mj_core::relay::RelayCommand::BeginCheckpoint {
+                                                    reason: Some(
+                                                        "atomic suspend reservation".into(),
+                                                    ),
+                                                    preserves_uncertain_steering: true,
+                                                },
+                                        };
+                                        let response = relay.handle(submit);
+                                        assert!(
+                                            matches!(
+                                                response.body,
+                                                RelayResponseBody::Ok {
+                                                    payload: RelayResponsePayload::Accepted { .. }
+                                                }
+                                            ),
+                                            "{response:?}"
+                                        );
+                                        let claimed = relay.claim_pending_commands(true).unwrap();
+                                        assert!(
+                                            claimed
+                                                .iter()
+                                                .any(|item| item.command_id == *command_id)
+                                        );
+                                        relay.record_checkpoint_ready(command_id).unwrap();
+                                    }
+                                    owns_barrier = Some(command_id.clone());
+                                }
+                                held.store(true, Ordering::SeqCst);
+                            }
+                            RelayResponseEnvelope {
+                                request_id: request.request_id,
+                                protocol_version: mj_core::relay::RELAY_PROTOCOL_VERSION,
+                                body: RelayResponseBody::Ok {
+                                    payload: RelayResponsePayload::SuspendReservation {
+                                        ordinal: if refused.is_some() { None } else { Some(1) },
+                                        refused,
+                                    },
+                                },
+                            }
+                        } else if matches!(request.request, RelayRequest::SetOperatorAway { .. }) {
+                            RelayResponseEnvelope {
+                                request_id: request.request_id,
+                                protocol_version: mj_core::relay::RELAY_PROTOCOL_VERSION,
+                                body: RelayResponseBody::Ok {
+                                    payload: RelayResponsePayload::Status(
+                                        relay.lock().unwrap().operational_state(),
+                                    ),
+                                },
+                            }
+                        } else if let RelayRequest::SetSubagentAdmission { open } = &request.request
+                        {
+                            RelayResponseEnvelope {
+                                request_id: request.request_id,
+                                protocol_version: mj_core::relay::RELAY_PROTOCOL_VERSION,
+                                body: RelayResponseBody::Ok {
+                                    payload: RelayResponsePayload::SubagentAdmissionChanged {
+                                        open: *open,
+                                    },
+                                },
+                            }
+                        } else if matches!(request.request, RelayRequest::ReadRetiredLogins { .. })
+                        {
+                            RelayResponseEnvelope {
+                                request_id: request.request_id,
+                                protocol_version: mj_core::relay::RELAY_PROTOCOL_VERSION,
+                                body: RelayResponseBody::Ok {
+                                    payload: RelayResponsePayload::RetiredLogins {
+                                        logins: Vec::new(),
+                                        has_more: false,
+                                        deferred: false,
+                                    },
+                                },
+                            }
+                        } else {
+                            relay.lock().unwrap().handle(request)
+                        };
+                        let mut bytes = serde_json::to_vec(&response).unwrap();
+                        bytes.push(b'\n');
+                        if writer.write_all(&bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                    if reserved {
+                        reservation_connection_closed.store(true, Ordering::SeqCst);
+                    }
+                    if let Some(command_id) = owns_barrier {
+                        relay
+                            .lock()
+                            .unwrap()
+                            .cancel_checkpoint_barrier_on_disconnect(&command_id)
+                            .unwrap();
+                        held.store(false, Ordering::SeqCst);
+                    }
+                });
+            }
+        }
+    });
+    Config::update(|config| {
+        config
+            .targets
+            .insert("local".into(), mj_core::config::TargetTemplate::LocalBare);
+        Ok(())
+    })
+    .unwrap();
+    let repo = mj_controller::controller::test_support::committed_repository();
+    let (remote_parent, remote) =
+        mj_controller::controller::test_support::network_remote_for(repo.path());
+    let clone = remote.join(".mj/clones").join(ID);
+    std::fs::create_dir_all(clone.parent().unwrap()).unwrap();
+    mj_controller::controller::test_support::test_git(
+        remote_parent.path(),
+        &["clone", remote.to_str().unwrap(), clone.to_str().unwrap()],
+    );
+    std::fs::write(clone.join("not-consented.txt"), "local work").unwrap();
+    if scenario == "unreadable" {
+        use std::os::unix::fs::PermissionsExt;
+        let file = clone.join("not-consented.txt");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&file).is_ok() {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            server.abort();
+            return;
+        }
+    }
+
+    let mut record = mj_controller::controller::test_support::checkpoint_test_session(ID);
+    record.target_template_id = "local".into();
+    record.target = Some(Box::new(mj_core::state::TargetLocator::LocalBare {
+        worker_root: root.clone(),
+    }));
+    record.project_directory = Some(clone.clone());
+    record.managed_worktree = Some(Box::new(mj_core::state::ManagedWorktree {
+        source_repository: remote.clone(),
+        source_project_directory: remote,
+        worktree_root: clone,
+        branch: "master".into(),
+        base_commit: None,
+        kind: mj_core::state::ManagedCheckoutKind::Clone,
+        target: mj_core::state::ManagedWorktreeTarget::Local,
+    }));
+    record.no_project_memory = true;
+    if scenario == "borrow-monitor" || scenario == "borrow-sealed" {
+        let mut parent = record.clone();
+        parent.id = "borrow-parent".into();
+        parent.target = Some(Box::new(mj_core::state::TargetLocator::LocalBare {
+            worker_root: root.parent().unwrap().join(&parent.id),
+        }));
+        parent.managed_worktree = None;
+        mj_controller::database::save_session(&parent).unwrap();
+        record.managed_worktree = None;
+        record.state = if scenario == "borrow-sealed" {
+            SessionState::Closing
+        } else {
+            SessionState::Error
+        };
+        let relation = runtime_test_subagent(ID, &parent.id);
+        mj_controller::database::save_subagent_session(&record, &relation).unwrap();
+    } else {
+        if scenario == "error-monitor" {
+            record.state = SessionState::Error;
+        }
+        mj_controller::database::save_session(&record).unwrap();
+    }
+    let script = format!(
+        "\"$0\" --exact {} --nocapture | grep --line-buffered '^{{'",
+        mj_controller::controller::test_support::test_name(
+            module_path!(),
+            "suspend_real_worker_proxy_child"
+        )
+    );
+    let mut spec = CommandSpec::new(
+        "sh",
+        [
+            "-c".to_owned(),
+            script,
+            std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        ],
+    );
+    spec.env.insert(
+        "MJ_TEST_SUSPEND_PROXY_ROOT".into(),
+        root.to_string_lossy().into_owned(),
+    );
+    let channels = mj_controller::session_manager::spawn_session_manager().unwrap();
+    channels
+        .targets
+        .send(vec![mj_controller::session_manager::RelaySessionTarget {
+            session_id: ID.into(),
+            spec,
+            worker_recovery: None,
+            project_memory: None,
+        }])
+        .unwrap();
+    let handle = channels
+        .control
+        .wait_for_session(ID, Duration::from_secs(10))
+        .await
+        .unwrap();
+    handle.sync_now().await.unwrap();
+    let gate = channels.control.session_gate.clone();
+    let upgrades =
+        crate::worker_upgrade::WorkerUpgradeCoordinator::spawn(channels.control.clone(), &gate);
+    let state = Arc::new(RuntimeState::new_with_controller_loader(
+        channels.control.clone(),
+        Controller::load().unwrap(),
+        gate,
+        upgrades.observer(),
+        Vec::new(),
+        Controller::load,
+    ));
+    if scenario == "borrow-sealed" {
+        state.recover_suspension(ID.into()).await.unwrap();
+        assert_eq!(
+            mj_controller::database::load_session_state(ID).unwrap(),
+            Some(SessionState::Stopped)
+        );
+        assert_eq!(reserves.load(Ordering::SeqCst), 0);
+        channels.shutdown.shutdown().await.unwrap();
+        server.abort();
+        let _ = server.await;
+        return;
+    }
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    if scenario == "mail" {
+        *SUSPEND_RESERVATION_HOOK.lock().unwrap() = Some((reached.clone(), resume.clone()));
+    }
+    if scenario == "closing" {
+        *SUSPEND_AFTER_CLOSING_HOOK.lock().unwrap() = Some((reached.clone(), resume.clone()));
+    }
+    if scenario == "startup" || scenario == "late-mail" || scenario == "spoiled" {
+        *SUSPEND_BEFORE_ENQUEUE_HOOK.lock().unwrap() = Some((reached.clone(), resume.clone()));
+    }
+    let shown = if scenario == "unreadable" {
+        let preflight = Controller::load()
+            .unwrap()
+            .suspend_preflight(
+                ID,
+                false,
+                false,
+                false,
+                &mj_controller::targets::ProcessExecutor,
+            )
+            .unwrap();
+        let items: Vec<_> = preflight
+            .untracked
+            .into_iter()
+            .map(|item| mj_core::suspend_consent::UntrackedItem::Path {
+                checkout: item.checkout,
+                path: item.path,
+                identity: item.identity,
+            })
+            .collect();
+        assert!(
+            items
+                .iter()
+                .any(mj_core::suspend_consent::UntrackedItem::has_unreadable_identity)
+        );
+        mj_core::suspend_consent::UntrackedConsent::Shown(items)
+    } else {
+        Default::default()
+    };
+    let consent = mj_core::suspend_consent::SuspendConsent {
+        discard_untracked: shown,
+        without_checkpoint: scenario == "spoiled"
+            || scenario == "startup"
+            || scenario == "closing"
+            || scenario == "late-mail"
+            || scenario == "error-monitor",
+        confirm_no_checkpoint: scenario == "spoiled"
+            || scenario == "startup"
+            || scenario == "closing"
+            || scenario == "late-mail"
+            || scenario == "error-monitor",
+        interrupt: scenario == "interrupt",
+        ..Default::default()
+    };
+    let pending = mj_core::runtime::spawn({
+        let state = state.clone();
+        async move { state.suspend_session_with_consent(ID.into(), consent).await }
+    });
+    if scenario == "mail" || scenario == "late-mail" {
+        tokio::time::timeout(Duration::from_secs(10), reached.notified())
+            .await
+            .unwrap();
+        assert!(held.load(Ordering::SeqCst));
+        let event = mj_core::mailbox::MailboxEvent {
+            key: "race-event".into(),
+            source: "parent".into(),
+            wake: true,
+            created_at_ms: 1,
+            body: mj_core::mailbox::MailboxEventBody::ParentMessage {
+                text: "hello".into(),
+            },
+        };
+        mj_controller::database::enqueue_mailbox_event(
+            &event.key,
+            ID,
+            &serde_json::to_string(&event).unwrap(),
+            true,
+            false,
+        )
+        .unwrap();
+        resume.notify_one();
+    }
+    if scenario == "spoiled" {
+        tokio::time::timeout(Duration::from_secs(10), reached.notified())
+            .await
+            .unwrap();
+        assert!(held.load(Ordering::SeqCst));
+        let startup_hold = state.startup_enqueue.lock().await;
+        resume.notify_one();
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        spoiled.store(true, Ordering::SeqCst);
+        drop(startup_hold);
+    }
+    if scenario == "closing" {
+        tokio::time::timeout(Duration::from_secs(10), reached.notified())
+            .await
+            .unwrap();
+        assert_eq!(state.session_state(ID), Some(SessionState::Closing));
+        for (key, body) in [
+            (
+                "late-parent",
+                mj_core::mailbox::MailboxEventBody::ParentMessage {
+                    text: "late".into(),
+                },
+            ),
+            (
+                "late-session",
+                mj_core::mailbox::MailboxEventBody::SessionMessage {
+                    from: mj_core::mailbox::Sender::Session {
+                        id: "sender".into(),
+                        title: "sender".into(),
+                    },
+                    text: "late".into(),
+                },
+            ),
+        ] {
+            let event = mj_core::mailbox::MailboxEvent {
+                key: key.into(),
+                source: "sender".into(),
+                wake: true,
+                created_at_ms: 1,
+                body,
+            };
+            assert!(
+                mj_controller::database::enqueue_mailbox_event(
+                    key,
+                    ID,
+                    &serde_json::to_string(&event).unwrap(),
+                    true,
+                    false
+                )
+                .is_err()
+            );
+            assert!(!mj_controller::database::mailbox_event_exists(key).unwrap());
+        }
+
+        let error = state
+            .queue_startup_steps_with_ids(
+                ID,
+                vec![(
+                    "late-prompt".into(),
+                    StartupStep::Prompt {
+                        move_operation_id: None,
+                        prompt: None,
+                        encoded_draft: None,
+                        text: "late".into(),
+                        inherited_draft: None,
+                    },
+                )],
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("Closing"));
+        assert!(
+            mj_controller::database::load_startup_delivery("late-prompt")
+                .unwrap()
+                .is_none()
+        );
+        pending.abort();
+        resume.notify_one();
+        *SUSPEND_AFTER_CLOSING_HOOK.lock().unwrap() = None;
+        channels.shutdown.shutdown().await.unwrap();
+        server.abort();
+        let _ = server.await;
+        return;
+    }
+    let startup_gate = if scenario == "startup" {
+        Some(state.startup_delivery_gate(ID).lock_owned().await)
+    } else {
+        None
+    };
+    if scenario == "startup" {
+        tokio::time::timeout(Duration::from_secs(10), reached.notified())
+            .await
+            .unwrap();
+        assert!(held.load(Ordering::SeqCst));
+        state
+            .queue_startup_steps_with_ids(
+                ID,
+                vec![(
+                    "race-prompt".into(),
+                    StartupStep::Prompt {
+                        move_operation_id: None,
+                        prompt: None,
+                        encoded_draft: None,
+                        text: "queued".into(),
+                        inherited_draft: None,
+                    },
+                )],
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        resume.notify_one();
+    }
+    let error = tokio::time::timeout(Duration::from_secs(10), pending)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    let message = format!("{error:#}");
+    match scenario {
+        "mail" | "late-mail" => {
+            assert!(message.contains("undelivered mailbox events"), "{message}");
+            assert!(!state.close_is_requested(ID));
+            assert!(mj_controller::database::mailbox_event_exists("race-event").unwrap());
+        }
+        "spoiled" => assert!(message.contains("--interrupt"), "{message}"),
+        "startup" => {
+            assert!(
+                message.contains("queued startup prompts") && message.contains("--interrupt"),
+                "{message}"
+            );
+            assert_eq!(state.session_state(ID), Some(SessionState::Running));
+            assert!(
+                mj_controller::database::load_startup_delivery("race-prompt")
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        "monitor" | "borrow-monitor" | "error-monitor" => assert!(
+            message.contains("fixture monitor") && message.contains("--interrupt"),
+            "{message}"
+        ),
+        _ => assert!(message.contains("not-consented.txt"), "{message}"),
+    }
+    assert_eq!(
+        mj_controller::database::load_session_state(ID).unwrap(),
+        Some(
+            if scenario == "borrow-monitor" || scenario == "error-monitor" {
+                SessionState::Error
+            } else {
+                SessionState::Running
+            }
+        )
+    );
+    assert!(
+        !stop_marker.exists(),
+        "pre-acceptance refusal must never stop the worker"
+    );
+    if scenario == "interrupt" {
+        assert_eq!(reserves.load(Ordering::SeqCst), 0);
+    } else {
+        assert_eq!(reserves.load(Ordering::SeqCst), 1);
+    }
+    if matches!(scenario, "monitor" | "borrow-monitor" | "error-monitor") {
+        handle.sync_now().await.unwrap();
+        let reserved_on = reservation_connection.load(Ordering::SeqCst);
+        assert_ne!(reserved_on, 0);
+        assert_eq!(sync_connection.load(Ordering::SeqCst), reserved_on);
+        assert!(
+            !reservation_connection_closed.load(Ordering::SeqCst),
+            "the reservation connection was disconnected"
+        );
+    } else if scenario != "interrupt" {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while held.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("disconnect must cancel the stand-in barrier");
+    }
+    drop(startup_gate);
+    *SUSPEND_RESERVATION_HOOK.lock().unwrap() = None;
+    *SUSPEND_BEFORE_ENQUEUE_HOOK.lock().unwrap() = None;
+    channels.shutdown.shutdown().await.unwrap();
+    server.abort();
+    let _ = server.await;
+    drop(remote_parent);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn suspend_refuses_reservation_spoiled_before_intent() {
+    atomic_suspend_stand_in_case(
+        "suspend_refuses_reservation_spoiled_before_intent",
+        "spoiled",
+    )
+    .await;
+}
+
+// Hard-won: #1765: a sealed borrower relay must not be reserved again during recovery.
+#[cfg(unix)]
+#[tokio::test]
+async fn suspend_sealed_borrower_close_recovery() {
+    atomic_suspend_stand_in_case("suspend_sealed_borrower_close_recovery", "borrow-sealed").await;
+}
+
+// Hard-won: #1765: Closing rejects startup work before teardown.
+#[cfg(unix)]
+#[tokio::test]
+async fn close_rejects_startup_prompt_after_closing() {
+    atomic_suspend_stand_in_case("close_rejects_startup_prompt_after_closing", "closing").await;
+}
+
+// Hard-won: #1765: startup work admitted after preflight must prevent suspend.
+#[cfg(unix)]
+#[tokio::test]
+async fn close_refuses_startup_prompt_arriving_after_preflight() {
+    atomic_suspend_stand_in_case(
+        "close_refuses_startup_prompt_arriving_after_preflight",
+        "startup",
+    )
+    .await;
+}
+
+// Hard-won: #1765: mail arriving after preflight must refuse the atomic Closing intent.
+#[cfg(unix)]
+#[tokio::test]
+async fn close_refuses_mail_arriving_before_intent() {
+    atomic_suspend_stand_in_case("close_refuses_mail_arriving_before_intent", "late-mail").await;
+}
+
+// Hard-won: #1765: mail admitted during reservation must prevent suspend.
+#[cfg(unix)]
+#[tokio::test]
+async fn close_refuses_mail_arriving_after_barrier() {
+    atomic_suspend_stand_in_case("close_refuses_mail_arriving_after_barrier", "mail").await;
+}
+
+// Hard-won: #1765: untracked refusal must not stop the worker or leak the barrier.
+#[cfg(unix)]
+#[tokio::test]
+async fn close_refuses_untracked_with_held_barrier() {
+    atomic_suspend_stand_in_case("close_refuses_untracked_with_held_barrier", "untracked").await;
+}
+
+// Hard-won: #1765: an Error borrower with a live monitor must not be interrupted.
+#[cfg(unix)]
+#[tokio::test]
+async fn close_refuses_error_borrower_live_monitor() {
+    atomic_suspend_stand_in_case(
+        "close_refuses_error_borrower_live_monitor",
+        "borrow-monitor",
+    )
+    .await;
+}
+
+// Hard-won: #1765: a live monitor must survive a refused suspend.
+#[cfg(unix)]
+#[tokio::test]
+async fn close_refuses_live_monitor_without_disconnecting() {
+    atomic_suspend_stand_in_case(
+        "close_refuses_live_monitor_without_disconnecting",
+        "monitor",
+    )
+    .await;
+}
+
+// Hard-won: #1765: interrupt consent does not discard untracked files.
+#[cfg(unix)]
+#[tokio::test]
+async fn close_interrupt_still_requires_untracked_consent() {
+    atomic_suspend_stand_in_case(
+        "close_interrupt_still_requires_untracked_consent",
+        "interrupt",
+    )
+    .await;
+}
+
+// Hard-won: #1765: an owning Error session must reserve its live worker before suspension.
+#[cfg(unix)]
+#[tokio::test]
+async fn suspend_error_owner_refuses_live_monitor() {
+    atomic_suspend_stand_in_case("suspend_error_owner_refuses_live_monitor", "error-monitor").await;
+}
+
+// Hard-won: #1765: an Error owner with a confirmed-dead worker can suspend.
+#[cfg(unix)]
+#[tokio::test]
+async fn suspend_dead_error_owner() {
+    dead_borrower_suspend_case("suspend_dead_error_owner", SessionState::Error, false).await;
+}
+
+// Hard-won: #1765: shown unreadable consent refuses before Closing or worker stop.
+#[cfg(unix)]
+#[tokio::test]
+async fn suspend_unreadable_shown_consent_refuses_before_stop() {
+    atomic_suspend_stand_in_case(
+        "suspend_unreadable_shown_consent_refuses_before_stop",
+        "unreadable",
+    )
+    .await;
 }

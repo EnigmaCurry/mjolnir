@@ -76,6 +76,8 @@ const (
 	layoutDatabaseSHM            = "mj.sqlite3-shm"
 	layoutToolDetails            = "tool-details"
 	layoutSessions               = "sessions"
+	layoutSessionMirrors         = "session-mirrors"
+	layoutMirrorArchiveTemp      = "mirror-archive-temp"
 	layoutProjects               = "projects"
 	layoutConfigRenameJournal    = "config-rename.json"
 	layoutInstanceIdentity       = "instance-identity"
@@ -92,6 +94,10 @@ const (
 	layoutSSH                    = "ssh"
 	layoutControllerLock         = "controller.lock"
 	layoutDaemonStartLock        = "daemon-start.lock"
+	layoutDaemonStoreFenceLock   = "daemon-store-fence.lock"
+	layoutDaemonWaiterLock       = "daemon-waiter.lock"
+	layoutDaemonLaunchSidecar    = "daemon-launch"
+	layoutDaemonLaunches         = "daemon-launches"
 	layoutSetupLock              = "setup.lock"
 	layoutSetupState             = "setup-state"
 	layoutDaemonJSON             = "daemon.json"
@@ -120,6 +126,10 @@ const (
 	layoutMigrateStage = ".mj-migrate-stage"
 	layoutInstances    = instanceDir
 )
+
+// SessionMirrorLiveDir is the reserved directory of shared files that
+// published mirror manifests reference.
+const SessionMirrorLiveDir = "live"
 
 // Configuration directory names.
 const (
@@ -153,6 +163,8 @@ var dataEntries = []layoutEntry{
 	{layoutDatabaseSHM, MigrateActionSkip},
 	{layoutToolDetails, MigrateActionCopy},
 	{layoutProjects, MigrateActionCopy},
+	{layoutSessionMirrors, MigrateActionCopy},
+	{layoutMirrorArchiveTemp, MigrateActionSkip},
 	{layoutConfigRenameJournal, MigrateActionCopy},
 	{layoutInstanceIdentity, MigrateActionCopy},
 	{layoutAPIToken, MigrateActionCopy},
@@ -166,6 +178,10 @@ var dataEntries = []layoutEntry{
 	{layoutSSH, MigrateActionRecreate},
 	{layoutControllerLock, MigrateActionSkip},
 	{layoutDaemonStartLock, MigrateActionSkip},
+	{layoutDaemonStoreFenceLock, MigrateActionSkip},
+	{layoutDaemonWaiterLock, MigrateActionSkip},
+	{layoutDaemonLaunchSidecar, MigrateActionSkip},
+	{layoutDaemonLaunches, MigrateActionSkip},
 	{layoutSetupLock, MigrateActionSkip},
 	{layoutSetupState, MigrateActionSkip},
 	{layoutDaemonJSON, MigrateActionSkip},
@@ -367,6 +383,15 @@ func (l DataLayout) SessionsDir() string { return l.entry(layoutSessions) }
 func (l DataLayout) SessionAttachmentsDir(sessionID string) string {
 	return filepath.Join(l.SessionsDir(), sessionID, AttachmentDir)
 }
+
+// SessionMirrorBuildDir is one published build of a session's live mirror.
+func (l DataLayout) SessionMirrorBuildDir(sessionID string, buildDir string) string {
+	return filepath.Join(l.entry(layoutSessionMirrors), sessionID, buildDir)
+}
+
+// MirrorArchiveTempDir holds the transient archives synthesized from session
+// mirrors; never carried to another host.
+func (l DataLayout) MirrorArchiveTempDir() string   { return l.entry(layoutMirrorArchiveTemp) }
 func (l DataLayout) ProjectsDir() string            { return l.entry(layoutProjects) }
 func (l DataLayout) ConfigRenameJournal() string    { return l.entry(layoutConfigRenameJournal) }
 func (l DataLayout) InstanceIdentity() string       { return l.entry(layoutInstanceIdentity) }
@@ -392,10 +417,19 @@ func (l DataLayout) WorkerRoot(sessionID string) string {
 // ProfilesDir holds per-session nested harness homes of local workers.
 func (l DataLayout) ProfilesDir() string { return l.entry(layoutProfiles) }
 
-func (l DataLayout) ViewerDir() string              { return l.entry(layoutViewer) }
-func (l DataLayout) SSHDir() string                 { return l.entry(layoutSSH) }
-func (l DataLayout) ControllerLock() string         { return l.entry(layoutControllerLock) }
-func (l DataLayout) DaemonStartLock() string        { return l.entry(layoutDaemonStartLock) }
+func (l DataLayout) ViewerDir() string            { return l.entry(layoutViewer) }
+func (l DataLayout) SSHDir() string               { return l.entry(layoutSSH) }
+func (l DataLayout) ControllerLock() string       { return l.entry(layoutControllerLock) }
+func (l DataLayout) DaemonStartLock() string      { return l.entry(layoutDaemonStartLock) }
+func (l DataLayout) DaemonStoreFenceLock() string { return l.entry(layoutDaemonStoreFenceLock) }
+func (l DataLayout) DaemonLaunchesDir() string    { return l.entry(layoutDaemonLaunches) }
+func (l DataLayout) DaemonLaunchLock(id string) string {
+	return filepath.Join(l.DaemonLaunchesDir(), "launch-"+id+".lock")
+}
+func (l DataLayout) DaemonLaunchWaiterLock(id string) string {
+	return filepath.Join(l.DaemonLaunchesDir(), "launch-"+id+".waiter.lock")
+}
+func (l DataLayout) DaemonLaunchSidecar() string    { return l.entry(layoutDaemonLaunchSidecar) }
 func (l DataLayout) SetupLock() string              { return l.entry(layoutSetupLock) }
 func (l DataLayout) SetupState() string             { return l.entry(layoutSetupState) }
 func (l DataLayout) DaemonJSON() string             { return l.entry(layoutDaemonJSON) }

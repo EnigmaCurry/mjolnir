@@ -1135,15 +1135,8 @@ func verifyOriginDeltaCaptureScope(relayRoot string, workspaceRoot string, sessi
 	if capture := launch.SuspendCapture; capture != nil {
 		// The caller holds the relay barrier. This worker serves that
 		// barrier only after draining writers under its root lock.
-		operation, ok, err := core.WorkerSuspendRead[string](relayRoot, core.WorkerSuspendAccepted)
-		if err != nil {
+		if err := core.ValidateCaptureAcceptance(relayRoot, capture); err != nil {
 			return err
-		}
-		if !ok {
-			return errors.New("managed clone capture has no accepted suspend operation")
-		}
-		if capture.Operation != operation {
-			return errors.New("capture worker belongs to a different suspend operation")
 		}
 		checkout = capture.Checkout
 	} else {
@@ -1502,7 +1495,7 @@ func collectCheckpointRepository(
 	if err := rejectDirtySubmodules(git, path); err != nil {
 		return RepositorySnapshotOf[stagedPayload]{}, inRepository(err)
 	}
-	worktrees, err := linkedWorktreeDirectories(git, path)
+	worktrees, err := linkedWorktreeDirectoriesForHistory(git, path, history)
 	if err != nil {
 		return RepositorySnapshotOf[stagedPayload]{}, inRepository(err)
 	}
@@ -1616,19 +1609,34 @@ func collectCheckpointNativeArtifactsWithReports(session *core.SessionManifest, 
 		return nil, CheckpointReportOmissions{}, err
 	}
 	artifacts = append(artifacts, state...)
-	attachments := core.AttachmentStoreWorker(relayRoot)
-	attached, err := attachments.ArchiveArtifacts()
+	supplemental, omittedReports, err := CollectCheckpointSupplementalArtifacts(relayRoot, harnessHome, workspaceRoot, reportDirectories)
 	if err != nil {
 		return nil, CheckpointReportOmissions{}, err
 	}
-	artifacts = append(artifacts, attached...)
+	artifacts = append(artifacts, supplemental...)
+	checkpointSortArtifacts(artifacts)
+	artifacts = slices.CompactFunc(artifacts, func(left, right core.NativeArtifact) bool {
+		return checkpointPathEqual(left.RelativePath, right.RelativePath)
+	})
+	return artifacts, omittedReports, nil
+}
+
+// CollectCheckpointSupplementalArtifacts collects launch-scoped attachments,
+// reports and project memory with the same selection and safety checks used
+// by checkpoint archives.
+func CollectCheckpointSupplementalArtifacts(relayRoot string, harnessHome string, workspaceRoot string, reportDirectories *[]string) ([]core.NativeArtifact, CheckpointReportOmissions, error) {
+	attachments := core.AttachmentStoreWorker(relayRoot)
+	artifacts, err := attachments.ArchiveArtifacts()
+	if err != nil {
+		return nil, CheckpointReportOmissions{}, err
+	}
 	launchPath := core.Join(relayRoot, "launch.json")
 	launch, launchErr := readProjectMemoryCheckpointEndpoint(launchPath)
 	// Children share the parent's workspace; only the parent's checkpoint
 	// carries that report tree. The stable launch flag owns this
 	// distinction.
 	var omittedReports CheckpointReportOmissions
-	if launchErr != nil || !launch.HandbackTool {
+	if reportDirectories != nil || launchErr != nil || !launch.HandbackTool {
 		var reports []core.NativeArtifact
 		reports, omittedReports, err = collectSubagentReports(workspaceRoot, reportDirectories)
 		if err != nil {
@@ -1670,10 +1678,6 @@ func collectCheckpointNativeArtifactsWithReports(session *core.SessionManifest, 
 	default:
 		return nil, CheckpointReportOmissions{}, fmt.Errorf("read project memory checkpoint endpoint: %w", launchErr)
 	}
-	checkpointSortArtifacts(artifacts)
-	artifacts = slices.CompactFunc(artifacts, func(left, right core.NativeArtifact) bool {
-		return checkpointPathEqual(left.RelativePath, right.RelativePath)
-	})
 	return artifacts, omittedReports, nil
 }
 

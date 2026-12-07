@@ -67,7 +67,16 @@ mod mirror_tests {
         };
         let origin = temp.path().join("origin.git");
         git(temp.path(), &["init", "--bare", origin.to_str().unwrap()]);
-        git(temp.path(), &["clone", origin.to_str().unwrap(), "source"]);
+        git(
+            temp.path(),
+            &[
+                "clone",
+                "-c",
+                "core.autocrlf=false",
+                origin.to_str().unwrap(),
+                "source",
+            ],
+        );
         let source = temp.path().join("source");
         git(&source, &["config", "user.email", "test@example.com"]);
         git(&source, &["config", "user.name", "Test"]);
@@ -157,7 +166,9 @@ mod mirror_tests {
             git: GitCapture::Captured,
             git_ordinal: None,
             git_ordinals: Default::default(),
+            retained_checkouts: Default::default(),
             git_capture_times: None,
+            history_only: false,
             git_notices: vec![],
         };
         crate::database::publish_generation(
@@ -166,26 +177,33 @@ mod mirror_tests {
             0,
             "build",
             &serde_json::to_string(&manifest).unwrap(),
+            false,
         )
         .unwrap();
         let generation = crate::database::load_published_generation(&session.id)
             .unwrap()
             .unwrap();
         assert!(
-            select_restore_source(&session, &controller.config, RestoreScope::FullRestore)
-                .unwrap()
-                .into_source()
-                .is_err()
+            select_restore_source(
+                &session,
+                &controller.config,
+                RestoreScope::FullRestore,
+                None,
+            )
+            .unwrap()
+            .into_source()
+            .is_err()
         );
         assert!(matches!(
-            select_restore_source(&session, &controller.config, RestoreScope::GitOnly)
+            select_restore_source(&session, &controller.config, RestoreScope::GitOnly, None,)
                 .unwrap()
                 .into_source()
                 .unwrap(),
             RestoreSource::Mirror(_)
         ));
         let git_selection =
-            select_restore_source(&session, &controller.config, RestoreScope::GitOnly).unwrap();
+            select_restore_source(&session, &controller.config, RestoreScope::GitOnly, None)
+                .unwrap();
         let receipt = RestoreSource::Mirror(SelectedMirror::from(&generation))
             .id()
             .unwrap()
@@ -203,7 +221,16 @@ mod mirror_tests {
         assert!(!stale.exists());
         let stage = temp.path().join("stage");
         std::fs::create_dir(&stage).unwrap();
-        git(&stage, &["clone", origin.to_str().unwrap(), "project"]);
+        git(
+            &stage,
+            &[
+                "clone",
+                "-c",
+                "core.autocrlf=false",
+                origin.to_str().unwrap(),
+                "project",
+            ],
+        );
         let relay = temp.path().join("relay");
         std::fs::create_dir(&relay).unwrap();
         let mut durable =
@@ -241,7 +268,8 @@ mod mirror_tests {
         // Completion reselects after the staged attempt; corrupt native data
         // must not change the source identity recorded in the receipt.
         let retry_selection =
-            select_restore_source(&session, &controller.config, RestoreScope::GitOnly).unwrap();
+            select_restore_source(&session, &controller.config, RestoreScope::GitOnly, None)
+                .unwrap();
         assert_eq!(retry_selection.source.id().unwrap().receipt_key(), receipt);
         let retry = controller
             .mirror_repair_archive_selected(
@@ -340,10 +368,16 @@ mod mirror_tests {
             0,
             "partial",
             &serde_json::to_string(&partial).unwrap(),
+            false,
         )
         .unwrap();
-        let selection =
-            select_restore_source(&session, &controller.config, RestoreScope::FullRestore).unwrap();
+        let selection = select_restore_source(
+            &session,
+            &controller.config,
+            RestoreScope::FullRestore,
+            None,
+        )
+        .unwrap();
         assert_eq!(selection.missing_repositories, ["second"]);
         controller.config.targets.insert(
             "preflight-test".into(),
@@ -389,16 +423,23 @@ mod mirror_tests {
             0,
             "corrupt-native",
             &serde_json::to_string(&corrupt_native).unwrap(),
+            false,
         )
         .unwrap();
         assert!(
-            select_restore_source(&session, &controller.config, RestoreScope::FullRestore)
-                .unwrap()
-                .into_source()
-                .is_err()
+            select_restore_source(
+                &session,
+                &controller.config,
+                RestoreScope::FullRestore,
+                None,
+            )
+            .unwrap()
+            .into_source()
+            .is_err()
         );
         let checkout_selection =
-            select_restore_source(&session, &controller.config, RestoreScope::GitOnly).unwrap();
+            select_restore_source(&session, &controller.config, RestoreScope::GitOnly, None)
+                .unwrap();
         controller
             .preflight_repository_sources_with_source(
                 &session.id,
@@ -420,11 +461,20 @@ mod mirror_tests {
             .unwrap()
             .block_on(slot.checkpoint());
         let prepared = controller
-            .prepare_mirror_archive(&session, &selection, &guard)
+            .prepare_mirror_archive(&session, &selection, false, None, &guard)
             .unwrap();
         let workspace = temp.path().join("partial-workspace");
         std::fs::create_dir(&workspace).unwrap();
-        git(&workspace, &["clone", origin.to_str().unwrap(), "project"]);
+        git(
+            &workspace,
+            &[
+                "clone",
+                "-c",
+                "core.autocrlf=false",
+                origin.to_str().unwrap(),
+                "project",
+            ],
+        );
         mj_checkpoint::checkpoint::restore_repositories(
             &prepared.archive.path,
             &workspace,
@@ -494,7 +544,9 @@ mod mirror_tests {
             git: GitCapture::Borrowed,
             git_ordinal: None,
             git_ordinals: Default::default(),
+            retained_checkouts: Default::default(),
             git_capture_times: None,
+            history_only: false,
             git_notices: vec![],
         };
         let generation = crate::database::SessionMirrorRecord {
@@ -1109,7 +1161,8 @@ impl Controller {
     ) -> Result<MaterializedSession> {
         let record = self.state.sessions[session_id].clone();
         let (backend, _) = self.worker_placement(session_id)?;
-        let selection = select_restore_source(&record, &self.config, RestoreScope::FullRestore)?;
+        let selection =
+            select_restore_source(&record, &self.config, RestoreScope::FullRestore, None)?;
         let source = selection.source.clone();
         if matches!(source, RestoreSource::None) && !selection.failures.is_empty() {
             bail!(
@@ -1373,6 +1426,7 @@ impl Controller {
                         &self.state.sessions[session_id],
                         &self.config,
                         RestoreScope::FullRestore,
+                        None,
                     )?
                     .into_source()?,
                 )
@@ -1409,6 +1463,7 @@ impl Controller {
                     &self.state.sessions[session_id],
                     &self.config,
                     RestoreScope::GitOnly,
+                    None,
                 )?)
             } else {
                 None
@@ -2370,13 +2425,35 @@ fn mirror_restore_preflight_reads_repository_parts() {
         git: GitCapture::Captured,
         git_ordinal: Some(1),
         git_ordinals: Default::default(),
+        retained_checkouts: Default::default(),
         git_capture_times: None,
+        history_only: false,
         git_notices: vec![],
     };
-    validate_mirror_git_preflight(dir.path(), &manifest).unwrap();
+    validate_mirror_git_preflight(
+        dir.path(),
+        &manifest,
+        None,
+        None,
+        None,
+        "test",
+        &ProcessExecutor,
+    )
+    .unwrap();
     let mut incomplete = manifest.clone();
     incomplete
         .files
         .retain(|f| f.path != "git/second/checkout.json");
-    assert!(validate_mirror_git_preflight(dir.path(), &incomplete).is_err());
+    assert!(
+        validate_mirror_git_preflight(
+            dir.path(),
+            &incomplete,
+            None,
+            None,
+            None,
+            "test",
+            &ProcessExecutor
+        )
+        .is_err()
+    );
 }

@@ -157,9 +157,11 @@ func TestEveryHarnessReportsExpiryOnlyWhereHelCanRefreshAheadOfIt(t *testing.T) 
 		// nothing, even when it carries an OAuth expiry.
 		{HarnessKindOpenCode, []byte(`[{"id":"cred_1","integrationID":"anthropic","label":"OAuth","active":true,"value":{"type":"oauth","refresh":"r","access":"a","expires":1756000000000}}]`), nil, nil},
 		{HarnessKindMuse, []byte(`{"schema_version":1,"providers":{"meta":{"access_token":"a","refresh_token":"r","expires_at":1756000000,"mechanism":"oauth"}}}`), credentialsInt(1_756_000_000_000), credentialsInt(1_756_000_000_000)},
+		{HarnessKindMuseNative, []byte(`{"schema_version":1,"providers":{"meta":{"access_token":"a","refresh_token":"r","expires_at":1756000000,"mechanism":"oauth"}}}`), credentialsInt(1_756_000_000_000), credentialsInt(1_756_000_000_000)},
 		{HarnessKindAntigravity, []byte(`{"token":{"access_token":"a","refresh_token":"r","expiry":"2026-08-17T02:19:01.724226598Z"}}`), credentialsInt(1_786_933_141_724), nil},
 		// DSH has no login; a file in its place orders nothing.
 		{HarnessKindDsh, claudeCredentials(t, 1_755_000_000_000), nil, nil},
+		{HarnessKindMcode, claudeCredentials(t, 1_755_000_000_000), nil, nil},
 	}
 	for _, kind := range HarnessKindAll {
 		var found *fixture
@@ -1177,12 +1179,13 @@ printf signed-in > "$selected/antigravity-cli/antigravity-oauth-token"
 // Hard-won: #1581: registration could restore Pending after the worker's matching report.
 func TestDeliveryRegistrationConsumesAMatchingHeldLoginInEitherOrder(t *testing.T) {
 	target := CredentialSyncTarget{
-		SessionID:   "child",
-		ProfileID:   "helper",
-		Harness:     HarnessKindClaude,
-		ProfileHome: "profile",
-		SkillsScope: SkillsScopeLocalhost,
-		Spec:        NewCommandSpec("unused", []string{}),
+		SessionID:    "child",
+		ProfileID:    "helper",
+		Harness:      HarnessKindClaude,
+		ProfileHome:  "profile",
+		SkillSources: SkillSourcesForHome("profile"),
+		SkillsScope:  SkillsScopeLocalhost,
+		Spec:         NewCommandSpec("unused", []string{}),
 	}
 	const current = "renewed"
 	for _, reportFirst := range []bool{false, true} {

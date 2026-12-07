@@ -68,7 +68,7 @@ fn begin_worker_restart_for(
         if unpark {
             ensure!(
                 tx.execute(
-                    "UPDATE sessions SET state='running', last_error=NULL, updated_at=?2,
+                    "UPDATE sessions SET state='running', close_kind=NULL, last_error=NULL, updated_at=?2,
                          last_profile=COALESCE(?3, last_profile)
                      WHERE session_id=?1 AND state='parked'
                        AND EXISTS (SELECT 1 FROM subagent_sessions WHERE child_session_id=?1)",
@@ -115,22 +115,7 @@ fn update_unpark_destination(tx: &Transaction<'_>, record: &SessionRecord) -> Re
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkerRestartPhase {
-    Prepared,
-    Swapping,
-    AwaitingReadiness,
-}
-
-impl WorkerRestartPhase {
-    fn transition(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Prepared => ("prepared", "prepared"),
-            Self::Swapping => ("prepared", "swapping"),
-            Self::AwaitingReadiness => ("swapping", "awaiting_readiness"),
-        }
-    }
-}
+pub use mj_core::state::worker_restart_machine::Phase as WorkerRestartPhase;
 
 pub fn worker_restart_phase(session_id: &str) -> Result<Option<WorkerRestartPhase>> {
     let connection = open_reader(&database_path())?;

@@ -11,7 +11,7 @@
 // move it between the daemon's look and its Close (campaign finding I2-3).
 //
 // What waits is output that changes no agent work: harness notifications,
-// notices and warnings, native-agent reports. The relay decides this at the
+// notices and warnings, native-agent output updates. The relay decides this at the
 // one place every journal write passes, appendRelayEvent: anything it is
 // about to journal other than those, and other than the barrier's own
 // commands and a Close sealed at the cut, ends the hold, with the held
@@ -78,10 +78,13 @@ func (HeldWriteObservation) isHeldWrite()   {}
 // new kind of observation is never delayed until someone decides it can
 // wait.
 func observationCanWait(observation core.RelayObservation) bool {
-	switch observation.(type) {
+	switch observed := observation.(type) {
 	case core.RelayObservationSessionUpdate, core.RelayObservationNotice,
-		core.RelayObservationWarning, core.RelayObservationNativeAgent:
+		core.RelayObservationWarning:
 		return true
+	case core.RelayObservationNativeAgent:
+		_, update := observed.Event.(core.NativeAgentEventUpdate)
+		return update
 	}
 	return false
 }
@@ -104,11 +107,24 @@ func (r *DurableRelay) closeCutRefusal(barrierCommandID string, expected *core.R
 	if !r.atCheckpointCut(barrierCommandID, expected) {
 		return "close does not match the current checkpoint cut", true
 	}
+	if r.hasInFlightWorkReservation() {
+		return "in-flight session work started after the checkpoint cut", true
+	}
 	spoiled, barrier := r.cutSpoiledFor, r.snapshot.CheckpointBarrier
 	if (spoiled == nil) == (barrier == nil) && (spoiled == nil || *spoiled == *barrier) {
 		return "background work started after the checkpoint cut or checkpoint state changed", true
 	}
 	return "", false
+}
+
+// hasLiveCheckpointCut is whether a ready checkpoint cut is still live and
+// unspoiled at the current journal frontier.
+func (r *DurableRelay) hasLiveCheckpointCut() bool {
+	s := &r.snapshot
+	return s.CheckpointBarrier != nil &&
+		s.CheckpointReadyThrough != nil && *s.CheckpointReadyThrough == s.LatestOrdinal &&
+		s.CheckpointReadyDigest != nil && *s.CheckpointReadyDigest == s.LatestDigest &&
+		!relayOptionalStringEqual(r.cutSpoiledFor, s.CheckpointBarrier)
 }
 
 // atCheckpointCut is whether expected is still the ready cut of the barrier
@@ -159,6 +175,88 @@ func (r *DurableRelay) mailboxAtCut() core.CanonicalMailbox {
 	}
 }
 
+// liveSyncMailbox is everything a checkpoint reads from the worker's mailbox
+// now, which at a cut is the cut.
+func (r *DurableRelay) liveSyncMailbox() (core.CheckpointMailboxRead, error) {
+	// The controller holds the cut's queued wakes as projection rows
+	// without payloads, so the worker supplies the prompt of each one its
+	// queue holds, from the same cut as the mailbox.
+	wakePrompts := map[string][]json.RawMessage{}
+	// Only the current queue: Dispatches also keeps settled commands.
+	for _, queued := range r.snapshot.QueuedPrompts {
+		commandID := queued.CommandID
+		if !core.CarriesMailboxWake(commandID) {
+			continue
+		}
+		dispatch, ok := r.snapshot.Dispatches[commandID]
+		if !ok {
+			continue
+		}
+		prompt, ok := core.RelayCommandPromptBlocks(dispatch.Command)
+		if !ok || len(prompt) == 0 {
+			continue
+		}
+		blocks := make([]json.RawMessage, 0, len(prompt))
+		for index := range prompt {
+			encoded, err := core.SerdeJSON(prompt[index])
+			if err != nil {
+				return core.CheckpointMailboxRead{}, err
+			}
+			blocks = append(blocks, encoded)
+		}
+		wakePrompts[commandID] = blocks
+	}
+	mailbox := r.mailboxAtCut()
+	quotaInput, err := checkpointQuotaInput(&r.snapshot)
+	if err != nil {
+		return core.CheckpointMailboxRead{}, err
+	}
+	mailbox.QuotaInput = quotaInput
+	return core.CheckpointMailboxRead{Mailbox: mailbox, WakePrompts: wakePrompts}, nil
+}
+
+// liveSyncFields are the worker-owned restore fields, read with the relay
+// ordinal in one look at the relay.
+func (r *DurableRelay) liveSyncFields() (core.SyncWorkerFields, error) {
+	state := r.snapshot.OperationalState()
+	assessment := core.Checkpoint{
+		OpenRequest: &core.CheckpointOpenRequest{
+			Request:            state.OpenRequest,
+			PersonInputThrough: state.PersonInputThrough,
+		},
+		Version:        1,
+		Context:        state.AssessmentContext,
+		Assessment:     state.Assessment,
+		Continuation:   state.Continuation,
+		CapacityRetry:  state.CapacityRetry,
+		TurnCompletion: state.TurnCompletion,
+	}
+	encodedAssessment, err := core.SerdeJSON(assessment)
+	if err != nil {
+		return core.SyncWorkerFields{}, err
+	}
+	mailbox, err := r.liveSyncMailbox()
+	if err != nil {
+		return core.SyncWorkerFields{}, err
+	}
+	notificationStack := state.NotificationStack
+	fields := core.SyncWorkerFields{
+		Ordinal:           r.snapshot.LatestOrdinal,
+		AssessmentState:   encodedAssessment,
+		NotificationStack: &notificationStack,
+		Mailbox:           mailbox,
+	}
+	if evidence := r.snapshot.NativeUseEvidence; evidence != nil {
+		copied := *evidence
+		fields.NativeUseEvidence = &copied
+	}
+	if pending := r.snapshot.PendingPromptContext; pending != nil {
+		text := pending.Text
+		fields.PendingPromptContext = &text
+	}
+	return fields, nil
+}
+
 // checkpointMailboxText is the serialized CheckpointMailboxRead for one
 // barrier and cut.
 type checkpointMailboxText struct {
@@ -182,41 +280,11 @@ func (r *DurableRelay) checkpointMailboxReadText(barrierCommandID string, cut *c
 	}
 	if cached := r.checkpointMailboxText; cached == nil || cached.barrierCommandID != barrierCommandID || cached.cut != *cut {
 		r.checkpointMailboxText = nil
-		// The controller holds the cut's queued wakes as projection rows
-		// without payloads, so the worker supplies the prompt of each one
-		// its queue holds, from the same cut as the mailbox.
-		wakePrompts := map[string][]json.RawMessage{}
-		// Only the current queue: Dispatches also keeps settled commands.
-		for _, queued := range r.snapshot.QueuedPrompts {
-			commandID := queued.CommandID
-			if !core.CarriesMailboxWake(commandID) {
-				continue
-			}
-			dispatch, ok := r.snapshot.Dispatches[commandID]
-			if !ok {
-				continue
-			}
-			prompt, ok := core.RelayCommandPromptBlocks(dispatch.Command)
-			if !ok || len(prompt) == 0 {
-				continue
-			}
-			blocks := make([]json.RawMessage, 0, len(prompt))
-			for index := range prompt {
-				encoded, err := core.SerdeJSON(prompt[index])
-				if err != nil {
-					return "", "", err
-				}
-				blocks = append(blocks, encoded)
-			}
-			wakePrompts[commandID] = blocks
-		}
-		mailbox := r.mailboxAtCut()
-		quotaInput, err := checkpointQuotaInput(&r.snapshot)
+		read, err := r.liveSyncMailbox()
 		if err != nil {
 			return "", "", err
 		}
-		mailbox.QuotaInput = quotaInput
-		encoded, err := core.SerdeJSON(core.CheckpointMailboxRead{Mailbox: mailbox, WakePrompts: wakePrompts})
+		encoded, err := core.SerdeJSON(read)
 		if err != nil {
 			return "", "", err
 		}
@@ -385,6 +453,9 @@ func (r *DurableRelay) currentBackgroundWork() map[string]struct{} {
 	for id := range r.activeAgentTerminals {
 		current["terminal:"+id] = struct{}{}
 	}
+	for id := range r.activeMonitors {
+		current["monitor:"+id] = struct{}{}
+	}
 	return current
 }
 
@@ -529,15 +600,16 @@ func (r *DurableRelay) sessionUpdateNeedsTheJournalNow(update *acpschema.Session
 }
 
 func (r *DurableRelay) replayHeldWrites() error {
+	// These writes entered before the cut and were held for ordered replay.
 	writes := r.heldWrites
 	r.heldWrites = nil
 	for _, write := range writes {
 		var err error
 		switch write := write.(type) {
 		case HeldWriteSessionUpdate:
-			_, err = r.RecordSessionUpdate(write.Update)
+			_, err = r.recordAdmittedSessionUpdate(write.Update)
 		case HeldWriteObservation:
-			_, err = r.RecordObservation(write.Observation)
+			_, err = r.recordAdmittedObservation(write.Observation)
 		}
 		if err != nil {
 			return err

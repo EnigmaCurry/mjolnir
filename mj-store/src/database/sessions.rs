@@ -18,7 +18,7 @@ pub fn save_imported_session(
             "imported session already exists"
         );
         insert_session(&tx, &session, &super::state_io::configured_sessions_root())?;
-        write_materialized_session(&tx, &materialized)?;
+        write_materialized_session(&tx, &materialized, false, false)?;
         tx.commit()?;
         Ok(())
     })
@@ -362,17 +362,25 @@ pub fn set_subagent_resume_with_parent(
 ) -> Result<()> {
     let child_session_id = child_session_id.to_owned();
     submit_database_write("set_subagent_resume_with_parent", move |connection| {
-        let changed = connection.execute(
-            "UPDATE subagent_sessions
+        set_subagent_resume_with_parent_with(connection, &child_session_id, resume_with_parent)
+    })
+}
+
+fn set_subagent_resume_with_parent_with(
+    connection: &Connection,
+    child_session_id: &str,
+    resume_with_parent: bool,
+) -> Result<()> {
+    let changed = connection.execute(
+        "UPDATE subagent_sessions
              SET record_json = CASE WHEN ?2
                  THEN json_set(record_json, '$.resume_with_parent', json('true'))
                  ELSE json_remove(record_json, '$.resume_with_parent')
              END WHERE child_session_id = ?1",
-            params![child_session_id, resume_with_parent],
-        )?;
-        ensure!(changed == 1, "unknown sub-agent session {child_session_id}");
-        Ok(())
-    })
+        params![child_session_id, resume_with_parent],
+    )?;
+    ensure!(changed == 1, "unknown sub-agent session {child_session_id}");
+    Ok(())
 }
 
 /// Whether a sub-agent child has handed back its report for its parent's
@@ -1112,6 +1120,7 @@ pub fn accept_resumed_session(
             None,
             Some(&requests),
             None,
+            None,
         )
     })
 }
@@ -1121,7 +1130,7 @@ pub(super) fn save_resumed_session_to(
     session: &SessionRecord,
     container_size: Option<(&str, HostContainerSize)>,
 ) -> Result<()> {
-    save_resumed_session_in_environment_to(path, session, container_size, None, None, None)
+    save_resumed_session_in_environment_to(path, session, container_size, None, None, None, None)
 }
 
 pub fn restore_resumed_session(session: &SessionRecord, environment_id: &str) -> Result<()> {
@@ -1133,6 +1142,7 @@ pub fn restore_resumed_session(session: &SessionRecord, environment_id: &str) ->
             &session,
             None,
             Some(&environment_id),
+            None,
             None,
             None,
         )
@@ -1147,6 +1157,32 @@ pub fn settle_superseded_move_source(
     operation_id: &str,
     suspended: bool,
 ) -> Result<()> {
+    settle_superseded_move_source_inner(session, environment_id, operation_id, suspended, None)
+}
+
+pub fn settle_superseded_move_source_with_close_kind(
+    session: &SessionRecord,
+    environment_id: Option<&str>,
+    operation_id: &str,
+    suspended: bool,
+    close_kind: mj_core::state::move_machine::CloseKind,
+) -> Result<()> {
+    settle_superseded_move_source_inner(
+        session,
+        environment_id,
+        operation_id,
+        suspended,
+        Some(close_kind),
+    )
+}
+
+fn settle_superseded_move_source_inner(
+    session: &SessionRecord,
+    environment_id: Option<&str>,
+    operation_id: &str,
+    suspended: bool,
+    close_kind: Option<mj_core::state::move_machine::CloseKind>,
+) -> Result<()> {
     let session = session.clone();
     let environment_id = environment_id.map(str::to_owned);
     let operation_id = operation_id.to_owned();
@@ -1158,6 +1194,7 @@ pub fn settle_superseded_move_source(
             environment_id.as_deref(),
             None,
             Some((&operation_id, suspended)),
+            close_kind,
         )
     })
 }
@@ -1169,6 +1206,7 @@ fn save_resumed_session_in_environment_to(
     environment_id: Option<&str>,
     requests: Option<&SessionResumeOptions>,
     close_move: Option<(&str, bool)>,
+    close_kind: Option<mj_core::state::move_machine::CloseKind>,
 ) -> Result<()> {
     validate_session_record(session)?;
     let mut connection = open(path)?;
@@ -1199,6 +1237,9 @@ fn save_resumed_session_in_environment_to(
         )?;
     }
     update_lifecycle_fields(&tx, session)?;
+    if session.state == SessionState::Stopped {
+        settle_close_kind_with(&tx, &session.id, close_kind)?;
+    }
     if let Some(requests) = requests {
         super::state_io::update_container_requests(
             &tx,
@@ -1263,11 +1304,67 @@ pub fn save_lifecycle_session(session: &SessionRecord) -> Result<()> {
     })
 }
 
+/// Persist a close transition and its durable intent in one transaction.
+pub fn save_lifecycle_session_with_close_kind(
+    session: &SessionRecord,
+    close_kind: mj_core::state::move_machine::CloseKind,
+) -> Result<()> {
+    use mj_core::state::move_machine::CloseKind;
+    ensure!(
+        close_kind != CloseKind::Restart,
+        "restart is not a durable close kind"
+    );
+    ensure!(
+        persists_close_kind(session.state),
+        "cannot persist close kind outside destroying or stopped state"
+    );
+    let session = session.clone();
+    submit_database_write(
+        "save lifecycle session with close kind",
+        move |connection| {
+            validate_session_record(&session)?;
+            let tx =
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            update_lifecycle_fields(&tx, &session)?;
+            if combine_close_kind(&tx, &session.id, close_kind)? == CloseKind::Close {
+                clear_subagent_resume_with_parent(&tx, &session.id)?;
+            }
+            tx.commit()?;
+            Ok(())
+        },
+    )
+}
+
+fn persists_close_kind(state: SessionState) -> bool {
+    matches!(state, SessionState::Destroying | SessionState::Stopped)
+}
+
+/// Publish a source rollback and release its final generation atomically.
+pub fn save_checkpoint_rollback(session: &SessionRecord) -> Result<()> {
+    let session = session.clone();
+    submit_database_write("save checkpoint rollback", move |connection| {
+        validate_session_record(&session)?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        update_lifecycle_fields(&tx, &session)?;
+        tx.execute(
+            "UPDATE sessions SET close_kind=NULL WHERE session_id=?1",
+            [&session.id],
+        )?;
+        tx.execute(
+            "DELETE FROM session_suspend_generations WHERE session_id=?1",
+            [&session.id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
 /// Claim the worker and install its optional cut as Disconnected
 /// in one writer transaction. Ordinary attachment later owns all post-cut replay.
 pub async fn enqueue_adopted_session<G: Send + 'static>(
     expected: SessionRecord,
     cut: Option<(MaterializedSession, mj_core::relay::LiveSessionBaseline)>,
+    expected_generation: Option<u64>,
     updated_at: String,
     guard: G,
 ) -> Result<AcceptedDatabaseWrite<SessionRecord, G>> {
@@ -1276,6 +1373,7 @@ pub async fn enqueue_adopted_session<G: Send + 'static>(
             connection,
             expected,
             cut,
+            expected_generation,
             updated_at,
             &super::state_io::configured_sessions_root(),
         )
@@ -1287,11 +1385,31 @@ fn install_adopted_session_with(
     connection: &mut Connection,
     mut expected: SessionRecord,
     cut: Option<(MaterializedSession, mj_core::relay::LiveSessionBaseline)>,
+    expected_generation: Option<u64>,
     updated_at: String,
     sessions_root: &Path,
 ) -> Result<SessionRecord> {
     mj_core::test_hooks::reach_test_hook("adoption_install_write_accepted")?;
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if cut.is_some() {
+        let durable = super::materialized::generation_if_present_with(&tx, &expected.id)?;
+        if let (Some(expected_generation), Some(durable_generation)) =
+            (expected_generation, durable)
+            && expected_generation != durable_generation
+        {
+            return Err(ProjectionSupersededError {
+                session_id: expected.id.clone(),
+                expected_generation,
+                durable_generation,
+            }
+            .into());
+        }
+        ensure!(
+            durable == expected_generation,
+            "session {} changed before adoption cut installation",
+            expected.id
+        );
+    }
     if !tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM workspaces WHERE workspace_id = ?1)",
         [&expected.workspace_id],
@@ -1327,9 +1445,14 @@ fn install_adopted_session_with(
             projection.session_id == expected.id,
             "adoption cut belongs to another session"
         );
-        super::materialized::install_live_session_baseline_with(&tx, projection, baseline)?;
+        super::materialized::install_live_session_baseline_with(
+            &tx,
+            projection,
+            baseline,
+            expected_generation.unwrap_or(0),
+        )?;
     }
-    tx.execute("UPDATE sessions SET state='disconnected', native_session_id=NULL, updated_at=?2, last_error=NULL WHERE session_id=?1", params![expected.id, updated_at])?;
+    tx.execute("UPDATE sessions SET state='disconnected', close_kind=NULL, native_session_id=NULL, updated_at=?2, last_error=NULL WHERE session_id=?1", params![expected.id, updated_at])?;
     let current = super::state_io::load_session_with(&tx, &expected.id, sessions_root)?
         .context("adopted session disappeared")?;
     tx.commit()?;
@@ -1444,7 +1567,7 @@ fn refuse_adoption_with(
     });
     current.updated_at = updated_at.to_owned();
     tx.execute(
-        "UPDATE sessions SET state=?2, last_error=?3, updated_at=?4 WHERE session_id=?1",
+        "UPDATE sessions SET state=?2, close_kind=NULL, last_error=?3, updated_at=?4 WHERE session_id=?1",
         params![
             current.id,
             current.state.as_str(),
@@ -1546,19 +1669,157 @@ pub fn fail_unready_session(
 }
 
 /// Acceptance of Suspend owns its intent, readiness and Closing publication.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ClosingConsentRecord {
+    consent: mj_core::suspend_consent::SuspendConsent,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    accepted_origins: std::collections::BTreeMap<String, mj_core::relay::protocol::AcceptedOrigin>,
+}
+
+fn decode_closing_consent(json: &str) -> Result<ClosingConsentRecord> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Current(ClosingConsentRecord),
+        Legacy(mj_core::suspend_consent::SuspendConsent),
+    }
+    Ok(match serde_json::from_str(json)? {
+        Stored::Current(record) => record,
+        Stored::Legacy(consent) => ClosingConsentRecord {
+            consent,
+            accepted_origins: Default::default(),
+        },
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn closing_consent_reads_legacy_rows_and_round_trips_accepted_origins() {
+    use mj_core::relay::protocol::AcceptedOrigin;
+    for legacy in ["{}", r#"{"without_checkpoint":true}"#] {
+        let decoded = decode_closing_consent(legacy).unwrap();
+        assert!(decoded.accepted_origins.is_empty());
+        assert_eq!(decoded.consent, serde_json::from_str(legacy).unwrap());
+    }
+    let record = ClosingConsentRecord {
+        consent: Default::default(),
+        accepted_origins: [(
+            "repo".into(),
+            AcceptedOrigin::Url("https://example.test/repo".into()),
+        )]
+        .into_iter()
+        .collect(),
+    };
+    let decoded = decode_closing_consent(&serde_json::to_string(&record).unwrap()).unwrap();
+    assert_eq!(decoded.consent, record.consent);
+    assert_eq!(decoded.accepted_origins, record.accepted_origins);
+    assert!(
+        serde_json::from_str::<mj_core::suspend_consent::SuspendConsent>(
+            r#"{"accepted_origins":{}}"#
+        )
+        .is_err()
+    );
+}
+
 pub fn save_suspension_intent(
     session: &SessionRecord,
     ready_move: Option<&mj_core::state::MoveOperation>,
     consent: Option<&mj_core::suspend_consent::SuspendConsent>,
 ) -> Result<()> {
-    let mut session = session.clone();
+    save_suspension_intent_with_origins(
+        session,
+        ready_move,
+        consent,
+        Default::default(),
+        false,
+        None,
+        mj_core::state::move_machine::CloseKind::Suspend,
+    )
+}
+
+pub fn save_suspension_intent_with_origins(
+    session: &SessionRecord,
+    ready_move: Option<&mj_core::state::MoveOperation>,
+    consent: Option<&mj_core::suspend_consent::SuspendConsent>,
+    accepted_origins: std::collections::BTreeMap<String, mj_core::relay::protocol::AcceptedOrigin>,
+    require_idle_queues: bool,
+    resume_with_parent: Option<bool>,
+    close_kind: mj_core::state::move_machine::CloseKind,
+) -> Result<()> {
+    save_suspension_intent_with_origins_with_commit(
+        session,
+        ready_move,
+        consent,
+        accepted_origins,
+        require_idle_queues,
+        resume_with_parent,
+        close_kind,
+        || Ok(()),
+    )
+    .map(drop)
+}
+
+#[allow(clippy::too_many_arguments)] // The commit callback shares the admission transaction.
+pub fn save_suspension_intent_with_origins_with_commit(
+    session: &SessionRecord,
+    ready_move: Option<&mj_core::state::MoveOperation>,
+    consent: Option<&mj_core::suspend_consent::SuspendConsent>,
+    accepted_origins: std::collections::BTreeMap<String, mj_core::relay::protocol::AcceptedOrigin>,
+    require_idle_queues: bool,
+    resume_with_parent: Option<bool>,
+    close_kind: mj_core::state::move_machine::CloseKind,
+    commit: impl FnOnce() -> Result<()> + Send + 'static,
+) -> Result<SessionRecord> {
+    ensure!(
+        close_kind != mj_core::state::move_machine::CloseKind::Restart,
+        "restart is not a durable close kind"
+    );
+    let session_id = session.id.clone();
     let ready_move = ready_move.cloned();
+    let allow_owner_closing = consent.map_or(
+        close_kind == mj_core::state::move_machine::CloseKind::Close,
+        |c| !c.without_checkpoint,
+    );
     if let Some(consent) = consent {
         consent.validate()?;
     }
-    let consent_json = consent.map(serde_json::to_string).transpose()?;
+    let consent_json = consent
+        .map(|consent| {
+            serde_json::to_string(&ClosingConsentRecord {
+                consent: consent.clone(),
+                accepted_origins,
+            })
+        })
+        .transpose()?;
     submit_database_write("save suspension intent", move |connection| {
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if require_idle_queues {
+            if super::startup::has_pending_startup_delivery_with(&tx, &session_id)? {
+                return Err(mj_core::refusal::Refusal::precondition("cannot suspend: session has queued startup prompts; retry later or pass --interrupt").into());
+            }
+            if super::mailbox::session_has_undelivered_mailbox_events_with(&tx, &session_id)? {
+                return Err(mj_core::refusal::Refusal::precondition("cannot suspend: session has undelivered mailbox events; retry later or pass --interrupt").into());
+            }
+        }
+        let mut session = super::state_io::load_session_with(
+            &tx,
+            &session_id,
+            &super::state_io::configured_sessions_root(),
+        )?
+        .with_context(|| format!("unknown session {session_id}"))?;
+        let previous = session.clone();
+        if matches!(
+            session.state,
+            SessionState::Running | SessionState::Disconnected | SessionState::Checkpointing
+        ) {
+            session.state = SessionState::Closing;
+            session.last_error = None;
+            session.updated_at = chrono::Utc::now().to_rfc3339();
+        } else if session.state == SessionState::Parked {
+            transition_parked_for_close_with(&tx, &mut session, allow_owner_closing, commit)?;
+        } else if session.public_error().is_some() {
+            session.last_error = None;
+        }
         let mut operation = super::session_move::load_move_operation_with(&tx, &session.id)?;
         if let Some(operation) = operation.as_mut() {
             if operation.is_resolved() {
@@ -1584,12 +1845,99 @@ pub fn save_suspension_intent(
         }
         validate_session_record(&session)?;
         update_lifecycle_fields(&tx, &session)?;
+        let effective_close_kind = if persists_close_kind(session.state) {
+            combine_close_kind(&tx, &session.id, close_kind)?
+        } else {
+            close_kind
+        };
+        if let Some(resume_with_parent) = resume_with_parent {
+            set_subagent_resume_with_parent_with(
+                &tx,
+                &session.id,
+                resume_with_parent
+                    && effective_close_kind != mj_core::state::move_machine::CloseKind::Close,
+            )?;
+        } else if effective_close_kind == mj_core::state::move_machine::CloseKind::Close {
+            clear_subagent_resume_with_parent(&tx, &session_id)?;
+        }
         tx.execute(
             "UPDATE sessions SET closing_consent = ?2 WHERE session_id = ?1",
             params![session.id, consent_json],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(previous)
+    })
+}
+
+fn transition_parked_for_close_with(
+    tx: &Transaction<'_>,
+    record: &mut SessionRecord,
+    allow_owner_closing: bool,
+    commit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if record.state != SessionState::Parked {
+        return Ok(());
+    }
+    let owns: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM environment_bindings b JOIN environments e USING (environment_id) WHERE b.session_id=?1 AND e.owner_session_id=?1)",
+        [&record.id], |row| row.get(0),
+    )?;
+    let next = if !owns {
+        commit()?;
+        Some(SessionState::Destroying)
+    } else if allow_owner_closing && record.target.is_some() {
+        Some(SessionState::Closing)
+    } else {
+        None
+    };
+    if let Some(next) = next {
+        record.state = next;
+        record.last_error = None;
+        record.updated_at = chrono::Utc::now().to_rfc3339();
+    }
+    Ok(())
+}
+
+/// Record a child's permanent close without changing its live lifecycle state.
+pub fn record_permanent_child_close_intent(session_id: &str) -> Result<()> {
+    record_permanent_child_close_intent_with_commit(session_id, || Ok(())).map(drop)
+}
+
+pub fn record_permanent_child_close_intent_with_commit(
+    session_id: &str,
+    commit: impl FnOnce() -> Result<()> + Send + 'static,
+) -> Result<SessionRecord> {
+    let session_id = session_id.to_owned();
+    submit_database_write("record permanent child close intent", move |connection| {
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut record = super::state_io::load_session_with(
+            &tx,
+            &session_id,
+            &super::state_io::configured_sessions_root(),
+        )?
+        .with_context(|| format!("unknown session {session_id}"))?;
+        let previous = record.clone();
+        let was_parked = record.state == SessionState::Parked;
+        transition_parked_for_close_with(&tx, &mut record, true, commit)?;
+        if was_parked {
+            update_lifecycle_fields(&tx, &record)?;
+        }
+        if persists_close_kind(record.state) {
+            combine_close_kind(
+                &tx,
+                &session_id,
+                mj_core::state::move_machine::CloseKind::Close,
+            )?;
+        }
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM subagent_sessions WHERE child_session_id=?1)",
+            [&session_id],
+            |row| row.get::<_, bool>(0),
+        )? {
+            set_subagent_resume_with_parent_with(&tx, &session_id, false)?;
+        }
+        tx.commit()?;
+        Ok(previous)
     })
 }
 
@@ -1607,8 +1955,63 @@ pub fn load_closing_consent(
         .optional()?
         .flatten();
     raw.as_deref()
-        .map(|json| serde_json::from_str(json).context("decode sessions.closing_consent"))
+        .map(|json| {
+            decode_closing_consent(json)
+                .map(|record| record.consent)
+                .context("decode sessions.closing_consent")
+        })
         .transpose()
+}
+
+pub fn load_closing_accepted_origins(
+    session_id: &str,
+) -> Result<std::collections::BTreeMap<String, mj_core::relay::protocol::AcceptedOrigin>> {
+    let connection = open_reader(&database_path())?;
+    let raw: Option<String> = connection
+        .query_row(
+            "SELECT closing_consent FROM sessions WHERE session_id=?1",
+            [session_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(raw
+        .map(|json| decode_closing_consent(&json))
+        .transpose()?
+        .map(|record| record.accepted_origins)
+        .unwrap_or_default())
+}
+
+/// Undo acceptance that failed before the target stop was accepted.
+pub fn rollback_suspension_acceptance(previous: &SessionRecord, parent: bool) -> Result<()> {
+    let previous = previous.clone();
+    submit_database_write("rollback suspension acceptance", move |connection| {
+        validate_session_record(&previous)?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let state: String = tx.query_row(
+            "SELECT state FROM sessions WHERE session_id=?1",
+            [&previous.id],
+            |row| row.get(0),
+        )?;
+        ensure!(state == "closing", "suspension no longer owns the session");
+        update_lifecycle_fields(&tx, &previous)?;
+        tx.execute(
+            "UPDATE sessions SET close_kind=NULL WHERE session_id=?1",
+            [&previous.id],
+        )?;
+        tx.execute(
+            "UPDATE session_moves SET close_requested_operation_id=NULL WHERE session_id=?1",
+            [&previous.id],
+        )?;
+        if parent {
+            ensure!(tx.execute(
+                "UPDATE subagent_sessions SET record_json=json_remove(record_json, '$.resume_with_parent') WHERE child_session_id=?1",
+                [&previous.id],
+            )? == 1, "unknown sub-agent session {}", previous.id);
+        }
+        tx.commit()?;
+        Ok(())
+    })
 }
 
 pub fn save_failed_close(
@@ -1665,17 +2068,138 @@ pub fn save_failed_close(
     })
 }
 
+/// Permanently close a session if it is already closing, stopped, or destroying.
+pub fn promote_durable_close_kind_if_closing(session_id: &str) -> Result<bool> {
+    let session_id = session_id.to_owned();
+    submit_database_write("mark permanent close", move |connection| {
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE sessions SET close_kind='close' WHERE session_id=?1 AND state IN ('destroying','stopped')",
+            [&session_id],
+        )?;
+        if changed == 1 {
+            tx.execute(
+                "UPDATE subagent_sessions
+                     SET record_json = json_remove(record_json, '$.resume_with_parent')
+                     WHERE child_session_id = ?1",
+                [&session_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed == 1)
+    })
+}
+
+/// Permanently close a session whose lifecycle admission has succeeded.
+pub fn promote_durable_close_kind(session_id: &str) -> Result<()> {
+    ensure!(
+        promote_durable_close_kind_if_closing(session_id)?,
+        "session {session_id} is not destroying or stopped"
+    );
+    Ok(())
+}
+
+fn combine_close_kind(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    requested: mj_core::state::move_machine::CloseKind,
+) -> Result<mj_core::state::move_machine::CloseKind> {
+    use mj_core::state::move_machine::{CloseKind, request_close_kind};
+    let existing: Option<String> = tx.query_row(
+        "SELECT close_kind FROM sessions WHERE session_id=?1",
+        [session_id],
+        |row| row.get(0),
+    )?;
+    let existing = existing
+        .map(|value| CloseKind::from_stored(&value).context("invalid stored close kind"))
+        .transpose()?;
+    let kind = request_close_kind(existing, requested);
+    tx.execute(
+        "UPDATE sessions SET close_kind=?2 WHERE session_id=?1",
+        params![session_id, kind.as_str()],
+    )?;
+    Ok(kind)
+}
+
+fn clear_subagent_resume_with_parent(tx: &Transaction<'_>, session_id: &str) -> Result<()> {
+    tx.execute("UPDATE subagent_sessions SET record_json=json_remove(record_json, '$.resume_with_parent') WHERE child_session_id=?1", [session_id])?;
+    Ok(())
+}
+
+fn settle_close_kind(tx: &Transaction<'_>, session_id: &str) -> Result<()> {
+    use mj_core::state::move_machine::CloseKind;
+    let existing: Option<String> = tx.query_row(
+        "SELECT close_kind FROM sessions WHERE session_id=?1",
+        [session_id],
+        |row| row.get(0),
+    )?;
+    if let Some(value) = existing {
+        CloseKind::from_stored(&value).context("invalid stored close kind")?;
+        return Ok(());
+    }
+    let closed_child: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM subagent_sessions WHERE child_session_id=?1 AND COALESCE(json_extract(record_json, '$.resume_with_parent'),0)=0)",
+        [session_id], |row| row.get(0),
+    )?;
+    combine_close_kind(
+        tx,
+        session_id,
+        if closed_child {
+            CloseKind::Close
+        } else {
+            CloseKind::Suspend
+        },
+    )?;
+    Ok(())
+}
+
+fn settle_close_kind_with(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    kind: Option<mj_core::state::move_machine::CloseKind>,
+) -> Result<()> {
+    if let Some(kind) = kind {
+        ensure!(
+            kind != mj_core::state::move_machine::CloseKind::Restart,
+            "restart is not a durable close kind"
+        );
+        if combine_close_kind(tx, session_id, kind)?
+            == mj_core::state::move_machine::CloseKind::Close
+        {
+            clear_subagent_resume_with_parent(tx, session_id)?;
+        }
+        Ok(())
+    } else {
+        settle_close_kind(tx, session_id)
+    }
+}
+
 /// A verified close of a restored destination also ends its cancelled Move.
 /// Check the old placement before publishing the terminal lifecycle state.
 pub fn save_closed_session(session: &SessionRecord) -> Result<()> {
-    save_closed_session_with(session, true)
+    save_closed_session_with(session, true, None)
+}
+
+pub fn save_closed_session_with_close_kind(
+    session: &SessionRecord,
+    kind: mj_core::state::move_machine::CloseKind,
+) -> Result<()> {
+    save_closed_session_with(session, true, Some(kind))
 }
 
 pub fn save_temporary_close(session: &SessionRecord) -> Result<()> {
-    save_closed_session_with(session, false)
+    save_closed_session_with(
+        session,
+        false,
+        Some(mj_core::state::move_machine::CloseKind::Suspend),
+    )
 }
 
-fn save_closed_session_with(session: &SessionRecord, suspended: bool) -> Result<()> {
+fn save_closed_session_with(
+    session: &SessionRecord,
+    suspended: bool,
+    close_kind: Option<mj_core::state::move_machine::CloseKind>,
+) -> Result<()> {
     let session = session.clone();
     submit_database_write("save closed session", move |connection| {
         validate_session_record(&session)?;
@@ -1707,11 +2231,9 @@ fn save_closed_session_with(session: &SessionRecord, suspended: bool) -> Result<
                     |row| row.get(0),
                 )
                 .optional()?;
-            if let Some(generation) = generation {
-                ensure!(
-                    generation != super::session_mirrors::PENDING_SUSPEND_GENERATION,
-                    "final suspend sync did not publish"
-                );
+            // Older daemons could persist zero before publishing. It is not a
+            // generation to seal; recovery verifies a new capture or archive.
+            if let Some(generation) = generation.filter(|generation| *generation > 0) {
                 ensure!(
                     super::session_mirrors::seal_published_generation(
                         &tx,
@@ -1721,8 +2243,17 @@ fn save_closed_session_with(session: &SessionRecord, suspended: bool) -> Result<
                     "suspend generation is no longer published"
                 );
             }
+            if suspended {
+                tx.execute(
+                    "DELETE FROM session_suspend_generations WHERE session_id=?1",
+                    [&session.id],
+                )?;
+            }
         }
         update_lifecycle_fields(&tx, &session)?;
+        if persists_close_kind(session.state) {
+            settle_close_kind_with(&tx, &session.id, close_kind)?;
+        }
         if let Some(operation) = ready_move {
             super::session_move::resolve_cancelled_move_for_close_with(
                 &tx,
@@ -1750,6 +2281,20 @@ fn save_closed_session_with(session: &SessionRecord, suspended: bool) -> Result<
 
 /// Settle an explicit suspend without a fresh checkpoint.
 pub fn save_suspended_session(session: &SessionRecord) -> Result<()> {
+    save_suspended_session_with(session, None)
+}
+
+pub fn save_suspended_session_with_close_kind(
+    session: &SessionRecord,
+    kind: mj_core::state::move_machine::CloseKind,
+) -> Result<()> {
+    save_suspended_session_with(session, Some(kind))
+}
+
+fn save_suspended_session_with(
+    session: &SessionRecord,
+    close_kind: Option<mj_core::state::move_machine::CloseKind>,
+) -> Result<()> {
     validate_session_record(session)?;
     ensure!(
         session.state == SessionState::Stopped,
@@ -1759,6 +2304,11 @@ pub fn save_suspended_session(session: &SessionRecord) -> Result<()> {
     submit_database_write("settle suspend", move |connection| {
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         update_lifecycle_fields(&tx, &session)?;
+        settle_close_kind_with(&tx, &session.id, close_kind)?;
+        tx.execute(
+            "DELETE FROM session_suspend_generations WHERE session_id=?1",
+            [&session.id],
+        )?;
         let purged = purge_borrowed_descendants_in_tx(&tx, &session.id, None)?;
         tx.commit()?;
         tool_details::unlink_deleted_sessions(&database_path(), &purged);
@@ -2203,6 +2753,95 @@ pub(super) fn set_session_notifications_ignored_to(
     Ok(())
 }
 
+/// Every native conversation a session's row has been overwritten from, by
+/// session id, each with the sequence the store released it at: a larger
+/// sequence means the session stopped holding that conversation later. A row's
+/// `native_session_id` names only the identity as of its last lifecycle
+/// handoff, so a session that ran `/clear` since owns two conversations; this
+/// log keeps both.
+pub type NativeConversations =
+    BTreeMap<String, BTreeMap<(mj_core::config::HarnessKind, String), i64>>;
+
+/// The conversation log, read from the store. A reader that pairs it with
+/// session records must read the records first: an overwrite committing in
+/// between has then already logged the identity it replaced.
+pub fn session_native_conversations() -> Result<NativeConversations> {
+    let connection = open_reader(&database_path())?;
+    session_native_conversations_with(&connection)
+}
+
+pub(super) fn session_native_conversations_with(
+    connection: &Connection,
+) -> Result<NativeConversations> {
+    let mut statement = connection.prepare(
+        "SELECT session_id, harness_kind, native_session_id, released_seq
+         FROM session_native_conversations",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+    let mut conversations = NativeConversations::new();
+    for row in rows {
+        let (session_id, harness, native_session_id, released_seq) = row?;
+        // A harness this release no longer supports can still own rows an
+        // earlier release logged; they own nothing now.
+        match harness.parse::<mj_core::config::HarnessKind>() {
+            Ok(harness) => {
+                conversations
+                    .entry(session_id)
+                    .or_default()
+                    .insert((harness, native_session_id), released_seq);
+            }
+            Err(_) => tracing::warn!(
+                %harness,
+                %session_id,
+                "ignoring a logged native conversation for a harness that is no longer supported"
+            ),
+        }
+    }
+    Ok(conversations)
+}
+
+/// Every native conversation Mjolnir's sessions have adopted: the identity
+/// each session's row names now, and every identity a row has been overwritten
+/// from. One statement, so SQLite answers from one snapshot. A reader that took
+/// the rows and the log in two statements could miss an identity a park or
+/// Move replaced between them, because the replaced value is in neither the
+/// rows as it read them nor the log as it read it.
+pub fn adopted_native_sessions() -> Result<BTreeSet<(mj_core::config::HarnessKind, String)>> {
+    let connection = open_reader(&database_path())?;
+    let mut statement = connection.prepare(
+        "SELECT harness_kind, native_session_id FROM sessions WHERE native_session_id IS NOT NULL
+         UNION
+         SELECT harness_kind, native_session_id FROM session_native_conversations",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut adopted = BTreeSet::new();
+    for row in rows {
+        let (harness, native_session_id) = row?;
+        // A harness this release no longer supports can still own rows an
+        // earlier release wrote; they own nothing now.
+        match harness.parse::<mj_core::config::HarnessKind>() {
+            Ok(harness) => {
+                adopted.insert((harness, native_session_id));
+            }
+            Err(_) => tracing::warn!(
+                %harness,
+                %native_session_id,
+                "ignoring an adopted native conversation for a harness that is no longer supported"
+            ),
+        }
+    }
+    Ok(adopted)
+}
+
 /// Native sessions the resume dialog hides. Hel never writes into a harness
 /// home, so the hidden set lives here instead of in the harness's own store.
 pub fn hidden_native_sessions() -> Result<BTreeSet<(mj_core::config::HarnessKind, String)>> {
@@ -2380,6 +3019,7 @@ pub(super) fn set_session_title_override_to(
 /// a delayed observation cannot overwrite a title from a newer view.
 pub fn set_session_acp_title_at_projection(
     session_id: String,
+    expected_generation: u64,
     applied_ordinal: u64,
     applied_digest: String,
     title: Option<String>,
@@ -2388,6 +3028,7 @@ pub fn set_session_acp_title_at_projection(
         set_session_acp_title_at_projection_with(
             connection,
             &session_id,
+            expected_generation,
             applied_ordinal,
             &applied_digest,
             title.as_deref(),
@@ -2398,6 +3039,7 @@ pub fn set_session_acp_title_at_projection(
 pub(super) fn set_session_acp_title_at_projection_with(
     connection: &Connection,
     session_id: &str,
+    expected_generation: u64,
     applied_ordinal: u64,
     applied_digest: &str,
     title: Option<&str>,
@@ -2407,9 +3049,9 @@ pub(super) fn set_session_acp_title_at_projection_with(
         "UPDATE sessions SET acp_session_title = ?2
          WHERE session_id = ?1 AND acp_session_title IS NOT ?2 AND EXISTS (
              SELECT 1 FROM materialized_sessions
-             WHERE session_id = ?1 AND applied_event_ordinal = ?3 AND applied_event_digest = ?4
+             WHERE session_id = ?1 AND applied_event_ordinal = ?3 AND applied_event_digest = ?4 AND projection_generation = ?5
          )",
-        params![session_id, title, applied_ordinal, applied_digest],
+        params![session_id, title, applied_ordinal, applied_digest, expected_generation],
     )?;
     Ok(())
 }
@@ -2528,7 +3170,7 @@ pub(super) fn mark_session_worker_connected_with(
 ) -> Result<()> {
     let changed = tx.execute(
         "UPDATE sessions
-         SET state = 'running',
+         SET state = 'running', close_kind = NULL,
              native_session_id = coalesce(?2, native_session_id),
              updated_at = ?3,
              last_error = NULL
@@ -2568,7 +3210,7 @@ pub(super) fn recover_interrupted_checkpointing_sessions_to(
             Some("Checkpoint operation interrupted by controller restart".into()),
         )?;
     }
-    let changed = tx.execute("UPDATE sessions SET state = 'running', updated_at = ?1, last_checkpoint_error = ?2 WHERE state = 'checkpointing'",
+    let changed = tx.execute("UPDATE sessions SET state = 'running', close_kind = NULL, updated_at = ?1, last_checkpoint_error = ?2 WHERE state = 'checkpointing'",
         params![updated_at, "checkpointing was interrupted by a controller restart; the target was left running"])?;
     tx.commit()?;
     Ok(changed)
@@ -2889,8 +3531,109 @@ pub struct SessionResumeOptions {
 }
 
 #[cfg(test)]
+pub(super) fn set_session_acp_title_at_projection_test(
+    connection: &Connection,
+    session_id: &str,
+    ordinal: u64,
+    digest: &str,
+    title: Option<&str>,
+) -> Result<()> {
+    let generation = super::materialized::generation_with(connection, session_id)?;
+    set_session_acp_title_at_projection_with(
+        connection, session_id, generation, ordinal, digest, title,
+    )
+}
+
+#[cfg(test)]
 mod ownership_tests {
     use super::*;
+
+    #[test]
+    fn adoption_cut_is_rejected_if_projection_was_replaced_while_waiting() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("adoption-generation.sqlite3");
+        let mut session = super::super::tests::session("adoption-generation", "project");
+        session.state = SessionState::Disconnected;
+        session.native_session_id = None;
+        session.target = Some(Box::new(TargetLocator::LocalBare {
+            worker_root: PathBuf::from("/workers/adoption-generation"),
+        }));
+        save_session_to(&path, &session).unwrap();
+        let projection = MaterializedSession::empty(&session.id);
+        let baseline = mj_core::relay::LiveSessionBaseline {
+            delivered_initial_prompts: Vec::new(),
+            state: mj_core::relay::RelaySnapshot::new(session.id.clone()).operational_state(),
+            queue: Vec::new(),
+            questions: Vec::new(),
+            unavailable_questions: 0,
+            native_agent_replay: None,
+            native_use_evidence: None,
+        };
+        super::super::save_materialized_session_to(&path, &projection).unwrap();
+        let mut connection = open(&path).unwrap();
+        let error = install_adopted_session_with(
+            &mut connection,
+            session,
+            Some((projection, baseline)),
+            Some(0),
+            "2030-01-01T00:00:00Z".into(),
+            &crate::database::state_io::configured_sessions_root(),
+        )
+        .unwrap_err();
+        assert!(error.is::<ProjectionSupersededError>());
+    }
+
+    #[test]
+    fn adoption_rebuilds_a_missing_projection_row_for_an_existing_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("adoption-missing-projection.sqlite3");
+        let mut session = super::super::tests::session("adoption-missing-projection", "project");
+        session.state = SessionState::Disconnected;
+        session.native_session_id = None;
+        session.target = Some(Box::new(TargetLocator::LocalBare {
+            worker_root: PathBuf::from("/workers/adoption-missing-projection"),
+        }));
+        save_session_to(&path, &session).unwrap();
+        let mut connection = open(&path).unwrap();
+        connection
+            .execute(
+                "DELETE FROM materialized_sessions WHERE session_id = ?1",
+                [&session.id],
+            )
+            .unwrap();
+        let mut state = mj_core::relay::RelaySnapshot::new(session.id.clone()).operational_state();
+        state.latest_ordinal = 4;
+        state.latest_digest = super::super::test_fixtures::event_digest(4);
+        let baseline = mj_core::relay::LiveSessionBaseline {
+            delivered_initial_prompts: Vec::new(),
+            state,
+            queue: Vec::new(),
+            questions: Vec::new(),
+            unavailable_questions: 0,
+            native_agent_replay: None,
+            native_use_evidence: None,
+        };
+        let mut projection = MaterializedSession::empty(&session.id);
+        projection.applied_event_ordinal = 4;
+        projection.applied_event_digest = super::super::test_fixtures::event_digest(4);
+        install_adopted_session_with(
+            &mut connection,
+            session.clone(),
+            Some((projection, baseline)),
+            None,
+            "2030-01-01T00:00:00Z".into(),
+            &crate::database::state_io::configured_sessions_root(),
+        )
+        .unwrap();
+        let (ordinal, generation): (u64, u64) = connection
+            .query_row(
+                "SELECT applied_event_ordinal, projection_generation FROM materialized_sessions WHERE session_id = ?1",
+                [&session.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((ordinal, generation), (4, 0));
+    }
 
     // The unguarded catch-up must not resurrect a lifecycle that won before publication.
     #[test]

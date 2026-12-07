@@ -16,6 +16,141 @@ import (
 	"unicode"
 )
 
+// ContainerGpus is the GPUs a container is given: all of them, or the named
+// devices. Serialized as serde writes the externally tagged enum: "All" or
+// {"Devices":[...]}.
+type ContainerGpus struct {
+	// All gives the container every GPU; Devices is then empty.
+	All bool
+	// Devices names the devices when All is false.
+	Devices []string
+}
+
+// AsConfigValue is the setting that parses back to these GPUs.
+func (g ContainerGpus) AsConfigValue() string {
+	if g.All {
+		return "all"
+	}
+	return strings.Join(g.Devices, ",")
+}
+
+// MarshalJSON writes the externally tagged enum.
+func (g ContainerGpus) MarshalJSON() ([]byte, error) {
+	if g.All {
+		return []byte(`"All"`), nil
+	}
+	devices := g.Devices
+	if devices == nil {
+		devices = []string{}
+	}
+	return json.Marshal(map[string][]string{"Devices": devices})
+}
+
+// UnmarshalJSON reads what serde reads: the unit variant as a string, or as a
+// map holding only All with null, or a map holding only Devices, a list of
+// strings.
+func (g *ContainerGpus) UnmarshalJSON(data []byte) error {
+	var unit string
+	if json.Unmarshal(data, &unit) == nil {
+		if unit != "All" {
+			return serdeUnknownVariant(unit, "All", "Devices")
+		}
+		*g = ContainerGpus{All: true}
+		return nil
+	}
+	members, err := decodeObject(data)
+	if err != nil {
+		return err
+	}
+	if len(members) != 1 {
+		return errors.New("invalid type: map, expected map with a single key")
+	}
+	raw, ok := members["Devices"]
+	if all, isAll := members["All"]; isAll && !ok {
+		// serde_json also reads the unit variant from its map form, the
+		// variant's name holding null.
+		if string(all) != "null" {
+			return fmt.Errorf("invalid type: %s, expected unit", serdeUnexpected(all))
+		}
+		*g = ContainerGpus{All: true}
+		return nil
+	}
+	if !ok {
+		for variant := range members {
+			return serdeUnknownVariant(variant, "All", "Devices")
+		}
+	}
+	var elements []json.RawMessage
+	if err := json.Unmarshal(raw, &elements); err != nil || elements == nil {
+		return fmt.Errorf("invalid type: %s, expected a sequence", serdeUnexpected(raw))
+	}
+	devices := make([]string, 0, len(elements))
+	for _, element := range elements {
+		var device string
+		if err := json.Unmarshal(element, &device); err != nil || string(element) == "null" {
+			return fmt.Errorf("invalid type: %s, expected a string", serdeUnexpected(element))
+		}
+		devices = append(devices, device)
+	}
+	*g = ContainerGpus{Devices: devices}
+	return nil
+}
+
+// ParseContainerGpus reads a gpus setting: "all" in any case, or a
+// comma-separated list of distinct device IDs.
+func ParseContainerGpus(text string) (ContainerGpus, error) {
+	text = strings.TrimSpace(text)
+	if ASCIILowercase(text) == "all" {
+		return ContainerGpus{All: true}, nil
+	}
+	seen := map[string]struct{}{}
+	var devices []string
+	for _, device := range strings.Split(text, ",") {
+		device = strings.TrimSpace(device)
+		valid := device != "" && isASCIIAlphanumeric(device[0]) &&
+			ASCIILowercase(device) != "all"
+		if valid {
+			for index := 0; index < len(device); index++ {
+				if c := device[index]; !isASCIIAlphanumeric(c) && !strings.ContainsRune("-_:.", rune(c)) {
+					valid = false
+					break
+				}
+			}
+		}
+		if valid {
+			if _, duplicate := seen[device]; duplicate {
+				valid = false
+			}
+			seen[device] = struct{}{}
+		}
+		if !valid {
+			return ContainerGpus{}, fmt.Errorf("invalid container GPU device %s", debugString(device))
+		}
+		devices = append(devices, device)
+	}
+	return ContainerGpus{Devices: devices}, nil
+}
+
+func isASCIIAlphanumeric(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+// ContainerShmSize reads a shm_size setting as the positive byte count an
+// engine takes, with the memory parser's errors naming shm_size.
+func ContainerShmSize(text string) (int64, error) {
+	bytes, err := ParseContainerMemory(text)
+	if err != nil {
+		return 0, errors.New(strings.ReplaceAll(err.Error(), "container memory limit", "container shm_size"))
+	}
+	if bytes == 0 {
+		return 0, errors.New("container shm_size must be positive")
+	}
+	if bytes > math.MaxInt64 {
+		return 0, errors.New("container shm_size is too large")
+	}
+	return int64(bytes), nil
+}
+
 // ContainerMemoryLimit is ParseContainerMemory as the signed byte count an
 // engine takes.
 func ContainerMemoryLimit(text string) (int64, error) {
@@ -643,8 +778,8 @@ func isDefaultImage(image string) bool { return image == DefaultSessionImage }
 // beside `kind` and `machine`. A target table flattens ContainerTemplate into
 // a tagged enum, where serde cannot refuse unknown keys, so the loader
 // compares the table against this list to name the keys it ignores (R4-6).
-var containerTemplateKeys = [9]string{
-	"image", "pull_policy", "platform", "cpus", "memory", "memory_hard_limit", "environment", "workspace_storage", "build_cache",
+var containerTemplateKeys = [11]string{
+	"image", "pull_policy", "platform", "cpus", "memory", "memory_hard_limit", "gpus", "shm_size", "environment", "workspace_storage", "build_cache",
 }
 
 type ContainerTemplate struct {
@@ -656,6 +791,11 @@ type ContainerTemplate struct {
 	// MemoryHardLimit is the target's RAM admission setting, when it has one;
 	// see ContainerMemoryHardLimitReason.
 	MemoryHardLimit *bool `json:"memory_hard_limit,omitempty" toml:"memory_hard_limit,omitempty"`
+	// Gpus is the NVIDIA GPUs exposed to the container: "all" or
+	// comma-separated device IDs.
+	Gpus *string `json:"gpus,omitempty" toml:"gpus,omitempty"`
+	// ShmSize is the size of /dev/shm inside the container.
+	ShmSize *string `json:"shm_size,omitempty" toml:"shm_size,omitempty"`
 	// Environment is the environment inside the container. An entry may name
 	// a secret instead of holding it; see Environment.
 	Environment      Environment            `json:"environment" toml:"environment"`
@@ -689,6 +829,8 @@ func (c ContainerTemplate) MarshalJSON() ([]byte, error) {
 	object.fieldUnless(c.CPUs == nil, "cpus", c.CPUs)
 	object.fieldUnless(c.Memory == nil, "memory", c.Memory)
 	object.fieldUnless(c.MemoryHardLimit == nil, "memory_hard_limit", c.MemoryHardLimit)
+	object.fieldUnless(c.Gpus == nil, "gpus", c.Gpus)
+	object.fieldUnless(c.ShmSize == nil, "shm_size", c.ShmSize)
 	object.fieldUnless(c.Environment.IsEmpty(), "environment", c.Environment)
 	object.fieldUnless(podmanWorkspaceStorageIsDefault(c.WorkspaceStorage), "workspace_storage", c.WorkspaceStorage)
 	object.fieldUnless(isDefaultTargetBuildCache(c.BuildCache), "build_cache", c.BuildCache)
@@ -712,6 +854,8 @@ func (c *ContainerTemplate) UnmarshalJSON(data []byte) error {
 		"memory_hard_limit": func(raw json.RawMessage) error {
 			return json.Unmarshal(raw, &value.MemoryHardLimit)
 		},
+		"gpus":        func(raw json.RawMessage) error { return json.Unmarshal(raw, &value.Gpus) },
+		"shm_size":    func(raw json.RawMessage) error { return json.Unmarshal(raw, &value.ShmSize) },
 		"environment": func(raw json.RawMessage) error { return json.Unmarshal(raw, &value.Environment) },
 		"workspace_storage": func(raw json.RawMessage) (err error) {
 			value.WorkspaceStorage, err = UnmarshalPodmanWorkspaceStorageJSON(raw)
@@ -849,6 +993,16 @@ func (c ContainerTemplate) validate(templateID string) error {
 	if strings.TrimSpace(c.Image) == "" {
 		return fmt.Errorf("target template %s has an empty container image", debugString(templateID))
 	}
+	if c.Gpus != nil {
+		if _, err := ParseContainerGpus(*c.Gpus); err != nil {
+			return err
+		}
+	}
+	if c.ShmSize != nil {
+		if _, err := ContainerShmSize(*c.ShmSize); err != nil {
+			return err
+		}
+	}
 	if err := validateEnvironment(templateID, c.Environment); err != nil {
 		return err
 	}
@@ -976,6 +1130,13 @@ type TargetTemplate interface {
 	// or instance boundary replaces approvals. Localhost has no setting for
 	// it: the harness always keeps its configured approvals there.
 	PermissionMode() (PermissionMode, bool)
+	// PermissionModeWith is PermissionMode with the approval policy of newly
+	// created containerized sessions (`guardian.container_permissions`)
+	// applied to the container runtimes.
+	PermissionModeWith(containerPermissions PermissionMode) (PermissionMode, bool)
+	// ExecutionPolicyWith is the execution policy PermissionModeWith
+	// selects; a target with no mode runs unconstrained.
+	ExecutionPolicyWith(containerPermissions PermissionMode) ExecutionPolicy
 	// IsYolo reports whether the harness runs without approvals on this
 	// target: the execution policy a new session records and its worker
 	// launch enforces. Containers and SSH bare targets with
@@ -1164,6 +1325,23 @@ func targetTemplatePermissionMode(t TargetTemplate) (PermissionMode, bool) {
 	return "", false
 }
 
+func targetTemplatePermissionModeWith(t TargetTemplate, containerPermissions PermissionMode) (PermissionMode, bool) {
+	switch t.(type) {
+	case TargetTemplateLocalPodman, TargetTemplateLocalDocker, TargetTemplateAppleContainer,
+		TargetTemplateSshPodman, TargetTemplateSshDocker, TargetTemplateSshAppleContainer,
+		TargetTemplateSshNitro:
+		return containerPermissions, true
+	}
+	return t.PermissionMode()
+}
+
+func targetTemplateExecutionPolicyWith(t TargetTemplate, containerPermissions PermissionMode) ExecutionPolicy {
+	if mode, ok := t.PermissionModeWith(containerPermissions); ok {
+		return mode.ExecutionPolicy()
+	}
+	return ExecutionPolicyUnconstrained
+}
+
 func targetTemplateIsYolo(t TargetTemplate) bool {
 	return t.ExecutionPolicy() == ExecutionPolicyUnconstrained
 }
@@ -1171,6 +1349,16 @@ func targetTemplateIsYolo(t TargetTemplate) bool {
 func targetTemplateValidate(t TargetTemplate, id string) error {
 	if err := ValidateID("target template", id); err != nil {
 		return err
+	}
+	switch t.(type) {
+	case TargetTemplateAppleContainer, TargetTemplateSshAppleContainer, TargetTemplateSshNitro:
+		container := t.Container()
+		if container.Gpus != nil {
+			return fmt.Errorf("target template %s gpus is only supported by Podman and Docker", debugString(id))
+		}
+		if container.ShmSize != nil {
+			return fmt.Errorf("target template %s shm_size is only supported by Podman and Docker", debugString(id))
+		}
 	}
 	onlyPodman := func(container ContainerTemplate) error {
 		if !podmanWorkspaceStorageIsDefault(container.WorkspaceStorage) {
@@ -1597,6 +1785,12 @@ func (t TargetTemplateLocalBare) ExecutionPolicy() ExecutionPolicy {
 func (t TargetTemplateLocalBare) PermissionMode() (PermissionMode, bool) {
 	return targetTemplatePermissionMode(t)
 }
+func (t TargetTemplateLocalBare) PermissionModeWith(containerPermissions PermissionMode) (PermissionMode, bool) {
+	return targetTemplatePermissionModeWith(t, containerPermissions)
+}
+func (t TargetTemplateLocalBare) ExecutionPolicyWith(containerPermissions PermissionMode) ExecutionPolicy {
+	return targetTemplateExecutionPolicyWith(t, containerPermissions)
+}
 func (t TargetTemplateLocalBare) IsYolo() bool { return targetTemplateIsYolo(t) }
 func (t TargetTemplateLocalBare) withContainer(container ContainerTemplate) TargetTemplate {
 	return targetTemplateWithContainer(t, container)
@@ -1621,6 +1815,12 @@ func (t TargetTemplateLocalPodman) ExecutionPolicy() ExecutionPolicy {
 func (t TargetTemplateLocalPodman) PermissionMode() (PermissionMode, bool) {
 	return targetTemplatePermissionMode(t)
 }
+func (t TargetTemplateLocalPodman) PermissionModeWith(containerPermissions PermissionMode) (PermissionMode, bool) {
+	return targetTemplatePermissionModeWith(t, containerPermissions)
+}
+func (t TargetTemplateLocalPodman) ExecutionPolicyWith(containerPermissions PermissionMode) ExecutionPolicy {
+	return targetTemplateExecutionPolicyWith(t, containerPermissions)
+}
 func (t TargetTemplateLocalPodman) IsYolo() bool { return targetTemplateIsYolo(t) }
 func (t TargetTemplateLocalPodman) withContainer(container ContainerTemplate) TargetTemplate {
 	return targetTemplateWithContainer(t, container)
@@ -1644,6 +1844,12 @@ func (t TargetTemplateLocalDocker) ExecutionPolicy() ExecutionPolicy {
 }
 func (t TargetTemplateLocalDocker) PermissionMode() (PermissionMode, bool) {
 	return targetTemplatePermissionMode(t)
+}
+func (t TargetTemplateLocalDocker) PermissionModeWith(containerPermissions PermissionMode) (PermissionMode, bool) {
+	return targetTemplatePermissionModeWith(t, containerPermissions)
+}
+func (t TargetTemplateLocalDocker) ExecutionPolicyWith(containerPermissions PermissionMode) ExecutionPolicy {
+	return targetTemplateExecutionPolicyWith(t, containerPermissions)
 }
 func (t TargetTemplateLocalDocker) IsYolo() bool { return targetTemplateIsYolo(t) }
 func (t TargetTemplateLocalDocker) withContainer(container ContainerTemplate) TargetTemplate {
@@ -1671,6 +1877,12 @@ func (t TargetTemplateAppleContainer) ExecutionPolicy() ExecutionPolicy {
 func (t TargetTemplateAppleContainer) PermissionMode() (PermissionMode, bool) {
 	return targetTemplatePermissionMode(t)
 }
+func (t TargetTemplateAppleContainer) PermissionModeWith(containerPermissions PermissionMode) (PermissionMode, bool) {
+	return targetTemplatePermissionModeWith(t, containerPermissions)
+}
+func (t TargetTemplateAppleContainer) ExecutionPolicyWith(containerPermissions PermissionMode) ExecutionPolicy {
+	return targetTemplateExecutionPolicyWith(t, containerPermissions)
+}
 func (t TargetTemplateAppleContainer) IsYolo() bool { return targetTemplateIsYolo(t) }
 func (t TargetTemplateAppleContainer) withContainer(container ContainerTemplate) TargetTemplate {
 	return targetTemplateWithContainer(t, container)
@@ -1693,6 +1905,12 @@ func (t TargetTemplateAwsEc2) ExecutionPolicy() ExecutionPolicy {
 func (t TargetTemplateAwsEc2) PermissionMode() (PermissionMode, bool) {
 	return targetTemplatePermissionMode(t)
 }
+func (t TargetTemplateAwsEc2) PermissionModeWith(containerPermissions PermissionMode) (PermissionMode, bool) {
+	return targetTemplatePermissionModeWith(t, containerPermissions)
+}
+func (t TargetTemplateAwsEc2) ExecutionPolicyWith(containerPermissions PermissionMode) ExecutionPolicy {
+	return targetTemplateExecutionPolicyWith(t, containerPermissions)
+}
 func (t TargetTemplateAwsEc2) IsYolo() bool { return targetTemplateIsYolo(t) }
 func (t TargetTemplateAwsEc2) withContainer(container ContainerTemplate) TargetTemplate {
 	return targetTemplateWithContainer(t, container)
@@ -1712,6 +1930,12 @@ func (t TargetTemplateSshBare) ExecutionPolicy() ExecutionPolicy {
 }
 func (t TargetTemplateSshBare) PermissionMode() (PermissionMode, bool) {
 	return targetTemplatePermissionMode(t)
+}
+func (t TargetTemplateSshBare) PermissionModeWith(containerPermissions PermissionMode) (PermissionMode, bool) {
+	return targetTemplatePermissionModeWith(t, containerPermissions)
+}
+func (t TargetTemplateSshBare) ExecutionPolicyWith(containerPermissions PermissionMode) ExecutionPolicy {
+	return targetTemplateExecutionPolicyWith(t, containerPermissions)
 }
 func (t TargetTemplateSshBare) IsYolo() bool { return targetTemplateIsYolo(t) }
 func (t TargetTemplateSshBare) withContainer(container ContainerTemplate) TargetTemplate {
@@ -1737,6 +1961,12 @@ func (t TargetTemplateSshPodman) ExecutionPolicy() ExecutionPolicy {
 func (t TargetTemplateSshPodman) PermissionMode() (PermissionMode, bool) {
 	return targetTemplatePermissionMode(t)
 }
+func (t TargetTemplateSshPodman) PermissionModeWith(containerPermissions PermissionMode) (PermissionMode, bool) {
+	return targetTemplatePermissionModeWith(t, containerPermissions)
+}
+func (t TargetTemplateSshPodman) ExecutionPolicyWith(containerPermissions PermissionMode) ExecutionPolicy {
+	return targetTemplateExecutionPolicyWith(t, containerPermissions)
+}
 func (t TargetTemplateSshPodman) IsYolo() bool { return targetTemplateIsYolo(t) }
 func (t TargetTemplateSshPodman) withContainer(container ContainerTemplate) TargetTemplate {
 	return targetTemplateWithContainer(t, container)
@@ -1760,6 +1990,12 @@ func (t TargetTemplateSshDocker) ExecutionPolicy() ExecutionPolicy {
 }
 func (t TargetTemplateSshDocker) PermissionMode() (PermissionMode, bool) {
 	return targetTemplatePermissionMode(t)
+}
+func (t TargetTemplateSshDocker) PermissionModeWith(containerPermissions PermissionMode) (PermissionMode, bool) {
+	return targetTemplatePermissionModeWith(t, containerPermissions)
+}
+func (t TargetTemplateSshDocker) ExecutionPolicyWith(containerPermissions PermissionMode) ExecutionPolicy {
+	return targetTemplateExecutionPolicyWith(t, containerPermissions)
 }
 func (t TargetTemplateSshDocker) IsYolo() bool { return targetTemplateIsYolo(t) }
 func (t TargetTemplateSshDocker) withContainer(container ContainerTemplate) TargetTemplate {
@@ -1787,6 +2023,12 @@ func (t TargetTemplateSshAppleContainer) ExecutionPolicy() ExecutionPolicy {
 func (t TargetTemplateSshAppleContainer) PermissionMode() (PermissionMode, bool) {
 	return targetTemplatePermissionMode(t)
 }
+func (t TargetTemplateSshAppleContainer) PermissionModeWith(containerPermissions PermissionMode) (PermissionMode, bool) {
+	return targetTemplatePermissionModeWith(t, containerPermissions)
+}
+func (t TargetTemplateSshAppleContainer) ExecutionPolicyWith(containerPermissions PermissionMode) ExecutionPolicy {
+	return targetTemplateExecutionPolicyWith(t, containerPermissions)
+}
 func (t TargetTemplateSshAppleContainer) IsYolo() bool { return targetTemplateIsYolo(t) }
 func (t TargetTemplateSshAppleContainer) withContainer(container ContainerTemplate) TargetTemplate {
 	return targetTemplateWithContainer(t, container)
@@ -1810,6 +2052,12 @@ func (t TargetTemplateSshNitro) ExecutionPolicy() ExecutionPolicy {
 }
 func (t TargetTemplateSshNitro) PermissionMode() (PermissionMode, bool) {
 	return targetTemplatePermissionMode(t)
+}
+func (t TargetTemplateSshNitro) PermissionModeWith(containerPermissions PermissionMode) (PermissionMode, bool) {
+	return targetTemplatePermissionModeWith(t, containerPermissions)
+}
+func (t TargetTemplateSshNitro) ExecutionPolicyWith(containerPermissions PermissionMode) ExecutionPolicy {
+	return targetTemplateExecutionPolicyWith(t, containerPermissions)
 }
 func (t TargetTemplateSshNitro) IsYolo() bool { return targetTemplateIsYolo(t) }
 func (t TargetTemplateSshNitro) withContainer(container ContainerTemplate) TargetTemplate {

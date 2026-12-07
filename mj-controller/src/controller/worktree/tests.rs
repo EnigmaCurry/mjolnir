@@ -25,6 +25,104 @@ use crate::targets::{
 
 use super::*;
 
+#[test]
+fn copy_source_origin_refs_preserves_only_valid_origin_head() {
+    let source = committed_repository();
+    let base = test_git(source.path(), &["rev-parse", "HEAD"]);
+    test_git(
+        source.path(),
+        &["update-ref", "refs/remotes/origin/trunk", &base],
+    );
+    for target in [
+        Some("refs/remotes/origin/trunk"),
+        None,
+        Some("refs/remotes/origin/missing"),
+        Some("refs/heads/main"),
+    ] {
+        let staging = tempfile::tempdir().unwrap();
+        test_git(staging.path(), &["init", "-q"]);
+        if let Some(target) = target {
+            test_git(
+                source.path(),
+                &["symbolic-ref", "refs/remotes/origin/HEAD", target],
+            );
+        } else {
+            test_git(
+                source.path(),
+                &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"],
+            );
+        }
+        let checkout = ManagedWorktree {
+            kind: ManagedCheckoutKind::Clone,
+            source_project_directory: source.path().to_path_buf(),
+            source_repository: source.path().to_path_buf(),
+            worktree_root: staging.path().to_path_buf(),
+            branch: "main".into(),
+            target: ManagedWorktreeTarget::Local,
+            base_commit: Some(base.clone()),
+        };
+        copy_source_origin_refs(&ProcessExecutor, &checkout, staging.path()).unwrap();
+        let output = ProcessExecutor
+            .execute(&CommandSpec::new(
+                "git",
+                [
+                    "-C",
+                    staging.path().to_str().unwrap(),
+                    "symbolic-ref",
+                    "--quiet",
+                    "refs/remotes/origin/HEAD",
+                ],
+            ))
+            .unwrap();
+        if target == Some("refs/remotes/origin/trunk") {
+            assert_eq!(output.status, 0);
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap().trim(),
+                "refs/remotes/origin/trunk"
+            );
+        } else {
+            assert_eq!(output.status, 1, "target={target:?}");
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let refs_dir = source.path().join(".git/refs/remotes/origin");
+        let invalid_name = std::ffi::OsString::from_vec(b"invalid-\xff".to_vec());
+        std::fs::write(refs_dir.join(invalid_name), format!("{base}\n")).unwrap();
+        std::fs::write(
+            refs_dir.join("HEAD"),
+            b"ref: refs/remotes/origin/invalid-\xff\n",
+        )
+        .unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        test_git(staging.path(), &["init", "-q"]);
+        let checkout = ManagedWorktree {
+            kind: ManagedCheckoutKind::Clone,
+            source_project_directory: source.path().to_path_buf(),
+            source_repository: source.path().to_path_buf(),
+            worktree_root: staging.path().to_path_buf(),
+            branch: "main".into(),
+            target: ManagedWorktreeTarget::Local,
+            base_commit: Some(base),
+        };
+        copy_source_origin_refs(&ProcessExecutor, &checkout, staging.path()).unwrap();
+        let output = ProcessExecutor
+            .execute(&CommandSpec::new(
+                "git",
+                [
+                    "-C",
+                    staging.path().to_str().unwrap(),
+                    "symbolic-ref",
+                    "--quiet",
+                    "refs/remotes/origin/HEAD",
+                ],
+            ))
+            .unwrap();
+        assert_eq!(output.status, 1);
+    }
+}
+
 // Hard-won: 68ea3d747: cached refs must keep alternate-only objects and copy in one batch.
 #[test]
 #[cfg_attr(
@@ -161,7 +259,21 @@ fn managed_clone_copies_large_origin_ref_sets_in_one_command() {
             "refs/remotes/origin",
         ],
     );
-    assert_eq!(copied, refs.trim_end());
+    assert_eq!(
+        copied
+            .lines()
+            .filter(|line| !line.starts_with("update refs/remotes/origin/HEAD "))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        refs.trim_end()
+    );
+    assert_eq!(
+        test_git(
+            &checkout.worktree_root,
+            &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]
+        ),
+        "refs/remotes/origin/branch-0000"
+    );
     assert!(!checkout.worktree_root.join(".git/FETCH_HEAD").exists());
     let commands = executor.0.borrow();
     let copies: Vec<_> = commands
@@ -2020,6 +2132,12 @@ fn a_raw_checkout_on_an_ssh_host_cannot_convert() {
     )
     .unwrap_err();
     assert!(reason.contains("on an SSH host"), "{reason}");
+    let mut mirrored = raw_session_on("ssh-bare", "/srv/project");
+    mirrored.published_mirror_at_ms = Some(1);
+    assert_eq!(
+        resume_compatibility(&mirrored, &config, "podman"),
+        Ok(ResumePlan::NeedsDaemonDecision)
+    );
 }
 #[test]
 fn a_session_that_opens_a_subdirectory_of_its_worktree_cannot_convert() {
@@ -3070,6 +3188,20 @@ fn commit_on_session_branch(worktree: &ManagedWorktree) {
     std::fs::write(worktree.worktree_root.join("session.txt"), "session\n").unwrap();
     test_git(&worktree.worktree_root, &["add", "."]);
     test_git(&worktree.worktree_root, &["commit", "-m", "session work"]);
+}
+
+#[test]
+#[cfg_attr(windows, ignore = "#1292: local managed worktrees require POSIX paths")]
+fn archive_recognizes_only_the_session_worktree_and_branch() {
+    let repository = committed_repository();
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("repository with trailing space ");
+    std::fs::rename(repository.path(), &path).unwrap();
+    let session = managed_worktree_session(&path, "0123456789abcdef0123456789abcdef");
+    let worktree = session.managed_worktree.unwrap();
+    assert!(archive_has_session_checkout(&ProcessExecutor, &worktree).unwrap());
+    test_git(&worktree.worktree_root, &["checkout", "--detach"]);
+    assert!(!archive_has_session_checkout(&ProcessExecutor, &worktree).unwrap());
 }
 
 #[test]

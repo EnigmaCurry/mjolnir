@@ -207,16 +207,7 @@ func (d *DashboardState) ApplyProviderProfileSelection(generation uint64, profil
 	if provider != nil {
 		wizard.resolvedProfile = &newWizardResolvedProfile{id: profileID, provider: provider}
 	}
-	profile, ok := wizard.selectedProfileID(d)
-	if !ok {
-		panic("selected above")
-	}
-	state := d.state.Get()
-	var remembered *core.SubagentPolicy
-	if policy, ok := state.RememberedSubagentPolicyFor(profile); ok {
-		remembered = &policy
-	}
-	wizard.subagents.refreshCreate(profile, d.config.Get(), remembered, state.LastOracleChoiceFor(profile))
+	wizard.subagents.refreshCreateFromState(profileID, provider, d.config.Get(), d.state.Get())
 	d.notices.Clear()
 	return d.advanceNewWizardStep(wizard.NewWizard)
 }
@@ -445,11 +436,6 @@ func (d *DashboardState) createSessionActionWithoutClosing(wizard *NewWizard) Da
 	rawProject := core.IsBareProjectTarget(config.Targets[targetTemplateID])
 	options, hasOptions := wizard.selectedWorktreeOptions()
 	createManagedWorktree := rawProject && wizard.createManagedWorktree && hasOptions && options.Available
-	var oracle *bool
-	if wizard.subagents.oracleAvailable() {
-		enabled := wizard.subagents.oracle
-		oracle = &enabled
-	}
 	// A profile that vanished after the launch was submitted is refused by
 	// name by the controller.
 	profileID, _ := wizard.selectedProfileID(d)
@@ -473,7 +459,7 @@ func (d *DashboardState) createSessionActionWithoutClosing(wizard *NewWizard) Da
 	return DashboardActionCreateSession{
 		RememberContainerSize: wizard.rememberContainerSize,
 		Subagents:             wizard.subagents.createSelection(),
-		Oracle:                oracle,
+		Oracle:                wizard.subagents.createOracle(),
 		OracleChoice:          wizardClonedChoice(wizard.subagents.oracleChoice),
 		CreateManagedWorktree: &createManagedWorktree,
 		WorkspaceID:           wizard.workspaceID,
@@ -573,27 +559,57 @@ func (d *DashboardState) newSessionLikeRequest(source *core.SessionRecord) (Dash
 		bundleID = source.BundleID
 	}
 	var changes []string
-	profileID := source.LastProfile
-	if !d.profileOffered(source.LastProfile) {
-		var reason string
-		if _, enabled := config.EnabledProfile(source.LastProfile); !enabled {
-			reason = "it is disabled or no longer configured"
-		} else if missing, ok := d.profileMissing(source.LastProfile); ok {
-			reason = missing
-		} else {
-			reason = "it is not available"
+	// The daemon picks the profile inside the source's provider, exactly as a
+	// wizard "Auto (<provider>)" launch does, so a source profile that is
+	// exhausted, has lost its login or is switched off no longer forces a
+	// replacement: the daemon draws only from enabled profiles. A profile
+	// that is gone names no provider to launch in, a provider still being
+	// discovered (or whose discovery failed) is not one the daemon can
+	// resolve, and a provider with no offered profile cannot launch at all:
+	// these pin a profile, replacing the source's with a notice when needed.
+	providerOf := func(id string, profile *core.HarnessProfile) core.QuotaProvider {
+		return profileProvider(id, profile, &d.quotaProviders)
+	}
+	var provider core.QuotaProvider
+	if sourceProfile, ok := config.Profiles[source.LastProfile]; ok {
+		provider = launchProvider(source.LastProfile, &sourceProfile, &d.quotaProviders)
+	}
+	if provider != nil {
+		named := false
+		for id, profile := range d.offeredProfiles() {
+			if providerOf(id, &profile) == provider {
+				named = true
+				break
+			}
 		}
-		replacement, ok := d.defaultOfferedProfileID()
-		if !ok {
-			return nil, errors.New("No profile is available here.")
+		if !named {
+			provider = nil
 		}
-		changes = append(changes, fmt.Sprintf(
-			"Profile %s is not available (%s), so this session uses %s.",
-			source.LastProfile,
-			strings.TrimRight(reason, "."),
-			replacement,
-		))
-		profileID = replacement
+	}
+	var profileID string
+	if provider == nil {
+		profileID = source.LastProfile
+		if !d.profileOffered(source.LastProfile) {
+			var reason string
+			if _, enabled := config.EnabledProfile(source.LastProfile); !enabled {
+				reason = "it is disabled or no longer configured"
+			} else if missing, ok := d.profileMissing(source.LastProfile); ok {
+				reason = missing
+			} else {
+				reason = "it is not available"
+			}
+			replacement, ok := d.defaultOfferedProfileID()
+			if !ok {
+				return nil, errors.New("No profile is available here.")
+			}
+			changes = append(changes, fmt.Sprintf(
+				"Profile %s is not available (%s), so this session uses %s.",
+				source.LastProfile,
+				strings.TrimRight(reason, "."),
+				replacement,
+			))
+			profileID = replacement
+		}
 	}
 	workspaceID := source.WorkspaceID
 	if !slices.Contains(d.workspaceIDs(), source.WorkspaceID) {
@@ -618,7 +634,34 @@ func (d *DashboardState) newSessionLikeRequest(source *core.SessionRecord) (Dash
 		policy = *chooser.Subagents
 	}
 	delegation := newSubagentDraft(policy).withOracle(chooser.Oracle, wizardClonedChoice(chooser.OracleChoice))
-	delegation.refreshCreate(profileID, config, &policy, chooser.Oracle)
+	// The daemon picks the profile later and, for a Mjolnir policy, draws only
+	// from profiles that can delegate. So the policy is kept whenever some
+	// offered profile in the provider can run it (an empty profile checks
+	// configuration alone), and is judged against one of the provider's
+	// offered profiles, none of which can, otherwise.
+	availabilityProfile := profileID
+	var providerKey *string
+	if provider != nil {
+		type offeredProfile struct {
+			id      string
+			profile core.HarnessProfile
+		}
+		var offered []offeredProfile
+		for id, profile := range d.offeredProfiles() {
+			if providerOf(id, &profile) == provider {
+				offered = append(offered, offeredProfile{id, profile})
+			}
+		}
+		availabilityProfile = ""
+		if !slices.ContainsFunc(offered, func(entry offeredProfile) bool { return entry.profile.Kind.SupportsDelegationTools() }) &&
+			len(offered) > 0 {
+			availabilityProfile = offered[0].id
+		}
+		if key, ok := provider.LaunchPreferenceKey(); ok {
+			providerKey = &key
+		}
+	}
+	delegation.refreshCreate(availabilityProfile, providerKey, config, &policy, chooser.Oracle)
 	// The launch starts at once, so a choice the refresh could not keep is
 	// reported, like the profile and workspace above. Native shown as None
 	// for a harness without sub-agents of its own is not a change.
@@ -663,6 +706,10 @@ func (d *DashboardState) newSessionLikeRequest(source *core.SessionRecord) (Dash
 		joined := strings.Join(changes, " ")
 		note = &joined
 	}
+	var launchedProvider *core.QuotaProvider
+	if provider != nil {
+		launchedProvider = &provider
+	}
 	return DashboardActionCreateSession{
 		RememberContainerSize: false,
 		Subagents:             &selected,
@@ -672,6 +719,7 @@ func (d *DashboardState) newSessionLikeRequest(source *core.SessionRecord) (Dash
 		CreateManagedWorktree: &createManagedWorktree,
 		WorkspaceID:           workspaceID,
 		ProfileID:             profileID,
+		Provider:              launchedProvider,
 		BundleID:              bundleID,
 		ProjectDirectory:      directory,
 		TargetTemplateID:      targetTemplateID,

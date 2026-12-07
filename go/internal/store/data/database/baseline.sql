@@ -52,6 +52,7 @@ CREATE TABLE prompt_history (
 
 CREATE TABLE materialized_sessions (
     session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+    projection_generation INTEGER NOT NULL DEFAULT 0,
     applied_event_ordinal INTEGER NOT NULL DEFAULT 0 CHECK(applied_event_ordinal >= 0),
     applied_event_digest TEXT NOT NULL
     DEFAULT '0000000000000000000000000000000000000000000000000000000000000000'
@@ -424,3 +425,18 @@ CREATE INDEX IF NOT EXISTS idx_role_assignment_changes_time ON role_assignment_c
 CREATE TABLE IF NOT EXISTS quota_preferred_profiles (
     profile_id TEXT PRIMARY KEY NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS guardian_reviews (
+    id INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    harness TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    stage1_status TEXT NOT NULL,
+    stage1_elapsed_ms INTEGER,
+    UNIQUE(session_id, request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_guardian_reviews_harness ON guardian_reviews(harness);
+CREATE INDEX IF NOT EXISTS idx_guardian_reviews_created ON guardian_reviews(created_at_ms);

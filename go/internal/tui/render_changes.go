@@ -231,7 +231,7 @@ func (d *DashboardState) sessionClockSignature(now uint64) []DisplayedClock {
 			continue
 		}
 		detail := (*d.sessionDetails.Get())[session.ID]
-		operation := (*d.sessionOperations.Get())[session.ID]
+		operation := d.sessionOperations.Get().GetShared(session.ID)
 		_, unreachable := (*d.unreachableSessions.Get())[session.ID]
 		if value, ok := sessionDisplayClock(
 			d,
@@ -413,6 +413,9 @@ func recoveryAgeClock(session *core.SessionRecord, dashboard *DashboardState, no
 		dashboard.TransitionKind(session.ID) != nil ||
 		dashboard.TransitionFailureKind(session.ID) != nil {
 		return "", false
+	}
+	if time := session.LatestRecoveryCopyAtMs(); time != nil {
+		return checkpointAgeMs(now, *time), true
 	}
 	if session.Checkpoint == nil {
 		return "", false

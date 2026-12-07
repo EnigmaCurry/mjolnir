@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -1505,6 +1506,13 @@ func TestARefusedStartNamesTheFlagsTheUserTyped(t *testing.T) {
 // `--acknowledge-unpublished-work`.
 // Hard-won: d7b2f496: the unpublished-work refusal named the API field instead of the CLI flag.
 func TestARefusedSuspendNamesTheFlagTheUserTypes(t *testing.T) {
+	if got := nameSuspendFlags(errors.New("retry with interrupt=true")).Error(); got != "retry with --interrupt" {
+		t.Errorf("%q, want %q", got, "retry with --interrupt")
+	}
+	interrupt, ok := mustParse(t, "suspend", "--interrupt").(commandSuspend)
+	if !ok || !interrupt.args.interrupt || interrupt.args.discardUntracked || interrupt.args.abortOperation {
+		t.Errorf("suspend --interrupt parsed as %+v", interrupt)
+	}
 	for _, entry := range []struct{ api, cli string }{
 		{
 			"the Mjolnir API answered 409 Conflict: publication status is unverified for this live clone; retry with acknowledge_unpublished_work=true to suspend it",
@@ -1522,7 +1530,7 @@ func TestARefusedSuspendNamesTheFlagTheUserTypes(t *testing.T) {
 }
 
 // F-11: a destroyed session that never took a prompt was offered `mj resume
-// --wiki`, which then failed with "no prompt to restore from".
+// --history`, which then failed with "no prompt to restore from".
 // Hard-won: 94305629: a never-prompted archived session was offered a resume that always failed.
 func TestAnArchivedRowIsOfferedAResumeOnlyWhenItHasSomethingToRestore(t *testing.T) {
 	row := func(nothingToRestore bool) client.WikiSessionInfo {
@@ -1538,7 +1546,7 @@ func TestAnArchivedRowIsOfferedAResumeOnlyWhenItHasSomethingToRestore(t *testing
 		}
 	}
 	restorable := row(false)
-	if !slices.ContainsFunc(wikiSessionLines(&restorable), func(line string) bool { return strings.Contains(line, "mj resume --wiki w1") }) {
+	if !slices.ContainsFunc(wikiSessionLines(&restorable), func(line string) bool { return strings.Contains(line, "mj resume --history w1") }) {
 		t.Errorf("%q", wikiSessionLines(&restorable))
 	}
 	empty := row(true)

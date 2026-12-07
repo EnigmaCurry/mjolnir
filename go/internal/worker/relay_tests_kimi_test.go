@@ -16,7 +16,7 @@ func kimiNativeRelay(t *testing.T, root string) *DurableRelay {
 	relay := rtMust(DurableRelayOpen(root, session, "1.0.0"))
 	relay.SetHarnessTurnPolicy(HarnessTurnPolicyKimiNative)
 	relay.SetBackgroundWorkPolicy(BackgroundWorkPolicyKimiTasks)
-	relay.SetTurnVerdictHarness(core.HarnessKindKimi)
+	setVerdictHarness(t, relay, core.HarnessKindKimi)
 	relay.setAcpReady(true)
 	rtMust(relay.RecordObservation(core.RelayObservationSessionConfigured{ConfigOptions: nil}))
 	rtNoErr(relay.KimiBackgroundTasksChanged(nil, map[string]struct{}{}, map[string]struct{}{}))
@@ -783,6 +783,7 @@ func TestAProcessesExitedWakeWaitsOutAnImminentNotificationTurn(t *testing.T) {
 	// A later harness ordinal is permanent: it can never become current
 	// again, so it takes the non-retryable stale path even after that turn
 	// settles.
+	relay.Shutdown()
 	relay = rtMust(DurableRelayOpen(t.TempDir(), session, "test"))
 	rtMust(relay.RecordObservation(core.RelayObservationSessionConfigured{ConfigOptions: nil}))
 	submitRelay(relay, "held-task", prompt("work"))

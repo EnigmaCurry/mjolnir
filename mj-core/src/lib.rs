@@ -18,6 +18,7 @@ pub mod confined_path;
 pub mod credentials;
 pub mod daemon_ancestry;
 pub mod daemon_exit;
+pub mod daemon_launch;
 pub mod diagnostic;
 pub mod diff;
 pub mod draft;
@@ -44,6 +45,8 @@ pub mod lock_wait;
 pub mod logging;
 pub mod mailbox;
 pub mod model_catalog;
+#[cfg(test)]
+pub(crate) mod model_check;
 pub mod move_workspace;
 pub mod native_agent;
 pub mod path_completion;
@@ -98,3 +101,5 @@ pub mod attention;
 pub mod notification_message;
 
 pub mod packed_text;
+
+pub mod worktree_observation;

@@ -43,6 +43,7 @@ impl HostState {
             let Preparation {
                 session_id,
                 scope,
+                default_base,
                 cancel,
                 reply,
                 ..
@@ -53,13 +54,14 @@ impl HostState {
                 Preparation {
                     session_id: session_id.clone(),
                     scope: scope.clone(),
+                    default_base,
                     cancel: cancel.clone(),
                     base_generation,
                     reply,
                 },
             );
             let config = (self.config)(&session_id);
-            self.spawn_preparation(request, session_id, scope, cancel, config);
+            self.spawn_preparation(request, session_id, scope, default_base, cancel, config);
             return;
         }
         let roots: Vec<_> = prepared
@@ -67,6 +69,11 @@ impl HostState {
             .iter()
             .map(|delta| delta.root.clone())
             .collect();
+        if let Some(refusal) = self.checkin_refusal(&session_id, roots.iter()) {
+            self.publish(&session_id);
+            let _ = preparation.reply.send(Err(refusal));
+            return;
+        }
         if let Some(refusal) = self.open_refusal(&session_id, prepared.protocol, &roots) {
             self.publish(&session_id);
             let _ = preparation.reply.send(Err(refusal));

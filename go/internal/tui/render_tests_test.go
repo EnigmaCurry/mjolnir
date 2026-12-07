@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
@@ -1841,16 +1842,22 @@ func TestTargetsRowCollapsesWhenEveryTargetIsUnavailable(t *testing.T) {
 // `[targets.docker]` the user wrote stays, marked unavailable.
 //
 // Hard-won: 9a81ac2b: The runtime-fed dashboard could not distinguish a synthesized Docker candidate and showed it as unavailable on hosts without Docker.
-func TestFeedInstalledConfigHidesDefaultDockerButKeepsAUserWrittenOne(t *testing.T) {
-	dockerMissingRow := func(userWroteDocker bool) string {
+func TestFeedInstalledConfigHidesMissingDefaultAndSwitchedOffDocker(t *testing.T) {
+	dockerMissingRow := func(configuredDockerEnabled *bool) string {
 		daemonConfig := core.DefaultConfig()
-		if userWroteDocker {
+		if configuredDockerEnabled != nil {
 			docker := core.DefaultConfig().WithLocalTargets().Targets["docker"]
 			if local, ok := docker.(core.TargetTemplateLocalDocker); ok {
 				local.ContainerTemplate.Image = "example.test/own:latest"
 				docker = local
 			}
 			daemonConfig.Targets["docker"] = docker
+			if !*configuredDockerEnabled {
+				if daemonConfig.DisabledTargets == nil {
+					daemonConfig.DisabledTargets = map[string]struct{}{}
+				}
+				daemonConfig.DisabledTargets["docker"] = struct{}{}
+			}
 		}
 		daemonConfig = daemonConfig.WithLocalTargets()
 		sent := client.RuntimeMetadata{
@@ -1875,11 +1882,15 @@ func TestFeedInstalledConfigHidesDefaultDockerButKeepsAUserWrittenOne(t *testing
 		return drawnDashboard(dashboard, 160)
 	}
 
-	if defaultOnly := dockerMissingRow(false); strings.Contains(defaultOnly, "docker") {
+	enabled, disabled := true, false
+	if defaultOnly := dockerMissingRow(nil); strings.Contains(defaultOnly, "docker") {
 		t.Fatal(defaultOnly)
 	}
-	if userWritten := dockerMissingRow(true); !strings.Contains(userWritten, "docker (unavailable)") {
+	if userWritten := dockerMissingRow(&enabled); !strings.Contains(userWritten, "docker (unavailable)") {
 		t.Fatal(userWritten)
+	}
+	if switchedOff := dockerMissingRow(&disabled); strings.Contains(switchedOff, "docker") {
+		t.Fatal(switchedOff)
 	}
 }
 
@@ -2339,7 +2350,7 @@ func TestMovePanelElapsedCountsTheOperationAcrossStageChanges(t *testing.T) {
 	dashboard := dashboardWithSession(runningSession())
 	now := renderNowSeconds()
 	dashboard.BeginSessionOperationAt("session-1", SessionOperationKindMoving, nil, now-125)
-	insertActiveStage((*dashboard.sessionOperations.Mut())["session-1"], core.ProvisionStageRestoring, now)
+	insertActiveStage(dashboard.sessionOperations.Mut().GetMut("session-1"), core.ProvisionStageRestoring, now)
 	terminal := newRenderTerminal(160, 40)
 	terminal.draw(func(frame *chat.Frame) { renderRender(frame, dashboard) })
 	text := strings.Join(bufferLines(terminal.buffer), "\n")
@@ -3772,13 +3783,41 @@ func TestGoldenDashboardSessionRender(t *testing.T) {
 	minimizeAllPanes(dashboard)
 	renderAppendDashboardGolden(&output, "paired weekly and five-hour quota", 160, 44, dashboard)
 
+	mirror := stoppedSession()
+	mirror.State = core.SessionStateError
+	title := "M"
+	mirror.ACPSessionTitle = &title
+	mirror.Checkpoint = nil
+	mirror.Target = nil
+	lastError := "checkpoint failed"
+	mirror.LastError = &lastError
+	checkpointError := "sync failed"
+	mirror.LastCheckpointError = &checkpointError
+	mirrorAtMs := (int64(renderNowSeconds()) - 9_000) * 1_000
+	mirror.PublishedMirrorAtMs = &mirrorAtMs
+	wireRecord, err := core.SerdeJSON(mirror)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dashboard = dashboardWithSession(mirror)
+	state := *dashboard.state.Get()
+	var wire core.SessionRecord
+	if err := json.Unmarshal(wireRecord, &wire); err != nil {
+		t.Fatal(err)
+	}
+	state.Sessions.Insert("session-1", wire)
+	dashboard.SetState(state)
+	renderAppendDashboardGolden(&output, "mirror recovery age", 120, 30, dashboard)
+	dashboard.HandleKey(key(tea.KeyEnter))
+	renderAppendDashboardGolden(&output, "mirror recovery dialog", 120, 30, dashboard)
+
 	core.AssertGolden(t, "testdata", "dashboard-session-render", output.String())
 }
 
 func TestGoldenDashboardLayoutRender(t *testing.T) {
 	var output strings.Builder
 	notifications := publishedDashboard()
-	renderAppendDashboardGolden(&output, "older important card before a newer question", 120, 44, notifications)
+	renderAppendDashboardGolden(&output, "older important card with full-width actions above the conversation", 80, 44, notifications)
 	notifications.notificationSkip()
 	for _, character := range "I'll investigate." {
 		notifications.HandleKey(key(character))
@@ -3905,11 +3944,16 @@ func TestGoldenDashboardResourcePanels(t *testing.T) {
 	// workers.
 	targetConfig.Targets["localhost"] = core.TargetTemplateLocalBare{}
 	sandbox := core.DefaultConfig().WithLocalTargets().Targets["docker"]
-	if local, ok := sandbox.(core.TargetTemplateLocalDocker); ok {
-		local.ContainerTemplate.Image = "example.test/own:latest"
-		sandbox = local
+	local, ok := sandbox.(core.TargetTemplateLocalDocker)
+	if !ok {
+		panic("docker is a local Docker target")
 	}
-	targetConfig.Targets["sandbox"] = sandbox
+	local.ContainerTemplate.Image = "example.test/own:latest"
+	container := local.ContainerTemplate
+	// macOS omits podman from the default targets, but the capacity target
+	// below still lists it; pin it so its permission badge renders everywhere.
+	targetConfig.Targets["podman"] = core.TargetTemplateLocalPodman{ContainerTemplate: container}
+	targetConfig.Targets["sandbox"] = local
 	dashboard := NewDashboardState(targetConfig.WithLocalTargets(), core.NewStateState(), map[string]client.ProfileQuota{})
 	target := testCapacityTarget()
 	target.TargetIDs = []string{"docker", "localhost", "podman", "sandbox"}
@@ -4313,4 +4357,53 @@ func TestGoldenOperatorAwayDialog(t *testing.T) {
 		}
 	}
 	core.AssertGolden(t, "testdata", "operator-away-dialog", output.String())
+}
+
+func TestFailedTransitionSummaryDoesNotRenderControls(t *testing.T) {
+	session := runningSession()
+	failure := "failed\n\x1b[31mbad\x1b[0m\tend"
+	line := sessionTransitionLine(
+		"",
+		&session,
+		"session",
+		core.SessionTransitionKindResuming,
+		nil,
+		0,
+		"target",
+		120,
+		&failure,
+	)
+	terminal := newRenderTerminal(120, 1)
+	terminal.draw(func(frame *chat.Frame) {
+		frame.RenderWidget(chat.NewParagraph(chat.TextFrom(line)), frame.Area())
+	})
+	var text strings.Builder
+	for x := range 120 {
+		text.WriteString(renderCellSymbol(terminal.buffer, x, 0))
+	}
+	if !strings.Contains(text.String(), "failed bad end") {
+		t.Fatal(text.String())
+	}
+	if strings.IndexFunc(text.String(), unicode.IsControl) >= 0 {
+		t.Fatalf("the transition summary carries a control character: %q", text.String())
+	}
+}
+
+func TestContainerSessionBadgeUsesRecordedPolicyAfterSettingChanges(t *testing.T) {
+	testConfig := config()
+	session := stoppedSession()
+	session.TargetTemplateID = "podman"
+	runtime := core.TargetRuntimeSettingsFromTemplate(testConfig.Targets["podman"])
+	runtime.ExecutionPolicy = core.ExecutionPolicyConfiguredApprovals
+	session.TargetRuntime = &runtime
+	if badge := sessionPermissionBadge(&session, nil, &testConfig); badge == nil || badge.Content != "[G]" {
+		t.Fatalf("badge = %+v", badge)
+	}
+	testConfig.Guardian.ContainerPermissions = core.PermissionModeGuardian
+	changed := *session.TargetRuntime
+	changed.ExecutionPolicy = core.ExecutionPolicyUnconstrained
+	session.TargetRuntime = &changed
+	if badge := sessionPermissionBadge(&session, nil, &testConfig); badge != nil {
+		t.Fatalf("badge = %+v", badge)
+	}
 }

@@ -3591,15 +3591,28 @@ func LogCommandWarnings(command *CommandSpec, output *CommandOutput) {
 	}
 }
 
+// CdiGpuRemediationHint is what to do when Podman cannot find the NVIDIA CDI
+// specification, or "" when the failure is something else.
+func CdiGpuRemediationHint(stderr string) string {
+	stderr = ASCIILowercase(stderr)
+	if strings.Contains(stderr, "cdi") && strings.Contains(stderr, "nvidia.com/gpu") {
+		return "\nHint: generate the NVIDIA CDI specification on the container host with: sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml"
+	}
+	return ""
+}
+
 // CheckedCommandOutput fails the same way CommandPlan.Execute does for a
 // non-zero exit status; kept as a shared helper so ExecuteConcurrent reports
 // identical error text.
 func CheckedCommandOutput(command *CommandSpec, output CommandOutput) (CommandOutput, error) {
+	stderr := targetsLossyText(output.Stderr)
+	hint := CdiGpuRemediationHint(stderr)
 	if message, failed := StepScriptError(&output); failed {
-		return CommandOutput{}, errors.New(message)
+		return CommandOutput{}, errors.New(message + hint)
 	}
 	if output.Status != 0 {
-		return CommandOutput{}, fmt.Errorf("%s failed with status %d: %s", command.Purpose, output.Status, targetsLossyText(output.Stderr))
+		return CommandOutput{}, fmt.Errorf("%s failed with status %d: %s%s", command.Purpose, output.Status,
+			strings.TrimRightFunc(stderr, unicode.IsSpace), hint)
 	}
 	LogCommandWarnings(command, &output)
 	return output, nil
@@ -3633,13 +3646,12 @@ type RepositorySpec struct {
 	GitRef      *string  `json:"git_ref"`
 	// Reference is a read-only bare repository mounted into the target for
 	// Git object reuse. For a host-only source the snapshot is required and
-	// serves the clone. With HistoryCutoff, it is instead a Git bundle in the
-	// target that holds only the cutoff history, and the checkout fetches
-	// from it.
+	// serves the clone. With HistoryCutoff, it holds only the cutoff commits
+	// and ancestors.
 	Reference *string `json:"reference,omitempty"`
 	// HistoryCutoff starts the checkout with these commits and their
-	// ancestors only. It is created by `git init` and a fetch by object ID
-	// instead of a clone, so it has no `origin` remote and no other refs.
+	// ancestors only. It has no `origin` remote and retains the base ref when
+	// present.
 	HistoryCutoff *HistoryCutoff `json:"history_cutoff,omitempty"`
 }
 
@@ -3668,12 +3680,8 @@ func (c *HistoryCutoff) UnmarshalJSON(data []byte) error {
 }
 
 // HistoryCutoffBaseRef is the ref the checkout keeps the base at, which is
-// also the base's name in a clone-cache cutoff bundle.
+// also the base's name in a clone-cache cutoff repository.
 const HistoryCutoffBaseRef = "refs/mj/base"
-
-// HistoryCutoffBundleHeadRef is the head's name in a clone-cache cutoff
-// bundle.
-const HistoryCutoffBundleHeadRef = "refs/mj/head"
 
 // Commits is Head, then the base when there is one.
 func (c *HistoryCutoff) Commits() []string {
@@ -3835,6 +3843,8 @@ func (s *TargetsPodmanWorkspaceStorage) UnmarshalJSON(data []byte) error {
 // TargetsContainerTemplate is a container target's settings as an execution
 // plan needs them (Rust: targets::ContainerTemplate).
 type TargetsContainerTemplate struct {
+	Gpus             *string                       `json:"gpus,omitempty"`
+	ShmSize          *string                       `json:"shm_size,omitempty"`
 	Image            string                        `json:"image"`
 	PullPolicy       ImagePullPolicy               `json:"pull_policy"`
 	ExtraRunArgs     []string                      `json:"extra_run_args"`

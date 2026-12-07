@@ -388,7 +388,7 @@ impl HarnessKind {
                 .get("expires_at")?
                 .as_i64()
                 .and_then(|seconds| seconds.checked_mul(1000)),
-            Self::Muse => muse_login_expiry_ms(json),
+            Self::Muse | Self::MuseNative => muse_login_expiry_ms(json),
             Self::Grok => json
                 .as_object()?
                 .values()
@@ -414,7 +414,7 @@ impl HarnessKind {
                 .get("expires_at")?
                 .as_i64()
                 .and_then(|seconds| seconds.checked_mul(1000)),
-            Self::Muse => muse_login_expiry_ms(json),
+            Self::Muse | Self::MuseNative => muse_login_expiry_ms(json),
             // None of these has a proactive-refresh path, so none reports an
             // expiry Hel would act on: each refreshes its own tokens on demand.
             Self::Grok | Self::OpenCode | Self::Dsh | Self::Antigravity | Self::Mcode => None,
@@ -430,7 +430,9 @@ impl HarnessKind {
         let arguments = match self {
             Self::Claude => vec!["auth".to_owned(), "login".to_owned()],
             Self::OpenCode => vec!["auth".to_owned(), "login".to_owned()],
-            Self::Codex | Self::Kimi | Self::Grok | Self::Muse => vec!["login".to_owned()],
+            Self::Codex | Self::Kimi | Self::Grok | Self::Muse | Self::MuseNative => {
+                vec!["login".to_owned()]
+            }
             // dsh-acp has no login; its profiles authenticate with an API
             // key, so `login_command` refuses before this is reached.
             Self::Dsh | Self::Mcode => Vec::new(),
@@ -1769,9 +1771,15 @@ pub const GITHUB_AUTHENTICATION_ENVIRONMENT: [&str; 4] = [
 pub fn remove_github_authentication_environment(
     environment: &mut std::collections::BTreeMap<String, String>,
 ) {
-    for name in GITHUB_AUTHENTICATION_ENVIRONMENT {
-        environment.remove(name);
-    }
+    environment.retain(|key, _| {
+        !GITHUB_AUTHENTICATION_ENVIRONMENT.iter().any(|name| {
+            if cfg!(windows) {
+                key.eq_ignore_ascii_case(name)
+            } else {
+                key == name
+            }
+        })
+    });
 }
 
 #[cfg(test)]

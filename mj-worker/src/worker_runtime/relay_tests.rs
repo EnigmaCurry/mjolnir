@@ -193,7 +193,7 @@ fn project_memory_socket(
     endpoint: unix::ProjectMemoryEndpoint,
 ) -> (
     tokio::net::UnixStream,
-    tokio::task::JoinHandle<anyhow::Result<()>>,
+    mj_core::runtime::JoinHandle<anyhow::Result<()>>,
 ) {
     let (server, client) = tokio::net::UnixStream::pair().unwrap();
     let (wake, _) = mpsc::channel(1);
@@ -4476,6 +4476,7 @@ async fn a_rejected_session_mode_change_reports_the_failure_and_leaves_the_mode_
     coordinator.await.unwrap().unwrap();
 }
 
+// Wait for the event: the serialized writer and durable SQLite commit have no time bound.
 #[tokio::test]
 async fn execution_mode_restoration_waits_for_idle_and_records_the_confirmed_mode() {
     let request = RelayRequest::Submit {
@@ -4492,7 +4493,7 @@ async fn execution_mode_restoration_waits_for_idle_and_records_the_confirmed_mod
     let (event_tx, event_rx) = runtime_event_channel();
     let (wake_tx, wake_rx) = mpsc::channel(1);
     let (command_tx, mut command_rx) = mpsc::channel(4);
-    let coordinator = mj_core::runtime::spawn(run_relay_coordinator(
+    let mut coordinator = mj_core::runtime::spawn(run_relay_coordinator(
         relay.clone(),
         event_rx,
         wake_rx,
@@ -4525,10 +4526,13 @@ async fn execution_mode_restoration_waits_for_idle_and_records_the_confirmed_mod
             usage: None,
         })
         .unwrap();
-    assert!(matches!(
-        tokio::time::timeout(std::time::Duration::from_secs(1), command_rx.recv()).await.unwrap().unwrap(),
-        CommandRequest::RestoreExecutionMode { request_id } if request_id == "restore-mode"
-    ));
+    let observed = tokio::select! {
+        command = command_rx.recv() => command,
+        result = &mut coordinator => panic!("relay coordinator exited before restoring execution mode: {result:?}"),
+    };
+    assert!(
+        matches!(observed, Some(CommandRequest::RestoreExecutionMode { request_id }) if request_id == "restore-mode")
+    );
     event_tx
         .send(RuntimeEvent::ConfigApplied {
             request_id: "restore-mode".into(),
@@ -7245,7 +7249,8 @@ async fn closed_relay_stays_attachable_after_the_acp_runtime_stops() {
     let relay = Arc::new(RelayCell::new(durable));
 
     let socket = temp.path().join("closed-relay.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let (listener, _socket_guard) =
+        mj_core::local_sockets::bind_owned_local_listener(&socket).unwrap();
     let (wake_tx, wake_rx) = mpsc::channel(1);
     drop(wake_rx);
     let (fatal_tx, fatal_rx) = fatal_reports();
@@ -8571,7 +8576,7 @@ fn attach_frame(request_id: &str, after_ordinal: u64, after_digest: &str) -> Vec
 /// fsync is deliberately left out of it.
 struct LiveRecorder {
     stop: Arc<std::sync::atomic::AtomicBool>,
-    task: tokio::task::JoinHandle<(u64, std::time::Duration)>,
+    task: mj_core::runtime::JoinHandle<(u64, std::time::Duration)>,
 }
 
 impl LiveRecorder {
@@ -10810,7 +10815,7 @@ async fn coordinator_behind_a_ready_barrier(
     Arc<RelayCell>,
     mpsc::Sender<RuntimeEvent>,
     mpsc::Sender<()>,
-    tokio::task::JoinHandle<anyhow::Result<()>>,
+    mj_core::runtime::JoinHandle<anyhow::Result<()>>,
     mj_core::relay::RelayCursor,
 ) {
     let mut durable = DurableRelay::open(temp.path(), SESSION_ID, "1.0.0").unwrap();
@@ -14463,6 +14468,8 @@ fn session_git_reads_forge_credentials_only_when_credentialed() {
     }
 }
 
+// Hard-won: 538c97179: reading quiescence through the relay writer stalled an
+// empty hook drain behind a sync write.
 #[tokio::test(flavor = "current_thread")]
 async fn injected_sync_stall_does_not_block_empty_claude_or_codex_hook() {
     use crate::relay::HarnessTurnPolicy;

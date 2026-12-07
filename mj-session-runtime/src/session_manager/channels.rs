@@ -133,7 +133,7 @@ type RequestBudgets = Arc<Mutex<std::collections::HashMap<SessionRequestStream, 
 pub struct SessionRequestOrder {
     sender: mpsc::Sender<OrderedRequest>,
     budgets: RequestBudgets,
-    supervisor: tokio::task::JoinHandle<()>,
+    supervisor: mj_core::runtime::JoinHandle<()>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -311,7 +311,7 @@ async fn supervise_requests(mut requests: mpsc::Receiver<OrderedRequest>) {
 /// and early-return paths that cannot await.
 pub struct SessionManagerShutdown {
     pub signal: Option<oneshot::Sender<()>>,
-    pub task: Option<tokio::task::JoinHandle<()>>,
+    pub task: Option<mj_core::runtime::JoinHandle<()>>,
 }
 
 impl SessionManagerShutdown {
@@ -337,8 +337,24 @@ impl Drop for SessionManagerShutdown {
     }
 }
 
-pub type SyncRepositoryProvider =
-    Arc<dyn Fn(&str) -> Result<Vec<mj_core::relay::SyncRepository>> + Send + Sync>;
+#[derive(Default)]
+pub struct SyncInputs {
+    pub repositories: Vec<mj_core::relay::SyncRepository>,
+    pub report_directories: Vec<PathBuf>,
+}
+
+impl From<Vec<mj_core::relay::SyncRepository>> for SyncInputs {
+    fn from(repositories: Vec<mj_core::relay::SyncRepository>) -> Self {
+        Self {
+            repositories,
+            report_directories: Vec::new(),
+        }
+    }
+}
+
+pub type SyncRepositoryProvider = Arc<
+    dyn Fn(&str, Option<Vec<mj_core::relay::SyncRepository>>) -> Result<SyncInputs> + Send + Sync,
+>;
 
 #[derive(Clone)]
 pub struct CoalescedUpdateSender {

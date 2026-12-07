@@ -117,7 +117,7 @@ func (d *DashboardState) SetNativeAgentSnapshot(views core.SnapshotMap[string, c
 			d.state.Mut().Sessions.Remove(id)
 			delete(*d.nativeAgents.Mut(), id)
 			delete(*d.sessionDetails.Mut(), id)
-			delete(*d.projectSources.Mut(), id)
+			d.projectSources.Mut().Remove(id)
 			continue
 		}
 		view := *change.view
@@ -250,7 +250,7 @@ func (d *DashboardState) nativeAgentKey(key tea.KeyMsg) DashboardAction {
 			return nil
 		}
 		id, ok = d.SelectedSessionID()
-	case d.focus == FocusPrompt:
+	case d.focus == FocusPrompt || d.focus == FocusTranscript:
 		id, ok = d.CurrentSessionID()
 	}
 	if !ok {

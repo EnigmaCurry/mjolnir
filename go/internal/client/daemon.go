@@ -517,10 +517,10 @@ func (v *ImportedBundle) UnmarshalJSON(data []byte) error {
 	return daemonDecodeStruct(data, (*plain)(v), true)
 }
 
-// WikiRow is one session in the user's SessionWiki index, as a control
+// WikiRow is one session in the user's history index, as a control
 // surface shows it.
 //
-// It is the daemon's own shape rather than SessionWiki's row: it carries the
+// It is the daemon's own shape rather than the index's row: it carries the
 // search snippet that found the row and, for a Mjolnir session this daemon
 // still holds, the id that resumes it instead of restoring it.
 type WikiRow struct {
@@ -531,7 +531,7 @@ type WikiRow struct {
 	Started *string `json:"started"`
 	Msgs    int64   `json:"msgs"`
 	Preview *string `json:"preview"`
-	// Archived: the tool deleted its own copy and SessionWiki kept the
+	// Archived: the tool deleted its own copy and the history index kept the
 	// transcript.
 	Archived bool `json:"archived"`
 	// NativeID is the session id the tool that ran it knows it by, when its
@@ -568,7 +568,7 @@ func (v *WikiRow) UnmarshalJSON(data []byte) error {
 	return daemonDecodeStruct(data, (*plain)(v), true)
 }
 
-// WikiIndexState is how far along the daemon's SessionWiki index is when a
+// WikiIndexState is how far along the daemon's history index is when a
 // search answers. The zero value is the Rust default, WikiIndexStateIndexing.
 type WikiIndexState int
 
@@ -871,13 +871,13 @@ func (s *WikiSessionStatus) UnmarshalText(text []byte) error {
 	return daemonUnknownVariant(string(text), []string{"mine", "archived", "native"})
 }
 
-// WikiSessionInfo is one row of the SessionWiki index, with what Mjolnir
+// WikiSessionInfo is one row of the history index, with what Mjolnir
 // knows about it.
 //
 // This is what `mj resume --wiki` branches on and what `mj sessions
 // --session` reports when the id names no Mjolnir session.
 type WikiSessionInfo struct {
-	// WikiID is the SessionWiki id of the row.
+	// WikiID is the history index id of the row.
 	WikiID string `json:"wiki_id"`
 	// Tool is the tool that produced the session, as SessionWiki names it.
 	Tool string `json:"tool"`
@@ -918,7 +918,7 @@ func (v *WikiSessionInfo) UnmarshalJSON(data []byte) error {
 // WikiRestoreRequest starts a new session carrying a compacted hand-off from
 // an archived one.
 type WikiRestoreRequest struct {
-	// WikiID is the SessionWiki session id to restore from.
+	// WikiID is the history index session id to restore from.
 	WikiID           string `json:"wiki_id"`
 	WorkspaceID      string `json:"workspace_id"`
 	ProfileID        string `json:"profile_id"`
@@ -1160,6 +1160,7 @@ type SessionLifecycleRequest interface {
 
 type SessionLifecycleRequestSuspend struct {
 	SessionID           string                `json:"session_id"`
+	Interrupt           bool                  `json:"interrupt,omitempty"`
 	DiscardUntracked    core.UntrackedConsent `json:"discard_untracked" serde:"default"`
 	AbortOperations     core.OperationConsent `json:"abort_operations" serde:"default"`
 	WithoutCheckpoint   bool                  `json:"without_checkpoint" serde:"default"`
@@ -1335,8 +1336,8 @@ type CreateSessionRequest struct {
 	// NoLaterHistory: with At, start the workspace with At, Base and their
 	// ancestors only: no `origin` remote, remote-tracking refs, tags, or
 	// clone-cache objects. Base must then be a full commit object ID, and the
-	// bundle must hold one repository. The session cannot be resumed or
-	// moved.
+	// bundle must hold one repository. Resume and Move keep this limit: the
+	// workspace gets back only that history and the session's own work.
 	NoLaterHistory bool `json:"no_later_history,omitempty" serde:"default"`
 	// Subagents: omitted uses the selected profile's subagent setting. Also
 	// read under its old name, `mjolnir_subagents`, through
@@ -1571,6 +1572,11 @@ type DaemonActionPrepareUpgrade struct{}
 // and say nothing about what the upgrade is waiting for.
 type DaemonActionUpgradeBlockers struct{}
 
+// DaemonActionLaunchIdentity is the launch ID of this daemon, if it has an
+// exit waiter. Older daemons may close the connection on this unknown
+// request; callers must reconnect.
+type DaemonActionLaunchIdentity struct{}
+
 // DaemonActionIdentity is this daemon's per-start identity, build and placement. Added
 // after protocol 74, so it is deliberately not part of the frozen management
 // subset: a client asks only a daemon of its own protocol.
@@ -1584,6 +1590,7 @@ func (DaemonActionProveIdentity) isDaemonAction()   {}
 func (DaemonActionPing) isDaemonAction()            {}
 func (DaemonActionPrepareUpgrade) isDaemonAction()  {}
 func (DaemonActionUpgradeBlockers) isDaemonAction() {}
+func (DaemonActionLaunchIdentity) isDaemonAction()  {}
 func (DaemonActionIdentity) isDaemonAction()        {}
 func (DaemonActionStatus) isDaemonAction()          {}
 func (DaemonActionStop) isDaemonAction()            {}
@@ -1605,6 +1612,10 @@ func (DaemonActionUpgradeBlockers) MarshalJSON() ([]byte, error) {
 	return daemonAdjacentJSON("action", "arguments", "upgrade_blockers", nil)
 }
 
+func (DaemonActionLaunchIdentity) MarshalJSON() ([]byte, error) {
+	return daemonAdjacentJSON("action", "arguments", "launch_identity", nil)
+}
+
 func (DaemonActionIdentity) MarshalJSON() ([]byte, error) {
 	return daemonAdjacentJSON("action", "arguments", "identity", nil)
 }
@@ -1624,6 +1635,7 @@ var daemonActionVariantNames = []string{
 	"ping",
 	"prepare_upgrade",
 	"upgrade_blockers",
+	"launch_identity",
 	"identity",
 	"status",
 	"stop",
@@ -1645,6 +1657,8 @@ func UnmarshalDaemonActionJSON(data []byte) (DaemonAction, error) {
 		return DaemonActionPrepareUpgrade{}, nil
 	case "upgrade_blockers":
 		return DaemonActionUpgradeBlockers{}, nil
+	case "launch_identity":
+		return DaemonActionLaunchIdentity{}, nil
 	case "identity":
 		return DaemonActionIdentity{}, nil
 	case "status":
@@ -1765,6 +1779,12 @@ type DaemonReplyUpgradeBlockers struct {
 	Blockers []string
 }
 
+// DaemonReplyLaunchIdentity is the daemon's launch ID, nil when it has no
+// exit waiter. It answers DaemonActionLaunchIdentity.
+type DaemonReplyLaunchIdentity struct {
+	ID *string
+}
+
 type DaemonReplyIdentity struct {
 	Identity DaemonIdentity
 }
@@ -1779,6 +1799,7 @@ func (DaemonReplyIdentityProof) isDaemonReply()   {}
 func (DaemonReplyPong) isDaemonReply()            {}
 func (DaemonReplyUpgradePending) isDaemonReply()  {}
 func (DaemonReplyUpgradeBlockers) isDaemonReply() {}
+func (DaemonReplyLaunchIdentity) isDaemonReply()  {}
 func (DaemonReplyIdentity) isDaemonReply()        {}
 func (DaemonReplyStatus) isDaemonReply()          {}
 func (DaemonReplyDone) isDaemonReply()            {}
@@ -1793,6 +1814,10 @@ func (DaemonReplyUpgradePending) MarshalJSON() ([]byte, error) {
 
 func (v DaemonReplyUpgradeBlockers) MarshalJSON() ([]byte, error) {
 	return daemonAdjacentValue("reply", "value", "upgrade_blockers", v.Blockers)
+}
+
+func (v DaemonReplyLaunchIdentity) MarshalJSON() ([]byte, error) {
+	return daemonAdjacentValue("reply", "value", "launch_identity", v.ID)
 }
 
 func (v DaemonReplyIdentity) MarshalJSON() ([]byte, error) {
@@ -1814,6 +1839,7 @@ var daemonReplyVariantNames = []string{
 	"pong",
 	"upgrade_pending",
 	"upgrade_blockers",
+	"launch_identity",
 	"identity",
 	"status",
 	"done",
@@ -1837,6 +1863,16 @@ func UnmarshalDaemonReplyJSON(data []byte) (DaemonReply, error) {
 		var v DaemonReplyUpgradeBlockers
 		if err := daemonDecodeRequired(body, "value", &v.Blockers); err != nil {
 			return nil, err
+		}
+		return v, nil
+	case "launch_identity":
+		// An Option payload that is absent reads as None, as serde's
+		// missing-field rule gives an adjacently tagged newtype variant.
+		var v DaemonReplyLaunchIdentity
+		if body != nil {
+			if err := daemonDecodeValue(body, &v.ID); err != nil {
+				return nil, err
+			}
 		}
 		return v, nil
 	case "identity":
@@ -1952,7 +1988,7 @@ type ResumeCandidate struct {
 	Origin        string `json:"origin"`
 	Project       string `json:"project"`
 	HasCheckpoint bool   `json:"has_checkpoint"`
-	// LastActivityMs is the checkpoint's creation time, or the record's last
+	// LastActivityMs is the newest recovery copy's time, or the record's last
 	// update without one; nil when neither parses.
 	LastActivityMs *int64                 `json:"last_activity_ms"`
 	Publication    *core.PublicationState `json:"publication"`
@@ -1993,10 +2029,7 @@ func ResumeCandidateOf(record *core.SessionRecord, config *core.Config) ResumeCa
 	if len(title) > ResumeCandidateTitleChars {
 		title = title[:ResumeCandidateTitleChars]
 	}
-	var lastActivityMs *int64
-	if record.Checkpoint != nil {
-		lastActivityMs = timestampMs(record.Checkpoint.CreatedAt)
-	}
+	lastActivityMs := record.LatestRecoveryCopyAtMs()
 	if lastActivityMs == nil {
 		lastActivityMs = timestampMs(record.UpdatedAt)
 	}
@@ -2021,7 +2054,7 @@ func ResumeCandidateOf(record *core.SessionRecord, config *core.Config) ResumeCa
 		Title:             string(title),
 		Origin:            record.ProjectTarget(config, record.TargetTemplateID),
 		Project:           record.ProjectName(config),
-		HasCheckpoint:     record.Checkpoint != nil,
+		HasCheckpoint:     record.HasRecoveryCopy(),
 		LastActivityMs:    lastActivityMs,
 		Publication:       publication,
 		CheckpointArchive: checkpointArchive,
@@ -2163,7 +2196,7 @@ func ReadMetadata() (DaemonMetadata, error) {
 	if err != nil {
 		return DaemonMetadata{}, err
 	}
-	if metadata.ProtocolVersion != ProtocolVersion {
+	if !SameDaemonProtocol(metadata.ProtocolVersion) {
 		return DaemonMetadata{}, fmt.Errorf("daemon protocol %d is incompatible with client protocol %d",
 			metadata.ProtocolVersion, ProtocolVersion)
 	}
@@ -2554,10 +2587,28 @@ func (c *DaemonClient) HTTP(ctx context.Context) (*HttpDaemonClient, error) {
 	return HttpDaemonClientFromDaemonClient(ctx, c)
 }
 
+// LaunchIdentity is the launch ID of the daemon, if it has an exit waiter. An
+// older daemon may close the connection on this unknown request; callers
+// must reconnect.
+func (c *DaemonClient) LaunchIdentity(ctx context.Context) (*string, error) {
+	reply, err := c.Request(ctx, DaemonActionLaunchIdentity{})
+	matched, err := daemonExpect[DaemonReplyLaunchIdentity](reply, err, "unexpected daemon launch identity reply")
+	return matched.ID, err
+}
+
 func (c *DaemonClient) Identity(ctx context.Context) (DaemonIdentity, error) {
 	reply, err := c.Request(ctx, DaemonActionIdentity{})
 	matched, err := daemonExpect[DaemonReplyIdentity](reply, err, "unexpected daemon identity reply")
 	return matched.Identity, err
+}
+
+// GuardianStats is the daemon's recorded Guardian reviews and the host's GPUs.
+func (c *DaemonClient) GuardianStats(ctx context.Context) (core.GuardianStatsResponse, error) {
+	api, err := c.HTTP(ctx)
+	if err != nil {
+		return core.GuardianStatsResponse{}, err
+	}
+	return api.GuardianStats(ctx)
 }
 
 // Config is the configuration the daemon serves. Clients use this instead of
@@ -3024,7 +3075,7 @@ func (c *DaemonClient) RestartSession(ctx context.Context, sessionID string) err
 }
 
 func (c *DaemonClient) RestartSessionWithAck(ctx context.Context, sessionID string, acknowledgeContainerRecreation bool) error {
-	if c.metadata.ProtocolVersion != ProtocolVersion {
+	if !SameDaemonProtocol(c.metadata.ProtocolVersion) {
 		return fmt.Errorf("cannot Restart a session: daemon protocol %d does not match client protocol %d; restart the daemon, then try again",
 			c.metadata.ProtocolVersion, ProtocolVersion)
 	}
@@ -3163,6 +3214,10 @@ func (m *ManagementClient) Metadata() DaemonMetadata {
 // Close drops the management connection, as dropping the Rust client does.
 func (m *ManagementClient) Close() { m.inner.Close() }
 
+func (m *ManagementClient) LaunchIdentity(ctx context.Context) (*string, error) {
+	return m.inner.LaunchIdentity(ctx)
+}
+
 func (m *ManagementClient) Identity(ctx context.Context) (DaemonIdentity, error) {
 	return m.inner.Identity(ctx)
 }
@@ -3194,6 +3249,12 @@ func ConnectManagement(ctx context.Context) (*ManagementClient, error) {
 		return nil, err
 	}
 	return &ManagementClient{inner: inner}, nil
+}
+
+// SameDaemonProtocol reports whether the daemon and client use the same wire
+// contract.
+func SameDaemonProtocol(protocol uint32) bool {
+	return protocol == ProtocolVersion
 }
 
 // EnsureSupportedDaemonProtocol refuses to speak to a daemon whose protocol

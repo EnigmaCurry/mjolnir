@@ -184,7 +184,7 @@ pub(crate) fn spawn(
     manager: SessionManagerControl,
     updates: DelegationUpdates,
     cancellation: CancellationToken,
-) -> (Services, tokio::task::JoinHandle<Result<()>>) {
+) -> (Services, mj_core::runtime::JoinHandle<Result<()>>) {
     spawn_with_quota_source_reader(
         state,
         manager,
@@ -200,7 +200,7 @@ fn spawn_with_quota_source_reader(
     updates: DelegationUpdates,
     cancellation: CancellationToken,
     quota_source_reader: QuotaSourceReader,
-) -> (Services, tokio::task::JoinHandle<Result<()>>) {
+) -> (Services, mj_core::runtime::JoinHandle<Result<()>>) {
     let policy = policy::Policy::new(
         state.clone(),
         &manager,
@@ -1307,6 +1307,20 @@ mod tests {
     use mj_controller::controller::test_support::{IsolatedTest, test_name};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    fn record_mailbox_receipt(key: &str, command: &str, ordinal: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(mj_controller::database::begin_mailbox_attempt(
+            key,
+            command,
+            "test-attempt"
+        )?);
+        mj_controller::database::mark_mailbox_event_accepted_for_attempt(
+            key,
+            command,
+            ordinal,
+            "test-attempt",
+        )
+    }
+
     #[test]
     fn a_claim_reply_can_commit_the_mailbox_route() {
         let claimed = ["route-me".to_owned()];
@@ -2049,6 +2063,7 @@ mod tests {
         state: Arc<RuntimeState>,
         backend: Arc<ApiBackend>,
         parks: Arc<ToggleParent>,
+        _upgrades: crate::worker_upgrade::WorkerUpgradeCoordinator,
     }
 
     struct ToggleParent {
@@ -2115,7 +2130,11 @@ mod tests {
             mj_controller::database::save_subagent_session(&child, &relation).unwrap();
             let manager =
                 crate::daemon::tests::TestRemoteManager::for_sessions(&["child", "parent"]).await;
-            let state = crate::daemon::tests::test_runtime_state_with_manager(&manager);
+            // The live daemon keeps this coordinator for its lifetime. Dropping
+            // it closes the shared gate and correctly defers every park.
+            let (state, upgrades) =
+                crate::daemon::tests::test_runtime_state_with_live_upgrade(&manager);
+            assert!(!state.session_gate().is_closed());
             let parks = Arc::new(ToggleParent {
                 running: true.into(),
                 parks: AtomicUsize::new(0),
@@ -2133,6 +2152,7 @@ mod tests {
                 state,
                 backend,
                 parks,
+                _upgrades: upgrades,
             }
         }
 
@@ -2746,7 +2766,7 @@ mod tests {
             .unwrap()
             .expect("the report is in the outbox")
             .key;
-        mj_controller::database::mark_mailbox_event_accepted(&key, "mailbox-command", 12).unwrap();
+        record_mailbox_receipt(&key, "mailbox-command", 12).unwrap();
         held.parent_view(Idle, 12, vec![key.clone()]).await;
         let (done, _) = held.settle(liveness(10, 1), &turn).await;
         assert!(matches!(done, ChildCompletion::ParkAfterParentTurn { .. }));
@@ -2811,7 +2831,7 @@ mod tests {
         .unwrap();
         assert_eq!(held.park().await.unwrap(), ParkOutcome::Busy);
         assert!(held.manager.stopped_tasks.is_empty());
-        mj_controller::database::mark_mailbox_event_accepted(&event.key, "command", 3).unwrap();
+        record_mailbox_receipt(&event.key, "command", 3).unwrap();
 
         // Idle and nothing waiting: every task the worker can stop is stopped.
         let _ = held.park().await;
@@ -3000,6 +3020,8 @@ mod tests {
         d2_session.id = "depth2-worker".into();
         d2_session.state = mj_core::state::SessionState::Running;
         let d2_record = mj_core::subagent::SubagentRecord {
+            task_type: None,
+            spawn_worktree: None,
             resume_with_parent: false,
             kind: mj_core::subagent::SubagentKind::Worker,
             reviewer_launch: None,

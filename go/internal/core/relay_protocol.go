@@ -17,11 +17,16 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 )
+
+// LiveSyncNativePrefix is the mirror namespace for checkpoint
+// NativeArtifact paths.
+const LiveSyncNativePrefix = "native/"
 
 // RelayVersionRange refuses unknown fields.
 type RelayVersionRange struct {
@@ -50,6 +55,448 @@ func (r RelayVersionRange) Negotiate(peer RelayVersionRange) (uint32, bool) {
 	minimum := max(r.Min, peer.Min)
 	maximum := min(r.Max, peer.Max)
 	return maximum, minimum <= maximum
+}
+
+// SyncType is how a file is synchronized: an append log, a compressed
+// append log, a whole file or the pages of a SQLite database.
+type SyncType string
+
+const (
+	SyncTypeAppendLog           SyncType = "append_log"
+	SyncTypeCompressedAppendLog SyncType = "compressed_append_log"
+	SyncTypeWholeFile           SyncType = "whole_file"
+	SyncTypeSqlitePages         SyncType = "sqlite_pages"
+)
+
+// UnmarshalJSON accepts only the snake_case variants, as serde does.
+func (t *SyncType) UnmarshalJSON(data []byte) error {
+	syncType, err := relayDecodeVariantName(data, SyncTypeAppendLog, SyncTypeCompressedAppendLog, SyncTypeWholeFile, SyncTypeSqlitePages)
+	if err == nil {
+		*t = syncType
+	}
+	return err
+}
+
+// KnownFile is a file already present in the daemon mirror. The inode
+// detects replacement even when the tail happens to be identical.
+type KnownFile struct {
+	Path     string         `json:"path"`
+	SyncType SyncType       `json:"sync_type"`
+	Inode    *string        `json:"inode"`
+	State    KnownFileState `json:"state"`
+}
+
+// UnmarshalJSON decodes as serde's derive does: path, sync_type and state
+// are required (inode is an Option) and the state goes through its
+// variant decoder.
+func (f *KnownFile) UnmarshalJSON(data []byte) error {
+	var decoded struct {
+		Path     string          `json:"path"`
+		SyncType SyncType        `json:"sync_type"`
+		Inode    *string         `json:"inode"`
+		State    json.RawMessage `json:"state"`
+	}
+	if err := SerdeDecodeStruct(data, &decoded, false); err != nil {
+		return err
+	}
+	state, err := UnmarshalKnownFileStateJSON(decoded.State)
+	if err != nil {
+		return err
+	}
+	*f = KnownFile{Path: decoded.Path, SyncType: decoded.SyncType, Inode: decoded.Inode, State: state}
+	return nil
+}
+
+// KnownFileState is what the daemon mirror holds of a known file: an append
+// log (its length and the hash of its tail), a whole file (its hash) or
+// the pages of a database. Internally tagged by "type".
+type KnownFileState interface {
+	json.Marshaler
+	isKnownFileState()
+}
+
+type KnownFileStateAppend struct {
+	Len        uint64 `json:"len"`
+	TailSha256 string `json:"tail_sha256"`
+}
+
+func (KnownFileStateAppend) isKnownFileState() {}
+
+// MarshalJSON writes the serde-tagged form of KnownFileStateAppend.
+func (v KnownFileStateAppend) MarshalJSON() ([]byte, error) {
+	type plain KnownFileStateAppend
+	return relayInternalJSON("type", "append", plain(v))
+}
+
+type KnownFileStateWhole struct {
+	Sha256 string `json:"sha256"`
+}
+
+func (KnownFileStateWhole) isKnownFileState() {}
+
+// MarshalJSON writes the serde-tagged form of KnownFileStateWhole.
+func (v KnownFileStateWhole) MarshalJSON() ([]byte, error) {
+	type plain KnownFileStateWhole
+	return relayInternalJSON("type", "whole", plain(v))
+}
+
+type KnownFileStatePages struct {
+	PageSize   uint32   `json:"page_size"`
+	PageHashes []string `json:"page_hashes"`
+}
+
+func (KnownFileStatePages) isKnownFileState() {}
+
+// MarshalJSON writes the serde-tagged form of KnownFileStatePages.
+func (v KnownFileStatePages) MarshalJSON() ([]byte, error) {
+	type plain KnownFileStatePages
+	v.PageHashes = relayNonNil(v.PageHashes)
+	return relayInternalJSON("type", "pages", plain(v))
+}
+
+// UnmarshalKnownFileStateJSON decodes the serde-tagged form of KnownFileState.
+func UnmarshalKnownFileStateJSON(data []byte) (KnownFileState, error) {
+	name, err := relaySplitInternal(data, "type")
+	if err != nil {
+		return nil, fmt.Errorf("decode KnownFileState: %w", err)
+	}
+	switch name {
+	case "append":
+		var v KnownFileStateAppend
+		return v, SerdeDecodeStruct(data, &v, false)
+	case "whole":
+		var v KnownFileStateWhole
+		return v, SerdeDecodeStruct(data, &v, false)
+	case "pages":
+		var v KnownFileStatePages
+		return v, SerdeDecodeStruct(data, &v, false)
+	}
+	return nil, serdeUnknownVariant(name, "append", "whole", "pages")
+}
+
+// SyncFile is one file of a prepared sync and what the daemon must fetch to
+// bring its copy up to date.
+type SyncFile struct {
+	Path     string        `json:"path"`
+	SyncType SyncType      `json:"sync_type"`
+	Inode    *string       `json:"inode"`
+	Delta    SyncFileDelta `json:"delta"`
+}
+
+// UnmarshalJSON decodes as serde's derive does: path, sync_type and delta
+// are required (inode is an Option) and the delta goes through its variant
+// decoder.
+func (f *SyncFile) UnmarshalJSON(data []byte) error {
+	var decoded struct {
+		Path     string          `json:"path"`
+		SyncType SyncType        `json:"sync_type"`
+		Inode    *string         `json:"inode"`
+		Delta    json.RawMessage `json:"delta"`
+	}
+	if err := SerdeDecodeStruct(data, &decoded, false); err != nil {
+		return err
+	}
+	delta, err := UnmarshalSyncFileDeltaJSON(decoded.Delta)
+	if err != nil {
+		return err
+	}
+	*f = SyncFile{Path: decoded.Path, SyncType: decoded.SyncType, Inode: decoded.Inode, Delta: delta}
+	return nil
+}
+
+// SyncRepository is a daemon-owned repository location and capture policy
+// on the worker target.
+type SyncRepository struct {
+	ID             string         `json:"id"`
+	Checkout       string         `json:"checkout"`
+	Primary        bool           `json:"primary"`
+	Managed        bool           `json:"managed,omitempty"`
+	OriginOverride *string        `json:"origin_override"`
+	AcceptedOrigin AcceptedOrigin `json:"accepted_origin,omitzero" serde:"default"`
+	Cutoff         *[]string      `json:"cutoff"`
+}
+
+// AcceptedOriginKind names the variant of an AcceptedOrigin. The zero value
+// is NotAccepted, Rust's #[default].
+type AcceptedOriginKind uint8
+
+const (
+	AcceptedOriginKindNotAccepted AcceptedOriginKind = iota
+	AcceptedOriginKindURL
+	AcceptedOriginKindNoOrigin
+	AcceptedOriginKindPresentURLUnknown
+)
+
+// AcceptedOrigin is serde's adjacently tagged enum (tag "type", content
+// "url"): NotAccepted, Url(String), NoOrigin and PresentUrlUnknown. It is one
+// struct with a kind, so that the zero value is the Rust default; URL is set
+// only for the URL kind.
+type AcceptedOrigin struct {
+	Kind AcceptedOriginKind
+	URL  string
+}
+
+// IsZero is Rust's is_not_accepted: it lets omitzero skip the default.
+func (o AcceptedOrigin) IsZero() bool { return o.Kind == AcceptedOriginKindNotAccepted }
+
+// MarshalJSON writes the serde-tagged form.
+func (o AcceptedOrigin) MarshalJSON() ([]byte, error) {
+	switch o.Kind {
+	case AcceptedOriginKindNotAccepted:
+		return relayAdjacentJSON("type", "url", "not_accepted", nil)
+	case AcceptedOriginKindURL:
+		var b bytes.Buffer
+		b.WriteByte('{')
+		relayWriteKey(&b, "type")
+		relayWriteString(&b, "url")
+		b.WriteByte(',')
+		relayWriteKey(&b, "url")
+		relayWriteString(&b, o.URL)
+		b.WriteByte('}')
+		return b.Bytes(), nil
+	case AcceptedOriginKindNoOrigin:
+		return relayAdjacentJSON("type", "url", "no_origin", nil)
+	case AcceptedOriginKindPresentURLUnknown:
+		return relayAdjacentJSON("type", "url", "present_url_unknown", nil)
+	}
+	return nil, fmt.Errorf("unknown accepted origin kind %d", o.Kind)
+}
+
+// UnmarshalJSON reads the serde-tagged form: a unit variant takes no content
+// (null is accepted), and Url takes a string.
+func (o *AcceptedOrigin) UnmarshalJSON(data []byte) error {
+	name, content, err := relaySplitAdjacent(data, "type", "url", false)
+	if err != nil {
+		return fmt.Errorf("decode AcceptedOrigin: %w", err)
+	}
+	if name == "url" {
+		var url *string
+		if len(content) == 0 {
+			return missingField("url")
+		}
+		if err := json.Unmarshal(content, &url); err != nil {
+			return err
+		}
+		if url == nil {
+			return errors.New("invalid type: null, expected a string")
+		}
+		*o = AcceptedOrigin{Kind: AcceptedOriginKindURL, URL: *url}
+		return nil
+	}
+	var kind AcceptedOriginKind
+	switch name {
+	case "not_accepted":
+		kind = AcceptedOriginKindNotAccepted
+	case "no_origin":
+		kind = AcceptedOriginKindNoOrigin
+	case "present_url_unknown":
+		kind = AcceptedOriginKindPresentURLUnknown
+	default:
+		return serdeUnknownVariant(name, "not_accepted", "url", "no_origin", "present_url_unknown")
+	}
+	if len(content) > 0 && string(bytes.TrimSpace(content)) != "null" {
+		return errors.New("invalid type: unit variant content, expected unit")
+	}
+	*o = AcceptedOrigin{Kind: kind}
+	return nil
+}
+
+// MarshalJSON writes a present empty cutoff as [], as serde does.
+func (r SyncRepository) MarshalJSON() ([]byte, error) {
+	type plain SyncRepository
+	if r.Cutoff != nil && *r.Cutoff == nil {
+		empty := []string{}
+		r.Cutoff = &empty
+	}
+	return relayMarshalJSON(plain(r))
+}
+
+// UnmarshalJSON decodes as serde's derive does: id, checkout and primary are
+// required; origin_override and cutoff are Options.
+func (r *SyncRepository) UnmarshalJSON(data []byte) error {
+	type plain SyncRepository
+	var decoded plain
+	if err := SerdeDecodeStruct(data, &decoded, false); err != nil {
+		return err
+	}
+	*r = SyncRepository(decoded)
+	return nil
+}
+
+// RepositoryGitCapture is the outcome of capturing one repository.
+type RepositoryGitCapture struct {
+	ID      string     `json:"id"`
+	Capture GitCapture `json:"capture"`
+}
+
+// UnmarshalJSON decodes as serde's derive does: both fields are required and
+// the capture goes through its variant decoder.
+func (c *RepositoryGitCapture) UnmarshalJSON(data []byte) error {
+	var decoded struct {
+		ID      string          `json:"id"`
+		Capture json.RawMessage `json:"capture"`
+	}
+	if err := SerdeDecodeStruct(data, &decoded, false); err != nil {
+		return err
+	}
+	capture, err := UnmarshalGitCaptureJSON(decoded.Capture)
+	if err != nil {
+		return err
+	}
+	*c = RepositoryGitCapture{ID: decoded.ID, Capture: capture}
+	return nil
+}
+
+// GitCapture is the outcome of capturing this worker's checkout. Failed
+// captures inherit the previously published Git part; an initial owned
+// capture must succeed. Internally tagged by "type".
+type GitCapture interface {
+	json.Marshaler
+	isGitCapture()
+}
+
+type GitCaptureBorrowed struct{}
+
+func (GitCaptureBorrowed) isGitCapture() {}
+
+// MarshalJSON writes the serde-tagged form of GitCaptureBorrowed.
+func (v GitCaptureBorrowed) MarshalJSON() ([]byte, error) {
+	return relayInternalJSON("type", "borrowed", nil)
+}
+
+type GitCaptureCaptured struct{}
+
+func (GitCaptureCaptured) isGitCapture() {}
+
+// MarshalJSON writes the serde-tagged form of GitCaptureCaptured.
+func (v GitCaptureCaptured) MarshalJSON() ([]byte, error) {
+	return relayInternalJSON("type", "captured", nil)
+}
+
+// GitCaptureRetained is Rust's GitCapture::Retained { checkout }.
+type GitCaptureRetained struct {
+	Checkout string `json:"checkout"`
+}
+
+func (GitCaptureRetained) isGitCapture() {}
+
+// MarshalJSON writes the serde-tagged form of GitCaptureRetained.
+func (v GitCaptureRetained) MarshalJSON() ([]byte, error) {
+	type plain GitCaptureRetained
+	return relayInternalJSON("type", "retained", plain(v))
+}
+
+type GitCaptureFailed struct {
+	Error string `json:"error"`
+}
+
+func (GitCaptureFailed) isGitCapture() {}
+
+// MarshalJSON writes the serde-tagged form of GitCaptureFailed.
+func (v GitCaptureFailed) MarshalJSON() ([]byte, error) {
+	type plain GitCaptureFailed
+	return relayInternalJSON("type", "failed", plain(v))
+}
+
+// UnmarshalGitCaptureJSON decodes the serde-tagged form of GitCapture.
+func UnmarshalGitCaptureJSON(data []byte) (GitCapture, error) {
+	name, err := relaySplitInternal(data, "type")
+	if err != nil {
+		return nil, fmt.Errorf("decode GitCapture: %w", err)
+	}
+	switch name {
+	case "borrowed":
+		return GitCaptureBorrowed{}, nil
+	case "captured":
+		return GitCaptureCaptured{}, nil
+	case "retained":
+		var v GitCaptureRetained
+		return v, SerdeDecodeStruct(data, &v, false)
+	case "failed":
+		var v GitCaptureFailed
+		return v, SerdeDecodeStruct(data, &v, false)
+	}
+	return nil, serdeUnknownVariant(name, "borrowed", "captured", "retained", "failed")
+}
+
+// SyncFileDelta is the change a worker reports for one file. Internally
+// tagged by "type".
+type SyncFileDelta interface {
+	json.Marshaler
+	isSyncFileDelta()
+}
+
+type SyncFileDeltaUnchanged struct{}
+
+func (SyncFileDeltaUnchanged) isSyncFileDelta() {}
+
+// MarshalJSON writes the serde-tagged form of SyncFileDeltaUnchanged.
+func (v SyncFileDeltaUnchanged) MarshalJSON() ([]byte, error) {
+	return relayInternalJSON("type", "unchanged", nil)
+}
+
+type SyncFileDeltaAppend struct {
+	From        uint64 `json:"from"`
+	To          uint64 `json:"to"`
+	RangeSha256 string `json:"range_sha256"`
+}
+
+func (SyncFileDeltaAppend) isSyncFileDelta() {}
+
+// MarshalJSON writes the serde-tagged form of SyncFileDeltaAppend.
+func (v SyncFileDeltaAppend) MarshalJSON() ([]byte, error) {
+	type plain SyncFileDeltaAppend
+	return relayInternalJSON("type", "append", plain(v))
+}
+
+type SyncFileDeltaWhole struct {
+	Len    uint64 `json:"len"`
+	Sha256 string `json:"sha256"`
+}
+
+func (SyncFileDeltaWhole) isSyncFileDelta() {}
+
+// MarshalJSON writes the serde-tagged form of SyncFileDeltaWhole.
+func (v SyncFileDeltaWhole) MarshalJSON() ([]byte, error) {
+	type plain SyncFileDeltaWhole
+	return relayInternalJSON("type", "whole", plain(v))
+}
+
+type SyncFileDeltaPages struct {
+	PageSize  uint32   `json:"page_size"`
+	PageCount uint32   `json:"page_count"`
+	Changed   []uint32 `json:"changed"`
+}
+
+func (SyncFileDeltaPages) isSyncFileDelta() {}
+
+// MarshalJSON writes the serde-tagged form of SyncFileDeltaPages.
+func (v SyncFileDeltaPages) MarshalJSON() ([]byte, error) {
+	type plain SyncFileDeltaPages
+	v.Changed = relayNonNil(v.Changed)
+	return relayInternalJSON("type", "pages", plain(v))
+}
+
+// UnmarshalSyncFileDeltaJSON decodes the serde-tagged form of SyncFileDelta.
+func UnmarshalSyncFileDeltaJSON(data []byte) (SyncFileDelta, error) {
+	name, err := relaySplitInternal(data, "type")
+	if err != nil {
+		return nil, fmt.Errorf("decode SyncFileDelta: %w", err)
+	}
+	switch name {
+	case "unchanged":
+		return SyncFileDeltaUnchanged{}, nil
+	case "append":
+		var v SyncFileDeltaAppend
+		return v, SerdeDecodeStruct(data, &v, false)
+	case "whole":
+		var v SyncFileDeltaWhole
+		return v, SerdeDecodeStruct(data, &v, false)
+	case "pages":
+		var v SyncFileDeltaPages
+		return v, SerdeDecodeStruct(data, &v, false)
+	}
+	return nil, serdeUnknownVariant(name, "unchanged", "append", "whole", "pages")
 }
 
 // ProjectMemoryWireTree is a connection-only memory tree. Plain trees retain
@@ -382,6 +829,8 @@ func ReviewerRequestActionName(request ReviewerRequest) string {
 
 func RelayRequestMethodName(request RelayRequest) string {
 	switch request := request.(type) {
+	case RelayRequestRequestQuiesce:
+		return "request_quiesce"
 	case RelayRequestSubmitPeerMailbox:
 		return "submit_peer_mailbox"
 	case RelayRequestClaimSubagentRequests:
@@ -436,8 +885,16 @@ func RelayRequestMethodName(request RelayRequest) string {
 		return "ack_mailbox"
 	case RelayRequestReserveIdle:
 		return "reserve_idle"
+	case RelayRequestReserveSuspendIdle:
+		return "reserve_suspend_idle"
 	case RelayRequestInstallPromptContext:
 		return "install_prompt_context"
+	case RelayRequestPrepareSync:
+		return "prepare_sync"
+	case RelayRequestReadSyncRange:
+		return "read_sync_range"
+	case RelayRequestReleaseSync:
+		return "release_sync"
 	case RelayRequestProjectMemorySnapshot:
 		return "project_memory_snapshot"
 	case RelayRequestInstallProjectMemorySnapshot:
@@ -533,6 +990,8 @@ func RelayRequestMethodName(request RelayRequest) string {
 // project-memory replacement in protocol 31.
 func RelayRequestMinimumProtocol(request RelayRequest) uint32 {
 	switch request := request.(type) {
+	case RelayRequestRequestQuiesce:
+		return RelayCutCheckedQuiesceProtocol
 	case RelayRequestReadRetiredLogins, RelayRequestAckRetiredLogin:
 		return RelayRetiredLoginAndContinuityProtocol
 	case RelayRequestAntigravityStop:
@@ -549,6 +1008,8 @@ func RelayRequestMinimumProtocol(request RelayRequest) uint32 {
 		return 33
 	case RelayRequestReserveIdle:
 		return 21
+	case RelayRequestReserveSuspendIdle:
+		return RelayAtomicSuspendProtocol
 	case RelayRequestHistoryQuery:
 		protocol, _ := HistoryQueryProtocolRequirement(request.Query)
 		return protocol
@@ -578,6 +1039,8 @@ func RelayRequestMinimumProtocol(request RelayRequest) uint32 {
 		return 2
 	case RelayRequestInstallPromptContext:
 		return 3
+	case RelayRequestPrepareSync, RelayRequestReadSyncRange, RelayRequestReleaseSync:
+		return RelayLiveSyncProtocol
 	case RelayRequestProjectMemorySnapshot, RelayRequestInstallProjectMemorySnapshot:
 		return 4
 	case RelayRequestReplaceProjectMemoryTree:
@@ -668,6 +1131,25 @@ func (e RelayRequestEnvelope) MarshalJSON() ([]byte, error) {
 	request, err := relayMarshalJSON(e.Request)
 	if err != nil {
 		return nil, err
+	}
+	if e.ProtocolVersion < RelaySyncReportDirectoriesProtocol && relayJSONString(relayMustPath(request, "method")) == "prepare_sync" {
+		if request, err = relayRewritePath(request, []string{"params"}, func(params json.RawMessage) (json.RawMessage, error) {
+			return relaySwapRemove(params, "report_directories")
+		}); err != nil {
+			return nil, err
+		}
+		if request, err = relayRewriteRepositories(request, func(repository json.RawMessage) (json.RawMessage, error) {
+			return relaySwapRemove(repository, "accepted_origin")
+		}); err != nil {
+			return nil, err
+		}
+	}
+	if e.ProtocolVersion < RelayManagedWorktreeSyncProtocol && relayJSONString(relayMustPath(request, "method")) == "prepare_sync" {
+		if request, err = relayRewriteRepositories(request, func(repository json.RawMessage) (json.RawMessage, error) {
+			return relaySwapRemove(repository, "managed")
+		}); err != nil {
+			return nil, err
+		}
 	}
 	if e.ProtocolVersion == RelayLegacyMailboxProtocol {
 		if request, err = rewriteProtocol33MailboxCommands(request); err != nil {
@@ -859,6 +1341,62 @@ func relayRewritePath(value json.RawMessage, path []string, rewrite func(json.Ra
 		return b.Bytes(), nil
 	}
 	return value, nil
+}
+
+// relayMustPath is relayObjectPath for a value the caller has just serialized:
+// it is well formed, so no error is possible.
+func relayMustPath(value json.RawMessage, path ...string) json.RawMessage {
+	found, _ := relayObjectPath(value, path...)
+	return found
+}
+
+// relaySwapRemove removes key from a serialized object as serde_json's
+// Map::remove does with preserve_order: it swaps the last member into the
+// removed member's place, so the order of the others can change. An absent
+// key, or a value that is not an object, leaves it unchanged.
+func relaySwapRemove(object json.RawMessage, key string) (json.RawMessage, error) {
+	members, err := relayOrderedObject(object)
+	if err != nil || members == nil {
+		return object, err
+	}
+	index := slices.IndexFunc(members, func(member relayObjectMember) bool { return member.key == key })
+	if index < 0 {
+		return object, nil
+	}
+	last := len(members) - 1
+	members[index] = members[last]
+	members = members[:last]
+	var b bytes.Buffer
+	b.WriteByte('{')
+	for i, member := range members {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		relayWriteKey(&b, member.key)
+		b.Write(member.value)
+	}
+	b.WriteByte('}')
+	return b.Bytes(), nil
+}
+
+// relayRewriteRepositories applies rewrite to each element of
+// params.repositories, as the serialized request has it; a missing or
+// non-array value is left alone.
+func relayRewriteRepositories(request json.RawMessage, rewrite func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error) {
+	return relayRewritePath(request, []string{"params", "repositories"}, func(repositories json.RawMessage) (json.RawMessage, error) {
+		var items []json.RawMessage
+		if err := json.Unmarshal(repositories, &items); err != nil || items == nil {
+			return repositories, nil
+		}
+		for i, item := range items {
+			rewritten, err := rewrite(item)
+			if err != nil {
+				return nil, err
+			}
+			items[i] = rewritten
+		}
+		return relayMarshalJSON(items)
+	})
 }
 
 func rewriteProtocol33Event(value json.RawMessage) (json.RawMessage, error) {
@@ -1057,8 +1595,7 @@ func rustDebugString(text string) string {
 		case r == utf8.RuneError && !strings.HasPrefix(text[i:], "�"):
 			// Invalid UTF-8 cannot occur in a Rust str; keep the byte visible.
 			fmt.Fprintf(&b, `\u{%x}`, text[i])
-		case !unicode.IsGraphic(r) || unicode.In(r, unicode.Mn, unicode.Me):
-			// Rust escapes non-printable and grapheme-extending characters.
+		case rustEscapesInDebug(r):
 			fmt.Fprintf(&b, `\u{%x}`, r)
 		default:
 			b.WriteRune(r)
@@ -1066,6 +1603,25 @@ func rustDebugString(text string) string {
 	}
 	b.WriteByte('"')
 	return b.String()
+}
+
+// rustEscapesInDebug is whether char::escape_debug writes r as `\u{..}`: it
+// is not printable (letters, marks, numbers, punctuation and symbols are; the
+// control, format, surrogate, private-use, unassigned, line and paragraph
+// separator and space separator characters other than the space are not), it
+// extends a grapheme (every nonspacing and enclosing mark, and the spacing
+// marks and other characters Unicode lists as Other_Grapheme_Extend), or it
+// is one of the default-ignorable letters the printable table leaves out (the
+// Hangul fillers). The set is the one Rust 1.99.1 prints for every scalar
+// value, checked exhaustively against its output; the halfwidth katakana
+// voiced sound marks U+FF9E and U+FF9F, which Unicode's Other_Grapheme_Extend
+// lists, are the one place Rust's table does not follow it.
+func rustEscapesInDebug(r rune) bool {
+	if r == 0xFF9E || r == 0xFF9F {
+		return false
+	}
+	return !unicode.IsPrint(r) ||
+		unicode.In(r, unicode.Mn, unicode.Me, unicode.Other_Grapheme_Extend, unicode.Other_Default_Ignorable_Code_Point)
 }
 
 // ReadRelayFrame reads one request frame; nil at a clean end of stream.
@@ -1540,6 +2096,78 @@ type RelayRequest interface {
 	isRelayRequest()
 }
 
+// RelayRequestRequestQuiesce is Rust's RelayRequest::RequestQuiesce.
+// Protocol 107.
+type RelayRequestRequestQuiesce struct {
+	Operation        string      `json:"operation"`
+	Checkout         string      `json:"checkout"`
+	ChildSessions    []string    `json:"child_sessions"`
+	BarrierCommandID string      `json:"barrier_command_id"`
+	Expected         RelayCursor `json:"expected"`
+}
+
+func (RelayRequestRequestQuiesce) isRelayRequest() {}
+
+// MarshalJSON writes the serde-tagged form of RelayRequestRequestQuiesce.
+func (v RelayRequestRequestQuiesce) MarshalJSON() ([]byte, error) {
+	type plain RelayRequestRequestQuiesce
+	v.ChildSessions = relayNonNil(v.ChildSessions)
+	return relayAdjacentJSON("method", "params", "request_quiesce", plain(v))
+}
+
+// RelayRequestPrepareSync asks the worker for the changes to its live sync
+// files since what the daemon mirror already holds. Protocol 104.
+type RelayRequestPrepareSync struct {
+	Known        []KnownFile      `json:"known"`
+	Repositories []SyncRepository `json:"repositories"`
+	// ReportDirectories is Rust's Option<Vec<PathBuf>>: nil for none, which
+	// is skipped on the wire. Protocol 105.
+	ReportDirectories *[]string `json:"report_directories,omitempty"`
+}
+
+func (RelayRequestPrepareSync) isRelayRequest() {}
+
+// MarshalJSON writes the serde-tagged form of RelayRequestPrepareSync.
+func (v RelayRequestPrepareSync) MarshalJSON() ([]byte, error) {
+	type plain RelayRequestPrepareSync
+	v.Known = relayNonNil(v.Known)
+	v.Repositories = relayNonNil(v.Repositories)
+	if v.ReportDirectories != nil && *v.ReportDirectories == nil {
+		empty := []string{}
+		v.ReportDirectories = &empty
+	}
+	return relayAdjacentJSON("method", "params", "prepare_sync", plain(v))
+}
+
+// RelayRequestReadSyncRange reads bytes of a prepared sync file.
+type RelayRequestReadSyncRange struct {
+	PrepareID string `json:"prepare_id"`
+	File      string `json:"file"`
+	Offset    uint64 `json:"offset"`
+	Len       uint64 `json:"len"`
+}
+
+func (RelayRequestReadSyncRange) isRelayRequest() {}
+
+// MarshalJSON writes the serde-tagged form of RelayRequestReadSyncRange.
+func (v RelayRequestReadSyncRange) MarshalJSON() ([]byte, error) {
+	type plain RelayRequestReadSyncRange
+	return relayAdjacentJSON("method", "params", "read_sync_range", plain(v))
+}
+
+// RelayRequestReleaseSync releases a prepared sync.
+type RelayRequestReleaseSync struct {
+	PrepareID string `json:"prepare_id"`
+}
+
+func (RelayRequestReleaseSync) isRelayRequest() {}
+
+// MarshalJSON writes the serde-tagged form of RelayRequestReleaseSync.
+func (v RelayRequestReleaseSync) MarshalJSON() ([]byte, error) {
+	type plain RelayRequestReleaseSync
+	return relayAdjacentJSON("method", "params", "release_sync", plain(v))
+}
+
 // RelayRequestSubmitPeerMailbox delivers a mailbox event from a colocated
 // peer worker.
 type RelayRequestSubmitPeerMailbox struct {
@@ -1978,6 +2606,20 @@ func (RelayRequestReserveIdle) isRelayRequest() {}
 func (v RelayRequestReserveIdle) MarshalJSON() ([]byte, error) {
 	type plain RelayRequestReserveIdle
 	return relayAdjacentJSON("method", "params", "reserve_idle", plain(v))
+}
+
+// RelayRequestReserveSuspendIdle is Rust's RelayRequest::ReserveSuspendIdle.
+// Protocol 106.
+type RelayRequestReserveSuspendIdle struct {
+	CommandID string `json:"command_id"`
+}
+
+func (RelayRequestReserveSuspendIdle) isRelayRequest() {}
+
+// MarshalJSON writes the serde-tagged form of RelayRequestReserveSuspendIdle.
+func (v RelayRequestReserveSuspendIdle) MarshalJSON() ([]byte, error) {
+	type plain RelayRequestReserveSuspendIdle
+	return relayAdjacentJSON("method", "params", "reserve_suspend_idle", plain(v))
 }
 
 type RelayRequestAttachmentPresent struct {
@@ -2640,6 +3282,10 @@ func (v *RelayRequestReviewer) UnmarshalJSON(data []byte) error {
 
 // relayRequestVariants decodes each RelayRequest variant by its wire name.
 var relayRequestVariants = map[string]func(json.RawMessage) (RelayRequest, error){
+	"request_quiesce":                 relayContentVariant[RelayRequestRequestQuiesce, RelayRequest]("params", true),
+	"prepare_sync":                    relayContentVariant[RelayRequestPrepareSync, RelayRequest]("params", true),
+	"read_sync_range":                 relayContentVariant[RelayRequestReadSyncRange, RelayRequest]("params", true),
+	"release_sync":                    relayContentVariant[RelayRequestReleaseSync, RelayRequest]("params", true),
 	"submit_peer_mailbox":             relayContentVariant[RelayRequestSubmitPeerMailbox, RelayRequest]("params", true),
 	"claim_subagent_requests":         relayContentVariant[RelayRequestClaimSubagentRequests, RelayRequest]("params", true),
 	"hello":                           relayRequiredVariant[RelayRequestHello, RelayRequest](),
@@ -2669,6 +3315,7 @@ var relayRequestVariants = map[string]func(json.RawMessage) (RelayRequest, error
 	"drain_mailbox":                   relayRequiredVariant[RelayRequestDrainMailbox, RelayRequest](),
 	"ack_mailbox":                     relayRequiredVariant[RelayRequestAckMailbox, RelayRequest](),
 	"reserve_idle":                    relayRequiredVariant[RelayRequestReserveIdle, RelayRequest](),
+	"reserve_suspend_idle":            relayRequiredVariant[RelayRequestReserveSuspendIdle, RelayRequest](),
 	"attachment_present":              relayRequiredVariant[RelayRequestAttachmentPresent, RelayRequest](),
 	"install_attachment":              relayRequiredVariant[RelayRequestInstallAttachment, RelayRequest](),
 	"read_attachment":                 relayRequiredVariant[RelayRequestReadAttachment, RelayRequest](),
@@ -2919,6 +3566,69 @@ type RelayResponsePayload interface {
 	isRelayResponsePayload()
 }
 
+// RelayResponsePayloadSyncPrepared answers PrepareSync.
+type RelayResponsePayloadSyncPrepared struct {
+	PrepareID           string                 `json:"prepare_id"`
+	Files               []SyncFile             `json:"files"`
+	WorkerFieldsOrdinal uint64                 `json:"worker_fields_ordinal"`
+	Git                 []RepositoryGitCapture `json:"git"`
+}
+
+func (RelayResponsePayloadSyncPrepared) isRelayResponsePayload() {}
+
+// UnmarshalJSON decodes as serde's derive does: every field is required.
+func (v *RelayResponsePayloadSyncPrepared) UnmarshalJSON(data []byte) error {
+	type plain RelayResponsePayloadSyncPrepared
+	var decoded plain
+	if err := SerdeDecodeStruct(data, &decoded, false); err != nil {
+		return err
+	}
+	*v = RelayResponsePayloadSyncPrepared(decoded)
+	return nil
+}
+
+// MarshalJSON writes the serde-tagged form of RelayResponsePayloadSyncPrepared.
+func (v RelayResponsePayloadSyncPrepared) MarshalJSON() ([]byte, error) {
+	type plain RelayResponsePayloadSyncPrepared
+	v.Files = relayNonNil(v.Files)
+	v.Git = relayNonNil(v.Git)
+	return relayAdjacentJSON("type", "data", "sync_prepared", plain(v))
+}
+
+// RelayResponsePayloadSyncRange answers ReadSyncRange with the bytes,
+// base64-encoded.
+type RelayResponsePayloadSyncRange struct {
+	Data string `json:"data"`
+}
+
+func (RelayResponsePayloadSyncRange) isRelayResponsePayload() {}
+
+// MarshalJSON writes the serde-tagged form of RelayResponsePayloadSyncRange.
+func (v RelayResponsePayloadSyncRange) MarshalJSON() ([]byte, error) {
+	type plain RelayResponsePayloadSyncRange
+	return relayAdjacentJSON("type", "data", "sync_range", plain(v))
+}
+
+// RelayResponsePayloadQuiesceAccepted answers RequestQuiesce.
+type RelayResponsePayloadQuiesceAccepted struct{}
+
+func (RelayResponsePayloadQuiesceAccepted) isRelayResponsePayload() {}
+
+// MarshalJSON writes the serde-tagged form of RelayResponsePayloadQuiesceAccepted.
+func (v RelayResponsePayloadQuiesceAccepted) MarshalJSON() ([]byte, error) {
+	return relayAdjacentJSON("type", "data", "quiesce_accepted", nil)
+}
+
+// RelayResponsePayloadSyncReleased answers ReleaseSync.
+type RelayResponsePayloadSyncReleased struct{}
+
+func (RelayResponsePayloadSyncReleased) isRelayResponsePayload() {}
+
+// MarshalJSON writes the serde-tagged form of RelayResponsePayloadSyncReleased.
+func (v RelayResponsePayloadSyncReleased) MarshalJSON() ([]byte, error) {
+	return relayAdjacentJSON("type", "data", "sync_released", nil)
+}
+
 // RelayResponsePayloadPeerMailboxAccepted answers SubmitPeerMailbox.
 type RelayResponsePayloadPeerMailboxAccepted struct {
 	CommandID       string               `json:"command_id"`
@@ -3015,6 +3725,44 @@ func (v RelayResponsePayloadIdleReservation) MarshalJSON() ([]byte, error) {
 	return relayAdjacentJSON("type", "data", "idle_reservation", plain(v))
 }
 
+// RelayResponsePayloadSuspendReservation answers ReserveSuspendIdle: a nil
+// Refused with a non-nil Ordinal is the reservation, a Refused says why work
+// won the race.
+type RelayResponsePayloadSuspendReservation struct {
+	Ordinal *uint64 `json:"ordinal"`
+	// Refused is Rust's Option<SuspendBusyReason>: nil for none.
+	Refused SuspendBusyReason `json:"refused"`
+}
+
+func (RelayResponsePayloadSuspendReservation) isRelayResponsePayload() {}
+
+// MarshalJSON writes the serde-tagged form of RelayResponsePayloadSuspendReservation.
+func (v RelayResponsePayloadSuspendReservation) MarshalJSON() ([]byte, error) {
+	type plain RelayResponsePayloadSuspendReservation
+	return relayAdjacentJSON("type", "data", "suspend_reservation", plain(v))
+}
+
+// UnmarshalJSON decodes Refused through its variant decoder; a missing or
+// null one is none, as for any Option.
+func (v *RelayResponsePayloadSuspendReservation) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Ordinal *uint64         `json:"ordinal"`
+		Refused json.RawMessage `json:"refused"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*v = RelayResponsePayloadSuspendReservation{Ordinal: wire.Ordinal}
+	if len(wire.Refused) > 0 && string(bytes.TrimSpace(wire.Refused)) != "null" {
+		refused, err := UnmarshalSuspendBusyReasonJSON(wire.Refused)
+		if err != nil {
+			return err
+		}
+		v.Refused = refused
+	}
+	return nil
+}
+
 type RelayResponsePayloadHello struct {
 	Negotiated   uint32 `json:"negotiated"`
 	RelayVersion string `json:"relay_version"`
@@ -3060,6 +3808,9 @@ type RelayResponsePayloadChangeObserved struct {
 	StateDigest          string `json:"state_digest"`
 	SubagentQueueChanged bool   `json:"subagent_queue_changed"`
 	GuardianQueueChanged bool   `json:"guardian_queue_changed,omitempty"`
+	// GitRefsChanged is a connection-only, coalesced ref-change
+	// notification (protocol 104).
+	GitRefsChanged bool `json:"git_refs_changed,omitempty"`
 }
 
 func (RelayResponsePayloadChangeObserved) isRelayResponsePayload() {}
@@ -3328,6 +4079,45 @@ func (r *CheckpointMailboxRead) UnmarshalJSON(data []byte) error {
 		}
 	}
 	*r = CheckpointMailboxRead(decoded)
+	return nil
+}
+
+// SyncWorkerFields are the worker-owned restore fields read atomically with
+// the relay ordinal. AssessmentState is nil when the worker has none.
+type SyncWorkerFields struct {
+	Ordinal              uint64                    `json:"ordinal"`
+	AssessmentState      json.RawMessage           `json:"assessment_state"`
+	NotificationStack    *NotificationStack        `json:"notification_stack"`
+	Mailbox              CheckpointMailboxRead     `json:"mailbox"`
+	NativeUseEvidence    *NativeSessionUseEvidence `json:"native_use_evidence"`
+	PendingPromptContext *string                   `json:"pending_prompt_context"`
+}
+
+// UnmarshalJSON decodes as serde's derive does: ordinal and mailbox are
+// required and the other fields are Options, so a missing member or a null
+// is None.
+func (f *SyncWorkerFields) UnmarshalJSON(data []byte) error {
+	var decoded struct {
+		Ordinal              uint64                    `json:"ordinal"`
+		AssessmentState      *json.RawMessage          `json:"assessment_state"`
+		NotificationStack    *NotificationStack        `json:"notification_stack"`
+		Mailbox              CheckpointMailboxRead     `json:"mailbox"`
+		NativeUseEvidence    *NativeSessionUseEvidence `json:"native_use_evidence"`
+		PendingPromptContext *string                   `json:"pending_prompt_context"`
+	}
+	if err := SerdeDecodeStruct(data, &decoded, false); err != nil {
+		return err
+	}
+	*f = SyncWorkerFields{
+		Ordinal:              decoded.Ordinal,
+		NotificationStack:    decoded.NotificationStack,
+		Mailbox:              decoded.Mailbox,
+		NativeUseEvidence:    decoded.NativeUseEvidence,
+		PendingPromptContext: decoded.PendingPromptContext,
+	}
+	if decoded.AssessmentState != nil {
+		f.AssessmentState = *decoded.AssessmentState
+	}
 	return nil
 }
 
@@ -3867,12 +4657,17 @@ func (v RelayResponsePayloadReviewRepositories) MarshalJSON() ([]byte, error) {
 
 // relayResponsePayloadVariants decodes each RelayResponsePayload variant by its wire name.
 var relayResponsePayloadVariants = map[string]func(json.RawMessage) (RelayResponsePayload, error){
+	"sync_prepared":             relayContentVariant[RelayResponsePayloadSyncPrepared, RelayResponsePayload]("data", false),
+	"sync_range":                relayContentVariant[RelayResponsePayloadSyncRange, RelayResponsePayload]("data", false),
+	"sync_released":             relayVariant[RelayResponsePayloadSyncReleased, RelayResponsePayload](false),
 	"peer_mailbox_accepted":     relayContentVariant[RelayResponsePayloadPeerMailboxAccepted, RelayResponsePayload]("data", false),
 	"subagent_requests_claimed": relayContentVariant[RelayResponsePayloadSubagentRequestsClaimed, RelayResponsePayload]("data", false),
 	"antigravity_stop_observed": relayVariant[RelayResponsePayloadAntigravityStopObserved, RelayResponsePayload](false),
 	"command_retention_updated": relayVariant[RelayResponsePayloadCommandRetentionUpdated, RelayResponsePayload](false),
 	"command_retention_state":   relayVariant[RelayResponsePayloadCommandRetentionState, RelayResponsePayload](false),
 	"idle_reservation":          relayVariant[RelayResponsePayloadIdleReservation, RelayResponsePayload](false),
+	"suspend_reservation":       relayVariant[RelayResponsePayloadSuspendReservation, RelayResponsePayload](false),
+	"quiesce_accepted":          relayVariant[RelayResponsePayloadQuiesceAccepted, RelayResponsePayload](false),
 	"hello":                     relayVariant[RelayResponsePayloadHello, RelayResponsePayload](false),
 	"attached":                  relayVariant[RelayResponsePayloadAttached, RelayResponsePayload](false),
 	"change_observed":           relayVariant[RelayResponsePayloadChangeObserved, RelayResponsePayload](false),
@@ -4074,4 +4869,158 @@ func UnmarshalRelayErrorDetailJSON(data []byte) (RelayErrorDetail, error) {
 		return nil, fmt.Errorf("decode RelayErrorDetail: unknown variant %q", name)
 	}
 	return decode(body)
+}
+
+// SuspendBusyReason is why a worker refused ReserveSuspendIdle: the work that
+// would be lost. Internally tagged by "kind".
+type SuspendBusyReason interface {
+	json.Marshaler
+	fmt.Stringer
+	isSuspendBusyReason()
+}
+
+type SuspendBusyReasonLiveMonitor struct {
+	Count       int     `json:"count"`
+	Description *string `json:"description"`
+}
+
+type SuspendBusyReasonBackgroundTask struct {
+	Detail string `json:"detail"`
+}
+
+type SuspendBusyReasonUnknownBackgroundWork struct{}
+
+type SuspendBusyReasonRunningOrStartingTurn struct{}
+
+type SuspendBusyReasonQueuedPrompts struct {
+	Count int `json:"count"`
+}
+
+type SuspendBusyReasonUndeliveredMailbox struct {
+	Count int `json:"count"`
+}
+
+type SuspendBusyReasonReviewInProgress struct{}
+
+type SuspendBusyReasonActiveCheckpointBarrier struct{}
+
+func (SuspendBusyReasonLiveMonitor) isSuspendBusyReason()             {}
+func (SuspendBusyReasonBackgroundTask) isSuspendBusyReason()          {}
+func (SuspendBusyReasonUnknownBackgroundWork) isSuspendBusyReason()   {}
+func (SuspendBusyReasonRunningOrStartingTurn) isSuspendBusyReason()   {}
+func (SuspendBusyReasonQueuedPrompts) isSuspendBusyReason()           {}
+func (SuspendBusyReasonUndeliveredMailbox) isSuspendBusyReason()      {}
+func (SuspendBusyReasonReviewInProgress) isSuspendBusyReason()        {}
+func (SuspendBusyReasonActiveCheckpointBarrier) isSuspendBusyReason() {}
+
+// MarshalJSON writes the serde-tagged form of SuspendBusyReasonLiveMonitor.
+func (v SuspendBusyReasonLiveMonitor) MarshalJSON() ([]byte, error) {
+	type plain SuspendBusyReasonLiveMonitor
+	return relayInternalJSON("kind", "live_monitor", plain(v))
+}
+
+// MarshalJSON writes the serde-tagged form of SuspendBusyReasonBackgroundTask.
+func (v SuspendBusyReasonBackgroundTask) MarshalJSON() ([]byte, error) {
+	type plain SuspendBusyReasonBackgroundTask
+	return relayInternalJSON("kind", "background_task", plain(v))
+}
+
+// MarshalJSON writes the serde-tagged form of SuspendBusyReasonUnknownBackgroundWork.
+func (v SuspendBusyReasonUnknownBackgroundWork) MarshalJSON() ([]byte, error) {
+	return relayInternalJSON("kind", "unknown_background_work", nil)
+}
+
+// MarshalJSON writes the serde-tagged form of SuspendBusyReasonRunningOrStartingTurn.
+func (v SuspendBusyReasonRunningOrStartingTurn) MarshalJSON() ([]byte, error) {
+	return relayInternalJSON("kind", "running_or_starting_turn", nil)
+}
+
+// MarshalJSON writes the serde-tagged form of SuspendBusyReasonQueuedPrompts.
+func (v SuspendBusyReasonQueuedPrompts) MarshalJSON() ([]byte, error) {
+	type plain SuspendBusyReasonQueuedPrompts
+	return relayInternalJSON("kind", "queued_prompts", plain(v))
+}
+
+// MarshalJSON writes the serde-tagged form of SuspendBusyReasonUndeliveredMailbox.
+func (v SuspendBusyReasonUndeliveredMailbox) MarshalJSON() ([]byte, error) {
+	type plain SuspendBusyReasonUndeliveredMailbox
+	return relayInternalJSON("kind", "undelivered_mailbox", plain(v))
+}
+
+// MarshalJSON writes the serde-tagged form of SuspendBusyReasonReviewInProgress.
+func (v SuspendBusyReasonReviewInProgress) MarshalJSON() ([]byte, error) {
+	return relayInternalJSON("kind", "review_in_progress", nil)
+}
+
+// MarshalJSON writes the serde-tagged form of SuspendBusyReasonActiveCheckpointBarrier.
+func (v SuspendBusyReasonActiveCheckpointBarrier) MarshalJSON() ([]byte, error) {
+	return relayInternalJSON("kind", "active_checkpoint_barrier", nil)
+}
+
+// UnmarshalSuspendBusyReasonJSON decodes the serde-tagged form of
+// SuspendBusyReason.
+func UnmarshalSuspendBusyReasonJSON(data []byte) (SuspendBusyReason, error) {
+	name, err := relaySplitInternal(data, "kind")
+	if err != nil {
+		return nil, fmt.Errorf("decode SuspendBusyReason: %w", err)
+	}
+	switch name {
+	case "live_monitor":
+		var v SuspendBusyReasonLiveMonitor
+		return v, SerdeDecodeStruct(data, &v, false)
+	case "background_task":
+		var v SuspendBusyReasonBackgroundTask
+		return v, SerdeDecodeStruct(data, &v, false)
+	case "unknown_background_work":
+		return SuspendBusyReasonUnknownBackgroundWork{}, nil
+	case "running_or_starting_turn":
+		return SuspendBusyReasonRunningOrStartingTurn{}, nil
+	case "queued_prompts":
+		var v SuspendBusyReasonQueuedPrompts
+		return v, SerdeDecodeStruct(data, &v, false)
+	case "undelivered_mailbox":
+		var v SuspendBusyReasonUndeliveredMailbox
+		return v, SerdeDecodeStruct(data, &v, false)
+	case "review_in_progress":
+		return SuspendBusyReasonReviewInProgress{}, nil
+	case "active_checkpoint_barrier":
+		return SuspendBusyReasonActiveCheckpointBarrier{}, nil
+	}
+	return nil, serdeUnknownVariant(name, "live_monitor", "background_task", "unknown_background_work",
+		"running_or_starting_turn", "queued_prompts", "undelivered_mailbox", "review_in_progress",
+		"active_checkpoint_barrier")
+}
+
+func (v SuspendBusyReasonLiveMonitor) String() string {
+	description := ""
+	if v.Description != nil {
+		description = ": " + *v.Description
+	}
+	return fmt.Sprintf("%d live monitor(s)%s", v.Count, description)
+}
+
+func (v SuspendBusyReasonBackgroundTask) String() string {
+	return "background work: " + v.Detail
+}
+
+func (SuspendBusyReasonUnknownBackgroundWork) String() string {
+	return "background work inventory is unknown"
+}
+
+func (SuspendBusyReasonRunningOrStartingTurn) String() string {
+	return "a turn is running or starting"
+}
+
+func (v SuspendBusyReasonQueuedPrompts) String() string {
+	return fmt.Sprintf("%d queued prompt(s)", v.Count)
+}
+
+func (v SuspendBusyReasonUndeliveredMailbox) String() string {
+	return fmt.Sprintf("%d undelivered mailbox event(s)", v.Count)
+}
+
+func (SuspendBusyReasonReviewInProgress) String() string { return "a review is in progress" }
+
+func (SuspendBusyReasonActiveCheckpointBarrier) String() string {
+	return "a checkpoint barrier is active"
 }

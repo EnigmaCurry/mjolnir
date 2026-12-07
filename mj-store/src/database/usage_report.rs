@@ -21,9 +21,14 @@ const REPORT_TURNS_SQL: &str = "SELECT u.session_id, u.body, s.model, s.effort, 
 
 const REPORT_ACTIVE_SQL: &str = "SELECT m.session_id, s.profile FROM materialized_sessions m
     LEFT JOIN session_turn_selections s ON s.session_id=m.session_id
-        AND s.command_id=json_extract(m.active_turn_json, '$.command_id')
+        AND s.command_id=COALESCE(json_extract(m.active_turn_json, '$.steered_into'),
+                                  json_extract(m.active_turn_json, '$.command_id'))
     WHERE m.active_turn_json IS NOT NULL
-    AND json_extract(m.active_turn_json, '$.started_at_ms') <= ?1";
+    AND COALESCE(s.started_at_ms,
+        CASE WHEN json_extract(m.active_turn_json, '$.steered_into') IS NOT NULL
+                  AND m.running_started_at_ms IS NOT NULL
+             THEN MIN(m.running_started_at_ms, json_extract(m.active_turn_json, '$.started_at_ms'))
+        END, json_extract(m.active_turn_json, '$.started_at_ms')) <= ?1";
 
 /// `models` is each profile's newest advertised model list, used to price
 /// model aliases.
@@ -460,6 +465,7 @@ mod tests {
         super::super::legacy_schema::ensure_session_container_override_columns(&connection)?;
         super::super::schema::restore_github_v166_schema(&connection);
         super::super::schema::restore_pre153_transcript_layout(&connection);
+        super::super::schema::restore_pre185_materialized_sessions(&connection);
         connection.execute_batch(
             "DROP INDEX session_turn_usage_completed_time;
              DROP INDEX materialized_sessions_active_usage;
@@ -560,6 +566,7 @@ mod tests {
         let connection = open(&path)?;
         super::super::schema::restore_github_v166_schema(&connection);
         super::super::schema::restore_pre153_transcript_layout(&connection);
+        super::super::schema::restore_pre185_materialized_sessions(&connection);
         connection.execute_batch(
             "DROP TRIGGER subagent_accounting_kind_insert;
              DROP TRIGGER subagent_accounting_kind_update;
@@ -634,6 +641,49 @@ mod tests {
         Ok(())
     }
 
+    // Hard-won: #1763: a wake in a later hour hid its receiving turn.
+    #[test]
+    fn active_steered_turn_uses_receiving_start_in_hourly_report() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("steered-hour.sqlite");
+        let hour = 31 * 86_400_000;
+        let mut session = super::super::tests::session("root", "project");
+        session.last_profile = "codex".into();
+        session.state = SessionState::Running;
+        save_session_to(&path, &session)?;
+        save_materialized_session_to(&path, &MaterializedSession::empty("root"))?;
+        let connection = open(&path)?;
+        let start = hour - HOUR_MS + 100;
+        let wake = serde_json::json!({"command_id":"W1","turn_start_position":2,"started_at_ms":hour + 500,"steered_into":"T0"});
+        connection.execute("INSERT INTO session_turn_selections(session_id,command_id,profile,started_at_ms) VALUES ('root','T0','codex',?1)", [start])?;
+        connection.execute("UPDATE materialized_sessions SET execution_state='running', running_started_at_ms=?1, active_turn_json=?2 WHERE session_id='root'", params![start, wake.to_string()])?;
+        let query = SessionUsageQuery {
+            hour_start_ms: Some(hour - HOUR_MS),
+            ..Default::default()
+        };
+        for legacy in [false, true] {
+            if legacy {
+                connection.execute(
+                    "UPDATE session_turn_selections SET started_at_ms=NULL WHERE session_id='root'",
+                    [],
+                )?;
+            }
+            let report = load_from(&path, &query, hour + 1000)?;
+            assert_eq!(report.sessions[0].coverage.unfinished_turns, 1);
+            assert_eq!(
+                report
+                    .profile_usage
+                    .iter()
+                    .find(|p| p.profile.as_deref() == Some("codex"))
+                    .unwrap()
+                    .coverage
+                    .unfinished_turns,
+                1
+            );
+        }
+        Ok(())
+    }
+
     // Hard-won: #1559: destroying reviewers erased their cost classification.
     // Store/schema integration: retained descendants, inclusive time boundaries,
     // model switches and incomplete reports must agree with the report reader.
@@ -670,6 +720,8 @@ mod tests {
             ),
         ] {
             let record = mj_core::subagent::SubagentRecord {
+                task_type: None,
+                spawn_worktree: None,
                 resume_with_parent: false,
                 kind,
                 reviewer_launch: None,
@@ -787,7 +839,8 @@ mod tests {
         let running: mj_core::state::SessionConfiguration =
             serde_json::from_value(serde_json::json!({"model":"gpt-6-astra"}))?;
         super::super::usage::record_turn_selection(&connection, "root", "running", &running)?;
-        let active = serde_json::json!({"command_id":"running","turn_start_position":9,"started_at_ms":now - 10});
+        // Hard-won: #1763: a steered wake must retain its receiver's profile.
+        let active = serde_json::json!({"command_id":"mailbox-wake-1","steered_into":"running","turn_start_position":9,"started_at_ms":now - 10});
         assert_eq!(
             connection.execute(
                 "UPDATE materialized_sessions SET active_turn_json=?1 WHERE session_id='root'",
@@ -847,6 +900,16 @@ mod tests {
                 .any(|p| p.role == UsageAgentRole::Reviewer)
         );
         let before_destroy = load_from(&path, &SessionUsageQuery::default(), now)?;
+        assert_eq!(
+            before_destroy
+                .profile_usage
+                .iter()
+                .find(|p| p.profile.as_deref() == Some("codex"))
+                .unwrap()
+                .coverage
+                .unfinished_turns,
+            1
+        );
         assert_eq!(
             role_cost(&before_destroy, UsageAgentRole::Primary),
             Ok(1_050_000_000)

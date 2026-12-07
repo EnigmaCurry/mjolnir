@@ -232,6 +232,7 @@ fn escape_never_quits_the_combined_surface() {
 
     for expected in [
         Focus::Sessions,
+        Focus::Transcript,
         Focus::Notifications,
         Focus::Prompt,
         Focus::Targets,
@@ -246,6 +247,29 @@ fn escape_never_quits_the_combined_surface() {
         );
         dashboard.handle_key(key(KeyCode::Tab));
     }
+}
+
+/// The transcript follows the Sessions list, so Tab from the list reaches it
+/// without changing the composer's draft or moving the list selection.
+#[test]
+fn tab_after_sessions_reaches_the_transcript_without_taking_the_composer_away() {
+    let mut dashboard = dashboard_with_session(running_session());
+    dashboard.focus_sessions();
+
+    assert!(dashboard.cycle_focus(false));
+    assert_eq!(dashboard.focus, Focus::Transcript);
+    assert!(dashboard.transcript_has_focus());
+    assert!(!dashboard.prompt_has_focus());
+    assert_eq!(dashboard.focus_len_for(Focus::Transcript), 0);
+    assert!(!dashboard.focused_rows_visible());
+
+    // The rest of today's ring is unchanged.
+    assert!(dashboard.cycle_focus(false));
+    assert_eq!(dashboard.focus, Focus::Notifications);
+    assert!(dashboard.cycle_focus(false));
+    assert_eq!(dashboard.focus, Focus::Prompt);
+    assert!(dashboard.prompt_has_focus());
+    assert!(!dashboard.transcript_has_focus());
 }
 
 /// Builds `count` live sessions, `per_project` of them in each project,
@@ -3803,7 +3827,7 @@ fn idle_suspension_runs_immediately_and_working_suspension_warns() {
         }
     );
     assert!(matches!(dashboard.mode, Mode::Dashboard));
-    // Working suspension also explains that it interrupts the turn.
+    // A running turn is informational until interruption is explicitly accepted.
     assert_eq!(
         dashboard.attention_level("session-1"),
         AttentionLevel::Working
@@ -3826,9 +3850,8 @@ fn idle_suspension_runs_immediately_and_working_suspension_warns() {
     assert!(matches!(dashboard.mode, Mode::Confirm(_)));
     let lines = drawn(&mut dashboard, 120, 40);
     assert!(
-        lines
-            .iter()
-            .any(|line| line.contains("The current turn will be interrupted.")),
+        lines.iter().any(|line| line
+            .contains("A turn is currently running; suspend will ask before interrupting.")),
         "{lines:#?}"
     );
     assert!(
@@ -3898,9 +3921,8 @@ fn idle_managed_clone_suspension_preflights_untracked_inventory() {
     let lines = drawn(&mut dashboard, 120, 40);
     assert!(lines.iter().any(|line| line.contains("notes.txt")));
     assert!(
-        lines
-            .iter()
-            .any(|line| line.contains("The current turn will be interrupted.")),
+        lines.iter().any(|line| line
+            .contains("A turn is currently running; suspend will ask before interrupting.")),
         "{lines:#?}"
     );
     assert_eq!(
@@ -4805,7 +4827,7 @@ fn parent_suspension_warns_only_about_subagents_still_at_their_task() {
     );
     let dialog = drawn(&mut dashboard, 120, 40).join("\n");
     assert!(
-        !dialog.contains("The current turn will be interrupted."),
+        !dialog.contains("A turn is currently running; suspend will ask before interrupting."),
         "{dialog}"
     );
     assert!(dialog.contains("a Continue anyway"), "{dialog}");

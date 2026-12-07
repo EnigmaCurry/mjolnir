@@ -7,7 +7,7 @@ const COMPATIBILITY_METADATA_VERSION: i64 = 30;
 /// Expected compatibility floor shared by migration regressions. Compatible
 /// migrations advance the revision without changing this contract.
 #[cfg(test)]
-pub(super) const MINIMUM_COMPATIBLE_VERSION: i64 = MIRROR_SEAL_REVISION;
+pub(super) const MINIMUM_COMPATIBLE_VERSION: i64 = CLOSE_KIND_REVISION;
 
 fn migrate_orchestrator_policies(transaction: &Transaction<'_>) -> Result<()> {
     use mj_core::subagent::{SubagentPolicy, parse_stored_policy};
@@ -446,8 +446,9 @@ pub(super) fn forget_verified_schema(path: &Path) {
         .remove(&schema_cache_key(path));
 }
 
-/// New stores start at the revision Mjolnir 2.7.2 shipped. Existing stores
-/// retain the complete migration path, even when users skip many releases.
+/// Historical migration 144: stores written before it retain the complete
+/// migration path, even when users skip many releases. New stores are created
+/// at [`BASELINE_SCHEMA_VERSION`] and only run migrations above it.
 fn migrate_origin_delta_archives(connection: &Connection) -> Result<()> {
     connection.execute_batch("BEGIN IMMEDIATE;
         UPDATE schema_compatibility SET minimum_compatible_version = 144 WHERE singleton = 1;
@@ -457,11 +458,22 @@ fn migrate_origin_delta_archives(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-const BASELINE_SCHEMA_VERSION: i64 = 33;
+/// A fresh store is created directly at this revision from `baseline.sql`.
+/// Existing stores keep the complete forward migration path below it.
+const BASELINE_SCHEMA_VERSION: i64 = 185;
 
-/// The compatibility floor a baseline store records. Migration 32 (ZCode) was
-/// the last breaking change before the baseline.
-const BASELINE_MINIMUM_COMPATIBLE_VERSION: i64 = 32;
+/// The compatibility floor a fresh baseline store records. Revision 185 was a
+/// breaking change, so a store created from this baseline rejects older builds.
+const BASELINE_MINIMUM_COMPATIBLE_VERSION: i64 = 185;
+
+/// The historical revision-33 baseline that stores written by Mjolnir 2.7.2
+/// and older migrate through before the current ladder continues.
+const LEGACY_BASELINE_SCHEMA_VERSION: i64 = 33;
+
+/// The compatibility floor the historical baseline records. Migration 32
+/// (ZCode) was the last breaking change before it.
+#[cfg(test)]
+const LEGACY_BASELINE_MINIMUM_COMPATIBLE_VERSION: i64 = 32;
 
 // Data changes from the original accounting revision 67, also needed when
 // upgrading the independently published project-catalog revision 67.
@@ -1082,7 +1094,7 @@ fn migrate_transcript_metadata_v153(connection: &Connection) -> Result<()> {
 /// store was opened with; `None` for databases with no data directory.
 pub(super) fn migrate_schema(connection: &Connection, sessions_root: Option<&Path>) -> Result<()> {
     let state = read_schema_state(connection)?;
-    let version = state.revision;
+    let mut version = state.revision;
     if version > SCHEMA_VERSION {
         return state.ensure_supported();
     }
@@ -1093,10 +1105,13 @@ pub(super) fn migrate_schema(connection: &Connection, sessions_root: Option<&Pat
         None
     };
     if version == 0 {
-        create_baseline_schema(connection)?;
-    } else if version < BASELINE_SCHEMA_VERSION {
+        // A fresh store is already at every revision its baseline contains;
+        // only migrations newer than the baseline apply to it.
+        version = create_baseline_schema(connection)?;
+    } else if version < LEGACY_BASELINE_SCHEMA_VERSION {
         super::legacy_schema::migrate_to_baseline(connection)
             .context("upgrade historical database schema")?;
+        version = LEGACY_BASELINE_SCHEMA_VERSION;
     }
     // Compatible: adds one table. Older readers ignore it and treat read-write
     // mounts as copy-on-write, a behaviour difference rather than lost data.
@@ -4134,6 +4149,215 @@ PRAGMA user_version=171;"#)?;
         )?;
         transaction.commit()?;
     }
+    // Breaking: older SubagentRecord and spawn-action readers reject the new
+    // provenance JSON field; older work-fact readers also require the removed
+    // HEAD subject. No table rewrite or live data scan is needed.
+    if version < SPAWN_WORKTREE_REVISION {
+        let transaction =
+            Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)?;
+        transaction.execute_batch(&format!("UPDATE schema_compatibility SET minimum_compatible_version = {SPAWN_WORKTREE_REVISION} WHERE singleton = 1;
+            INSERT INTO schema_migrations(version, applied_at) VALUES ({SPAWN_WORKTREE_REVISION}, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+            PRAGMA user_version={SPAWN_WORKTREE_REVISION};"))?;
+        transaction.commit()?;
+    }
+    // Revision 177 is compatible: old explicit-column writers preserve this column.
+    if version < 177 {
+        let transaction =
+            Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)?;
+        let add_column = if super::legacy_schema::table_has_column(
+            &transaction,
+            "turn_review_state",
+            "review_chains",
+        )? {
+            ""
+        } else {
+            "ALTER TABLE turn_review_state ADD COLUMN review_chains TEXT;"
+        };
+        transaction.execute_batch(&format!(
+            "{add_column}
+             INSERT INTO schema_migrations(version, applied_at)
+                 VALUES (177, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+             PRAGMA user_version=177;"
+        ))?;
+        transaction.commit()?;
+    }
+    // Revision 178 is breaking: older readers cannot complete a history-only suspend intent.
+    if version < HISTORY_ONLY_INTENT_REVISION {
+        let transaction =
+            Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)?;
+        if !super::legacy_schema::table_has_column(
+            &transaction,
+            "session_suspend_generations",
+            "history_only",
+        )? {
+            transaction.execute_batch("ALTER TABLE session_suspend_generations ADD COLUMN history_only INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        transaction.execute_batch(&format!("UPDATE schema_compatibility SET minimum_compatible_version = {HISTORY_ONLY_INTENT_REVISION} WHERE singleton = 1;
+             INSERT INTO schema_migrations(version, applied_at) VALUES ({HISTORY_ONLY_INTENT_REVISION}, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+             PRAGMA user_version={HISTORY_ONLY_INTENT_REVISION};"))?;
+        transaction.commit()?;
+    }
+    // Revision 179 is breaking relative to floor 178: an older daemon's SQL
+    // can mark an attempted row accepted without checking its attempt ID,
+    // including after restore supersedes it, suppressing the needed re-offer.
+    // This narrow sidecar leaves the large outbox payload layout untouched.
+    if version < MAILBOX_ATTEMPT_REVISION {
+        let transaction =
+            Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)?;
+        transaction.execute_batch(&format!("CREATE TABLE IF NOT EXISTS mailbox_delivery_attempts (
+            event_key TEXT PRIMARY KEY REFERENCES mailbox_outbox(event_key) ON DELETE CASCADE,
+            attempt_id TEXT NOT NULL,
+            command_id TEXT NOT NULL,
+            uncertain_reason TEXT
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS mailbox_delivery_attempts_uncertain ON mailbox_delivery_attempts(uncertain_reason) WHERE uncertain_reason IS NOT NULL;
+        UPDATE schema_compatibility SET minimum_compatible_version = {MAILBOX_ATTEMPT_REVISION} WHERE singleton = 1;
+        INSERT INTO schema_migrations(version, applied_at) VALUES ({MAILBOX_ATTEMPT_REVISION}, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+        PRAGMA user_version={MAILBOX_ATTEMPT_REVISION};"))?;
+        transaction.commit()?;
+    }
+    // Breaking: older readers cannot recover mirror-only Move and Restart intents.
+    if version < LIFECYCLE_MIRROR_INTENT_REVISION {
+        let transaction =
+            Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)?;
+        transaction.execute_batch(&format!("UPDATE schema_compatibility SET minimum_compatible_version = {LIFECYCLE_MIRROR_INTENT_REVISION} WHERE singleton = 1;
+             INSERT INTO schema_migrations(version, applied_at) VALUES ({LIFECYCLE_MIRROR_INTENT_REVISION}, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+             PRAGMA user_version={LIFECYCLE_MIRROR_INTENT_REVISION};"))?;
+        transaction.commit()?;
+    }
+    // Breaking: older writers can apply pages without checking the generation.
+    if version < PROJECTION_GENERATION_REVISION {
+        let transaction =
+            Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)?;
+        if !legacy_schema::table_has_column(
+            &transaction,
+            "materialized_sessions",
+            "projection_generation",
+        )? {
+            transaction.execute_batch("ALTER TABLE materialized_sessions ADD COLUMN projection_generation INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        transaction.execute_batch(&format!("UPDATE schema_compatibility SET minimum_compatible_version = {PROJECTION_GENERATION_REVISION} WHERE singleton = 1;
+             INSERT INTO schema_migrations(version, applied_at) VALUES ({PROJECTION_GENERATION_REVISION}, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+             PRAGMA user_version={PROJECTION_GENERATION_REVISION};"))?;
+        transaction.commit()?;
+    }
+    // Compatible: nullable metadata; older named-column writers leave it NULL.
+    if version < TURN_SELECTION_START_REVISION {
+        let transaction =
+            Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)?;
+        if !legacy_schema::table_has_column(
+            &transaction,
+            "session_turn_selections",
+            "started_at_ms",
+        )? {
+            transaction.execute_batch(
+                "ALTER TABLE session_turn_selections ADD COLUMN started_at_ms INTEGER;",
+            )?;
+        }
+        transaction.execute_batch(&format!("INSERT INTO schema_migrations(version, applied_at) VALUES ({TURN_SELECTION_START_REVISION}, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+             PRAGMA user_version={TURN_SELECTION_START_REVISION};"))?;
+        transaction.commit()?;
+    }
+    // Compatible: an additive log table and the trigger that is its only
+    // writer. Older daemons neither read nor write the table, their session
+    // deletes still cascade into it, and every reader also unions the session
+    // row, so a conversation an older daemon recorded only in the row is still
+    // recognized. The trigger makes "every value the row ever held is in the
+    // log" structural: whatever overwrites a row's native identity — this
+    // build, an older daemon, the generic session upsert — logs the value it
+    // replaced in the same transaction, so no overwrite can lose it. It
+    // guards the insert with NOT EXISTS rather than a conflict clause because
+    // an upsert's ABORT policy overrides OR IGNORE inside a trigger: an upsert
+    // that replaced an already-logged value would fail with UNIQUE.
+    // It fires on either column, so the old pair is logged the moment either
+    // one changes, whatever order a writer uses: the resume writer sets the
+    // harness in one statement and the identity in another, and a trigger that
+    // watched only the identity would see the destination harness already in
+    // place and log the source conversation under it. The second statement
+    // then adds (destination harness, old identity) as well, which is harmless
+    // because native IDs are unique across harnesses: no other harness owns
+    // that conversation.
+    // Each entry carries `released_seq`, the order the store released
+    // conversations in, so a reader can tell which session most recently
+    // stopped holding a conversation: backfilled rows sit at 0 and every
+    // release takes the next sequence. A conversation released again therefore
+    // moves to the newest sequence instead of keeping the one it had. The
+    // trigger bumps an existing entry and inserts a missing one in two
+    // statements with no conflict clause, because conflict clauses are
+    // overridden under an upsert just as OR IGNORE is.
+    if version < NATIVE_CONVERSATION_LOG_REVISION {
+        let transaction =
+            Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)?;
+        transaction.execute_batch(&format!("CREATE TABLE IF NOT EXISTS session_native_conversations(
+                session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+                harness_kind TEXT NOT NULL,
+                native_session_id TEXT NOT NULL,
+                released_seq INTEGER NOT NULL,
+                PRIMARY KEY(session_id, harness_kind, native_session_id)
+            ) WITHOUT ROWID, STRICT;
+            CREATE INDEX IF NOT EXISTS session_native_conversations_released_seq
+                ON session_native_conversations(released_seq);
+            INSERT OR IGNORE INTO session_native_conversations(session_id, harness_kind, native_session_id, released_seq)
+                SELECT session_id, harness_kind, native_session_id, 0 FROM sessions WHERE native_session_id IS NOT NULL;
+            CREATE TRIGGER IF NOT EXISTS sessions_log_replaced_native_conversation
+            AFTER UPDATE OF native_session_id, harness_kind ON sessions
+            WHEN OLD.native_session_id IS NOT NULL
+              AND (OLD.native_session_id IS NOT NEW.native_session_id
+                   OR OLD.harness_kind IS NOT NEW.harness_kind)
+            BEGIN
+                UPDATE session_native_conversations
+                    SET released_seq = (SELECT coalesce(max(released_seq), 0) + 1 FROM session_native_conversations)
+                    WHERE session_id = OLD.session_id
+                      AND harness_kind = OLD.harness_kind
+                      AND native_session_id = OLD.native_session_id;
+                INSERT INTO session_native_conversations(session_id, harness_kind, native_session_id, released_seq)
+                    SELECT OLD.session_id, OLD.harness_kind, OLD.native_session_id,
+                           (SELECT coalesce(max(released_seq), 0) + 1 FROM session_native_conversations)
+                    WHERE NOT EXISTS (SELECT 1 FROM session_native_conversations
+                        WHERE session_id = OLD.session_id
+                          AND harness_kind = OLD.harness_kind
+                          AND native_session_id = OLD.native_session_id);
+            END;
+            INSERT INTO schema_migrations(version, applied_at) VALUES ({NATIVE_CONVERSATION_LOG_REVISION}, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+            PRAGMA user_version={NATIVE_CONVERSATION_LOG_REVISION};"))?;
+        transaction.commit()?;
+    }
+    // Breaking, O(1): closing_consent JSON may contain interrupt, which older
+    // daemons reject via deny_unknown_fields during crash recovery.
+    if version < INTERRUPT_CONSENT_REVISION {
+        let transaction =
+            Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)?;
+        transaction.execute_batch(&format!("UPDATE schema_compatibility SET minimum_compatible_version = {INTERRUPT_CONSENT_REVISION} WHERE singleton = 1;
+             INSERT INTO schema_migrations(version, applied_at) VALUES ({INTERRUPT_CONSENT_REVISION}, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+             PRAGMA user_version={INTERRUPT_CONSENT_REVISION};"))?;
+        transaction.commit()?;
+    }
+    // Breaking, O(1): revision-184 writers can rewind without clearing the result.
+    if version < COMMAND_RESULTS_REVISION {
+        let transaction =
+            Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)?;
+        transaction.execute_batch(&format!(
+            "ALTER TABLE materialized_sessions ADD COLUMN last_command_result_json TEXT;
+             UPDATE schema_compatibility SET minimum_compatible_version = {COMMAND_RESULTS_REVISION} WHERE singleton = 1;
+             INSERT INTO schema_migrations(version, applied_at) VALUES ({COMMAND_RESULTS_REVISION}, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+             PRAGMA user_version={COMMAND_RESULTS_REVISION};"
+        ))?;
+        transaction.commit()?;
+    }
+    // Breaking: older writers cannot preserve close intent through lifecycle changes.
+    if version < CLOSE_KIND_REVISION {
+        let transaction =
+            Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)?;
+        transaction.execute_batch(&format!("ALTER TABLE sessions ADD COLUMN close_kind TEXT;
+            UPDATE sessions SET close_kind = 'suspend' WHERE state = 'destroying' AND (EXISTS(SELECT 1 FROM session_suspend_generations WHERE session_id = sessions.session_id) OR (EXISTS(SELECT 1 FROM session_checkpoints WHERE session_id = sessions.session_id) AND NOT EXISTS(SELECT 1 FROM environments WHERE owner_session_id = sessions.session_id AND phase = 'retiring')) OR session_id IN (SELECT child_session_id FROM subagent_sessions WHERE COALESCE(json_extract(record_json, '$.resume_with_parent'), 0) = 1));
+            UPDATE sessions SET close_kind = 'close' WHERE state = 'destroying' AND close_kind IS NULL;
+            UPDATE sessions SET close_kind = 'close' WHERE state = 'stopped' AND session_id IN (SELECT child_session_id FROM subagent_sessions WHERE COALESCE(json_extract(record_json, '$.resume_with_parent'), 0) = 0);
+            UPDATE sessions SET close_kind = 'suspend' WHERE state = 'stopped' AND close_kind IS NULL;
+            UPDATE schema_compatibility SET minimum_compatible_version = {CLOSE_KIND_REVISION} WHERE singleton = 1;
+            INSERT INTO schema_migrations(version, applied_at) VALUES ({CLOSE_KIND_REVISION}, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+            PRAGMA user_version={CLOSE_KIND_REVISION};"))?;
+        transaction.commit()?;
+    }
     let recorded: Option<i64> =
         connection.query_row("SELECT max(version) FROM schema_migrations", [], |row| {
             row.get(0)
@@ -4839,17 +5063,67 @@ pub(super) fn migrate_turn_outcome_schema(connection: &Connection) -> Result<()>
     Ok(())
 }
 
-/// Create an empty store at the baseline revision in one immediate transaction.
-/// The revision is read again under the write lock, so a second process that
-/// raced to create the same store finds it already created.
-fn create_baseline_schema(connection: &Connection) -> Result<()> {
+/// Create an empty store at [`BASELINE_SCHEMA_VERSION`] in one immediate
+/// transaction, returning the revision the store now has. The revision is read
+/// again under the write lock, so a second process that raced to create the
+/// same store finds it already created and reports the version it observes.
+fn create_baseline_schema(connection: &Connection) -> Result<i64> {
+    connection.execute_batch("BEGIN IMMEDIATE;")?;
+    let created = (|| -> Result<i64> {
+        let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version != 0 {
+            return Ok(version);
+        }
+        connection.execute_batch(include_str!("baseline.sql"))?;
+        connection.execute(
+            "INSERT INTO schema_compatibility(singleton, minimum_compatible_version) VALUES (1, ?1)",
+            [BASELINE_MINIMUM_COMPATIBLE_VERSION],
+        )?;
+        // Record the revisions the baseline contains, matching the ledger a
+        // store that traversed the ladder has. Diagnostics, downgrade fixtures,
+        // and the migration tests all read this history.
+        connection.execute(
+            "WITH RECURSIVE revisions(version) AS (
+                 SELECT ?1
+                 UNION ALL
+                 SELECT version + 1 FROM revisions WHERE version < ?2
+             )
+             INSERT INTO schema_migrations(version, applied_at)
+             SELECT version, strftime('%Y-%m-%dT%H:%M:%fZ', 'now') FROM revisions",
+            params![LEGACY_BASELINE_SCHEMA_VERSION, BASELINE_SCHEMA_VERSION],
+        )?;
+        connection.pragma_update(None, "user_version", BASELINE_SCHEMA_VERSION)?;
+        Ok(BASELINE_SCHEMA_VERSION)
+    })();
+    match created {
+        Ok(version) => {
+            connection
+                .execute_batch("COMMIT;")
+                .context("commit baseline database schema")?;
+            Ok(version)
+        }
+        Err(error) => {
+            if let Err(rollback) = connection.execute_batch("ROLLBACK;") {
+                tracing::warn!(%rollback, "could not roll back a failed baseline schema");
+            }
+            Err(error.context("create baseline database schema"))
+        }
+    }
+}
+
+/// Create a store at the historical revision-33 baseline. Migration tests use
+/// it to replay the shipped ladder from the point that baseline introduced;
+/// production code only reaches revision 33 through
+/// [`super::legacy_schema::migrate_to_baseline`].
+#[cfg(test)]
+fn create_legacy_baseline_schema(connection: &Connection) -> Result<()> {
     connection.execute_batch("BEGIN IMMEDIATE;")?;
     let created = (|| -> Result<()> {
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version != 0 {
             return Ok(());
         }
-        connection.execute_batch(include_str!("baseline.sql"))?;
+        connection.execute_batch(include_str!("baseline_v33.sql"))?;
         // Reconstruct the historical revision before traversing its migrations.
         connection.execute_batch(
             "ALTER TABLE sessions ADD COLUMN container_cpus TEXT;
@@ -4857,25 +5131,25 @@ fn create_baseline_schema(connection: &Connection) -> Result<()> {
         )?;
         connection.execute(
             "INSERT INTO schema_compatibility(singleton, minimum_compatible_version) VALUES (1, ?1)",
-            [BASELINE_MINIMUM_COMPATIBLE_VERSION],
+            [LEGACY_BASELINE_MINIMUM_COMPATIBLE_VERSION],
         )?;
         connection.execute(
             "INSERT INTO schema_migrations(version, applied_at)
              VALUES (?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
-            [BASELINE_SCHEMA_VERSION],
+            [LEGACY_BASELINE_SCHEMA_VERSION],
         )?;
-        connection.pragma_update(None, "user_version", BASELINE_SCHEMA_VERSION)?;
+        connection.pragma_update(None, "user_version", LEGACY_BASELINE_SCHEMA_VERSION)?;
         Ok(())
     })();
     match created {
         Ok(()) => connection
             .execute_batch("COMMIT;")
-            .context("commit baseline database schema"),
+            .context("commit legacy baseline database schema"),
         Err(error) => {
             if let Err(rollback) = connection.execute_batch("ROLLBACK;") {
-                tracing::warn!(%rollback, "could not roll back a failed baseline schema");
+                tracing::warn!(%rollback, "could not roll back a failed legacy baseline schema");
             }
-            Err(error.context("create baseline database schema"))
+            Err(error.context("create legacy baseline database schema"))
         }
     }
 }
@@ -5057,6 +5331,37 @@ pub(super) fn restore_pre145_review_columns(connection: &Connection) {
         .unwrap();
 }
 
+#[cfg(test)]
+pub(super) fn restore_pre186_close_kind(connection: &Connection) {
+    if legacy_schema::table_has_column(connection, "sessions", "close_kind").unwrap() {
+        connection
+            .execute_batch("ALTER TABLE sessions DROP COLUMN close_kind;")
+            .unwrap();
+    }
+}
+
+/// Rewinds the revision 185 and 186 columns for historical fixtures.
+/// Does nothing to a store that already has that shape.
+#[cfg(test)]
+pub(super) fn restore_pre185_materialized_sessions(connection: &Connection) {
+    restore_pre186_close_kind(connection);
+    if !legacy_schema::table_has_column(
+        connection,
+        "materialized_sessions",
+        "last_command_result_json",
+    )
+    .unwrap()
+    {
+        return;
+    }
+    connection
+        .execute_batch(
+            "DROP TRIGGER IF EXISTS temp.mj_observe_materialized_sessions_UPDATE;
+             ALTER TABLE materialized_sessions DROP COLUMN last_command_result_json;",
+        )
+        .unwrap();
+}
+
 /// Rewinds the preference table in a current-schema database so an ad-hoc
 /// historical fixture has the singleton shape that existed before revision 101.
 #[cfg(test)]
@@ -5192,6 +5497,10 @@ mod reader_tests {
             "subtle": { "model": "preserved", "effort": "high" }
         });
         let transaction = connection.transaction().unwrap();
+        // The current session writer references the later close-kind column.
+        transaction
+            .execute_batch("ALTER TABLE sessions ADD COLUMN close_kind TEXT;")
+            .unwrap();
         for (id, policy, enabled) in [
             ("mjolnir", Some(mjolnir.clone()), true),
             ("disabled", Some(mjolnir.clone()), false),
@@ -5227,6 +5536,9 @@ mod reader_tests {
                     .unwrap();
             }
         }
+        transaction
+            .execute_batch("ALTER TABLE sessions DROP COLUMN close_kind;")
+            .unwrap();
         transaction
             .execute_batch(
                 "CREATE TRIGGER interrupt_152 BEFORE INSERT ON schema_migrations WHEN NEW.version=152
@@ -5306,7 +5618,7 @@ mod reader_tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("future.sqlite3");
         let connection = Connection::open(&path).unwrap();
-        create_baseline_schema(&connection).unwrap();
+        create_legacy_baseline_schema(&connection).unwrap();
         connection.execute_batch("CREATE TRIGGER stop_harness BEFORE INSERT ON schema_migrations WHEN NEW.version > 125 BEGIN SELECT RAISE(ABORT, 'boundary'); END;").unwrap();
         assert!(migrate_schema(&connection, None).is_err());
         connection.execute_batch("DROP TRIGGER stop_harness;
@@ -5370,7 +5682,7 @@ mod reader_tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("upgrade.sqlite3");
         let connection = Connection::open(&path).unwrap();
-        create_baseline_schema(&connection).unwrap();
+        create_legacy_baseline_schema(&connection).unwrap();
         connection
             .execute_batch(
                 "CREATE TRIGGER stop_before_terminal_drafts BEFORE INSERT ON schema_migrations
@@ -5558,7 +5870,7 @@ mod reader_tests {
         let path = directory.path().join("upgrade.sqlite3");
         let connection = Connection::open(&path).unwrap();
         connection.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
-        create_baseline_schema(&connection).unwrap();
+        create_legacy_baseline_schema(&connection).unwrap();
         connection.execute_batch("CREATE TRIGGER stop_before_163 BEFORE INSERT ON schema_migrations WHEN NEW.version=163 BEGIN SELECT RAISE(ABORT,'fixture boundary'); END;").unwrap();
         assert!(migrate_schema(&connection, None).is_err());
         assert_eq!(read_schema_state(&connection).unwrap().revision, 162);
@@ -5684,7 +5996,7 @@ mod reader_tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("upgrade.sqlite3");
         let connection = Connection::open(&path).unwrap();
-        create_baseline_schema(&connection).unwrap();
+        create_legacy_baseline_schema(&connection).unwrap();
         connection
             .execute_batch(
                 "CREATE TRIGGER stop_before_nitro BEFORE INSERT ON schema_migrations
@@ -5777,7 +6089,7 @@ mod reader_tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("upgrade.sqlite3");
         let connection = Connection::open(&path).unwrap();
-        create_baseline_schema(&connection).unwrap();
+        create_legacy_baseline_schema(&connection).unwrap();
         connection
             .execute_batch(
                 "CREATE TRIGGER stop_before_removal BEFORE INSERT ON schema_migrations
@@ -5855,7 +6167,7 @@ mod reader_tests {
         migrate_schema(&fresh, None).unwrap();
 
         let upgraded = Connection::open(directory.path().join("upgraded.sqlite3")).unwrap();
-        create_baseline_schema(&upgraded).unwrap();
+        create_legacy_baseline_schema(&upgraded).unwrap();
         upgraded
             .execute_batch(
                 "CREATE TRIGGER stop_before_restart_migration BEFORE INSERT ON schema_migrations
@@ -5923,7 +6235,7 @@ mod reader_tests {
     #[test]
     fn default_title_override_repair_runs_once_and_preserves_manual_names() {
         let connection = Connection::open_in_memory().unwrap();
-        create_baseline_schema(&connection).unwrap();
+        create_legacy_baseline_schema(&connection).unwrap();
         connection.execute_batch("CREATE TRIGGER stop_repair BEFORE INSERT ON schema_migrations WHEN NEW.version=112 BEGIN SELECT RAISE(ABORT,'fixture boundary'); END;").unwrap();
         assert!(migrate_schema(&connection, None).is_err());
         if !connection.is_autocommit() {
@@ -6013,7 +6325,7 @@ mod reader_tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("divergent-history.sqlite");
         let connection = Connection::open(&path).unwrap();
-        create_baseline_schema(&connection).unwrap();
+        create_legacy_baseline_schema(&connection).unwrap();
         connection.execute_batch(&format!(
             "INSERT INTO session_contexts(session_id,bundle_id,created_at)
                  VALUES ('kept','project','now');
@@ -6158,7 +6470,7 @@ mod reader_tests {
         restore_github_v84_schema(&connection);
         restore_pre101_subagent_preference(&connection);
         restore_review_state_schema(&connection, 63);
-        connection.execute_batch("DROP TABLE retained_move_sources; DELETE FROM schema_migrations WHERE version>=64; UPDATE schema_compatibility SET minimum_compatible_version=63 WHERE singleton=1; DROP TABLE IF EXISTS operator_away_requests; DROP TABLE IF EXISTS operator_away_workers; DROP TABLE IF EXISTS operator_away; DROP TABLE IF EXISTS subagent_accounting; DROP TABLE IF EXISTS session_turn_selections; ALTER TABLE subagent_sessions DROP COLUMN notification_epoch; ALTER TABLE session_restart_intents DROP COLUMN automatic; ALTER TABLE session_restart_intents DROP COLUMN container_upgrade_json; ALTER TABLE mailbox_outbox DROP COLUMN failure; PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql=replace(sql, '''startup-cleanup'',', '') WHERE type='table' AND name='sessions'; PRAGMA writable_schema=RESET; PRAGMA user_version=63;").unwrap();
+        connection.execute_batch("DROP TABLE retained_move_sources; DROP TRIGGER IF EXISTS temp.mj_observe_materialized_sessions_UPDATE; ALTER TABLE materialized_sessions DROP COLUMN last_command_result_json; ALTER TABLE sessions DROP COLUMN close_kind; DELETE FROM schema_migrations WHERE version>=64; UPDATE schema_compatibility SET minimum_compatible_version=63 WHERE singleton=1; DROP TABLE IF EXISTS operator_away_requests; DROP TABLE IF EXISTS operator_away_workers; DROP TABLE IF EXISTS operator_away; DROP TABLE IF EXISTS subagent_accounting; DROP TABLE IF EXISTS session_turn_selections; ALTER TABLE subagent_sessions DROP COLUMN notification_epoch; ALTER TABLE session_restart_intents DROP COLUMN automatic; ALTER TABLE session_restart_intents DROP COLUMN container_upgrade_json; ALTER TABLE mailbox_outbox DROP COLUMN failure; PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql=replace(sql, '''startup-cleanup'',', '') WHERE type='table' AND name='sessions'; PRAGMA writable_schema=RESET; PRAGMA user_version=63;").unwrap();
         drop(connection);
         forget_verified_schema(&path);
         let upgraded = open_writer(&path).unwrap();
@@ -6337,7 +6649,7 @@ mod reader_tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("170.sqlite3");
         let connection = open_writer(&path).unwrap();
-        connection.execute_batch("DROP TABLE quota_preferred_profiles; DROP TABLE guardian_reviews; DELETE FROM schema_migrations WHERE version>=170; UPDATE schema_compatibility SET minimum_compatible_version=169; PRAGMA user_version=169;").unwrap();
+        connection.execute_batch("DROP TABLE quota_preferred_profiles; DROP TABLE guardian_reviews; DROP TRIGGER IF EXISTS temp.mj_observe_materialized_sessions_UPDATE; ALTER TABLE materialized_sessions DROP COLUMN last_command_result_json; ALTER TABLE sessions DROP COLUMN close_kind; DELETE FROM schema_migrations WHERE version>=170; UPDATE schema_compatibility SET minimum_compatible_version=169; PRAGMA user_version=169;").unwrap();
         migrate_schema(&connection, None).unwrap();
         let state = read_schema_state(&connection).unwrap();
         assert_eq!(state.revision, SCHEMA_VERSION);
@@ -6397,12 +6709,67 @@ mod reader_tests {
     }
 
     #[test]
+    fn close_kind_migration_backfills_stopped_and_destroying_sessions() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("close-kind.sqlite3");
+        for id in [
+            "parent",
+            "resumable",
+            "closed",
+            "destroying",
+            "destroying-suspend",
+            "destroying-closed-child",
+            "destroying-archive",
+            "destroying-resumable-child",
+            "destroying-nonresumable-child",
+            "destroying-with-checkpoint-retiring",
+            "closing-closed",
+            "closing-resumable",
+            "running",
+        ] {
+            save_session_to(&path, &super::super::tests::session(id, "project")).unwrap();
+        }
+        stamp_schema_version(&path, COMMAND_RESULTS_REVISION);
+        let connection = Connection::open(&path).unwrap();
+        connection.execute_batch("DELETE FROM session_checkpoints; UPDATE sessions SET state='stopped' WHERE session_id IN ('parent','resumable','closed'); UPDATE sessions SET state='destroying' WHERE session_id IN ('destroying','destroying-suspend','destroying-closed-child','destroying-archive','destroying-with-checkpoint-retiring','destroying-resumable-child','destroying-nonresumable-child'); UPDATE sessions SET state='closing' WHERE session_id IN ('closing-closed','closing-resumable'); UPDATE sessions SET state='running' WHERE session_id='running'; INSERT INTO subagent_sessions(child_session_id,parent_session_id,request_key,record_json) VALUES ('resumable','parent','r','{\"resume_with_parent\":true}'), ('closed','parent','c','{}'), ('destroying-closed-child','parent','dc','{}'), ('destroying-resumable-child','parent','dr','{\"resume_with_parent\":true}'), ('destroying-nonresumable-child','parent','dn','{}'), ('closing-closed','parent','cc','{}'), ('closing-resumable','parent','cr','{\"resume_with_parent\":true}'); INSERT INTO session_suspend_generations(session_id, generation) VALUES ('destroying-suspend', 1), ('destroying-closed-child', 1); INSERT INTO session_checkpoints(session_id, archive_path, sha256, created_at, event_frontier) VALUES ('destroying-archive', CAST('archive' AS BLOB), 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'now', 1), ('destroying-with-checkpoint-retiring', CAST('archive' AS BLOB), 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'now', 1); INSERT INTO environments(environment_id, owner_session_id, phase, placement_json) VALUES ('retiring-env','destroying-with-checkpoint-retiring','retiring','{}');").unwrap();
+        migrate_schema(&connection, None).unwrap();
+        for (id, expected) in [
+            ("parent", Some("suspend")),
+            ("resumable", Some("suspend")),
+            ("closed", Some("close")),
+            ("destroying", Some("close")),
+            ("destroying-suspend", Some("suspend")),
+            ("destroying-closed-child", Some("suspend")),
+            ("destroying-archive", Some("suspend")),
+            ("destroying-resumable-child", Some("suspend")),
+            ("destroying-nonresumable-child", Some("close")),
+            ("destroying-with-checkpoint-retiring", Some("close")),
+            ("closing-closed", None),
+            ("closing-resumable", None),
+            ("running", None),
+        ] {
+            let actual: Option<String> = connection
+                .query_row(
+                    "SELECT close_kind FROM sessions WHERE session_id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(actual.as_deref(), expected, "{id}");
+        }
+        assert_eq!(
+            read_schema_state(&connection).unwrap().minimum_compatible,
+            Some(CLOSE_KIND_REVISION)
+        );
+    }
+
+    #[test]
     fn migration_168_preserves_sessions_and_refuses_revision_167() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("168.sqlite3");
         save_session_to(&path, &super::super::tests::session("kept", "project")).unwrap();
         let connection = Connection::open(&path).unwrap();
-        connection.execute_batch("DROP TABLE mailbox_delivery_state; DROP TABLE subagent_turn_handbacks; DELETE FROM schema_migrations WHERE version>=168; UPDATE schema_compatibility SET minimum_compatible_version=167; PRAGMA user_version=167;").unwrap();
+        connection.execute_batch("DROP TABLE mailbox_delivery_state; DROP TABLE subagent_turn_handbacks; DROP TRIGGER IF EXISTS temp.mj_observe_materialized_sessions_UPDATE; ALTER TABLE materialized_sessions DROP COLUMN last_command_result_json; ALTER TABLE sessions DROP COLUMN close_kind; DELETE FROM schema_migrations WHERE version>=168; UPDATE schema_compatibility SET minimum_compatible_version=167; PRAGMA user_version=167;").unwrap();
         migrate_schema(&connection, None).unwrap();
         let state = read_schema_state(&connection).unwrap();
         assert_eq!(state.revision, SCHEMA_VERSION);
@@ -6441,7 +6808,7 @@ mod reader_tests {
             INSERT INTO materialized_sessions(session_id,applied_event_ordinal) VALUES ('creator',42) ON CONFLICT(session_id) DO UPDATE SET applied_event_ordinal=42;
             INSERT INTO mailbox_reset_frontiers VALUES ('creator',12) ON CONFLICT(session_id) DO UPDATE SET through_ordinal=12;
             DROP TABLE mailbox_delivery_state; DROP TABLE subagent_turn_handbacks;
-            DELETE FROM schema_migrations WHERE version>=167;
+            DROP TRIGGER IF EXISTS temp.mj_observe_materialized_sessions_UPDATE; ALTER TABLE materialized_sessions DROP COLUMN last_command_result_json; ALTER TABLE sessions DROP COLUMN close_kind; DELETE FROM schema_migrations WHERE version>=167;
             UPDATE schema_compatibility SET minimum_compatible_version=165;
             PRAGMA user_version=166;").unwrap();
         migrate_schema(&c, None).unwrap();
@@ -6655,7 +7022,7 @@ mod reader_tests {
                             ('acme','repo',11,'follower','pull_request','not interested','https://example.com/11','c',0,0);
                  INSERT INTO mailbox_outbox(event_key,target_session_id,event_json,wake,created_at)
                      VALUES ('queued','creator','{}',1,'c');
-                 DELETE FROM schema_migrations WHERE version >= 130;
+                 DROP TRIGGER IF EXISTS temp.mj_observe_materialized_sessions_UPDATE; ALTER TABLE materialized_sessions DROP COLUMN last_command_result_json; ALTER TABLE sessions DROP COLUMN close_kind; DELETE FROM schema_migrations WHERE version >= 130;
                  UPDATE schema_compatibility SET minimum_compatible_version = 126;
                  PRAGMA user_version = 129;",
             )
@@ -6774,30 +7141,29 @@ mod reader_tests {
 
     #[test]
     fn recent_revisions_upgrade_directly_and_preserve_user_data() {
-        // Revision 47 was current on 2026-09-23. Keep the exhaustive
-        // interruption matrix focused on the last week's migration history.
-        const TEST_REVISION_FLOOR: i64 = 47;
+        // Keep the exhaustive interruption matrix focused on the newest
+        // migration history. Replaying every revision from revision 1 turned
+        // this into the slowest test in the suite by far on a slow disk; the
+        // complete revision-1 path has its own uninterrupted test below.
+        const TEST_REVISION_FLOOR: i64 = SCHEMA_VERSION - 10;
         for revision in TEST_REVISION_FLOOR..SCHEMA_VERSION {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("mj.sqlite3");
             let connection = Connection::open(&path).unwrap();
             // Building the store as it stood at `revision` is fixture work
             // that only this process reads. Flushed, it is one disk flush per
-            // historical step for every revision: the slowest test in the
-            // suite by far on a slow disk.
+            // historical step for every revision.
             connection
                 .execute_batch("PRAGMA synchronous = OFF;")
                 .unwrap();
-            connection
-                .execute_batch(include_str!("legacy_v1.sql"))
-                .unwrap();
+            create_legacy_baseline_schema(&connection).unwrap();
             connection.execute_batch(
                 "INSERT INTO session_contexts(session_id,bundle_id,created_at) VALUES ('old-session', 'project', '2026-01-01T00:00:00Z');
                  INSERT INTO sessions(session_id, title, harness_kind, last_profile,
                      target_template_id, state, updated_at, native_session_id)
                      VALUES ('old-session', 'Keep my work', 'codex', 'codex', 'local', 'error',
                          '2026-01-01T00:00:00Z', 'native-original');
-                 INSERT INTO prompt_history(session_id, event_sequence, submitted_at, text)
+                 INSERT INTO prompt_history(session_id, event_ordinal, submitted_at, text)
                      VALUES ('old-session', 1, '2026-01-01T00:00:00Z', 'Keep my prompt');"
             ).unwrap();
             // Interrupt at each historical transaction boundary. Closing the
@@ -6810,7 +7176,6 @@ mod reader_tests {
                  BEGIN SELECT RAISE(ABORT, 'fixture migration boundary'); END;"
                 ))
                 .unwrap();
-            super::super::legacy_schema::migrate_to_baseline(&connection).unwrap();
             assert!(migrate_schema(&connection, None).is_err());
             drop(connection);
             let connection = Connection::open(&path).unwrap();
@@ -6821,10 +7186,8 @@ mod reader_tests {
             connection
                 .execute_batch("DROP TRIGGER stop_at_revision")
                 .unwrap();
-            if revision >= 59 {
-                connection.execute("INSERT INTO startup_steps(session_id, command_id, step_json, phase) VALUES('old-session','legacy-startup',?1,'pending')",
+            connection.execute("INSERT INTO startup_steps(session_id, command_id, step_json, phase) VALUES('old-session','legacy-startup',?1,'pending')",
                     [r#"{"Prompt":{"text":"Keep my queued prompt","inherited_draft":null}}"#]).unwrap();
-            }
             drop(connection);
 
             let writer =
@@ -6856,20 +7219,18 @@ mod reader_tests {
                 .query_row("SELECT text FROM prompt_history", [], |row| row.get(0))
                 .unwrap();
             assert_eq!(prompt, "Keep my prompt");
-            if revision >= 59 {
-                let pending: String = reader
-                    .query_row(
-                        "SELECT step_json FROM startup_steps WHERE command_id='legacy-startup'",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                assert!(
-                    matches!(serde_json::from_str::<crate::database::StartupStep>(&pending).unwrap(),
+            let pending: String = reader
+                .query_row(
+                    "SELECT step_json FROM startup_steps WHERE command_id='legacy-startup'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                matches!(serde_json::from_str::<crate::database::StartupStep>(&pending).unwrap(),
                     crate::database::StartupStep::Prompt { text, prompt: None, encoded_draft: None, .. }
                         if text == "Keep my queued prompt")
-                );
-            }
+            );
             let state = load_state_from(&path).unwrap();
             assert_eq!(state.sessions["old-session"].title, "Keep my work");
             assert_eq!(
@@ -6881,6 +7242,81 @@ mod reader_tests {
             forget_verified_schema(&path);
             drop(open_writer(&path).unwrap());
         }
+    }
+
+    #[test]
+    fn legacy_v1_upgrades_to_current_in_one_pass_and_preserves_user_data() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mj.sqlite3");
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch("PRAGMA synchronous = OFF;")
+            .unwrap();
+        connection
+            .execute_batch(include_str!("legacy_v1.sql"))
+            .unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO session_contexts(session_id,bundle_id,created_at)
+                     VALUES ('old-session', 'project', '2026-01-01T00:00:00Z');
+                 INSERT INTO sessions(session_id, title, harness_kind, last_profile,
+                     target_template_id, state, updated_at, native_session_id)
+                     VALUES ('old-session', 'Keep my work', 'codex', 'codex', 'local', 'error',
+                         '2026-01-01T00:00:00Z', 'native-original');
+                 INSERT INTO prompt_history(session_id, event_sequence, submitted_at, text)
+                     VALUES ('old-session', 1, '2026-01-01T00:00:00Z', 'Keep my prompt');",
+            )
+            .unwrap();
+        super::super::legacy_schema::migrate_to_baseline(&connection).unwrap();
+        migrate_schema(&connection, None).unwrap();
+        let state = read_schema_state(&connection).unwrap();
+        assert_eq!(state.revision, SCHEMA_VERSION);
+        assert_eq!(state.minimum_compatible, Some(MINIMUM_COMPATIBLE_VERSION));
+        assert_eq!(
+            connection
+                .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        assert!(
+            !connection
+                .prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        let prompt: String = connection
+            .query_row("SELECT text FROM prompt_history", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(prompt, "Keep my prompt");
+        let preserved: (String, Option<String>) = connection
+            .query_row(
+                "SELECT title, native_session_id FROM sessions WHERE session_id='old-session'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            preserved,
+            ("Keep my work".into(), Some("native-original".into()))
+        );
+    }
+
+    #[test]
+    fn consolidated_baseline_matches_the_replayed_migration_ladder() {
+        // Fresh stores start from baseline.sql at the newest consolidated
+        // revision; existing stores replay the same migrations from the
+        // revision-33 baseline. Both must build the same schema.
+        let fresh = Connection::open_in_memory().unwrap();
+        migrate_schema(&fresh, None).unwrap();
+        let replayed = Connection::open_in_memory().unwrap();
+        create_legacy_baseline_schema(&replayed).unwrap();
+        migrate_schema(&replayed, None).unwrap();
+        assert_eq!(
+            read_schema_state(&fresh).unwrap().revision,
+            read_schema_state(&replayed).unwrap().revision
+        );
+        assert_eq!(schema_objects(&fresh), schema_objects(&replayed));
     }
 
     #[test]
@@ -6935,7 +7371,7 @@ mod reader_tests {
                  CREATE INDEX prompt_history_recent ON prompt_history(history_id DESC);
                  ALTER TABLE subagent_sessions DROP COLUMN notification_epoch; ALTER TABLE session_restart_intents DROP COLUMN automatic; ALTER TABLE session_restart_intents DROP COLUMN container_upgrade_json;
                  ALTER TABLE session_turn_selections DROP COLUMN profile;
-                 DELETE FROM schema_migrations WHERE version >= 77;
+                 DROP TRIGGER IF EXISTS temp.mj_observe_materialized_sessions_UPDATE; ALTER TABLE materialized_sessions DROP COLUMN last_command_result_json; ALTER TABLE sessions DROP COLUMN close_kind; DELETE FROM schema_migrations WHERE version >= 77;
                  UPDATE schema_compatibility SET minimum_compatible_version = 74;
                  PRAGMA user_version = 76;",
             )
@@ -7318,6 +7754,44 @@ mod reader_tests {
                 ("lease-local".to_owned(), local),
                 ("lease-ssh".to_owned(), None)
             ]
+        );
+    }
+
+    #[test]
+    fn revision_184_interrupt_consent_round_trips_and_refuses_revision_183() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mj.sqlite3");
+        save_session_to(&path, &super::super::tests::session("history", "project")).unwrap();
+        stamp_schema_version(&path, NATIVE_CONVERSATION_LOG_REVISION);
+        let connection = open_writer(&path).unwrap();
+        let state = read_schema_state(&connection).unwrap();
+        assert_eq!(state.revision, SCHEMA_VERSION);
+        assert_eq!(state.minimum_compatible, Some(MINIMUM_COMPATIBLE_VERSION));
+        assert!(
+            state
+                .ensure_supported_by(NATIVE_CONVERSATION_LOG_REVISION)
+                .is_err()
+        );
+        let consent = mj_core::suspend_consent::SuspendConsent {
+            interrupt: true,
+            ..Default::default()
+        };
+        connection
+            .execute(
+                "UPDATE sessions SET closing_consent = ?1 WHERE session_id = 'history'",
+                [serde_json::to_string(&consent).unwrap()],
+            )
+            .unwrap();
+        let json: String = connection
+            .query_row(
+                "SELECT closing_consent FROM sessions WHERE session_id = 'history'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<mj_core::suspend_consent::SuspendConsent>(&json).unwrap(),
+            consent
         );
     }
 
@@ -7911,6 +8385,12 @@ mod reader_tests {
             return;
         }
         let connection = Connection::open(path).unwrap();
+        if version < CLOSE_KIND_REVISION {
+            restore_pre186_close_kind(&connection);
+        }
+        if version < COMMAND_RESULTS_REVISION {
+            restore_pre185_materialized_sessions(&connection);
+        }
         if version < 168 {
             connection.execute_batch("DROP TABLE IF EXISTS mailbox_delivery_state; DROP TABLE IF EXISTS subagent_turn_handbacks;").unwrap();
         }
@@ -8293,6 +8773,8 @@ mod reader_tests {
         );
 
         let relation = mj_core::subagent::SubagentRecord {
+            task_type: None,
+            spawn_worktree: None,
             resume_with_parent: false,
             kind: mj_core::subagent::SubagentKind::Worker,
             reviewer_launch: None,
@@ -8454,7 +8936,7 @@ mod reader_tests {
              ALTER TABLE sessions DROP COLUMN oracle;
              DROP TABLE oracle_preference;
              ALTER TABLE turn_review_state DROP COLUMN declined_findings;
-             DELETE FROM schema_migrations WHERE version >= 111;
+             DROP TRIGGER IF EXISTS temp.mj_observe_materialized_sessions_UPDATE; ALTER TABLE materialized_sessions DROP COLUMN last_command_result_json; ALTER TABLE sessions DROP COLUMN close_kind; DELETE FROM schema_migrations WHERE version >= 111;
              UPDATE schema_compatibility SET minimum_compatible_version = 110 WHERE singleton = 1;
              PRAGMA user_version = 110;",
             )
@@ -8504,7 +8986,7 @@ mod reader_tests {
              UPDATE sessions SET mjolnir_subagents = 0 WHERE session_id = 'native';
              ALTER TABLE sessions DROP COLUMN subagents;
              DROP TABLE subagent_preference;
-             DELETE FROM schema_migrations WHERE version >= 56;
+             DROP TRIGGER IF EXISTS temp.mj_observe_materialized_sessions_UPDATE; ALTER TABLE materialized_sessions DROP COLUMN last_command_result_json; ALTER TABLE sessions DROP COLUMN close_kind; DELETE FROM schema_migrations WHERE version >= 56;
              UPDATE schema_compatibility SET minimum_compatible_version = 55;
              DROP TABLE IF EXISTS operator_away_requests; DROP TABLE IF EXISTS operator_away_workers; DROP TABLE IF EXISTS operator_away; DROP TABLE IF EXISTS subagent_accounting; DROP TABLE IF EXISTS session_turn_selections; ALTER TABLE subagent_sessions DROP COLUMN notification_epoch; ALTER TABLE session_restart_intents DROP COLUMN automatic; ALTER TABLE session_restart_intents DROP COLUMN container_upgrade_json; ALTER TABLE mailbox_outbox DROP COLUMN failure; PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql=replace(sql, '''startup-cleanup'',', '') WHERE type='table' AND name='sessions'; PRAGMA writable_schema=RESET; PRAGMA user_version = 55;",
             )
@@ -8726,7 +9208,7 @@ mod reader_tests {
         restore_review_state_schema(&connection, 47);
         connection
             .execute_batch(
-                "DELETE FROM schema_migrations WHERE version >= 48;
+                "DROP TRIGGER IF EXISTS temp.mj_observe_materialized_sessions_UPDATE; ALTER TABLE materialized_sessions DROP COLUMN last_command_result_json; ALTER TABLE sessions DROP COLUMN close_kind; DELETE FROM schema_migrations WHERE version >= 48;
              UPDATE schema_compatibility SET minimum_compatible_version = 47;
              DROP TABLE IF EXISTS operator_away_requests; DROP TABLE IF EXISTS operator_away_workers; DROP TABLE IF EXISTS operator_away; DROP TABLE IF EXISTS subagent_accounting; DROP TABLE IF EXISTS session_turn_selections; ALTER TABLE subagent_sessions DROP COLUMN notification_epoch; ALTER TABLE session_restart_intents DROP COLUMN automatic; ALTER TABLE session_restart_intents DROP COLUMN container_upgrade_json; ALTER TABLE mailbox_outbox DROP COLUMN failure; PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql=replace(sql, '''startup-cleanup'',', '') WHERE type='table' AND name='sessions'; PRAGMA writable_schema=RESET; PRAGMA user_version = 47;",
             )
@@ -8766,7 +9248,7 @@ mod reader_tests {
         connection
             .execute_batch(
                 "ALTER TABLE sessions DROP COLUMN target_runtime_json;
-             DELETE FROM schema_migrations WHERE version >= 46;
+             DROP TRIGGER IF EXISTS temp.mj_observe_materialized_sessions_UPDATE; ALTER TABLE materialized_sessions DROP COLUMN last_command_result_json; ALTER TABLE sessions DROP COLUMN close_kind; DELETE FROM schema_migrations WHERE version >= 46;
              UPDATE schema_compatibility SET minimum_compatible_version = 44;
              DROP TABLE IF EXISTS operator_away_requests; DROP TABLE IF EXISTS operator_away_workers; DROP TABLE IF EXISTS operator_away; DROP TABLE IF EXISTS subagent_accounting; DROP TABLE IF EXISTS session_turn_selections; ALTER TABLE subagent_sessions DROP COLUMN notification_epoch; ALTER TABLE session_restart_intents DROP COLUMN automatic; ALTER TABLE session_restart_intents DROP COLUMN container_upgrade_json; ALTER TABLE mailbox_outbox DROP COLUMN failure; PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql=replace(sql, '''startup-cleanup'',', '') WHERE type='table' AND name='sessions'; PRAGMA writable_schema=RESET; PRAGMA user_version = 45;",
             )
@@ -8808,7 +9290,7 @@ mod reader_tests {
              DROP TABLE native_agent_transcript;
              DROP TABLE native_agents;
              DROP TABLE native_agent_replay;
-             DELETE FROM schema_migrations WHERE version >= 39;
+             DROP TRIGGER IF EXISTS temp.mj_observe_materialized_sessions_UPDATE; ALTER TABLE materialized_sessions DROP COLUMN last_command_result_json; ALTER TABLE sessions DROP COLUMN close_kind; DELETE FROM schema_migrations WHERE version >= 39;
              UPDATE schema_compatibility SET minimum_compatible_version = 32;
              DROP TABLE IF EXISTS operator_away_requests; DROP TABLE IF EXISTS operator_away_workers; DROP TABLE IF EXISTS operator_away; DROP TABLE IF EXISTS subagent_accounting; DROP TABLE IF EXISTS session_turn_selections; ALTER TABLE subagent_sessions DROP COLUMN notification_epoch; ALTER TABLE session_restart_intents DROP COLUMN automatic; ALTER TABLE session_restart_intents DROP COLUMN container_upgrade_json; ALTER TABLE mailbox_outbox DROP COLUMN failure; PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql=replace(sql, '''startup-cleanup'',', '') WHERE type='table' AND name='sessions'; PRAGMA writable_schema=RESET; PRAGMA user_version = 38;
              COMMIT;",
@@ -9127,6 +9609,154 @@ mod reader_tests {
     }
 
     #[test]
+    fn spawn_provenance_upgrade_preserves_historical_children_and_refuses_older_writers() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("spawn-provenance.sqlite3");
+        let (_, child) = super::super::tests::subagent_pair(&path);
+        stamp_schema_version(&path, 175);
+        let connection = Connection::open(&path).unwrap();
+        let state = read_schema_state(&connection).unwrap();
+        state.ensure_supported_by(175).unwrap();
+        migrate_schema(&connection, None).unwrap();
+        let state = read_schema_state(&connection).unwrap();
+        assert_eq!(state.revision, SCHEMA_VERSION);
+        assert!(state.ensure_supported_by(175).is_err());
+        assert!(
+            state
+                .ensure_supported_by(INTERRUPT_CONSENT_REVISION)
+                .is_err()
+        );
+        state.ensure_supported_by(SCHEMA_VERSION).unwrap();
+        let json: String = connection
+            .query_row(
+                "SELECT record_json FROM subagent_sessions WHERE child_session_id=?1",
+                [&child.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let record: mj_core::subagent::SubagentRecord = serde_json::from_str(&json).unwrap();
+        assert!(record.spawn_worktree.is_none());
+        assert!(record.task_type.is_none());
+        assert_eq!(record.initial_prompt, "say ready");
+    }
+
+    #[test]
+    fn history_only_suspend_intent_migration_refuses_older_readers() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("store.sqlite");
+        let session = super::super::tests::session("history-intent", "project");
+        super::super::save_session_to(&path, &session).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        connection.execute_batch("ALTER TABLE session_suspend_generations DROP COLUMN history_only;
+            INSERT INTO session_suspend_generations(session_id, generation) VALUES ('history-intent', 1);").unwrap();
+        drop(connection);
+        stamp_schema_version(&path, MIRROR_SEAL_REVISION);
+        let connection = open_writer(&path).unwrap();
+        let state = read_schema_state(&connection).unwrap();
+        assert_eq!(state.revision, SCHEMA_VERSION);
+        assert_eq!(state.minimum_compatible, Some(MINIMUM_COMPATIBLE_VERSION));
+        assert!(
+            state
+                .ensure_supported_by(HISTORY_ONLY_INTENT_REVISION - 1)
+                .is_err()
+        );
+        let history: bool = connection.query_row("SELECT history_only FROM session_suspend_generations WHERE session_id='history-intent'", [], |row| row.get(0)).unwrap();
+        assert!(!history);
+        connection.execute("UPDATE session_suspend_generations SET history_only=1 WHERE session_id='history-intent'", []).unwrap();
+        connection.execute("INSERT INTO session_suspend_generations(session_id, generation) VALUES ('history-intent', 2) ON CONFLICT(session_id) DO UPDATE SET generation=excluded.generation", []).unwrap();
+        let history: bool = connection.query_row("SELECT history_only FROM session_suspend_generations WHERE session_id='history-intent'", [], |row| row.get(0)).unwrap();
+        assert!(history);
+    }
+
+    #[test]
+    fn projection_generation_migration_defaults_existing_rows_and_refuses_revision_180() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("store.sqlite");
+        let session = super::super::tests::session("projection-generation", "project");
+        super::super::save_new_session_to(&path, &session, None, false, false).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch("ALTER TABLE materialized_sessions DROP COLUMN projection_generation;")
+            .unwrap();
+        drop(connection);
+        stamp_schema_version(&path, LIFECYCLE_MIRROR_INTENT_REVISION);
+        let connection = open_writer(&path).unwrap();
+        let generation: i64 = connection.query_row(
+            "SELECT projection_generation FROM materialized_sessions WHERE session_id='projection-generation'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(generation, 0);
+        let state = read_schema_state(&connection).unwrap();
+        assert_eq!(state.revision, SCHEMA_VERSION);
+        assert_eq!(state.minimum_compatible, Some(MINIMUM_COMPATIBLE_VERSION));
+        assert!(
+            state
+                .ensure_supported_by(LIFECYCLE_MIRROR_INTENT_REVISION)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn turn_selection_start_migration_preserves_legacy_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("selection-start.sqlite");
+        let mut record = super::super::tests::session("root", "project");
+        record.native_session_id = Some("native-root".into());
+        super::super::save_session_to(&path, &record).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        connection.execute_batch("INSERT INTO session_turn_selections(session_id,command_id) VALUES ('root','legacy'); ALTER TABLE session_turn_selections DROP COLUMN started_at_ms;").unwrap();
+        drop(connection);
+        stamp_schema_version(&path, PROJECTION_GENERATION_REVISION);
+        let connection = open_writer(&path).unwrap();
+        let state = read_schema_state(&connection).unwrap();
+        assert_eq!(state.revision, SCHEMA_VERSION);
+        assert_eq!(state.minimum_compatible, Some(MINIMUM_COMPATIBLE_VERSION));
+        assert!(
+            state
+                .ensure_supported_by(PROJECTION_GENERATION_REVISION)
+                .is_err()
+        );
+        let start: Option<i64> = connection.query_row("SELECT started_at_ms FROM session_turn_selections WHERE session_id='root' AND command_id='legacy'", [], |row| row.get(0)).unwrap();
+        assert_eq!(start, None);
+        // The conversation log is backfilled from the rows that already named
+        // a conversation, so a session that is not running keeps its own.
+        let logged: Vec<String> = connection
+            .prepare("SELECT native_session_id FROM session_native_conversations WHERE session_id='root'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(logged, ["native-root"]);
+        connection.execute("INSERT INTO session_turn_selections(session_id,command_id) VALUES ('root','older-writer')", []).unwrap();
+        connection.execute("UPDATE session_turn_selections SET model='model' WHERE session_id='root' AND command_id='legacy'", []).unwrap();
+    }
+
+    #[test]
+    fn lifecycle_mirror_intent_migration_refuses_older_readers() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("store.sqlite");
+        let session = super::super::tests::session("lifecycle-intent", "project");
+        super::super::save_session_to(&path, &session).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        connection.execute("INSERT INTO session_suspend_generations(session_id, generation) VALUES ('lifecycle-intent', 1)", []).unwrap();
+        drop(connection);
+        stamp_schema_version(&path, MAILBOX_ATTEMPT_REVISION);
+        let connection = open_writer(&path).unwrap();
+        let state = read_schema_state(&connection).unwrap();
+        assert_eq!(state.revision, SCHEMA_VERSION);
+        assert_eq!(state.minimum_compatible, Some(MINIMUM_COMPATIBLE_VERSION));
+        assert!(
+            state
+                .ensure_supported_by(LIFECYCLE_MIRROR_INTENT_REVISION - 1)
+                .is_err()
+        );
+        let generation: i64 = connection.query_row("SELECT generation FROM session_suspend_generations WHERE session_id='lifecycle-intent'", [], |row| row.get(0)).unwrap();
+        assert_eq!(generation, 1);
+    }
+
+    #[test]
     fn mirror_only_stopped_session_survives_breaking_seal_migration() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("store.sqlite");
@@ -9148,7 +9778,7 @@ mod reader_tests {
         let connection = open_writer(&path).unwrap();
         let state = read_schema_state(&connection).unwrap();
         assert_eq!(state.revision, SCHEMA_VERSION);
-        assert_eq!(state.minimum_compatible, Some(MIRROR_SEAL_REVISION));
+        assert_eq!(state.minimum_compatible, Some(MINIMUM_COMPATIBLE_VERSION));
         assert!(state.ensure_supported_by(172).is_err());
         let stored: (i64, String) = connection
             .query_row(
@@ -9636,7 +10266,7 @@ mod reader_tests {
         connection
             .execute_batch(
                 "ALTER TABLE sessions DROP COLUMN no_github_credentials;
-                 DELETE FROM schema_migrations WHERE version >= 116;
+                 DROP TRIGGER IF EXISTS temp.mj_observe_materialized_sessions_UPDATE; ALTER TABLE materialized_sessions DROP COLUMN last_command_result_json; ALTER TABLE sessions DROP COLUMN close_kind; DELETE FROM schema_migrations WHERE version >= 116;
                  UPDATE schema_compatibility SET minimum_compatible_version = 114;
                  PRAGMA user_version = 115;",
             )
@@ -9775,7 +10405,7 @@ mod reader_tests {
         connection
             .execute_batch(
                 "ALTER TABLE sessions DROP COLUMN no_github_credentials;
-                 DELETE FROM schema_migrations WHERE version >= 117;
+                 DROP TRIGGER IF EXISTS temp.mj_observe_materialized_sessions_UPDATE; ALTER TABLE materialized_sessions DROP COLUMN last_command_result_json; ALTER TABLE sessions DROP COLUMN close_kind; DELETE FROM schema_migrations WHERE version >= 117;
                  UPDATE schema_compatibility SET minimum_compatible_version = 114;
                  PRAGMA user_version = 116;",
             )
@@ -10298,7 +10928,7 @@ mod reader_tests {
                 .execute_batch(
                     "ALTER TABLE sessions DROP COLUMN closing_consent;
                      UPDATE schema_compatibility SET minimum_compatible_version = 146 WHERE singleton = 1;
-                     DELETE FROM schema_migrations WHERE version >= 147;
+                     DROP TRIGGER IF EXISTS temp.mj_observe_materialized_sessions_UPDATE; ALTER TABLE materialized_sessions DROP COLUMN last_command_result_json; ALTER TABLE sessions DROP COLUMN close_kind; DELETE FROM schema_migrations WHERE version >= 147;
                      PRAGMA user_version = 146;",
                 )
                 .unwrap();
@@ -10335,7 +10965,7 @@ mod reader_tests {
                 .execute_batch(
                     "DROP TABLE host_snapshot_cache;
                      UPDATE schema_compatibility SET minimum_compatible_version = 147 WHERE singleton = 1;
-                     DELETE FROM schema_migrations WHERE version >= 148;
+                     DROP TRIGGER IF EXISTS temp.mj_observe_materialized_sessions_UPDATE; ALTER TABLE materialized_sessions DROP COLUMN last_command_result_json; ALTER TABLE sessions DROP COLUMN close_kind; DELETE FROM schema_migrations WHERE version >= 148;
                      PRAGMA user_version = 147;",
                 )
                 .unwrap();
@@ -10371,7 +11001,7 @@ mod reader_tests {
                     "DROP TABLE ec2_move_grants;
                      DROP TABLE daemon_instance_metadata;
                      UPDATE schema_compatibility SET minimum_compatible_version = 147 WHERE singleton = 1;
-                     DELETE FROM schema_migrations WHERE version >= 149;
+                     DROP TRIGGER IF EXISTS temp.mj_observe_materialized_sessions_UPDATE; ALTER TABLE materialized_sessions DROP COLUMN last_command_result_json; ALTER TABLE sessions DROP COLUMN close_kind; DELETE FROM schema_migrations WHERE version >= 149;
                      PRAGMA user_version = 148;",
                 )
                 .unwrap();
@@ -10439,7 +11069,7 @@ mod reader_tests {
             .execute_batch(
                 "ALTER TABLE sessions DROP COLUMN staged_aws_profile;
                  ALTER TABLE worker_restart_intents DROP COLUMN staged_aws_profile;
-                 DELETE FROM schema_migrations WHERE version >= 155;
+                 DROP TRIGGER IF EXISTS temp.mj_observe_materialized_sessions_UPDATE; ALTER TABLE materialized_sessions DROP COLUMN last_command_result_json; ALTER TABLE sessions DROP COLUMN close_kind; DELETE FROM schema_migrations WHERE version >= 155;
                  UPDATE schema_compatibility SET minimum_compatible_version = 153 WHERE singleton = 1;
                  PRAGMA user_version = 154;
                  CREATE TRIGGER abort_v155 BEFORE INSERT ON schema_migrations WHEN NEW.version = 155
@@ -10532,5 +11162,21 @@ mod reader_tests {
             .execute("INSERT INTO child_a VALUES ('ca2', 'missing-a')", [])
             .unwrap();
         assert!(has_foreign_key_violation_for_tables(&connection, &["parent_a"]).unwrap());
+    }
+
+    fn schema_objects(connection: &Connection) -> Vec<(String, String, String, String)> {
+        connection
+            .prepare(
+                "SELECT type, name, tbl_name, sql FROM sqlite_schema
+                 WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
+                 ORDER BY type, name",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
     }
 }

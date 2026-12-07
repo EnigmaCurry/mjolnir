@@ -27,6 +27,7 @@ import (
 	"github.com/BrokkAi/acp-go/jsonvalue"
 	acpschema "github.com/BrokkAi/acp-go/schema"
 
+	"github.com/BrokkAi/mjolnir/go/internal/checkpoint"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 )
 
@@ -118,13 +119,14 @@ func (c *manualCoordinatorClock) waitForDeadline(t *testing.T, deadline time.Tim
 
 func startupSubmit(t *testing.T, relay *RelayCell, commandID string, command core.RelayCommand) {
 	t.Helper()
-	guard := relay.Lock()
-	response := guard.Handle(core.RelayRequestEnvelope{
-		RequestID:       commandID,
-		ProtocolVersion: core.RelayProtocolVersion,
-		Request:         core.RelayRequestSubmit{CommandID: commandID, Command: command},
+	var response core.RelayResponseEnvelope
+	relay.Write(func(guard *DurableRelay) {
+		response = guard.Handle(core.RelayRequestEnvelope{
+			RequestID:       commandID,
+			ProtocolVersion: core.RelayProtocolVersion,
+			Request:         core.RelayRequestSubmit{CommandID: commandID, Command: command},
+		})
 	})
-	guard.Unlock()
 	ok, isOk := response.Body.(core.RelayResponseBodyOk)
 	if !isOk {
 		t.Fatalf("submit %s: %#v", commandID, response.Body)
@@ -187,18 +189,18 @@ func TestHarnessStartupReadyAndExpiryHaveOneOutcome(t *testing.T) {
 				t.Fatal(err)
 			}
 			relay := NewRelayCell(durable)
-			guard := relay.Lock()
-			setVerdictHarness(t, guard.DurableRelay, core.HarnessKindCodex)
-			guard.Unlock()
+			relay.Write(func(guard *DurableRelay) {
+				setVerdictHarness(t, guard, core.HarnessKindCodex)
+			})
 			var checkpoint *core.RelayCursor
 			if arrival == checkpointExpiry || arrival == checkpointReady || arrival == closeAtReleasedCut {
 				startupSubmit(t, relay, "startup-cut", core.RelayCommandBeginCheckpoint{})
-				guard := relay.Lock()
-				if err := guard.DispatchPreparationLifecycle(); err != nil {
-					t.Fatal(err)
-				}
-				checkpoint = guard.OperationalState().CheckpointReady
-				guard.Unlock()
+				relay.Write(func(guard *DurableRelay) {
+					if err := guard.DispatchPreparationLifecycle(); err != nil {
+						t.Fatal(err)
+					}
+					checkpoint = guard.OperationalState().CheckpointReady
+				})
 				if checkpoint == nil {
 					t.Fatal("the startup cut is not ready")
 				}
@@ -213,16 +215,19 @@ func TestHarnessStartupReadyAndExpiryHaveOneOutcome(t *testing.T) {
 					Expected:         *checkpoint,
 				})
 				startupSubmit(t, relay, "release-close-cut", core.RelayCommandCompleteCheckpoint{BarrierCommandID: "startup-cut"})
-				guard := relay.Lock()
-				pending, held := guard.ClosePending(), guard.WorkerWritesHeld()
-				guard.Unlock()
+				var pending bool
+				var held bool
+				relay.Write(func(guard *DurableRelay) {
+					pending, held = guard.ClosePending(), guard.WorkerWritesHeld()
+				})
 				if !pending || held {
 					t.Fatalf("close pending %v, writes held %v", pending, held)
 				}
 			}
-			guard = relay.Lock()
-			sealedFrontier := guard.LatestOrdinal()
-			guard.Unlock()
+			var sealedFrontier uint64
+			relay.Write(func(guard *DurableRelay) {
+				sealedFrontier = guard.LatestOrdinal()
+			})
 			clock := newManualCoordinatorClock()
 			startup := newHarnessStartupOn(clock)
 			eventsQueue := newRuntimeEventQueue(16)
@@ -230,7 +235,7 @@ func TestHarnessStartupReadyAndExpiryHaveOneOutcome(t *testing.T) {
 			wakes := newDispatchWakeChannel()
 			commands := newCommandChannel(1)
 			shellEventsQueue := newRuntimeEventQueue(1)
-			shells := NewUserShellRegistry(temp, map[string]string{}, shellEventsQueue)
+			shells := NewUserShellRegistry(temp, map[string]string{}, RuntimeEventSenderFrom(shellEventsQueue))
 			if arrival == checkpointReady {
 				// Readiness arrived before expiry while the cut held writes;
 				// the owner cannot process that queued prefix until release.
@@ -264,13 +269,14 @@ func TestHarnessStartupReadyAndExpiryHaveOneOutcome(t *testing.T) {
 			coordinatorCtx, abort := context.WithCancel(context.Background())
 			defer abort()
 			coordinator := core.Spawn(func() error {
-				return runRelayCoordinator(coordinatorCtx, relay, events, wakes, commands, shells, &taskMonitors{}, nil, nil, &startup, nil, nil)
+				return runRelayCoordinator(coordinatorCtx, relay, runtimeEventReceiverFrom(eventsQueue), wakes, commands, shells, &taskMonitors{}, nil, nil, &startup, nil, nil)
 			})
 			nativeReady := func() bool {
-				guard := relay.Lock()
-				defer guard.Unlock()
-				state := guard.OperationalState()
-				return state.NativeSessionIsReady()
+				return RelayWriteValue(relay, func(guard *DurableRelay) bool {
+
+					state := guard.OperationalState()
+					return state.NativeSessionIsReady()
+				})
 			}
 			notFinished := func(description string) {
 				t.Helper()
@@ -313,15 +319,15 @@ func TestHarnessStartupReadyAndExpiryHaveOneOutcome(t *testing.T) {
 			case checkpointExpiry:
 				sendTestEvent(eventsQueue, core.RuntimeEventConnected{})
 				startupConsumed(t, events, coordinator)
-				guard := relay.Lock()
-				// Hard-won: 8d32fbf09 review: expiry wrote faults through a held checkpoint cut.
-				if !guard.WorkerWritesHeld() {
-					t.Error("the startup cut no longer holds worker writes")
-				}
-				if latest := guard.LatestOrdinal(); latest != checkpoint.Ordinal {
-					t.Errorf("latest ordinal %d moved past the cut %d", latest, checkpoint.Ordinal)
-				}
-				guard.Unlock()
+				relay.Write(func(guard *DurableRelay) {
+					// Hard-won: 8d32fbf09 review: expiry wrote faults through a held checkpoint cut.
+					if !guard.WorkerWritesHeld() {
+						t.Error("the startup cut no longer holds worker writes")
+					}
+					if latest := guard.LatestOrdinal(); latest != checkpoint.Ordinal {
+						t.Errorf("latest ordinal %d moved past the cut %d", latest, checkpoint.Ordinal)
+					}
+				})
 				select {
 				case <-coordinator.Done():
 					t.Fatal("the coordinator stopped while the cut held its writes")
@@ -429,18 +435,19 @@ func TestHarnessStartupReadyAndExpiryHaveOneOutcome(t *testing.T) {
 			// Rust asserts the event channel refuses a send: the coordinator
 			// is gone, which its Join above already proved.
 			if arrival == closeAtReleasedCut {
-				guard := relay.Lock()
-				// Nothing is journaled behind the seal; the next worker
-				// finishes the Close.
-				if latest := guard.LatestOrdinal(); latest != sealedFrontier {
-					t.Errorf("latest ordinal %d moved past the seal %d", latest, sealedFrontier)
-				}
-				if !guard.ClosePending() {
-					t.Error("the Close is no longer pending")
-				}
-				guard.Unlock()
+				relay.Write(func(guard *DurableRelay) {
+					// Nothing is journaled behind the seal; the next worker
+					// finishes the Close.
+					if latest := guard.LatestOrdinal(); latest != sealedFrontier {
+						t.Errorf("latest ordinal %d moved past the seal %d", latest, sealedFrontier)
+					}
+					if !guard.ClosePending() {
+						t.Error("the Close is no longer pending")
+					}
+				})
 			}
 			if arrival == readyThenClear {
+				relay.Close()
 				replay, err := DurableRelayOpen(temp, "startup-race", "1.0.0")
 				if err != nil {
 					t.Fatal(err)
@@ -655,10 +662,9 @@ func completedTurnResponse(t *testing.T, action whileClassifying, choice string,
 	}
 	relay := NewRelayCell(durable)
 	eventsQueue := newRuntimeEventQueue(16)
-	events := eventsQueue.receiver()
 	wakes := newDispatchWakeChannel()
 	commands := newCommandChannel(4)
-	userShells := NewUserShellRegistry(temp, map[string]string{}, eventsQueue)
+	userShells := NewUserShellRegistry(temp, map[string]string{}, RuntimeEventSenderFrom(eventsQueue))
 	client, err := newVerdictClient(VerdictSourceHosted{Endpoint: endpoint})
 	if err != nil {
 		t.Fatal(err)
@@ -669,7 +675,7 @@ func completedTurnResponse(t *testing.T, action whileClassifying, choice string,
 	coordinatorCtx, abort := context.WithCancel(context.Background())
 	defer abort()
 	coordinator := core.Spawn(func() error {
-		return runRelayCoordinatorWithVerdict(coordinatorCtx, relay, events, wakes, commands, userShells, nil, client, nil)
+		return runRelayCoordinatorWithVerdict(coordinatorCtx, relay, runtimeEventReceiverFrom(eventsQueue), wakes, commands, userShells, nil, client, nil)
 	})
 	joinCoordinator := func(description string) {
 		t.Helper()
@@ -682,9 +688,10 @@ func completedTurnResponse(t *testing.T, action whileClassifying, choice string,
 		}
 	}
 	state := func() core.RelayOperationalState {
-		guard := relay.Lock()
-		defer guard.Unlock()
-		return guard.OperationalState()
+		return RelayWriteValue(relay, func(guard *DurableRelay) core.RelayOperationalState {
+
+			return guard.OperationalState()
+		})
 	}
 	waitUntilState := func(description string, condition func(core.RelayOperationalState) bool) {
 		t.Helper()
@@ -737,9 +744,10 @@ func completedTurnResponse(t *testing.T, action whileClassifying, choice string,
 		if current.IsQuiet() != (tasks == 0) {
 			t.Errorf("quiet %v with %d tasks", current.IsQuiet(), tasks)
 		}
-		guard := relay.Lock()
-		handback := guard.handbackVerdictClient
-		guard.Unlock()
+		var handback *VerdictClient
+		relay.Write(func(guard *DurableRelay) {
+			handback = guard.handbackVerdictClient
+		})
 		if handback == nil {
 			t.Error("the handback check has no classifier")
 		}
@@ -789,13 +797,14 @@ func completedTurnResponse(t *testing.T, action whileClassifying, choice string,
 	}
 	barrier := func(id string, command core.RelayCommand) {
 		t.Helper()
-		guard := relay.Lock()
-		response := guard.Handle(core.RelayRequestEnvelope{
-			RequestID:       "request-" + id,
-			ProtocolVersion: core.RelayProtocolVersion,
-			Request:         core.RelayRequestSubmit{CommandID: id, Command: command},
+		var response core.RelayResponseEnvelope
+		relay.Write(func(guard *DurableRelay) {
+			response = guard.Handle(core.RelayRequestEnvelope{
+				RequestID:       "request-" + id,
+				ProtocolVersion: core.RelayProtocolVersion,
+				Request:         core.RelayRequestSubmit{CommandID: id, Command: command},
+			})
 		})
-		guard.Unlock()
 		if _, ok := response.Body.(core.RelayResponseBodyOk); !ok {
 			t.Fatalf("%#v", response)
 		}
@@ -1090,6 +1099,7 @@ func completedQuotaTurn(t *testing.T, quota quotaCase) {
 		if err := durable.failTurnAssessment(pending.Revision, "classifier_failed"); err != nil {
 			t.Fatal(err)
 		}
+		durable.Shutdown()
 		durable, err = DurableRelayOpen(temp, verdictTestsSessionID, "test")
 		if err != nil {
 			t.Fatal(err)
@@ -1111,10 +1121,9 @@ func completedQuotaTurn(t *testing.T, quota quotaCase) {
 	}
 	relay := NewRelayCell(durable)
 	eventsQueue := newRuntimeEventQueue(4)
-	events := eventsQueue.receiver()
 	wakes := newDispatchWakeChannel()
 	commands := newCommandChannel(4)
-	userShells := NewUserShellRegistry(temp, map[string]string{}, eventsQueue)
+	userShells := NewUserShellRegistry(temp, map[string]string{}, RuntimeEventSenderFrom(eventsQueue))
 	client, err := newVerdictClient(VerdictSourceHosted{Endpoint: endpoint})
 	if err != nil {
 		t.Fatal(err)
@@ -1122,7 +1131,7 @@ func completedQuotaTurn(t *testing.T, quota quotaCase) {
 	coordinatorCtx, abort := context.WithCancel(context.Background())
 	defer abort()
 	coordinator := core.Spawn(func() error {
-		return runRelayCoordinatorWithVerdict(coordinatorCtx, relay, events, wakes, commands, userShells, nil, client, nil)
+		return runRelayCoordinatorWithVerdict(coordinatorCtx, relay, runtimeEventReceiverFrom(eventsQueue), wakes, commands, userShells, nil, client, nil)
 	})
 	if failed == nil {
 		sendTestEvent(eventsQueue, core.RuntimeEventSessionConfigured{ConfigOptions: []acpschema.SessionConfigOption{}})
@@ -1149,9 +1158,10 @@ func completedQuotaTurn(t *testing.T, quota quotaCase) {
 	}
 	settled := testSupportWaitFor("the completed quota turn assessment", func() core.TurnAssessment {
 		for {
-			guard := relay.Lock()
-			assessment := guard.OperationalState().Assessment
-			guard.Unlock()
+			var assessment *core.TurnAssessment
+			relay.Write(func(guard *DurableRelay) {
+				assessment = guard.OperationalState().Assessment
+			})
 			if assessment != nil && assessment.Status == expectedStatus &&
 				(quota != quotaCaseProseOnly || requests.Load() == 1) {
 				return *assessment
@@ -1186,21 +1196,21 @@ func completedQuotaTurn(t *testing.T, quota quotaCase) {
 		}
 	}
 	if quota == quotaCaseUntimedRecovery {
-		guard := relay.Lock()
-		state := guard.OperationalState()
-		if len(state.BackgroundCommands) != 1 {
-			t.Fatalf("background commands = %#v", state.BackgroundCommands)
-		}
-		submit(guard.DurableRelay, "record-quota-recovery", core.RelayCommandSetQuotaRecovery{
-			Expected: core.RelayCursor{Ordinal: state.LatestOrdinal, Digest: state.LatestDigest},
-			Recovery: &core.QuotaRecovery{
-				UserCommandID:      "prompt-1",
-				CompletedCommandID: "prompt-1",
-				ProfileID:          "isolated-quota-test",
-				Notice:             "Quota deadline unavailable",
-			},
+		relay.Write(func(guard *DurableRelay) {
+			state := guard.OperationalState()
+			if len(state.BackgroundCommands) != 1 {
+				t.Fatalf("background commands = %#v", state.BackgroundCommands)
+			}
+			submit(guard, "record-quota-recovery", core.RelayCommandSetQuotaRecovery{
+				Expected: core.RelayCursor{Ordinal: state.LatestOrdinal, Digest: state.LatestDigest},
+				Recovery: &core.QuotaRecovery{
+					UserCommandID:      "prompt-1",
+					CompletedCommandID: "prompt-1",
+					ProfileID:          "isolated-quota-test",
+					Notice:             "Quota deadline unavailable",
+				},
+			})
 		})
-		guard.Unlock()
 		// Each wake waits for the previous one to be taken, so the third
 		// proves the coordinator returned to its assessment loop after
 		// processing the first.
@@ -1210,9 +1220,10 @@ func completedQuotaTurn(t *testing.T, quota quotaCase) {
 				return struct{}{}
 			})
 		}
-		guard = relay.Lock()
-		recovered := guard.OperationalState().Assessment
-		guard.Unlock()
+		var recovered *core.TurnAssessment
+		relay.Write(func(guard *DurableRelay) {
+			recovered = guard.OperationalState().Assessment
+		})
 		if recovered.Status != core.StatusAssessed || recovered.Action == nil ||
 			*recovered.Action != core.AssessmentActionRecoverQuota ||
 			recovered.Reason != "quota_deadline_unavailable" ||
@@ -1251,4 +1262,55 @@ func TestProseOnlyQuotaStillAsksGlide(t *testing.T) {
 
 func TestTypedQuotaRespectsAPausedGoalWithoutAskingGlide(t *testing.T) {
 	completedQuotaTurn(t, quotaCasePausedGoal)
+}
+
+func liveSyncRefGit(t *testing.T, path string, args ...string) {
+	t.Helper()
+	output, err := checkpoint.SystemGit{}.Run(path, &checkpoint.GitCommand{Arguments: args})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if output.Status != 0 {
+		t.Fatalf("git %v: %s", args, fromUTF8Lossy(output.Stderr))
+	}
+}
+
+func TestLiveSyncReportsRefChangesAfterToolCompletions(t *testing.T) {
+	temp := t.TempDir()
+	repo := filepath.Join(temp, "repo")
+	if err := os.Mkdir(repo, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	liveSyncRefGit(t, repo, "init", "-q")
+	liveSyncRefGit(t, repo, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+		"commit", "--allow-empty", "-qm", "initial")
+	durable, err := DurableRelayOpen(filepath.Join(temp, "relay"), "018f9dd2-a3b4-7c8d-9000-123456789abc", "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay := NewRelayCell(durable)
+	changes := relay.gitRefChanges
+	changed := changes.Changed()
+	monitor := startRefMonitor(repo, relay)
+	defer monitor.close()
+	completed := core.RuntimeEventSessionUpdate{
+		Update: json.RawMessage(`{"sessionUpdate":"tool_call_update","toolCallId":"one","status":"completed"}`),
+	}
+	if !toolCallFinished(completed) {
+		t.Fatal("a completed tool call update was not recognized")
+	}
+	monitor.toolFinished()
+	select {
+	case <-changed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first tool completion was not reported")
+	}
+	changed = changes.Changed()
+	liveSyncRefGit(t, repo, "branch", "new-ref")
+	monitor.toolFinished()
+	select {
+	case <-changed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the new ref was not reported")
+	}
 }

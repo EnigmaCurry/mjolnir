@@ -4,7 +4,7 @@ pub(crate) const PROXY_INITIAL_INPUT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(30);
 
 pub(crate) async fn stop_peer_and_return(
-    peer: &mut tokio::task::JoinHandle<Result<()>>,
+    peer: &mut mj_core::runtime::JoinHandle<Result<()>>,
     shutdown: &tokio_util::sync::CancellationToken,
     error: anyhow::Error,
     context: &'static str,
@@ -20,14 +20,26 @@ pub(crate) async fn stop_peer_and_return(
     Err(error.context(context))
 }
 
-pub(crate) async fn stop_failed_coordinator(peer: &mut tokio::task::JoinHandle<Result<()>>) {
+pub(crate) async fn stop_failed_coordinator<T: 'static>(
+    peer: &mut mj_core::runtime::JoinHandle<Result<T>>,
+) {
     peer.abort();
     match peer.await {
-        Ok(Ok(())) => {}
+        Ok(Ok(_)) => {}
         Err(error) if error.is_cancelled() => {}
         Ok(Err(error)) => tracing::warn!(%error, "relay coordinator failed during shutdown"),
         Err(error) => tracing::warn!(%error, "relay coordinator task failed during shutdown"),
     }
+}
+
+pub(crate) async fn await_coordinator_after_acp(
+    peer: &mut mj_core::runtime::JoinHandle<
+        Result<Option<mj_core::worker_suspend::SuspendRequest>>,
+    >,
+    acp_exited: &CancellationToken,
+) -> Result<Option<mj_core::worker_suspend::SuspendRequest>> {
+    acp_exited.cancel();
+    peer.await.context("relay event task stopped")?
 }
 
 pub(crate) async fn read_bounded_line(
@@ -162,13 +174,9 @@ pub(crate) async fn forward_proxy_streams(
 
 pub async fn proxy(root: PathBuf) -> Result<()> {
     let socket = root.join("control.sock");
-    let stream = connect_unix_stream(&socket)
+    let stream = mj_core::local_sockets::connect_local_stream(&socket)
+        .await
         .with_context(|| format!("connect worker socket {}", socket.display()))?;
-    stream
-        .set_nonblocking(true)
-        .with_context(|| format!("set worker socket {} nonblocking", socket.display()))?;
-    let stream = UnixStream::from_std(stream)
-        .with_context(|| format!("register worker socket {}", socket.display()))?;
     let (socket_read, socket_write) = stream.into_split();
     let outcome = forward_proxy_streams(
         tokio::io::stdin(),

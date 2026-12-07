@@ -2108,7 +2108,7 @@ mod tests {
         Json(comments).into_response()
     }
 
-    async fn start_fake_github(fake: FakeGithub) -> (GithubApi, tokio::task::JoinHandle<()>) {
+    async fn start_fake_github(fake: FakeGithub) -> (GithubApi, mj_core::runtime::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let app = Router::new()
@@ -3226,6 +3226,7 @@ mod tests {
             pending_elicitations: vec![],
             active_turn: None,
             last_turn_outcome: None,
+            last_command_result: None,
         })
         .unwrap();
     }
@@ -3939,7 +3940,15 @@ mod tests {
             })],
             ..Default::default()
         };
-        database::apply_projection_event(&owner.id, 1, "", &"1".repeat(64), &clear).unwrap();
+        database::apply_projection_event(
+            &owner.id,
+            database::read_projection_generation(&owner.id).unwrap(),
+            1,
+            "",
+            &"1".repeat(64),
+            &clear,
+        )
+        .unwrap();
         assert!(!database::commit_github_watch_registration(stale).unwrap());
         scan_actor(
             &Arc::new(TestHost),

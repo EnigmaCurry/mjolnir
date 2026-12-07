@@ -14,14 +14,12 @@
 //! Callers must hold no other relative-path assumptions for the duration of
 //! the call.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
-#[cfg(unix)]
-use std::path::PathBuf;
 #[cfg(unix)]
 use std::sync::Mutex;
 
@@ -47,6 +45,71 @@ pub fn unix_socket_path_limit() -> usize {
 pub fn bind_unix_listener(path: &Path) -> Result<UnixListener> {
     with_short_socket_name(path, |short| UnixListener::bind(short))
         .with_context(|| format!("bind unix socket {}", path.display()))
+}
+
+#[cfg(unix)]
+// Capture both sides: overlay filesystems can report a successful operation
+// while subsequent path lookup still exposes an old inode.
+pub fn log_socket_operation(
+    path: &std::path::Path,
+    operation: &str,
+    error: Option<&anyhow::Error>,
+) {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(path);
+    let errno = error
+        .and_then(|error| error.downcast_ref::<std::io::Error>())
+        .and_then(std::io::Error::raw_os_error);
+    let inode = metadata.as_ref().ok().map(MetadataExt::ino);
+    let links = metadata.as_ref().ok().map(MetadataExt::nlink);
+    let mode = metadata.as_ref().ok().map(MetadataExt::mode);
+    let device = metadata.as_ref().ok().map(MetadataExt::dev);
+    let file_type = metadata.as_ref().ok().map(|m| m.file_type());
+    let lookup_errno = metadata
+        .as_ref()
+        .err()
+        .and_then(std::io::Error::raw_os_error);
+    tracing::info!(socket = %path.display(), operation, success = error.is_none(),
+        ?errno, ?error, ?inode, ?links, ?mode, ?device, ?file_type, ?lookup_errno,
+        pid = std::process::id(), "unix socket operation");
+}
+
+#[cfg(not(unix))]
+pub fn log_socket_operation(path: &Path, operation: &str, error: Option<&anyhow::Error>) {
+    let errno = error
+        .and_then(|e| e.downcast_ref::<std::io::Error>())
+        .and_then(std::io::Error::raw_os_error);
+    tracing::info!(socket = %path.display(), operation, success = error.is_none(), ?errno, ?error, pid = std::process::id(), "local socket operation");
+}
+
+/// Owns the filesystem entry for a bound listener.
+pub struct SocketGuard(PathBuf);
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        log_socket_operation(&self.0, "shutdown: before unlink", None);
+        let result = std::fs::remove_file(&self.0).map_err(anyhow::Error::from);
+        log_socket_operation(&self.0, "shutdown: unlink", result.as_ref().err());
+        if let Err(error) = result {
+            tracing::warn!(socket = %self.0.display(), %error, "unlink unix socket failed");
+        }
+    }
+}
+
+/// Bind an owner-only worker socket and retain its full path for cleanup.
+#[cfg(unix)]
+pub fn bind_owned_unix_listener(path: &Path) -> Result<(UnixListener, SocketGuard)> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let listener = bind_unix_listener(&path)?;
+    let guard = SocketGuard(path);
+    std::fs::set_permissions(&guard.0, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("restrict unix socket {}", guard.0.display()))?;
+    Ok((listener, guard))
 }
 
 /// Connect to a Unix socket at `path`, working around `sun_path` length limits.
@@ -127,6 +190,143 @@ pub fn connect_unix_stream(_path: &Path) -> Result<std::convert::Infallible> {
     anyhow::bail!("Unix domain sockets require Unix")
 }
 
+#[cfg(unix)]
+type Stream = tokio::net::UnixStream;
+#[cfg(unix)]
+type Listener = tokio::net::UnixListener;
+
+#[cfg(unix)]
+type ReadHalf = tokio::net::unix::OwnedReadHalf;
+#[cfg(unix)]
+type WriteHalf = tokio::net::unix::OwnedWriteHalf;
+
+#[cfg(unix)]
+pub struct LocalListener {
+    inner: Listener,
+}
+#[cfg(unix)]
+pub struct LocalPendingConn {
+    stream: Stream,
+}
+#[cfg(unix)]
+pub struct LocalStream {
+    inner: Stream,
+}
+#[cfg(unix)]
+pub struct LocalReadHalf {
+    inner: ReadHalf,
+}
+#[cfg(unix)]
+pub struct LocalWriteHalf {
+    inner: WriteHalf,
+}
+
+#[cfg(unix)]
+impl LocalStream {
+    pub fn into_split(self) -> (LocalReadHalf, LocalWriteHalf) {
+        let (read, write) = self.inner.into_split();
+        (
+            LocalReadHalf { inner: read },
+            LocalWriteHalf { inner: write },
+        )
+    }
+}
+#[cfg(unix)]
+impl From<tokio::net::UnixStream> for LocalStream {
+    fn from(inner: tokio::net::UnixStream) -> Self {
+        Self { inner }
+    }
+}
+#[cfg(unix)]
+impl LocalWriteHalf {
+    pub fn try_write(&self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.inner.try_write(bytes)
+    }
+    pub async fn writable(&self) -> std::io::Result<()> {
+        self.inner.writable().await
+    }
+}
+#[cfg(unix)]
+macro_rules! impl_read {
+    ($ty:ty) => {
+        impl tokio::io::AsyncRead for $ty {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+    };
+}
+#[cfg(unix)]
+macro_rules! impl_write {
+    ($ty:ty) => {
+        impl tokio::io::AsyncWrite for $ty {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+            fn poll_flush(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+    };
+}
+#[cfg(unix)]
+impl_read!(LocalStream);
+#[cfg(unix)]
+impl_read!(LocalReadHalf);
+#[cfg(unix)]
+impl_write!(LocalStream);
+#[cfg(unix)]
+impl_write!(LocalWriteHalf);
+
+#[cfg(unix)]
+pub fn bind_owned_local_listener(path: &Path) -> Result<(LocalListener, SocketGuard)> {
+    let (listener, guard) = bind_owned_unix_listener(path)?;
+    listener.set_nonblocking(true)?;
+    Ok((
+        LocalListener {
+            inner: Listener::from_std(listener)?,
+        },
+        guard,
+    ))
+}
+#[cfg(unix)]
+impl LocalListener {
+    pub async fn accept_pending(&self) -> std::io::Result<LocalPendingConn> {
+        let (stream, _) = self.inner.accept().await?;
+        Ok(LocalPendingConn { stream })
+    }
+}
+#[cfg(unix)]
+impl LocalPendingConn {
+    pub async fn finish(self) -> Result<LocalStream> {
+        Ok(LocalStream { inner: self.stream })
+    }
+}
+#[cfg(unix)]
+pub async fn connect_local_stream(path: &Path) -> Result<LocalStream> {
+    let stream = connect_unix_stream(path)?;
+    stream.set_nonblocking(true)?;
+    Ok(LocalStream {
+        inner: Stream::from_std(stream)?,
+    })
+}
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

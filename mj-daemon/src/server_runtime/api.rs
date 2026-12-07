@@ -80,6 +80,22 @@ pub type SessionStateSource = Arc<dyn Fn(&str) -> Option<SessionState> + Send + 
 /// built in a test without one. Startup admission and status also go through
 /// this runtime, keeping their durable owner shared by every control surface.
 pub trait ExportRuntime: Send + Sync {
+    fn record_supervisor_checkin(&self, _session_id: &str) {}
+
+    fn submit_human_prompt<'a>(
+        &'a self,
+        handle: &'a SessionHandle,
+        command_id: String,
+        prompt: Vec<ContentBlock>,
+        _history_text: Option<String>,
+    ) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async move {
+            handle
+                .submit(command_id, RelayCommand::Prompt { prompt })
+                .await
+        })
+    }
+
     fn checkpoint_for_export(
         &self,
         record: mj_core::state::SessionRecord,
@@ -214,6 +230,7 @@ pub trait ExportRuntime: Send + Sync {
         &self,
         _session_id: String,
         _paths: Vec<String>,
+        _default_base: bool,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async { bail!("push review is unavailable") })
     }
@@ -496,6 +513,27 @@ pub trait ExportRuntime: Send + Sync {
 }
 
 impl ExportRuntime for RuntimeState {
+    fn record_supervisor_checkin(&self, session_id: &str) {
+        self.review_host().record_supervisor_checkin(session_id);
+    }
+
+    fn submit_human_prompt<'a>(
+        &'a self,
+        handle: &'a SessionHandle,
+        command_id: String,
+        prompt: Vec<ContentBlock>,
+        history_text: Option<String>,
+    ) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(RuntimeState::submit_human_prompt(
+            self,
+            handle.session_id(),
+            handle,
+            command_id,
+            prompt,
+            history_text,
+        ))
+    }
+
     fn checkpoint_for_export(
         &self,
         record: mj_core::state::SessionRecord,
@@ -681,11 +719,12 @@ impl ExportRuntime for RuntimeState {
         &self,
         session_id: String,
         paths: Vec<String>,
+        default_base: bool,
     ) -> BoxFuture<'_, Result<serde_json::Value>> {
         Box::pin(async move {
             let accepted = self
                 .review_host()
-                .begin_push(
+                .begin_push_with_base(
                     &session_id,
                     if paths.is_empty() {
                         crate::review_host::ReviewScope::WorkingDirectory
@@ -694,6 +733,7 @@ impl ExportRuntime for RuntimeState {
                             paths.into_iter().map(PathBuf::from).collect(),
                         )
                     },
+                    default_base,
                 )
                 .await
                 .map_err(|error| anyhow!("request_review refused: {}", error.0))?;
@@ -1852,9 +1892,12 @@ impl ApiBackend {
                     serde_json::from_slice(&output).context("decode the saved fetch")?;
                 Ok(serde_json::to_value(saved)?)
             }
-            SubagentToolAction::RequestReview { paths } => {
+            SubagentToolAction::RequestReview {
+                paths,
+                default_base,
+            } => {
                 self.exports
-                    .request_review(parent_session_id.to_owned(), paths.clone())
+                    .request_review(parent_session_id.to_owned(), paths.clone(), *default_base)
                     .await
             }
             SubagentToolAction::AskOracle { message } => {
@@ -1879,6 +1922,7 @@ impl ApiBackend {
                 anyhow::bail!("list_profiles is no longer available")
             }
             SubagentToolAction::Spawn {
+                spawn_worktree,
                 no_github_credentials,
                 task_name,
                 instructions,
@@ -1975,6 +2019,7 @@ impl ApiBackend {
                     };
                 let relation = self
                     .start_subagent(mj_controller::controller::RegisterSubagentRequest {
+                        spawn_worktree: spawn_worktree.as_deref().cloned(),
                         no_github_credentials: *no_github_credentials,
                         kind: mj_core::subagent::SubagentKind::Worker,
                         orchestrator: *task_type
@@ -6741,6 +6786,40 @@ impl SubagentBackend for ApiBackend {
         })
     }
 
+    fn submit_human_prompt_with_id(
+        &self,
+        session_id: String,
+        text: String,
+        command_id: Option<String>,
+    ) -> BoxFuture<'_, Result<u64>> {
+        Box::pin(async move {
+            let (group_id, status) = self.exports.startup_context(session_id.clone()).await?;
+            ensure!(
+                !matches!(status, Some(StartStatus::Pending)),
+                "session initialization is still running"
+            );
+            let handle = self
+                .sessions
+                .session(session_id.clone())
+                .await
+                .with_context(|| format!("session {session_id} is not running"))?;
+            let command_id = match command_id {
+                Some(id) => id,
+                None => new_command_id("api")?,
+            };
+            let prompt = vec![ContentBlock::Text(TextContent::new(text))];
+            let turn = self
+                .exports
+                .submit_human_prompt(&handle, command_id, prompt, None)
+                .await
+                .map_err(super::prompt_submission_error)?;
+            self.exports
+                .dismiss_startup_status(session_id, group_id)
+                .await?;
+            Ok(turn)
+        })
+    }
+
     fn record_user_prompt(
         &self,
         session_id: String,
@@ -6794,18 +6873,24 @@ impl SubagentBackend for ApiBackend {
                         active_turn,
                         last_turn_outcome,
                         queued_command_ids: turn.queued_command_ids.clone(),
+                        last_command_result: turn.last_command_result.clone(),
                     }
                 }));
             }
             blocking("load turn outcome", move || {
                 Ok(
                     mj_controller::database::load_materialized_turn_with_queue(&session_id)?.map(
-                        |((execution, active_turn, last_turn_outcome), queued_command_ids)| {
+                        |(
+                            (execution, active_turn, last_turn_outcome),
+                            queued_command_ids,
+                            last_command_result,
+                        )| {
                             TurnState {
                                 execution,
                                 active_turn,
                                 last_turn_outcome,
                                 queued_command_ids,
+                                last_command_result,
                             }
                         },
                     ),
@@ -7165,15 +7250,15 @@ async fn subagent_message_result(
             }
         )
     });
-    let accepted = if let Some(key) = &event_key {
+    let (accepted, uncertainty) = if let Some(key) = &event_key {
         let session = delivery.session_id.clone();
         let key = key.clone();
         blocking("read mailbox receipt", move || {
-            mj_controller::database::mailbox_delivery_state(&session, &key)
+            mj_controller::database::mailbox_delivery_state_and_uncertainty(&session, &key)
         })
         .await?
     } else {
-        mj_controller::database::MailboxDeliveryState::Pending
+        (mj_controller::database::MailboxDeliveryState::Pending, None)
     };
     if let mj_controller::database::MailboxDeliveryState::Failed(reason) = &accepted {
         bail!("message delivery failed: {reason}");
@@ -7184,7 +7269,9 @@ async fn subagent_message_result(
     ) {
         bail!("message was discarded by /clear");
     }
-    let status = if matches!(
+    let status = if uncertainty.is_some() {
+        "uncertain"
+    } else if matches!(
         accepted,
         mj_controller::database::MailboxDeliveryState::Accepted(_)
     ) {
@@ -7195,6 +7282,9 @@ async fn subagent_message_result(
         "submitted"
     };
     let mut result = serde_json::json!({"status": status, "via": delivery.via});
+    if let Some(reason) = uncertainty {
+        result["note"] = format!("Delivery is uncertain: {reason}. The worker may have accepted this message; do not automatically resend it.").into();
+    }
     if let Some(key) = event_key {
         result["event_key"] = key.into();
     }
@@ -7210,7 +7300,9 @@ async fn subagent_message_result(
     if let Some(mode) = delivery.mailbox_delivery {
         result["mailbox_delivery"] = serde_json::to_value(mode)?;
     }
-    if let Some(note) = delivery.note {
+    if let Some(note) = delivery.note
+        && result.get("note").is_none()
+    {
         result["note"] = note.into();
     }
     Ok(result)

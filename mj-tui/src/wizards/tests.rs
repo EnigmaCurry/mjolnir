@@ -2948,6 +2948,7 @@ fn raw_conversion_preview() -> mj_core::state::RawConversionPreview {
         untracked_files: 3,
         untracked_bytes: 2_621_440,
         host_checkout_retained: true,
+        capture_description: None,
     }
 }
 
@@ -4917,41 +4918,23 @@ fn dashboard_with_raw_ssh_session(state: SessionState) -> DashboardState {
     dashboard
 }
 
-/// A session that opens a directory on an SSH host can only resume on a bare
-/// target there. Every other target is ready, but it cannot use them, so the
-/// wizard chooses the SSH target without showing the step.
-fn resume_skips_the_target_step_when_only_one_target_suits_the_session() {
+/// A legacy raw session with a recovery copy lets the daemon decide whether
+/// the original host is gone before offering a workspace restore.
+fn resume_raw_legacy_offers_daemon_decision() {
     let mut dashboard = dashboard_with_raw_ssh_session(SessionState::Stopped);
     let action = dashboard.begin_resume_for("session-1");
     capture_action(&action);
     assert_eq!(action, DashboardAction::None);
     answer_target_checks(&mut dashboard, &[]);
     let profile = captured_drawn(&mut dashboard, 140, 40).join("\n");
-    assert!(profile.contains("Resume · 1/2 profile"), "{profile}");
+    assert!(profile.contains("Resume · 1/3 profile"), "{profile}");
 
     dashboard.handle_key(key(KeyCode::Enter));
     let wizard = resume_wizard(&dashboard);
-    assert_eq!(wizard.step, WizardStep::Review);
-    assert!(wizard.target_step_skipped);
-    assert_eq!(nth_key(&dashboard.config.targets, wizard.target), "machine");
-    let review = captured_drawn(&mut dashboard, 140, 40).join("\n");
-    assert!(review.contains("Resume · 2/2 review"), "{review}");
-    assert!(review.contains("Target: machine"), "{review}");
-
-    press_back(&mut dashboard);
-    assert_eq!(resume_wizard(&dashboard).step, WizardStep::Profile);
-
-    dashboard.handle_key(key(KeyCode::Enter));
-    assert_eq!(resume_wizard(&dashboard).step, WizardStep::Review);
-    let action = dashboard.handle_key(key(KeyCode::Enter));
-    capture_action(&action);
-    let DashboardAction::PreflightResumeRepositories { launch } = action else {
-        panic!("Resume on the review starts the resume");
-    };
-    assert!(matches!(
-        launch.as_ref(),
-        DashboardAction::ResumeSession { target_template_id, .. } if target_template_id == "machine"
-    ));
+    assert_eq!(wizard.step, WizardStep::Target);
+    assert!(!wizard.target_step_skipped);
+    let target = captured_drawn(&mut dashboard, 140, 40).join("\n");
+    assert!(target.contains("Resume · 2/3 new target"), "{target}");
 }
 
 /// A checkout on this machine can resume in place or move into a container,
@@ -6658,8 +6641,8 @@ fn golden_wizard_target_step() {
             a_lone_container_target_keeps_its_step_for_sizing,
         ),
         (
-            "resume_skips_the_target_step_when_only_one_target_suits_the_session",
-            resume_skips_the_target_step_when_only_one_target_suits_the_session,
+            "resume_raw_legacy_offers_daemon_decision",
+            resume_raw_legacy_offers_daemon_decision,
         ),
         (
             "resume_shows_the_target_step_when_two_targets_suit_the_session",
@@ -7211,7 +7194,8 @@ fn create_delegation_tracks_config_availability_without_overwriting_explicit_cho
 /// worktree of its own in the parent's source directory (never the parent's
 /// worktree path), takes delegation and review from the owning session (the
 /// child's own are fixed by the launch), and replaces a profile that can no
-/// longer be used instead of refusing.
+/// longer be used instead of refusing. A profile that is still configured
+/// names its provider instead, so the daemon picks the profile inside it.
 #[test]
 fn new_session_like_a_child_in_a_managed_worktree_is_top_level_with_its_own_worktree() {
     let mut parent = legacy_managed_session(running_session());
@@ -7304,6 +7288,41 @@ fn new_session_like_a_child_in_a_managed_worktree_is_top_level_with_its_own_work
         note.contains("Oracle is not available") && note.contains("starts without it."),
         "{note}"
     );
+
+    // The parent's own profile is still configured, so the copy asks for its
+    // provider and lets the daemon choose the profile inside it.
+    let copy_of_parent = |dashboard: &mut DashboardState| {
+        let DashboardAction::CreateSession {
+            profile_id,
+            provider,
+            carried,
+            ..
+        } = dashboard.begin_new_session_like(&parent.id)
+        else {
+            panic!("the copy creates a session without a dialog");
+        };
+        assert!(profile_id.is_empty(), "{profile_id:?}");
+        assert_eq!(
+            provider,
+            Some(dashboard.config.profiles[&parent.last_profile].quota_provider())
+        );
+        let note = carried.note.unwrap_or_default();
+        assert!(!note.contains(&parent.last_profile), "{note}");
+    };
+    copy_of_parent(&mut dashboard);
+    // An exhausted or logged-out source profile no longer forces a replacement
+    // either: its provider still has profiles the daemon can choose from.
+    crate::test_support::answer_availability(&mut dashboard, |dashboard| {
+        let mut answer = crate::test_support::availability_answer(dashboard, &[], &[]);
+        answer.profiles.insert(
+            parent.last_profile.clone(),
+            mj_client::availability::AvailabilityVerdict::Missing {
+                reason: "gone".into(),
+            },
+        );
+        answer
+    });
+    copy_of_parent(&mut dashboard);
 }
 
 /// "New session with these settings" carries the owner's requested allocation,

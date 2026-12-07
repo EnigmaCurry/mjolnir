@@ -33,6 +33,7 @@ fn phone_move_action(session_id: &str) -> ControllerAction {
 fn web_suspend_restart_resume_and_move_use_the_lifecycle_cancellation_control() {
     for action in [
         ControllerAction::Suspend {
+            interrupt: false,
             session_id: "suspend-web-session".into(),
             discard_untracked: mj_core::suspend_consent::UntrackedConsent::Any,
             abort_operations: mj_core::suspend_consent::OperationConsent::None,
@@ -368,7 +369,9 @@ fn bare_preflight_config() -> Config {
 
 fn move_recovery_fixture() -> mj_core::state::MoveOperation {
     mj_core::state::MoveOperation {
+        accepted_origins: Default::default(),
         quota_stop_reason: None,
+        quota_completed_command_id: None,
         quota_continuation: None,
         prepared_destination: None,
         accepted_preparation: None,
@@ -737,6 +740,8 @@ fn only_a_stopped_sub_agent_can_read_its_history() {
         controller.state.subagents.insert(
             id.into(),
             mj_core::subagent::SubagentRecord {
+                task_type: None,
+                spawn_worktree: None,
                 resume_with_parent: false,
                 kind: mj_core::subagent::SubagentKind::Reviewer,
                 reviewer_launch: None,
@@ -1248,6 +1253,8 @@ fn golden_phone_session_snapshot() {
     controller.state.subagents.insert(
         "child-1".into(),
         mj_core::subagent::SubagentRecord {
+            task_type: None,
+            spawn_worktree: None,
             resume_with_parent: false,
             kind: mj_core::subagent::SubagentKind::Worker,
             reviewer_launch: None,
@@ -2085,6 +2092,8 @@ async fn phone_projects_resolve_a_sub_agent_from_its_suspended_parent() {
     controller.state.subagents.insert(
         child.id.clone(),
         mj_core::subagent::SubagentRecord {
+            task_type: None,
+            spawn_worktree: None,
             resume_with_parent: false,
             kind: mj_core::subagent::SubagentKind::Worker,
             reviewer_launch: None,
@@ -2254,10 +2263,7 @@ fn phone_file_only_prompt_carries_a_resource_link_and_history_label() {
     else {
         panic!("expected a prompt");
     };
-    let (command, history) = super::actions::prepare_phone_prompt(text, images, files).unwrap();
-    let RelayCommand::Prompt { prompt } = command else {
-        panic!("expected a relay prompt");
-    };
+    let (prompt, history) = super::actions::prepare_phone_prompt(text, images, files).unwrap();
     assert_eq!(
         mj_core::attachment::file_references(&prompt).unwrap(),
         vec![file]
@@ -2316,6 +2322,7 @@ fn insert_session_fixture(controller: &mut Controller, record: SessionRecord, ow
 fn phone_session(id: &str, viewed_through_event_ordinal: u64) -> SessionRecord {
     SessionRecord {
         published_mirror_at_ms: None,
+        lifecycle_generation_pinned: false,
         oracle_choice: None,
         oracle: true,
         notifications_ignored: false,
@@ -2487,6 +2494,7 @@ fn actions_on_other_sessions_do_not_block_admission_but_same_session_actions_do(
         Err(ActionOutcome::SessionBusy)
     );
     let close = ControllerAction::Suspend {
+        interrupt: false,
         session_id: "session-1".into(),
         discard_untracked: mj_core::suspend_consent::UntrackedConsent::None,
         abort_operations: mj_core::suspend_consent::OperationConsent::None,
@@ -3168,6 +3176,8 @@ fn child_worker_turn_and_attention_publish_together_and_update_the_parent() {
     controller.state.subagents.insert(
         "child".into(),
         mj_core::subagent::SubagentRecord {
+            task_type: None,
+            spawn_worktree: None,
             resume_with_parent: false,
             kind: mj_core::subagent::SubagentKind::Worker,
             reviewer_launch: None,
@@ -3708,4 +3718,141 @@ async fn project_and_workspace_http_clients_use_the_daemons_state() {
     assert!(http.list_workspaces().await.unwrap().is_empty());
     stop.cancel();
     server.await.unwrap().unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn phone_resume_preview_uses_the_selected_mirror_after_checkout_disappears() {
+    use mj_controller::controller::test_support::{
+        IsolatedTest, checkout_with_network_remote, local_bundle, mirror_git_parts, raw_session_on,
+        resume_compatibility_config, test_git, test_name,
+    };
+    use sha2::{Digest, Sha256};
+    const CHILD: &str = "MJ_TEST_PHONE_RAW_MIRROR_PREVIEW";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        IsolatedTest::new(test_name(
+            module_path!(),
+            "phone_resume_preview_uses_the_selected_mirror_after_checkout_disappears",
+        ))
+        .env(CHILD, "1")
+        .isolated_store(dir.path())
+        .run();
+        return;
+    }
+    let _writer = mj_controller::database::install_isolated_test_writer();
+    let (checkout, remote_parent, _) = checkout_with_network_remote();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    struct GitDaemon(std::process::Child);
+    impl Drop for GitDaemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _daemon = GitDaemon(
+        std::process::Command::new("git")
+            .args([
+                "daemon",
+                "--reuseaddr",
+                "--export-all",
+                "--listen=127.0.0.1",
+                &format!("--port={port}"),
+                &format!("--base-path={}", remote_parent.path().display()),
+            ])
+            .spawn()
+            .unwrap(),
+    );
+    for _ in 0..100 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    test_git(
+        checkout.path(),
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("git://127.0.0.1:{port}/remote.git"),
+        ],
+    );
+    test_git(checkout.path(), &["checkout", "-b", "captured-branch"]);
+    let snapshot = mj_checkpoint::snapshot::capture_live_workspace_snapshot(
+        &mj_checkpoint::archive::SystemGit,
+        checkout.path(),
+        &checkout.path().join("pack"),
+        None,
+        None,
+    )
+    .unwrap();
+    let mut session = raw_session_on("local-bare", &checkout.path().to_string_lossy());
+    let bundle = local_bundle(checkout.path());
+    session.project = Some(Arc::new(
+        mj_controller::project_catalog::snapshot(
+            &bundle,
+            &mj_controller::targets::ProcessExecutor,
+            false,
+        )
+        .unwrap(),
+    ));
+    let id = session.id.clone();
+    let mut config = resume_compatibility_config();
+    config.bundles.insert(session.bundle_id.clone(), bundle);
+    let mut state = mj_core::state::State::default();
+    state.environment_owners.insert(id.clone(), id.clone());
+    state.sessions.insert(id.clone(), session);
+    mj_controller::database::save_state(&state).unwrap();
+    let root = mj_core::config::DataLayout::current().session_mirror_build_dir(&id, "");
+    let mut files = mirror_git_parts(&id, &["project"]);
+    let metadata = files
+        .iter_mut()
+        .find(|f| f.path.ends_with("metadata.json"))
+        .unwrap();
+    let bytes = serde_json::to_vec(&snapshot.metadata).unwrap();
+    std::fs::write(root.join(&metadata.storage), &bytes).unwrap();
+    metadata.len = bytes.len() as u64;
+    metadata.sha256 = Some(mj_core::hex::lower_hex(Sha256::digest(&bytes)));
+    let manifest = mj_checkpoint::mirror::Manifest {
+        files,
+        repositories_covered: vec!["project".into()],
+        primary_repository: Some("project".into()),
+        worker_fields_ordinal: 0,
+        trigger: "test".into(),
+        git: mj_core::relay::GitCapture::Captured,
+        git_ordinal: Some(0),
+        git_ordinals: Default::default(),
+        retained_checkouts: Default::default(),
+        git_capture_times: None,
+        history_only: false,
+        git_notices: vec![],
+    };
+    mj_controller::database::publish_generation(
+        &id,
+        1,
+        0,
+        "one",
+        &serde_json::to_string(&manifest).unwrap(),
+        false,
+    )
+    .unwrap();
+    std::fs::remove_dir_all(checkout.path()).unwrap();
+    let result = super::run_resume_preflight(
+        config,
+        state,
+        &id,
+        "podman",
+        Arc::new(AtomicBool::new(false)),
+    );
+    let crate::server::PreflightResume::ConvertingRawCheckout { preview } = result else {
+        panic!("expected mirror conversion preview: {result:?}")
+    };
+    assert_eq!(
+        preview.branch.as_deref(),
+        Some("refs/heads/captured-branch")
+    );
+    assert!(preview.capture_description.is_some());
 }

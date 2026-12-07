@@ -87,7 +87,7 @@ pub struct WorkerUpgradeResult {
 }
 
 pub struct WorkerUpgradeCoordinator {
-    supervisor: Option<tokio::task::JoinHandle<()>>,
+    supervisor: Option<mj_core::runtime::JoinHandle<()>>,
     observer: WorkerUpgradeObserver,
     results: ObservationReceiver<WorkerUpgradeResult>,
     gate: Arc<RecoveryGate>,
@@ -433,6 +433,7 @@ mod tests {
     fn session_record(state: SessionState) -> SessionRecord {
         SessionRecord {
             published_mirror_at_ms: None,
+            lifecycle_generation_pinned: false,
             oracle_choice: None,
             oracle: true,
             notifications_ignored: false,

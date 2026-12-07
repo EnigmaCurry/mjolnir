@@ -54,6 +54,12 @@ mod worker_restart;
 mod worker_staging_tests;
 mod worktree;
 
+/// Refusal code for an archive that must retain its recovery data.
+pub const ARCHIVE_RECOVERY_REFUSAL: &str = "archive_recovery_unavailable";
+pub fn is_archive_recovery_refusal(error: &str) -> bool {
+    error.starts_with("Archive kept this session and its recovery data because")
+}
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -203,6 +209,33 @@ impl ControllerStoreGuard {
     /// Probe exclusivity without treating an owner that is still exiting as an error.
     pub fn try_acquire() -> Result<Option<Self>> {
         Self::try_acquire_at(mj_core::config::DataLayout::current().root())
+    }
+
+    /// Probe the existing store lock without creating or validating identity.
+    pub fn lock_is_free() -> Result<bool> {
+        Self::lock_is_free_at(mj_core::config::DataLayout::current().root())
+    }
+
+    fn lock_is_free_at(directory: &Path) -> Result<bool> {
+        let path = mj_core::config::DataLayout::at(directory).controller_lock();
+        let file = match OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("open controller lock {}", path.display()));
+            }
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                mj_core::file_lock::FileLock::new(file).release()?;
+                Ok(true)
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+            Err(std::fs::TryLockError::Error(error)) => {
+                Err(error).with_context(|| format!("probe controller lock {}", path.display()))
+            }
+        }
     }
 
     fn try_acquire_at(directory: &Path) -> Result<Option<Self>> {
@@ -1257,6 +1290,7 @@ impl Controller {
         }
         let record = SessionRecord {
             published_mirror_at_ms: None,
+            lifecycle_generation_pinned: false,
             oracle_choice: oracle_choice.map(Box::new),
             oracle: oracle_enabled,
             notifications_ignored,

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode"
 
 	tea "charm.land/bubbletea/v2"
 	uv "github.com/charmbracelet/ultraviolet"
@@ -211,7 +212,11 @@ func TestALongConversationTitleEndsInAnEllipsisBeforeThePaneChips(t *testing.T) 
 			renderCombinedForTest(frame, dashboard, chats, map[PaneId]string{}, false)
 		})
 		lines := bufferLines(buffer)
-		row := lines[0]
+		transcript, ok := dashboard.focusedTranscriptArea()
+		if !ok {
+			t.Fatalf("%d: no transcript area", width)
+		}
+		row := lines[transcript.Min.Y]
 		_, title, found := strings.Cut(row, "| Conversation")
 		if !found {
 			t.Fatalf("%d: no pane title in %s", width, row)
@@ -299,6 +304,37 @@ func TestComposerFooterKeepsTheChordLabelAndFirstChordApart(t *testing.T) {
 	})
 	if index < 0 {
 		t.Fatal("direct palette footer is connected to the host command list")
+	}
+}
+
+func TestFailedTranscriptSanitizesMultilineErrorCells(t *testing.T) {
+	buffer, _ := combinedDraw(100, 16, func(frame *chat.Frame) {
+		failure := "target\n\x1b[31mfailed\x1b[0m\twith\rreason"
+		renderEmptyTranscript(
+			frame,
+			frame.Area(),
+			EmptyConversationFailed,
+			core.DefaultSpinnerStyle(),
+			&failure,
+			0,
+			false,
+			false,
+		)
+	})
+	var text strings.Builder
+	for y := range buffer.Height() {
+		for x := range buffer.Width() {
+			text.WriteString(renderCellSymbol(buffer, x, y))
+		}
+	}
+	if !strings.Contains(text.String(), "failed with") {
+		t.Fatal(text.String())
+	}
+	if !strings.Contains(text.String(), "reason") {
+		t.Fatal(text.String())
+	}
+	if strings.IndexFunc(text.String(), unicode.IsControl) >= 0 {
+		t.Fatalf("the failed transcript carries a control character: %q", text.String())
 	}
 }
 
@@ -693,7 +729,7 @@ func combinedAppendPaneGeometry(t *testing.T, output *strings.Builder, dashboard
 
 func pinCombinedGoldenOperationClock(t *testing.T, dashboard *DashboardState) {
 	t.Helper()
-	operation := (*dashboard.sessionOperations.Mut())["session-1"]
+	operation := dashboard.sessionOperations.Mut().GetMut("session-1")
 	if operation == nil {
 		t.Fatal("golden session operation")
 	}
@@ -779,8 +815,9 @@ func TestGoldenCombinedDashboardRender(t *testing.T) {
 	}
 	split.BeginSessionOperation("session-1", SessionOperationKindMoving, nil)
 	split.BeginSessionOperation("session-2", SessionOperationKindResuming, nil)
-	for _, operation := range *split.sessionOperations.Mut() {
-		operation.startedAtEpochSeconds = ^uint64(0)
+	operations := split.sessionOperations.Mut()
+	for _, id := range slices.Collect(operations.Keys()) {
+		operations.GetMut(id).startedAtEpochSeconds = ^uint64(0)
 	}
 	split.SeedStandbyPrompt("session-1", "queued before move")
 	split.standbyPromptMut("session-1").HandleKey(key(tea.KeyEnter))

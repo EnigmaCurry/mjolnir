@@ -21,7 +21,7 @@ pub(super) fn import_adapter(
         HarnessKind::Codex => Box::new(Codex::default()),
         HarnessKind::Kimi => Box::new(KimiCode::default()),
         HarnessKind::Grok => Box::new(GrokBuild::default()),
-        HarnessKind::Muse => Box::new(Muse::default()),
+        HarnessKind::Muse | HarnessKind::MuseNative => Box::new(Muse::default()),
         HarnessKind::Antigravity => {
             Box::new(home.map_or_else(Antigravity::cli, Antigravity::cli_in_home))
         }
@@ -220,6 +220,7 @@ impl ClaudeTranscript {
             pending_elicitations: Vec::new(),
             active_turn: None,
             last_turn_outcome: None,
+            last_command_result: None,
         }
     }
 }

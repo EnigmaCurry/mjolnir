@@ -395,7 +395,8 @@ func wzDebugAllocation(allocation core.SessionResourceAllocation) string {
 }
 
 func wzDebugConsent(consent core.SuspendConsent) string {
-	return fmt.Sprintf("SuspendConsent { discard_untracked: %s, abort_operations: %s, without_checkpoint: %t, confirm_no_checkpoint: %t, history_only: %t }",
+	return fmt.Sprintf("SuspendConsent { interrupt: %t, discard_untracked: %s, abort_operations: %s, without_checkpoint: %t, confirm_no_checkpoint: %t, history_only: %t }",
+		consent.Interrupt,
 		wzDebugConsentKind(consent.DiscardUntracked.Kind, consent.DiscardUntracked.Shown),
 		wzDebugConsentKind(consent.AbortOperations.Kind, consent.AbortOperations.Shown),
 		consent.WithoutCheckpoint, consent.ConfirmNoCheckpoint, consent.HistoryOnly)
@@ -1737,8 +1738,15 @@ func TestNewSessionProfileStepGroupsByProviderWithPredictedProfiles(t *testing.T
 	if state.LastSubagentPolicies == nil {
 		state.LastSubagentPolicies = map[string]core.SubagentPolicy{}
 	}
-	state.LastSubagentPolicies["codex-1"] = remembered
+	openAIKey, _ := core.QuotaProviderOpenAI{}.LaunchPreferenceKey()
+	if state.LastOracleChoices == nil {
+		state.LastOracleChoices = map[string]bool{}
+	}
+	state.LastOracleChoices[openAIKey] = false
+	state.LastSubagentPolicies[openAIKey] = remembered
 	state.LastSubagentPolicies["claude-1"] = core.SubagentPolicy{Mode: core.SubagentPolicyNone}
+	state.LastSubagentPolicies[""] = core.SubagentPolicy{Mode: core.SubagentPolicyNone}
+	configuration.Subagents.Oracle = slices.Clone(configuration.Subagents.Primary)
 	dashboard := wzNewDashboard(configuration, state)
 	dashboard.SetProfileCapabilities(core.ProfileCapabilitiesSnapshot{
 		Profiles: map[string]core.ProfileCapabilities{
@@ -1761,6 +1769,10 @@ func TestNewSessionProfileStepGroupsByProviderWithPredictedProfiles(t *testing.T
 	})
 	dashboard.quotaProviders.settle()
 	readyOpenNewWizard(dashboard)
+	if create, ok := dashboard.createSessionActionWithoutClosing(newWizard(dashboard)).(DashboardActionCreateSession); !ok ||
+		create.ProfileID != "" || create.Subagents != nil || create.Oracle != nil {
+		t.Fatalf("Auto Primary submits its own defaults: %#v", create)
+	}
 
 	terminal := newWizardsTerminal(120, 30)
 	drawLines := func() []string {
@@ -1887,12 +1899,18 @@ func TestNewSessionProfileStepGroupsByProviderWithPredictedProfiles(t *testing.T
 	refreshed.Profiles["codex-0"] = core.NewHarnessProfile(core.HarnessKindCodex, "/profiles/codex-0")
 	dashboard.SetConfig(refreshed)
 	dashboard.takeSubagentDiscovery()
+	if selected := newWizard(dashboard).subagents.selected(); !wzEqual(selected, remembered) {
+		t.Fatalf("delegation %s, want the remembered one", wzDebugPolicy(selected))
+	}
+	if newWizard(dashboard).subagents.oracle {
+		t.Fatal("Oracle is on, want the provider's remembered off")
+	}
 	action := dashboard.createSessionActionWithoutClosing(newWizard(dashboard))
 	create, ok := action.(DashboardActionCreateSession)
 	if !ok || create.ProfileID != "codex-1" || create.Provider == nil ||
 		!wzEqual(*create.Provider, core.QuotaProvider(core.QuotaProviderOpenAI{})) ||
-		create.Subagents == nil || !wzEqual(*create.Subagents, remembered) {
-		t.Fatalf("action %s, want codex-1 with its remembered delegation", wzDebug(action))
+		create.Subagents != nil || create.Oracle != nil {
+		t.Fatalf("action %s, want codex-1 leaving its provider's defaults to admission", wzDebug(action))
 	}
 }
 
@@ -2247,8 +2265,8 @@ func TestNewSessionProfileStepIgnoresReplacedProviderRequestsAndRetriesFailures(
 	current = request(core.QuotaProviderAnthropic{})
 	dashboard.ApplyProviderProfileSelection(current, "claude-1", nil)
 	stepIs(WizardStepTarget)
-	if got := newWizard(dashboard).subagents.createSelection(); got == nil || !wzEqual(*got, core.SubagentPolicy{Mode: core.SubagentPolicyNone}) {
-		t.Fatalf("delegation %s, want Some(None)", wzDebugOption(got, wzDebugPolicy))
+	if got := newWizard(dashboard).subagents.selected(); !wzEqual(got, core.SubagentPolicy{Mode: core.SubagentPolicyNone}) {
+		t.Fatalf("delegation %s, want None", wzDebugPolicy(got))
 	}
 	// Target selection is another daemon decision. A replacement profile's
 	// saved policy must reach the review before Create can use it.
@@ -2286,8 +2304,8 @@ func TestNewSessionProfileStepIgnoresReplacedProviderRequestsAndRetriesFailures(
 		t.Fatal("target check")
 	}
 	dashboard.ApplyProviderProfileSelection(check.Generation, "codex-1", nil)
-	if got := newWizard(dashboard).subagents.createSelection(); got == nil || !wzEqual(*got, core.SubagentPolicy{Mode: core.SubagentPolicyNative}) {
-		t.Fatalf("delegation %s, want Some(Native)", wzDebugOption(got, wzDebugPolicy))
+	if got := newWizard(dashboard).subagents.selected(); !wzEqual(got, core.SubagentPolicy{Mode: core.SubagentPolicyNative}) {
+		t.Fatalf("delegation %s, want Native", wzDebugPolicy(got))
 	}
 	if step := newWizard(dashboard).step; step == WizardStepTarget {
 		t.Fatal("the target page advanced after the check")
@@ -3570,7 +3588,7 @@ func TestFailedMovePreparationStaysVisibleAndRetryRequestsPreparation(t *testing
 	if mode.preparing || mode.preparation != nil {
 		t.Fatal("the failed preparation is neither running nor ready")
 	}
-	if mode.preparationError == nil || *mode.preparationError != "destination is unavailable" {
+	if mode.preparationError != PreparationIssueFailed("destination is unavailable") {
 		t.Fatalf("error %v", mode.preparationError)
 	}
 
@@ -4501,49 +4519,28 @@ func dashboardWithRawSshSession(state core.SessionState) *DashboardState {
 	return dashboard
 }
 
-// resumeSkipsTheTargetStepWhenOnlyOneTargetSuitsTheSession: a session that
-// opens a directory on an SSH host can only resume on a bare target there.
-// Every other target is ready, but it cannot use them, so the wizard
-// chooses the SSH target without showing the step.
-func resumeSkipsTheTargetStepWhenOnlyOneTargetSuitsTheSession(t *testing.T) {
+// resumeRawLegacyOffersDaemonDecision: a legacy raw session with a recovery
+// copy lets the daemon decide whether the original host is gone before
+// offering a workspace restore.
+func resumeRawLegacyOffersDaemonDecision(t *testing.T) {
 	dashboard := dashboardWithRawSshSession(core.SessionStateStopped)
 	action := dashboard.BeginResumeFor("session-1")
 	captureAction(action)
 	wzAction(t, action, DashboardActionNone{})
 	answerTargetChecks(dashboard, nil)
 	profile := strings.Join(capturedDrawn(dashboard, 140, 40), "\n")
-	wzContains(t, profile, "Resume · 1/2 profile")
+	wzContains(t, profile, "Resume · 1/3 profile")
 
 	dashboard.HandleKey(key(tea.KeyEnter))
 	wizard := resumeWizard(dashboard)
-	if wizard.step != WizardStepReview || !wizard.targetStepSkipped {
-		t.Fatalf("step %v (target step skipped %t), want the review", wizard.step, wizard.targetStepSkipped)
+	if wizard.step != WizardStepTarget {
+		t.Fatalf("step %v, want Target", wizard.step)
 	}
-	if target := nthKey(dashboard.config.Get().Targets, wizard.target); target != "machine" {
-		t.Fatalf("target %q, want machine", target)
+	if wizard.targetStepSkipped {
+		t.Fatal("the target step is shown")
 	}
-	review := strings.Join(capturedDrawn(dashboard, 140, 40), "\n")
-	wzContains(t, review, "Resume · 2/2 review")
-	wzContains(t, review, "Target: machine")
-
-	pressBack(t, dashboard)
-	if step := resumeWizard(dashboard).step; step != WizardStepProfile {
-		t.Fatalf("step %v, want Profile", step)
-	}
-
-	dashboard.HandleKey(key(tea.KeyEnter))
-	if step := resumeWizard(dashboard).step; step != WizardStepReview {
-		t.Fatalf("step %v, want Review", step)
-	}
-	action = dashboard.HandleKey(key(tea.KeyEnter))
-	captureAction(action)
-	preflight, ok := action.(DashboardActionPreflightResumeRepositories)
-	if !ok {
-		t.Fatal("Resume on the review starts the resume")
-	}
-	if launch, ok := preflight.Launch.(DashboardActionResumeSession); !ok || launch.TargetTemplateID != "machine" {
-		t.Fatalf("launch %s, want a resume on machine", wzDebug(preflight.Launch))
-	}
+	target := strings.Join(capturedDrawn(dashboard, 140, 40), "\n")
+	wzContains(t, target, "Resume · 2/3 new target")
 }
 
 // resumeShowsTheTargetStepWhenTwoTargetsSuitTheSession: a checkout on this
@@ -5883,8 +5880,23 @@ func resumeReviewAllowsMjolnirGuardianOnRawHosts(t *testing.T) {
 	}
 }
 
+func moveRecoveryReviewShowsCheckpointTime(t *testing.T) {
+	dashboard := dashboardWithSession(runningSession())
+	requestID := openMoveReview(t, dashboard)
+	preparation := movePreparation()
+	preparation.SourceRecovery = &core.MoveRecoveryNotice{CreatedAt: "2026-12-04T12:00:00Z", LiveCheckpoint: true}
+	if !dashboard.ApplyMovePreparation(requestID, preparation) {
+		t.Fatal("the preparation was not applied")
+	}
+	lines := strings.Join(capturedDrawn(dashboard, 140, 40), "\n")
+	if !strings.Contains(lines, "2026-12-04T12:00:00Z") {
+		t.Fatalf("the review does not show the checkpoint time:\n%s", lines)
+	}
+}
+
 func TestGoldenWizardTargetStep(t *testing.T) {
 	wzCaptureGolden(t, "wizard-target-step", []wzScenario{
+		{"move_recovery_review_shows_checkpoint_time", moveRecoveryReviewShowsCheckpointTime},
 		{"new_review_allows_mjolnir_guardian_on_raw_hosts", newReviewAllowsMjolnirGuardianOnRawHosts},
 		{"resume_review_allows_mjolnir_guardian_on_raw_hosts", resumeReviewAllowsMjolnirGuardianOnRawHosts},
 		{"new_session_wizard_keeps_its_frame_across_steps", newSessionWizardKeepsItsFrameAcrossSteps},
@@ -5893,7 +5905,7 @@ func TestGoldenWizardTargetStep(t *testing.T) {
 		{"a_machine_without_a_runtime_keeps_the_target_step_and_says_why", aMachineWithoutARuntimeKeepsTheTargetStepAndSaysWhy},
 		{"new_session_shows_the_target_step_when_a_second_target_may_be_chosen", newSessionShowsTheTargetStepWhenASecondTargetMayBeChosen},
 		{"a_lone_container_target_keeps_its_step_for_sizing", aLoneContainerTargetKeepsItsStepForSizing},
-		{"resume_skips_the_target_step_when_only_one_target_suits_the_session", resumeSkipsTheTargetStepWhenOnlyOneTargetSuitsTheSession},
+		{"resume_raw_legacy_offers_daemon_decision", resumeRawLegacyOffersDaemonDecision},
 		{"resume_shows_the_target_step_when_two_targets_suit_the_session", resumeShowsTheTargetStepWhenTwoTargetsSuitTheSession},
 		{"move_skips_the_target_step_when_only_one_target_suits_the_session", moveSkipsTheTargetStepWhenOnlyOneTargetSuitsTheSession},
 		{"move_shows_the_target_step_when_two_targets_suit_the_session", moveShowsTheTargetStepWhenTwoTargetsSuitTheSession},
@@ -6313,7 +6325,8 @@ func wzAddSubagent(dashboard *DashboardState, child core.SessionRecord, relation
 // worktree of its own in the parent's source directory (never the parent's
 // worktree path), takes delegation and review from the owning session (the
 // child's own are fixed by the launch), and replaces a profile that can no
-// longer be used instead of refusing.
+// longer be used instead of refusing. A profile that is still configured
+// names its provider instead, so the daemon picks the profile inside it.
 func TestNewSessionLikeAChildInAManagedWorktreeIsTopLevelWithItsOwnWorktree(t *testing.T) {
 	parent := legacyManagedSession(runningSession())
 	parent.TargetTemplateID = "localhost"
@@ -6379,6 +6392,39 @@ func TestNewSessionLikeAChildInAManagedWorktreeIsTopLevelWithItsOwnWorktree(t *t
 	if !strings.Contains(note, "Oracle is not available") || !strings.Contains(note, "starts without it.") {
 		t.Fatalf("note %q", note)
 	}
+
+	// The parent's own profile is still configured, so the copy asks for its
+	// provider and lets the daemon choose the profile inside it.
+	copyOfParent := func() {
+		t.Helper()
+		create, ok := dashboard.beginNewSessionLike(parent.ID).(DashboardActionCreateSession)
+		if !ok {
+			t.Fatal("the copy creates a session without a dialog")
+		}
+		if create.ProfileID != "" {
+			t.Fatalf("profile %q", create.ProfileID)
+		}
+		parentProfile := dashboard.config.Get().Profiles[parent.LastProfile]
+		if create.Provider == nil || !wzEqual(*create.Provider, parentProfile.QuotaProvider()) {
+			t.Fatalf("provider %v, want %v", create.Provider, parentProfile.QuotaProvider())
+		}
+		note := ""
+		if create.Carried.Note != nil {
+			note = *create.Carried.Note
+		}
+		if strings.Contains(note, parent.LastProfile) {
+			t.Fatalf("note %q", note)
+		}
+	}
+	copyOfParent()
+	// An exhausted or logged-out source profile no longer forces a replacement
+	// either: its provider still has profiles the daemon can choose from.
+	answerAvailability(dashboard, func(dashboard *DashboardState) client.RuntimeAvailability {
+		answer := availabilityAnswer(dashboard, nil, nil)
+		answer.Profiles[parent.LastProfile] = client.AvailabilityVerdict{Kind: client.AvailabilityVerdictMissing, Reason: "gone"}
+		return answer
+	})
+	copyOfParent()
 }
 
 // "New session with these settings" carries the owner's requested

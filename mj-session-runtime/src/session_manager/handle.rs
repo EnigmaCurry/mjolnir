@@ -1,10 +1,21 @@
 use super::*;
 
-#[derive(Clone, Debug)]
 pub struct FinalSyncReceipt {
+    pub sync_exclusion: mj_core::recovery_gate::ProjectMemorySyncGuard,
     pub generation: i64,
     pub worker_fields_ordinal: u64,
     pub published_at_ms: i64,
+}
+
+impl std::fmt::Debug for FinalSyncReceipt {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FinalSyncReceipt")
+            .field("generation", &self.generation)
+            .field("worker_fields_ordinal", &self.worker_fields_ordinal)
+            .field("published_at_ms", &self.published_at_ms)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone)]
@@ -76,16 +87,25 @@ pub struct ManagedSessionHandle {
 }
 
 impl SessionManagerControl {
+    /// `None` resolves repositories through the provider; `Some` uses exactly
+    /// the supplied list, including an empty list for native-only capture.
     pub async fn final_live_sync(
         &self,
         session_id: &str,
         trigger: &'static str,
+        repositories: Option<Vec<mj_core::relay::SyncRepository>>,
+        history_only: bool,
     ) -> Result<FinalSyncReceipt> {
         let actor = self.find_session(session_id).await?.with_context(|| format!("cannot perform final live sync for {session_id}: the session's worker must be running and registered as its desired target"))?;
         let (reply, response) = oneshot::channel();
         actor
             .commands
-            .send(ActorCommand::FinalLiveSync { trigger, reply })
+            .send(ActorCommand::FinalLiveSync {
+                trigger,
+                repositories,
+                history_only,
+                reply,
+            })
             .await
             .context("session actor stopped before final live sync")?;
         response
@@ -431,7 +451,8 @@ impl ManagedSessionHandle {
         &self,
         admission: &impl crate::recovery_gate::HoldsSession,
     ) -> Result<ManagedSessionLease> {
-        self.lease_connection_for(None, admission).await
+        self.lease_connection_for(LeaseMode::Normal, admission)
+            .await
     }
 
     /// Reserve a worker's control channel only once it is safe to replace.
@@ -442,7 +463,7 @@ impl ManagedSessionHandle {
         admission: &impl crate::recovery_gate::HoldsSession,
     ) -> Result<Option<ManagedSessionLease>> {
         match self
-            .lease_connection_for(Some((harness, replacement)), admission)
+            .lease_connection_for(LeaseMode::IdleReplacement(harness, replacement), admission)
             .await
         {
             Ok(lease) => Ok(Some(lease)),
@@ -451,12 +472,18 @@ impl ManagedSessionHandle {
         }
     }
 
+    pub async fn lease_connection_for_idle_suspend(
+        &self,
+        admission: &impl crate::recovery_gate::HoldsSession,
+        command_id: String,
+    ) -> Result<ManagedSessionLease> {
+        self.lease_connection_for(LeaseMode::IdleSuspend { command_id }, admission)
+            .await
+    }
+
     async fn lease_connection_for(
         &self,
-        idle_replacement: Option<(
-            mj_core::config::HarnessKind,
-            mj_core::activity::WorkerReplacement,
-        )>,
+        mode: LeaseMode,
         admission: &impl crate::recovery_gate::HoldsSession,
     ) -> Result<ManagedSessionLease> {
         let (reply, response) = oneshot::channel();
@@ -464,7 +491,7 @@ impl ManagedSessionHandle {
             .send(ActorCommand::Lease {
                 admission: admission.admission().lease(&self.session_id).await?,
                 returns: self.releases.clone(),
-                idle_replacement,
+                mode,
                 reply,
             })
             .await

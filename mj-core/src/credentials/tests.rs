@@ -161,6 +161,12 @@ fn every_harness_reports_expiry_only_where_hel_can_refresh_ahead_of_it() {
             Some(1_756_000_000_000),
         ),
         (
+            HarnessKind::MuseNative,
+            br#"{"schema_version":1,"providers":{"meta":{"access_token":"a","refresh_token":"r","expires_at":1756000000,"mechanism":"oauth"}}}"#.to_vec(),
+            Some(1_756_000_000_000),
+            Some(1_756_000_000_000),
+        ),
+        (
             HarnessKind::Antigravity,
             br#"{"token":{"access_token":"a","refresh_token":"r","expiry":"2026-08-17T02:19:01.724226598Z"}}"#.to_vec(),
             Some(1_786_933_141_724),
@@ -1354,4 +1360,18 @@ fn copied_login_with_a_non_directory_parent_is_absent() {
             .unwrap()
             .is_none()
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn github_credentials_are_removed_without_case_sensitivity() {
+    let mut environment = std::collections::BTreeMap::from([
+        ("gh_token".to_owned(), "secret".to_owned()),
+        ("Gh_Enterprise_Token".to_owned(), "secret".to_owned()),
+        ("github_enterprise_token".to_owned(), "secret".to_owned()),
+        ("keep".to_owned(), "value".to_owned()),
+    ]);
+    super::remove_github_authentication_environment(&mut environment);
+    assert_eq!(environment.len(), 1);
+    assert_eq!(environment["keep"], "value");
 }

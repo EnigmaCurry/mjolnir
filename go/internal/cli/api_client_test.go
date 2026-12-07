@@ -29,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/BrokkAi/mjolnir/go/internal/chat"
 	"github.com/BrokkAi/mjolnir/go/internal/checkpoint"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/server"
@@ -381,6 +382,60 @@ func TestABusyDaemonIsRetriedUntilItAdmitsTheRequest(t *testing.T) {
 	}
 }
 
+func TestBusyRetryNoticesFollowTerminalOwnership(t *testing.T) {
+	noticeTestLock.Lock()
+	defer noticeTestLock.Unlock()
+	captureNoticeStderr()
+	var refusals struct {
+		sync.Mutex
+		left int
+	}
+	refusals.left = 1
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/sessions/{session_id}/prompt", func(w http.ResponseWriter, r *http.Request) {
+		refusals.Lock()
+		defer refusals.Unlock()
+		if refusals.left > 0 {
+			refusals.left--
+			writeTestJSON(t, w, http.StatusTooManyRequests, map[string]any{
+				"error":           "at its concurrent action limit",
+				"running_actions": 4,
+				"action_limit":    4,
+			})
+			return
+		}
+		writeTestJSON(t, w, http.StatusAccepted, map[string]any{"turn_id": 7})
+	})
+	listening := httptest.NewServer(withVersion(pointer("1"), mux))
+	defer listening.Close()
+	client, err := newAPIClient(listening.URL, "secret-token")
+	check(t, err)
+	client.busyRetry = busyRetry{
+		firstDelay: 10 * time.Millisecond,
+		maxDelay:   20 * time.Millisecond,
+		limit:      5 * time.Second,
+	}
+	owner := claimTerminalNotices()
+	defer owner.Close()
+	notices := chat.NewNotices()
+	routeNoticesToDashboard(notices)
+	_, err = client.prompt(t.Context(), "session-1", "hello")
+	check(t, err)
+	if got, ok := notices.Current(); !ok || !strings.Contains(got, "Waiting for the daemon") {
+		t.Fatalf("dashboard notice %q (%t)", got, ok)
+	}
+	owner.Close()
+	refusals.Lock()
+	refusals.left = 1
+	refusals.Unlock()
+	_, err = client.prompt(t.Context(), "session-1", "hello")
+	check(t, err)
+	stderr := takeNoticeStderr()
+	if len(stderr) != 1 || !strings.Contains(stderr[0], "Waiting for the daemon") {
+		t.Fatalf("stderr %q", stderr)
+	}
+}
+
 // A suspend answers with how many sub-agents it stops and a warning for the
 // ones still at work. An older daemon answers with no body, which reads as
 // no warning; it still gets the acknowledgement it requires.
@@ -430,6 +485,7 @@ func TestASuspendReadsTheSubAgentWarningAndAnEmptyAnswerAsNone(t *testing.T) {
 	}
 	older, err := client.suspend(t.Context(), "session-1", &core.SuspendConsent{
 		DiscardUntracked: core.UntrackedConsent{Kind: core.ConsentAny},
+		Interrupt:        true,
 	})
 	check(t, err)
 	if older.SessionID != "session-1" {
@@ -444,8 +500,14 @@ func TestASuspendReadsTheSubAgentWarningAndAnEmptyAnswerAsNone(t *testing.T) {
 	if first["discard_untracked"] != "None" || first["abort_operations"] != "None" || first["without_checkpoint"] != false {
 		t.Fatalf("first body = %v", first)
 	}
+	if _, present := first["interrupt"]; present {
+		t.Fatalf("first body = %v, want no interrupt", first)
+	}
 	check(t, json.Unmarshal([]byte(sent[1]), &second))
 	if second["discard_untracked"] != "Any" || second["abort_operations"] != "None" || second["without_checkpoint"] != false {
+		t.Fatalf("second body = %v", second)
+	}
+	if second["interrupt"] != true {
 		t.Fatalf("second body = %v", second)
 	}
 }

@@ -1,6 +1,6 @@
 ---
 name: mj
-description: Configure Mjolnir (mj) for the user, arrange their dashboard, or drive its coding sessions from localhost. Use for requests to configure mj profiles, targets, review, delegation, or interface preferences; to resize panes, show a session, or change a setting in the dashboard; to start and steer sessions; or to diagnose the daemon.
+description: Configure Mjolnir (mj) for the user, arrange their dashboard, add MCP servers, or drive its coding sessions from localhost. Use for requests to configure mj profiles, targets, review, delegation, MCP servers, or interface preferences; to resize panes, show a session, or change a setting in the dashboard; to start and steer sessions; to diagnose the daemon; or to report a Mjolnir bug to its developers.
 ---
 
 # Configure and drive Mjolnir
@@ -44,6 +44,37 @@ agent preparation guide. `mj set-config` changes one live session's harness
 settings (model, effort, etc.); it does not edit the user's mj defaults. In an
 interactive conversation, `/config` lists user-settable settings the harness advertises,
 `/config <key>` opens its values, and `/config <key> <value>` applies one. The target permission policy owns permission settings; use plan mode to enter or leave Plan.
+
+## Add an MCP server
+
+A person can make a third-party stdio MCP server available to every Mjolnir
+agent with `mj mcp`. Do not edit a harness profile for this: profile entries
+reach one harness and never reach Mjolnir's sub-agents or reviewers.
+
+```sh
+mj mcp add context7 -- npx -y @upstash/context7-mcp
+mj mcp add linear --env-from-secret LINEAR_API_KEY -- npx -y mcp-remote https://mcp.linear.app/mcp
+mj mcp list
+mj mcp remove context7
+```
+
+Use `--env KEY=VALUE` for a literal value, `--env-from-env KEY` to pass through
+a variable already set for the daemon, and `--env-from-secret KEY` to read
+`KEY` from `secrets.toml` beside `config.toml`. Ask the person for the command
+the server's own documentation gives rather than guessing it.
+
+The command runs on the session's target, so a container or SSH session must
+have that executable installed there; a server that works in a localhost
+session does not automatically work in a container. Servers are stdio only.
+
+Mjolnir treats these as the person's servers, not Mjolnir-owned ones: Claude
+and harness approval prompts still apply, and Mjolnir adds no allow rule or
+Antigravity grant. Do not promise prompt-free use.
+
+New sessions receive a configured server automatically. Apply it to a running
+session with `mj restart <session>`, or to a stopped one with
+`mj resume <session>`. `mj mcp list` shows the configuration; a session's own
+tools confirm the server started.
 
 ## Change the user's dashboard for them
 
@@ -222,6 +253,58 @@ Diagnosis:
 
 - `mj doctor` — platform and configuration prerequisites.
 - `mj daemon status` — daemon PID, version, start time, and client count.
+
+## Report a Mjolnir bug
+
+When Mjolnir itself misbehaves (the `mj` CLI, the daemon, the dashboard, the
+`mj-agents` tools, or session lifecycle), or the user asks you to report a
+problem with it, offer to file an issue on `BrokkAi/mjolnir`. Do not report
+problems in the harness, the model provider, or the user's own project.
+Apart from the generic duplicate search in step 1, nothing leaves the
+machine until the user says yes.
+
+1. Look for an existing report:
+   `gh issue list -R BrokkAi/mjolnir --state all --search "<keywords>"`.
+   The search reaches GitHub before the user has approved anything, so use
+   only generic words for the Mjolnir feature and the symptom, never raw error
+   text, paths, hostnames, or repository names. If one matches, tell the user
+   and offer to add a comment to that issue instead of opening a new one.
+2. Create a new file with `mktemp "${TMPDIR:-/tmp}/mj-bug-report.XXXXXX"`
+   and write the body to the path it prints; use that literal path in every
+   later command, because shell variables do not survive between tool calls.
+   Include what
+   happened, what you expected, steps to reproduce, the exact error text,
+   `mj --version`, the operating system and architecture, the harness and
+   target kind (localhost, container, SSH, EC2), and the relevant entries from
+   `mj doctor --json`.
+3. Remove anything private before writing it: replace home directory paths
+   with `~`, and leave out usernames, hostnames, IP addresses, the names and
+   remotes of the user's repositories, session titles, prompt and conversation
+   text, code from the user's project, and anything that looks like a token,
+   key, or password. Include conversation or project content only if the user
+   asks for it.
+4. Ask with your structured question tool (an elicitation) when you have one;
+   otherwise ask the same question in plain text, end your turn, and treat
+   only the user's reply as the answer. For a new issue, show the proposed
+   title verbatim; for a comment, name the issue number and title it goes on.
+   Give the path of the body file and ask the user to read it and say whether
+   to send it. Do not paste the body into the question. The user may edit the
+   file before answering.
+5. Only after an explicit yes, send exactly what was approved. A new issue:
+   `gh issue create -R BrokkAi/mjolnir --title "<title>" --body-file <path>`.
+   A comment: `gh issue comment <number> -R BrokkAi/mjolnir --body-file <path>`.
+   `--body-file` picks up the user's edits. Give the user the resulting URL.
+   Never send without that yes, and never send the same report twice.
+
+If `gh` is missing or not signed in, follow the same steps (skip the search if
+`gh` cannot run it), and after the
+user's yes give them a link and the body file's path to submit it themselves.
+Never put the body in a URL: opening it sends the text to GitHub before the
+user submits anything. For a new issue, prefill only the approved title:
+`https://github.com/BrokkAi/mjolnir/issues/new?title=<URL-encoded title>`,
+and ask the user to paste the file's contents into the form. For a comment,
+link to the existing issue and ask the user to paste the file's contents as a
+comment.
 
 ## A delegation, end to end
 

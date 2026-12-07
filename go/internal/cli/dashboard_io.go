@@ -31,6 +31,23 @@ import (
 // job.
 type dashboardIoUpdate interface{ isDashboardIoUpdate() }
 
+// dashboardIoUpdateResumeRows is one finished session search build, reported
+// under the generation it was taken at. The dashboard keeps only the newest.
+type dashboardIoUpdateResumeRows struct {
+	generation uint64
+	answer     tui.ResumeRowsAnswer
+	err        error
+}
+
+// dashboardIoUpdateGuardianStats is the daemon's Guardian review stats, or
+// why they could not be read, for the Guardian settings page's request
+// generation.
+type dashboardIoUpdateGuardianStats struct {
+	generation uint64
+	response   core.GuardianStatsResponse
+	err        error
+}
+
 type dashboardIoUpdateProviderProfileSelection struct {
 	generation uint64
 	profileID  string
@@ -390,7 +407,7 @@ type dashboardIoUpdateWikiSync struct {
 	err     error
 }
 
-// dashboardIoUpdateWikiRows is one SessionWiki search result. The request
+// dashboardIoUpdateWikiRows is one session history search result. The request
 // id is the dialog's; an answer for an older one is dropped there.
 type dashboardIoUpdateWikiRows struct {
 	requestID uint64
@@ -686,6 +703,8 @@ type dashboardIoUpdateClipboardText struct {
 // successful copy is already on screen.
 type dashboardIoUpdateClipboardWritten struct{ err error }
 
+func (dashboardIoUpdateResumeRows) isDashboardIoUpdate()                    {}
+func (dashboardIoUpdateGuardianStats) isDashboardIoUpdate()                 {}
 func (dashboardIoUpdateProviderProfileSelection) isDashboardIoUpdate()      {}
 func (dashboardIoUpdateRuntimeConfirmationMissing) isDashboardIoUpdate()    {}
 func (dashboardIoUpdateMoveCancellationRequested) isDashboardIoUpdate()     {}
@@ -793,6 +812,9 @@ type activeLifecycleOperation struct {
 	kind       tui.SessionOperationKind
 	// retryLaunch is nil when the operation has no launch to retry.
 	retryLaunch tui.DashboardAction
+	// suspendConsent is the consent a suspend operation was submitted with;
+	// nil for every other operation.
+	suspendConsent *core.SuspendConsent
 	// noticeName is how notices named the session when the operation
 	// began. The completion notice falls back to it when the record is
 	// already gone.
@@ -1019,6 +1041,13 @@ func (c *dashboardContext) applyLifecycleReloaded(reloaded *lifecycleReloaded) {
 
 func (c *dashboardContext) applyWorkerDiagnosis(sessionID string, episodeID uint64, diagnosis *string, err error) {
 	panic("unported: mj-cli/src/dashboard/io.rs apply_worker_diagnosis")
+}
+
+// showSuspensionFailure shows a failed suspend: an interrupt refusal offers
+// the interrupt confirmation with the consent the operation was submitted
+// with, and any other failure the close-failure choices.
+func showSuspensionFailure(dashboard *tui.DashboardState, sessionID string, err string, operation *activeLifecycleOperation) {
+	panic("unported: mj-cli/src/dashboard/io.rs show_suspension_failure")
 }
 
 // sessionNoticeName is how a notice names a session; see

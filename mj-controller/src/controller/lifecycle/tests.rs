@@ -17,6 +17,120 @@ use crate::targets::{self, CommandExecutor, CommandOutput, CommandSpec, ProcessE
 
 use super::*;
 
+#[test]
+fn owning_settlement_records_kind_after_closing() {
+    const NAME: &str = "owning_settlement_records_kind_after_closing";
+    if !in_isolated_store(NAME) {
+        return;
+    }
+    let _writer = crate::database::install_isolated_test_writer();
+    use mj_core::state::move_machine::CloseKind;
+    for (id, settlement, kind) in [
+        (
+            "11111111111111111111111111111111",
+            SuspendSettlement::Suspend,
+            CloseKind::Suspend,
+        ),
+        (
+            "22222222222222222222222222222222",
+            SuspendSettlement::PermanentClose,
+            CloseKind::Close,
+        ),
+    ] {
+        let mut session = checkpoint_test_session(id);
+        session.state = SessionState::Error;
+        session.target = Some(Box::new(TargetLocator::LocalBare {
+            worker_root: std::path::PathBuf::from(format!("/worker/{id}")),
+        }));
+        crate::database::save_session(&session).unwrap();
+        session.state = SessionState::Closing;
+        crate::database::save_lifecycle_session(&session).unwrap();
+        assert_eq!(
+            crate::database::actor_submission_check(id, None)
+                .unwrap()
+                .close_kind,
+            None
+        );
+        session.state = SessionState::Destroying;
+        settlement.with_checkpoint(&session).unwrap();
+        assert_eq!(
+            crate::database::actor_submission_check(id, None)
+                .unwrap()
+                .close_kind,
+            Some(kind)
+        );
+        session.state = SessionState::Stopped;
+        settlement.with_checkpoint(&session).unwrap();
+        assert_eq!(
+            crate::database::actor_submission_check(id, None)
+                .unwrap()
+                .close_kind,
+            Some(kind)
+        );
+    }
+}
+
+#[test]
+fn unresolved_suspend_error_survives_an_exited_worker() {
+    let probed = std::cell::Cell::new(false);
+    let error = classify_post_stop_error(
+        anyhow::anyhow!("unconfirmed stop").context(LifecycleFailureReason::SuspendPending),
+        false,
+        false,
+        || {
+            probed.set(true);
+            Ok(None)
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<LifecycleFailureReason>(),
+        Some(&LifecycleFailureReason::SuspendPending)
+    );
+    assert!(!probed.get());
+    for (error, quota_unrequested) in [
+        (
+            anyhow::Error::from(crate::controller::checkpoint::CheckpointDeferred::harness_busy()),
+            false,
+        ),
+        (anyhow::anyhow!("quota stop was never requested"), true),
+    ] {
+        let (_, decision) =
+            classify_post_stop_error(error, false, quota_unrequested, || Ok(None)).unwrap();
+        assert_eq!(decision, PostStopErrorDecision::RestartRefusedOriginDelta);
+    }
+    let (_, decision) =
+        classify_post_stop_error(anyhow::anyhow!("explicit suspend"), false, false, || {
+            Ok(None)
+        })
+        .unwrap();
+    assert_eq!(decision, PostStopErrorDecision::AlreadyStopped);
+}
+
+// Hard-won: #1739: non-Podman retained targets retried cleanup at every daemon start.
+#[test]
+fn retained_non_podman_cleanup_records_a_block_until_placement_changes() {
+    if !in_isolated_store("retained_non_podman_cleanup_records_a_block_until_placement_changes") {
+        return;
+    }
+    let _writer = crate::database::install_isolated_test_writer();
+    let id = "0123456789abcdef0123456789abcdef";
+    let mut controller = stopped_podman_cleanup_controller(id);
+    let podman = controller.state.sessions[id].target.clone();
+    controller.state.sessions.get_mut(id).unwrap().target =
+        Some(Box::new(TargetLocator::LocalBare {
+            worker_root: std::path::Path::new("/tmp/retained").join(id),
+        }));
+    persist_controller_fixture(&mut controller);
+    let result = crate::controller::test_support::worker_test_scope(id, || {
+        controller.cleanup_stopped_target_with(id, &RecordingTargets::default(), |_| Ok(()))
+    });
+    assert!(result.is_err());
+    assert!(controller.deferred_cleanup_failure_unchanged(id));
+    controller.state.sessions.get_mut(id).unwrap().target = podman;
+    assert!(!controller.deferred_cleanup_failure_unchanged(id));
+}
+
 // Hard-won: b9c3a052: failed worker restart left close without the target needed for destroy
 #[test]
 fn a_close_whose_restart_left_no_worker_records_error_and_keeps_the_target() {
@@ -88,7 +202,8 @@ fn deferred_cleanup_keeps_checkout_when_published_mirror_file_is_missing() {
         "repositories_covered":[], "primary_repository":null, "worker_fields_ordinal":0,
         "trigger":"test", "git":{"type":"borrowed"}, "git_ordinal":null, "git_notices":[]
     });
-    crate::database::publish_generation(session_id, 1, 0, "one", &manifest.to_string()).unwrap();
+    crate::database::publish_generation(session_id, 1, 0, "one", &manifest.to_string(), false)
+        .unwrap();
     let executor = RecordingTargets::default();
     let error = crate::controller::test_support::worker_test_scope(session_id, || {
         controller.cleanup_stopped_target_with(session_id, &executor, |_| Ok(()))
@@ -119,7 +234,7 @@ fn deferred_cleanup_keeps_checkout_for_verified_partial_mirror() {
         "worker_fields_ordinal": 0, "trigger": "test", "git": {"type": "borrowed"},
         "git_ordinal": null, "git_notices": []
     });
-    crate::database::publish_generation(session_id, 1, 0, "partial", &manifest.to_string())
+    crate::database::publish_generation(session_id, 1, 0, "partial", &manifest.to_string(), false)
         .unwrap();
     let executor = RecordingTargets::default();
     let error = crate::controller::test_support::worker_test_scope(session_id, || {
@@ -770,6 +885,8 @@ fn closing_without_a_checkpoint_refuses_a_session_that_has_one_to_take() {
 /// failed on a bare target, with its worker stopped.
 fn failed_subagent_relation(session_id: &str) -> mj_core::subagent::SubagentRecord {
     mj_core::subagent::SubagentRecord {
+        task_type: None,
+        spawn_worktree: None,
         resume_with_parent: false,
         kind: mj_core::subagent::SubagentKind::Worker,
         reviewer_launch: None,
@@ -2568,7 +2685,7 @@ fn removing_a_cached_container_releases_its_workspaces_from_the_shared_cache() {
         "trigger": "test", "git": {"type": "borrowed"}, "git_ordinal": null,
         "git_notices": []
     });
-    crate::database::publish_generation(session_id, 1, 0, "complete", &manifest.to_string())
+    crate::database::publish_generation(session_id, 1, 0, "complete", &manifest.to_string(), false)
         .unwrap();
     crate::controller::test_support::worker_test_scope(session_id, || {
         controller.cleanup_stopped_target_with(session_id, &executor, |_| Ok(()))
@@ -3818,7 +3935,7 @@ fn suspend_without_checkpoint_requires_confirmation_for_corrupt_mirror() {
         },
     };
     persist_controller_fixture(&mut controller);
-    crate::database::publish_generation(session_id, 1, 0, "one", "{}").unwrap();
+    crate::database::publish_generation(session_id, 1, 0, "one", "{}", false).unwrap();
     crate::controller::test_support::worker_test_scope(session_id, || {
         let owner = crate::worker_lifecycle::require(session_id).unwrap();
         let guard = hold_live_sync_on_blocking_thread(&owner).unwrap();
@@ -3876,7 +3993,9 @@ fn suspend_without_checkpoint_falls_back_to_verified_archive() {
         git: mj_core::relay::GitCapture::Borrowed,
         git_ordinal: None,
         git_ordinals: Default::default(),
+        retained_checkouts: Default::default(),
         git_capture_times: None,
+        history_only: false,
         git_notices: Vec::new(),
     };
     crate::database::publish_generation(
@@ -3885,6 +4004,7 @@ fn suspend_without_checkpoint_falls_back_to_verified_archive() {
         0,
         "2026-01-01T00:00:00Z",
         &serde_json::to_string(&manifest).unwrap(),
+        false,
     )
     .unwrap();
     let (selected, _) = controller
@@ -3964,7 +4084,7 @@ async fn final_sync_failure_retains_the_stopped_checkout() {
         .env("MJ_INSTANCE", "final-suspend-failure")
         .env(
             mj_core::test_hooks::latch_relay::LATCH_RELAY_MAX_PROTOCOL,
-            "104",
+            mj_core::relay::RELAY_MANAGED_WORKTREE_SYNC_PROTOCOL.to_string(),
         )
         .isolated_store(directory.path())
         .run();
@@ -3981,7 +4101,7 @@ async fn final_sync_failure_retains_the_stopped_checkout() {
     lease.release();
     channels
         .control
-        .install_sync_repository_provider(std::sync::Arc::new(|_| Ok(Vec::new())));
+        .install_sync_repository_provider(std::sync::Arc::new(|_, _| Ok(Default::default())));
     controller
         .config
         .targets
@@ -4030,7 +4150,7 @@ async fn final_sync_failure_retains_the_stopped_checkout() {
             &mj_core::suspend_consent::SuspendConsent::default(),
             None,
             None,
-            LatchExclusivity::HoldThroughClose,
+            LatchExclusivity::Interrupt,
             None,
             SuspendSettlement::Suspend,
         ),
@@ -4078,20 +4198,14 @@ fn lifecycle_refuses_to_destroy_from_replaced_suspend_generation() {
         },
     };
     persist_controller_fixture(&mut controller);
-    crate::database::publish_generation(id, 1, 0, "one", "{}").unwrap();
-    crate::database::record_suspend_generation(id, 1).unwrap();
-    crate::database::publish_generation(id, 2, 1, "two", "{}").unwrap();
+    crate::database::publish_generation(id, 1, 0, "one", "{}", false).unwrap();
+    crate::database::record_suspend_generation(id, 1, false).unwrap();
+    crate::database::publish_generation(id, 2, 1, "two", "{}", true).unwrap();
     crate::controller::test_support::worker_test_scope(id, || {
         let owner = crate::worker_lifecycle::require(id).unwrap();
-        let guard = hold_live_sync_on_blocking_thread(&owner).unwrap();
+        let _guard = hold_live_sync_on_blocking_thread(&owner).unwrap();
         let error = controller
-            .destroy_after_verified_generation(
-                id,
-                1,
-                &ProcessExecutor,
-                SuspendSettlement::Suspend,
-                &guard,
-            )
+            .verify_suspend_generation(id, 1, &ProcessExecutor)
             .unwrap_err();
         assert!(format!("{error:#}").contains("no longer published"));
     });
@@ -4102,65 +4216,6 @@ fn lifecycle_refuses_to_destroy_from_replaced_suspend_generation() {
             .unwrap()
             .is_sealed
     );
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn lifecycle_rolls_back_suspend_interrupted_before_publication() {
-    if !in_isolated_store("lifecycle_rolls_back_suspend_interrupted_before_publication") {
-        return;
-    }
-    let _writer = crate::database::install_isolated_test_writer();
-    let directory = tempfile::tempdir().unwrap();
-    let id = "pending-mirror-suspend";
-    let (mut controller, worker_root) = interrupted_local_suspend_fixture(directory.path(), id);
-    let checkout = directory.path().join("checkout");
-    std::fs::create_dir_all(&checkout).unwrap();
-    controller
-        .state
-        .sessions
-        .get_mut(id)
-        .unwrap()
-        .project_directory = Some(checkout);
-    controller.config.profiles.insert(
-        "codex".into(),
-        mj_core::config::HarnessProfile::new(
-            mj_core::config::HarnessKind::Codex,
-            directory.path().join("profile"),
-        ),
-    );
-    persist_controller_fixture(&mut controller);
-    let (backend, _) = controller.worker_placement(id).unwrap();
-    controller
-        .current_worker_launch_config(id, &backend)
-        .unwrap()
-        .write(&worker_root.join("launch.json"))
-        .unwrap();
-    mj_core::test_hooks::install_fake_worker_from(
-        mj_core::test_hooks::script_only_fake_dispatcher(),
-        &worker_root,
-        "hel",
-        "if [ \"$1 $2\" = \"worker liveness\" ]; then echo alive; exit 0; fi\nexit 1\n",
-    );
-    crate::database::begin_mirror_suspend(&controller.state.sessions[id]).unwrap();
-    let manager = crate::session_manager::spawn_session_manager().unwrap();
-    let admission = crate::controller::test_support::session_admission(id);
-    let error = controller
-        .recover_interrupted_close_managed(
-            &admission,
-            id,
-            &ProcessExecutor,
-            &manager.control,
-            &mj_core::suspend_consent::SuspendConsent::default(),
-            None,
-            SuspendSettlement::Suspend,
-        )
-        .await
-        .unwrap_err();
-    assert!(format!("{error:#}").contains("interrupted before final sync published"));
-    assert_eq!(controller.state.sessions[id].state, SessionState::Running);
-    assert_eq!(crate::database::load_suspend_generation(id).unwrap(), None);
-    manager.shutdown.shutdown().await.unwrap();
 }
 
 #[cfg(unix)]
@@ -4187,8 +4242,8 @@ async fn lifecycle_recovers_recorded_rollback_after_publication() {
     attempt
         .record_restart(&anyhow::anyhow!("cancelled"), &ProcessExecutor)
         .unwrap();
-    crate::database::publish_generation(id, 1, 0, "one", "{}").unwrap();
-    crate::database::record_suspend_generation(id, 1).unwrap();
+    crate::database::publish_generation(id, 1, 0, "one", "{}", false).unwrap();
+    crate::database::record_suspend_generation(id, 1, false).unwrap();
     let manager = crate::session_manager::spawn_session_manager().unwrap();
     let admission = crate::controller::test_support::session_admission(id);
     let error = controller
@@ -4204,9 +4259,190 @@ async fn lifecycle_recovers_recorded_rollback_after_publication() {
         .await
         .unwrap_err();
     assert!(format!("{error:#}").contains("cancelled"));
-    assert_eq!(controller.state.sessions[id].state, SessionState::Parked);
+    assert_eq!(
+        controller.state.sessions[id].state,
+        SessionState::Parked,
+        "{error:#}"
+    );
+    assert!(
+        crate::database::load_suspend_generation(id)
+            .unwrap()
+            .is_none()
+    );
     assert!(checkout.exists());
     assert!(!worker_root.join(mj_core::worker_suspend::RESTART).exists());
+    manager.shutdown.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn recover_move_final_capture_clean_receipt_without_request() {
+    if !in_isolated_store("recover_move_final_capture_clean_receipt_without_request") {
+        return;
+    }
+    use sha2::Digest;
+    let _writer = crate::database::install_isolated_test_writer();
+    let directory = tempfile::tempdir().unwrap();
+    let id = "move-clean-receipt";
+    let (mut controller, root) = interrupted_local_suspend_fixture(directory.path(), id);
+    let checkout = directory.path().join("checkout");
+    std::fs::create_dir_all(&checkout).unwrap();
+    controller
+        .state
+        .sessions
+        .get_mut(id)
+        .unwrap()
+        .project_directory = Some(checkout);
+    persist_controller_fixture(&mut controller);
+    controller
+        .state
+        .environment_owners
+        .insert(id.into(), id.into());
+    let mut attempt = OriginDeltaSuspend::load(&controller, id, &ProcessExecutor).unwrap();
+    attempt.accept(&ProcessExecutor, false).unwrap();
+    let receipt = mj_core::worker_suspend::SuspendReceipt {
+        operation: attempt.capture_scope().operation,
+        error: None,
+    };
+    std::fs::write(
+        root.join(mj_core::worker_suspend::RECEIPT),
+        serde_json::to_vec(&receipt).unwrap(),
+    )
+    .unwrap();
+    mj_core::test_hooks::install_fake_worker(&root, "hel", "exit 0");
+    let fields = serde_json::to_vec(&mj_core::relay::SyncWorkerFields {
+        ordinal: 0,
+        assessment_state: None,
+        notification_stack: None,
+        mailbox: mj_core::relay::CheckpointMailboxRead {
+            mailbox: Default::default(),
+            wake_prompts: Default::default(),
+        },
+        native_use_evidence: None,
+        pending_prompt_context: None,
+    })
+    .unwrap();
+    let manifest = mj_checkpoint::mirror::Manifest {
+        files: vec![mj_checkpoint::mirror::ManifestFile {
+            path: "fields.json".into(),
+            sync_type: mj_core::relay::SyncType::WholeFile,
+            inode: None,
+            storage: "fields.json".into(),
+            len: fields.len() as u64,
+            sha256: Some(mj_core::hex::lower_hex(sha2::Sha256::digest(&fields))),
+            chunk_hashes: vec![],
+            tail_sha256: None,
+            page_size: None,
+            page_hashes: vec![],
+            patches: vec![],
+        }],
+        repositories_covered: vec![],
+        primary_repository: None,
+        worker_fields_ordinal: 0,
+        trigger: "suspend".into(),
+        git: mj_core::relay::GitCapture::Borrowed,
+        git_ordinal: None,
+        git_ordinals: Default::default(),
+        retained_checkouts: Default::default(),
+        git_capture_times: None,
+        history_only: true,
+        git_notices: vec![],
+    };
+    let mirror = mj_core::config::DataLayout::current().session_mirror_build_dir(id, "");
+    std::fs::create_dir_all(&mirror).unwrap();
+    std::fs::write(mirror.join("fields.json"), fields).unwrap();
+    crate::database::save_materialized_session(&mj_core::state::MaterializedSession::empty(id))
+        .unwrap();
+    crate::database::publish_generation(
+        id,
+        1,
+        0,
+        "one",
+        &serde_json::to_string(&manifest).unwrap(),
+        false,
+    )
+    .unwrap();
+    crate::database::record_suspend_generation(id, 1, true).unwrap();
+    let mut operation = crate::controller::move_session::test_fixtures::source_recovery_operation(
+        &controller.state.sessions[id],
+    );
+    let manager = crate::session_manager::spawn_session_manager().unwrap();
+    let admission = crate::controller::test_support::session_admission(id);
+    crate::worker_lifecycle::run_admitted(&admission, id, async {
+        controller
+            .recover_move_final_capture(
+                &admission,
+                id,
+                &mut operation,
+                &ProcessExecutor,
+                &manager.control,
+            )
+            .await
+    })
+    .await
+    .unwrap();
+    assert!(operation.recovery_session.is_some());
+    manager.shutdown.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn recover_move_final_capture_error_receipt_rolls_back_without_request() {
+    if !in_isolated_store("recover_move_final_capture_error_receipt_rolls_back_without_request") {
+        return;
+    }
+    let _writer = crate::database::install_isolated_test_writer();
+    let directory = tempfile::tempdir().unwrap();
+    let id = "move-error-receipt";
+    let (mut controller, worker_root) = interrupted_local_suspend_fixture(directory.path(), id);
+    let checkout = directory.path().join("checkout");
+    std::fs::create_dir_all(&checkout).unwrap();
+    controller
+        .state
+        .sessions
+        .get_mut(id)
+        .unwrap()
+        .project_directory = Some(checkout.clone());
+    persist_controller_fixture(&mut controller);
+    let mut attempt = OriginDeltaSuspend::load(&controller, id, &ProcessExecutor).unwrap();
+    attempt.accept(&ProcessExecutor, true).unwrap();
+    let receipt = mj_core::worker_suspend::SuspendReceipt {
+        operation: attempt.capture_scope().operation,
+        error: Some("stop refused".into()),
+    };
+    std::fs::write(
+        worker_root.join(mj_core::worker_suspend::RECEIPT),
+        serde_json::to_vec(&receipt).unwrap(),
+    )
+    .unwrap();
+    crate::database::publish_generation(id, 1, 0, "one", "{}", false).unwrap();
+    crate::database::record_suspend_generation(id, 1, false).unwrap();
+    let mut operation = crate::controller::move_session::test_fixtures::source_recovery_operation(
+        &controller.state.sessions[id],
+    );
+    let manager = crate::session_manager::spawn_session_manager().unwrap();
+    let admission = crate::controller::test_support::session_admission(id);
+    let error = crate::worker_lifecycle::run_admitted(&admission, id, async {
+        controller
+            .recover_move_final_capture(
+                &admission,
+                id,
+                &mut operation,
+                &ProcessExecutor,
+                &manager.control,
+            )
+            .await
+    })
+    .await
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("stop refused"), "{error:#}");
+    assert_eq!(controller.state.sessions[id].state, SessionState::Parked);
+    assert!(
+        crate::database::load_suspend_generation(id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(checkout.exists());
     manager.shutdown.shutdown().await.unwrap();
 }
 
@@ -4228,11 +4464,11 @@ async fn lifecycle_keeps_destroying_when_newer_generation_is_unusable() {
         },
     };
     persist_controller_fixture(&mut controller);
-    crate::database::publish_generation(id, 1, 0, "one", "{}").unwrap();
-    crate::database::record_suspend_generation(id, 1).unwrap();
+    crate::database::publish_generation(id, 1, 0, "one", "{}", false).unwrap();
+    crate::database::record_suspend_generation(id, 1, false).unwrap();
     controller.state.sessions.get_mut(id).unwrap().state = SessionState::Destroying;
     crate::database::save_lifecycle_session(&controller.state.sessions[id]).unwrap();
-    crate::database::publish_generation(id, 2, 1, "two", "{}").unwrap();
+    crate::database::publish_generation(id, 2, 1, "two", "{}", true).unwrap();
     let manager = crate::session_manager::spawn_session_manager().unwrap();
     let admission = crate::controller::test_support::session_admission(id);
     let error = controller
@@ -4254,7 +4490,10 @@ async fn lifecycle_keeps_destroying_when_newer_generation_is_unusable() {
     );
     assert_eq!(
         crate::database::load_suspend_generation(id).unwrap(),
-        Some(crate::database::SuspendGeneration::Published(1))
+        Some(crate::database::SuspendGeneration::Published {
+            generation: 1,
+            history_only: false
+        })
     );
     let directory = tempfile::tempdir().unwrap();
     let archive = write_checkpoint_gate_archive(directory.path(), id, 7);
@@ -4276,6 +4515,105 @@ async fn lifecycle_keeps_destroying_when_newer_generation_is_unusable() {
     assert!(message.contains(&created_at));
     assert!(message.contains("mj destroy will remove the session"));
     manager.shutdown.shutdown().await.unwrap();
+}
+
+// Hard-won: 7a98e860d: an invalid final mirror could lead to target teardown.
+#[cfg(unix)]
+#[tokio::test]
+async fn lifecycle_invalid_published_mirror_restarts_retained_worker() {
+    use crate::controller::checkpoint::tests::{LATCH_RELAY_SESSION, close_cut_controller_with};
+    const CHILD: &str = "MJ_INVALID_SUSPEND_MIRROR_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        IsolatedTest::new(crate::controller::test_support::test_name(
+            module_path!(),
+            "lifecycle_invalid_published_mirror_restarts_retained_worker",
+        ))
+        .env(CHILD, "1")
+        .env("MJ_INSTANCE", "invalid-suspend-mirror")
+        .env(
+            "MJ_WORKER_BINARY",
+            mj_core::test_hooks::fake_worker_dispatcher(),
+        )
+        .isolated_store(directory.path())
+        .run();
+        return;
+    }
+    let _writer = crate::database::install_isolated_test_writer();
+    let data = PathBuf::from(std::env::var_os("MJ_DATA_DIR").unwrap());
+    let (origin, checkout) = init_managed_clone_with_origin(&data, LATCH_RELAY_SESSION);
+    let (mut controller, channels, _) =
+        close_cut_controller_with(SessionState::Closing, false).await;
+    controller
+        .config
+        .targets
+        .insert("local".into(), TargetTemplate::LocalBare);
+    let session = controller
+        .state
+        .sessions
+        .get_mut(LATCH_RELAY_SESSION)
+        .unwrap();
+    session.target_template_id = "local".into();
+    session.checkpoint = None;
+    attach_local_managed_clone(session, checkout.clone(), origin);
+    let TargetLocator::LocalBare { worker_root } = session.target.as_deref().unwrap() else {
+        panic!("expected a local worker");
+    };
+    let worker_root = worker_root.clone();
+    std::fs::create_dir_all(&worker_root).unwrap();
+    persist_controller_fixture(&mut controller);
+    let marker = worker_root.join("started");
+    let proxy =
+        crate::controller::checkpoint::stand_in::latch_relay_proxy_command(&data.join("relay"));
+    mj_core::test_hooks::install_fake_worker(
+        &worker_root,
+        "hel",
+        &format!(
+            "case \"$1 $2\" in\n'worker liveness') if [ -e '{0}' ]; then echo alive; else echo dead; fi;;\n'worker run') touch '{0}';;\n'worker proxy') {1};;\n*) exit 1;;\nesac\n",
+            marker.display(),
+            proxy
+        ),
+    );
+    crate::database::publish_generation(LATCH_RELAY_SESSION, 1, 0, "invalid", "{}", false).unwrap();
+    crate::database::record_suspend_generation(LATCH_RELAY_SESSION, 1, false).unwrap();
+    let admission = crate::controller::test_support::session_admission(LATCH_RELAY_SESSION);
+    let child_stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cascade = child_stopped.clone();
+    let error = controller
+        .recover_interrupted_close_managed(
+            &admission,
+            LATCH_RELAY_SESSION,
+            &ProcessExecutor,
+            &channels.control,
+            &mj_core::suspend_consent::SuspendConsent::default(),
+            Some(Box::pin(async move {
+                cascade.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })),
+            SuspendSettlement::Suspend,
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("verification"), "{error:#}");
+    assert!(
+        !child_stopped.load(std::sync::atomic::Ordering::SeqCst),
+        "verification failure must not cascade to owned children"
+    );
+    assert!(
+        marker.exists(),
+        "retained worker was not restarted: {error:#}"
+    );
+    assert_eq!(
+        controller.state.sessions[LATCH_RELAY_SESSION].state,
+        SessionState::Running
+    );
+    assert!(checkout.exists());
+    assert!(
+        controller.state.sessions[LATCH_RELAY_SESSION]
+            .target
+            .is_some()
+    );
+    channels.shutdown.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -4320,25 +4658,53 @@ async fn lifecycle_recovers_published_suspend_and_seals_newer_destroying_generat
         git: mj_core::relay::GitCapture::Borrowed,
         git_ordinal: None,
         git_ordinals: Default::default(),
+        retained_checkouts: Default::default(),
         git_capture_times: None,
+        history_only: false,
         git_notices: Vec::new(),
     };
     let manager = crate::session_manager::spawn_session_manager().unwrap();
-    for (id, newer, missing_file) in [
-        ("recover-suspend-final", false, false),
-        ("recover-suspend-newer", true, false),
-        ("recover-suspend-missing-file", false, true),
+    for (id, newer, missing_file, direct, history_only, late_delete) in [
+        ("recover-suspend-final", false, false, false, false, false),
+        ("recover-suspend-newer", true, false, false, false, false),
+        (
+            "recover-suspend-missing-file",
+            false,
+            true,
+            false,
+            false,
+            false,
+        ),
+        // Hard-won: 7a98e860d: uninterrupted suspend tore down an unverifiable mirror.
+        (
+            "direct-suspend-missing-file",
+            false,
+            true,
+            true,
+            false,
+            false,
+        ),
+        (
+            "direct-suspend-late-delete",
+            false,
+            false,
+            true,
+            false,
+            true,
+        ),
+        ("raw-suspend-teardown", false, false, true, false, false),
+        ("recover-history-only", false, false, false, true, false),
     ] {
         let mut session = checkpoint_test_session(id);
         session.state = SessionState::Closing;
         session.target = None;
-        let worker_root = tempfile::tempdir().unwrap();
         if missing_file {
-            let worker_root = worker_root.path().join(id);
-            std::fs::create_dir_all(&worker_root).unwrap();
+            let worker_root = PathBuf::from("/workers").join(id);
             session.target = Some(Box::new(TargetLocator::LocalBare { worker_root }));
         }
-        session.project_directory = Some("/project".into());
+        let raw_checkout = tempfile::tempdir().unwrap();
+        std::fs::write(raw_checkout.path().join("user-file"), b"keep me").unwrap();
+        session.project_directory = Some(raw_checkout.path().to_owned());
         let mut controller = Controller {
             config: Config::default(),
             state: State {
@@ -4355,23 +4721,28 @@ async fn lifecycle_recovers_published_suspend_and_seals_newer_destroying_generat
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join("fields.json"), &fields).unwrap();
         let mut manifest = manifest.clone();
-        manifest.files.extend(
-            crate::controller::test_support::mirror_git_parts(id, &["project"])
-                .into_iter()
-                .filter(|file| file.path != "fields.json"),
-        );
+        if history_only {
+            manifest.history_only = true;
+            manifest.repositories_covered.clear();
+        } else {
+            manifest.files.extend(
+                crate::controller::test_support::mirror_git_parts(id, &["project"])
+                    .into_iter()
+                    .filter(|file| file.path != "fields.json"),
+            );
+        }
         let manifest = serde_json::to_string(&manifest).unwrap();
         crate::database::save_materialized_session(&mj_core::state::MaterializedSession::empty(id))
             .unwrap();
-        crate::database::publish_generation(id, 1, 0, "first", &manifest).unwrap();
-        crate::database::record_suspend_generation(id, 1).unwrap();
+        crate::database::publish_generation(id, 1, 0, "first", &manifest, false).unwrap();
+        crate::database::record_suspend_generation(id, 1, history_only).unwrap();
         if missing_file {
             std::fs::remove_file(directory.join("fields.json")).unwrap();
         }
         if newer {
             controller.state.sessions.get_mut(id).unwrap().state = SessionState::Destroying;
             crate::database::save_lifecycle_session(&controller.state.sessions[id]).unwrap();
-            crate::database::publish_generation(id, 2, 1, "second", &manifest).unwrap();
+            crate::database::publish_generation(id, 2, 1, "second", &manifest, true).unwrap();
         }
         if !missing_file {
             let mirror = crate::database::load_published_generation(id)
@@ -4382,25 +4753,60 @@ async fn lifecycle_recovers_published_suspend_and_seals_newer_destroying_generat
                 &controller.state.sessions[id],
                 &controller.config,
                 &mirror,
+                history_only,
+                &ProcessExecutor,
             )
             .unwrap();
+            if history_only {
+                assert!(
+                    verify_published_suspend_mirror(
+                        id,
+                        &controller.state.sessions[id],
+                        &controller.config,
+                        &mirror,
+                        false,
+                        &ProcessExecutor,
+                    )
+                    .is_err(),
+                    "a full suspend must reject a history-only generation"
+                );
+            }
         }
         let admission = crate::controller::test_support::session_admission(id);
-        let recovery = controller
-            .recover_interrupted_close_managed(
-                &admission,
-                id,
-                &ProcessExecutor,
-                &manager.control,
-                &mj_core::suspend_consent::SuspendConsent::default(),
-                missing_file.then(|| {
-                    Box::pin(async { Err(anyhow::anyhow!("unverified mirror entered teardown")) })
-                        as _
-                }),
-                SuspendSettlement::Suspend,
-            )
-            .await;
-        if missing_file {
+        let recovery = if direct {
+            crate::worker_lifecycle::run_admitted(&admission, id, async {
+                let guard = manager.control.hold_live_sync(id).await?;
+                controller.verify_suspend_generation(id, 1, &ProcessExecutor)?;
+                if late_delete {
+                    std::fs::remove_file(directory.join("fields.json"))?;
+                }
+                controller.destroy_after_verified_generation(
+                    id,
+                    1,
+                    &ProcessExecutor,
+                    SuspendSettlement::Suspend,
+                    &guard,
+                )
+            })
+            .await
+        } else {
+            controller
+                .recover_interrupted_close_managed(
+                    &admission,
+                    id,
+                    &ProcessExecutor,
+                    &manager.control,
+                    &mj_core::suspend_consent::SuspendConsent::default(),
+                    missing_file.then(|| {
+                        Box::pin(async {
+                            Err(anyhow::anyhow!("unverified mirror entered teardown"))
+                        }) as _
+                    }),
+                    SuspendSettlement::Suspend,
+                )
+                .await
+        };
+        if missing_file || late_delete {
             let error = recovery.unwrap_err();
             assert!(format!("{error:#}").contains("verification"), "{error:#}");
             let mirror = crate::database::load_published_generation(id)
@@ -4409,9 +4815,17 @@ async fn lifecycle_recovers_published_suspend_and_seals_newer_destroying_generat
             assert_eq!(mirror.generation, 1);
             assert!(!mirror.is_sealed, "invalid mirror was sealed");
             assert_ne!(controller.state.sessions[id].state, SessionState::Stopped);
+            if late_delete {
+                assert_eq!(controller.state.sessions[id].state, SessionState::Closing);
+            }
+            assert!(raw_checkout.path().join("user-file").exists());
             continue;
         }
         recovery.unwrap();
+        assert_eq!(
+            std::fs::read(raw_checkout.path().join("user-file")).unwrap(),
+            b"keep me"
+        );
         let mirror = crate::database::load_published_generation(id)
             .unwrap()
             .unwrap();
@@ -4819,6 +5233,7 @@ fn move_keep_preflight_and_capture_share_source_selection() {
         assert!(output.status.success(), "git {args:?}: {:?}", output.stderr);
     };
     git(&["worktree", "add", "--detach", outside.to_str().unwrap()]);
+    git(&["worktree", "lock", outside.to_str().unwrap()]);
     std::fs::write(repo.join(".git/info/exclude"), "/.mj/keep/\n").unwrap();
     std::fs::create_dir_all(source_root.join("excluded")).unwrap();
     std::fs::write(source_root.join("evidence.txt"), "carry this").unwrap();
@@ -4871,25 +5286,41 @@ fn move_keep_preflight_and_capture_share_source_selection() {
         )
     };
     let (blocked, _) = controller
-        .checkpoint_preflight(name, true, false, false, Some(&keep), &ProcessExecutor)
+        .checkpoint_preflight(
+            name,
+            true,
+            false,
+            false,
+            (Some(&keep), None),
+            &ProcessExecutor,
+        )
         .unwrap();
     let blocker = &blocked.blockers[0].remedy;
     assert!(blocker.contains("unrepresented worktree"), "{blocker}");
-    assert!(blocker.contains("or move it inside the clone"), "{blocker}");
+    assert!(blocker.contains("worktree unlock"), "{blocker}");
     let refusal = controller
         .check_origin_delta_preflight(
             name,
             &SuspendConsent::default(),
             Some(&keep),
+            None,
             &ProcessExecutor,
         )
         .unwrap_err();
     assert!(format!("{refusal:#}").contains(blocker));
     assert!(format!("{:#}", capture(CaptureConsent::default()).unwrap_err()).contains(blocker));
+    git(&["worktree", "unlock", outside.to_str().unwrap()]);
     git(&["worktree", "remove", outside.to_str().unwrap()]);
 
     let (preflight, skips) = controller
-        .checkpoint_preflight(name, true, false, false, Some(&keep), &ProcessExecutor)
+        .checkpoint_preflight(
+            name,
+            true,
+            false,
+            false,
+            (Some(&keep), None),
+            &ProcessExecutor,
+        )
         .unwrap();
     assert_eq!(skips, [(PathBuf::from("excluded"), 10)]);
     let lost = preflight.untracked_display_paths();
@@ -4907,6 +5338,7 @@ fn move_keep_preflight_and_capture_share_source_selection() {
             name,
             &SuspendConsent::default(),
             Some(&keep),
+            None,
             &ProcessExecutor,
         )
         .unwrap_err();
@@ -4915,6 +5347,12 @@ fn move_keep_preflight_and_capture_share_source_selection() {
     assert!(!refusal.contains("evidence.txt"), "{refusal}");
 
     let shown = preflight.shown_consent();
+    std::fs::write(repo.join("arrived-after-consent.txt"), "late work").unwrap();
+    let late = controller
+        .check_origin_delta_preflight(name, &shown, Some(&keep), None, &ProcessExecutor)
+        .unwrap_err();
+    assert!(format!("{late:#}").contains("arrived-after-consent.txt"));
+    std::fs::remove_file(repo.join("arrived-after-consent.txt")).unwrap();
     let mut current_worker = shown.capture_consent();
     current_worker.move_keep = Some(keep.clone());
     // The older worker's nested CaptureConsent accepts unknown fields. Its
@@ -4938,7 +5376,7 @@ fn move_keep_preflight_and_capture_share_source_selection() {
     // only covers the exact lost files they saw.
     std::fs::write(source_root.join("after-preview.txt"), "also carried").unwrap();
     controller
-        .check_origin_delta_preflight(name, &shown, Some(&keep), &ProcessExecutor)
+        .check_origin_delta_preflight(name, &shown, Some(&keep), None, &ProcessExecutor)
         .unwrap();
     capture(current_worker).unwrap();
 }
@@ -4972,6 +5410,10 @@ fn suspend_refusal_includes_paths_for_grouped_external_worktrees() {
             "git worktree add failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    for worktree in &worktrees {
+        std::fs::remove_dir_all(worktree).unwrap();
     }
 
     let mut session = checkpoint_test_session(name);
@@ -5220,7 +5662,11 @@ async fn interrupted_parked_suspend_with_raw_export_restores_parked_on_cancel() 
         error.downcast_ref::<LifecycleFailureReason>(),
         Some(&LifecycleFailureReason::SuspendPending)
     );
-    let accepted: String = wire::read(&worker_root, wire::ACCEPTED).unwrap().unwrap();
+    let accepted = wire::read::<wire::AcceptedSuspend>(&worker_root, wire::ACCEPTED)
+        .unwrap()
+        .unwrap()
+        .operation()
+        .to_owned();
     let restart: SuspendReceipt = wire::read(&worker_root, wire::RESTART).unwrap().unwrap();
     assert_eq!(restart.operation, accepted);
     assert_eq!(
@@ -5270,6 +5716,174 @@ async fn interrupted_parked_suspend_with_raw_export_restores_parked_on_cancel() 
     assert!(checkout.is_dir());
     assert!(!worker_root.join(wire::ACCEPTED).exists());
     assert!(!worker_root.join(wire::RESTART).exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_stopped_raw_and_plain_suspends_roll_back() {
+    use crate::controller::checkpoint::tests::{LATCH_RELAY_SESSION, close_cut_controller_with};
+    use mj_core::worker_suspend::{self as wire, SuspendRequest, WorkerIdentity};
+    const CHILD: &str = "MJ_STOPPED_RAW_PLAIN_SUSPEND";
+    let Some(kind) = std::env::var_os(CHILD) else {
+        for kind in ["raw", "plain"] {
+            let directory = tempfile::tempdir().unwrap();
+            IsolatedTest::new(crate::controller::test_support::test_name(
+                module_path!(),
+                "interrupted_stopped_raw_and_plain_suspends_roll_back",
+            ))
+            .env(CHILD, kind)
+            .env("MJ_INSTANCE", "stopped-raw-plain")
+            .env(
+                "MJ_WORKER_BINARY",
+                mj_core::test_hooks::fake_worker_dispatcher(),
+            )
+            .isolated_store(directory.path())
+            .run();
+        }
+        return;
+    };
+    let _writer = crate::database::install_isolated_test_writer();
+    let data = PathBuf::from(std::env::var_os("MJ_DATA_DIR").unwrap());
+    let checkout = if kind == "raw" {
+        init_managed_clone_with_origin(&data, LATCH_RELAY_SESSION).1
+    } else {
+        let path = data.join("plain");
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    };
+    let (mut controller, channels, _) =
+        close_cut_controller_with(SessionState::Closing, false).await;
+    controller
+        .config
+        .targets
+        .insert("local".into(), TargetTemplate::LocalBare);
+    let worker_root = data.join("stopped-worker").join(LATCH_RELAY_SESSION);
+    std::fs::create_dir_all(&worker_root).unwrap();
+    let session = controller
+        .state
+        .sessions
+        .get_mut(LATCH_RELAY_SESSION)
+        .unwrap();
+    session.checkpoint = None;
+    session.target_template_id = "local".into();
+    session.project_directory = Some(checkout.clone());
+    session.managed_worktree = None;
+    session.target = Some(Box::new(TargetLocator::LocalBare {
+        worker_root: worker_root.clone(),
+    }));
+    if kind == "plain" {
+        let bundle = crate::controller::test_support::local_bundle(&checkout);
+        let id = bundle.primary_repo.clone();
+        session.project = Some(std::sync::Arc::new(
+            mj_core::repository::ProjectBundleSnapshot {
+                bundle,
+                identities: [(
+                    id.clone(),
+                    mj_core::repository::RepositoryIdentity::Local(checkout.clone()),
+                )]
+                .into(),
+                network_sources: Default::default(),
+                plain_directories: [id].into(),
+            },
+        ));
+    }
+    persist_controller_fixture(&mut controller);
+    let marker = worker_root.join("started");
+    let proxy =
+        crate::controller::checkpoint::stand_in::latch_relay_proxy_command(&data.join("relay"));
+    mj_core::test_hooks::install_fake_worker(
+        &worker_root,
+        "hel",
+        &format!(
+            "case \"$1 $2\" in\n'worker identity-alive') if [ -e '{0}.fault' ]; then exit 1; fi; echo dead;;\n'worker liveness') if [ -e '{0}' ]; then echo alive; else echo dead; fi;;\n'worker run') touch '{0}';;\n'worker proxy') {1};;\n*) exit 1;;\nesac\n",
+            marker.display(),
+            proxy
+        ),
+    );
+    let mut attempt =
+        OriginDeltaSuspend::load(&controller, LATCH_RELAY_SESSION, &ProcessExecutor).unwrap();
+    attempt.accept(&ProcessExecutor, false).unwrap();
+    let operation = wire::read::<wire::AcceptedSuspend>(&worker_root, wire::ACCEPTED)
+        .unwrap()
+        .unwrap()
+        .operation()
+        .to_owned();
+    wire::write(
+        &worker_root,
+        wire::REQUEST,
+        &SuspendRequest {
+            operation,
+            worker: WorkerIdentity {
+                pid: u32::MAX,
+                start: 0,
+            },
+            checkout: checkout.clone(),
+            child_sessions: Vec::new(),
+        },
+    )
+    .unwrap();
+    let fault = worker_root.join("started.fault");
+    std::fs::write(&fault, b"fail observation").unwrap();
+    let admission = crate::controller::test_support::session_admission(LATCH_RELAY_SESSION);
+    let error = controller
+        .recover_interrupted_close_managed(
+            &admission,
+            LATCH_RELAY_SESSION,
+            &ProcessExecutor,
+            &channels.control,
+            &mj_core::suspend_consent::SuspendConsent::default(),
+            Some(Box::pin(async {
+                panic!("pending stop entered child cascade")
+            })),
+            SuspendSettlement::Suspend,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<LifecycleFailureReason>(),
+        Some(&LifecycleFailureReason::SuspendPending)
+    );
+    assert_eq!(
+        crate::database::read_durable_session_record(LATCH_RELAY_SESSION)
+            .unwrap()
+            .unwrap()
+            .state,
+        SessionState::Closing
+    );
+    assert!(
+        crate::database::load_suspend_generation(LATCH_RELAY_SESSION)
+            .unwrap()
+            .is_none()
+    );
+    std::fs::remove_file(fault).unwrap();
+    attempt
+        .record_restart(&anyhow::anyhow!("stop was cancelled"), &ProcessExecutor)
+        .unwrap();
+    let error = controller
+        .recover_interrupted_close_managed(
+            &admission,
+            LATCH_RELAY_SESSION,
+            &ProcessExecutor,
+            &channels.control,
+            &mj_core::suspend_consent::SuspendConsent::default(),
+            Some(Box::pin(async {
+                panic!("cancelled suspend entered child cascade")
+            })),
+            SuspendSettlement::Suspend,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("stop was cancelled"),
+        "{error:#}"
+    );
+    assert_eq!(
+        controller.state.sessions[LATCH_RELAY_SESSION].state,
+        SessionState::Running
+    );
+    assert!(marker.exists());
+    assert!(checkout.exists());
+    channels.shutdown.shutdown().await.unwrap();
 }
 
 #[cfg(unix)]
@@ -5466,7 +6080,11 @@ esac
 
     let mut attempt = OriginDeltaSuspend::load(&controller, SESSION_ID, &ProcessExecutor).unwrap();
     attempt.accept(&ProcessExecutor, true).unwrap();
-    let accepted: String = wire::read(&worker_root, wire::ACCEPTED).unwrap().unwrap();
+    let accepted = wire::read::<wire::AcceptedSuspend>(&worker_root, wire::ACCEPTED)
+        .unwrap()
+        .unwrap()
+        .operation()
+        .to_owned();
     interrupt_probe(&controller, ProbeCancellation::AtExistence).unwrap();
     interrupt_probe(&controller, ProbeCancellation::AtReadmission).unwrap();
     let shutdown = interrupt_probe(&controller, ProbeCancellation::Shutdown).unwrap_err();
@@ -5485,7 +6103,9 @@ esac
     }
     assert!(!worker_root.join(wire::RESTART).exists());
     assert_eq!(
-        wire::read::<String>(&worker_root, wire::ACCEPTED).unwrap(),
+        wire::read::<wire::AcceptedSuspend>(&worker_root, wire::ACCEPTED)
+            .unwrap()
+            .map(|value| value.operation().to_owned()),
         Some(accepted)
     );
 
@@ -5502,7 +6122,11 @@ esac
                 &worker_root,
                 wire::RESTART,
                 &SuspendReceipt {
-                    operation: wire::read(&worker_root, wire::ACCEPTED).unwrap().unwrap(),
+                    operation: wire::read::<wire::AcceptedSuspend>(&worker_root, wire::ACCEPTED)
+                        .unwrap()
+                        .unwrap()
+                        .operation()
+                        .to_owned(),
                     error: Some(reason.into()),
                 },
             )
@@ -5763,7 +6387,7 @@ async fn failed_move_keep_lookup_recovers_the_accepted_suspend() {
             &mj_core::suspend_consent::SuspendConsent::default(),
             None,
             None,
-            LatchExclusivity::HoldThroughClose,
+            LatchExclusivity::Interrupt,
             None,
             SuspendSettlement::Suspend,
         )
@@ -5849,24 +6473,22 @@ async fn origin_delta_move_reuses_the_source_lease_until_quiescence() {
 
     const NAME: &str = "origin_delta_move_reuses_the_source_lease_until_quiescence";
     const CHILD: &str = "MJ_TEST_ORIGIN_DELTA_MOVE_LEASE";
-    let Some(case) = std::env::var_os(CHILD) else {
-        for case in ["automatic", "explicit"] {
-            let directory = tempfile::tempdir().unwrap();
-            IsolatedTest::new(crate::controller::test_support::test_name(
-                module_path!(),
-                NAME,
-            ))
-            .env(CHILD, case)
-            .env(
-                mj_core::test_hooks::latch_relay::LATCH_RELAY_MAX_PROTOCOL,
-                "94",
-            )
-            .env("MJ_INSTANCE", "origin-delta-move-lease")
-            .isolated_store(directory.path())
-            .run();
-        }
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        IsolatedTest::new(crate::controller::test_support::test_name(
+            module_path!(),
+            NAME,
+        ))
+        .env(CHILD, "1")
+        .env(
+            mj_core::test_hooks::latch_relay::LATCH_RELAY_MAX_PROTOCOL,
+            mj_core::relay::RELAY_MANAGED_WORKTREE_SYNC_PROTOCOL.to_string(),
+        )
+        .env("MJ_INSTANCE", "origin-delta-move-lease")
+        .isolated_store(directory.path())
+        .run();
         return;
-    };
+    }
     let _writer = crate::database::install_isolated_test_writer();
     let data = PathBuf::from(std::env::var_os("MJ_DATA_DIR").unwrap());
     let (origin, clone) = init_managed_clone_with_origin(&data, LATCH_RELAY_SESSION);
@@ -5938,14 +6560,19 @@ exit 2
             .await
             .unwrap();
     let mut held_relay = source_relay.take().expect("Move holds the live relay");
-    assert_eq!(held_relay.connection_mut().protocol_version(), 94);
+    assert_eq!(
+        held_relay.connection_mut().protocol_version(),
+        mj_core::relay::RELAY_MANAGED_WORKTREE_SYNC_PROTOCOL
+    );
     let pending = "hidden context before origin-delta stop";
     held_relay
         .connection_mut()
         .install_prompt_context(pending.into())
         .await
         .unwrap();
-    let automatic = case == "automatic";
+    let mut operation = crate::controller::move_session::test_fixtures::source_recovery_operation(
+        &controller.state.sessions[LATCH_RELAY_SESSION],
+    );
     let error = tokio::time::timeout(
         std::time::Duration::from_secs(15),
         controller.suspend_session_controlled_with_manager(
@@ -5953,23 +6580,15 @@ exit 2
             LATCH_RELAY_SESSION,
             &ProcessExecutor,
             Some(&channels.control),
-            None,
+            Some((&mut operation, None)),
             SourceTargetDisposition::RetainForInPlaceSwap,
             CheckpointExportPolicy::OriginDelta,
             &mj_core::suspend_consent::SuspendConsent::default(),
             None,
             Some(held_relay),
-            if automatic {
-                LatchExclusivity::HoldThroughQuotaClose
-            } else {
-                LatchExclusivity::HoldThroughClose
-            },
+            LatchExclusivity::Interrupt,
             None,
-            if automatic {
-                SuspendSettlement::TemporaryStop
-            } else {
-                SuspendSettlement::Suspend
-            },
+            SuspendSettlement::Suspend,
         ),
     )
     .await
@@ -6093,6 +6712,10 @@ async fn older_worker_suspend_fails_clearly_when_lease_cannot_be_acquired_withou
         ))
         .env(CHILD, "1")
         .env("MJ_INSTANCE", "older-worker-busy-lease")
+        .env(
+            mj_core::test_hooks::latch_relay::LATCH_RELAY_MAX_PROTOCOL,
+            (mj_core::relay::RELAY_MANAGED_WORKTREE_SYNC_PROTOCOL - 1).to_string(),
+        )
         .env("MJ_WORKER_BINARY", &worker_bin)
         .isolated_store(directory.path())
         .run();
@@ -6209,6 +6832,9 @@ async fn older_worker_suspend_fails_clearly_when_lease_cannot_be_acquired_withou
         format!("{error:#}").contains("worker is not idle"),
         "expected clear busy-worker refusal, got: {error:#}"
     );
+    let refusal =
+        mj_core::refusal::Refusal::of(&error).expect("checkpoint refusal must reach clients");
+    assert!(refusal.message().contains("--without-checkpoint"));
     assert_eq!(
         controller.state.sessions[LATCH_RELAY_SESSION].state,
         SessionState::Running
@@ -7048,6 +7674,10 @@ async fn ssh_bare_origin_delta_quiescence_routes_all_wire_and_process_ops_throug
             .unwrap()
             .insert(wire::REQUEST.into(), serde_json::to_vec(request).unwrap());
     };
+    fake.files.lock().unwrap().insert(
+        wire::ACCEPTED.into(),
+        serde_json::to_vec(&original_operation).unwrap(),
+    );
     persisted.child_sessions = vec!["stopped-borrower".into()];
     store_request(&persisted);
     let reloaded = OriginDeltaSuspend::load(&controller, session_id, &fake).unwrap();
@@ -7058,15 +7688,82 @@ async fn ssh_bare_origin_delta_quiescence_routes_all_wire_and_process_ops_throug
     assert_eq!(reloaded.capture_scope().checkout, checkout);
     assert_eq!(reloaded.capture_scope().operation, original_operation);
 
+    fake.files.lock().unwrap().remove(wire::REQUEST);
+    let reloaded = OriginDeltaSuspend::load(&controller, session_id, &fake).unwrap();
+    assert!(!reloaded.request_recorded());
     persisted.operation = "older-suspend".into();
     store_request(&persisted);
     let reloaded = OriginDeltaSuspend::load(&controller, session_id, &fake).unwrap();
     assert!(!reloaded.request_recorded());
+    fake.files.lock().unwrap().remove(wire::RECEIPT);
+    let reloaded = OriginDeltaSuspend::load(&controller, session_id, &fake).unwrap();
+    assert!(!reloaded.request_recorded());
     assert!(reloaded.capture_scope().child_sessions.is_empty());
 
-    persisted.operation = original_operation;
+    persisted.operation = original_operation.clone();
     persisted.checkout = checkout.join("wrong");
     store_request(&persisted);
+    let error = OriginDeltaSuspend::load(&controller, session_id, &fake)
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("different checkout"),
+        "{error:#}"
+    );
+
+    let mut scope = attempt.capture_scope();
+    scope.child_sessions = vec!["retained-child".into(), "other-child".into()];
+    persisted.operation = original_operation.clone();
+    persisted.checkout = checkout.clone();
+    persisted.child_sessions = vec!["other-child".into(), "retained-child".into()];
+    store_request(&persisted);
+    fake.files
+        .lock()
+        .unwrap()
+        .insert(wire::ACCEPTED.into(), serde_json::to_vec(&scope).unwrap());
+    let reloaded = OriginDeltaSuspend::load(&controller, session_id, &fake).unwrap();
+    assert!(reloaded.request_recorded());
+    assert_eq!(
+        reloaded.capture_scope().child_sessions,
+        scope.child_sessions
+    );
+    // Same-operation scope disagreements fail closed for both scoped and legacy acceptances.
+    persisted.child_sessions.pop();
+    store_request(&persisted);
+    let error = OriginDeltaSuspend::load(&controller, session_id, &fake)
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("different child sessions"),
+        "{error:#}"
+    );
+    persisted.checkout = checkout.join("wrong");
+    store_request(&persisted);
+    let error = OriginDeltaSuspend::load(&controller, session_id, &fake)
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("request belongs to a different checkout"),
+        "{error:#}"
+    );
+    {
+        let mut files = fake.files.lock().unwrap();
+        files.remove(wire::REQUEST);
+        files.insert(wire::ACCEPTED.into(), serde_json::to_vec(&scope).unwrap());
+    }
+    let reloaded = OriginDeltaSuspend::load(&controller, session_id, &fake).unwrap();
+    assert!(!reloaded.request_recorded());
+    assert_eq!(
+        reloaded.capture_scope().child_sessions,
+        scope.child_sessions
+    );
+    scope.checkout = checkout.join("wrong");
+    fake.files
+        .lock()
+        .unwrap()
+        .insert(wire::ACCEPTED.into(), serde_json::to_vec(&scope).unwrap());
     let error = OriginDeltaSuspend::load(&controller, session_id, &fake)
         .err()
         .unwrap();
@@ -7226,7 +7923,7 @@ async fn ssh_bare_origin_delta_quiescence_routes_all_wire_and_process_ops_throug
                     &consent,
                     Some(before_close),
                     None,
-                    LatchExclusivity::HoldThroughClose,
+                    LatchExclusivity::Interrupt,
                     None,
                     SuspendSettlement::Suspend,
                 )
@@ -7280,8 +7977,10 @@ async fn ssh_bare_origin_delta_quiescence_routes_all_wire_and_process_ops_throug
         );
         let files = fake.files.lock().unwrap();
         assert_eq!(
-            files[wire::ACCEPTED],
-            serde_json::to_vec(&operation).unwrap()
+            serde_json::from_slice::<wire::AcceptedSuspend>(&files[wire::ACCEPTED])
+                .unwrap()
+                .operation(),
+            operation
         );
         if let Some(recorded) = files.get(wire::REQUEST) {
             assert_eq!(recorded, &serde_json::to_vec(&request).unwrap());
@@ -7663,7 +8362,7 @@ fn suspend_wait_is_worker_owned_returns_true_without_io_for_unreachable_ssh_and_
             },
         },
     );
-    let controller = Controller {
+    let mut controller = Controller {
         config,
         state: State {
             environment_owners: [
@@ -7685,6 +8384,13 @@ fn suspend_wait_is_worker_owned_returns_true_without_io_for_unreachable_ssh_and_
     // Must decide from daemon state alone without touching unreachable SSH/Podman targets.
     assert!(controller.suspend_wait_is_worker_owned(ssh_id));
     assert!(controller.suspend_wait_is_worker_owned(podman_id));
+    controller
+        .state
+        .sessions
+        .get_mut(ssh_id)
+        .unwrap()
+        .managed_worktree = None;
+    assert!(controller.suspend_wait_is_worker_owned(ssh_id));
 }
 
 #[cfg(unix)]
@@ -8228,12 +8934,16 @@ fn checkpoint_report_roots_follow_the_environment_binding_after_owned_child_regi
     assert!(report.is_dir());
     assert_eq!(
         controller
-            .checkpoint_report_directories(&parent_id)
-            .unwrap(),
+            .live_sync_inputs(&parent_id, &ProcessExecutor, None)
+            .unwrap()
+            .report_directories,
         [borrowed_root.join(borrowed_id)]
     );
     assert_eq!(
-        controller.checkpoint_report_directories(owned_id).unwrap(),
+        controller
+            .live_sync_inputs(owned_id, &ProcessExecutor, None)
+            .unwrap()
+            .report_directories,
         [report]
     );
     // Moving the owning child to a new workspace layout (as Resume does) refreshes
@@ -8278,8 +8988,9 @@ fn checkpoint_report_roots_follow_the_environment_binding_after_owned_child_regi
     controller.state = crate::database::load_state().unwrap();
     assert_eq!(
         controller
-            .checkpoint_report_directories(&parent_id)
-            .unwrap(),
+            .live_sync_inputs(&parent_id, &ProcessExecutor, None)
+            .unwrap()
+            .report_directories,
         [borrowed_root.join(borrowed_id)],
         "the environment retains the borrower report after the borrower is stopped and removed"
     );

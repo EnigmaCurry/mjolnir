@@ -150,10 +150,11 @@ func readClaudeLoginFingerprint(ctx context.Context, path string) (*string, erro
 	})
 }
 
-// ClaudeMcpSocket is the worker's `mj-claude` utility socket and whether the
+// UtilMcpSocket is the worker's `mj-util` utility socket and whether the
 // harness's staged profile already registers the server.
-type ClaudeMcpSocket struct {
+type UtilMcpSocket struct {
 	Path                string
+	GithubSubscribe     bool
 	ProfileRegistration bool
 }
 
@@ -196,14 +197,24 @@ func launchSubagentPolicy(config *core.WorkerLaunchConfig) core.SubagentPolicy {
 	return config.Subagents
 }
 
-// launchExtraMcpServers are the reviewer's configured MCP servers a launch
-// configuration exposes, none outside a reviewer launch.
+// launchExtraMcpServers are the configured MCP servers a launch
+// configuration exposes, in name order: the global `[mcp]` servers and a
+// reviewer launch's own.
 func launchExtraMcpServers(config *core.WorkerLaunchConfig) []ReviewerMcpServer {
-	var servers []ReviewerMcpServer
+	// Reviewer-specific entries win over a global server of the same name:
+	// the review launch is the more specific configuration.
+	byName := map[string]core.ReviewMcpServer{}
+	for _, server := range config.McpServers {
+		byName[server.Name] = server
+	}
 	if config.ReviewerLaunch != nil {
 		for _, server := range config.ReviewerLaunch.MCPServers {
-			servers = append(servers, NewReviewerMcpServer(server))
+			byName[server.Name] = server
 		}
+	}
+	var servers []ReviewerMcpServer
+	for _, name := range slices.Sorted(maps.Keys(byName)) {
+		servers = append(servers, NewReviewerMcpServer(byName[name]))
 	}
 	return servers
 }
@@ -250,7 +261,7 @@ type LaunchSpec struct {
 	// SubagentMCPSocket is the private Mjolnir socket: parent delegation or
 	// child handback.
 	SubagentMCPSocket *SubagentMcpSocket
-	ClaudeMCPSocket   *ClaudeMcpSocket
+	UtilMCPSocket     *UtilMcpSocket
 	// BridgeSpecPath is the supervisor spec the bridge command reads, when
 	// this launch has one. It is rewritten from AcceptedConfig before every
 	// bridge start, so a harness that can only take a selector before it
@@ -274,6 +285,9 @@ type LaunchSpec struct {
 	// bridge starts.
 	ImportedLogins  *ImportedLogins
 	ExecutionPolicy core.ExecutionPolicy
+	// Discovery: a discovery probe enumerates choices without selecting a
+	// policy mode.
+	Discovery bool
 	// ApprovalChoices are the profile's approval choices from the launch
 	// config: the Claude permission mode, read only through
 	// sessionEnforcement, and whether the Mjolnir guardian reviews, read only
@@ -338,10 +352,12 @@ func (s *LaunchSpec) StartupModel() *string {
 }
 
 // memoryMCPServer is the project-history server's name.
-const memoryMCPServer = "mj-memory"
+const memoryMCPServer = core.MemoryMcpServer
 
 // stdioMCPServer is McpServer::Stdio(McpServerStdio::new(name,
-// command).args(args)): no environment, which serializes as `[]`.
+// command).args(args).env(env)): the environment is whatever the caller
+// set, which serializes as `[]` when there is none (the owned servers have
+// none; a configured one passes its resolved variables).
 func stdioMCPServer(server schema.McpServerStdio) schema.McpServer {
 	if server.Args == nil {
 		server.Args = []string{}
@@ -447,6 +463,11 @@ func sessionRequestMeta(spec *LaunchSpec, includeHistoryTools bool, reopening bo
 				}
 			}
 		}
+		if socket := spec.UtilMCPSocket; socket != nil {
+			for _, tool := range core.UtilMcpCapabilitiesForLaunch(spec.Harness, socket.GithubSubscribe).ToolNames() {
+				allowed = append(allowed, fmt.Sprintf("mcp__%s__%s", core.UtilMCPServer, tool))
+			}
+		}
 		if len(allowed) > 0 {
 			options.Set("allowedTools", allowed)
 		}
@@ -463,8 +484,12 @@ func extraMCP(spec *LaunchSpec) []schema.McpServer {
 	if core.ReviewMcpDeliveryForHarness(spec.Harness) == core.ReviewMcpDeliveryAcp {
 		for _, entry := range spec.ExtraMCPServers {
 			server := entry.server
+			env := []schema.EnvVariable{}
+			for _, name := range slices.Sorted(maps.Keys(server.Env)) {
+				env = append(env, schema.EnvVariable{Name: name, Value: server.Env[name]})
+			}
 			servers = append(servers, stdioMCPServer(schema.McpServerStdio{
-				Name: server.Name, Command: server.Command, Args: slices.Clone(server.Args),
+				Name: server.Name, Command: server.Command, Args: slices.Clone(server.Args), Env: env,
 			}))
 		}
 	}
@@ -480,18 +505,18 @@ func extraMCP(spec *LaunchSpec) []schema.McpServer {
 	return servers
 }
 
-// claudeACPMCP is the `mj-claude` server, when this launch delivers it over
+// claudeACPMCP is the `mj-util` server, when this launch delivers it over
 // ACP rather than through the staged profile.
 func claudeACPMCP(spec *LaunchSpec) *schema.McpServer {
-	socket := spec.ClaudeMCPSocket
+	socket := spec.UtilMCPSocket
 	if socket == nil {
 		return nil
 	}
-	if socket.ProfileRegistration || core.ClaudeMcpCapabilitiesForHarness(spec.Harness).IsEmpty() {
+	if socket.ProfileRegistration || core.UtilMcpCapabilitiesForLaunch(spec.Harness, socket.GithubSubscribe).IsEmpty() {
 		return nil
 	}
 	server := stdioMCPServer(approveOwnedMCP(spec, schema.McpServerStdio{
-		Name: core.ClaudeMCPServer, Command: workerExecutable(), Args: core.ClaudeMcpServerArgs(socket.Path, spec.Harness),
+		Name: core.UtilMCPServer, Command: workerExecutable(), Args: core.UtilMcpServerArgs(socket.Path, spec.Harness, socket.GithubSubscribe),
 	}))
 	return &server
 }
@@ -590,7 +615,7 @@ func ownedACPMCPTools(spec *LaunchSpec) []ownedMcpServerTools {
 	}
 	if server := claudeACPMCP(spec); server != nil && server.Stdio != nil {
 		owned = append(owned, ownedMcpServerTools{
-			server: server.Stdio.Name, tools: core.ClaudeMcpCapabilitiesForHarness(spec.Harness).ToolNames(),
+			server: server.Stdio.Name, tools: core.UtilMcpCapabilitiesForLaunch(spec.Harness, spec.UtilMCPSocket.GithubSubscribe).ToolNames(),
 		})
 	}
 	return owned
@@ -617,9 +642,10 @@ const antigravityProjectID = "default-cli-project"
 // ownedMCPServers is every server name Mjolnir may register, so a grant left
 // by an earlier launch for a server this launch no longer registers is
 // removed.
-var ownedMCPServers = [4]string{
+var ownedMCPServers = [5]string{
 	memoryMCPServer,
-	core.ClaudeMCPServer,
+	core.UtilMCPServer,
+	core.LegacyClaudeMCPServer,
 	core.SubagentMCPServer,
 	core.ReviewMCPServer,
 }

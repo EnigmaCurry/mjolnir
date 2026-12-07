@@ -184,8 +184,9 @@ type newArgs struct {
 	at *string
 	// noLaterHistory, with --at, gives the workspace the full history up to
 	// that commit and --base, and nothing later: no later commits, branches,
-	// tags, or origin remote. --base must then be a full commit ID. The
-	// session cannot be resumed or moved. Requires at.
+	// tags, or origin remote. --base must then be a full commit ID. Resume
+	// and Move keep this limit: the workspace gets back only that history
+	// and the session's own work. Requires at.
 	noLaterHistory bool
 	// branch, with --at, is the new branch to create there; otherwise the
 	// existing branch to check out.
@@ -284,7 +285,7 @@ func (args *newArgs) bind(cmd *cobra.Command, run func() error) {
 	meta.option("bundle", "Existing bundle to run. Bare targets use `--project-directory` instead", storeOptional(&args.bundle))
 	meta.option("project_directory", "Existing directory on the bare target, or a checkout on the controller host for discovering an isolated project", storeOptional(&args.projectDirectory))
 	meta.option("at", "Start the workspace checked out at this full commit ID in the bundle's primary repository", storeOptional(&args.at), withValueName("SHA"))
-	meta.flag(&args.noLaterHistory, "no_later_history", "With --at, give the workspace the full history up to that commit and --base, and nothing later: no later commits, branches, tags, or origin remote. --base must then be a full commit ID. The session cannot be resumed or moved", requires("at"))
+	meta.flag(&args.noLaterHistory, "no_later_history", "With --at, give the workspace the full history up to that commit and --base, and nothing later: no later commits, branches, tags, or origin remote. --base must then be a full commit ID. Resume and Move keep this limit: the workspace gets back only that history and the session's own work", requires("at"))
 	meta.option("branch", "With --at, the new branch to create there; otherwise the existing branch to check out", storeOptional(&args.branch))
 	meta.option("base", "Record this Git revision as the diff base, when it should not be --at", storeOptional(&args.base), withValueName("REV"))
 	meta.option("workspace_id", "Workspace id to create the session in. `--workspace NAME` names the same workspace by name", storeOptional(&args.workspaceID))
@@ -1215,6 +1216,10 @@ func stopTasks(ctx context.Context, api *apiClient, args *stopTaskArgs) (stopTas
 // `$MJ_KEEP_DIR` travels with Move but is not saved when the session is
 // suspended.
 type suspendArgs struct {
+	// interrupt stops running or starting turns, live monitors, or queued
+	// work instead of refusing. Does not imply --discard-untracked or
+	// --abort-operation.
+	interrupt bool
 	// session is the session id, as `mj sessions` lists it.
 	session *string
 	// misplacedSession (positional SESSION, hidden) is taken only so the
@@ -1251,6 +1256,7 @@ type suspendArgs struct {
 // bind declares the suspend options on cmd.
 func (args *suspendArgs) bind(cmd *cobra.Command, run func() error) {
 	meta := clapOf(cmd)
+	meta.flag(&args.interrupt, "interrupt", "Stop running or starting turns, live monitors, or queued work instead of refusing. Does not imply --discard-untracked or --abort-operation")
 	meta.flag(&args.historyOnly, "history_only", "Save conversation history and resume into a fresh checkout. Tearing down a managed clone also removes the shared .git directory used by any external linked worktrees", conflictsWith("without_checkpoint", "fix_blockers"))
 	meta.flag(&args.fixBlockers, "fix_blockers", "Clear hidden index flags and move eligible worktrees inside the clone", conflictsWith("without_checkpoint", "dry_run"))
 	meta.option("session", sessionIDHelp, storeOptional(&args.session))
@@ -1322,15 +1328,15 @@ func notices(ctx context.Context, args noticesArgs) error {
 }
 
 // resumeArgs are the arguments of `mj resume`. The group "resume-subject"
-// requires one of session and wiki.
+// requires one of session and history.
 type resumeArgs struct {
 	// session is the suspended, lost, or failed session to resume. It keeps
 	// its identity, transcript, and work.
 	session *string
-	// wiki is the SessionWiki id of a session to continue, whoever ran it: a
+	// history is the history ID of a session to continue, whoever ran it: a
 	// Mjolnir session is resumed or restored, another tool's session is
 	// imported and then resumed.
-	wiki *string
+	history *string
 	// profile is the profile to resume on. Defaults to the one the session
 	// last ran.
 	profile *string
@@ -1352,7 +1358,7 @@ type resumeArgs struct {
 func (args *resumeArgs) bind(cmd *cobra.Command, run func() error) {
 	meta := clapOf(cmd)
 	meta.option("session", "Suspended, lost, or failed session to resume. It keeps its identity, transcript, and work", storeOptional(&args.session))
-	meta.option("wiki", "SessionWiki id of a session to continue, whoever ran it: a Mjolnir session is resumed or restored, another tool's session is imported and then resumed", storeOptional(&args.wiki))
+	meta.option("history", "History ID of a session to continue, whoever ran it: a Mjolnir session is resumed or restored, another tool's session is imported and then resumed", storeOptional(&args.history))
 	meta.option("profile", "Profile to resume on. Defaults to the one the session last ran", storeOptional(&args.profile))
 	meta.option("target", "Target template to provision. Defaults to the session's own", storeOptional(&args.target))
 	meta.option("workspace_id", "Workspace to resume into. Defaults to the session's own", storeOptional(&args.workspaceID))
@@ -1363,7 +1369,7 @@ func (args *resumeArgs) bind(cmd *cobra.Command, run func() error) {
 	}, possibleValues("start", "discard"))
 	meta.flag(&args.json, "json", jsonHelp)
 	args.workspace.bind(cmd)
-	meta.group("resume-subject", true, false, "session", "wiki")
+	meta.group("resume-subject", true, false, "session", "history")
 	leaf(cmd, run)
 }
 
@@ -2035,6 +2041,7 @@ func nameLaunchFlags(err error) error {
 func nameSuspendFlags(err error) error {
 	message := err.Error()
 	named := strings.ReplaceAll(message, "acknowledge_unpublished_work=true", "--acknowledge-unpublished-work")
+	named = strings.ReplaceAll(named, "interrupt=true", "--interrupt")
 	if named == message {
 		return err
 	}
@@ -2738,7 +2745,7 @@ func sessions(ctx context.Context, args sessionsArgs, requestedWorkspace *string
 		return err
 	}
 	if args.session != nil {
-		// An id that names no Mjolnir session may still name a SessionWiki
+		// An id that names no Mjolnir session may still name a session history
 		// row, which is what an agent has after a search.
 		session, err := api.sessionIfKnown(ctx, *args.session)
 		if err != nil {
@@ -2909,12 +2916,12 @@ func listedState(session *server.ApiSession) string {
 	return state
 }
 
-// wikiSession reports one SessionWiki row for an id that names no Mjolnir
-// session.
+// wikiSession reports one session history row for an id that names no
+// Mjolnir session.
 //
 // `mine` is a Mjolnir session the daemon still has a record of, `archived`
 // one whose record the archive job destroyed, and `native` another tool's
-// session. All three can be continued with `mj resume --wiki <id>`.
+// session. All three can be continued with `mj resume --history <id>`.
 func wikiSession(ctx context.Context, api *apiClient, wikiID string, json bool) error {
 	info, err := api.wikiSession(ctx, wikiID)
 	if err != nil {
@@ -2930,8 +2937,8 @@ func wikiSession(ctx context.Context, api *apiClient, wikiID string, json bool) 
 	return nil
 }
 
-// wikiSessionLines is what `mj sessions --session` prints for a SessionWiki
-// row.
+// wikiSessionLines is what `mj sessions --session` prints for a session
+// history row.
 func wikiSessionLines(info *client.WikiSessionInfo) []string {
 	status := map[client.WikiSessionStatus]string{
 		client.WikiSessionStatusMine:     "mine",
@@ -2948,7 +2955,7 @@ func wikiSessionLines(info *client.WikiSessionInfo) []string {
 	if info.NothingToRestore {
 		lines = append(lines, "it cannot be continued: it never received a prompt")
 	} else {
-		lines = append(lines, fmt.Sprintf("continue it with `mj resume --wiki %s`", info.WikiID))
+		lines = append(lines, fmt.Sprintf("continue it with `mj resume --history %s`", info.WikiID))
 	}
 	return lines
 }
@@ -2995,7 +3002,7 @@ func suspend(ctx context.Context, args suspendArgs) error {
 			return fmt.Errorf("Session %s has no verified checkpoint, so suspending without a checkpoint cannot be resumed. The session is still running; pass `--yes` to confirm stopping %s with no resumable checkpoint.", session, session)
 		}
 	}
-	consent := core.SuspendConsent{WithoutCheckpoint: args.withoutCheckpoint, ConfirmNoCheckpoint: args.yes, HistoryOnly: args.historyOnly}
+	consent := core.SuspendConsent{Interrupt: args.interrupt, WithoutCheckpoint: args.withoutCheckpoint, ConfirmNoCheckpoint: args.yes, HistoryOnly: args.historyOnly}
 	if args.discardUntracked {
 		consent.DiscardUntracked = core.UntrackedConsent{Kind: core.ConsentAny}
 	}
@@ -3274,8 +3281,8 @@ func resumeRequest(args *resumeArgs) *server.ResumeSessionRequest {
 // `mj wait --session <id>`, which blocks while the resume runs and reports
 // why it failed if it does.
 func resume(ctx context.Context, args resumeArgs) error {
-	if args.wiki != nil {
-		return resumeWiki(ctx, args, *args.wiki)
+	if args.history != nil {
+		return resumeWiki(ctx, args, *args.history)
 	}
 	if args.session == nil {
 		return errors.New("name the session to resume with --session <id>")
@@ -3309,7 +3316,7 @@ func resumeWithWarnings(ctx context.Context, api *apiClient, sessionID string, r
 	return response, nil
 }
 
-// resumeWiki continues the session a SessionWiki id names, whoever ran it.
+// resumeWiki continues the session a history ID names, whoever ran it.
 //
 // The branch is the daemon's: a Mjolnir session Mjolnir still has a record
 // of is resumed, one it has archived is restored from the indexed
@@ -3417,19 +3424,32 @@ func interruptTurn(ctx context.Context, args sessionArgs) error {
 }
 
 // restartSession restarts a running session's agent.
+//
+// It starts the operation through the lifecycle receipt API and waits for its
+// outcome, so a failed restart exits non-zero with its reason.
 func restartSession(ctx context.Context, args sessionArgs) error {
-	api, err := apiClientConnect(ctx)
+	daemon, err := ConnectOrStart(ctx)
 	if err != nil {
 		return err
 	}
-	payload, err := api.restartSession(ctx, args.session)
+	defer daemon.Close()
+	receipt, err := daemon.StartSessionLifecycle(ctx, client.SessionLifecycleRequestRestart{
+		SessionID:                      args.session,
+		AcknowledgeContainerRecreation: false,
+	})
 	if err != nil {
+		return err
+	}
+	if _, err := daemon.WaitSessionLifecycle(ctx, receipt); err != nil {
 		return err
 	}
 	if args.json {
-		return printJSON(payload)
+		return printJSON(jsonvalue.Object{
+			{Key: "session_id", Value: args.session},
+			{Key: "restarted", Value: true},
+		})
 	}
-	fmt.Printf("restarting agent for %s\n", args.session)
+	fmt.Printf("restarted agent for %s\n", args.session)
 	return nil
 }
 

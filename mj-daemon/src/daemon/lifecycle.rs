@@ -3,6 +3,16 @@ use mj_controller::recovery_gate::SessionAdmission;
 
 pub(super) use mj_controller::recovery_gate::LifecycleOrigin;
 
+#[derive(Debug)]
+pub(super) struct ParkDeferred;
+
+impl std::fmt::Display for ParkDeferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("worker lifecycle is busy")
+    }
+}
+impl std::error::Error for ParkDeferred {}
+
 pub(super) struct LifecycleStart {
     pub(super) origin: LifecycleOrigin,
     pub(super) resume_workspace_id: Option<String>,
@@ -60,12 +70,15 @@ enum AdmissionMode {
     FreshRequest,
     /// Durable caller keys also identify a previously completed request.
     Replay,
+    /// A coordinator's finished-child park declines instead of preempting.
+    HousekeepingPark,
 }
 
 struct LifecycleAdmissionOptions {
     queued: bool,
     mode: AdmissionMode,
     acceptance: Option<LifecycleAcceptance>,
+    permanent_close: bool,
 }
 
 /// A lifecycle's work with its closure and future types erased. The
@@ -82,6 +95,22 @@ type LifecycleWork = Box<
             Box<dyn std::future::Future<Output = Result<DaemonLifecycleResult>> + Send>,
         > + Send,
 >;
+
+fn move_lifecycle_request(kind: LifecycleKind) -> mj_core::state::move_machine::LifecycleRequest {
+    use mj_core::state::move_machine::LifecycleRequest;
+    match kind {
+        LifecycleKind::Move => LifecycleRequest::Move,
+        LifecycleKind::Suspend => LifecycleRequest::Suspend,
+        LifecycleKind::Restart => LifecycleRequest::Restart,
+        LifecycleKind::ForceDestroy => LifecycleRequest::ForceDestroy,
+        LifecycleKind::DestroyStopped | LifecycleKind::ArchiveStopped => {
+            LifecycleRequest::DestroyStopped
+        }
+        LifecycleKind::StopSubagent => LifecycleRequest::StopSubagent,
+        LifecycleKind::Park => LifecycleRequest::ChildHandback,
+        _ => LifecycleRequest::Other,
+    }
+}
 
 fn boxed_lifecycle_work<F, Fut>(work: F) -> LifecycleWork
 where
@@ -224,6 +253,7 @@ impl RuntimeState {
             start,
             None,
             AdmissionMode::Replay,
+            false,
             boxed_lifecycle_work(work),
         )
         .await
@@ -248,6 +278,36 @@ impl RuntimeState {
             start,
             acceptance,
             AdmissionMode::FreshRequest,
+            false,
+            boxed_lifecycle_work(work),
+        )
+        .await
+    }
+
+    pub(super) async fn admit_permanent_close_lifecycle<F, Fut>(
+        self: &Arc<Self>,
+        session_id: String,
+        kind: LifecycleKind,
+        start: LifecycleStart,
+        acceptance: Option<LifecycleAcceptance>,
+        replay: bool,
+        work: F,
+    ) -> Result<StartedLifecycle>
+    where
+        F: FnOnce(Arc<Self>, String, LifecycleControl, SessionAdmission) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<DaemonLifecycleResult>> + Send + 'static,
+    {
+        self.admit_lifecycle_mode(
+            session_id,
+            kind,
+            start,
+            acceptance,
+            if replay {
+                AdmissionMode::Replay
+            } else {
+                AdmissionMode::FreshRequest
+            },
+            true,
             boxed_lifecycle_work(work),
         )
         .await
@@ -255,6 +315,7 @@ impl RuntimeState {
 
     // A typed future breaks the supervision cycle: a completed lifecycle may
     // start its deferred cleanup through this same admission entry.
+    #[allow(clippy::too_many_arguments)]
     fn admit_lifecycle_mode(
         self: &Arc<Self>,
         session_id: String,
@@ -262,6 +323,7 @@ impl RuntimeState {
         start: LifecycleStart,
         acceptance: Option<LifecycleAcceptance>,
         mode: AdmissionMode,
+        permanent_close: bool,
         work: LifecycleWork,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<StartedLifecycle>> + Send + '_>>
     {
@@ -273,15 +335,24 @@ impl RuntimeState {
                 session_id: session_id.clone(),
                 ticket: ticket.clone(),
             };
-            let preempt = start.origin == LifecycleOrigin::Person
-                && matches!(
-                    kind,
-                    LifecycleKind::ForceDestroy | LifecycleKind::StopSubagent
-                );
+            let request = move_lifecycle_request(kind);
+            let preempt = mj_core::state::move_machine::lifecycle_preempts(
+                start.origin == LifecycleOrigin::Person,
+                request,
+            );
             {
                 let mut owner = self.owner();
                 owner.ensure_available()?;
                 if start.origin == LifecycleOrigin::Automatic {
+                    if mode == AdmissionMode::HousekeepingPark
+                        && (owner.lifecycle_intents.contains_key(&session_id)
+                            || owner
+                                .lifecycle
+                                .get(&session_id)
+                                .is_some_and(|active| active.is_running()))
+                    {
+                        return Err(ParkDeferred.into());
+                    }
                     ensure!(
                         !owner.lifecycle_intents.contains_key(&session_id),
                         "a person's lifecycle request is waiting for session {session_id}"
@@ -301,6 +372,7 @@ impl RuntimeState {
             let yields_to_drain = !start.holds_through_drain;
             let mut previous = String::new();
             let mut waited = false;
+            let mut mode = mode;
             loop {
                 if let Some(control) = &start.control {
                     ensure!(
@@ -323,16 +395,29 @@ impl RuntimeState {
                         .get_mut(&session_id)
                         .filter(|active| active.is_running())
                     {
-                        let identical = active
-                            .check_request(
-                                &session_id,
-                                kind,
-                                start.request_key.as_deref(),
-                                start.resume_workspace_id.as_deref(),
-                                child_close,
-                            )
-                            .is_ok();
-                        if identical {
+                        let identical = active.is_joinable()
+                            && active
+                                .check_request(
+                                    &session_id,
+                                    kind,
+                                    start.request_key.as_deref(),
+                                    start.resume_workspace_id.as_deref(),
+                                    child_close,
+                                    permanent_close,
+                                )
+                                .is_ok();
+                        use mj_core::state::move_machine::{
+                            AdmissionInput, ContendedAdmission, admit,
+                        };
+                        let decision = admit(AdmissionInput {
+                            request,
+                            identical,
+                            person: start.origin == LifecycleOrigin::Person,
+                            first,
+                            active_automatic: active.origin == LifecycleOrigin::Automatic,
+                            active_committed: active.control.is_committed(),
+                        });
+                        if decision == ContendedAdmission::Join {
                             return self.admit_lifecycle_locked(
                                 &mut owner,
                                 session_id,
@@ -342,15 +427,21 @@ impl RuntimeState {
                                     queued: waited && yields_to_drain,
                                     mode,
                                     acceptance,
+                                    permanent_close,
                                 },
                                 work,
                             );
                         } else {
+                            // A cancelled attempt cannot satisfy this request, even
+                            // after its result is retained for durable replay.
+                            if active.control.cancel_accepted() {
+                                mode = AdmissionMode::FreshRequest;
+                            }
                             ensure!(
-                                start.origin == LifecycleOrigin::Person,
+                                decision != ContendedAdmission::Refuse,
                                 "another lifecycle operation is already running for session {session_id}"
                             );
-                            if first && preempt {
+                            if decision == ContendedAdmission::Preempt {
                                 (
                                     None,
                                     None,
@@ -360,9 +451,7 @@ impl RuntimeState {
                                     )),
                                 )
                             } else {
-                                if active.origin == LifecycleOrigin::Automatic
-                                    && !active.control.is_committed()
-                                {
+                                if decision == ContendedAdmission::CancelAutomaticAndWait {
                                     active.request_cancel(
                                         &session_id,
                                         "person's lifecycle request superseded automatic work",
@@ -385,6 +474,7 @@ impl RuntimeState {
                                 queued: waited && yields_to_drain,
                                 mode,
                                 acceptance,
+                                permanent_close,
                             },
                             work,
                         );
@@ -464,6 +554,7 @@ impl RuntimeState {
             queued,
             mode,
             acceptance,
+            permanent_close,
         } = options;
         let LifecycleStart {
             origin,
@@ -490,9 +581,8 @@ impl RuntimeState {
         let (result, receipt, acceptance, destroy_admission) = {
             lifecycle_owner.ensure_available()?;
             ensure!(
-                matches!(
-                    kind,
-                    LifecycleKind::Move | LifecycleKind::ForceDestroy | LifecycleKind::StopSubagent
+                mj_core::state::move_machine::lifecycle_allowed_with_pending_move_queue(
+                    move_lifecycle_request(kind)
                 ) || !mj_controller::controller::move_session::move_has_pending_queue(&session_id),
                 "Move queue admission is incomplete; retry Move on the same destination before another lifecycle operation"
             );
@@ -535,14 +625,17 @@ impl RuntimeState {
             // An Unpark has no replay key. A later wake of a parked child
             // retries even when the previous caller dropped its result.
             let completed_other_request = lifecycle.get(&session_id).is_some_and(|active| {
-                !active.is_running()
-                    && (mode == AdmissionMode::FreshRequest
-                        || active.kind != kind
-                        || active.request_key != request_key
-                        || matches!(
-                            kind,
-                            LifecycleKind::Unpark | LifecycleKind::UpgradeContainer
-                        ))
+                mj_core::state::move_machine::completed_receipt_is_superseded(
+                    active.is_running(),
+                    mode == AdmissionMode::FreshRequest,
+                    active.kind == kind,
+                    active.request_key == request_key
+                        && (!permanent_close || active.permanent_close),
+                    matches!(
+                        kind,
+                        LifecycleKind::Unpark | LifecycleKind::UpgradeContainer
+                    ),
+                )
             });
             if completed_other_request {
                 ensure!(
@@ -559,19 +652,25 @@ impl RuntimeState {
                         ),
                     "an interrupted container upgrade retains its source and storage; retry that upgrade or explicitly destroy the session"
                 );
-                superseded_restart_intent = lifecycle.remove(&session_id).and_then(|active| {
-                    (kind != LifecycleKind::UpgradeContainer)
-                        .then_some(active.restart_intent)
-                        .flatten()
-                });
+                if mode != AdmissionMode::HousekeepingPark {
+                    superseded_restart_intent = lifecycle.remove(&session_id).and_then(|active| {
+                        (kind != LifecycleKind::UpgradeContainer)
+                            .then_some(active.restart_intent)
+                            .flatten()
+                    });
+                }
             }
-            if let Some(active) = lifecycle.get(&session_id) {
+            if let Some(active) = lifecycle
+                .get(&session_id)
+                .filter(|_| !completed_other_request)
+            {
                 active.check_request(
                     &session_id,
                     kind,
                     request_key.as_deref(),
                     resume_workspace_id.as_deref(),
                     child_close,
+                    permanent_close,
                 )?;
                 let destroy_admission = (kind == LifecycleKind::ForceDestroy)
                     .then(|| {
@@ -592,6 +691,25 @@ impl RuntimeState {
                     destroy_admission,
                 )
             } else {
+                // The registry lock and gate decision together serialize Park
+                // against both lifecycle operations and worker replacement.
+                let park_admission = if mode == AdmissionMode::HousekeepingPark {
+                    let admission = self
+                        .session_gate
+                        .try_enter_foreground(&session_id, "park", origin)
+                        .map_err(|_| ParkDeferred)?;
+                    if mj_controller::database::load_worker_restart(&session_id)?.is_some() {
+                        return Err(ParkDeferred.into());
+                    }
+                    let memory = self
+                        .session_gate
+                        .project_memory_sync_slot(&session_id)
+                        .try_exclusive()
+                        .ok_or(ParkDeferred)?;
+                    Some((admission, memory))
+                } else {
+                    None
+                };
                 // A destroy is waited for by a stop or handoff, up to a bound;
                 // other lifecycles hold the handoff until they finish.
                 // The operation's own id is also what a failure reports as its
@@ -626,6 +744,12 @@ impl RuntimeState {
                         } else {
                             mj_controller::upgrade::destroy_activity(&session_id)?
                         }
+                    } else if mode == AdmissionMode::HousekeepingPark {
+                        mj_controller::upgrade::activity_unless_draining_described(
+                            "subagent park admission",
+                            describer,
+                        )
+                        .map_err(|_| ParkDeferred)?
                     } else if kind == LifecycleKind::Unpark {
                         mj_controller::upgrade::activity_unless_draining_described(
                             "subagent unpark admission",
@@ -654,6 +778,14 @@ impl RuntimeState {
                     None
                 };
                 let admitted = if resumable { None } else { Some(admit()?) };
+                if completed_other_request && mode == AdmissionMode::HousekeepingPark {
+                    // A deferral must leave the old result and its durable
+                    // Restart owner intact. All Park admission checks have
+                    // passed, so this locked decision can supersede it now.
+                    superseded_restart_intent = lifecycle
+                        .remove(&session_id)
+                        .and_then(|active| active.restart_intent);
+                }
                 let destroy_admission = (kind == LifecycleKind::ForceDestroy)
                     .then(|| admitted.clone())
                     .flatten();
@@ -673,6 +805,7 @@ impl RuntimeState {
                 let operation_control = control.clone();
                 let cancelled = control.cancelled.clone();
                 let (result_tx, result_rx) = tokio::sync::watch::channel(None);
+                let immediate_acceptance = acceptance.is_none();
                 let acceptance =
                     acceptance.unwrap_or_else(|| tokio::sync::watch::channel(Some(Ok(()))).1);
                 let stall_progress_changed = (watch_create_stall || kind == LifecycleKind::Unpark)
@@ -680,6 +813,7 @@ impl RuntimeState {
                 lifecycle.insert(
                     session_id.clone(),
                     ActiveLifecycle {
+                        permanent_close,
                         origin,
                         move_operation_id: move_operation_id.clone(),
                         restart_intent: None,
@@ -705,7 +839,10 @@ impl RuntimeState {
                         acceptance: acceptance.clone(),
                     },
                 );
-                if mode == AdmissionMode::FreshRequest && matches!(kind, LifecycleKind::Suspend) {
+                if mode == AdmissionMode::FreshRequest
+                    && matches!(kind, LifecycleKind::Suspend)
+                    && immediate_acceptance
+                {
                     lifecycle_owner.close_requested.insert(session_id.clone());
                 }
                 self.publish_revision();
@@ -734,7 +871,14 @@ impl RuntimeState {
                         operation_state.clone(),
                         operation_id.clone(),
                     );
+                    let (park_admission, park_memory_guard) = match park_admission {
+                        Some((admission, guard)) => (Some(admission), Some(guard)),
+                        None => (None, None),
+                    };
                     let foreground = async {
+                        if let Some(admission) = park_admission {
+                            return Ok(admission);
+                        }
                         if kind == LifecycleKind::Unpark {
                             executor.begin_resumable_work()?;
                         }
@@ -926,6 +1070,7 @@ impl RuntimeState {
                             | LifecycleKind::UpgradeContainer
                             | LifecycleKind::Create
                             | LifecycleKind::Cleanup
+                            | LifecycleKind::ArchiveStopped
                     ) && state
                         .owner()
                         .lifecycle
@@ -935,6 +1080,16 @@ impl RuntimeState {
                         // The replacement owns the retained locator. This is
                         // neither a teardown failure nor a caller refusal.
                         result = Ok(DaemonLifecycleResult::Done);
+                    }
+                    if handed_off_lifecycle
+                        && kind == LifecycleKind::ArchiveStopped
+                        && result.is_err()
+                    {
+                        let yield_reason = anyhow::Error::new(
+                            Refusal::precondition("archive yielded to daemon handoff")
+                                .with_code(super::resume::ARCHIVE_HANDOFF_REFUSAL),
+                        );
+                        result = Err(LifecycleFailure::of(&yield_reason));
                     }
                     if let Err(error) = state.reload_controller().await {
                         let reload_error = format!(
@@ -1036,7 +1191,15 @@ impl RuntimeState {
                             .lifecycle
                             .get(&operation_session_id)
                             .and_then(|active| active.control.cancel_cause());
-                        tracing::warn!(session_id = %operation_session_id, ?kind, reference = %operation_reference, ?cancel_cause, %error, "lifecycle operation failed");
+                        if !lifecycle_was_accepted && error.refusal.is_some() {
+                            tracing::debug!(session_id = %operation_session_id, ?kind, reference = %operation_reference, %error, "lifecycle operation refused");
+                        } else if kind == LifecycleKind::ArchiveStopped {
+                            // The archive batch reports errors, including those
+                            // raised before a lifecycle operation is started.
+                            tracing::debug!(session_id = %operation_session_id, ?kind, reference = %operation_reference, ?cancel_cause, %error, "lifecycle operation failed");
+                        } else {
+                            tracing::warn!(session_id = %operation_session_id, ?kind, reference = %operation_reference, ?cancel_cause, %error, "lifecycle operation failed");
+                        }
                     }
                     let failure_notice = if let Err(failure) = &result
                         && !handed_off_lifecycle
@@ -1120,8 +1283,8 @@ impl RuntimeState {
                             &operation_reference,
                             result.clone(),
                         );
-                        // Waiters and state readers cross the same completion
-                        // boundary; the channel is notification, not ownership.
+                        // Waiters and state readers cross the same completion boundary.
+                        drop(park_memory_guard);
                         drop(foreground_hold);
                         result_tx.send_replace(Some(result));
                     }
@@ -1213,6 +1376,36 @@ impl RuntimeState {
         Fut: std::future::Future<Output = Result<DaemonLifecycleResult>> + Send + 'static,
     {
         let result = self.start_or_join_lifecycle(session_id, kind, work).await?;
+        let channel = result.clone();
+        let outcome = Self::wait_lifecycle_result(result).await;
+        self.remove_completed_lifecycle(&channel);
+        outcome
+    }
+
+    pub(super) async fn run_housekeeping_park<F, Fut>(
+        self: &Arc<Self>,
+        session_id: String,
+        work: F,
+    ) -> Result<DaemonLifecycleResult>
+    where
+        F: FnOnce(Arc<Self>, String, LifecycleControl, SessionAdmission) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<DaemonLifecycleResult>> + Send + 'static,
+    {
+        let mut start = LifecycleStart::request(String::new(), None, None);
+        start.request_key = None;
+        start.origin = LifecycleOrigin::Automatic;
+        let result = self
+            .admit_lifecycle_mode(
+                session_id,
+                LifecycleKind::Park,
+                start,
+                None,
+                AdmissionMode::HousekeepingPark,
+                false,
+                boxed_lifecycle_work(work),
+            )
+            .await?
+            .result;
         let channel = result.clone();
         let outcome = Self::wait_lifecycle_result(result).await;
         self.remove_completed_lifecycle(&channel);

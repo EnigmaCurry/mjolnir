@@ -276,7 +276,7 @@ func drawnSessionRowsInRange(dashboard *DashboardState, layout *SessionsLayout, 
 				frame := chat.CompactFrame(config.Spinner, animationMs)
 				spinner = &frame
 			}
-			operation := (*dashboard.sessionOperations.Get())[session.ID]
+			operation := dashboard.sessionOperations.Get().GetShared(session.ID)
 			target := ""
 			if index < len(targets) {
 				target = targets[index]
@@ -1026,7 +1026,7 @@ func sessionDisplayTargets(dashboard *DashboardState, sessions []*core.SessionRe
 		keys[i] = projectTarget{
 			project: projects[i],
 			target: sessionTargetLabel(dashboard.state.Get(), sessions[i],
-				(*dashboard.sessionOperations.Get())[sessions[i].ID], dashboard.config.Get()),
+				dashboard.sessionOperations.Get().GetShared(sessions[i].ID), dashboard.config.Get()),
 		}
 	}
 	counts := map[projectTarget]int{}
@@ -1651,7 +1651,7 @@ func sessionTransitionLine(
 	name := truncateToCells(displayName, max(contentWidth/2, 12), TruncatePlain)
 	failed := ""
 	if failure != nil {
-		failed = " · failed: " + *failure
+		failed = " · failed: " + core.SanitizeTerminalLine(*failure)
 	}
 	line := fmt.Sprintf("%s%s  %s · %s · %s  %s · %s%s",
 		prefix, name, transition.Label(), stages, elapsed, target, profile, failed)
@@ -1690,17 +1690,22 @@ func sessionDestinationTarget(session *core.SessionRecord, operation *SessionOpe
 
 // sessionPermissionBadge is the permission badge of the target the session
 // runs on, or is moving to.
+//
+// A container session that recorded configured approvals (the setting for
+// new containerized sessions was guardian when it was created) keeps the
+// guardian badge whatever the setting says now.
 func sessionPermissionBadge(session *core.SessionRecord, operation *SessionOperationDisplay, config *core.Config) *chat.Span {
 	target, ok := config.Targets[sessionDestinationTarget(session, operation)]
+	if operation == nil || operation.resumeDestination == nil {
+		if ok && target.Container() != nil && session.TargetRuntime != nil &&
+			session.TargetRuntime.ExecutionPolicy == core.ExecutionPolicyConfiguredApprovals {
+			mode := core.PermissionModeGuardian
+			return permissionBadge(&mode)
+		}
+	}
 	if !ok {
 		return nil
 	}
-	return targetPermissionBadge(target)
-}
-
-// targetPermissionBadge is the badge for a configured target's permission
-// mode.
-func targetPermissionBadge(target core.TargetTemplate) *chat.Span {
 	if mode, ok := target.PermissionMode(); ok {
 		return permissionBadge(&mode)
 	}
@@ -1725,12 +1730,16 @@ func permissionBadge(mode *core.PermissionMode) *chat.Span {
 	return &span
 }
 
-// listedCapacityTargets is the targets a Targets row lists. A standard
-// runtime whose engine was never installed is not listed: the user never
-// configured it. Any other missing runtime stays, marked unavailable.
+// listedCapacityTargets is the targets a Targets row lists. Switched-off
+// runtimes and standard runtimes whose engines are absent are omitted. Other
+// missing runtimes appear as unavailable.
 func listedCapacityTargets(targetIDs []string, dashboard *DashboardState) []string {
+	config := dashboard.config.Get()
 	var listed []string
 	for _, id := range targetIDs {
+		if _, disabled := config.DisabledTargets[id]; disabled {
+			continue
+		}
 		if !dashboard.defaultEngineMissing(id) {
 			listed = append(listed, id)
 		}
@@ -1754,8 +1763,10 @@ func capacityTargetLabels(targetIDs []string, dashboard *DashboardState) chat.Li
 		}
 		spans = append(spans, chat.RawSpan(targetID))
 		if target, ok := config.Targets[targetID]; ok {
-			if badge := targetPermissionBadge(target); badge != nil {
-				spans = append(spans, chat.RawSpan(" "), *badge)
+			if mode, ok := target.PermissionModeWith(config.Guardian.ContainerPermissions); ok {
+				if badge := permissionBadge(&mode); badge != nil {
+					spans = append(spans, chat.RawSpan(" "), *badge)
+				}
 			}
 		}
 	}
@@ -1870,7 +1881,12 @@ func checkpointAge(nowEpochSeconds uint64, checkpointedAt string) string {
 	if !ok {
 		return "unknown"
 	}
-	at := uint64(max(parsed.Unix(), 0))
+	return checkpointAgeMs(nowEpochSeconds, parsed.UnixMilli())
+}
+
+// checkpointAgeMs is the age of a recovery copy made at checkpointedAtMs.
+func checkpointAgeMs(nowEpochSeconds uint64, checkpointedAtMs int64) string {
+	at := uint64(max(checkpointedAtMs/1000, 0))
 	age := max(nowEpochSeconds, at) - at
 	switch {
 	case age < 60:
@@ -1891,6 +1907,10 @@ func recoveryWarningName(session *core.SessionRecord, name string, nowEpochSecon
 		return name
 	}
 	warning := chat.ThemeGlyphs().Warning
+	if time := session.LatestRecoveryCopyAtMs(); time != nil {
+		return fmt.Sprintf("%s  %s Recovery copy %s old", name, warning,
+			checkpointAgeMs(nowEpochSeconds, *time))
+	}
 	if session.Checkpoint != nil {
 		return fmt.Sprintf("%s  %s Recovery copy %s old", name, warning,
 			checkpointAge(nowEpochSeconds, session.Checkpoint.CreatedAt))

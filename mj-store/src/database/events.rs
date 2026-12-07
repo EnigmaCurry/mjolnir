@@ -364,6 +364,7 @@ pub(super) fn finish_checkpoint_operation(
                     reason,
                     message,
                     related_command_ids: serde_json::from_str(&related)?,
+                    accepted_ordinal: None,
                 },
             },
         )?;
@@ -455,7 +456,7 @@ mod tests {
         fail: bool,
     ) -> Result<()> {
         let mut current = load_materialized_session_from(path, session)?.unwrap();
-        apply_projection_page_to(path, session, |page| {
+        apply_projection_page_test(path, session, |page| {
             for observation in observations {
                 let mut event = RelayEvent {
                     format: mj_core::relay::RELAY_EVENT_FORMAT_V1,
@@ -543,7 +544,7 @@ mod tests {
             .unwrap();
         assert!(current.active_turn.is_none());
         // Re-delivery of the committed frontier must not insert a duplicate.
-        apply_projection_event_to(
+        apply_projection_event_test(
             &path,
             "session-1",
             current.applied_event_ordinal,
@@ -935,7 +936,7 @@ mod tests {
             current.pending_elicitations.is_empty(),
             "every form resolved in this same projection page"
         );
-        apply_projection_event_to(
+        apply_projection_event_test(
             &path,
             "session-1",
             current.applied_event_ordinal,
@@ -1725,6 +1726,7 @@ mod tests {
         super::super::schema::restore_pre101_subagent_preference(&connection);
         super::super::schema::restore_review_state_schema(&connection, 56);
         super::super::schema::restore_pre153_transcript_layout(&connection);
+        super::super::schema::restore_pre185_materialized_sessions(&connection);
         connection.execute_batch("DROP TABLE checkpoint_operations; DELETE FROM schema_migrations WHERE version >= 57; UPDATE schema_compatibility SET minimum_compatible_version = 56; DROP TABLE IF EXISTS operator_away_requests; DROP TABLE IF EXISTS operator_away_workers; DROP TABLE IF EXISTS operator_away; DROP TABLE IF EXISTS subagent_accounting; DROP TABLE IF EXISTS session_turn_selections; ALTER TABLE subagent_sessions DROP COLUMN notification_epoch; ALTER TABLE session_restart_intents DROP COLUMN automatic; ALTER TABLE mailbox_outbox DROP COLUMN failure; PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql=replace(sql, '''startup-cleanup'',', '') WHERE type='table' AND name='sessions'; PRAGMA writable_schema=RESET; PRAGMA user_version = 56;").unwrap();
         drop(connection);
         forget_verified_schema(&path);

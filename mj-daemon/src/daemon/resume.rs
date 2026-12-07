@@ -1,6 +1,24 @@
 use super::*;
 
+pub(super) const ARCHIVE_HANDOFF_REFUSAL: &str = "archive_handoff_yield";
+
 impl RuntimeState {
+    /// One selection for both archive execution and its reclaimable preview.
+    pub(super) fn archive_selection(
+        controller: &Controller,
+        now: chrono::DateTime<chrono::Utc>,
+        days: u32,
+    ) -> Result<mj_controller::sessionwiki::ArchiveSelection> {
+        let mut selection = mj_controller::sessionwiki::select_sessions_to_archive_from_state(
+            &controller.state,
+            now,
+            days,
+        )?;
+        selection
+            .ready
+            .retain(|id| !controller.deferred_cleanup_failure_unchanged(id));
+        Ok(selection)
+    }
     /// Reserve the host resources a resume would create before its potentially
     /// long preflight begins. The lease lives until the daemon has published
     /// the resumed session as `Provisioning` or the lifecycle ends.
@@ -88,7 +106,7 @@ impl RuntimeState {
                 ensure!(
                     matches!(
                         session.state,
-                        SessionState::Error | SessionState::Disconnected
+                        SessionState::Error | SessionState::Disconnected | SessionState::Stopped
                     ),
                     "The host is reachable but its worker is disconnected. Restore the worker connection, then run the command again"
                 );
@@ -118,7 +136,7 @@ impl RuntimeState {
         .await?;
         self.reload_controller().await?;
         ensure!(
-            changed == SessionState::Error,
+            matches!(changed, SessionState::Error | SessionState::Stopped),
             "The target is gone and this session has no recovery copy"
         );
         Ok(Some(loss))
@@ -196,6 +214,7 @@ impl RuntimeState {
             let session_id = request.session_id.clone();
             let profile_id = request.profile_id.clone();
             let target_template_id = request.target_template_id.clone();
+            let admission_target_template_id = target_template_id.clone();
             let workspace_id = request.workspace_id.clone();
             let rebind_workspace_id = workspace_id.clone();
             let operation_session_id = session_id.clone();
@@ -244,10 +263,25 @@ impl RuntimeState {
                             state.session_manager.find_session(session_id.clone()).await?
                                 .is_some_and(|handle| handle.view().connected)
                         } else { false };
+                        // A stopped raw checkout has no live locator. Only a
+                        // mirror-backed conversion needs its retained host classified;
+                        // an ordinary in-place Resume must keep its existing path.
+                        let stopped_conversion = if session.as_ref().is_some_and(|session| session.state == SessionState::Stopped && session.target.is_none()) {
+                            let id = session_id.clone();
+                            let target = admission_target_template_id.clone();
+                            blocking(move || {
+                                let controller = Controller::load()?;
+                                let Some(record) = controller.state.sessions.get(&id) else { return Ok(false) };
+                                let checkout = controller.state.checkout(&id)?;
+                                Ok(matches!(mj_controller::controller::resume_compatibility_with_checkout(
+                                    record, &checkout, &controller.config, &target,
+                                ), Ok(mj_controller::controller::ResumePlan::NeedsDaemonDecision)))
+                            }).await?
+                        } else { false };
                         let loss = if let Some(session) = session.as_ref().filter(|session| {
-                            matches!(session.state, SessionState::Running | SessionState::Disconnected | SessionState::Error)
-                                && !attached
+                            !attached && (matches!(session.state, SessionState::Running | SessionState::Disconnected | SessionState::Error)
                                 && mj_controller::controller::environment::recorded_placement_is_remote(session.target.as_deref())
+                                || stopped_conversion)
                         }) {
                             state.admit_disconnected_target_loss(session, &control).await?
                         } else {
@@ -343,15 +377,10 @@ impl RuntimeState {
                             }
                             if let Some(mut operation) =
                                 mj_controller::database::load_move_operation(&session_id)?
-                                && !operation.queue_admission_started
-                                && !operation.awaits_worker_reload()
-                                && !operation.is_resolved()
+                                && mj_core::state::move_machine::may_retire_after_explicit_resume(&operation)
                             {
-                                operation.phase = mj_core::state::MovePhase::Cancelled;
-                                operation.queue_admission_finished = true;
+                                mj_core::state::move_machine::step(&mut operation, mj_core::state::move_machine::Event::ExplicitResumeRetired);
                                 operation.updated_at = chrono::Utc::now().to_rfc3339();
-                                operation.error =
-                                    Some("Recovered through an explicit Resume operation".into());
                                 mj_controller::database::save_move_operation(&operation)?;
                             }
                             Ok(())
@@ -688,11 +717,7 @@ impl RuntimeState {
         }
         let selection = blocking(move || {
             let controller = Controller::load()?;
-            mj_controller::sessionwiki::select_sessions_to_archive_from_state(
-                &controller.state,
-                chrono::Utc::now(),
-                older_than_days,
-            )
+            Self::archive_selection(&controller, chrono::Utc::now(), older_than_days)
         })
         .await
         .context("select the stopped sessions old enough to archive")?;
@@ -713,6 +738,19 @@ impl RuntimeState {
             let child = selection.borrowed_children.contains(&session_id);
             match self.archive_stopped_session(session_id.clone()).await {
                 Ok(()) => {
+                    if blocking({
+                        let session_id = session_id.clone();
+                        move || {
+                            Ok(
+                                mj_controller::database::read_durable_session_record(&session_id)?
+                                    .is_some(),
+                            )
+                        }
+                    })
+                    .await?
+                    {
+                        continue;
+                    }
                     archived += 1;
                     tracing::info!(
                         %session_id,
@@ -721,11 +759,20 @@ impl RuntimeState {
                         "archived a stopped session; top-level conversations are retained in session history"
                     );
                 }
-                Err(error) => tracing::warn!(
-                    %session_id,
-                    error = %format!("{error:#}"),
-                    "could not archive a stopped session"
-                ),
+                Err(error)
+                    if mj_core::refusal::Refusal::of(&error)
+                        .is_some_and(|refusal| refusal.code() == Some(ARCHIVE_HANDOFF_REFUSAL)) =>
+                {
+                    tracing::debug!(%session_id, "archive yielded to daemon handoff");
+                    break;
+                }
+                Err(error) => {
+                    if mj_core::refusal::Refusal::of(&error).is_some() {
+                        tracing::debug!(%session_id, error = %format!("{error:#}"), "archive refused");
+                        continue;
+                    }
+                    tracing::warn!(%session_id, error = %format!("{error:#}"), "could not archive a stopped session");
+                }
             }
         }
         if archived > 0 {
@@ -767,35 +814,20 @@ impl RuntimeState {
         // Preserve the root conversation before tearing down its children.
         // Children are intentionally excluded from SessionWiki.
         self.index_before_destroy(&session_id).await;
-        let children = blocking({
-            let session_id = session_id.clone();
-            move || {
-                if kind == LifecycleKind::ArchiveStopped {
-                    let controller = Controller::load()?;
-                    ensure!(
-                        !mj_controller::sessionwiki::archive_protects_owned_sessions(
-                            &controller.state,
-                            &session_id
-                        )?,
-                        "stopped session has an owning child to preserve"
-                    );
-                    let peers = mj_controller::database::bound_environment_member_ids(&session_id)?;
-                    Ok(mj_controller::database::list_subagents(&session_id)?
-                        .into_iter()
-                        .map(|relation| relation.child_session_id)
-                        .filter(|child| peers.contains(child))
-                        .collect())
-                } else {
+        if kind != LifecycleKind::ArchiveStopped {
+            let children = blocking({
+                let session_id = session_id.clone();
+                move || {
                     Ok(mj_controller::database::list_subagents(&session_id)?
                         .into_iter()
                         .map(|child| child.child_session_id)
-                        .collect::<Vec<_>>())
+                        .collect())
                 }
-            }
-        })
-        .await?;
-        self.stop_subagents(children, LifecycleKind::StopSubagent, None)
+            })
             .await?;
+            self.stop_subagents(children, LifecycleKind::StopSubagent, None)
+                .await?;
+        }
         let exists = blocking({
             let session_id = session_id.clone();
             move || Ok(Controller::load()?.state.sessions.contains_key(&session_id))
@@ -844,6 +876,12 @@ impl RuntimeState {
                         "session placement changed before lost cleanup"
                     );
                 }
+                if kind == LifecycleKind::ArchiveStopped
+                    && !mj_controller::database::list_subagents(&session_id)?.is_empty()
+                {
+                    tracing::debug!(%session_id, "archive deferred until children are archived");
+                    return Ok(DaemonLifecycleResult::Done);
+                }
                 if kind == LifecycleKind::ArchiveStopped {
                     ensure!(
                         !mj_controller::sessionwiki::archive_protects_owned_sessions(
@@ -855,7 +893,7 @@ impl RuntimeState {
                 }
                 let executor = DaemonStageReportingExecutor::new(
                     control.executor(),
-                    state,
+                    state.clone(),
                     session_id.clone(),
                 );
                 // If archive won the queue before automatic cleanup, finish
@@ -875,6 +913,9 @@ impl RuntimeState {
                         &executor,
                         &_live_sync,
                     )?;
+                }
+                if kind == LifecycleKind::ArchiveStopped {
+                    controller.guard_stopped_archive_recovery(&session_id, &executor)?;
                 }
                 let kept = controller.destroy_session_controlled_with_checkout_and_loss(
                     &session_id,
@@ -1307,9 +1348,11 @@ impl LifecyclePreemption {
         let restart_intent = active.restart_intent.clone();
         // A committed close is a teardown too: its checkpoint is sealed or
         // about to be, and cancelling it only strands the target (#1218).
-        let tearing_down = active.kind.is_teardown()
-            || matches!(active.phase, LifecyclePhase::RetiringContainer)
-            || active.control.is_committed();
+        let tearing_down = !mj_core::state::move_machine::preemption_cancels_owner(
+            active.kind.is_teardown(),
+            matches!(active.phase, LifecyclePhase::RetiringContainer),
+            active.control.is_committed(),
+        );
         // A teardown already under way is the fact this destroy wants, so
         // it is waited for, not cancelled half way: cancelling it is what
         // left a sub-agent's destroy "cancelled before its parent" when

@@ -427,7 +427,7 @@ impl DurableRelay {
             });
             return controls;
         }
-        let Some(active) = self.snapshot.active_prompt.as_ref() else {
+        let Some(_) = self.snapshot.active_prompt.as_ref() else {
             controls.status = TurnControlStatus::Ready;
             controls.primary = Some(TurnControlAction {
                 kind: TurnControlKind::Interrupt,
@@ -467,10 +467,11 @@ impl DurableRelay {
             primary = if can_steer {
                 TurnControlAction {
                     kind: TurnControlKind::Steer,
-                    command: RelayCommand::Steer {
-                        active_prompt_id: active.command_id.clone(),
-                        queued_prompt_id: head.command_id.clone(),
-                    },
+                    command: mj_core::relay::dispatch_machine::queued_turn_target(
+                        &self.snapshot,
+                        true,
+                    )
+                    .expect("active prompt and queue head selected above"),
                 }
             } else {
                 controls.message = Some(match dispatch.map(|dispatch| &dispatch.command) {
@@ -497,10 +498,11 @@ impl DurableRelay {
                 });
                 TurnControlAction {
                     kind: TurnControlKind::ApplyQueued,
-                    command: RelayCommand::ApplyQueuedFor {
-                        active_prompt_id: active.command_id.clone(),
-                        queued_command_id: head.command_id.clone(),
-                    },
+                    command: mj_core::relay::dispatch_machine::queued_turn_target(
+                        &self.snapshot,
+                        false,
+                    )
+                    .expect("active prompt and queue head selected above"),
                 }
             };
         }
@@ -564,13 +566,25 @@ impl DurableRelay {
                 }
             }
             RelayCommand::Steer { .. } | RelayCommand::ApplyQueuedFor { .. } => {
+                use mj_core::relay::dispatch_machine::{
+                    DispatchEffect, DispatchEvent, DispatchMachine, step,
+                };
                 let controls = self.turn_controls();
-                if controls
-                    .primary
-                    .as_ref()
-                    .is_some_and(|action| &action.command == command)
-                    || controls.interrupt.as_ref() == Some(command)
-                {
+                let mut machine = DispatchMachine::borrowed(&self.snapshot);
+                if matches!(
+                    step(
+                        &mut machine,
+                        DispatchEvent::ValidateSteer(Box::new(
+                            mj_core::relay::dispatch_machine::SteerValidation {
+                                command: command.clone(),
+                                primary: controls.primary.map(|action| action.command),
+                                interrupt: controls.interrupt,
+                            }
+                        ))
+                    )
+                    .pop(),
+                    Some(DispatchEffect::SteerValid(true))
+                ) {
                     return Ok(());
                 }
                 return Err(mj_core::relay::public_refusal::TURN_CHANGED.into());
@@ -579,19 +593,20 @@ impl DurableRelay {
                 return Err(mj_core::relay::public_refusal::CANCEL_PENDING.into());
             }
             RelayCommand::ResolveSteering { steering_id } => {
-                let Some(steering) = self
-                    .snapshot
-                    .steering
-                    .as_ref()
-                    .filter(|s| &s.command_id == steering_id)
-                else {
-                    return Err(mj_core::relay::public_refusal::STEERING_CHANGED.into());
+                use mj_core::relay::dispatch_machine::{
+                    DispatchEffect, DispatchEvent, DispatchMachine, step,
                 };
-                if steering.uncertain_held_prompt().is_none()
-                    || self.snapshot.active_prompt.is_some()
-                {
-                    return Err(mj_core::relay::public_refusal::WAIT_ORIGINAL_TURN.into());
-                }
+                let mut machine = DispatchMachine::borrowed(&self.snapshot);
+                let Some(DispatchEffect::SteerResolution(result)) = step(
+                    &mut machine,
+                    DispatchEvent::ResolveSteer {
+                        steering_id: steering_id.clone(),
+                    },
+                )
+                .pop() else {
+                    unreachable!("steering resolution must be decided")
+                };
+                result.map_err(str::to_owned)?;
             }
             RelayCommand::RemoveQueuedPrompt { queued_command_id }
                 if self.snapshot.steering.as_ref().is_some_and(|s| {
@@ -657,6 +672,17 @@ impl DurableRelay {
         self.submit_command_inner(command_id, command, false)
     }
 
+    fn quiesced_rejection(&self) -> Option<RelayProtocolError> {
+        self.is_quiesced().then(|| {
+            relay_protocol_error(
+                RelayErrorCode::InvalidState,
+                "relay session is quiescing",
+                false,
+                None,
+            )
+        })
+    }
+
     fn verify_expected_store_id(&self, expected_store_id: &str) -> Option<RelayProtocolError> {
         if expected_store_id.trim().is_empty() {
             return Some(relay_protocol_error(
@@ -715,6 +741,9 @@ impl DurableRelay {
                 None,
             )));
         }
+        if let Some(error) = self.quiesced_rejection() {
+            return Ok(Err(error));
+        }
         let captured_pending_command_ids: Vec<String> = self
             .snapshot
             .queued_prompts
@@ -739,6 +768,9 @@ impl DurableRelay {
         expected_store_id: &str,
         command_ids: &[String],
     ) -> Result<std::result::Result<RelayResponsePayload, RelayProtocolError>> {
+        if let Some(error) = self.quiesced_rejection() {
+            return Ok(Err(error));
+        }
         if let Some(error) = self.verify_expected_store_id(expected_store_id) {
             return Ok(Err(error));
         }
@@ -852,6 +884,9 @@ impl DurableRelay {
         expected_store_id: &str,
         expected_harness_restarted: Option<bool>,
     ) -> Result<std::result::Result<RelayResponsePayload, RelayProtocolError>> {
+        if let Some(error) = self.quiesced_rejection() {
+            return Ok(Err(error));
+        }
         if let Some(error) = self.verify_expected_store_id(expected_store_id) {
             return Ok(Err(error));
         }
@@ -987,6 +1022,9 @@ impl DurableRelay {
         }
         if hold.harness_restarted {
             return Ok(InPlaceHarnessRestartDecision::AlreadyRestarted);
+        }
+        if let Some(error) = self.quiesced_rejection() {
+            return Err(Box::new(error));
         }
         if self.turn_in_progress() || self.effectful_command_in_progress() {
             return Err(Box::new(relay_protocol_error(
@@ -1164,7 +1202,8 @@ impl DurableRelay {
                 .flat_map(|lease| &lease.events)
                 .any(|existing| existing.key == event.key);
         if !already_accepted {
-            if self.checkpoint_only
+            if self.is_quiesced()
+                || self.checkpoint_only
                 || !matches!(
                     self.snapshot.execution,
                     RelayExecutionState::Idle | RelayExecutionState::Running
@@ -1239,6 +1278,100 @@ impl DurableRelay {
         command: RelayCommand,
         insert_at_front: bool,
     ) -> Result<std::result::Result<RelayResponsePayload, RelayProtocolError>> {
+        // Normalize context commands for identity without rejecting a retry:
+        // its original acceptance predates today's validation rules.
+        let (normalized, invalid_context) = if let RelayCommand::Prompt { prompt } = &command {
+            if let Some((maintenance, args)) = mj_core::acp::context_command(prompt) {
+                let invalid = prompt.len() != 1
+                    || (maintenance == mj_core::acp::ContextCommand::Clear && !args.is_empty())
+                    || (maintenance == mj_core::acp::ContextCommand::Compact
+                        && !args.is_empty()
+                        && self.verdict_harness == Some(mj_core::config::HarnessKind::Codex));
+                let normalized = if maintenance == mj_core::acp::ContextCommand::Clear {
+                    RelayCommand::ClearContext
+                } else {
+                    RelayCommand::Prompt {
+                        prompt: vec![agent_client_protocol::v1::schema::ContentBlock::from(
+                            if args.is_empty() {
+                                "/compact".to_owned()
+                            } else {
+                                format!("/compact {args}")
+                            },
+                        )],
+                    }
+                };
+                ((!invalid).then_some(normalized), invalid)
+            } else {
+                (None, false)
+            }
+        } else {
+            (None, false)
+        };
+        use mj_core::relay::dispatch_machine::{
+            DispatchEffect, DispatchEvent, DispatchMachine, SubmitResult, step,
+        };
+        let mut machine = DispatchMachine::borrowed(&self.snapshot);
+        let mut effects = step(
+            &mut machine,
+            DispatchEvent::Submit {
+                command_id: command_id.to_owned(),
+                command: normalized.as_ref().unwrap_or(&command).clone(),
+            },
+        );
+        let Some(DispatchEffect::Reply(result)) = effects.pop() else {
+            unreachable!("submit decision must reply");
+        };
+        match result? {
+            SubmitResult::Conflict => {
+                return Ok(Err(relay_protocol_error(
+                    RelayErrorCode::InvalidRequest,
+                    "command ID was already used for a different command",
+                    false,
+                    None,
+                )));
+            }
+            SubmitResult::Duplicate(accepted_ordinal) => {
+                // Resume relay-local work if a previous commit reported an error.
+                if !self.is_quiesced()
+                    && (normalized.as_ref().unwrap_or(&command).is_relay_local()
+                        || self.is_relay_local_interrupt(command_id))
+                {
+                    self.finish_relay_local_command(command_id)?;
+                }
+                return Ok(Ok(RelayResponsePayload::Accepted {
+                    command_id: command_id.to_owned(),
+                    ordinal: accepted_ordinal,
+                }));
+            }
+            SubmitResult::New => {}
+        }
+        if let RelayCommand::DeliverMailboxEvent { event } = &command
+            && (self
+                .snapshot
+                .pending_mailbox_events
+                .iter()
+                .any(|pending| pending.key == event.key)
+                || self
+                    .snapshot
+                    .delivered_mailbox_event_keys
+                    .contains_key(&event.key)
+                || self
+                    .snapshot
+                    .mailbox_hook_lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.events.iter().any(|leased| leased.key == event.key)))
+        {
+            // A producer may retry after losing the ACK, or independently
+            // submit the same event under a fresh command ID. Pending events
+            // are always deduplicated; delivered keys cover the retry window.
+            return Ok(Ok(RelayResponsePayload::Accepted {
+                command_id: command_id.to_owned(),
+                ordinal: self.snapshot.latest_ordinal,
+            }));
+        }
+        if let Some(error) = self.quiesced_rejection() {
+            return Ok(Err(error));
+        }
         if let Err(error) =
             ensure_serialized_budget(&command, RELAY_COMMAND_BYTE_BUDGET, "relay command")
         {
@@ -1274,88 +1407,15 @@ impl DurableRelay {
                 None,
             )));
         }
-        let command = if let RelayCommand::Prompt { prompt } = &command {
-            if let Some((maintenance, args)) = mj_core::acp::context_command(prompt) {
-                if prompt.len() != 1
-                    || (maintenance == mj_core::acp::ContextCommand::Clear && !args.is_empty())
-                    || (maintenance == mj_core::acp::ContextCommand::Compact
-                        && !args.is_empty()
-                        && self.verdict_harness == Some(mj_core::config::HarnessKind::Codex))
-                {
-                    return Ok(Err(relay_protocol_error(
-                        RelayErrorCode::InvalidRequest,
-                        "This context command does not support these arguments or attachments",
-                        false,
-                        None,
-                    )));
-                }
-                if maintenance == mj_core::acp::ContextCommand::Clear {
-                    RelayCommand::ClearContext
-                } else {
-                    RelayCommand::Prompt {
-                        prompt: vec![agent_client_protocol::v1::schema::ContentBlock::from(
-                            if args.is_empty() {
-                                "/compact".to_owned()
-                            } else {
-                                format!("/compact {args}")
-                            },
-                        )],
-                    }
-                }
-            } else {
-                command
-            }
-        } else {
-            command
-        };
-        if let Some(handled) = self.snapshot.handled_commands.get(command_id) {
-            let accepted_ordinal = {
-                let live_command = self.snapshot.dispatches.get(command_id).map(|d| &d.command);
-                if !handled.matches_command(live_command, &command)? {
-                    return Ok(Err(relay_protocol_error(
-                        RelayErrorCode::InvalidRequest,
-                        "command ID was already used for a different command",
-                        false,
-                        None,
-                    )));
-                }
-                handled.accepted_ordinal
-            };
-            // A journal append can succeed before snapshot persistence reports
-            // an error. Retrying the durable command must resume any remaining
-            // relay-local transition instead of merely echoing its first ACK.
-            if command.is_relay_local() || self.is_relay_local_interrupt(command_id) {
-                self.finish_relay_local_command(command_id)?;
-            }
-            return Ok(Ok(RelayResponsePayload::Accepted {
-                command_id: command_id.to_owned(),
-                ordinal: accepted_ordinal,
-            }));
+        if invalid_context {
+            return Ok(Err(relay_protocol_error(
+                RelayErrorCode::InvalidRequest,
+                "This context command does not support these arguments or attachments",
+                false,
+                None,
+            )));
         }
-        if let RelayCommand::DeliverMailboxEvent { event } = &command
-            && (self
-                .snapshot
-                .pending_mailbox_events
-                .iter()
-                .any(|pending| pending.key == event.key)
-                || self
-                    .snapshot
-                    .delivered_mailbox_event_keys
-                    .contains_key(&event.key)
-                || self
-                    .snapshot
-                    .mailbox_hook_lease
-                    .as_ref()
-                    .is_some_and(|lease| lease.events.iter().any(|leased| leased.key == event.key)))
-        {
-            // A producer may retry after losing the ACK, or independently
-            // submit the same event under a fresh command ID. Pending events
-            // are always deduplicated; delivered keys cover the retry window.
-            return Ok(Ok(RelayResponsePayload::Accepted {
-                command_id: command_id.to_owned(),
-                ordinal: self.snapshot.latest_ordinal,
-            }));
-        }
+        let command = normalized.unwrap_or(command);
         if self.snapshot.clear_context_in_progress() {
             return Ok(Err(relay_protocol_error(
                 RelayErrorCode::InvalidState,
@@ -1590,7 +1650,7 @@ impl DurableRelay {
         // a checkpoint's own project-memory notice is enqueued while its
         // barrier is admitted and must be deferred by this refusal.
         if matches!(command, RelayCommand::DeliverMailboxEvent { .. })
-            && self.snapshot.checkpoint_barrier.is_some()
+            && (self.snapshot.checkpoint_barrier.is_some() || self.pending_checkpoint_barrier())
         {
             return Ok(Err(relay_protocol_error(
                 RelayErrorCode::InvalidState,
@@ -2327,7 +2387,7 @@ impl DurableRelay {
             || (self.snapshot.in_place_move_hold.is_none()
                 && self.codex_parent_steering()
                 && self.snapshot.queued_prompts.is_empty()
-                && self.automatic_steer_active_prompt().is_some())
+                && self.automatic_steer_active_prompt())
         {
             self.enqueue_mailbox_wake(self.is_codex().then_some(true))?;
         }
@@ -2395,44 +2455,21 @@ impl DurableRelay {
             }
         }
 
-        let active_barrier = self.snapshot.checkpoint_barrier.as_deref();
-        let mut claimable: Vec<(u64, String)> = self
-            .snapshot
-            .dispatches
-            .iter()
-            .filter_map(|(command_id, dispatch)| {
-                if dispatch.state != RelayDispatchState::Pending {
-                    return None;
-                }
-                if !self.steering_delivery_mode.uses_acp()
-                    && matches!(dispatch.command, RelayCommand::Steer { .. })
-                {
-                    // Claude's steer is completed by its PostToolBatch hook,
-                    // or returned when the current turn ends. It never enters
-                    // the ACP command channel.
-                    return None;
-                }
-                match active_barrier {
-                    Some(barrier_id) if command_id == barrier_id => self
-                        .snapshot
-                        .handled_commands
-                        .get(command_id)
-                        .filter(|handled| {
-                            max_checkpoint_ordinal
-                                .is_some_and(|limit| handled.accepted_ordinal <= limit)
-                        })
-                        .map(|handled| (handled.accepted_ordinal, command_id.clone())),
-                    Some(_) => None,
-                    None => self
-                        .snapshot
-                        .handled_commands
-                        .get(command_id)
-                        .map(|handled| (handled.accepted_ordinal, command_id.clone())),
-                }
-            })
-            .collect();
-        claimable.sort_by_key(|(accepted_ordinal, _)| *accepted_ordinal);
-        claimable.truncate(maximum);
+        use mj_core::relay::dispatch_machine::{
+            DispatchEffect, DispatchEvent, DispatchMachine, step,
+        };
+        let mut machine = DispatchMachine::borrowed(&self.snapshot);
+        let mut effects = step(
+            &mut machine,
+            DispatchEvent::SelectClaims {
+                maximum,
+                max_checkpoint_ordinal,
+                steering_uses_acp: self.steering_delivery_mode.uses_acp(),
+            },
+        );
+        let Some(DispatchEffect::Claimable(claimable)) = effects.pop() else {
+            unreachable!("claim selection must return candidates");
+        };
         if let Some((_, command_id)) = claimable.iter().find(|(_, command_id)| {
             self.snapshot
                 .dispatches
@@ -2468,8 +2505,7 @@ impl DurableRelay {
             }
         }
         let mut claimed = Vec::with_capacity(claimable.len());
-        let mut next_snapshot = self.snapshot.clone();
-        let mut claims_native_prompt = false;
+        let next_snapshot = &self.snapshot;
         for (accepted_ordinal, command_id) in claimable {
             let steering_prompt = (self.steering_delivery_mode.uses_acp()
                 && matches!(
@@ -2492,10 +2528,8 @@ impl DurableRelay {
             });
             let dispatch = next_snapshot
                 .dispatches
-                .get_mut(&command_id)
+                .get(&command_id)
                 .expect("claimable command disappeared");
-            dispatch.state = RelayDispatchState::InFlight;
-            claims_native_prompt |= dispatch.command.prompt_blocks().is_some();
             let hidden_prompt_context = mailbox_prompt_eligible(&dispatch.command)
                 .then(|| {
                     let mut contexts = Vec::new();
@@ -2521,23 +2555,25 @@ impl DurableRelay {
                 steering_prompt,
             });
         }
-        if !claimed.is_empty() {
-            // Persist uncertainty in the same transaction as the in-flight
-            // claim, before ACP can see it. Pending queue entries remain unused.
-            if claims_native_prompt
-                && next_snapshot
-                    .native_use_evidence
-                    .as_ref()
-                    .is_some_and(|evidence| evidence.usage == NativeSessionUse::Unused)
-            {
-                next_snapshot.native_session_used = true;
-                next_snapshot.record_native_use(NativeSessionUse::Unknown);
-            }
-            // An in-flight claim is not in the journal, so it is only durable
-            // once the snapshot itself is.
-            self.commit_snapshot(next_snapshot)?;
+        let mut machine = DispatchMachine::borrowed(&self.snapshot);
+        let effects = step(&mut machine, DispatchEvent::ClaimReady(claimed));
+        if effects.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(claimed)
+        let mut machine = machine.detach_claim();
+        for effect in effects {
+            if let DispatchEffect::Persist(next) = effect {
+                let result = self.commit_snapshot(*next);
+                let effects = step(&mut machine, DispatchEvent::Committed(result.is_ok()));
+                result?;
+                for effect in effects {
+                    if let DispatchEffect::SendToHarness(claimed) = effect {
+                        return Ok(claimed);
+                    }
+                }
+            }
+        }
+        Ok(Vec::new())
     }
 
     /// Steer the head of the queue into the running prompt without being
@@ -2576,7 +2612,9 @@ impl DurableRelay {
     /// bridge advertises steering and nothing is waiting for the running turn
     /// to end. The bridge queues the steer to its next safe boundary.
     fn automatic_steer_target(&self) -> Option<(String, String)> {
-        self.automatic_steer_active_prompt()?;
+        if !self.automatic_steer_active_prompt() {
+            return None;
+        }
         match self.turn_controls().primary?.command {
             RelayCommand::Steer {
                 active_prompt_id,
@@ -2590,48 +2628,45 @@ impl DurableRelay {
         self.steering_delivery_mode == SteeringDeliveryMode::AcpWithMailbox
             && self.snapshot.in_place_move_hold.is_none()
             && self.snapshot.queued_prompts.is_empty()
-            && self.automatic_steer_active_prompt().is_some()
+            && self.automatic_steer_active_prompt()
     }
 
-    fn automatic_steer_active_prompt(&self) -> Option<&str> {
-        if !self.automatic_steering || self.checkpoint_only || self.has_held_claude_turn() {
-            return None;
+    fn automatic_steer_active_prompt(&self) -> bool {
+        use mj_core::relay::dispatch_machine::{
+            AutomaticSteerContext, DispatchEffect, DispatchEvent, DispatchMachine, step,
+        };
+        let mut machine = DispatchMachine::borrowed(&self.snapshot);
+        let cheap = step(
+            &mut machine,
+            DispatchEvent::AutomaticSteer(AutomaticSteerContext {
+                enabled: self.automatic_steering,
+                checkpoint_only: self.checkpoint_only,
+                held_claude_turn: self.has_held_claude_turn(),
+                antigravity: self.harness_turns == HarnessTurnPolicy::Antigravity
+                    || self.verdict_harness == Some(mj_core::config::HarnessKind::Antigravity),
+                hook_turn_end: self.steering_delivery_mode == SteeringDeliveryMode::HookTurnEnd,
+            }),
+        )
+        .pop();
+        if !matches!(cheap, Some(DispatchEffect::AutomaticSteerNeedsCheckpoint)) {
+            return false;
         }
-        // A manual steer remains available: the ACP driver reports the
-        // harness's definite refusal without consuming the queued prompt.
-        if (self.harness_turns == HarnessTurnPolicy::Antigravity
-            || self.verdict_harness == Some(mj_core::config::HarnessKind::Antigravity))
-            && !self.snapshot.pending_elicitations.is_empty()
-        {
-            return None;
+        let checkpoint = step(
+            &mut machine,
+            DispatchEvent::AutomaticSteerCheckpoint(self.next_queued_checkpoint().is_some()),
+        )
+        .pop();
+        if !matches!(checkpoint, Some(DispatchEffect::AutomaticSteerNeedsClose)) {
+            return false;
         }
-        if self.steering_delivery_mode == SteeringDeliveryMode::HookTurnEnd {
-            return None;
-        }
-        // Automatic steering is only useful for a Hel-owned prompt. In a
-        // harness-initiated turn, the agent cannot read the steer until its
-        // current tool call returns; Esc can cancel that turn instead.
-        let active = &self.snapshot.active_prompt.as_ref()?.command_id;
-        if self.snapshot.dispatches.get(active)?.state != RelayDispatchState::InFlight {
-            return None;
-        }
-        if self.snapshot.cancelling_prompt_id.is_some()
-            || self.snapshot.checkpoint_barrier.is_some()
-            || self.next_queued_checkpoint().is_some()
-            || self.pending_close_barrier_id().is_some()
-        {
-            return None;
-        }
-        // One steer at a time, and none after a steer into this same turn
-        // failed or came back: that turn is ending or cannot take input.
-        if let Some(steering) = &self.snapshot.steering
-            && (steering.holds_queue()
-                || (steering.active_prompt_id == *active
-                    && steering.status != mj_core::relay::SteeringStatus::Applied))
-        {
-            return None;
-        }
-        Some(active)
+        matches!(
+            step(
+                &mut machine,
+                DispatchEvent::AutomaticSteerClose(self.pending_close_barrier_id().is_some(),)
+            )
+            .pop(),
+            Some(DispatchEffect::AutomaticSteerAllowed(true))
+        )
     }
 
     /// Advance only lifecycle commands after the old owning process was stopped.
@@ -2992,7 +3027,7 @@ impl DurableRelay {
     /// it can submit this instant. Every term here either waits on a person
     /// or on a later decision about the work (so a child holding it must not
     /// look busy), or means the session is ending. Terms that clear by
-    /// themselves belong to [`Self::authentication_retry_gate_open`].
+    /// themselves belong to [`Self::may_retry_dispatch_now`].
     #[cfg_attr(not(unix), allow(dead_code))] // The worker control runtime is Unix-only.
     pub(crate) fn authentication_retry_intent(&self) -> Option<(u64, &str)> {
         // Waits on a person (assessment questions, a paused or budget-limited
@@ -3048,18 +3083,27 @@ impl DurableRelay {
     /// driver such as an active goal or running background work stops), so
     /// none of them withdraws the intent; they only delay the submit.
     #[cfg_attr(not(unix), allow(dead_code))] // The worker control runtime is Unix-only.
-    fn authentication_retry_gate_open(&self) -> bool {
-        let facts = self.activity_facts();
-        mj_core::activity::can_submit(&facts)
-            && !mj_core::activity::driver_present(&facts)
-            && !self.pending_checkpoint_barrier()
-            // A steer holds the queue without counting as queued work. The
-            // retry would be accepted and then wait behind the hold, so do not
-            // announce it until the steer settles or is resolved.
-            && mj_core::relay::SteeringOperation::allows_queued_command(
-                self.snapshot.steering.as_ref(),
-                None,
+    fn may_retry_dispatch_now(
+        &self,
+        kind: mj_core::relay::dispatch_machine::RetryKind,
+        now_ms: i64,
+    ) -> bool {
+        use mj_core::relay::dispatch_machine::{
+            DispatchEffect, DispatchEvent, DispatchMachine, step,
+        };
+        let mut machine = DispatchMachine::borrowed(&self.snapshot);
+        matches!(
+            step(
+                &mut machine,
+                DispatchEvent::RetryDue {
+                    facts: Box::new(self.activity_facts()),
+                    kind,
+                    now_ms,
+                }
             )
+            .pop(),
+            Some(DispatchEffect::RetryAllowed(true))
+        )
     }
 
     #[cfg_attr(not(unix), allow(dead_code))] // The worker control runtime is Unix-only.
@@ -3071,7 +3115,15 @@ impl DurableRelay {
         let Some((ordinal, rejected)) = self.authentication_retry_intent() else {
             return Ok(false);
         };
-        if ordinal != expected || rejected == login || !self.authentication_retry_gate_open() {
+        if ordinal != expected
+            || rejected == login
+            || !self.may_retry_dispatch_now(
+                mj_core::relay::dispatch_machine::RetryKind::Authentication {
+                    pending_checkpoint: self.pending_checkpoint_barrier(),
+                },
+                epoch_millis(),
+            )
+        {
             return Ok(false);
         }
         let id = mj_core::continuation::GeneratedPrompt::AuthenticationRetry.command_id(ordinal);
@@ -3096,39 +3148,25 @@ impl DurableRelay {
             .map(|r| r.retry_at_ms)
     }
 
-    /// Admit a due retry through the same durable queue as an external prompt.
-    pub fn submit_due_capacity_retry(&mut self, now_ms: i64) -> Result<bool> {
-        let Some(retry) = self
+    /// The fired monotonic timer names the persisted deadline; `now_ms` is the
+    /// actual wall time used to judge activity, even after a clock adjustment.
+    pub fn submit_due_capacity_retry(&mut self, due_deadline_ms: i64, now_ms: i64) -> Result<bool> {
+        if !self.may_retry_dispatch_now(
+            mj_core::relay::dispatch_machine::RetryKind::Capacity {
+                pending_close: self.pending_close_barrier_id().is_some(),
+                due_deadline_ms,
+            },
+            now_ms,
+        ) {
+            return Ok(false);
+        }
+        let id = self
             .snapshot
             .capacity_retry
             .as_ref()
-            .filter(|r| !r.submitted)
-        else {
-            return Ok(false);
-        };
-        // Nothing else may be happening: a retry submits a prompt of its own,
-        // so anything the session still owns would collide with it. That is
-        // the shared quiet predicate, not a list of its own. The retry's own
-        // armed state is cleared first, the same way a caller holding a
-        // checkpoint barrier asks whether anything *else* is running: it is
-        // the reason this is being asked, not a reason to refuse.
-        let mut facts = self.activity_facts();
-        facts.capacity_retry_armed = false;
-        if !self.snapshot.assessment_questions.is_empty()
-            || self.snapshot.goal.budget_limited()
-            || self
-                .snapshot
-                .goal
-                .snapshot
-                .as_ref()
-                .is_some_and(|g| g.status == "paused")
-            || retry.retry_at_ms > now_ms
-            || !mj_core::activity::is_quiet(&facts)
-            || self.pending_close_barrier_id().is_some()
-        {
-            return Ok(false);
-        }
-        let id = retry.command_id.clone();
+            .expect("allowed retry exists")
+            .command_id
+            .clone();
         let prompt = vec![ContentBlock::Text(
             agent_client_protocol::v1::schema::TextContent::new("Continue"),
         )];
@@ -3142,13 +3180,20 @@ impl DurableRelay {
         command_id: &str,
         outcome: RelayCommandOutcome,
     ) -> Result<u64> {
-        self.require_in_flight(command_id)?;
-        if matches!(
-            self.snapshot.dispatches[command_id].command,
-            RelayCommand::BeginCheckpoint { .. }
-        ) {
-            bail!("checkpoint barriers complete through record_checkpoint_ready");
-        }
+        use mj_core::relay::dispatch_machine::{
+            DispatchEffect, DispatchEvent, DispatchMachine, step,
+        };
+        let mut machine = DispatchMachine::borrowed(&self.snapshot);
+        let mut effects = step(
+            &mut machine,
+            DispatchEvent::ValidateCompletion {
+                command_id: command_id.to_owned(),
+            },
+        );
+        let Some(DispatchEffect::CompletionValidation(validation)) = effects.pop() else {
+            unreachable!("completion must be validated");
+        };
+        validation?;
         // Reportability is decided with the completion's own facts, after the
         // promotion below. Keep them before the outcome moves into the journal.
         let prompt_finish = match &outcome {
@@ -3193,21 +3238,18 @@ impl DurableRelay {
         if let Some(message) = notice {
             self.append_relay_event(Some(command_id), RelayObservation::Notice { message })?;
         }
-        let ordinal = self.append_relay_event(
-            Some(command_id),
-            RelayObservation::CommandCompleted {
-                barrier_command_id: match &self.snapshot.dispatches[command_id].command {
-                    RelayCommand::CompleteCheckpoint { barrier_command_id }
-                    | RelayCommand::ReleaseCheckpoint { barrier_command_id } => {
-                        Some(barrier_command_id.clone())
-                    }
-                    _ => None,
-                },
-                command: Some(self.snapshot.dispatches[command_id].command.kind()),
+        let mut machine = DispatchMachine::borrowed(&self.snapshot);
+        let mut effects = step(
+            &mut machine,
+            DispatchEvent::Complete {
                 command_id: command_id.to_owned(),
                 outcome,
             },
-        )?;
+        );
+        let Some(DispatchEffect::Outcome(observation)) = effects.pop() else {
+            unreachable!("completion must produce an observation")
+        };
+        let ordinal = self.append_relay_event(Some(command_id), observation?)?;
         if finishes_turn && !self.snapshot.goal.running() {
             self.persist_activity_transition()?;
         }
@@ -3247,17 +3289,24 @@ impl DurableRelay {
         reason: mj_core::event_outcome::OutcomeReason,
         message: impl Into<String>,
     ) -> Result<u64> {
-        self.require_dispatch(command_id)?;
-        let command = self.snapshot.dispatches[command_id].command.kind();
-        let ordinal = self.append_relay_event(
-            Some(command_id),
-            RelayObservation::CommandRejected {
-                reason: Some(reason),
+        use mj_core::relay::dispatch_machine::{
+            DispatchEffect, DispatchEvent, DispatchMachine, step,
+        };
+        let mut machine = DispatchMachine::borrowed(&self.snapshot);
+        let mut effects = step(
+            &mut machine,
+            DispatchEvent::Reject {
                 command_id: command_id.to_owned(),
-                command,
+                reason,
                 message: message.into(),
             },
-        )?;
+        );
+        let Some(DispatchEffect::Outcome(observation)) = effects.pop() else {
+            unreachable!("rejection must produce an observation")
+        };
+        let observation = observation?;
+        let command = self.snapshot.dispatches[command_id].command.kind();
+        let ordinal = self.append_relay_event(Some(command_id), observation)?;
         self.ensure_initial_commands_succeeded()?;
         if command == RelayCommandKind::Prompt {
             self.persist_activity_transition()?;
@@ -3276,30 +3325,43 @@ impl DurableRelay {
         reason: mj_core::event_outcome::OutcomeReason,
         message: impl Into<String>,
     ) -> Result<u64> {
-        // Terminal payloads have already been compacted out of dispatches.
-        // Repeated restart recovery must not create another event or wake.
-        if reason == mj_core::event_outcome::OutcomeReason::WorkerRestarted
-            && let Some(terminal) = self
-                .snapshot
-                .handled_commands
-                .get(command_id)
-                .and_then(|handled| handled.terminal_ordinal)
-        {
-            return Ok(terminal);
-        }
-        self.require_dispatch(command_id)?;
-        let command = self.snapshot.dispatches[command_id].command.kind();
-        let continuation_id = (reason == mj_core::event_outcome::OutcomeReason::WorkerRestarted)
-            .then(|| self.restart_continuation_for(command_id))
-            .flatten();
-        let observation = RelayObservation::CommandInterrupted {
-            continuation_id,
-            reason: Some(reason),
-            command_id: command_id.to_owned(),
-            command,
-            message: message.into(),
+        use mj_core::relay::dispatch_machine::{
+            DispatchEffect, DispatchEvent, DispatchMachine, InterruptDecision, step,
         };
-        let ordinal = match self.append_relay_event(Some(command_id), observation.clone()) {
+        let mut machine = DispatchMachine::borrowed(&self.snapshot);
+        let mut effects = step(
+            &mut machine,
+            DispatchEvent::Interrupt {
+                command_id: command_id.to_owned(),
+                reason,
+                message: message.into(),
+            },
+        );
+        let Some(DispatchEffect::Interrupted(decision)) = effects.pop() else {
+            unreachable!("interruption must return a decision");
+        };
+        let observation = match decision? {
+            InterruptDecision::AlreadyTerminal(ordinal) => return Ok(ordinal),
+            InterruptDecision::Record(observation) => *observation,
+        };
+        let command = self.snapshot.dispatches[command_id].command.kind();
+        let commit = (|| {
+            self.prepare_journal_append(Some(command_id), &observation)?;
+            let event = self.prepare_relay_event(Some(command_id), observation.clone(), false)?;
+            let mut machine = DispatchMachine::new(self.snapshot.clone());
+            let mut effects = step(&mut machine, DispatchEvent::PreparedInterrupt(event));
+            let Some(DispatchEffect::PersistJournal(event)) = effects.pop() else {
+                unreachable!("prepared interruption must be persisted");
+            };
+            let result = self.commit_prepared_relay_event(event, false);
+            let durable = result
+                .as_ref()
+                .ok()
+                .map(|_| Box::new(self.snapshot.clone()));
+            step(&mut machine, DispatchEvent::JournalCommitted(durable));
+            result
+        })();
+        let ordinal = match commit {
             Ok(ordinal) => ordinal,
             Err(error)
                 if error.downcast_ref::<RelayBudgetExceeded>().is_some()
@@ -3355,18 +3417,6 @@ impl DurableRelay {
         Ok(ordinal)
     }
 
-    /// The interruption event transfers this payload to recovery atomically.
-    fn restart_continuation_for(&self, command_id: &str) -> Option<String> {
-        let dispatch = &self.snapshot.dispatches[command_id];
-        if dispatch.command.kind() != RelayCommandKind::Prompt
-            || dispatch.state != RelayDispatchState::InFlight
-            || self.snapshot.cancelling_prompt_id.as_deref() == Some(command_id)
-        {
-            return None;
-        }
-        Some(self.snapshot.restart_continuation_id(command_id))
-    }
-
     pub fn record_checkpoint_ready(&mut self, command_id: &str) -> Result<u64> {
         self.require_in_flight(command_id)?;
         if self.snapshot.checkpoint_barrier.as_deref() != Some(command_id) {
@@ -3403,6 +3453,9 @@ impl DurableRelay {
         &mut self,
         command_id: &str,
     ) -> Result<Option<u64>> {
+        if self.is_quiesced() {
+            return Ok(None);
+        }
         let Some(dispatch) = self.snapshot.dispatches.get(command_id) else {
             return Ok(None);
         };
@@ -3430,13 +3483,6 @@ impl DurableRelay {
         self.settle_held_writes()?;
         self.promote_next_queued_command()?;
         Ok(Some(ordinal))
-    }
-
-    fn require_dispatch(&self, command_id: &str) -> Result<()> {
-        if !self.snapshot.dispatches.contains_key(command_id) {
-            bail!("unknown relay command {command_id}");
-        }
-        Ok(())
     }
 
     fn require_in_flight(&self, command_id: &str) -> Result<()> {
@@ -3514,10 +3560,15 @@ impl DurableRelay {
     /// Start the head of the durable command queue once the relay is idle.
     /// Entries run one at a time; restart recovery precedes previously queued input.
     pub(super) fn promote_next_queued_command(&mut self) -> Result<Option<u64>> {
-        if self.pending_parked_move.is_some()
-            || self.live_baseline_pending()
-            || self.snapshot.in_place_move_hold.is_some()
-        {
+        use mj_core::relay::dispatch_machine::{
+            DispatchEffect, DispatchEvent, DispatchMachine, step,
+        };
+        let mut machine = DispatchMachine::borrowed(&self.snapshot);
+        let mut effects = step(&mut machine, DispatchEvent::QueuedDispatchHold);
+        let Some(DispatchEffect::QueuedDispatchHeld(held)) = effects.pop() else {
+            unreachable!("queue hold decision must return a result");
+        };
+        if self.pending_parked_move.is_some() || self.live_baseline_pending() || held {
             return Ok(None);
         }
         let recovery = self
@@ -3526,6 +3577,17 @@ impl DurableRelay {
             .iter()
             .find(|queued| is_restart_continuation(&queued.command_id))
             .cloned();
+        let mut machine = DispatchMachine::borrowed(&self.snapshot);
+        let steering_allows_queue = matches!(
+            step(
+                &mut machine,
+                DispatchEvent::SteeringQueueAllowed {
+                    command_id: recovery.as_ref().map(|queued| queued.command_id.clone()),
+                }
+            )
+            .pop(),
+            Some(DispatchEffect::SteeringQueueAllowed(true))
+        );
         // Keep turn-starting entries and configuration queue entries in this
         // durable FIFO during a live turn. Claude's adapter queues mid-cycle
         // prompts internally and cancel may discard them; ACP rejects
@@ -3538,10 +3600,7 @@ impl DurableRelay {
             || self.turn_cancellation_pending()
             // Uncertain steering still holds its input, but must not block
             // recovery of the interrupted turn. We never redeliver that input.
-            || !mj_core::relay::SteeringOperation::allows_queued_command(
-                self.snapshot.steering.as_ref(),
-                recovery.as_ref().map(|queued| queued.command_id.as_str()),
-            )
+            || !steering_allows_queue
             || self.configuration_dispatch_in_progress()
             || self.snapshot.checkpoint_barrier.is_some()
             || matches!(
@@ -3772,6 +3831,7 @@ impl DurableRelay {
         conversation_id: Option<&str>,
         initial_num_steps: Option<i64>,
     ) -> Result<RelayResponsePayload> {
+        anyhow::ensure!(!self.is_quiesced(), "relay session is quiescing");
         anyhow::ensure!(
             matches!(hook_event, "PostToolUse" | "PostToolBatch"),
             "unsupported mailbox hook event"
@@ -3892,6 +3952,7 @@ impl DurableRelay {
     }
 
     pub(super) fn ack_mailbox(&mut self, lease_id: &str) -> Result<RelayResponsePayload> {
+        anyhow::ensure!(!self.is_quiesced(), "relay session is quiescing");
         let Some(lease) = self.active_hook_lease.as_ref() else {
             return Ok(RelayResponsePayload::MailboxAcknowledged {
                 acknowledged: false,
@@ -4008,8 +4069,13 @@ impl DurableRelay {
     }
 
     pub(super) fn pending_checkpoint_barrier(&self) -> bool {
-        self.snapshot.dispatches.values().any(|dispatch| {
-            matches!(dispatch.command, RelayCommand::BeginCheckpoint { .. })
+        self.pending_checkpoint_barrier_other_than(None)
+    }
+
+    pub(super) fn pending_checkpoint_barrier_other_than(&self, command_id: Option<&str>) -> bool {
+        self.snapshot.dispatches.iter().any(|(id, dispatch)| {
+            command_id != Some(id.as_str())
+                && matches!(dispatch.command, RelayCommand::BeginCheckpoint { .. })
                 && matches!(
                     dispatch.state,
                     RelayDispatchState::Queued

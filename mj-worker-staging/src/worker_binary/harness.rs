@@ -162,7 +162,7 @@ fn profile_configuration_entries(harness: HarnessKind) -> Vec<(&'static str, boo
     // rest of Hel reads off `HarnessKind`, so they are appended from there
     // rather than repeated in every arm.
     let harness_files: &[(&str, bool)] = match harness {
-        mj_core::config::HarnessKind::Muse => &[
+        mj_core::config::HarnessKind::Muse | mj_core::config::HarnessKind::MuseNative => &[
             ("auth.json", false),
             ("settings.json", false),
             ("trust.json", false),
@@ -205,10 +205,9 @@ fn profile_configuration_entries(harness: HarnessKind) -> Vec<(&'static str, boo
             ("antigravity-cli/settings.json", false),
             ("config/projects/default-cli-project.json", false),
         ],
-        // DSH owns its native home, but a session starts with only the
-        // generated instructions and inert skills tree below. Its API key is
-        // resolved into the launch environment, not copied from DSH's store.
-        mj_core::config::HarnessKind::Dsh => &[],
+        // Stage only the SDK composition patch, never sessions or credentials.
+        // Mjolnir owns the separate home-level patch for subagent policy.
+        mj_core::config::HarnessKind::Dsh => &[("dsh-home/profiles/sdk/cordis.patch.yml", false)],
         mj_core::config::HarnessKind::Mcode => &[],
     };
     harness_files
@@ -234,7 +233,7 @@ const MUSE_MODEL_CATALOG: &str = ".data/muse/model-catalog";
 pub fn shared_profile_paths(harness: HarnessKind) -> Vec<&'static Path> {
     let asset = match harness {
         HarnessKind::Codex => Some(STAGED_CATALOG_FILE),
-        HarnessKind::Muse => Some(MUSE_MODEL_CATALOG),
+        HarnessKind::Muse | HarnessKind::MuseNative => Some(MUSE_MODEL_CATALOG),
         _ => None,
     };
     profile_configuration_entries(harness)
@@ -313,7 +312,7 @@ pub fn stage_profile(
     // person's own `muse` last saved in its data directory, and without one
     // offers only its built-in model. A staged home starts with empty data, so
     // it gets that saved list.
-    if harness == mj_core::config::HarnessKind::Muse {
+    if harness.is_muse() {
         let catalog = harness
             .nested_data_dir(source)
             .expect("Muse has an XDG home")

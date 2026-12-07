@@ -527,12 +527,13 @@ func wizardSubagentDraftsEqual(left, right *SubagentDraft) bool {
 		left.orchestratorsConfigured == right.orchestratorsConfigured &&
 		wizardSubagentPoliciesEqual(&left.policy, &right.policy) &&
 		wizardOptionalSubagentPoliciesEqual(left.chosenPolicy, right.chosenPolicy) &&
-		left.hasRememberedPolicy == right.hasRememberedPolicy &&
 		wizardOptionalSubagentPoliciesEqual(left.lastMjolnirPolicy, right.lastMjolnirPolicy) &&
 		left.combo == right.combo &&
 		reflect.DeepEqual(left.discovery, right.discovery) &&
 		wizardOptionalEqual(left.harness, right.harness) &&
-		wizardOptionalStringsEqual(left.profileID, right.profileID)
+		wizardOptionalStringsEqual(left.profileID, right.profileID) &&
+		wizardOptionalStringsEqual(left.providerKey, right.providerKey) &&
+		left.oracleEdited == right.oracleEdited
 }
 
 func wizardSubagentChoicesEqual(left, right *core.SubagentChoice) bool {
@@ -748,7 +749,7 @@ func (w *ResumeWizard) hasQueuedWork(dashboard *DashboardState) bool {
 // ResumeSource is what the resume wizard will start.
 //
 // The controls are the same either way — a profile, a target, attachments —
-// but a record is resumed from its checkpoint while an archived SessionWiki
+// but a record is resumed from its checkpoint while an archived history index
 // session has no record and no checkpoint and is restored into a brand-new
 // session carrying a summary of its transcript.
 type ResumeSource int
@@ -758,11 +759,32 @@ const (
 	ResumeSourceArchive
 )
 
+// PreparationIssue is why a Move preparation is not ready: a failure, which
+// the review shows after "Move preparation failed:", or a recovery hint,
+// which it shows alone.
+type PreparationIssue interface {
+	// Text is the failure or the hint as it was reported.
+	Text() string
+	isPreparationIssue()
+}
+
+// PreparationIssueFailed is a preparation that failed with this error.
+type PreparationIssueFailed string
+
+// PreparationIssueRecoveryHint is what a person can do about a Move that
+// cannot be prepared.
+type PreparationIssueRecoveryHint string
+
+func (i PreparationIssueFailed) Text() string            { return string(i) }
+func (i PreparationIssueRecoveryHint) Text() string      { return string(i) }
+func (PreparationIssueFailed) isPreparationIssue()       {}
+func (PreparationIssueRecoveryHint) isPreparationIssue() {}
+
 // ResumeWizard is the resume and move wizard's draft.
 type ResumeWizard struct {
 	subagents *SubagentDraft
 	// sessionID is the Mjolnir session being resumed or moved, or, for an
-	// archive, the SessionWiki id being restored. source says which.
+	// archive, the history index id being restored. source says which.
 	sessionID string
 	source    ResumeSource
 	// title is shown in the wizard's title for an archive, which has no
@@ -783,7 +805,7 @@ type ResumeWizard struct {
 	preparationRequestID *uint64
 	// preparationError is a failed preparation, which remains visible in the
 	// review modal so retry is an explicit, single action.
-	preparationError *string
+	preparationError PreparationIssue
 	preflightError   *string
 	step             WizardStep
 
@@ -816,7 +838,7 @@ func (w *ResumeWizard) equal(other *ResumeWizard) bool {
 		w.preparing == other.preparing &&
 		wizardOptionalEqual(w.preparationRequestID, other.preparationRequestID) &&
 		wizardOptionalStringsEqual(w.preflightError, other.preflightError) &&
-		wizardOptionalStringsEqual(w.preparationError, other.preparationError) &&
+		w.preparationError == other.preparationError &&
 		w.step == other.step &&
 		w.profile == other.profile &&
 		w.target == other.target &&

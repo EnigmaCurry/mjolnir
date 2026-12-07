@@ -103,9 +103,13 @@ impl Sessions {
             tracing::warn!(%error, "could not read session activity for SessionWiki");
             BTreeMap::new()
         });
+        let logged = crate::database::session_native_conversations().unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read the native conversation log for SessionWiki");
+            crate::database::NativeConversations::new()
+        });
         Self {
             records: state.sessions.clone(),
-            ownership: top_level::Snapshot::from_state(state),
+            ownership: top_level::Snapshot::from_state(state, &logged),
             project_directories: project_directories_of(state, config),
             live,
             activity_error,
@@ -1410,12 +1414,18 @@ fn write_session_tags(
 /// so a sync of one install never archives the rows of another.
 fn native_adapters(config: &mj_core::config::Config) -> Vec<Box<dyn Adapter>> {
     // Two profiles may share one home, and two harnesses may share one home
-    // path without sharing sessions, so the kind is part of the identity.
+    // path without sharing sessions. Both Muse adapters read the same native
+    // session root, so they share one identity.
     let mut seen: BTreeSet<(HarnessKind, &Path)> = BTreeSet::new();
     let mut adapters: Vec<Box<dyn Adapter>> = Vec::new();
     for (_, profile) in config.enabled_profiles() {
         // A second adapter for the same home would only walk it twice.
-        if !seen.insert((profile.kind, profile.home.as_path())) {
+        let identity = if profile.kind.is_muse() {
+            HarnessKind::Muse
+        } else {
+            profile.kind
+        };
+        if !seen.insert((identity, profile.home.as_path())) {
             continue;
         }
         let home = profile.home.clone();
@@ -1445,7 +1455,7 @@ fn native_adapters(config: &mj_core::config::Config) -> Vec<Box<dyn Adapter>> {
                     sessionwiki::adapters::GrokBuild::in_home(home).keep_configured_paths(),
                 ));
             }
-            HarnessKind::Muse => {
+            HarnessKind::Muse | HarnessKind::MuseNative => {
                 // Share the import root, including native Windows separators.
                 adapters.push(Box::new(
                     sessionwiki::adapters::Muse::in_sessions_root(
@@ -2522,6 +2532,18 @@ fn named_like(
         .collect())
 }
 
+/// The sub-agent whose ownership view includes `native_session_id`, read from
+/// the store: each record's native identity plus every identity its row has
+/// been overwritten from. `None` when a top-level session owns it or no
+/// Mjolnir session does. This is the classification every wiki listing applies
+/// to a standalone transcript, asked without an index.
+pub fn child_session_owning_native_conversation(native_session_id: &str) -> Result<Option<String>> {
+    let ownership = top_level::current_snapshot()?;
+    Ok(ownership
+        .exact_child_pointer(native_session_id)
+        .map(|pointer| pointer.child_session_id.clone()))
+}
+
 /// The briefing for one indexed session, or `None` when the id names none.
 pub fn brief(id: &str, max_chars: usize) -> Result<Option<String>> {
     let Some(connection) = readable_index()? else {
@@ -2977,18 +2999,28 @@ pub use mj_core::state::ArchiveSpacePreview;
 ///
 /// Walks the filesystem, so callers on the async runtime must run it in a
 /// blocking task.
-pub fn archive_space_preview(older_than_days: Option<u32>) -> Result<ArchiveSpacePreview> {
-    let (_, state) =
+pub fn archive_space_preview(
+    older_than_days: Option<u32>,
+    eligible: impl FnOnce(
+        &mj_core::config::Config,
+        &mj_core::state::State,
+        DateTime<Utc>,
+        u32,
+    ) -> Result<Vec<String>>,
+) -> Result<ArchiveSpacePreview> {
+    let (config, state) =
         load_config_and_state().context("load the session records to size their storage")?;
-    archive_space_over_state(
+    archive_space_over_state_with(
         &mj_core::config::DataLayout::current().sessions_dir(),
         &state,
         Utc::now(),
         older_than_days,
+        |state, now, days| eligible(&config, state, now, days),
     )
 }
 
 /// Size archives using a State view so borrowed checkout owners remain visible.
+#[cfg(test)]
 fn archive_space_over_state(
     sessions_root: &Path,
     state: &mj_core::state::State,
@@ -3800,7 +3832,10 @@ mod tests {
     fn adapter_for_state(directory: &Path, state: &State, config: &Config) -> MjolnirAdapter {
         let sessions = Sessions {
             records: state.sessions.clone(),
-            ownership: top_level::Snapshot::from_state(state),
+            ownership: top_level::Snapshot::from_state(
+                state,
+                &crate::database::NativeConversations::new(),
+            ),
             project_directories: project_directories_of(state, Some(config)),
             live: BTreeMap::new(),
             activity_error: false,
@@ -3885,6 +3920,7 @@ mod tests {
     fn record_template() -> SessionRecord {
         SessionRecord {
             published_mirror_at_ms: None,
+            lifecycle_generation_pinned: false,
             oracle_choice: None,
             oracle: true,
             notifications_ignored: false,
@@ -4060,6 +4096,7 @@ mod tests {
         let mirror_record = SessionRecord {
             id: mirror.into(),
             published_mirror_at_ms: Some(1_700_000_000_000),
+            lifecycle_generation_pinned: false,
             ..record_template()
         };
         let legacy_record = SessionRecord {
@@ -4104,7 +4141,10 @@ mod tests {
         let activity = crate::database::load_transcribed_session_activity_from(&database).unwrap();
         let sessions = Sessions {
             records: state.sessions.clone(),
-            ownership: top_level::Snapshot::from_state(&state),
+            ownership: top_level::Snapshot::from_state(
+                &state,
+                &crate::database::NativeConversations::new(),
+            ),
             project_directories: project_directories_of(&state, None),
             live: activity
                 .into_iter()
@@ -4982,6 +5022,8 @@ mod tests {
 
     fn child(child_session_id: &str, parent_session_id: &str) -> mj_core::subagent::SubagentRecord {
         mj_core::subagent::SubagentRecord {
+            task_type: None,
+            spawn_worktree: None,
             resume_with_parent: false,
             kind: mj_core::subagent::SubagentKind::Worker,
             reviewer_launch: None,
@@ -5647,6 +5689,8 @@ mod tests {
         state.subagents.insert(
             mj_child_id.to_owned(),
             mj_core::subagent::SubagentRecord {
+                task_type: None,
+                spawn_worktree: None,
                 resume_with_parent: false,
                 kind: mj_core::subagent::SubagentKind::Worker,
                 reviewer_launch: None,
@@ -5667,7 +5711,8 @@ mod tests {
             }
             .into(),
         );
-        let ownership = top_level::Snapshot::from_state(&state);
+        let ownership =
+            top_level::Snapshot::from_state(&state, &crate::database::NativeConversations::new());
         let ids_for_paths: Vec<String> = paths
             .iter()
             .map(|path| {
@@ -5774,6 +5819,187 @@ mod tests {
             &crate::import::NativeScanCache::new(),
         );
         assert!(child_brief.unwrap_err().to_string().contains("not found"));
+
+        // The child ran `/clear`: its record names the conversation from
+        // before, and its row was overwritten with the one it is in now, so
+        // the conversation log holds both. The record alone would leave the
+        // second transcript to be listed as its own.
+        let cleared_native_id = "00000000-0000-4000-8000-000000000005";
+        let cleared_path = project.join(format!("{cleared_native_id}.jsonl"));
+        std::fs::write(
+            &cleared_path,
+            transcript("2026-10-02T00:00:00Z", "quokka after the clear", false),
+        )
+        .unwrap();
+        sessionwiki::index::sync_with(
+            &mut connection,
+            &[Box::new(sessionwiki::adapters::ClaudeCode::in_home(
+                home.path().to_owned(),
+            ))],
+            None,
+        )
+        .unwrap();
+        let by_id_with = |ownership: &top_level::Snapshot, id: &str| -> Vec<String> {
+            query_rows_with_snapshot_for_test(id, 10, false, ownership)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.id)
+                .collect()
+        };
+        assert_eq!(
+            by_id_with(&ownership, cleared_native_id).len(),
+            1,
+            "the record alone does not own the conversation after the clear"
+        );
+        let cleared = top_level::Snapshot::from_state(
+            &state,
+            &crate::database::NativeConversations::from([(
+                mj_child_id.to_owned(),
+                BTreeMap::from([(
+                    (
+                        mj_core::config::HarnessKind::Claude,
+                        cleared_native_id.to_owned(),
+                    ),
+                    0,
+                )]),
+            )]),
+        );
+        assert!(
+            by_id_with(&cleared, cleared_native_id).is_empty(),
+            "the conversation the child's row was overwritten with is the child's too"
+        );
+        // The union keeps the conversation the record names.
+        assert!(by_id_with(&cleared, "00000000-0000-4000-8000-000000000003").is_empty());
+
+        // One native id has one owner. The child logged this conversation and
+        // cleared away from it, and a top-level session has since imported it,
+        // so its row names it now: the lookup resolves to the session that
+        // holds it, and the transcript is not hidden as the child's.
+        let mut importing_state = state.clone();
+        let mut importing_record =
+            crate::database::test_session("mj-importing-session", "test-project");
+        importing_record.native_session_id = Some(cleared_native_id.to_owned());
+        importing_state
+            .sessions
+            .insert(importing_record.id.clone(), importing_record);
+        let imported = top_level::Snapshot::from_state(
+            &importing_state,
+            &crate::database::NativeConversations::from([(
+                mj_child_id.to_owned(),
+                BTreeMap::from([(
+                    (
+                        mj_core::config::HarnessKind::Claude,
+                        cleared_native_id.to_owned(),
+                    ),
+                    0,
+                )]),
+            )]),
+        );
+        assert_eq!(
+            imported.exact_native_session_id(cleared_native_id),
+            Some("mj-importing-session"),
+            "a row that names the conversation now beats another session's logged claim"
+        );
+        assert!(
+            !imported.owns_indexed_child(
+                cleared_native_id,
+                &cleared_path.to_string_lossy(),
+                "claude",
+                "main",
+            ),
+            "the imported conversation is no longer the child's"
+        );
+        assert_eq!(
+            by_id_with(&imported, cleared_native_id).len(),
+            1,
+            "the imported conversation is listed as a top-level session's own"
+        );
+        // A clear starts the agent over; it does not give the conversation
+        // away. An identity only the log names still resolves to the session
+        // that was in it.
+        let logged_only = "00000000-0000-4000-8000-000000000006";
+        let kept = top_level::Snapshot::from_state(
+            &importing_state,
+            &crate::database::NativeConversations::from([
+                (
+                    mj_child_id.to_owned(),
+                    BTreeMap::from([(
+                        (
+                            mj_core::config::HarnessKind::Claude,
+                            cleared_native_id.to_owned(),
+                        ),
+                        0,
+                    )]),
+                ),
+                (
+                    "mj-importing-session".to_owned(),
+                    BTreeMap::from([(
+                        (mj_core::config::HarnessKind::Claude, logged_only.to_owned()),
+                        0,
+                    )]),
+                ),
+            ]),
+        );
+        assert_eq!(
+            kept.exact_native_session_id(logged_only),
+            Some("mj-importing-session"),
+            "an identity only the log names still belongs to the session that was in it"
+        );
+
+        // With no session holding it now, the session that most recently
+        // stopped holding it owns it: the child released this conversation
+        // before the importing session did, so the importing session's later
+        // release wins even though the child's id sorts first.
+        let mut released_state = importing_state.clone();
+        released_state
+            .sessions
+            .get_mut("mj-importing-session")
+            .expect("the importing session is in the state")
+            .native_session_id = None;
+        let latest = top_level::Snapshot::from_state(
+            &released_state,
+            &crate::database::NativeConversations::from([
+                (
+                    mj_child_id.to_owned(),
+                    BTreeMap::from([(
+                        (
+                            mj_core::config::HarnessKind::Claude,
+                            cleared_native_id.to_owned(),
+                        ),
+                        1,
+                    )]),
+                ),
+                (
+                    "mj-importing-session".to_owned(),
+                    BTreeMap::from([(
+                        (
+                            mj_core::config::HarnessKind::Claude,
+                            cleared_native_id.to_owned(),
+                        ),
+                        2,
+                    )]),
+                ),
+            ]),
+        );
+        assert_eq!(
+            latest.exact_native_session_id(cleared_native_id),
+            Some("mj-importing-session"),
+            "the session that released the conversation last owns it"
+        );
+        assert!(
+            !latest.owns_indexed_child(
+                cleared_native_id,
+                &cleared_path.to_string_lossy(),
+                "claude",
+                "main",
+            ),
+            "the conversation the importing session released is not the child's"
+        );
+        assert_eq!(
+            by_id_with(&latest, cleared_native_id).len(),
+            1,
+            "the conversation stays listed as the importing session's own"
+        );
     }
 
     #[test]
@@ -6295,10 +6521,20 @@ mod tests {
                 "grok-build",
                 "kimi-code",
                 "muse",
+                "muse",
                 "opencode"
             ],
             "all stores of supported harnesses, none for tools Mjolnir cannot run"
         );
+        // Both adapters read one native session root, so profiles that name
+        // the same home produce one store rather than two.
+        let muse_home = config.profiles["profile-4"].home.clone();
+        config.profiles.get_mut("profile-5").unwrap().home = muse_home;
+        let muse_adapters = native_adapters(&config)
+            .iter()
+            .filter(|adapter| adapter.name() == "muse")
+            .count();
+        assert_eq!(muse_adapters, 1);
     }
 
     /// Text search against SessionWiki's real schema and query implementation.

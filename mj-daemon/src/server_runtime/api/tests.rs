@@ -4,6 +4,20 @@ use mj_controller::profile_catalog::{ProfileCatalog, counting_probe, test_config
 use mj_core::config::HarnessKind;
 use mj_core::state::SessionRecord;
 
+fn record_mailbox_receipt(key: &str, command: &str, ordinal: u64) -> anyhow::Result<()> {
+    anyhow::ensure!(mj_controller::database::begin_mailbox_attempt(
+        key,
+        command,
+        "test-attempt"
+    )?);
+    mj_controller::database::mark_mailbox_event_accepted_for_attempt(
+        key,
+        command,
+        ordinal,
+        "test-attempt",
+    )
+}
+
 #[tokio::test]
 async fn live_sync_detail_reads_published_store_time() {
     if !isolated_parked_test("live_sync_detail_reads_published_store_time") {
@@ -24,7 +38,8 @@ async fn live_sync_detail_reads_published_store_time() {
             .unwrap(),
         None
     );
-    mj_controller::database::publish_generation("child-1", 1, 1, "build-test", "{}").unwrap();
+    mj_controller::database::publish_generation("child-1", 1, 1, "build-test", "{}", false)
+        .unwrap();
     let row = mj_controller::database::load_published_generation("child-1")
         .unwrap()
         .unwrap();
@@ -69,6 +84,7 @@ fn child_progress_uses_the_published_turn_and_report_together() {
     committed.turns.insert_shared(
         "child".into(),
         mj_controller::database::CommittedTurn {
+            last_command_result: None,
             queued_command_ids: Vec::new(),
             state: (MaterializedExecutionState::Idle, None, Some(turn)),
             pending_form_times: Default::default(),
@@ -489,6 +505,9 @@ fn spawn_with() -> mj_core::subagent::SubagentToolRequest {
         request_id: "request-1".into(),
         created_at_ms: 0,
         action: mj_core::subagent::SubagentToolAction::Spawn {
+            spawn_worktree: Some(Box::new(
+                mj_core::worktree_observation::SpawnWorktree::unavailable("fixture capture"),
+            )),
             no_github_credentials: false,
             task_type: mj_core::subagent::SubagentTaskType::Straightforward,
             task_name: "audit deps".into(),
@@ -512,8 +531,15 @@ async fn spawn_runs_the_child_on_the_profile_with_the_most_quota_that_offers_the
     let _writer = mj_controller::database::install_isolated_test_writer();
     let (backend, exports) = selection_backend(SAME_MODELS, None).await;
 
+    let request = spawn_with();
+    let expected_capture = match &request.action {
+        mj_core::subagent::SubagentToolAction::Spawn { spawn_worktree, .. } => {
+            spawn_worktree.as_deref().cloned()
+        }
+        _ => unreachable!(),
+    };
     let result = backend
-        .execute_subagent_tool("parent-1".into(), spawn_with())
+        .execute_subagent_tool("parent-1".into(), request)
         .await;
 
     assert!(
@@ -526,6 +552,7 @@ async fn spawn_runs_the_child_on_the_profile_with_the_most_quota_that_offers_the
         registered.profile_id, "codex-high",
         "the parent's own profile has no quota left and the pay-per-use one lacks the model"
     );
+    assert_eq!(registered.spawn_worktree, expected_capture);
     assert_eq!(registered.model.as_deref(), Some("luna"));
     assert_eq!(registered.effort.as_deref(), Some("low"));
 
@@ -1253,6 +1280,7 @@ impl ExportRuntime for ParentExports {
 fn parent_record(id: &str, profile: &str) -> SessionRecord {
     SessionRecord {
         published_mirror_at_ms: None,
+        lifecycle_generation_pinned: false,
         oracle_choice: None,
         oracle: true,
         notifications_ignored: false,
@@ -2782,6 +2810,8 @@ async fn a_child_hands_back_one_report_per_turn() {
     mj_controller::database::save_subagent_session(
         &child,
         &mj_core::subagent::SubagentRecord {
+            task_type: None,
+            spawn_worktree: None,
             resume_with_parent: false,
             kind: mj_core::subagent::SubagentKind::Worker,
             reviewer_launch: None,
@@ -3930,6 +3960,7 @@ fn a_wait_entry_bounds_its_output_and_names_the_report_directory() {
 /// it: the child's record, and a restart that either succeeds, making the
 /// record running, or fails with the given reason and leaves it parked.
 struct ParkingExports {
+    checkins: std::sync::Mutex<Vec<String>>,
     records: std::sync::Mutex<BTreeMap<String, SessionRecord>>,
     close_requests: std::sync::Mutex<Vec<(String, String, String)>>,
     unparks: std::sync::atomic::AtomicUsize,
@@ -3959,6 +3990,7 @@ impl ParkingExports {
             .map(|record| (record.id.clone(), record))
             .collect();
         Arc::new(Self {
+            checkins: Default::default(),
             records: std::sync::Mutex::new(records),
             close_requests: Default::default(),
             unparks: Default::default(),
@@ -3997,6 +4029,9 @@ impl ParkingExports {
 }
 
 impl ExportRuntime for ParkingExports {
+    fn record_supervisor_checkin(&self, session_id: &str) {
+        self.checkins.lock().unwrap().push(session_id.to_owned());
+    }
     fn child_review(&self, _: String) -> BoxFuture<'_, crate::daemon::ChildReview> {
         Box::pin(async {
             if self
@@ -4273,10 +4308,16 @@ impl SessionControlBackend for ScriptedControl {
 /// Store a parent and its child `child_id`, so the sub-agent tools accept
 /// the child as the parent's.
 fn store_parent_and_child(child_id: &str) {
+    store_parent_and_child_with_handback(child_id, true);
+}
+
+fn store_parent_and_child_with_handback(child_id: &str, handback_tool: bool) {
     mj_controller::database::save_session(&parent_record("parent-1", "parent")).unwrap();
     mj_controller::database::save_subagent_session(
         &parent_record(child_id, "helper"),
         &mj_core::subagent::SubagentRecord {
+            task_type: None,
+            spawn_worktree: None,
             resume_with_parent: false,
             kind: mj_core::subagent::SubagentKind::Worker,
             reviewer_launch: None,
@@ -4292,7 +4333,7 @@ fn store_parent_and_child(child_id: &str) {
             created_at: "2026-09-24T00:00:00Z".into(),
             noticed_turn: None,
             reported_finish: None,
-            handback_tool: true,
+            handback_tool,
             orchestrator: false,
         },
     )
@@ -4488,12 +4529,12 @@ async fn send_message_to_parked_child_unparks_once_and_legacy_request_uses_the_s
     let sessions = remote.control.clone();
     let row = pending[0].clone();
     let delivery = mj_core::runtime::spawn(async move {
-        crate::daemon::mailbox_delivery::deliver_mailbox_event(
+        crate::daemon::mailbox_delivery::deliver_session_events(
             state,
-            &sessions,
-            &row.target_session_id,
-            event,
-            row.unpark,
+            sessions,
+            tokio_util::sync::CancellationToken::new(),
+            row.target_session_id.clone(),
+            vec![row],
         )
         .await
     });
@@ -4534,12 +4575,7 @@ async fn send_message_to_parked_child_unparks_once_and_legacy_request_uses_the_s
         }
     );
     reply.send(Ok(17)).unwrap();
-    assert_eq!(
-        delivery.await.unwrap().unwrap(),
-        mj_controller::mailbox_outbox::MailboxEventDelivery::Accepted(17)
-    );
-    mj_controller::database::mark_mailbox_event_accepted(&pending[0].event_key, &command_id, 17)
-        .unwrap();
+    assert_eq!(delivery.await.unwrap(), None);
 
     let retried = backend
         .execute_subagent_tool("parent-1".into(), request.clone())
@@ -4670,7 +4706,7 @@ async fn send_message_catch_up_accepts_an_accelerated_delivery_without_duplicati
         true,
     )
     .unwrap();
-    mj_controller::database::mark_mailbox_event_accepted(&event_key, &command_id, 17).unwrap();
+    record_mailbox_receipt(&event_key, &command_id, 17).unwrap();
 
     let exports = ParkingExports::with_modern_worker(SessionState::Running, None, true);
     let (delivery_backend, _) = parking_backend(exports.clone(), &[], Arc::new(|| {}));
@@ -4860,7 +4896,7 @@ async fn send_message_to_peer_queues_typed_event_with_the_calling_session_as_sen
     let exports = ParkingExports::with_modern_worker(SessionState::Running, None, true);
     let (backend, _) = message_backend_for_session(
         "peer-1",
-        exports,
+        exports.clone(),
         &[],
         Arc::new(|| {}),
         mj_core::relay::RELAY_SESSION_MESSAGE_PROTOCOL,
@@ -4879,6 +4915,7 @@ async fn send_message_to_peer_queues_typed_event_with_the_calling_session_as_sen
         .execute_subagent_tool("parent-1".into(), request)
         .await;
     assert!(!answer.is_error, "{}", answer.message);
+    assert_eq!(*exports.checkins.lock().unwrap(), Vec::<String>::new());
     let result: serde_json::Value = serde_json::from_str(&answer.message).unwrap();
     assert_eq!(result["via"], "mailbox");
     assert_eq!(result["mailbox_delivery"], "turn_boundary");
@@ -4990,10 +5027,38 @@ async fn send_to_registered_child_before_attachment_queues_mailbox_without_a_tur
         .unwrap();
     assert_eq!(queued["status"], "queued");
     assert_eq!(queued["event_key"], "subagent-message-before-attachment");
-    mj_controller::database::mark_mailbox_event_accepted(
+    assert!(
+        mj_controller::database::begin_mailbox_attempt(
+            "subagent-message-before-attachment",
+            "delivery-command",
+            "test-attempt"
+        )
+        .unwrap()
+    );
+    let in_flight = subagent_message_result(response.clone(), &request.request_id)
+        .await
+        .unwrap();
+    assert_eq!(in_flight["status"], "queued");
+    mj_controller::database::mark_mailbox_event_failed(
+        "subagent-message-before-attachment",
+        "recipient unavailable",
+    )
+    .unwrap();
+    let uncertain = subagent_message_result(response.clone(), &request.request_id)
+        .await
+        .unwrap();
+    assert_eq!(uncertain["status"], "uncertain");
+    assert!(
+        uncertain["note"]
+            .as_str()
+            .unwrap()
+            .contains("recipient unavailable")
+    );
+    mj_controller::database::mark_mailbox_event_accepted_for_attempt(
         "subagent-message-before-attachment",
         "delivery-command",
         9,
+        "test-attempt",
     )
     .unwrap();
     let accepted = subagent_message_result(response.clone(), &request.request_id)
@@ -5372,7 +5437,7 @@ async fn destroying_preserves_worker_mailbox_acceptance() {
         .unwrap();
     child.state = SessionState::Destroying;
     mj_controller::database::save_lifecycle_session(&child).unwrap();
-    mj_controller::database::mark_mailbox_event_accepted(&event.key, "worker-receipt", 42).unwrap();
+    record_mailbox_receipt(&event.key, "worker-receipt", 42).unwrap();
     assert_eq!(
         mj_controller::database::mailbox_delivery_state("child-1", &event.key).unwrap(),
         mj_controller::database::MailboxDeliveryState::Accepted(42)
@@ -5782,6 +5847,8 @@ async fn resolve_session_target_send_message_fetch_respects_visibility() {
         mj_controller::database::save_subagent_session(
             &record,
             &mj_core::subagent::SubagentRecord {
+                task_type: None,
+                spawn_worktree: None,
                 resume_with_parent: false,
                 kind,
                 reviewer_launch: None,
@@ -6576,7 +6643,7 @@ async fn send_message_to_protocol_34_peer_queues_a_labeled_turn() {
     let exports = ParkingExports::with_modern_worker(SessionState::Running, None, true);
     let (backend, mut delivered) = message_backend_for_session(
         "peer-1",
-        exports,
+        exports.clone(),
         &[],
         Arc::new(|| {}),
         mj_core::relay::RELAY_STRUCTURED_MAILBOX_PROTOCOL,
@@ -6595,6 +6662,7 @@ async fn send_message_to_protocol_34_peer_queues_a_labeled_turn() {
         .execute_subagent_tool("parent-1".into(), request)
         .await;
     assert!(!answer.is_error, "{}", answer.message);
+    assert_eq!(*exports.checkins.lock().unwrap(), Vec::<String>::new());
     let result: serde_json::Value = serde_json::from_str(&answer.message).unwrap();
     assert_eq!(result["via"], "turn");
     let (command_id, command) = delivered.try_recv().unwrap();
@@ -6660,6 +6728,123 @@ async fn send_message_refuses_a_stopped_child_without_queueing() {
 }
 
 #[tokio::test]
+async fn parent_checkin_requires_new_mailbox_or_legacy_prompt_acceptance() {
+    if !isolated_parked_test("parent_checkin_requires_new_mailbox_or_legacy_prompt_acceptance") {
+        return;
+    }
+    let _writer = mj_controller::database::install_isolated_test_writer();
+    store_parent_and_child("child-1");
+    let exports = ParkingExports::with_modern_worker(SessionState::Running, None, true);
+    let (modern, _) = parking_backend_with_protocol(
+        exports.clone(),
+        &[],
+        Arc::new(|| {}),
+        mj_core::relay::RELAY_PROTOCOL_VERSION,
+    );
+    for (request_id, peer_accepted) in [
+        ("mailbox", false),
+        ("mailbox", false),
+        ("peer-catchup", true),
+        ("peer-catchup", true),
+    ] {
+        modern
+            .deliver_to_own_child(
+                "child-1".into(),
+                "continue".into(),
+                request_id.into(),
+                7,
+                peer_accepted,
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        *exports.checkins.lock().unwrap(),
+        vec!["child-1", "child-1"]
+    );
+    exports.checkins.lock().unwrap().clear();
+    exports.set_child_state(SessionState::Stopped);
+    assert!(
+        modern
+            .deliver_to_own_child(
+                "child-1".into(),
+                "continue".into(),
+                "stopped".into(),
+                7,
+                false
+            )
+            .await
+            .is_err()
+    );
+    assert!(exports.checkins.lock().unwrap().is_empty());
+    exports.set_child_state(SessionState::Running);
+    let (legacy_failure, _) = parking_backend_with_protocol(
+        exports.clone(),
+        &[true],
+        Arc::new(|| {}),
+        mj_core::relay::RELAY_LEGACY_MAILBOX_PROTOCOL,
+    );
+    assert!(
+        legacy_failure
+            .deliver_to_own_child(
+                "child-1".into(),
+                "continue".into(),
+                "failed-turn".into(),
+                7,
+                false
+            )
+            .await
+            .is_err()
+    );
+    assert!(exports.checkins.lock().unwrap().is_empty());
+    let mut projection = mj_core::state::MaterializedSession::empty("child-1");
+    projection.applied_event_ordinal = 9;
+    projection.applied_event_digest = format!("{:064x}", 9);
+    projection
+        .queued_prompts
+        .push(mj_core::state::MaterializedQueuedPrompt {
+            command_id: mj_core::continuation::GeneratedPrompt::subagent_input_id("replayed-turn"),
+            kind: mj_core::state::QueuedCommandKind::Prompt,
+            content: Vec::new(),
+            queued_at_ms: 1,
+            accepted_ordinal: Some(9),
+        });
+    mj_controller::database::save_materialized_session(&projection).unwrap();
+    let (legacy, mut delivered) = parking_backend_with_protocol(
+        exports.clone(),
+        &[],
+        Arc::new(|| {}),
+        mj_core::relay::RELAY_LEGACY_MAILBOX_PROTOCOL,
+    );
+    let replay = legacy
+        .deliver_to_own_child(
+            "child-1".into(),
+            "continue".into(),
+            "replayed-turn".into(),
+            7,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.turn_id, Some(9));
+    assert!(delivered.try_recv().is_err());
+    assert!(exports.checkins.lock().unwrap().is_empty());
+    let accepted = legacy
+        .deliver_to_own_child(
+            "child-1".into(),
+            "continue".into(),
+            "new-turn".into(),
+            7,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(accepted.turn_id, Some(9));
+    assert!(delivered.try_recv().is_ok());
+    assert_eq!(*exports.checkins.lock().unwrap(), vec!["child-1"]);
+}
+
+#[tokio::test]
 async fn send_message_uses_a_turn_for_a_protocol_33_child() {
     if !isolated_parked_test("send_message_uses_a_turn_for_a_protocol_33_child") {
         return;
@@ -6668,7 +6853,7 @@ async fn send_message_uses_a_turn_for_a_protocol_33_child() {
     store_parent_and_child("child-1");
     let exports = ParkingExports::with_modern_worker(SessionState::Running, None, true);
     let (backend, mut delivered) = parking_backend_with_protocol(
-        exports,
+        exports.clone(),
         &[],
         Arc::new(|| {}),
         mj_core::relay::RELAY_LEGACY_MAILBOX_PROTOCOL,
@@ -6687,6 +6872,10 @@ async fn send_message_uses_a_turn_for_a_protocol_33_child() {
         .execute_subagent_tool("parent-1".into(), request)
         .await;
     assert!(!answer.is_error, "{}", answer.message);
+    assert_eq!(
+        *exports.checkins.lock().unwrap(),
+        vec!["child-1".to_owned()]
+    );
     let result: serde_json::Value = serde_json::from_str(&answer.message).unwrap();
     assert_eq!(result["status"], "submitted");
     assert_eq!(result["via"], "turn");
@@ -6880,12 +7069,7 @@ async fn outbox_prunes_pending_messages_for_stopped_children_only() {
     };
     enqueue("subagent-message-pending", "child-1", "parent", true);
     enqueue("subagent-message-delivered", "child-1", "parent", true);
-    mj_controller::database::mark_mailbox_event_accepted(
-        "subagent-message-delivered",
-        "mailbox-delivered",
-        1,
-    )
-    .unwrap();
+    record_mailbox_receipt("subagent-message-delivered", "mailbox-delivered", 1).unwrap();
     enqueue("api:parent-1:keep-for-resume", "parent-1", "api", false);
 
     assert_eq!(
@@ -7132,6 +7316,7 @@ async fn replayed_child_input_reuses_durable_acceptance_without_a_second_prompt(
     for (ordinal, command) in [(10, "subagent-input-request"), (11, "newer-turn")] {
         mj_controller::database::apply_projection_event(
             "child-1",
+            mj_controller::database::read_projection_generation("child-1").unwrap(),
             ordinal,
             &format!("{:064x}", ordinal - 1),
             &format!("{ordinal:064x}"),
@@ -7415,8 +7600,7 @@ async fn queued_input_is_visible_through_wait_and_list_agents() {
         )
         .unwrap();
         if accepted {
-            mj_controller::database::mark_mailbox_event_accepted(&key, "mailbox-delivered", 12)
-                .unwrap();
+            record_mailbox_receipt(&key, "mailbox-delivered", 12).unwrap();
         }
     }
     let mut conversation = mj_core::state::MaterializedSession::empty("child-1");
@@ -7872,6 +8056,7 @@ async fn a_review_verdict_for_a_parked_sub_agent_starts_it_and_reaches_its_relay
     use crate::review_host::ReviewEnvironment;
     let _writer = mj_controller::database::install_isolated_test_writer();
     store_parent_and_child("child-1");
+    store_parent_and_child_with_handback("child-no-handback", false);
     let verdict = |key: &str| mj_core::mailbox::MailboxEvent {
         key: key.into(),
         source: "review".into(),
@@ -7883,7 +8068,14 @@ async fn a_review_verdict_for_a_parked_sub_agent_starts_it_and_reaches_its_relay
             base_commit: "aaaaaaa".into(),
             head_commit: "bbbbbbb".into(),
             tree: "ccccccc".into(),
-            verdict: mj_core::review::verdict::ReviewVerdict::Clean,
+            verdict: mj_core::review::verdict::ReviewVerdict::Findings {
+                synthesis: "a finding".into(),
+                evidence: mj_core::review::verdict::ReviewPassEvidence {
+                    chain_round: Some(3),
+                    checkin: Some(mj_core::review::verdict::ReviewCheckinTarget::User),
+                    ..Default::default()
+                },
+            },
         },
     };
     let environment = crate::review_host::ControllerEnvironment::default();
@@ -7893,7 +8085,38 @@ async fn a_review_verdict_for_a_parked_sub_agent_starts_it_and_reaches_its_relay
     environment
         .enqueue_verdict("child-1", &verdict("push-review:child"))
         .unwrap();
+    environment
+        .enqueue_verdict("child-no-handback", &verdict("push-review:no-handback"))
+        .unwrap();
     let pending = mj_controller::database::pending_mailbox_events(10).unwrap();
+    for (target, expected) in [
+        (
+            "parent-1",
+            mj_core::review::verdict::ReviewCheckinTarget::User,
+        ),
+        (
+            "child-1",
+            mj_core::review::verdict::ReviewCheckinTarget::Parent,
+        ),
+        (
+            "child-no-handback",
+            mj_core::review::verdict::ReviewCheckinTarget::User,
+        ),
+    ] {
+        let row = pending
+            .iter()
+            .find(|row| row.target_session_id == target)
+            .unwrap();
+        let event: mj_core::mailbox::MailboxEvent = serde_json::from_str(&row.event_json).unwrap();
+        let mj_core::mailbox::MailboxEventBody::ReviewVerdict {
+            verdict: mj_core::review::verdict::ReviewVerdict::Findings { evidence, .. },
+            ..
+        } = event.body
+        else {
+            panic!("expected findings")
+        };
+        assert_eq!(evidence.checkin, Some(expected));
+    }
     let unpark_of = |target: &str| {
         pending
             .iter()
@@ -7960,12 +8183,10 @@ async fn a_review_verdict_for_a_parked_sub_agent_starts_it_and_reaches_its_relay
         panic!("the verdict arrives as a mailbox event")
     };
     assert_eq!(event.key, "push-review:child");
-    assert_eq!(
-        event.body,
-        mj_core::mailbox::MailboxEventBody::PlainText {
-            text: "Review clean for commits aaaaaaa..bbbbbbb in /workspace/app. Tree ccccccc is recorded as reviewed.\nReview finished; this is the final result. No reviewers are still running.".into(),
-        }
-    );
+    let mj_core::mailbox::MailboxEventBody::PlainText { text } = event.body else {
+        panic!("expected rendered verdict")
+    };
+    assert!(text.contains("call `handback`"));
     reply.send(Ok(3)).unwrap();
     assert_eq!(
         delivery.await.unwrap().unwrap(),
@@ -8653,10 +8874,7 @@ fn observed_work() -> mj_core::work_facts::WorkFacts {
         }),
         worktree: Observed::Known(WorktreeFacts {
             directory: "/work/task".into(),
-            head: Some(HeadCommit {
-                sha: "1a2b3c4d5e6f".into(),
-                subject: Observed::Known("Fix parser".into()),
-            }),
+            head: Some(HeadCommit::new("1a2b3c4d5e6f")),
             branch: Some("task".into()),
             changed: 1,
             modified: 0,
@@ -9850,6 +10068,8 @@ impl ExportRuntime for OracleExports {
             }
             let id = format!("oracle-{}", self.requests.lock().unwrap().len() + 1);
             let relation = mj_core::subagent::SubagentRecord {
+                task_type: None,
+                spawn_worktree: None,
                 resume_with_parent: false,
                 kind: request.kind,
                 reviewer_launch: None,
@@ -10639,6 +10859,8 @@ async fn list_agents_uses_current_session_details_and_counts_only_live_direct_ch
         mj_controller::database::register_subagent_with_startup(
             &record,
             &mj_core::subagent::SubagentRecord {
+                task_type: None,
+                spawn_worktree: None,
                 resume_with_parent: false,
                 kind: match category {
                     "oracle" => mj_core::subagent::SubagentKind::Oracle,

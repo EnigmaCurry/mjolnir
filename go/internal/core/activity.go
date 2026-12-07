@@ -57,6 +57,8 @@ type ActivityFacts struct {
 	TurnStartedAtMs *int64 `json:"turn_started_at_ms"`
 	// QueuedCommands is the commands accepted and waiting behind the one in flight.
 	QueuedCommands int `json:"queued_commands"`
+	// SteeringSettling is whether a steering request is still settling.
+	SteeringSettling bool `json:"steering_settling"`
 	// ToolsInFlight is the tool calls the agent has open, oldest first.
 	ToolsInFlight []InFlightToolCall `json:"tools_in_flight"`
 	// BackgroundStartedAtMs is the oldest start among background commands
@@ -738,10 +740,15 @@ func SubmitBlockers(facts *ActivityFacts) []string {
 // judgment, unlike in HasWorkInFlight, which asks whether killing the worker
 // loses work.
 func DriverPresent(facts *ActivityFacts) bool {
+	return DriverPresentAt(facts, EpochMillis())
+}
+
+// DriverPresentAt is the driver predicate at a caller-supplied instant.
+func DriverPresentAt(facts *ActivityFacts, nowMs int64) bool {
 	state := Classify(facts)
 	return state.Kind == ActivityStateGoal ||
 		state.HasWorkInFlight() ||
-		TurnImminent(facts, EpochMillis())
+		TurnImminent(facts, nowMs)
 }
 
 // IsQuiet reports whether nothing at all is happening, including no
@@ -886,6 +893,9 @@ type CheckpointWait interface {
 	isCheckpointWait()
 }
 
+// CheckpointWaitSteeringSettling: a steering request is still settling.
+type CheckpointWaitSteeringSettling struct{}
+
 // CheckpointWaitProviderWork is provider-owned work that a checkpoint cut
 // would capture half done. The text is CheckpointBlocker's reason.
 type CheckpointWaitProviderWork struct {
@@ -897,8 +907,9 @@ type CheckpointWaitProviderWork struct {
 // HasWorkInFlight.
 type CheckpointWaitWorkInFlight struct{}
 
-func (CheckpointWaitProviderWork) isCheckpointWait() {}
-func (CheckpointWaitWorkInFlight) isCheckpointWait() {}
+func (CheckpointWaitSteeringSettling) isCheckpointWait() {}
+func (CheckpointWaitProviderWork) isCheckpointWait()     {}
+func (CheckpointWaitWorkInFlight) isCheckpointWait()     {}
 
 // RoutineCheckpointWait reports whether a routine checkpoint may start now
 // (nil), or why it has to wait.
@@ -913,6 +924,9 @@ func (CheckpointWaitWorkInFlight) isCheckpointWait() {}
 // asked different questions, the coordinator started copies that the barrier
 // then deferred, once a second for as long as the disagreement lasted.
 func RoutineCheckpointWait(facts *ActivityFacts, harness HarnessKind) CheckpointWait {
+	if facts.SteeringSettling {
+		return CheckpointWaitSteeringSettling{}
+	}
 	if reason, blocked := CheckpointBlocker(facts, harness); blocked {
 		return CheckpointWaitProviderWork{Reason: reason}
 	}

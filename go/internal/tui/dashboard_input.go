@@ -756,7 +756,7 @@ func (d *DashboardState) openSelectedSession() DashboardAction {
 		d.FocusPrompt()
 		return DashboardActionNone{}
 	}
-	if operation, ok := (*d.sessionOperations.Get())[session.ID]; ok {
+	if operation := d.sessionOperations.Get().GetShared(session.ID); operation != nil {
 		label := operation.kind.Label()
 		if cancel, ok := d.FirstKeyLabel(CommandIdCancelOperation); ok {
 			d.notices.Set(fmt.Sprintf("%s is in progress; press %s to cancel it.", label, cancel))
@@ -783,9 +783,9 @@ func (d *DashboardState) openSelectedSession() DashboardAction {
 		return DashboardActionNone{}
 	}
 	if d.TransitionFailureKind(session.ID) != nil {
-		return recoverFailed(session.Checkpoint != nil || session.Target != nil, false)
+		return recoverFailed(d.verdict(session.ID).RecoveryAvailable, false)
 	}
-	if operation, ok := d.moveOperations.Get(session.ID); ok && operation.OffersRetry() {
+	if operation, ok := d.moveOperations.Get(session.ID); ok && d.verdict(session.ID).MoveRetry {
 		dialog := newConfirmDialog(ConfirmationRecoverMove{Operation: operation})
 		d.mode = ModeConfirm{&dialog}
 		return DashboardActionNone{}
@@ -802,7 +802,7 @@ func (d *DashboardState) openSelectedSession() DashboardAction {
 	// Failed sessions can be inspected or resumed in their retained
 	// environment.
 	if session.State == core.SessionStateError {
-		return recoverFailed(session.Checkpoint != nil || session.Target != nil, false)
+		return recoverFailed(d.verdict(session.ID).RecoveryAvailable, false)
 	}
 	sessionID := session.ID
 	d.FocusPrompt()

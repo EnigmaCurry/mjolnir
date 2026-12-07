@@ -44,16 +44,19 @@ impl Controller {
             .is_some_and(|bundle| missing.contains(&bundle.primary_repo));
         let plain = super::layout::is_plain_project_directory(session);
         let borrowed = matches!(manifest.git, mj_core::relay::GitCapture::Borrowed);
-        let repositories = destinations
+        let mut repositories: Vec<_> = destinations
             .into_iter()
             .filter(|(id, _, _)| {
                 !missing.contains(id)
                     && !(id == super::HOST_CHECKOUT_REPOSITORY
                         && primary_missing
                         && checkout.project_directory().is_some())
-                    && (plain
+                    && (manifest.history_only
+                        || plain
                         || (!borrowed
-                            && if manifest.repositories_covered.is_empty() {
+                            && if manifest.retained_checkouts.contains_key(id) {
+                                true
+                            } else if manifest.repositories_covered.is_empty() {
                                 id == &primary
                             } else {
                                 manifest.repositories_covered.contains(id)
@@ -61,6 +64,7 @@ impl Controller {
             })
             .map(
                 |(id, relative_destination, base_commit)| mj_core::archive::RepositoryMetadata {
+                    review_refs_metadata_only: manifest.retained_checkouts.contains_key(&id),
                     id,
                     relative_destination,
                     checkout_subdirectory: None,
@@ -71,7 +75,6 @@ impl Controller {
                     base_commit,
                     head_commit: String::new(),
                     branch: None,
-                    review_refs_metadata_only: false,
                     review_baseline_ref: None,
                     saved_refs: Default::default(),
                     stash_stack: Vec::new(),
@@ -80,12 +83,34 @@ impl Controller {
                 },
             )
             .collect();
+        if manifest.history_only {
+            for template in &mut repositories {
+                let id = if template.id == super::HOST_CHECKOUT_REPOSITORY {
+                    session
+                        .project_bundle(&self.config)
+                        .context("session bundle is missing")?
+                        .primary_repo
+                        .clone()
+                } else {
+                    template.id.clone()
+                };
+                let source =
+                    super::super::worktree::history_only_mirror_source(session, &self.config, &id)?;
+                if let Some(source) = source {
+                    template.origin = source.fetch_url;
+                    template.push_urls = source.push_urls;
+                }
+                template.review_refs_metadata_only = true;
+            }
+        }
         Ok((primary, repositories))
     }
     pub(in crate::controller) fn prepare_mirror_archive(
         &self,
         record: &SessionRecord,
         selection: &crate::controller::resume::RestoreSelection,
+        converting_raw: bool,
+        conversion_source: Option<&mj_core::remote_git::NetworkGitSource>,
         _sync_exclusion: &mj_core::recovery_gate::ProjectMemorySyncGuard,
     ) -> Result<PreparedMirrorArchive> {
         let crate::controller::resume::RestoreSource::Mirror(generation) = &selection.source else {
@@ -105,14 +130,29 @@ impl Controller {
                     .clone()
                     .context("selected mirror fields were not verified")?,
             )?;
-        let (primary, repositories) =
+        let (primary, mut repositories) =
             self.mirror_repository_templates(record, manifest, &selection.missing_repositories)?;
+        if let Some(source) = conversion_source
+            && let Some(template) = repositories
+                .iter_mut()
+                .find(|template| template.id == primary)
+        {
+            template.origin = source.fetch_url.clone();
+            template.push_urls = source.push_urls.clone();
+        }
         let session = mj_core::archive::SessionManifest {
             id: record.id.clone(),
             title: record.title.clone(),
             harness_kind: record.harness_kind,
             profile_id: record.last_profile.clone(),
-            native_session_id: record.native_session_id.clone().unwrap_or_default(),
+            // Legacy workers omit evidence, so their record has no barrier guarantee.
+            native_session_id: selection
+                .mirror_fields
+                .as_ref()
+                .and_then(|fields| fields.native_use_evidence.as_ref())
+                .map(|evidence| evidence.native_session_id.clone())
+                .or_else(|| record.native_session_id.clone())
+                .unwrap_or_default(),
             created_at: record.created_at.clone(),
             checkpointed_at: generation.published_at.clone(),
             hel_version: env!("CARGO_PKG_VERSION").into(),
@@ -124,9 +164,32 @@ impl Controller {
             target_kind: "mirror".into(),
             details: Default::default(),
         };
+        let mapped_primary = if converting_raw
+            && primary == super::HOST_CHECKOUT_REPOSITORY
+            && !super::layout::is_plain_project_directory(record)
+        {
+            record
+                .project_bundle(&self.config)
+                .map(|bundle| bundle.primary_repo.clone())
+        } else {
+            None
+        };
+        if let Some(id) = mapped_primary.as_deref()
+            && let Some(repository) = record.project_bundle(&self.config).and_then(|bundle| {
+                bundle
+                    .repositories
+                    .iter()
+                    .find(|repository| repository.id == id)
+            })
+            && let Some(template) = repositories
+                .iter_mut()
+                .find(|template| template.id == super::HOST_CHECKOUT_REPOSITORY)
+        {
+            template.relative_destination = repository.destination.clone();
+        }
         let bundle = mj_core::archive::BundleManifest {
             id: record.bundle_id.clone(),
-            primary_repository: primary,
+            primary_repository: mapped_primary.clone().unwrap_or(primary),
         };
         let frontier = prepared.canonical.event_frontier;
         let archive = mj_checkpoint::mirror::synthesize_verified_mirror_archive(
@@ -136,6 +199,9 @@ impl Controller {
             target,
             bundle,
             repositories,
+            mapped_primary
+                .as_deref()
+                .map(|id| (super::HOST_CHECKOUT_REPOSITORY, id)),
             &layout.mirror_archive_temp_dir(),
         )?;
         Ok(PreparedMirrorArchive {
@@ -224,7 +290,14 @@ impl Controller {
             title: record.title.clone(),
             harness_kind: record.harness_kind,
             profile_id: record.last_profile.clone(),
-            native_session_id: record.native_session_id.clone().unwrap_or_default(),
+            // Legacy workers omit evidence, so their record has no barrier guarantee.
+            native_session_id: selection
+                .mirror_fields
+                .as_ref()
+                .and_then(|fields| fields.native_use_evidence.as_ref())
+                .map(|evidence| evidence.native_session_id.clone())
+                .or_else(|| record.native_session_id.clone())
+                .unwrap_or_default(),
             created_at: record.created_at.clone(),
             checkpointed_at: generation.published_at.clone(),
             hel_version: env!("CARGO_PKG_VERSION").into(),
@@ -261,6 +334,7 @@ impl Controller {
             } else {
                 Vec::new()
             },
+            None,
             &layout.mirror_archive_temp_dir(),
         )
     }
@@ -280,6 +354,7 @@ impl Controller {
             &record,
             &self.config,
             crate::controller::resume::RestoreScope::GitOnly,
+            None,
         )?;
         if matches!(
             selection.source,

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -198,6 +199,8 @@ func TestAContainerTargetWithoutAnImageUsesTheDefaultAndNamesUnknownKeys(t *test
 
 	// The list of known keys is every setting a container table can carry.
 	everySetting := ContainerTemplate{
+		Gpus:             configTestPtr("all"),
+		ShmSize:          configTestPtr("1g"),
 		MemoryHardLimit:  configTestPtr(true),
 		Image:            "a:1",
 		PullPolicy:       ImagePullPolicyNever,
@@ -867,15 +870,16 @@ func TestNestedHomeMappingKeepsConfigCredentialsAndSessionDataTogether(t *testin
 		credential string
 	}{
 		{HarnessKindMuse, "auth.json"},
+		{HarnessKindMuseNative, "auth.json"},
 		{HarnessKindOpenCode, ".data/opencode/mjolnir-credentials.json"},
 	} {
-		home := Join("/private/session", test.kind.ID())
+		home := Join("/private/session", test.kind.ProductLeaf())
 		environment := map[string]string{"XDG_DATA_HOME": "/unrelated"}
 		test.kind.ConfigureHomeEnvironment(home, environment)
 		if environment["XDG_CONFIG_HOME"] != "/private/session" {
 			t.Fatalf("%v config home %q", test.kind, environment["XDG_CONFIG_HOME"])
 		}
-		if want := fmt.Sprintf("/private/session/%s/.data", test.kind.ID()); environment["XDG_DATA_HOME"] != want {
+		if want := fmt.Sprintf("/private/session/%s/.data", test.kind.ProductLeaf()); environment["XDG_DATA_HOME"] != want {
 			t.Fatalf("%v data home %q", test.kind, environment["XDG_DATA_HOME"])
 		}
 		if got := test.kind.HomeFromEnvironment(environment["XDG_CONFIG_HOME"]); !samePath(got, home) {
@@ -884,6 +888,71 @@ func TestNestedHomeMappingKeepsConfigCredentialsAndSessionDataTogether(t *testin
 		if got := HarnessAuthenticationMarker(test.kind, home); !samePath(got, filepath.Join(home, test.credential)) {
 			t.Fatalf("%v marker %q", test.kind, got)
 		}
+	}
+}
+
+func TestNativeMuseSharesMuseCodeHomeAuthAndSessions(t *testing.T) {
+	home := "/private/instance/profiles/work/muse"
+	if got := HarnessKindMuseNative.ProductLeaf(); got != "muse" {
+		t.Fatalf("product leaf %q", got)
+	}
+	if got := HarnessKindMuseNative.DefaultHomeLeaf(); got != ".config/muse" {
+		t.Fatalf("default home leaf %q", got)
+	}
+	if got, want := HarnessKindMuseNative.ManagedProfileHomeIn("/config", "work"), "/config/profiles/work/muse"; !samePath(got, want) {
+		t.Fatalf("managed profile home %q, want %q", got, want)
+	}
+	if got, ok := HarnessKindMuseNative.NestedDataDir(home); !ok || !samePath(got, filepath.Join(home, ".data/muse")) {
+		t.Fatalf("nested data dir %q, %v", got, ok)
+	}
+	if got := HarnessKindMuseNative.NativeSessionDirs(); !slices.Equal(got, []string{".data/muse/sessions"}) {
+		t.Fatalf("native session dirs %v", got)
+	}
+	if got := HarnessKindMuseNative.BridgeArgs(ExecutionPolicyConfiguredApprovals); !slices.Equal(got, []string{"acp", "--trust-workspace"}) {
+		t.Fatalf("bridge args %v", got)
+	}
+	if got := HarnessKindMuseNative.BridgeArgs(ExecutionPolicyUnconstrained); !slices.Equal(got, []string{"acp", "--trust-workspace", "--disable-sandbox"}) {
+		t.Fatalf("unconstrained bridge args %v", got)
+	}
+	if _, ok := HarnessKindMuseNative.ExecutionEnforcement(ExecutionPolicyConfiguredApprovals); ok {
+		t.Fatal("configured approvals preserve Muse's own mode and approval judge")
+	}
+	isolated, ok := HarnessKindMuseNative.ExecutionEnforcement(ExecutionPolicyUnconstrained)
+	if !ok {
+		t.Fatal("isolated targets select Muse's allowAll mode")
+	}
+	if mode, ok := isolated.ACPMode(); !ok || mode != "allowAll" {
+		t.Fatalf("acp mode %q, %v", mode, ok)
+	}
+	if flag, ok := isolated.LaunchFlag(); !ok || flag != "--disable-sandbox" {
+		t.Fatalf("launch flag %q, %v", flag, ok)
+	}
+	if isolated.Label() != "allowAll / sandbox-off" {
+		t.Fatalf("label %q", isolated.Label())
+	}
+	if HarnessKindMuseNative.DiscoveredBySetup() {
+		t.Fatal("setup detects the native adapter")
+	}
+	if !HarnessKindMuse.DiscoveredBySetup() {
+		t.Fatal("setup does not detect Muse")
+	}
+}
+
+func TestNativeMuseProfileHomeEndsInMusesXdgLeaf(t *testing.T) {
+	config := DefaultConfig()
+	config.Profiles["work"] = NewHarnessProfile(HarnessKindMuseNative, "/profiles/work/muse")
+	if err := config.Validate(); err != nil {
+		t.Fatalf("the XDG leaf is muse, not the kind id: %v", err)
+	}
+	profile := config.Profiles["work"]
+	profile.Home = "/profiles/work/muse-native"
+	config.Profiles["work"] = profile
+	err := config.Validate()
+	if err == nil {
+		t.Fatal("a home that is not muse validated")
+	}
+	if !strings.Contains(err.Error(), "must end in /muse") {
+		t.Fatal(err.Error())
 	}
 }
 
@@ -913,7 +982,7 @@ func configTestSampleConfig() Config {
 func TestEveryHarnessIsPointedAtItsStagedHome(t *testing.T) {
 	for _, kind := range HarnessKindAll {
 		environment := map[string]string{}
-		home := filepath.Join("/private/session", kind.ID())
+		home := filepath.Join("/private/session", kind.ProductLeaf())
 		kind.ConfigureStagedHomeEnvironment(home, environment)
 		value, ok := environment[kind.HomeEnv()]
 		if !ok {
@@ -1068,7 +1137,7 @@ func TestUnconstrainedEnforcementSplitsAcpModesFromLaunchControls(t *testing.T) 
 func TestConfiguredApprovalsPreserveOtherProfilesAndSelectGuardians(t *testing.T) {
 	for _, kind := range HarnessKindAll {
 		stored := DefaultConfig()
-		profile := NewHarnessProfile(kind, filepath.Join("/profiles", kind.ID()))
+		profile := NewHarnessProfile(kind, filepath.Join("/profiles", kind.ProductLeaf()))
 		profile.MjolnirGuardian = false
 		stored.Profiles["p"] = profile
 		config := configTestFromTOML(t, configTestTOML(t, stored))
@@ -1095,10 +1164,16 @@ func TestConfiguredApprovalsPreserveOtherProfilesAndSelectGuardians(t *testing.T
 	}
 	configTestLacks(t, configTestTOML(t, config), "[guardian]")
 
-	config.Guardian = GuardianConfig{Enabled: false, LocalClassifier: false, UseGPU: false}
+	gpuDevice := uint32(2)
+	config.Guardian = GuardianConfig{Enabled: false, LocalClassifier: false, UseGPU: false, GpuDevice: &gpuDevice, ContainerPermissions: PermissionModeGuardian}
 	loaded := configTestFromTOML(t, configTestTOML(t, config))
-	if loaded.Guardian != config.Guardian {
+	if !loaded.Guardian.Equal(config.Guardian) {
 		t.Fatalf("round trip [guardian]: %+v", loaded.Guardian)
+	}
+	beyond := uint32(math.MaxInt32) + 1
+	config.Guardian.GpuDevice = &beyond
+	if config.Validate() == nil {
+		t.Fatal("a GPU device index beyond i32 validated")
 	}
 
 	profileOn := NewHarnessProfile(HarnessKindKimi, "/profiles/kimi")
@@ -2801,6 +2876,14 @@ machine = "ec2"
 	if nitro.ExecutionPolicy() != ExecutionPolicyUnconstrained || !ContainerMemoryIsHardLimit(nitro) {
 		t.Fatal("nitro policy")
 	}
+	guardian := GuardianConfig{Enabled: true, LocalClassifier: true, UseGPU: true, ContainerPermissions: PermissionModeGuardian}
+	recorded := TargetRuntimeSettingsFromTemplateWithGuardian(config.Targets["ec2-nitro"], guardian)
+	if recorded.ExecutionPolicy != ExecutionPolicyConfiguredApprovals {
+		t.Fatalf("recorded policy %v", recorded.ExecutionPolicy)
+	}
+	if TargetRuntimeSettingsFromTemplate(config.Targets["ec2-nitro"]).ExecutionPolicy != ExecutionPolicyUnconstrained {
+		t.Fatal("a template recorded without a guardian setting is unconstrained")
+	}
 	configTestWrite(t, path, source+"memory_hard_limit = false\n")
 	configTestContains(t, configTestLoadError(t, path), "cannot disable memory_hard_limit")
 	configTestWrite(t, path, source+"memory_hard_limit = true\n")
@@ -3023,7 +3106,7 @@ model = "kimi-k2.5"
 	saved := configTestReadFile(t, path)
 	configTestLacks(t, saved, "yolo")
 	configTestLacks(t, saved, "use_same_on_all_targets")
-	configTestContains(t, saved, "version = 24")
+	configTestContains(t, saved, fmt.Sprintf("version = %d", ConfigVersion))
 }
 
 func TestSubagentConfigRejectsSameProviderInOneCategory(t *testing.T) {
@@ -3533,4 +3616,126 @@ func TestRoleDiffDescribesOrderAndMultipleChanges(t *testing.T) {
 	b.BriefWriter = &writer
 	check(diff(a, b), "Subtle: reordered (b, a); Brief writer: off → writer")
 	check(diff(b, a), "Subtle: reordered (a, b); Brief writer: writer → off")
+}
+
+func TestMcpServersUpgradeFromVersion24AndRoundTripReferences(t *testing.T) {
+	text := `version = 24
+
+[mcp.servers.context7]
+command = "npx"
+args = ["-y", "@upstash/context7-mcp"]
+env = { CONTEXT7_KEY = { from_secret = "MCP_TEST_KEY" } }
+`
+	config := configTestFromTOML(t, text)
+	if config.Version != ConfigVersion {
+		t.Fatalf("version %d, want %d", config.Version, ConfigVersion)
+	}
+	server := config.Mcp.Servers["context7"]
+	if !reflect.DeepEqual(server.Args, []string{"-y", "@upstash/context7-mcp"}) {
+		t.Fatalf("args %v", server.Args)
+	}
+	if source := server.Env.Sources()["CONTEXT7_KEY"]; !reflect.DeepEqual(source, EnvironmentValue(EnvironmentValueFromSecret{Value: "MCP_TEST_KEY"})) {
+		t.Fatalf("env source %#v", source)
+	}
+
+	// A save writes the current version and keeps the reference, not the
+	// secret it resolved to.
+	saved := configTestTOML(t, config)
+	configTestContains(t, saved, `from_secret = "MCP_TEST_KEY"`)
+	reparsed := configTestFromTOML(t, saved)
+	if !serdeEqual(reparsed.Mcp, config.Mcp) {
+		t.Fatalf("reparsed %+v, want %+v", reparsed.Mcp, config.Mcp)
+	}
+
+	reserved := DefaultConfig()
+	reserved.Mcp.Servers = map[string]McpServerConfig{"mj-agents": {Command: "server"}}
+	if err := reserved.Validate(); err == nil || !strings.Contains(err.Error(), "reserved by Mjolnir") {
+		t.Fatalf("validate: %v", err)
+	}
+
+	// serde matches member names exactly: `Command` is not `command` and
+	// `ARGS` is not `args`, so the server has no command (which validation
+	// refuses) and no arguments, and `SERVERS` is no `servers`.
+	cased := configTestFromTOML(t, "version = 24\n\n[mcp.servers.x]\nCommand = \"foo\"\nARGS = [\"-y\"]\n")
+	if server := cased.Mcp.Servers["x"]; server.Command != "" || len(server.Args) != 0 {
+		t.Fatalf("a differently cased key was read: %+v", server)
+	}
+	if err := cased.Validate(); err == nil || !strings.Contains(err.Error(), "needs a non-empty command") {
+		t.Fatalf("validate: %v", err)
+	}
+	upper := configTestFromTOML(t, "version = 24\n\n[mcp.SERVERS.x]\ncommand = \"foo\"\n")
+	if len(upper.Mcp.Servers) != 0 {
+		t.Fatalf("a differently cased section was read: %+v", upper.Mcp.Servers)
+	}
+}
+
+func TestContainerGpuAndShmParsing(t *testing.T) {
+	all, err := ParseContainerGpus(" ALL ")
+	if err != nil || !all.All {
+		t.Fatalf("all parsed as %+v, %v", all, err)
+	}
+	devices, err := ParseContainerGpus("0, GPU-abc,0:0")
+	if err != nil || devices.All || !slices.Equal(devices.Devices, []string{"0", "GPU-abc", "0:0"}) {
+		t.Fatalf("devices parsed as %+v, %v", devices, err)
+	}
+	for _, invalid := range []string{
+		"", ",", "0,", "all,0", "0,0", "-1", ".", "..", "0 1", "x/y", "x=y", "\"0\"",
+	} {
+		if _, err := ParseContainerGpus(invalid); err == nil {
+			t.Fatalf("%q parsed", invalid)
+		}
+	}
+	// serde_json reads the unit variant from its map form too, with null.
+	for _, input := range []string{`"All"`, `{"All":null}`} {
+		var gpus ContainerGpus
+		if err := json.Unmarshal([]byte(input), &gpus); err != nil || !gpus.All || len(gpus.Devices) != 0 {
+			t.Fatalf("%s decoded as %+v, %v", input, gpus, err)
+		}
+	}
+	for _, invalid := range []string{`{"All":[]}`, `{"All":false}`, `{"All":null,"Devices":["0"]}`, `{"Devices":null}`} {
+		var gpus ContainerGpus
+		if err := json.Unmarshal([]byte(invalid), &gpus); err == nil {
+			t.Fatalf("%s decoded as %+v", invalid, gpus)
+		}
+	}
+	if size, err := ContainerShmSize("16g"); err != nil || size != int64(16)<<30 {
+		t.Fatalf("16g = %d, %v", size, err)
+	}
+	for _, invalid := range []string{"0", "invalid", "999999999999999999999999g"} {
+		if _, err := ContainerShmSize(invalid); err == nil {
+			t.Fatalf("%q parsed", invalid)
+		}
+	}
+}
+
+func TestContainerGpuAndShmTargetValidationAndRetention(t *testing.T) {
+	var container ContainerTemplate
+	if err := json.Unmarshal([]byte(`{"image":"test", "gpus":"0,2", "shm_size":"16g"}`), &container); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []TargetTemplate{
+		TargetTemplateLocalPodman{ContainerTemplate: container},
+		TargetTemplateLocalDocker{ContainerTemplate: container},
+	} {
+		if err := target.validate("gpu"); err != nil {
+			t.Fatal(err)
+		}
+		retained := target.WithoutLaunchOnlySettings().Container()
+		if retained.Gpus == nil || *retained.Gpus != "0,2" {
+			t.Fatalf("retained gpus %v", retained.Gpus)
+		}
+		if retained.ShmSize == nil || *retained.ShmSize != "16g" {
+			t.Fatalf("retained shm_size %v", retained.ShmSize)
+		}
+	}
+	ssh := SshConnection{Host: "example"}
+	for _, target := range []TargetTemplate{
+		TargetTemplateAppleContainer{ContainerTemplate: container},
+		TargetTemplateSshAppleContainer{SSH: ssh, ContainerTemplate: container},
+		TargetTemplateSshNitro{SSH: ssh, ContainerTemplate: container},
+	} {
+		if err := target.validate("gpu"); err == nil {
+			t.Fatalf("%T accepted GPUs", target)
+		}
+	}
 }

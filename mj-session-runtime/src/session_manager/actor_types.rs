@@ -47,6 +47,8 @@ pub enum ActorCommand {
     },
     FinalLiveSync {
         trigger: &'static str,
+        repositories: Option<Vec<mj_core::relay::SyncRepository>>,
+        history_only: bool,
         reply: oneshot::Sender<Result<FinalSyncReceipt>>,
     },
     RespondElicitation {
@@ -75,16 +77,24 @@ pub enum ActorCommand {
     /// which formatting the error to a string would destroy.
     Lease {
         admission: crate::recovery_gate::RelayLeaseAdmission,
-        idle_replacement: Option<(
-            mj_core::config::HarnessKind,
-            mj_core::activity::WorkerReplacement,
-        )>,
+        mode: LeaseMode,
         reply: oneshot::Sender<Result<ManagedSessionLease>>,
         returns: mpsc::UnboundedSender<ReturnedConnection>,
     },
     /// Periodic work on the actor's own connection. See [`RelayConnectionJob`].
     RelayJob {
         job: Box<dyn RelayConnectionJob>,
+    },
+}
+
+pub enum LeaseMode {
+    Normal,
+    IdleReplacement(
+        mj_core::config::HarnessKind,
+        mj_core::activity::WorkerReplacement,
+    ),
+    IdleSuspend {
+        command_id: String,
     },
 }
 

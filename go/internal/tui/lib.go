@@ -492,7 +492,7 @@ type DashboardActionInstallMbx struct {
 
 // DashboardActionPreviewArchiveSpace measures how much disk Mjolnir's session
 // copies use, and how much an `archive_after_days` value would free, for the
-// SessionWiki settings page. OlderThanDays is the value being shown or typed.
+// history index settings page. OlderThanDays is the value being shown or typed.
 type DashboardActionPreviewArchiveSpace struct {
 	Generation    uint64
 	OlderThanDays *uint32
@@ -749,7 +749,7 @@ type DashboardActionImportSession struct {
 	DisplayTitle    string
 }
 
-// DashboardActionSearchArchivedSessions searches the SessionWiki index for
+// DashboardActionSearchArchivedSessions searches the history index for
 // the resume dialog. Answers can arrive out of order, so the request id
 // decides which one the dialog keeps.
 type DashboardActionSearchArchivedSessions struct {
@@ -1127,9 +1127,9 @@ func (k SessionOperationKind) TransitionKind() *core.SessionTransitionKind {
 
 // Focus is which part of the combined surface owns the keyboard.
 //
-// Workspaces, the four support panes, and the composer share a Tab ring; the
-// transcript is not a stop on it, because it is read with the wheel and
-// PageUp/PageDown rather than driven from the keyboard.
+// Workspaces, the four support panes, the transcript, and the composer share
+// a Tab ring. The transcript is a stop so it can be read and scrolled without
+// the pointer, and while it has focus the composer keeps its draft untouched.
 type Focus uint8
 
 const (
@@ -1138,6 +1138,7 @@ const (
 	FocusQuota
 	FocusTargets
 	FocusNotifications
+	FocusTranscript
 	FocusPrompt
 )
 
@@ -1165,7 +1166,7 @@ func (p SupportPane) Focus() Focus {
 }
 
 // SupportPane is the support pane this focus stands for; ok is false for
-// Workspaces and Prompt.
+// Workspaces, the transcript and Prompt.
 func (f Focus) SupportPane() (pane SupportPane, ok bool) {
 	switch f {
 	case FocusSessions:
@@ -1181,15 +1182,17 @@ func (f Focus) SupportPane() (pane SupportPane, ok bool) {
 	}
 }
 
-// focusOrder is the Tab order: Workspaces, then Sessions, the composer, and
-// the remaining support panes. Shift-Tab walks it backwards.
-var focusOrder = [6]Focus{
+// focusOrder is the Tab order: Tab visits Workspaces, Sessions, the
+// transcript, Notifications, the composer, Targets and Profiles. Shift-Tab
+// reverses it.
+var focusOrder = [7]Focus{
 	FocusWorkspaces,
 	FocusSessions,
+	FocusTranscript,
+	FocusNotifications,
 	FocusPrompt,
 	FocusTargets,
 	FocusQuota,
-	FocusNotifications,
 }
 
 // Mode is the dialog, wizard or overlay that owns the dashboard, or
@@ -1441,8 +1444,8 @@ type DashboardState struct {
 	// arrives, so removals clear stale row badges as well as closing the
 	// review pane.
 	sessionReviewsField    Tracked[map[string][]client.RuntimeReviewView]
-	projectSources         Tracked[map[string]core.ProjectSourceIdentity]
-	checkpointArchiveSizes map[string]*uint64
+	projectSources         Tracked[core.SnapshotMap[string, core.ProjectSourceIdentity]]
+	checkpointArchiveSizes core.SharedSnapshot[map[string]*uint64]
 	// stoppedRecords are stopped records loaded one at a time: the row
 	// picked in the resume dialog, the session `mj go` starts in, and a
 	// session just imported. The runtime feed carries only live sessions;
@@ -1457,7 +1460,7 @@ type DashboardState struct {
 	// records in the same runtime frame.
 	containerUpgradeSessions map[string]struct{}
 	failedLaunchRetries      map[string]struct{}
-	sessionOperations        Tracked[map[string]*SessionOperationDisplay]
+	sessionOperations        Tracked[core.SnapshotMap[string, SessionOperationDisplay]]
 	// standbyPrompts are the real composers parked in front of sessions that
 	// are not attached yet: a Starting/Resuming transition or an in-flight
 	// attach. Keyed per session so each draft stays with its row; the
@@ -1606,13 +1609,29 @@ type DashboardState struct {
 	recentCommands []CommandId
 	// resumeRowsField are the rows the open resume dialog shows, derived from
 	// the records, the scans, and the dialog's own search. Rebuilt where
-	// those change and once a second for the activity labels; empty when no
-	// dialog is open.
+	// those change, in the background; empty when no dialog is open.
 	resumeRowsField []ResumeRow
+	// resumeRowsIdentity is the list identity of resumeRowsField, computed
+	// by the build that produced the rows.
+	resumeRowsIdentity string
+	// resumeFactsInputs are the session-facts revisions the last build read,
+	// so derived attention and activity changes without their own
+	// invalidation still rebuild.
+	resumeFactsInputs *[7]uint64
+	// resumeBuildGeneration is bumped by every invalidation. One build is in
+	// flight at most (resumeBuildInFlight is its generation), and the dirty
+	// flag asks for exactly one more when the inputs changed since it took
+	// them.
+	resumeBuildGeneration uint64
+	resumeBuildInFlight   *uint64
+	resumeBuildDirty      bool
+	// resumeBuildAuto makes a test's rebuild finish at once, as Rust's
+	// #[cfg(test)] field of the same name does.
+	resumeBuildAuto bool
 	// resumeHitCounts is how many rows the current query matched on each
 	// tab, indexed by ResumeTab.index (Rust's [usize; ResumeTab::COUNT]).
-	// All zero when nothing is typed, and always zero for the Live tab,
-	// which matches names rather than the index. Rebuilt beside
+	// All zero when nothing is typed. The Live count is the Live list's own
+	// length, metadata and conversation matches. Rebuilt beside
 	// resumeRowsField, from the same merge, so the tabs a person is not
 	// looking at can still say where their hits are.
 	resumeHitCounts []int
@@ -1830,8 +1849,8 @@ func NewDashboardState(config core.Config, state core.StateState, quotas map[str
 		sessionDetails:             NewTracked(map[string]*SessionDetail{}),
 		unreachableSessions:        NewTracked(map[string]struct{}{}),
 		sessionReviewsField:        NewTracked(map[string][]client.RuntimeReviewView{}),
-		projectSources:             NewTracked(map[string]core.ProjectSourceIdentity{}),
-		checkpointArchiveSizes:     map[string]*uint64{},
+		projectSources:             NewTracked(core.NewSnapshotMap[string, core.ProjectSourceIdentity]()),
+		checkpointArchiveSizes:     core.NewSharedSnapshot(map[string]*uint64{}),
 		notificationDismissals:     NewTracked(core.NewSnapshotMap[string, core.NotificationDismissal]()),
 		sessionVerdicts:            NewTracked(core.NewSnapshotMap[string, client.SessionVerdict]()),
 		servedAttention:            NewTracked(core.NewSnapshotMap[string, core.SessionAttention]()),
@@ -1843,7 +1862,7 @@ func NewDashboardState(config core.Config, state core.StateState, quotas map[str
 		gitStatus:                  map[string]client.DaemonResult[core.SessionGitStatus]{},
 		gitProbeAt:                 map[string]time.Time{},
 		unreachableNotices:         map[string]string{},
-		sessionOperations:          NewTracked(map[string]*SessionOperationDisplay{}),
+		sessionOperations:          NewTracked(core.NewSnapshotMap[string, SessionOperationDisplay]()),
 		standbyPrompts:             map[string]*chat.ChatState{},
 		capacityDetails:            map[string]client.RuntimeHostCapacity{},
 		containerCapacities:        map[string]client.RuntimeContainerCapacity{},
@@ -1861,6 +1880,8 @@ func NewDashboardState(config core.Config, state core.StateState, quotas map[str
 		sessionsFiltersByScope:     map[ChildWorkspace]*SessionsFilter{},
 		sessionsText:               NewTracked(SessionsTextSearch{}),
 		resumeHitCounts:            make([]int, resumeTabCount),
+		resumeRowsIdentity:         "[]",
+		resumeBuildAuto:            testing.Testing(),
 		paneMaximizeEnabledField:   paneMaximizeEnabled,
 		collapsedProjectKeys:       NewTracked(map[string]struct{}{}),
 		renderedFailureDismissals:  map[string]struct{}{},

@@ -319,7 +319,7 @@ func TestDshLaunchUsesNativeAgentsMdWithoutDuplicateSystemPrompt(t *testing.T) {
 	if err := profile.EnsureReady("dsh"); err != nil {
 		t.Fatal(err)
 	}
-	if err := StageProfile(&profile, staged); err != nil {
+	if err := StageProfile(&profile, core.SkillSourcesForHome(profile.Home), staged); err != nil {
 		t.Fatal(err)
 	}
 	if err := profile.EnsureStagedInstructionsDeliverable("dsh", staged); err != nil {
@@ -337,7 +337,7 @@ func TestDshLaunchUsesNativeAgentsMdWithoutDuplicateSystemPrompt(t *testing.T) {
 		!strings.HasSuffix(message, "Shorten the file by at least 1 byte.") {
 		t.Fatal(message)
 	}
-	if err := StageProfile(&profile, staged); err != nil {
+	if err := StageProfile(&profile, core.SkillSourcesForHome(profile.Home), staged); err != nil {
 		t.Fatal(err)
 	}
 	message = refusal(profile.EnsureStagedInstructionsDeliverable("dsh", staged))
@@ -353,7 +353,7 @@ func TestDshLaunchUsesNativeAgentsMdWithoutDuplicateSystemPrompt(t *testing.T) {
 	if err := profile.EnsureReady("dsh"); err != nil {
 		t.Fatal(err)
 	}
-	if err := StageProfile(&profile, staged); err != nil {
+	if err := StageProfile(&profile, core.SkillSourcesForHome(profile.Home), staged); err != nil {
 		t.Fatal(err)
 	}
 	if err := AppendHelTargetEnvironment(core.HarnessKindDsh, staged, &core.TargetsTargetLocator{
@@ -595,4 +595,56 @@ func TestHostBareRestageUnlinksPersonalHomeBeforeInstall(t *testing.T) {
 		t.Fatalf("the link remains: %v", err)
 	}
 	expectPersonal()
+}
+
+// Collection must not run while another process is choosing or publishing a
+// pin, and must not remove a pin that is linked elsewhere (link counts are
+// read only on Unix).
+func TestPinnedWorkerCollectionWaitsForUsersAndKeepsSharedPins(t *testing.T) {
+	directory := t.TempDir()
+	cacheRoot := filepath.Join(directory, "pinned")
+	pin := func(name string) string {
+		pinDirectory := filepath.Join(cacheRoot, name)
+		makeFixtureDir(t, pinDirectory)
+		writeFixture(t, filepath.Join(pinDirectory, "hel"), []byte(name))
+		return filepath.Join(pinDirectory, "hel")
+	}
+	kept := strings.Repeat("a", 64)
+	unused := strings.Repeat("b", 64)
+	linked := strings.Repeat("c", 64)
+	pin(kept)
+	pin(unused)
+	if err := os.Link(pin(linked), filepath.Join(directory, "session-hel")); err != nil {
+		t.Fatal(err)
+	}
+	keep := map[string]struct{}{kept: {}}
+
+	user, err := pinnedCacheUseShared(cacheRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if collected, err := collectPinnedWorkers(cacheRoot, keep); err != nil || collected != nil {
+		t.Fatalf("%+v %v", collected, err)
+	}
+	if _, err := os.Stat(filepath.Join(cacheRoot, unused)); err != nil {
+		t.Fatal(err)
+	}
+	user.drop()
+
+	collected, err := collectPinnedWorkers(cacheRoot, keep)
+	if err != nil || collected == nil {
+		t.Fatalf("%+v %v", collected, err)
+	}
+	if collected.removed != 1 || collected.freedBytes != 64 {
+		t.Fatalf("%+v", collected)
+	}
+	if !isFile(filepath.Join(cacheRoot, kept, "hel")) {
+		t.Fatal("the kept pin was removed")
+	}
+	if _, err := os.Stat(filepath.Join(cacheRoot, unused)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("%v", err)
+	}
+	if !isFile(filepath.Join(cacheRoot, linked, "hel")) {
+		t.Fatal("the pin linked elsewhere was removed")
+	}
 }

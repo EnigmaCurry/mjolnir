@@ -196,10 +196,20 @@ impl HostState {
         if verdict.is_complete()
             && let ReviewVerdict::Findings { synthesis, .. } = &verdict
         {
+            owner.part.record_findings_round(&roots, &key.review_id);
             owner
                 .part
                 .replace_findings(mj_core::storage::PushFindingsRecord {
                     review_id: key.review_id.clone(),
+                    base_commits: deltas
+                        .iter()
+                        .filter_map(|delta| {
+                            delta
+                                .base_commit
+                                .as_ref()
+                                .map(|base| (delta.root.clone(), base.clone()))
+                        })
+                        .collect(),
                     trees: deltas
                         .iter()
                         .map(|delta| {
@@ -211,6 +221,10 @@ impl HostState {
                                 ),
                             )
                         })
+                        .collect(),
+                    stacked: deltas
+                        .iter()
+                        .filter_map(|d| d.stacked.as_ref().map(|id| (d.root.clone(), id.clone())))
                         .collect(),
                     synthesis: synthesis.clone(),
                 });
@@ -234,8 +248,14 @@ impl HostState {
                     session_id: key.session_id.clone(),
                     epoch,
                     review_id: key.review_id.clone(),
+                    events: verdict_events(
+                        &key.session_id,
+                        &key.review_id,
+                        deltas,
+                        &verdict,
+                        &state,
+                    ),
                     state,
-                    events: verdict_events(&key.session_id, &key.review_id, deltas, &verdict),
                     verdict,
                     resolution,
                     delivery: delivery.clone(),
@@ -326,22 +346,39 @@ fn verdict_events(
     review_id: &str,
     deltas: Vec<mj_core::relay::RepoDelta>,
     verdict: &ReviewVerdict,
+    state: &TurnReviewState,
 ) -> Vec<mj_core::mailbox::MailboxEvent> {
     deltas
         .into_iter()
-        .map(|delta| mj_core::mailbox::MailboxEvent {
-            key: format!("push-review:{owner}:{review_id}:{}", delta.root.display()),
-            source: "review".into(),
-            wake: true,
-            created_at_ms: mj_core::clock::epoch_millis().max(0) as u64,
-            body: mj_core::mailbox::MailboxEventBody::ReviewVerdict {
-                review_id: review_id.to_owned(),
-                repository: delta.root,
-                base_commit: delta.base_commit.unwrap_or_default(),
-                head_commit: delta.head_commit.unwrap_or_default(),
-                tree: delta.current_tree,
-                verdict: verdict.clone(),
-            },
+        .map(|delta| {
+            let mut verdict = verdict.clone();
+            if verdict.is_complete()
+                && let ReviewVerdict::Findings { evidence, .. } = &mut verdict
+                && let Some(chain) = state.review_chains.get(&delta.root)
+            {
+                evidence.chain_round = Some(chain.round);
+                let armed = if chain.last_counted_review_id.as_deref() == Some(review_id) {
+                    chain.last_counted_armed
+                } else {
+                    chain.is_armed()
+                };
+                evidence.checkin =
+                    armed.then_some(mj_core::review::verdict::ReviewCheckinTarget::User);
+            }
+            mj_core::mailbox::MailboxEvent {
+                key: format!("push-review:{owner}:{review_id}:{}", delta.root.display()),
+                source: "review".into(),
+                wake: true,
+                created_at_ms: mj_core::clock::epoch_millis().max(0) as u64,
+                body: mj_core::mailbox::MailboxEventBody::ReviewVerdict {
+                    review_id: review_id.to_owned(),
+                    repository: delta.root,
+                    base_commit: delta.base_commit.unwrap_or_default(),
+                    head_commit: delta.head_commit.unwrap_or_default(),
+                    tree: delta.current_tree,
+                    verdict,
+                },
+            }
         })
         .collect()
 }
@@ -376,10 +413,14 @@ pub async fn record_approval(completion: PushCompletion) -> Result<Approval, Str
             )
         })
         .collect();
+    let stacked: std::collections::BTreeMap<_, _> = deltas
+        .iter()
+        .filter_map(|d| d.stacked.as_ref().map(|id| (d.root.clone(), id.clone())))
+        .collect();
     let recorded = tokio::select! {
         biased;
         _ = cancellation.cancelled() => return Err("approval recording cancelled".into()),
-        result = push_action(&control, &owner, ReviewerAction::RecordReviewed { trees }) => result,
+        result = push_action(&control, &owner, ReviewerAction::RecordReviewed { trees, stacked }) => result,
     };
     match recorded {
         Ok(_) => Ok(Approval {

@@ -95,8 +95,18 @@ func RelaySeedForRestore(canonical *core.CanonicalSessionSnapshot, nativeContinu
 		seed.NotificationStack = canonical.NotificationStack
 		seed.AcceptedConfig = core.AcceptedSessionConfigFromArchivedValues(canonical.Session.Configuration.Values)
 	}
+	if queuePolicy.keepsQueue() && canonical.UncertainSteering != nil {
+		steering := *canonical.UncertainSteering
+		seed.UncertainSteering = &steering
+	}
 	if queuePolicy == QueueRestorePolicyRestore {
 		seed.QueuedPrompts = append(seed.QueuedPrompts, canonical.QueuedPrompts...)
+	} else if queuePolicy == QueueRestorePolicyDefer {
+		for _, queued := range canonical.QueuedPrompts {
+			if canonical.UncertainSteering != nil && canonical.UncertainSteering.QueuedPromptID == queued.CommandID {
+				seed.QueuedPrompts = append(seed.QueuedPrompts, queued)
+			}
+		}
 	}
 	seed.NativeSessionUnused = nativeContinuity && CurrentNativeSessionIsUnused(canonical, nil)
 	if archived := canonical.Mailbox; archived != nil {
@@ -233,7 +243,11 @@ func RestoreCheckpointWithNotices(spec *CheckpointRestoreSpec, git GitCommandRun
 	// means either a leaked worker still writing here or an unfinished
 	// teardown, and the seed would be ignored in favour of the stale
 	// snapshot, leaving a frontier no journal can support.
-	if checkpointExists(core.Join(spec.RelayRoot, core.RelayStateFile)) {
+	missing, err := parentRelayMissing(spec.RelayRoot)
+	if err != nil {
+		return nil, err
+	}
+	if !missing {
 		return nil, fmt.Errorf("relay state already present in %s; a previous worker may still be running, refusing to restore over it", spec.RelayRoot)
 	}
 	archive, err := readArchiveForRestore(spec.ArchivePath)
@@ -537,15 +551,13 @@ func RestoreMissingParentCheckpoint(spec *CheckpointRestoreSpec, nativeState Nat
 }
 
 func parentRelayMissing(root string) (bool, error) {
-	state, err := checkpointTryExists(core.Join(root, core.RelayStateFile))
-	if err != nil || state {
-		return false, err
+	for _, artifact := range core.RelayRootDurableArtifacts {
+		exists, err := checkpointTryExists(core.Join(root, artifact))
+		if err != nil || exists {
+			return false, err
+		}
 	}
-	journal, err := checkpointTryExists(core.Join(root, core.RelayJournalDir))
-	if err != nil {
-		return false, err
-	}
-	return !journal, nil
+	return true, nil
 }
 
 func restoreMissingParentRelay(root string, seed *core.RestoredRelaySeed) (bool, error) {
@@ -1416,6 +1428,7 @@ const (
 	nativeRelocationDshNativeLog
 	nativeRelocationAntigravity
 	nativeRelocationOpenCode
+	nativeRelocationMcode
 	nativeRelocationGrokSummary
 	nativeRelocationKimiRegistry
 	nativeRelocationKimiIndex
@@ -1426,7 +1439,7 @@ const (
 // actually rewrite their contents; false when the format does not.
 func nativeArtifactRelocation(harness core.HarnessKind, path string) (nativeRelocation, bool) {
 	switch harness {
-	case core.HarnessKindMuse:
+	case core.HarnessKindMuse, core.HarnessKindMuseNative:
 		if name, ok := checkpointFileName(path); ok && name == "session.jsonl" {
 			return nativeRelocationMuse, true
 		}
@@ -1444,6 +1457,10 @@ func nativeArtifactRelocation(harness core.HarnessKind, path string) (nativeRelo
 	case core.HarnessKindOpenCode:
 		if isSqliteNativeDatabase(harness, path) {
 			return nativeRelocationOpenCode, true
+		}
+	case core.HarnessKindMcode:
+		if isSqliteNativeDatabase(harness, path) {
+			return nativeRelocationMcode, true
 		}
 	case core.HarnessKindGrok:
 		if isGrokSessionSummary(path) {
@@ -1488,6 +1505,12 @@ func restoredNativeArtifactBytes(harness core.HarnessKind, nativeSessionID strin
 		relocated, err := opencodeRelocate(data, nativeSessionID, cwd)
 		if err != nil {
 			return nil, fmt.Errorf("relocate OpenCode session %s to %s: %w", nativeSessionID, cwd, err)
+		}
+		return relocated, nil
+	case nativeRelocationMcode:
+		relocated, err := mcodeRelocate(data, nativeSessionID, cwd)
+		if err != nil {
+			return nil, fmt.Errorf("relocate MiniMax Code session %s to %s: %w", nativeSessionID, cwd, err)
 		}
 		return relocated, nil
 	case nativeRelocationGrokSummary:

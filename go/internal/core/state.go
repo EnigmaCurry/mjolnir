@@ -25,6 +25,10 @@ import (
 	"github.com/BrokkAi/acp-go/jsonvalue"
 )
 
+// DelegationQueueConnecting: the delegation queue has not yet been read; its
+// contents are unknown.
+const DelegationQueueConnecting = "delegation queue is connecting"
+
 // StateVersion is the durable state schema version.
 const StateVersion uint32 = 1
 
@@ -591,7 +595,8 @@ type MaterializedSession struct {
 	ActiveTurn *MaterializedTurn `json:"active_turn,omitempty"`
 	// LastTurnOutcome is the most recently finished prompt, kept after the
 	// session stops so a caller can still read how the last turn ended.
-	LastTurnOutcome *MaterializedTurnOutcome `json:"last_turn_outcome,omitempty"`
+	LastTurnOutcome   *MaterializedTurnOutcome `json:"last_turn_outcome,omitempty"`
+	LastCommandResult *CommandResult           `json:"last_command_result,omitempty"`
 }
 
 // MarshalJSON keeps serde's field order while omitting an empty configuration.
@@ -609,11 +614,12 @@ func (s MaterializedSession) MarshalJSON() ([]byte, error) {
 		PendingElicitations []ElicitationRequest       `json:"pending_elicitations,omitempty"`
 		ActiveTurn          *MaterializedTurn          `json:"active_turn,omitempty"`
 		LastTurnOutcome     *MaterializedTurnOutcome   `json:"last_turn_outcome,omitempty"`
+		LastCommandResult   *CommandResult             `json:"last_command_result,omitempty"`
 	}
 	out := mirror{
 		s.SessionID, s.AppliedEventOrdinal, s.AppliedEventDigest, s.LastActivityAtMs,
 		s.Execution, s.SessionTitle, nil, s.Transcript, s.QueuedPrompts,
-		s.PendingElicitations, s.ActiveTurn, s.LastTurnOutcome,
+		s.PendingElicitations, s.ActiveTurn, s.LastTurnOutcome, s.LastCommandResult,
 	}
 	if !s.Configuration.IsEmpty() {
 		out.Configuration = &s.Configuration
@@ -2770,12 +2776,22 @@ type SessionRecord struct {
 	// JSON snapshot (a Move's `recovery_session`) therefore saves nil until
 	// the next daemon load fills the column again where the placement proves
 	// its machine.
-	MachineID            *MachineID `json:"-"`
-	NativeSessionID      *string    `json:"native_session_id,omitempty"`
-	ACPSessionTitle      *string    `json:"acp_session_title,omitempty"`
-	SessionTitleOverride *string    `json:"session_title_override,omitempty"`
-	CreatedAt            string     `json:"created_at"`
-	UpdatedAt            string     `json:"updated_at"`
+	MachineID *MachineID `json:"-"`
+	// NativeSessionID is the native conversation this session was in as of
+	// its last lifecycle handoff (adoption, park, repair, Move), not a live
+	// copy: while a worker runs, its relay journal owns the current native
+	// session ID, which a `/clear` or an unused-thread replacement changes
+	// without the daemon. A running session's current post-clear conversation
+	// is therefore recognized only from its next lifecycle handoff, when the
+	// row is written and the store logs the identity it replaced. Readers
+	// that must recognize every conversation a session has been in take the
+	// union of this and the store's conversation log
+	// (`session_native_conversations`).
+	NativeSessionID      *string `json:"native_session_id,omitempty"`
+	ACPSessionTitle      *string `json:"acp_session_title,omitempty"`
+	SessionTitleOverride *string `json:"session_title_override,omitempty"`
+	CreatedAt            string  `json:"created_at"`
+	UpdatedAt            string  `json:"updated_at"`
 	// ViewedThroughEventOrdinal has alias "detached_after_event_ordinal".
 	ViewedThroughEventOrdinal uint64 `json:"viewed_through_event_ordinal"`
 	// DraftInput is unsent chat input carried across a detach, so returning
@@ -2795,6 +2811,41 @@ type SessionRecord struct {
 	DismissedFailure    *FailureIdentity    `json:"-"`
 	LastCheckpointError *string             `json:"last_checkpoint_error,omitempty"`
 	Checkpoint          *CheckpointMetadata `json:"checkpoint,omitempty"`
+	// PublishedMirrorAtMs is the committed mirror publication time, loaded
+	// from the store and never persisted in session JSON.
+	PublishedMirrorAtMs *int64 `json:"-"`
+	// LifecycleGenerationPinned is lifecycle generation ownership, loaded
+	// from the store for daemon decisions.
+	LifecycleGenerationPinned bool `json:"-"`
+}
+
+// HasRecoveryCopy reports whether the session has a legacy checkpoint or a
+// published mirror to recover from.
+func (r *SessionRecord) HasRecoveryCopy() bool {
+	return r.Checkpoint != nil || r.PublishedMirrorAtMs != nil
+}
+
+// LatestRecoveryCopyAtMs is the time of the newest recovery copy, the
+// published mirror generation or the legacy archive, whichever is later;
+// Resume selects the same one.
+func (r *SessionRecord) LatestRecoveryCopyAtMs() *int64 {
+	var archive *int64
+	if r.Checkpoint != nil {
+		if created, ok := ParseChronoRFC3339(r.Checkpoint.CreatedAt); ok {
+			millis := created.UnixMilli()
+			archive = &millis
+		}
+	}
+	// Option::max: None is less than any Some.
+	switch {
+	case r.PublishedMirrorAtMs == nil:
+		return archive
+	case archive == nil || *r.PublishedMirrorAtMs >= *archive:
+		published := *r.PublishedMirrorAtMs
+		return &published
+	default:
+		return archive
+	}
 }
 
 func (r *SessionRecord) UnmarshalJSON(data []byte) error {
@@ -3097,6 +3148,8 @@ const DestructionFailurePrefix = "the destruction did not finish"
 
 const CloseFailurePrefix = "the suspension did not finish"
 
+const RestartFailurePrefix = "Restart failed"
+
 const MoveFailurePrefix = "the move did not finish"
 
 const ContainerUpgradeFailurePrefix = "the container upgrade did not finish; its environment and recovery intent were retained"
@@ -3105,6 +3158,7 @@ const ContainerUpgradeFailurePrefix = "the container upgrade did not finish; its
 // records saved before the rename.
 func IsPublicLifecycleError(text string) bool {
 	return strings.HasPrefix(text, CloseFailurePrefix) ||
+		strings.HasPrefix(text, RestartFailurePrefix) ||
 		strings.HasPrefix(text, MoveFailurePrefix) ||
 		strings.HasPrefix(text, ContainerUpgradeFailurePrefix) ||
 		strings.HasPrefix(text, DestructionFailurePrefix) ||
@@ -3351,12 +3405,16 @@ func HarnessKindDebug(kind HarnessKind) string {
 		return "Grok"
 	case HarnessKindMuse:
 		return "Muse"
+	case HarnessKindMuseNative:
+		return "MuseNative"
 	case HarnessKindOpenCode:
 		return "OpenCode"
 	case HarnessKindDsh:
 		return "Dsh"
 	case HarnessKindAntigravity:
 		return "Antigravity"
+	case HarnessKindMcode:
+		return "Mcode"
 	}
 	return string(kind)
 }
@@ -3791,7 +3849,7 @@ func (p *OperatorPresence) UnmarshalJSON(data []byte) error {
 	return stateDecodeStrict(data, (*plain)(p))
 }
 
-// LaunchPreferences is the per-profile choices a new session starts from.
+// LaunchPreferences is the remembered choices a new session starts from.
 // The runtime feed flattens this into its metadata and StateState holds the
 // same fields; every copy between them goes through
 // StateState.LaunchPreferences and StateState.ApplyLaunchPreferences, which
@@ -3805,7 +3863,8 @@ type LaunchPreferences struct {
 	// LastSubagentPolicies has alias "last_subagent_policy"; decoded with
 	// DeserializePolicyMap.
 	LastSubagentPolicies map[string]SubagentPolicy `json:"last_subagent_policies"`
-	// LastOracleChoices is the most recent Oracle choice for each profile.
+	// LastOracleChoices are the Oracle choices keyed by provider, with legacy
+	// profile keys.
 	LastOracleChoices map[string]bool `json:"last_oracle_choices,omitempty"`
 }
 
@@ -3816,7 +3875,8 @@ type StateState struct {
 	// LastSubagentPolicies has alias "last_subagent_policy"; decoded with
 	// deserializePolicyMap.
 	LastSubagentPolicies map[string]SubagentPolicy `json:"last_subagent_policies"`
-	// LastOracleChoices is the most recent Oracle choice for each profile.
+	// LastOracleChoices are the Oracle choices keyed by provider, with legacy
+	// profile keys.
 	LastOracleChoices map[string]bool                    `json:"last_oracle_choices,omitempty"`
 	Version           uint32                             `json:"version"`
 	Sessions          SnapshotMap[string, SessionRecord] `json:"sessions"`
@@ -3940,15 +4000,20 @@ func (s *StateState) ApplyLaunchPreferences(preferences LaunchPreferences) bool 
 // back to the legacy global choice and then the default when that profile
 // has no saved choice.
 func (s *StateState) LastSubagentPolicyFor(profileID string) SubagentPolicy {
-	if policy, ok := s.RememberedSubagentPolicyFor(profileID); ok {
+	if policy, ok := s.RememberedSubagentPolicyFor(profileID, nil); ok {
 		return policy
 	}
 	return SubagentPolicy{Mode: SubagentPolicyNative}
 }
 
-// RememberedSubagentPolicyFor is the saved profile choice or the legacy
-// global choice.
-func (s *StateState) RememberedSubagentPolicyFor(profileID string) (SubagentPolicy, bool) {
+// RememberedSubagentPolicyFor is a saved provider choice (providerKey, nil
+// for none), then a legacy profile or global choice.
+func (s *StateState) RememberedSubagentPolicyFor(profileID string, providerKey *string) (SubagentPolicy, bool) {
+	if providerKey != nil {
+		if policy, ok := s.LastSubagentPolicies[*providerKey]; ok {
+			return policy, true
+		}
+	}
 	if policy, ok := s.LastSubagentPolicies[profileID]; ok {
 		return policy, true
 	}
@@ -3956,13 +4021,16 @@ func (s *StateState) RememberedSubagentPolicyFor(profileID string) (SubagentPoli
 	return policy, ok
 }
 
-// LastOracleChoiceFor is the remembered Oracle choice for a profile;
-// enabled when it has none.
-func (s *StateState) LastOracleChoiceFor(profileID string) bool {
-	if choice, ok := s.LastOracleChoices[profileID]; ok {
-		return choice
+// RememberedOracleChoiceFor is a saved provider Oracle choice, then a legacy
+// profile choice; false when neither is saved.
+func (s *StateState) RememberedOracleChoiceFor(profileID string, providerKey *string) (choice bool, ok bool) {
+	if providerKey != nil {
+		if choice, ok := s.LastOracleChoices[*providerKey]; ok {
+			return choice, true
+		}
 	}
-	return true
+	choice, ok = s.LastOracleChoices[profileID]
+	return choice, ok
 }
 
 // reviewOwner: ordinary workers share the review choice of their
@@ -5045,7 +5113,7 @@ func TargetRuntimeSettingsFor(sessionID, targetTemplateID string, machineID *Mac
 			"Session %s has no recorded target access settings. Restore target %s in config.toml once, then retry.",
 			debugString(sessionID), debugString(targetTemplateID)))
 	}
-	settings := TargetRuntimeSettingsFromTemplate(template)
+	settings := TargetRuntimeSettingsFromTemplateWithGuardian(template, config.Guardian)
 	if target != nil {
 		if _, err := TargetsTargetLocatorFromRecordedTarget(RecordedTarget{Locator: target, Runtime: &settings, SessionID: sessionID}); err != nil {
 			return nil, RefusalPrecondition(fmt.Sprintf(

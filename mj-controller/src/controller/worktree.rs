@@ -5,9 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 
-#[cfg(test)]
-use mj_core::config::ProjectRepository;
-use mj_core::config::{Config, TargetTemplate};
+use mj_core::config::{Config, ProjectRepository, TargetTemplate};
 use mj_core::local_git::canonical_repository;
 use mj_core::remote_git::{GITHUB_SSH_REWRITE_PREFIXES, Shorthand, uses_github_ssh_rewrite_prefix};
 use mj_core::remove_tree;
@@ -45,6 +43,66 @@ impl PreparedManagedCheckout {
 }
 
 impl Controller {
+    /// Keep recovery data when neither the checkout nor its retained branch
+    /// can hold the session's work. Run under archive lifecycle ownership.
+    pub fn guard_stopped_archive_recovery(
+        &mut self,
+        session_id: &str,
+        executor: &impl CommandExecutor,
+    ) -> Result<()> {
+        let checkout = self.state.checkout(session_id)?.effective();
+        let check = || -> Result<Option<String>> {
+            Ok(
+                if let Some(worktree) = checkout.managed_worktree()
+                    && worktree.kind == ManagedCheckoutKind::Worktree
+                    && !archive_has_session_checkout(executor, worktree)?
+                    && (!path_exists_on_managed_target(
+                        executor,
+                        &worktree.target,
+                        &worktree.source_repository,
+                    )? || resolve_git_root(
+                        &worktree.target,
+                        &worktree.source_repository,
+                        executor,
+                    )?
+                    .is_none()
+                        || !managed_worktree_branch_exists(executor, worktree)?)
+                {
+                    Some(format!(
+                        "Archive kept this session and its recovery data because its managed worktree is unavailable and source repository {} does not contain branch {}. Restore the repository and branch; automatic archive retries on the next pass. Once its work is preserved elsewhere, you can explicitly destroy the session.",
+                        worktree.source_repository.display(),
+                        worktree.branch
+                    ))
+                } else {
+                    None
+                },
+            )
+        };
+        let message = check().unwrap_or_else(|error| Some(format!("Archive kept this session and its recovery data because the recovery check failed: {error:#}")));
+        let record = self.state.sessions.get_mut(session_id).unwrap();
+        if let Some(message) = message {
+            if record.last_error.as_deref() != Some(&message) {
+                tracing::warn!(%session_id, %message, "archive recovery refused");
+                record.last_error = Some(message.clone());
+                crate::database::save_lifecycle_session(record)?;
+            } else {
+                tracing::debug!(%session_id, %message, "archive recovery still refused");
+            }
+            return Err(mj_core::refusal::Refusal::precondition(message)
+                .with_code(super::ARCHIVE_RECOVERY_REFUSAL)
+                .into());
+        }
+        if record
+            .last_error
+            .as_deref()
+            .is_some_and(super::is_archive_recovery_refusal)
+        {
+            record.last_error = None;
+            crate::database::save_lifecycle_session(record)?;
+        }
+        Ok(())
+    }
+
     /// Inspect in a supervised worker, never on a UI event loop.
     pub fn managed_worktree_options(
         &self,
@@ -544,6 +602,81 @@ impl Controller {
             executor,
             BranchDisposition::Delete,
         )
+    }
+}
+
+/// A directory alone is not a checkout: it may have been recreated empty, or
+/// Git may walk upward into an unrelated repository. Verify both its root and
+/// its checked-out branch before treating it as recovery data.
+fn archive_has_session_checkout(
+    executor: &impl CommandExecutor,
+    worktree: &ManagedWorktree,
+) -> Result<bool> {
+    if !path_exists_on_managed_target(executor, &worktree.target, &worktree.worktree_root)? {
+        return Ok(false);
+    }
+    let args = [
+        "-C".to_owned(),
+        worktree.worktree_root.to_string_lossy().into_owned(),
+        "rev-parse".into(),
+        "--show-toplevel".into(),
+    ];
+    let command = match &worktree.target {
+        ManagedWorktreeTarget::Local => {
+            let mut command = CommandSpec::new("git", args);
+            command.env.insert("LC_ALL".into(), "C".into());
+            command
+        }
+        ManagedWorktreeTarget::Ssh { .. } => managed_target_command(
+            SshTrafficClass::Control,
+            &worktree.target,
+            "env",
+            ["LC_ALL=C".to_owned(), "git".into()]
+                .into_iter()
+                .chain(args),
+        ),
+    }
+    .purpose("verify archive checkout root");
+    let output = executor.execute(&command)?;
+    if output.status != 0 {
+        if output.status == 128
+            && String::from_utf8_lossy(&output.stderr).starts_with("fatal: not a git repository")
+        {
+            return Ok(false);
+        }
+        bail!(
+            "verify archive checkout root failed with status {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let root = PathBuf::from(String::from_utf8(output.stdout)?.trim_end_matches(['\r', '\n']));
+    let matches_root = match &worktree.target {
+        ManagedWorktreeTarget::Local => {
+            std::fs::canonicalize(root)? == std::fs::canonicalize(&worktree.worktree_root)?
+        }
+        ManagedWorktreeTarget::Ssh { .. } => root == worktree.worktree_root,
+    };
+    if !matches_root {
+        return Ok(false);
+    }
+    let branch = executor.execute(&managed_git_command(
+        SshTrafficClass::Control,
+        &worktree.target,
+        &worktree.worktree_root,
+        ["symbolic-ref", "--quiet", "HEAD"],
+        "verify archive checkout branch",
+    ))?;
+    match branch.status {
+        0 => {
+            Ok(String::from_utf8(branch.stdout)?.trim()
+                == format!("refs/heads/{}", worktree.branch))
+        }
+        1 => Ok(false),
+        status => bail!(
+            "verify archive checkout branch failed with status {status}: {}",
+            String::from_utf8_lossy(&branch.stderr).trim()
+        ),
     }
 }
 
@@ -1059,6 +1192,31 @@ pub(super) struct RawToWorkspaceConversion {
     pub(super) retire: Option<ManagedWorktree>,
 }
 
+/// Explain why a recorded remote checkout cannot be converted yet.
+pub(super) fn remote_raw_recovery_refusal(
+    session: &SessionRecord,
+    checkout: &mj_core::state::Checkout<'_>,
+    reason: &str,
+) -> String {
+    use mj_core::state::TargetLocator;
+    let host = super::environment::loss_placement(session)
+        .ok()
+        .flatten()
+        .and_then(|(target, _)| match target {
+            TargetLocator::SshBare { host, .. } | TargetLocator::SshHostBare { host, .. } => {
+                Some(host)
+            }
+            _ => None,
+        })
+        .or_else(|| session.machine_id.as_ref().map(ToString::to_string));
+    let host = host.map(|host| format!(" ({host})")).unwrap_or_default();
+    let directory = checkout
+        .project_directory()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "its checkout".into());
+    format!("this session opens {directory} on an SSH host{host}; {reason}")
+}
+
 /// Plan a raw-to-workspace transition from an `OriginDelta` archive without
 /// touching the (possibly retired or deleted) local checkout on disk.
 pub(super) fn plan_raw_to_workspace_from_origin_delta(
@@ -1070,14 +1228,22 @@ pub(super) fn plan_raw_to_workspace_from_origin_delta(
     let [archived] = archive_manifest.repositories.as_slice() else {
         bail!("a raw checkout can only transition with a single-repository archive");
     };
-    let metadata = &archived.metadata;
-    let delta = metadata
-        .origin_delta
-        .as_deref()
-        .context("origin delta metadata is missing")?;
+    plan_raw_to_workspace_from_metadata(session, &archived.metadata, config, executor)
+}
+
+pub(super) fn plan_raw_to_workspace_from_metadata(
+    session: &SessionRecord,
+    metadata: &mj_core::archive::RepositoryMetadata,
+    config: &Config,
+    executor: &impl CommandExecutor,
+) -> Result<RawToWorkspaceConversion> {
     ensure!(
-        !delta.history_cutoff,
-        "a history-cutoff origin-delta archive cannot convert from a raw checkout"
+        metadata
+            .origin_delta
+            .as_deref()
+            .is_some_and(|delta| !delta.history_cutoff)
+            || (metadata.origin_delta.is_none() && metadata.review_refs_metadata_only),
+        "raw recovery requires origin-delta or history-only metadata"
     );
     ensure!(
         !metadata.origin.is_empty(),
@@ -1093,7 +1259,42 @@ pub(super) fn plan_raw_to_workspace_from_origin_delta(
             metadata.origin
         )
     })?;
-    let project = accepted_project_snapshot(session, config, executor)?;
+    // Older attached sessions may have neither an accepted project snapshot
+    // nor a reachable configured directory. The archive's network origin is
+    // the identity available after host loss; never inspect the missing path.
+    let project = if let Some(project) = session.project.as_deref() {
+        project.clone()
+    } else {
+        let bundle = match session.project_bundle(config) {
+            Some(bundle) => bundle.clone(),
+            None => mj_core::config::ProjectBundle {
+                primary_repo: metadata.id.clone(),
+                repositories: vec![ProjectRepository {
+                    id: metadata.id.clone(),
+                    github: None,
+                    local: session
+                        .checkout()
+                        .project_directory()
+                        .map(std::borrow::Cow::into_owned),
+                    destination: metadata.relative_destination.clone(),
+                    git_ref: None,
+                    mbx_namespace: None,
+                }],
+            },
+        };
+        ensure!(
+            bundle.repositories.len() == 1,
+            "a raw checkout can only transition with a single-repository bundle"
+        );
+        let identity = RepositoryIdentity::from_remote(&metadata.origin)
+            .context("archived origin has no network identity")?;
+        ProjectBundleSnapshot {
+            identities: [(bundle.primary_repo.clone(), identity)].into(),
+            bundle,
+            network_sources: Default::default(),
+            plain_directories: Default::default(),
+        }
+    };
     ensure!(
         !project.primary_is_plain_directory(),
         "a directory project without a committed Git checkout cannot move into a target"
@@ -1150,6 +1351,82 @@ pub(super) fn plan_raw_to_workspace_from_origin_delta(
         source,
         retire,
     })
+}
+
+/// Resolve a history-only mirror's recorded network source without probing its checkout.
+pub(super) fn history_only_mirror_source(
+    session: &SessionRecord,
+    config: &Config,
+    repository_id: &str,
+) -> Result<Option<mj_core::remote_git::NetworkGitSource>> {
+    let bundle = session
+        .project_bundle(config)
+        .context("session bundle is missing")?;
+    let repository = bundle
+        .repositories
+        .iter()
+        .find(|repo| repo.id == repository_id)
+        .context("session repository is missing")?;
+    if let Some(source) = session
+        .project
+        .as_ref()
+        .and_then(|project| project.network_sources.get(&repository.id))
+    {
+        Ok(Some(source.clone()))
+    } else if repository.github.is_some() {
+        Ok(Some(mj_core::remote_git::resolve_repository(
+            repository,
+            &mj_core::targets::ProcessExecutor,
+        )?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Plan a fresh workspace from the recorded origin of a history-only mirror.
+pub(super) fn plan_raw_history_only_mirror(
+    session: &SessionRecord,
+    config: &Config,
+    executor: &impl CommandExecutor,
+) -> Result<RawToWorkspaceConversion> {
+    let bundle = session.project_bundle(config).context(
+        "The history-only mirror contains no captured Git and has no recorded network origin; the lost checkout cannot be restored."
+    )?;
+    ensure!(
+        bundle.repositories.len() == 1,
+        "a raw checkout can only transition with a single-repository bundle"
+    );
+    let repository = bundle
+        .repositories
+        .iter()
+        .find(|repository| repository.id == bundle.primary_repo)
+        .context("accepted project primary repository is missing")?;
+    let source = history_only_mirror_source(session, config, &repository.id)?.context(
+        "The history-only mirror contains no captured Git and has no recorded network origin; the lost checkout cannot be restored."
+    )?;
+    ensure!(
+        !mj_checkpoint::archive::origin_contains_credentials(&source.fetch_url),
+        "recorded origin contains credentials"
+    );
+    let metadata = mj_core::archive::RepositoryMetadata {
+        id: repository.id.clone(),
+        relative_destination: repository.destination.clone(),
+        checkout_subdirectory: None,
+        origin: source.fetch_url,
+        push_urls: source.push_urls,
+        remote_workspace: false,
+        plain_directory: false,
+        base_commit: String::new(),
+        head_commit: String::new(),
+        branch: None,
+        review_refs_metadata_only: true,
+        review_baseline_ref: None,
+        saved_refs: Default::default(),
+        stash_stack: Vec::new(),
+        git_operation: None,
+        origin_delta: None,
+    };
+    plan_raw_to_workspace_from_metadata(session, &metadata, config, executor)
 }
 
 /// Resolve a raw session's accepted project and plan its checkout transition.
@@ -1474,6 +1751,7 @@ pub(super) fn raw_conversion_preview_with_checkout(
         untracked_files: dirty.untracked_files,
         untracked_bytes: untracked_bytes(executor, checkout)?,
         host_checkout_retained: conversion.retire.is_none(),
+        capture_description: None,
     })
 }
 
@@ -2459,6 +2737,17 @@ pub(super) fn publish_managed_clone_move_keep(
         .with_context(|| format!("publish Move keep directory {}", keep.display()))
 }
 
+/// The string Git must receive to reach a recorded snapshot origin. A relative
+/// legacy origin is anchored at the checkout's final location, not at the
+/// staging clone or the daemon's working directory.
+fn resolved_origin_url(worktree_root: &Path, origin: &str) -> Result<String> {
+    Ok(
+        mj_checkpoint::snapshot::resolve_recorded_origin(origin, worktree_root)?
+            .url()
+            .to_owned(),
+    )
+}
+
 fn create_managed_clone(executor: &impl CommandExecutor, checkout: &ManagedWorktree) -> Result<()> {
     create_managed_clone_with_snapshot(executor, checkout, CloneSeedMode::FreshBranch).map(drop)
 }
@@ -2634,6 +2923,7 @@ fn create_managed_clone_with_snapshot(
             let origin = mode
                 .snapshot_origin_url()
                 .context("origin-seeded managed clone requires a snapshot origin URL")?;
+            let origin = resolved_origin_url(&checkout.worktree_root, origin)?;
             execute_checked(
                 executor,
                 managed_target_command(
@@ -2644,7 +2934,7 @@ fn create_managed_clone_with_snapshot(
                         "clone",
                         "--no-checkout",
                         "--",
-                        origin,
+                        origin.as_str(),
                         &staging.to_string_lossy(),
                     ],
                 )
@@ -2655,7 +2945,12 @@ fn create_managed_clone_with_snapshot(
             let mut notices = snapshot.notices.clone();
             // Restore runs Git fetches; keep them off the async workers.
             notices.extend(mj_core::runtime::off_async_worker(|| {
-                mj_checkpoint::snapshot::restore_workspace_snapshot(git, snapshot, &staging)
+                mj_checkpoint::snapshot::restore_workspace_snapshot_at(
+                    git,
+                    snapshot,
+                    &staging,
+                    &checkout.worktree_root,
+                )
             })?);
             notices
         } else {
@@ -2746,14 +3041,24 @@ fn copy_source_origin_refs(
     checkout: &ManagedWorktree,
     staging: &Path,
 ) -> Result<()> {
-    let refs = managed_git_stdout(
-        executor,
+    let refs = executor.execute(&managed_git_command(
+        SshTrafficClass::Control,
         &checkout.target,
         &checkout.source_repository,
         ["for-each-ref", "--format=%(refname)", "refs/remotes/origin"],
         "read cached origin branches",
-    )?;
-    if refs.lines().any(|name| name != "refs/remotes/origin/HEAD") {
+    ))?;
+    ensure!(
+        refs.status == 0,
+        "read cached origin branches failed with status {}: {}",
+        refs.status,
+        String::from_utf8_lossy(&refs.stderr).trim()
+    );
+    if refs
+        .stdout
+        .split(|byte| *byte == b'\n')
+        .any(|name| !name.is_empty() && name != b"refs/remotes/origin/HEAD")
+    {
         // Dissociation copies objects reachable from the clone's own refs, not
         // source-only remote refs whose objects live in an alternate store.
         // Fetch their objects and refs together from the trusted local seed.
@@ -2776,6 +3081,53 @@ fn copy_source_origin_refs(
                 "preserve cached origin branches",
             ),
         )?;
+    }
+    let head = executor.execute(&managed_git_command(
+        SshTrafficClass::Control,
+        &checkout.target,
+        &checkout.source_repository,
+        ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+        "read cached origin HEAD",
+    ))?;
+    match head.status {
+        0 => {
+            if let Ok(target) = std::str::from_utf8(&head.stdout) {
+                let target = target.trim_end_matches(['\r', '\n']);
+                if target.starts_with("refs/remotes/origin/")
+                    && target != "refs/remotes/origin/HEAD"
+                {
+                    let resolved = executor.execute(&managed_git_command(
+                        SshTrafficClass::Control,
+                        &checkout.target,
+                        staging,
+                        [
+                            "rev-parse",
+                            "--verify",
+                            "--quiet",
+                            &format!("{target}^{{commit}}"),
+                        ],
+                        "verify cached origin HEAD",
+                    ))?;
+                    if resolved.status == 0 {
+                        execute_checked(
+                            executor,
+                            managed_git_command(
+                                SshTrafficClass::Control,
+                                &checkout.target,
+                                staging,
+                                ["symbolic-ref", "refs/remotes/origin/HEAD", target],
+                                "preserve cached origin HEAD",
+                            ),
+                        )?;
+                    }
+                }
+            }
+        }
+        1 => {}
+        status => bail!(
+            "read cached origin HEAD failed with status {status}: {}",
+            String::from_utf8_lossy(&head.stderr).trim()
+        ),
     }
     Ok(())
 }
@@ -3049,6 +3401,7 @@ pub(super) fn restore_legacy_worktree_as_managed_clone(
     let create = (|| -> Result<Vec<String>> {
         let origin = repository.metadata.origin.trim();
         if !origin.is_empty() {
+            let origin = resolved_origin_url(&checkout.worktree_root, origin)?;
             execute_checked(
                 executor,
                 managed_target_command(
@@ -3059,7 +3412,7 @@ pub(super) fn restore_legacy_worktree_as_managed_clone(
                         "clone",
                         "--no-checkout",
                         "--",
-                        origin,
+                        origin.as_str(),
                         &staging.to_string_lossy(),
                     ],
                 )
@@ -3853,6 +4206,28 @@ fn managed_branch_is_merged(
     Ok(Some(refs.lines().any(containing_ref_is_not_a_session)))
 }
 
+fn managed_worktree_branch_exists(
+    executor: &impl CommandExecutor,
+    worktree: &ManagedWorktree,
+) -> Result<bool> {
+    let branch_ref = format!("refs/heads/{}", worktree.branch);
+    let output = executor.execute(&managed_git_command(
+        SshTrafficClass::Control,
+        &worktree.target,
+        &worktree.source_repository,
+        ["show-ref", "--verify", "--quiet", &branch_ref],
+        "check managed worktree branch",
+    ))?;
+    match output.status {
+        0 => Ok(true),
+        1 => Ok(false),
+        status => bail!(
+            "check managed worktree branch failed with status {status}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+    }
+}
+
 /// A ref that proves the session branch's commits live somewhere else: any
 /// branch outside `refs/heads/mj/`, including a remote-tracking branch, since
 /// work merged upstream and fetched is merged. A remote's symbolic `HEAD` is
@@ -3899,23 +4274,7 @@ pub(super) fn cleanup_managed_worktree_branch(
     {
         return Ok(());
     }
-    let branch_ref = format!("refs/heads/{}", worktree.branch);
-    let check = managed_git_command(
-        SshTrafficClass::Control,
-        &worktree.target,
-        &worktree.source_repository,
-        ["show-ref", "--verify", "--quiet", &branch_ref],
-        "check managed worktree branch",
-    );
-    let output = executor.execute(&check)?;
-    let present = match output.status {
-        0 => true,
-        1 => false,
-        status => bail!(
-            "check managed worktree branch failed with status {status}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ),
-    };
+    let present = managed_worktree_branch_exists(executor, worktree)?;
     let delete = match branch {
         BranchDisposition::Delete => present,
         BranchDisposition::DeleteIfMerged if present => {
