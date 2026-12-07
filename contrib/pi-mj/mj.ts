@@ -66,6 +66,8 @@ import {
   isElicitationStillOpen,
   pendingFormsInRow,
   runGuardedElicitation,
+  sanitizeTerminalLine,
+  sanitizeTerminalText,
   type ElicitationClient,
   type ElicitationWatch,
   type ThreadOverlayHandle,
@@ -839,8 +841,10 @@ export default function (pi: ExtensionAPI) {
     return fields
       .filter((f) => !(f.custom_answer_for && fields.some((p) => p.id === f.custom_answer_for)))
       .map((f) => {
-        const choices = f.kind === "boolean" ? ["Yes", "No"] : (f.options ?? []).map((o) => o.title);
-        return `${f.title}${f.description ? `: ${f.description}` : ""}${choices.length ? ` (${choices.join(" / ")})` : ""}`;
+        const title = sanitizeTerminalLine(f.title);
+        const desc = f.description ? sanitizeTerminalLine(f.description) : "";
+        const choices = f.kind === "boolean" ? ["Yes", "No"] : (f.options ?? []).map((o) => sanitizeTerminalLine(o.title));
+        return `${title}${desc ? `: ${desc}` : ""}${choices.length ? ` (${choices.join(" / ")})` : ""}`;
       });
   }
 
@@ -852,7 +856,7 @@ export default function (pi: ExtensionAPI) {
   function noticeText(r: Row): string | undefined {
     const card = r.notification_card;
     if (!card) return undefined;
-    if (card.form?.message) return gist([card.form.message.split("\n")[0], ...formQuestions(r)].join(" "));
+    if (card.form?.message) return gist([sanitizeTerminalLine(card.form.message.split("\n")[0]), ...formQuestions(r)].join(" "));
     const newest = card.entries?.[card.entries.length - 1];
     const selector: Record<string, string | number> | undefined =
       card.form?.raised_at_ms != null
@@ -985,7 +989,7 @@ export default function (pi: ExtensionAPI) {
   async function dismiss(ctx: ExtensionContext, r: Row): Promise<string> {
     const target = dismissalTarget(r);
     if (!target) {
-      return r.notification_card?.form
+      return pendingFormsInRow(r).length > 0
         ? `${r.title}: an open question form cannot be dismissed; /mj answer answers it (or declines it)`
         : `${r.title} has no notification to dismiss`;
     }
@@ -1088,7 +1092,7 @@ export default function (pi: ExtensionAPI) {
         // The reply it asks in is in the chat just above; a form is not.
         const lines = pendingForm
           ? [
-              `? ${truncateToWidth((pendingForm.message ?? "the agent has a question for you").split("\n")[0], 200)} (/mj answer to answer it)`,
+              `? ${truncateToWidth(sanitizeTerminalLine((pendingForm.message ?? "the agent has a question for you").split("\n")[0]) || "the agent has a question for you", 200)} (/mj answer to answer it)`,
               ...formQuestions(row!).map((q) => `  · ${q}`),
             ]
           : ["? the agent's reply above asks you something: type your answer, or /mj dismiss to clear this"];
@@ -2920,31 +2924,37 @@ export default function (pi: ExtensionAPI) {
       }
     }
     const companionIds = new Set([...companions.values()].map((f) => f.id));
+    const safeSessionTitle = sanitizeTerminalLine(title);
+    const reqTitle = request.title ? sanitizeTerminalLine(request.title) : undefined;
+    const reqMessage = sanitizeTerminalText(request.message ?? "", { preserveNewlines: true });
+    const reqDescription = request.description ? sanitizeTerminalText(request.description, { preserveNewlines: true }) : undefined;
     // A long message (a plan to review) does not fit in a dialog's title, and
     // would push its choices off the screen: it goes into the chat, rendered,
     // and the dialogs point to it. A plan review's plan is there already, as
     // the session's "Proposed plan".
-    const long = request.message.split("\n").length > 4 || request.message.length > 300;
+    const long = reqMessage.split("\n").length > 4 || reqMessage.length > 300;
     // Mjolnir records the plan of every plan review as the session's
     // "Proposed plan", which the attached session's chat shows; it can come a
     // moment after the review, so it is not waited for here.
-    const planShown = /^Review the agent's plan/.test(request.message) && sessionId !== undefined && attached?.id === sessionId;
+    const planShown = /^Review the agent's plan/.test(reqMessage) && sessionId !== undefined && attached?.id === sessionId;
     if (long && !planShown && !formsWritten.has(request.id)) {
       formsWritten.add(request.id);
-      if (live) pi.appendEntry("mj-form", { title, heading: request.title ?? "A question", text: request.message });
+      if (live) pi.appendEntry("mj-form", { title: safeSessionTitle, heading: reqTitle || "A question", text: reqMessage });
     }
     const head = long
-      ? [`${title} asks: ${request.title ?? "a question"} (${planShown ? "the proposed plan is above" : "read it above"})`, request.description]
+      ? [`${safeSessionTitle} asks: ${reqTitle || "a question"} (${planShown ? "the proposed plan is above" : "read it above"})`, reqDescription]
           .filter(Boolean)
           .join("\n")
-      : [`${title} asks:`, request.title, request.message, request.description].filter(Boolean).join("\n");
+      : [`${safeSessionTitle} asks:`, reqTitle, reqMessage, reqDescription].filter(Boolean).join("\n");
     const OWN = "Type your own answer…";
     const SKIP = "(leave it unanswered)";
     const DECLINE = "Decline to answer";
     const text = async (f: ElicitationField, optional: boolean): Promise<string | undefined> => {
       if (signal?.aborted) return undefined;
+      const fTitle = sanitizeTerminalLine(f.title);
+      const fDesc = f.description ? sanitizeTerminalLine(f.description) : "";
       const got = await ctx.ui.input(
-        `${f.title}${f.description ? `: ${f.description}` : ""}${optional ? " (Enter to skip)" : ""}`,
+        `${fTitle}${fDesc ? `: ${fDesc}` : ""}${optional ? " (Enter to skip)" : ""}`,
         "",
         { signal },
       );
@@ -2959,6 +2969,8 @@ export default function (pi: ExtensionAPI) {
       const count = asked.length > 1 ? `${asked.indexOf(f) + 1} of ${asked.length}: ` : "";
       const companion = companions.get(f.id);
       const detail = companion?.custom_answer_option != null && companion.custom_answer_option !== ALONGSIDE_OPTION;
+      const fTitle = sanitizeTerminalLine(f.title);
+      const fDesc = f.description ? sanitizeTerminalText(f.description, { preserveNewlines: true }) : "";
       const opts = f.options ?? [];
       const labels = buildOptionLabels(opts, [OWN, SKIP, DECLINE]);
       const previews = formatOptionPreviews(opts);
@@ -2970,12 +2982,12 @@ export default function (pi: ExtensionAPI) {
           const previewKey = `${request.id}:${f.id}:previews`;
           if (!formsWritten.has(previewKey)) {
             formsWritten.add(previewKey);
-            if (live) pi.appendEntry("mj-form", { title, heading: `${f.title} — option previews`, text: previews.text });
+            if (live) pi.appendEntry("mj-form", { title: safeSessionTitle, heading: `${fTitle || "Options"} — option previews`, text: previews.text });
           }
           previewHint = " (see option previews above)";
         }
       }
-      const question = `${head}\n\n${count}${f.title}${f.description ? `: ${f.description}` : ""}${previewHint}`;
+      const question = `${head}\n\n${count}${fTitle}${fDesc ? `: ${fDesc}` : ""}${previewHint}`;
       if (f.kind === "single_select" || f.kind === "boolean") {
         const choices = f.kind === "boolean" ? ["Yes", "No"] : labels;
         const extra = [...(companion && !detail ? [OWN] : []), ...(f.required ? [] : [SKIP]), DECLINE];
@@ -3032,7 +3044,7 @@ export default function (pi: ExtensionAPI) {
             content[f.id] = n;
             break;
           }
-          ctx.ui.notify(`mj: ${f.title} takes ${f.kind === "integer" ? "a whole number" : "a number"}` +
+          ctx.ui.notify(`mj: ${fTitle} takes ${f.kind === "integer" ? "a whole number" : "a number"}` +
             `${f.minimum !== undefined ? ` from ${f.minimum}` : ""}${f.maximum !== undefined ? ` to ${f.maximum}` : ""}`, "warning");
         }
       } else {
@@ -3521,7 +3533,10 @@ export default function (pi: ExtensionAPI) {
           const pendingForm = row ? pendingFormsInRow(row)[0] : undefined;
           if ((row?.attention === "needs_input" || pendingForm) && !answering) {
             const asks = pendingForm
-              ? [`? ${(pendingForm.message ?? "the agent has a question for you").split("\n")[0]} (/answer to answer it)`, ...formQuestions(row!).map((q) => `  · ${q}`)]
+              ? [
+                  `? ${sanitizeTerminalLine((pendingForm.message ?? "the agent has a question for you").split("\n")[0]) || "the agent has a question for you"} (/answer to answer it)`,
+                  ...formQuestions(row!).map((q) => `  · ${q}`),
+                ]
               : ["? its reply above asks you something: type your answer"];
             for (const line of asks) body.push(...wrapIndented(line, width, "").map((p) => theme.fg("warning", p)));
           }
@@ -3925,19 +3940,23 @@ export default function (pi: ExtensionAPI) {
               important: ["accent", "important"],
             };
             const label = labels[r.attention ?? ""];
-            if (label) {
-              const how = r.attention === "needs_input"
-                ? r.notification_card?.form
+            const pendingForm = pendingFormsInRow(r)[0];
+            if (label || pendingForm) {
+              const shownLabel = label ?? (["warning", "needs you"] as [string, string]);
+              const how = r.attention === "needs_input" || pendingForm
+                ? pendingForm
                   ? " (? answers it)"
                   : " (Enter, then type your answer; z dismisses)"
                 : " (z dismisses)";
-              const form = r.notification_card?.form;
-              const lines = form
-                ? [`${label[1]}: ${(form.message ?? "a question").split("\n")[0]}${how}`, ...formQuestions(r).map((q) => `  · ${q}`)]
+              const lines = pendingForm
+                ? [
+                    `${shownLabel[1]}: ${sanitizeTerminalLine((pendingForm.message ?? "a question").split("\n")[0]) || "a question"}${how}`,
+                    ...formQuestions(r).map((q) => `  · ${q}`),
+                  ]
                     .flatMap((line) => wrapIndented(line, inner, ""))
                     .slice(0, 8)
-                : wrapIndented(`${label[1]}: ${said ?? ""}`.trim() + how, inner, "").slice(0, 4);
-              for (const line of lines) pinned.push(theme.fg(label[0] as never, line));
+                : wrapIndented(`${shownLabel[1]}: ${said ?? ""}`.trim() + how, inner, "").slice(0, 4);
+              for (const line of lines) pinned.push(theme.fg(shownLabel[0] as never, line));
               pinned.push("");
             }
             // Rendered the way the chat shows them (Markdown, wrapped).
@@ -4432,11 +4451,14 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerEntryRenderer("mj-form", (entry, _options, theme) => {
     const data = entry.data as { title: string; heading: string; text: string } | undefined;
+    const heading = sanitizeTerminalLine(data?.heading ?? "") || "A question";
+    const entryTitle = sanitizeTerminalLine(data?.title ?? "");
+    const text = sanitizeTerminalText(data?.text ?? "", { preserveNewlines: true });
     return {
       invalidate() {},
       render: (width: number) => [
-        truncateToWidth(theme.fg("warning", `? ${data?.heading ?? "A question"}`) + theme.fg("dim", ` · ${data?.title ?? ""}`), width),
-        ...new Markdown(data?.text ?? "", 2, 0, getMarkdownTheme()).render(width),
+        truncateToWidth(theme.fg("warning", `? ${heading}`) + theme.fg("dim", ` · ${entryTitle}`), width),
+        ...new Markdown(text, 2, 0, getMarkdownTheme()).render(width),
       ],
     };
   });

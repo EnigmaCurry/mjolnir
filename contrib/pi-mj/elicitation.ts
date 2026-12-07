@@ -202,10 +202,10 @@ export function createThreadOverlayGate(opts: ThreadOverlayGateOptions = {}): Th
     },
     async aside<T>(fn: () => Promise<T>): Promise<T> {
       asideDepth++;
-      if (asideDepth === 1 && handle) {
-        handle.setHidden(true);
-      }
       try {
+        if (asideDepth === 1 && handle) {
+          handle.setHidden(true);
+        }
         return await fn();
       } finally {
         asideDepth = Math.max(0, asideDepth - 1);
@@ -284,13 +284,51 @@ export function createAutoAskTracker(): AutoAskTracker {
   };
 }
 
-const oneLine = (text: string): string => text.replace(/\s*\r?\n\s*/g, " ").trim();
+// Terminal-escape and bidi-override patterns for untrusted elicitation text.
+// Strip full sequences first (OSC, DCS/SOS/PM/APC, CSI, 2-byte ESC) so
+// sequence payloads (e.g. OSC 52 clipboard data or OSC 0 window titles) are
+// removed whole rather than leaving parameter text behind.
+const OSC_RE = /(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)/g;
+const STRING_SEQ_RE = /(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c|$)/g;
+const CSI_RE = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g;
+const ESC_SEQ_RE = /\x1b[ -/]*[@-~]/g;
+const BIDI_RE = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+const CTRL_MULTILINE_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
+const CTRL_ALL_RE = /[\x00-\x1f\x7f-\x9f]/g;
 
 /**
- * Build single-line, unique display labels for `options` that never collide
- * with each other or with reserved dialog action labels (`Decline to answer`,
- * `Type your own answer…`, etc.), so `labels.indexOf(picked)` always maps back
- * to the exact option.
+ * Strip terminal escape sequences (OSC, CSI, DCS/APC/PM/SOS, ESC), C0/C1
+ * control characters, DEL, and Unicode bidi overrides/isolates from
+ * elicitation-supplied text before it reaches the terminal.
+ *
+ * When `preserveNewlines` is true (default), `\n` and `\t` are kept for
+ * multi-line layout (previews, descriptions, form messages) and `\r\n` is
+ * normalized to `\n`. When false, newlines and tabs collapse to spaces.
+ */
+export function sanitizeTerminalText(text: string, opts: { preserveNewlines?: boolean } = {}): string {
+  const preserveNewlines = opts.preserveNewlines ?? true;
+  let cleaned = text
+    .replace(OSC_RE, "")
+    .replace(STRING_SEQ_RE, "")
+    .replace(CSI_RE, "")
+    .replace(ESC_SEQ_RE, "")
+    .replace(BIDI_RE, "");
+  if (preserveNewlines) {
+    return cleaned.replace(/\r\n?/g, "\n").replace(CTRL_MULTILINE_RE, "");
+  }
+  return cleaned.replace(/[\r\n\t]+/g, " ").replace(CTRL_ALL_RE, "");
+}
+
+/** Sanitize untrusted elicitation text to a single safe terminal line. */
+export function sanitizeTerminalLine(text: string): string {
+  return sanitizeTerminalText(text, { preserveNewlines: false }).replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Build single-line, sanitized, unique display labels for `options` that never
+ * collide with each other or with reserved dialog action labels (`Decline to
+ * answer`, `Type your own answer…`, etc.), so `labels.indexOf(picked)` always
+ * maps back to the exact option while keeping `option.value` intact for submit.
  */
 export function buildOptionLabels(
   options: readonly ElicitationOptionLike[],
@@ -298,12 +336,12 @@ export function buildOptionLabels(
 ): string[] {
   const taken = new Set(reserved);
   return options.map((o, index) => {
-    const title = oneLine(o.title) || oneLine(o.value) || `Option ${index + 1}`;
-    const desc = o.description ? oneLine(o.description) : "";
+    const title = sanitizeTerminalLine(o.title) || sanitizeTerminalLine(o.value) || `Option ${index + 1}`;
+    const desc = o.description ? sanitizeTerminalLine(o.description) : "";
     const base = desc ? `${title}: ${desc}` : title;
     let label = base;
     if (taken.has(label)) {
-      const valueTag = oneLine(o.value);
+      const valueTag = sanitizeTerminalLine(o.value);
       label = valueTag && valueTag !== title ? `${base} [${valueTag}]` : `${base} (#${index + 1})`;
       let suffix = 2;
       while (taken.has(label)) {
@@ -322,25 +360,43 @@ export interface FormattedPreviews {
   inline: boolean;
 }
 
+/** Choose a Markdown code fence that does not appear inside `body`. */
+function safeMarkdownFence(body: string): string {
+  let fence = "```";
+  while (body.includes(fence)) {
+    fence += "`";
+  }
+  return fence;
+}
+
 /**
  * Format option `preview` blocks (e.g. Claude Code `AskUserQuestion` previews)
- * so pi displays them before the user picks. Short previews inline cleanly into
- * the dialog header; long ones format as Markdown for an `mj-form` entry above
- * the dialog so choices stay on screen.
+ * so pi displays them safely before the user picks. Strips terminal escape
+ * sequences, control characters, and bidi overrides from both titles and
+ * previews. Short previews inline cleanly into the dialog header; long ones
+ * format as Markdown for an `mj-form` entry above the dialog so choices stay
+ * on screen.
  */
 export function formatOptionPreviews(
   options: readonly ElicitationOptionLike[],
   limits: { maxInlineLines?: number; maxInlineChars?: number } = {},
 ): FormattedPreviews | undefined {
-  const withPreviews = options.filter((o) => typeof o.preview === "string" && o.preview.trim().length > 0);
+  const withPreviews = options
+    .map((o, index) => {
+      if (typeof o.preview !== "string") return undefined;
+      const body = sanitizeTerminalText(o.preview, { preserveNewlines: true }).trimEnd();
+      if (!body.trim()) return undefined;
+      const title = sanitizeTerminalLine(o.title) || sanitizeTerminalLine(o.value) || `Option ${index + 1}`;
+      return { title, body };
+    })
+    .filter((entry): entry is { title: string; body: string } => entry !== undefined);
   if (!withPreviews.length) return undefined;
   const maxInlineLines = limits.maxInlineLines ?? 12;
   const maxInlineChars = limits.maxInlineChars ?? 600;
 
-  const plainBlocks = withPreviews.map((o) => {
-    const title = oneLine(o.title) || oneLine(o.value);
-    const body = o.preview!.trimEnd().split(/\r?\n/).map((line) => `  ${line}`).join("\n");
-    return `• ${title}\n${body}`;
+  const plainBlocks = withPreviews.map(({ title, body }) => {
+    const indented = body.split("\n").map((line) => `  ${line}`).join("\n");
+    return `• ${title}\n${indented}`;
   });
   const plainText = `Previews:\n${plainBlocks.join("\n\n")}`;
   const lineCount = plainText.split("\n").length;
@@ -348,10 +404,8 @@ export function formatOptionPreviews(
     return { text: plainText, inline: true };
   }
 
-  const mdBlocks = withPreviews.map((o) => {
-    const title = oneLine(o.title) || oneLine(o.value);
-    const body = o.preview!.trimEnd();
-    const fence = body.includes("```") ? "~~~~" : "```";
+  const mdBlocks = withPreviews.map(({ title, body }) => {
+    const fence = safeMarkdownFence(body);
     return `**${title}**\n\n${fence}\n${body}\n${fence}`;
   });
   return { text: mdBlocks.join("\n\n"), inline: false };

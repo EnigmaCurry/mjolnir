@@ -10,6 +10,8 @@ import {
   isElicitationOpenInRow,
   pendingFormsInRow,
   runGuardedElicitation,
+  sanitizeTerminalLine,
+  sanitizeTerminalText,
   submitElicitationIfOpen,
   watchOpenElicitation,
   type ElicitationAnswer,
@@ -710,5 +712,89 @@ test("formatOptionPreviews inlines short previews and formats long previews as M
   assert.ok(long);
   assert.equal(long.inline, false);
   assert.match(long.text, /\*\*Big\*\*/);
-  assert.match(long.text, /~~~~/);
+  assert.match(long.text, /````/);
+});
+
+test("sanitizeTerminalText and sanitizeTerminalLine strip ESC/OSC/CSI/DCS/C0/C1/bidi while preserving layout newlines/tabs when requested", () => {
+  const payload =
+    "hello\x1b]52;c;cHdu\x07" +
+    "\x1b]0;evil title\x1b\\" +
+    "\x9d0;c1-osc\x9c" +
+    "\x1b[31mred\x1b[0m" +
+    "\x9b2J" +
+    "\x1bPtmux;payload\x1b\\" +
+    "\x1b_Ggraphics\x1b\\" +
+    "\x1bc" +
+    "\u202eSPOOF\u202c\u2066ISO\u2069\u200f\u061c" +
+    "\x00\x07\x08\x0b\x0c\x1f\x7f\x85" +
+    "\r\n\tindented\x1b";
+
+  const multi = sanitizeTerminalText(payload, { preserveNewlines: true });
+  assert.equal(multi, "helloredSPOOFISO\n\tindented");
+  assert.equal(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(multi), false);
+
+  const single = sanitizeTerminalLine(payload);
+  assert.equal(single, "helloredSPOOFISO indented");
+  assert.equal(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(single), false);
+});
+
+test("buildOptionLabels and formatOptionPreviews neutralize ESC/OSC/C0/C1/bidi payloads without breaking values", () => {
+  const opts = [
+    {
+      value: "safe-value",
+      title: "Option \x1b]52;c;ZGF0YQ==\x07\u202eOne\u202c",
+      description: "Desc \x1b[31mbold\x1b[0m\x07\x9b2K",
+      preview: "box:\n\t\x1b]0;pwn\x07\x1b[2J+---+\x1f\x7f\u202e|\u202c\n\t| A |\n\t+---+",
+    },
+    {
+      value: "only-ctrl",
+      title: "Clean",
+      preview: "\x1b]52;c;e30=\x07\x00\x07\u202e",
+    },
+  ];
+
+  const labels = buildOptionLabels(opts, ["Decline to answer"]);
+  assert.deepEqual(labels, ["Option One: Desc bold", "Clean"]);
+  assert.equal(opts[0].value, "safe-value", "option value stays intact for daemon submission");
+
+  const shortPreview = formatOptionPreviews(opts);
+  assert.ok(shortPreview);
+  assert.equal(shortPreview.inline, true);
+  assert.equal(shortPreview.text.includes("\x1b"), false);
+  assert.equal(shortPreview.text.includes("\x07"), false);
+  assert.equal(shortPreview.text.includes("\x1f"), false);
+  assert.equal(shortPreview.text.includes("\u202e"), false);
+  assert.equal(shortPreview.text.includes("pwn"), false);
+  assert.match(shortPreview.text, /• Option One/);
+  assert.match(shortPreview.text, /\t\+---\+\|/);
+  // Option 2's preview was pure control/bidi bytes and is dropped cleanly.
+  assert.equal(shortPreview.text.includes("• Clean"), false);
+
+  const longPoisoned = formatOptionPreviews([
+    {
+      value: "long",
+      title: "\x1b]0;title\x07Long\u202e",
+      preview: Array.from({ length: 15 }, (_, i) => `row ${i + 1}\x1b]52;c;YWJj\x07\x9b31m\u202e`).join("\n"),
+    },
+  ]);
+  assert.ok(longPoisoned);
+  assert.equal(longPoisoned.inline, false);
+  assert.equal(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e]/.test(longPoisoned.text), false);
+  assert.equal(longPoisoned.text.includes("YWJj"), false);
+  assert.match(longPoisoned.text, /\*\*Long\*\*/);
+});
+
+test("ThreadOverlayGate rolls back asideDepth if handle.setHidden throws", async () => {
+  const gate = createThreadOverlayGate();
+  let calls = 0;
+  gate.mount({
+    setHidden(v) {
+      calls++;
+      if (v) throw new Error("boom");
+    },
+  });
+  await assert.rejects(() => gate.aside(async () => "never"), /boom/);
+  assert.equal(gate.isAside, false);
+  assert.equal(gate.canAutoAsk(true), true);
+  assert.equal(calls, 2);
 });

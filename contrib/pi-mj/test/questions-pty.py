@@ -1,0 +1,514 @@
+#!/usr/bin/env python3
+"""Real-pi PTY regression suite for pi-mj question (elicitation) handling.
+
+Usage:
+    python3 contrib/pi-mj/test/questions-pty.py [path/to/mj.ts]
+
+Starts a local mock Mjolnir daemon, launches real `pi` in an isolated temp
+PI_CODING_AGENT_DIR with `MJ_PI_ROOT` set, and verifies:
+  1. Question already open at startup renders visibly (not covered by showThread).
+  2. Question arriving while F1 map is open renders visibly after closing F1
+     (including slow GET /elicitations), and accepts Enter cleanly.
+  3. Question arriving while an aside modal (/copy pick) is open opens
+     immediately when that modal closes.
+  4. Null notification_card (muted/failure-masked) + transient 503 GET retry
+     surfaces the question, shows `? answers it` in the F1 map detail panel,
+     and renders inline option previews.
+  5. Question answered elsewhere closes without POSTing.
+  6. Long option previews render above the select dialog via mj-form.
+  7. Malicious ESC/OSC/CSI/C0/bidi payloads in question message, field title,
+     option title/description, and option preview are stripped before reaching
+     the terminal.
+"""
+import fcntl
+import http.server
+import json
+import os
+import pty
+import queue
+import re
+import select
+import shutil
+import socketserver
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+from pathlib import Path
+
+DEFAULT_MJ_TS = str((Path(__file__).resolve().parent.parent / "mj.ts"))
+MJ_TS = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_MJ_TS
+
+BASE_ROW = {
+    "id": "be51afb7b2645c5309165a243f96555f",
+    "title": "Glyph Construct",
+    "workspace_id": "ws-1",
+    "profile_id": "claude",
+    "target_id": "localhost",
+    "state": "running",
+    "lifecycle": "live",
+    "chat_phase": "idle",
+    "attention": "idle",
+    "notification_card": None,
+    "transitioning": False,
+    "has_checkpoint": True,
+    "has_error": False,
+}
+
+
+def make_elic(eid, msg="How should we proceed?", kind="single_select", opts=None, field_title="Choice"):
+    return {
+        "id": eid,
+        "message": msg,
+        "fields": [
+            {
+                "id": "question_0",
+                "title": field_title,
+                "required": False,
+                "secret": False,
+                "kind": kind,
+                "options": opts
+                or [
+                    {"value": "A", "title": "Option A", "description": "First choice"},
+                    {"value": "B", "title": "Option B", "description": "Second choice"},
+                ],
+            },
+            {
+                "id": "question_0_custom",
+                "title": "Other",
+                "description": "Type your own answer (optional).",
+                "required": False,
+                "secret": False,
+                "custom_answer_for": "question_0",
+                "custom_answer_option": "\u001falongside",
+                "kind": "text",
+            },
+        ],
+    }
+
+
+def strip_ansi(s):
+    s = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", s)
+    s = re.sub(r"\x1b\][^\x07\x1b]*(\x07|\x1b\\)", "", s)
+    return s
+
+
+class MockServer:
+    def __init__(self, elic_delay=0.0, fail_first_elic_get=0):
+        self.seq = 1
+        self.row = dict(BASE_ROW)
+        self.elicitations = []
+        self.sse_queues = []
+        self.posts = []
+        self.elic_gets = 0
+        self.elic_delay = elic_delay
+        self.fail_first_elic_get = fail_first_elic_get
+        self.lock = threading.Lock()
+        ms = self
+
+        class THS(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if self.path.startswith("/api/v1/viewer/events"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    q = queue.Queue()
+                    with ms.lock:
+                        snap = {
+                            "kind": "snapshot",
+                            "cursor": {"incarnation": "inc1", "sequence": ms.seq},
+                            "snapshot": {
+                                "sessions": [dict(ms.row)],
+                                "workspaces": [{"id": "ws-1", "name": "agent-face"}],
+                            },
+                            "conversation_versions": {
+                                ms.row["id"]: {"latest_seq": 1, "presentation_key": "pk1"}
+                            },
+                        }
+                        ms.sse_queues.append(q)
+                    try:
+                        self.wfile.write(f"event: runtime\ndata: {json.dumps(snap)}\n\n".encode())
+                        self.wfile.flush()
+                        while True:
+                            c = q.get()
+                            if c is None:
+                                break
+                            self.wfile.write(c)
+                            self.wfile.flush()
+                    except Exception:
+                        pass
+                    return
+                if self.path.startswith("/api/v1/conversations/"):
+                    body = json.dumps(
+                        {
+                            "latest_seq": 1,
+                            "presentation_key": "pk1",
+                            "reset": False,
+                            "entries": [
+                                {
+                                    "id": 1,
+                                    "updated_seq": 1,
+                                    "role": "agent",
+                                    "label": "Construct",
+                                    "lines": ["Ready."],
+                                    "glyph": "◆",
+                                    "tone": "agent",
+                                }
+                            ],
+                        }
+                    ).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path.endswith("/elicitations"):
+                    if ms.elic_delay:
+                        time.sleep(ms.elic_delay)
+                    with ms.lock:
+                        ms.elic_gets += 1
+                        if ms.fail_first_elic_get > 0:
+                            ms.fail_first_elic_get -= 1
+                            self.send_response(503)
+                            self.end_headers()
+                            self.wfile.write(b'{"error":"temporary busy"}')
+                            return
+                        body = json.dumps(ms.elicitations).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path.startswith("/api/v1/sessions/"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"config_options":[]}')
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(n).decode() if n else ""
+                ms.posts.append((self.path, json.loads(raw) if raw else None))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        self.s = THS(("127.0.0.1", 0), H)
+        self.port = self.s.server_address[1]
+        threading.Thread(target=self.s.serve_forever, daemon=True).start()
+
+    def push_delta(self, row_updates=None, elicitations=None):
+        with self.lock:
+            if row_updates is not None:
+                for k, v in row_updates.items():
+                    if v is None and k == "pending_elicitations":
+                        self.row.pop(k, None)
+                    else:
+                        self.row[k] = v
+            if elicitations is not None:
+                self.elicitations = list(elicitations)
+            prev = self.seq
+            self.seq += 1
+            frame = {
+                "kind": "delta",
+                "from": {"incarnation": "inc1", "sequence": prev},
+                "cursor": {"incarnation": "inc1", "sequence": self.seq},
+                "sessions": [[self.row["id"], dict(self.row)]],
+            }
+            payload = f"event: runtime\ndata: {json.dumps(frame)}\n\n".encode()
+            for q in list(self.sse_queues):
+                q.put(payload)
+
+    def set_elic(self, elic, with_card=True, attention=None):
+        card = (
+            {
+                "badge": "needs_input",
+                "entries": [],
+                "dismissal": None,
+                "holder": BASE_ROW["id"],
+                "form": {
+                    "request_id": elic["id"],
+                    "raised_at_ms": 1,
+                    "message": elic["message"],
+                },
+            }
+            if with_card
+            else None
+        )
+        self.push_delta(
+            row_updates={
+                "chat_phase": "running",
+                "attention": attention or ("needs_input" if with_card else "working"),
+                "pending_elicitations": [elic],
+                "notification_card": card,
+            },
+            elicitations=[elic],
+        )
+
+    def clear_elic(self):
+        self.push_delta(
+            row_updates={
+                "chat_phase": "idle",
+                "attention": "idle",
+                "pending_elicitations": None,
+                "notification_card": None,
+            },
+            elicitations=[],
+        )
+
+    def close(self):
+        with self.lock:
+            for q in self.sse_queues:
+                q.put(None)
+        self.s.shutdown()
+
+
+def run_pi(ms):
+    tmp = tempfile.mkdtemp(prefix="pimj-pty-")
+    bindir = os.path.join(tmp, "bin")
+    os.makedirs(bindir)
+    with open(os.path.join(bindir, "mj"), "w") as f:
+        f.write(f'#!/bin/sh\necho \'{{"api_address":"127.0.0.1:{ms.port}","api_token":"tok"}}\'\n')
+    os.chmod(os.path.join(bindir, "mj"), 0o755)
+    agent_dir = os.path.join(tmp, "pi-agent")
+    os.makedirs(agent_dir)
+    env = dict(
+        os.environ,
+        PATH=f"{bindir}:{os.environ.get('PATH', '')}",
+        MJ_PI_ROOT=BASE_ROW["id"],
+        PI_CODING_AGENT_DIR=agent_dir,
+        AGENT_FACE_AGENT="none",
+        TERM="xterm-256color",
+    )
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+    proc = subprocess.Popen(
+        ["pi", "--no-session", "--no-extensions", "--no-mcp", "--offline", "-e", MJ_TS],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env=env,
+        close_fds=True,
+    )
+    os.close(slave)
+
+    def pump_raw(dur):
+        chunks = []
+        end = time.time() + dur
+        while time.time() < end:
+            r, _, _ = select.select([master], [], [], 0.05)
+            if r:
+                try:
+                    chunks.append(os.read(master, 65536).decode("utf-8", "replace"))
+                except OSError:
+                    break
+        return "".join(chunks)
+
+    def pump(dur):
+        return strip_ansi(pump_raw(dur))
+
+    def send(s):
+        os.write(master, s.encode())
+
+    def cleanup():
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        os.close(master)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    return pump, pump_raw, send, cleanup
+
+
+def main():
+    failures = []
+
+    def check(name, cond, detail=""):
+        status = "PASS" if cond else "FAIL"
+        print(f"[{status}] {name}" + (f" ({detail})" if detail else ""), flush=True)
+        if not cond:
+            failures.append(name)
+
+    # 1. Startup with question already open
+    q0 = make_elic("q-start", "Already open at startup?")
+    ms = MockServer()
+    ms.row.update(
+        {
+            "chat_phase": "running",
+            "attention": "needs_input",
+            "pending_elicitations": [q0],
+            "notification_card": {
+                "badge": "needs_input",
+                "entries": [],
+                "dismissal": None,
+                "holder": BASE_ROW["id"],
+                "form": {"request_id": q0["id"], "raised_at_ms": 1, "message": q0["message"]},
+            },
+        }
+    )
+    ms.elicitations = [q0]
+    pump, _pump_raw, send, cleanup = run_pi(ms)
+    try:
+        out = pump(2.5)
+        check("Startup open question renders select dialog", "Already open at startup?" in out and "↑↓ navigate" in out)
+        send("\r")
+        out2 = pump(1.0)
+        check(
+            "Startup open question accepts Enter and returns to thread",
+            len(ms.posts) == 1 and ms.posts[0][1]["action"] == "accept" and "enter send" in out2,
+            str(ms.posts),
+        )
+    finally:
+        cleanup()
+        ms.close()
+
+    # 2. F1 map -> question arrives (with null notification_card) -> map detail panel hints `? answers it` -> close F1 (slow GET) -> renders visibly
+    ms = MockServer(elic_delay=0.3)
+    pump, _pump_raw, send, cleanup = run_pi(ms)
+    try:
+        pump(2.0)
+        send("\x1bOP")  # F1
+        out = pump(1.0)
+        check("F1 map opens", "enter attach" in out)
+        ms.set_elic(make_elic("q-map", "Arrived in F1 map?"), with_card=False, attention="needs_input")
+        out_map = pump(0.8)
+        check("F1 map detail panel hints '? answers it' when notification_card is null", "? answers it" in out_map)
+        send("\x1b")  # Esc closes F1
+        out = pump(2.0)
+        check("After closing F1 map, question renders visibly", "Arrived in F1 map?" in out and "↑↓ navigate" in out)
+        send("\r")
+        out2 = pump(1.0)
+        check(
+            "After closing F1 map, Enter accepts Option A and returns to thread",
+            len(ms.posts) == 1
+            and ms.posts[0][1] == {"action": "accept", "content": {"question_0": "A"}}
+            and "enter send" in out2,
+            str(ms.posts),
+        )
+    finally:
+        cleanup()
+        ms.close()
+
+    # 3. Aside (/copy pick) -> question arrives -> Esc closes aside -> question immediately renders visibly
+    ms = MockServer()
+    pump, _pump_raw, send, cleanup = run_pi(ms)
+    try:
+        pump(2.0)
+        send("/copy pick\r")
+        out = pump(1.0)
+        check("Aside (/copy pick) opens", "Copy which entry?" in out)
+        ms.set_elic(make_elic("q-aside", "Arrived during aside?"))
+        pump(0.5)
+        send("\x1b")  # Esc closes /copy pick
+        out = pump(1.5)
+        check("After closing aside, question immediately renders visibly", "Arrived during aside?" in out and "↑↓ navigate" in out)
+        send("\r")
+        pump(1.0)
+        check("Aside-deferred question submits answer", len(ms.posts) == 1 and ms.posts[0][1]["action"] == "accept", str(ms.posts))
+    finally:
+        cleanup()
+        ms.close()
+
+    # 4. Null notification_card + 503 retry + inline preview + ESC/OSC/bidi sanitization + answered elsewhere + long preview
+    ms = MockServer(fail_first_elic_get=1)
+    pump, pump_raw, send, cleanup = run_pi(ms)
+    try:
+        pump(2.0)
+        ms.set_elic(
+            make_elic(
+                "q-nocard",
+                "Muted card with preview? \x1b]52;c;cHdu\x07\u202e",
+                field_title="Choice \x1b]0;badtitle\x07",
+                opts=[
+                    {
+                        "value": "P1",
+                        "title": "Framed\u202e",
+                        "description": "80px borders\x07",
+                        "preview": "+--------+\n|  2400  |\x1b]52;c;ZGF0YQ==\x07\n+--------+",
+                    },
+                    {"value": "P2", "title": "Crop", "description": "Cut edges", "preview": "[ cropped ]"},
+                ],
+            ),
+            with_card=False,
+        )
+        raw = pump_raw(3.5)
+        out = strip_ansi(raw)
+        check(
+            "Null notification_card + 503 retry renders question + inline preview",
+            "Muted card with preview?" in out and "2400" in out and "↑↓ navigate" in out,
+            f"gets={ms.elic_gets}",
+        )
+        check(
+            "ESC/OSC/bidi payloads stripped from raw PTY output",
+            "cHdu" not in raw and "ZGF0YQ==" not in raw and "badtitle" not in raw and "\u202e" not in raw,
+        )
+        send("\r")
+        pump(1.0)
+        check(
+            "Preview question submits value P1",
+            len(ms.posts) == 1 and ms.posts[0][1] == {"action": "accept", "content": {"question_0": "P1"}},
+            str(ms.posts),
+        )
+        ms.clear_elic()
+        pump(0.5)
+
+        ms.set_elic(make_elic("q-elsewhere", "Answered in TUI?"))
+        out = pump(1.2)
+        check("Elsewhere Q opens", "Answered in TUI?" in out and "↑↓ navigate" in out)
+        ms.clear_elic()
+        out2 = pump(1.2)
+        check("Elsewhere Q closes cleanly without POST", "enter send" in out2 and len(ms.posts) == 1, f"posts={len(ms.posts)}")
+
+        long_preview = "\n".join(f"line {i:02d}: preview diagram content here\x1b]52;c;bG9uZw==\x07" for i in range(1, 18))
+        ms.set_elic(
+            make_elic(
+                "q-longprev",
+                "Long preview question?",
+                opts=[
+                    {"value": "L1", "title": "Long One", "preview": long_preview},
+                    {"value": "L2", "title": "Short Two", "preview": "tiny"},
+                ],
+            )
+        )
+        raw3 = pump_raw(1.5)
+        out3 = strip_ansi(raw3)
+        check(
+            "Long preview Q renders above dialog and strips OSC",
+            "Long preview question?" in out3
+            and "see option previews above" in out3
+            and "line 17" in out3
+            and "↑↓ navigate" in out3
+            and "bG9uZw==" not in raw3,
+        )
+        send("\r")
+        pump(1.0)
+        check(
+            "Long preview Q submits value L1",
+            len(ms.posts) == 2 and ms.posts[1][1] == {"action": "accept", "content": {"question_0": "L1"}},
+            str(ms.posts),
+        )
+    finally:
+        cleanup()
+        ms.close()
+
+    print(f"\nSummary: {len(failures)} failures", flush=True)
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    main()
