@@ -179,6 +179,7 @@ impl HttpDaemonClient {
             &request,
         )
         .await
+        .map_err(classify_elicitation_http_error)
     }
 
     pub async fn record_abandoned_prompt(
@@ -451,6 +452,18 @@ impl HttpDaemonClient {
     }
 }
 
+fn classify_elicitation_http_error(error: anyhow::Error) -> anyhow::Error {
+    let already_resolved = error.downcast_ref::<HttpApiError>().is_some_and(|api| {
+        api.code.as_deref() == Some(mj_core::elicitation::ELICITATION_ALREADY_RESOLVED_CODE)
+            || api.status == reqwest::StatusCode::GONE
+    });
+    if already_resolved {
+        error.context(mj_core::elicitation::elicitation_already_resolved_refusal())
+    } else {
+        error
+    }
+}
+
 fn terminal_wait_error(error: anyhow::Error) -> anyhow::Error {
     if let Some(failure) = error.downcast_ref::<HttpApiError>() {
         if failure.status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
@@ -473,5 +486,52 @@ impl tokio::io::AsyncRead for ImportFile {
         buffer: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(&mut *self.0).poll_read(context, buffer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::StatusCode;
+
+    #[test]
+    fn already_resolved_http_error_attaches_refusal() {
+        let conflict = classify_elicitation_http_error(anyhow::Error::new(HttpApiError {
+            status: StatusCode::CONFLICT,
+            code: Some(mj_core::elicitation::ELICITATION_ALREADY_RESOLVED_CODE.to_owned()),
+            message: "that question was already resolved".to_owned(),
+            handoff_header: false,
+        }));
+        assert!(mj_core::elicitation::is_elicitation_already_resolved(
+            &conflict
+        ));
+
+        let gone = classify_elicitation_http_error(anyhow::Error::new(HttpApiError {
+            status: StatusCode::GONE,
+            code: None,
+            message: "gone".to_owned(),
+            handoff_header: false,
+        }));
+        assert!(mj_core::elicitation::is_elicitation_already_resolved(&gone));
+
+        let other_conflict = classify_elicitation_http_error(anyhow::Error::new(HttpApiError {
+            status: StatusCode::CONFLICT,
+            code: None,
+            message: "another operation is already running".to_owned(),
+            handoff_header: false,
+        }));
+        assert!(!mj_core::elicitation::is_elicitation_already_resolved(
+            &other_conflict
+        ));
+
+        let internal = classify_elicitation_http_error(anyhow::Error::new(HttpApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: None,
+            message: "internal failure".to_owned(),
+            handoff_header: false,
+        }));
+        assert!(!mj_core::elicitation::is_elicitation_already_resolved(
+            &internal
+        ));
     }
 }

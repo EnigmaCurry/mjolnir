@@ -56,6 +56,14 @@ impl PhoneActionFailure {
             },
         }
     }
+
+    /// Whether this failure is an already-resolved elicitation race, which
+    /// should answer HTTP 409 quietly without adding a session error notice.
+    pub(super) fn is_elicitation_already_resolved(&self) -> bool {
+        self.refusal.as_ref().is_some_and(|refusal| {
+            refusal.code() == Some(mj_core::elicitation::ELICITATION_ALREADY_RESOLVED_CODE)
+        })
+    }
 }
 
 pub(super) fn next_phone_action_id() -> u64 {
@@ -89,6 +97,9 @@ pub(super) struct PhoneActionStarted {
 /// Review starts and resolutions also wait for completion: the review host
 /// decides whether they apply, and the API promises 202 only once the review
 /// has opened (or the resolution applied) and 409 with the reason otherwise.
+/// Elicitation answers wait for worker resolution for the same reason, so an
+/// answer that lost a race with another client gets 409 `already resolved`
+/// directly instead of 202 followed by a failed-answer notice.
 /// Their callers show pending content immediately while awaiting this reply.
 #[derive(Default)]
 pub(super) struct PendingActionReplies(
@@ -107,6 +118,7 @@ impl PendingActionReplies {
             ControllerAction::New { .. }
                 | ControllerAction::SetPlanMode { .. }
                 | ControllerAction::StartReview { .. }
+                | ControllerAction::RespondElicitation { .. }
                 | ControllerAction::Prompt {
                     command_id: Some(_),
                     ..

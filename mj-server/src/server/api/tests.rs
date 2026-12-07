@@ -7119,6 +7119,50 @@ async fn structured_inputs_are_listed_validated_and_forwarded() {
     );
 }
 
+#[tokio::test]
+async fn already_resolved_elicitation_answers_conflict_with_code_instead_of_500() {
+    let (app, mut actions, _snapshots, _bundles) = api_app(Arc::new(FakeBackend::default()), |s| {
+        s.sessions[0].pending_elicitations = vec![input_request()]
+    });
+    let response = mj_core::runtime::spawn(
+        app.oneshot(
+            bearer(Request::post(
+                "/api/v1/sessions/session-1/elicitations/question-1",
+            ))
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"action":"accept","content":{"name":"example"}}"#,
+            ))
+            .unwrap(),
+        ),
+    );
+    let action = actions.recv().await.unwrap();
+    action
+        .reply
+        .send(ActionOutcome::Refused(
+            mj_core::elicitation::elicitation_already_resolved_refusal(),
+        ))
+        .unwrap();
+    let response = response.await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = json_body(response).await;
+    assert_eq!(body["error"], "that question was already resolved");
+    assert_eq!(
+        body["code"],
+        mj_core::elicitation::ELICITATION_ALREADY_RESOLVED_CODE
+    );
+
+    let failure = ApiFailure::from(anyhow::Error::new(
+        mj_core::elicitation::elicitation_already_resolved_refusal(),
+    ));
+    assert_eq!(failure.status, StatusCode::CONFLICT);
+    assert_eq!(
+        failure.code,
+        Some(mj_core::elicitation::ELICITATION_ALREADY_RESOLVED_CODE)
+    );
+    assert_eq!(failure.message, "that question was already resolved");
+}
+
 #[test]
 fn input_aware_wait_is_opt_in_and_respects_completed_turns_and_stopping() {
     let mut observation = WaitObservation {

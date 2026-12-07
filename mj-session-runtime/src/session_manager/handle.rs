@@ -329,10 +329,7 @@ impl ManagedSessionHandle {
             })
             .await
             .context("session manager stopped")?;
-        result
-            .await
-            .context("session manager stopped")?
-            .map_err(anyhow::Error::msg)
+        result.await.context("session manager stopped")?
     }
 
     pub async fn stop_background_task(&self, background_task_id: String) -> Result<()> {

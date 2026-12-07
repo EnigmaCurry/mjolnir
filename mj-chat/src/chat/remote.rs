@@ -24,6 +24,11 @@ fn reviewer_answer_key(role: Option<&str>, request: &ElicitationRequest) -> Stri
     format!("reviewer-answer:{}", serde_json::json!([role, request.id]))
 }
 
+fn is_reviewer_elicitation_already_resolved(error: &str) -> bool {
+    error.contains("is no longer pending")
+        || error == mj_core::elicitation::elicitation_already_resolved_refusal().message()
+}
+
 impl ChatState {
     pub(super) fn deferred_form_result_drafts(&self) -> Vec<ChatElicitationDraft> {
         self.deferred_form_results
@@ -36,7 +41,7 @@ impl ChatState {
                 else {
                     return None;
                 };
-                if error.contains("is no longer pending") {
+                if is_reviewer_elicitation_already_resolved(error) {
                     return None;
                 }
                 let mut draft = (**draft).clone();
@@ -83,7 +88,7 @@ fn finish_reviewer_answer(
     let Err(error) = result else {
         return;
     };
-    if error.contains("is no longer pending") {
+    if is_reviewer_elicitation_already_resolved(&error) {
         if draft.is_some() {
             chat.conversation_notice("The reviewer's request had already ended (answered elsewhere, withdrawn, or expired), so this answer was not delivered.");
         }
@@ -260,6 +265,9 @@ pub(super) enum ChatRemoteResult {
         answered: bool,
         result: std::result::Result<(), String>,
     },
+    ElicitationAlreadyResolved {
+        request_id: String,
+    },
     DeliveryUnconfirmed {
         command_id: String,
         error: String,
@@ -287,6 +295,7 @@ impl ChatRemoteResult {
                 draft: Some(draft), ..
             } => Some(reviewer_answer_key(draft.reviewer_role(), draft.request())),
             Self::RespondElicitation { request, .. } => Some(format!("answer:{}", request.id)),
+            Self::ElicitationAlreadyResolved { request_id } => Some(format!("answer:{request_id}")),
             _ => None,
         }
     }
@@ -585,7 +594,15 @@ async fn enqueue_chat_remote_operation(
                     Ok(handle) => handle.respond_elicitation(request_id, response).await,
                     Err(error) => Err(error),
                 }
-                .map_err(|error| format!("{error:#}"));
+                .map_err(|error| {
+                    if mj_core::elicitation::is_elicitation_already_resolved(&error) {
+                        mj_core::elicitation::elicitation_already_resolved_refusal()
+                            .message()
+                            .to_owned()
+                    } else {
+                        format!("{error:#}")
+                    }
+                });
                 publish_chat_remote_result(
                     &results,
                     &attached,
@@ -1080,6 +1097,7 @@ async fn enqueue_chat_remote_operation(
             let attached = attached.clone();
             pending.spawn(async move {
                 let mut answered = false;
+                let mut already_resolved = false;
                 let mut unconfirmed = false;
                 let desired_plan_active = plan_followup
                     .as_ref()
@@ -1088,7 +1106,11 @@ async fn enqueue_chat_remote_operation(
                     session
                         .respond_elicitation(request.id.clone(), response)
                         .await
-                        .map_err(|error| format!("{error:#}"))?;
+                        .map_err(|error| {
+                            already_resolved =
+                                mj_core::elicitation::is_elicitation_already_resolved(&error);
+                            format!("{error:#}")
+                        })?;
                     answered = true;
                     let Some(followup) = plan_followup else {
                         return Ok(());
@@ -1123,7 +1145,11 @@ async fn enqueue_chat_remote_operation(
                 publish_chat_remote_result(
                     &results,
                     &attached,
-                    if unconfirmed {
+                    if already_resolved {
+                        ChatRemoteResult::ElicitationAlreadyResolved {
+                            request_id: request.id,
+                        }
+                    } else if unconfirmed {
                         ChatRemoteResult::FollowupUnconfirmed {
                             command_id: format!("plan-review-{}-feedback", request.id),
                             feedback_key: format!("answer:{}", request.id),
@@ -1389,6 +1415,9 @@ pub(super) fn apply_chat_remote_result(chat: &mut ChatState, result: ChatRemoteR
             } else {
                 format!("Answer was not sent: {error}")
             });
+        }
+        ChatRemoteResult::ElicitationAlreadyResolved { request_id } => {
+            chat.finish_submission(&format!("plan-review-{request_id}-feedback"), false);
         }
         ChatRemoteResult::FollowupUnconfirmed {
             command_id,
@@ -1703,6 +1732,41 @@ mod tests {
         chat.adopt_live_composer(parked.take_live_composer().unwrap());
         chat.apply_deferred_form_results();
         assert!(chat.elicitation.is_none());
+    }
+
+    #[test]
+    fn already_resolved_elicitation_clears_feedback_quietly_without_restoring_form() {
+        let mut chat = ChatState::new(&snapshot(), &[]);
+        let request = ElicitationRequest {
+            id: "q-race".into(),
+            message: "Proceed?".into(),
+            title: None,
+            description: None,
+            fields: Vec::new(),
+            tool_permission: None,
+        };
+        chat.pending_elicitations = vec![request.clone()];
+        chat.operation_feedback
+            .insert(format!("answer:{}", request.id), "Sending answer…".into());
+        let notices_before = chat.conversation_notices.len();
+
+        apply_chat_remote_result(
+            &mut chat,
+            ChatRemoteResult::ElicitationAlreadyResolved {
+                request_id: request.id.clone(),
+            },
+        );
+
+        assert!(!chat.operation_feedback.contains_key("answer:q-race"));
+        assert!(
+            chat.elicitation.is_none(),
+            "already-resolved refusal must not reopen the form"
+        );
+        assert_eq!(
+            chat.conversation_notices.len(),
+            notices_before,
+            "already-resolved refusal must not add an 'Answer was not sent' notice"
+        );
     }
 
     #[test]

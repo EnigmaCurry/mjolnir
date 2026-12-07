@@ -2928,6 +2928,35 @@ fn correlated_prompt_reply_waits_for_relay_submission_without_delaying_legacy_ad
     assert_eq!(rx.try_recv().unwrap(), ActionOutcome::accepted());
 }
 
+#[test]
+fn respond_elicitation_waits_for_worker_and_maps_already_resolved_to_refusal() {
+    let mut replies = PendingActionReplies::default();
+    let action = ControllerAction::RespondElicitation {
+        session_id: "session-1".into(),
+        elicitation_id: "question-1".into(),
+        response: mj_core::elicitation::ElicitationResponse::Decline,
+    };
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    replies.accept(9, &action, tx);
+    assert!(
+        matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ),
+        "elicitation answers must wait for worker resolution so races return 409 instead of 202"
+    );
+
+    let err = anyhow::anyhow!("elicitation \"question-1\" is no longer pending")
+        .context(mj_core::elicitation::elicitation_already_resolved_refusal());
+    let failure = PhoneActionFailure::of(&err);
+    assert!(failure.is_elicitation_already_resolved());
+    replies.resolve(9, failure.outcome("99-9"));
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        ActionOutcome::Refused(mj_core::elicitation::elicitation_already_resolved_refusal())
+    );
+}
+
 /// A stopped history retains its old workspace id after deletion. Only the
 /// daemon's published workspace list determines browser tabs.
 #[test]

@@ -1834,7 +1834,9 @@ async fn run_session_actor_inner(
                                 "rejecting elicitation response while session is leased"
                             );
                             if reply
-                                .send(Err("session is reserved for a lifecycle operation".into()))
+                                .send(Err(anyhow::anyhow!(
+                                    "session is reserved for a lifecycle operation"
+                                )))
                                 .is_err()
                             {
                                 tracing::debug!(
@@ -1880,17 +1882,23 @@ async fn run_session_actor_inner(
                             Err(_) => {}
                         }
                         if let Err(error) = &result {
-                            tracing::warn!(
-                                session_id = %target.session_id,
-                                operation = "respond_elicitation",
-                                error = %error,
-                                "relay elicitation response failed"
-                            );
+                            if mj_core::elicitation::is_elicitation_already_resolved(error) {
+                                tracing::debug!(
+                                    session_id = %target.session_id,
+                                    operation = "respond_elicitation",
+                                    error = %error,
+                                    "relay elicitation was already resolved"
+                                );
+                            } else {
+                                tracing::warn!(
+                                    session_id = %target.session_id,
+                                    operation = "respond_elicitation",
+                                    error = %error,
+                                    "relay elicitation response failed"
+                                );
+                            }
                         }
-                        if reply
-                            .send(result.map(|_| ()).map_err(|error| format!("{error:#}")))
-                            .is_err()
-                        {
+                        if reply.send(result.map(|_| ())).is_err() {
                             tracing::debug!(
                                 session_id = %target.session_id,
                                 operation = "respond_elicitation",
