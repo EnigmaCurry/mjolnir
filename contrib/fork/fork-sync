@@ -1,0 +1,294 @@
+#!/usr/bin/env bash
+# fork-sync: keep this fork (EnigmaCurry/mjolnir) current with upstream
+# (BrokkAi/mjolnir) by merging, never rebasing. Each stage runs on its own,
+# so a person or an agent can take one step at a time; `all` runs them in
+# order and stops at the first that needs attention. See README.md here.
+set -euo pipefail
+
+UPSTREAM="${FORK_UPSTREAM:-upstream}"      # remote: BrokkAi/mjolnir
+ORIGIN="${FORK_ORIGIN:-origin}"            # remote: EnigmaCurry/mjolnir
+BRANCH="${FORK_BRANCH:-master}"
+TEST_MEMORY="${FORK_TEST_MEMORY:-10G}"     # build-in-scope cap for builds/tests
+
+# Exit codes an agent can act on.
+E_FAIL=1        # a stage failed (tests, guard, push...)
+E_CONFLICT=3    # merge stopped on conflicts: resolve, then `continue`
+E_RETEST=4      # HEAD changed since the last passing `test`: run `test`
+
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+repo="$(git -C "$here" rev-parse --show-toplevel)"
+cd "$repo"
+state="$(git rev-parse --git-path fork-sync)"
+mkdir -p "$state"
+guards="$here/guards.tsv"
+
+say()  { printf 'fork-sync: %s\n' "$*"; }
+die()  { local code="$1"; shift; printf 'fork-sync: %s\n' "$*" >&2; exit "$code"; }
+
+usage() {
+  cat <<EOF
+Usage: contrib/fork/fork-sync STAGE [ARGS]
+
+Stages (each can be run alone):
+  status            where the fork stands (default)
+  fetch             fetch $UPSTREAM (with tags) and $ORIGIN
+  merge [REF]       merge REF into $BRANCH (default: newest upstream release
+                    tag v*; pass $UPSTREAM/master for the tip). Stops with
+                    exit $E_CONFLICT on conflicts.
+  conflicts         list files still in conflict
+  continue          finish a merge once every conflict is resolved
+  abort             give up the merge in progress
+  guard             check the fork's features survived (guards.tsv)
+  patch [FILE]      write the fork's whole delta against the merged upstream
+  test [CARGO ARGS] fmt, clippy, and cargo test (records a pass for HEAD
+                    only when run with no extra arguments)
+  push              push $BRANCH to $ORIGIN (HEAD must have passed the test stage)
+  install           just install, then mj-worker-x86 (restarts the daemon)
+  all [REF]         fetch, merge, guard, test, push, install
+
+Exit codes: 0 ok, $E_FAIL failed, $E_CONFLICT conflicts to resolve, $E_RETEST run \`test\` first.
+Environment: FORK_UPSTREAM, FORK_ORIGIN, FORK_BRANCH, FORK_TEST_MEMORY.
+EOF
+}
+
+# --- helpers ---------------------------------------------------------------
+
+in_scope() {
+  if command -v build-in-scope >/dev/null 2>&1; then
+    build-in-scope -m "$TEST_MEMORY" "$@"
+  else
+    "$@"
+  fi
+}
+
+merging() { git rev-parse -q --verify MERGE_HEAD >/dev/null; }
+
+latest_tag() {
+  git tag -l 'v[0-9]*' --sort=-v:refname --merged "refs/remotes/$UPSTREAM/$BRANCH" | head -n1
+}
+
+# The upstream commit the fork was last brought up to: where it meets the
+# upstream ref merged last (recorded by `merge`), else upstream's branch.
+merged_upstream() {
+  local ref="$UPSTREAM/$BRANCH"
+  if [[ -f "$state/target" ]] && git rev-parse -q --verify "$(cat "$state/target")^{commit}" >/dev/null; then
+    ref="$(cat "$state/target")"
+  fi
+  git merge-base HEAD "$ref"
+}
+
+describe() { git describe --tags --match 'v[0-9]*' "$1" 2>/dev/null || git rev-parse --short "$1"; }
+
+require_branch() {
+  local cur
+  cur="$(git symbolic-ref --short -q HEAD || echo DETACHED)"
+  [[ "$cur" == "$BRANCH" ]] || die $E_FAIL "on $cur, not $BRANCH; switch first"
+}
+
+require_clean() {
+  # Untracked files are left alone; tracked changes would mix into the merge.
+  if ! git diff --quiet || ! git diff --cached --quiet; then
+    die $E_FAIL "the tree has uncommitted changes; commit or stash them first"
+  fi
+}
+
+require_no_install() {
+  # The fork's AGENTS.md: never merge, pull or edit while install.sh builds.
+  local pid
+  for pid in $(pgrep -f 'scripts/install\.sh' 2>/dev/null || true); do
+    if [[ "$(readlink "/proc/$pid/cwd" 2>/dev/null)" == "$repo" ]]; then
+      die $E_FAIL "scripts/install.sh is running in this clone (pid $pid); wait for it to exit"
+    fi
+  done
+}
+
+tested_ok() { [[ -f "$state/tested" && "$(cat "$state/tested")" == "$(git rev-parse HEAD)" ]]; }
+
+list_conflicts() { git diff --name-only --diff-filter=U; }
+
+# --- stages ----------------------------------------------------------------
+
+stage_fetch() {
+  git fetch --quiet --tags "$UPSTREAM"
+  git fetch --quiet "$ORIGIN"
+  say "fetched $UPSTREAM and $ORIGIN"
+}
+
+stage_status() {
+  local head base target
+  head="$(git rev-parse --short HEAD)"
+  say "branch $(git symbolic-ref --short -q HEAD || echo DETACHED) at $head"
+  base="$(merged_upstream)"
+  say "last upstream merged: $(describe "$base") ($(git log -1 --format=%cs "$base"))"
+  target="$(latest_tag)"
+  if [[ -n "$target" ]]; then
+    say "newest upstream release: $target ($(git rev-list --count HEAD.."$target") commits not merged)"
+  fi
+  say "upstream $BRANCH: $(git rev-list --count HEAD.."$UPSTREAM/$BRANCH") commits not merged"
+  say "fork's own commits: $(git rev-list --no-merges --count "$UPSTREAM/$BRANCH"..HEAD)"
+  local ahead behind
+  read -r behind ahead < <(git rev-list --left-right --count "$ORIGIN/$BRANCH"...HEAD)
+  say "vs $ORIGIN/$BRANCH: $ahead to push, $behind to pull"
+  if merging; then
+    say "MERGE IN PROGRESS: $(list_conflicts | wc -l) file(s) in conflict"
+  fi
+  if ! git diff --quiet || ! git diff --cached --quiet; then say "tree has uncommitted changes"; fi
+  if tested_ok; then say "tests: passed at HEAD"; else say "tests: not run at HEAD"; fi
+  if command -v mj >/dev/null 2>&1; then say "installed: $(mj --version 2>/dev/null)"; fi
+}
+
+stage_merge() {
+  local ref="${1:-}"
+  require_branch; require_no_install
+  merging && die $E_CONFLICT "a merge is already in progress; resolve and \`continue\`, or \`abort\`"
+  require_clean
+  [[ -n "$ref" ]] || ref="$(latest_tag)"
+  [[ -n "$ref" ]] || die $E_FAIL "no upstream release tag found; pass a REF"
+  git rev-parse -q --verify "$ref^{commit}" >/dev/null || die $E_FAIL "unknown ref $ref (run fetch?)"
+  if git merge-base --is-ancestor "$ref" HEAD; then
+    say "$ref is already merged"
+    return 0
+  fi
+  say "merging $ref ($(git rev-list --count HEAD.."$ref") upstream commits) into $BRANCH"
+  echo "$ref" > "$state/target"
+  if git merge --no-ff --no-edit -m "Merge upstream $ref into the fork" "$ref"; then
+    say "merged cleanly"
+    stage_guard
+  else
+    if merging && [[ -n "$(list_conflicts)" ]]; then
+      say "conflicts in $(list_conflicts | wc -l) file(s):"
+      list_conflicts | sed 's/^/  /'
+      say "resolve them (keep the fork's features; guards.tsv lists them), git add each, then: fork-sync continue"
+      exit $E_CONFLICT
+    fi
+    die $E_FAIL "git merge failed"
+  fi
+}
+
+stage_conflicts() {
+  merging || { say "no merge in progress"; return 0; }
+  list_conflicts
+}
+
+stage_continue() {
+  require_no_install
+  merging || die $E_FAIL "no merge in progress"
+  if [[ -n "$(list_conflicts)" ]]; then
+    say "still in conflict:"; list_conflicts | sed 's/^/  /'
+    exit $E_CONFLICT
+  fi
+  if git grep -nE '^(<{7}|>{7})( |$)' -- . ':!*.md' >/dev/null 2>&1; then
+    git grep -nE '^(<{7}|>{7})( |$)' -- . ':!*.md' | head -20 >&2
+    die $E_CONFLICT "conflict markers remain in the files above"
+  fi
+  git commit --no-edit
+  say "merge committed: $(git log --oneline -1)"
+  stage_guard
+}
+
+stage_abort() {
+  merging || { say "no merge in progress"; return 0; }
+  git merge --abort
+  say "merge aborted; $BRANCH is back at $(git rev-parse --short HEAD)"
+}
+
+stage_guard() {
+  [[ -f "$guards" ]] || die $E_FAIL "missing $guards"
+  local fails=0 path pattern why
+  while IFS=$'\t' read -r path pattern why; do
+    [[ -z "$path" || "$path" == \#* ]] && continue
+    if [[ ! -e "$path" ]]; then
+      printf '  MISSING FILE %s  (%s)\n' "$path" "$why" >&2; fails=$((fails + 1))
+    elif ! grep -qE -- "$pattern" "$path"; then
+      printf '  LOST %s: /%s/  (%s)\n' "$path" "$pattern" "$why" >&2; fails=$((fails + 1))
+    fi
+  done < "$guards"
+  ((fails == 0)) || die $E_FAIL "$fails fork feature(s) missing after the merge; restore them"
+  say "guard: every fork feature present"
+}
+
+stage_patch() {
+  local out="${1:-$state/fork.patch}" base
+  base="$(merged_upstream)"
+  git diff "$base" HEAD > "$out"
+  git diff --stat "$base" HEAD | tail -n1
+  say "fork's delta against upstream $(describe "$base") written to $out"
+}
+
+stage_test() {
+  require_no_install
+  merging && die $E_FAIL "finish the merge first"
+  local head; head="$(git rev-parse HEAD)"
+  if (($#)); then
+    in_scope cargo test --locked "$@"
+    say "partial test run passed (not recorded)"
+    return 0
+  fi
+  say "cargo fmt --check"
+  cargo fmt --all -- --check
+  say "cargo clippy"
+  in_scope cargo clippy --locked --all-targets -- -D warnings
+  say "cargo test (whole workspace)"
+  in_scope cargo test --locked --no-fail-fast
+  [[ "$(git rev-parse HEAD)" == "$head" ]] || die $E_RETEST "HEAD moved during the test run"
+  echo "$head" > "$state/tested"
+  say "tests passed at $(git rev-parse --short "$head")"
+}
+
+stage_push() {
+  require_branch; require_clean
+  merging && die $E_FAIL "finish the merge first"
+  tested_ok || die $E_RETEST "HEAD has not passed \`fork-sync test\`"
+  if git push "$ORIGIN" "$BRANCH"; then
+    say "pushed $(git rev-parse --short HEAD) to $ORIGIN/$BRANCH"
+    return 0
+  fi
+  # The fork's AGENTS.md: merge the moved remote, never rebase or force.
+  say "push rejected; merging $ORIGIN/$BRANCH"
+  git fetch --quiet "$ORIGIN"
+  if ! git merge --no-edit "$ORIGIN/$BRANCH"; then
+    say "conflicts merging $ORIGIN/$BRANCH:"; list_conflicts | sed 's/^/  /'
+    exit $E_CONFLICT
+  fi
+  die $E_RETEST "merged $ORIGIN/$BRANCH; run \`test\` then \`push\` again"
+}
+
+stage_install() {
+  require_no_install
+  merging && die $E_FAIL "finish the merge first"
+  tested_ok || die $E_RETEST "HEAD has not passed \`fork-sync test\`"
+  in_scope just install
+  if command -v mj-worker-x86 >/dev/null 2>&1; then
+    mj-worker-x86
+  else
+    say "no mj-worker-x86 on PATH; the x86-64 worker was not rebuilt"
+  fi
+  mj daemon status | tail -n1
+}
+
+stage_all() {
+  stage_fetch
+  stage_merge "${1:-}"
+  stage_guard
+  if tested_ok; then say "tests already passed at HEAD"; else stage_test; fi
+  stage_push
+  stage_install
+}
+
+cmd="${1:-status}"; (($#)) && shift
+case "$cmd" in
+  status)    stage_status ;;
+  fetch)     stage_fetch ;;
+  merge)     stage_merge "$@" ;;
+  conflicts) stage_conflicts ;;
+  continue)  stage_continue ;;
+  abort)     stage_abort ;;
+  guard)     stage_guard ;;
+  patch)     stage_patch "$@" ;;
+  test)      stage_test "$@" ;;
+  push)      stage_push ;;
+  install)   stage_install ;;
+  all)       stage_all "$@" ;;
+  -h|--help|help) usage ;;
+  *) usage >&2; exit $E_FAIL ;;
+esac

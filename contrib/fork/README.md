@@ -1,0 +1,69 @@
+# Maintaining the fork
+
+EnigmaCurry/mjolnir is BrokkAi/mjolnir plus the fork's own commits. It
+follows upstream by **merging** upstream into `master`, never by rebasing:
+history is never rewritten and nothing is force-pushed (see `AGENTS.md`), so
+clones and running Mjolnir sessions keep working. The fork's "patch" is
+always `git diff $(git merge-base master upstream/master) master`;
+`fork-sync patch` writes it out.
+
+Remotes: `upstream` is BrokkAi/mjolnir, `origin` is EnigmaCurry/mjolnir.
+
+## `fork-sync`
+
+`contrib/fork/fork-sync STAGE`. Each stage runs on its own, so a person or
+an agent can go one step at a time and look between them; `all` runs them in
+order and stops at the first that needs attention.
+
+| Stage | Does |
+|---|---|
+| `status` | where the fork stands: last upstream merged, what is new upstream, push state, whether HEAD passed tests, the installed `mj` |
+| `fetch` | fetch `upstream` (with tags) and `origin` |
+| `merge [REF]` | merge REF into `master`; default the newest upstream release tag (`v*`), or `upstream/master` for the tip. Runs `guard` after a clean merge |
+| `conflicts` | the files still in conflict |
+| `continue` | after resolving: refuses while conflicts or markers remain, commits the merge, runs `guard` |
+| `abort` | gives up the merge in progress |
+| `guard` | checks every fork feature in `guards.tsv` survived |
+| `patch [FILE]` | the fork's whole delta against the upstream it last merged (default `.git/fork-sync/fork.patch`) |
+| `test [ARGS]` | `cargo fmt --check`, clippy `-D warnings`, `cargo test --locked --no-fail-fast` (builds through `build-in-scope` when present). A full pass is recorded for HEAD; with ARGS it is a partial run (`test -p brokk-mj-core config::`) and is not recorded |
+| `push` | pushes `master` to `origin`, only if HEAD passed `test`. If the remote moved it merges `origin/master` and asks for `test` again |
+| `install` | `just install`, then `mj-worker-x86` (the exocomps' worker). Restarts the local daemon |
+| `all [REF]` | fetch, merge, guard, test (skipped if HEAD already passed), push, install |
+
+Exit codes: `0` ok, `1` failed, `3` conflicts to resolve (then `continue`),
+`4` HEAD has not passed `test`.
+
+It refuses to merge, continue, test or install while `scripts/install.sh` is
+building in this clone, and refuses to merge into a tree with uncommitted
+changes. State lives in `.git/fork-sync/` (never committed).
+
+### A sync, by hand
+
+```bash
+contrib/fork/fork-sync fetch
+contrib/fork/fork-sync status
+contrib/fork/fork-sync merge            # exit 3: resolve, git add, then:
+contrib/fork/fork-sync continue
+contrib/fork/fork-sync test
+contrib/fork/fork-sync push
+contrib/fork/fork-sync install
+```
+
+Resolving a conflict: keep the fork's behaviour and take upstream's
+everything else. `guards.tsv` names what the fork must keep; `fork-sync
+patch` (from before the merge) shows what the fork changed in a file.
+
+## `guards.tsv`
+
+The fork's features, one per line, tab-separated: a path, an extended regex
+that must match in it, and why. A merge can drop a fork feature without a
+conflict (upstream moves the code, the fork's lines go with the old file),
+and the binary then refuses a config that uses it. Add a line whenever the
+fork gains a feature like that.
+
+## The fork's self-update
+
+`mj` offers updates from **this fork's** GitHub releases
+(`mj-controller/src/controller/update.rs`), never upstream's, and treats "no
+release published" as up to date. Build with
+`MJOLNIR_DISABLE_SELF_UPDATE=1 just install` for a binary that never checks.
