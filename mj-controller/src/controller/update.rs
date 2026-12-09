@@ -43,11 +43,12 @@ const NPM_MANAGED_ENV: &str = "MJOLNIR_MANAGED_BY_NPM";
 const NPX_MANAGED_ENV: &str = "MJOLNIR_MANAGED_BY_NPX";
 const HOMEBREW_MANAGED_ENV: &str = "MJOLNIR_MANAGED_BY_HOMEBREW";
 const NO_UPDATE_CHECK_ENV: &str = "MJOLNIR_NO_UPDATE_CHECK";
-/// Fork: a build made with `MJOLNIR_DISABLE_SELF_UPDATE` set (to anything but
-/// empty or `0`) never checks for, offers, or applies an update. It is read at
-/// compile time, so the switch is baked into the binary; cargo rebuilds when
-/// it changes.
-const SELF_UPDATE_DISABLED: bool = match option_env!("MJOLNIR_DISABLE_SELF_UPDATE") {
+/// Fork: the startup update check is compiled in only when the build sets
+/// `MJOLNIR_ENABLE_SELF_UPDATE` (to anything but empty or `0`), as the release
+/// workflow does for the fork's published binaries. A local build (`just
+/// install`, `cargo build`) never checks for, offers, or applies an update.
+/// It is read at compile time; cargo rebuilds when it changes.
+const SELF_UPDATE_ENABLED: bool = match option_env!("MJOLNIR_ENABLE_SELF_UPDATE") {
     None => false,
     Some(value) => !matches!(value.as_bytes(), b"" | b"0"),
 };
@@ -848,7 +849,7 @@ impl StartupUpdateOutcome {
 /// the terminal like any foreground command, so this must never be called
 /// from a UI render path.
 pub async fn check_prompt_and_apply() -> StartupUpdateOutcome {
-    if SELF_UPDATE_DISABLED {
+    if !SELF_UPDATE_ENABLED {
         return StartupUpdateOutcome::Skipped;
     }
     // Developers running debug builds upgrade those builds themselves.

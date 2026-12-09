@@ -47,6 +47,9 @@ permissions:
 # floating :latest a development build uses. See mj-core/build.rs.
 env:
   MJ_BUILD_CHANNEL: release
+  # Fork: only published binaries carry the startup update check; a local
+  # build leaves it out. See mj-controller/src/controller/update.rs.
+  MJOLNIR_ENABLE_SELF_UPDATE: "1"
   RELEASE_TAG: ${{ inputs.backfill_tag || inputs.preflight_tag || github.ref_name }}
 
 jobs:

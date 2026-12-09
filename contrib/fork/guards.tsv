@@ -8,7 +8,8 @@ mj-core/src/config/git.rs	pub credentials: Vec<GitCredentialConfig>	[[git.creden
 mj-core/src/config/tests.rs	fn default_container_mounts_load_from_toml	test proving [[containers.mounts]] parses
 mj-core/src/config/tests.rs	fn git_credentials_load_from_toml	test proving [[git.credentials]] parses
 mj-controller/src/controller/update.rs	repos/EnigmaCurry/mjolnir/releases/latest	self-update from the fork, never upstream
-mj-controller/src/controller/update.rs	MJOLNIR_DISABLE_SELF_UPDATE	build-time switch that compiles the updater out
+mj-controller/src/controller/update.rs	if !SELF_UPDATE_ENABLED	update check off unless the build enables it
+.github/workflows/release.yml	MJOLNIR_ENABLE_SELF_UPDATE: "1"	release builds enable the update check
 mj-core/src/elicitation.rs	fn elicitation_already_resolved_refusal	409 for stale elicitation answers (agent-face #71)
 contrib/forgejo/forgejo-repo	.	Forgejo repository helper
 contrib/pi-mj/mj.ts	.	pi-mj: /mj in pi

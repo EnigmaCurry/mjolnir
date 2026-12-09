@@ -63,7 +63,10 @@ fork gains a feature like that.
 
 ## The fork's self-update
 
-`mj` offers updates from **this fork's** GitHub releases
-(`mj-controller/src/controller/update.rs`), never upstream's, and treats "no
-release published" as up to date. Build with
-`MJOLNIR_DISABLE_SELF_UPDATE=1 just install` for a binary that never checks.
+Only the fork's published binaries check for updates: the release workflow
+(`.github/workflows/release.yml`) builds with `MJOLNIR_ENABLE_SELF_UPDATE=1`,
+read at compile time. A local build (`just install`, `cargo build`) has no
+update check at all. A published binary offers updates from **this fork's**
+GitHub releases (`mj-controller/src/controller/update.rs`), never upstream's,
+and treats "no release published" as up to date. To try the checker locally:
+`MJOLNIR_ENABLE_SELF_UPDATE=1 just install`.
