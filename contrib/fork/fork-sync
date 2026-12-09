@@ -9,9 +9,12 @@ UPSTREAM="${FORK_UPSTREAM:-upstream}"      # remote: BrokkAi/mjolnir
 ORIGIN="${FORK_ORIGIN:-origin}"            # remote: EnigmaCurry/mjolnir
 BRANCH="${FORK_BRANCH:-master}"
 TEST_MEMORY="${FORK_TEST_MEMORY:-7G}"      # build-in-scope cap for builds/tests
-# Parallel rustc jobs for test/clippy builds; linking the release test
-# binaries several at once outgrew 16 GB of RAM beside a running desktop.
-export CARGO_BUILD_JOBS="${FORK_TEST_JOBS:-2}"
+# Parallel rustc jobs for builds here: m2mini is short of memory, not cores
+# (the whole workspace's tests at full parallelism outgrew 16 GB beside a
+# running desktop), so 2. A FORK_TEST_HOST build uses every core it has
+# (exocomp02 is short of cores, not memory) unless FORK_TEST_JOBS says.
+TEST_JOBS="${FORK_TEST_JOBS:-}"
+export CARGO_BUILD_JOBS="${TEST_JOBS:-2}"
 # Run `cargo test` on another computer (an ssh destination) instead: fmt and
 # clippy still run here, on the pinned toolchain. HEAD is pushed to
 # FORK_TEST_DIR there (relative to its home) and tested detached.
@@ -59,7 +62,7 @@ Stages (each can be run alone):
 
 Exit codes: 0 ok, $E_FAIL failed, $E_CONFLICT conflicts to resolve, $E_RETEST run \`test\` first.
 Environment: FORK_UPSTREAM, FORK_ORIGIN, FORK_BRANCH, FORK_TEST_MEMORY (7G),
-FORK_TEST_JOBS (2), FORK_TEST_HOST (run cargo test there over ssh),
+FORK_TEST_JOBS (2 here; all cores on FORK_TEST_HOST), FORK_TEST_HOST (run cargo test there over ssh),
 FORK_TEST_DIR (its checkout there, default .local/src/mjolnir-fork-sync),
 FORK_TEST_SKIP (test names the full run skips: host-only failures).
 EOF
@@ -243,7 +246,7 @@ run_cargo_test() {
   printf -v args ' %q' "$@"
   # shellcheck disable=SC2029
   ssh "$TEST_HOST" "set -e; cd ~/$TEST_DIR && git checkout -q -f --detach $head &&
-    CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS nice cargo test --locked$args"
+    CARGO_BUILD_JOBS=${TEST_JOBS:-\$(nproc)} nice cargo test --locked$args"
 }
 
 stage_test() {

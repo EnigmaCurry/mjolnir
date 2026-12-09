@@ -37,7 +37,9 @@ The workspace tests need more memory than a 16 GB desktop has free; run
 them on another computer with `FORK_TEST_HOST=exocomp02-mj fork-sync test`
 (fmt and clippy stay local, on the pinned toolchain; HEAD is pushed to
 `~/.local/src/mjolnir-fork-sync` there and tested detached). Locally they
-build with `FORK_TEST_JOBS` (2) jobs in a `FORK_TEST_MEMORY` (7G) scope.
+build with `FORK_TEST_JOBS` (2) jobs in a `FORK_TEST_MEMORY` (7G) scope;
+on `FORK_TEST_HOST` they use every core there (exocomp02 has 4 vCPUs and
+plenty of memory: it is CPU-bound) unless `FORK_TEST_JOBS` is set.
 
 Tests that fail only because of the computer they run on can be skipped,
 and the run still counts: `FORK_TEST_SKIP="name another"` (cargo's `--skip`,
