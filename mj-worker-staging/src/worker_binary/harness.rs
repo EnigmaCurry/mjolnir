@@ -68,6 +68,26 @@ pub fn preflight_harness(
     use mj_core::config::TargetTemplate;
     if let TargetTemplate::SshBare { ssh, .. } = template {
         let ssh = SshTarget::from(ssh);
+        if ssh.os.is_windows() {
+            // A Windows session takes its harness from the host as it is
+            // (`HarnessRuntimePolicy::Ambient`), so only Git is checked, after
+            // the harness is known to have a Windows launch at all.
+            mj_core::harness_runtime::windows_ambient_launch(
+                profile.kind,
+                mj_core::config::ExecutionPolicy::ConfiguredApprovals,
+            )?;
+            return execute_checked(
+                executor,
+                crate::targets::ssh_windows_direct_command(
+                    SshTrafficClass::Control,
+                    &ssh,
+                    &["git".to_owned(), "--version".to_owned()],
+                )
+                .purpose("preflight remote Git"),
+            )
+            .map(drop)
+            .context("Git is missing or unusable on the Windows target; install Git for Windows");
+        }
         execute_checked(executor, crate::targets::ssh_login_script(&ssh,
             "git --version >/dev/null || { echo 'Git is missing or unusable; install Git and, on macOS, the Xcode Command Line Tools on the target' >&2; exit 1; }",
         ).purpose("preflight remote Git"))?;
@@ -207,7 +227,9 @@ fn profile_configuration_entries(harness: HarnessKind) -> Vec<(&'static str, boo
         ],
         // Stage only the SDK composition patch, never sessions or credentials.
         // Mjolnir owns the separate home-level patch for subagent policy.
-        mj_core::config::HarnessKind::Dsh => &[("dsh-home/profiles/sdk/cordis.patch.yml", false)],
+        mj_core::config::HarnessKind::Dsh => {
+            &[(mj_core::harness_runtime::DSH_SDK_PROFILE_PATCH_PATH, false)]
+        }
         mj_core::config::HarnessKind::Mcode => &[],
     };
     harness_files
@@ -394,11 +416,13 @@ pub fn strip_staged_refresh_token(
         return Ok(());
     }
     let path = destination.join(harness.credential_file_name());
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(error).with_context(|| format!("read staged login {}", path.display()));
+    let bytes = match mj_core::regular_file::read_regular_file(&path)
+        .with_context(|| format!("read staged login {}", path.display()))?
+    {
+        mj_core::regular_file::RegularFile::Bytes(bytes) => bytes,
+        mj_core::regular_file::RegularFile::Absent => return Ok(()),
+        mj_core::regular_file::RegularFile::NotRegular => {
+            bail!("staged login {} is not a regular file", path.display())
         }
     };
     let copy = mj_core::credentials::credential_copy_for_harness(harness, &bytes);

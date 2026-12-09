@@ -158,11 +158,57 @@ func startupConsumed(t *testing.T, events <-chan core.RuntimeEvent, coordinator 
 	}
 }
 
+// startupApplied waits for a journaled marker proving the coordinator finished
+// every earlier event.
+func startupApplied(t *testing.T, events *runtimeEventQueue, relay *RelayCell, coordinator *core.JoinHandle[error]) {
+	t.Helper()
+	var frontier uint64
+	relay.Read(func(guard *DurableRelay) {
+		frontier = guard.LatestOrdinal()
+	})
+	sendTestEvent(events, core.RuntimeEventNotice{Message: "test barrier"})
+	limit := time.Now().Add(ioTimeout)
+	for {
+		var seen bool
+		var readErr error
+		relay.Read(func(guard *DurableRelay) {
+			after, err := guard.EventsAfter(0, core.RelayEventGenesisDigest)
+			if err != nil {
+				readErr = err
+				return
+			}
+			for _, event := range after {
+				if event.Ordinal > frontier {
+					if notice, ok := event.Observation.(core.RelayObservationNotice); ok && notice.Message == "test barrier" {
+						seen = true
+						return
+					}
+				}
+			}
+		})
+		if readErr != nil {
+			t.Fatalf("events after genesis: %v", readErr)
+		}
+		if seen {
+			return
+		}
+		select {
+		case <-coordinator.Done():
+			t.Fatal("coordinator exited before applying events")
+		case <-time.After(time.Millisecond):
+		}
+		if time.Now().After(limit) {
+			t.Fatal("coordinator never applied its events")
+		}
+	}
+}
+
 func startupTextPrompt(text string) []acpschema.ContentBlock {
 	return []acpschema.ContentBlock{{Kind: acpschema.ContentBlockKindText, Text: &acpschema.TextContent{Text: text}}}
 }
 
 // Hard-won: 4cb21a5d8 review: the actor's startup deadline could fail a harness that became ready during its write
+// Hard-won: b2b727583: startup events and paused deadlines raced the relay writer.
 func TestHarnessStartupReadyAndExpiryHaveOneOutcome(t *testing.T) {
 	type arrival string
 	const (
@@ -259,6 +305,7 @@ func TestHarnessStartupReadyAndExpiryHaveOneOutcome(t *testing.T) {
 				// Already received readiness wins an uncommitted expiry,
 				// including a tie, to avoid failing a usable harness.
 				startupReady(eventsQueue)
+			default:
 			}
 			if arrival == batchedRestart {
 				sendTestEvent(eventsQueue, core.RuntimeEventHarnessRestarting{Message: "restart"})
@@ -300,12 +347,12 @@ func TestHarnessStartupReadyAndExpiryHaveOneOutcome(t *testing.T) {
 				// arrival; wait for the coordinator to arm it, as the
 				// single-threaded Rust test sees before it advances.
 				sendTestEvent(eventsQueue, initialized)
-				startupConsumed(t, events, coordinator)
+				startupApplied(t, eventsQueue, relay, coordinator)
 				clock.waitForDeadline(t, clock.now().Add(allowance), coordinator)
 				clock.advance(beforeDeadline)
 				notFinished("after initialization")
 				sendTestEvent(eventsQueue, opened)
-				startupConsumed(t, events, coordinator)
+				startupApplied(t, eventsQueue, relay, coordinator)
 				clock.waitForDeadline(t, clock.now().Add(allowance), coordinator)
 				clock.advance(beforeDeadline)
 				notFinished("after the session opened")
@@ -313,8 +360,7 @@ func TestHarnessStartupReadyAndExpiryHaveOneOutcome(t *testing.T) {
 				// stall window.
 				sendTestEvent(eventsQueue, initialized)
 				sendTestEvent(eventsQueue, opened)
-				startupConsumed(t, events, coordinator)
-				time.Sleep(10 * time.Millisecond)
+				startupApplied(t, eventsQueue, relay, coordinator)
 				clock.advance(time.Second)
 			case checkpointExpiry:
 				sendTestEvent(eventsQueue, core.RuntimeEventConnected{})
@@ -339,7 +385,7 @@ func TestHarnessStartupReadyAndExpiryHaveOneOutcome(t *testing.T) {
 					t.Fatal(err)
 				}
 			case batchedRestart:
-				startupConsumed(t, events, coordinator)
+				startupApplied(t, eventsQueue, relay, coordinator)
 				clock.waitForDeadline(t, clock.now().Add(allowance), coordinator)
 				clock.advance(allowance - time.Second)
 				time.Sleep(10 * time.Millisecond)
@@ -412,7 +458,7 @@ func TestHarnessStartupReadyAndExpiryHaveOneOutcome(t *testing.T) {
 				} else {
 					sendTestEvent(eventsQueue, core.RuntimeEventHarnessRestarting{Message: "restart"})
 				}
-				startupConsumed(t, events, coordinator)
+				startupApplied(t, eventsQueue, relay, coordinator)
 				clock.waitForDeadline(t, clock.now().Add(allowance), coordinator)
 				clock.advance(allowance)
 			}
@@ -619,7 +665,19 @@ func completedTurnResponse(t *testing.T, action whileClassifying, choice string,
 				}
 				answers[axis] = map[string]any{"probabilities": scores}
 			}
-			encoded, err := json.Marshal(map[string]any{"answers": answers})
+			// The proxy's own error bodies: only `invalid_evidence` says the
+			// request itself is bad; a provider failure keeps the provider's
+			// status.
+			var replyBody any
+			switch status {
+			case 200:
+				replyBody = map[string]any{"answers": answers}
+			case 400:
+				replyBody = map[string]any{"error": "invalid_evidence"}
+			default:
+				replyBody = map[string]any{"error": "fastino_request_failed"}
+			}
+			encoded, err := json.Marshal(replyBody)
 			if err != nil {
 				return err
 			}
@@ -872,13 +930,23 @@ func completedTurnResponse(t *testing.T, action whileClassifying, choice string,
 		waitUntilState("the new autonomous harness turn", func(state core.RelayOperationalState) bool { return state.HarnessTurn != nil })
 	case action == whileClassifyingKeepCurrent:
 		expected := core.StatusAssessed
-		if status != 200 {
+		if status != 200 && status != 400 {
 			expected = core.StatusFailed
 		}
 		waitUntilState("the classifier assessment result", func(state core.RelayOperationalState) bool {
 			return state.Assessment != nil && state.Assessment.Status == expected
 		})
 		current := state()
+		if status == 400 {
+			// A refusal a retry cannot fix finishes the assessment.
+			a := current.Assessment
+			if a.Reason != "classifier_rejected" {
+				t.Errorf("reason %q", a.Reason)
+			}
+			if a.Action != nil || a.Attention != nil {
+				t.Errorf("assessment %#v", a)
+			}
+		}
 		if kind := current.ActivityState().Kind; kind != core.ActivityStateBackground {
 			t.Errorf("activity %v", kind)
 		}
@@ -948,6 +1016,14 @@ func TestUncertainVerdictsAreCachedAndTransportFailuresBackOff(t *testing.T) {
 	})
 	t.Run("unavailable", func(t *testing.T) {
 		completedTurnResponse(t, whileClassifyingKeepCurrent, "finished", 4, 0.95, 0.95, 503)
+	})
+	t.Run("provider rejection retries", func(t *testing.T) {
+		// A provider's 4xx can clear once its key is fixed, so it retries too.
+		completedTurnResponse(t, whileClassifyingKeepCurrent, "finished", 4, 0.95, 0.95, 401)
+	})
+	t.Run("final refusal", func(t *testing.T) {
+		// Hard-won: #1845: a 400 invalid_evidence was retried every five minutes, forever.
+		completedTurnResponse(t, whileClassifyingKeepCurrent, "finished", 4, 0.95, 0.95, 400)
 	})
 }
 
@@ -1155,6 +1231,7 @@ func completedQuotaTurn(t *testing.T, quota quotaCase) {
 		expectedStatus = core.StatusFailed
 	case quotaCasePausedGoal:
 		expectedStatus = core.StatusSuperseded
+	default:
 	}
 	settled := testSupportWaitFor("the completed quota turn assessment", func() core.TurnAssessment {
 		for {

@@ -13,13 +13,14 @@ pub(crate) async fn native_muse_turn(
     resume: Option<String>,
     prompt: &str,
 ) -> (String, String) {
-    let mut environment = BTreeMap::from([
+    let mut environment = crate::login_environment::live_test_environment();
+    environment.extend(BTreeMap::from([
         ("MUSE_CLI".into(), muse.to_string_lossy().into_owned()),
         (
             "MUSE_SERVE_ARGS".into(),
             "--disable-shell --disable-write".into(),
         ),
-    ]);
+    ]));
     HarnessKind::Muse.configure_home_environment(home, &mut environment);
     let resuming = resume.is_some();
     let spec = LaunchSpec {
@@ -349,7 +350,7 @@ async fn a_muse_host_that_could_not_start_reports_its_own_diagnostic() {
 }
 
 #[tokio::test]
-#[ignore = "requires MJ_MUSE_ACP_TEST_BINARY pointing to verified muse-acp 0.27.0"]
+#[ignore = "requires MJ_MUSE_ACP_TEST_BINARY pointing to verified muse-acp 0.28.0"]
 async fn real_muse_adapter_chat_selectors_images_permissions_questions_and_resume() {
     let adapter =
         PathBuf::from(std::env::var_os("MJ_MUSE_ACP_TEST_BINARY").expect("set adapter path"));

@@ -1,0 +1,470 @@
+// Port of mj-cli/tests/daemon_startup.rs, in this file the helpers and the
+// tests of daemon launch, the exit waiter and `daemon stop`.
+//
+// A client that launches the daemon must explain why the daemon failed, not
+// that the endpoint the daemon never published is missing.
+//
+// The incident: an auto-upgraded release `mj` launched its daemon against a
+// store already migrated by a newer build. The daemon exited at once with the
+// schema error in `daemon.log`, while the client dialed the absent
+// `daemon.json` for its whole startup budget and then blamed that file.
+
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/BrokkAi/mjolnir/go/internal/client"
+	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/harnessinstall"
+)
+
+func upgradeStorage(t *testing.T) *daemonStorage {
+	t.Helper()
+	root := newTempRoot(t, "mj-upgrade-")
+	data := filepath.Join(root, "data")
+	config := filepath.Join(root, "config")
+	if err := os.MkdirAll(config, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(config, "config.toml"), []byte("version = 1\n[phone]\nenabled = false\n"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	return newDaemonStorage(t, root, config, data)
+}
+
+// upgradeCommand is `mj --instance upgrade-test args...` on the fixture's
+// store.
+func upgradeCommand(t testing.TB, storage *daemonStorage, args ...string) *exec.Cmd {
+	t.Helper()
+	command := mjCommand(t, append([]string{"--instance", "upgrade-test"}, args...)...)
+	ownTestDaemons(command)
+	setEnv(command, "MJ_DATA_DIR", filepath.Join(storage.path(), "data"))
+	setEnv(command, "MJ_CONFIG_DIR", filepath.Join(storage.path(), "config"))
+	return setEnv(command, "MJOLNIR_NO_UPDATE_CHECK", "1")
+}
+
+func ordinaryStartupCommand(t testing.TB, storage *daemonStorage) *exec.Cmd {
+	t.Helper()
+	return upgradeCommand(t, storage, "daemon", "endpoint", "--json")
+}
+
+// runClientWithDeadlineErr runs one concurrent upgrade client with its
+// output in a file and a deadline, and reports a client that outlives it as
+// an error, so a goroutine can use it.
+//
+// A client whose output pipe a detached daemon inherited never reaches EOF,
+// so waiting on pipes could outlast the whole CI job. Files and a bounded
+// wait turn any such hang into a prompt failure that shows what the client
+// printed.
+func runClientWithDeadlineErr(command *exec.Cmd, log string) (*os.ProcessState, string, error) {
+	file, err := os.Create(log)
+	if err != nil {
+		return nil, "", err
+	}
+	defer file.Close()
+	command.Stdin = nil
+	command.Stdout = file
+	command.Stderr = file
+	if err := command.Start(); err != nil {
+		return nil, "", err
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = command.Wait()
+		close(done)
+	}()
+	read := func() string {
+		text, _ := os.ReadFile(log)
+		return string(text)
+	}
+	select {
+	case <-done:
+		return command.ProcessState, read(), nil
+	case <-time.After(180 * time.Second):
+		_ = command.Process.Kill()
+		<-done
+		return nil, "", fmt.Errorf("upgrade client did not exit within 180s: %s", read())
+	}
+}
+
+// runClientWithDeadline is runClientWithDeadlineErr that fails the test.
+func runClientWithDeadline(t testing.TB, command *exec.Cmd, log string) (*os.ProcessState, string) {
+	t.Helper()
+	status, output, err := runClientWithDeadlineErr(command, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return status, output
+}
+
+// runCaptured is mj_core::subprocess::run_with_input(command, &[]).
+func runCaptured(t testing.TB, command *exec.Cmd) core.ProcessOutput {
+	t.Helper()
+	output, err := core.RunWithInput(command, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return output
+}
+
+// Hard-won: a06334f2e2: redirected bare mj started the daemon and consumed first-launch placement.
+func TestRedirectedBareMjLeavesFirstLaunchPlacementUnset(t *testing.T) {
+	root := newTempRoot(t, "mj-bare-")
+	config := filepath.Join(root, "config")
+	data := filepath.Join(root, "data")
+	for _, directory := range []string{config, data} {
+		if err := os.Mkdir(directory, 0o777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	newDaemonStorage(t, root, config, data)
+	command := ownTestDaemons(mjCommand(t, "--instance", "redirected-bare-mj"))
+	setEnv(command, "MJ_CONFIG_DIR", config)
+	setEnv(command, "MJ_DATA_DIR", data)
+	setEnv(command, "MJOLNIR_NO_UPDATE_CHECK", "1")
+	output := runCaptured(t, command)
+	if !output.Status.Success() {
+		t.Fatalf("%s: %s", output.Status, output.Stderr)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(output.Stdout), "\n"), "\n")
+	want := []string{"Welcome to Mjolnir", "Run `mj doctor` for non-interactive validation."}
+	if strings.Join(lines, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("stdout lines %q, want %q", lines, want)
+	}
+	if exists(filepath.Join(data, "daemon.json")) {
+		t.Fatal("bare mj started a daemon")
+	}
+	if exists(filepath.Join(data, "mj.sqlite3")) {
+		t.Fatal("bare mj created the store")
+	}
+}
+
+// A configured Apple runtime is started by the real daemon startup path.
+// The fake CLI holds its start operation until this test observes a
+// successful management request, proving that the daemon does not wait for
+// the external service before it begins serving.
+func TestDaemonStartsAStoppedAppleContainerRuntimeWithoutDelayingServing(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Rust compiles this test for macOS only")
+	}
+	storage := upgradeStorage(t)
+	data := filepath.Join(storage.path(), "data")
+	config := filepath.Join(storage.path(), "config")
+	if err := os.MkdirAll(data, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	tools := filepath.Join(storage.path(), "bin")
+	if err := os.Mkdir(tools, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(storage.path(), "container-calls.log")
+	started := filepath.Join(storage.path(), "container-started")
+	ready := filepath.Join(storage.path(), "container-ready")
+	release := filepath.Join(storage.path(), "container-release")
+	core.InstallFakeCommand(tools, "container", `printf '%s\n' "$*" >> "$MJ_TEST_CONTAINER_LOG"
+if [ "$*" = "system status --format json" ]; then
+  if [ -f "$MJ_TEST_CONTAINER_READY" ]; then
+    printf '%s\n' '{"status":"running"}'
+    exit 0
+  fi
+  printf '%s\n' '{"status":"unregistered"}'
+  exit 1
+fi
+if [ "$1 $2" = "system start" ] && [ "$3" = "--enable-kernel-install" ]; then
+  : > "$MJ_TEST_CONTAINER_STARTED"
+  while [ ! -f "$MJ_TEST_CONTAINER_RELEASE" ]; do
+    /bin/sleep 0.05
+  done
+  : > "$MJ_TEST_CONTAINER_READY"
+  exit 0
+fi
+exit 64
+`)
+	path := tools + ":/usr/bin:/bin:/usr/sbin:/sbin"
+	daemonCommand := ownTestDaemons(mjCommand(t, "daemon-run"))
+	setEnv(daemonCommand, "MJ_DATA_DIR", data)
+	setEnv(daemonCommand, "MJ_CONFIG_DIR", config)
+	setEnv(daemonCommand, "PATH", path)
+	setEnv(daemonCommand, "MJ_TEST_CONTAINER_LOG", log)
+	setEnv(daemonCommand, "MJ_TEST_CONTAINER_STARTED", started)
+	setEnv(daemonCommand, "MJ_TEST_CONTAINER_READY", ready)
+	setEnv(daemonCommand, "MJ_TEST_CONTAINER_RELEASE", release)
+	setEnv(daemonCommand, "MJOLNIR_NO_UPDATE_CHECK", "1")
+	daemon := spawn(t, daemonCommand)
+
+	deadline := time.Now().Add(30 * time.Second)
+	for !exists(started) {
+		if daemon.tryWait() != nil {
+			t.Fatal("the daemon exited before starting Apple container")
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatal("the daemon never asked to start Apple container")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// The fake start remains blocked. A management response therefore proves
+	// the real daemon startup task ran beside, not inside, its serving path.
+	for {
+		status := ownTestDaemons(mjCommand(t, "daemon", "status"))
+		setEnv(status, "MJ_DATA_DIR", data)
+		setEnv(status, "MJ_CONFIG_DIR", config)
+		setEnv(status, "MJOLNIR_NO_UPDATE_CHECK", "1")
+		output := runCaptured(t, status)
+		if output.Status.Success() && strings.Contains(string(output.Stdout), " started ") {
+			break
+		}
+		if daemon.tryWait() != nil {
+			t.Fatal("the daemon exited before it began serving")
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatal("the daemon never began serving while Apple container started")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if exists(ready) {
+		t.Fatal("the fake container service completed before the serving check")
+	}
+
+	if err := os.WriteFile(release, nil, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	for !exists(ready) {
+		if daemon.tryWait() != nil {
+			t.Fatal("the daemon exited while starting Apple container")
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatal("the daemon never completed Apple container startup")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	// `start` creates `ready` before it exits. The status probe that verifies
+	// the started service is a third CLI invocation after that, so wait for it
+	// rather than reading concurrently with the daemon's next step.
+	for {
+		calls, _ := os.ReadFile(log)
+		if len(strings.Split(strings.TrimSuffix(string(calls), "\n"), "\n")) >= 3 && len(calls) > 0 {
+			break
+		}
+		if daemon.tryWait() != nil {
+			t.Fatal("the daemon exited before verifying Apple container")
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatal("the daemon never verified Apple container after starting it")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	calls, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(calls), "system status --format json\nsystem start --enable-kernel-install\nsystem status --format json\n") {
+		t.Fatalf("unexpected container CLI sequence:\n%s", calls)
+	}
+
+	stop := ownTestDaemons(mjCommand(t, "daemon", "stop"))
+	setEnv(stop, "MJ_DATA_DIR", data)
+	setEnv(stop, "MJ_CONFIG_DIR", config)
+	setEnv(stop, "MJOLNIR_NO_UPDATE_CHECK", "1")
+	stopped := runCaptured(t, stop)
+	if !stopped.Status.Success() {
+		t.Fatalf("daemon stop failed: %s", stopped.Stderr)
+	}
+	exitDeadline := time.Now().Add(30 * time.Second)
+	var status *os.ProcessState
+	for status = daemon.tryWait(); status == nil; status = daemon.tryWait() {
+		if !time.Now().Before(exitDeadline) {
+			daemon.kill()
+			t.Fatal("the daemon did not exit after daemon stop")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !status.Success() {
+		t.Fatalf("daemon exited with %v", status)
+	}
+}
+
+// In `ps` the daemon was listed as `/proc/self/exe daemon-run`, so a person
+// could not find it by the name `mj` (launch finding R13-9). It is started
+// through `/proc/self/exe` so that it runs the client's own inode, and now
+// carries `mj` as its program name.
+// Hard-won: 3374ef7ddf: Launch finding R13-9 found `/proc/self/exe daemon-run` made the daemon impossible to find as `mj`; the test checks its published process argv.
+func TestTheDaemonIsListedAsMjDaemonRun(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Rust compiles this test for Linux only")
+	}
+	storage := upgradeStorage(t)
+	command := setEnv(ordinaryStartupCommand(t, storage), "XDG_RUNTIME_DIR", storage.path())
+	output := runCaptured(t, command)
+	if !output.Status.Success() {
+		t.Fatalf("%s", output.Stderr)
+	}
+	metadata := readDaemonMetadata(t, filepath.Join(storage.path(), "data/daemon.json"))
+	commandLine, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", metadata.Pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	arguments := strings.Split(string(commandLine), "\x00")[:2]
+	if arguments[0] != "mj" || arguments[1] != "daemon-run" {
+		t.Fatalf("daemon argv starts %q, want [mj daemon-run]", arguments)
+	}
+}
+
+func startHostDaemon(t *testing.T, storage *daemonStorage) client.DaemonMetadata {
+	t.Helper()
+	command := upgradeCommand(t, storage)
+	agentIsolationUnder(t, storage.path()).apply(command)
+	setEnv(command, "RUST_LOG", "info")
+	setEnv(command, "XDG_RUNTIME_DIR", storage.path())
+	command.Args = append(command.Args, "daemon", "endpoint", "--json")
+	status, output := runClientWithDeadline(t, command, filepath.Join(storage.path(), "start-client.log"))
+	if !status.Success() {
+		t.Fatal(output)
+	}
+	return readDaemonMetadata(t, filepath.Join(storage.path(), "data/daemon.json"))
+}
+
+// daemonWaiterPID is the parent of the daemon, the exit waiter that launched
+// it.
+func daemonWaiterPID(t testing.TB, daemonPID uint32) uint32 {
+	t.Helper()
+	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", daemonPID))
+	if err == nil {
+		text := string(stat)
+		fields := strings.Fields(text[strings.LastIndexByte(text, ')')+1:])
+		parent, err := strconv.ParseUint(fields[1], 10, 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return uint32(parent)
+	}
+	output := runCaptured(t, exec.Command("ps", "-o", "ppid=", "-p", strconv.FormatUint(uint64(daemonPID), 10)))
+	parent, err := strconv.ParseUint(strings.TrimSpace(string(output.Stdout)), 10, 32)
+	if err != nil {
+		t.Fatalf("the daemon %d has no parent: %v", daemonPID, err)
+	}
+	return uint32(parent)
+}
+
+func waitForDaemonExit(t testing.TB, ready func() bool, failure string) {
+	t.Helper()
+	waitUntil(t, time.Now().Add(10*time.Second), 20*time.Millisecond, ready, "%s", failure)
+}
+
+func waitForManualDaemonReady(t testing.TB, ready func() bool, failure string) {
+	t.Helper()
+	waitUntil(t, time.Now().Add(30*time.Second), 20*time.Millisecond, ready, "%s", failure)
+}
+
+func daemonDiagnosticLog(t testing.TB, data string, pid uint32) string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(data, "logs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		name := core.ParseDaemonLogName(entry.Name())
+		if name != nil && name.Pid != nil && *name.Pid == pid && !name.Crashed {
+			return filepath.Join(data, "logs", entry.Name())
+		}
+	}
+	t.Fatalf("no diagnostic log of daemon %d in %s", pid, data)
+	return ""
+}
+
+func readDaemonLaunch(t testing.TB, path string) core.DaemonLaunch {
+	t.Helper()
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var launch core.DaemonLaunch
+	if err := json.Unmarshal(body, &launch); err != nil {
+		t.Fatal(err)
+	}
+	return launch
+}
+
+func TestTheDaemonLaunchMovesFromTheCallerToItsOwnUserScope(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Rust compiles this test for Linux only")
+	}
+	runtimeDirectory, ok := os.LookupEnv("XDG_RUNTIME_DIR")
+	if !ok {
+		t.Skip("skipping systemd user scope test without XDG_RUNTIME_DIR")
+	}
+	userSubtree := fmt.Sprintf("/user@%d.service/", os.Geteuid())
+	parentCgroups, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, err := harnessinstall.AccountName()
+	if err != nil || !exists(filepath.Join("/var/lib/systemd/linger", user)) {
+		t.Skip("skipping systemd user scope test without lingering")
+	}
+	probe := exec.Command("systemd-run", "--user", "--scope", "--quiet", "--collect", "--", "/bin/true")
+	probeOutput, probeErr := core.RunWithInput(probe, nil)
+	if !exists(filepath.Join(runtimeDirectory, "systemd/private")) || probeErr != nil || !probeOutput.Status.Success() {
+		t.Skip("skipping systemd user scope test without a reachable user manager")
+	}
+
+	storage := upgradeStorage(t)
+	if err := os.WriteFile(filepath.Join(storage.path(), "config/config.toml"), []byte(`version = 18
+[phone]
+enabled = false
+[targets.podman]
+kind = "podman"
+pull_policy = "never"
+[targets.docker]
+kind = "docker"
+pull_policy = "never"
+`), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	command := upgradeCommand(t, storage)
+	agentIsolationUnder(t, storage.path()).apply(command)
+	command.Args = append(command.Args, "daemon", "endpoint", "--json")
+	output := runCaptured(t, command)
+	if !output.Status.Success() {
+		t.Fatalf("%s", output.Stderr)
+	}
+	metadata := readDaemonMetadata(t, filepath.Join(storage.path(), "data/daemon.json"))
+	cgroups, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", metadata.Pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(cgroups), userSubtree) {
+		t.Fatalf("%s", cgroups)
+	}
+	if string(cgroups) == string(parentCgroups) {
+		t.Fatalf("daemon inherited the caller's unit: %s", cgroups)
+	}
+	commandLine, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", metadata.Pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if arguments := strings.Split(string(commandLine), "\x00"); len(arguments) < 2 || arguments[1] != "daemon-run" {
+		t.Fatalf("daemon argv %q", arguments)
+	}
+}
+
+// rerunTest is the command that runs only the named test of this test
+// binary again as a child process (Rust: current_exe with `--exact name`).
+func rerunTest(t testing.TB, name string) *exec.Cmd {
+	t.Helper()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return newCommand(executable, "-test.run=^"+name+"$", "-test.count=1")
+}

@@ -14,13 +14,13 @@ import (
 	"strings"
 
 	"github.com/BrokkAi/mjolnir/go/internal/chat"
-	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
 // periodSeconds is the real length of a recognised window label, used when
 // the report gives no duration.
-func periodSeconds(window *client.QuotaWindow) int64 {
+func periodSeconds(window *wiretypes.QuotaWindow) int64 {
 	if window.DurationSeconds != nil {
 		return *window.DurationSeconds
 	}
@@ -38,25 +38,26 @@ func periodSeconds(window *client.QuotaWindow) int64 {
 // readableWindows is a profile's pooled allowances: its Week window and its
 // Month window each join their own pool; without either, the longest
 // readable window stands in.
-func readableWindows(report *client.ProfileQuota) []*client.QuotaWindow {
-	var readable []*client.QuotaWindow
+func readableWindows(report *wiretypes.ProfileQuota) []*wiretypes.QuotaWindow {
+	var readable []*wiretypes.QuotaWindow
 	for i := range report.Windows {
 		window := &report.Windows[i]
 		if _, ok := quotaRemainingPercent(window); window.ModelScope == nil && ok {
 			readable = append(readable, window)
 		}
 	}
-	var long []*client.QuotaWindow
+	var long []*wiretypes.QuotaWindow
 	for _, window := range readable {
 		switch poolPeriodOf(window).(type) {
 		case PoolPeriodWeek, PoolPeriodMonth:
 			long = append(long, window)
+		default:
 		}
 	}
 	if len(long) > 0 {
 		// One window per period, in the order the report lists them.
 		var seen []PoolPeriod
-		var windows []*client.QuotaWindow
+		var windows []*wiretypes.QuotaWindow
 		for _, window := range long {
 			period := poolPeriodOf(window)
 			if slices.Contains(seen, period) {
@@ -68,7 +69,7 @@ func readableWindows(report *client.ProfileQuota) []*client.QuotaWindow {
 		return windows
 	}
 	// The longest; Rust's max_by_key keeps the last of equal elements.
-	var longest *client.QuotaWindow
+	var longest *wiretypes.QuotaWindow
 	for _, window := range readable {
 		if longest == nil || periodSeconds(window) >= periodSeconds(longest) {
 			longest = window
@@ -77,7 +78,7 @@ func readableWindows(report *client.ProfileQuota) []*client.QuotaWindow {
 	if longest == nil {
 		return nil
 	}
-	return []*client.QuotaWindow{longest}
+	return []*wiretypes.QuotaWindow{longest}
 }
 
 // Providers is the profile and provider read for it, and the refresh
@@ -364,6 +365,8 @@ func compareQuotaProviders(a, b core.QuotaProvider) int {
 
 // PoolPeriod is the period of an allowance. Period identity keeps unrelated
 // rolling and long-running allowances apart. Variant values are comparable.
+//
+//sumtype:decl
 type PoolPeriod interface {
 	isPoolPeriod()
 	// ordinal is the variant's position in declaration order, for Ord.
@@ -420,7 +423,7 @@ func comparePoolPeriods(a, b PoolPeriod) int {
 
 // poolPeriodOf is PoolPeriod::of: the period a window's allowance belongs
 // to.
-func poolPeriodOf(window *client.QuotaWindow) PoolPeriod {
+func poolPeriodOf(window *wiretypes.QuotaWindow) PoolPeriod {
 	label := core.ASCIILowercase(window.Label)
 	seconds := window.DurationSeconds
 	switch {
@@ -441,6 +444,8 @@ func poolPeriodOf(window *client.QuotaWindow) PoolPeriod {
 // QuotaGroup is a group of Quota pane rows the person can expand: a pool's
 // lanes, or the status rows of a provider without pools. Variant values are
 // comparable, so groups compare with ==.
+//
+//sumtype:decl
 type QuotaGroup interface {
 	isQuotaGroup()
 }
@@ -499,6 +504,8 @@ func quotaGroupsInsert(expanded *[]QuotaGroup, group QuotaGroup) {
 
 // QuotaRow is one selectable row of the Quota pane. Variant values are
 // comparable, so rows compare with ==; a nil QuotaRow is Rust's None.
+//
+//sumtype:decl
 type QuotaRow interface {
 	isQuotaRow()
 	// pool is the pool the row belongs to; false for a profile or provider
@@ -738,13 +745,13 @@ type PoolMember struct {
 	// reset): the other limit blocks use until then.
 	OtherLongBlockedUntil   *int64
 	Banked                  *uint64
-	FiveHour                *client.QuotaWindow
+	FiveHour                *wiretypes.QuotaWindow
 	FiveHourAwaitingReading bool
 	// ResetText is the provider's reset text, for reports without a reset
 	// timestamp.
 	ResetText            *string
 	FiveHourIdle         bool
-	Fable                *client.QuotaWindow
+	Fable                *wiretypes.QuotaWindow
 	FableAwaitingReading bool
 	Note                 *string
 }
@@ -752,7 +759,7 @@ type PoolMember struct {
 // providerPools groups the enabled profiles' quota readings into one entry
 // per provider, pooling the allowances that share a provider, scope and
 // period.
-func providerPools(config *core.Config, quotas map[string]client.ProfileQuota, providers *ProviderDiscovery, now uint64) []ProviderQuota {
+func providerPools(config *core.Config, quotas map[string]wiretypes.ProfileQuota, providers *ProviderDiscovery, now uint64) []ProviderQuota {
 	ellipsis := chat.ThemeGlyphs().Ellipsis
 	// Rust's BTreeMap<QuotaProvider, ProviderQuota>: groups are found by
 	// provider and put in provider order at the end.
@@ -813,7 +820,7 @@ func providerPools(config *core.Config, quotas map[string]client.ProfileQuota, p
 		}
 		type scopedReport struct {
 			scope  *string
-			report client.ProfileQuota
+			report wiretypes.ProfileQuota
 		}
 		var reports []scopedReport
 		if profile.Kind == core.HarnessKindAntigravity {
@@ -1004,7 +1011,7 @@ func providerPools(config *core.Config, quotas map[string]client.ProfileQuota, p
 					}
 					continue
 				}
-				var scoped *client.ProfileQuota
+				var scoped *wiretypes.ProfileQuota
 				if profile.Kind == core.HarnessKindAntigravity {
 					if pool.Key.HasScope {
 						for _, candidate := range profile.AntigravityPools() {

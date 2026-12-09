@@ -41,6 +41,7 @@ import (
 	"github.com/BrokkAi/acp-go/jsonvalue"
 	acpschema "github.com/BrokkAi/acp-go/schema"
 
+	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/transcript"
 )
@@ -232,7 +233,7 @@ type RelayCell struct {
 	// connection learns them without asking the writer.
 	root      string
 	sessionID string
-	released  *relayReleaseWatch
+	released  *async.WatchCell[uint64]
 	// drainGate is the lock-free view the mailbox drain gate reads. The
 	// writer replaces it after a write when the facts changed, so an
 	// unchanged relay keeps the same pointer.
@@ -247,7 +248,7 @@ type RelayCell struct {
 	// gitRefChanges counts the coalesced Git ref changes the ref monitor
 	// observed (connection-only, never journaled). Rust keeps it on Unix
 	// only.
-	gitRefChanges *core.Watch[uint64]
+	gitRefChanges *async.WatchCell[uint64]
 	// liveSync is the lock of the one prepared live sync a relay serves at a
 	// time. Rust keeps it on Unix only.
 	liveSync sync.Mutex
@@ -259,31 +260,15 @@ type RelayCell struct {
 	quiesceShutdown *quiesceShutdown
 }
 
-// relayReleaseWatch is the Go form of the tokio watch channel carrying the
-// release count: changed is closed and replaced on every release.
-type relayReleaseWatch struct {
-	mu      sync.Mutex
-	count   uint64
-	changed chan struct{}
-}
-
-func (w *relayReleaseWatch) bump() {
-	w.mu.Lock()
-	w.count++
-	close(w.changed)
-	w.changed = make(chan struct{})
-	w.mu.Unlock()
-}
-
 func NewRelayCell(relay *DurableRelay) *RelayCell {
 	cell := &RelayCell{
 		root:              relay.Root(),
 		sessionID:         relay.OperationalState().SessionID,
-		released:          &relayReleaseWatch{changed: make(chan struct{})},
+		released:          async.NewWatchCell[uint64](0),
 		drainGate:         &atomic.Pointer[drainGateSnapshot]{},
 		preparationWriter: &preparationGate{},
 		guardian:          &GuardianEndpoint{},
-		gitRefChanges:     core.NewWatch[uint64](0),
+		gitRefChanges:     async.NewWatchCell[uint64](0),
 		mutationGate:      &quiesceMutationGate{},
 		quiesceShutdown:   &quiesceShutdown{},
 	}
@@ -318,39 +303,44 @@ func (c *RelayCell) publishedDrainGate() *drainGateSnapshot {
 
 // Releases changes after every write.
 func (c *RelayCell) Releases() *RelayReleases {
-	c.released.mu.Lock()
-	defer c.released.mu.Unlock()
-	return &RelayReleases{watch: c.released, seen: c.released.count}
+	_, version, _ := c.released.Read()
+	return &RelayReleases{watch: c.released, seen: version}
 }
 
 // RelayReleases is the receiving side of the release count (Rust's
 // tokio::sync::watch::Receiver<u64>).
 type RelayReleases struct {
-	watch *relayReleaseWatch
+	watch *async.WatchCell[uint64]
 	seen  uint64
 }
 
 // BorrowAndUpdate marks the current count seen and returns it.
 func (r *RelayReleases) BorrowAndUpdate() uint64 {
-	r.watch.mu.Lock()
-	defer r.watch.mu.Unlock()
-	r.seen = r.watch.count
-	return r.seen
+	count, version, _ := r.watch.Read()
+	r.seen = version
+	return count
 }
 
 // Changed waits for a release after the last one seen, then marks it seen.
 func (r *RelayReleases) Changed(ctx context.Context) error {
 	for {
-		r.watch.mu.Lock()
-		count, changed := r.watch.count, r.watch.changed
-		r.watch.mu.Unlock()
-		if count != r.seen {
-			r.seen = count
+		// Subscribe before reading, so a release after the read wakes the wait.
+		changed, stop := r.watch.Subscribe()
+		_, version, closed := r.watch.Read()
+		if version != r.seen {
+			stop()
+			r.seen = version
 			return nil
+		}
+		if closed {
+			stop()
+			return async.ErrChannelClosed
 		}
 		select {
 		case <-changed:
+			stop()
 		case <-ctx.Done():
+			stop()
 			return ctx.Err()
 		}
 	}
@@ -1498,6 +1488,7 @@ func (r *DurableRelay) restoreTurnContext() {
 			if observation.ContinuationID != nil {
 				ensurePrompt(*observation.ContinuationID)
 			}
+		default:
 		}
 	}
 	earlierHistoryOmitted := (len(r.hotEvents) == 0 || r.hotEvents[0].Ordinal > 1) && r.snapshot.LatestOrdinal > 0
@@ -1792,6 +1783,7 @@ func (r *DurableRelay) supportsClearContext() bool {
 	switch *r.verdictHarness {
 	case core.HarnessKindCodex, core.HarnessKindClaude, core.HarnessKindKimi, core.HarnessKindAntigravity:
 		return true
+	default:
 	}
 	return false
 }
@@ -2287,6 +2279,7 @@ func (r *DurableRelay) recordAdmittedObservation(observation core.RelayObservati
 		acpReady, sessionSetup = &notReady, &notReady
 	case core.RelayObservationSessionOpened:
 		sessionSetup = &notReady
+	default:
 	}
 	ordinal, err := r.appendRelayEvent(nil, observation)
 	if err != nil {
@@ -2322,6 +2315,7 @@ func (r *DurableRelay) bufferSessionText(commandID *string, update *acpschema.Se
 		chunk = update.AgentMessageChunk
 	case acpschema.SessionUpdateKindAgentThoughtChunk:
 		chunk = update.AgentThoughtChunk
+	default:
 	}
 	if chunk == nil || chunk.Content.Kind != acpschema.ContentBlockKindText || chunk.Content.Text == nil {
 		return false, nil
@@ -2337,6 +2331,7 @@ func (r *DurableRelay) bufferSessionText(commandID *string, update *acpschema.Se
 				old = pending.update.AgentMessageChunk
 			case acpschema.SessionUpdateKindAgentThoughtChunk:
 				old = pending.update.AgentThoughtChunk
+			default:
 			}
 		}
 		if old != nil &&
@@ -2449,6 +2444,7 @@ func (r *DurableRelay) recordAdmittedSessionUpdate(update acpschema.SessionUpdat
 			core.CompactToolCallContent(call.Content)
 			update.ToolCallUpdate = &call
 		}
+	default:
 	}
 	// A notification that changes no agent work waits for a ready checkpoint
 	// barrier to end; see relay_checkpoint_hold.go.
@@ -2590,6 +2586,7 @@ func (r *DurableRelay) EventSettlesAutonomousTurn(event core.RuntimeEvent) bool 
 		after := r.snapshot.Goal
 		_, err := after.Apply(&update)
 		return err == nil && !after.Running()
+	default:
 	}
 	return false
 }
@@ -2684,6 +2681,7 @@ func (r *DurableRelay) configurationRequestInFlight() bool {
 		switch dispatch.Command.(type) {
 		case core.RelayCommandSetConfig, core.RelayCommandSetSessionMode, core.RelayCommandRestoreExecutionMode:
 			return true
+		default:
 		}
 	}
 	return false

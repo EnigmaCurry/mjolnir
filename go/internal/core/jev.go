@@ -27,6 +27,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/BrokkAi/acp-go/jsonvalue"
+
+	"github.com/BrokkAi/mjolnir/go/internal/async"
 )
 
 // RequestBody is the body of a Jev classification request: the one place
@@ -125,12 +127,12 @@ type RateLimit struct {
 // succeeds. jevRateLimitDecision serializes ObserveResponse, its only writer,
 // so each observation reads and replaces the value in one decision.
 var (
-	jevRateLimit         = NewWatch[*RateLimit](nil)
+	jevRateLimit         = async.NewWatchCell[*RateLimit](nil)
 	jevRateLimitDecision sync.Mutex
 )
 
 // RateLimitChanges is the current rate limit and its changes.
-func RateLimitChanges() *Watch[*RateLimit] { return jevRateLimit }
+func RateLimitChanges() *async.WatchCell[*RateLimit] { return jevRateLimit }
 
 // CurrentRateLimit is the rate limit still in force, if any.
 func CurrentRateLimit() (RateLimitKind, bool) {
@@ -268,6 +270,8 @@ func jevSortNewestFirst(decisions []JevDecision) {
 }
 
 // jevMessage is a request to a directory's diagnostic writer.
+//
+//sumtype:decl
 type jevMessage interface {
 	isJevMessage()
 }
@@ -293,17 +297,25 @@ type jevFlushMessage struct {
 	done chan struct{}
 }
 
-// jevTestMessage is a message that runs itself on the writer's goroutine. It
-// stands in for the Barrier and Observed variants Rust compiles into its
-// writer only for tests (#[cfg(test)]); only tests define one.
-type jevTestMessage interface {
-	jevMessage
-	serve()
+// jevBarrierMessage holds the writer until release is closed, after telling
+// the test it has entered. Rust compiles this variant (Message::Barrier)
+// into its writer only for tests (#[cfg(test)]); Go has no per-package test
+// variants in a switch, so it is declared here and only tests send it.
+type jevBarrierMessage struct {
+	entered chan<- struct{}
+	release <-chan struct{}
 }
 
-func (jevAppendMessage) isJevMessage() {}
-func (jevReadMessage) isJevMessage()   {}
-func (jevFlushMessage) isJevMessage()  {}
+// jevObservedMessage closes done once the writer has handled every message
+// queued before it. Rust's Message::Observed, also #[cfg(test)]; only tests
+// send it.
+type jevObservedMessage struct{ done chan<- struct{} }
+
+func (jevAppendMessage) isJevMessage()   {}
+func (jevReadMessage) isJevMessage()     {}
+func (jevFlushMessage) isJevMessage()    {}
+func (jevBarrierMessage) isJevMessage()  {}
+func (jevObservedMessage) isJevMessage() {}
 
 // jevWriter owns every file operation on one log directory, so reads are
 // ordered after the writes sent before them. Its inbox is unbounded, as
@@ -371,8 +383,11 @@ func (w *jevWriter) serve() {
 			message.reply <- jevReadResult{page: page, err: err}
 		case jevFlushMessage:
 			close(message.done)
-		case jevTestMessage:
-			message.serve()
+		case jevBarrierMessage:
+			close(message.entered)
+			<-message.release
+		case jevObservedMessage:
+			close(message.done)
 		}
 	}
 }

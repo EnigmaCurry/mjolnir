@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/BrokkAi/acp-go/jsonvalue"
+	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/review"
@@ -53,7 +54,7 @@ func validatedOverrides(overrides []core.ReviewOverride) ([]core.ReviewOverride,
 	return validated, nil
 }
 
-func (s *HostState) OverridePush(sessionID string, path *string, overrides []core.ReviewOverride, reply PushReply) {
+func (s *HostState) OverridePush(sessionID string, path *string, overrides []core.ReviewOverride, reply *async.OneshotSender[async.Result[any]]) {
 	validated, invalid := validatedOverrides(overrides)
 	refusal := s.PushOperationRefusal(sessionID)
 	if refusal == nil && invalid != nil {
@@ -61,7 +62,7 @@ func (s *HostState) OverridePush(sessionID string, path *string, overrides []cor
 		refusal = &message
 	}
 	if refusal != nil {
-		reply.Send(Result[any]{Err: StartRefusal(*refusal)})
+		reply.Send(async.Result[any]{Err: StartRefusal(*refusal)})
 		return
 	}
 	s.SpawnOperation(sessionID, reply, "override",
@@ -116,7 +117,9 @@ func runOverride(ctx context.Context, control sessionruntime.SessionManagerContr
 	var repositories strings.Builder
 	for _, delta := range deltas {
 		base, head := "?", "?"
-		if delta.BaseCommit != nil {
+		if recorded, held := findings.BaseCommits[delta.Root]; held {
+			base = recorded
+		} else if delta.BaseCommit != nil {
 			base = *delta.BaseCommit
 		}
 		if delta.HeadCommit != nil {
@@ -151,9 +154,13 @@ func runOverride(ctx context.Context, control sessionruntime.SessionManagerContr
 	// ref, which also moves the base of the next review.
 	baseMoved := protocol < core.RelayReviewBaseProtocol
 	trees := maps.Clone(findings.Trees)
-	var action client.ReviewerAction = client.ReviewerActionRecordOverridden{Trees: trees}
+	if len(findings.Stacked) > 0 && protocol < core.RelayStackedReviewProtocol {
+		return nil, StartRefusal("this session's worker is older than stacked review receipts; restart the session, then override again")
+	}
+	stacked := maps.Clone(findings.Stacked)
+	var action client.ReviewerAction = client.ReviewerActionRecordOverridden{Trees: trees, Stacked: stacked}
 	if baseMoved {
-		action = client.ReviewerActionRecordReviewed{Trees: trees}
+		action = client.ReviewerActionRecordReviewed{Trees: trees, Stacked: stacked}
 	}
 	if _, err := PushAction(ctx, control, sessionID, action); err != nil {
 		return nil, StartRefusal(err.Error())
@@ -190,7 +197,11 @@ func captureOverriddenTrees(ctx context.Context, control sessionruntime.SessionM
 		roots := sortedRoots(findings.Trees)
 		repositories = &roots
 	}
-	outcome, err := PushAction(ctx, control, sessionID, client.ReviewerActionCaptureDelta{Repositories: repositories})
+	outcome, err := PushAction(ctx, control, sessionID, client.ReviewerActionCaptureDelta{
+		Repositories: repositories,
+		DefaultBase: len(findings.BaseCommits) == 0 && len(findings.Stacked) == 0 &&
+			protocol >= core.RelayStackedReviewProtocol,
+	})
 	if err != nil {
 		return nil, StartRefusal(err.Error())
 	}

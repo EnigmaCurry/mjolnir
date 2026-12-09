@@ -38,6 +38,8 @@ import (
 
 	"github.com/BrokkAi/acp-go/jsonvalue"
 	acpschema "github.com/BrokkAi/acp-go/schema"
+
+	"github.com/BrokkAi/mjolnir/go/internal/serdejson"
 )
 
 // GuardianReviewStage is the stage that decided a review.
@@ -863,15 +865,8 @@ type DelegatedParentInstruction struct {
 
 func (i *DelegatedParentInstruction) UnmarshalJSON(data []byte) error {
 	type plain DelegatedParentInstruction
-	members, err := transcriptObject(data)
-	if err != nil {
-		return err
-	}
 	// serde reads none of the fields from null.
-	if err := relayRejectNullFields(members, reflect.TypeFor[plain](), nil); err != nil {
-		return err
-	}
-	return transcriptStrictDecode(data, (*plain)(i), true)
+	return serdejson.Decode(data, (*plain)(i), serdejson.Options{Deny: true, RejectNull: true})
 }
 
 // GuardianReviewRequest is what a reviewer is shown about one permission
@@ -1266,6 +1261,7 @@ func WolfStage1SkipReasonFor(request *GuardianReviewRequest) (WolfStage1SkipReas
 		switch request.TrustedUserInputs[index].Decision() {
 		case TrustedUserDecisionPermissionRejected, TrustedUserDecisionLegacyPermissionUnknown:
 			return WolfStage1SkipReasonManualPermissionRejected, true
+		default:
 		}
 	}
 	reviews := request.PriorReviews
@@ -1675,6 +1671,8 @@ func guardianRecentEntries(entries []string, remaining *int) []string {
 }
 
 // GuardianReviewOutcome is a daemon guardian's answer to one review.
+//
+//sumtype:decl
 type GuardianReviewOutcome interface {
 	isGuardianReviewOutcome()
 }

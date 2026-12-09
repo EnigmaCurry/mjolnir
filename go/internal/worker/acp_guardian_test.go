@@ -18,7 +18,6 @@ import (
 	"github.com/BrokkAi/acp-go/schema"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
-	"github.com/BrokkAi/mjolnir/go/internal/harnessinstall"
 	"github.com/BrokkAi/mjolnir/go/internal/transcript"
 )
 
@@ -161,7 +160,6 @@ func startScriptedHarness(
 	configure func(spec *LaunchSpec),
 ) guardianScriptedSession {
 	t.Helper()
-	_ = harnessinstall.InitializeFromParent()
 	script := filepath.Join(root, "harness.py")
 	if err := os.WriteFile(script, []byte(guardianScriptedHarness), 0o644); err != nil {
 		t.Fatal(err)
@@ -1298,6 +1296,7 @@ func TestGuardianDenyWithdrawalBeforeAndAfterSettle(t *testing.T) {
 				switch event.(type) {
 				case core.RuntimeEventGuardianReviewed, core.RuntimeEventElicitationRequested:
 					t.Fatalf("withdrawn review before settle emitted %#v", event)
+				default:
 				}
 			default:
 				break drain

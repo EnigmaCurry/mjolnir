@@ -369,6 +369,9 @@ func stdioMCPServer(server schema.McpServerStdio) schema.McpServer {
 }
 
 func projectHistoryMCP(spec *LaunchSpec) []schema.McpServer {
+	if !supportsWorkerIntegrations() {
+		return nil
+	}
 	memory := spec.ProjectMemory
 	if memory == nil || memory.MCPDelivery == core.ProjectMemoryMcpDeliveryHarnessProfile {
 		return nil
@@ -1059,6 +1062,8 @@ func samePath(a, b string) bool {
 }
 
 // SystemPromptAppend keeps vendor prompt shapes at the ACP request boundary.
+//
+//sumtype:decl
 type SystemPromptAppend interface {
 	isSystemPromptAppend()
 }

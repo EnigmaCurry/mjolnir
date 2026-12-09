@@ -432,9 +432,7 @@ async fn harness_launch_records_the_profile_temp_dir_relative_to_its_workspace()
     );
     let expected = workspace.join(&relative);
     std::fs::create_dir_all(&expected).unwrap();
-    let login = mj_harness_install::login_environment::resolve()
-        .await
-        .unwrap();
+    let login = crate::login_environment::resolve().await.unwrap();
     assert_ne!(login.get("TMPDIR"), Some(&relative));
 
     let mut config = launch_config(temp.path().join("profile").to_str().unwrap());
@@ -2034,66 +2032,6 @@ async fn authentication_recovery_handles_both_orders_of_install_and_failure() {
         writer.shutdown().await.unwrap();
         serving.await.unwrap().unwrap();
     }
-}
-
-// Hard-won: #1515: awaiting credential I/O parked the coordinator's event loop.
-#[tokio::test]
-async fn a_stalled_login_read_does_not_block_relay_events_or_shutdown() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("login.json");
-    let gate = crate::test_support::stalled_read_file(&path);
-    let mut durable = DurableRelay::open(root.path(), SESSION_ID, "test").unwrap();
-    durable.set_turn_verdict_harness(HarnessKind::Claude);
-    durable.authentication_login_path = Some(path);
-    durable
-        .record_observation(RelayObservation::SessionConfigured {
-            config_options: vec![],
-        })
-        .unwrap();
-    submit(&mut durable, "user-request", prompt("finish this task"));
-    durable.claim_pending_commands(true).unwrap();
-    let mut diagnostic = mj_core::diagnostic::TurnDiagnostic::from_acp(
-        &agent_client_protocol::Error::auth_required(),
-    );
-    diagnostic.login_fingerprint = Some("old-login".into());
-    durable
-        .record_command_completed(
-            "user-request",
-            mj_core::relay::RelayCommandOutcome::Prompt {
-                work_facts: None,
-                stop_reason: "error".into(),
-                diagnostic: Some(diagnostic),
-                usage: None,
-            },
-        )
-        .unwrap();
-    let relay = Arc::new(RelayCell::new(durable));
-    let (events, event_rx) = mpsc::channel(4);
-    let (_wakes, wake_rx) = mpsc::channel(1);
-    let (commands, _command_rx) = mpsc::channel(4);
-    let coordinator = mj_core::runtime::spawn(run_relay_coordinator(
-        relay.clone(),
-        event_rx,
-        wake_rx,
-        commands,
-    ));
-    events
-        .send(RuntimeEvent::Warning {
-            message: "read-is-stalled".into(),
-        })
-        .await
-        .unwrap();
-    wait_until(
-        || recorded_warning(&relay, "read-is-stalled"),
-        "login read blocked runtime events",
-    )
-    .await;
-    events.send(RuntimeEvent::Stopped).await.unwrap();
-    crate::test_support::wait_for("coordinator shutdown during a login read", coordinator)
-        .await
-        .unwrap()
-        .unwrap();
-    drop(gate);
 }
 
 /// Wait for a coordinator-side condition. Everything this guards against
@@ -10466,6 +10404,64 @@ while True: time.sleep(1)
             "descendant must stop before working files are removed"
         );
     }
+}
+
+#[tokio::test]
+async fn acp_supervisor_reports_bridge_that_closes_stdout_without_exiting() {
+    let root = tempfile::tempdir().unwrap();
+    let spec = AcpSupervisorSpec {
+        command: "python3".into(),
+        args: vec!["-c".into(), "import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); os.close(1); time.sleep(60)".into()],
+        environment: BTreeMap::new(), excluded_environment: Vec::new(),
+        cwd: root.path().to_owned(), harness_lease: None, node_lease: None,
+    };
+    let (input, _held_input) = tokio::io::duplex(64);
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        unix::run_acp_supervisor_with_streams(spec, input, tokio::io::sink()),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("did not exit after closing stdout"));
+}
+
+#[tokio::test]
+async fn acp_supervisor_retires_cleanly_when_late_output_hits_closed_stdout() {
+    let root = tempfile::tempdir().unwrap();
+    let spec = AcpSupervisorSpec {
+        command: "python3".into(),
+        args: vec![
+            "-c".into(),
+            concat!(
+                "import signal, sys\n",
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n",
+                "sys.stdout.write('r'); sys.stdout.flush()\n",
+                "sys.stdin.read()\n",
+                "sys.stdout.write('late-frame\\n'); sys.stdout.flush()\n",
+            )
+            .into(),
+        ],
+        environment: BTreeMap::new(),
+        excluded_environment: Vec::new(),
+        cwd: root.path().to_owned(),
+        harness_lease: None,
+        node_lease: None,
+    };
+    let (input, input_writer) = tokio::io::duplex(64);
+    let (output, mut output_reader) = tokio::io::duplex(64);
+    let task = mj_core::runtime::spawn(unix::run_acp_supervisor_with_streams(spec, input, output));
+    let ready = crate::test_support::wait_for("bridge ready byte", output_reader.read_u8())
+        .await
+        .unwrap();
+    assert_eq!(ready, b'r');
+    drop(output_reader);
+    drop(input_writer);
+    let result = tokio::time::timeout(crate::test_support::IO_TIMEOUT, task)
+        .await
+        .unwrap()
+        .unwrap();
+    result.expect("planned retirement must succeed when late output hits closed stdout");
 }
 
 /// macOS caps a Unix socket address at 104 bytes, and worker roots under

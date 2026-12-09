@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"slices"
 	"strings"
@@ -66,6 +65,22 @@ func BridgeLaunch(harness core.HarnessKind, policy core.ExecutionPolicy) (string
 func PreflightHarness(template core.TargetTemplate, profile *core.HarnessProfile, executor core.CommandExecutor) error {
 	if sshBare, ok := template.(core.TargetTemplateSshBare); ok {
 		ssh := core.SshTargetFromSshConnection(&sshBare.SSH)
+		if ssh.Os.IsWindows() {
+			// A Windows session takes its harness from the host as it is
+			// (`HarnessRuntimePolicyAmbient`), so only Git is checked, after
+			// the harness is known to have a Windows launch at all.
+			if _, _, err := core.WindowsAmbientLaunch(profile.Kind, core.ExecutionPolicyConfiguredApprovals); err != nil {
+				return err
+			}
+			if _, err := targets.ExecuteChecked(executor, core.SSHWindowsDirectCommand(
+				core.SshTrafficClassControl,
+				&ssh,
+				[]string{"git", "--version"},
+			).WithPurpose("preflight remote Git")); err != nil {
+				return fmt.Errorf("Git is missing or unusable on the Windows target; install Git for Windows: %w", err)
+			}
+			return nil
+		}
 		if _, err := targets.ExecuteChecked(executor, targets.SSHLoginScript(&ssh,
 			"git --version >/dev/null || { echo 'Git is missing or unusable; install Git and, on macOS, the Xcode Command Line Tools on the target' >&2; exit 1; }",
 		).WithPurpose("preflight remote Git")); err != nil {
@@ -83,6 +98,7 @@ func PreflightHarness(template core.TargetTemplate, profile *core.HarnessProfile
 		managed = core.LocalHarnessRuntime() == core.HarnessRuntimePolicyManaged
 	case core.TargetTemplateSshBare:
 		managed = true
+	default:
 	}
 	if !managed {
 		return nil
@@ -110,6 +126,10 @@ func PreflightHarness(template core.TargetTemplate, profile *core.HarnessProfile
 			command = targets.SSHLoginScript(&ssh, script)
 		}
 		destination = ssh.Destination
+	case core.TargetTemplateAppleContainer, core.TargetTemplateAwsEc2, core.TargetTemplateLocalDocker,
+		core.TargetTemplateLocalPodman, core.TargetTemplateSshAppleContainer, core.TargetTemplateSshDocker,
+		core.TargetTemplateSshNitro, core.TargetTemplateSshPodman:
+		panic("unreachable: only bare targets reach the managed Node.js preflight")
 	}
 	command = command.WithPurpose("preflight managed harness Node.js")
 	output, err := executor.Execute(&command)
@@ -207,7 +227,8 @@ func profileConfigurationEntries(harness core.HarnessKind) []profileConfiguratio
 	case core.HarnessKindDsh:
 		// Stage only the SDK composition patch, never sessions or credentials.
 		// Mjolnir owns the separate home-level patch for subagent policy.
-		entries = []profileConfigurationEntry{{"dsh-home/profiles/sdk/cordis.patch.yml", false}}
+		entries = []profileConfigurationEntry{{core.DshSdkProfilePatchPath, false}}
+	case core.HarnessKindMcode:
 	}
 	entries = append(entries, profileConfigurationEntry{harness.AgentInstructionsFile(), false})
 	for _, directory := range harness.SyncedSkillDirs() {
@@ -243,6 +264,7 @@ func SharedProfilePaths(harness core.HarnessKind) []string {
 		paths = append(paths, StagedCatalogFile)
 	case core.HarnessKindMuse, core.HarnessKindMuseNative:
 		paths = append(paths, museModelCatalog)
+	default:
 	}
 	return paths
 }
@@ -424,12 +446,15 @@ func StripStagedRefreshToken(harness core.HarnessKind, destination string) error
 		return nil
 	}
 	path := pathJoin(destination, harness.CredentialFileName())
-	login, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
+	fileKind, login, err := core.ReadRegularFile(path)
 	if err != nil {
 		return fmt.Errorf("read staged login %s: %w", path, rustIOError(err))
+	}
+	if fileKind == core.RegularFileAbsent {
+		return nil
+	}
+	if fileKind == core.RegularFileNotRegular {
+		return fmt.Errorf("staged login %s is not a regular file", path)
 	}
 	copied := core.CredentialCopyForHarness(harness, login)
 	if !bytes.Equal(copied, login) {

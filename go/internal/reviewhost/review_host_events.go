@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/review"
 	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
@@ -21,6 +22,8 @@ import (
 // struct per Rust variant, named HostEvent plus the variant. Events that hold
 // a oneshot sender are dropped through dropHostEvent when the host stops
 // without processing them.
+//
+//sumtype:decl
 type HostEvent interface{ isHostEvent() }
 
 // HostEventRecordSupervisorCheckin records a supervisor check-in.
@@ -55,7 +58,7 @@ type HostEventReviewOpenPublished struct {
 // publication, so a stale close can never land after the new open.
 type HostEventConfirmReviewOpen struct {
 	SessionID string
-	Reply     *sessionruntime.OneshotSender[struct{}]
+	Reply     *async.OneshotSender[struct{}]
 }
 
 // HostEventRetain: drop the retained last-view (with its full transcript) for
@@ -67,9 +70,10 @@ type HostEventRetain struct {
 
 // HostEventStartPush starts a push review.
 type HostEventStartPush struct {
-	SessionID string
-	Scope     ReviewScope
-	Reply     PushReply
+	SessionID   string
+	Scope       ReviewScope
+	DefaultBase bool
+	Reply       *async.OneshotSender[async.Result[any]]
 }
 
 // HostEventOverridePush declines findings of a push review.
@@ -77,7 +81,7 @@ type HostEventOverridePush struct {
 	SessionID string
 	Path      *string
 	Overrides []core.ReviewOverride
-	Reply     PushReply
+	Reply     *async.OneshotSender[async.Result[any]]
 }
 
 // HostEventSetPushBase moves a push review base.
@@ -85,7 +89,7 @@ type HostEventSetPushBase struct {
 	SessionID string
 	Commit    string
 	Path      *string
-	Reply     PushReply
+	Reply     *async.OneshotSender[async.Result[any]]
 }
 
 // HostEventOperationRequest: a task running a push-review operation
@@ -95,7 +99,7 @@ type HostEventSetPushBase struct {
 type HostEventOperationRequest struct {
 	Operation uint64
 	Request   OperationRequest
-	Reply     *sessionruntime.OneshotSender[Result[OperationAnswer]]
+	Reply     *async.OneshotSender[async.Result[OperationAnswer]]
 }
 
 // HostEventOperationFinished: a push-review operation ended, on any path.
@@ -108,14 +112,14 @@ type HostEventOperationFinished struct {
 // Request asked for.
 type HostEventPrepared struct {
 	Request  uint64
-	Prepared Result[Prepared]
+	Prepared async.Result[Prepared]
 }
 
 // HostEventSessionLoaded is a session's stored review state, read so that
 // events waiting for it can run.
 type HostEventSessionLoaded struct {
 	SessionID string
-	Result    Result[core.TurnReviewState]
+	Result    async.Result[core.TurnReviewState]
 }
 
 // HostEventStateSaved: a queued save finished.
@@ -147,7 +151,7 @@ type HostEventStep struct {
 // OpenReviewUnknown.
 type HostEventHasOpenReview struct {
 	SessionID string
-	Reply     *sessionruntime.OneshotSender[Result[bool]]
+	Reply     *async.OneshotSender[async.Result[bool]]
 }
 
 // HostEventCloseChild is a finished reviewer child whose review no longer
@@ -169,7 +173,7 @@ type HostEventReviewerFinished struct {
 	SessionID      string
 	ChildSessionID string
 	Report         ReviewerReport
-	Reply          *sessionruntime.OneshotSender[error]
+	Reply          *async.OneshotSender[error]
 }
 
 // HostEventReviewerEndNotSaved: an ended reviewer's failure could not be
@@ -193,7 +197,7 @@ type HostEventChildRegistered struct {
 	SessionID string
 	Epoch     uint64
 	Role      string
-	Result    Result[string]
+	Result    async.Result[string]
 }
 
 // HostEventRoleFailed: a role cannot run.
@@ -235,7 +239,7 @@ type HostEventQuestionTarget struct {
 	SessionID      string
 	ChildSessionID string
 	QuestionID     string
-	Reply          *sessionruntime.OneshotSender[*QuestionTarget]
+	Reply          *async.OneshotSender[*QuestionTarget]
 }
 
 // QuestionTarget is the reviewer child and question a reviewer question id
@@ -249,7 +253,7 @@ type QuestionTarget struct {
 type HostEventResolve struct {
 	SessionID  string
 	Resolution core.Resolution
-	Reply      *sessionruntime.OneshotSender[error]
+	Reply      *async.OneshotSender[error]
 }
 
 // HostEventInterrupted is the reviews a daemon restart interrupted, so each
@@ -273,12 +277,12 @@ type HostEventStartupRecoveryFailed struct {
 // the host still holds. Test-only in Rust (`#[cfg(test)]`); always compiled
 // here, as Go has no cfg(test).
 type HostEventReviewOpenSessions struct {
-	Reply *sessionruntime.OneshotSender[[]string]
+	Reply *async.OneshotSender[[]string]
 }
 
 // HostEventShutdown stops the host after its persistence lane drained.
 type HostEventShutdown struct {
-	Reply *sessionruntime.OneshotSender[error]
+	Reply *async.OneshotSender[error]
 }
 
 // HostEventChildClosed is a reviewer child close that ended. Rust's host loop
@@ -357,13 +361,15 @@ func dropHostEvent(event HostEvent) {
 		event.Reply.Drop()
 	case HostEventShutdown:
 		event.Reply.Drop()
+	default:
+		// The remaining events hold nothing whose drop a waiter observes.
 	}
 }
 
 // sendHostEvent is Rust's `events.send(event)`: a host that has stopped
 // refuses the event, and the event is dropped with whatever it holds, so no
 // waiter is left blocked and no hold leaks.
-func sendHostEvent(events *core.Unbounded[HostEvent], event HostEvent) error {
+func sendHostEvent(events *async.Unbounded[HostEvent], event HostEvent) error {
 	if err := events.Send(event); err != nil {
 		dropHostEvent(event)
 		return err
@@ -374,6 +380,8 @@ func sendHostEvent(events *core.Unbounded[HostEvent], event HostEvent) error {
 // StandingRead is why a reviewer's standing is being read, which decides what
 // happens once a read answers after failing. Sealed: StandingReadRestored and
 // StandingReadEnded.
+//
+//sumtype:decl
 type StandingRead interface {
 	isStandingRead()
 	// String is Rust's Debug (`Restored`, `Ended { child_session_id: "..",
@@ -403,6 +411,8 @@ func (r StandingReadEnded) String() string {
 // PersistenceCompletion is what the host does when a save finishes. Each names
 // the review it is about (PersistenceCompletionReviewID), because a session can
 // have several open at once. Sealed: one struct per variant.
+//
+//sumtype:decl
 type PersistenceCompletion interface{ isPersistenceCompletion() }
 
 // PersistenceCompletionOpen: the review's durable marker was written.
@@ -445,6 +455,8 @@ func PersistenceCompletionReviewID(completion PersistenceCompletion) string {
 
 // OperationRequest is what an operation's task asks the host to decide.
 // Sealed: one struct per variant.
+//
+//sumtype:decl
 type OperationRequest interface{ isOperationRequest() }
 
 // OperationRequestReserveOverride selects the findings verdict an override
@@ -495,6 +507,8 @@ func (OperationRequestFinishOverride) isOperationRequest()  {}
 func (OperationRequestFinishBase) isOperationRequest()      {}
 
 // OperationAnswer is the host's answer to an OperationRequest. Sealed.
+//
+//sumtype:decl
 type OperationAnswer interface{ isOperationAnswer() }
 
 // OperationAnswerReserved: the roots are reserved. For an override, Findings
@@ -506,7 +520,7 @@ type OperationAnswerReserved struct {
 // OperationAnswerSaved: the change is queued; the receiver answers once it is
 // durable.
 type OperationAnswerSaved struct {
-	Saved *sessionruntime.OneshotReceiver[error]
+	Saved *async.OneshotReceiver[error]
 }
 
 // OperationAnswerDone: nothing more to say.
@@ -518,6 +532,8 @@ func (OperationAnswerDone) isOperationAnswer()     {}
 
 // PersistenceRequest is one request of the ordered persistence lane. Sealed:
 // one struct per variant.
+//
+//sumtype:decl
 type PersistenceRequest interface{ isPersistenceRequest() }
 
 // PersistenceRequestSweepInterrupted is the restart sweep, the first request
@@ -527,7 +543,7 @@ type PersistenceRequestSweepInterrupted struct{}
 // PersistenceRequestLoad reads a session's stored review state.
 type PersistenceRequestLoad struct {
 	SessionID string
-	Reply     *sessionruntime.OneshotSender[Result[core.TurnReviewState]]
+	Reply     *async.OneshotSender[async.Result[core.TurnReviewState]]
 }
 
 // PersistenceRequestSaveAcknowledged saves a row and answers when it is
@@ -536,7 +552,7 @@ type PersistenceRequestSaveAcknowledged struct {
 	Operation string
 	SessionID string
 	State     *core.TurnReviewState
-	Reply     *sessionruntime.OneshotSender[error]
+	Reply     *async.OneshotSender[error]
 }
 
 // PersistenceRequestSaveReviewerOutcome saves a reviewer's settled outcome.
@@ -548,7 +564,7 @@ type PersistenceRequestSaveReviewerOutcome struct {
 	// store writes verbatim instead of reading the child's mutable handback.
 	Reports  []store.AcceptedReport
 	Requests []core.ReviewRequest
-	Reply    *sessionruntime.OneshotSender[error]
+	Reply    *async.OneshotSender[error]
 }
 
 // PersistenceRequestFinishPush is the worker's part of a verdict: record an
@@ -597,22 +613,24 @@ type DeliveryCommit struct {
 
 // ReviewStep is one asynchronous step's result, belonging to exactly one
 // review. Sealed: one struct per variant.
+//
+//sumtype:decl
 type ReviewStep interface{ isReviewStep() }
 
 // ReviewStepDelta is the capture of the review's change.
 type ReviewStepDelta struct {
-	Result Result[[]core.RepoDelta]
+	Result async.Result[[]core.RepoDelta]
 }
 
 // ReviewStepPushRecorded: the worker recorded (or refused) the approved trees
 // of a verdict.
 type ReviewStepPushRecorded struct {
-	Result Result[Approval]
+	Result async.Result[Approval]
 }
 
 // ReviewStepPushDelivered: the verdict was delivered.
 type ReviewStepPushDelivered struct {
-	Result Result[core.ReviewVerdict]
+	Result async.Result[core.ReviewVerdict]
 }
 
 // ReviewStepPushRetry: delivery failed and the requesting session still
@@ -664,11 +682,19 @@ type Prepared struct {
 }
 
 // release is Rust dropping a Prepared that never became a review: its
-// background hold is released.
+// background hold is released, and so are the placements reserved for its
+// reviewers and brief writer, whose children were never registered. Nothing
+// else holds those reviewers yet, so no registration can be committing one.
 func (p *Prepared) release() {
 	if p.Background != nil {
 		p.Background.Release()
 		p.Background = nil
+	}
+	for index := range p.Reviewers {
+		p.Reviewers[index].Reservation.Release()
+	}
+	if p.BriefWriter != nil {
+		p.BriefWriter.Reservation.Release()
 	}
 }
 
@@ -679,7 +705,7 @@ type PendingOpen struct {
 	Reply    *OpenReply
 	Prepared Prepared
 	Open     core.OpenReview
-	Cancel   *CancellationToken
+	Cancel   *async.CancellationToken
 	Driver   *review.TurnReviewDriver
 	Requests []core.ReviewRequest
 }
@@ -693,7 +719,7 @@ func (p *PendingOpen) release() {
 // OpenReply is the caller of `request_review`, who is told once the review is
 // accepted.
 type OpenReply struct {
-	Reply PushReply
+	Reply *async.OneshotSender[async.Result[any]]
 	// Accepted is what the caller is told when the review is accepted (a JSON
 	// value in jsonvalue's representation).
 	Accepted any
@@ -722,6 +748,8 @@ type ReviewerIdentity = core.ResolvedReviewSettings
 // sessions both arrive as reports, so HostState.ReviewerFinished decides
 // every reviewer outcome and failure one at a time, behind a saving outcome.
 // Sealed.
+//
+//sumtype:decl
 type ReviewerReport interface{ isReviewerReport() }
 
 // ReviewerReportAnswer is the text of its handback.
@@ -737,7 +765,7 @@ func (ReviewerReportFailed) isReviewerReport() {}
 type ReviewerHandback struct {
 	ChildSessionID string
 	Report         ReviewerReport
-	Reply          *sessionruntime.OneshotSender[error]
+	Reply          *async.OneshotSender[error]
 }
 
 // ReviewSlot is one open review and its execution context.
@@ -776,12 +804,32 @@ type ReviewSlot struct {
 }
 
 // release is Rust dropping a ReviewSlot: the background hold is released and
-// every waiting handback reply is dropped.
+// every waiting handback reply is dropped. A reviewer (or the brief writer)
+// whose child never registered still holds its placement in the shared cell;
+// dropping the slot gives it back. Registration commits the reservation out
+// of the cell first, so a registered reviewer's Release here finds the cell
+// empty and does nothing, as Rust's drop of the emptied box does.
+func releaseActiveGroupReservations(group *core.ActiveReviewGroup) {
+	if group == nil {
+		return
+	}
+	for index := range group.Reviewers {
+		group.Reviewers[index].Reservation.Release()
+	}
+	if group.BriefWriter != nil {
+		group.BriefWriter.Reservation.Release()
+	}
+}
+
 func (s *ReviewSlot) release() {
 	if s.Background != nil {
 		s.Background.Release()
 		s.Background = nil
 	}
+	for index := range s.Reviewers {
+		s.Reviewers[index].Reservation.Release()
+	}
+	releaseActiveGroupReservations(s.Open.ActiveGroup)
 	if s.StartReply != nil {
 		s.StartReply.Reply.Drop()
 		s.StartReply = nil
@@ -824,10 +872,10 @@ type HostState struct {
 	Config      ReviewConfigSource
 	Environment ReviewEnvironment
 	Shared      *HostShared
-	Events      *core.Unbounded[HostEvent]
+	Events      *async.Unbounded[HostEvent]
 	// Persistence is the persistence lane's sending side; nil once the
 	// shutdown took it.
-	Persistence     *core.Unbounded[PersistenceRequest]
+	Persistence     *async.Unbounded[PersistenceRequest]
 	PersistenceTask *core.JoinHandle[struct{}]
 	ChildClosures   *ChildClosures
 	// ChildClosureOwners is the child and the attempts of every close in
@@ -959,23 +1007,24 @@ type ReviewOpenSync struct {
 	// ConfirmOpenWaiters is the `RequestReview` callers waiting for the
 	// worker to journal `open`. They resolve only after `true` commits (or
 	// the attempt fails), never before an earlier close has finished.
-	ConfirmOpenWaiters []*sessionruntime.OneshotSender[struct{}]
+	ConfirmOpenWaiters []*async.OneshotSender[struct{}]
 }
 
 // Preparation is a review being prepared: its capture and its reviewer
 // choice.
 type Preparation struct {
-	SessionID string
-	Scope     ReviewScope
+	SessionID   string
+	Scope       ReviewScope
+	DefaultBase bool
 	// Cancel is the one record of whether the review was cancelled before it
 	// opened. Preparation races it, so cancelling stops whichever step is
 	// running.
-	Cancel *CancellationToken
+	Cancel *async.CancellationToken
 	// BaseGeneration is the session's base generation when this attempt
 	// started. A review that closed since moved a base, and this capture may
 	// be older than it.
 	BaseGeneration uint64
-	Reply          PushReply
+	Reply          *async.OneshotSender[async.Result[any]]
 }
 
 // Operation is a push-review operation whose task runs on the worker's side.
@@ -986,8 +1035,8 @@ type Operation struct {
 	// Abort stops the task: the context its work runs under. A task stopped
 	// this way sends nothing, as an aborted Rust future does.
 	Abort  context.CancelFunc
-	Result *sessionruntime.OneshotReceiver[Result[any]]
-	Reply  PushReply
+	Result *async.OneshotReceiver[async.Result[any]]
+	Reply  *async.OneshotSender[async.Result[any]]
 }
 
 // SessionReviews is the part of a session's stored review row that is not an
@@ -1021,6 +1070,8 @@ type Reservation struct {
 }
 
 // ReservedRoots is what a reservation holds. Sealed.
+//
+//sumtype:decl
 type ReservedRoots interface{ isReservedRoots() }
 
 // ReservedRootsRoots holds these repositories only.
@@ -1044,7 +1095,7 @@ type SessionWatch struct {
 // drained the persistence lane. When it ends it closes the events channel, so
 // later sends fail ("the review host stopped"), drops what was still queued
 // (dropHostEvent) and the state (HostState.drop).
-func HostLoop(ctx context.Context, state *HostState, events *core.Unbounded[HostEvent]) {
+func HostLoop(ctx context.Context, state *HostState, events *async.Unbounded[HostEvent]) {
 	state.ctx = ctx
 	defer func() {
 		events.Close()
@@ -1071,7 +1122,7 @@ func HostLoop(ctx context.Context, state *HostState, events *core.Unbounded[Host
 // PersistenceLoop is the ordered persistence lane's task: one request at a
 // time, in order, until its sending side is closed and every delivery in
 // flight has finished.
-func PersistenceLoop(ctx context.Context, environment ReviewEnvironment, events *core.Unbounded[HostEvent], requests *core.Unbounded[PersistenceRequest]) {
+func PersistenceLoop(ctx context.Context, environment ReviewEnvironment, events *async.Unbounded[HostEvent], requests *async.Unbounded[PersistenceRequest]) {
 	// What the lane waits for, in one queue so it waits in one place: the next
 	// request, the end of the request channel, and the end of a verdict's
 	// worker step (Rust selects on the channel and a JoinSet).
@@ -1085,7 +1136,7 @@ func PersistenceLoop(ctx context.Context, environment ReviewEnvironment, events 
 		done    *deliveryDone
 		closed  bool
 	}
-	lane := core.NewUnbounded[laneItem]()
+	lane := async.NewUnbounded[laneItem]()
 	spawnTask("review persistence requests", func() {
 		for {
 			request, ok := requests.Recv(ctx)
@@ -1123,7 +1174,7 @@ func PersistenceLoop(ctx context.Context, environment ReviewEnvironment, events 
 				_ = events.Send(HostEventStep{
 					SessionID: owner.sessionID,
 					Epoch:     owner.epoch,
-					Step:      ReviewStepPushDelivered{Result: Result[core.ReviewVerdict]{Err: errors.New(reason)}},
+					Step:      ReviewStepPushDelivered{Result: async.Result[core.ReviewVerdict]{Err: errors.New(reason)}},
 				})
 			}
 			continue
@@ -1133,7 +1184,7 @@ func PersistenceLoop(ctx context.Context, environment ReviewEnvironment, events 
 			state, err := blockingResult(ctx, "review state load stopped", func() (core.TurnReviewState, error) {
 				return environment.LoadState(request.SessionID)
 			})
-			request.Reply.Send(Result[core.TurnReviewState]{Value: state, Err: err})
+			request.Reply.Send(async.Result[core.TurnReviewState]{Value: state, Err: err})
 		case PersistenceRequestSaveAcknowledged:
 			// Only local persistence holds admission, never worker queues.
 			admission, err := core.UpgradeActivityUnlessDraining(request.Operation)
@@ -1177,7 +1228,7 @@ func PersistenceLoop(ctx context.Context, environment ReviewEnvironment, events 
 					_ = lane.Send(laneItem{done: &done})
 				}()
 				approval, err := RecordApproval(ctx, *completion)
-				done.step = ReviewStepPushRecorded{Result: Result[Approval]{Value: approval, Err: err}}
+				done.step = ReviewStepPushRecorded{Result: async.Result[Approval]{Value: approval, Err: err}}
 			}()
 		case PersistenceRequestDeliver:
 			// Local persistence, like every save: it finishes before the lane
@@ -1188,7 +1239,7 @@ func PersistenceLoop(ctx context.Context, environment ReviewEnvironment, events 
 			_ = events.Send(HostEventStep{
 				SessionID: commit.SessionID,
 				Epoch:     commit.Epoch,
-				Step:      ReviewStepPushDelivered{Result: Result[core.ReviewVerdict]{Value: verdict, Err: err}},
+				Step:      ReviewStepPushDelivered{Result: async.Result[core.ReviewVerdict]{Value: verdict, Err: err}},
 			})
 		case PersistenceRequestSweepInterrupted:
 			sweepInterrupted(ctx, environment, events)
@@ -1213,7 +1264,7 @@ func PersistenceLoop(ctx context.Context, environment ReviewEnvironment, events 
 // finds the durable reviewer groups to resume and the reviewer children no
 // group owns, clears the reviews a restart interrupted, and reports all three
 // to the host.
-func sweepInterrupted(ctx context.Context, environment ReviewEnvironment, events *core.Unbounded[HostEvent]) {
+func sweepInterrupted(ctx context.Context, environment ReviewEnvironment, events *async.Unbounded[HostEvent]) {
 	type swept struct {
 		interrupted []string
 		children    []string

@@ -197,6 +197,7 @@ func TestGrokUsageCrossesACPWithMetadataDuplicatesAndLateNotifications(t *testin
 					t.Fatalf("elapsed %v", details.ElapsedMs)
 				}
 				break prompt
+			default:
 			}
 		}
 	}
@@ -251,7 +252,9 @@ func TestGrokLiveUsageReachesRuntimeCompletion(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, "auth.json"), login, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	launch := spec(program, map[string]string{"GROK_HOME": home}, cwd)
+	environment := liveTestEnvironment(t)
+	environment["GROK_HOME"] = home
+	launch := spec(program, environment, cwd)
 	launch.Args = []string{"agent", "--no-leader", "stdio"}
 	requests := make(chan CommandRequest, 4)
 	eventsQueue := newRuntimeEventQueue(64)
@@ -277,6 +280,7 @@ live:
 				t.Log(event.Message)
 			case core.RuntimeEventStopped:
 				t.Fatal("runtime stopped before the live prompt completed")
+			default:
 			}
 		case <-deadline:
 			break live

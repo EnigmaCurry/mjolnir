@@ -19,8 +19,8 @@ import (
 	uv "github.com/charmbracelet/ultraviolet"
 
 	"github.com/BrokkAi/mjolnir/go/internal/chat"
-	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
 // WorkspaceDraftEntry is a detached composer draft shown by the workspace
@@ -98,6 +98,8 @@ const (
 // WorkspaceManagerView is the page the workspace manager shows. The
 // variants are comparable, so == is Rust's derived PartialEq; GoString is
 // Rust's Debug, which the draft list uses as its identity.
+//
+//sumtype:decl
 type WorkspaceManagerView interface {
 	isWorkspaceManagerView()
 	GoString() string
@@ -1007,6 +1009,7 @@ func (d *DashboardState) handleWorkspaceManagerEvent(event tea.Msg) DashboardAct
 			if manager.selectedDraft != interaction.Index {
 				manager.selectedDraft = interaction.Index
 			}
+		default:
 		}
 	case chat.InteractionActivate[WorkspaceControl]:
 		switch control := interaction.ID; {
@@ -1065,6 +1068,7 @@ func (d *DashboardState) handleWorkspaceManagerEvent(event tea.Msg) DashboardAct
 				next = WorkspaceControlCreate
 			case WorkspaceManagerViewRename:
 				next = WorkspaceControlSave
+			default:
 			}
 			manager.form.Focus(next)
 		case control == WorkspaceControlCreate:
@@ -1449,7 +1453,7 @@ func renderWorkspaceTabs(frame *chat.Frame, area uv.Rectangle, dashboard *Dashbo
 	}
 	dashboard.workspaceScrollSelected = selectionLayout
 	dashboard.workspaceScroll = first
-	dashboard.workspaceScrollGeometry = &client.DaemonPair[int, int]{First: tabs.rows, Second: visible}
+	dashboard.workspaceScrollGeometry = &wiretypes.DaemonPair[int, int]{First: tabs.rows, Second: visible}
 	for _, cell := range tabs.cells {
 		if cell.row < first || cell.row >= first+visible {
 			continue

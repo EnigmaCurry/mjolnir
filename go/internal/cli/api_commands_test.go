@@ -29,6 +29,8 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/server"
 	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
+	"github.com/BrokkAi/mjolnir/go/internal/setup"
+	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
 // mustParse parses argv as `mj` does, failing the test on a usage error.
@@ -1025,9 +1027,10 @@ func TestNewAndMoveParseSubagentOverridesAndRejectConflicts(t *testing.T) {
 			args := parsed.args
 			return subagentPolicy(args.subagents, args.subagentStraightforward, args.subagentStraightforwardEffort,
 				args.subagentSubtle, args.subagentSubtleEffort, args.subagentModel, args.subagentEffort, args.orchestrators)
+		default:
+			t.Fatalf("new or move command, got %T", parsed)
+			return nil, nil
 		}
-		t.Fatalf("new or move command, got %T", parsed.command)
-		return nil, nil
 	}
 	oracleOf := func(command string, extra []string) (*core.SubagentChoice, error) {
 		parsed, err := parseCommandLine(commandLine(command, extra))
@@ -1039,9 +1042,10 @@ func TestNewAndMoveParseSubagentOverridesAndRejectConflicts(t *testing.T) {
 			return oracleOverride(parsed.args.subagentOracle, parsed.args.subagentOracleEffort, parsed.args.oracle)
 		case commandMove:
 			return oracleOverride(parsed.args.subagentOracle, parsed.args.subagentOracleEffort, parsed.args.oracle)
+		default:
+			t.Fatalf("new or move command, got %T", parsed)
+			return nil, nil
 		}
-		t.Fatalf("new or move command, got %T", parsed.command)
-		return nil, nil
 	}
 	for _, command := range []string{"new", "move"} {
 		parse := func(extra ...string) (*core.SubagentPolicy, error) { return parseCommand(command, extra) }
@@ -1318,7 +1322,37 @@ func TestSessionDetailRendersLifecycleAndWorkerRelay(t *testing.T) {
 
 // Hard-won: #1529: refused unexpired logins were absent from session and doctor diagnostics.
 func TestGoldenRefusedProfileLoginDiagnostics(t *testing.T) {
-	t.Skip("needs mj-setup (not yet ported): doctor::login_checks and doctor::render_human produce half of the golden")
+	failure := wiretypes.RefusedLoginMessage("claude")
+	session := waitResponse(t, "error", map[string]any{
+		"diagnostic": map[string]any{"message": "Authentication required", "code": "-32000"},
+	}).Session
+	session.ProfileID = "claude"
+	session.ProfileLoginError = &failure
+	output := "mj sessions --session s1\n"
+	output += strings.Join(sessionReportLines(&session, 0), "\n")
+	output += "\n\nmj doctor\n"
+	checks := setup.LoginChecks(map[string]string{"claude": failure})
+	var doctor bytes.Buffer
+	if err := setup.RenderHuman(checks, &doctor); err != nil {
+		t.Fatal(err)
+	}
+	output += doctor.String()
+	output += "\nSession JSON login status: "
+	encoded, err := json.Marshal(session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &fields); err != nil {
+		t.Fatal(err)
+	}
+	status, ok := fields["profile_login_error"]
+	if !ok {
+		t.Fatal("the session JSON has no profile_login_error")
+	}
+	output += string(status)
+	output += "\n"
+	core.AssertGolden(t, "testdata", "profile-login-refused", output)
 }
 
 // Launch finding R11-3: `mj sessions --session` printed `last turn
@@ -2006,11 +2040,11 @@ func TestAPIModelsMatchesCLIGolden(t *testing.T) {
 	output := "=== mj models text and JSON output ==="
 	for _, entry := range []struct {
 		name    string
-		billing client.QuotaBilling
+		billing wiretypes.QuotaBilling
 	}{
-		{"usage", client.QuotaBillingUsage},
-		{"subscription", client.QuotaBillingSubscription},
-		{"unknown", client.QuotaBillingUnknown},
+		{"usage", wiretypes.QuotaBillingUsage},
+		{"subscription", wiretypes.QuotaBillingSubscription},
+		{"unknown", wiretypes.QuotaBillingUnknown},
 	} {
 		text, err := renderModels(&choices, entry.billing, false)
 		if err != nil {
@@ -2151,13 +2185,13 @@ func TestQuotaFeedTimeoutPreservesTheControlConnection(t *testing.T) {
 	// firing the timer is tokio's paused clock advanced past it.
 	deadline := make(chan time.Time)
 	type pumped struct {
-		metadata client.RuntimeMetadata
+		metadata wiretypes.RuntimeMetadata
 		err      error
 	}
 	pump := make(chan pumped, 1)
 	go func() {
-		_, latest, err := pumpQuotaFeedUntil(ctx, feed, nil, client.RuntimeMetadata{}, deadline,
-			func(*client.RuntimeMetadata) bool { return false })
+		_, latest, err := pumpQuotaFeedUntil(ctx, feed, nil, wiretypes.RuntimeMetadata{}, deadline,
+			func(*wiretypes.RuntimeMetadata) bool { return false })
 		pump <- pumped{latest, err}
 	}()
 	select {
@@ -2170,7 +2204,7 @@ func TestQuotaFeedTimeoutPreservesTheControlConnection(t *testing.T) {
 	if result.err != nil {
 		t.Fatal(result.err)
 	}
-	if observed := (client.RuntimeMetadata{}); !reflect.DeepEqual(result.metadata, observed) {
+	if observed := (wiretypes.RuntimeMetadata{}); !reflect.DeepEqual(result.metadata, observed) {
 		t.Errorf("latest = %+v, want the metadata observed before", result.metadata)
 	}
 	if _, err := control.Identity(ctx); err != nil {
@@ -2186,19 +2220,19 @@ func TestQuotaFeedTimeoutPreservesTheControlConnection(t *testing.T) {
 
 func TestAPIQuotaMatchesCLIGolden(t *testing.T) {
 	now := uint64(1_800_000_000)
-	window := func(label string, remaining *uint8, used, limit *int64, resetsIn *uint64) client.QuotaWindow {
+	window := func(label string, remaining *uint8, used, limit *int64, resetsIn *uint64) wiretypes.QuotaWindow {
 		var resetsAt *int64
 		if resetsIn != nil {
 			at := int64(now + *resetsIn)
 			resetsAt = &at
 		}
-		return client.QuotaWindow{Label: label, RemainingPercent: remaining, Used: used, Limit: limit, ResetsAtEpochSeconds: resetsAt}
+		return wiretypes.QuotaWindow{Label: label, RemainingPercent: remaining, Used: used, Limit: limit, ResetsAtEpochSeconds: resetsAt}
 	}
 	percent := func(value uint8) *uint8 { return &value }
 	count := func(value int64) *int64 { return &value }
 	seconds := func(value uint64) *uint64 { return &value }
-	report := func(profile string, harness core.HarnessKind, windows []client.QuotaWindow, extra, failure *string, age uint64) client.ProfileQuota {
-		return client.ProfileQuota{
+	report := func(profile string, harness core.HarnessKind, windows []wiretypes.QuotaWindow, extra, failure *string, age uint64) wiretypes.ProfileQuota {
+		return wiretypes.ProfileQuota{
 			ProfileID:               profile,
 			Harness:                 harness,
 			Windows:                 windows,
@@ -2228,38 +2262,38 @@ func TestAPIQuotaMatchesCLIGolden(t *testing.T) {
 		profile.Enabled = entry.enabled
 		config.Profiles[entry.id] = profile
 	}
-	claude := report("claude", core.HarnessKindClaude, []client.QuotaWindow{
+	claude := report("claude", core.HarnessKindClaude, []wiretypes.QuotaWindow{
 		window("5H", percent(62), nil, nil, seconds(2*3600+41*60)),
 		window("Week", nil, count(340), count(500), seconds(3*24*3600+4*3600)),
 	}, nil, nil, 240)
 	price := uint32(100)
 	claude.MonthlyPriceUsd = &price
 	// A Pro plan reports Argon apart, and an unused pool has no reset.
-	poolWindow := func(pool core.AntigravityQuotaPool, label string, remaining uint8, resetsIn *uint64) client.QuotaWindow {
+	poolWindow := func(pool core.AntigravityQuotaPool, label string, remaining uint8, resetsIn *uint64) wiretypes.QuotaWindow {
 		scoped := window(label, percent(remaining), nil, nil, resetsIn)
 		scoped.ModelScope = stringPointer(pool.ReportedScope(true))
 		return scoped
 	}
-	agy := report("agy", core.HarnessKindAntigravity, []client.QuotaWindow{
+	agy := report("agy", core.HarnessKindAntigravity, []wiretypes.QuotaWindow{
 		poolWindow(core.AntigravityQuotaPoolGemini, "Week", 73, seconds(6*24*3600)),
 		poolWindow(core.AntigravityQuotaPoolGemini, "5H", 100, seconds(5*3600)),
 		poolWindow(core.AntigravityQuotaPoolClaude, "Week", 100, nil),
 		poolWindow(core.AntigravityQuotaPoolClaude, "5H", 100, nil),
 		poolWindow(core.AntigravityQuotaPoolArgon, "Week", 40, seconds(6*24*3600+23*3600)),
 	}, nil, nil, 90)
-	codex := report("codex", core.HarnessKindCodex, []client.QuotaWindow{}, stringPointer(client.APILabel), nil, 60)
-	codex.PaidCredits = client.NewPaidCreditsLimited(43.2)
-	kimi := report("kimi", core.HarnessKindKimi, []client.QuotaWindow{}, stringPointer(client.NotReportedLabel), nil, 30)
+	codex := report("codex", core.HarnessKindCodex, []wiretypes.QuotaWindow{}, stringPointer(wiretypes.APILabel), nil, 60)
+	codex.PaidCredits = wiretypes.NewPaidCreditsLimited(43.2)
+	kimi := report("kimi", core.HarnessKindKimi, []wiretypes.QuotaWindow{}, stringPointer(wiretypes.NotReportedLabel), nil, 30)
 	grokProfile := core.NewHarnessProfile(core.HarnessKindGrok, "/home/agent/.grok")
 	grokProfile.Enabled = true
 	config.Profiles["grok"] = grokProfile
-	grok := report("grok", core.HarnessKindGrok, []client.QuotaWindow{}, nil, stringPointer("login expired"), 600)
-	var snapshot client.QuotaSnapshot
+	grok := report("grok", core.HarnessKindGrok, []wiretypes.QuotaWindow{}, nil, stringPointer("login expired"), 600)
+	var snapshot wiretypes.QuotaSnapshot
 	if err := json.Unmarshal([]byte(`{"reports": {}, "probing": ["opencode"], "cycles": 7}`), &snapshot); err != nil {
 		t.Fatal(err)
 	}
-	snapshot.Reports = map[string]client.ProfileQuota{"agy": agy, "claude": claude, "codex": codex, "kimi": kimi, "grok": grok}
-	metadata := client.RuntimeMetadata{
+	snapshot.Reports = map[string]wiretypes.ProfileQuota{"agy": agy, "claude": claude, "codex": codex, "kimi": kimi, "grok": grok}
+	metadata := wiretypes.RuntimeMetadata{
 		Config: core.NewSharedSnapshot(config),
 		Quotas: core.NewSharedSnapshot(snapshot),
 	}
@@ -2321,11 +2355,11 @@ func TestQuotaRenderShowsWeeklyReserveAndSolverWarning(t *testing.T) {
 	remaining := uint8(38)
 	duration := int64(7 * 86_400)
 	resets := int64(now) + 54*3600
-	report := client.ProfileQuota{
+	report := wiretypes.ProfileQuota{
 		MonthlyPriceUsd: &price,
 		ProfileID:       "codex",
 		Harness:         core.HarnessKindCodex,
-		Windows: []client.QuotaWindow{{
+		Windows: []wiretypes.QuotaWindow{{
 			Label:                "Week",
 			RemainingPercent:     &remaining,
 			DurationSeconds:      &duration,
@@ -2333,10 +2367,10 @@ func TestQuotaRenderShowsWeeklyReserveAndSolverWarning(t *testing.T) {
 		}},
 		RefreshedAtEpochSeconds: now - 60,
 	}
-	metadata := func(reservedPercent *uint8, failure *string) *client.RuntimeMetadata {
+	metadata := func(reservedPercent *uint8, failure *string) *wiretypes.RuntimeMetadata {
 		weekly := true
-		snapshot := client.QuotaSnapshot{
-			Reports: map[string]client.ProfileQuota{"codex": report},
+		snapshot := wiretypes.QuotaSnapshot{
+			Reports: map[string]wiretypes.ProfileQuota{"codex": report},
 			QuotaProjections: []core.ProfileQuotaProjection{{
 				ProfileID:            "codex",
 				WindowLabel:          "Week",
@@ -2347,12 +2381,12 @@ func TestQuotaRenderShowsWeeklyReserveAndSolverWarning(t *testing.T) {
 			}},
 			ReserveSolverError: failure,
 		}
-		return &client.RuntimeMetadata{
+		return &wiretypes.RuntimeMetadata{
 			Config: core.NewSharedSnapshot(config),
 			Quotas: core.NewSharedSnapshot(snapshot),
 		}
 	}
-	render := func(metadata *client.RuntimeMetadata, json bool) string {
+	render := func(metadata *wiretypes.RuntimeMetadata, json bool) string {
 		t.Helper()
 		rendered, err := renderQuotaAt(metadata, nil, false, json, now)
 		if err != nil {

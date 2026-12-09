@@ -152,6 +152,8 @@ func (u UpperNeeds) upperMinimum() int {
 
 // CombinedAllocation is either the bands' heights or the frame height the
 // bands need.
+//
+//sumtype:decl
 type CombinedAllocation interface {
 	isCombinedAllocation()
 }
@@ -515,6 +517,10 @@ func renderCombinedThemed(frame *chat.Frame, dashboard *DashboardState, chats ma
 		}
 		active.ResetComponentGeometry()
 	}
+	// Before any layout reads the pane sizes, so a card arriving changes this
+	// frame's layout rather than the next one's.
+	notificationEntries := dashboard.notificationEntries()
+	dashboard.syncNotificationVisibility(len(notificationEntries))
 	dashboard.paneAreas = nil
 	dashboard.notificationsArea = nil
 	dashboard.clearWorkspaceTabAreas()
@@ -675,7 +681,7 @@ func renderCombinedThemed(frame *chat.Frame, dashboard *DashboardState, chats ma
 		{pane: SupportPaneSessions, size: sessionsSize},
 		{pane: SupportPaneTargets, size: dashboard.PaneSize(SupportPaneTargets)},
 		{pane: SupportPaneQuota, size: dashboard.PaneSize(SupportPaneQuota)},
-		{pane: SupportPaneNotifications, size: dashboard.PaneSize(SupportPaneNotifications)},
+		{pane: SupportPaneNotifications, size: dashboard.notificationsSize()},
 	}
 	// The Sessions pane is as wide as the sidebar; its rows are laid out
 	// once, for both the sizes asked here and the draw below.
@@ -687,7 +693,6 @@ func renderCombinedThemed(frame *chat.Frame, dashboard *DashboardState, chats ma
 	if supportsAdjacent {
 		notificationWidth = contentArea.Dx()
 	}
-	notificationEntries := dashboard.notificationEntries()
 	var firstEntry *NotificationEntry
 	if len(notificationEntries) > 0 {
 		firstEntry = &notificationEntries[0]
@@ -1398,6 +1403,8 @@ func renderEmptyTranscript(frame *chat.Frame, transcriptArea uv.Rectangle, reaso
 			invitation = "Select a session to open its conversation."
 		case EmptyConversationOpening:
 			invitation = "Bringing your conversation into focus" + chat.ThemeGlyphs().Ellipsis
+		case EmptyConversationFailed:
+			invitation = ""
 		}
 		frame.RenderWidget(
 			chat.NewParagraph(chat.TextFrom(

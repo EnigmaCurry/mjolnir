@@ -513,6 +513,67 @@ fn a_dsh_profile_takes_its_key_from_dsh_before_the_environment_and_secrets() {
     }
 }
 
+/// dsh-acp aborts on a malformed SDK profile patch and only its stderr says
+/// why; the profile is refused up front with the file, line and YAML error.
+// Hard-won: #1801: an unquoted `model: @preset/...` crashed DSH discovery with no actionable error
+#[test]
+fn a_dsh_profile_with_an_invalid_sdk_patch_is_refused_naming_the_file() {
+    let home = tempfile::tempdir().expect("temporary DSH home");
+    let patch = home
+        .path()
+        .join(crate::harness_runtime::DSH_SDK_PROFILE_PATCH_PATH);
+    fs::create_dir_all(patch.parent().unwrap()).expect("create the SDK profile directory");
+    let text = format!(
+        "version = {CONFIG_VERSION}\n\n[profiles.dsh]\nkind = \"dsh\"\nhome = {:?}\n\n\
+         [profiles.dsh.environment]\nDEEPSEEK_API_KEY = \"sk-test\"\n",
+        home.path().to_string_lossy()
+    );
+    let config: Config = with_secret_resolver(
+        SecretResolver::fixed(BTreeMap::new(), BTreeMap::new()),
+        || toml::from_str(&text),
+    )
+    .expect("read the configuration");
+    let profile = &config.profiles["dsh"];
+    profile.ensure_ready("dsh").expect("no patch is fine");
+
+    fs::write(&patch, "plugins: []\nmodel: @preset/example\n").expect("write the patch");
+    let error = profile.ensure_ready("dsh").expect_err("invalid YAML");
+    assert!(
+        crate::refusal::Refusal::of(&error)
+            .is_some_and(|refusal| refusal.kind() == crate::refusal::RefusalKind::Precondition),
+        "{error:#}"
+    );
+    let text = format!("{error:#}");
+    assert!(text.contains(&patch.display().to_string()), "{text}");
+    assert!(text.contains("not valid YAML at line 2, column"), "{text}");
+    assert!(text.contains("fix the profile configuration"), "{text}");
+
+    // A directory, or a FIFO a read would wait on, is refused without a read.
+    fs::remove_file(&patch).expect("remove the patch");
+    fs::create_dir(&patch).expect("a directory in the patch's place");
+    let error = profile.ensure_ready("dsh").expect_err("a directory");
+    assert!(
+        format!("{error:#}").contains("not a regular file"),
+        "{error:#}"
+    );
+    fs::remove_dir(&patch).expect("remove the directory");
+    #[cfg(unix)]
+    {
+        let path = std::ffi::CString::new(patch.to_str().expect("UTF-8 path")).unwrap();
+        // SAFETY: `path` is a valid NUL-terminated path for the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let error = profile.ensure_ready("dsh").expect_err("a FIFO");
+        assert!(
+            format!("{error:#}").contains("not a regular file"),
+            "{error:#}"
+        );
+        fs::remove_file(&patch).expect("remove the FIFO");
+    }
+
+    fs::write(&patch, "plugins: []\nmodel: \"@preset/example\"\n").expect("quote the model");
+    profile.ensure_ready("dsh").expect("quoted model is valid");
+}
+
 /// OpenCode signs in to a provider from a key in its environment, with no
 /// stored login. An OpenCode profile inherits exactly the variables OpenCode
 /// reads: its catalog's provider keys, the `env` lists of providers in its
@@ -2034,6 +2095,7 @@ fn raw_ssh_permissions_are_required_and_podman_rejects_them() {
         user: None,
         identity_file: None,
         extra_args: Vec::new(),
+        os: Default::default(),
     };
     config.targets = BTreeMap::from([
         (
@@ -2074,6 +2136,7 @@ fn raw_ssh_permissions_are_required_and_podman_rejects_them() {
                 user: None,
                 identity_file: None,
                 extra_args: Vec::new(),
+                os: Default::default(),
             },
             workspace_prefix: default_named_machine_prefix(),
             build_cache: None,
@@ -2155,6 +2218,52 @@ fn version_seven_profiles_upgrade_enabled_and_disabled_round_trips_explicitly() 
     let disabled = fs::read_to_string(&path).unwrap();
     assert!(disabled.contains("enabled = false"), "{disabled}");
     assert!(!Config::load_from(&path).unwrap().profiles["work"].enabled);
+}
+
+/// A Windows SSH machine runs a bare harness: every container runtime on it is
+/// refused when the file loads, and a template built another way fails
+/// validation.
+#[test]
+fn a_windows_ssh_machine_accepts_only_a_bare_runtime() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.toml");
+    let file = |runtime: &str| {
+        format!(
+            "version = {CONFIG_VERSION}\n[machines.win]\nkind = \"ssh\"\nhost = \"win.test\"\nos = \"windows\"\n\
+             [targets.t]\nmachine = \"win\"\n{runtime}\n"
+        )
+    };
+    fs::write(&path, file("kind = \"bare\"")).unwrap();
+    let config = Config::load_from(&path).unwrap();
+    assert!(config.targets["t"].ssh_host_os().is_windows());
+    for kind in ["podman", "docker", "apple-container", "nitro"] {
+        fs::write(&path, file(&format!("kind = \"{kind}\"\nimage = \"a:1\""))).unwrap();
+        let error = Config::load_from(&path).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("a Windows SSH machine runs a bare harness only"),
+            "{kind}: {error:#}"
+        );
+    }
+    // A template that never went through a machine is checked too.
+    let mut config = Config::default();
+    let ssh = SshConnection {
+        host: "win.test".into(),
+        user: None,
+        identity_file: None,
+        extra_args: Vec::new(),
+        os: SshHostOs::Windows,
+    };
+    config.targets.insert(
+        "direct".into(),
+        TargetTemplate::SshPodman {
+            ssh,
+            container: serde_json::from_value(serde_json::json!({})).unwrap(),
+        },
+    );
+    assert!(
+        format!("{:#}", config.validate().unwrap_err())
+            .contains("a Windows SSH machine runs a bare harness only")
+    );
 }
 
 /// A runtime switched off stays configured and off through every save, so
@@ -4328,6 +4437,7 @@ fn container_gpu_and_shm_target_validation_and_retention() {
         user: None,
         identity_file: None,
         extra_args: vec![],
+        os: Default::default(),
     };
     for target in [
         TargetTemplate::AppleContainer {

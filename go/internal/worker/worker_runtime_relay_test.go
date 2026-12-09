@@ -50,9 +50,9 @@ import (
 	sqlite "modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 
+	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/checkpoint"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
-	"github.com/BrokkAi/mjolnir/go/internal/harnessinstall"
 	"github.com/BrokkAi/mjolnir/go/internal/transcript"
 	"github.com/BrokkAi/mjolnir/go/internal/workerreview"
 )
@@ -700,7 +700,7 @@ func TestHarnessLaunchRecordsTheProfileTempDirRelativeToItsWorkspace(t *testing.
 	relative := fmt.Sprintf("harness-temp-%s ", filepath.Base(temp))
 	expected := core.Join(workspace, relative)
 	runtimeRelayMust(t, os.MkdirAll(expected, 0o755))
-	login, err := harnessinstall.Resolve(context.Background())
+	login, err := resolveLoginEnvironment(context.Background())
 	runtimeRelayMust(t, err)
 	if value, ok := login["TMPDIR"]; ok && value == relative {
 		t.Fatalf("the login environment already names %q", relative)
@@ -2106,50 +2106,6 @@ func runtimeRelayNoCommand(t *testing.T, commands *commandChannel) {
 		t.Fatalf("unexpected ACP command %#v", command)
 	default:
 	}
-}
-
-// Hard-won: #1515: awaiting credential I/O parked the coordinator's event loop.
-func TestAStalledLoginReadDoesNotBlockRelayEventsOrShutdown(t *testing.T) {
-	root := t.TempDir()
-	path := filepath.Join(root, "login.json")
-	gate := stalledReadFile(path)
-	durable := runtimeRelayOpen(t, root, "test")
-	setVerdictHarness(t, durable, core.HarnessKindClaude)
-	durable.authenticationLoginPath = &path
-	_, err := durable.RecordObservation(core.RelayObservationSessionConfigured{ConfigOptions: []acpschema.SessionConfigOption{}})
-	runtimeRelayMust(t, err)
-	runtimeRelayTestsSubmit(t, durable, "user-request", runtimeRelayTestsPrompt("finish this task"))
-	_, err = durable.ClaimPendingCommands(true)
-	runtimeRelayMust(t, err)
-	diagnostic := core.TurnDiagnosticFromACP(runtimeRelayAuthRequired())
-	diagnostic.LoginFingerprint = runtimeRelayString("old-login")
-	_, err = durable.RecordCommandCompleted("user-request", core.RelayCommandOutcomePrompt{
-		WorkFacts:  nil,
-		StopReason: "error",
-		Diagnostic: &diagnostic,
-		Usage:      nil,
-	})
-	runtimeRelayMust(t, err)
-	relay := newTestRelayCell(t, durable)
-	eventsQueue := newRuntimeEventQueue(4)
-	events := eventsQueue.out
-	wakes := newDispatchWakeChannel()
-	commands := newCommandChannel(4)
-	coordinator, stopCoordinator := runtimeRelaySpawnCoordinator(relay, runtimeEventReceiverFrom(eventsQueue), wakes, commands)
-	defer stopCoordinator()
-	events <- core.RuntimeEventWarning{Message: "read-is-stalled"}
-	waitUntil(t, func() bool { return recordedWarning(relay, "read-is-stalled") }, "login read blocked runtime events")
-	events <- core.RuntimeEventStopped{}
-	if err := testSupportWaitFor("coordinator shutdown during a login read", func() error {
-		value, joinErr := coordinator.Join(context.Background())
-		if joinErr != nil {
-			return joinErr
-		}
-		return value
-	}); err != nil {
-		t.Fatal(err)
-	}
-	gate.Close()
 }
 
 // waitUntil waits for a coordinator-side condition. Everything this guards
@@ -5436,8 +5392,9 @@ func TestClosedRelayStaysAttachableAfterTheAcpRuntimeStops(t *testing.T) {
 	relay := newTestRelayCell(t, durable)
 
 	socket := filepath.Join(temp, "closed-relay.sock")
-	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
+	listener, socketGuard, err := core.BindOwnedLocalListener(socket)
 	runtimeRelayMust(t, err)
+	defer socketGuard.Drop()
 	wake := runtimeRelayDroppedWake()
 	fatal, fatalReceiver := fatalReports()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -5445,7 +5402,7 @@ func TestClosedRelayStaysAttachableAfterTheAcpRuntimeStops(t *testing.T) {
 	terminal := core.Spawn(func() error {
 		return serveTerminalRelay(ctx, listener, relay, wake, testCredentials(), defaultConnectionRuntime(), fatal, fatalReceiver)
 	})
-	stream, err := net.Dial("unix", socket)
+	stream, err := core.ConnectLocalStream(socket)
 	runtimeRelayMust(t, err)
 	defer stream.Close()
 	response := runtimeRelayExchange(t, bufio.NewReader(stream), stream, core.RelayRequestEnvelope{
@@ -5480,7 +5437,9 @@ func runtimeRelayConnectWhileRunning[T any](t *testing.T, root string, daemon *c
 	t.Helper()
 	deadline := time.Now().Add(limit)
 	for {
-		stream, err := net.Dial("unix", filepath.Join(root, "control.sock"))
+		// ConnectUnixStream shortens a path past sun_path, which a long test
+		// name under t.TempDir() reaches.
+		stream, err := core.ConnectUnixStream(filepath.Join(root, "control.sock"))
 		if err == nil {
 			return stream
 		}
@@ -8791,7 +8750,7 @@ func TestCpuUsageAnswersFromTheSamplerWithoutJournaling(t *testing.T) {
 	relay := runtimeRelayCell(t, temp, "1.0.0")
 	wake := newDispatchWakeChannel()
 	fatal := make(chan error, 1)
-	cpu := core.NewWatch(cpuRead{})
+	cpu := async.NewWatchCell(cpuRead{})
 	server, client := runtimeRelayPair(t)
 	connection := defaultConnectionRuntime()
 	connection.cpu = cpu
@@ -9523,6 +9482,11 @@ func TestAntigravityConnectedWithHookPublishesSteeringAndEnablesAutomaticSteerin
 func TestCheckpointNativeUseProtocolTransfersLargePendingContextAtCut(t *testing.T) {
 	temp := t.TempDir()
 	durable := runtimeRelayOpen(t, temp, "checkpoint-context")
+	// This test writes nine megabytes of context in 72 commits. Reloading and
+	// comparing the whole snapshot after each commit costs time quadratic in
+	// the context (seconds per commit under -race, 350 s in all) and says
+	// nothing the other tests' verified commits do not.
+	durable.db.skipVerify = true
 	relay := newTestRelayCell(t, durable)
 	server, client := runtimeRelayPair(t)
 	wakes := newDispatchWakeChannel()
@@ -11951,5 +11915,75 @@ func TestCoalescingDeadlineFlushesWithoutAnotherEvent(t *testing.T) {
 	events.close()
 	if value, joinErr := coordinator.Join(context.Background()); joinErr != nil || value != nil {
 		t.Fatalf("coordinator ended with %v, %v", value, joinErr)
+	}
+}
+
+func TestAcpSupervisorReportsBridgeThatClosesStdoutWithoutExiting(t *testing.T) {
+	root := t.TempDir()
+	spec := AcpSupervisorSpec{
+		Command:             "python3",
+		Args:                []string{"-c", "import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); os.close(1); time.sleep(60)"},
+		Environment:         map[string]string{},
+		ExcludedEnvironment: []string{},
+		Cwd:                 root,
+	}
+	input, _ := runtimeRelayHeldStdin(t)
+	task := core.Spawn(func() error {
+		return runACPSupervisorWithStreams(context.Background(), spec, input, io.Discard)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err, joinErr := task.Join(ctx)
+	if joinErr != nil {
+		t.Fatal(joinErr)
+	}
+	if err == nil || !strings.Contains(err.Error(), "did not exit after closing stdout") {
+		t.Fatalf("supervisor error = %v", err)
+	}
+}
+
+func TestAcpSupervisorRetiresCleanlyWhenLateOutputHitsClosedStdout(t *testing.T) {
+	root := t.TempDir()
+	spec := AcpSupervisorSpec{
+		Command: "python3",
+		Args: []string{
+			"-c",
+			"import signal, sys\n" +
+				"signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" +
+				"sys.stdout.write('r'); sys.stdout.flush()\n" +
+				"sys.stdin.read()\n" +
+				"sys.stdout.write('late-frame\\n'); sys.stdout.flush()\n",
+		},
+		Environment:         map[string]string{},
+		ExcludedEnvironment: []string{},
+		Cwd:                 root,
+	}
+	input, inputWriter := io.Pipe()
+	defer inputWriter.Close()
+	outputReader, output := io.Pipe()
+	defer outputReader.Close()
+	task := core.Spawn(func() error {
+		return runACPSupervisorWithStreams(context.Background(), spec, input, output)
+	})
+	ready := testSupportWaitFor("bridge ready byte", func() byte {
+		var one [1]byte
+		if _, err := io.ReadFull(outputReader, one[:]); err != nil {
+			t.Error(err)
+		}
+		return one[0]
+	})
+	if ready != 'r' {
+		t.Fatalf("ready byte %q", ready)
+	}
+	outputReader.Close()
+	inputWriter.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), ioTimeout)
+	defer cancel()
+	err, joinErr := task.Join(ctx)
+	if joinErr != nil {
+		t.Fatal(joinErr)
+	}
+	if err != nil {
+		t.Fatalf("planned retirement must succeed when late output hits closed stdout: %v", err)
 	}
 }

@@ -116,14 +116,16 @@ func (d *TurnReviewDriver) RecoveryRequests() []core.ReviewRequest {
 				})
 			case core.ReviewRequestCloseBriefWriter, core.ReviewRequestNoteBriefSkipped:
 				return true
+			default:
+				return false
 			}
-			return false
 		})
 	case core.TurnReviewPhaseVerdict, core.TurnReviewPhaseResolved:
 		return append([]core.ReviewRequest{}, d.replayRequests...)
+	case core.TurnReviewPhaseLaunchingReviewer:
+		return []core.ReviewRequest{}
 	}
-	// LaunchingReviewer.
-	return []core.ReviewRequest{}
+	panic(fmt.Sprintf("unclassified review phase %T", d.phase))
 }
 
 // emit records requests as the current stage's replay and returns them.
@@ -172,17 +174,21 @@ func TurnReviewDriverRestore(snapshot core.ReviewDriverSnapshot) (*TurnReviewDri
 		if snapshot.LastVerdict == nil || !sameVerdict(snapshot.LastVerdict, phase.Verdict) || anyPending {
 			return nil, errors.New("review snapshot verdict disagrees with its completed slots")
 		}
+	default:
 	}
+	// Rust's `restore` takes the snapshot by value, so the driver edits its own
+	// copy of the roles in place; a snapshot the host keeps (the one a failed
+	// outcome save rolls back to) must not change with it.
 	driver := &TurnReviewDriver{
 		reviewID:       snapshot.ReviewID,
 		seed:           snapshot.Seed,
 		phase:          snapshot.Phase,
 		lastVerdict:    snapshot.LastVerdict,
-		deltas:         snapshot.Deltas,
-		roles:          snapshot.Roles,
+		deltas:         slices.Clone(snapshot.Deltas),
+		roles:          slices.Clone(snapshot.Roles),
 		sequence:       snapshot.Sequence,
 		briefWriter:    snapshot.BriefWriter,
-		replayRequests: snapshot.ReplayRequests,
+		replayRequests: slices.Clone(snapshot.ReplayRequests),
 	}
 	if _, ok := driver.phase.(core.TurnReviewPhaseRunning); ok {
 		driver.phase = core.TurnReviewPhaseRunning{Roles: driver.roleStatuses()}
@@ -260,6 +266,7 @@ func (d *TurnReviewDriver) Roles() []core.RoleStatus {
 	switch d.phase.(type) {
 	case core.TurnReviewPhaseRunning, core.TurnReviewPhaseVerdict:
 		reviewers = d.roleStatuses()
+	default:
 	}
 	if d.briefWriter == nil {
 		return reviewers
@@ -272,6 +279,7 @@ func (d *TurnReviewDriver) Roles() []core.RoleStatus {
 			State: *d.briefWriter,
 		}}
 		return append(rows, reviewers...)
+	default:
 	}
 	return reviewers
 }
@@ -502,6 +510,7 @@ func (d *TurnReviewDriver) RoleTurnCompleted(commandID, childSessionID, answer s
 		}
 	case core.ReviewVerdictFailed:
 		outcome = core.ReviewVerdictFailed{Reason: label + ": " + verdict.Reason}
+	default:
 	}
 	d.roles[index].Outcome = outcome
 	return d.roleSettled()

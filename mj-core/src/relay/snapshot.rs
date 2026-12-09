@@ -1424,18 +1424,32 @@ impl RelayOperationalState {
 
     #[must_use]
     pub fn has_running_turn_or_retry(&self) -> bool {
-        self.active_prompt.is_some()
-            || self.harness_turn.is_some()
-            || self.goal.running()
-            || self
-                .capacity_retry
-                .as_ref()
-                .is_some_and(|retry| !retry.submitted)
-            || self
-                .continuation
-                .quota_recovery
-                .as_ref()
-                .is_some_and(|retry| !retry.submitted)
+        self.running_turn_or_retry().is_some()
+    }
+
+    /// The first fact that makes a turn or a retry of one count as running.
+    #[must_use]
+    pub fn running_turn_or_retry(&self) -> Option<&'static str> {
+        [
+            (self.active_prompt.is_some(), "a prompt is active"),
+            (self.harness_turn.is_some(), "the harness is in a turn"),
+            (self.goal.running(), "a goal is running"),
+            (
+                self.capacity_retry
+                    .as_ref()
+                    .is_some_and(|retry| !retry.submitted),
+                "a capacity retry is armed",
+            ),
+            (
+                self.continuation
+                    .quota_recovery
+                    .as_ref()
+                    .is_some_and(|retry| !retry.submitted),
+                "a quota recovery is armed",
+            ),
+        ]
+        .into_iter()
+        .find_map(|(fired, name)| fired.then_some(name))
     }
 
     /// Whether nothing the worker owns would be destroyed by killing it now.
@@ -1462,23 +1476,33 @@ impl RelayOperationalState {
         self.safe_to_replace_for(harness, WorkerReplacement::Other)
     }
 
+    /// [`Self::idle_for`] at the current time, for a caller with no instant of
+    /// its own.
     #[must_use]
     pub fn safe_to_replace_for(
         &self,
         harness: HarnessKind,
         replacement: WorkerReplacement,
     ) -> bool {
-        if self.harness_preparation_failed() {
-            // This process can never start its harness. Accepted commands stay
-            // in the journal; independently running processes must still settle.
-            return self.checkpoint_barrier.is_none()
-                && self.active_user_shells.is_empty()
-                && self.active_agent_terminals.is_empty()
-                && self.background_commands.is_empty()
-                && self.native_agent_count == 0
-                && self.tools_in_flight.is_empty();
-        }
-        crate::activity::safe_to_replace_for(&self.facts(), harness, replacement)
+        self.idle_for(
+            &crate::activity::IdleContext::new(harness, replacement),
+            crate::clock::epoch_millis(),
+        )
+        .is_idle()
+    }
+
+    /// The idle verdict for this snapshot at the caller's instant. This is the
+    /// only place the snapshot's terminal-preparation-failure state enters the
+    /// verdict, so `context.preparation_failed` is set here, not by callers.
+    #[must_use]
+    pub fn idle_for(
+        &self,
+        context: &crate::activity::IdleContext,
+        now_ms: i64,
+    ) -> crate::activity::IdleVerdict {
+        let mut context = *context;
+        context.preparation_failed = self.harness_preparation_failed();
+        crate::activity::idle_for(&self.facts(), &context, now_ms)
     }
 
     /// Move's purpose-specific interruption decision.

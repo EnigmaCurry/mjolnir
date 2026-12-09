@@ -26,6 +26,8 @@ import (
 	"net"
 	"sync"
 	"syscall"
+
+	"github.com/BrokkAi/mjolnir/go/internal/serdejson"
 )
 
 // MicrovmProtocolVersion is the version this build speaks.
@@ -109,7 +111,7 @@ type MicrovmHello struct {
 
 // UnmarshalJSON requires both members, as serde does.
 func (h *MicrovmHello) UnmarshalJSON(data []byte) error {
-	if err := microvmRequireFields(data, "version", "min_version"); err != nil {
+	if err := serdejson.RequireFields(data, "version", "min_version"); err != nil {
 		return err
 	}
 	type plain MicrovmHello
@@ -161,7 +163,7 @@ type MicrovmVolumeSpec struct {
 
 // UnmarshalJSON requires the destination, as serde does.
 func (v *MicrovmVolumeSpec) UnmarshalJSON(data []byte) error {
-	if err := microvmRequireFields(data, "destination"); err != nil {
+	if err := serdejson.RequireFields(data, "destination"); err != nil {
 		return err
 	}
 	type plain MicrovmVolumeSpec
@@ -189,7 +191,7 @@ func (s MicrovmStartRequest) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON requires the members serde requires.
 func (s *MicrovmStartRequest) UnmarshalJSON(data []byte) error {
-	if err := microvmRequireFields(data, "argv", "env", "cwd", "user"); err != nil {
+	if err := serdejson.RequireFields(data, "argv", "env", "cwd", "user"); err != nil {
 		return err
 	}
 	type plain MicrovmStartRequest
@@ -220,7 +222,7 @@ func (r MicrovmExecRequest) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON requires the argv, as serde does.
 func (r *MicrovmExecRequest) UnmarshalJSON(data []byte) error {
-	if err := microvmRequireFields(data, "argv"); err != nil {
+	if err := serdejson.RequireFields(data, "argv"); err != nil {
 		return err
 	}
 	type plain MicrovmExecRequest
@@ -230,6 +232,8 @@ func (r *MicrovmExecRequest) UnmarshalJSON(data []byte) error {
 // MicrovmRequest is the first frame after the hello: serde's internally
 // tagged enum (`tag = "op"`, snake_case variant names). Encode a variant
 // with json.Marshal; decode with MicrovmDecodeRequest.
+//
+//sumtype:decl
 type MicrovmRequest interface {
 	isMicrovmRequest()
 }
@@ -306,7 +310,7 @@ func MicrovmDecodeRequest(data []byte) (MicrovmRequest, error) {
 		err := json.Unmarshal(data, &request)
 		return MicrovmRequestExec{Request: request}, err
 	case "copy_in":
-		if err := microvmRequireFields(data, "destination"); err != nil {
+		if err := serdejson.RequireFields(data, "destination"); err != nil {
 			return nil, err
 		}
 		type plain MicrovmRequestCopyIn
@@ -314,7 +318,7 @@ func MicrovmDecodeRequest(data []byte) (MicrovmRequest, error) {
 		err := json.Unmarshal(data, &request)
 		return MicrovmRequestCopyIn(request), err
 	case "copy_out":
-		if err := microvmRequireFields(data, "source"); err != nil {
+		if err := serdejson.RequireFields(data, "source"); err != nil {
 			return nil, err
 		}
 		type plain MicrovmRequestCopyOut
@@ -339,20 +343,6 @@ func microvmTagged(op string, body any) ([]byte, error) {
 		return []byte(tag + "}"), nil
 	}
 	return append([]byte(tag+","), encoded[1:]...), nil
-}
-
-// microvmRequireFields is serde's missing-field check for required members.
-func microvmRequireFields(data []byte, names ...string) error {
-	var object map[string]json.RawMessage
-	if err := json.Unmarshal(data, &object); err != nil {
-		return err
-	}
-	for _, name := range names {
-		if _, ok := object[name]; !ok {
-			return fmt.Errorf("missing field `%s`", name)
-		}
-	}
-	return nil
 }
 
 // microvmNonNil is items, or an empty list for nil, so a present empty Vec
@@ -380,7 +370,7 @@ type MicrovmAccepted struct {
 
 // UnmarshalJSON requires the pid, as serde does.
 func (a *MicrovmAccepted) UnmarshalJSON(data []byte) error {
-	if err := microvmRequireFields(data, "pid"); err != nil {
+	if err := serdejson.RequireFields(data, "pid"); err != nil {
 		return err
 	}
 	type plain MicrovmAccepted

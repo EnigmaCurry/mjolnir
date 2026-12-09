@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/BrokkAi/mjolnir/go/internal/accounts"
+	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/review"
@@ -113,6 +114,8 @@ func (g *preparationStage) release() {
 
 // ReviewScope is which repositories a review covers, as its requester asked.
 // Sealed: one struct per variant.
+//
+//sumtype:decl
 type ReviewScope interface{ isReviewScope() }
 
 // ReviewScopeWorkingDirectory is the repository that contains the session's
@@ -174,7 +177,7 @@ func prepareBlocking(ctx context.Context, work func() error) error {
 //
 // The caller cancels preparation by cancelling ctx. The error is a
 // StartRefusal.
-func Prepare(ctx context.Context, control sessionruntime.SessionManagerControl, environment ReviewEnvironment, sessionID string, config core.ReviewConfig, stages *PreparationStages, scope ReviewScope) (prepared Prepared, failure error) {
+func Prepare(ctx context.Context, control sessionruntime.SessionManagerControl, environment ReviewEnvironment, sessionID string, config core.ReviewConfig, stages *PreparationStages, scope ReviewScope, defaultBase bool) (prepared Prepared, failure error) {
 	{
 		stage := stages.enter(sessionID, "checking the session's project source")
 		err := prepareBlocking(ctx, func() error { return environment.ReviewRefusal(sessionID) })
@@ -233,7 +236,10 @@ func Prepare(ctx context.Context, control sessionruntime.SessionManagerControl, 
 	// reviewer, and capture refusals go straight back to the caller.
 	stage = stages.enter(sessionID, "capturing the change set through the worker")
 	outcome, err := afterBackgroundWork(ctx, control.SessionGate, sessionID, deadline, func(ctx context.Context) (client.ReviewerOutcome, error) {
-		return handle.Reviewer(ctx, client.ReviewerActionCaptureDelta{Repositories: repositories})
+		return handle.Reviewer(ctx, client.ReviewerActionCaptureDelta{
+			Repositories: repositories,
+			DefaultBase:  defaultBase && protocol >= core.RelayStackedReviewProtocol,
+		})
 	})
 	stage.release()
 	if err != nil {
@@ -241,11 +247,15 @@ func Prepare(ctx context.Context, control sessionruntime.SessionManagerControl, 
 	}
 	delta, isDelta := outcome.(client.ReviewerOutcomeDelta)
 	if !isDelta {
-		return Prepared{}, StartRefusal(Unexpected(Result[client.ReviewerOutcome]{Value: outcome}))
+		return Prepared{}, StartRefusal(Unexpected(async.Result[client.ReviewerOutcome]{Value: outcome}))
 	}
 	captured := delta.Repositories
 	if len(captured) == 0 || !slices.ContainsFunc(captured, func(delta core.RepoDelta) bool { return !sameOptional(delta.BaseCommit, delta.HeadCommit) }) {
-		return Prepared{}, StartRefusal("nothing to review because base == HEAD")
+		message := "nothing to review because base == HEAD"
+		if slices.ContainsFunc(captured, func(delta core.RepoDelta) bool { return delta.Stacked != nil }) {
+			message = "nothing to review because base == HEAD; pass base: \"default\" to review against the default branch"
+		}
+		return Prepared{}, StartRefusal(message)
 	}
 	if review.TreesUnchanged(captured) {
 		return Prepared{
@@ -265,6 +275,17 @@ func Prepare(ctx context.Context, control sessionruntime.SessionManagerControl, 
 	if err != nil {
 		return Prepared{}, StartRefusal(err.Error())
 	}
+	// Each reviewer holds a placement reserved for its child. Whatever
+	// returns without the reviewers in a Prepared gives the placements back,
+	// as Rust's drop of the vector does; a panic counts as such a return.
+	reviewersHandedOn := false
+	defer func() {
+		if !reviewersHandedOn {
+			for index := range reviewers {
+				reviewers[index].Reservation.Release()
+			}
+		}
+	}()
 	stage = stages.enter(sessionID, "checking reviewer profiles")
 	defer stage.release()
 	for index := range reviewers {
@@ -293,6 +314,9 @@ func Prepare(ctx context.Context, control sessionruntime.SessionManagerControl, 
 				}
 			}
 			if err != nil {
+				// A writer that will not run gives its placement back (a
+				// writer that failed to resolve holds none).
+				writer.Reservation.Release()
 				reason := err.Error()
 				briefSkipped = &reason
 			} else {
@@ -300,6 +324,7 @@ func Prepare(ctx context.Context, control sessionruntime.SessionManagerControl, 
 			}
 		}
 	}
+	reviewersHandedOn = true
 	return Prepared{
 		Seed:         SeedFromSession(&snapshot.Materialized),
 		Protocol:     protocol,
@@ -406,8 +431,9 @@ func ResolutionNotice(phase core.TurnReviewPhase, lastVerdict core.ReviewVerdict
 			return "Review cancelled: stopped waiting for approval recording. The worker may already have recorded approval; if it did, the push is allowed. Otherwise, request review again.", true
 		case core.ReviewVerdictFailed:
 			return fmt.Sprintf("Review failed: %s. The change stays unreviewed", shortFailureReason(verdict.Reason)), true
+		default:
+			return "Review cancelled", true
 		}
-		return "Review cancelled", true
 	}
 }
 

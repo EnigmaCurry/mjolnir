@@ -166,8 +166,8 @@ pub const CLAUDE_CLI_VERSION: &str = "2.1.326";
 pub const KIMI_VERSION: &str = "2.6.3";
 pub const GROK_VERSION: &str = "1.0.89";
 pub const MUSE_ACP_PACKAGE: &str = "@brokkai/muse-acp";
-pub const MUSE_ACP_VERSION: &str = "0.27.0";
-pub const MUSE_VERSION: &str = "1.4.25-R9361.1";
+pub const MUSE_ACP_VERSION: &str = "0.28.0";
+pub const MUSE_VERSION: &str = "1.4.28-R10562.1";
 pub const OPENCODE_VERSION: &str = "2.2.7";
 pub const DSH_ACP_VERSION: &str = "0.8.2";
 pub const DSH_ACP_PACKAGE: &str = "@brokkai/dsh-acp";
@@ -295,6 +295,10 @@ pub fn undeliverable_dsh_instructions(
 
 /// The native DSH state directory beneath dsh-acp's data directory.
 pub const DSH_HOME_DIRECTORY: &str = "dsh-home";
+
+/// The profile-home-relative path of DSH's SDK composition patch, the file
+/// Mjolnir stages into sessions and discovery reads.
+pub const DSH_SDK_PROFILE_PATCH_PATH: &str = "dsh-home/profiles/sdk/cordis.patch.yml";
 
 /// The home-level patch layer DSH applies over every profile's composition.
 pub const DSH_HOME_PATCH_FILE: &str = "cordis.patch.yml";
@@ -513,6 +517,48 @@ pub fn fallback_launch(
     }
 }
 
+/// The command that starts `harness`'s ACP server on a Windows host, which has
+/// no `sh`: the harness's own executable, found on `PATH` (`Ambient`), with the
+/// arguments it takes everywhere.
+///
+/// Every harness is named, so a new one has to be decided here. A harness whose
+/// POSIX launcher does more than start the server is refused: it would start
+/// without that setup.
+pub fn windows_ambient_launch(
+    harness: HarnessKind,
+    policy: crate::config::ExecutionPolicy,
+) -> anyhow::Result<(String, Vec<String>)> {
+    let args = || {
+        harness
+            .bridge_args(policy)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    match harness {
+        HarnessKind::Codex | HarnessKind::Claude | HarnessKind::Muse => {
+            let bridge = npm_bridge(harness).expect("npm harness has a bridge");
+            Ok((bridge.command.to_owned(), Vec::new()))
+        }
+        HarnessKind::Kimi => Ok(("kimi".into(), args())),
+        HarnessKind::Grok => Ok(("grok".into(), args())),
+        HarnessKind::MuseNative => Ok(("muse".into(), args())),
+        HarnessKind::Mcode => Ok(("mcode".into(), args())),
+        // OpenCode 2 needs `opencode auth import --standalone` before `opencode acp`.
+        HarnessKind::OpenCode => anyhow::bail!(
+            "OpenCode sessions are not yet supported on Windows targets: its launcher imports the login before it starts"
+        ),
+        // agy takes `--gemini-dir` as an absolute path, which a staged home is not.
+        HarnessKind::Antigravity => anyhow::bail!(
+            "Antigravity sessions are not yet supported on Windows targets: its launcher needs an absolute home directory"
+        ),
+        // dsh-acp's launcher sets its home, system prompt and version check.
+        HarnessKind::Dsh => anyhow::bail!(
+            "DSH sessions are not yet supported on Windows targets: its launcher prepares its home and checks its version"
+        ),
+    }
+}
+
 /// Whether a persisted launch description is the one Mjolnir generated for
 /// this harness, rather than a command supplied by a caller.
 pub fn is_fallback_launch(
@@ -719,14 +765,14 @@ pub const fn pin(kind: HarnessKind) -> HarnessPin {
             cli_entrypoint: "bin/agy",
         },
         HarnessKind::Muse => HarnessPin {
-            install_id: "muse-acp-0.27.0_muse-1.4.25-R9361.1",
-            display_version: "muse-acp 0.27.0 + Muse Code 1.4.25-R9361.1",
+            install_id: "muse-acp-0.28.0_muse-1.4.28-R10562.1",
+            display_version: "muse-acp 0.28.0 + Muse Code 1.4.28-R10562.1",
             entrypoint: "bin/muse",
             cli_entrypoint: "bin/muse",
         },
         HarnessKind::MuseNative => HarnessPin {
-            install_id: "muse-native-1.4.25-R9361.1",
-            display_version: "Muse Code 1.4.25-R9361.1 (native ACP)",
+            install_id: "muse-native-1.4.28-R10562.1",
+            display_version: "Muse Code 1.4.28-R10562.1 (native ACP)",
             entrypoint: "bin/muse",
             cli_entrypoint: "bin/muse",
         },
@@ -809,6 +855,50 @@ pub struct RuntimeReceipt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A Windows host has no `sh`: every harness either launches its own
+    // executable with the arguments it takes everywhere, or is refused by name.
+    #[test]
+    fn every_harness_has_a_shell_free_windows_launch_or_a_clear_refusal() {
+        use crate::config::ExecutionPolicy::{ConfiguredApprovals, Unconstrained};
+        let mut refused = Vec::new();
+        for harness in HarnessKind::ALL {
+            for policy in [ConfiguredApprovals, Unconstrained] {
+                match windows_ambient_launch(harness, policy) {
+                    Ok((command, args)) => {
+                        assert_ne!(command, "sh", "{harness:?}");
+                        let expected: Vec<String> = if let Some(bridge) = npm_bridge(harness) {
+                            assert_eq!(command, bridge.command);
+                            Vec::new()
+                        } else {
+                            harness
+                                .bridge_args(policy)
+                                .into_iter()
+                                .map(str::to_owned)
+                                .collect()
+                        };
+                        assert_eq!(args, expected, "{harness:?}");
+                    }
+                    Err(error) => {
+                        assert!(
+                            error.to_string().contains("not yet supported on Windows"),
+                            "{harness:?}: {error}"
+                        );
+                        refused.push(harness);
+                    }
+                }
+            }
+        }
+        refused.dedup();
+        assert_eq!(
+            refused,
+            [
+                HarnessKind::OpenCode,
+                HarnessKind::Dsh,
+                HarnessKind::Antigravity
+            ]
+        );
+    }
 
     #[test]
     fn native_muse_fallback_runs_the_muse_acp_subcommand() {

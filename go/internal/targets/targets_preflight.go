@@ -235,6 +235,7 @@ func EnsureAppleContainerRuntime(ssh *core.SshTarget, executor core.CommandExecu
 		return AppleContainerRuntimeRunning, nil
 	case AppleContainerStatusBroken:
 		return 0, fmt.Errorf("container system status failed with status %d: %s", status.Status, status.Detail)
+	case AppleContainerStatusStopped:
 	}
 
 	output, err := runAppleContainerCommand(ssh, []string{"container", "system", "start", "--enable-kernel-install"},
@@ -255,8 +256,10 @@ func EnsureAppleContainerRuntime(ssh *core.SshTarget, executor core.CommandExecu
 		return AppleContainerRuntimeStarted, nil
 	case AppleContainerStatusStopped:
 		return 0, fmt.Errorf("Apple container service is still stopped after start: %s", status.Detail)
+	case AppleContainerStatusBroken:
+		return 0, fmt.Errorf("container system status failed after start with status %d: %s", status.Status, status.Detail)
 	}
-	return 0, fmt.Errorf("container system status failed after start with status %d: %s", status.Status, status.Detail)
+	panic(fmt.Sprintf("unclassified Apple container status %d", status.Kind))
 }
 
 // AppleContainerStatusKind names an AppleContainerStatus variant.
@@ -455,6 +458,8 @@ func ObserveSSHAppleContainerOnPlatform(ssh *core.SshTarget, platform TargetPlat
 	switch platform.Os {
 	case TargetOsLinux:
 		host = ApplePlatform{Kind: ApplePlatformLinux}
+	case TargetOsWindows:
+		host = ApplePlatform{Kind: ApplePlatformOther, Other: "windows"}
 	case TargetOsDarwin:
 		var majorVersion uint32
 		if platform.Architecture == "aarch64" {
@@ -515,8 +520,10 @@ func observeAppleContainerOnHost(platform *ApplePlatform, ssh *core.SshTarget, e
 		return AppleContainerObservation{Kind: AppleContainerObservationRunning, Version: version}, nil
 	case AppleContainerStatusStopped:
 		return AppleContainerObservation{Kind: AppleContainerObservationStopped}, nil
+	case AppleContainerStatusBroken:
+		return AppleContainerObservation{Kind: AppleContainerObservationBroken, Status: status.Status, Detail: status.Detail}, nil
 	}
-	return AppleContainerObservation{Kind: AppleContainerObservationBroken, Status: status.Status, Detail: status.Detail}, nil
+	panic(fmt.Sprintf("unclassified Apple container status %d", status.Kind))
 }
 
 // preflightRootCause is anyhow's root_cause: the innermost wrapped error.
@@ -684,8 +691,9 @@ func LocalEngineCommand(template core.TargetTemplate) (string, bool) {
 		return "docker", true
 	case core.TargetTemplateAppleContainer, *core.TargetTemplateAppleContainer:
 		return "container", true
+	default:
+		return "", false
 	}
-	return "", false
 }
 
 // RuntimeMissingOnHost reports whether template needs a local container

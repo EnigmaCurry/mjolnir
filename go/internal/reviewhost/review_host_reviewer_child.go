@@ -14,9 +14,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/review"
-	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
 )
 
@@ -80,11 +80,11 @@ type ChildClosures struct {
 	next    uint64
 	running map[uint64]context.CancelFunc
 	wg      sync.WaitGroup
-	events  *core.Unbounded[HostEvent]
+	events  *async.Unbounded[HostEvent]
 }
 
 // NewChildClosures is an empty set whose tasks report to events.
-func NewChildClosures(events *core.Unbounded[HostEvent]) *ChildClosures {
+func NewChildClosures(events *async.Unbounded[HostEvent]) *ChildClosures {
 	return &ChildClosures{running: map[uint64]context.CancelFunc{}, events: events}
 }
 
@@ -169,14 +169,14 @@ func reviewerStanding(ctx context.Context, environment ReviewEnvironment, child 
 // nil) does its role fail. Both go to the host as a report, the way a finished
 // turn's does, so the host decides them one at a time. Both are idempotent in
 // the host.
-func settleEndedReviewer(ctx context.Context, events *core.Unbounded[HostEvent], sessionID string, child string, reason string, handback *string) {
+func settleEndedReviewer(ctx context.Context, events *async.Unbounded[HostEvent], sessionID string, child string, reason string, handback *string) {
 	var report ReviewerReport = ReviewerReportFailed{Reason: reason}
 	if handback != nil {
 		report = ReviewerReportAnswer{Text: *handback}
 	}
 	// No delegation caller waits for this report, so nobody would retry a save
 	// that failed: the host does, through `ReviewerEndNotSaved`.
-	reply, saved := sessionruntime.NewOneshot[error]()
+	reply, saved := async.NewOneshot[error]()
 	_ = sendHostEvent(events, HostEventReviewerFinished{
 		SessionID:      sessionID,
 		ChildSessionID: child,
@@ -210,14 +210,25 @@ func (s *HostState) RegisterReviewerChild(key ReviewKey, role string, prompt str
 	}
 	requestKey := registration.RequestKey
 	writer := role == core.BriefWriterRole
+	// The registration task owns the reviewer's reservation from here on:
+	// clear this slot's and the stored group's handles to it, so dropping
+	// the slot while RegisterChild is still running cannot release the
+	// reservation out from under the commit. The task's copy is the single
+	// owner (the driver snapshot holds no ResolvedReviewSettings), and its
+	// defer Release below gives the placement back if registration fails.
 	var reviewer *ReviewerIdentity
 	if writer {
 		if group.BriefWriter != nil {
 			chosen := *group.BriefWriter
+			group.BriefWriter.Reservation = core.ReviewReservation{}
 			reviewer = &chosen
 		}
 	} else if index < len(group.Reviewers) {
 		chosen := group.Reviewers[index]
+		group.Reviewers[index].Reservation = core.ReviewReservation{}
+		if index < len(slot.Reviewers) {
+			slot.Reviewers[index].Reservation = core.ReviewReservation{}
+		}
 		reviewer = &chosen
 	}
 	if reviewer == nil {
@@ -244,13 +255,19 @@ func (s *HostState) RegisterReviewerChild(key ReviewKey, role string, prompt str
 	}
 	spawnTask("reviewer registration", func() {
 		child, err := blockingResult(ctx, "reviewer registration stopped", func() (string, error) {
+			// The blocking registration call itself owns the reservation
+			// (transferred out of the slot above): if host shutdown cancels
+			// ctx while RegisterChild is still running, blockingResult returns
+			// early, so releasing here (not in the outer task) keeps the
+			// reservation held until RegisterChild either commits it or fails.
+			defer reviewer.Reservation.Release()
 			return environment.RegisterChild(sessionID, reviewer, childRole, startupPrompt, requestKey, workingDirectory)
 		})
 		if sendErr := sendHostEvent(events, HostEventChildRegistered{
 			SessionID: sessionID,
 			Epoch:     epoch,
 			Role:      role,
-			Result:    Result[string]{Value: child, Err: err},
+			Result:    async.Result[string]{Value: child, Err: err},
 		}); sendErr != nil {
 			// A replacement daemon may already have adopted this durable
 			// request key. Only that owner may decide whether to close it.
@@ -259,7 +276,7 @@ func (s *HostState) RegisterReviewerChild(key ReviewKey, role string, prompt str
 	})
 }
 
-func (s *HostState) ChildRegistered(sessionID string, epoch uint64, role string, result Result[string]) {
+func (s *HostState) ChildRegistered(sessionID string, epoch uint64, role string, result async.Result[string]) {
 	if result.Err != nil {
 		s.RoleFailed(sessionID, epoch, role, nil, result.Err.Error())
 		return
@@ -618,7 +635,7 @@ func (s *HostState) ChildEnded(child string, reason string) {
 	})
 }
 
-func (s *HostState) ReviewerFinished(sessionID string, childSessionID string, report ReviewerReport, reply *sessionruntime.OneshotSender[error]) {
+func (s *HostState) ReviewerFinished(sessionID string, childSessionID string, report ReviewerReport, reply *async.OneshotSender[error]) {
 	key, found := s.KeyForChild(sessionID, childSessionID)
 	if !found {
 		reply.Send(nil)

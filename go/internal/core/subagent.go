@@ -209,8 +209,10 @@ func (p *SubagentPolicy) OverrideChoice(taskType SubagentTaskType) *SubagentChoi
 		return p.Straightforward
 	case SubagentTaskTypeSubtle:
 		return p.Subtle
+	case SubagentTaskTypeOracle, SubagentTaskTypeOrchestrator:
+		return nil
 	}
-	return nil
+	panic(fmt.Sprintf("unclassified subagent task type %q", string(taskType)))
 }
 
 func (p *SubagentPolicy) SuppressesNative() bool { return !p.IsNative() }
@@ -644,6 +646,8 @@ func (r *SubagentToolRequest) UnmarshalJSON(data []byte) error {
 // SubagentToolAction is one delegation tool call, adjacently tagged as
 // {"action": ..., "params": {...}} with unknown fields denied. Decode with
 // DecodeSubagentToolAction.
+//
+//sumtype:decl
 type SubagentToolAction interface {
 	isSubagentToolAction()
 	// MutatesChildState reports whether accepting this action may change a
@@ -661,17 +665,31 @@ type SubagentToolActionFetch struct {
 
 type SubagentToolActionListProfiles struct{}
 
-// SubagentToolActionSubscribeGithub subscribes the calling session to a
-// GitHub issue or pull request.
+// SubagentToolActionSubscribeGithub follows one issue or pull request
+// (Target), or every new item that matches a GitHub search (Query, with
+// Follow also following each match). Exactly one of Target and Query is set.
 type SubagentToolActionSubscribeGithub struct {
-	Target string `json:"target"`
+	Target *string `json:"target,omitempty" serde:"default"`
+	Query  *string `json:"query,omitempty" serde:"default"`
+	Follow bool    `json:"follow,omitempty" serde:"default"`
 }
+
+// SubagentToolActionUnsubscribeGithub cancels one of the session's GitHub
+// query subscriptions.
+type SubagentToolActionUnsubscribeGithub struct {
+	SubscriptionID string `json:"subscription_id"`
+}
+
+// SubagentToolActionListGithubSubscriptions lists the session's GitHub query
+// subscriptions.
+type SubagentToolActionListGithubSubscriptions struct{}
 
 // SubagentToolActionRequestReview reviews the worktrees in Paths together.
 // Empty means the repository that contains the session's working
 // directory.
 type SubagentToolActionRequestReview struct {
-	Paths []string `json:"paths,omitempty"`
+	Paths       []string `json:"paths,omitempty"`
+	DefaultBase bool     `json:"default_base,omitempty"`
 }
 
 type SubagentToolActionAskOracle struct {
@@ -761,24 +779,26 @@ type SubagentToolActionHandback struct {
 	Message string `json:"message"`
 }
 
-func (SubagentToolActionFetch) isSubagentToolAction()                {}
-func (SubagentToolActionListProfiles) isSubagentToolAction()         {}
-func (SubagentToolActionSubscribeGithub) isSubagentToolAction()      {}
-func (SubagentToolActionRequestReview) isSubagentToolAction()        {}
-func (SubagentToolActionAskOracle) isSubagentToolAction()            {}
-func (SubagentToolActionOverrideReview) isSubagentToolAction()       {}
-func (SubagentToolActionSetReviewBaseline) isSubagentToolAction()    {}
-func (SubagentToolActionSpawn) isSubagentToolAction()                {}
-func (SubagentToolActionSpawnOrchestrator) isSubagentToolAction()    {}
-func (SubagentToolActionListAgents) isSubagentToolAction()           {}
-func (SubagentToolActionListTargets) isSubagentToolAction()          {}
-func (SubagentToolActionSendInput) isSubagentToolAction()            {}
-func (SubagentToolActionSendMessage) isSubagentToolAction()          {}
-func (SubagentToolActionLegacyWaitAgents) isSubagentToolAction()     {}
-func (SubagentToolActionLegacyAwaitChildren) isSubagentToolAction()  {}
-func (SubagentToolActionLegacyInterruptAgent) isSubagentToolAction() {}
-func (SubagentToolActionCloseAgent) isSubagentToolAction()           {}
-func (SubagentToolActionHandback) isSubagentToolAction()             {}
+func (SubagentToolActionFetch) isSubagentToolAction()                   {}
+func (SubagentToolActionListProfiles) isSubagentToolAction()            {}
+func (SubagentToolActionSubscribeGithub) isSubagentToolAction()         {}
+func (SubagentToolActionUnsubscribeGithub) isSubagentToolAction()       {}
+func (SubagentToolActionListGithubSubscriptions) isSubagentToolAction() {}
+func (SubagentToolActionRequestReview) isSubagentToolAction()           {}
+func (SubagentToolActionAskOracle) isSubagentToolAction()               {}
+func (SubagentToolActionOverrideReview) isSubagentToolAction()          {}
+func (SubagentToolActionSetReviewBaseline) isSubagentToolAction()       {}
+func (SubagentToolActionSpawn) isSubagentToolAction()                   {}
+func (SubagentToolActionSpawnOrchestrator) isSubagentToolAction()       {}
+func (SubagentToolActionListAgents) isSubagentToolAction()              {}
+func (SubagentToolActionListTargets) isSubagentToolAction()             {}
+func (SubagentToolActionSendInput) isSubagentToolAction()               {}
+func (SubagentToolActionSendMessage) isSubagentToolAction()             {}
+func (SubagentToolActionLegacyWaitAgents) isSubagentToolAction()        {}
+func (SubagentToolActionLegacyAwaitChildren) isSubagentToolAction()     {}
+func (SubagentToolActionLegacyInterruptAgent) isSubagentToolAction()    {}
+func (SubagentToolActionCloseAgent) isSubagentToolAction()              {}
+func (SubagentToolActionHandback) isSubagentToolAction()                {}
 
 // SubagentToolActionToolName is the MCP tool name a model called to produce
 // this action. Refusals name it so the model can connect the answer to its
@@ -791,6 +811,10 @@ func SubagentToolActionToolName(action SubagentToolAction) string {
 		return "list_profiles"
 	case SubagentToolActionSubscribeGithub:
 		return "gh_subscribe"
+	case SubagentToolActionUnsubscribeGithub:
+		return "gh_unsubscribe"
+	case SubagentToolActionListGithubSubscriptions:
+		return "gh_subscriptions"
 	case SubagentToolActionRequestReview:
 		return "request_review"
 	case SubagentToolActionAskOracle:
@@ -825,24 +849,26 @@ func SubagentToolActionToolName(action SubagentToolAction) string {
 	panic(fmt.Sprintf("unknown sub-agent tool action %T", action))
 }
 
-func (SubagentToolActionFetch) MutatesChildState() bool                { return false }
-func (SubagentToolActionListProfiles) MutatesChildState() bool         { return false }
-func (SubagentToolActionSubscribeGithub) MutatesChildState() bool      { return true }
-func (SubagentToolActionRequestReview) MutatesChildState() bool        { return true }
-func (SubagentToolActionAskOracle) MutatesChildState() bool            { return true }
-func (SubagentToolActionOverrideReview) MutatesChildState() bool       { return true }
-func (SubagentToolActionSetReviewBaseline) MutatesChildState() bool    { return true }
-func (SubagentToolActionSpawn) MutatesChildState() bool                { return true }
-func (SubagentToolActionSpawnOrchestrator) MutatesChildState() bool    { return true }
-func (SubagentToolActionListAgents) MutatesChildState() bool           { return false }
-func (SubagentToolActionListTargets) MutatesChildState() bool          { return false }
-func (SubagentToolActionSendInput) MutatesChildState() bool            { return true }
-func (SubagentToolActionSendMessage) MutatesChildState() bool          { return true }
-func (SubagentToolActionLegacyWaitAgents) MutatesChildState() bool     { return false }
-func (SubagentToolActionLegacyAwaitChildren) MutatesChildState() bool  { return false }
-func (SubagentToolActionLegacyInterruptAgent) MutatesChildState() bool { return false }
-func (SubagentToolActionCloseAgent) MutatesChildState() bool           { return true }
-func (SubagentToolActionHandback) MutatesChildState() bool             { return false }
+func (SubagentToolActionFetch) MutatesChildState() bool                   { return false }
+func (SubagentToolActionListProfiles) MutatesChildState() bool            { return false }
+func (SubagentToolActionSubscribeGithub) MutatesChildState() bool         { return true }
+func (SubagentToolActionUnsubscribeGithub) MutatesChildState() bool       { return true }
+func (SubagentToolActionListGithubSubscriptions) MutatesChildState() bool { return false }
+func (SubagentToolActionRequestReview) MutatesChildState() bool           { return true }
+func (SubagentToolActionAskOracle) MutatesChildState() bool               { return true }
+func (SubagentToolActionOverrideReview) MutatesChildState() bool          { return true }
+func (SubagentToolActionSetReviewBaseline) MutatesChildState() bool       { return true }
+func (SubagentToolActionSpawn) MutatesChildState() bool                   { return true }
+func (SubagentToolActionSpawnOrchestrator) MutatesChildState() bool       { return true }
+func (SubagentToolActionListAgents) MutatesChildState() bool              { return false }
+func (SubagentToolActionListTargets) MutatesChildState() bool             { return false }
+func (SubagentToolActionSendInput) MutatesChildState() bool               { return true }
+func (SubagentToolActionSendMessage) MutatesChildState() bool             { return true }
+func (SubagentToolActionLegacyWaitAgents) MutatesChildState() bool        { return false }
+func (SubagentToolActionLegacyAwaitChildren) MutatesChildState() bool     { return false }
+func (SubagentToolActionLegacyInterruptAgent) MutatesChildState() bool    { return false }
+func (SubagentToolActionCloseAgent) MutatesChildState() bool              { return true }
+func (SubagentToolActionHandback) MutatesChildState() bool                { return false }
 
 func (a SubagentToolActionFetch) MarshalJSON() ([]byte, error) {
 	type plain SubagentToolActionFetch
@@ -856,6 +882,15 @@ func (SubagentToolActionListProfiles) MarshalJSON() ([]byte, error) {
 func (a SubagentToolActionSubscribeGithub) MarshalJSON() ([]byte, error) {
 	type plain SubagentToolActionSubscribeGithub
 	return transcriptMarshalAdjacent("action", "subscribe_github", "params", plain(a))
+}
+
+func (a SubagentToolActionUnsubscribeGithub) MarshalJSON() ([]byte, error) {
+	type plain SubagentToolActionUnsubscribeGithub
+	return transcriptMarshalAdjacent("action", "unsubscribe_github", "params", plain(a))
+}
+
+func (SubagentToolActionListGithubSubscriptions) MarshalJSON() ([]byte, error) {
+	return transcriptMarshalAdjacent("action", "list_github_subscriptions", "params", nil)
 }
 
 func (a SubagentToolActionRequestReview) MarshalJSON() ([]byte, error) {
@@ -992,12 +1027,20 @@ func DecodeSubagentToolAction(data []byte) (SubagentToolAction, error) {
 		var v plain
 		err = transcriptStrictDecode(params, &v, true)
 		return SubagentToolActionSubscribeGithub(v), err
+	case "unsubscribe_github":
+		type plain SubagentToolActionUnsubscribeGithub
+		var v plain
+		err = transcriptStrictDecode(params, &v, true)
+		return SubagentToolActionUnsubscribeGithub(v), err
+	case "list_github_subscriptions":
+		return unit(SubagentToolActionListGithubSubscriptions{}, "ListGithubSubscriptions")
 	case "request_review":
 		var v struct {
 			Paths []string `json:"paths" serde:"default"`
 			// Path is a queued request from an older worker, which named
 			// one worktree.
-			Path *string `json:"path"`
+			Path        *string `json:"path"`
+			DefaultBase bool    `json:"default_base" serde:"default"`
 		}
 		if err := transcriptStrictDecode(params, &v, true); err != nil {
 			return nil, err
@@ -1009,7 +1052,7 @@ func DecodeSubagentToolAction(data []byte) (SubagentToolAction, error) {
 		if len(paths) == 0 {
 			paths = nil
 		}
-		return SubagentToolActionRequestReview{Paths: paths}, nil
+		return SubagentToolActionRequestReview{Paths: paths, DefaultBase: v.DefaultBase}, nil
 	case "ask_oracle":
 		type plain SubagentToolActionAskOracle
 		var v plain
@@ -1176,6 +1219,8 @@ func SubagentCompletionFrom(result *SubagentToolResult) SubagentCompletion {
 // SubagentQueueChange is what a connection exchanges: only changed queue
 // entries. Completion replaces a request. Adjacently tagged as
 // {"kind": ..., "data": ...}. Decode with DecodeSubagentQueueChange.
+//
+//sumtype:decl
 type SubagentQueueChange interface {
 	isSubagentQueueChange()
 	RequestID() string
@@ -1309,12 +1354,16 @@ func (k SubagentKind) RequestKey(key string) string {
 // StartupRequestKey distinguishes startup groups by role without reusing
 // the colon separator from RequestKey, which relay command IDs reject.
 func (k SubagentKind) StartupRequestKey(key string) string {
-	role := "worker"
+	var role string
 	switch k {
+	case SubagentKindWorker, "":
+		role = "worker"
 	case SubagentKindReviewer:
 		role = "reviewer"
 	case SubagentKindOracle:
 		role = "oracle"
+	default:
+		panic(fmt.Sprintf("unclassified subagent kind %q", string(k)))
 	}
 	return role + "-" + key
 }
@@ -2014,14 +2063,20 @@ func (f *WakeFailure) UnmarshalJSON(data []byte) error {
 	if WakeFailureKind(tag) != WakeFailureAuthentication {
 		return transcriptUnknownVariant(tag, "authentication")
 	}
+	// An interface field cannot be filled by encoding/json: the fingerprint
+	// goes through its own decoder.
 	var v struct {
-		ProfileID   string           `json:"profile_id"`
-		StagedLogin LoginFingerprint `json:"staged_login"`
+		ProfileID   string          `json:"profile_id"`
+		StagedLogin json.RawMessage `json:"staged_login"`
 	}
 	if err := transcriptStrictDecode(data, &v, false, "kind"); err != nil {
 		return err
 	}
-	*f = WakeFailure{Kind: WakeFailureAuthentication, ProfileID: v.ProfileID, StagedLogin: v.StagedLogin}
+	login, err := UnmarshalLoginFingerprint(v.StagedLogin)
+	if err != nil {
+		return err
+	}
+	*f = WakeFailure{Kind: WakeFailureAuthentication, ProfileID: v.ProfileID, StagedLogin: login}
 	return nil
 }
 
@@ -2074,6 +2129,8 @@ type Liveness struct {
 }
 
 // ReportState is where a child's report stands after its last finished turn.
+//
+//sumtype:decl
 type ReportState interface {
 	isReportState()
 }
@@ -2578,8 +2635,21 @@ func HasHandedBack(
 		return true
 	case ReportStateFallback:
 		return subagentTurnFinished(lastTurn)
+	case ReportStatePending, ReportStateHeld:
+		return false
 	}
-	return false
+	panic("unclassified report state")
+}
+
+// FailedDeliveryKey is one key per failed request. It must not start with
+// `subagent-message-`, which names a parent's message to its child.
+func FailedDeliveryKey(parent, child, requestID string) (string, error) {
+	encoded, err := SerdeJSON([]any{parent, child, requestID})
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256(encoded)
+	return "subagent-delivery-failed-" + LowerHex(digest[:]), nil
 }
 
 // SubagentReportKey is the stable outbox identity for a child's finished

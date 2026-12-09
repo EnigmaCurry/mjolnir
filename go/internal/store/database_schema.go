@@ -13,6 +13,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -83,6 +85,18 @@ const (
 // transactions, no busy timeout, foreign keys enforced).
 func OpenConnection(path string) (*Connection, error) {
 	return openConnectionWith(path, "mode=rwc")
+}
+
+// OpenConnectionReadOnly is rusqlite's Connection::open_with_flags with
+// SQLITE_OPEN_READ_ONLY: an existing database, never written or created.
+func OpenConnectionReadOnly(path string) (*Connection, error) {
+	return openConnectionWith(path, "mode=ro")
+}
+
+// OpenConnectionReadWrite is rusqlite's Connection::open_with_flags with
+// SQLITE_OPEN_READ_WRITE and no SQLITE_OPEN_CREATE: an existing database.
+func OpenConnectionReadWrite(path string) (*Connection, error) {
+	return openConnectionWith(path, "mode=rw")
 }
 
 // openConnectionWith opens path on one pinned connection. query holds
@@ -469,27 +483,7 @@ func openWritableCheckingFence(path string, refuseFenced bool) (*Connection, err
 		return nil, fmt.Errorf("open Mjolnir database %s: %w", path, err)
 	}
 	if err := func() error {
-		if _, err := connection.Exec(storeBusyTimeout); err != nil {
-			return err
-		}
-		if _, err := connection.Exec(`PRAGMA foreign_keys = ON;
-         PRAGMA synchronous = FULL;`); err != nil {
-			return err
-		}
-		// Before the schema is verified, because verifying migrates: a newer
-		// build must refuse a fenced store without advancing it. A store
-		// without the fence table is unfenced.
-		if refuseFenced {
-			fence, err := readStoreFence(connection)
-			if err != nil {
-				return err
-			}
-			if fence != nil {
-				dataDir, _ := schemaPathParent(path)
-				return fence.Refusal(dataDir)
-			}
-		}
-		if err := verifySchemaOnce(path, connection); err != nil {
+		if err := verifySchemaOnce(path, connection, refuseFenced); err != nil {
 			return err
 		}
 		return observeConnection(connection, path)
@@ -504,13 +498,21 @@ func open(path string) (*Connection, error) {
 	return openWriter(path)
 }
 
+// testsAllowUnpooledReaders is Rust's `cfg!(test)` inside mj-store: true
+// only in this package's own test binary (set in lib_test.go), never merely
+// because a downstream package enabled core's shared test fixtures. The
+// global flag leaked across packages: every downstream test binary that
+// called core.EnableTestFixtures forced every store read onto a fresh
+// writable connection re-parsing the whole schema (~200 ms per read under
+// -race) instead of the pooled strict readers Rust's downstream tests use.
+var testsAllowUnpooledReaders bool
+
 // openReader opens an existing database without permitting schema or data
 // mutation. Client processes use this path so an accidental write fails
 // locally instead of competing with the daemon's writer. Callers Close the
 // reader when done, as Rust drops it.
 func openReader(path string) (*reader, error) {
-	// Rust's `cfg!(test)`: the store's own tests enable the fixtures.
-	if core.TestFixturesEnabled() {
+	if testsAllowUnpooledReaders {
 		// Migration fixtures intentionally read older or uninitialized
 		// schemas. The unpooled connection keeps SQLite's DEFERRED default.
 		connection, err := openWritable(path)
@@ -519,7 +521,58 @@ func openReader(path string) (*reader, error) {
 		}
 		return &reader{Connection: connection}, nil
 	}
+	r, err := openReadOnlyReader(path)
+	if err == nil || !core.TestFixturesEnabled() || !shouldBootstrapTestReader(err) {
+		return r, err
+	}
+	// Downstream test fixtures routinely call store readers on a fresh or
+	// replaced TempDir store before any writer has created or migrated
+	// mj.sqlite3 (matching Rust's open_reader when test_fixtures_enabled() is
+	// true). Bootstrap once with openWritable (which coordinates WAL
+	// conversion and migration under verifiedSchemas.Lock(), with home nil so
+	// Close closes the writable handle cleanly); every later read on the
+	// initialized store succeeds on the read-only path above.
+	connection, writeErr := openWritable(path)
+	if writeErr != nil {
+		return nil, writeErr
+	}
+	return &reader{Connection: connection}, nil
+}
+
+// openReadOnlyReader opens a read-only reader on an existing store, pooling
+// everywhere except inside synctest bubbles and Windows test fixtures.
+func openReadOnlyReader(path string) (*reader, error) {
+	if inSynctestBubble() || (runtime.GOOS == "windows" && core.TestFixturesEnabled()) {
+		// Test-only unpooled reads: inside a synctest bubble a pooled
+		// connection's database/sql opener goroutine would be stranded at
+		// bubble exit, and on Windows an idle pooled handle blocks
+		// t.TempDir() cleanup. Production (fixtures disabled) always
+		// pools, on every OS. Home is nil, so Close closes the connection
+		// instead of parking it in idleReaders.
+		connection, err := openReadOnlyConnection(path)
+		if err != nil {
+			return nil, err
+		}
+		return &reader{Connection: connection}, nil
+	}
 	return openReaderStrict(path)
+}
+
+// shouldBootstrapTestReader reports whether a failed read-only open under
+// test fixtures only lacked an initialized store (missing file or pre-migration
+// schema), decided strictly from the open error itself rather than a separate
+// stat. Future-incompatible or corrupted stores are never masked.
+func shouldBootstrapTestReader(err error) bool {
+	var failure *sqlite.Error
+	if errors.As(err, &failure) && failure.Code()&0xff == sqlite3.SQLITE_CANTOPEN {
+		return true
+	}
+	var mismatch core.StoreSchemaMismatch
+	if errors.As(err, &mismatch) {
+		_, needsMigration := mismatch.Reason.(core.StoreSchemaMismatchReasonNeedsMigration)
+		return needsMigration
+	}
+	return false
 }
 
 // idleReadersPerStore is the idle read-only connections kept per database
@@ -589,17 +642,86 @@ func (r *reader) Close() {
 		_ = connection.Close()
 		return
 	}
-	idleReaders.Lock()
-	defer idleReaders.Unlock()
-	readers := idleReaders.byPath[home.path]
-	if len(readers) >= idleReadersPerStore {
-		_ = connection.Close()
-		return
+	type sweepCandidate struct {
+		path       string
+		identities []storeIdentity
 	}
+	var candidates []sweepCandidate
+	idleReaders.Lock()
 	if idleReaders.byPath == nil {
 		idleReaders.byPath = map[string][]idleReader{}
 	}
-	idleReaders.byPath[home.path] = append(readers, idleReader{connection: connection, identity: home.identity})
+	readers, existed := idleReaders.byPath[home.path]
+	if !existed {
+		// Snapshot other pooled paths so filesystem probes run outside
+		// idleReaders.Lock() and a slow filesystem cannot stall other stores.
+		for otherPath, otherReaders := range idleReaders.byPath {
+			if len(otherReaders) == 0 {
+				delete(idleReaders.byPath, otherPath)
+				continue
+			}
+			ids := make([]storeIdentity, 0, len(otherReaders))
+			for _, idle := range otherReaders {
+				if !slices.Contains(ids, idle.identity) {
+					ids = append(ids, idle.identity)
+				}
+			}
+			candidates = append(candidates, sweepCandidate{path: otherPath, identities: ids})
+		}
+	}
+	if len(readers) >= idleReadersPerStore {
+		idleReaders.Unlock()
+		_ = connection.Close()
+	} else {
+		idleReaders.byPath[home.path] = append(readers, idleReader{connection: connection, identity: home.identity})
+		idleReaders.Unlock()
+	}
+	if len(candidates) == 0 {
+		return
+	}
+	// Probe outside the lock, then evict only the specific observed stale
+	// identities so a newly recreated file at the same path is never touched.
+	type evictedIdentity struct {
+		path     string
+		identity storeIdentity
+	}
+	var evicted []evictedIdentity
+	for _, candidate := range candidates {
+		current, ok := storeIdentityOf(candidate.path)
+		for _, id := range candidate.identities {
+			if !ok || current != id {
+				evicted = append(evicted, evictedIdentity{path: candidate.path, identity: id})
+			}
+		}
+	}
+	if len(evicted) == 0 {
+		return
+	}
+	var stale []*Connection
+	idleReaders.Lock()
+	for _, target := range evicted {
+		otherReaders, present := idleReaders.byPath[target.path]
+		if !present {
+			continue
+		}
+		kept := otherReaders[:0]
+		for _, idle := range otherReaders {
+			if idle.identity == target.identity {
+				stale = append(stale, idle.connection)
+			} else {
+				kept = append(kept, idle)
+			}
+		}
+		if len(kept) == 0 {
+			delete(idleReaders.byPath, target.path)
+		} else {
+			idleReaders.byPath[target.path] = kept
+		}
+	}
+	idleReaders.Unlock()
+	for _, conn := range stale {
+		_ = conn.Close()
+	}
 }
 
 // reuseIdleReader takes an idle connection to the file path names now, and
@@ -629,11 +751,77 @@ func reuseIdleReader(path string, identity storeIdentity) *Connection {
 	return reused
 }
 
+// discardIdleReaders closes and drops every idle pooled reader for path.
+// DatabaseWriterOwner.Shutdown calls this so stopping a store releases all
+// open read-only handles to its file.
+func discardIdleReaders(path string) {
+	idleReaders.Lock()
+	readers := idleReaders.byPath[path]
+	delete(idleReaders.byPath, path)
+	idleReaders.Unlock()
+	for _, idle := range readers {
+		_ = idle.connection.Close()
+	}
+}
+
+// inSynctestBubble reports whether the caller runs inside a
+// testing/synctest bubble. Go's synctest initializes every bubble's fake
+// clock at 2000-01-01T00:00:00Z, so gating on core.TestFixturesEnabled()
+// keeps production at zero cost while deterministically isolating bubbles
+// from the global reader pool (no stranded database/sql opener goroutine).
+func inSynctestBubble() bool {
+	return core.TestFixturesEnabled() && time.Now().Year() < 2020
+}
+
+// checkSchemaSupported is readSchemaState + ensureSupported: a checkout
+// refuses a store another build migrated, new connection or reused alike.
+func checkSchemaSupported(connection *Connection) error {
+	state, err := readSchemaState(connection)
+	if err == nil {
+		err = state.ensureSupported()
+	}
+	return err
+}
+
+// openReadOnlyConnection opens a new read-only connection to path with the
+// strict readers' pragmas and verifies its schema. Holding the per-store init
+// read lock coordinates the initial schema probe with verifySchemaOnce's WAL
+// conversion on the same database without stalling independent stores. The one
+// setup for both openReaderStrict's misses and openReader's unpooled test
+// reads; callers own the connection (pooled or closed on return, by home).
+func openReadOnlyConnection(path string) (*Connection, error) {
+	initMu, release := acquireStoreInitLock(schemaCacheKey(path))
+	defer release()
+	initMu.RLock()
+	defer initMu.RUnlock()
+	connection, err := openConnectionWith(path, "mode=ro")
+	if err != nil {
+		return nil, fmt.Errorf("open Mjolnir database read-only %s: %w", path, err)
+	}
+	if _, err := connection.Exec(storeBusyTimeout); err != nil {
+		_ = connection.Close()
+		return nil, err
+	}
+	if _, err := connection.Exec(`PRAGMA foreign_keys = ON;
+                 PRAGMA query_only = ON;`); err != nil {
+		_ = connection.Close()
+		return nil, err
+	}
+	if err := checkSchemaSupported(connection); err != nil {
+		_ = connection.Close()
+		return nil, err
+	}
+	return connection, nil
+}
+
 // openReaderStrict is a read-only connection to path, reused when one is
-// idle. Every checkout checks the store's schema compatibility again, as a
-// new connection did, so a store that another build migrated is refused just
-// the same. On a connection that has already parsed the schema that check is
-// a few small queries; SQLite parses the schema again itself if it changed.
+// idle — unconditionally, on every OS and whether or not test fixtures are
+// enabled, as Rust's open_reader_strict pools. Every checkout checks the
+// store's schema compatibility again, as a new connection did, so a store
+// that another build migrated is refused just the same. On a connection
+// that has already parsed the schema that check is a few small queries;
+// SQLite parses the schema again itself if it changed. The test-mode
+// unpooled policy lives in openReader alone and never reaches here.
 func openReaderStrict(path string) (*reader, error) {
 	identity, known := storeIdentityOf(path)
 	var connection *Connection
@@ -641,27 +829,13 @@ func openReaderStrict(path string) (*reader, error) {
 		connection = reuseIdleReader(path, identity)
 	}
 	if connection == nil {
-		opened, err := openConnectionWith(path, "mode=ro")
+		opened, err := openReadOnlyConnection(path)
 		if err != nil {
-			return nil, fmt.Errorf("open Mjolnir database read-only %s: %w", path, err)
+			return nil, err
 		}
 		openedReaders.Add(1)
-		if _, err := opened.Exec(storeBusyTimeout); err != nil {
-			_ = opened.Close()
-			return nil, err
-		}
-		if _, err := opened.Exec(`PRAGMA foreign_keys = ON;
-                 PRAGMA query_only = ON;`); err != nil {
-			_ = opened.Close()
-			return nil, err
-		}
 		connection = opened
-	}
-	state, err := readSchemaState(connection)
-	if err == nil {
-		err = state.ensureSupported()
-	}
-	if err != nil {
+	} else if err := checkSchemaSupported(connection); err != nil {
 		_ = connection.Close()
 		return nil, err
 	}
@@ -672,29 +846,85 @@ func openReaderStrict(path string) (*reader, error) {
 	return reader, nil
 }
 
+type storeInitEntry struct {
+	mu   sync.RWMutex
+	refs int
+}
+
 // verifiedSchemas is the databases this process has already migrated. A
 // controller owns its store exclusively (`ControllerStoreGuard`), so a
 // schema verified once stays verified and later connections skip the
-// migration probes entirely.
+// migration probes entirely. Its mutex guards only the in-memory maps; per-path
+// WAL conversion and read-only probe coordination uses the refcounted RWMutex
+// in locks so independent stores never block one another.
 var verifiedSchemas struct {
 	sync.Mutex
 	paths map[string]struct{}
+	locks map[string]*storeInitEntry
 }
 
-// schemaCacheKey is the stable cache identity for a database. The file
-// itself may not exist yet, so the canonicalized parent directory carries
-// the identity.
+// acquireStoreInitLock returns the per-database RWMutex coordinating
+// verifySchemaOnce (write lock) with fresh openReadOnlyConnection probes (read
+// lock). Callers must invoke release after unlocking the returned RWMutex.
+func acquireStoreInitLock(key string) (*sync.RWMutex, func()) {
+	verifiedSchemas.Lock()
+	if verifiedSchemas.locks == nil {
+		verifiedSchemas.locks = map[string]*storeInitEntry{}
+	}
+	entry := verifiedSchemas.locks[key]
+	if entry == nil {
+		entry = &storeInitEntry{}
+		verifiedSchemas.locks[key] = entry
+	}
+	entry.refs++
+	verifiedSchemas.Unlock()
+	return &entry.mu, func() {
+		verifiedSchemas.Lock()
+		entry.refs--
+		if entry.refs == 0 && verifiedSchemas.locks[key] == entry {
+			delete(verifiedSchemas.locks, key)
+		}
+		verifiedSchemas.Unlock()
+	}
+}
+
+// schemaCacheKey is the stable cache identity for a database. The file and
+// immediate parent directory may not exist yet, so canonicalize the nearest
+// existing ancestor and reattach any missing trailing segments; symlinked
+// temp roots (such as /var -> /private/var on macOS) then resolve to the same
+// key before and after directory creation.
 func schemaCacheKey(path string) string {
 	parent, ok := schemaPathParent(path)
 	name := filepath.Base(path)
 	if !ok || parent == "" || name == ".." || name == "." || name == string(filepath.Separator) {
 		return path
 	}
-	canonical, err := core.Canonicalize(parent)
+	canonical, err := canonicalizeThroughMissing(parent)
 	if err != nil {
 		return path
 	}
 	return filepath.Join(canonical, name)
+}
+
+func canonicalizeThroughMissing(dir string) (string, error) {
+	clean := filepath.Clean(dir)
+	var tail []string
+	for {
+		if canonical, err := core.Canonicalize(clean); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, canonical)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...), nil
+		}
+		parent := filepath.Dir(clean)
+		if parent == clean {
+			return "", os.ErrNotExist
+		}
+		tail = append(tail, filepath.Base(clean))
+		clean = parent
+	}
 }
 
 // verifySchemaOnce runs the migration ladder the first time this process
@@ -702,28 +932,54 @@ func schemaCacheKey(path string) string {
 // schema repairs. A database behind this build is migrated again, so a
 // recreated file under a reused path still converges. Compatible future
 // stores are never repaired.
-func verifySchemaOnce(path string, connection *Connection) error {
+func verifySchemaOnce(path string, connection *Connection, refuseFenced bool) error {
 	key := schemaCacheKey(path)
-	verifiedSchemas.Lock()
-	defer verifiedSchemas.Unlock()
+	initMu, release := acquireStoreInitLock(key)
+	defer release()
+	initMu.Lock()
+	defer initMu.Unlock()
+	// Run every connection pragma, fence probe, and WAL conversion under this
+	// store's init lock so no connection holds a shared rollback-journal lock
+	// (for instance from PRAGMA synchronous = FULL or readStoreFence) while
+	// another connection on the same store executes PRAGMA journal_mode = WAL.
+	if _, err := connection.Exec(storeBusyTimeout); err != nil {
+		return err
+	}
+	if refuseFenced {
+		fence, err := readStoreFence(connection)
+		if err != nil {
+			return err
+		}
+		if fence != nil {
+			dataDir, _ := schemaPathParent(path)
+			return fence.Refusal(dataDir)
+		}
+	}
 	// Converting a fresh file to WAL fails at once with SQLITE_BUSY, without
 	// the busy handler, while another connection is migrating it. This lock
-	// is what keeps first opens from overlapping, so the conversion belongs
-	// under it. Once the file is WAL the pragma only reads the mode.
+	// is what keeps first opens of the same store from overlapping, so the
+	// conversion belongs under it. Once the file is WAL the pragma only reads
+	// the mode.
 	if _, err := connection.Exec("PRAGMA journal_mode = WAL;"); err != nil {
+		return err
+	}
+	if _, err := connection.Exec(`PRAGMA foreign_keys = ON;
+         PRAGMA synchronous = FULL;`); err != nil {
 		return err
 	}
 	state, err := readSchemaState(connection)
 	if err != nil {
 		return err
 	}
+	verifiedSchemas.Lock()
 	_, verified := verifiedSchemas.paths[key]
+	verifiedSchemas.Unlock()
 	if state.revision > schemaVersion || (state.revision == schemaVersion && verified) {
 		// An older build must never run its repairs against a newer schema.
 		return state.ensureSupported()
 	}
-	// Holding the lock across the ladder keeps two first opens of the same
-	// database from running the additive migration steps against each other.
+	// Holding the per-store lock across the ladder keeps two first opens of the
+	// same database from running the additive migration steps against each other.
 	root := sessionsRootFor(path)
 	if err := migrateSchema(connection, &root); err != nil {
 		return err
@@ -735,10 +991,12 @@ func verifySchemaOnce(path string, connection *Connection) error {
 	if err := state.ensureSupported(); err != nil {
 		return err
 	}
+	verifiedSchemas.Lock()
 	if verifiedSchemas.paths == nil {
 		verifiedSchemas.paths = map[string]struct{}{}
 	}
 	verifiedSchemas.paths[key] = struct{}{}
+	verifiedSchemas.Unlock()
 	return nil
 }
 
@@ -754,12 +1012,20 @@ func migrateOriginDeltaArchives(connection *Connection) error {
 	return err
 }
 
-const baselineSchemaVersion int64 = 33
+// baselineSchemaVersion is the revision a fresh store is created at directly
+// from baseline.sql. Existing stores keep the complete forward migration path
+// below it.
+const baselineSchemaVersion int64 = 185
 
-// baselineMinimumCompatibleVersion is the compatibility floor a baseline
-// store records. Migration 32 (ZCode) was the last breaking change before the
-// baseline.
-const baselineMinimumCompatibleVersion int64 = 32
+// baselineMinimumCompatibleVersion is the compatibility floor a fresh
+// baseline store records. Revision 185 was a breaking change, so a store
+// created from this baseline rejects older builds.
+const baselineMinimumCompatibleVersion int64 = 185
+
+// legacyBaselineSchemaVersion is the historical revision-33 baseline that
+// stores written by Mjolnir 2.7.2 and older migrate through before the
+// current ladder continues.
+const legacyBaselineSchemaVersion int64 = 33
 
 // accountingMigrationSQL is the data changes from the original accounting
 // revision 67, also needed when upgrading the independently published
@@ -1703,13 +1969,16 @@ func migrateSchema(connection *Connection, sessionsRoot *string) error {
 		defer tuning.release()
 	}
 	if version == 0 {
-		if err := createBaselineSchema(connection); err != nil {
+		// A fresh store is already at every revision its baseline contains;
+		// only migrations newer than the baseline apply to it.
+		if version, err = createBaselineSchema(connection); err != nil {
 			return err
 		}
-	} else if version < baselineSchemaVersion {
+	} else if version < legacyBaselineSchemaVersion {
 		if err := migrateToBaseline(connection); err != nil {
 			return fmt.Errorf("upgrade historical database schema: %w", err)
 		}
+		version = legacyBaselineSchemaVersion
 	}
 	// Compatible: adds one table. Older readers ignore it and treat read-write
 	// mounts as copy-on-write, a behaviour difference rather than lost data.
@@ -5394,12 +5663,82 @@ PRAGMA user_version=171;`); err != nil {
 		}
 	}
 
-	/// Trigger body that removes a gone session's rows. `gone` is `OLD` or `NEW`.
-	///
-	/// A watch the session created keeps going with no creator while another live
-	/// session is interested in the item, and a creator-less watch the session was
-	/// following is deleted with its last follower. The classification rows are
-	/// deleted last because the follower tests read them.
+	// Breaking: older writers cannot preserve close intent through lifecycle changes.
+	if version < closeKindRevision {
+		if err := func() error {
+			transaction, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer transaction.Rollback()
+			if _, err := transaction.Exec(fmt.Sprintf(`ALTER TABLE sessions ADD COLUMN close_kind TEXT;
+            UPDATE sessions SET close_kind = 'suspend' WHERE state = 'destroying' AND (EXISTS(SELECT 1 FROM session_suspend_generations WHERE session_id = sessions.session_id) OR (EXISTS(SELECT 1 FROM session_checkpoints WHERE session_id = sessions.session_id) AND NOT EXISTS(SELECT 1 FROM environments WHERE owner_session_id = sessions.session_id AND phase = 'retiring')) OR session_id IN (SELECT child_session_id FROM subagent_sessions WHERE COALESCE(json_extract(record_json, '$.resume_with_parent'), 0) = 1));
+            UPDATE sessions SET close_kind = 'close' WHERE state = 'destroying' AND close_kind IS NULL;
+            UPDATE sessions SET close_kind = 'close' WHERE state = 'stopped' AND session_id IN (SELECT child_session_id FROM subagent_sessions WHERE COALESCE(json_extract(record_json, '$.resume_with_parent'), 0) = 0);
+            UPDATE sessions SET close_kind = 'suspend' WHERE state = 'stopped' AND close_kind IS NULL;
+            UPDATE schema_compatibility SET minimum_compatible_version = %[1]d WHERE singleton = 1;
+            INSERT INTO schema_migrations(version, applied_at) VALUES (%[1]d, strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now'));
+            PRAGMA user_version=%[1]d;`, closeKindRevision)); err != nil {
+				return err
+			}
+			return transaction.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+	// Breaking, O(1): a Windows SSH host's `os` lives in the serialized
+	// runtime settings (`environment_workers.runtime_json`), which an older
+	// daemon rewrites without it, so the session would then run POSIX commands
+	// on a Windows host. No stored row changes.
+	if version < windowsSSHTargetRevision {
+		if err := func() error {
+			transaction, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer transaction.Rollback()
+			if _, err := transaction.Exec(fmt.Sprintf(
+				`UPDATE schema_compatibility SET minimum_compatible_version = %[1]d WHERE singleton = 1;
+             INSERT INTO schema_migrations(version, applied_at) VALUES (%[1]d, strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now'));
+             PRAGMA user_version=%[1]d;`, windowsSSHTargetRevision)); err != nil {
+				return err
+			}
+			return transaction.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+	// Breaking, O(1): an older writer's `/clear` and session removal would not
+	// delete query subscriptions.
+	if version < githubQueryRevision {
+		if err := func() error {
+			transaction, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer transaction.Rollback()
+			if _, err := transaction.Exec(fmt.Sprintf(`
+            CREATE TABLE github_query_subscriptions(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, owner TEXT NOT NULL, repo TEXT NOT NULL, follow INTEGER NOT NULL, clear_ordinal INTEGER NOT NULL, created_at TEXT NOT NULL, query TEXT NOT NULL) STRICT;
+            CREATE INDEX github_query_subscriptions_session ON github_query_subscriptions(session_id);
+            CREATE TABLE github_query_requests(session_id TEXT NOT NULL, request_id TEXT NOT NULL, subscription_id INTEGER NOT NULL, PRIMARY KEY(session_id, request_id)) STRICT;
+            CREATE TABLE github_query_cancellations(session_id TEXT NOT NULL, subscription_id INTEGER NOT NULL, PRIMARY KEY(session_id, subscription_id)) STRICT;
+            CREATE INDEX github_query_subscriptions_repo ON github_query_subscriptions(owner, repo);
+            DROP TRIGGER IF EXISTS session_rows_deleted;
+            DROP TRIGGER IF EXISTS session_rows_destroyed;
+            CREATE TRIGGER session_rows_deleted AFTER DELETE ON sessions BEGIN %[2]s END;
+            CREATE TRIGGER session_rows_destroyed AFTER UPDATE OF state ON sessions WHEN NEW.state = 'destroyed-with-data-loss' BEGIN %[3]s END;
+            UPDATE schema_compatibility SET minimum_compatible_version = %[1]d WHERE singleton = 1;
+            INSERT INTO schema_migrations(version, applied_at) VALUES (%[1]d, strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now'));
+            PRAGMA user_version=%[1]d;
+        `, githubQueryRevision, goneSessionRowsV188SQL("OLD"), goneSessionRowsV188SQL("NEW"))); err != nil {
+				return err
+			}
+			return transaction.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+
 	var recorded sql.NullInt64
 	if err := connection.QueryRow("SELECT max(version) FROM schema_migrations").Scan(&recorded); err != nil {
 		return err
@@ -5458,6 +5797,15 @@ func goneSessionRowsV167SQL(gone string) string {
         DELETE FROM github_watch_self_actions WHERE session_id = ` + id + `;
         DELETE FROM github_watch_tool_cursors WHERE session_id = ` + id + `;
         DELETE FROM github_watch_items WHERE NOT EXISTS (SELECT 1 FROM github_watch_subscriptions s WHERE s.owner = github_watch_items.owner AND s.repo = github_watch_items.repo AND s.number = github_watch_items.number);`
+}
+
+// goneSessionRowsV188SQL adds the session's GitHub query subscriptions, their
+// requests and cancellation records to the rows a gone session leaves behind
+// (revision 188).
+func goneSessionRowsV188SQL(gone string) string {
+	return goneSessionRowsV167SQL(gone) + ` DELETE FROM github_query_subscriptions WHERE session_id = ` + gone + `.session_id;
+         DELETE FROM github_query_cancellations WHERE session_id = ` + gone + `.session_id;
+         DELETE FROM github_query_requests WHERE session_id = ` + gone + `.session_id;`
 }
 
 // migrateGithubWatchFollowers is migration 130: a PR watch may have no
@@ -6157,48 +6505,57 @@ func migrateTurnOutcomeSchema(connection *Connection) error {
 	return tx.Commit()
 }
 
-// createBaselineSchema creates an empty store at the baseline revision in
-// one immediate transaction. The revision is read again under the write
-// lock, so a second process that raced to create the same store finds it
-// already created.
-func createBaselineSchema(connection *Connection) error {
+// createBaselineSchema creates an empty store at baselineSchemaVersion in one
+// immediate transaction, returning the revision the store now has. The
+// revision is read again under the write lock, so a second process that
+// raced to create the same store finds it already created and reports the
+// version it observes.
+func createBaselineSchema(connection *Connection) (int64, error) {
 	if _, err := connection.Exec("BEGIN IMMEDIATE;"); err != nil {
-		return err
+		return 0, err
 	}
-	created := func() error {
+	var created int64
+	err := func() error {
 		var version int64
 		if err := connection.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 			return err
 		}
 		if version != 0 {
+			created = version
 			return nil
 		}
 		if _, err := connection.Exec(baselineSQL); err != nil {
 			return err
 		}
-		// Reconstruct the historical revision before traversing its migrations.
-		if _, err := connection.Exec(`ALTER TABLE sessions ADD COLUMN container_cpus TEXT;
-            ALTER TABLE sessions ADD COLUMN container_memory TEXT;`); err != nil {
-			return err
-		}
 		if _, err := connection.Exec(`INSERT INTO schema_compatibility(singleton, minimum_compatible_version) VALUES (1, ?1)`, baselineMinimumCompatibleVersion); err != nil {
 			return err
 		}
-		if _, err := connection.Exec(`INSERT INTO schema_migrations(version, applied_at)
-             VALUES (?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`, baselineSchemaVersion); err != nil {
+		// Record the revisions the baseline contains, matching the ledger a
+		// store that traversed the ladder has. Diagnostics, downgrade fixtures,
+		// and the migration tests all read this history.
+		if _, err := connection.Exec(`WITH RECURSIVE revisions(version) AS (
+                 SELECT ?1
+                 UNION ALL
+                 SELECT version + 1 FROM revisions WHERE version < ?2
+             )
+             INSERT INTO schema_migrations(version, applied_at)
+             SELECT version, strftime('%Y-%m-%dT%H:%M:%fZ', 'now') FROM revisions`, legacyBaselineSchemaVersion, baselineSchemaVersion); err != nil {
 			return err
 		}
-		_, err := connection.Exec(fmt.Sprintf("PRAGMA user_version = %d", baselineSchemaVersion))
-		return err
-	}()
-	if created == nil {
-		if _, err := connection.Exec("COMMIT;"); err != nil {
-			return fmt.Errorf("commit baseline database schema: %w", err)
+		if _, err := connection.Exec(fmt.Sprintf("PRAGMA user_version = %d", baselineSchemaVersion)); err != nil {
+			return err
 		}
+		created = baselineSchemaVersion
 		return nil
+	}()
+	if err == nil {
+		if _, err := connection.Exec("COMMIT;"); err != nil {
+			return 0, fmt.Errorf("commit baseline database schema: %w", err)
+		}
+		return created, nil
 	}
 	if _, rollback := connection.Exec("ROLLBACK;"); rollback != nil {
 		slog.Warn("could not roll back a failed baseline schema", "rollback", rollback)
 	}
-	return fmt.Errorf("create baseline database schema: %w", created)
+	return 0, fmt.Errorf("create baseline database schema: %w", err)
 }

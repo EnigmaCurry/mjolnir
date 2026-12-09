@@ -5,7 +5,7 @@
 // tracing-subscriber becomes log/slog: StartControllerLog installs the
 // process-wide slog default writing tracing's fmt lines (no ANSI) behind
 // RUST_LOG's EnvFilter. The handler and filter are the worker's
-// (workerbin.NewTracingHandler), so both kinds of process write the same
+// (logfmt.NewTracingHandler), so both kinds of process write the same
 // lines.
 
 package client
@@ -27,8 +27,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
-	"github.com/BrokkAi/mjolnir/go/internal/workerbin"
+	"github.com/BrokkAi/mjolnir/go/internal/logfmt"
 )
 
 const retainedLogs = 10
@@ -72,8 +73,10 @@ func (k ProcessKind) label() string {
 		return "daemon"
 	case ProcessKindTui:
 		return "tui"
+	case ProcessKindCli:
+		return "cli"
 	}
-	return "cli"
+	panic(fmt.Sprintf("unclassified ProcessKind %d", int(k)))
 }
 
 // ControllerLog keeps the log writer draining until the process ends;
@@ -103,7 +106,7 @@ func (l *ControllerLog) Close() {
 // call site free of filesystem I/O while retaining every record until the
 // worker writes it or the process exits.
 type reliableWriter struct {
-	sender *core.Unbounded[logMessage]
+	sender *async.Unbounded[logMessage]
 }
 
 // logMessage is a line to write, or a flush (flushed set) whose result the
@@ -115,7 +118,7 @@ type logMessage struct {
 
 // reliableWorkerGuard drains the writer when it is closed.
 type reliableWorkerGuard struct {
-	sender *core.Unbounded[logMessage]
+	sender *async.Unbounded[logMessage]
 }
 
 // Write queues bytes. A stopped worker is reported on stderr; the write
@@ -168,7 +171,7 @@ func (g *reliableWorkerGuard) Close() {
 }
 
 func reliableNonBlocking(file core.ResilientWriter) (reliableWriter, *reliableWorkerGuard, error) {
-	sender := core.NewUnbounded[logMessage]()
+	sender := async.NewUnbounded[logMessage]()
 	go func() {
 		defer func() {
 			if recovered := recover(); recovered != nil {
@@ -180,7 +183,7 @@ func reliableNonBlocking(file core.ResilientWriter) (reliableWriter, *reliableWo
 	return reliableWriter{sender: sender}, &reliableWorkerGuard{sender: sender}, nil
 }
 
-func writeLogMessages(file core.ResilientWriter, receiver *core.Unbounded[logMessage]) {
+func writeLogMessages(file core.ResilientWriter, receiver *async.Unbounded[logMessage]) {
 	for {
 		message, ok := receiver.Recv(context.Background())
 		if !ok {
@@ -276,7 +279,7 @@ func StartControllerLog(command string, kind ProcessKind) (*ControllerLog, error
 		return nil, err
 	}
 	filter, filterError := envFilter("info")
-	handler, err := workerbin.NewTracingHandler(filter, writer)
+	handler, err := logfmt.NewTracingHandler(filter, writer)
 	if err != nil {
 		return nil, fmt.Errorf("install Mjolnir log subscriber: %w", err)
 	}
@@ -310,10 +313,10 @@ func envFilter(defaultFilter string) (filter string, filterError *string) {
 		return defaultFilter, nil
 	}
 	if !utf8.ValidString(value) {
-		reason := "environment variable was not valid unicode: " + workerbin.RustOsStrDebug(value)
+		reason := "environment variable was not valid unicode: " + core.RustOsStrDebug(value)
 		return defaultFilter, &reason
 	}
-	if _, err := workerbin.NewTracingHandler(value, nil); err != nil {
+	if _, err := logfmt.NewTracingHandler(value, nil); err != nil {
 		reason := err.Error()
 		return defaultFilter, &reason
 	}

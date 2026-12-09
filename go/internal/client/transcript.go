@@ -10,10 +10,10 @@
 package client
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"hash/fnv"
 	"log/slog"
 	"math"
@@ -27,6 +27,7 @@ import (
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/transcript"
+	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
 // TranscriptRenderMode is whether a transcript renders decluttered or raw.
@@ -91,7 +92,7 @@ func (d TranscriptDisclosure) MarshalJSON() ([]byte, error) {
 	if v.Body == nil {
 		v.Body = []string{}
 	}
-	return feedMarshalJSON(v)
+	return wiretypes.FeedMarshalJSON(v)
 }
 
 func transcriptDisclosureEqual(a, b TranscriptDisclosure) bool {
@@ -419,6 +420,7 @@ func MarkToolsEndedAfterInterrupt(entries []core.ChatEntry) {
 				at := item.CreatedAtMs
 				interruptedAt = &at
 			}
+		default:
 		}
 		entry.EndedAfterInterrupt = entry.Role == core.ChatRoleTool && entry.ToolStatus != nil &&
 			*entry.ToolStatus == core.ToolStatusCompleted && interruptedAt != nil && item.LastChangedAtMs > *interruptedAt
@@ -467,7 +469,7 @@ func SuppressDuplicateStandaloneTerminalOutput(entries []core.ChatEntry) {
 }
 
 func EntryMatchesTranscriptItem(entry *core.ChatEntry, item *core.TranscriptItem) bool {
-	if source := entry.Source.Item; source != nil && !transcriptItemEqual(source, item) {
+	if source := entry.Source.Item; source != nil && !wiretypes.TranscriptItemEqual(source, item) {
 		return false
 	}
 	revision := uint64(0)
@@ -483,31 +485,9 @@ func EntryMatchesTranscriptItem(entry *core.ChatEntry, item *core.TranscriptItem
 		return entry.MessageID != nil && *entry.MessageID == item.StableID
 	case core.TranscriptBodyTool:
 		return entry.ToolCallID != nil && *entry.ToolCallID == item.StableID
-	}
-	return true
-}
-
-// transcriptItemEqual is TranscriptItem's PartialEq: the same identity,
-// clocks and body. Bodies compare as they serialize.
-func transcriptItemEqual(a, b *core.TranscriptItem) bool {
-	if a == b {
+	default:
 		return true
 	}
-	if a.StableID != b.StableID || a.Position != b.Position || a.CreatedAtMs != b.CreatedAtMs ||
-		a.LastChangedAtMs != b.LastChangedAtMs ||
-		!quotaOptionalEqual(a.LatestContentEventOrdinal, b.LatestContentEventOrdinal) {
-		return false
-	}
-	left, leftErr := json.Marshal(a.Body)
-	right, rightErr := json.Marshal(b.Body)
-	return leftErr == nil && rightErr == nil && bytes.Equal(left, right)
-}
-
-// TranscriptItemEqual is TranscriptItem's PartialEq, for callers outside
-// this package that compare items by value (mj-chat's background
-// conversion compares `Some(item) == source`).
-func TranscriptItemEqual(a, b *core.TranscriptItem) bool {
-	return transcriptItemEqual(a, b)
 }
 
 // EntryRole is the role one transcript item renders under.
@@ -536,8 +516,10 @@ func EntryRole(item *core.TranscriptItem) core.ChatRole {
 		return core.ChatRolePlan
 	case core.TranscriptBodyPlanProposal:
 		return core.ChatRolePlanProposal
+	case nil, core.TranscriptBodySystem, core.TranscriptBodyTerminalOutput:
+		return core.ChatRoleSystem
 	}
-	return core.ChatRoleSystem
+	panic(fmt.Sprintf("unclassified TranscriptBody %T", item.Body))
 }
 
 func MaterializedChatEntry(item *core.TranscriptItem, frontier uint64) core.ChatEntry {
@@ -741,6 +723,7 @@ func MaterializedChatEntryWithOutputs(item *core.TranscriptItem, outputs *core.T
 	case core.TranscriptBodyAgent, core.TranscriptBodyThought:
 		messageID := item.StableID
 		entry.MessageID = &messageID
+	default:
 	}
 	stableID := item.StableID
 	entry.StableID = &stableID
@@ -819,6 +802,7 @@ func BrowserEntry(entry *core.ChatEntry) BrowserTranscriptEntry {
 		for _, line := range entry.Plan {
 			marker := "○"
 			switch line.Status {
+			case core.PlanStatusPending:
 			case core.PlanStatusRunning:
 				marker = "●"
 			case core.PlanStatusCompleted:
@@ -1039,8 +1023,10 @@ func RoleTag(role core.ChatRole) []byte {
 		return []byte("plan")
 	case core.ChatRolePlanProposal:
 		return []byte("plan-proposal")
+	case core.ChatRoleSystem:
+		return []byte("system")
 	}
-	return []byte("system")
+	panic(fmt.Sprintf("unclassified ChatRole %q", role))
 }
 
 // EntryTone is the semantic colour name for one entry.
@@ -1069,18 +1055,22 @@ func EntryTone(entry *core.ChatEntry) string {
 			status = *entry.ToolStatus
 		}
 		switch status {
+		case core.ToolStatusPending, core.ToolStatusRunning:
+			return "running"
 		case core.ToolStatusCompleted:
 			return "done"
 		case core.ToolStatusFailed:
 			return "failed"
 		}
-		return "running"
+		panic(fmt.Sprintf("unclassified ToolStatus %q", status))
 	case core.ChatRolePlan:
 		return "plan"
 	case core.ChatRolePlanProposal:
 		return "plan-proposal"
+	case core.ChatRoleSystem:
+		return "system"
 	}
-	return "system"
+	panic(fmt.Sprintf("unclassified ChatRole %q", entry.Role))
 }
 
 // ParseDiffstat reads back what `format_diffstat` wrote.
@@ -1486,14 +1476,18 @@ func EntryGlyph(entry *core.ChatEntry) string {
 			status = *entry.ToolStatus
 		}
 		switch status {
+		case core.ToolStatusPending, core.ToolStatusRunning:
+			return "●"
 		case core.ToolStatusCompleted:
 			return "✓"
 		case core.ToolStatusFailed:
 			return "×"
 		}
-		return "●"
+		panic(fmt.Sprintf("unclassified ToolStatus %q", status))
+	case core.ChatRoleSystem:
+		return "─"
 	}
-	return "─"
+	panic(fmt.Sprintf("unclassified ChatRole %q", entry.Role))
 }
 
 func MaterializedBrowserTranscript(session *core.MaterializedSession) WebBrowserTranscript {
@@ -1566,8 +1560,8 @@ func sameRendering(previous, next *BrowserTranscriptEntry) bool {
 		previous.ID == next.ID &&
 		previous.Role == next.Role &&
 		previous.Label == next.Label &&
-		quotaOptionalEqual(previous.RecordedAtMs, next.RecordedAtMs) &&
-		quotaOptionalEqual(previous.ToolEndedAtMs, next.ToolEndedAtMs) &&
+		wiretypes.QuotaOptionalEqual(previous.RecordedAtMs, next.RecordedAtMs) &&
+		wiretypes.QuotaOptionalEqual(previous.ToolEndedAtMs, next.ToolEndedAtMs) &&
 		previous.Generated == next.Generated &&
 		slices.Equal(previous.Lines, next.Lines) &&
 		slices.EqualFunc(previous.Disclosures, next.Disclosures, transcriptDisclosureEqual) &&
@@ -1578,4 +1572,4 @@ func sameRendering(previous, next *BrowserTranscriptEntry) bool {
 		slices.Equal(previous.Diffstats, next.Diffstats)
 }
 
-func optionalStringEqual(a, b *string) bool { return quotaOptionalEqual(a, b) }
+func optionalStringEqual(a, b *string) bool { return wiretypes.QuotaOptionalEqual(a, b) }

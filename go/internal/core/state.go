@@ -120,6 +120,8 @@ func SessionTransitionKindForSession(state SessionState, operation *SessionTrans
 // MaterializedExecutionState is controller-owned execution state derived
 // from the relay event stream. Serialized with tag "state" (snake_case).
 // The Rust default is MaterializedExecutionStateIdle.
+//
+//sumtype:decl
 type MaterializedExecutionState interface {
 	isMaterializedExecutionState()
 }
@@ -187,6 +189,8 @@ func unmarshalMaterializedExecutionState(data []byte) (MaterializedExecutionStat
 // Serialized without a tag for prompts so entries written before
 // configuration changes could be queued keep loading unchanged. Externally
 // tagged, snake_case: "prompt" or {"set_config":{"key":..,"value":..}}.
+//
+//sumtype:decl
 type QueuedCommandKind interface {
 	isQueuedCommandKind()
 	IsPrompt() bool
@@ -318,6 +322,8 @@ func (t *MaterializedTurn) BelongsTo(commandID string) bool {
 }
 
 // TurnOutcomeKind is how a prompt ended. Tag "kind", snake_case.
+//
+//sumtype:decl
 type TurnOutcomeKind interface {
 	isTurnOutcomeKind()
 	// Result is defined in event_outcome.go.
@@ -404,20 +410,22 @@ func turnOutcomeKindString(kind TurnOutcomeKind) string {
 		return "completed, waiting for input"
 	case TurnResultKindCancelled, TurnResultKindInterrupted:
 		return "interrupted"
+	case TurnResultKindFailed, TurnResultKindRejected:
+		if result.Kind == TurnResultKindFailed && result.Reason != nil && *result.Reason == OutcomeReasonQuotaLimit {
+			return "failed: quota limit reached"
+		}
+		message := "unknown failure"
+		if result.Message != nil {
+			message = *result.Message
+		}
+		if result.StopReason != nil {
+			return "failed: " + stopReasonWords(message)
+		}
+		first, _, _ := strings.Cut(message, "\n")
+		first = strings.TrimSuffix(first, "\r")
+		return "failed: " + strings.TrimSpace(first)
 	}
-	if result.Kind == TurnResultKindFailed && result.Reason != nil && *result.Reason == OutcomeReasonQuotaLimit {
-		return "failed: quota limit reached"
-	}
-	message := "unknown failure"
-	if result.Message != nil {
-		message = *result.Message
-	}
-	if result.StopReason != nil {
-		return "failed: " + stopReasonWords(message)
-	}
-	first, _, _ := strings.Cut(message, "\n")
-	first = strings.TrimSuffix(first, "\r")
-	return "failed: " + strings.TrimSpace(first)
+	panic(fmt.Sprintf("unclassified turn result kind %q", string(result.Kind)))
 }
 
 // stopReasonWords renders a stop reason as the harness spells it
@@ -991,6 +999,7 @@ func (w *ProjectionWindow) Trim(session *MaterializedSession, target int) {
 			case TranscriptBodyTool:
 				status, ok := body.Call.RawStatus()
 				unsettled = ok && (status == "pending" || status == "in_progress")
+			default:
 			}
 			if unsettled {
 				break
@@ -1181,8 +1190,9 @@ func (s SessionState) TransitionKind() (SessionTransitionKind, bool) {
 		return SessionTransitionKindSuspending, true
 	case SessionStateDestroying:
 		return SessionTransitionKindDestroying, true
+	default:
+		return "", false
 	}
-	return "", false
 }
 
 // IsActive is true while the session still belongs on the dashboard.
@@ -1197,8 +1207,9 @@ func (s SessionState) IsActive() bool {
 		SessionStateDisconnected, SessionStateCheckpointing, SessionStateClosing,
 		SessionStateDestroying, SessionStateParked, SessionStateError:
 		return true
+	default:
+		return false
 	}
-	return false
 }
 
 // CanReceiveChildWork reports whether a managed child in this state can
@@ -1209,8 +1220,9 @@ func (s SessionState) CanReceiveChildWork() bool {
 	case SessionStateProvisioning, SessionStateRunning, SessionStateDisconnected,
 		SessionStateCheckpointing, SessionStateParked:
 		return true
+	default:
+		return false
 	}
-	return false
 }
 
 // HasLiveWorker is true while the session may have a worker process tree on
@@ -1222,12 +1234,15 @@ func (s SessionState) HasLiveWorker() bool {
 		SessionStateDisconnected, SessionStateCheckpointing, SessionStateClosing,
 		SessionStateDestroying:
 		return true
+	default:
+		return false
 	}
-	return false
 }
 
 // PodmanWorkspaceLocator records where a Podman session's workspace lives.
 // Tag "kind", kebab-case; the Rust default is ContainerLayer.
+//
+//sumtype:decl
 type PodmanWorkspaceLocator interface {
 	isPodmanWorkspaceLocator()
 }
@@ -1302,6 +1317,8 @@ func statePodmanStorage(field stateUnionJSON[PodmanWorkspaceLocator]) PodmanWork
 
 // TargetLocator records the physical placement of a session's worker. Tag
 // "kind", kebab-case.
+//
+//sumtype:decl
 type TargetLocator interface {
 	isTargetLocator()
 	// CpuContainerScope is the physical accounting identity: engine, SSH
@@ -1321,7 +1338,10 @@ type TargetLocator interface {
 	// SameResource: physical identity ignores borrowing, SSH discovery and
 	// storage metadata.
 	SameResource(other TargetLocator) bool
-	validate(sessionID string) error
+	// validate checks the locator against the session id. hostOS is the
+	// operating system of the SSH host the session's runtime reached: it says
+	// whether `\` separates a bare SSH workspace.
+	validate(sessionID string, hostOS SshHostOs) error
 }
 
 type TargetLocatorLocalBare struct {
@@ -1555,8 +1575,9 @@ func targetLocatorCpuContainerScope(l TargetLocator) (string, *string, string, b
 		return "apple", &v.Host, v.ContainerID, true
 	case TargetLocatorSshNitro:
 		return "nitro", &v.Host, v.ContainerID, true
+	default:
+		return "", nil, "", false
 	}
-	return "", nil, "", false
 }
 
 func targetLocatorSharesCpuContainer(l, other TargetLocator) bool {
@@ -1592,8 +1613,10 @@ func targetLocatorOwnsContainer(l TargetLocator) bool {
 		return v.BorrowedFrom == nil
 	case TargetLocatorSshNitro:
 		return v.BorrowedFrom == nil
+	case TargetLocatorLocalBare, TargetLocatorSshBare, TargetLocatorSshHostBare, TargetLocatorAwsEc2:
+		return false
 	}
-	return false
+	panic(fmt.Sprintf("unclassified target locator %T", l))
 }
 
 func targetLocatorSkillsScope(l TargetLocator) SkillsScope {
@@ -1603,7 +1626,7 @@ func targetLocatorSkillsScope(l TargetLocator) SkillsScope {
 	return SkillsScopeIsolated
 }
 
-func targetLocatorValidate(l TargetLocator, sessionID string) error {
+func targetLocatorValidate(l TargetLocator, sessionID string, hostOS SshHostOs) error {
 	emptyContainer := errors.New("target locator has an empty container id")
 	blank := func(text string) bool { return strings.TrimSpace(text) == "" }
 	switch v := l.(type) {
@@ -1638,7 +1661,9 @@ func targetLocatorValidate(l TargetLocator, sessionID string) error {
 		if blank(v.Host) {
 			return errors.New("bare SSH target locator has an empty host")
 		}
-		unsafePath := v.Workspace == "" || statePathHasParentDir(v.Workspace)
+		// A Windows host spells its workspace with `\`; on a POSIX host `\` is
+		// an ordinary file name character.
+		unsafePath := v.Workspace == "" || HasParentDirForSSH(hostOS, v.Workspace)
 		if v.WorkerID != nil {
 			// A sub-agent child works in its parent's workspace under its
 			// own worker identity, as cleanup also requires.
@@ -1648,7 +1673,7 @@ func targetLocatorValidate(l TargetLocator, sessionID string) error {
 			if unsafePath {
 				return errors.New("bare SSH target locator must have a safe workspace path")
 			}
-		} else if unsafePath || !statePathEndsWith(v.Workspace, sessionID) {
+		} else if last, ok := lastNonEmptyPart(v.Workspace, hostOS); unsafePath || !ok || last != sessionID {
 			return errors.New("bare SSH target locator must be a safe path ending in the session id")
 		}
 	case TargetLocatorSshPodman:
@@ -1681,6 +1706,16 @@ func targetLocatorValidate(l TargetLocator, sessionID string) error {
 		}
 	}
 	return nil
+}
+
+// lastNonEmptyPart is the last non-empty name of a bare SSH workspace, split
+// on `/`, and on `\` too for a Windows host.
+func lastNonEmptyPart(workspace string, hostOS SshHostOs) (string, bool) {
+	parts := strings.FieldsFunc(workspace, func(r rune) bool { return r == '/' || (hostOS.IsWindows() && r == '\\') })
+	if len(parts) == 0 {
+		return "", false
+	}
+	return parts[len(parts)-1], true
 }
 
 // statePathComponents is a path's components as Rust's Path::components
@@ -1937,21 +1972,43 @@ func (v TargetLocatorSshNitro) SameResource(o TargetLocator) bool {
 	return targetLocatorSameResource(v, o)
 }
 
-func (v TargetLocatorLocalBare) validate(id string) error      { return targetLocatorValidate(v, id) }
-func (v TargetLocatorLocalPodman) validate(id string) error    { return targetLocatorValidate(v, id) }
-func (v TargetLocatorLocalDocker) validate(id string) error    { return targetLocatorValidate(v, id) }
-func (v TargetLocatorAppleContainer) validate(id string) error { return targetLocatorValidate(v, id) }
-func (v TargetLocatorAwsEc2) validate(id string) error         { return targetLocatorValidate(v, id) }
-func (v TargetLocatorSshHostBare) validate(id string) error    { return targetLocatorValidate(v, id) }
-func (v TargetLocatorSshBare) validate(id string) error        { return targetLocatorValidate(v, id) }
-func (v TargetLocatorSshPodman) validate(id string) error      { return targetLocatorValidate(v, id) }
-func (v TargetLocatorSshDocker) validate(id string) error      { return targetLocatorValidate(v, id) }
-func (v TargetLocatorSshAppleContainer) validate(id string) error {
-	return targetLocatorValidate(v, id)
+func (v TargetLocatorLocalBare) validate(id string, hostOS SshHostOs) error {
+	return targetLocatorValidate(v, id, hostOS)
 }
-func (v TargetLocatorSshNitro) validate(id string) error { return targetLocatorValidate(v, id) }
+func (v TargetLocatorLocalPodman) validate(id string, hostOS SshHostOs) error {
+	return targetLocatorValidate(v, id, hostOS)
+}
+func (v TargetLocatorLocalDocker) validate(id string, hostOS SshHostOs) error {
+	return targetLocatorValidate(v, id, hostOS)
+}
+func (v TargetLocatorAppleContainer) validate(id string, hostOS SshHostOs) error {
+	return targetLocatorValidate(v, id, hostOS)
+}
+func (v TargetLocatorAwsEc2) validate(id string, hostOS SshHostOs) error {
+	return targetLocatorValidate(v, id, hostOS)
+}
+func (v TargetLocatorSshHostBare) validate(id string, hostOS SshHostOs) error {
+	return targetLocatorValidate(v, id, hostOS)
+}
+func (v TargetLocatorSshBare) validate(id string, hostOS SshHostOs) error {
+	return targetLocatorValidate(v, id, hostOS)
+}
+func (v TargetLocatorSshPodman) validate(id string, hostOS SshHostOs) error {
+	return targetLocatorValidate(v, id, hostOS)
+}
+func (v TargetLocatorSshDocker) validate(id string, hostOS SshHostOs) error {
+	return targetLocatorValidate(v, id, hostOS)
+}
+func (v TargetLocatorSshAppleContainer) validate(id string, hostOS SshHostOs) error {
+	return targetLocatorValidate(v, id, hostOS)
+}
+func (v TargetLocatorSshNitro) validate(id string, hostOS SshHostOs) error {
+	return targetLocatorValidate(v, id, hostOS)
+}
 
 // ManagedWorktreeTarget is where a managed worktree lives. Tag "kind", kebab-case.
+//
+//sumtype:decl
 type ManagedWorktreeTarget interface {
 	isManagedWorktreeTarget()
 	// SameLocation reports whether other reaches the same checkout: the same
@@ -2206,6 +2263,8 @@ func (w *ManagedWorktree) validate(sessionID string, storedProjectDirectory *str
 
 // SessionResourceAllocation is a session's requested size. Tag "kind",
 // kebab-case.
+//
+//sumtype:decl
 type SessionResourceAllocation interface {
 	isSessionResourceAllocation()
 	Validate() error
@@ -2495,6 +2554,8 @@ type BuildCacheStats struct {
 
 // BuildCacheOff is why a target's sessions run without the build cache.
 // Externally tagged with Rust variant names.
+//
+//sumtype:decl
 type BuildCacheOff interface {
 	isBuildCacheOff()
 	String() string
@@ -2553,6 +2614,8 @@ func unmarshalBuildCacheOff(data []byte) (BuildCacheOff, error) {
 
 // BuildCacheLimit is where a machine build cache budget comes from.
 // Externally tagged with Rust variant names.
+//
+//sumtype:decl
 type BuildCacheLimit interface {
 	isBuildCacheLimit()
 }
@@ -2623,6 +2686,8 @@ func unmarshalBuildCacheLimit(data []byte) (BuildCacheLimit, error) {
 // BuildCacheApplication is whether the shared build cache configuration was
 // applied on the host. Externally tagged with Rust variant names; the Rust
 // default is Pending.
+//
+//sumtype:decl
 type BuildCacheApplication interface {
 	isBuildCacheApplication()
 }
@@ -2863,6 +2928,7 @@ func (r *SessionRecord) UnmarshalJSON(data []byte) error {
 		Subagents          json.RawMessage                           `json:"subagents"`
 		ResourceAllocation stateUnionJSON[SessionResourceAllocation] `json:"resource_allocation"`
 		Target             stateUnionJSON[TargetLocator]             `json:"target"`
+		Review             stateUnionJSON[SessionReview]             `json:"review"`
 	}{plain: (*plain)(r)}
 	r.WorkspaceID = defaultSessionWorkspaceID()
 	r.Oracle = defaultOracleEnabled()
@@ -2871,6 +2937,11 @@ func (r *SessionRecord) UnmarshalJSON(data []byte) error {
 	}
 	r.ResourceAllocation = aux.ResourceAllocation.V
 	r.Target = aux.Target.V
+	r.Review = nil
+	if aux.Review.V != nil {
+		review := aux.Review.V
+		r.Review = &review
+	}
 	r.Subagents = nil
 	if aux.Subagents != nil {
 		policy, err := DeserializeOptionalPolicy(aux.Subagents)
@@ -3306,6 +3377,7 @@ func (r *SessionRecord) PublicationStateIn(checkout Checkout) (PublicationState,
 		independentClone = checkout.Worktree.Kind == ManagedCheckoutKindClone
 	case CheckoutManagedWorkspace:
 		independentClone = true
+	case CheckoutAttached, CheckoutBorrowed:
 	}
 	if !independentClone {
 		return "", false
@@ -3490,8 +3562,10 @@ func (r *SessionRecord) ProjectName(config *Config) string {
 		return pathLeaf(checkout.Path)
 	case CheckoutManagedWorkspace:
 		return r.bundleSourceName(config)
+	case CheckoutBorrowed:
+		panic("effective checkout resolves borrowing")
 	}
-	panic("effective checkout resolves borrowing")
+	panic(fmt.Sprintf("unclassified checkout %T", r.RecordCheckout().Effective()))
 }
 
 // ProjectTarget is the target label used by the live session summary. Bare
@@ -3507,7 +3581,7 @@ func (r *SessionRecord) ProjectTarget(config *Config, targetID string) string {
 		path := checkout.Path
 		project = &path
 	case CheckoutManagedWorkspace:
-	default:
+	case CheckoutBorrowed:
 		panic("effective checkout resolves borrowing")
 	}
 	return TargetLabel(config, targetID, project)
@@ -3541,6 +3615,7 @@ func (r *SessionRecord) ProjectSource(config *Config) ProjectSourceIdentity {
 		case TargetLocatorSshHostBare:
 			host := target.Host
 			remote = &host
+		default:
 		}
 		return ProjectSourceIdentityPath(checkout.Path, remote)
 	case CheckoutManagedWorkspace:
@@ -3552,8 +3627,10 @@ func (r *SessionRecord) ProjectSource(config *Config) ProjectSourceIdentity {
 			Short: pathLeaf(r.BundleID),
 			Full:  r.BundleID,
 		}
+	case CheckoutBorrowed:
+		panic("effective checkout resolves borrowing")
 	}
-	panic("effective checkout resolves borrowing")
+	panic(fmt.Sprintf("unclassified checkout %T", r.RecordCheckout().Effective()))
 }
 
 // bundleSourceName resolves the display name shared by session headings,
@@ -3647,8 +3724,11 @@ func (r *SessionRecord) validate(mapID string) error {
 	if err := ValidateID("bundle", r.BundleID); err != nil {
 		return err
 	}
-	if r.ProjectDirectory != nil &&
-		(!IsAbsoluteOnHostOrTarget(*r.ProjectDirectory) || statePathHasParentDir(*r.ProjectDirectory)) {
+	hostOS := SshHostOsPosix
+	if r.TargetRuntime != nil {
+		hostOS = r.TargetRuntime.HostOS()
+	}
+	if r.ProjectDirectory != nil && !projectDirectoryIsSafe(*r.ProjectDirectory, hostOS) {
 		return fmt.Errorf("session %s has an unsafe project directory", debugString(r.ID))
 	}
 	if r.ManagedWorktree != nil {
@@ -3678,7 +3758,7 @@ func (r *SessionRecord) validate(mapID string) error {
 		return fmt.Errorf("session %s has an empty timestamp", debugString(r.ID))
 	}
 	if r.Target != nil {
-		if err := r.Target.validate(r.ID); err != nil {
+		if err := r.Target.validate(r.ID, hostOS); err != nil {
 			return err
 		}
 	}
@@ -3688,6 +3768,18 @@ func (r *SessionRecord) validate(mapID string) error {
 		}
 	}
 	return nil
+}
+
+// projectDirectoryIsSafe: a project path is absolute the way its host spells
+// it, and holds no `..`.
+func projectDirectoryIsSafe(directory string, hostOS SshHostOs) bool {
+	var absolute bool
+	if hostOS.IsWindows() {
+		absolute = IsWindowsAbsolute(directory)
+	} else {
+		absolute = IsAbsoluteOnHostOrTarget(directory)
+	}
+	return absolute && !HasParentDirForSSH(hostOS, directory) && !statePathHasParentDir(directory)
 }
 
 func repositorySourceIdentity(repository *ProjectRepository) *ProjectSourceIdentity {
@@ -3880,6 +3972,7 @@ type StateState struct {
 	LastOracleChoices map[string]bool                    `json:"last_oracle_choices,omitempty"`
 	Version           uint32                             `json:"version"`
 	Sessions          SnapshotMap[string, SessionRecord] `json:"sessions"`
+	CloseKinds        SnapshotMap[string, CloseKind]     `json:"close_kinds"`
 	// EnvironmentOwners is the physical workspace owners, projected from
 	// the environment ledger.
 	EnvironmentOwners SnapshotMap[string, string] `json:"environment_owners"`
@@ -3903,6 +3996,7 @@ func (s StateState) MarshalJSON() ([]byte, error) {
 		LastOracleChoices    map[string]bool                         `json:"last_oracle_choices,omitempty"`
 		Version              uint32                                  `json:"version"`
 		Sessions             *SnapshotMap[string, SessionRecord]     `json:"sessions,omitempty"`
+		CloseKinds           *SnapshotMap[string, CloseKind]         `json:"close_kinds,omitempty"`
 		EnvironmentOwners    *SnapshotMap[string, string]            `json:"environment_owners,omitempty"`
 		Subagents            *SnapshotMap[string, SubagentMetadata]  `json:"subagents,omitempty"`
 		MountHistory         *SnapshotMap[string, []string]          `json:"mount_history,omitempty"`
@@ -3919,6 +4013,9 @@ func (s StateState) MarshalJSON() ([]byte, error) {
 	}
 	if !s.Sessions.IsEmpty() {
 		out.Sessions = &s.Sessions
+	}
+	if !s.CloseKinds.IsEmpty() {
+		out.CloseKinds = &s.CloseKinds
 	}
 	if !s.EnvironmentOwners.IsEmpty() {
 		out.EnvironmentOwners = &s.EnvironmentOwners
@@ -3967,6 +4064,7 @@ func NewStateState() StateState {
 		LastSubagentPolicies: map[string]SubagentPolicy{},
 		LastOracleChoices:    map[string]bool{},
 		Sessions:             NewSnapshotMap[string, SessionRecord](),
+		CloseKinds:           NewSnapshotMap[string, CloseKind](),
 		EnvironmentOwners:    NewSnapshotMap[string, string](),
 		Subagents:            NewSnapshotMap[string, SubagentMetadata](),
 		MountHistory:         NewSnapshotMap[string, []string](),
@@ -4098,6 +4196,8 @@ func (s *StateState) EffectiveReviewConfig(review *ReviewConfig, sessionID strin
 // environment ledger. They are not serialized. In particular, the
 // creation-time create_managed_worktree choice is not evidence of current
 // checkout ownership.
+//
+//sumtype:decl
 type Checkout interface {
 	isCheckout()
 	// ManagedWorktree is the managed worktree owned by this session, if any.
@@ -4996,6 +5096,8 @@ func (m *ResumeRepositorySourceMismatch) UnmarshalJSON(data []byte) error {
 
 // ResumeRepositorySourcePreflight is the outcome of checking a resume's
 // repository sources. Externally tagged, snake_case.
+//
+//sumtype:decl
 type ResumeRepositorySourcePreflight interface {
 	isResumeRepositorySourcePreflight()
 }
@@ -5329,6 +5431,8 @@ func (w *stateUnionJSON[T]) UnmarshalJSON(data []byte) error {
 		value, err = unmarshalLayoutNode(data)
 	case *EntryMessage:
 		value, err = unmarshalEntryMessage(data)
+	case *SessionReview:
+		value, err = UnmarshalSessionReviewJSON(data)
 	case *NotificationDismissal:
 		value, err = unmarshalNotificationDismissal(data)
 	default:

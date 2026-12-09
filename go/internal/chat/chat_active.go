@@ -20,8 +20,10 @@ import (
 
 	"github.com/BrokkAi/acp-go/schema"
 
+	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
 // ChatDaemonRequest is what the chat asks the controller daemon to do:
@@ -30,6 +32,8 @@ import (
 // The chat runs in the terminal process, which owns no session state and no
 // database: everything here crosses to the daemon, which does. Review start
 // requests travel this way too -- the review runs there.
+//
+//sumtype:decl
 type ChatDaemonRequest interface {
 	isChatDaemonRequest()
 }
@@ -55,6 +59,8 @@ const sessionActorReconnectWait = 5 * time.Second
 
 // ChatIoUpdate is one result a background task reports over the chat's I/O
 // feed. Each Rust `Result<_, String>` is a value with Err set on failure.
+//
+//sumtype:decl
 type ChatIoUpdate interface {
 	isChatIoUpdate()
 }
@@ -117,7 +123,7 @@ func (ChatIoUpdateLinkOpenFailed) isChatIoUpdate()     {}
 // snapshot normally lands.
 const maxPrefixConversionAttempts uint32 = 3
 
-func dispatchDiffstatRequests(chat *ChatState, updates *core.Unbounded[ChatIoUpdate], inFlight *int) {
+func dispatchDiffstatRequests(chat *ChatState, updates *async.Unbounded[ChatIoUpdate], inFlight *int) {
 	available := max(maxDiffstatTasks-*inFlight, 0)
 	for _, request := range chat.takeDiffstatRequests(available) {
 		*inFlight++
@@ -169,7 +175,7 @@ func pendingPrefixOf(session *core.MaterializedSession, length int) *PendingPref
 // spawnTranscriptPrefix converts the unloaded history on a blocking thread
 // and reports it back over the chat's I/O feed, including the failure of the
 // conversion itself.
-func spawnTranscriptPrefix(pending PendingPrefix, attempt uint32, updates *core.Unbounded[ChatIoUpdate]) {
+func spawnTranscriptPrefix(pending PendingPrefix, attempt uint32, updates *async.Unbounded[ChatIoUpdate]) {
 	core.Spawn(func() struct{} {
 		type converted struct {
 			entries   []core.ChatEntry
@@ -198,6 +204,8 @@ func spawnTranscriptPrefix(pending PendingPrefix, attempt uint32, updates *core.
 
 // PrefixRebuild is whether applying an update left history that still has
 // to be converted.
+//
+//sumtype:decl
 type PrefixRebuild interface {
 	isPrefixRebuild()
 }
@@ -326,13 +334,13 @@ func applySessionView(state *ChatState, view client.ManagedSessionView, err erro
 		}
 		detail := view.Error.Detail()
 		switch view.Error.Kind {
-		case client.ViewErrorKindUnreachable:
+		case wiretypes.ViewErrorKindUnreachable:
 			slog.Warn("chat session became unreachable", "detail", detail)
 			state.setConnectionNotice("connection lost: " + detail)
-		case client.ViewErrorKindTargetMissing:
+		case wiretypes.ViewErrorKindTargetMissing:
 			slog.Warn("chat session target is missing", "detail", detail)
 			state.setConnectionNotice("managed target lost: " + detail)
-		case client.ViewErrorKindProjectionIntegrity:
+		case wiretypes.ViewErrorKindProjectionIntegrity:
 			slog.Error("chat transcript projection failed", "detail", detail)
 			state.setConnectionNotice("transcript projection failed: " + detail)
 		}
@@ -412,12 +420,12 @@ type ActiveChat struct {
 	remote         *chatRemoteSupervisor
 	// chatIo is held so the receiver never reports the feed closed, and so
 	// spawned clipboard and history tasks have somewhere to report.
-	chatIo            *core.Unbounded[ChatIoUpdate]
+	chatIo            *async.Unbounded[ChatIoUpdate]
 	diffstatsInFlight int
 	// voiceUpdates is held for the same reason, and handed to each dictation
 	// thread.
-	voiceUpdates      *core.Unbounded[VoiceUpdate]
-	voiceCancel       *core.Unbounded[VoiceCommand]
+	voiceUpdates      *async.Unbounded[VoiceUpdate]
+	voiceCancel       *async.Unbounded[VoiceCommand]
 	voiceProbeAt      *time.Time
 	voiceProbePending bool
 	// voiceUnavailable is why the last availability probe found dictation
@@ -598,7 +606,7 @@ func activeChatFromPrepared(prepared PreparedChat, composer *LiveComposer) *Acti
 	if composer != nil {
 		state.AdoptLiveComposer(composer)
 	}
-	chatIo := core.NewUnbounded[ChatIoUpdate]()
+	chatIo := async.NewUnbounded[ChatIoUpdate]()
 	// See AdoptLiveComposer: a composer a warm chat handed over carries its
 	// history or its in-flight read.
 	if !state.sessionHistoryRequested() {
@@ -610,7 +618,7 @@ func activeChatFromPrepared(prepared PreparedChat, composer *LiveComposer) *Acti
 	if pendingPrefix != nil {
 		spawnTranscriptPrefix(*pendingPrefix, 1, chatIo)
 	}
-	voiceUpdates := core.NewUnbounded[VoiceUpdate]()
+	voiceUpdates := async.NewUnbounded[VoiceUpdate]()
 	remote := spawnChatRemoteSupervisor(session.Clone(), prepared.control)
 	if needsInitialSync {
 		state.setTranscriptLoading(true)
@@ -903,6 +911,8 @@ func (c *ActiveChat) dropComposerRuntime() {
 }
 
 // VoiceUpdate is one report from the dictation and availability tasks.
+//
+//sumtype:decl
 type VoiceUpdate interface {
 	isVoiceUpdate()
 }
@@ -928,7 +938,7 @@ func (VoiceUpdateAvailability) isVoiceUpdate() {}
 func (VoiceUpdateStatus) isVoiceUpdate()       {}
 func (VoiceUpdateFinished) isVoiceUpdate()     {}
 
-func spawnDictation(preferredProfile string, updates *core.Unbounded[VoiceUpdate], cancel *core.Unbounded[VoiceCommand]) {
+func spawnDictation(preferredProfile string, updates *async.Unbounded[VoiceUpdate], cancel *async.Unbounded[VoiceCommand]) {
 	core.Spawn(func() struct{} {
 		text, err := dictationHandoff(context.Background(), preferredProfile, updates, cancel)
 		if sendErr := updates.Send(VoiceUpdateFinished{Text: text, Err: err}); sendErr != nil {
@@ -938,7 +948,7 @@ func spawnDictation(preferredProfile string, updates *core.Unbounded[VoiceUpdate
 	})
 }
 
-func dictationHandoff(ctx context.Context, preferredProfile string, updates *core.Unbounded[VoiceUpdate], cancel *core.Unbounded[VoiceCommand]) (string, error) {
+func dictationHandoff(ctx context.Context, preferredProfile string, updates *async.Unbounded[VoiceUpdate], cancel *async.Unbounded[VoiceCommand]) (string, error) {
 	type recorded struct {
 		path string
 		err  error

@@ -28,6 +28,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/chat"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
 // goldenCapture is Rust's thread-local GOLDEN_CAPTURE. The tests of this
@@ -80,7 +81,7 @@ func setLocalContainerCapacity(dashboard *DashboardState, total, committed, rema
 
 func setContainerCapacityForTargets(dashboard *DashboardState, targetIDs []string, total, committed, remaining core.HostContainerSize, complete bool) {
 	reserved := core.ReservedContainerCapacity(total)
-	dashboard.SetContainerCapacities(map[string]client.RuntimeContainerCapacity{
+	dashboard.SetContainerCapacities(map[string]wiretypes.RuntimeContainerCapacity{
 		"local": {
 			TargetIDs: targetIDs,
 			Capacity: core.HostContainerCapacity{
@@ -213,6 +214,7 @@ func wzEqualValues(a, b reflect.Value) bool {
 		return a.String() == b.String()
 	case reflect.Func, reflect.Chan, reflect.UnsafePointer:
 		return a.Pointer() == b.Pointer()
+	case reflect.Invalid:
 	}
 	panic(fmt.Sprintf("wzEqual: unsupported kind %v", a.Kind()))
 }
@@ -311,6 +313,7 @@ func wzDebug(action DashboardAction) string {
 			wzDebugAllocation(action.ResourceAllocation), action.ClearResourceAllocation,
 			wzDebugOption(action.PreparationRequestID, func(id uint64) string { return strconv.FormatUint(id, 10) }),
 			wzDebugOption(action.Queue, func(queue core.ResumeQueueDisposition) string { return wzDebugQueue(queue) }))
+	default:
 	}
 	return fmt.Sprintf("%T%+v", action, action)
 }
@@ -357,6 +360,8 @@ func wzDebugPolicy(policy core.SubagentPolicy) string {
 			wzDebugOption(policy.Straightforward, wzDebugChoice),
 			wzDebugOption(policy.Subtle, wzDebugChoice),
 			policy.Orchestrators)
+	case core.SubagentPolicyNative:
+		return "Native"
 	}
 	return "Native"
 }
@@ -390,6 +395,8 @@ func wzDebugAllocation(allocation core.SessionResourceAllocation) string {
 		return "None"
 	case core.SessionResourceAllocationContainer:
 		return fmt.Sprintf("Some(Container { cpus: %d, memory_bytes: %d })", allocation.Cpus, allocation.MemoryBytes)
+	case core.SessionResourceAllocationAwsEc2:
+		return fmt.Sprintf("Some(%+v)", allocation)
 	}
 	return fmt.Sprintf("Some(%+v)", allocation)
 }
@@ -408,6 +415,8 @@ func wzDebugConsentKind[T any](kind core.ConsentKind, shown []T) string {
 		return "Any"
 	case core.ConsentShown:
 		return fmt.Sprintf("Shown(%+v)", shown)
+	case core.ConsentNone:
+		return "None"
 	}
 	return "None"
 }
@@ -438,7 +447,7 @@ func wzPtr[T any](value T) *T {
 // wzNewDashboard is Rust's `DashboardState::new(config, state,
 // BTreeMap::new())`.
 func wzNewDashboard(configuration core.Config, state core.StateState) *DashboardState {
-	return NewDashboardState(configuration, state, map[string]client.ProfileQuota{})
+	return NewDashboardState(configuration, state, map[string]wiretypes.ProfileQuota{})
 }
 
 // wzFocusIs fails t unless control holds the form's focus.
@@ -1647,13 +1656,13 @@ func aMissingProfileIsLeftOutOfTheProfileStepAndNamed(t *testing.T) {
 	configuration.Profiles["kimi-1"] = wzKimiProfile()
 	dashboard := wzNewDashboard(configuration, core.NewStateState())
 	readyOpenNewWizard(dashboard)
-	answerAvailability(dashboard, func(dashboard *DashboardState) client.RuntimeAvailability {
+	answerAvailability(dashboard, func(dashboard *DashboardState) wiretypes.RuntimeAvailability {
 		answer := availabilityAnswer(dashboard, nil, nil)
 		if _, ok := answer.Profiles["kimi-1"]; !ok {
 			panic("the answer covers kimi-1")
 		}
-		answer.Profiles["kimi-1"] = client.AvailabilityVerdict{
-			Kind: client.AvailabilityVerdictMissing,
+		answer.Profiles["kimi-1"] = wiretypes.AvailabilityVerdict{
+			Kind: wiretypes.AvailabilityVerdictMissing,
 			Reason: "Kimi Code is not installed here: /profiles/kimi does not exist and `kimi` is not " +
 				"on PATH. Install Kimi Code, or turn the profile off in Settings › Profiles.",
 		}
@@ -2404,11 +2413,11 @@ func TestNewSessionProfileStepReconcilesWhenProviderDiscoveryCompletes(t *testin
 // columns and with no reset countdown.
 func newSessionProfileStepShowsWeeklyAndFiveHourPercentages(t *testing.T) {
 	dashboard := dashboardWithSession(runningSession())
-	dashboard.quotas = map[string]client.ProfileQuota{
+	dashboard.quotas = map[string]wiretypes.ProfileQuota{
 		"claude-1": {
 			ProfileID: "claude-1",
 			Harness:   core.HarnessKindClaude,
-			Windows: []client.QuotaWindow{
+			Windows: []wiretypes.QuotaWindow{
 				{
 					Label:                "Week",
 					RemainingPercent:     wzPtr(uint8(63)),
@@ -2569,7 +2578,7 @@ func bareSshTarget() core.TargetTemplate {
 // it opens: the engines of the targets in uninstalled were never installed
 // here, and everything else is there.
 func answerTargetChecks(dashboard *DashboardState, uninstalled []string) {
-	answerAvailability(dashboard, func(dashboard *DashboardState) client.RuntimeAvailability {
+	answerAvailability(dashboard, func(dashboard *DashboardState) wiretypes.RuntimeAvailability {
 		return availabilityAnswer(dashboard, uninstalled, nil)
 	})
 }
@@ -2584,7 +2593,7 @@ func pressBack(t testing.TB, dashboard *DashboardState) DashboardAction {
 	case ModeResume:
 		mode.form.Focus(WizardControlCancel)
 	default:
-		panic("expected a wizard")
+		t.Fatalf("expected a wizard, got %T", mode)
 	}
 	dashboard.HandleKey(key(tea.KeyTab))
 	var focused *WizardControl
@@ -2597,6 +2606,7 @@ func pressBack(t testing.TB, dashboard *DashboardState) DashboardAction {
 		if control, ok := mode.form.Focused(); ok {
 			focused = &control
 		}
+	default:
 	}
 	if focused == nil || *focused != WizardControlBack {
 		t.Fatalf("Tab from Cancel focuses Back, got %v", focused)
@@ -3012,6 +3022,7 @@ func wzSnapshotMode(mode Mode) Mode {
 	case ModeNew:
 		snapshot := *mode.NewWizard
 		return ModeNew{&snapshot}
+	default:
 	}
 	return mode
 }
@@ -3026,6 +3037,7 @@ func wzModeEqual(a, b Mode) bool {
 	case ModeNew:
 		other, ok := b.(ModeNew)
 		return ok && a.equal(other.NewWizard)
+	default:
 	}
 	return wzEqual(a, b)
 }
@@ -3278,6 +3290,7 @@ func resumeLaunch(t testing.TB, check DashboardAction) DashboardAction {
 			t.Fatalf("launch %s", wzDebug(check.Launch))
 		}
 		return check.Launch
+	default:
 	}
 	t.Fatalf("expected the resume check, got %s", wzDebug(check))
 	return nil
@@ -3634,7 +3647,7 @@ func TestMoveRepreparesAfterFeedDisablesSelectedProfile(t *testing.T) {
 		profile := configuration.Profiles[selected]
 		profile.Enabled = false
 		configuration.Profiles[selected] = profile
-		dashboard.SetRuntimeConfig(configuration, core.SharedSnapshot[client.RuntimeAvailability]{})
+		dashboard.SetRuntimeConfig(configuration, core.SharedSnapshot[wiretypes.RuntimeAvailability]{})
 		if step := resumeWizard(dashboard).step; step != WizardStepProfile {
 			t.Fatalf("step %v, want Profile", step)
 		}
@@ -4185,7 +4198,7 @@ func TestAvailabilityAnswersChangeTheOpenPickerOnlyWhenTheyDiffer(t *testing.T) 
 	wzContains(t, before, "docker")
 	wzNotContains(t, before, "checking")
 
-	answerAvailability(dashboard, func(dashboard *DashboardState) client.RuntimeAvailability {
+	answerAvailability(dashboard, func(dashboard *DashboardState) wiretypes.RuntimeAvailability {
 		return availabilityAnswer(dashboard, []string{"docker"}, nil)
 	})
 	gone := strings.Join(drawn(dashboard, 160, 40), "\n")
@@ -4194,7 +4207,7 @@ func TestAvailabilityAnswersChangeTheOpenPickerOnlyWhenTheyDiffer(t *testing.T) 
 	}
 	wzNotContains(t, gone, "unavailable")
 
-	answerAvailability(dashboard, func(dashboard *DashboardState) client.RuntimeAvailability {
+	answerAvailability(dashboard, func(dashboard *DashboardState) wiretypes.RuntimeAvailability {
 		return availabilityAnswer(dashboard, nil, nil)
 	})
 	back := strings.Join(drawn(dashboard, 160, 40), "\n")
@@ -4228,9 +4241,9 @@ func TestAvailabilityAnswersUpdateAWizardAndSpareALaunch(t *testing.T) {
 	if !ok {
 		t.Fatal("the first offered profile exists")
 	}
-	answerAvailability(dashboard, func(dashboard *DashboardState) client.RuntimeAvailability {
+	answerAvailability(dashboard, func(dashboard *DashboardState) wiretypes.RuntimeAvailability {
 		answer := availabilityAnswer(dashboard, nil, nil)
-		answer.Profiles[first] = client.AvailabilityVerdict{Kind: client.AvailabilityVerdictMissing, Reason: "gone"}
+		answer.Profiles[first] = wiretypes.AvailabilityVerdict{Kind: wiretypes.AvailabilityVerdictMissing, Reason: "gone"}
 		return answer
 	})
 	if profile := newWizard(dashboard).profile; profile != profileChoiceProfile(chosen) {
@@ -4239,10 +4252,10 @@ func TestAvailabilityAnswersUpdateAWizardAndSpareALaunch(t *testing.T) {
 	drawn(dashboard, 140, 40)
 
 	newWizard(dashboard).step = WizardStepLaunching
-	answerAvailability(dashboard, func(dashboard *DashboardState) client.RuntimeAvailability {
+	answerAvailability(dashboard, func(dashboard *DashboardState) wiretypes.RuntimeAvailability {
 		answer := availabilityAnswer(dashboard, nil, nil)
 		for id := range answer.Profiles {
-			answer.Profiles[id] = client.AvailabilityVerdict{Kind: client.AvailabilityVerdictMissing, Reason: "gone"}
+			answer.Profiles[id] = wiretypes.AvailabilityVerdict{Kind: wiretypes.AvailabilityVerdictMissing, Reason: "gone"}
 		}
 		return answer
 	})
@@ -4264,7 +4277,7 @@ func TestAChosenRuntimeThatDisappearsReturnsTheWizardToItsStep(t *testing.T) {
 	wizard := newWizard(dashboard)
 	wizard.target = "docker"
 	wizard.step = WizardStepBundle
-	answerAvailability(dashboard, func(dashboard *DashboardState) client.RuntimeAvailability {
+	answerAvailability(dashboard, func(dashboard *DashboardState) wiretypes.RuntimeAvailability {
 		return availabilityAnswer(dashboard, []string{"docker"}, nil)
 	})
 	wizard = newWizard(dashboard)
@@ -4365,7 +4378,7 @@ func aMachineWithoutARuntimeKeepsTheTargetStepAndSaysWhy(t *testing.T) {
 	})
 	dashboard := wzNewDashboard(configuration, core.NewStateState())
 	openNewSessionWizard(dashboard)
-	answerAvailability(dashboard, func(dashboard *DashboardState) client.RuntimeAvailability {
+	answerAvailability(dashboard, func(dashboard *DashboardState) wiretypes.RuntimeAvailability {
 		return availabilityAnswer(dashboard, []string{"podman", "docker"}, []string{"nas"})
 	})
 	dashboard.HandleKey(key(tea.KeyEnter))
@@ -4390,7 +4403,7 @@ func TestUnreachableOnlyTargetBlockingNoticeKeepsRemediation(t *testing.T) {
 	wzAddMachine(&configuration, "machine", bareSshMachine())
 	dashboard := wzNewDashboard(configuration, core.NewStateState())
 	openNewSessionWizard(dashboard)
-	answerAvailability(dashboard, func(dashboard *DashboardState) client.RuntimeAvailability {
+	answerAvailability(dashboard, func(dashboard *DashboardState) wiretypes.RuntimeAvailability {
 		return availabilityAnswer(dashboard, nil, []string{"machine"})
 	})
 	dashboard.beginNewWizard()
@@ -4637,7 +4650,7 @@ func moveShowsTheTargetStepWhenTwoTargetsSuitTheSession(t *testing.T) {
 // dashboard loop does on a host with no Docker: `docker` was never
 // installed, `machine` did not answer, and everything else is there.
 func answerChecksWithoutDocker(dashboard *DashboardState) {
-	answerAvailability(dashboard, func(dashboard *DashboardState) client.RuntimeAvailability {
+	answerAvailability(dashboard, func(dashboard *DashboardState) wiretypes.RuntimeAvailability {
 		return availabilityAnswer(dashboard, []string{"docker"}, []string{"machine"})
 	})
 }
@@ -4703,7 +4716,7 @@ func TestTargetStepsListOnlyWhatIsThereAndNameAnUnresponsiveHost(t *testing.T) {
 		}
 
 		dashboard.wantAvailabilityCheck()
-		answerAvailability(dashboard, func(dashboard *DashboardState) client.RuntimeAvailability {
+		answerAvailability(dashboard, func(dashboard *DashboardState) wiretypes.RuntimeAvailability {
 			answer := availabilityAnswer(dashboard, []string{"docker"}, nil)
 			publishUnreachableMachine(dashboard, &answer, "machine",
 				"Permission denied (publickey).",
@@ -5778,6 +5791,7 @@ func newSessionWizardKeepsItsFrameAcrossSteps(t *testing.T) {
 				title = "Add attached directory"
 			case WizardStepLaunching:
 				title = "Creating session"
+			default:
 			}
 			top := wizardsRowOf(lines, title)
 			row := []rune(lines[top])
@@ -6419,9 +6433,9 @@ func TestNewSessionLikeAChildInAManagedWorktreeIsTopLevelWithItsOwnWorktree(t *t
 	copyOfParent()
 	// An exhausted or logged-out source profile no longer forces a replacement
 	// either: its provider still has profiles the daemon can choose from.
-	answerAvailability(dashboard, func(dashboard *DashboardState) client.RuntimeAvailability {
+	answerAvailability(dashboard, func(dashboard *DashboardState) wiretypes.RuntimeAvailability {
 		answer := availabilityAnswer(dashboard, nil, nil)
-		answer.Profiles[parent.LastProfile] = client.AvailabilityVerdict{Kind: client.AvailabilityVerdictMissing, Reason: "gone"}
+		answer.Profiles[parent.LastProfile] = wiretypes.AvailabilityVerdict{Kind: wiretypes.AvailabilityVerdictMissing, Reason: "gone"}
 		return answer
 	})
 	copyOfParent()

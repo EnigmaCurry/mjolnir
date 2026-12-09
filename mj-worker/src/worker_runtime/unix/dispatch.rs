@@ -997,9 +997,14 @@ pub(super) fn run_relay_coordinator_with_quiesce(
                                             }
                                         }
                                     }
-                                    Err(_) => {
-                                        relay.fail_turn_assessment(generation, "request_failed")?;
-                                        attempt.finish("unchanged", "request_failed");
+                                    Err(error) => {
+                                        let reason = if crate::acp::verdict_client::final_refusal(&error).is_some() {
+                                            "classifier_rejected"
+                                        } else {
+                                            "request_failed"
+                                        };
+                                        relay.fail_turn_assessment(generation, reason)?;
+                                        attempt.finish("unchanged", reason);
                                     }
                                 }
                                 Ok(None)
@@ -3702,7 +3707,45 @@ mod startup_tests {
         }
     }
 
+    async fn applied(
+        events: &mpsc::Sender<RuntimeEvent>,
+        relay: &Arc<RelayCell>,
+        owner: &mj_core::runtime::JoinHandle<Result<()>>,
+    ) {
+        // A journaled marker proves the coordinator finished every earlier event.
+        let frontier = relay.read(|state| state.latest_ordinal()).await;
+        events
+            .send(RuntimeEvent::Notice {
+                message: "test barrier".into(),
+            })
+            .await
+            .unwrap();
+        loop {
+            let seen = relay
+                .read(move |state| {
+                    state
+                        .events_after(0, mj_core::relay::RELAY_EVENT_GENESIS_DIGEST)
+                        .unwrap()
+                        .iter()
+                        .any(|event| {
+                            event.ordinal > frontier
+                                && matches!(&event.observation, RelayObservation::Notice { message } if message == "test barrier")
+                        })
+                })
+                .await;
+            if seen {
+                return;
+            }
+            assert!(
+                !owner.is_finished(),
+                "coordinator exited before applying events"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
     // Hard-won: 4cb21a5d8 review: the actor's startup deadline could fail a harness that became ready during its write
+    // Hard-won: b2b727583: startup events and paused deadlines raced the relay writer.
     #[tokio::test(start_paused = true)]
     async fn harness_startup_ready_and_expiry_have_one_outcome() {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3882,17 +3925,17 @@ mod startup_tests {
                     };
                     let before_deadline = allowance - std::time::Duration::from_secs(1);
                     events.send(initialized()).await.unwrap();
-                    consumed(&events, &coordinator).await;
+                    applied(&events, &relay, &coordinator).await;
                     tokio::time::advance(before_deadline).await;
                     assert!(!coordinator.is_finished());
                     events.send(opened()).await.unwrap();
-                    consumed(&events, &coordinator).await;
+                    applied(&events, &relay, &coordinator).await;
                     tokio::time::advance(before_deadline).await;
                     assert!(!coordinator.is_finished());
                     // Neither a stale phase nor a duplicate opening extends the stall window.
                     events.send(initialized()).await.unwrap();
                     events.send(opened()).await.unwrap();
-                    consumed(&events, &coordinator).await;
+                    applied(&events, &relay, &coordinator).await;
                     tokio::time::advance(std::time::Duration::from_secs(1)).await;
                     expiry_result = Some(
                         tokio::time::timeout(std::time::Duration::from_millis(1), &mut coordinator)
@@ -3940,7 +3983,7 @@ mod startup_tests {
                     wake.send(()).await.unwrap();
                 }
                 Arrival::BatchedRestart => {
-                    consumed(&events, &coordinator).await;
+                    applied(&events, &relay, &coordinator).await;
                     tokio::time::advance(allowance - std::time::Duration::from_secs(1)).await;
                     tokio::task::yield_now().await;
                     assert!(
@@ -4000,7 +4043,7 @@ mod startup_tests {
                         })
                         .await
                         .unwrap();
-                    consumed(&events, &coordinator).await;
+                    applied(&events, &relay, &coordinator).await;
                     tokio::time::advance(allowance).await;
                 }
             }
@@ -4287,7 +4330,6 @@ mod staged_reload_tests {
     #[tokio::test]
     async fn reload_commit_refused_busy_wrong_store_and_private_preparation_leave_live_files_intact()
      {
-        let _ = mj_harness_install::login_environment::initialize_from_parent();
         for reason in ["busy", "store", "preparation"] {
             let dir = tempfile::tempdir().unwrap();
             let (relay, mut launch, store) = setup(dir.path());
@@ -4415,7 +4457,6 @@ mod staged_reload_tests {
 
     #[tokio::test]
     async fn reload_commit_session_fault_returns_typed_failure_and_worker_startup_exit() {
-        let _ = mj_harness_install::login_environment::initialize_from_parent();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_owned();
         let (relay, launch, store) = setup(&root);

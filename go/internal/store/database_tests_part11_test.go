@@ -1121,6 +1121,88 @@ func TestUnsettledFallbackTerminalDefersSpillingSettledTools(t *testing.T) {
 	dtTrue(t, core.TranscriptBodyDetailTrimmed(spilled[0].Body))
 }
 
+func TestSaveMaterializedSessionPreservesSpillAcrossLegacyJSONEscaping(t *testing.T) {
+	path := dtDatabase(t, "mj.sqlite3")
+	setupSpilled := func(sessionID string) (*core.TranscriptItem, []byte, *core.MaterializedSession) {
+		t.Helper()
+		record := session(sessionID, "project-1")
+		dtOK(t, SaveSessionTo(path, &record))
+		projection := core.MaterializedSessionEmpty(sessionID)
+		projection.AppliedEventOrdinal = 10
+		projection.AppliedEventDigest = EventDigest(10)
+		tool := &core.TranscriptItem{
+			StableID:        "tool:escape-1",
+			Position:        2,
+			CreatedAtMs:     1_000,
+			LastChangedAtMs: 1_000,
+			Body: core.TranscriptBodyTool{
+				Call: core.OpaqueToolCallFromValue(dtValue(t, map[string]any{
+					"toolCallId": "escape-1",
+					"title":      "Check a<b\u2028line",
+					"kind":       "execute",
+					"status":     "completed",
+					"rawInput":   map[string]any{"command": "cargo test", "padding": strings.Repeat("x", 8_000)},
+				})),
+				TerminalOutputs: []core.TerminalOutputRecord{},
+				TerminalRefs:    []string{},
+			},
+		}
+		projection.Transcript = []*core.TranscriptItem{tool}
+		dtOK(t, SaveMaterializedSessionTo(path, &projection))
+		spilled := dtMust(SpillAndTrimSettledToolsThroughFrom(path, sessionID, 10))
+		dtEqual(t, len(spilled), 1)
+		dtTrue(t, core.TranscriptBodyDetailTrimmed(spilled[0].Body))
+		legacyBody, err := legacyDatabaseMarshalJSON(spilled[0].Body)
+		dtOK(t, err)
+		// Baseline SetEscapeHTML(false) kept "<" literal while escaping U+2028.
+		dtTrue(t, strings.Contains(string(legacyBody), "a<b"))
+		dtTrue(t, strings.Contains(string(legacyBody), `\u2028`))
+		reinstalled := dtMust(LoadMaterializedSessionFrom(path, sessionID))
+		return tool, legacyBody, reinstalled
+	}
+
+	connection := dtMust(open(path))
+	defer connection.Close()
+
+	// Exact baseline SetEscapeHTML(false) encoding preserves the spill pointer.
+	sessionID := "session-legacy-spill-escape"
+	tool, legacyBody, reinstalled := setupSpilled(sessionID)
+	dtExec(t, connection,
+		"UPDATE materialized_transcript_items SET body_json = ?3 WHERE session_id = ?1 AND stable_id = ?2",
+		sessionID, tool.StableID, string(legacyBody))
+	dtOK(t, SaveMaterializedSessionTo(path, reinstalled))
+	var offset sql.NullInt64
+	dtOK(t, connection.QueryRow(
+		"SELECT detail_offset FROM materialized_transcript_items WHERE session_id = ?1 AND stable_id = ?2",
+		sessionID, tool.StableID).Scan(&offset))
+	dtTrue(t, offset.Valid)
+	detail := dtMust(LoadToolCallDetailFrom(path, sessionID, tool.StableID))
+	dtTrue(t, detail != nil)
+
+	// Damaged rows (trailing garbage or duplicate top-level member) must each
+	// be replaced on a fresh spilled row so neither keeps a broken body.
+	for _, tc := range []struct {
+		id     string
+		damage func([]byte) string
+	}{
+		{id: "session-damaged-trailing", damage: func(b []byte) string { return string(b) + " trailing" }},
+		{id: "session-damaged-duplicate", damage: func(b []byte) string { return `{"kind":"tool",` + strings.TrimPrefix(string(b), `{`) }},
+	} {
+		damagedTool, damagedLegacy, damagedReinstall := setupSpilled(tc.id)
+		damaged := tc.damage(damagedLegacy)
+		dtExec(t, connection,
+			"UPDATE materialized_transcript_items SET body_json = ?3 WHERE session_id = ?1 AND stable_id = ?2",
+			tc.id, damagedTool.StableID, damaged)
+		dtOK(t, SaveMaterializedSessionTo(path, damagedReinstall))
+		var repairedBody string
+		var repairedOffset sql.NullInt64
+		dtOK(t, connection.QueryRow(
+			"SELECT body_json, detail_offset FROM materialized_transcript_items WHERE session_id = ?1 AND stable_id = ?2",
+			tc.id, damagedTool.StableID).Scan(&repairedBody, &repairedOffset))
+		dtTrue(t, repairedBody != damaged && json.Valid([]byte(repairedBody)) && !repairedOffset.Valid)
+	}
+}
+
 func TestLoadToolCallDetailJoinsSpilledReferencedStandaloneTerminal(t *testing.T) {
 	path := dtDatabase(t, "mj.sqlite3")
 	sessionID := "session-referenced-terminal-detail"
@@ -2491,4 +2573,66 @@ func TestSupersededProtocolAndToolSpillLeaveReplacementStateIntact(t *testing.T)
 	_, err := SpillAndTrimSettledToolsVersioned("session-1", stale, 2)
 	dtTrue(t, errors.As(dtErr(t, err), &superseded))
 	dtEqual(t, dtMust(LoadMaterializedSession("session-1")), before)
+}
+
+func TestRecordPermanentChildCloseIntentPreservesLiveStatesAndParks(t *testing.T) {
+	const child = "MJ_TEST_PERMANENT_CHILD_CLOSE"
+	if _, ok := os.LookupEnv(child); !ok {
+		targets.NewIsolatedTest(targets.TestName("database::tests",
+			"TestRecordPermanentChildCloseIntentPreservesLiveStatesAndParks")).
+			Env(child, "1").
+			IsolatedStore(t.TempDir()).
+			Run()
+		return
+	}
+	_ = InstallIsolatedTestWriter()
+	parent := session("parent", "project")
+	dtOK(t, SaveSession(&parent))
+	for _, step := range []struct {
+		id       string
+		initial  core.SessionState
+		expected core.SessionState
+	}{
+		{"disconnected", core.SessionStateDisconnected, core.SessionStateDisconnected},
+		{"checkpointing", core.SessionStateCheckpointing, core.SessionStateCheckpointing},
+		{"borrower", core.SessionStateParked, core.SessionStateDestroying},
+		{"owner", core.SessionStateParked, core.SessionStateClosing},
+		{"error", core.SessionStateError, core.SessionStateError},
+		{"closing", core.SessionStateClosing, core.SessionStateClosing},
+		{"stopped", core.SessionStateStopped, core.SessionStateStopped},
+	} {
+		record := session(step.id, "project")
+		record.State = step.initial
+		record.Target = core.TargetLocatorLocalBare{WorkerRoot: "/worker/" + step.id}
+		dtOK(t, SaveSession(&record))
+		connection := dtOpen(t, DatabasePath())
+		relation := testSubagent("parent", step.id)
+		relation.ResumeWithParent = true
+		encoded, err := json.Marshal(relation)
+		dtOK(t, err)
+		dtExec(t, connection, "INSERT INTO subagent_sessions(child_session_id,parent_session_id,request_key,record_json) VALUES (?1,'parent',?1,?2)", step.id, string(encoded))
+		if step.id == "borrower" {
+			dtExec(t, connection, "UPDATE environment_bindings SET environment_id=(SELECT environment_id FROM environment_bindings WHERE session_id='parent') WHERE session_id=?1", step.id)
+		}
+		dtOK(t, RecordPermanentChildCloseIntent(step.id))
+		var expectedKind *core.CloseKind
+		if step.expected == core.SessionStateDestroying || step.expected == core.SessionStateStopped {
+			kind := core.CloseKindClose
+			expectedKind = &kind
+		}
+		for range 2 {
+			snapshot := dtMust(ActorSubmissionCheck(step.id, nil))
+			dtTrue(t, snapshot.State != nil && *snapshot.State == step.expected, step.id)
+			dtEqual(t, snapshot.CloseKind, expectedKind, step.id)
+			dtTrue(t, !snapshot.ResumeWithParent, step.id)
+			if expectedKind == nil {
+				loaded := dtMust(LoadSessionRecord(step.id))
+				dtOK(t, SaveLifecycleSession(loaded))
+			}
+		}
+	}
+	rolledBack := dtMust(LoadSessionRecord("closing"))
+	rolledBack.State = core.SessionStateError
+	dtOK(t, SaveLifecycleSession(rolledBack))
+	dtEqual(t, dtMust(ActorSubmissionCheck("closing", nil)).CloseKind, (*core.CloseKind)(nil))
 }

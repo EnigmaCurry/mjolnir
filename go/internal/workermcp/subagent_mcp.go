@@ -22,7 +22,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -32,6 +31,7 @@ import (
 	"github.com/BrokkAi/acp-go/jsonvalue"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/serdejson"
 )
 
 // handbackUnansweredAdvice is a child's advice when Mjolnir has not
@@ -60,8 +60,9 @@ func isSpawn(action core.SubagentToolAction) bool {
 	switch action.(type) {
 	case core.SubagentToolActionSpawn, core.SubagentToolActionSpawnOrchestrator:
 		return true
+	default:
+		return false
 	}
-	return false
 }
 
 // unansweredAdvice is what to do about a request Mjolnir has not answered,
@@ -74,11 +75,12 @@ func unansweredAdvice(action core.SubagentToolAction) string {
 		return "The fetch is safe to repeat; call fetch again for its result."
 	case core.SubagentToolActionRequestReview:
 		return reviewUnansweredAdvice
+	default:
+		if isSpawn(action) {
+			return spawnLookupAdvice
+		}
+		return unansweredAdviceText
 	}
-	if isSpawn(action) {
-		return spawnLookupAdvice
-	}
-	return unansweredAdviceText
 }
 
 // DaemonContact is what the worker can say about a request the daemon has
@@ -97,7 +99,7 @@ type DaemonContact struct {
 // deny_unknown_fields does.
 func (c *DaemonContact) UnmarshalJSON(data []byte) error {
 	type plain DaemonContact
-	return subagentMCPDecodeStrict(data, (*plain)(c), true)
+	return serdejson.Decode(data, (*plain)(c), serdejson.Options{Deny: true})
 }
 
 // daemonContactFromReply reads the contact from a worker answer. An older
@@ -430,7 +432,7 @@ type callParams struct {
 // UnmarshalJSON requires name, as serde does.
 func (p *callParams) UnmarshalJSON(data []byte) error {
 	type plain callParams
-	return subagentMCPDecodeStrict(data, (*plain)(p), false)
+	return serdejson.Decode(data, (*plain)(p), serdejson.Options{})
 }
 
 // arguments is the call's arguments as JSON text, null when absent.
@@ -456,7 +458,7 @@ type spawnArgs struct {
 
 func (a *spawnArgs) UnmarshalJSON(data []byte) error {
 	type plain spawnArgs
-	return subagentMCPDecodeStrict(data, (*plain)(a), true)
+	return serdejson.Decode(data, (*plain)(a), serdejson.Options{Deny: true})
 }
 
 // spawnOrchestratorArgs: Target and Repos are nil when not given.
@@ -470,7 +472,7 @@ type spawnOrchestratorArgs struct {
 
 func (a *spawnOrchestratorArgs) UnmarshalJSON(data []byte) error {
 	type plain spawnOrchestratorArgs
-	return subagentMCPDecodeStrict(data, (*plain)(a), true)
+	return serdejson.Decode(data, (*plain)(a), serdejson.Options{Deny: true})
 }
 
 // listTargetsArgs takes no arguments and refuses any.
@@ -478,7 +480,7 @@ type listTargetsArgs struct{}
 
 func (a *listTargetsArgs) UnmarshalJSON(data []byte) error {
 	type plain listTargetsArgs
-	return subagentMCPDecodeStrict(data, (*plain)(a), true)
+	return serdejson.Decode(data, (*plain)(a), serdejson.Options{Deny: true})
 }
 
 type childArgs struct {
@@ -487,7 +489,7 @@ type childArgs struct {
 
 func (a *childArgs) UnmarshalJSON(data []byte) error {
 	type plain childArgs
-	return subagentMCPDecodeStrict(data, (*plain)(a), true)
+	return serdejson.Decode(data, (*plain)(a), serdejson.Options{Deny: true})
 }
 
 type sendMessageArgs struct {
@@ -497,7 +499,7 @@ type sendMessageArgs struct {
 
 func (a *sendMessageArgs) UnmarshalJSON(data []byte) error {
 	type plain sendMessageArgs
-	return subagentMCPDecodeStrict(data, (*plain)(a), true)
+	return serdejson.Decode(data, (*plain)(a), serdejson.Options{Deny: true})
 }
 
 type fetchArgs struct {
@@ -508,7 +510,7 @@ type fetchArgs struct {
 
 func (a *fetchArgs) UnmarshalJSON(data []byte) error {
 	type plain fetchArgs
-	return subagentMCPDecodeStrict(data, (*plain)(a), true)
+	return serdejson.Decode(data, (*plain)(a), serdejson.Options{Deny: true})
 }
 
 type handbackArgs struct {
@@ -517,7 +519,7 @@ type handbackArgs struct {
 
 func (a *handbackArgs) UnmarshalJSON(data []byte) error {
 	type plain handbackArgs
-	return subagentMCPDecodeStrict(data, (*plain)(a), true)
+	return serdejson.Decode(data, (*plain)(a), serdejson.Options{Deny: true})
 }
 
 // callWithBudgetAndOptions answers one mj-agents tool call, waiting for the
@@ -859,7 +861,7 @@ func roleToolDefinitions(role core.SubagentMcpRole, options ParentTools) []jsonv
 		case "list_agents":
 			definition = readOnly(tool(
 				"list_agents",
-				"List this parent's Mjolnir child sessions and status, including resolved effort, pending_messages, and recent message_deliveries (mailbox or turn routing; a failed delivery does not change the child's state). A child whose last turn failed with promptable true can be resumed with send_message. A finished child has parked true when its worker was stopped (stopping its harness and child processes; a detached process may keep running). facts.finish lists worker-observed running processes and working tree at turn end (Mjolnir's observation, not the child's claim).",
+				"List this parent's Mjolnir child sessions and status, including resolved effort, pending_messages, and recent message_deliveries (older delivered and acknowledged entries are omitted and counted; mailbox or turn routing; a failed delivery does not change the child's state). A child whose last turn failed with promptable true can be resumed with send_message. A finished child has parked true when its worker was stopped (stopping its harness and child processes; a detached process may keep running). facts.finish lists worker-observed running processes and working tree at turn end (Mjolnir's observation, not the child's claim).",
 				subagentObject("type", "object", "additionalProperties", false),
 			))
 		case "list_targets":
@@ -933,7 +935,7 @@ type askOracleArgs struct {
 
 func (a *askOracleArgs) UnmarshalJSON(data []byte) error {
 	type plain askOracleArgs
-	return subagentMCPDecodeStrict(data, (*plain)(a), true)
+	return serdejson.Decode(data, (*plain)(a), serdejson.Options{Deny: true})
 }
 
 // reviewToolDefinitions are the tools of the separate mj-review server.
@@ -944,12 +946,19 @@ func reviewToolDefinitions() []jsonvalue.Object {
 			"Request review of committed work before pushing. Reviews HEAD of each worktree in `paths` together, in one review (default: the repository that contains your working directory). The verdict arrives later as a Mjolnir message.",
 			subagentObject(
 				"type", "object",
-				"properties", subagentObject("paths", subagentObject(
-					"type", "array",
-					"minItems", 1,
-					"items", subagentObject("type", "string"),
-					"description", "Worktrees of workspace repositories to review together.",
-				)),
+				"properties", subagentObject(
+					"paths", subagentObject(
+						"type", "array",
+						"minItems", 1,
+						"items", subagentObject("type", "string"),
+						"description", "Worktrees of workspace repositories to review together.",
+					),
+					"base", subagentObject(
+						"type", "string",
+						"enum", []any{"auto", "default"},
+						"description", "Comparison base for this review. Omit or pass \"auto\" to use a published remote prerequisite branch when stacked on a non-default branch; pass \"default\" to review the full diff against the repository's default branch (required before pushing a stacked branch directly to the default branch).",
+					),
+				),
 				"additionalProperties", false,
 			),
 		),
@@ -995,12 +1004,34 @@ func reviewToolDefinitions() []jsonvalue.Object {
 }
 
 type requestReviewArgs struct {
-	Paths *[]string `json:"paths"`
+	Paths *[]string   `json:"paths"`
+	Base  *reviewBase `json:"base"`
+}
+
+// reviewBase is Rust's `ReviewBase` enum, snake_case.
+type reviewBase string
+
+const (
+	reviewBaseAuto    reviewBase = "auto"
+	reviewBaseDefault reviewBase = "default"
+)
+
+func (b *reviewBase) UnmarshalJSON(data []byte) error {
+	var name string
+	if err := json.Unmarshal(data, &name); err != nil {
+		return fmt.Errorf("invalid type: %s, expected a string", strings.TrimSpace(string(data)))
+	}
+	switch reviewBase(name) {
+	case reviewBaseAuto, reviewBaseDefault:
+		*b = reviewBase(name)
+		return nil
+	}
+	return fmt.Errorf("unknown variant `%s`, expected `auto` or `default`", name)
 }
 
 func (a *requestReviewArgs) UnmarshalJSON(data []byte) error {
 	type plain requestReviewArgs
-	return subagentMCPDecodeStrict(data, (*plain)(a), true)
+	return serdejson.Decode(data, (*plain)(a), serdejson.Options{Deny: true})
 }
 
 type overrideReviewArgs struct {
@@ -1010,7 +1041,7 @@ type overrideReviewArgs struct {
 
 func (a *overrideReviewArgs) UnmarshalJSON(data []byte) error {
 	type plain overrideReviewArgs
-	return subagentMCPDecodeStrict(data, (*plain)(a), true)
+	return serdejson.Decode(data, (*plain)(a), serdejson.Options{Deny: true})
 }
 
 type overrideEntry struct {
@@ -1020,7 +1051,7 @@ type overrideEntry struct {
 
 func (e *overrideEntry) UnmarshalJSON(data []byte) error {
 	type plain overrideEntry
-	return subagentMCPDecodeStrict(data, (*plain)(e), true)
+	return serdejson.Decode(data, (*plain)(e), serdejson.Options{Deny: true})
 }
 
 type setReviewBaselineArgs struct {
@@ -1030,7 +1061,7 @@ type setReviewBaselineArgs struct {
 
 func (a *setReviewBaselineArgs) UnmarshalJSON(data []byte) error {
 	type plain setReviewBaselineArgs
-	return subagentMCPDecodeStrict(data, (*plain)(a), true)
+	return serdejson.Decode(data, (*plain)(a), serdejson.Options{Deny: true})
 }
 
 // reviewAction builds the action for one review tool call, refusing empty
@@ -1048,6 +1079,7 @@ func reviewAction(name string, arguments json.RawMessage) (core.SubagentToolActi
 		if err := json.Unmarshal(arguments, &args); err != nil {
 			return nil, err
 		}
+		defaultBase := args.Base != nil && *args.Base == reviewBaseDefault
 		if args.Paths != nil && len(*args.Paths) == 0 {
 			return nil, errors.New("request_review paths cannot be empty; omit it for the repository of your working directory")
 		}
@@ -1058,7 +1090,7 @@ func reviewAction(name string, arguments json.RawMessage) (core.SubagentToolActi
 		if slices.ContainsFunc(paths, func(path string) bool { return strings.TrimSpace(path) == "" }) {
 			return nil, errors.New("request_review paths cannot contain an empty path")
 		}
-		return core.SubagentToolActionRequestReview{Paths: paths}, nil
+		return core.SubagentToolActionRequestReview{Paths: paths, DefaultBase: defaultBase}, nil
 	case "override_review":
 		if subagentMCPHasMember(arguments, "reason") && !subagentMCPHasMember(arguments, "overrides") {
 			return nil, errors.New("override_review now takes `overrides`, a list of {finding, reason} entries, one per finding you will not fix")
@@ -1276,87 +1308,6 @@ func subagentMCPDecodeValue(data []byte) (any, error) {
 		return nil, errors.New("trailing characters")
 	}
 	return value, nil
-}
-
-// subagentMCPDecodeStrict decodes the JSON object data into target (a
-// pointer to a struct without its own UnmarshalJSON) as serde's derived
-// Deserialize does: with deny, the first member in input order that is not
-// a field is refused; then the first missing required field in declaration
-// order. A field is optional when it is a pointer, omitempty, or tagged
-// serde:"default".
-func subagentMCPDecodeStrict(data []byte, target any, deny bool) error {
-	known, required := subagentMCPFields(reflect.TypeOf(target))
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	open, err := decoder.Token()
-	if err != nil {
-		return err
-	}
-	if delim, ok := open.(json.Delim); !ok || delim != '{' {
-		return fmt.Errorf("invalid type: %s, expected a map", strings.TrimSpace(string(data)))
-	}
-	present := map[string]bool{}
-	for decoder.More() {
-		key, err := decoder.Token()
-		if err != nil {
-			return err
-		}
-		name, _ := key.(string)
-		if deny && !slices.Contains(known, name) {
-			return fmt.Errorf("unknown field `%s`, %s", name, subagentMCPExpected(known))
-		}
-		present[name] = true
-		var skipped json.RawMessage
-		if err := decoder.Decode(&skipped); err != nil {
-			return err
-		}
-	}
-	for _, name := range required {
-		if !present[name] {
-			return fmt.Errorf("missing field `%s`", name)
-		}
-	}
-	return json.Unmarshal(data, target)
-}
-
-// subagentMCPFields lists a struct type's JSON member names and the
-// required ones, following the struct-tag rules of subagentMCPDecodeStrict.
-func subagentMCPFields(t reflect.Type) (known, required []string) {
-	for t.Kind() == reflect.Pointer {
-		t = t.Elem()
-	}
-	for i := 0; i < t.NumField(); i++ {
-		field := t.Field(i)
-		name, options, _ := strings.Cut(field.Tag.Get("json"), ",")
-		if name == "-" || !field.IsExported() {
-			continue
-		}
-		if name == "" {
-			name = field.Name
-		}
-		known = append(known, name)
-		optional := field.Type.Kind() == reflect.Pointer || strings.Contains(options, "omitempty") || field.Tag.Get("serde") == "default"
-		if !optional {
-			required = append(required, name)
-		}
-	}
-	return known, required
-}
-
-// subagentMCPExpected is serde's list of the fields an unknown one is not.
-func subagentMCPExpected(names []string) string {
-	quoted := make([]string, len(names))
-	for i, name := range names {
-		quoted[i] = "`" + name + "`"
-	}
-	switch len(quoted) {
-	case 0:
-		return "there are no fields"
-	case 1:
-		return "expected " + quoted[0]
-	case 2:
-		return "expected " + quoted[0] + " or " + quoted[1]
-	}
-	return "expected one of " + strings.Join(quoted, ", ")
 }
 
 // subagentPathStartsWith is Rust's Path::starts_with: base's components are

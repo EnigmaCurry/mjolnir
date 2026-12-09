@@ -38,8 +38,8 @@ import (
 
 	"github.com/BrokkAi/acp-go/jsonvalue"
 
-	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
 const mintPath = "/muse-code/key"
@@ -53,12 +53,6 @@ const (
 	tokenPath     = "/oidc/device/token/"
 	oauthClientID = "1031625952748946"
 )
-
-// refreshAhead is how long before the recorded expiry a login is refreshed.
-// It spans two quota polls, so the credential sync hands the new login to
-// running sessions before their copies run out and have to spend the same
-// refresh token themselves.
-const refreshAhead = 20 * time.Minute
 
 // loginExpired is the dashboard's marker for a rejected login; it renders
 // this text as is.
@@ -88,6 +82,8 @@ type MuseUsageWindow struct {
 
 // MuseUsage is what Meta's key endpoint said about the subscription's
 // usage.
+//
+//sumtype:decl
 type MuseUsage interface {
 	isMuseUsage()
 }
@@ -383,8 +379,31 @@ type museLogin struct {
 	expiresAt *int64
 }
 
-func (l *museLogin) refreshDue(now int64) bool {
-	return l.expiresAt != nil && core.SaturatingSubInt64(*l.expiresAt, now) < int64(refreshAhead/time.Second)
+// grantFacts is what a refresher knows about this login. Muse counts seconds,
+// and a stored API key names no expiry.
+func (l *museLogin) grantFacts(refusal core.RefreshRefusal) core.GrantFacts {
+	var expiresAtMs *int64
+	if l.expiresAt != nil {
+		ms := saturatingMulSeconds(*l.expiresAt)
+		expiresAtMs = &ms
+	}
+	return core.GrantFacts{
+		Refreshable:   l.refreshToken != nil,
+		ExpiresAtMs:   expiresAtMs,
+		Refusal:       refusal,
+		AccessPresent: true,
+	}
+}
+
+// saturatingMulSeconds is Rust's `seconds.saturating_mul(1000)`.
+func saturatingMulSeconds(seconds int64) int64 {
+	if seconds > math.MaxInt64/1000 {
+		return math.MaxInt64
+	}
+	if seconds < math.MinInt64/1000 {
+		return math.MinInt64
+	}
+	return seconds * 1000
 }
 
 // freshAccessToken hands back an access token to query with, refreshing the
@@ -393,21 +412,33 @@ func (l *museLogin) refreshDue(now int64) bool {
 // and re-reads the login once the lock is held, so a refresh Muse finished
 // meanwhile is used instead of spending its refresh token a second time.
 func freshAccessToken(ctx context.Context, logger *slog.Logger, httpClient *http.Client, home string, authBaseURL string, rejected *string) (string, error) {
+	rule, ok := core.HarnessKindMuse.RefreshRule()
+	if !ok {
+		return "", errors.New("Muse logins are refreshed ahead of expiry")
+	}
 	initial, err := readLogin(ctx, home)
 	if err != nil {
 		return "", err
 	}
 	now := int64(core.EpochSeconds())
-	if rejected == nil && !initial.refreshDue(now) {
-		return initial.accessToken, nil
+	nowMs := saturatingMulSeconds(now)
+	initialRefusal := core.RefreshRefusalNone
+	if rejected != nil {
+		initialRefusal = core.RefreshRefusalRefused
 	}
-	if initial.refreshToken == nil {
-		// A stored API key, or a login without a refresh grant: nothing
-		// here can renew it.
+	first := initial.grantFacts(initialRefusal)
+	switch core.RefreshDecisionOf(rule, &first, nowMs, core.RefreshAdmissionOpen, nil).(type) {
+	case core.RefreshDecisionWait:
+		// Nothing here can renew it, or it is not due: a stored API key, a
+		// login without a refresh grant, or enough life left. A rejected
+		// token with no grant to renew is a rejected login.
 		if rejected != nil {
 			return "", loginRejected{}
 		}
 		return initial.accessToken, nil
+	case core.RefreshDecisionLock:
+	case core.RefreshDecisionDefer, core.RefreshDecisionReuse, core.RefreshDecisionExchange, core.RefreshDecisionRefused:
+		return "", errors.New("the Muse refresh decision skipped the lock")
 	}
 
 	// Held until this function returns.
@@ -420,13 +451,23 @@ func freshAccessToken(ctx context.Context, logger *slog.Logger, httpClient *http
 	if err != nil {
 		return "", err
 	}
-	var renewedMeanwhile bool
+	// The wait for the lock took time: judge the reread login at the moment
+	// it was read.
+	lockedMs := saturatingMulSeconds(int64(core.EpochSeconds()))
+	// A refusal names the token the endpoint refused; another one is another
+	// process's renewal. A login that lost its grant is judged below, after
+	// renewal by someone else has had its say.
+	refusal := core.RefreshRefusalNone
 	if rejected != nil {
-		renewedMeanwhile = active.accessToken != *rejected
-	} else {
-		renewedMeanwhile = !active.refreshDue(now)
+		if active.accessToken != *rejected {
+			refusal = core.RefreshRefusalSuperseded
+		} else {
+			refusal = core.RefreshRefusalRefused
+		}
 	}
-	if renewedMeanwhile {
+	locked := active.grantFacts(refusal)
+	locked.Refreshable = true
+	if _, exchange := core.RefreshDecisionOf(rule, &first, lockedMs, core.RefreshAdmissionOpen, &locked).(core.RefreshDecisionExchange); !exchange {
 		return active.accessToken, nil
 	}
 	if active.refreshToken == nil {
@@ -748,8 +789,8 @@ func idleHistorySince(now uint64) uint64 {
 //
 // A probe served from the gate during a rate limit observed nothing, and a
 // failed one neither, so neither counts.
-func idleWindows(history []client.ProfileQuota, now uint64) []client.QuotaWindow {
-	var observed *client.ProfileQuota
+func idleWindows(history []wiretypes.ProfileQuota, now uint64) []wiretypes.QuotaWindow {
+	var observed *wiretypes.ProfileQuota
 	for i := range history {
 		report := &history[i]
 		if report.Error == nil && (report.Extra == nil || !strings.HasPrefix(*report.Extra, RateLimitedPrefix)) {
@@ -775,7 +816,7 @@ func idleWindows(history []client.ProfileQuota, now uint64) []client.QuotaWindow
 		week.Resets = nil
 		week.ResetsAtEpochSeconds = nil
 	}
-	return []client.QuotaWindow{week}
+	return []wiretypes.QuotaWindow{week}
 }
 
 // optionalWindow is subsUsage[key] as an object, nil when absent or null.

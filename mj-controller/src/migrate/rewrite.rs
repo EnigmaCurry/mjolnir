@@ -467,6 +467,7 @@ mod config_migration_tests {
                     old_config.join("ec2/instance/known_hosts").display()
                 ),
             ],
+            os: Default::default(),
         };
         config.machines.insert(
             MachineId::new("ec2-ssh").unwrap(),
@@ -497,6 +498,7 @@ mod config_migration_tests {
             user: None,
             identity_file: Some(old_home.join(".ssh/id_key")),
             extra_args: vec![format!("-i{}", old_home.join(".ssh/other").display())],
+            os: Default::default(),
         };
         config.machines.insert(
             MachineId::new("personal-ssh").unwrap(),
@@ -544,6 +546,7 @@ mod config_migration_tests {
                 user: None,
                 identity_file: Some(old_home.join(".ssh/source-key")),
                 extra_args: vec![],
+                os: Default::default(),
             },
             historical_local_templates: std::collections::BTreeMap::from([
                 (
@@ -707,6 +710,7 @@ mod config_migration_tests {
                 user: None,
                 identity_file: None,
                 extra_args: vec![],
+                os: Default::default(),
             },
             historical_local_templates: Default::default(),
         };

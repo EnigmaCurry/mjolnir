@@ -7,10 +7,13 @@ use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow, bail};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::elicitation::ElicitationResponse;
-use crate::project_memory::{ProjectMemorySnapshot, ReplicaReplaceOutcome, TreeVersion};
+use crate::project_memory::{
+    ProjectMemoryManifest, ProjectMemorySnapshot, ReplicaReplaceOutcome, TreeVersion,
+};
 
 use super::snapshot::{RelayCommand, RelayEvent, RelayOperationalState};
 use super::{
@@ -215,6 +218,46 @@ pub struct ProjectMemoryTurnSnapshot {
     pub tree: ProjectMemoryWireTree,
 }
 
+/// The manifests of a turn snapshot (protocol 111). `tree` is `None` when the
+/// replica equals `base`, so a worker that made no edits sends one manifest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectMemoryTurnManifest {
+    pub id: String,
+    pub base: ProjectMemoryManifest,
+    pub tree: Option<ProjectMemoryManifest>,
+}
+
+/// File contents keyed by their SHA-256 digest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectMemoryBlobBatch {
+    pub blobs: std::collections::BTreeMap<String, String>,
+}
+
+/// The merged tree as a manifest, with only the contents the worker does not
+/// already hold from its frozen snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectMemoryDeliverDelta {
+    pub manifest: ProjectMemoryManifest,
+    pub blobs: std::collections::BTreeMap<String, String>,
+}
+
+/// Serialize `value` as gzip-compressed JSON bytes. Run on a blocking thread.
+pub fn encode_gzip_json<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    serde_json::to_writer(&mut encoder, value).context("compress project-memory transfer")?;
+    encoder.finish().context("finish project-memory gzip")
+}
+
+/// Inverse of [`encode_gzip_json`]. Run on a blocking thread; expansion has no
+/// size cap because both endpoints are trusted mj processes.
+pub fn decode_gzip_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    serde_json::from_reader(flate2::read::GzDecoder::new(bytes))
+        .context("decompress project-memory transfer")
+}
+
 impl ProjectMemoryWireSnapshot {
     pub fn encode(
         baseline: ProjectMemorySnapshot,
@@ -250,6 +293,17 @@ pub enum ProjectMemoryTransferAction {
         absorbed: Option<String>,
         head_version: TreeVersion,
     },
+    /// Protocol 111: [`BeginTurnSnapshot`](Self::BeginTurnSnapshot) answered
+    /// with a [`ProjectMemoryTurnManifest`] instead of both trees.
+    BeginTurnManifest {
+        absorbed: Option<String>,
+        head_version: TreeVersion,
+    },
+    /// Protocol 111: contents of the frozen turn snapshot, by digest.
+    ReadTurnBlobs {
+        id: String,
+        digests: Vec<String>,
+    },
     ReadSnapshotPage {
         transfer_id: u64,
         offset: u64,
@@ -281,8 +335,18 @@ pub enum ProjectMemoryTransferAction {
 )]
 pub enum ProjectMemoryUploadKind {
     InstallSnapshot,
-    ReplaceTree { expected_replica: TreeVersion },
-    Deliver { id: String, version: TreeVersion },
+    ReplaceTree {
+        expected_replica: TreeVersion,
+    },
+    Deliver {
+        id: String,
+        version: TreeVersion,
+    },
+    /// Protocol 111: the upload is a [`ProjectMemoryDeliverDelta`].
+    DeliverDelta {
+        id: String,
+        version: TreeVersion,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -393,6 +457,37 @@ pub fn relay_transfer_chunk_capacity(envelope: &impl Serialize) -> Result<usize>
         "snapshot transfer envelope leaves no room for a chunk"
     );
     Ok(capacity)
+}
+
+/// Most digests a protocol-111 `ReadTurnBlobs` request can carry, from the
+/// exact serialized envelope overhead and the frame budget. Each digest adds
+/// 64 characters, two quotes and a comma.
+pub fn project_memory_read_blobs_max_digests(
+    protocol_version: u32,
+    request_id: &str,
+    handout_id: &str,
+) -> Result<usize> {
+    const DIGEST_BYTES: usize = 64 + 3;
+    let envelope = RelayRequestEnvelope {
+        request_id: request_id.to_owned(),
+        protocol_version,
+        request: RelayRequest::ProjectMemoryTransfer {
+            action: ProjectMemoryTransferAction::ReadTurnBlobs {
+                id: handout_id.to_owned(),
+                digests: Vec::new(),
+            },
+        },
+    };
+    let overhead = serde_json::to_vec(&envelope)?.len().saturating_add(1);
+    let max = MAX_FRAME_BYTES
+        .checked_sub(overhead)
+        .context("blob request envelope exceeds relay frame budget")?
+        / DIGEST_BYTES;
+    anyhow::ensure!(
+        max >= 1,
+        "blob request envelope leaves no room for a digest"
+    );
+    Ok(max)
 }
 
 /// A request on the new controller-to-relay boundary. ACP payloads remain ACP
@@ -1020,6 +1115,15 @@ impl RelayRequest {
             Self::ReplaceProjectMemoryTree { .. } => super::RELAY_PROJECT_MEMORY_REPLACE_PROTOCOL,
             Self::ProjectMemoryTransfer {
                 action:
+                    ProjectMemoryTransferAction::BeginTurnManifest { .. }
+                    | ProjectMemoryTransferAction::ReadTurnBlobs { .. }
+                    | ProjectMemoryTransferAction::BeginUpload {
+                        kind: ProjectMemoryUploadKind::DeliverDelta { .. },
+                        ..
+                    },
+            } => super::RELAY_PROJECT_MEMORY_DELTA_PROTOCOL,
+            Self::ProjectMemoryTransfer {
+                action:
                     ProjectMemoryTransferAction::BeginTurnSnapshot { .. }
                     | ProjectMemoryTransferAction::BeginUpload {
                         kind: ProjectMemoryUploadKind::Deliver { .. },
@@ -1372,6 +1476,10 @@ pub enum RelayResponsePayload {
         /// snapshot to choose the route.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         peer_accepted_request_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_may_have_delivered_request_ids: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        peer_event_keys: std::collections::BTreeMap<String, String>,
     },
     AntigravityStopObserved,
     CommandRetentionUpdated,
@@ -2081,6 +2189,8 @@ mod response_wire_tests {
     }
 }
 
+/// An optional `detail` replaces the variant's fixed text when displayed, so it
+/// must read on its own as the reason. Only workers that predate it send `None`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SuspendBusyReason {
@@ -2091,16 +2201,32 @@ pub enum SuspendBusyReason {
     BackgroundTask {
         detail: String,
     },
-    UnknownBackgroundWork,
-    RunningOrStartingTurn,
+    UnknownBackgroundWork {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    RunningOrStartingTurn {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
     QueuedPrompts {
         count: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
     UndeliveredMailbox {
         count: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
-    ReviewInProgress,
-    ActiveCheckpointBarrier,
+    ReviewInProgress {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    ActiveCheckpointBarrier {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
 }
 impl std::fmt::Display for SuspendBusyReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2114,12 +2240,44 @@ impl std::fmt::Display for SuspendBusyReason {
                     .unwrap_or_default()
             ),
             Self::BackgroundTask { detail } => write!(f, "background work: {detail}"),
-            Self::UnknownBackgroundWork => write!(f, "background work inventory is unknown"),
-            Self::RunningOrStartingTurn => write!(f, "a turn is running or starting"),
-            Self::QueuedPrompts { count } => write!(f, "{count} queued prompt(s)"),
-            Self::UndeliveredMailbox { count } => write!(f, "{count} undelivered mailbox event(s)"),
-            Self::ReviewInProgress => write!(f, "a review is in progress"),
-            Self::ActiveCheckpointBarrier => write!(f, "a checkpoint barrier is active"),
+            Self::UnknownBackgroundWork { detail: None } => {
+                write!(f, "background work inventory is unknown")
+            }
+            Self::UnknownBackgroundWork {
+                detail: Some(detail),
+            } => f.write_str(detail),
+            Self::RunningOrStartingTurn { detail: None } => {
+                write!(f, "a turn is running or starting")
+            }
+            Self::RunningOrStartingTurn {
+                detail: Some(detail),
+            } => f.write_str(detail),
+            Self::QueuedPrompts {
+                detail: Some(detail),
+                ..
+            }
+            | Self::UndeliveredMailbox {
+                detail: Some(detail),
+                ..
+            }
+            | Self::ReviewInProgress {
+                detail: Some(detail),
+            }
+            | Self::ActiveCheckpointBarrier {
+                detail: Some(detail),
+            } => f.write_str(detail),
+            Self::QueuedPrompts {
+                count,
+                detail: None,
+            } => write!(f, "{count} queued prompt(s)"),
+            Self::UndeliveredMailbox {
+                count,
+                detail: None,
+            } => write!(f, "{count} undelivered mailbox event(s)"),
+            Self::ReviewInProgress { detail: None } => write!(f, "a review is in progress"),
+            Self::ActiveCheckpointBarrier { detail: None } => {
+                write!(f, "a checkpoint barrier is active")
+            }
         }
     }
 }
@@ -2205,5 +2363,224 @@ mod stacked_review_protocol_tests {
                 .get("stacked")
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod project_memory_delta_tests {
+    use super::*;
+
+    #[test]
+    fn delta_transfer_requests_need_protocol_111_and_blob_requests_fill_exactly_one_frame() {
+        use super::super::{
+            RELAY_PROJECT_MEMORY_DELTA_PROTOCOL as DELTA, RELAY_PROJECT_MEMORY_TURN_SYNC_PROTOCOL,
+        };
+        let transfer = |action| RelayRequest::ProjectMemoryTransfer { action };
+        let version = TreeVersion("v".into());
+        for delta in [
+            transfer(ProjectMemoryTransferAction::BeginTurnManifest {
+                absorbed: None,
+                head_version: version.clone(),
+            }),
+            transfer(ProjectMemoryTransferAction::ReadTurnBlobs {
+                id: "h".into(),
+                digests: Vec::new(),
+            }),
+            transfer(ProjectMemoryTransferAction::BeginUpload {
+                kind: ProjectMemoryUploadKind::DeliverDelta {
+                    id: "h".into(),
+                    version: version.clone(),
+                },
+                total_bytes: 0,
+            }),
+        ] {
+            assert_eq!(delta.minimum_protocol(), DELTA);
+            assert!(!delta.supported_at(DELTA - 1));
+            assert!(delta.supported_at(DELTA));
+        }
+        // The whole-tree turn sync older workers speak keeps its version.
+        for legacy in [
+            transfer(ProjectMemoryTransferAction::BeginTurnSnapshot {
+                absorbed: None,
+                head_version: version.clone(),
+            }),
+            transfer(ProjectMemoryTransferAction::BeginUpload {
+                kind: ProjectMemoryUploadKind::Deliver {
+                    id: "h".into(),
+                    version,
+                },
+                total_bytes: 0,
+            }),
+        ] {
+            assert_eq!(
+                legacy.minimum_protocol(),
+                RELAY_PROJECT_MEMORY_TURN_SYNC_PROTOCOL
+            );
+        }
+
+        let (request_id, handout) = ("relay-0123456789abcdef-18446744073709551615", "handout-1");
+        let most = project_memory_read_blobs_max_digests(DELTA, request_id, handout).unwrap();
+        assert!(most > 1000, "{most}");
+        let frame_with = |count: usize| {
+            let digest = "f".repeat(64);
+            let envelope = RelayRequestEnvelope {
+                request_id: request_id.into(),
+                protocol_version: DELTA,
+                request: transfer(ProjectMemoryTransferAction::ReadTurnBlobs {
+                    id: handout.into(),
+                    digests: vec![digest; count],
+                }),
+            };
+            serde_json::to_vec(&envelope).unwrap().len() + 1
+        };
+        assert!(frame_with(most) <= MAX_FRAME_BYTES);
+        assert!(frame_with(most + 1) > MAX_FRAME_BYTES);
+    }
+
+    #[test]
+    fn gzip_json_roundtrips_past_a_pipe_buffer_and_rejects_truncation() {
+        let batch = ProjectMemoryBlobBatch {
+            blobs: (0..64)
+                .map(|index| {
+                    let content = format!("memory note {index}\n").repeat(500);
+                    (
+                        crate::project_memory::file_content_digest(&content),
+                        content,
+                    )
+                })
+                .collect(),
+        };
+        assert!(serde_json::to_vec(&batch).unwrap().len() > 64 * 1024);
+        let bytes = encode_gzip_json(&batch).unwrap();
+        assert!(bytes.len() < serde_json::to_vec(&batch).unwrap().len() / 4);
+        assert_eq!(
+            decode_gzip_json::<ProjectMemoryBlobBatch>(&bytes).unwrap(),
+            batch
+        );
+        decode_gzip_json::<ProjectMemoryBlobBatch>(&bytes[..bytes.len() - 20])
+            .expect_err("a truncated stream must not decode");
+        decode_gzip_json::<ProjectMemoryDeliverDelta>(&bytes)
+            .expect_err("a different shape must not decode");
+    }
+}
+
+#[cfg(test)]
+mod suspend_busy_reason_tests {
+    use super::*;
+
+    /// The enum as a worker that predates `detail` shipped it.
+    #[derive(Deserialize, Debug, PartialEq)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum OldSuspendBusyReason {
+        RunningOrStartingTurn,
+        UnknownBackgroundWork,
+        QueuedPrompts { count: usize },
+        UndeliveredMailbox { count: usize },
+        ReviewInProgress,
+        ActiveCheckpointBarrier,
+    }
+
+    #[test]
+    fn busy_reason_details_are_compatible_both_ways() {
+        let old: SuspendBusyReason =
+            serde_json::from_str(r#"{"kind":"running_or_starting_turn"}"#).unwrap();
+        assert_eq!(
+            old,
+            SuspendBusyReason::RunningOrStartingTurn { detail: None }
+        );
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            r#"{"kind":"running_or_starting_turn"}"#
+        );
+        let new = SuspendBusyReason::RunningOrStartingTurn {
+            detail: Some("tool call in flight".into()),
+        };
+        let text = serde_json::to_string(&new).unwrap();
+        assert_eq!(
+            serde_json::from_str::<OldSuspendBusyReason>(&text).unwrap(),
+            OldSuspendBusyReason::RunningOrStartingTurn
+        );
+        assert_eq!(
+            serde_json::from_str::<SuspendBusyReason>(&text).unwrap(),
+            new
+        );
+        assert_eq!(new.to_string(), "tool call in flight");
+        assert_eq!(old.to_string(), "a turn is running or starting");
+
+        let old: SuspendBusyReason =
+            serde_json::from_str(r#"{"kind":"unknown_background_work"}"#).unwrap();
+        assert_eq!(
+            old,
+            SuspendBusyReason::UnknownBackgroundWork { detail: None }
+        );
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            r#"{"kind":"unknown_background_work"}"#
+        );
+        assert_eq!(old.to_string(), "background work inventory is unknown");
+        let new = SuspendBusyReason::UnknownBackgroundWork {
+            detail: Some("goal state not reported".into()),
+        };
+        let text = serde_json::to_string(&new).unwrap();
+        assert_eq!(
+            serde_json::from_str::<OldSuspendBusyReason>(&text).unwrap(),
+            OldSuspendBusyReason::UnknownBackgroundWork
+        );
+        assert_eq!(
+            serde_json::from_str::<SuspendBusyReason>(&text).unwrap(),
+            new
+        );
+        assert_eq!(new.to_string(), "goal state not reported");
+
+        for (json, old_reason, new, fixed) in [
+            (
+                r#"{"kind":"queued_prompts","count":2}"#,
+                OldSuspendBusyReason::QueuedPrompts { count: 2 },
+                SuspendBusyReason::QueuedPrompts {
+                    count: 2,
+                    detail: Some("two prompts waiting".into()),
+                },
+                "2 queued prompt(s)",
+            ),
+            (
+                r#"{"kind":"undelivered_mailbox","count":2}"#,
+                OldSuspendBusyReason::UndeliveredMailbox { count: 2 },
+                SuspendBusyReason::UndeliveredMailbox {
+                    count: 2,
+                    detail: Some("two events waiting".into()),
+                },
+                "2 undelivered mailbox event(s)",
+            ),
+            (
+                r#"{"kind":"review_in_progress"}"#,
+                OldSuspendBusyReason::ReviewInProgress,
+                SuspendBusyReason::ReviewInProgress {
+                    detail: Some("review running".into()),
+                },
+                "a review is in progress",
+            ),
+            (
+                r#"{"kind":"active_checkpoint_barrier"}"#,
+                OldSuspendBusyReason::ActiveCheckpointBarrier,
+                SuspendBusyReason::ActiveCheckpointBarrier {
+                    detail: Some("reservation cancelled".into()),
+                },
+                "a checkpoint barrier is active",
+            ),
+        ] {
+            let old: SuspendBusyReason = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&old).unwrap(), json);
+            assert_eq!(old.to_string(), fixed);
+            let text = serde_json::to_string(&new).unwrap();
+            assert_eq!(
+                serde_json::from_str::<OldSuspendBusyReason>(&text).unwrap(),
+                old_reason
+            );
+            assert_eq!(
+                serde_json::from_str::<SuspendBusyReason>(&text).unwrap(),
+                new
+            );
+            assert_ne!(new.to_string(), fixed);
+        }
     }
 }

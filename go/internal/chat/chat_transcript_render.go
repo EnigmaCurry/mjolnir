@@ -20,6 +20,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/transcript"
+	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
 // renderTranscript draws the conversation pane.
@@ -109,7 +110,7 @@ func renderTranscript(frame *Frame, area uv.Rectangle, chat *ChatState, gestureA
 
 func transcriptTitle(chat *ChatState, nowEpochSeconds uint64) Line {
 	separator := ThemeGlyphs().FooterSeparator
-	reviewActivity, hasReviewActivity := client.CombinedActivityLabel(chat.reviewViews())
+	reviewActivity, hasReviewActivity := wiretypes.CombinedActivityLabel(chat.reviewViews())
 	var summary string
 	switch {
 	case chat.headerTarget == "" || chat.headerProfile == "":
@@ -311,6 +312,8 @@ type DisclosureRows struct {
 // incoming message. Messages delivered in one batch share an ordinal, so use
 // their durable ID. Every variant is comparable, so identities work as map
 // keys.
+//
+//sumtype:decl
 type TranscriptDisclosureId interface{ isTranscriptDisclosureId() }
 
 // TranscriptDisclosureIdEvent is disclosure Index of the entry starting at
@@ -338,6 +341,8 @@ type RowLink struct {
 
 // ToolView is how a tool entry presents its call. Every variant is
 // comparable, so views compare with ==.
+//
+//sumtype:decl
 type ToolView interface{ isToolView() }
 
 // ToolViewSummary is a status header over the call's short summary.
@@ -496,6 +501,7 @@ func renderEntryTracking(entry *core.ChatEntry, width int, mode client.Transcrip
 		if tool == (ToolViewExpanded{}) {
 			timeText, hasTime = FormatEventRange(entry.RecordedAtMs, entry.ToolEndedAtMs)
 		}
+	default:
 	}
 	header := []Span{
 		StyledSpan(visual.glyph+" ", visual.headerStyle.Add(ModifierBold)),

@@ -23,6 +23,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/chat"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
 // wizardModal keeps the frame and action row in place while moving between
@@ -247,6 +248,8 @@ func providerSelectionRequestsEqual(a, b *client.ProviderProfileSelectionRequest
 // ProfilePickerItem is one row of the new-session profile picker:
 // [ProfilePickerItemAuto], [ProfilePickerItemProvider], or
 // [ProfilePickerItemProfile].
+//
+//sumtype:decl
 type ProfilePickerItem interface {
 	isProfilePickerItem()
 }
@@ -359,6 +362,7 @@ func (w *NewWizard) providerSelectionRequest(dashboard *DashboardState) *client.
 				Provider: resolved.provider, ProfileID: &id, TargetTemplateID: &target,
 			}
 		}
+	default:
 	}
 	return nil
 }
@@ -762,6 +766,8 @@ const (
 // PreparationIssue is why a Move preparation is not ready: a failure, which
 // the review shows after "Move preparation failed:", or a recovery hint,
 // which it shows alone.
+//
+//sumtype:decl
 type PreparationIssue interface {
 	// Text is the failure or the hint as it was reported.
 	Text() string
@@ -973,7 +979,7 @@ func (w *NewWizard) newBundleSourcesForSubmit() []string {
 	return sources
 }
 
-func nthBundleKey(config *core.Config, recency []client.LaunchRecency, index int) string {
+func nthBundleKey(config *core.Config, recency []wiretypes.LaunchRecency, index int) string {
 	ids := bundleIDsByRecentCreation(config, recency)
 	if index < 0 || index >= len(ids) {
 		panic("wizard is only opened for non-empty configuration")
@@ -983,8 +989,8 @@ func nthBundleKey(config *core.Config, recency []client.LaunchRecency, index int
 
 // mostRecentConfiguredSession is the newest launch whose profile, project
 // and target are all still configured. New-session defaults start from it.
-func mostRecentConfiguredSession(config *core.Config, recency []client.LaunchRecency) *client.LaunchRecency {
-	var newest *client.LaunchRecency
+func mostRecentConfiguredSession(config *core.Config, recency []wiretypes.LaunchRecency) *wiretypes.LaunchRecency {
+	var newest *wiretypes.LaunchRecency
 	var newestCreated *int64
 	for index := range recency {
 		launch := &recency[index]
@@ -1032,7 +1038,7 @@ func createdAtMs(createdAt string) (int64, bool) {
 	return timestamp.UnixMilli(), true
 }
 
-func bundleIDsByRecentCreation(config *core.Config, recency []client.LaunchRecency) []string {
+func bundleIDsByRecentCreation(config *core.Config, recency []wiretypes.LaunchRecency) []string {
 	latestCreatedAt := map[string]int64{}
 	for _, launch := range recency {
 		if _, ok := config.Bundles[launch.BundleID]; !ok {

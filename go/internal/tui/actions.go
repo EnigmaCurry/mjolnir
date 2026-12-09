@@ -24,8 +24,8 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/BrokkAi/mjolnir/go/internal/chat"
-	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
 // CommandId is one thing the surface can be asked to do.
@@ -278,6 +278,8 @@ func (s Scope) heading() string {
 // means it would make sense but something is in the way, and carries the
 // sentence saying so. Every variant is a comparable value, so
 // `availability == (AvailabilityReady{})` is Rust's `== Availability::Ready`.
+//
+//sumtype:decl
 type Availability interface {
 	isAvailability()
 }
@@ -551,27 +553,27 @@ func sessionIdle(dashboard *DashboardState) Availability {
 	return AvailabilityReady{}
 }
 
-func offer(offer client.SessionOffer) Availability {
+func offer(offer wiretypes.SessionOffer) Availability {
 	switch offer {
-	case client.SessionOfferHidden:
+	case wiretypes.SessionOfferHidden:
 		return AvailabilityHidden{}
-	case client.SessionOfferReady:
+	case wiretypes.SessionOfferReady:
 		return AvailabilityReady{}
-	case client.SessionOfferMoveQueueHeld:
+	case wiretypes.SessionOfferMoveQueueHeld:
 		return AvailabilityBlocked{Reason: "Move queue admission is incomplete; retry Move first"}
-	case client.SessionOfferTransitioning:
+	case wiretypes.SessionOfferTransitioning:
 		return AvailabilityBlocked{Reason: "a session transition is in progress"}
-	case client.SessionOfferTransitionFailed:
+	case wiretypes.SessionOfferTransitionFailed:
 		return AvailabilityBlocked{Reason: "recover the failed transition first"}
-	case client.SessionOfferOperationInProgress:
+	case wiretypes.SessionOfferOperationInProgress:
 		return AvailabilityBlocked{Reason: "an operation is in progress"}
-	case client.SessionOfferNoRecoveryCopy:
+	case wiretypes.SessionOfferNoRecoveryCopy:
 		return AvailabilityBlocked{Reason: "this session has no recovery copy"}
-	case client.SessionOfferNoOtherWorkspace:
+	case wiretypes.SessionOfferNoOtherWorkspace:
 		return AvailabilityBlocked{Reason: "there is no other workspace"}
-	case client.SessionOfferActive:
+	case wiretypes.SessionOfferActive:
 		return AvailabilityBlocked{Reason: "this session is active"}
-	case client.SessionOfferMoveEnvironmentRetained:
+	case wiretypes.SessionOfferMoveEnvironmentRetained:
 		return AvailabilityBlocked{Reason: "retry Move to recover the retained environment"}
 	}
 	panic("unknown SessionOffer")
@@ -579,7 +581,7 @@ func offer(offer client.SessionOffer) Availability {
 
 func lifecycleOffer(
 	dashboard *DashboardState,
-	published func(client.SessionVerdict) client.SessionOffer,
+	published func(wiretypes.SessionVerdict) wiretypes.SessionOffer,
 ) Availability {
 	id, ok := dashboard.commandSessionID()
 	if !ok {
@@ -595,19 +597,19 @@ func lifecycleOffer(
 }
 
 func suspendSessionAvailable(dashboard *DashboardState) Availability {
-	return lifecycleOffer(dashboard, func(verdict client.SessionVerdict) client.SessionOffer {
+	return lifecycleOffer(dashboard, func(verdict wiretypes.SessionVerdict) wiretypes.SessionOffer {
 		return verdict.Stop
 	})
 }
 
 func restartSessionAvailable(dashboard *DashboardState) Availability {
-	return lifecycleOffer(dashboard, func(verdict client.SessionVerdict) client.SessionOffer {
+	return lifecycleOffer(dashboard, func(verdict wiretypes.SessionVerdict) wiretypes.SessionOffer {
 		return verdict.Restart
 	})
 }
 
 func moveSessionAvailable(dashboard *DashboardState) Availability {
-	return lifecycleOffer(dashboard, func(verdict client.SessionVerdict) client.SessionOffer {
+	return lifecycleOffer(dashboard, func(verdict wiretypes.SessionVerdict) wiretypes.SessionOffer {
 		return verdict.MoveSession
 	})
 }
@@ -627,7 +629,7 @@ func liveSession(dashboard *DashboardState) Availability {
 
 func changeWorkspaceAvailable(dashboard *DashboardState) Availability {
 	// The zero SessionOffer is its default, Hidden.
-	var published client.SessionOffer
+	var published wiretypes.SessionOffer
 	if id, ok := dashboard.commandSessionID(); ok {
 		published = dashboard.verdict(id).ChangeWorkspace
 	}
@@ -636,7 +638,7 @@ func changeWorkspaceAvailable(dashboard *DashboardState) Availability {
 
 func containerSession(dashboard *DashboardState) Availability {
 	// The zero SessionOffer is its default, Hidden.
-	var published client.SessionOffer
+	var published wiretypes.SessionOffer
 	if id, ok := dashboard.commandSessionID(); ok {
 		published = dashboard.verdict(id).ContainerSettings
 	}
@@ -2041,8 +2043,9 @@ func nativeAgentSessionCommand(id CommandId) bool {
 		CommandIdChangedFiles, CommandIdDismissNotification, CommandIdMoveSession,
 		CommandIdChangeWorkspace, CommandIdDestroySession:
 		return true
+	default:
+		return false
 	}
-	return false
 }
 
 // CommandAllowedNow is whether a bound command still answers with the current
@@ -2120,6 +2123,7 @@ func (d *DashboardState) dispatchCommandInner(id CommandId) DashboardAction {
 			CommandIdChangeWorkspace, CommandIdSuspendSession, CommandIdDestroySession:
 			d.SetNotice("Native agents are owned by their parent session")
 			return DashboardActionNone{}
+		default:
 		}
 	}
 	// Commands a person reaches for by name are worth remembering; the pane
@@ -2137,7 +2141,9 @@ func (d *DashboardState) dispatchCommandInner(id CommandId) DashboardAction {
 		case AvailabilityBlocked:
 			d.SetNotice(availability.Reason)
 			return DashboardActionNone{}
+		default:
 		}
+	default:
 	}
 	switch id {
 	case CommandIdPinSession:
@@ -2269,6 +2275,7 @@ func (d *DashboardState) dispatchCommandInner(id CommandId) DashboardAction {
 			return d.beginDismissNotification()
 		case AvailabilityBlocked:
 			d.SetNotice(sentence(availability.Reason))
+		case AvailabilityHidden:
 		}
 		return DashboardActionNone{}
 	case CommandIdOpenWaitingQuestion:
@@ -2310,6 +2317,7 @@ func (d *DashboardState) dispatchCommandInner(id CommandId) DashboardAction {
 			}
 		case AvailabilityBlocked:
 			d.SetNotice(sentence(availability.Reason))
+		case AvailabilityHidden:
 		}
 		return DashboardActionNone{}
 	case CommandIdInterruptAll:
@@ -2333,6 +2341,7 @@ func (d *DashboardState) dispatchCommandInner(id CommandId) DashboardAction {
 			}
 		case AvailabilityBlocked:
 			d.SetNotice(sentence(availability.Reason))
+		case AvailabilityHidden:
 		}
 		return DashboardActionNone{}
 	case CommandIdSessionActions:
@@ -2348,6 +2357,7 @@ func (d *DashboardState) dispatchCommandInner(id CommandId) DashboardAction {
 			}
 		case AvailabilityBlocked:
 			d.SetNotice(sentence(availability.Reason))
+		case AvailabilityHidden:
 		}
 		return DashboardActionNone{}
 	case CommandIdMoveSession:

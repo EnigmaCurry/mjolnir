@@ -44,6 +44,8 @@ type StoreSchemaMismatch struct {
 
 // StoreSchemaMismatchReason says why the schema does not match. Its variants
 // are comparable, so StoreSchemaMismatch compares with ==.
+//
+//sumtype:decl
 type StoreSchemaMismatchReason interface {
 	isStoreSchemaMismatchReason()
 }
@@ -164,6 +166,8 @@ const (
 )
 
 // TranscriptMutation is one change to a session's transcript.
+//
+//sumtype:decl
 type TranscriptMutation interface {
 	isTranscriptMutation()
 }
@@ -215,8 +219,16 @@ func (s *ProjectedMailboxStatus) UnmarshalJSON(data []byte) error {
 	return fmt.Errorf("unknown variant `%s`, expected one of `queued`, `accepted`, `sent`, `acknowledged`, `unanswered`, `failed`, `unknown`", text)
 }
 
+// IsFinalSuccessDeliveryStatus reports whether status is a final successful
+// delivery state across mailbox projections and tool replies.
+func IsFinalSuccessDeliveryStatus(status string) bool {
+	return status == "delivered" || status == "acknowledged"
+}
+
 // MaterializedMailboxDeliveryEvent is one mailbox delivery fact a relay
 // event establishes.
+//
+//sumtype:decl
 type MaterializedMailboxDeliveryEvent interface {
 	isMaterializedMailboxDeliveryEvent()
 }
@@ -828,7 +840,9 @@ type ReviewerRegistration struct {
 }
 
 type PushFindingsRecord struct {
-	ReviewID string `json:"review_id"`
+	BaseCommits map[string]string `json:"base_commits,omitempty"`
+	Stacked     map[string]string `json:"stacked,omitempty"`
+	ReviewID    string            `json:"review_id"`
 	// Trees maps each repository to its pair of trees, a two-element JSON
 	// array as serde writes a tuple.
 	Trees     map[string][2]string `json:"trees"`

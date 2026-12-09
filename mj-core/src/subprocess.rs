@@ -47,6 +47,92 @@ pub fn spawn_async_child(
     command.spawn()
 }
 
+/// Start a suspended child, assign its job, then resume its initial thread.
+#[cfg(windows)]
+pub fn spawn_async_child_in_job(
+    command: &mut tokio::process::Command,
+) -> Result<(tokio::process::Child, OwnedJob)> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE},
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
+                Thread32Next,
+            },
+            Threading::{CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME},
+        },
+    };
+    struct Handle(windows_sys::Win32::Foundation::HANDLE);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: this wrapper owns the valid handle.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+    command.creation_flags(CREATE_SUSPENDED);
+    let mut child = spawn_async_child(command).context("spawn suspended child")?;
+    let result = (|| -> Result<OwnedJob> {
+        let job = OwnedJob::attach_child(&child)?;
+        let pid = child.id().context("suspended child has no process ID")?;
+        // SAFETY: the snapshot takes only flags and an unused process ID.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        anyhow::ensure!(
+            snapshot != INVALID_HANDLE_VALUE,
+            "snapshot child threads: {}",
+            std::io::Error::last_os_error()
+        );
+        let snapshot = Handle(snapshot);
+        // SAFETY: THREADENTRY32 is plain data and dwSize is initialized as required.
+        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        // SAFETY: snapshot and the output entry are valid.
+        let mut found = unsafe { Thread32First(snapshot.0, &mut entry) } != 0;
+        let mut resumed = 0;
+        while found {
+            if entry.th32OwnerProcessID == pid {
+                // SAFETY: the thread ID comes from the snapshot; handle is checked.
+                let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+                anyhow::ensure!(
+                    !thread.is_null(),
+                    "open suspended child thread: {}",
+                    std::io::Error::last_os_error()
+                );
+                let thread = Handle(thread);
+                // SAFETY: thread is a live owned handle with suspend/resume access.
+                let previous = unsafe { ResumeThread(thread.0) };
+                anyhow::ensure!(
+                    previous != u32::MAX,
+                    "resume child thread: {}",
+                    std::io::Error::last_os_error()
+                );
+                if previous > 0 {
+                    resumed += 1;
+                }
+            }
+            // SAFETY: snapshot and the output entry are valid.
+            found = unsafe { Thread32Next(snapshot.0, &mut entry) } != 0;
+        }
+        // SAFETY: reads the last error immediately after the failed enumeration call.
+        let error = unsafe { GetLastError() };
+        anyhow::ensure!(
+            error == ERROR_NO_MORE_FILES,
+            "enumerate child threads: {}",
+            std::io::Error::from_raw_os_error(error as i32)
+        );
+        anyhow::ensure!(resumed != 0, "suspended child had no thread to resume");
+        Ok(job)
+    })();
+    match result {
+        Ok(job) => Ok((child, job)),
+        Err(error) => {
+            let _ = child.start_kill();
+            Err(error)
+        }
+    }
+}
+
 /// Give all preparation commands in this future the same owner. Blocking
 /// work receives `preparation_cancellation()` explicitly before being spawned.
 pub async fn with_preparation_cancellation<F: std::future::Future>(
@@ -193,11 +279,118 @@ impl Drop for ProcessGroupGuard {
 }
 
 #[cfg(windows)]
-struct ChildJob(usize);
+pub struct OwnedJob(usize);
 
 #[cfg(windows)]
-impl ChildJob {
-    fn attach(child: &tokio::process::Child) -> Result<Self> {
+impl OwnedJob {
+    fn capture_processes(
+        &self,
+        processes: &mut std::collections::HashMap<u32, std::os::windows::io::OwnedHandle>,
+    ) -> Result<()> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::{
+            Foundation::{ERROR_INVALID_PARAMETER, ERROR_MORE_DATA},
+            System::{
+                JobObjects::{
+                    IsProcessInJob, JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList,
+                    QueryInformationJobObject,
+                },
+                Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE},
+            },
+        };
+        let offset = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+        let mut words = vec![0usize; 16];
+        loop {
+            let bytes = u32::try_from(words.len() * std::mem::size_of::<usize>())?;
+            // SAFETY: the usize buffer is aligned and large enough for the job information.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.0 as _,
+                    JobObjectBasicProcessIdList,
+                    words.as_mut_ptr().cast(),
+                    bytes,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(ERROR_MORE_DATA as i32) {
+                    words.resize(words.len() * 2, 0);
+                    continue;
+                }
+                return Err(error).context("query job process list");
+            }
+            // SAFETY: the successful call initialized the fixed header in the aligned buffer.
+            let list = unsafe { &*(words.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()) };
+            if list.NumberOfProcessIdsInList < list.NumberOfAssignedProcesses {
+                words.resize(words.len() * 2, 0);
+                continue;
+            }
+            let count = list.NumberOfProcessIdsInList as usize;
+            anyhow::ensure!(
+                count <= (bytes as usize - offset) / std::mem::size_of::<usize>(),
+                "invalid job process list length"
+            );
+            // SAFETY: the validated count fits in the initialized, aligned output buffer.
+            let pids = unsafe {
+                std::slice::from_raw_parts(
+                    words.as_ptr().cast::<u8>().add(offset).cast::<usize>(),
+                    count,
+                )
+            };
+            let mut first_error = None;
+            for &pid in pids {
+                let pid = match u32::try_from(pid) {
+                    Ok(pid) => pid,
+                    Err(error) => {
+                        first_error.get_or_insert_with(|| error.into());
+                        continue;
+                    }
+                };
+                if processes.contains_key(&pid) {
+                    continue;
+                }
+                // SAFETY: OpenProcess takes a numeric PID and returns a new handle.
+                let handle = unsafe {
+                    OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                        0,
+                        pid,
+                    )
+                };
+                if handle.is_null() {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                        continue;
+                    }
+                    first_error.get_or_insert_with(|| {
+                        anyhow::anyhow!(error).context(format!("open job process {pid}"))
+                    });
+                    continue;
+                }
+                // SAFETY: OpenProcess returned a new owned handle.
+                let owned =
+                    unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle as _) };
+                let mut in_job = 0;
+                // SAFETY: both handles are valid and in_job is writable.
+                if unsafe { IsProcessInJob(handle, self.0 as _, &mut in_job) } == 0 {
+                    first_error.get_or_insert_with(|| {
+                        anyhow::anyhow!(
+                            "check job membership for process {pid}: {}",
+                            std::io::Error::last_os_error()
+                        )
+                    });
+                    continue;
+                }
+                if in_job != 0 {
+                    processes.insert(pid, owned);
+                }
+            }
+            return first_error.map_or(Ok(()), Err);
+        }
+    }
+
+    pub fn attach_child(child: &tokio::process::Child) -> Result<Self> {
         use windows_sys::Win32::System::JobObjects::*;
         // SAFETY: all structures are initialized and handles stay owned here.
         unsafe {
@@ -229,16 +422,164 @@ impl ChildJob {
             Ok(job)
         }
     }
+    pub fn assign_current_process_named(name: &str) -> Result<Self> {
+        use windows_sys::Win32::System::{JobObjects::*, Threading::GetCurrentProcess};
+        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: name is NUL-terminated, structures are initialized, and job owns the handle.
+        unsafe {
+            let handle = CreateJobObjectW(std::ptr::null(), wide.as_ptr());
+            anyhow::ensure!(
+                !handle.is_null(),
+                "create worker job: {}",
+                std::io::Error::last_os_error()
+            );
+            let job = Self(handle as usize);
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            anyhow::ensure!(
+                SetInformationJobObject(
+                    handle,
+                    JobObjectExtendedLimitInformation,
+                    &limits as *const _ as *const _,
+                    std::mem::size_of_val(&limits) as u32
+                ) != 0,
+                "configure worker job: {}",
+                std::io::Error::last_os_error()
+            );
+            anyhow::ensure!(
+                AssignProcessToJobObject(handle, GetCurrentProcess()) != 0,
+                "assign worker job: {}",
+                std::io::Error::last_os_error()
+            );
+            Ok(job)
+        }
+    }
+    pub fn terminate_and_wait(&self, exit_code: u32, timeout: std::time::Duration) -> Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::JobObjects::*;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        let deadline = std::time::Instant::now() + timeout;
+        let mut processes = std::collections::HashMap::new();
+        let mut capture_error = self.capture_processes(&mut processes).err();
+        // SAFETY: self owns a valid job handle.
+        anyhow::ensure!(
+            unsafe { TerminateJobObject(self.0 as _, exit_code) } != 0,
+            "terminate job: {}",
+            std::io::Error::last_os_error()
+        );
+        let mut teardown_error = None;
+        loop {
+            if let Err(error) = self.capture_processes(&mut processes) {
+                capture_error.get_or_insert(error);
+            }
+            // SAFETY: accounting information is a plain initialized output structure.
+            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: the handle and output buffer are valid for the call.
+            if unsafe {
+                QueryInformationJobObject(
+                    self.0 as _,
+                    JobObjectBasicAccountingInformation,
+                    &mut info as *mut _ as *mut _,
+                    std::mem::size_of_val(&info) as u32,
+                    std::ptr::null_mut(),
+                )
+            } == 0
+            {
+                teardown_error = Some(anyhow::anyhow!(
+                    "query job: {}",
+                    std::io::Error::last_os_error()
+                ));
+                break;
+            }
+            if info.ActiveProcesses == 0 {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                teardown_error = Some(anyhow::anyhow!(
+                    "job still has {} active processes",
+                    info.ActiveProcesses
+                ));
+                break;
+            }
+            std::thread::sleep(
+                deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(std::time::Duration::from_millis(25)),
+            );
+        }
+        for (pid, handle) in processes {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let millis = remaining.as_millis().min((u32::MAX - 1) as u128) as u32;
+            // SAFETY: the owned process handle remains valid throughout the wait.
+            match unsafe { WaitForSingleObject(handle.as_raw_handle() as _, millis) } {
+                WAIT_OBJECT_0 => {}
+                WAIT_TIMEOUT => {
+                    teardown_error.get_or_insert_with(|| {
+                        anyhow::anyhow!("job process {pid} did not exit before teardown deadline")
+                    });
+                }
+                _ => {
+                    teardown_error.get_or_insert_with(|| {
+                        anyhow::anyhow!(
+                            "wait for job process {pid}: {}",
+                            std::io::Error::last_os_error()
+                        )
+                    });
+                }
+            }
+        }
+        capture_error.or(teardown_error).map_or(Ok(()), Err)
+    }
 }
 
 #[cfg(windows)]
-impl Drop for ChildJob {
+impl Drop for OwnedJob {
     fn drop(&mut self) {
         // SAFETY: this wrapper exclusively owns the job handle.
         unsafe {
             windows_sys::Win32::Foundation::CloseHandle(self.0 as _);
         }
     }
+}
+
+#[cfg(windows)]
+pub fn worker_job_name(pid: u32, process_birth: &str) -> String {
+    let sanitized: String = process_birth
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("Local\\mj-worker-{pid}-{sanitized}")
+}
+#[cfg(windows)]
+pub fn terminate_and_wait_named_job(name: &str, timeout: std::time::Duration) -> Result<bool> {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_FILE_NOT_FOUND, GetLastError},
+        System::{
+            JobObjects::*,
+            SystemServices::{JOB_OBJECT_QUERY, JOB_OBJECT_TERMINATE},
+        },
+    };
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: the NUL-terminated name remains valid for the call.
+    let handle =
+        unsafe { OpenJobObjectW(JOB_OBJECT_TERMINATE | JOB_OBJECT_QUERY, 0, wide.as_ptr()) };
+    if handle.is_null() {
+        // SAFETY: reads the calling thread's last error immediately after failure.
+        if unsafe { GetLastError() } == ERROR_FILE_NOT_FOUND {
+            return Ok(false);
+        }
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let job = OwnedJob(handle as usize);
+    job.terminate_and_wait(1, timeout)?;
+    Ok(true)
 }
 
 /// A long-lived child whose supervisor owns termination and reaping. Dropping
@@ -281,7 +622,7 @@ impl SupervisedChild {
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
         let mut child = spawn_async_child(command).context("start supervised subprocess")?;
         #[cfg(windows)]
-        let mut job = Some(ChildJob::attach(&child)?);
+        let mut job = Some(OwnedJob::attach_child(&child)?);
         let group = ProcessGroupGuard::new(child.id());
         let mut pipe = child.stderr.take().context("missing supervised stderr")?;
         let stdin = child.stdin.take();
@@ -451,6 +792,7 @@ pub const PROCESS_BIRTH_SCRIPT: &str = r#"mj_process_birth() {
 }
 "#;
 
+#[cfg(not(windows))]
 pub fn process_birth_identity(pid: u32) -> Result<String> {
     let output = run_with_input(
         Command::new("sh").args([
@@ -468,6 +810,157 @@ pub fn process_birth_identity(pid: u32) -> Result<String> {
     );
     Ok(identity)
 }
+
+#[cfg(windows)]
+pub fn process_birth_identity(pid: u32) -> Result<String> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, FILETIME},
+        System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    struct Handle(usize);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: owns this process handle.
+            unsafe {
+                CloseHandle(self.0 as _);
+            }
+        }
+    }
+    // SAFETY: OpenProcess receives a PID and no pointers.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    anyhow::ensure!(
+        !handle.is_null(),
+        "open process {pid}: {}",
+        std::io::Error::last_os_error()
+    );
+    let handle = Handle(handle as usize);
+    let mut creation = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit = creation;
+    let mut kernel = creation;
+    let mut user = creation;
+    // SAFETY: the handle and all output pointers are valid.
+    anyhow::ensure!(
+        unsafe {
+            GetProcessTimes(
+                handle.0 as _,
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        } != 0,
+        "get process times: {}",
+        std::io::Error::last_os_error()
+    );
+    Ok(format!(
+        "win:{}",
+        ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64
+    ))
+}
+
+#[cfg(windows)]
+mod windows_teardown {
+    use anyhow::{Context, Result, bail};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::time::Duration;
+    use windows_sys::Win32::{
+        Foundation::{
+            ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND, FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        },
+        System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            WaitForSingleObject,
+        },
+    };
+
+    pub fn parse_windows_birth_filetime(birth: &str) -> Option<u64> {
+        birth.strip_prefix("win:")?.parse().ok()
+    }
+
+    fn open_process(pid: u32) -> std::io::Result<Option<OwnedHandle>> {
+        // SAFETY: OpenProcess uses a numeric PID and returns an owned handle.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if handle.is_null() {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error().is_some_and(|code| {
+                code == ERROR_INVALID_PARAMETER as i32 || code == ERROR_NOT_FOUND as i32
+            }) {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        // SAFETY: handle is a newly opened, valid process handle.
+        Ok(Some(unsafe { OwnedHandle::from_raw_handle(handle as _) }))
+    }
+
+    fn birth(handle: &OwnedHandle) -> Result<u64> {
+        let mut creation = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut exit = creation;
+        let mut kernel = creation;
+        let mut user = creation;
+        // SAFETY: the process handle and output pointers remain valid throughout the call.
+        anyhow::ensure!(
+            unsafe {
+                GetProcessTimes(
+                    handle.as_raw_handle() as _,
+                    &mut creation,
+                    &mut exit,
+                    &mut kernel,
+                    &mut user,
+                )
+            } != 0,
+            "get process creation time: {}",
+            std::io::Error::last_os_error()
+        );
+        Ok(((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64)
+    }
+
+    fn wait(handle: &OwnedHandle, timeout: Duration) -> Result<bool> {
+        let millis = u32::try_from(timeout.as_millis())
+            .unwrap_or(u32::MAX - 1)
+            .min(u32::MAX - 1);
+        // SAFETY: the owned process handle has synchronize access.
+        match unsafe { WaitForSingleObject(handle.as_raw_handle() as _, millis) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(std::io::Error::last_os_error()).context("wait for process exit"),
+        }
+    }
+
+    pub fn wait_for_process_exit_by_birth(
+        pid: u32,
+        process_birth: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        let expected = parse_windows_birth_filetime(process_birth)
+            .context("invalid Windows process birth identity")?;
+        let Some(process) = open_process(pid).with_context(|| format!("open process {pid}"))?
+        else {
+            return Ok(());
+        };
+        if birth(&process)? != expected {
+            return Ok(());
+        }
+        if !wait(&process, timeout)? {
+            bail!("process {pid} did not exit before teardown deadline");
+        }
+        Ok(())
+    }
+}
+#[cfg(windows)]
+pub use windows_teardown::wait_for_process_exit_by_birth;
 
 /// How long a bounded command's output may keep arriving after its leader
 /// exits. A backgrounded descendant that inherited the pipes would otherwise
@@ -490,7 +983,7 @@ pub async fn capture(command: &mut tokio::process::Command) -> Result<Output> {
     command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
     let mut child = spawn_async_child(command).context("start captured subprocess")?;
     #[cfg(windows)]
-    let _job = ChildJob::attach(&child)?;
+    let _job = OwnedJob::attach_child(&child)?;
     let _group = ProcessGroupGuard::new(child.id());
     let mut stdout = child.stdout.take().context("missing captured stdout")?;
     let mut stderr = child.stderr.take().context("missing captured stderr")?;
@@ -531,7 +1024,7 @@ pub async fn capture_with_input(
     command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
     let mut child = spawn_async_child(command).context("start captured subprocess")?;
     #[cfg(windows)]
-    let _job = ChildJob::attach(&child)?;
+    let _job = OwnedJob::attach_child(&child)?;
     let _group = ProcessGroupGuard::new(child.id());
     let mut stdin = child.stdin.take().context("missing captured stdin")?;
     let mut stdout = child.stdout.take().context("missing captured stdout")?;
@@ -604,7 +1097,7 @@ pub async fn capture_with_stdout_file(command: &mut tokio::process::Command) -> 
     command.stdout(Stdio::piped());
     let mut child = child.context("start captured subprocess")?;
     #[cfg(windows)]
-    let _job = ChildJob::attach(&child)?;
+    let _job = OwnedJob::attach_child(&child)?;
     let _group = ProcessGroupGuard::new(child.id());
     let mut stderr = child.stderr.take().context("missing captured stderr")?;
     let mut err = Vec::new();
@@ -665,7 +1158,7 @@ pub async fn run_forwarded_with_optional_stdout_file(
     command.stdout(Stdio::null());
     let mut child = child.context("start forwarded subprocess")?;
     #[cfg(windows)]
-    let _job = ChildJob::attach(&child)?;
+    let _job = OwnedJob::attach_child(&child)?;
     let _group = ProcessGroupGuard::new(child.id());
     let stderr = child.stderr.take();
 
@@ -729,7 +1222,7 @@ pub async fn run_to_file_async(
     command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
     let mut child = spawn_async_child(command).context("start logged subprocess")?;
     #[cfg(windows)]
-    let _job = ChildJob::attach(&child)?;
+    let _job = OwnedJob::attach_child(&child)?;
     let _group = ProcessGroupGuard::new(child.id());
     child.wait().await.context("wait for logged subprocess")
 }
@@ -769,7 +1262,7 @@ pub async fn run_bounded_observed(
     let mut child = spawn_async_child(command).context("start bounded subprocess")?;
     spawned(child.id());
     #[cfg(windows)]
-    let job = ChildJob::attach(&child)?;
+    let job = OwnedJob::attach_child(&child)?;
     let group = ProcessGroupGuard::new(child.id());
     // Bytes go to buffers owned here, so output read while draining survives
     // the reader being dropped at the drain deadline.
@@ -1001,6 +1494,294 @@ pub fn spawn_detached(command: &mut Command, log_path: &Path) -> Result<u32> {
         let child = spawn_child(command).context("spawn detached child process")?;
         Ok(child.id())
     }
+}
+
+/// Start `command` detached from this process, its job and its console, with
+/// stdin on `NUL` and stdout and stderr appended to `log_path`.
+///
+/// The child inherits exactly those two handles
+/// (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`) and nothing else this process holds.
+/// A launcher run by an SSH server holds inheritable duplicates of the
+/// session's pipes, and a child that inherited one would keep the SSH session
+/// open for as long as it lives. `Command` cannot express a handle list, so the
+/// process is created here; only the program, arguments, working directory and
+/// environment changes of `command` are used.
+#[cfg(windows)]
+pub fn spawn_detached_worker_windows(command: &mut Command, log_path: &Path) -> Result<u32> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::{
+            ERROR_ACCESS_DENIED, GENERIC_READ, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
+        },
+        Security::SECURITY_ATTRIBUTES,
+        Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING},
+        System::Threading::{
+            CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+            CREATE_UNICODE_ENVIRONMENT, CreateProcessW, EXTENDED_STARTUPINFO_PRESENT,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+            STARTUPINFOEXW, UpdateProcThreadAttribute,
+        },
+    };
+
+    if let Some(parent) = log_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)?;
+    // SAFETY: the handle is the open log file this function owns.
+    if unsafe {
+        SetHandleInformation(
+            log.as_raw_handle() as HANDLE,
+            HANDLE_FLAG_INHERIT,
+            HANDLE_FLAG_INHERIT,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error()).context("make the worker log inheritable");
+    }
+    let nul_name = wide("NUL");
+    let inheritable = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: 1,
+    };
+    // SAFETY: the name is NUL-terminated and the attributes outlive the call.
+    let nul = unsafe {
+        CreateFileW(
+            nul_name.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &inheritable,
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if nul as isize == -1 {
+        return Err(std::io::Error::last_os_error()).context("open NUL for the worker");
+    }
+    // SAFETY: CreateFileW returned a new handle that nothing else owns.
+    let nul = unsafe { OwnedHandle::from_raw_handle(nul as _) };
+
+    let mut command_line = windows_command_line(command)?;
+    let environment = windows_environment_block(command);
+    let directory = command
+        .get_current_dir()
+        .map(|dir| wide_os(dir.as_os_str()));
+
+    let mut handles: [HANDLE; 2] = [nul.as_raw_handle() as HANDLE, log.as_raw_handle() as HANDLE];
+    let mut attributes = ProcThreadAttributeList::new(1)?;
+    // SAFETY: `handles` outlives the process creation below, which is the only
+    // use of the attribute list.
+    if unsafe {
+        UpdateProcThreadAttribute(
+            attributes.0.as_mut_ptr().cast(),
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            handles.as_mut_ptr().cast(),
+            std::mem::size_of_val(&handles),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error())
+            .context("list the handles the worker inherits");
+    }
+    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = handles[0];
+    startup.StartupInfo.hStdOutput = handles[1];
+    startup.StartupInfo.hStdError = handles[1];
+    startup.lpAttributeList = attributes.0.as_mut_ptr().cast();
+    let mut flags = EXTENDED_STARTUPINFO_PRESENT
+        | CREATE_NO_WINDOW
+        | CREATE_NEW_PROCESS_GROUP
+        | CREATE_BREAKAWAY_FROM_JOB;
+    if environment.is_some() {
+        flags |= CREATE_UNICODE_ENVIRONMENT;
+    }
+    let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: every pointer is valid for the call: the command line is a
+    // mutable NUL-terminated buffer, and the environment block and directory
+    // are NUL-terminated (or null).
+    let created = unsafe {
+        CreateProcessW(
+            std::ptr::null(),
+            command_line.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+            flags,
+            environment
+                .as_ref()
+                .map_or(std::ptr::null(), |block| block.as_ptr().cast()),
+            directory
+                .as_ref()
+                .map_or(std::ptr::null(), |directory| directory.as_ptr()),
+            &startup.StartupInfo,
+            &mut process,
+        )
+    };
+    if created == 0 {
+        let error = std::io::Error::last_os_error();
+        return if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+            Err(anyhow::anyhow!(
+                "enclosing Windows Job Object does not allow CREATE_BREAKAWAY_FROM_JOB: {error}"
+            ))
+        } else {
+            Err(error).context("spawn detached worker")
+        };
+    }
+    // SAFETY: CreateProcessW returned both handles to this process.
+    drop(unsafe { OwnedHandle::from_raw_handle(process.hProcess as _) });
+    drop(unsafe { OwnedHandle::from_raw_handle(process.hThread as _) });
+    Ok(process.dwProcessId)
+}
+
+/// Frees a `PROC_THREAD_ATTRIBUTE_LIST` when it goes out of scope.
+#[cfg(windows)]
+struct ProcThreadAttributeList(Vec<usize>);
+
+#[cfg(windows)]
+impl ProcThreadAttributeList {
+    fn new(attributes: u32) -> Result<Self> {
+        use windows_sys::Win32::System::Threading::InitializeProcThreadAttributeList;
+        let mut size = 0usize;
+        // SAFETY: a null list asks only for the required size.
+        unsafe {
+            InitializeProcThreadAttributeList(std::ptr::null_mut(), attributes, 0, &mut size)
+        };
+        anyhow::ensure!(size > 0, "Windows reported no attribute list size");
+        let mut list = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+        // SAFETY: the buffer holds at least `size` bytes, aligned to a pointer.
+        if unsafe {
+            InitializeProcThreadAttributeList(list.as_mut_ptr().cast(), attributes, 0, &mut size)
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error())
+                .context("initialize the process attribute list");
+        }
+        Ok(Self(list))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcThreadAttributeList {
+    fn drop(&mut self) {
+        // SAFETY: the list was initialized in `new` and is deleted once.
+        unsafe {
+            windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList(
+                self.0.as_mut_ptr().cast(),
+            )
+        };
+    }
+}
+
+#[cfg(windows)]
+fn wide(text: &str) -> Vec<u16> {
+    wide_os(std::ffi::OsStr::new(text))
+}
+
+/// `text` as NUL-terminated UTF-16.
+#[cfg(windows)]
+fn wide_os(text: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    text.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// The program and arguments of `command` as one NUL-terminated command line,
+/// quoted so `CommandLineToArgvW` (and the MSVC runtime) read the arguments back.
+#[cfg(windows)]
+fn windows_command_line(command: &Command) -> Result<Vec<u16>> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let mut line: Vec<u16> = Vec::new();
+    for (index, argument) in std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .enumerate()
+    {
+        let units: Vec<u16> = argument.encode_wide().collect();
+        anyhow::ensure!(
+            !units.contains(&0),
+            "a command line argument contains a NUL: {:?}",
+            std::ffi::OsString::from_wide(&units)
+        );
+        if index > 0 {
+            line.push(u16::from(b' '));
+        }
+        let plain = !units.is_empty()
+            && !units
+                .iter()
+                .any(|unit| matches!(*unit, 0x20 | 0x09 | 0x0A | 0x0B | 0x22));
+        if plain {
+            line.extend(units);
+            continue;
+        }
+        line.push(u16::from(b'"'));
+        let mut backslashes = 0usize;
+        for unit in units {
+            if unit == u16::from(b'\\') {
+                backslashes += 1;
+                continue;
+            }
+            if unit == u16::from(b'"') {
+                // Backslashes before a quote are doubled, and the quote escaped.
+                line.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes * 2 + 1));
+            } else {
+                line.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes));
+            }
+            backslashes = 0;
+            line.push(unit);
+        }
+        // Backslashes before the closing quote are doubled.
+        line.extend(std::iter::repeat_n(u16::from(b'\\'), backslashes * 2));
+        line.push(u16::from(b'"'));
+    }
+    line.push(0);
+    Ok(line)
+}
+
+/// The child's environment as a Unicode block, or `None` when `command` changes
+/// nothing and the child inherits this process's.
+#[cfg(windows)]
+fn windows_environment_block(command: &Command) -> Option<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    // No change at all: the child inherits this process's environment.
+    command.get_envs().next()?;
+    // Names compare case-insensitively on Windows; the sorted order the block
+    // requires follows from the map.
+    let mut variables: std::collections::BTreeMap<
+        String,
+        (std::ffi::OsString, std::ffi::OsString),
+    > = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.to_str()?.to_ascii_uppercase(), (name, value))))
+        .collect();
+    for (name, value) in command.get_envs() {
+        let key = name.to_string_lossy().to_ascii_uppercase();
+        match value {
+            Some(value) => {
+                variables.insert(key, (name.to_owned(), value.to_owned()));
+            }
+            None => {
+                variables.remove(&key);
+            }
+        }
+    }
+    let mut block: Vec<u16> = Vec::new();
+    for (name, value) in variables.into_values() {
+        block.extend(name.encode_wide());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    if block.len() == 1 {
+        block.push(0);
+    }
+    Some(block)
 }
 
 /// Keep this process's standard handles out of every child that is not
@@ -1577,7 +2358,7 @@ pub async fn run_capturing_stdout_cancellable(
     let _foreground = ForegroundGroup::prepare(command.as_std_mut())?;
     let mut child = spawn_async_child(command).context("spawn interactive command")?;
     #[cfg(windows)]
-    let job = ChildJob::attach(&child)?;
+    let job = OwnedJob::attach_child(&child)?;
     let group = ProcessGroupGuard::new(child.id());
     let mut stdout = child.stdout.take().context("interactive stdout missing")?;
     let mut bytes = Vec::new();
@@ -2696,5 +3477,315 @@ sys.exit(23)
         let mut stop = std::process::Command::new("taskkill");
         stop.args(["/PID", pid, "/F"]);
         super::run_with_input(&mut stop, b"").expect("stop the detached child");
+    }
+
+    #[cfg(windows)]
+    mod windows_job_tests {
+        use super::super::*;
+
+        #[tokio::test]
+        async fn terminating_job_waits_for_child_and_grandchild() {
+            const ROLE: &str = "MJ_JOB_TREE_TEST_ROLE";
+            const READY: &str = "MJ_JOB_TREE_TEST_READY";
+            if let Ok(role) = std::env::var(ROLE) {
+                if role == "child" {
+                    let gate = std::path::PathBuf::from(std::env::var_os(READY).unwrap())
+                        .with_extension("gate");
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while !gate.exists() {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "job assignment did not complete"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "subprocess::tests::windows_job_tests::terminating_job_waits_for_child_and_grandchild"])
+                    .env(ROLE, "grandchild").spawn().unwrap();
+                    std::fs::write(std::env::var_os(READY).unwrap(), child.id().to_string())
+                        .unwrap();
+                    child.wait().unwrap();
+                }
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let ready = dir.path().join("ready");
+            let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+            command
+            .args([
+                "--exact",
+                "subprocess::tests::windows_job_tests::terminating_job_waits_for_child_and_grandchild",
+            ])
+            .env(ROLE, "child")
+            .env(READY, &ready);
+            let mut child = command.spawn().unwrap();
+            let job = OwnedJob::attach_child(&child).unwrap();
+            std::fs::write(ready.with_extension("gate"), b"ready").unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !ready.exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "grandchild did not start"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            let grandchild: u32 = std::fs::read_to_string(ready).unwrap().parse().unwrap();
+            use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+            use windows_sys::Win32::{
+                Foundation::WAIT_OBJECT_0,
+                System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+            };
+            // SAFETY: the PID is from the live grandchild and this opens a new handle.
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, grandchild) };
+            assert!(!handle.is_null());
+            // SAFETY: the newly opened process handle is owned by this test.
+            let handle = unsafe { OwnedHandle::from_raw_handle(handle as _) };
+            job.terminate_and_wait(1, std::time::Duration::from_secs(5))
+                .unwrap();
+            // SAFETY: handle remains valid and has synchronization access.
+            assert_eq!(
+                unsafe { WaitForSingleObject(handle.as_raw_handle() as _, 0) },
+                WAIT_OBJECT_0
+            );
+            child.wait().await.unwrap();
+        }
+        #[tokio::test]
+        async fn suspended_cmd_child_captures_immediate_grandchild() {
+            let directory = tempfile::tempdir().unwrap();
+            let marker = directory.path().join("grandchild.pid");
+            let script = directory.path().join("launch.cmd");
+            std::fs::write(&script, "@echo off\r\nstart \"\" /b powershell.exe -NoProfile -NonInteractive -Command \"Set-Content -LiteralPath ($env:MJ_JOB_GRANDCHILD_MARKER + '.tmp') -Value $PID; Move-Item -LiteralPath ($env:MJ_JOB_GRANDCHILD_MARKER + '.tmp') -Destination $env:MJ_JOB_GRANDCHILD_MARKER; Start-Sleep -Seconds 60\"\r\nexit /b 0\r\n").unwrap();
+            let mut command = tokio::process::Command::new(script);
+            command
+                .env("MJ_JOB_GRANDCHILD_MARKER", &marker)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let (mut child, job) = spawn_async_child_in_job(&mut command).unwrap();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !marker.exists() {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "grandchild did not start"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            let grandchild: u32 = std::fs::read_to_string(marker)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+                .await
+                .unwrap()
+                .unwrap();
+            use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+            use windows_sys::Win32::{
+                Foundation::WAIT_OBJECT_0,
+                System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+            };
+            // SAFETY: OpenProcess receives a valid PID and no pointers.
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, grandchild) };
+            assert!(
+                !handle.is_null(),
+                "grandchild disappeared before termination"
+            );
+            // SAFETY: handle is a newly opened owned process handle.
+            let process = unsafe { OwnedHandle::from_raw_handle(handle as _) };
+            job.terminate_and_wait(1, std::time::Duration::from_secs(5))
+                .unwrap();
+            // SAFETY: process remains open and wait only reads its signal state.
+            assert_eq!(
+                unsafe { WaitForSingleObject(process.as_raw_handle() as _, 5_000) },
+                WAIT_OBJECT_0
+            );
+        }
+
+        // A detached worker must not hold an inheritable handle of its launcher:
+        // an SSH server's pipe would keep the SSH session open until it exits.
+        #[test]
+        fn detached_worker_inherits_no_handle_it_is_not_given() {
+            use std::io::Read;
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::{
+                Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_TIMEOUT},
+                System::{
+                    JobObjects::*,
+                    Threading::{
+                        GetCurrentProcess, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+                        TerminateProcess, WaitForSingleObject,
+                    },
+                },
+            };
+            const ROLE: &str = "MJ_INHERIT_TEST_ROLE";
+            const TEST: &str = "subprocess::tests::windows_job_tests::detached_worker_inherits_no_handle_it_is_not_given";
+            match std::env::var(ROLE).as_deref() {
+                Ok("sleeper") => {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                    return;
+                }
+                Ok("launcher") => {
+                    // A job that allows breakaway, as the SSH server's does.
+                    // SAFETY: null attributes and name create an owned anonymous job.
+                    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+                    assert!(!job.is_null());
+                    // SAFETY: the limit structure is plain data and the handle is valid.
+                    unsafe {
+                        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+                        assert_ne!(
+                            SetInformationJobObject(
+                                job,
+                                JobObjectExtendedLimitInformation,
+                                &limits as *const _ as *const _,
+                                std::mem::size_of_val(&limits) as u32
+                            ),
+                            0
+                        );
+                        assert_ne!(AssignProcessToJobObject(job, GetCurrentProcess()), 0);
+                    }
+                    let (mut reader, writer) = std::io::pipe().unwrap();
+                    // SAFETY: the handle is the open write end of the pipe.
+                    assert_ne!(
+                        unsafe {
+                            SetHandleInformation(
+                                writer.as_raw_handle() as HANDLE,
+                                HANDLE_FLAG_INHERIT,
+                                HANDLE_FLAG_INHERIT,
+                            )
+                        },
+                        0
+                    );
+                    let dir = tempfile::tempdir().unwrap();
+                    let mut command = Command::new(std::env::current_exe().unwrap());
+                    command
+                        .args(["--exact", TEST, "--nocapture"])
+                        .env(ROLE, "sleeper");
+                    let pid =
+                        spawn_detached_worker_windows(&mut command, &dir.path().join("worker.log"))
+                            .unwrap();
+                    drop(writer);
+                    // With the write end closed here, only a child that
+                    // inherited it could keep the read end from EOF.
+                    let (sender, receiver) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let mut byte = [0u8; 1];
+                        sender
+                            .send(reader.read(&mut byte).map_err(|e| e.to_string()))
+                            .ok();
+                    });
+                    let read = receiver
+                        .recv_timeout(std::time::Duration::from_secs(2))
+                        .expect("the pipe stayed open: the worker inherited its write end");
+                    assert_eq!(read, Ok(0));
+                    // SAFETY: OpenProcess receives a valid PID and no pointers.
+                    let process =
+                        unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) };
+                    assert!(!process.is_null(), "the worker is gone");
+                    // SAFETY: the handle is a newly opened process handle.
+                    let alive = unsafe { WaitForSingleObject(process, 0) } == WAIT_TIMEOUT;
+                    // SAFETY: as above; the process is ours to stop.
+                    unsafe {
+                        TerminateProcess(process, 1);
+                        windows_sys::Win32::Foundation::CloseHandle(process);
+                    }
+                    assert!(alive, "the worker exited before the pipe was checked");
+                    return;
+                }
+                _ => {}
+            }
+            let output = run_with_input(
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST, "--nocapture"])
+                    .env(ROLE, "launcher"),
+                &[],
+            )
+            .unwrap();
+            assert!(
+                output.status.success(),
+                "launcher: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        #[test]
+        fn detached_worker_breaks_away_only_when_job_allows_it() {
+            use windows_sys::Win32::System::JobObjects::*;
+            const ROLE: &str = "MJ_BREAKAWAY_TEST_ROLE";
+            const MARKER: &str = "MJ_BREAKAWAY_TEST_MARKER";
+            if let Ok(role) = std::env::var(ROLE) {
+                if role == "detached" {
+                    std::fs::write(std::env::var_os(MARKER).unwrap(), b"started").unwrap();
+                    return;
+                }
+                // SAFETY: null attributes and name create an owned anonymous job.
+                let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+                assert!(!handle.is_null());
+                let job = OwnedJob(handle as usize);
+                // SAFETY: the limit structure is plain data and the handle is valid.
+                unsafe {
+                    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                        | if role == "allowed" {
+                            JOB_OBJECT_LIMIT_BREAKAWAY_OK
+                        } else {
+                            0
+                        };
+                    assert_ne!(
+                        SetInformationJobObject(
+                            handle,
+                            JobObjectExtendedLimitInformation,
+                            &limits as *const _ as *const _,
+                            std::mem::size_of_val(&limits) as u32
+                        ),
+                        0
+                    );
+                    assert_ne!(
+                        AssignProcessToJobObject(
+                            handle,
+                            windows_sys::Win32::System::Threading::GetCurrentProcess()
+                        ),
+                        0
+                    );
+                }
+                let marker = std::path::PathBuf::from(std::env::var_os(MARKER).unwrap());
+                let mut command = Command::new(std::env::current_exe().unwrap());
+                command.args(["--exact", "subprocess::tests::windows_job_tests::detached_worker_breaks_away_only_when_job_allows_it"]).env(ROLE, "detached");
+                let result =
+                    spawn_detached_worker_windows(&mut command, &marker.with_extension("log"));
+                if role == "denied" {
+                    assert!(
+                        format!("{:#}", result.unwrap_err())
+                            .contains("does not allow CREATE_BREAKAWAY_FROM_JOB")
+                    );
+                } else {
+                    result.unwrap();
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while !marker.exists() {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "detached worker did not start"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                }
+                // Closing this job kills the helper itself; retain it until process exit.
+                std::mem::forget(job);
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            for role in ["allowed", "denied"] {
+                let output = run_with_input(Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "subprocess::tests::windows_job_tests::detached_worker_breaks_away_only_when_job_allows_it", "--nocapture"])
+                .env(ROLE, role).env(MARKER, dir.path().join(role)), &[]).unwrap();
+                assert!(
+                    output.status.success(),
+                    "helper {role}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
     }
 }

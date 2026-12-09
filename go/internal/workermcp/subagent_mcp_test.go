@@ -313,6 +313,29 @@ func TestSpawnOfferingBothTaskTypesRequiresOne(t *testing.T) {
 	}
 }
 
+func TestReviewBaseArgumentsAreValidated(t *testing.T) {
+	for _, check := range []struct {
+		value    string
+		expected bool
+	}{
+		{`{}`, false},
+		{`{"base":"auto"}`, false},
+		{`{"base":"default"}`, true},
+	} {
+		action, err := reviewAction("request_review", json.RawMessage(check.value))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request, ok := action.(core.SubagentToolActionRequestReview)
+		if !ok || request.DefaultBase != check.expected {
+			t.Fatalf("%s: %#v", check.value, action)
+		}
+	}
+	if _, err := reviewAction("request_review", json.RawMessage(`{"base":"other"}`)); err == nil {
+		t.Fatal("an unknown base was accepted")
+	}
+}
+
 func TestReviewToolArgumentsAreValidatedWithClearErrors(t *testing.T) {
 	refused := func(name, arguments string) string {
 		t.Helper()
@@ -338,6 +361,9 @@ func TestReviewToolArgumentsAreValidatedWithClearErrors(t *testing.T) {
 		{"set_baseline", `{"commit":"abc","path":" "}`, "path cannot be empty"},
 		{"set_baseline", `{}`, "missing field `commit`"},
 		{"set_baseline", `{"commit":"abc","extra":true}`, "unknown field `extra`"},
+		// serde meets the unknown member while reading, before it notices
+		// the absent one.
+		{"set_baseline", `{"extra":true}`, "unknown field `extra`"},
 		{"request_review", `{"extra":true}`, "unknown field"},
 		{"request_review", `{"path":"/workspace"}`, "now takes `paths`"},
 		{"spawn_worker", `{}`, "unknown review tool"},
@@ -621,7 +647,7 @@ func TestInitializeAndToolListDeliverConciseParentAndChildContracts(t *testing.T
 				if strings.Contains(description, "child_session_id") {
 					t.Fatal(description)
 				}
-			case core.SubagentMcpRoleParent:
+			case core.SubagentMcpRoleParent, core.SubagentMcpRoleOrchestrator:
 				spawn := subagentListedTool(tools, "spawn_worker")
 				props := subagentValue(spawn, "inputSchema", "properties")
 				if subagentHas(spawn, "inputSchema", "properties", "files") || subagentHas(spawn, "inputSchema", "properties", "context") {

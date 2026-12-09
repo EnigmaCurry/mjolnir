@@ -10,6 +10,7 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/review"
 )
@@ -45,6 +46,7 @@ func (s *HostState) dispatch(ctx context.Context, event HostEvent) bool {
 		activeOwner = &event.SessionID
 	case HostEventHasOpenReview:
 		activeOwner = &event.SessionID
+	default:
 	}
 	if activeOwner != nil && s.HasSlot(*activeOwner) {
 		return s.handleWithoutStartupFailure(ctx, event)
@@ -54,13 +56,13 @@ func (s *HostState) dispatch(ctx context.Context, event HostEvent) bool {
 		slog.Warn("dropping review check-in after startup failure", "session_id", event.SessionID, "reason", reason)
 		return false
 	case HostEventStartPush:
-		event.Reply.Send(Result[any]{Err: StartRefusal(reason)})
+		event.Reply.Send(async.Result[any]{Err: StartRefusal(reason)})
 		return false
 	case HostEventOverridePush:
-		event.Reply.Send(Result[any]{Err: StartRefusal(reason)})
+		event.Reply.Send(async.Result[any]{Err: StartRefusal(reason)})
 		return false
 	case HostEventSetPushBase:
-		event.Reply.Send(Result[any]{Err: StartRefusal(reason)})
+		event.Reply.Send(async.Result[any]{Err: StartRefusal(reason)})
 		return false
 	case HostEventReviewerFinished:
 		event.Reply.Send(errors.New(reason))
@@ -75,8 +77,9 @@ func (s *HostState) dispatch(ctx context.Context, event HostEvent) bool {
 	// review" cannot be answered truthfully. (Restored ones were answered
 	// above as active owners.)
 	case HostEventHasOpenReview:
-		event.Reply.Send(Result[bool]{Err: OpenReviewUnknownRecoveryFailed(reason)})
+		event.Reply.Send(async.Result[bool]{Err: OpenReviewUnknownRecoveryFailed(reason)})
 		return false
+	default:
 	}
 	return s.handleWithoutStartupFailure(ctx, event)
 }
@@ -88,6 +91,7 @@ func (s *HostState) handleWithoutStartupFailure(ctx context.Context, event HostE
 			HostEventSetPushBase, HostEventResolve, HostEventQuestionTarget:
 			s.DeferredAdmissions = append(s.DeferredAdmissions, event)
 			return false
+		default:
 		}
 	}
 	// These need the session's stored review state, which the host reads
@@ -102,6 +106,7 @@ func (s *HostState) handleWithoutStartupFailure(ctx context.Context, event HostE
 		waitsFor = &event.SessionID
 	case HostEventSetPushBase:
 		waitsFor = &event.SessionID
+	default:
 	}
 	if waitsFor != nil {
 		if event = s.WhenLoaded(*waitsFor, event); event == nil {
@@ -127,7 +132,7 @@ func (s *HostState) handleWithoutStartupFailure(ctx context.Context, event HostE
 	case HostEventRetain:
 		s.RetainSessions(event.Live)
 	case HostEventStartPush:
-		s.BeginPush(event.SessionID, event.Scope, event.Reply)
+		s.BeginPush(event.SessionID, event.Scope, event.DefaultBase, event.Reply)
 	case HostEventOverridePush:
 		s.OverridePush(event.SessionID, event.Path, event.Overrides, event.Reply)
 	case HostEventSetPushBase:
@@ -179,9 +184,9 @@ func (s *HostState) handleWithoutStartupFailure(ctx context.Context, event HostE
 	case HostEventHasOpenReview:
 		open := s.HasOpenWork(event.SessionID)
 		if open || s.StartupReady {
-			event.Reply.Send(Result[bool]{Value: open})
+			event.Reply.Send(async.Result[bool]{Value: open})
 		} else {
-			event.Reply.Send(Result[bool]{Err: OpenReviewUnknown{Kind: OpenReviewUnknownKindNotReady}})
+			event.Reply.Send(async.Result[bool]{Err: OpenReviewUnknown{Kind: OpenReviewUnknownKindNotReady}})
 		}
 	case HostEventCloseChild:
 		s.CloseChild(event.ChildSessionID)
@@ -214,6 +219,8 @@ func (s *HostState) handleWithoutStartupFailure(ctx context.Context, event HostE
 		result := s.Shutdown(ctx)
 		event.Reply.Send(result)
 		return true
+	case HostEventChildClosed:
+		panic("a child close is handled by Handle, outside dispatch")
 	default:
 		panic(fmt.Sprintf("review host event %T has no handler", event))
 	}
@@ -347,24 +354,32 @@ func (s *HostState) startupRecoveryFailed(reason string) {
 		case HostEventRecordSupervisorCheckin:
 			slog.Warn("dropping review check-in after startup failure", "session_id", event.SessionID, "error", reason)
 		case HostEventStartPush:
-			event.Reply.Send(Result[any]{Err: StartRefusal(failure)})
+			event.Reply.Send(async.Result[any]{Err: StartRefusal(failure)})
 		case HostEventOverridePush:
-			event.Reply.Send(Result[any]{Err: StartRefusal(failure)})
+			event.Reply.Send(async.Result[any]{Err: StartRefusal(failure)})
 		case HostEventSetPushBase:
-			event.Reply.Send(Result[any]{Err: StartRefusal(failure)})
+			event.Reply.Send(async.Result[any]{Err: StartRefusal(failure)})
 		case HostEventResolve:
 			event.Reply.Send(errors.New(failure))
 		// A group restored before the failure still runs.
 		case HostEventHasOpenReview:
 			if s.HasSlot(event.SessionID) {
-				event.Reply.Send(Result[bool]{Value: true})
+				event.Reply.Send(async.Result[bool]{Value: true})
 			} else {
-				event.Reply.Send(Result[bool]{Err: OpenReviewUnknownRecoveryFailed(failure)})
+				event.Reply.Send(async.Result[bool]{Err: OpenReviewUnknownRecoveryFailed(failure)})
 			}
 		case HostEventQuestionTarget:
 			event.Reply.Send(nil)
-		default:
+		case HostEventView, HostEventReviewOpenPublished, HostEventConfirmReviewOpen, HostEventRetain,
+			HostEventOperationRequest, HostEventOperationFinished, HostEventPrepared, HostEventSessionLoaded,
+			HostEventStateSaved, HostEventStep, HostEventCloseChild, HostEventChildEnded, HostEventReviewerFinished,
+			HostEventReviewerEndNotSaved, HostEventReviewerOutcomeSaved, HostEventChildRegistered, HostEventRoleFailed,
+			HostEventRetryPushDelivery, HostEventReviewerStandingUnread, HostEventRetryReviewerStanding,
+			HostEventInterrupted, HostEventRestoreGroups, HostEventStartupRecoveryFailed, HostEventReviewOpenSessions,
+			HostEventShutdown, HostEventChildClosed:
 			panic(fmt.Sprintf("review host event %T was never deferred", deferred))
+		default:
+			panic(fmt.Sprintf("unclassified review host event %T", deferred))
 		}
 	}
 }

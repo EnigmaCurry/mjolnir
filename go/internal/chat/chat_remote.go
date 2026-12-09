@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/BrokkAi/acp-go/schema"
+	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 )
@@ -111,6 +112,8 @@ const chatRemoteQueueCapacity = 32
 const sessionActorReplacementWait = 5 * time.Second
 
 // chatRemoteOperation is one relay operation the view asked for.
+//
+//sumtype:decl
 type chatRemoteOperation interface{ isChatRemoteOperation() }
 
 type chatRemoteOperationSync struct{}
@@ -210,12 +213,16 @@ func chatRemoteOperationFeedback(operation chatRemoteOperation) (key, text strin
 	case chatRemoteOperationPlanCommand:
 		return "plan:" + operation.CommandID, "Changing plan mode…", true
 	case chatRemoteOperationCancel:
-		text := "Interrupting turn…"
+		var text string
 		switch operation.Intent {
+		case TurnControlIntentCancel:
+			text = "Interrupting turn…"
 		case TurnControlIntentSteer:
 			text = "Steering turn…"
 		case TurnControlIntentApplyQueued:
 			text = "Applying queued input…"
+		default:
+			panic(fmt.Sprintf("unclassified TurnControlIntent %d", operation.Intent))
 		}
 		return "turn-control", text, true
 	case chatRemoteOperationReviewerAnswer:
@@ -224,11 +231,14 @@ func chatRemoteOperationFeedback(operation chatRemoteOperation) (key, text strin
 		}
 	case chatRemoteOperationRespondElicitation:
 		return "answer:" + operation.Request.ID, "Sending answer…", true
+	default:
 	}
 	return "", "", false
 }
 
 // chatRemoteResult is how a remote operation ended.
+//
+//sumtype:decl
 type chatRemoteResult interface{ isChatRemoteResult() }
 
 type chatRemoteResultSync struct {
@@ -361,6 +371,7 @@ func chatRemoteResultFeedbackKey(result chatRemoteResult) (string, bool) {
 		}
 	case chatRemoteResultRespondElicitation:
 		return "answer:" + result.Request.ID, true
+	default:
 	}
 	return "", false
 }
@@ -407,7 +418,7 @@ func chatRemoteResultFailureMessage(result chatRemoteResult) (string, bool) {
 	return err.Error(), true
 }
 
-func publishChatRemoteResult(results *core.Unbounded[chatRemoteResult], attached *atomic.Bool, result chatRemoteResult) {
+func publishChatRemoteResult(results *async.Unbounded[chatRemoteResult], attached *atomic.Bool, result chatRemoteResult) {
 	if !attached.Load() {
 		if message, ok := chatRemoteResultFailureMessage(result); ok {
 			slog.Error("detached chat operation failed", "error", message)
@@ -487,7 +498,7 @@ func (r chatRemoteOperationReceiver) recv(ctx context.Context) (chatRemoteOperat
 
 // remoteResults is the chat's receiving end of the result feed.
 type remoteResults struct {
-	receiver *core.Unbounded[chatRemoteResult]
+	receiver *async.Unbounded[chatRemoteResult]
 	attached *atomic.Bool
 }
 
@@ -515,7 +526,7 @@ type chatRemoteSupervisor struct {
 	operationSender *chatRemoteOperationSender
 	// results is nil once transferred or closed.
 	results   *remoteResults
-	resultsTx *core.Unbounded[chatRemoteResult]
+	resultsTx *async.Unbounded[chatRemoteResult]
 	attached  *atomic.Bool
 	// worker is nil once taken.
 	worker *core.JoinHandle[struct{}]
@@ -525,7 +536,7 @@ type chatRemoteSupervisor struct {
 // (ChatRemoteSupervisor::spawn).
 func spawnChatRemoteSupervisor(session client.SessionHandle, sessionManager client.SessionControl) *chatRemoteSupervisor {
 	operationsTx, operationsRx := newChatRemoteOperationQueue(chatRemoteQueueCapacity)
-	results := core.NewUnbounded[chatRemoteResult]()
+	results := async.NewUnbounded[chatRemoteResult]()
 	attached := &atomic.Bool{}
 	attached.Store(true)
 	worker := core.Spawn(func() struct{} {
@@ -576,7 +587,7 @@ func (s *chatRemoteSupervisor) recv(ctx context.Context) (chatRemoteResult, bool
 
 // transferResults hands the result feed to the composer: the receiver
 // follows accepted work, even when the worker-facing view is dropped.
-func (s *chatRemoteSupervisor) transferResults(updates *core.Unbounded[composerIoUpdate]) *remoteResultForwarder {
+func (s *chatRemoteSupervisor) transferResults(updates *async.Unbounded[composerIoUpdate]) *remoteResultForwarder {
 	results := s.results
 	if results == nil {
 		return nil
@@ -672,7 +683,7 @@ func runChatRemoteWorker(
 	session client.SessionHandle,
 	sessionManager client.SessionControl,
 	operations chatRemoteOperationReceiver,
-	results *core.Unbounded[chatRemoteResult],
+	results *async.Unbounded[chatRemoteResult],
 	attached *atomic.Bool,
 ) {
 	pending := newRemoteTasks()
@@ -750,7 +761,7 @@ func enqueueChatRemoteOperation(
 	sessionManager client.SessionControl,
 	operation chatRemoteOperation,
 	pending *remoteTasks,
-	results *core.Unbounded[chatRemoteResult],
+	results *async.Unbounded[chatRemoteResult],
 	attached *atomic.Bool,
 ) {
 	publish := func(result chatRemoteResult) { publishChatRemoteResult(results, attached, result) }
@@ -1216,6 +1227,7 @@ func queueChatRemoteOperation(operations *chatRemoteOperationSender, operation c
 	case chatRemoteOperationRunShell:
 		id, ok := chat.recoverableSubmissionID()
 		retrying = ok && id == operation.CommandID
+	default:
 	}
 	if retrying && !admitted {
 		chat.SetNotice("The session command queue could not accept the resend; try again")
@@ -1243,6 +1255,7 @@ func queueChatRemoteOperation(operations *chatRemoteOperationSender, operation c
 			chat.beginSubmission("plan-review-"+operation.Request.ID+"-feedback", SubmissionKindPrompt,
 				PromptPayloadText(*operation.PlanFollowup.prompt), "Sending answer…")
 		}
+	default:
 	}
 	if admitted {
 		permit.send(operation)

@@ -27,12 +27,14 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
-	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
 )
 
 // Overlap is what owns a root another request asked for. Sealed:
 // OverlapReview and OverlapOperation.
+//
+//sumtype:decl
 type Overlap interface{ isOverlap() }
 
 // OverlapReview is an open review, by the roots it covers.
@@ -182,7 +184,9 @@ func cloneDeclined(entries []core.DeclinedFinding) []core.DeclinedFinding {
 
 // clonePushFindingsRecord is Rust's `PushFindingsRecord::clone`.
 func clonePushFindingsRecord(record core.PushFindingsRecord) core.PushFindingsRecord {
+	record.BaseCommits = maps.Clone(record.BaseCommits)
 	record.Trees = maps.Clone(record.Trees)
+	record.Stacked = maps.Clone(record.Stacked)
 	return record
 }
 
@@ -314,12 +318,12 @@ func (s *HostState) Persist(sessionID string, completion PersistenceCompletion) 
 // PersistAcknowledged queues a save of the composed row whose acknowledgement
 // the receiver reports, for an operation that must not go on before the row
 // is durable.
-func (s *HostState) PersistAcknowledged(operation string, sessionID string) (*sessionruntime.OneshotReceiver[error], error) {
+func (s *HostState) PersistAcknowledged(operation string, sessionID string) (*async.OneshotReceiver[error], error) {
 	state, err := s.Compose(sessionID)
 	if err != nil {
 		return nil, err
 	}
-	reply, saved := sessionruntime.NewOneshot[error]()
+	reply, saved := async.NewOneshot[error]()
 	if s.Persistence == nil {
 		return nil, errPersistenceStopped
 	}
@@ -395,7 +399,7 @@ func (s *HostState) WhenLoaded(sessionID string, event HostEvent) HostEvent {
 }
 
 func (s *HostState) loadSession(sessionID string) {
-	reply, loaded := sessionruntime.NewOneshot[Result[core.TurnReviewState]]()
+	reply, loaded := async.NewOneshot[async.Result[core.TurnReviewState]]()
 	var queued error
 	if s.Persistence == nil {
 		queued = errPersistenceStopped
@@ -405,22 +409,22 @@ func (s *HostState) loadSession(sessionID string) {
 	events := s.Events
 	ctx := s.taskContext()
 	spawnTask("review state load", func() {
-		var result Result[core.TurnReviewState]
+		var result async.Result[core.TurnReviewState]
 		if queued == nil {
 			value, err := loaded.Recv(ctx)
 			if err != nil {
-				result = Result[core.TurnReviewState]{Err: errPersistenceStopped}
+				result = async.Result[core.TurnReviewState]{Err: errPersistenceStopped}
 			} else {
 				result = value
 			}
 		} else {
-			result = Result[core.TurnReviewState]{Err: queued}
+			result = async.Result[core.TurnReviewState]{Err: queued}
 		}
 		_ = events.Send(HostEventSessionLoaded{SessionID: sessionID, Result: result})
 	})
 }
 
-func (s *HostState) SessionLoaded(ctx context.Context, sessionID string, result Result[core.TurnReviewState]) {
+func (s *HostState) SessionLoaded(ctx context.Context, sessionID string, result async.Result[core.TurnReviewState]) {
 	waiting := s.Loading[sessionID]
 	delete(s.Loading, sessionID)
 	if result.Err == nil {
@@ -644,11 +648,11 @@ func outstandingRoots(records []core.PushFindingsRecord) []string {
 func refuse(event HostEvent, reason string) {
 	switch event := event.(type) {
 	case HostEventStartPush:
-		event.Reply.Send(Result[any]{Err: StartRefusal(reason)})
+		event.Reply.Send(async.Result[any]{Err: StartRefusal(reason)})
 	case HostEventOverridePush:
-		event.Reply.Send(Result[any]{Err: StartRefusal(reason)})
+		event.Reply.Send(async.Result[any]{Err: StartRefusal(reason)})
 	case HostEventSetPushBase:
-		event.Reply.Send(Result[any]{Err: StartRefusal(reason)})
+		event.Reply.Send(async.Result[any]{Err: StartRefusal(reason)})
 	case HostEventRecordSupervisorCheckin:
 		slog.Warn("dropping review check-in", "session_id", event.SessionID, "reason", reason)
 	default:

@@ -289,9 +289,7 @@ pub(super) async fn start_session(
         let mut choices = backend
             .profile_config(profile_id.clone(), request.model.clone(), false)
             .await
-            .map_err(|error| {
-                ApiFailure::unavailable(format!("profile discovery failed: {error:#}"))
-            })?;
+            .map_err(|error| config::discovery_failure("profile discovery failed", error))?;
         if validate_selectors(
             &choices,
             request.model.as_deref(),
@@ -302,9 +300,7 @@ pub(super) async fn start_session(
             choices = backend
                 .profile_config(profile_id.clone(), request.model.clone(), true)
                 .await
-                .map_err(|error| {
-                    ApiFailure::unavailable(format!("profile discovery failed: {error:#}"))
-                })?;
+                .map_err(|error| config::discovery_failure("profile discovery failed", error))?;
         }
         validate_selectors(
             &choices,
@@ -748,12 +744,7 @@ pub(super) async fn wiki_sync_request(
     backend(&state)?
         .wiki_sync_request()
         .map(Json)
-        .map_err(|error| {
-            ApiFailure::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("session history sync failed: {error:#}"),
-            )
-        })
+        .map_err(|error| ApiFailure::internal(format!("session history sync failed: {error:#}")))
 }
 
 #[derive(Deserialize)]
@@ -773,7 +764,7 @@ pub(super) async fn wiki_sync_watch(
         biased;
         () = state.shutdown.cancelled() => Err(ApiFailure::shutdown(&state)),
         result = backend.wiki_sync_watch(query.epoch, query.after) => result.map(Json)
-            .map_err(|error| ApiFailure::new(StatusCode::INTERNAL_SERVER_ERROR, format!("session history sync watch failed: {error:#}"))),
+            .map_err(|error| ApiFailure::internal(format!("session history sync watch failed: {error:#}"))),
     }
 }
 
@@ -790,10 +781,7 @@ pub(super) async fn wiki_search(
         .wiki_search(query.q.unwrap_or_default(), limit)
         .await
         .map_err(|error| {
-            ApiFailure::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("session history search failed: {error:#}"),
-            )
+            ApiFailure::internal(format!("session history search failed: {error:#}"))
         })?;
     Ok(Json(page))
 }

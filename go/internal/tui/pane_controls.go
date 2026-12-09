@@ -15,12 +15,14 @@ import (
 	uv "github.com/charmbracelet/ultraviolet"
 
 	"github.com/BrokkAi/mjolnir/go/internal/chat"
-	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
 // PaneOperation is what one pane-menu row does. Every variant is
 // comparable.
+//
+//sumtype:decl
 type PaneOperation interface {
 	isPaneOperation()
 }
@@ -291,11 +293,11 @@ func (d *DashboardState) canPreferQuotaProfile(profileID string) bool {
 	if !ok {
 		return false
 	}
-	var quota *client.ProfileQuota
+	var quota *wiretypes.ProfileQuota
 	if report, ok := d.quotas[profileID]; ok {
 		quota = &report
 	}
-	if !profile.Enabled || client.ProfileQuotaBillingFor(profile.Kind, quota) == client.QuotaBillingUsage {
+	if !profile.Enabled || wiretypes.ProfileQuotaBillingFor(profile.Kind, quota) == wiretypes.QuotaBillingUsage {
 		return false
 	}
 	now := int64(min(core.EpochSeconds(), math.MaxInt64))
@@ -580,10 +582,10 @@ func (d *DashboardState) handlePaneMenuEvent(event tea.Msg) DashboardAction {
 	case PaneOperationNewSessionLike:
 		return d.beginNewSessionLike(string(operation))
 	case PaneOperationClearWorkspaceNotifications:
-		dismissals := []client.DaemonPair[string, core.NotificationDismissal]{}
+		dismissals := []wiretypes.DaemonPair[string, core.NotificationDismissal]{}
 		for _, sessionID := range d.dismissibleSessionsIn(string(operation)) {
 			if target, ok := d.submitNotificationDismissal(sessionID); ok {
-				dismissals = append(dismissals, client.DaemonPair[string, core.NotificationDismissal]{First: sessionID, Second: target})
+				dismissals = append(dismissals, wiretypes.DaemonPair[string, core.NotificationDismissal]{First: sessionID, Second: target})
 			}
 		}
 		if len(dismissals) == 0 {

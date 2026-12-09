@@ -1038,7 +1038,6 @@ impl DurableRelay {
         Ok(InPlaceHarnessRestartDecision::Proceed)
     }
 
-    #[cfg(unix)]
     pub(crate) fn cancel_in_place_harness_restart(&mut self, operation_id: &str) {
         if self.in_place_harness_restart_in_flight.as_deref() == Some(operation_id) {
             self.in_place_harness_restart_in_flight = None;
@@ -1075,7 +1074,6 @@ impl DurableRelay {
         Ok(())
     }
 
-    #[cfg(unix)]
     pub(crate) fn reconcile_committed_reload(&mut self, operation_id: &str) -> Result<()> {
         if let Some(hold) = self.snapshot.in_place_move_hold.as_mut()
             && hold.operation_id == operation_id
@@ -1088,7 +1086,6 @@ impl DurableRelay {
         Ok(())
     }
 
-    #[cfg(unix)]
     pub(crate) fn finish_committed_reload(&mut self) -> Result<()> {
         if let Some((operation, store)) = self.committed_reload_operation() {
             self.set_reload_phase(
@@ -1100,7 +1097,6 @@ impl DurableRelay {
         Ok(())
     }
 
-    #[cfg(unix)]
     pub(crate) fn committed_reload_operation(&self) -> Option<(String, String)> {
         let hold = self.snapshot.in_place_move_hold.as_ref()?;
         matches!(
@@ -1115,7 +1111,6 @@ impl DurableRelay {
         })
     }
 
-    #[cfg(unix)]
     pub(crate) fn failed_after_commit_reload_message(&self) -> Option<String> {
         match &self.snapshot.in_place_move_hold.as_ref()?.reload_phase {
             Some(mj_core::relay::InPlaceReloadPhase::FailedAfterCommit { message }) => {
@@ -2196,27 +2191,12 @@ impl DurableRelay {
 
         let removed_command_ids = match &command {
             RelayCommand::RecordLocalHandback { handback } => {
-                if let Some(assessment) = self.snapshot.assessment.as_ref()
-                    && handback.answers(&assessment.turn_id)
-                {
-                    let move_retry = self.snapshot.in_place_move_hold.as_ref().map(|hold| {
-                        mj_core::continuation::GeneratedPrompt::QuotaRetry
-                            .command_id(&hold.operation_id)
-                    });
-                    self.snapshot
-                        .queued_prompts
-                        .iter()
-                        .filter(|queued| {
-                            mj_core::continuation::GeneratedPrompt::QuotaRetry
-                                .retry_ordinal(&queued.command_id)
-                                == Some(assessment.completed_ordinal)
-                                || move_retry.as_deref() == Some(queued.command_id.as_str())
-                        })
-                        .map(|queued| queued.command_id.clone())
-                        .collect()
-                } else {
-                    Vec::new()
-                }
+                mj_core::state::handback_machine::record_local_handback(
+                    &self.snapshot,
+                    handback,
+                    false,
+                )
+                .withdraw
             }
             RelayCommand::RemoveQueuedPrompt { queued_command_id } => {
                 if self
@@ -3030,52 +3010,50 @@ impl DurableRelay {
     /// themselves belong to [`Self::may_retry_dispatch_now`].
     #[cfg_attr(not(unix), allow(dead_code))] // The worker control runtime is Unix-only.
     pub(crate) fn authentication_retry_intent(&self) -> Option<(u64, &str)> {
-        // Waits on a person (assessment questions, a paused or budget-limited
-        // goal) or ends the session (close barrier): withdrawn, not delayed.
-        if self.verdict_harness != Some(mj_core::config::HarnessKind::Claude)
-            || !self.snapshot.assessment_questions.is_empty()
-            || self.snapshot.goal.budget_limited()
-            || self
-                .snapshot
-                .goal
-                .snapshot
-                .as_ref()
-                .is_some_and(|g| g.status == "paused")
-            || self.pending_close_barrier_id().is_some()
-        {
-            return None;
-        }
-        let completed = &self.snapshot.turn_completion.as_ref()?.command_id;
-        let receipt = self.snapshot.handled_commands.get(completed)?;
-        let ordinal = receipt.terminal_ordinal?;
-        // Continuation withdrawn at or after the failed prompt's acceptance (a
-        // cancellation, a control command, a context command) ends recovery.
-        // One before it, such as a spawn's model configure, does not.
-        if self
+        let completion = self
             .snapshot
-            .continuation
-            .withdrawn_ordinal
-            .is_some_and(|withdrawn| withdrawn >= receipt.accepted_ordinal)
-            || self
-                .snapshot
-                .latest_prompt_accepted_ordinal
-                .is_some_and(|input| input > receipt.accepted_ordinal)
-            || self
-                .snapshot
-                .last_harness_turn_started_ordinal
-                .is_some_and(|start| start > ordinal)
-        {
-            return None;
-        }
-        let RelayCommandOutcome::Prompt {
-            diagnostic: Some(diagnostic),
-            ..
-        } = receipt.outcome.as_ref()?
-        else {
-            return None;
-        };
-        mj_core::credentials::turn_diagnostic_reports_auth_failure(diagnostic)
-            .then_some((ordinal, diagnostic.login_fingerprint.as_deref()?))
+            .turn_completion
+            .as_ref()
+            .and_then(|completion| {
+                let receipt = self.snapshot.handled_commands.get(&completion.command_id)?;
+                Some(mj_core::credentials::CompletionFacts {
+                    terminal_ordinal: receipt.terminal_ordinal,
+                    accepted_ordinal: receipt.accepted_ordinal,
+                    withdrawn_ordinal: self.snapshot.continuation.withdrawn_ordinal,
+                    latest_prompt_accepted_ordinal: self.snapshot.latest_prompt_accepted_ordinal,
+                    last_harness_turn_started_ordinal: self
+                        .snapshot
+                        .last_harness_turn_started_ordinal,
+                    auth_failure_token: match receipt.outcome.as_ref()? {
+                        RelayCommandOutcome::Prompt {
+                            diagnostic: Some(diagnostic),
+                            ..
+                        } if mj_core::credentials::turn_diagnostic_reports_auth_failure(
+                            diagnostic,
+                        ) =>
+                        {
+                            diagnostic.login_fingerprint.as_deref()
+                        }
+                        _ => None,
+                    },
+                })
+            });
+        mj_core::credentials::retry_intent(&mj_core::credentials::IntentFacts {
+            claude: self.verdict_harness == Some(mj_core::config::HarnessKind::Claude),
+            // Waits on a person (assessment questions, a paused or
+            // budget-limited goal) or ends the session (close barrier):
+            // withdrawn, not delayed.
+            withdrawn_by_state: !self.snapshot.assessment_questions.is_empty()
+                || self.snapshot.goal.budget_limited()
+                || self
+                    .snapshot
+                    .goal
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|g| g.status == "paused")
+                || self.pending_close_barrier_id().is_some(),
+            completion,
+        })
     }
 
     /// The submit gate: whether a prompt could start now. Every term clears by
@@ -3112,18 +3090,23 @@ impl DurableRelay {
         expected: u64,
         login: &str,
     ) -> Result<bool> {
-        let Some((ordinal, rejected)) = self.authentication_retry_intent() else {
+        let intent = self.authentication_retry_intent();
+        let Some((ordinal, _)) = intent else {
             return Ok(false);
         };
-        if ordinal != expected
-            || rejected == login
-            || !self.may_retry_dispatch_now(
+        // The worker alone owns the retry; `retry_owner` is its one decision.
+        let decision = mj_core::credentials::retry_owner(&mj_core::credentials::RetryFacts {
+            intent,
+            expected,
+            held: login,
+            gate_open: self.may_retry_dispatch_now(
                 mj_core::relay::dispatch_machine::RetryKind::Authentication {
                     pending_checkpoint: self.pending_checkpoint_barrier(),
                 },
                 epoch_millis(),
-            )
-        {
+            ),
+        });
+        if decision != mj_core::credentials::RetryDecision::Submit {
             return Ok(false);
         }
         let id = mj_core::continuation::GeneratedPrompt::AuthenticationRetry.command_id(ordinal);

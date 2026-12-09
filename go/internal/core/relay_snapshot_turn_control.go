@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+
+	"github.com/BrokkAi/mjolnir/go/internal/serdejson"
 )
 
 type TurnControlStatus string
@@ -32,6 +34,8 @@ const (
 // TurnInterruptTargetAutonomous, TurnInterruptTargetGoalResume,
 // TurnInterruptTargetCapacityRetry or TurnInterruptTargetQuotaRecovery.
 // Serialized internally tagged by "kind"; unknown fields are refused.
+//
+//sumtype:decl
 type TurnInterruptTarget interface {
 	json.Marshaler
 	isTurnInterruptTarget()
@@ -124,15 +128,7 @@ func turnInterruptTargetVariant[T any]() func(json.RawMessage) (TurnInterruptTar
 		if err != nil {
 			return nil, err
 		}
-		var object map[string]json.RawMessage
-		if err := json.Unmarshal(body, &object); err != nil {
-			return nil, err
-		}
-		structType := reflect.TypeFor[T]()
-		if err := relayRejectNullFields(object, structType, nil); err != nil {
-			return nil, err
-		}
-		if err := relayRequireFields(body, structType); err != nil {
+		if _, err := serdejson.Check(body, reflect.TypeFor[T](), serdejson.Options{RejectNull: true}); err != nil {
 			return nil, err
 		}
 		return value, nil

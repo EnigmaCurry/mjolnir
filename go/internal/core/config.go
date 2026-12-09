@@ -48,7 +48,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/BurntSushi/toml"
+	"github.com/BrokkAi/mjolnir/go/internal/serdejson"
 )
 
 // MbxVersion is the mbx release Mjolnir installs for host setup and Nitro
@@ -428,6 +428,8 @@ func (n *nonZeroCount) value() *int {
 // `push`, with the same reviewers, and is never written.
 //
 // Decode with UnmarshalSessionReviewJSON.
+//
+//sumtype:decl
 type SessionReview interface {
 	isSessionReview()
 	Trigger() (ReviewTrigger, bool)
@@ -934,8 +936,10 @@ func (s SubagentConfig) Choices(taskType SubagentTaskType) []SubagentChoice {
 		return s.Oracle
 	case SubagentTaskTypeOrchestrator:
 		return s.Primary
+	case SubagentTaskTypeStraightforward, "":
+		return s.Straightforward
 	}
-	return s.Straightforward
+	panic(fmt.Sprintf("unclassified subagent task type %v", taskType))
 }
 
 // EffectiveChoices is a session's effective choices for taskType: its own
@@ -1404,6 +1408,8 @@ func walkUnreadSettings(t reflect.Type, value any, path []string, report func([]
 				walkUnreadSettings(field, object[key], child(key), report)
 			}
 		}
+	default:
+		// reflect kinds have no Rust counterpart; the rest are leaves
 	}
 }
 
@@ -1814,6 +1820,8 @@ func (s *storedConfig) UnmarshalJSON(data []byte) error {
 // targetEntry is one [targets.<id>] table. Reading keeps it raw, because
 // whether an old `kind` is allowed depends on the file's `version`, which is
 // a sibling key; writing always produces the current shape (serde untagged).
+//
+//sumtype:decl
 type targetEntry interface {
 	isTargetEntry()
 }
@@ -1879,6 +1887,8 @@ func takeTargetEnabled(id string, value any) (bool, error) {
 
 // interpretedTarget is a [targets.<id>] table read from a file, once its
 // `kind` has been judged against the file's version.
+//
+//sumtype:decl
 type interpretedTarget interface {
 	isInterpretedTarget()
 }
@@ -2071,6 +2081,7 @@ func configFromStored(stored storedConfig) (Config, error) {
 			case MachineSsh:
 				machine.TargetBuildCache = disabled(machine.TargetBuildCache)
 				machines[id] = machine
+			case MachineAwsEc2:
 			}
 		}
 	}
@@ -3163,41 +3174,14 @@ func (o *serdeObject) finish() ([]byte, error) {
 // decodeObject reads a JSON object's members without interpreting them, with
 // serde's message for any other JSON value.
 func decodeObject(data []byte) (map[string]json.RawMessage, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil || fields == nil {
-		return nil, fmt.Errorf("invalid type: %s, expected a map", serdeUnexpected(data))
-	}
-	return fields, nil
+	return serdejson.Check(data, nil, serdejson.Options{})
 }
 
 // serdeUnexpected names a JSON value as serde's "invalid type" errors do.
-func serdeUnexpected(data []byte) string {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 {
-		return "unit value"
-	}
-	switch trimmed[0] {
-	case '"':
-		var text string
-		_ = json.Unmarshal(trimmed, &text)
-		return fmt.Sprintf("string %q", text)
-	case '[':
-		return "sequence"
-	case '{':
-		return "map"
-	case 't', 'f':
-		return "boolean `" + string(trimmed) + "`"
-	case 'n':
-		return "unit value"
-	}
-	if bytes.ContainsAny(trimmed, ".eE") {
-		return "floating point `" + string(trimmed) + "`"
-	}
-	return "integer `" + string(trimmed) + "`"
-}
+func serdeUnexpected(data []byte) string { return serdejson.Unexpected(data) }
 
 // missingField is serde's error for an absent required field.
-func missingField(name string) error { return fmt.Errorf("missing field `%s`", name) }
+func missingField(name string) error { return serdejson.MissingField(name) }
 
 // serdeUnknownVariant is serde's error for an enum value it does not know.
 func serdeUnknownVariant(variant string, expected ...string) error {
@@ -3320,22 +3304,13 @@ func parseTOMLDocument(text string) (map[string]any, error) {
 	return normalizeTOML(document).(map[string]any), nil
 }
 
-// decodeRawTOMLDocument is the document as BurntSushi/toml decodes it, with
-// toml's "TOML parse error" wording. toml's Display also prints the source
-// line with a caret under the column; this text leaves that snippet out, and
-// messages from BurntSushi's own parser are its wording, not toml's.
+// decodeRawTOMLDocument is the document as BurntSushi/toml decodes it. A
+// document it refuses is reported in toml's wording, which is what
+// TOMLDocumentError renders (toml_error.go).
 func decodeRawTOMLDocument(text string) (map[string]any, error) {
 	var document map[string]any
 	if _, err := DecodeTOML(text, &document); err != nil {
-		var parseError toml.ParseError
-		if errors.As(err, &parseError) {
-			return nil, &tomlDocumentError{
-				message: fmt.Sprintf("TOML parse error at line %d, column %d\n%s",
-					parseError.Position.Line, parseError.Position.Col, parseError.Message),
-				start: parseError.Position.Start,
-			}
-		}
-		return nil, &tomlDocumentError{message: "TOML parse error: " + err.Error(), start: -1}
+		return nil, TOMLDocumentError(text, err)
 	}
 	if document == nil {
 		document = map[string]any{}

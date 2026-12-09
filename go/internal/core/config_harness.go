@@ -5,11 +5,13 @@
 package core
 
 import (
+	"bytes"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/url"
@@ -18,10 +20,12 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 
 	acpschema "github.com/BrokkAi/acp-go/schema"
 	"github.com/tailscale/hujson"
+	"go.yaml.in/yaml/v3"
 )
 
 // HarnessKind is a harness Mjolnir runs (serde kebab-case; note OpenCode is
@@ -95,8 +99,10 @@ func (p AntigravityQuotaPool) Label() string {
 		return "Ge"
 	case AntigravityQuotaPoolClaude:
 		return "Cl"
+	case AntigravityQuotaPoolArgon:
+		return "Ar"
 	}
-	return "Ar"
+	panic(fmt.Sprintf("unclassified antigravity quota pool %v", p))
 }
 
 // Name is the pool's name where there is room for one, as on a quota bar.
@@ -106,8 +112,10 @@ func (p AntigravityQuotaPool) Name() string {
 		return "Gemini"
 	case AntigravityQuotaPoolClaude:
 		return "Claude & GPT"
+	case AntigravityQuotaPoolArgon:
+		return "Argon"
 	}
-	return "Argon"
+	panic(fmt.Sprintf("unclassified antigravity quota pool %v", p))
 }
 
 // BucketPrefix is the start of this pool's bucket ids. Argon's
@@ -119,8 +127,10 @@ func (p AntigravityQuotaPool) BucketPrefix() string {
 		return "gemini-"
 	case AntigravityQuotaPoolClaude:
 		return "3p-"
+	case AntigravityQuotaPoolArgon:
+		return "gemini-argon-"
 	}
-	return "gemini-argon-"
+	panic(fmt.Sprintf("unclassified antigravity quota pool %v", p))
 }
 
 // ModelScope is the pool's own scope, which also names it in a profile's
@@ -131,11 +141,13 @@ func (p AntigravityQuotaPool) ModelScope() string {
 		return "gemini"
 	case AntigravityQuotaPoolClaude:
 		return "claude,gpt"
+	case AntigravityQuotaPoolArgon:
+		// Orchestrator (Argon) is `gemini-pro-orchestrator-g1-pro`. Its turns
+		// draw on the Argon bucket, and it hands implementation to Gemini 4
+		// Hydrogen, so Gemini's scope keeps it as well.
+		return "argon,g1-pro"
 	}
-	// Orchestrator (Argon) is `gemini-pro-orchestrator-g1-pro`. Its turns
-	// draw on the Argon bucket, and it hands implementation to Gemini 4
-	// Hydrogen, so Gemini's scope keeps it as well.
-	return "argon,g1-pro"
+	panic(fmt.Sprintf("unclassified antigravity quota pool %v", p))
 }
 
 // ReportedScope is the scope a reading of this pool carries. When the account
@@ -247,6 +259,8 @@ func HarnessHostCurrent() HarnessHost {
 
 // HarnessLoginStore is where a profile's login lives on the machine that runs
 // its harness's CLI. See HarnessKind.LoginStore.
+//
+//sumtype:decl
 type HarnessLoginStore interface {
 	isHarnessLoginStore()
 	// LockMarker is the credential file whose directory carries the locks
@@ -388,8 +402,10 @@ func (m ClaudePermissionMode) ACPMode() string {
 		return "acceptEdits"
 	case ClaudePermissionModeManual:
 		return "default"
+	case ClaudePermissionModeAuto, "": // the zero value is Rust's default, Auto
+		return "auto"
 	}
-	return "auto"
+	panic(fmt.Sprintf("unclassified claude permission mode %v", m))
 }
 
 func (m ClaudePermissionMode) IsAuto() bool { return m == ClaudePermissionModeAuto }
@@ -463,6 +479,8 @@ type LaunchArgument struct {
 // for one harness. An agent's issue, pull-request and review work is ordinary
 // session work, so every launch trusts `gh` in the harness's own
 // configuration rather than interrupting the person once per invocation.
+//
+//sumtype:decl
 type GhApproval interface {
 	isGhApproval()
 }
@@ -1070,8 +1088,11 @@ func (k HarnessKind) APIKeyVariable() (string, bool) {
 		return "DEEPSEEK_API_KEY", true
 	case HarnessKindMcode:
 		return "MINIMAX_API_KEY", true
+	case HarnessKindCodex, HarnessKindClaude, HarnessKindKimi, HarnessKindGrok,
+		HarnessKindMuse, HarnessKindMuseNative, HarnessKindOpenCode, HarnessKindAntigravity:
+		return "", false
 	}
-	return "", false
+	panic(fmt.Sprintf("unknown harness kind %q", string(k)))
 }
 
 // LaunchOwnedEnvironment is the variables Mjolnir sets on every launch of
@@ -1095,10 +1116,40 @@ func (k HarnessKind) LaunchOwnedEnvironment() [][2]string {
 // A login that rotates its refresh token on every refresh has one valid copy
 // at a time, so copies refreshed independently make one another stale. Codex
 // is built for one file shared by several processes: it reloads the file
-// before it refreshes and uses a token another process already saved, and it
-// rewrites the file in place, which keeps a link intact. Other harnesses are
-// unverified and keep their copies.
+// before it refreshes and uses a token another process already saved. It
+// saves by writing a temporary file and renaming it over `auth.json`, but it
+// first resolves a symlink and renames onto the link's target, so the link
+// survives (verified at 0.170.0 in
+// `.agents/docs/login-model/codex-auth-behaviour.md`). A harness that renamed
+// over the link itself would leave a regular file behind, which custody then
+// reads as a copy (`login_custody`). Other harnesses are unverified and keep
+// their copies.
 func (k HarnessKind) SharesLocalLogin() bool { return k == HarnessKindCodex }
+
+// CatalogInputPaths are the profile-home-relative files whose contents decide
+// what profile discovery reports for this harness. Changing one invalidates a
+// discovered or failed catalog entry.
+func (k HarnessKind) CatalogInputPaths() []string {
+	switch k {
+	case HarnessKindCodex:
+		return []string{"config.toml", "models.json"}
+	case HarnessKindClaude:
+		return []string{"settings.json", ".claude.json"}
+	case HarnessKindKimi, HarnessKindGrok:
+		return []string{"config.toml"}
+	case HarnessKindMuse, HarnessKindMuseNative:
+		return []string{"settings.json"}
+	case HarnessKindOpenCode:
+		return []string{"opencode.json", "opencode.jsonc"}
+	case HarnessKindAntigravity:
+		return []string{"antigravity-cli/settings.json", "config/projects/default-cli-project.json"}
+	case HarnessKindDsh:
+		return []string{DshSdkProfilePatchPath, "AGENTS.md"}
+	case HarnessKindMcode:
+		return []string{}
+	}
+	panic(fmt.Sprintf("unknown harness kind %v", k))
+}
 
 // CLIBinaryName is the harness's own command-line program, as found on PATH.
 func (k HarnessKind) CLIBinaryName() string {
@@ -1116,8 +1167,10 @@ func (k HarnessKind) CLIBinaryName() string {
 		return "mcode"
 	case HarnessKindMuseNative:
 		return "muse"
+	case HarnessKindCodex, HarnessKindClaude, HarnessKindKimi, HarnessKindGrok, HarnessKindMuse:
+		return string(k)
 	}
-	return string(k)
+	panic(fmt.Sprintf("unknown harness kind %q", string(k)))
 }
 
 // AgentInstructionsFile is the project instruction file this harness reads.
@@ -1160,8 +1213,11 @@ func (k HarnessKind) HarnessOwnedSkillPaths() []string {
 		return []string{"skills/synced", "skills/.trash"}
 	case HarnessKindCodex:
 		return []string{"skills/.system"}
+	case HarnessKindKimi, HarnessKindGrok, HarnessKindMuse, HarnessKindMuseNative,
+		HarnessKindOpenCode, HarnessKindDsh, HarnessKindAntigravity, HarnessKindMcode:
+		return nil
 	}
-	return nil
+	panic(fmt.Sprintf("unknown harness kind %q", string(k)))
 }
 
 // ID is the lowercase stable identifier used in config, storage, and the
@@ -1213,8 +1269,9 @@ func (k HarnessKind) InstallAdvice() string {
 		return "Mjolnir installs the managed @brokkai/dsh-acp package and its pinned DSH runtime"
 	case HarnessKindMuseNative:
 		return "Install Muse Code; the native ACP adapter is its `muse acp` subcommand"
+	default:
+		return fmt.Sprintf("Install the %s CLI", k.DisplayName())
 	}
-	return fmt.Sprintf("Install the %s CLI", k.DisplayName())
 }
 
 // HarnessKindEveryDisplayNameOr is every automatically detected harness by
@@ -1374,12 +1431,16 @@ func museStagedSetting() *StagedSetting {
 // HarnessKindClaudeGuardianEnforcement is Claude under configured approvals,
 // in the profile's chosen mode.
 func HarnessKindClaudeGuardianEnforcement(mode ClaudePermissionMode) ExecutionEnforcement {
-	label := "auto / guardian"
+	var label string
 	switch mode {
+	case ClaudePermissionModeAuto, "": // the zero value is Rust's default, Auto
+		label = "auto / guardian"
 	case ClaudePermissionModeAcceptEdits:
 		label = "acceptEdits / guardian"
 	case ClaudePermissionModeManual:
 		label = "default / guardian"
+	default:
+		panic(fmt.Sprintf("unclassified claude permission mode %v", mode))
 	}
 	return ExecutionEnforcement{label: label, acpMode: staticString(mode.ACPMode())}
 }
@@ -1471,8 +1532,11 @@ func (k HarnessKind) MCPConfigFile() (string, bool) {
 		return ".claude.json", true
 	case HarnessKindKimi:
 		return "mcp.json", true
+	case HarnessKindCodex, HarnessKindGrok, HarnessKindMuse, HarnessKindMuseNative,
+		HarnessKindOpenCode, HarnessKindDsh, HarnessKindAntigravity, HarnessKindMcode:
+		return "", false
 	}
-	return "", false
+	panic(fmt.Sprintf("unknown harness kind %q", string(k)))
 }
 
 // SupportsDelegationTools reports whether this harness receives Mjolnir's
@@ -1485,8 +1549,9 @@ func (k HarnessKind) SupportsDelegationTools() bool {
 	switch k {
 	case HarnessKindClaude, HarnessKindCodex, HarnessKindDsh, HarnessKindOpenCode, HarnessKindAntigravity, HarnessKindMcode, HarnessKindMuseNative:
 		return true
+	default:
+		return false
 	}
-	return false
 }
 
 // SupportsReviewGate reports whether a session on this harness is offered the
@@ -1497,8 +1562,9 @@ func (k HarnessKind) SupportsReviewGate() bool {
 	switch k {
 	case HarnessKindClaude, HarnessKindCodex, HarnessKindDsh, HarnessKindKimi, HarnessKindAntigravity:
 		return true
+	default:
+		return false
 	}
-	return false
 }
 
 // HasNativeSubagents reports whether the harness has sub-agents of its own,
@@ -1551,6 +1617,9 @@ func (k HarnessKind) MCPServersNeedAdvertisedHTTP() bool { return k == HarnessKi
 func (k HarnessKind) BridgeArgs(policy ExecutionPolicy) []string {
 	flag, hasFlag := k.LaunchFlagFor(policy)
 	switch k {
+	// dsh-acp is an ACP server and nothing else.
+	case HarnessKindCodex, HarnessKindClaude, HarnessKindMuse, HarnessKindDsh:
+		return []string{}
 	case HarnessKindKimi, HarnessKindOpenCode, HarnessKindMcode:
 		return []string{"acp"}
 	// `muse acp` reads project AGENTS.md and rules only in a trusted
@@ -1575,8 +1644,7 @@ func (k HarnessKind) BridgeArgs(policy ExecutionPolicy) []string {
 		}
 		return args
 	}
-	// dsh-acp is an ACP server and nothing else.
-	return []string{}
+	panic(fmt.Sprintf("unknown harness kind %q", string(k)))
 }
 
 // ParseHarnessKind is FromStr for HarnessKind: it reads an ID.
@@ -1591,6 +1659,8 @@ func ParseHarnessKind(value string) (HarnessKind, error) {
 
 // QuotaProvider is the company that meters a profile's allowance,
 // independent of its harness.
+//
+//sumtype:decl
 type QuotaProvider interface {
 	isQuotaProvider()
 	DisplayName() string
@@ -1749,8 +1819,10 @@ func QuotaProviderOrdinal(p QuotaProvider) int {
 		return 6
 	case QuotaProviderMeta:
 		return 7
+	case QuotaProviderOther:
+		return 8
 	}
-	return 8
+	panic(fmt.Sprintf("unclassified quota provider %T", p))
 }
 
 func quotaProviderFromEndpoint(id string, endpoint *string) QuotaProvider {
@@ -1787,6 +1859,7 @@ func quotaProviderRecognise(value string) (QuotaProvider, bool) {
 		return QuotaProviderZai{}, true
 	case CodexProviderKindDeepSeek:
 		return QuotaProviderDeepSeek{}, true
+	case CodexProviderKindOther:
 	}
 	value = strings.ToLower(value)
 	domain := func(suffix string) bool { return value == suffix || strings.HasSuffix(value, "."+suffix) }
@@ -1813,6 +1886,8 @@ func quotaProviderRecognise(value string) (QuotaProvider, bool) {
 // from its provider configuration. Only Codex's own OpenAI login has ChatGPT
 // rate-limit windows; every other provider must never be probed through that
 // login, or it reports the ChatGPT account's quota as its own.
+//
+//sumtype:decl
 type CodexQuotaSource interface {
 	isCodexQuotaSource()
 }
@@ -2137,8 +2212,15 @@ func (h HarnessProfile) QuotaProvider() QuotaProvider {
 	case HarnessKindCodex:
 		_, provider := codexQuotaSourceResolve(h)
 		return provider
+	case HarnessKindOpenCode:
+		return h.openCodeQuotaProvider()
 	}
-	// OpenCode.
+	panic(fmt.Sprintf("unknown harness kind %q", string(h.Kind)))
+}
+
+// openCodeQuotaProvider is QuotaProvider for OpenCode, which names its
+// provider in its own configuration.
+func (h HarnessProfile) openCodeQuotaProvider() QuotaProvider {
 	configuration := map[string]any{}
 	for _, name := range []string{"opencode.json", "opencode.jsonc"} {
 		text, err := os.ReadFile(filepath.Join(h.Home, name))
@@ -2390,8 +2472,10 @@ func (h HarnessProfile) AuthenticationMarker() string {
 		return filepath.Join(h.Home, "config.toml")
 	case AuthSchemeInlineApiKey, AuthSchemeAwsCredentialChain, AuthSchemeNoAuthentication:
 		return filepath.Join(h.Home, "config.toml")
+	case AuthSchemeNativeLogin, AuthSchemeNativeLoginStore:
+		return HarnessAuthenticationMarker(h.Kind, h.Home)
 	}
-	return HarnessAuthenticationMarker(h.Kind, h.Home)
+	panic(fmt.Sprintf("unclassified auth scheme %T", h.AuthScheme()))
 }
 
 // CredentialFreshness: see CredentialFreshness. An API key does not expire or
@@ -2565,6 +2649,9 @@ func (h *HarnessProfile) resolveDshKey() {
 		return
 	}
 	home := h.Home
+	if expanded, err := ExpandLocal(h.Home); err == nil {
+		home = expanded
+	}
 	// A DSH file Mjolnir cannot use keeps a lower source usable: the session
 	// sends only the key, so DSH's own refusal of the file does not stop it.
 	// It is the reason when no source has a key.
@@ -2687,7 +2774,65 @@ func (h HarnessProfile) ready(id string) error {
 			"`guardian_review_model` applies only to a Codex profile whose %s names a custom model provider, because Mjolnir generates the model catalog only for those",
 			h.DescribeCodexConfig())
 	}
-	return h.ensureInstructionsDeliverable(nil)
+	if err := h.ensureInstructionsDeliverable(nil); err != nil {
+		return err
+	}
+	return h.ensureDshProfilePatchValid()
+}
+
+// ensureDshProfilePatchValid: dsh-acp aborts startup on a malformed SDK
+// profile patch, with an error only its stderr carries. Parse it here so the
+// person is told which file and line to fix.
+//
+// Unlike Rust's yaml-rust2 error, go-yaml's names the line but not the column,
+// so the message has no column.
+func (h HarnessProfile) ensureDshProfilePatchValid() error {
+	if h.Kind != HarnessKindDsh {
+		return nil
+	}
+	home := h.Home
+	if expanded, err := ExpandLocal(h.Home); err == nil {
+		home = expanded
+	}
+	path := filepath.Join(home, DshSdkProfilePatchPath)
+	unreadable := func(err error) error {
+		return fmt.Errorf("read DSH profile patch %s: %s; fix the file's permissions or contents", path, ioErrorDisplay(err))
+	}
+	// Look before reading: opening a FIFO would wait for a writer.
+	info, err := os.Stat(path)
+	switch {
+	case err == nil && info.Mode().IsRegular():
+	case err == nil:
+		return fmt.Errorf("DSH profile patch %s is not a regular file; replace it with a regular YAML file", path)
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	default:
+		return unreadable(err)
+	}
+	text, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return unreadable(err)
+	}
+	decoder := yaml.NewDecoder(bytes.NewReader(text))
+	for {
+		var document yaml.Node
+		err := decoder.Decode(&document)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			line, info := 0, strings.TrimPrefix(err.Error(), "yaml: ")
+			if match := yamlErrorLine.FindStringSubmatch(info); match != nil {
+				line, _ = strconv.Atoi(match[1])
+				info = strings.TrimPrefix(info, match[0])
+				info = strings.TrimPrefix(info, ": ")
+			}
+			return fmt.Errorf("DSH profile patch %s is not valid YAML at line %d: %s; fix the profile configuration", path, line, info)
+		}
+	}
 }
 
 // EnsureStagedInstructionsDeliverable refuses a session whose harness cannot
@@ -2761,6 +2906,8 @@ func profileRefusal(id string, err error) error {
 // service. A Codex thread recorded against OpenAI holds items that only
 // OpenAI interprets, such as encrypted reasoning, and names models that
 // another provider does not offer.
+//
+//sumtype:decl
 type ModelService interface {
 	isModelService()
 }
@@ -2820,6 +2967,8 @@ func parsedURLText(parsed *url.URL) string {
 }
 
 // AuthScheme is how a profile proves it may talk to its service.
+//
+//sumtype:decl
 type AuthScheme interface {
 	isAuthScheme()
 	IsAPIKey() bool
@@ -3012,22 +3161,21 @@ func (h HarnessProfile) CodexLogin() (CodexLogin, bool) {
 	}
 	bytes, err := os.ReadFile(HarnessAuthenticationMarker(h.Kind, h.Home))
 	if errors.Is(err, fs.ErrNotExist) {
-		return 0, false
+		return CodexLoginFromFile(CustodyLoginFileAbsent{})
 	}
 	if err != nil {
-		return CodexLoginChatGpt, true
+		return CodexLoginFromFile(CustodyLoginFileUnreadable{})
 	}
-	authMode := ""
+	var authMode *string
 	var value any
 	if json.Unmarshal(bytes, &value) == nil {
 		if object, ok := value.(map[string]any); ok {
-			authMode, _ = object["auth_mode"].(string)
+			if mode, ok := object["auth_mode"].(string); ok {
+				authMode = &mode
+			}
 		}
 	}
-	if authMode == "apikey" {
-		return CodexLoginApiKey, true
-	}
-	return CodexLoginChatGpt, true
+	return CodexLoginFromFile(CustodyLoginFilePresent{AuthMode: authMode})
 }
 
 // ExcludeHarnessEnvironment removes from environment every variable this
@@ -3064,15 +3212,20 @@ func (h HarnessProfile) ExcludeHarnessEnvironment(environment map[string]string)
 // Codex AuthSchemeNativeLogin profiles require `auth.json` at launch unless
 // an accepted API-key/token environment variable is supplied.
 func (h HarnessProfile) MissingNativeLoginReason(id string) (string, bool) {
-	if h.Kind != HarnessKindCodex || !h.AuthScheme().UsesNativeLoginFile() {
+	if h.Kind != HarnessKindCodex {
 		return "", false
 	}
+	suppliesKey := false
 	for _, name := range [3]string{"CODEX_ACCESS_TOKEN", "CODEX_API_KEY", "OPENAI_API_KEY"} {
 		if h.SuppliesAPIKey(name) {
-			return "", false
+			suppliesKey = true
+			break
 		}
 	}
-	if info, err := os.Stat(h.AuthenticationMarker()); err == nil && info.Mode().IsRegular() {
+	info, err := os.Stat(h.AuthenticationMarker())
+	filePresent := err == nil && info.Mode().IsRegular()
+	custody := CopiedLoginCustody(h.Kind, LoginSchemeOf(h.AuthScheme()))
+	if !NativeLoginMissing(custody, filePresent, suppliesKey) {
 		return "", false
 	}
 	return fmt.Sprintf("Codex login file auth.json is missing; run `mj login --profile %s`", id), true

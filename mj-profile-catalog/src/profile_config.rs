@@ -294,7 +294,7 @@ where
         let _cancel_on_drop = CancelOnDrop(cancelled.clone());
         let job_cancelled = cancelled.clone();
         let mut task = mj_core::runtime::spawn_blocking(move || job(job_cancelled));
-        let result = tokio::select! {
+        tokio::select! {
             biased;
             _ = cancellation.cancelled() => {
                 cancelled.store(true, std::sync::atomic::Ordering::Release);
@@ -306,17 +306,7 @@ where
             }
             result = &mut task => result,
         }
-        .context("profile discovery task panicked")?;
-        match &result {
-            Err(error) if discovery_is_unsupported(error) => {
-                tracing::debug!(error = %format!("{error:#}"), "profile discovery unsupported");
-            }
-            Err(error) => {
-                tracing::warn!(error = %format!("{error:#}"), "profile discovery failed");
-            }
-            Ok(_) => {}
-        }
-        result
+        .context("profile discovery task panicked")?
     })
     .await
     .context("profile discovery supervisor panicked")?
@@ -432,12 +422,35 @@ fn discover_blocking(
     refresh: bool,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<ProfileConfig> {
-    ensure!(
-        !cancelled.load(std::sync::atomic::Ordering::Acquire),
-        "profile discovery cancelled"
-    );
-    let config = Config::load()?;
-    Ok(discover_with_provenance(&config, profile_id, model, refresh, cancelled)?.choices)
+    finish_direct_discovery(
+        profile_id,
+        (|| {
+            ensure!(
+                !cancelled.load(std::sync::atomic::Ordering::Acquire),
+                "profile discovery cancelled"
+            );
+            let config = Config::load()?;
+            discover_with_provenance(&config, profile_id, model, refresh, cancelled)
+        })(),
+    )
+}
+
+fn finish_direct_discovery(profile_id: &str, result: Result<Discovery>) -> Result<ProfileConfig> {
+    let error = match &result {
+        Ok(discovery) => discovery.failure.as_ref(),
+        Err(error) => Some(error),
+    };
+    match error {
+        // A permanent platform limitation, not a failure.
+        Some(error) if discovery_is_unsupported(error) => {
+            tracing::debug!(profile = %profile_id, error = %format!("{error:#}"), "profile discovery unsupported");
+        }
+        Some(error) => {
+            tracing::warn!(profile = %profile_id, error = %format!("{error:#}"), diagnostics = %probe_diagnostics(error), "profile discovery failed");
+        }
+        None => {}
+    }
+    result.map(|discovery| discovery.choices)
 }
 
 /// What discovery returned, and whether the harness actually ran: a
@@ -448,6 +461,7 @@ fn discover_blocking(
 pub struct Discovery {
     pub choices: ProfileConfig,
     pub probed: bool,
+    pub failure: Option<anyhow::Error>,
 }
 
 fn discover_with_provenance(
@@ -476,6 +490,7 @@ fn discover_with_provenance(
         return Ok(Discovery {
             choices: probe_profile(profile_id, profile, environment, model, cancelled)?,
             probed: true,
+            failure: None,
         });
     }
     let fingerprint = fingerprint(profile);
@@ -547,6 +562,7 @@ fn resolve_cached_discovery(
         return Ok(Discovery {
             choices: choices.clone(),
             probed: false,
+            failure: None,
         });
     }
     match probe() {
@@ -555,18 +571,15 @@ fn resolve_cached_discovery(
             Ok(Discovery {
                 choices,
                 probed: true,
+                failure: None,
             })
         }
         Err(error) => match cached {
-            Some(choices) => {
-                if !discovery_is_unsupported(&error) {
-                    tracing::warn!(error = %format!("{error:#}"), "profile discovery failed; serving out-of-date cached choices");
-                }
-                Ok(Discovery {
-                    choices,
-                    probed: false,
-                })
-            }
+            Some(choices) => Ok(Discovery {
+                choices,
+                probed: false,
+                failure: Some(error),
+            }),
             None => Err(error),
         },
     }
@@ -593,6 +606,26 @@ pub fn discovery_is_unsupported(error: &anyhow::Error) -> bool {
     error
         .chain()
         .any(|cause| cause.is::<DiscoveryUnsupported>())
+}
+
+/// A worker failure carries diagnostics separately from its client-visible cause.
+#[derive(Debug)]
+pub(crate) struct ProbeFailure {
+    pub(crate) message: String,
+    pub(crate) diagnostics: String,
+}
+
+impl std::fmt::Display for ProbeFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "profile discovery failed: {}", self.message)
+    }
+}
+impl std::error::Error for ProbeFailure {}
+
+pub(crate) fn probe_diagnostics(error: &anyhow::Error) -> &str {
+    error
+        .downcast_ref::<ProbeFailure>()
+        .map_or("", |failure| failure.diagnostics.as_str())
 }
 
 fn probe_profile(
@@ -674,14 +707,37 @@ fn probe_profile(
     if output.status == 0 && !output.stderr.is_empty() {
         tracing::info!(harness = ?profile.kind, diagnostics = %String::from_utf8_lossy(&output.stderr).trim(), "profile discovery worker diagnostics");
     }
-    ensure!(
-        output.status == 0,
-        "profile discovery failed: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
+    if output.status != 0 {
+        // The worker's stderr is its log, which may hold raw harness output;
+        // it stays here. What reaches a client is the cause the worker
+        // printed on stdout.
+        return Err(ProbeFailure {
+            message: discovery_failure_summary(&output.stdout, &output.stderr),
+            diagnostics: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        }
+        .into());
+    }
     let choices: ProfileConfig =
         serde_json::from_slice(&output.stdout).context("decode discovered configuration")?;
     Ok(choices)
+}
+
+/// The reason a failed discovery worker gives a client: the cause it printed
+/// on stdout, else the head of its stderr. Either way the bridge's raw
+/// stderr tail is cut off, as the worker never lets it past its own log.
+fn discovery_failure_summary(stdout: &[u8], stderr: &[u8]) -> String {
+    let cut = |bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes);
+        let text = text
+            .split(mj_core::acp::BRIDGE_STDERR_CONTEXT)
+            .next()
+            .unwrap_or_default();
+        text.trim().to_owned()
+    };
+    [cut(stdout), cut(stderr)]
+        .into_iter()
+        .find(|summary| !summary.is_empty())
+        .unwrap_or_else(|| "harness exited unexpectedly; check daemon logs".to_owned())
 }
 
 /// Discovered choices by profile, model (empty for the profile's default)
@@ -734,6 +790,105 @@ fn store(profile: &str, fingerprint: &str, model: &Option<String>, choices: &Pro
 
 #[cfg(test)]
 mod tests {
+    // Hard-won: #1801: a harness's raw stderr, which can carry credentials, reached API callers in the discovery error.
+    #[test]
+    fn discovery_failure_summaries_never_carry_raw_bridge_stderr() {
+        let raw = "ACP bridge stderr:\nAuthorization: Bearer sk-secret";
+        let from_stdout = discovery_failure_summary(
+            b"ACP bridge exited with exit status: 3\n",
+            format!("Error: boom\n{raw}").as_bytes(),
+        );
+        assert_eq!(from_stdout, "ACP bridge exited with exit status: 3");
+        let from_stderr = discovery_failure_summary(b"", format!("Error: boom\n{raw}").as_bytes());
+        assert_eq!(from_stderr, "Error: boom");
+        let defensive = discovery_failure_summary(format!("cause\n{raw}").as_bytes(), b"");
+        assert_eq!(defensive, "cause");
+        assert_eq!(
+            discovery_failure_summary(raw.as_bytes(), b""),
+            "harness exited unexpectedly; check daemon logs"
+        );
+        // Current workers print the cause on stdout; their stderr contains
+        // per-launch session IDs and timestamps, not the client-facing cause.
+        let expired = "create ACP session (ACP auth_required): Authentication required: Your Claude session has expired. Sign in again to continue (claude auth login).: {\"startupFailureReason\":\"org_config_refused\"}";
+        let stderr = "2026-12-06T20:27:40.129742Z WARN discovery cleanup failed\nACP bridge stderr:\n[session/create] sessionId=attempt-1";
+        assert_eq!(
+            discovery_failure_summary(expired.as_bytes(), stderr.as_bytes()),
+            expired
+        );
+    }
+
+    #[test]
+    fn direct_discovery_reports_returned_and_cached_probe_failures_once() {
+        use std::io::Write;
+        #[derive(Clone)]
+        struct LogWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for LogWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let output = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || LogWriter(output.clone()))
+            .finish();
+        if !mj_targets::test_isolation::global_log_in_isolated_child(
+            module_path!(),
+            "direct_discovery_reports_returned_and_cached_probe_failures_once",
+            subscriber,
+        ) {
+            return;
+        }
+        let failure = || {
+            anyhow::Error::new(ProbeFailure {
+                message: "bridge stopped".into(),
+                diagnostics: "private bridge diagnostics".into(),
+            })
+        };
+        let error = finish_direct_discovery("direct", Err(failure())).unwrap_err();
+        assert!(!format!("{error:#}").contains("private bridge diagnostics"));
+        let choices = crate::profile_catalog::test_choices("direct");
+        let served = finish_direct_discovery(
+            "direct",
+            Ok(Discovery {
+                choices: choices.clone(),
+                probed: false,
+                failure: Some(failure()),
+            }),
+        )
+        .unwrap();
+        assert_eq!(served, choices);
+        let served = finish_direct_discovery(
+            "direct",
+            Ok(Discovery {
+                choices: choices.clone(),
+                probed: false,
+                failure: Some(anyhow::anyhow!("profile staging failed")),
+            }),
+        )
+        .unwrap();
+        assert_eq!(served, choices);
+        let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("profile staging failed"), "{log}");
+        assert_eq!(
+            log.matches(": profile discovery failed profile=direct")
+                .count(),
+            3,
+            "{log}"
+        );
+        assert_eq!(
+            log.matches("private bridge diagnostics").count(),
+            2,
+            "{log}"
+        );
+    }
+
     use super::*;
     use mj_core::refusal::Refusal;
     use std::cell::{Cell, RefCell};
@@ -1557,6 +1712,7 @@ mod tests {
         .unwrap();
         assert_eq!(served.choices, cached);
         assert!(!served.probed);
+        assert_eq!(served.failure.unwrap().to_string(), "provider offline");
     }
 
     /// Muse models and efforts change server-side without a managed-pin bump,

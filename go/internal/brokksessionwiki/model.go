@@ -47,6 +47,8 @@ type Message struct {
 // ToolEvent is structured tool data before or after the shared summary pass
 // (serde: tag "kind", content "value", snake_case). The variants have pointer
 // receivers so a summary can be changed in place through the interface.
+//
+//sumtype:decl
 type ToolEvent interface {
 	isToolEvent()
 }
@@ -65,6 +67,8 @@ func (*ToolEventPart) isToolEvent()    {}
 func (*ToolEventSummary) isToolEvent() {}
 
 // ToolPart is a tool call or result emitted by an adapter before pairing.
+//
+//sumtype:decl
 type ToolPart interface {
 	isToolPart()
 }
@@ -128,4 +132,26 @@ type Session struct {
 	// session.
 	Subagent bool
 	Messages []Message
+}
+
+// NewToolCallMessage is Message::tool_call: a tool message carrying a call
+// before pairing.
+func NewToolCallMessage(ts *time.Time, call ToolCall) Message {
+	return Message{Role: RoleTool, Ts: ts, Tool: &ToolEventPart{Part: ToolPartCall{Call: call}}}
+}
+
+// NewToolResultMessage is Message::tool_result: a tool message carrying a
+// result before pairing.
+func NewToolResultMessage(ts *time.Time, result ToolResult) Message {
+	return Message{Role: RoleTool, Ts: ts, Tool: &ToolEventPart{Part: ToolPartResult{Result: result}}}
+}
+
+// StoreReport is one discovered session store on disk (for `scan`).
+type StoreReport struct {
+	Tool   string
+	Root   string
+	Files  int
+	Bytes  uint64
+	Oldest *time.Time
+	Newest *time.Time
 }

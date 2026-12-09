@@ -6,6 +6,14 @@ rules (which Go package replaces which Rust library, naming, serde, tests).
 This brief adds the rules for one job: bringing `go/` forward by replaying the
 Rust commits it has not seen yet.
 
+Rust's mj-cli glob-imports mj_daemon::pollers. In Go, any newly used
+pollers type or helper referenced by cli belongs in go/internal/daemonfeed,
+which imports only client, core, sessionruntime, and targets among workspace
+packages. Operations requiring daemon-private state go behind cli.DaemonHooks,
+wired by go/cmd/mj. Never add an internal/cli to internal/daemon import;
+a CI test enforces this boundary. The logfmt package is also an exception to
+the one-package-per-crate rule.
+
 ## What a replay is
 
 `go/RUST_TARGET` names the Rust commit the Go build is meant to match
@@ -70,7 +78,10 @@ the one writing agent may move it.
      counterpart. A change to a Rust test module that was never ported is not
      ported now: list it under "Not ported".
    - `version`: the workspace version. Set `PackageVersion` in
-     `go/internal/core/worker_build.go`.
+     `go/internal/core/worker_build.go`. Since #1903 the release commit sets
+     it itself (release.toml's hook runs `scripts/sync-go-version.sh`), so it
+     is usually already there; never set it lower than master has it, because
+     released Go archives must report their tag's version.
    - `read-in-place`: a Go test reads this file from the repository, where it
      is already at the target. Nothing to copy. If such a test fails only
      because the file is ahead of the code, say so in your report and leave

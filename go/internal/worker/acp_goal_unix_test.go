@@ -20,7 +20,6 @@ import (
 	"github.com/BrokkAi/acp-go/schema"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
-	"github.com/BrokkAi/mjolnir/go/internal/harnessinstall"
 	"github.com/BrokkAi/mjolnir/go/internal/transcript"
 )
 
@@ -178,7 +177,6 @@ func goalAwaitStopped(t *testing.T, requests chan<- CommandRequest, events <-cha
 
 // Hard-won: 5c9e20e: guarded Codex identity rejection uses invalidRequest.
 func TestStoredGoalsPauseOnReopenAndOnlyResumeOnExplicitIntent(t *testing.T) {
-	_ = harnessinstall.InitializeFromParent()
 	type reopenKind int
 	const (
 		reopenQueuedWork reopenKind = iota
@@ -239,6 +237,7 @@ func TestStoredGoalsPauseOnReopenAndOnlyResumeOnExplicitIntent(t *testing.T) {
 			status = tc.status
 		case reopenSavedAnswer:
 			status = "paused"
+		default:
 		}
 		timedOut := tc.kind == reopenResumeTimedOut
 		var rejectCode *int
@@ -251,6 +250,7 @@ func TestStoredGoalsPauseOnReopenAndOnlyResumeOnExplicitIntent(t *testing.T) {
 			answer = tc.answer
 		case reopenResumeTimedOut, reopenResumeRejected:
 			answer = &yes
+		default:
 		}
 		asking := tc.kind == reopenForm || tc.kind == reopenResumeTimedOut || tc.kind == reopenResumeRejected
 		running := tc.kind == reopenRunning
@@ -587,6 +587,7 @@ func TestStoredGoalsPauseOnReopenAndOnlyResumeOnExplicitIntent(t *testing.T) {
 					break prompting
 				case core.RuntimeEventElicitationRequested:
 					t.Fatal("ordinary reopen must not ask to resume the goal")
+				default:
 				}
 			}
 		}
@@ -604,6 +605,7 @@ func TestStoredGoalsPauseOnReopenAndOnlyResumeOnExplicitIntent(t *testing.T) {
 				break closing
 			case core.RuntimeEventElicitationRequested:
 				t.Fatal("automatic recovery must not ask")
+			default:
 			}
 		}
 		goalAwaitStopped(t, requests, events, runtime)
@@ -629,7 +631,6 @@ func TestStoredGoalsPauseOnReopenAndOnlyResumeOnExplicitIntent(t *testing.T) {
 }
 
 func TestGoalControlsWorkDuringPromptsAndPendingResumeWithLargeOutput(t *testing.T) {
-	_ = harnessinstall.InitializeFromParent()
 	for _, harness := range []core.HarnessKind{core.HarnessKindCodex, core.HarnessKindClaude} {
 		for _, foreground := range []bool{false, true} {
 			root := t.TempDir()
@@ -708,6 +709,7 @@ func TestGoalControlsWorkDuringPromptsAndPendingResumeWithLargeOutput(t *testing
 					break controls
 				case core.RuntimeEventSessionUpdate:
 					bytes += len(goalUpdateText(event.Update))
+				default:
 				}
 			}
 			requests <- CommandRequestGoalControl{RequestID: "clear", Action: core.GoalControlActionClear}
@@ -726,6 +728,7 @@ func TestGoalControlsWorkDuringPromptsAndPendingResumeWithLargeOutput(t *testing
 					bytes += len(goalUpdateText(event.Update))
 				case core.RuntimeEventCommandRejected:
 					t.Fatal(event.Message)
+				default:
 				}
 			}
 			wantBytes := 100000

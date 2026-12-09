@@ -25,6 +25,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/chat"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
 // DetectScope is Rust's `pub use mj_client::discovery::DetectScope`, which
@@ -38,9 +39,6 @@ const (
 
 // SetupDetection is Rust's `pub use mj_client::discovery::SetupDetection`.
 type SetupDetection = client.SetupDetection
-
-// RejectedRuntime is Rust's `pub use mj_client::settings::RejectedRuntime`.
-type RejectedRuntime = client.RejectedRuntime
 
 // setupControlKind is which SetupControl variant a control is.
 type setupControlKind uint8
@@ -161,6 +159,8 @@ type SettingControl struct {
 
 // SettingKind is how a setting row behaves (sealed: the SettingKind*
 // variants).
+//
+//sumtype:decl
 type SettingKind interface {
 	isSettingKind()
 }
@@ -193,8 +193,9 @@ func settingKindEqual(a, b SettingKind) bool {
 	case SettingKindChoices:
 		other, ok := b.(SettingKindChoices)
 		return ok && slices.EqualFunc(a.values, other.values, setupValueEqual)
+	default:
+		return a == b
 	}
-	return a == b
 }
 
 // sameSettingKindVariant compares the variants of two kinds, ignoring their
@@ -274,6 +275,8 @@ func (f setupFields) paths() [][]string {
 
 // PendingSave is where Save stands: it may await target-machine path
 // expansion before continuing validation (sealed: the PendingSave* variants).
+//
+//sumtype:decl
 type PendingSave interface {
 	isPendingSave()
 }
@@ -421,7 +424,7 @@ type SetupDialog struct {
 	// detectionRejected are the runtimes the last runtimes detection turned
 	// down. Stays until Settings closes so the Detection results view can be
 	// read again without re-probing every machine.
-	detectionRejected []RejectedRuntime
+	detectionRejected []wiretypes.RejectedRuntime
 	// report is the open Detection results view and its scroll offset.
 	report *ReportState
 	// buildCachePreviews is one owner for each machine's cache resolution,
@@ -494,6 +497,8 @@ type ArchiveSpacePreviewState struct {
 
 // ArchiveSpacePreviewResult is how far an archive space measurement got
 // (sealed: the ArchiveSpacePreviewResult* variants).
+//
+//sumtype:decl
 type ArchiveSpacePreviewResult interface {
 	isArchiveSpacePreviewResult()
 }
@@ -510,6 +515,8 @@ func (ArchiveSpacePreviewResultFailed) isArchiveSpacePreviewResult()    {}
 
 // BuildCachePreviewResult is how far a build cache resolution got (sealed:
 // the BuildCachePreviewResult* variants).
+//
+//sumtype:decl
 type BuildCachePreviewResult interface {
 	isBuildCachePreviewResult()
 }
@@ -536,6 +543,8 @@ var setupNextGeneration atomic.Uint64
 var guardianStatsNextRequest atomic.Uint64
 
 // GuardianStatsState is where the Guardian page's statistics stand.
+//
+//sumtype:decl
 type GuardianStatsState interface{ isGuardianStatsState() }
 
 // GuardianStatsStateIdle: not asked for yet.

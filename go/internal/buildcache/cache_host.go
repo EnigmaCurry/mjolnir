@@ -15,7 +15,6 @@ package buildcache
 import (
 	"errors"
 	"fmt"
-	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -37,11 +36,26 @@ type resolvedHome struct {
 	home     string
 }
 
-// homes holds successfully resolved login homes, keyed by CacheHost.Key.
+// homeCacheKey is the connection a login home belongs to. A destination
+// alone is not one: two targets may reach different accounts or machines
+// through the same name with another port (`-p`), identity (`-i`) or option
+// (`-o`). The arguments are joined with NUL, which no argument can contain,
+// so the key stays comparable.
+type homeCacheKey struct {
+	os          core.SshHostOs
+	destination string
+	sshArgs     string
+}
+
+func homeCacheKeyOf(ssh *core.SshTarget) homeCacheKey {
+	return homeCacheKey{os: ssh.Os, destination: ssh.Destination, sshArgs: strings.Join(ssh.SSHArgs, "\x00")}
+}
+
+// homes holds successfully resolved login homes.
 var homes = struct {
 	sync.Mutex
-	byHost map[string]resolvedHome
-}{byHost: map[string]resolvedHome{}}
+	byHost map[homeCacheKey]resolvedHome
+}{byHost: map[homeCacheKey]resolvedHome{}}
 
 // homeLabel is `$0` for the shell that prints a remote home.
 const homeLabel = "hel-home"
@@ -50,7 +64,15 @@ const homeScript = `printf '%s' "$HOME"`
 
 const homePurpose = "resolve remote home directory"
 
-func parseHomeOutput(output *core.CommandOutput) (string, error) {
+// windowsHomeScript reads the login home of a Windows host as raw UTF-8
+// bytes so the console code page cannot change a non-ASCII profile
+// directory. It is the directory the worker's relative paths are anchored to
+// (`PowershellHomePath`).
+const windowsHomeScript = "$h = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }; " +
+	"$b = [Text.Encoding]::UTF8.GetBytes($h); $o = [Console]::OpenStandardOutput(); " +
+	"$o.Write($b, 0, $b.Length); $o.Flush()"
+
+func parseHomeOutput(output *core.CommandOutput, os core.SshHostOs) (string, error) {
 	if output.Status != 0 {
 		return "", fmt.Errorf("Could not resolve remote home: %s", trimmedLossy(output.Stderr))
 	}
@@ -61,13 +83,17 @@ func parseHomeOutput(output *core.CommandOutput) (string, error) {
 	if home == "" {
 		return "", errors.New("Remote home is empty")
 	}
-	if !core.IsAbsolute(home) {
+	absolute := core.IsAbsolute(home)
+	if os.IsWindows() {
+		absolute = core.IsWindowsAbsolute(home)
+	}
+	if !absolute {
 		return "", errors.New("Remote home is not absolute")
 	}
 	return home, nil
 }
 
-func rememberHome(key, home string) {
+func rememberHome(key homeCacheKey, home string) {
 	homes.Lock()
 	homes.byHost[key] = resolvedHome{recorded: time.Now(), home: home}
 	homes.Unlock()
@@ -142,10 +168,15 @@ func parsePlatformOutput(output *core.CommandOutput) (HostPlatform, error) {
 	if err != nil {
 		return 0, err
 	}
-	if platform.Os == targets.TargetOsDarwin {
+	switch platform.Os {
+	case targets.TargetOsDarwin:
 		return HostPlatformDarwin, nil
+	case targets.TargetOsLinux:
+		return HostPlatformLinux, nil
+	case targets.TargetOsWindows:
+		return HostPlatformWindows, nil
 	}
-	return HostPlatformLinux, nil
+	panic(fmt.Sprintf("unclassified target os %v", platform.Os))
 }
 
 // Platform asks the host itself, not the controller or a container on that
@@ -173,10 +204,13 @@ func CacheHostForTarget(target *core.TargetsTargetTemplate) (CacheHost, bool) {
 		core.TargetsTargetTemplateSshAppleContainer:
 		ssh := target.SSH.Clone()
 		return CacheHost{SSH: &ssh}, true
-	}
 	// The host's caches are directories a container mounts; a sandbox is a
 	// VM and cannot, so it has no cache host. Bare targets have none either.
-	return CacheHost{}, false
+	case core.TargetsTargetTemplateSshNitro, core.TargetsTargetTemplateLocalBare,
+		core.TargetsTargetTemplateSshBare:
+		return CacheHost{}, false
+	}
+	panic(fmt.Sprintf("unclassified target template kind %v", target.Kind))
 }
 
 // CacheHostForMachine is the host a configured machine is, or false for a
@@ -189,8 +223,10 @@ func CacheHostForMachine(machine core.Machine) (CacheHost, bool) {
 	case core.MachineSsh:
 		ssh := core.SshTargetFromSshConnection(&machine.SSH)
 		return CacheHost{SSH: &ssh}, true
+	case core.MachineAwsEc2:
+		return CacheHost{}, false
 	}
-	return CacheHost{}, false
+	panic(fmt.Sprintf("unclassified machine %T", machine))
 }
 
 // CacheHostForPathTarget is the host that owns a path a target's runtime
@@ -209,9 +245,11 @@ func CacheHostForPathTarget(target core.TargetTemplate) (CacheHost, error) {
 		return cacheHostForSSHInput(target.SSH)
 	case core.TargetTemplateSshNitro:
 		return cacheHostForSSHInput(target.SSH)
+	case core.TargetTemplateLocalBare, core.TargetTemplateLocalPodman, core.TargetTemplateLocalDocker,
+		core.TargetTemplateAppleContainer, core.TargetTemplateAwsEc2:
+		return CacheHost{}, nil
 	}
-	// Local bare, Podman, Docker, Apple container and EC2.
-	return CacheHost{}, nil
+	panic(fmt.Sprintf("unclassified target template %T", target))
 }
 
 // CacheHostForPathMachine is the host that owns a path on a configured
@@ -249,19 +287,25 @@ func (h CacheHost) Home(executor core.CommandExecutor) (string, error) {
 		}
 		return home, nil
 	}
-	key := h.Key()
+	key := homeCacheKeyOf(h.SSH)
 	homes.Lock()
 	resolved, ok := homes.byHost[key]
 	homes.Unlock()
 	if ok && time.Since(resolved.recorded) < homeLifetime {
 		return resolved.home, nil
 	}
-	command := h.ShellCommand(homeScript, homeLabel, nil, homePurpose)
+	var command core.CommandSpec
+	if h.SSH.Os.IsWindows() {
+		command = core.SSHWindowsPowershellCommand(core.SshTrafficClassControl, h.SSH, windowsHomeScript, nil).
+			WithPurpose(homePurpose)
+	} else {
+		command = h.ShellCommand(homeScript, homeLabel, nil, homePurpose)
+	}
 	output, err := executor.Execute(&command)
 	if err != nil {
 		return "", err
 	}
-	home, err := parseHomeOutput(&output)
+	home, err := parseHomeOutput(&output, h.SSH.Os)
 	if err != nil {
 		return "", err
 	}
@@ -282,6 +326,12 @@ func (h CacheHost) PlatformAndHome(executor core.CommandExecutor) (platform Host
 		home, homeErr = h.Home(executor)
 		return platform, home, homeErr, nil
 	}
+	if h.SSH.Os.IsWindows() {
+		// The framed probe is a POSIX script; a Windows host is configured
+		// as one, so only its home needs asking.
+		home, homeErr = h.Home(executor)
+		return HostPlatformWindows, home, homeErr, nil
+	}
 	script := targets.ProbeHelperSh + "probe platform uname -sm || exit 0\nprobe home sh -c \"$1\" " + homeLabel + "\nexit 0\n"
 	command := h.ShellCommand(script, "hel-platform-home", []string{homeScript},
 		"detect build cache host platform and home")
@@ -300,8 +350,8 @@ func (h CacheHost) PlatformAndHome(executor core.CommandExecutor) (platform Host
 	}
 	if homeOutput, ok := probes["home"]; !ok {
 		homeErr = errors.New("the host did not report its home")
-	} else if home, homeErr = parseHomeOutput(&homeOutput); homeErr == nil {
-		rememberHome(h.Key(), home)
+	} else if home, homeErr = parseHomeOutput(&homeOutput, h.SSH.Os); homeErr == nil {
+		rememberHome(homeCacheKeyOf(h.SSH), home)
 	}
 	return platform, home, homeErr, nil
 }
@@ -341,7 +391,7 @@ func (h CacheHost) ShellCommandWithAgentForwarding(script, label string, argumen
 	if h.SSH == nil {
 		return h.ShellCommand(script, label, arguments, purpose)
 	}
-	if _, ok := os.LookupEnv("SSH_AUTH_SOCK"); !ok || sshAgentForwardingIsConfigured(h.SSH) {
+	if _, ok := core.ResolvedSocket(); !ok || sshAgentForwardingIsConfigured(h.SSH) {
 		return h.ShellCommand(script, label, arguments, purpose)
 	}
 	forwarded := *h.SSH

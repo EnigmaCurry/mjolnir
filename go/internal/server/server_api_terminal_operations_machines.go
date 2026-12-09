@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"github.com/BrokkAi/mjolnir/go/internal/client"
+	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
 // MachinesOperations are the machine and target checks the daemon runs for the
@@ -20,7 +21,7 @@ type MachinesOperations interface {
 	MachineProfileLoginStatuses(ctx context.Context) (client.ProfileLoginStatuses, error)
 	MachineDiscoverSetup(ctx context.Context, request client.DiscoverSetupRequest) (client.SetupDetection, error)
 	// MachineCheckProjectDirectories answers (path, exists) pairs.
-	MachineCheckProjectDirectories(ctx context.Context, request client.CheckProjectDirectoriesRequest) ([]client.DaemonPair[string, bool], error)
+	MachineCheckProjectDirectories(ctx context.Context, request client.CheckProjectDirectoriesRequest) ([]wiretypes.DaemonPair[string, bool], error)
 	MachineResolveContainerPath(ctx context.Context, request client.ResolveContainerPathRequest) (string, error)
 	MachineResolveSetupPath(ctx context.Context, request client.ResolveSetupPathRequest) (string, error)
 	MachineValidateMountSource(ctx context.Context, request client.ValidateMountSourceRequest) (client.MountValidation, error)
@@ -45,57 +46,183 @@ type MachinesOperations interface {
 //	/mounts/source/validate => POST validate_mount_source
 //	/mounts/session/validate => POST validate_session_mounts
 func machinesRoutes() *Router {
-	panic("unported: mj-server/src/server/api/terminal_operations/machines.rs routes")
+	return NewRouter().
+		Route(http.MethodPost, "/machines/build-cache/preview", previewBuildCache).
+		Route(http.MethodPost, "/machines/build-cache/install", installMbx).
+		Route(http.MethodPost, "/projects/directory/validate", validateProjectDirectory).
+		Route(http.MethodPost, "/archives/sizes", checkpointArchiveSizes).
+		Route(http.MethodPost, "/machines/targets/test", testTarget).
+		Route(http.MethodPost, "/profiles/login-statuses", profileLoginStatuses).
+		Route(http.MethodPost, "/setup/discover", discoverSetup).
+		Route(http.MethodPost, "/projects/directories/check", checkProjectDirectories).
+		Route(http.MethodPost, "/machines/container-path/resolve", resolveContainerPath).
+		Route(http.MethodPost, "/setup/path/resolve", resolveSetupPath).
+		Route(http.MethodPost, "/mounts/source/validate", validateMountSource).
+		Route(http.MethodPost, "/mounts/session/validate", validateSessionMounts)
 }
 
 // Each handler is `Json<Request>` in, `Json<Reply>` out; the Rust names are the
 // operation names without the `machine_` prefix.
 
 func previewBuildCache(ctx context.Context, state *serverState, r *http.Request) (*Response, error) {
-	panic("unported: mj-server/src/server/api/terminal_operations/machines.rs preview_build_cache")
+	request, err := ExtractJSON[client.PreviewBuildCacheRequest](r, false)
+	if err != nil {
+		return nil, err
+	}
+	backend, err := dashboardBackend(state)
+	if err != nil {
+		return nil, err
+	}
+	return runTerminalRead(ctx, state, func(ctx context.Context) (client.BuildCacheAvailability, error) {
+		return backend.MachinePreviewBuildCache(ctx, request)
+	})
 }
 
 func installMbx(ctx context.Context, state *serverState, r *http.Request) (*Response, error) {
-	panic("unported: mj-server/src/server/api/terminal_operations/machines.rs install_mbx")
+	request, err := ExtractJSON[client.InstallMbxRequest](r, false)
+	if err != nil {
+		return nil, err
+	}
+	backend, err := dashboardBackend(state)
+	if err != nil {
+		return nil, err
+	}
+	return runTerminalRead(ctx, state, func(ctx context.Context) (string, error) {
+		return backend.MachineInstallMbx(ctx, request)
+	})
 }
 
 func validateProjectDirectory(ctx context.Context, state *serverState, r *http.Request) (*Response, error) {
-	panic("unported: mj-server/src/server/api/terminal_operations/machines.rs validate_project_directory")
+	request, err := ExtractJSON[client.ValidateProjectDirectoryRequest](r, false)
+	if err != nil {
+		return nil, err
+	}
+	backend, err := dashboardBackend(state)
+	if err != nil {
+		return nil, err
+	}
+	return runTerminalRead(ctx, state, func(ctx context.Context) (client.PreflightNew, error) {
+		return backend.MachineValidateProjectDirectory(ctx, request)
+	})
 }
 
 func checkpointArchiveSizes(ctx context.Context, state *serverState, r *http.Request) (*Response, error) {
-	panic("unported: mj-server/src/server/api/terminal_operations/machines.rs checkpoint_archive_sizes")
+	request, err := ExtractJSON[client.CheckpointArchiveSizesRequest](r, false)
+	if err != nil {
+		return nil, err
+	}
+	backend, err := dashboardBackend(state)
+	if err != nil {
+		return nil, err
+	}
+	return runTerminalRead(ctx, state, func(ctx context.Context) (client.ArchiveSizes, error) {
+		return backend.MachineCheckpointArchiveSizes(ctx, request)
+	})
 }
 
 func testTarget(ctx context.Context, state *serverState, r *http.Request) (*Response, error) {
-	panic("unported: mj-server/src/server/api/terminal_operations/machines.rs test_target")
+	request, err := ExtractJSON[client.TestTargetRequest](r, false)
+	if err != nil {
+		return nil, err
+	}
+	backend, err := dashboardBackend(state)
+	if err != nil {
+		return nil, err
+	}
+	return runTerminalRead(ctx, state, func(ctx context.Context) (*struct{}, error) {
+		return nil, backend.MachineTestTarget(ctx, request)
+	})
 }
 
 // profileLoginStatuses takes no body.
 func profileLoginStatuses(ctx context.Context, state *serverState, r *http.Request) (*Response, error) {
-	panic("unported: mj-server/src/server/api/terminal_operations/machines.rs profile_login_statuses")
+	backend, err := dashboardBackend(state)
+	if err != nil {
+		return nil, err
+	}
+	return runTerminalRead(ctx, state, backend.MachineProfileLoginStatuses)
 }
 
 func discoverSetup(ctx context.Context, state *serverState, r *http.Request) (*Response, error) {
-	panic("unported: mj-server/src/server/api/terminal_operations/machines.rs discover_setup")
+	request, err := ExtractJSON[client.DiscoverSetupRequest](r, false)
+	if err != nil {
+		return nil, err
+	}
+	backend, err := dashboardBackend(state)
+	if err != nil {
+		return nil, err
+	}
+	return runTerminalRead(ctx, state, func(ctx context.Context) (client.SetupDetection, error) {
+		return backend.MachineDiscoverSetup(ctx, request)
+	})
 }
 
 func checkProjectDirectories(ctx context.Context, state *serverState, r *http.Request) (*Response, error) {
-	panic("unported: mj-server/src/server/api/terminal_operations/machines.rs check_project_directories")
+	request, err := ExtractJSON[client.CheckProjectDirectoriesRequest](r, false)
+	if err != nil {
+		return nil, err
+	}
+	backend, err := dashboardBackend(state)
+	if err != nil {
+		return nil, err
+	}
+	return runTerminalRead(ctx, state, func(ctx context.Context) ([]wiretypes.DaemonPair[string, bool], error) {
+		return backend.MachineCheckProjectDirectories(ctx, request)
+	})
 }
 
 func resolveContainerPath(ctx context.Context, state *serverState, r *http.Request) (*Response, error) {
-	panic("unported: mj-server/src/server/api/terminal_operations/machines.rs resolve_container_path")
+	request, err := ExtractJSON[client.ResolveContainerPathRequest](r, false)
+	if err != nil {
+		return nil, err
+	}
+	backend, err := dashboardBackend(state)
+	if err != nil {
+		return nil, err
+	}
+	return runTerminalRead(ctx, state, func(ctx context.Context) (string, error) {
+		return backend.MachineResolveContainerPath(ctx, request)
+	})
 }
 
 func resolveSetupPath(ctx context.Context, state *serverState, r *http.Request) (*Response, error) {
-	panic("unported: mj-server/src/server/api/terminal_operations/machines.rs resolve_setup_path")
+	request, err := ExtractJSON[client.ResolveSetupPathRequest](r, false)
+	if err != nil {
+		return nil, err
+	}
+	backend, err := dashboardBackend(state)
+	if err != nil {
+		return nil, err
+	}
+	return runTerminalRead(ctx, state, func(ctx context.Context) (string, error) {
+		return backend.MachineResolveSetupPath(ctx, request)
+	})
 }
 
 func validateMountSource(ctx context.Context, state *serverState, r *http.Request) (*Response, error) {
-	panic("unported: mj-server/src/server/api/terminal_operations/machines.rs validate_mount_source")
+	request, err := ExtractJSON[client.ValidateMountSourceRequest](r, false)
+	if err != nil {
+		return nil, err
+	}
+	backend, err := dashboardBackend(state)
+	if err != nil {
+		return nil, err
+	}
+	return runTerminalRead(ctx, state, func(ctx context.Context) (client.MountValidation, error) {
+		return backend.MachineValidateMountSource(ctx, request)
+	})
 }
 
 func validateSessionMounts(ctx context.Context, state *serverState, r *http.Request) (*Response, error) {
-	panic("unported: mj-server/src/server/api/terminal_operations/machines.rs validate_session_mounts")
+	request, err := ExtractJSON[client.ValidateSessionMountsRequest](r, false)
+	if err != nil {
+		return nil, err
+	}
+	backend, err := dashboardBackend(state)
+	if err != nil {
+		return nil, err
+	}
+	return runTerminalRead(ctx, state, func(ctx context.Context) (client.SessionMountValidation, error) {
+		return backend.MachineValidateSessionMounts(ctx, request)
+	})
 }

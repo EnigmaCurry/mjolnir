@@ -15,14 +15,30 @@
 //! never enter the durable event stream or a checkpoint archive. Fingerprints
 //! and freshness timestamps are not secret and may appear in logs.
 
+pub mod custody_machine;
+mod delivery_machine;
 mod locking;
+pub use delivery_machine::{
+    CompletionFacts, CurrentTarget, Deferral, DeliveryChange, EntryUpdate, IntentFacts, LoginEnd,
+    LoginReply, LoginStep, LoginView, PinnedReading, RecordFacts, RefusalEvidence, RetryDecision,
+    RetryFacts, Stamped, TargetAdmission, TargetFacts, delivery_entry_update, desired_login,
+    locked_evidence, login_step, ownerless_admission, refusal_verdict, retry_intent, retry_owner,
+    session_admission, session_copy_action, target_admission,
+};
+mod refresh_machine;
 pub use locking::{
     CLAUDE_REFRESH_LOCK_WAIT, CredentialInstall, CredentialWriteGuard,
-    canonical_login_is_replaced_by, install_credentials_if_newer, install_session_credentials,
+    install_credentials_if_newer, install_session_credentials,
+};
+pub use refresh_machine::{
+    Admission, CLAUDE_GRANT_REFRESH_LEAD, DeferReason, GrantFacts, InstallOutcome, InstallPolicy,
+    LockSpec, LockStep, LockWait, NativeLocking, RefreshDecision, RefreshRule, Refusal,
+    RenewalState, exchange_renewed, install_outcome, lock_slot, needs_grant_task, refresh_decision,
+    refresh_due_at, refresh_token_fingerprint, renewal_wake,
 };
 
 use crate::hex::lower_hex;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,6 +51,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::config::{AuthScheme, HarnessKind, HarnessProfile, harness_authentication_marker};
 use crate::diagnostic::TurnDiagnostic;
+use crate::regular_file::RegularFile;
 use crate::relay::{RelayCommandOutcome, RelayEvent, RelayObservation};
 use crate::targets::CommandSpec;
 
@@ -180,15 +197,17 @@ pub fn validate_github_token(bytes: &[u8]) -> Result<&str> {
 
 pub fn read_github_token(path: &Path) -> Result<(GithubTokenSnapshot, Option<String>)> {
     refuse_symlinked_token("GitHub token", path)?;
-    match std::fs::read(path) {
-        Ok(bytes) => {
+    match crate::regular_file::read_regular_file(path)
+        .with_context(|| format!("read GitHub token {}", path.display()))?
+    {
+        RegularFile::Bytes(bytes) => {
             let token = validate_github_token(&bytes)?.to_owned();
             Ok((GithubTokenSnapshot::of(&token), Some(token)))
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok((GithubTokenSnapshot::absent(), None))
+        RegularFile::Absent => Ok((GithubTokenSnapshot::absent(), None)),
+        RegularFile::NotRegular => {
+            bail!("GitHub token {} is not a regular file", path.display())
         }
-        Err(error) => Err(error).with_context(|| format!("read GitHub token {}", path.display())),
     }
 }
 
@@ -236,11 +255,16 @@ pub fn validate_claude_oauth_token(bytes: &[u8]) -> Result<&str> {
 /// The stored setup token, or `None` when the profile has none.
 pub fn read_claude_oauth_token(path: &Path) -> Result<Option<String>> {
     refuse_symlinked_token("Claude setup token", path)?;
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(validate_claude_oauth_token(&bytes)?.to_owned())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => {
-            Err(error).with_context(|| format!("read Claude setup token {}", path.display()))
+    match crate::regular_file::read_regular_file(path)
+        .with_context(|| format!("read Claude setup token {}", path.display()))?
+    {
+        RegularFile::Bytes(bytes) => Ok(Some(validate_claude_oauth_token(&bytes)?.to_owned())),
+        RegularFile::Absent => Ok(None),
+        RegularFile::NotRegular => {
+            bail!(
+                "Claude setup token {} is not a regular file",
+                path.display()
+            )
         }
     }
 }
@@ -565,17 +589,19 @@ pub fn reconcile(canonical: &CredentialSnapshot, session: &CredentialSnapshot) -
 }
 
 /// Read a credential file, treating "not there" as a snapshot rather than an
-/// error. A directory or unreadable file is an error worth surfacing.
+/// error. A directory, FIFO or unreadable file is an error worth surfacing.
 pub fn read_credential_file(
     kind: HarnessKind,
     path: &Path,
 ) -> Result<(CredentialSnapshot, Vec<u8>)> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok((CredentialSnapshot::of(kind, &bytes), bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok((CredentialSnapshot::absent(), Vec::new()))
+    match crate::regular_file::read_regular_file(path)
+        .with_context(|| format!("read credentials {}", path.display()))?
+    {
+        RegularFile::Bytes(bytes) => Ok((CredentialSnapshot::of(kind, &bytes), bytes)),
+        RegularFile::Absent => Ok((CredentialSnapshot::absent(), Vec::new())),
+        RegularFile::NotRegular => {
+            bail!("credentials {} are not a regular file", path.display())
         }
-        Err(error) => Err(error).with_context(|| format!("read credentials {}", path.display())),
     }
 }
 
@@ -1164,7 +1190,104 @@ pub struct RejectedLogins {
     profiles: std::collections::BTreeMap<String, (HarnessKind, PathBuf, LoginFingerprint)>,
     failures: BTreeMap<String, BTreeMap<u64, LoginFailure>>,
     deliveries: BTreeMap<String, LoginDelivery>,
+    /// What a worker read back from a rejected install, by session. A fact
+    /// about one login on one target, apart from the delivery entry: a new
+    /// generation of the same target replaces the entry and keeps this.
+    rejections: BTreeMap<String, InstallRejection>,
     held_logins: BTreeMap<String, WorkerView>,
+    /// The one copy of the targets the coordinator consumed last: what every
+    /// pass takes its targets from and what every entry change is judged
+    /// against. `None` before the first.
+    published: Option<Arc<TargetPublication>>,
+}
+
+/// One consumed publication of the credential targets, indexed by session.
+/// Each session's stamp is the generation at which its target took its present
+/// value; it carries over a publication that leaves the target unchanged.
+#[derive(Debug)]
+pub struct TargetPublication {
+    generation: u64,
+    /// In published order.
+    targets: Vec<CredentialSyncTarget>,
+    /// Each session's position in `targets` and its stamp.
+    sessions: HashMap<String, (usize, u64)>,
+}
+
+impl TargetPublication {
+    /// Targets no coordinator consumed (a pass run directly): generation 0.
+    pub fn unpublished(targets: Vec<CredentialSyncTarget>) -> Self {
+        Self::stamped(0, targets, |_| 0)
+    }
+
+    fn stamped(
+        generation: u64,
+        targets: Vec<CredentialSyncTarget>,
+        stamp: impl Fn(&CredentialSyncTarget) -> u64,
+    ) -> Self {
+        let sessions = targets
+            .iter()
+            .enumerate()
+            .map(|(position, target)| (target.session_id.clone(), (position, stamp(target))))
+            .collect();
+        Self {
+            generation,
+            targets,
+            sessions,
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn targets(&self) -> &[CredentialSyncTarget] {
+        &self.targets
+    }
+
+    /// A target of this publication as a pass holds it. A target the
+    /// publication does not list (a test's) is at generation 0.
+    pub fn pass_target_of<'a>(&self, target: &'a CredentialSyncTarget) -> PassTarget<'a> {
+        PassTarget {
+            target,
+            generation: self
+                .sessions
+                .get(&target.session_id)
+                .map_or(0, |(_, stamp)| *stamp),
+        }
+    }
+
+    /// The session's target and stamp, when it is in this publication.
+    pub fn pass_target(&self, session_id: &str) -> Option<PassTarget<'_>> {
+        let (position, generation) = *self.sessions.get(session_id)?;
+        Some(PassTarget {
+            target: &self.targets[position],
+            generation,
+        })
+    }
+}
+
+/// A target as a pass holds it: the target and the generation it was taken at.
+#[derive(Clone, Copy, Debug)]
+pub struct PassTarget<'a> {
+    pub target: &'a CredentialSyncTarget,
+    pub generation: u64,
+}
+
+impl<'a> PassTarget<'a> {
+    /// A target of no consumed publication.
+    pub fn unpublished(target: &'a CredentialSyncTarget) -> Self {
+        Self {
+            target,
+            generation: 0,
+        }
+    }
+
+    fn stamped(&self) -> Stamped<'a, CredentialSyncTarget> {
+        Stamped {
+            target: self.target,
+            generation: self.generation,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1293,11 +1416,19 @@ struct WorkerView {
 #[derive(Debug)]
 struct LoginDelivery {
     target: CredentialSyncTarget,
+    /// The generation `target` was taken at.
+    generation: u64,
     fingerprint: String,
     state: LoginDeliveryState,
-    /// A worker that read back a different login already tried this delivery.
-    /// The same requested login is not reinstalled unless the held copy changes.
-    mismatch: Option<CredentialSnapshot>,
+}
+
+/// A worker that read back a different login already tried this one. The same
+/// requested login is not reinstalled unless the held copy changes.
+#[derive(Debug)]
+struct InstallRejection {
+    target: CredentialSyncTarget,
+    fingerprint: String,
+    read_back: CredentialSnapshot,
 }
 
 impl RejectedLogins {
@@ -1315,7 +1446,54 @@ impl RejectedLogins {
             .flatten()
     }
 
-    pub fn start_delivery(&mut self, target: &CredentialSyncTarget, fingerprint: &str) {
+    /// The coordinator consumed a publication of the credential targets. It
+    /// is the only way the registry learns whose session each is, and the one
+    /// copy passes take their targets from.
+    pub fn consume_targets(
+        &mut self,
+        targets: Vec<CredentialSyncTarget>,
+    ) -> Arc<TargetPublication> {
+        let previous = self.published.as_deref();
+        let generation = previous.map_or(1, |previous| previous.generation + 1);
+        // A session whose target is the one the previous publication held keeps
+        // its stamp; any other, including one that left and came back, takes
+        // the new generation.
+        let publication = Arc::new(TargetPublication::stamped(generation, targets, |target| {
+            previous
+                .and_then(|previous| previous.pass_target(&target.session_id))
+                .filter(|held| held.target == target)
+                .map_or(generation, |held| held.generation)
+        }));
+        self.published = Some(publication.clone());
+        publication
+    }
+
+    /// Whether `pass` may make `change` to its session's entry:
+    /// [`delivery_entry_update`], the one rule.
+    fn may_change(&self, change: DeliveryChange, pass: &PassTarget<'_>) -> bool {
+        let current = match &self.published {
+            None => CurrentTarget::Unknown,
+            Some(published) => published
+                .pass_target(&pass.target.session_id)
+                .map_or(CurrentTarget::NotTarget, |current| {
+                    CurrentTarget::Target(current.stamped())
+                }),
+        };
+        let entry = self
+            .deliveries
+            .get(&pass.target.session_id)
+            .map(|delivery| Stamped {
+                target: &delivery.target,
+                generation: delivery.generation,
+            });
+        delivery_entry_update(change, entry, current, pass.stamped()) == EntryUpdate::Replace
+    }
+
+    pub fn start_delivery(&mut self, pass: &PassTarget<'_>, fingerprint: &str) {
+        if !self.may_change(DeliveryChange::Register, pass) {
+            return;
+        }
+        let target = pass.target;
         let state = if self.held_login_fingerprint(&target.profile_id, &target.session_id)
             == Some(fingerprint)
         {
@@ -1323,37 +1501,123 @@ impl RejectedLogins {
         } else {
             LoginDeliveryState::Pending
         };
-        if self
-            .deliveries
-            .get(&target.session_id)
-            .is_some_and(|delivery| {
-                delivery.target == *target
-                    && delivery.fingerprint == fingerprint
-                    && delivery.mismatch.is_some()
-            })
-            && state == LoginDeliveryState::Pending
+        // The rejection stays while the login and the target are the ones it
+        // was recorded for, whatever the generation, and goes when either
+        // changes or the worker holds the login.
+        let kept = state == LoginDeliveryState::Pending
+            && self
+                .rejections
+                .get(&target.session_id)
+                .is_some_and(|rejection| {
+                    rejection.target == *target && rejection.fingerprint == fingerprint
+                });
+        if !kept {
+            self.rejections.remove(&target.session_id);
+        } else if let Some(delivery) = self.deliveries.get_mut(&target.session_id)
+            && delivery.target == *target
+            && delivery.fingerprint == fingerprint
         {
+            // The entry follows the new generation and keeps its state.
+            delivery.generation = pass.generation;
             return;
         }
-        self.record_delivery(target, fingerprint, state, None);
+        self.put_delivery(pass, fingerprint, state);
     }
 
+    /// The pass has no login to deliver to this session (the profile syncs no
+    /// login file). The session's entry is replaced even when it belongs to
+    /// another profile the session has left, so a wait that reads it for that
+    /// profile ends.
+    pub fn settle_delivery(&mut self, pass: &PassTarget<'_>, reason: String) {
+        if self.may_change(DeliveryChange::Register, pass) {
+            self.rejections.remove(&pass.target.session_id);
+            self.put_delivery(pass, "", LoginDeliveryState::Concluded { reason });
+        }
+    }
+
+    /// A pass records what became of its install: two writes with different
+    /// owners. The delivery status goes to the pass's own entry only; an entry
+    /// that is no longer the pass's is left alone. The worker's read-back, when
+    /// it rejected the install, is a fact about one login on one target, so it
+    /// is kept unless the consumed publication gives the session another
+    /// target, whatever the generation or whose entry it is now: a pass that
+    /// registered a new generation before the reply arrived, or a session that
+    /// is out of the list when the reply arrives and comes back unchanged,
+    /// still does not send the login again. The caller checked that
+    /// `fingerprint` is the profile's current login.
+    pub fn conclude_delivery(
+        &mut self,
+        pass: &PassTarget<'_>,
+        fingerprint: &str,
+        state: LoginDeliveryState,
+        read_back: Option<CredentialSnapshot>,
+    ) {
+        if let Some(read_back) = read_back
+            && self.is_not_retargeted(pass.target)
+        {
+            self.rejections.insert(
+                pass.target.session_id.clone(),
+                InstallRejection {
+                    target: pass.target.clone(),
+                    fingerprint: fingerprint.to_owned(),
+                    read_back,
+                },
+            );
+        }
+        if self.may_change(DeliveryChange::Conclude, pass) {
+            self.put_delivery(pass, fingerprint, state);
+        }
+    }
+
+    /// The consumed publication does not give this target's session another
+    /// target. A session that is not in it has no target to contradict this
+    /// one, and may come back with it unchanged.
+    fn is_not_retargeted(&self, target: &CredentialSyncTarget) -> bool {
+        self.published.as_ref().is_none_or(|published| {
+            published
+                .pass_target(&target.session_id)
+                .is_none_or(|current| current.target == target)
+        })
+    }
+
+    fn put_delivery(
+        &mut self,
+        pass: &PassTarget<'_>,
+        fingerprint: &str,
+        state: LoginDeliveryState,
+    ) {
+        self.deliveries.insert(
+            pass.target.session_id.clone(),
+            LoginDelivery {
+                target: pass.target.clone(),
+                generation: pass.generation,
+                fingerprint: fingerprint.to_owned(),
+                state,
+            },
+        );
+    }
+
+    /// Replaces the entry whatever it is, at generation 0. Production changes
+    /// an entry only through the methods above; this is for fixtures.
     pub fn record_delivery(
         &mut self,
         target: &CredentialSyncTarget,
         fingerprint: &str,
         state: LoginDeliveryState,
-        mismatch: Option<CredentialSnapshot>,
+        read_back: Option<CredentialSnapshot>,
     ) {
-        self.deliveries.insert(
-            target.session_id.clone(),
-            LoginDelivery {
-                target: target.clone(),
-                fingerprint: fingerprint.to_owned(),
-                state,
-                mismatch,
-            },
-        );
+        self.rejections.remove(&target.session_id);
+        if let Some(read_back) = read_back {
+            self.rejections.insert(
+                target.session_id.clone(),
+                InstallRejection {
+                    target: target.clone(),
+                    fingerprint: fingerprint.to_owned(),
+                    read_back,
+                },
+            );
+        }
+        self.put_delivery(&PassTarget::unpublished(target), fingerprint, state);
     }
 
     pub fn delivery_mismatch(
@@ -1362,15 +1626,12 @@ impl RejectedLogins {
         fingerprint: &str,
         held: &CredentialSnapshot,
     ) -> bool {
-        self.deliveries
+        self.rejections
             .get(&target.session_id)
-            .is_some_and(|delivery| {
-                delivery.target == *target
-                    && delivery.fingerprint == fingerprint
-                    && delivery
-                        .mismatch
-                        .as_ref()
-                        .is_some_and(|observed| observed == held)
+            .is_some_and(|rejection| {
+                rejection.target == *target
+                    && rejection.fingerprint == fingerprint
+                    && rejection.read_back == *held
             })
     }
 
@@ -1416,17 +1677,39 @@ impl RejectedLogins {
 
     pub fn retain_deliveries(&mut self, mut exists: impl FnMut(&str) -> bool) {
         self.deliveries.retain(|id, _| exists(id));
+        self.rejections.retain(|id, _| exists(id));
         self.retain_held_logins(exists);
     }
 
+    /// The pass could not read the profile's login. A pass for the session's
+    /// current target at its current generation registers first, readable or
+    /// not: it records that on its own entry, keeping what the entry saved (a
+    /// rejected install); and when the entry is not its own (the session left
+    /// the list and came back, at a new generation) it replaces it with a
+    /// concluded one, so a wait on the old entry ends.
+    pub fn unreadable_delivery(&mut self, pass: &PassTarget<'_>, reason: String) {
+        if self.may_change(DeliveryChange::Conclude, pass) {
+            if let Some(delivery) = self.deliveries.get_mut(&pass.target.session_id) {
+                delivery.state = LoginDeliveryState::Concluded { reason };
+            }
+        } else if self.may_change(DeliveryChange::Register, pass) {
+            self.put_delivery(pass, "", LoginDeliveryState::Concluded { reason });
+        }
+    }
+
+    /// A pass records on its own entry that its delivery ended, keeping what
+    /// the entry saved (a rejected install). An entry that is no longer the
+    /// pass's is left alone.
     pub fn end_delivery(
         &mut self,
-        target: &CredentialSyncTarget,
+        pass: &PassTarget<'_>,
         fingerprint: Option<&str>,
         reason: String,
     ) {
-        if let Some(delivery) = self.deliveries.get_mut(&target.session_id)
-            && delivery.target == *target
+        if !self.may_change(DeliveryChange::Conclude, pass) {
+            return;
+        }
+        if let Some(delivery) = self.deliveries.get_mut(&pass.target.session_id)
             && fingerprint.is_none_or(|fingerprint| delivery.fingerprint == fingerprint)
         {
             delivery.state = LoginDeliveryState::Concluded { reason };
@@ -1602,75 +1885,33 @@ impl RejectedLogins {
         current: Option<&LoginFingerprint>,
         actor_connected: bool,
     ) -> LoginFailureVerdict {
-        use LoginFailureVerdict::*;
         let Some(failure) = self
             .failures
             .get(&cause.session_id)
             .and_then(|session| session.get(&cause.ordinal))
             .filter(|failure| failure.matches(profile_id, cause))
         else {
-            return Unrefused {
+            return LoginFailureVerdict::Unrefused {
                 reason: "credential reconciliation has no result for this turn".into(),
             };
         };
-        let delivery = self.delivery_state(profile_id, &cause.session_id);
-        if delivery == Some(LoginDeliveryState::Pending) {
-            return Deciding;
-        }
-        // A view that predates the failed turn cannot say whether the worker
-        // owes its retry, and a connected actor that has published nothing
-        // since it connected will. The first publication follows without any
-        // worker action. A publication that carries no login, or one under
-        // another profile (the session moved after the failure), is still a
-        // publication: it resolves below, never here.
-        let published = self.held_logins.get(&cause.session_id);
-        if published.map_or(actor_connected, |view| {
-            view.observed_through < cause.ordinal
-        }) {
-            return Deciding;
-        }
-        // Only a view under the failed turn's profile speaks for its retry.
-        let observed = published.filter(|view| view.profile_id == profile_id);
-        let Some(conclusion) = &failure.conclusion else {
-            return Deciding;
-        };
-        let renewed = |delivery: Option<LoginDeliveryState>| {
-            let Some(failed) = failure.fingerprint.as_deref() else {
-                return Renewed;
-            };
-            let Some(worker) = observed.filter(|view| view.retry_intent.as_deref() == Some(failed))
-            else {
-                return Renewed;
-            };
-            // The delivery is no longer pending. Either the worker holds a
-            // login other than the rejected one and will submit, or the
-            // delivery ended without delivering and nothing else ends this.
-            match worker.held.as_deref() {
-                Some(held) if held != failed => RetryOwed,
-                _ => Unrefused {
-                    reason: match delivery {
-                        Some(LoginDeliveryState::Concluded { reason }) => {
-                            format!("the renewed login was not delivered to the worker: {reason}")
-                        }
-                        _ => "no delivery of the renewed login to the worker is recorded".into(),
-                    },
-                },
-            }
-        };
-        if let (Some(failed), Some(LoginFingerprint::AccessToken(current))) =
-            (&failure.fingerprint, current)
-            && failed != current
-        {
-            return renewed(delivery);
-        }
-        let verdict = match conclusion {
-            LoginConclusion::Refused(refused) => self.wake_verdict(refused, current),
-            conclusion => conclusion.verdict(),
-        };
-        match verdict {
-            Renewed => renewed(delivery),
-            verdict => verdict,
-        }
+        delivery_machine::hold_verdict(&delivery_machine::HoldFacts {
+            failed: failure.fingerprint.as_deref(),
+            conclusion: failure.conclusion.as_ref(),
+            delivery: self.delivery_state(profile_id, &cause.session_id),
+            view: self
+                .held_logins
+                .get(&cause.session_id)
+                .map(|view| delivery_machine::ViewFacts {
+                    observed_through: view.observed_through,
+                    same_profile: view.profile_id == profile_id,
+                    held: view.held.as_deref(),
+                    retry_intent: view.retry_intent.as_deref(),
+                }),
+            actor_connected,
+            cause_ordinal: cause.ordinal,
+            current,
+        })
     }
 
     pub fn wake_verdict(
@@ -1678,13 +1919,7 @@ impl RejectedLogins {
         staged: &LoginFingerprint,
         current: Option<&LoginFingerprint>,
     ) -> LoginFailureVerdict {
-        match current {
-            Some(current) if current == staged => LoginFailureVerdict::Refused,
-            Some(_) => LoginFailureVerdict::Renewed,
-            None => LoginFailureVerdict::Unrefused {
-                reason: "the current profile login could not be identified".into(),
-            },
-        }
+        delivery_machine::staged_login_verdict(staged, current)
     }
 
     /// Why a new session on this profile would fail to sign in, while its
@@ -1831,16 +2066,13 @@ pub fn read_copied_login(kind: HarnessKind, home: &Path) -> Result<Option<Vec<u8
             Err(error) => return Err(error.into()),
         }
     }
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(None)
-        }
+    // The walk above already skipped anything that was not a regular file, or a
+    // component that was not a directory; a path swapped since then is skipped
+    // the same way.
+    match crate::regular_file::read_regular_file(&path) {
+        Ok(RegularFile::Bytes(bytes)) => Ok(Some(bytes)),
+        Ok(RegularFile::Absent | RegularFile::NotRegular) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => Ok(None),
         Err(error) => Err(error.into()),
     }
 }

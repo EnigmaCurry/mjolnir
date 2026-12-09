@@ -17,6 +17,8 @@ import (
 // PrewarmOutcome is what one prewarm did for one host and profile:
 // PrewarmOutcomeWarm or PrewarmOutcomeNotApplicable. Rust enum; the
 // variants are comparable with ==.
+//
+//sumtype:decl
 type PrewarmOutcome interface {
 	isPrewarmOutcome()
 }
@@ -43,6 +45,10 @@ func SharedContentSSH(locator *core.TargetsTargetLocator) *core.SshTarget {
 	case core.TargetsTargetLocatorAwsEc2, core.TargetsTargetLocatorSshBare, core.TargetsTargetLocatorSshHostBare,
 		core.TargetsTargetLocatorSshPodman,
 		core.TargetsTargetLocatorSshDocker, core.TargetsTargetLocatorSshAppleContainer:
+		// A Windows host has no shared profile store to offer.
+		if locator.SSH != nil && locator.SSH.Os.IsWindows() {
+			return nil
+		}
 		return locator.SSH
 	default:
 		return nil

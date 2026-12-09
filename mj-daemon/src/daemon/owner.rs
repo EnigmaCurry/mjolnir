@@ -9,6 +9,12 @@ pub(super) struct PollableWorkerInputs {
     moves: mj_core::snapshot_map::SnapshotMap<String, mj_core::state::MoveOperation>,
 }
 
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct ClosingSnapshot {
+    pub(super) effective: BTreeMap<String, mj_core::state::move_machine::CloseKind>,
+    pub(super) gate: BTreeMap<String, mj_core::state::move_machine::CloseKind>,
+}
+
 struct WorkerInputsPublication {
     records: mj_core::state::State,
     moves: mj_core::snapshot_map::SnapshotMap<String, mj_core::state::MoveOperation>,
@@ -28,23 +34,39 @@ impl PollableWorkerInputs {
     // Credentials use the session's route and its ancestor chain. Unrelated
     // record changes must not invalidate a session already admitted to sync.
     fn session_is_current(&self, owner: &RuntimeStateOwner, session_id: &str) -> bool {
-        if self
+        mj_core::credentials::session_admission(&self.session_facts(owner, session_id))
+            .is_admitted()
+    }
+
+    /// What the daemon knows of the session, read once from its committed
+    /// state. `target_admission` decides from these facts alone.
+    fn session_facts(
+        &self,
+        owner: &RuntimeStateOwner,
+        session_id: &str,
+    ) -> mj_core::credentials::TargetFacts {
+        let mut facts = mj_core::credentials::TargetFacts::current();
+        facts.listed = self
             .ids
             .binary_search_by(|id| id.as_str().cmp(session_id))
-            .is_err()
-            || owner.worker_is_owned(session_id)
-            || owner.close_requested.contains(session_id)
-            || self.moves.get(session_id)
-                != owner
-                    .committed()
-                    .and_then(|committed| committed.moves.get(session_id))
-            || self
-                .moves
-                .get(session_id)
-                .is_some_and(move_fences_in_place_credentials)
-        {
-            return false;
-        }
+            .is_ok();
+        facts.worker_owned = owner.worker_is_owned(session_id);
+        facts.closing = owner.in_progress_close_kind(session_id).is_some();
+        facts.move_changed = self.moves.get(session_id)
+            != owner
+                .committed()
+                .and_then(|committed| committed.moves.get(session_id));
+        facts.move_fenced = self
+            .moves
+            .get(session_id)
+            .is_some_and(move_fences_in_place_credentials);
+        facts.records_changed = !self.records_are_current(owner, session_id);
+        facts
+    }
+
+    /// The session's environment owner, its record and its ancestors' records
+    /// and configuration are the ones the targets were published from.
+    fn records_are_current(&self, owner: &RuntimeStateOwner, session_id: &str) -> bool {
         let state = &owner.controller.state;
         let environment_owner = self.records.environment_owner_id(session_id);
         if environment_owner != state.environment_owner_id(session_id)
@@ -170,7 +192,7 @@ pub(super) struct RuntimeStateOwner {
     pub(super) config_snapshot: mj_core::snapshot_map::SharedSnapshot<Config>,
     pub(super) lifecycle: BTreeMap<String, ActiveLifecycle>,
     pub(super) lifecycle_intents: BTreeMap<String, std::collections::VecDeque<Arc<()>>>,
-    pub(super) close_requested: BTreeSet<String>,
+    pub(super) session_gate: Arc<RecoveryGate>,
     pub(super) indexes: RecordIndexes,
     pub(super) sessions: mj_core::snapshot_map::SnapshotMap<String, RuntimeSessionView>,
     /// The transcript tail of every view in `sessions` that has a projection.
@@ -184,7 +206,7 @@ pub(super) struct RuntimeStateOwner {
     pub(super) background_policies: BTreeMap<String, snapshot::BackgroundPolicyState>,
     completed: VecDeque<(String, String)>,
     store: StoreState,
-    credential_inputs: Option<(Arc<PollableWorkerInputs>, BTreeSet<String>)>,
+    credential_inputs: Option<(Arc<PollableWorkerInputs>, ClosingSnapshot)>,
     worker_inputs: std::cell::RefCell<Option<WorkerInputsPublication>>,
     /// Told when a reviewer child's session ends, so an open review does not
     /// wait forever for a report the child can no longer give.
@@ -244,22 +266,105 @@ enum StoreState {
     Unavailable(Arc<str>),
 }
 
+pub(super) fn projected_session_state(
+    state: SessionState,
+    close_kind: Option<mj_core::state::move_machine::CloseKind>,
+) -> SessionState {
+    use mj_core::state::move_machine::CloseKind;
+    if matches!(close_kind, Some(CloseKind::Suspend | CloseKind::Close))
+        && !matches!(
+            state,
+            SessionState::Stopped
+                | SessionState::Destroying
+                | SessionState::DestroyedWithDataLoss
+                | SessionState::Lost
+        )
+    {
+        SessionState::Closing
+    } else {
+        state
+    }
+}
+
 impl RuntimeStateOwner {
+    pub(super) fn in_progress_close_kind(
+        &self,
+        id: &str,
+    ) -> Option<mj_core::state::move_machine::CloseKind> {
+        mj_core::state::move_machine::in_progress_close_kind(
+            self.controller
+                .state
+                .sessions
+                .get(id)
+                .map(|record| record.state),
+            self.controller.state.close_kinds.get(id).copied(),
+            self.session_gate.close_kind(id),
+        )
+    }
+
+    pub(super) fn allows_live_submission_with_close(
+        &self,
+        id: &str,
+        active_close: Option<mj_core::state::move_machine::CloseKind>,
+    ) -> bool {
+        use mj_core::state::move_machine::{RecipientDisposition, recipient_disposition};
+        let Some(record) = self.controller.state.sessions.get(id) else {
+            return false;
+        };
+        // resume_with_parent only distinguishes two non-live Stopped outcomes.
+        active_close.is_none()
+            && recipient_disposition(
+                Some(record.state),
+                self.controller.state.close_kinds.get(id).copied(),
+                active_close,
+                record.archived,
+                self.controller.state.subagents.contains_key(id),
+                false,
+            ) == RecipientDisposition::Live
+    }
+
+    pub(super) fn allows_live_submission(&self, id: &str) -> bool {
+        self.allows_live_submission_with_close(id, self.session_gate.close_kind(id))
+    }
+
+    pub(super) fn closing_sessions(&self) -> ClosingSnapshot {
+        let gate = self.session_gate.close_snapshot();
+        let effective = self
+            .indexes
+            .closing
+            .keys()
+            .chain(gate.keys())
+            .filter_map(|id| {
+                let kind = mj_core::state::move_machine::in_progress_close_kind(
+                    self.controller
+                        .state
+                        .sessions
+                        .get(id)
+                        .map(|record| record.state),
+                    self.controller.state.close_kinds.get(id).copied(),
+                    gate.get(id).copied(),
+                )?;
+                Some((id.clone(), kind))
+            })
+            .collect();
+        ClosingSnapshot { effective, gate }
+    }
+
     pub(super) fn install_credentials(
         &mut self,
         inputs: &Arc<PollableWorkerInputs>,
-        closing: &BTreeSet<String>,
+        closing: &ClosingSnapshot,
         mut targets: Vec<mj_core::credentials::CredentialSyncTarget>,
         publication: &tokio::sync::watch::Sender<Vec<mj_core::credentials::CredentialSyncTarget>>,
         wake: Option<&mj_controller::worker_client::CredentialWakes>,
     ) -> bool {
-        let complete =
-            Arc::ptr_eq(&self.pollable_worker_inputs(), inputs) && self.close_requested == *closing;
+        let complete = Arc::ptr_eq(&self.pollable_worker_inputs(), inputs)
+            && self.closing_sessions() == *closing;
         if !complete && targets.is_empty() {
             return false;
         }
         targets.retain(|target| {
-            !closing.contains(&target.session_id)
+            !closing.effective.contains_key(&target.session_id)
                 && (complete || inputs.session_is_current(self, &target.session_id))
         });
         let revalidated: Vec<_> = self
@@ -295,11 +400,12 @@ impl RuntimeStateOwner {
         &self,
     ) -> mj_core::snapshot_map::SnapshotMap<String, SessionRecord> {
         let mut records = self.controller.state.sessions.clone();
-        for id in &self.close_requested {
-            if let Some(record) = records.get_mut(id)
-                && record.state != SessionState::Stopped
-            {
-                record.state = SessionState::Closing;
+        for (id, kind) in &self.closing_sessions().effective {
+            if let Some(record) = records.get(id) {
+                let projected = projected_session_state(record.state, Some(*kind));
+                if projected != record.state {
+                    records.get_mut(id).expect("record exists").state = projected;
+                }
             }
         }
         records
@@ -525,7 +631,7 @@ impl RuntimeStateOwner {
             controller,
             lifecycle: BTreeMap::new(),
             lifecycle_intents: BTreeMap::new(),
-            close_requested: BTreeSet::new(),
+            session_gate: Arc::new(RecoveryGate::default()),
             indexes,
             sessions: Default::default(),
             transcripts: Default::default(),
@@ -604,9 +710,7 @@ impl RuntimeStateOwner {
             return;
         }
         active.phase = LifecyclePhase::Completed(result);
-        if matches!(active.kind, LifecycleKind::Suspend) {
-            self.close_requested.remove(session_id);
-        }
+        active.close_hold.take();
         active._move_guard.take();
         if !active.is_visible() {
             self.completed
@@ -660,6 +764,7 @@ impl RuntimeStateOwner {
         if let Some(publication) = self.worker_inputs.borrow().as_ref()
             && publication.inputs.ids == ids
             && publication.inputs.config == self.controller.config
+            && publication.records.close_kinds == self.controller.state.close_kinds
             && publication
                 .records
                 .sessions
@@ -682,7 +787,10 @@ impl RuntimeStateOwner {
         {
             return publication.inputs.clone();
         }
-        let mut records = mj_core::state::State::default();
+        let mut records = mj_core::state::State {
+            close_kinds: self.controller.state.close_kinds.clone(),
+            ..Default::default()
+        };
         let mut moves = mj_core::snapshot_map::SnapshotMap::new();
         for id in &ids {
             if let Some(operation) = self
@@ -755,22 +863,30 @@ impl RuntimeState {
         ids.into_iter()
             .filter(|id| !present(id))
             .map(|id| {
-                let reason = match owner.controller.state.sessions.get(id) {
-                    None => "session record is absent",
-                    Some(record) if record.last_profile != profile_id => "session changed profiles",
+                use mj_core::credentials::RecordFacts;
+                let record = owner.controller.state.sessions.get(id);
+                let mut facts = mj_core::credentials::TargetFacts::current();
+                facts.record = match record {
+                    None => RecordFacts::Absent,
+                    Some(record) if record.last_profile != profile_id => RecordFacts::OtherProfile,
                     Some(record) if record.state == SessionState::Disconnected => {
-                        "session is disconnected"
+                        RecordFacts::Disconnected
                     }
                     Some(record) if !crate::pollers::session_target_is_pollable(record) => {
-                        "session has no pollable worker"
+                        RecordFacts::NotPollable
                     }
-                    Some(_) if owner.close_requested.contains(id) => "session is closing",
-                    Some(_) if owner.worker_is_owned(id) => "lifecycle operation owns the worker",
-                    Some(_) if !owner.controller.config.profiles.contains_key(profile_id) => {
-                        "profile is missing"
-                    }
-                    Some(_) => {
-                        "no published credential target for this worker's staged home and route"
+                    Some(_) => RecordFacts::Present,
+                };
+                facts.closing = owner.in_progress_close_kind(id).is_some();
+                facts.worker_owned = owner.worker_is_owned(id);
+                facts.profile_missing = !owner.controller.config.profiles.contains_key(profile_id);
+                // The caller asks about sessions that are not in the published
+                // list.
+                facts.published = false;
+                let reason = match mj_core::credentials::target_admission(&facts) {
+                    mj_core::credentials::TargetAdmission::Defer(deferral) => deferral.reason(),
+                    mj_core::credentials::TargetAdmission::Admit => {
+                        unreachable!("an unpublished target is never admitted")
                     }
                 };
                 (id.to_owned(), reason)
@@ -820,26 +936,21 @@ impl RuntimeState {
     ) -> Result<bool> {
         let owner = self.owner();
         owner.ensure_available()?;
-        Ok(owner
-            .credential_inputs
-            .as_ref()
-            .is_some_and(|(prepared, closing)| {
-                !closing.contains(&target.session_id)
-                    && prepared.session_is_current(&owner, &target.session_id)
-                    && owner
-                        .controller
-                        .state
-                        .sessions
-                        .get(&target.session_id)
-                        .is_some_and(|session| {
-                            self.session_manager.credential_wakes.profile_is_current(
-                                session,
-                                &owner.controller.config,
-                                target.skips_login_file_sync,
-                            )
-                        })
-                    && self.credential_targets.borrow().contains(target)
-            }))
+        let Some((prepared, closing)) = owner.credential_inputs.as_ref() else {
+            return Ok(false);
+        };
+        let mut facts = prepared.session_facts(&owner, &target.session_id);
+        facts.closing |= closing.effective.contains_key(&target.session_id);
+        let session = owner.controller.state.sessions.get(&target.session_id);
+        facts.ownership_current = session.is_some_and(|session| {
+            self.session_manager.credential_wakes.profile_is_current(
+                session,
+                &owner.controller.config,
+                target.skips_login_file_sync,
+            )
+        });
+        facts.published = self.credential_targets.borrow().contains(target);
+        Ok(mj_core::credentials::target_admission(&facts).is_admitted())
     }
 
     pub(crate) fn subagent_report_parent_ids(&self) -> Vec<String> {
@@ -970,6 +1081,107 @@ mod tests {
     use super::super::tests::runtime_test_session;
     use super::*;
 
+    #[tokio::test]
+    async fn close_projection_and_index_follow_live_and_terminal_transitions() {
+        use mj_core::state::move_machine::CloseKind;
+        let state = super::super::tests::test_runtime_state();
+        state.owner().edit_sessions(|sessions| {
+            for (id, value) in [
+                ("running", SessionState::Running),
+                ("closing", SessionState::Closing),
+                ("destroying", SessionState::Destroying),
+                ("stopped", SessionState::Stopped),
+                ("lost", SessionState::Lost),
+                ("data-loss", SessionState::DestroyedWithDataLoss),
+            ] {
+                sessions.insert(id.into(), runtime_test_session(id, "workspace", value));
+            }
+        });
+        state
+            .owner()
+            .controller
+            .state
+            .close_kinds
+            .insert("destroying".into(), CloseKind::Suspend);
+        let holds: Vec<_> = ["running", "stopped", "lost", "data-loss", "missing"]
+            .into_iter()
+            .map(|id| state.session_gate.acquire_close_kind(id, CloseKind::Close))
+            .collect();
+        {
+            let owner = state.owner();
+            assert_eq!(
+                owner
+                    .indexes
+                    .closing
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                vec!["closing", "destroying"]
+            );
+            assert_eq!(
+                owner.closing_sessions().effective,
+                BTreeMap::from([
+                    ("closing".into(), CloseKind::Suspend),
+                    ("data-loss".into(), CloseKind::Close),
+                    ("destroying".into(), CloseKind::Suspend),
+                    ("lost".into(), CloseKind::Close),
+                    ("missing".into(), CloseKind::Close),
+                    ("running".into(), CloseKind::Close),
+                    ("stopped".into(), CloseKind::Close),
+                ])
+            );
+            let records = owner.projected_records();
+            drop(owner);
+            for (id, expected) in [
+                ("running", SessionState::Closing),
+                ("closing", SessionState::Closing),
+                ("destroying", SessionState::Destroying),
+                ("stopped", SessionState::Stopped),
+                ("lost", SessionState::Lost),
+                ("data-loss", SessionState::DestroyedWithDataLoss),
+            ] {
+                assert_eq!(records[id].state, expected);
+                assert_eq!(state.session_state(id), Some(expected));
+            }
+            assert_eq!(state.session_state("missing"), None);
+        }
+        drop(holds);
+        state.owner().edit_sessions(|sessions| {
+            sessions.get_mut("closing").unwrap().state = SessionState::Running;
+            sessions.get_mut("destroying").unwrap().state = SessionState::Stopped;
+        });
+        let owner = state.owner();
+        assert!(owner.indexes.closing.is_empty());
+        assert!(owner.closing_sessions().effective.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restart_fence_keeps_running_projection_but_blocks_submissions() {
+        use mj_core::state::move_machine::CloseKind;
+        let state = super::super::tests::test_runtime_state();
+        state.owner().edit_sessions(|sessions| {
+            sessions.insert(
+                "running".into(),
+                runtime_test_session("running", "workspace", SessionState::Running),
+            );
+        });
+        for (kind, expected) in [
+            (CloseKind::Restart, SessionState::Running),
+            (CloseKind::Close, SessionState::Closing),
+            (CloseKind::Suspend, SessionState::Closing),
+        ] {
+            let hold = state.session_gate.acquire_close_kind("running", kind);
+            let owner = state.owner();
+            assert_eq!(owner.in_progress_close_kind("running"), Some(kind));
+            assert!(!owner.allows_live_submission("running"));
+            assert_eq!(owner.projected_records()["running"].state, expected);
+            drop(owner);
+            assert!(state.close_is_requested("running"));
+            assert_eq!(state.session_state("running"), Some(expected));
+            drop(hold);
+        }
+    }
+
     fn state_with_reviewer_child(child: SessionState) -> mj_core::state::State {
         let mut state = mj_core::state::State::default();
         let record = runtime_test_session("child", "workspace", child);
@@ -1087,7 +1299,7 @@ mod tests {
             Arc::ptr_eq(&inputs, &owner.pollable_worker_inputs()),
             "unchanged input records retain publication identity"
         );
-        let closing = BTreeSet::new();
+        let closing = ClosingSnapshot::default();
         for connected in [false, true, false] {
             owner.publish_view(
                 "active".into(),
@@ -1108,9 +1320,11 @@ mod tests {
             !receiver.has_changed().unwrap(),
             "an unchanged target set publishes nothing"
         );
-        owner.close_requested.insert("active".into());
+        let hold = owner
+            .session_gate
+            .acquire_close_kind("active", mj_core::state::move_machine::CloseKind::Close);
         assert!(!owner.install_credentials(&inputs, &closing, Vec::new(), &publication, None));
-        owner.close_requested.clear();
+        drop(hold);
         assert!(Arc::ptr_eq(&inputs, &owner.pollable_worker_inputs()));
         owner.edit_sessions(|sessions| {
             sessions.get_mut("active").unwrap().state = SessionState::Parked;
@@ -1162,7 +1376,7 @@ mod tests {
             Arc::new(|_, _| {}),
         );
         let prepared = owner.pollable_worker_inputs();
-        let closing = BTreeSet::new();
+        let closing = ClosingSnapshot::default();
         let (published, receiver) = tokio::sync::watch::channel(Vec::new());
         owner.edit_sessions(|sessions| {
             sessions.get_mut("b").unwrap().state = SessionState::Checkpointing;
@@ -1396,7 +1610,7 @@ mod tests {
         let (published, receiver) = tokio::sync::watch::channel(Vec::new());
         assert!(!owner.install_credentials(
             &before,
-            &BTreeSet::new(),
+            &ClosingSnapshot::default(),
             vec![target],
             &published,
             None,

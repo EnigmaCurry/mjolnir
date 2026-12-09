@@ -22,12 +22,16 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/chat"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
 // NotificationsPane is the Notifications support pane's own state. Make one
 // with newNotificationsPane (Rust's Default).
 type NotificationsPane struct {
-	size            core.PaneSize
+	size core.PaneSize
+	// cardsPresent is whether the last frame had a card; nil before the
+	// first frame.
+	cardsPresent    *bool
 	maximizeEnabled bool
 	skipped         []SkippedCard
 	errors          map[string]string
@@ -130,6 +134,8 @@ type ReplySubmission struct {
 // NotificationReadSource is where a notification item's message is read
 // from: a located message (NotificationReadSourceItem) or the transcript
 // through a completed ordinal (NotificationReadSourceThrough).
+//
+//sumtype:decl
 type NotificationReadSource interface {
 	isNotificationReadSource()
 }
@@ -183,7 +189,7 @@ func (r NotificationReadRequest) Compare(other NotificationReadRequest) int {
 
 type CardIdentity struct {
 	action    NotificationCard
-	published *client.NotificationCard
+	published *wiretypes.NotificationCard
 }
 
 // equal is CardIdentity's derived PartialEq; the published card compares by
@@ -194,6 +200,8 @@ func (c *CardIdentity) equal(other *CardIdentity) bool {
 
 // SkippedCard is a deferred card: a published card by its session, or a
 // legacy card by its full identity.
+//
+//sumtype:decl
 type SkippedCard interface {
 	isSkippedCard()
 }
@@ -246,7 +254,7 @@ type NotificationEntry struct {
 	project   string
 	recency   uint64
 	target    core.NotificationDismissal
-	published *client.NotificationCard
+	published *wiretypes.NotificationCard
 }
 
 func (e *NotificationEntry) actionCard() NotificationCard {
@@ -371,6 +379,7 @@ func (d *DashboardState) handleNotificationKey(key tea.KeyPressMsg) DashboardAct
 		d.CycleFocus(action.Reverse)
 	case chat.ChatActionPasteFromClipboard:
 		return DashboardActionPasteFromClipboard{}
+	default:
 	}
 	if !result.Consumed {
 		if command, ok := paneCommandForKey(key, d.focus); ok {
@@ -495,7 +504,9 @@ func (d *DashboardState) notificationAction(command CommandId) DashboardAction {
 	return d.activateNotification(*gesture)
 }
 
-func (d *DashboardState) notificationEntries() []NotificationEntry {
+// displayableNotificationEntries is every displayable card, in no
+// particular order.
+func (d *DashboardState) displayableNotificationEntries() []NotificationEntry {
 	var entries []NotificationEntry
 	if cards := d.notificationCards; cards != nil {
 		for id := range cards.Keys() {
@@ -523,6 +534,15 @@ func (d *DashboardState) notificationEntries() []NotificationEntry {
 			}
 		}
 	}
+	return entries
+}
+
+func (d *DashboardState) hasNotificationEntries() bool {
+	return len(d.displayableNotificationEntries()) > 0
+}
+
+func (d *DashboardState) notificationEntries() []NotificationEntry {
+	entries := d.displayableNotificationEntries()
 	// rank is the entry's position among the deferred cards. An entry that
 	// was not deferred ranks -1, so it sorts first, as Rust's None does.
 	rank := func(entry *NotificationEntry) int {
@@ -560,7 +580,7 @@ func (d *DashboardState) notificationEntry(
 	id string,
 	level AttentionLevel,
 	target core.NotificationDismissal,
-	published *client.NotificationCard,
+	published *wiretypes.NotificationCard,
 ) *NotificationEntry {
 	session := d.state.Get().Sessions.GetShared(id)
 	if session == nil || session.NotificationsIgnored {
@@ -680,6 +700,7 @@ func (d *DashboardState) notificationItemInDirection(entry *NotificationEntry, c
 		if index+1 < entry.itemCount() {
 			return index + 1, true
 		}
+	default:
 	}
 	return 0, false
 }
@@ -712,17 +733,40 @@ func (d *DashboardState) notificationFormContentSession() (string, bool) {
 }
 
 func (d *DashboardState) NotificationFormSession() (string, bool) {
-	if d.notifications.size == core.PaneSizeMinimized {
+	if d.notificationsSize() == core.PaneSizeMinimized {
 		return "", false
 	}
 	return d.notificationFormContentSession()
+}
+
+// notificationsSize is the size the pane is drawn at. size is the user's
+// choice and is never touched by cards coming and going: with no card there
+// is nothing to show, so the pane is drawn minimized whatever that choice is.
+func (d *DashboardState) notificationsSize() core.PaneSize {
+	if !d.hasNotificationEntries() {
+		return core.PaneSizeMinimized
+	}
+	return d.notifications.size
+}
+
+// syncNotificationVisibility shows a pane the user minimized when a card
+// arrives after the last one resolved. Acts only on that change, and only
+// once a frame, which sees whole runtime updates; a pane restored minimized
+// at startup is not expanded by the first frame's cards.
+func (d *DashboardState) syncNotificationVisibility(cards int) {
+	present := cards > 0
+	before := d.notifications.cardsPresent
+	d.notifications.cardsPresent = &present
+	if before != nil && !*before && present && d.notifications.size == core.PaneSizeMinimized {
+		d.SetPaneSize(SupportPaneNotifications, core.PaneSizeStandard)
+	}
 }
 
 func (d *DashboardState) notificationPresentationChanged() bool {
 	rendered := d.notifications.renderedPresentation
 	return rendered == nil || *rendered != notificationPresentation{
 		selectionRevision: d.notifications.selectionRevision,
-		size:              d.notifications.size,
+		size:              d.notificationsSize(),
 	}
 }
 
@@ -891,6 +935,7 @@ func (d *DashboardState) notificationFormHandlesEvent(event tea.Msg) bool {
 				CommandIdNotificationPreviousMessage,
 				CommandIdNotificationNextMessage:
 				return false
+			default:
 			}
 		}
 		return d.focus == FocusNotifications
@@ -1046,13 +1091,13 @@ func (d *DashboardState) selectedNotificationText(entry *NotificationEntry) stri
 	return d.notificationItemText(entry.sessionID, entry.published, d.selectedNotificationItem(entry))
 }
 
-func (d *DashboardState) notificationItemText(session string, card *client.NotificationCard, index int) string {
+func (d *DashboardState) notificationItemText(session string, card *wiretypes.NotificationCard, index int) string {
 	destination := card.ItemDestination(session, index)
 	if index >= len(card.Entries) {
 		if card.Form != nil {
 			return card.Form.Message
 		}
-		if label, ok := client.CombinedActivityLabel(sessionsReviewViews(d.sessionReviews(destination))); ok {
+		if label, ok := wiretypes.CombinedActivityLabel(sessionsReviewViews(d.sessionReviews(destination))); ok {
 			return label
 		}
 		return core.NotificationMessagePlaceholder(card.Badge)
@@ -1295,12 +1340,17 @@ func notificationsPaneRender(
 ) {
 	pane := &dashboard.notifications
 	pane.formArea = nil
+	// Entries are what this frame draws, so they decide the size it draws at.
+	size := pane.size
+	if len(entries) == 0 {
+		size = core.PaneSizeMinimized
+	}
 	pane.renderedPresentation = &notificationPresentation{
 		selectionRevision: pane.selectionRevision,
-		size:              pane.size,
+		size:              size,
 	}
 	focused := dashboard.focus == FocusNotifications
-	minimized := pane.size == core.PaneSizeMinimized
+	minimized := size == core.PaneSizeMinimized
 	clearing := 0
 	for _, detail := range *dashboard.sessionDetails.Get() {
 		if _, submitting := detail.notificationDismissal.(NotificationDismissalStateSubmitting); submitting {
@@ -1315,9 +1365,25 @@ func notificationsPaneRender(
 	if minimized {
 		borders = chat.BordersTop
 	}
+	title := fmt.Sprintf(" Notifications (%d)%s ", len(entries), clearingLabel)
+	var controls chat.Line
+	if minimized {
+		// Like the other minimized support panes, the single row opens with
+		// its own rule segment and closes the controls with one.
+		title = chat.ThemeGlyphs().Rule + title
+		if len(entries) == 0 {
+			// An empty pane is minimized whatever size is chosen, so it
+			// offers no size controls; only the closing rule remains.
+			controls = chat.RawLine(chat.ThemeGlyphs().Rule).RightAligned()
+		} else {
+			controls = minimizedPaneSizeControls(focused, pane.maximizeEnabled)
+		}
+	} else {
+		controls = paneSizeControls(size, pane.maximizeEnabled)
+	}
 	block := chat.Panel(focused).
-		WithTitle(chat.RawLine(fmt.Sprintf(" Notifications (%d)%s ", len(entries), clearingLabel))).
-		WithTitle(paneSizeControls(pane.size, pane.maximizeEnabled)).
+		WithTitle(chat.RawLine(title)).
+		WithTitle(controls).
 		WithBorders(borders)
 	if !minimized && activeChat != nil && activeChat.HasElicitation() && len(entries) > 0 {
 		if errorText, ok := pane.errors[entries[0].sessionID]; ok {
@@ -1329,12 +1395,14 @@ func notificationsPaneRender(
 	}
 	inner := block.Inner(area)
 	frame.RenderWidget(block, area)
-	for _, control := range paneSizeControlAreas(area, SupportPaneNotifications, pane.maximizeEnabled) {
-		dashboard.paneSizeControlAreas = append(dashboard.paneSizeControlAreas, paneSizeControlArea{
-			pane: control.Pane,
-			size: control.Size,
-			area: control.Area,
-		})
+	if len(entries) > 0 {
+		for _, control := range paneSizeControlAreas(area, SupportPaneNotifications, pane.maximizeEnabled) {
+			dashboard.paneSizeControlAreas = append(dashboard.paneSizeControlAreas, paneSizeControlArea{
+				pane: control.Pane,
+				size: control.Size,
+				area: control.Area,
+			})
+		}
 	}
 	pane.controls = nil
 	if minimized || inner.Dy() == 0 {

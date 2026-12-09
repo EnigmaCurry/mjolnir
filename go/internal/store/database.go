@@ -8,20 +8,17 @@
 package store
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/serdejson"
 )
 
 const mirrorSealRevision int64 = 173
@@ -34,7 +31,15 @@ const turnSelectionStartRevision int64 = 182
 const nativeConversationLogRevision int64 = 183
 const interruptConsentRevision int64 = 184
 const commandResultsRevision int64 = 185
-const schemaVersion int64 = commandResultsRevision
+const closeKindRevision int64 = 186
+const windowsSSHTargetRevision int64 = 187
+const githubQueryRevision int64 = 188
+const schemaVersion int64 = githubQueryRevision
+
+// closeKindColumnMayBeMissing makes LoadStateWith check for sessions.close_kind
+// before reading it: migration fixtures load historical schemas that lack it.
+// Only tests set it (Rust's cfg(test) branch).
+var closeKindColumnMayBeMissing bool
 
 // StoreSchemaVersion is the schema revision this build reads and writes,
 // for migration peers to compare.
@@ -95,59 +100,29 @@ func IsBusyError(err error) bool {
 	return false
 }
 
-// databaseMarshalJSON is serde_json::to_vec: compact, and without
-// encoding/json's HTML escaping, so stored JSON matches what Rust writes.
+// databaseMarshalJSON is serde_json::to_vec: core.SerdeJSON, so stored JSON
+// also gets serde's nil-collection normalization and minimal string escaping
+// (no HTML escapes, no \u2028/\u2029), matching what Rust writes byte for byte.
 func databaseMarshalJSON(v any) ([]byte, error) {
-	var buffer bytes.Buffer
-	encoder := json.NewEncoder(&buffer)
-	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(v); err != nil {
-		return nil, err
-	}
-	return bytes.TrimSuffix(buffer.Bytes(), []byte("\n")), nil
+	return core.SerdeJSON(v)
 }
 
 // databaseCheckFields is the part of serde's derived decoding that
 // encoding/json lacks: a missing required member is an error and, with deny
 // (serde's deny_unknown_fields), so is a member that is not in known.
 func databaseCheckFields(data []byte, deny bool, known, required []string) error {
-	var members map[string]json.RawMessage
-	if err := json.Unmarshal(data, &members); err != nil {
+	members, isObject, err := serdejson.ReadObject(data, func(name string) error {
+		if deny && !slices.Contains(known, name) {
+			return serdejson.Unknown(name, known)
+		}
+		return nil
+	})
+	if err != nil {
 		return err
 	}
-	if deny {
-		names := make([]string, 0, len(members))
-		for name := range members {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		for _, name := range names {
-			if !slices.Contains(known, name) {
-				return fmt.Errorf("unknown field `%s`, %s", name, databaseExpected(known))
-			}
-		}
+	if !isObject {
+		_, err := serdejson.Check(data, nil, serdejson.Options{Required: required})
+		return err
 	}
-	for _, name := range required {
-		if _, ok := members[name]; !ok {
-			return fmt.Errorf("missing field `%s`", name)
-		}
-	}
-	return nil
-}
-
-// databaseExpected is the tail of serde's unknown-field message.
-func databaseExpected(known []string) string {
-	quoted := make([]string, len(known))
-	for i, name := range known {
-		quoted[i] = "`" + name + "`"
-	}
-	switch len(quoted) {
-	case 0:
-		return "there are no fields"
-	case 1:
-		return "expected " + quoted[0]
-	case 2:
-		return "expected " + quoted[0] + " or " + quoted[1]
-	}
-	return "expected one of " + strings.Join(quoted, ", ")
+	return serdejson.CheckMembers(members, nil, serdejson.Options{Required: required})
 }

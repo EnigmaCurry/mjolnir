@@ -193,6 +193,7 @@ pub(super) fn sample_config_state() -> (Config, AppState) {
         ]),
     };
     let state = AppState {
+        close_kinds: Default::default(),
         last_oracle_choices: Default::default(),
         operator_presence: Default::default(),
         last_subagent_policies: Default::default(),
@@ -1257,6 +1258,7 @@ fn target_snapshot_uses_each_raw_host_project_history_and_leaves_managed_empty()
                 user: None,
                 identity_file: None,
                 extra_args: Vec::new(),
+                os: Default::default(),
             },
             permissions: PermissionMode::Guardian,
             workspace_prefix: "workspaces".into(),

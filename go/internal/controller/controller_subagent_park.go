@@ -19,10 +19,23 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"os"
+	"slices"
+	"strings"
 	"time"
 
+	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
+	"github.com/BrokkAi/mjolnir/go/internal/store"
+	"github.com/BrokkAi/mjolnir/go/internal/targets"
+	"github.com/BrokkAi/mjolnir/go/internal/workerlaunch"
+	"github.com/BrokkAi/mjolnir/go/internal/workerstaging"
 )
 
 // How long a park waits for the child's session actor to exist.
@@ -33,21 +46,16 @@ const parkActorTimeout time.Duration = 5 * time.Second
 const parkReleaseTimeout time.Duration = 15 * time.Second
 
 // What an unpark tells the operator at each step of the restart it runs.
-// unported value: WorkerRestartMessages { stop: "stop the parked sub-agent's worker", replace: "install the current Mjolnir worker binary for the parked sub-a...
-var restartFromParked workerRestartMessages
+var restartFromParked = workerRestartMessages{Stop: "stop the parked sub-agent's worker", Replace: "install the current Mjolnir worker binary for the parked sub-agent", Start: "start the parked sub-agent's worker", Connect: "connect to the parked sub-agent's worker after starting it", ProjectMemory: "project memory will not be synchronized for the restarted sub-agent", NativeSession: "wait for the parked sub-agent's harness to load its conversation"}
 
-// How one park attempt ended. Only [`ParkOutcome::Parked`] changed anything.
-type ParkOutcome int
+// How one park attempt ended. Only ParkOutcomeParked changed anything. The
+// type and its values belong to the child park machine.
+type ParkOutcome = core.ParkOutcome
 
 const (
-	// The worker was stopped and the record says `Parked`.
-	ParkOutcomeParked ParkOutcome = iota
-	// The child had work in flight or queued, such as a prompt its parent
-	// sent after the turn ended, so it was left running.
-	ParkOutcomeBusy
-	// The child is not a running sub-agent any more (it is closing, already
-	// parked, or gone), so there was nothing to park.
-	ParkOutcomeNotRunning
+	ParkOutcomeParked     = core.ParkOutcomeParked
+	ParkOutcomeBusy       = core.ParkOutcomeBusy
+	ParkOutcomeNotRunning = core.ParkOutcomeNotRunning
 )
 
 // An executor for stopping what a failed unpark started. The unpark's own
@@ -55,7 +63,7 @@ const (
 const FailedStartupCleanupTimeout time.Duration = 30 * time.Second
 
 func FailedLaunchCleanupExecutor() core.CancellableProcessExecutor {
-	panic("unported: mj-controller/src/controller/subagent_park.rs failed_launch_cleanup_executor")
+	return core.CancellableProcessExecutorWithTimeout(FailedStartupCleanupTimeout)
 }
 
 // Say plainly that a sub-agent could not start because its target ran out of
@@ -66,7 +74,21 @@ func FailedLaunchCleanupExecutor() core.CancellableProcessExecutor {
 // and itself fails in a container that is completely full, which the
 // message then says.
 func explainProcessExhaustion(errorArg error, backend *core.TargetsTargetLocator, sessionID string) error {
-	panic("unported: mj-controller/src/controller/subagent_park.rs explain_process_exhaustion")
+	if !targets.ShowsProcessExhaustion(errorArg) {
+		return errorArg
+	}
+	var usage *targets.PidsUsage
+	var usageErr error
+	if targets.IsContainer(backend) {
+		executor := core.CancellableProcessExecutorWithTimeout(targets.PidsUsageReadTimeout)
+		read, err := targets.ReadPidsUsage(executor, backend, sessionID)
+		if err != nil {
+			usageErr = err
+		} else {
+			usage = &read
+		}
+	}
+	return errors.New(targets.ProcessExhaustionMessage(usage, usageErr, errorArg))
 }
 
 // Delete a stopped worker's daemon-return notice, ignoring a missing file.
@@ -76,7 +98,18 @@ func explainProcessExhaustion(errorArg error, backend *core.TargetsTargetLocator
 // owns writes under its root, so this runs only after
 // `stop_worker_after_target_recovery` returned.
 func removeDaemonReturnNotice(executor core.CommandExecutor, backend *core.TargetsTargetLocator, workerRoot string) {
-	panic("unported: mj-controller/src/controller/subagent_park.rs remove_daemon_return_notice")
+	path := fmt.Sprintf("%s/%s", strings.TrimRight(workerRoot, "/"), core.DaemonReturnNoticeFile)
+	script := fmt.Sprintf("rm -f -- %s", core.PosixQuote(path))
+	command := core.LocatorCommand(core.SshTrafficClassControl, backend, []string{"sh", "-c", script}).
+		WithPurpose("remove a parked sub-agent's daemon-return notice")
+	output, err := executor.ExecuteCleanup(&command)
+	switch {
+	case err != nil:
+		slog.Debug("could not remove the parked sub-agent's daemon-return notice", "error", err.Error())
+	case output.Status != 0:
+		slog.Debug("could not remove the parked sub-agent's daemon-return notice",
+			"status", output.Status, "stderr", core.LossyUTF8(output.Stderr))
+	}
 }
 
 // Stop a running sub-agent's worker while it is idle, and record it as
@@ -95,7 +128,7 @@ func removeDaemonReturnNotice(executor core.CommandExecutor, backend *core.Targe
 // lease is dropped and the actor reconnects, restarting the worker if the
 // stop got that far.
 func (c *Controller) ParkSubagentWorker(ctx context.Context, admission *core.SessionAdmission, sessionID string, executor core.CommandExecutor, manager *sessionruntime.SessionManagerControl, quotaOrdinal *uint64) (ParkOutcome, error) {
-	panic("unported: mj-controller/src/controller/subagent_park.rs Controller::park_subagent_worker")
+	return c.stopIdleSubagentWorker(ctx, admission, sessionID, executor, manager, nil, quotaOrdinal)
 }
 
 // Stop a sub-agent whose first prompt can never run and record it as
@@ -109,24 +142,345 @@ func (c *Controller) ParkSubagentWorker(ctx context.Context, admission *core.Ses
 // [`ParkOutcome::Busy`] is returned. [`ParkOutcome::Parked`] means the
 // worker was stopped and the record now says `Error`.
 func (c *Controller) FailSubagentStartWorker(ctx context.Context, admission *core.SessionAdmission, sessionID string, cause string, executor core.CommandExecutor, manager *sessionruntime.SessionManagerControl) (ParkOutcome, error) {
-	panic("unported: mj-controller/src/controller/subagent_park.rs Controller::fail_subagent_start_worker")
+	return c.stopIdleSubagentWorker(ctx, admission, sessionID, executor, manager, &cause, nil)
 }
 
 // The stop behind a park and a failed start: the record becomes
 // `Parked`, or `Error` with `failure` as its cause.
 func (c *Controller) stopIdleSubagentWorker(ctx context.Context, admission *core.SessionAdmission, sessionID string, executor core.CommandExecutor, manager *sessionruntime.SessionManagerControl, failure *string, quotaOrdinal *uint64) (ParkOutcome, error) {
-	panic("unported: mj-controller/src/controller/subagent_park.rs Controller::stop_idle_subagent_worker")
+	return store.RunAdmitted(ctx, admission, sessionID, func(ctx context.Context) (ParkOutcome, error) {
+		owner, err := store.Require(ctx, sessionID)
+		if err != nil {
+			return ParkOutcomeNotRunning, err
+		}
+		if err := owner.VerifyCachedTarget(&c.State); err != nil {
+			return ParkOutcomeNotRunning, err
+		}
+		if !c.State.Subagents.ContainsKey(sessionID) {
+			return ParkOutcomeNotRunning, fmt.Errorf("session %s is not a sub-agent", sessionID)
+		}
+		session := c.State.Sessions.GetShared(sessionID)
+		var recordState *core.SessionState
+		if session != nil {
+			state := session.State
+			recordState = &state
+		}
+		input := core.ParkInput{
+			Failure: failure != nil,
+			Record:  recordState,
+			Barrier: core.BarrierOutcomeNotYet{},
+		}
+		switch decision := core.ParkDecisionOf(&input).(type) {
+		case core.ParkDecisionStopFailedWorker:
+			if session == nil {
+				return ParkOutcomeNotRunning, errors.New("a failed-start stop has its record")
+			}
+			if session.Target != nil {
+				backend, workerRoot, err := c.workerPlacement(ctx, sessionID)
+				if err != nil {
+					return ParkOutcomeNotRunning, err
+				}
+				liveness, err := workerstaging.ProbeWorkerLiveness(executor, &backend, sessionID, workerRoot)
+				if err != nil {
+					return ParkOutcomeNotRunning, err
+				}
+				if !core.ChildParkLivenessFromProbe(int32(liveness.Status), core.LossyUTF8(liveness.Stdout)).IsDead() {
+					if err := workerstaging.StopWorkerAfterTargetRecovery(ctx, executor, &backend, sessionID, workerRoot); err != nil {
+						return ParkOutcomeNotRunning, fmt.Errorf("stop the failed sub-agent's worker: %w", err)
+					}
+				}
+				removeDaemonReturnNotice(executor, &backend, workerRoot)
+			}
+			return ParkOutcomeParked, nil
+		case core.ParkDecisionTakeBarrier:
+		case core.ParkDecisionStop, core.ParkDecisionBusy, core.ParkDecisionNotRunning:
+			outcome, ok := core.ParkDecisionOutcome(decision)
+			if !ok {
+				panic("a decision before the barrier is an outcome")
+			}
+			return outcome, nil
+		}
+		if session == nil {
+			return ParkOutcomeNotRunning, errors.New("a running sub-agent has its record")
+		}
+		backend, workerRoot, err := c.workerPlacement(ctx, sessionID)
+		if err != nil {
+			return ParkOutcomeNotRunning, err
+		}
+		handle, err := manager.WaitForSession(ctx, sessionID, parkActorTimeout)
+		if err != nil {
+			return ParkOutcomeNotRunning, err
+		}
+		lease, acquired, err := idleWorkspaceLeaseAcquireForReplacement(ctx, admission, handle, session.HarnessKind, core.WorkerReplacementOther)
+		if err != nil {
+			return ParkOutcomeNotRunning, err
+		}
+		var snapshot core.ManagedSessionSnapshot
+		reached := false
+		if acquired {
+			// Dropping the lease disconnects it and releases the worker's idle
+			// barrier, which every exit does but a completed park does last.
+			defer dropIdleWorkspaceLease(&lease)
+			verified, reserved, err := lease.reservedSnapshot(ctx)
+			if err != nil {
+				return ParkOutcomeNotRunning, err
+			}
+			snapshot, reached = verified, reserved
+		}
+		if !reached {
+			input.Barrier = core.BarrierOutcomeRefused{}
+		} else {
+			quotaDeclined := false
+			if quotaOrdinal != nil {
+				assessment := snapshot.Operational.Get().Assessment
+				recovering := assessment != nil &&
+					assessment.Status == core.StatusDeferred &&
+					assessment.Action != nil && *assessment.Action == core.AssessmentActionRecoverQuota &&
+					assessment.CompletedOrdinal == *quotaOrdinal
+				quotaDeclined = !recovering
+			}
+			input.Barrier = core.BarrierOutcomeReached{QuotaDeclined: quotaDeclined}
+		}
+		decision := core.ParkDecisionOf(&input)
+		if _, stop := decision.(core.ParkDecisionStop); !stop {
+			outcome, ok := core.ParkDecisionOutcome(decision)
+			if !ok {
+				panic("a decision at the barrier is an outcome")
+			}
+			return outcome, nil
+		}
+		operational := snapshot.Operational.Get()
+		if err := workerstaging.StopWorkerAfterTargetRecovery(ctx, executor, &backend, sessionID, workerRoot); err != nil {
+			return ParkOutcomeNotRunning, fmt.Errorf("stop the sub-agent's worker: %w", err)
+		}
+		// Only after the worker exited: a live worker owns this file, and
+		// an unparked child must not wake with a stale incident.
+		removeDaemonReturnNotice(executor, &backend, workerRoot)
+		c.harvestParkedLogin(ctx, sessionID, session, &backend, executor)
+		record := *session
+		record.State = core.SessionStateParked
+		record.LastError = nil
+		if failure != nil {
+			record.State = core.SessionStateError
+			cause := *failure
+			record.LastError = &cause
+		}
+		record.UpdatedAt = now()
+		// Park is a lifecycle handoff, so the row takes the identity the
+		// worker's journal owned at it. A `/clear` starts a conversation
+		// the row does not carry, and the parked Move sites read the row.
+		// The lifecycle save deliberately does not own this column, so it
+		// is adopted through the store's own narrow writer.
+		if operational.NativeSessionID != nil {
+			nativeSessionID := *operational.NativeSessionID
+			if err := store.AdoptNativeSessionID(sessionID, nativeSessionID); err != nil {
+				return ParkOutcomeNotRunning, fmt.Errorf("record the stopped sub-agent's native session: %w", err)
+			}
+			record.NativeSessionID = &nativeSessionID
+		}
+		if err := store.SaveLifecycleSession(&record); err != nil {
+			return ParkOutcomeNotRunning, fmt.Errorf("record the stopped sub-agent: %w", err)
+		}
+		if !waitForManagerToDrop(ctx, manager, sessionID) {
+			slog.Warn("the session manager still held the stopped sub-agent; releasing it anyway", "session_id", sessionID)
+		}
+		return ParkOutcomeParked, nil
+	})
+}
+
+// The probe proved the worker dead: it ran, and said so.
+func workerProvedDead(liveness core.CommandOutput) bool {
+	return liveness.Status == 0 && strings.TrimSpace(core.LossyUTF8(liveness.Stdout)) == "dead"
+}
+
+// Wait, up to [`PARK_RELEASE_TIMEOUT`], until the session manager no longer
+// has an actor for the child; false when it still held it.
+func waitForManagerToDrop(ctx context.Context, manager *sessionruntime.SessionManagerControl, sessionID string) bool {
+	bounded, cancel := context.WithTimeout(ctx, parkReleaseTimeout)
+	defer cancel()
+	for {
+		if _, err := manager.Session(bounded, sessionID); err != nil {
+			return bounded.Err() == nil
+		}
+		select {
+		case <-time.After(50 * time.Millisecond):
+		case <-bounded.Done():
+			return false
+		}
+	}
 }
 
 // Adopt a copied native login after its writer has stopped. Shared links
 // and push-only exports are excluded by the core login descriptor.
 func (c *Controller) harvestStoppedLogin(ctx context.Context, sessionID string, session *core.SessionRecord, backend *core.TargetsTargetLocator, executor core.CommandExecutor) (bool, error) {
-	panic("unported: mj-controller/src/controller/subagent_park.rs Controller::harvest_stopped_login")
+	// The skip before any read of the login; a home staged for another
+	// profile is reported, with both profiles, as it always was.
+	skipsBeforeCopy := func(facts *core.HarvestFacts) bool {
+		reason := core.HarvestSkipBeforeCopy(facts)
+		if reason == nil {
+			return false
+		}
+		if _, another := reason.(core.SkipReasonOwnershipNamesAnotherProfile); another {
+			staged := ""
+			if facts.OwnershipProfile != nil {
+				staged = *facts.OwnershipProfile
+			}
+			slog.Warn("skipping staged native login pull because ownership.json names another profile",
+				"session_id", sessionID, "expected_profile", facts.ExpectedProfile, "staged_profile", staged)
+		}
+		return true
+	}
+	kind := session.HarnessKind
+	profile, hasProfile := c.Config.Profiles[session.LastProfile]
+	custody := core.CustodyNotALogin
+	profileState := core.ProfileStateMissing
+	if hasProfile {
+		custody = core.CopiedLoginCustody(profile.Kind, core.LoginSchemeOf(profile.AuthScheme()))
+		profileState = core.ProfileStatePresent
+	}
+	_, hostBare := session.Target.(core.TargetLocatorSshHostBare)
+	facts := core.HarvestFacts{
+		Kind:    kind,
+		Custody: custody,
+		StagedHomeOwned: !hostBare ||
+			workerlaunch.SessionHasAStagedHomeOnTarget(session, &c.Config, executor),
+		OwnershipProfile:    nil,
+		ExpectedProfile:     session.LastProfile,
+		Profile:             profileState,
+		StagedIsProfileFile: false,
+		// The caller stopped the worker before it asks.
+		WriterGone: true,
+		// The park holds the worker at its barrier: no reload is pending.
+		ReloadCommitPending: false,
+		Copy:                core.CopyReadingAbsent{},
+	}
+	if core.HarvestSkipBeforeRead(&facts) != nil {
+		return false, nil
+	}
+	if !hasProfile {
+		return false, nil
+	}
+	relativeLogin, ok := core.CopiedLoginRelativePath(kind)
+	if !ok {
+		panic("a harvestable harness has a copied login path")
+	}
+	launch, err := c.currentWorkerLaunchConfig(sessionID, backend)
+	if err != nil {
+		return false, fmt.Errorf("resolve launch config to pull staged native login: %w", err)
+	}
+	workerRoot, err := core.WorkerRoot(backend, sessionID)
+	if err != nil {
+		return false, err
+	}
+	canonicalMarker := profile.AuthenticationMarker()
+	var ownershipProfile *string
+	var bytes []byte
+	if backend.Kind == core.TargetsTargetLocatorLocalBare {
+		ownershipPath := core.Join(workerRoot, "ownership.json")
+		stagedPath := core.HarnessAuthenticationMarker(kind, launch.HarnessHome)
+		facts.StagedIsProfileFile = core.HostPathEqual(stagedPath, canonicalMarker)
+		if core.HarvestSkipBeforeRead(&facts) != nil {
+			return false, nil
+		}
+		ownershipBytes, err := os.ReadFile(ownershipPath)
+		switch {
+		case err == nil:
+			stagedProfile, err := decodeStagedOwnershipProfile(ownershipBytes)
+			if err != nil {
+				return false, fmt.Errorf("parse worker ownership %s: %w", ownershipPath, err)
+			}
+			ownershipProfile = &stagedProfile.ProfileID
+		case errors.Is(err, fs.ErrNotExist):
+		default:
+			return false, fmt.Errorf("read worker ownership %s: %w", ownershipPath, err)
+		}
+		// A home staged for another profile is not read: its login is
+		// not this profile's, and reading it can only fail.
+		named := facts
+		named.OwnershipProfile = ownershipProfile
+		if skipsBeforeCopy(&named) {
+			return false, nil
+		}
+		bytes, err = core.ReadCopiedLogin(kind, launch.HarnessHome)
+		if err != nil {
+			return false, err
+		}
+	} else {
+		ownershipPath := fmt.Sprintf("%s/ownership.json", strings.TrimRight(workerRoot, "/"))
+		stagedPath := fmt.Sprintf("%s/%s", strings.TrimRight(launch.HarnessHome, "/"), relativeLogin)
+		stagedParent, ok := core.HostPathParent(stagedPath)
+		if !ok {
+			return false, errors.New("staged login parent")
+		}
+		command := core.LocatorCommand(core.SshTrafficClassControl, backend, []string{
+			"sh",
+			"-c",
+			"set -e; if [ -e \"$1\" ] || [ -L \"$1\" ]; then cat -- \"$1\"; fi; printf '\\0'; if [ ! -L \"$3\" ] && [ ! -L \"$4\" ] && [ ! -L \"$2\" ] && [ -f \"$2\" ]; then cat -- \"$2\"; fi",
+			"mj-pull-native-login",
+			ownershipPath,
+			stagedPath,
+			launch.HarnessHome,
+			stagedParent,
+		}).WithPurpose("read staged native login")
+		output, err := executor.Execute(&command)
+		if err != nil {
+			return false, fmt.Errorf("execute staged native login read: %w", err)
+		}
+		if output.Status != 0 {
+			return false, fmt.Errorf("read staged native login from target exited with status %d: %s",
+				output.Status, strings.TrimSpace(core.LossyUTF8(output.Stderr)))
+		}
+		separator := slices.Index(output.Stdout, 0)
+		if separator < 0 {
+			return false, errors.New("unexpected staged native login probe output without separator")
+		}
+		ownershipBytes := output.Stdout[:separator]
+		authBytes := output.Stdout[separator+1:]
+		if len(ownershipBytes) != 0 {
+			stagedProfile, err := decodeStagedOwnershipProfile(ownershipBytes)
+			if err != nil {
+				return false, fmt.Errorf("parse remote worker ownership.json: %w", err)
+			}
+			ownershipProfile = &stagedProfile.ProfileID
+		}
+		if len(authBytes) != 0 {
+			bytes = slices.Clone(authBytes)
+		}
+	}
+	facts.OwnershipProfile = ownershipProfile
+	if skipsBeforeCopy(&facts) {
+		return false, nil
+	}
+	if bytes == nil {
+		facts.Copy = core.CopyReadingAbsent{}
+	} else {
+		harvestable, err := core.HarvestableLoginBytes(kind, bytes)
+		if err != nil {
+			return false, err
+		}
+		facts.Copy = core.CopyReadingPresent{Harvestable: harvestable}
+	}
+	switch decision := core.HarvestDecision(&facts).(type) {
+	case core.HarvestSkip:
+		slog.Debug("no staged native login to pull", "session_id", sessionID, "reason", fmt.Sprintf("%T", decision.Reason))
+		return false, nil
+	case core.HarvestAdopt:
+		return sessionruntime.AdoptCopiedLogin(ctx, &profile, bytes)
+	}
+	panic("unclassified harvest decision")
 }
 
 // Nested in `harvest_stopped_login` in Rust.
 type harvestStoppedLoginStagedOwnershipProfile struct {
-	profileID string
+	ProfileID string `json:"profile_id"`
+}
+
+// Rust: `serde_json::from_slice::<StagedOwnershipProfile>`, which requires
+// `profile_id` and ignores the rest of `ownership.json`.
+func decodeStagedOwnershipProfile(data []byte) (harvestStoppedLoginStagedOwnershipProfile, error) {
+	var profile harvestStoppedLoginStagedOwnershipProfile
+	err := core.SerdeDecodeStruct(data, &profile, false)
+	return profile, err
 }
 
 // Pull a refreshed native login from a stopped sub-agent's staged home back
@@ -136,12 +490,122 @@ type harvestStoppedLoginStagedOwnershipProfile struct {
 // was staged for. Failures are logged rather than aborting `Parked`
 // publication because the worker is already stopped.
 func (c *Controller) harvestParkedLogin(ctx context.Context, sessionID string, session *core.SessionRecord, backend *core.TargetsTargetLocator, executor core.CommandExecutor) {
-	panic("unported: mj-controller/src/controller/subagent_park.rs Controller::harvest_parked_login")
+	if _, err := c.harvestStoppedLogin(ctx, sessionID, session, backend, executor); err != nil {
+		slog.Warn("could not pull parked native login",
+			"session_id", sessionID, "profile", session.LastProfile, "error", err.Error())
+	}
 }
 
 // Finish a durable parked Move boot before admitting destination work.
 func (c *Controller) settlePendingParkedMoveBoot(ctx context.Context, admission *core.SessionAdmission, sessionID string, executor core.CommandExecutor) error {
-	panic("unported: mj-controller/src/controller/subagent_park.rs Controller::settle_pending_parked_move_boot")
+	intent, err := store.LoadWorkerRestart(sessionID)
+	if err != nil {
+		return err
+	}
+	if intent == nil {
+		return nil
+	}
+	_, err = store.RunAdmitted(ctx, admission, sessionID, func(ctx context.Context) (struct{}, error) {
+		owner, err := store.Require(ctx, sessionID)
+		if err != nil {
+			return struct{}{}, err
+		}
+		backend, workerRoot, err := c.workerPlacement(ctx, sessionID)
+		if err != nil {
+			return struct{}{}, err
+		}
+		plan, err := targets.ReconnectPlan(&backend, sessionID)
+		if err != nil {
+			return struct{}{}, err
+		}
+		if len(plan.Commands) == 0 {
+			return struct{}{}, errors.New("reconnect plan is empty")
+		}
+		reconnect := plan.Commands[0]
+		liveness, err := workerstaging.ProbeWorkerLiveness(executor, &backend, sessionID, workerRoot)
+		if err != nil {
+			return struct{}{}, err
+		}
+		command := core.LocatorCommand(core.SshTrafficClassControl, &backend, []string{"cat", workerRoot + "/launch.json"}).
+			WithPurpose("read parked Move worker launch config")
+		output, err := executor.Execute(&command)
+		if err != nil {
+			return struct{}{}, err
+		}
+		output, err = core.CheckedCommandOutput(&command, output)
+		if err != nil {
+			return struct{}{}, err
+		}
+		var launch core.WorkerLaunchConfig
+		if err := json.Unmarshal(output.Stdout, &launch); err != nil {
+			return struct{}{}, fmt.Errorf("read staged parked Move launch: %w", err)
+		}
+		var awsProfile *string
+		if value, ok := launch.Environment["AWS_PROFILE"]; ok {
+			awsProfile = &value
+		}
+		activeOperationID := intent.OperationID
+		if workerProvedDead(liveness) {
+			current := c.State.Sessions.GetShared(sessionID)
+			if current == nil || current.Target == nil {
+				return struct{}{}, errors.New("parked Move target disappeared")
+			}
+			target := current.Target
+			if err := owner.SettleDeadRestart(ctx, target); err != nil {
+				return struct{}{}, err
+			}
+			if err := owner.BeginRestart(ctx, target, ""); err != nil {
+				return struct{}{}, err
+			}
+			if err := store.AdvanceWorkerRestart(ctx, sessionID, owner.OperationID(), store.WorkerRestartPhaseSwapping); err != nil {
+				return struct{}{}, err
+			}
+			if err := store.RecordWorkerRestartAwsProfile(ctx, sessionID, owner.OperationID(), awsProfile); err != nil {
+				return struct{}{}, err
+			}
+			if err := workerstaging.StartWorkerDurably(ctx, owner, target, executor, &backend, workerRoot, &c.Config.Github); err != nil {
+				return struct{}{}, explainProcessExhaustion(fmt.Errorf("%s: %w", restartFromParked.Start, err), &backend, sessionID)
+			}
+			activeOperationID = owner.OperationID()
+		}
+		if err := executor.BeginResumableWork(); err != nil {
+			return struct{}{}, err
+		}
+		connection, observed := c.observeStartedWorker(ctx, sessionID, executor, installedWorkerRestart{
+			Backend:              &backend,
+			WorkerRoot:           workerRoot,
+			Reconnect:            &reconnect,
+			Launch:               nil,
+			Prepared:             true,
+			DiscardQueuedPrompts: nil,
+			StagedAwsProfile:     &awsProfile,
+			SwapAdmission:        nil,
+			Messages:             &restartFromParked,
+		})
+		held := executor.EndResumableWork("settle parked Move worker boot")
+		if observed == nil {
+			connection.Close()
+		}
+		if observed != nil {
+			return struct{}{}, observed
+		}
+		if held != nil {
+			return struct{}{}, held
+		}
+		if err := store.ActivateWorkerRestart(ctx, sessionID, activeOperationID); err != nil {
+			return struct{}{}, err
+		}
+		active, err := store.LoadSessionRecord(sessionID)
+		if err != nil {
+			return struct{}{}, err
+		}
+		if active == nil {
+			return struct{}{}, errors.New("parked Move boot session disappeared")
+		}
+		c.State.Sessions.Insert(sessionID, *active)
+		return struct{}{}, nil
+	})
+	return err
 }
 
 // Accept a durable wake, launch the worker, and observe native readiness.
@@ -153,5 +617,286 @@ func (c *Controller) UnparkSubagentWorker(ctx context.Context, admission *core.S
 	V0 *core.SessionRecord
 	V1 core.ParkedMoveLaunch
 }, executor core.CommandExecutor) error {
-	panic("unported: mj-controller/src/controller/subagent_park.rs Controller::unpark_subagent_worker")
+	_, err := store.RunAdmitted(ctx, admission, sessionID, func(ctx context.Context) (struct{}, error) {
+		owner, err := store.Require(ctx, sessionID)
+		if err != nil {
+			return struct{}{}, err
+		}
+		if err := owner.VerifyCachedTarget(&c.State); err != nil {
+			return struct{}{}, err
+		}
+		if !c.State.Subagents.ContainsKey(sessionID) {
+			return struct{}{}, fmt.Errorf("session %s is not a sub-agent", sessionID)
+		}
+		session := c.State.Sessions.GetShared(sessionID)
+		if session == nil {
+			return struct{}{}, fmt.Errorf("unknown session %s", sessionID)
+		}
+		switch decision := core.UnparkDecisionOf(session.State, false, nil).(type) {
+		case core.UnparkDecisionAlreadyRunning:
+			return struct{}{}, nil
+		case core.UnparkDecisionRefuse:
+			return struct{}{}, fmt.Errorf("sub-agent %s is %s and cannot be started again", sessionID, decision.State.AsStr())
+		case core.UnparkDecisionProbeLiveness, core.UnparkDecisionRetireDeadIntent, core.UnparkDecisionRefuseLiveBoot, core.UnparkDecisionBegin:
+		}
+		backend, workerRoot, err := c.workerPlacement(ctx, sessionID)
+		if err != nil {
+			return struct{}{}, err
+		}
+		plan, err := targets.ReconnectPlan(&backend, sessionID)
+		if err != nil {
+			return struct{}{}, err
+		}
+		if len(plan.Commands) == 0 {
+			return struct{}{}, errors.New("reconnect plan is empty")
+		}
+		reconnect := plan.Commands[0]
+		// An older failed wake may have left a parked record and boot
+		// intent. Only proved death permits retiring that intent.
+		pending, err := store.LoadWorkerRestart(sessionID)
+		if err != nil {
+			return struct{}{}, err
+		}
+		intent := pending != nil
+		decision := core.UnparkDecisionOf(session.State, intent, nil)
+		if _, probe := decision.(core.UnparkDecisionProbeLiveness); probe {
+			output, err := workerstaging.ProbeWorkerLiveness(executor, &backend, sessionID, workerRoot)
+			if err != nil {
+				return struct{}{}, err
+			}
+			liveness := core.ChildParkLivenessFromProbe(int32(output.Status), core.LossyUTF8(output.Stdout))
+			decision = core.UnparkDecisionOf(session.State, intent, &liveness)
+		}
+		switch decision.(type) {
+		case core.UnparkDecisionRetireDeadIntent:
+			if session.Target == nil {
+				return struct{}{}, errors.New("parked child has no target")
+			}
+			if err := owner.SettleDeadRestart(ctx, session.Target); err != nil {
+				return struct{}{}, err
+			}
+		case core.UnparkDecisionRefuseLiveBoot:
+			return struct{}{}, errors.New("parked sub-agent still has a live worker boot")
+		default:
+		}
+		// Prepare using a local view of the chosen profile. The record
+		// still names the source if staging fails or is interrupted.
+		previousSession := *session
+		staging := Controller{Config: c.Config, State: c.State}
+		if moveDestination != nil {
+			staging.State.Sessions.Insert(sessionID, *moveDestination.V0)
+		}
+		// Stage the current login even when the parked child kept its profile.
+		staged, err := staging.prepareWorkerFilesFor(ctx, sessionID, &backend, workerRoot, executor,
+			workerstaging.WorkerFilePreparation{Kind: workerstaging.WorkerFilePreparationRefreshProfileOnly}, workerstaging.LaunchHistoryStored{})
+		if err != nil {
+			return struct{}{}, fmt.Errorf("stage the current profile login for the parked sub-agent: %w", err)
+		}
+		staging.State.Sessions.GetMut(sessionID).StagedAwsProfile = staged.AwsProfile
+		launch, err := staging.currentWorkerLaunchConfig(sessionID, &backend)
+		if err != nil {
+			return struct{}{}, err
+		}
+		launch.ParkedMove = nil
+		if moveDestination != nil {
+			parked := moveDestination.V1
+			launch.ParkedMove = &parked
+		}
+		if err := workerstaging.RefreshInstalledWorkerBinary(executor, &backend, sessionID); err != nil {
+			return struct{}{}, fmt.Errorf("%s: %w", restartFromParked.Replace, err)
+		}
+		if err := staging.installLaunchConfig(ctx, sessionID, &backend, &launch, executor); err != nil {
+			return struct{}{}, err
+		}
+		// Keep container startup concurrency bounded through native readiness,
+		// while cancellation releases this observation without stopping a worker.
+		if gate := containerStartGate(&backend); gate != nil {
+			admitted, err := acquireContainerStartForWake(ctx, gate, executor)
+			if err != nil {
+				return struct{}{}, err
+			}
+			defer admitted.Release()
+		}
+		if executor.CancellationRequested() {
+			return struct{}{}, errors.New("sub-agent wake cancelled")
+		}
+		if err := executor.EndResumableWork("subagent unpark launch"); err != nil {
+			return struct{}{}, err
+		}
+		if session.Target == nil {
+			return struct{}{}, errors.New("parked child has no target")
+		}
+		target := session.Target
+		var destination *core.SessionRecord
+		if moveDestination != nil {
+			destination = moveDestination.V0
+		}
+		stagedAws := staged.AwsProfile
+		if err := store.BeginSubagentUnpark(ctx, sessionID, &store.WorkerRestartIntent{
+			OperationID:  owner.OperationID(),
+			Target:       target,
+			DesiredBuild: "",
+		}, destination, &stagedAws); err != nil {
+			return struct{}{}, err
+		}
+		observed, observeErr := func() (sessionruntime.StandaloneSession, error) {
+			if err := workerstaging.StartWorkerDurably(ctx, owner, target, executor, &backend, workerRoot, &c.Config.Github); err != nil {
+				return sessionruntime.StandaloneSession{}, explainProcessExhaustion(fmt.Errorf("%s: %w", restartFromParked.Start, err), &backend, sessionID)
+			}
+			// The active record and boot intent are durable. Handoff may cancel
+			// this wait; the next daemon attaches to the same live worker.
+			if err := executor.BeginResumableWork(); err != nil {
+				return sessionruntime.StandaloneSession{}, err
+			}
+			return staging.observeStartedWorker(ctx, sessionID, executor, installedWorkerRestart{
+				Backend:              &backend,
+				WorkerRoot:           workerRoot,
+				Reconnect:            &reconnect,
+				Launch:               &launch,
+				Prepared:             true,
+				DiscardQueuedPrompts: nil,
+				StagedAwsProfile:     &stagedAws,
+				SwapAdmission:        nil,
+				Messages:             &restartFromParked,
+			})
+		}()
+		if observeErr != nil {
+			return struct{}{}, c.settleFailedUnpark(ctx, owner, sessionID, observeErr, &staging, &previousSession, moveDestination, staged, executor, &backend, workerRoot)
+		}
+		// Rust keeps the observing connection until the closure ends.
+		defer observed.Close()
+		if err := store.ActivateWorkerRestart(ctx, sessionID, owner.OperationID()); err != nil {
+			return struct{}{}, err
+		}
+		active, err := store.LoadSessionRecord(sessionID)
+		if err != nil {
+			return struct{}{}, err
+		}
+		if active == nil {
+			return struct{}{}, errors.New("activated sub-agent disappeared")
+		}
+		c.State.Sessions.Insert(sessionID, *active)
+		return struct{}{}, nil
+	})
+	return err
+}
+
+// Wait for a start slot of the container's gate. Cancellation is checked
+// every 25 ms, and releases the wait without stopping any worker.
+// Nested in `unpark_subagent_worker` in Rust.
+func acquireContainerStartForWake(ctx context.Context, gate *async.Semaphore, executor core.CommandExecutor) (*async.SemaphorePermit, error) {
+	acquiring, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type acquisition struct {
+		permit *async.SemaphorePermit
+		err    error
+	}
+	done := make(chan acquisition, 1)
+	go func() {
+		permit, err := gate.Acquire(acquiring)
+		done <- acquisition{permit, err}
+	}()
+	for {
+		if executor.CancellationRequested() {
+			cancel()
+			if late := <-done; late.permit != nil {
+				late.permit.Release()
+			}
+			return nil, errors.New("sub-agent wake cancelled")
+		}
+		select {
+		case result := <-done:
+			if result.err != nil {
+				return nil, fmt.Errorf("container start admission closed: %w", result.err)
+			}
+			return result.permit, nil
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+}
+
+// The wake failed after its intent became durable. Probe liveness first:
+// after the worker releases its root lock its exit record is final. A failed
+// connection alone cannot authorize a retry. Returns the error the wake
+// ends with. Nested in `unpark_subagent_worker` in Rust (the
+// `if let Err(error) = observed` block).
+func (c *Controller) settleFailedUnpark(ctx context.Context, owner *store.WorkerPermit, sessionID string, observeErr error, staging *Controller, previousSession *core.SessionRecord, moveDestination *struct {
+	V0 *core.SessionRecord
+	V1 core.ParkedMoveLaunch
+}, staged workerlaunch.StagedWorkerProfile, executor core.CommandExecutor, backend *core.TargetsTargetLocator, workerRoot string) error {
+	probe, err := workerstaging.ProbeWorkerLiveness(executor, backend, sessionID, workerRoot)
+	if err != nil {
+		return fmt.Errorf("check whether the failed unpark worker exited: %w", err)
+	}
+	liveness := core.ChildParkLivenessFromProbe(int32(probe.Status), core.LossyUTF8(probe.Stdout))
+	dead := liveness.IsDead()
+	// The working-directory failure is written before the relay
+	// opens. If the marker is already present while the worker is
+	// still exiting, it is safe to settle without waiting for death.
+	if dead && moveDestination != nil {
+		parked := moveDestination.V1
+		marker := fmt.Sprintf("parked-move:%s", parked.OperationID)
+		started := fmt.Sprintf("parked-move-started:%s", parked.OperationID)
+		receipts, probeErr := workerstaging.InspectWorkerReceipts(executor, backend, sessionID, workerRoot, []string{marker, started})
+		switch {
+		case probeErr != nil:
+			slog.Warn("could not prove the failed parked Move boot left its journal uncommitted",
+				"session_id", sessionID, "error", probeErr.Error())
+			return observeErr
+		case receipts[marker] || receipts[started]:
+			return observeErr
+		}
+	}
+	command := workerstaging.WorkerExitRecordCommand(backend, workerRoot)
+	exit, exitErr := func() (*workerstaging.WorkerExitRecord, error) {
+		output, err := executor.Execute(&command)
+		if err != nil {
+			return nil, err
+		}
+		output, err = core.CheckedCommandOutput(&command, output)
+		if err != nil {
+			return nil, err
+		}
+		return workerstaging.ReadWorkerExitRecord(output.Stdout)
+	}()
+	var missingDirectory *core.WorkerHarnessStartupFailure
+	switch {
+	case exitErr != nil:
+		slog.Warn("could not read the failed wake's worker exit record",
+			"session_id", sessionID, "error", exitErr.Error())
+	case exit != nil:
+		failure := exit.HarnessStartupFailure
+		if failure != nil && failure.Kind != nil && *failure.Kind == core.WorkerHarnessStartupFailureKindWorkingDirectoryUnavailable {
+			missingDirectory = failure
+		}
+	}
+	switch core.ChildParkWakeFailureOf(liveness, missingDirectory != nil) {
+	case core.ChildParkWakeFailureMarkError:
+		if err := store.FailSubagentUnpark(ctx, sessionID, owner.OperationID(),
+			store.SubagentUnparkFailureWorkingDirectoryUnavailable{Value: missingDirectory.Message}); err != nil {
+			return err
+		}
+		return fmt.Errorf("%s: %w", core.FailedChildCloseGuidance, *missingDirectory)
+	case core.ChildParkWakeFailureRollbackToParked:
+		detail := observeErr.Error()
+		var evidence *core.WakeFailure
+		if staged.Login != nil && core.TextReportsAuthFailure(detail) {
+			evidence = &core.WakeFailure{
+				Kind:        core.WakeFailureAuthentication,
+				ProfileID:   staging.State.Sessions.Index(sessionID).LastProfile,
+				StagedLogin: staged.Login,
+			}
+		}
+		var rollback *core.SessionRecord
+		if moveDestination != nil {
+			rollback = previousSession
+		}
+		if err := store.FailSubagentUnparkWithRollback(ctx, sessionID, owner.OperationID(),
+			store.SubagentUnparkFailureRetryable{Detail: detail, Evidence: evidence}, rollback); err != nil {
+			return err
+		}
+		return errors.New(detail)
+	case core.ChildParkWakeFailureLeaveForActor:
+	}
+	return observeErr
 }

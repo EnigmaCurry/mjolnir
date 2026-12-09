@@ -48,7 +48,13 @@ TOML accepted and produced, same error and output text, same decisions.
   `TypeVariant` (`HarnessKindClaude`). An enum with data becomes a sealed
   interface (an unexported marker method) with one struct per variant named
   `TypeVariant`, unless a single struct with a kind field is clearly simpler
-  and keeps the same serialization.
+  and keeps the same serialization. Mark the sealed interface
+  `//sumtype:decl`.
+- A Rust `match` that names every variant becomes a switch that names every
+  case, with no default; a `_` arm, `if let` or `matches!` becomes a switch
+  with a default case. CI's `go/scripts/sumcheck` vet tool enforces this as
+  rustc does; a switch it flags is a real gap, so fix it against the Rust
+  rather than adding a default to silence it.
 - `Option<T>` becomes `*T` or a `(T, bool)` pair, whichever keeps "absent"
   distinct from "empty" where Rust keeps them distinct.
 - Name collisions: package `core` is flat, so these top-level names exist in
@@ -156,6 +162,14 @@ declaration agents left open.
   required fields must be required, exactly as serde decodes.
 - Fields holding a sealed interface must decode through the owner's
   decoder; plain encoding/json cannot fill an interface.
+
+Rust's mj-cli glob-imports mj_daemon::pollers. In Go, any newly used
+pollers type or helper referenced by cli belongs in go/internal/daemonfeed,
+which imports only client, core, sessionruntime, and targets among workspace
+packages. Operations requiring daemon-private state go behind cli.DaemonHooks,
+wired by go/cmd/mj. Never add an internal/cli to internal/daemon import;
+a CI test enforces this boundary. The logfmt package is also an exception to
+the one-package-per-crate rule.
 
 ## Crates above mj-core
 

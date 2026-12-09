@@ -22,6 +22,8 @@ import (
 	"sync/atomic"
 	"time"
 	"weak"
+
+	"github.com/BrokkAi/mjolnir/go/internal/async"
 )
 
 // recoveryCancellationPoll is how often a wait checks an admission's
@@ -196,7 +198,7 @@ type RecoveryGate struct {
 	closeOnce sync.Once
 	// busy is which sessions are busy, for waiters. Published from inside
 	// the gate so every holder updates it, whatever started the work.
-	busy *Watch[recoveryBusy]
+	busy *async.WatchCell[recoveryBusy]
 }
 
 // recoveryBusy is one publication of the busy sessions; version counts
@@ -214,12 +216,14 @@ func NewRecoveryGate() *RecoveryGate {
 			leases:       map[string]string{},
 		},
 		closed: make(chan struct{}),
-		busy:   NewWatch(recoveryBusy{sessions: []string{}}),
+		busy:   async.NewWatchCell(recoveryBusy{sessions: []string{}}),
 	}
 }
 
 type recoveryGateState struct {
-	closed bool
+	closed         bool
+	nextCloseToken uint64
+	closeHolds     map[string][]closeHold
 	// busy is the in-flight work per session, each holder with the cancel
 	// flag its executor watches, so a foreground lifecycle operation can
 	// preempt it instead of waiting. A session's entry is never empty.
@@ -367,6 +371,87 @@ func (s *ProjectMemorySyncSlot) Checkpoint(ctx context.Context) (*ProjectMemoryS
 			return nil, ctx.Err()
 		}
 	}
+}
+
+// closeHold is one operation's close intent on a session, under its own token.
+type closeHold struct {
+	token uint64
+	kind  CloseKind
+}
+
+// CloseKindGuard holds one operation's close intent on a session until it is
+// released (Rust: dropped).
+type CloseKindGuard struct {
+	gate      *RecoveryGate
+	sessionID string
+	token     uint64
+	once      sync.Once
+}
+
+// Release ends the hold; a second call does nothing.
+func (g *CloseKindGuard) Release() {
+	g.once.Do(func() {
+		g.gate.mu.Lock()
+		defer g.gate.mu.Unlock()
+		state := &g.gate.state
+		holds, ok := state.closeHolds[g.sessionID]
+		if !ok {
+			panic("close hold exists")
+		}
+		holds = slices.DeleteFunc(holds, func(hold closeHold) bool { return hold.token == g.token })
+		if len(holds) == 0 {
+			delete(state.closeHolds, g.sessionID)
+		} else {
+			state.closeHolds[g.sessionID] = holds
+		}
+	})
+}
+
+// closeKindLocked is the dominant close intent held on a session.
+func (s *recoveryGateState) closeKindLocked(sessionID string) (CloseKind, bool) {
+	kinds := make([]CloseKind, 0, len(s.closeHolds[sessionID]))
+	for _, hold := range s.closeHolds[sessionID] {
+		kinds = append(kinds, hold.kind)
+	}
+	return ActiveCloseKind(kinds...)
+}
+
+// AcquireCloseKind records an operation's close intent on a session under a
+// token of its own.
+func (g *RecoveryGate) AcquireCloseKind(sessionID string, kind CloseKind) *CloseKindGuard {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	state := &g.state
+	token := state.nextCloseToken
+	if token == ^uint64(0) {
+		panic("close token overflow")
+	}
+	state.nextCloseToken = token + 1
+	if state.closeHolds == nil {
+		state.closeHolds = map[string][]closeHold{}
+	}
+	state.closeHolds[sessionID] = append(state.closeHolds[sessionID], closeHold{token: token, kind: kind})
+	return &CloseKindGuard{gate: g, sessionID: sessionID, token: token}
+}
+
+// CloseKind is the dominant close intent held on a session, if any.
+func (g *RecoveryGate) CloseKind(sessionID string) (CloseKind, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.state.closeKindLocked(sessionID)
+}
+
+// CloseSnapshot is the dominant close intent of every session that holds one.
+func (g *RecoveryGate) CloseSnapshot() map[string]CloseKind {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	snapshot := map[string]CloseKind{}
+	for id := range g.state.closeHolds {
+		if kind, ok := g.state.closeKindLocked(id); ok {
+			snapshot[id] = kind
+		}
+	}
+	return snapshot
 }
 
 // ProjectMemorySyncSlot is the session's slot, shared by everyone who holds
@@ -929,7 +1014,7 @@ func (g *RecoveryGate) BusySessions() []string {
 // RecoveryBusyReceiver follows the gate's busy sessions (Rust's
 // watch::Receiver): it remembers the last publication it saw.
 type RecoveryBusyReceiver struct {
-	watch *Watch[recoveryBusy]
+	watch *async.WatchCell[recoveryBusy]
 	seen  uint64
 }
 

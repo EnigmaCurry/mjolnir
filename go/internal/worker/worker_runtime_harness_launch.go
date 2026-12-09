@@ -6,8 +6,6 @@
 // `harness_launch::find_command`; Go callers use harnessinstall.FindCommand
 // directly.
 
-//go:build unix
-
 package worker
 
 import (
@@ -30,18 +28,6 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/harnessinstall"
 	"github.com/BrokkAi/mjolnir/go/internal/workerreview"
 )
-
-func supervisorEnvironment(spec *AcpSupervisorSpec, inherited map[string]string) map[string]string {
-	environment := make(map[string]string, len(inherited)+len(spec.Environment))
-	maps.Copy(environment, inherited)
-	maps.Copy(environment, spec.Environment)
-	// Remove exclusions after the merge so a target's login environment
-	// cannot reintroduce a variable already stripped from the spec (#1160).
-	for _, name := range spec.ExcludedEnvironment {
-		delete(environment, name)
-	}
-	return environment
-}
 
 // finalizeSessionBridge refreshes the accepted model and the
 // temporary-directory record for the session bridge that is about to start.
@@ -152,31 +138,52 @@ func prepareHarnessPrivateLaunch(ctx context.Context, harness core.HarnessKind, 
 }
 
 func prepareHarnessLaunchInner(ctx context.Context, harness core.HarnessKind, policy core.HarnessRuntimePolicy, executionPolicy core.ExecutionPolicy, spec AcpSupervisorSpec, linkCache bool) (*PreparedHarnessLaunch, error) {
+	if runtime.GOOS == "windows" && policy == core.HarnessRuntimePolicyManaged {
+		return nil, errors.New("managed harness installation is not yet supported on Windows workers; install the harness on PATH and run with Ambient policy")
+	}
 	if spec.Environment == nil {
 		spec.Environment = map[string]string{}
 	}
-	delete(spec.Environment, core.FastinoKeyEnvironment)
-	environment, err := harnessinstall.WithOverrides(ctx, spec.Environment)
+	removeEnvKey(spec.Environment, core.FastinoKeyEnvironment)
+	environment, err := launchEnvironment(ctx, spec.Environment)
 	if err != nil {
 		return nil, err
+	}
+	excludeFromHarnessEnvironment(harness, spec.ExcludedEnvironment, environment, spec.Environment)
+	for _, name := range spec.ExcludedEnvironment {
+		removeEnvKey(spec.Environment, name)
+	}
+	applyEnvOverrides(environment, spec.Environment)
+	removeEnvKey(environment, core.FastinoKeyEnvironment)
+	for _, name := range spec.ExcludedEnvironment {
+		removeEnvKey(environment, name)
+	}
+	// Resolve relative PATH entries against the same directory the bridge uses.
+	for name, path := range environment {
+		if !envKeyMatches(name, "PATH") {
+			continue
+		}
+		cwd, err := filepath.Abs(spec.Cwd)
+		if err != nil {
+			return nil, err
+		}
+		path, err := resolveRelativePathEntries(path, cwd)
+		if err != nil {
+			return nil, err
+		}
+		removeEnvKey(environment, name)
+		environment[name] = path
+		removeEnvKey(spec.Environment, name)
+		spec.Environment[name] = path
+		break
+	}
+	if runtime.GOOS == "windows" {
+		return prepareWindowsLaunch(spec, environment)
 	}
 	if linkCache {
 		if err := linkBuildCacheConfiguration(ctx, environment); err != nil {
 			return nil, err
 		}
-	}
-	excludeFromHarnessEnvironment(harness, spec.ExcludedEnvironment, environment, spec.Environment)
-	for _, name := range spec.ExcludedEnvironment {
-		delete(environment, name)
-	}
-	// Resolve relative PATH entries against the same directory the bridge uses.
-	if path, ok := environment["PATH"]; ok {
-		path, err := resolveRelativePathEntries(path, spec.Cwd)
-		if err != nil {
-			return nil, err
-		}
-		environment["PATH"] = path
-		spec.Environment["PATH"] = path
 	}
 	launch := &PreparedHarnessLaunch{}
 	// The image's harnesses bring their own Node.js; only a source that may
@@ -256,20 +263,76 @@ func prepareHarnessLaunchInner(ctx context.Context, harness core.HarnessKind, po
 	return launch, nil
 }
 
-// resolveRelativePathEntries joins every relative PATH entry onto cwd, as
-// Rust's split_paths and join_paths do with Path::join.
-func resolveRelativePathEntries(path string, cwd string) (string, error) {
-	// Rust's split_paths yields every entry, the empty ones included.
-	entries := strings.Split(path, string(os.PathListSeparator))
-	for index, entry := range entries {
-		if !filepath.IsAbs(entry) {
-			entries[index] = core.Join(cwd, entry)
-		}
-		if strings.ContainsRune(entries[index], os.PathListSeparator) {
-			return "", fmt.Errorf("path segment contains separator `%c`", os.PathListSeparator)
+// launchEnvironment is the environment a launch starts from: the login
+// environment with the overrides on Unix, and the worker's own on Windows,
+// which has no login shell.
+func launchEnvironment(ctx context.Context, overrides map[string]string) (map[string]string, error) {
+	if runtime.GOOS != "windows" {
+		return loginEnvironmentWith(ctx, overrides)
+	}
+	environment := map[string]string{}
+	for _, entry := range os.Environ() {
+		if name, value, found := strings.Cut(entry, "="); found && name != "" {
+			environment[name] = value
 		}
 	}
-	return strings.Join(entries, string(os.PathListSeparator)), nil
+	return environment, nil
+}
+
+// prepareWindowsLaunch is prepare_platform_launch on Windows: no managed
+// runtime and no build cache links; the harness command must already be on
+// the PATH.
+func prepareWindowsLaunch(spec AcpSupervisorSpec, environment map[string]string) (*PreparedHarnessLaunch, error) {
+	if supportsWorkerIntegrations() {
+		if err := toolCachePrepare(spec.Cwd, environment); err != nil {
+			return nil, err
+		}
+	}
+	requested := spec.Command
+	if !filepath.IsAbs(requested) && len(workerRuntimePathComponents(requested)) > 1 {
+		requested = core.Join(spec.Cwd, requested)
+	}
+	found, ok := findWindowsCommand(requested, environment)
+	if !ok {
+		return nil, fmt.Errorf("harness command %s not found", requested)
+	}
+	spec.Command = found
+	return &PreparedHarnessLaunch{Spec: spec, environment: environment}, nil
+}
+
+// findWindowsCommand is mj-harness-install's Windows find_command: a command
+// with a directory part must itself be executable, a bare name is searched
+// on the environment's PATH (named in any case).
+func findWindowsCommand(command string, environment map[string]string) (string, bool) {
+	if filepath.IsAbs(command) || len(workerRuntimePathComponents(command)) > 1 {
+		return command, harnessinstall.IsExecutableFile(command)
+	}
+	var path string
+	pathOK := false
+	for name, value := range environment {
+		if strings.EqualFold(name, "PATH") {
+			path, pathOK = value, true
+			break
+		}
+	}
+	return harnessinstall.FindExecutableOnPath(command, path, pathOK)
+}
+
+// resolveRelativePathEntries joins every relative PATH entry onto cwd, as
+// Rust's split_paths and join_paths do with Path::join. Windows ignores empty
+// PATH entries, so they must not expose cwd.
+func resolveRelativePathEntries(path string, cwd string) (string, error) {
+	var entries []string
+	for _, entry := range toolCacheSplitPaths(path) {
+		if runtime.GOOS == "windows" && entry == "" {
+			continue
+		}
+		if !filepath.IsAbs(entry) {
+			entry = core.Join(cwd, entry)
+		}
+		entries = append(entries, entry)
+	}
+	return toolCacheJoinPaths(entries)
 }
 
 // freezeNodeEntrypoints keeps Mjolnir's JavaScript entrypoints independent
@@ -279,6 +342,9 @@ func resolveRelativePathEntries(path string, cwd string) (string, error) {
 // launch's Git setup generation; the caller owns it until this returns, even
 // when the preparation stopped waiting.
 func freezeNodeEntrypoints(ctx context.Context, setup string, launch *PreparedHarnessLaunch) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
 	bridgeUsesNode, err := usesEnvNode(ctx, launch.Spec.Command)
 	if err != nil {
 		return err
@@ -494,6 +560,9 @@ func primarySupervisorSpec(config *core.WorkerLaunchConfig) AcpSupervisorSpec {
 // gated primary, installs the before-push hook; it returns notices for the
 // user.
 func prepareReviewGate(launch *core.WorkerLaunchConfig) ([]string, error) {
+	if runtime.GOOS == "windows" {
+		return nil, errors.New("review gate is not yet supported on Windows workers")
+	}
 	if !launch.PreparesReview() {
 		return []string{}, nil
 	}
@@ -529,6 +598,7 @@ func prepareReviewGate(launch *core.WorkerLaunchConfig) ([]string, error) {
 			case workerreview.HookInstallRefusedWorkTreeHooksDirectory:
 				text := fmt.Sprintf("%s is inside the work tree and is not ignored", installed.Path)
 				reason = &text
+			case workerreview.HookInstallInstalled, workerreview.HookInstallRewritten:
 			}
 		}
 		if reason != nil {

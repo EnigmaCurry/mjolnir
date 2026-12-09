@@ -1,0 +1,96 @@
+// Port of mj-daemon/src/pollers/runtime_feed.rs.
+
+package daemonfeed
+
+import (
+	"github.com/BrokkAi/mjolnir/go/internal/async"
+	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
+	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
+)
+
+// AlertBatch is one delivery of the alert stream: the daemon's alert
+// sequence it reaches and the events it adds (Rust's
+// `(u64, Vec<AlertEvent>)`).
+type AlertBatch struct {
+	Sequence uint64
+	Events   []wiretypes.AlertEvent
+}
+
+// RemoteDashboardWorkerPoller is every feed a dashboard follows from the
+// daemon's runtime publication.
+type RemoteDashboardWorkerPoller struct {
+	Alerts   *async.Unbounded[AlertBatch]
+	Updates  *sessionruntime.SessionManagerUpdates
+	Control  sessionruntime.SessionManagerControl
+	Shutdown *sessionruntime.SessionManagerShutdown
+	State    *async.WatchCell[RuntimeStateUpdate]
+	// SubagentParents is the sending side: the dashboard says which
+	// sessions' sub-agents it shows.
+	SubagentParents *async.WatchCell[map[string]struct{}]
+	// Reviews the daemon is running for this workspace's sessions.
+	Reviews *async.WatchCell[[]wiretypes.RuntimeReviewView]
+	// Notices are background events the daemon wants reported once, oldest
+	// first.
+	Notices *async.WatchCell[[]wiretypes.RuntimeNotice]
+	// UIRequests are dashboard requests made on the person's behalf
+	// (`mj ui`), oldest first.
+	UIRequests *async.WatchCell[[]wiretypes.UiRequest]
+	// Quotas is what the daemon knows about quota. The daemon is the only
+	// prober.
+	Quotas              *async.WatchCell[wiretypes.QuotaSnapshot]
+	ProfileCapabilities *async.WatchCell[core.ProfileCapabilitiesSnapshot]
+	Config              *async.WatchCell[RuntimeLaunchConfig]
+	Health              *async.WatchCell[RuntimeFeedHealth]
+}
+
+// RuntimeLaunchConfig is the configuration and launch verdicts from the
+// same capture.
+type RuntimeLaunchConfig struct {
+	Config       core.Config
+	Availability core.SharedSnapshot[wiretypes.RuntimeAvailability]
+}
+
+// RuntimeStateUpdate carries records and lifecycle ownership, which must
+// reach the surface in the same frame.
+type RuntimeStateUpdate struct {
+	Verdicts          core.SnapshotMap[string, wiretypes.SessionVerdict]
+	SubagentParents   map[string]struct{}
+	OperatorPresence  core.OperatorPresence
+	SessionCPU        core.SnapshotMap[string, wiretypes.SessionCpuView]
+	LaunchPreferences core.LaunchPreferences
+	NativeAgents      core.SnapshotMap[string, core.NativeAgentView]
+	WorkspaceNames    map[string]string
+	Revision          uint64
+	Records           core.SnapshotMap[string, core.SessionRecord]
+	EnvironmentOwners core.SnapshotMap[string, string]
+	// Sessions are the live worker views, including the controller-owned
+	// session config policy.
+	Sessions   core.SnapshotMap[string, wiretypes.RuntimeSessionView]
+	Lifecycles []wiretypes.RuntimeLifecycleView
+	Moves      core.SnapshotMap[string, core.MoveOperation]
+	// Subagents are the parent/child relations for the sessions in Records,
+	// so a surface can keep a daemon-created child out of the real workspace
+	// without a full state reload.
+	Subagents core.SnapshotMap[string, core.SubagentMetadata]
+	// LaunchRecency is the session creation history for project-list
+	// ordering and the legacy fallback.
+	LaunchRecency          []wiretypes.LaunchRecency
+	NotificationCards      *core.SnapshotMap[string, wiretypes.NotificationCard]
+	UnreadFrontiers        core.SnapshotMap[string, uint64]
+	NotificationDismissals core.SnapshotMap[string, core.NotificationDismissal]
+	FormHolders            core.SnapshotMap[string, string]
+	SessionAttention       core.SnapshotMap[string, core.SessionAttention]
+	RecentLaunch           *core.RecentLaunch
+	// ContainerUpgradeSessions and FailedLaunchRetries are sets of session
+	// ids.
+	ContainerUpgradeSessions map[string]struct{}
+	FailedLaunchRetries      map[string]struct{}
+	HostCapacities           []wiretypes.RuntimeHostCapacity
+	// Storage is the daemon storage owner's verdict per target host.
+	Storage []core.TargetStorageView
+	// ContainerCapacities is the daemon's reservation-adjusted container
+	// headroom per deployment host. Terminal surfaces consume this instead
+	// of recalculating it.
+	ContainerCapacities map[string]wiretypes.RuntimeContainerCapacity
+}

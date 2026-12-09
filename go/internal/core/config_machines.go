@@ -84,6 +84,8 @@ func isLocalMachineID(id MachineID) bool { return id.IsLocal() }
 
 // Machine is one host that runtimes run on (tag = "kind", kebab-case). Fields
 // of this type are read with UnmarshalMachineJSON.
+//
+//sumtype:decl
 type Machine interface {
 	isMachine()
 	// KindName is the `kind` spelling used in the configuration file.
@@ -139,9 +141,11 @@ func machineBuildCache(m Machine) *TargetBuildCache {
 		return m.TargetBuildCache
 	case MachineSsh:
 		return m.TargetBuildCache
+	case MachineAwsEc2:
+		// An EC2 instance is created per session, so it shares no cache.
+		return nil
 	}
-	// An EC2 instance is created per session, so it shares no cache.
-	return nil
+	panic(fmt.Sprintf("unknown machine %T", m))
 }
 
 // machineSetBuildCache replaces the build cache of the machine machine holds
@@ -154,6 +158,7 @@ func machineSetBuildCache(machine *Machine, value *TargetBuildCache) {
 	case MachineSsh:
 		m.TargetBuildCache = value
 		*machine = m
+	case MachineAwsEc2:
 	}
 }
 
@@ -300,6 +305,8 @@ func validateMachines(machines map[MachineID]Machine) error {
 // the machine it runs on, and the settings that belong to the runtime rather
 // than the host (tag = "kind", kebab-case). Fields of this type are read with
 // UnmarshalStoredTargetJSON.
+//
+//sumtype:decl
 type StoredTarget interface {
 	isStoredTarget()
 	// Machine is the machine this runtime runs on.
@@ -485,6 +492,9 @@ func ResolveTarget(id string, target StoredTarget, machines map[MachineID]Machin
 	ec2Only := func() error {
 		return fmt.Errorf("target %s: an EC2 machine runs a bare harness only", debugString(id))
 	}
+	windowsBareOnly := func() error {
+		return fmt.Errorf("target %s: a Windows SSH machine runs a bare harness only", debugString(id))
+	}
 	switch target := target.(type) {
 	case StoredTargetBare:
 		switch machine := machine.(type) {
@@ -519,6 +529,9 @@ func ResolveTarget(id string, target StoredTarget, machines map[MachineID]Machin
 		case MachineLocal:
 			return TargetTemplateLocalPodman{ContainerTemplate: withCache(target.ContainerTemplate)}, nil
 		case MachineSsh:
+			if machine.SSH.Os.IsWindows() {
+				return nil, windowsBareOnly()
+			}
 			return TargetTemplateSshPodman{SSH: machine.SSH, ContainerTemplate: withCache(target.ContainerTemplate)}, nil
 		case MachineAwsEc2:
 			return nil, ec2Only()
@@ -528,6 +541,9 @@ func ResolveTarget(id string, target StoredTarget, machines map[MachineID]Machin
 		case MachineLocal:
 			return TargetTemplateLocalDocker{ContainerTemplate: withCache(target.ContainerTemplate)}, nil
 		case MachineSsh:
+			if machine.SSH.Os.IsWindows() {
+				return nil, windowsBareOnly()
+			}
 			return TargetTemplateSshDocker{SSH: machine.SSH, ContainerTemplate: withCache(target.ContainerTemplate)}, nil
 		case MachineAwsEc2:
 			return nil, ec2Only()
@@ -537,6 +553,9 @@ func ResolveTarget(id string, target StoredTarget, machines map[MachineID]Machin
 		case MachineLocal:
 			return TargetTemplateAppleContainer{ContainerTemplate: withCache(target.ContainerTemplate)}, nil
 		case MachineSsh:
+			if machine.SSH.Os.IsWindows() {
+				return nil, windowsBareOnly()
+			}
 			return TargetTemplateSshAppleContainer{SSH: machine.SSH, ContainerTemplate: withCache(target.ContainerTemplate)}, nil
 		case MachineAwsEc2:
 			return nil, ec2Only()
@@ -546,6 +565,9 @@ func ResolveTarget(id string, target StoredTarget, machines map[MachineID]Machin
 		case MachineLocal:
 			return nil, fmt.Errorf("target %s: a Nitro sandbox runs on an SSH machine, not on this machine", debugString(id))
 		case MachineSsh:
+			if machine.SSH.Os.IsWindows() {
+				return nil, windowsBareOnly()
+			}
 			return TargetTemplateSshNitro{SSH: machine.SSH, ContainerTemplate: withCache(target.ContainerTemplate)}, nil
 		case MachineAwsEc2:
 			return nil, ec2Only()
@@ -848,7 +870,7 @@ func configBlank(value string) bool { return strings.TrimSpace(value) == "" }
 // sshConnectionEqual is SshConnection's PartialEq: an absent list equals an
 // empty one, as Rust's empty Vec does.
 func sshConnectionEqual(a, b SshConnection) bool {
-	return a.Host == b.Host && configOptionalEqual(a.User, b.User) && configOptionalEqual(a.IdentityFile, b.IdentityFile) &&
+	return a.Host == b.Host && a.Os == b.Os && configOptionalEqual(a.User, b.User) && configOptionalEqual(a.IdentityFile, b.IdentityFile) &&
 		slices.Equal(a.ExtraArgs, b.ExtraArgs)
 }
 

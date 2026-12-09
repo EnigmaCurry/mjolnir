@@ -144,8 +144,9 @@ func (s ProvisionStage) Compare(other ProvisionStage) int {
 			return c
 		}
 		return cmp.Compare(s.SinceMs, other.SinceMs)
+	default:
+		return 0
 	}
-	return 0
 }
 
 // MarshalJSON writes serde's externally tagged form: a unit variant as its
@@ -271,8 +272,9 @@ func (s ProvisionStage) PausesStallClock() bool {
 		ProvisionStageWaitingForWorkerStore, ProvisionStageWaitingForSshConnection,
 		ProvisionStageWaitingForStartSlot, ProvisionStagePreparingHarness:
 		return true
+	default:
+		return false
 	}
-	return false
 }
 
 // StartedAtEpochSeconds: the worker owns the start time for harness
@@ -360,9 +362,12 @@ type CommandSpec struct {
 	// WarnOnStderr logs non-empty stderr at WARN even when the command exits
 	// 0. Executor-local, never persisted in command plans.
 	WarnOnStderr bool
-	Cwd          *string
-	Purpose      string
-	Stage        *ProvisionStage
+	// windows says which operating system's command line this is (see
+	// WindowsCommand). Executor-local, never persisted in command plans.
+	windows WindowsCommand
+	Cwd     *string
+	Purpose string
+	Stage   *ProvisionStage
 	// ParallelGroup: commands that share this marker and appear
 	// consecutively in a plan's command list may run concurrently under
 	// CommandPlan.ExecuteConcurrent. Commands without a marker, or whose
@@ -680,6 +685,10 @@ func (c *CommandSpec) leaseSSHSession(executor CommandExecutor, walk *SshWalk, m
 		return &SessionCommand{command: c}, nil
 	}
 	ssh := &c.SSHSession.Target
+	// Before the lease, the spawn, and any read of a caller's stream.
+	if err := c.RefuseUnsupportedHost(ssh.Os); err != nil {
+		return nil, err
+	}
 	waiting := BlockingOperationStart(
 		fmt.Sprintf("lease SSH connection to %s for %s", ssh.Destination, c.Purpose),
 		"ssh",
@@ -703,7 +712,15 @@ func (c *CommandSpec) leaseSSHSession(executor CommandExecutor, walk *SshWalk, m
 	if c.KeepStdinOpen && c.Program == "ssh" {
 		configureStdinLifetime(&command.Args)
 	}
-	if c.Program != "ssh" {
+	// A Windows command line is not POSIX shell text: it takes no `sh -c`
+	// gzip wrapper. Its start marker is printed the Windows way (see
+	// windowsLineWithStartMarker).
+	windows := c.IsWindowsCommand()
+	if windows {
+		if c.SSHGzipStdin || c.SSHGzipStdout {
+			return nil, fmt.Errorf("SSH gzip is not supported on Windows targets: %s", c.Purpose)
+		}
+	} else if c.Program != "ssh" {
 		command.SSHGzipStdin = false
 		command.SSHGzipStdout = false
 	} else if len(command.Args) > 0 {
@@ -714,7 +731,15 @@ func (c *CommandSpec) leaseSSHSession(executor CommandExecutor, walk *SshWalk, m
 	// the builders in targets_ssh.go make; `scp` has none.
 	if marker && c.Program == "ssh" && len(command.Args) > 0 {
 		last := len(command.Args) - 1
-		command.Args[last] = withStartMarker(command.Args[last])
+		if windows {
+			line, err := c.windowsLineWithStartMarker(command.Args[last])
+			if err != nil {
+				return nil, err
+			}
+			command.Args[last] = line
+		} else {
+			command.Args[last] = withStartMarker(command.Args[last])
+		}
 		command.sshStartMarker = true
 	}
 	return &SessionCommand{command: &command, lease: lease}, nil
@@ -2037,7 +2062,8 @@ func streamCommandWithStdin(
 					progress.end()
 				}
 			}()
-			if gate != nil {
+			// Only a command that promised a start marker is waited for.
+			if gate != nil && command.ExpectsSSHStartMarker() {
 				switch gate.WaitBlocking(isCancelled) {
 				case StartWaitStarted:
 				case StartWaitEnded:
@@ -2495,28 +2521,47 @@ func (e CancellableProcessExecutor) WithDeadline(timeout time.Duration) Cancella
 	return e
 }
 
-func (e CancellableProcessExecutor) cancellationMessage(purpose string) string {
-	if !e.cancelled.Load() && !e.shutdownRequested() && (e.token == nil || e.token.Err() == nil) && e.deadline != nil {
-		e.deadline.mu.Lock()
-		expired := e.deadline.expired()
-		timeout := e.deadline.timeout
-		e.deadline.mu.Unlock()
-		if expired {
-			return fmt.Sprintf("timed out after %s s while %s", targetsSeconds(timeout), purpose)
-		}
-	}
-	return "operation cancelled while " + purpose
-}
-
 // targetsSeconds formats a duration in seconds as Rust's `{}` prints an f64:
 // the shortest text that reads back as the same value, with no exponent.
 func targetsSeconds(duration time.Duration) string {
 	return strconv.FormatFloat(duration.Seconds(), 'f', -1, 64)
 }
 
+type cancelledOperationError struct {
+	message string
+	cause   error
+}
+
+func (e *cancelledOperationError) Error() string { return e.message }
+func (e *cancelledOperationError) Unwrap() error { return e.cause }
+
+func (e CancellableProcessExecutor) cancellationError(purpose string) error {
+	if e.cancelled.Load() || e.shutdownRequested() {
+		return errors.New("operation cancelled while " + purpose)
+	}
+	if e.token != nil {
+		if cause := e.token.Err(); cause != nil {
+			return &cancelledOperationError{
+				message: "operation cancelled while " + purpose,
+				cause:   cause,
+			}
+		}
+	}
+	if e.deadline != nil {
+		e.deadline.mu.Lock()
+		expired := e.deadline.expired()
+		timeout := e.deadline.timeout
+		e.deadline.mu.Unlock()
+		if expired {
+			return fmt.Errorf("timed out after %s s while %s", targetsSeconds(timeout), purpose)
+		}
+	}
+	return errors.New("operation cancelled while " + purpose)
+}
+
 func (e CancellableProcessExecutor) checkCancelled(purpose string) error {
 	if e.IsCancelled() {
-		return errors.New(e.cancellationMessage(purpose))
+		return e.cancellationError(purpose)
 	}
 	return nil
 }
@@ -2529,7 +2574,7 @@ func (e CancellableProcessExecutor) describeCancellation(command *CommandSpec, e
 	}
 	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
 		if strings.HasPrefix(cause.Error(), "operation cancelled") {
-			return errors.New(e.cancellationMessage(command.Purpose))
+			return e.cancellationError(command.Purpose)
 		}
 	}
 	return err
@@ -2551,10 +2596,33 @@ func configuredCommand(command *CommandSpec) *exec.Cmd {
 			process.Err = nil
 		}
 	}
+	if socket, ok := SSHChildSocket(command); ok {
+		process.Env = withSSHAuthSock(process.Env, socket)
+	}
 	if command.Cwd != nil {
 		process.Dir = *command.Cwd
 	}
 	return process
+}
+
+// withSSHAuthSock is Rust's Command::env("SSH_AUTH_SOCK", socket) layered
+// over env: a nil env inherits this process's environment (appending to a nil
+// env would give the child only the socket, wiping PATH, HOME and the rest),
+// and any existing SSH_AUTH_SOCK entry is replaced rather than duplicated.
+func withSSHAuthSock(env []string, socket string) []string {
+	if env == nil {
+		env = os.Environ()
+	}
+	windows := runtime.GOOS == "windows"
+	replaced := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		name, _, _ := strings.Cut(entry, "=")
+		if name == "SSH_AUTH_SOCK" || (windows && strings.EqualFold(name, "SSH_AUTH_SOCK")) {
+			continue
+		}
+		replaced = append(replaced, entry)
+	}
+	return append(replaced, "SSH_AUTH_SOCK="+socket)
 }
 
 // targetsCommandEnvironment is the child's environment: the inherited one
@@ -3034,7 +3102,7 @@ func (e CancellableProcessExecutor) captureProcess(process *exec.Cmd, command *C
 					slog.Warn("cancelled command reader failed", "stream", stream.name, "error", err)
 				}
 			}
-			return CommandOutput{}, errors.New(e.cancellationMessage(command.Purpose))
+			return CommandOutput{}, e.cancellationError(command.Purpose)
 		}
 		if status == nil && maybeExited {
 			state, err := child.tryWait()
@@ -3915,11 +3983,13 @@ func (p ImagePullPolicy) Describe(image string) string {
 		return "Pull only if missing"
 	case ImagePullPolicyNever:
 		return "Never pull"
+	case ImagePullPolicyAuto, "": // the zero value is Rust's default, Auto
+		if p.Resolve(image) == ImagePullPolicyNewer {
+			return "Pull if missing at launch; refresh :latest in background"
+		}
+		return "Pull if missing"
 	}
-	if p.Resolve(image) == ImagePullPolicyNewer {
-		return "Pull if missing at launch; refresh :latest in background"
-	}
-	return "Pull if missing"
+	panic(fmt.Sprintf("unclassified image pull policy %v", p))
 }
 
 // PodmanValue is Podman's spelling of an already-resolved policy.
@@ -3933,8 +4003,10 @@ func (p ImagePullPolicy) PodmanValue() string {
 		return "missing"
 	case ImagePullPolicyNever:
 		return "never"
+	case ImagePullPolicyAuto:
+		panic("auto pull policy must resolve")
 	}
-	panic("auto pull policy must resolve")
+	panic(fmt.Sprintf("unclassified image pull policy %v", p))
 }
 
 // ImageHostKind names an ImageHost variant.
@@ -4212,6 +4284,9 @@ func imageUsesLatestTag(image string) bool {
 type SshTarget struct {
 	Destination string   `json:"destination"`
 	SSHArgs     []string `json:"ssh_args"`
+	// Os is the host's operating system. Only a bare runtime reaches a
+	// `Windows` host; every generic SSH command builder refuses one.
+	Os SshHostOs `json:"os,omitempty"`
 }
 
 // MarshalJSON writes SSHArgs as [] when empty, as serde does.
@@ -4223,9 +4298,17 @@ func (t SshTarget) MarshalJSON() ([]byte, error) {
 	return json.Marshal(plain(t))
 }
 
+// hostOS is the host's operating system; a missing target is a POSIX one.
+func (t *SshTarget) hostOS() SshHostOs {
+	if t == nil {
+		return SshHostOsPosix
+	}
+	return t.Os
+}
+
 // Clone copies the target, including its argument slice.
 func (t *SshTarget) Clone() SshTarget {
-	return SshTarget{Destination: t.Destination, SSHArgs: append([]string{}, t.SSHArgs...)}
+	return SshTarget{Destination: t.Destination, SSHArgs: append([]string{}, t.SSHArgs...), Os: t.Os}
 }
 
 // TargetsTargetTemplateKind names a TargetsTargetTemplate variant (serde tag
@@ -4683,8 +4766,9 @@ func (t *TargetsTargetTemplate) ContainerEngine() (string, bool) {
 		return "container", true
 	case TargetsTargetTemplateSshNitro:
 		return MicrovmEngine, true
+	default:
+		return "", false
 	}
-	return "", false
 }
 
 // ImageHost is the host that downloads this target's image, with the
@@ -4790,6 +4874,16 @@ func CommandOverSSH(class SshTrafficClass, command CommandSpec, ssh *SshTarget) 
 
 // ContainerEndpoint is the container this locator names and where its
 // engine runs; false for a target without one.
+// HostOS is the operating system of the host this locator's commands run on.
+// Only a bare SSH runtime can name `Windows` (see
+// TargetConversionErrorWindowsHostNeedsBareRuntime).
+func (l *TargetsTargetLocator) HostOS() SshHostOs {
+	if l.Kind == TargetsTargetLocatorSshBare {
+		return l.SSH.hostOS()
+	}
+	return SshHostOsPosix
+}
+
 func (l *TargetsTargetLocator) ContainerEndpoint() (ContainerEndpoint, bool) {
 	var ssh *SshTarget
 	switch l.Kind {
@@ -4834,8 +4928,9 @@ func (l *TargetsTargetLocator) ContainerEngine() (string, bool) {
 		return "container", true
 	case TargetsTargetLocatorSshNitro:
 		return MicrovmEngine, true
+	default:
+		return "", false
 	}
-	return "", false
 }
 
 // TargetRecoveryPlan is the commands and identity needed to bring a stopped
@@ -4991,7 +5086,8 @@ func WorkspaceFor(template *TargetsTargetTemplate, sessionID string) (string, er
 	case TargetsTargetTemplateLocalBare:
 		return "", errors.New("local bare projects use their selected directory")
 	case TargetsTargetTemplateSshBare:
-		if err := ValidateWorkspacePrefix(template.WorkspacePrefix); err != nil {
+		hostOS := template.SSH.hostOS()
+		if err := ValidateWorkspacePrefixFor(hostOS, template.WorkspacePrefix); err != nil {
 			return "", err
 		}
 		// Interpret a leading "~/" as home-relative. Remote commands are
@@ -4999,7 +5095,13 @@ func WorkspaceFor(template *TargetsTargetTemplate, sessionID string) (string, er
 		// "~"; a relative path resolves against the login home for ssh and
 		// scp alike.
 		prefix := strings.TrimPrefix(template.WorkspacePrefix, "~/")
-		return strings.TrimRight(prefix, "/") + "/" + sessionID, nil
+		switch hostOS {
+		case SshHostOsPosix:
+			return strings.TrimRight(prefix, "/") + "/" + sessionID, nil
+		case SshHostOsWindows:
+			return TextForSSH(hostOS, JoinForSSH(hostOS, prefix, sessionID)), nil
+		}
+		panic("unclassified SSH host os " + string(hostOS))
 	default:
 		// A container workspace is per session and recorded on the session
 		// record, so it is read with ContainerWorkspaceRoot instead.
@@ -5059,7 +5161,13 @@ func WorkerRoot(locator *TargetsTargetLocator, sessionID string) (string, error)
 		if locator.WorkerID != nil {
 			worker = *locator.WorkerID
 		}
-		return ".local/share/hel/workers/" + worker, nil
+		switch locator.SSH.hostOS() {
+		case SshHostOsPosix:
+			return ".local/share/hel/workers/" + worker, nil
+		case SshHostOsWindows:
+			return `.local\share\hel\workers\` + worker, nil
+		}
+		panic("unclassified SSH host os " + string(locator.SSH.hostOS()))
 	default:
 		return "/var/lib/hel/workers/" + sessionID, nil
 	}

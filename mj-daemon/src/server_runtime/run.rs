@@ -430,18 +430,16 @@ pub(crate) async fn start_api(
                         tokio::task::yield_now().await;
                         continue;
                     }
-                    if let ControllerAction::Suspend { session_id, interrupt: true, .. } = &request.action {
-                        if !closing_actions.contains_key(session_id) {
-                            request_phone_action_cancellation(session_id, &action_sessions, &action_cancellations);
-                        }
-                        daemon_runtime.request_close(session_id);
+                    if let ControllerAction::Suspend { session_id, interrupt: true, .. } = &request.action
+                        && !closing_actions.contains_key(session_id)
+                    {
+                        request_phone_action_cancellation(session_id, &action_sessions, &action_cancellations);
                     }
                     // A force close runs even while a graceful close for the
                     // same session is still in flight; that stuck close is
                     // exactly what it is meant to take over.
                     if let ControllerAction::Destroy { session_id, .. } = &request.action {
                         request_phone_action_cancellation(session_id, &action_sessions, &action_cancellations);
-                        daemon_runtime.request_close(session_id);
                     }
                     let session_id = match admit_phone_action(
                         &request.action,
@@ -451,6 +449,9 @@ pub(crate) async fn start_api(
                     ) {
                         Ok(session_id) => session_id,
                         Err(refusal) => {
+                            if let ControllerAction::Suspend { session_id, .. } = &request.action {
+                                tracing::info!(%session_id, outcome = ?refusal, "suspend refused");
+                            }
                             if request.reply.send(refusal).is_err() {
                                 tracing::debug!("phone action refusal reply dropped after client disconnect");
                             }
@@ -463,6 +464,9 @@ pub(crate) async fn start_api(
                     let upgrade_work = match match &action { ControllerAction::SetOperatorAway { .. } => mj_controller::upgrade::activity("operator away setting").map(Some), ControllerAction::Move { .. } | ControllerAction::Resume { .. } => Ok(None), /* registration holds "session admission"; the create wait holds no daemon work */ ControllerAction::New { .. } => Ok(None), ControllerAction::Destroy { session_id, .. } => mj_controller::upgrade::destroy_activity(session_id).map(Some), _ => mj_controller::upgrade::activity("web action").map(Some) } {
                         Ok(work) => work,
                         Err(error) => {
+                            if let ControllerAction::Suspend { session_id, .. } = &action {
+                                tracing::info!(%session_id, %error, "suspend refused");
+                            }
                             let _ = reply.send(ActionOutcome::Refused(Refusal::unusable(error.to_string())));
                             continue;
                         }
@@ -472,7 +476,9 @@ pub(crate) async fn start_api(
                     let daemon_runtime = daemon_runtime.clone();
                     let started = action_started_tx.clone();
                     let action_id = next_phone_action_id();
-                    if let ControllerAction::Suspend { session_id, .. } | ControllerAction::Destroy { session_id, .. } = &action { closing_actions.insert(session_id.clone(), action_id); }
+                    if let ControllerAction::Suspend { session_id, .. } | ControllerAction::Destroy { session_id, .. } = &action {
+                        closing_actions.insert(session_id.clone(), action_id);
+                    }
                     if let ControllerAction::New { workspace_id, .. } = &action {
                         let workspace_id = if workspace_id.is_empty() && workspaces.len() == 1 {
                             workspaces[0].id.clone()
@@ -722,7 +728,6 @@ pub(crate) async fn start_api(
                     };
                     action_cancellations.remove(&action_id);
                     let session_id = action_sessions.remove(&action_id).or(session_id);
-                    if closing_actions.values().any(|closing_id| *closing_id == action_id) && let Some(id) = &session_id { daemon_runtime.clear_close_request(id); }
                     closing_actions.retain(|_, closing_id| *closing_id != action_id);
                     if let Some(session_id) = &session_id && !action_sessions.values().any(|active| active == session_id) {
                         active_actions.remove(session_id);

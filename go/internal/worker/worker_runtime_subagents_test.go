@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/BrokkAi/acp-go/jsonvalue"
+	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/workermcp"
 )
@@ -46,7 +47,7 @@ func configureKimiSubagentMCP(root string, sessionID string, home string, role *
 
 // ensureServing opens the endpoint and serves its socket (Rust's test-only
 // SharedSubagents::ensure_serving).
-func (s *sharedSubagents) ensureServing(runtime *core.Runtime, root string, relay *RelayCell, _ core.HarnessKind, subagentKind *core.SubagentKind, handbackTool bool, preparation *core.Watch[preparationSnapshot]) (*SubagentEndpoint, error) {
+func (s *sharedSubagents) ensureServing(runtime *core.Runtime, root string, relay *RelayCell, _ core.HarnessKind, subagentKind *core.SubagentKind, handbackTool bool, preparation *async.WatchCell[preparationSnapshot]) (*SubagentEndpoint, error) {
 	return s.ensureEndpoint(runtime, root, relay, subagentKind, handbackTool, true, preparation)
 }
 
@@ -215,7 +216,7 @@ func TestSubscribeEndpointSharesQueueCompletionAndAcknowledgement(t *testing.T) 
 	pending := make(chan outcome, 1)
 	caller := endpoint.clone()
 	go func() {
-		result, err := caller.execute(context.Background(), core.SubagentToolActionSubscribeGithub{Target: "#42"})
+		result, err := caller.execute(context.Background(), core.SubagentToolActionSubscribeGithub{Target: subscribeTarget("#42")})
 		pending <- outcome{result, err}
 	}()
 	select {
@@ -227,7 +228,7 @@ func TestSubscribeEndpointSharesQueueCompletionAndAcknowledgement(t *testing.T) 
 	if len(requests) != 1 {
 		t.Fatalf("requests = %v", requests)
 	}
-	if action, ok := requests[0].Action.(core.SubagentToolActionSubscribeGithub); !ok || action.Target != "#42" {
+	if action, ok := requests[0].Action.(core.SubagentToolActionSubscribeGithub); !ok || action.Target == nil || *action.Target != "#42" {
 		t.Fatalf("action = %#v", requests[0].Action)
 	}
 	requestID := requests[0].RequestID
@@ -2872,3 +2873,6 @@ func TestConfigureAntigravityMailboxHookWritesAndProtectsPrivatePlugin(t *testin
 		t.Fatalf("configure through a symlinked directory = %v, %v", configured, err)
 	}
 }
+
+// subscribeTarget is the item a gh_subscribe test action follows.
+func subscribeTarget(target string) *string { return &target }

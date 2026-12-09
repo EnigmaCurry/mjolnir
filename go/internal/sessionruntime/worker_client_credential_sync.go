@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"github.com/BrokkAi/mjolnir/go/internal/accounts"
+	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
-	"github.com/BrokkAi/mjolnir/go/internal/store"
 	"github.com/BrokkAi/mjolnir/go/internal/targets"
 	"github.com/BrokkAi/mjolnir/go/internal/workerlaunch"
 )
@@ -30,6 +30,8 @@ type DeliveryRegistry struct {
 
 // SessionRelays is how a reconciliation reaches each session's worker: a
 // sealed interface over SessionRelaysActors and SessionRelaysDirect.
+//
+//sumtype:decl
 type SessionRelays interface{ isSessionRelays() }
 
 // SessionRelaysActors is the session actor's own connection. A sync never
@@ -53,6 +55,8 @@ type SlopcopLoginSource func() (*core.SlopcopLogin, error)
 // HostSlopcopLogin is what one reconciliation knows about the host's slopcop
 // login: a sealed interface over HostSlopcopLoginUnknown,
 // HostSlopcopLoginSignedOut and HostSlopcopLoginSignedIn.
+//
+//sumtype:decl
 type HostSlopcopLogin interface{ isHostSlopcopLogin() }
 
 // HostSlopcopLoginUnknown: it could not be read. Session copies stay as they
@@ -89,7 +93,7 @@ type CredentialSyncRuntime interface {
 	// CredentialTargets is the published list of sessions to keep supplied.
 	// It is the very watch the coordinator's handle publishes to, so it is
 	// the core watch the handle holds.
-	CredentialTargets() *core.Watch[[]core.CredentialSyncTarget]
+	CredentialTargets() *async.WatchCell[[]core.CredentialSyncTarget]
 	CredentialSessionIDs() core.SnapshotMap[string, core.SessionRecord]
 	CredentialSessionEnded(sessionID string) bool
 	CredentialProfileSourceIsCurrent(target *core.CredentialSyncTarget) bool
@@ -218,8 +222,8 @@ func (q *QueuedJob) Close() {
 // host's current login. The wake carries no job, so a long lease cannot hold
 // a profile's pass open.
 type CredentialWakes struct {
-	events         *WatchSender[map[string]struct{}]
-	profileUpdates *WatchSender[uint64]
+	events         *async.WatchSender[map[string]struct{}]
+	profileUpdates *async.WatchSender[uint64]
 	mu             sync.Mutex
 	profiles       map[string]*profileOwnership
 	// probes counts the ownership probes running: the daemon waits for none,
@@ -249,11 +253,11 @@ type profileObservation struct {
 
 func NewCredentialWakes() *CredentialWakes {
 	// Rust's `watch::channel(..).0` keeps no receiver: both are read by
-	// whoever subscribes.
-	events, eventsRx := NewWatch(map[string]struct{}{})
-	eventsRx.Close()
-	updates, updatesRx := NewWatch(uint64(0))
-	updatesRx.Close()
+	// whoever subscribes. The first receiver is left unclosed rather than
+	// dropped: closing the last receiver of a Go watch ends the senders'
+	// "no receivers" signal for good, and these are subscribed to later.
+	events, _ := async.NewWatch(map[string]struct{}{})
+	updates, _ := async.NewWatch(uint64(0))
 	return &CredentialWakes{events: events, profileUpdates: updates, profiles: map[string]*profileOwnership{}}
 }
 
@@ -284,7 +288,7 @@ func (w *CredentialWakes) InvalidateProfile(sessionID string) {
 	w.entry(sessionID).reset()
 }
 
-func (w *CredentialWakes) SubscribeProfileUpdates() *WatchReceiver[uint64] {
+func (w *CredentialWakes) SubscribeProfileUpdates() *async.WatchReceiver[uint64] {
 	return w.profileUpdates.Subscribe()
 }
 
@@ -305,7 +309,7 @@ func (w *CredentialWakes) Wake(sessionID string) {
 	})
 }
 
-func (w *CredentialWakes) Subscribe() *WatchReceiver[map[string]struct{}] {
+func (w *CredentialWakes) Subscribe() *async.WatchReceiver[map[string]struct{}] {
 	wakes := w.events.Subscribe()
 	wakes.MarkChanged()
 	return wakes
@@ -544,6 +548,8 @@ type SessionAccess struct {
 
 // PassEvent is what a profile pass reports: a sealed interface over
 // PassEventPulled and PassEventFinished.
+//
+//sumtype:decl
 type PassEvent interface{ isPassEvent() }
 
 // PassEventPulled: a fresher login was pulled from the session.
@@ -561,20 +567,30 @@ func (PassEventFinished) isPassEvent() {}
 // handle is dropped).
 type CredentialSyncCoordinator struct {
 	Handle  core.CredentialSyncHandle
-	Results *core.Unbounded[core.CredentialSyncResult]
+	Results *async.Unbounded[core.CredentialSyncResult]
 	cancel  context.CancelFunc
 }
 
+// SpawnCredentialSyncCoordinator is a coordinator with no daemon owner, for
+// test fixtures only: it admits the sessions a fixture says are current and
+// nothing else.
 func SpawnCredentialSyncCoordinator(ctx context.Context) *CredentialSyncCoordinator {
-	return spawnCredentialSyncCoordinatorInner(ctx, SessionRelaysDirect{}, nil, unknownSlopcopLogin, core.SyncInterval)
+	return SpawnOwnerlessCredentialSyncCoordinatorWithRegistry(ctx, SessionRelaysDirect{}, unknownSlopcopLogin, core.SyncInterval, &DeliveryRegistry{})
+}
+
+// SpawnOwnerlessCredentialSyncCoordinatorWithRegistry is a coordinator with no
+// owner. Only a test fixture may make one: in any other process it is
+// refused, because with no owner to ask, no target could be told from one a
+// lifecycle has since parked or moved.
+func SpawnOwnerlessCredentialSyncCoordinatorWithRegistry(ctx context.Context, relays SessionRelays, slopcopLogin SlopcopLoginSource, renewalRetry time.Duration, rejected *DeliveryRegistry) *CredentialSyncCoordinator {
+	if !core.TestFixturesEnabled() {
+		panic("a credential sync coordinator needs its daemon owner outside a test fixture")
+	}
+	return spawnCredentialSyncCoordinator(ctx, relays, nil, slopcopLogin, renewalRetry, rejected)
 }
 
 func SpawnGuardedCredentialSyncCoordinator(ctx context.Context, manager SessionManagerControl, runtime CredentialSyncRuntime, rejected *DeliveryRegistry) *CredentialSyncCoordinator {
 	return SpawnCredentialSyncCoordinatorWithRegistry(ctx, SessionRelaysActors{Control: manager}, runtime, core.HostLogin, core.SyncInterval, rejected)
-}
-
-func spawnCredentialSyncCoordinatorInner(ctx context.Context, relays SessionRelays, runtime CredentialSyncRuntime, slopcopLogin SlopcopLoginSource, renewalRetry time.Duration) *CredentialSyncCoordinator {
-	return SpawnCredentialSyncCoordinatorWithRegistry(ctx, relays, runtime, slopcopLogin, renewalRetry, &DeliveryRegistry{})
 }
 
 // coordinatorLoop is the state the coordinator task owns: nothing outside its
@@ -585,9 +601,9 @@ type coordinatorLoop struct {
 	runtime      CredentialSyncRuntime
 	slopcopLogin SlopcopLoginSource
 	rejected     *DeliveryRegistry
-	targets      *core.Watch[[]core.CredentialSyncTarget]
-	completed    *core.Unbounded[PassEvent]
-	results      *core.Unbounded[core.CredentialSyncResult]
+	targets      *async.WatchCell[[]core.CredentialSyncTarget]
+	completed    *async.Unbounded[PassEvent]
+	results      *async.Unbounded[core.CredentialSyncResult]
 	renewalEnv   *RenewalEnv
 	// wakes is the sessions' wake source, nil without session actors.
 	wakes *CredentialWakes
@@ -600,17 +616,31 @@ type coordinatorLoop struct {
 	previousTargets map[string]core.CredentialSyncTarget
 	// seenTargets is the published list the loop last handled.
 	seenTargets []core.CredentialSyncTarget
+	// publication is the one consumed publication of the targets, owned by the
+	// registry: every pass takes its targets and their generation from it, and
+	// every change to a delivery entry is judged against it. The watch is read
+	// only where a publication is consumed.
+	publication *core.TargetPublication
 }
 
+// SpawnCredentialSyncCoordinatorWithRegistry is a coordinator whose daemon
+// owner decides which sessions are current.
 func SpawnCredentialSyncCoordinatorWithRegistry(ctx context.Context, relays SessionRelays, runtime CredentialSyncRuntime, slopcopLogin SlopcopLoginSource, renewalRetry time.Duration, rejected *DeliveryRegistry) *CredentialSyncCoordinator {
-	var published *core.Watch[[]core.CredentialSyncTarget]
+	if runtime == nil {
+		panic("a credential sync coordinator needs its daemon owner")
+	}
+	return spawnCredentialSyncCoordinator(ctx, relays, runtime, slopcopLogin, renewalRetry, rejected)
+}
+
+func spawnCredentialSyncCoordinator(ctx context.Context, relays SessionRelays, runtime CredentialSyncRuntime, slopcopLogin SlopcopLoginSource, renewalRetry time.Duration, rejected *DeliveryRegistry) *CredentialSyncCoordinator {
+	var published *async.WatchCell[[]core.CredentialSyncTarget]
 	if runtime != nil {
 		published = runtime.CredentialTargets()
 	} else {
-		published = core.NewWatch([]core.CredentialSyncTarget{})
+		published = async.NewWatchCell([]core.CredentialSyncTarget{})
 	}
-	triggers := core.NewUnbounded[core.SyncTrigger]()
-	results := core.NewUnbounded[core.CredentialSyncResult]()
+	triggers := async.NewUnbounded[core.SyncTrigger]()
+	results := async.NewUnbounded[core.CredentialSyncResult]()
 	ctx, cancel := context.WithCancel(ctx)
 	loop := &coordinatorLoop{
 		relays:       relays,
@@ -618,7 +648,7 @@ func SpawnCredentialSyncCoordinatorWithRegistry(ctx context.Context, relays Sess
 		slopcopLogin: slopcopLogin,
 		rejected:     rejected,
 		targets:      published,
-		completed:    core.NewUnbounded[PassEvent](),
+		completed:    async.NewUnbounded[PassEvent](),
 		results:      results,
 		renewalEnv: &RenewalEnv{
 			Relays:  relays,
@@ -636,6 +666,9 @@ func SpawnCredentialSyncCoordinatorWithRegistry(ctx context.Context, relays Sess
 		previousTargets: map[string]core.CredentialSyncTarget{},
 		seenTargets:     published.Borrow(),
 	}
+	rejected.Mu.Lock()
+	loop.publication = rejected.Logins.ConsumeTargets(published.Borrow())
+	rejected.Mu.Unlock()
 	// Sessions whose actor refused a job while leased or reconnecting say so
 	// here when they can take one again.
 	if actors, ok := relays.(SessionRelaysActors); ok {
@@ -657,7 +690,7 @@ func (c *CredentialSyncCoordinator) Close() {
 
 // forwardUnbounded hands each value of a channel to a select; the returned
 // channel closes when the source closes or ctx ends.
-func forwardUnbounded[T any](ctx context.Context, source *core.Unbounded[T]) <-chan T {
+func forwardUnbounded[T any](ctx context.Context, source *async.Unbounded[T]) <-chan T {
 	out := make(chan T)
 	go func() {
 		defer close(out)
@@ -678,7 +711,7 @@ func forwardUnbounded[T any](ctx context.Context, source *core.Unbounded[T]) <-c
 
 // forwardChanged signals a select each time the watch has a value its
 // receiver has not seen; signals coalesce.
-func forwardChanged[T any](ctx context.Context, receiver *WatchReceiver[T]) <-chan struct{} {
+func forwardChanged[T any](ctx context.Context, receiver *async.WatchReceiver[T]) <-chan struct{} {
 	out := make(chan struct{}, 1)
 	go func() {
 		defer receiver.Close()
@@ -695,7 +728,7 @@ func forwardChanged[T any](ctx context.Context, receiver *WatchReceiver[T]) <-ch
 	return out
 }
 
-func (c *coordinatorLoop) run(ctx context.Context, triggers *core.Unbounded[core.SyncTrigger]) {
+func (c *coordinatorLoop) run(ctx context.Context, triggers *async.Unbounded[core.SyncTrigger]) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			slog.Error("credential sync coordinator stopped", "panic", fmt.Sprint(recovered))
@@ -715,15 +748,16 @@ func (c *coordinatorLoop) run(ctx context.Context, triggers *core.Unbounded[core
 		// between the two is seen as a difference rather than lost.
 		changed, stopWatching := c.targets.Subscribe()
 		targetsChanged := !core.ValueEqual(c.targets.Borrow(), c.seenTargets)
+		var wake func()
 		if !targetsChanged {
 			select {
 			case <-ctx.Done():
 				stopWatching()
 				return
 			case <-owed:
-				c.onWakes()
+				wake = c.onWakes
 			case <-tick.C:
-				c.onTick(ctx)
+				wake = func() { c.onTick(ctx) }
 			case <-changed:
 				targetsChanged = true
 			case trigger, open := <-triggersChannel:
@@ -731,24 +765,34 @@ func (c *coordinatorLoop) run(ctx context.Context, triggers *core.Unbounded[core
 					stopWatching()
 					return
 				}
-				// Explicit requests without a cause come from quota/login
-				// renewal.
-				if trigger.Cause == nil {
-					delete(c.scoped, trigger.ProfileID)
-					c.renewalLogs[trigger.ProfileID] = struct{}{}
+				wake = func() {
+					// Explicit requests without a cause come from quota/login
+					// renewal.
+					if trigger.Cause == nil {
+						delete(c.scoped, trigger.ProfileID)
+						c.renewalLogs[trigger.ProfileID] = struct{}{}
+					}
+					core.Enqueue(&c.queue, trigger)
 				}
-				core.Enqueue(&c.queue, trigger)
 			case event, open := <-completedChannel:
 				if !open {
 					stopWatching()
 					return
 				}
-				c.onPassEvent(event)
+				wake = func() { c.onPassEvent(event) }
 			}
 		}
 		stopWatching()
+		// The newest publication is consumed before anything acts on the
+		// targets, so a trigger that arrives with a publication sees it.
+		if !targetsChanged {
+			targetsChanged = !core.ValueEqual(c.targets.Borrow(), c.seenTargets)
+		}
 		if targetsChanged {
 			c.onTargetsChanged(ctx)
+		}
+		if wake != nil {
+			wake()
 		}
 		c.drainQueue(ctx)
 	}
@@ -757,7 +801,7 @@ func (c *coordinatorLoop) run(ctx context.Context, triggers *core.Unbounded[core
 // onWakes queues the sessions whose actor refused a job and can take one now.
 func (c *coordinatorLoop) onWakes() {
 	sessions := c.wakes.Take()
-	for _, target := range c.targets.Borrow() {
+	for _, target := range c.publication.Targets() {
 		if _, woken := sessions[target.SessionID]; woken {
 			queueSession(&c.queue, c.scoped, &target)
 		}
@@ -770,7 +814,7 @@ func (c *coordinatorLoop) onTick(ctx context.Context) {
 	// Whether or not any session is left to sync, the cache of issued
 	// credentials drops what has expired.
 	targets.AwsCredentialCacheShared().SweepExpired()
-	published := c.targets.Borrow()
+	published := c.publication.Targets()
 	c.renewals.Sync(ctx, published, c.renewalEnv)
 	for _, profileID := range core.ProfilesWithTargets(published) {
 		delete(c.scoped, profileID)
@@ -805,8 +849,13 @@ func (c *coordinatorLoop) sendResult(result core.CredentialSyncResult) {
 func (c *coordinatorLoop) onTargetsChanged(ctx context.Context) {
 	// Copied out of the borrow: the owner publishes to this watch while it
 	// holds the runtime owner lock this handler may take.
-	published := c.targets.Borrow()
-	c.seenTargets = published
+	consumed := c.targets.Borrow()
+	c.seenTargets = consumed
+	previousPublication := c.publication
+	c.rejected.Mu.Lock()
+	c.publication = c.rejected.Logins.ConsumeTargets(consumed)
+	c.rejected.Mu.Unlock()
+	published := c.publication.Targets()
 	c.renewals.Sync(ctx, published, c.renewalEnv)
 	next := make(map[string]core.CredentialSyncTarget, len(published))
 	for _, target := range published {
@@ -826,9 +875,11 @@ func (c *coordinatorLoop) onTargetsChanged(ctx context.Context) {
 		default:
 			continue
 		}
-		c.rejected.Mu.Lock()
-		c.rejected.Logins.EndDelivery(&old, nil, reason)
-		c.rejected.Mu.Unlock()
+		if oldPass, found := previousPublication.PassTarget(id); found {
+			c.rejected.Mu.Lock()
+			c.rejected.Logins.EndDelivery(oldPass, nil, reason)
+			c.rejected.Mu.Unlock()
+		}
 	}
 	for _, target := range published {
 		if previous, known := c.previousTargets[target.SessionID]; !known || !core.ValueEqual(previous, target) {
@@ -872,7 +923,7 @@ func (c *coordinatorLoop) drainQueue(ctx context.Context) {
 			delete(c.scoped, trigger.ProfileID)
 		}
 		var passTargets []core.CredentialSyncTarget
-		for _, target := range c.targets.Borrow() {
+		for _, target := range c.publication.Targets() {
 			if target.ProfileID != trigger.ProfileID {
 				continue
 			}
@@ -912,7 +963,7 @@ func (c *coordinatorLoop) drainQueue(ctx context.Context) {
 		// A session whose request was refused for authentication may hold
 		// credentials the provider no longer accepts: its renewal task mints
 		// new ones now, and its outcome is part of this trigger's result.
-		var awsReport *OneshotReceiver[core.CredentialSyncOutcome]
+		var awsReport *async.OneshotReceiver[core.CredentialSyncOutcome]
 		if triggeredBy != nil {
 			awsReport = c.renewals.Wake(*triggeredBy)
 		}
@@ -923,6 +974,7 @@ func (c *coordinatorLoop) drainQueue(ctx context.Context) {
 			completed:    c.completed,
 			trigger:      trigger,
 			targets:      passTargets,
+			publication:  c.publication,
 			triggeredBy:  triggeredBy,
 			log:          log,
 			profile:      profile,
@@ -941,27 +993,28 @@ type credentialPass struct {
 	relays       SessionRelays
 	runtime      CredentialSyncRuntime
 	slopcopLogin SlopcopLoginSource
-	completed    *core.Unbounded[PassEvent]
+	completed    *async.Unbounded[PassEvent]
 	trigger      core.SyncTrigger
 	targets      []core.CredentialSyncTarget
+	publication  *core.TargetPublication
 	triggeredBy  *string
 	log          syncLog
 	profile      *ProfileLogin
-	awsReport    *OneshotReceiver[core.CredentialSyncOutcome]
+	awsReport    *async.OneshotReceiver[core.CredentialSyncOutcome]
 }
 
 // run is the pass. The reconcile is awaited so a panicked one is reported. It
 // runs as a task of its own so the focused answer can leave before the peers
 // are done.
 func (p *credentialPass) run(ctx context.Context) {
-	var focusSender *OneshotSender[*core.CredentialSyncOutcome]
-	var focusAnswer *OneshotReceiver[*core.CredentialSyncOutcome]
+	var focusSender *async.OneshotSender[*core.CredentialSyncOutcome]
+	var focusAnswer *async.OneshotReceiver[*core.CredentialSyncOutcome]
 	if p.triggeredBy != nil {
-		focusSender, focusAnswer = NewOneshot[*core.CredentialSyncOutcome]()
+		focusSender, focusAnswer = async.NewOneshot[*core.CredentialSyncOutcome]()
 	}
 	reconcile := core.Spawn(func() []core.CredentialSyncOutcome {
 		return reconcileProfileObserved(ctx, &SessionAccess{Relays: p.relays, Runtime: p.runtime},
-			p.targets, p.triggeredBy, p.slopcopLogin, p.log, p.profile, focusSender)
+			passTargets{targets: p.targets, publication: p.publication}, p.triggeredBy, p.slopcopLogin, p.log, p.profile, focusSender)
 	})
 	focus := p.trigger.Cause
 	// The authentication verdict only awaits its session and that session's
@@ -1037,7 +1090,7 @@ func (c *CredentialSyncCoordinator) Result(ctx context.Context) (core.Credential
 }
 
 // finishPass reports a finished pass to the coordinator.
-func finishPass(completed *core.Unbounded[PassEvent], result core.CredentialSyncResult) {
+func finishPass(completed *async.Unbounded[PassEvent], result core.CredentialSyncResult) {
 	profileID := result.ProfileID
 	if err := completed.Send(PassEventFinished{Result: result}); err != nil {
 		slog.Debug("credential sync coordinator stopped before receiving completion", "profile_id", profileID)
@@ -1105,6 +1158,13 @@ func logMissingTargets(runtime CredentialSyncRuntime, profileID string, targets 
 	}
 }
 
+// passTargets are the sessions a pass reconciles, with the consumed
+// publication it took them from.
+type passTargets struct {
+	targets     []core.CredentialSyncTarget
+	publication *core.TargetPublication
+}
+
 // reconcileProfileObserved reconciles one profile with every live session that
 // runs it.
 //
@@ -1124,7 +1184,7 @@ func logMissingTargets(runtime CredentialSyncRuntime, profileID string, targets 
 // triggeredBy, the session whose failure asked for this sync: that it was
 // reached and had nothing to change is what shows the profile's own login is
 // the one the provider refused.
-func reconcileProfileObserved(ctx context.Context, access *SessionAccess, targets []core.CredentialSyncTarget, triggeredBy *string, slopcopLogin SlopcopLoginSource, log syncLog, profile *ProfileLogin, focus *OneshotSender[*core.CredentialSyncOutcome]) []core.CredentialSyncOutcome {
+func reconcileProfileObserved(ctx context.Context, access *SessionAccess, passTargets passTargets, triggeredBy *string, slopcopLogin SlopcopLoginSource, log syncLog, profile *ProfileLogin, focus *async.OneshotSender[*core.CredentialSyncOutcome]) []core.CredentialSyncOutcome {
 	// An answer never given is dropped, which tells whoever awaits it.
 	defer func() {
 		if focus != nil {
@@ -1132,6 +1192,7 @@ func reconcileProfileObserved(ctx context.Context, access *SessionAccess, target
 		}
 	}()
 	relays, runtime := access.Relays, access.Runtime
+	targets, publication := passTargets.targets, passTargets.publication
 	if len(targets) == 0 {
 		return []core.CredentialSyncOutcome{}
 	}
@@ -1151,9 +1212,7 @@ func reconcileProfileObserved(ctx context.Context, access *SessionAccess, target
 		}
 	}
 	for index := range targets {
-		if !targets[index].SkipsLoginFileSync {
-			profile.beginDelivery(runtime, &targets[index])
-		}
+		profile.beginDelivery(runtime, publication.PassTargetOf(&targets[index]))
 	}
 	// Read once per pass, and only when a session needs a copy: a raw
 	// localhost session reads the host's own login.
@@ -1202,6 +1261,7 @@ func reconcileProfileObserved(ctx context.Context, access *SessionAccess, target
 		slopcopLogin: slopcop,
 		login:        PassLoginShared{Profile: profile},
 		profile:      profile,
+		publication:  publication,
 		triggeredBy:  triggeredBy,
 		ownLogin:     ownLogin,
 	}
@@ -1355,7 +1415,7 @@ func mergeReport(outcomes *[]core.CredentialSyncOutcome, report core.CredentialS
 }
 
 // mergeAwsCycle folds one AWS cycle's result into a session's outcome.
-func mergeAwsCycle(outcomes map[string]*core.CredentialSyncOutcome, sessionID string, result Result[*SessionSync]) {
+func mergeAwsCycle(outcomes map[string]*core.CredentialSyncOutcome, sessionID string, result async.Result[*SessionSync]) {
 	switch {
 	case result.Err != nil:
 		slog.Warn("AWS credential synchronization failed for relay session",
@@ -1397,6 +1457,8 @@ func clearFailure(outcomes map[string]*core.CredentialSyncOutcome, sessionID str
 
 // AwsSync is what a sync pass does about one session's AWS credentials: a
 // sealed interface over AwsSyncInstall, AwsSyncPending and AwsSyncUnavailable.
+//
+//sumtype:decl
 type AwsSync interface{ isAwsSync() }
 
 // AwsSyncInstall: the session should hold exactly these.
@@ -1436,6 +1498,8 @@ func (AwsSyncUnavailable) isAwsSync() {}
 // GithubSync is the controller's GitHub token for a session, or why it could
 // not be read: a sealed interface over GithubSyncKnown and
 // GithubSyncUnavailable.
+//
+//sumtype:decl
 type GithubSync interface{ isGithubSync() }
 
 // GithubSyncKnown: the token, nil when the session has none.
@@ -1515,6 +1579,7 @@ type passContext struct {
 	slopcopLogin HostSlopcopLogin
 	login        PassLogin
 	profile      *ProfileLogin
+	publication  *core.TargetPublication
 	triggeredBy  *string
 	// ownLogin is the login this pass read, set only for an
 	// authentication-triggered pass.
@@ -1550,45 +1615,54 @@ func joinedFailures(failures []core.StepFailure) (string, bool) {
 	return strings.Join(unique, "; "), true
 }
 
-// sessionsAreNotCurrent is a test hook. Without a daemon to say which sessions
-// are current, a test run has every session current, unless it sets this to
-// true (then the session records on disk decide). Rust keeps the inverse flag
+// sessionsAreCurrent is a test hook. With no daemon owner to say which
+// sessions are current, nothing is admitted. A test fixture says so for its
+// process: every session is current by default under test fixtures, and a test
+// sets sessionsAreCurrentNone for a session that is not (sessionsAreNotCurrent)
+// or for the production shape (sessionsAreCurrentNone). Rust keeps the flag
 // thread-local; the Go flag is process-wide, so a test that sets it does not
 // run in parallel with others.
-var sessionsAreNotCurrent atomic.Bool
+var sessionsAreCurrent atomic.Int32
+
+const (
+	// sessionsAreCurrentDefault: Some(true) under test fixtures, None
+	// otherwise.
+	sessionsAreCurrentDefault int32 = iota
+	sessionsAreCurrentYes
+	sessionsAreCurrentNo
+	sessionsAreCurrentNone
+)
+
+// fixtureSessionsAreCurrent is Rust's `Option<bool>` for the thread-local.
+func fixtureSessionsAreCurrent() *bool {
+	setting := sessionsAreCurrent.Load()
+	if setting == sessionsAreCurrentDefault {
+		if core.TestFixturesEnabled() {
+			setting = sessionsAreCurrentYes
+		} else {
+			setting = sessionsAreCurrentNone
+		}
+	}
+	switch setting {
+	case sessionsAreCurrentYes:
+		current := true
+		return &current
+	case sessionsAreCurrentNo:
+		current := false
+		return &current
+	}
+	return nil
+}
 
 // targetIsCurrent is whether the session is still the one this target
 // describes. A lifecycle may have completed since the dashboard published its
-// target list.
+// target list. The daemon answers from one owner read through
+// `target_admission`.
 func targetIsCurrent(ctx context.Context, runtime CredentialSyncRuntime, target *core.CredentialSyncTarget) (bool, error) {
 	if runtime != nil {
 		return runtime.CredentialTargetIsCurrent(target)
 	}
-	if core.TestFixturesEnabled() && !sessionsAreNotCurrent.Load() {
-		return true, nil
-	}
-	candidate := *target
-	type reading struct {
-		current bool
-		err     error
-	}
-	read, err := core.SpawnBlockingIn(ctx, func() reading {
-		// Read only: cancellation may leave this blocking read finishing
-		// after admission has been released.
-		config, err := core.ConfigLoad()
-		if err != nil {
-			return reading{err: err}
-		}
-		state, err := store.LoadState()
-		if err != nil {
-			return reading{err: err}
-		}
-		return reading{current: CredentialSyncTargetIsCurrent(&config, state, &candidate)}
-	}).Join(ctx)
-	if err != nil {
-		return false, fmt.Errorf("reload credential sync target: %w", err)
-	}
-	return read.current, read.err
+	return core.OwnerlessAdmission(fixtureSessionsAreCurrent()).IsAdmitted(), nil
 }
 
 // reconcileTarget is one session's reconciliation in one pass. reported says
@@ -1621,9 +1695,10 @@ func reconcileTarget(ctx context.Context, pass *passContext, target *core.Creden
 		pinned = pass.ownLogin
 	}
 	sync, err := ReconcileSession(ctx, pass.relays, target, pass.skills, github, HostLogins{
-		Slopcop: pass.slopcopLogin,
-		Harness: pass.login,
-		Pinned:  pinned,
+		Slopcop:    pass.slopcopLogin,
+		Harness:    pass.login,
+		Pinned:     pinned,
+		Generation: pass.publication.PassTargetOf(target).Generation,
 	}, NewJobHold(nil, pass.runtime))
 	deferred := err != nil && RelayJobDeferredMarks(err)
 	awaitsWorkerObservation := pass.runtime != nil && sync != nil && sync.reportsHeldLogin &&
@@ -1641,7 +1716,7 @@ func reconcileTarget(ctx context.Context, pass *passContext, target *core.Creden
 				reason = "credential sync did not reach the session"
 			}
 			pass.profile.rejected.Mu.Lock()
-			pass.profile.rejected.Logins.EndDelivery(target, requested, reason)
+			pass.profile.rejected.Logins.EndDelivery(pass.publication.PassTargetOf(target), requested, reason)
 			pass.profile.rejected.Mu.Unlock()
 		}
 	}
@@ -1697,6 +1772,8 @@ func reconcileTarget(ctx context.Context, pass *passContext, target *core.Creden
 	}
 }
 
+const notALoginTarget = "not an eligible login target: shares the profile login or uses another authentication scheme"
+
 func loginDisposition(target *core.CredentialSyncTarget, unchangedLogin *core.CredentialSnapshot, actions []core.CredentialSyncAction, failures []core.StepFailure) string {
 	if index := slices.IndexFunc(failures, func(failure core.StepFailure) bool { return failure.Step == core.SyncStepHarnessLogin }); index >= 0 {
 		return "login sync failed: " + failures[index].Detail
@@ -1707,7 +1784,7 @@ func loginDisposition(target *core.CredentialSyncTarget, unchangedLogin *core.Cr
 	case slices.Contains(actions, core.CredentialSyncActionPushed):
 		return "pushed the current profile login"
 	case target.SkipsLoginFileSync:
-		return "not an eligible login target: shares the profile login or uses another authentication scheme"
+		return notALoginTarget
 	case unchangedLogin != nil:
 		return "session already holds the current login"
 	}
@@ -1725,7 +1802,7 @@ type AwsCycleOptions struct {
 	ForceNew bool
 	// Interim is where to report, before the cycle ends, that credentials
 	// were withdrawn while the replacement is pending.
-	Interim               *core.Unbounded[core.CredentialSyncResult]
+	Interim               *async.Unbounded[core.CredentialSyncResult]
 	StaticRefreshInterval time.Duration
 }
 
@@ -1735,7 +1812,7 @@ func DefaultAwsCycleOptions() AwsCycleOptions {
 
 // AwsCycle runs one session's AWS cycle; the string is the session id the
 // cycle ran for.
-func AwsCycle(ctx context.Context, access *SessionAccess, target *core.CredentialSyncTarget, options AwsCycleOptions) (string, Result[*SessionSync]) {
+func AwsCycle(ctx context.Context, access *SessionAccess, target *core.CredentialSyncTarget, options AwsCycleOptions) (string, async.Result[*SessionSync]) {
 	installing := options.Installing
 	// The install lock belongs to the job that takes it; every other exit
 	// releases it here.
@@ -1749,14 +1826,14 @@ func AwsCycle(ctx context.Context, access *SessionAccess, target *core.Credentia
 	// checked before the mint: an AssumeRole call can take seconds.
 	current, err := targetIsCurrent(ctx, access.Runtime, target)
 	if err != nil {
-		return sessionID, Result[*SessionSync]{Err: err}
+		return sessionID, async.Result[*SessionSync]{Err: err}
 	}
 	if !current {
-		return sessionID, Result[*SessionSync]{}
+		return sessionID, async.Result[*SessionSync]{}
 	}
 	source := target.AwsCredentials
 	if source == nil {
-		return sessionID, Result[*SessionSync]{}
+		return sessionID, async.Result[*SessionSync]{}
 	}
 	var withdrawn []core.CredentialSyncAction
 	if source.Role != nil {
@@ -1775,15 +1852,15 @@ func AwsCycle(ctx context.Context, access *SessionAccess, target *core.Credentia
 			turn := installing
 			installing = nil
 			result, err := awsJob(ctx, access, target, turn, reconcile)
-			return sessionID, Result[*SessionSync]{Value: result, Err: err}
+			return sessionID, async.Result[*SessionSync]{Value: result, Err: err}
 		}
 		held, err := awsJob(ctx, access, target, nil, reconcile)
 		if err != nil {
-			return sessionID, Result[*SessionSync]{Err: err}
+			return sessionID, async.Result[*SessionSync]{Err: err}
 		}
 		// Not reached this cycle: the next one tries again.
 		if held == nil {
-			return sessionID, Result[*SessionSync]{}
+			return sessionID, async.Result[*SessionSync]{}
 		}
 		// What the withdrawal did is said now, not when the cycle ends: the
 		// mint may take as long as it takes. Said once: with a sink the final
@@ -1835,7 +1912,7 @@ func AwsCycle(ctx context.Context, access *SessionAccess, target *core.Credentia
 	if err == nil && result != nil {
 		result.Actions = append(withdrawn, result.Actions...)
 	}
-	return sessionID, Result[*SessionSync]{Value: result, Err: err}
+	return sessionID, async.Result[*SessionSync]{Value: result, Err: err}
 }
 
 // awsJob is one AWS job on the session.
@@ -1855,7 +1932,7 @@ type RenewalEnv struct {
 	// Installs orders one session's renewals, so a replaced task's cycle
 	// finishes before its successor's begins.
 	Installs *SessionSteps
-	Results  *core.Unbounded[core.CredentialSyncResult]
+	Results  *async.Unbounded[core.CredentialSyncResult]
 	// Retry is how long after a cycle that did not complete cleanly the next
 	// is tried.
 	Retry time.Duration
@@ -1868,14 +1945,14 @@ func (e *RenewalEnv) Access() *SessionAccess {
 // RenewalWake is a request to renew a session's credentials now, with new
 // ones, and to answer with the cycle's outcome.
 type RenewalWake struct {
-	Reply *OneshotSender[core.CredentialSyncOutcome]
+	Reply *async.OneshotSender[core.CredentialSyncOutcome]
 }
 
 type renewalTask struct {
 	target core.CredentialSyncTarget
 	handle *core.JoinHandle[struct{}]
 	cancel context.CancelFunc
-	wakes  *core.Unbounded[RenewalWake]
+	wakes  *async.Unbounded[RenewalWake]
 }
 
 // RenewalTasks is one renewal task per session with managed AWS credentials,
@@ -1952,7 +2029,7 @@ func (t *RenewalTasks) Sync(ctx context.Context, published []core.CredentialSync
 			continue
 		}
 		target := *wanted[sessionID]
-		wakes := core.NewUnbounded[RenewalWake]()
+		wakes := async.NewUnbounded[RenewalWake]()
 		taskCtx, cancel := context.WithCancel(ctx)
 		handle := core.Spawn(func() struct{} {
 			RenewSessionAws(taskCtx, *env, target, wakes)
@@ -1964,12 +2041,12 @@ func (t *RenewalTasks) Sync(ctx context.Context, published []core.CredentialSync
 
 // Wake asks the session's renewal task to renew now with new credentials. The
 // answer is its cycle's outcome; nil when the session has no task.
-func (t *RenewalTasks) Wake(sessionID string) *OneshotReceiver[core.CredentialSyncOutcome] {
+func (t *RenewalTasks) Wake(sessionID string) *async.OneshotReceiver[core.CredentialSyncOutcome] {
 	task, ok := t.tasks[sessionID]
 	if !ok {
 		return nil
 	}
-	reply, answer := NewOneshot[core.CredentialSyncOutcome]()
+	reply, answer := async.NewOneshot[core.CredentialSyncOutcome]()
 	// A task that has ended no longer reads its wakes. The message, and the
 	// reply in it, is dropped, so the answer reports the renewal's outcome as
 	// unknown, and the next sync restarts the task.
@@ -1992,10 +2069,10 @@ func (t *RenewalTasks) Close() {
 // after any cycle of a replaced task still queued or running, and ends on any
 // path by releasing it. A wake renews now, with new credentials, and answers
 // with the cycle's outcome.
-func RenewSessionAws(ctx context.Context, env RenewalEnv, target core.CredentialSyncTarget, wakes *core.Unbounded[RenewalWake]) {
+func RenewSessionAws(ctx context.Context, env RenewalEnv, target core.CredentialSyncTarget, wakes *async.Unbounded[RenewalWake]) {
 	// Every trigger waiting for a cycle's outcome: a second wake does not
 	// replace the first one's reply.
-	var pending []*OneshotSender[core.CredentialSyncOutcome]
+	var pending []*async.OneshotSender[core.CredentialSyncOutcome]
 	// However the task ends, nothing sent to it stays unanswered: a reply
 	// dropped unsent tells whoever awaits it that the renewal stopped.
 	defer func() {
@@ -2157,18 +2234,18 @@ func backoff(base time.Duration, failures uint32, limit time.Duration) time.Dura
 // through the shared executor's cancellation, and only then does the cache
 // entry's lock (held across the subprocess) come free. A superseded task's
 // stuck helper therefore cannot keep its replacement waiting.
-func startAwsMint(ctx context.Context, target *core.CredentialSyncTarget, source *core.AwsCredentialSource, forceNew bool, staticRefreshInterval time.Duration) (*core.JoinHandle[Result[core.AwsCredentials]], *core.ProcessCancellationGuard) {
+func startAwsMint(ctx context.Context, target *core.CredentialSyncTarget, source *core.AwsCredentialSource, forceNew bool, staticRefreshInterval time.Duration) (*core.JoinHandle[async.Result[core.AwsCredentials]], *core.ProcessCancellationGuard) {
 	sourceCopy := *source
 	sessionID := target.SessionID
 	executor := core.NewCancellableProcessExecutor(new(atomic.Bool))
 	stopsWithTheTask := executor.CancelOnDrop()
-	mint := core.SpawnBlockingIn(ctx, func() Result[core.AwsCredentials] {
+	mint := core.SpawnBlockingIn(ctx, func() async.Result[core.AwsCredentials] {
 		cache := targets.AwsCredentialCacheShared()
 		if forceNew {
 			cache.Forget(sessionID, &sourceCopy)
 		}
 		credentials, err := cache.CredentialsFor(sessionID, &sourceCopy, executor, staticRefreshInterval)
-		return Result[core.AwsCredentials]{Value: credentials, Err: err}
+		return async.Result[core.AwsCredentials]{Value: credentials, Err: err}
 	})
 	return mint, stopsWithTheTask
 }
@@ -2191,29 +2268,29 @@ func CanonicalSessionSkills(target *core.CredentialSyncTarget, format core.Skill
 // worker's hello. Each slot is the archive or the reason it could not be
 // collected; slot 0 is the localhost tree and slot 1 the isolated one.
 type CanonicalSkills struct {
-	plain [2]Result[core.SkillsArchive]
-	gzip  [2]Result[core.SkillsArchive]
+	plain [2]async.Result[core.SkillsArchive]
+	gzip  [2]async.Result[core.SkillsArchive]
 }
 
 func CollectCanonicalSkills(target *core.CredentialSyncTarget) *CanonicalSkills {
 	base := *target
 	base.SkillsScope = core.SkillsScopeIsolated
-	collect := func(format core.SkillsArchiveFormat) [2]Result[core.SkillsArchive] {
-		var isolated, localhost Result[core.SkillsArchive]
+	collect := func(format core.SkillsArchiveFormat) [2]async.Result[core.SkillsArchive] {
+		var isolated, localhost async.Result[core.SkillsArchive]
 		archive, err := CanonicalSessionSkills(&base, format)
 		if err != nil {
-			isolated = Result[core.SkillsArchive]{Err: errors.New(err.Error())}
+			isolated = async.Result[core.SkillsArchive]{Err: errors.New(err.Error())}
 			localhost = isolated
 		} else {
-			isolated = Result[core.SkillsArchive]{Value: archive}
+			isolated = async.Result[core.SkillsArchive]{Value: archive}
 			scoped, err := archive.ForSession(target.Harness, core.SkillsScopeLocalhost, format)
 			if err != nil {
-				localhost = Result[core.SkillsArchive]{Err: errors.New(err.Error())}
+				localhost = async.Result[core.SkillsArchive]{Err: errors.New(err.Error())}
 			} else {
-				localhost = Result[core.SkillsArchive]{Value: scoped}
+				localhost = async.Result[core.SkillsArchive]{Value: scoped}
 			}
 		}
-		return [2]Result[core.SkillsArchive]{localhost, isolated}
+		return [2]async.Result[core.SkillsArchive]{localhost, isolated}
 	}
 	return &CanonicalSkills{
 		plain: collect(core.SkillsArchiveFormatPlain),
@@ -2222,10 +2299,12 @@ func CollectCanonicalSkills(target *core.CredentialSyncTarget) *CanonicalSkills 
 }
 
 func failedCanonicalSkills(reason string) *CanonicalSkills {
-	failure := func() Result[core.SkillsArchive] { return Result[core.SkillsArchive]{Err: errors.New(reason)} }
+	failure := func() async.Result[core.SkillsArchive] {
+		return async.Result[core.SkillsArchive]{Err: errors.New(reason)}
+	}
 	return &CanonicalSkills{
-		plain: [2]Result[core.SkillsArchive]{failure(), failure()},
-		gzip:  [2]Result[core.SkillsArchive]{failure(), failure()},
+		plain: [2]async.Result[core.SkillsArchive]{failure(), failure()},
+		gzip:  [2]async.Result[core.SkillsArchive]{failure(), failure()},
 	}
 }
 
@@ -2356,12 +2435,17 @@ type HostLogins struct {
 	Harness PassLogin
 	// Pinned: see SessionCanonical.Pinned.
 	Pinned *CanonicalLogin
+	// Generation is the generation of the session's target in the publication
+	// the pass took it from.
+	Generation uint64
 }
 
 // PassLogin is where a pass finds the profile's login. Decided once per pass,
 // from `HarnessKind.LoginStore`, so every session of the profile agrees on
 // it: a sealed interface over PassLoginShared and PassLoginPerSession. (The
 // Keychain variant exists in tests only; it is a passLoginReader.)
+//
+//sumtype:decl
 type PassLogin interface{ isPassLogin() }
 
 // PassLoginShared: one login for the whole profile.
@@ -2376,6 +2460,8 @@ func (PassLoginPerSession) isPassLogin() {}
 // passLoginReader is a PassLogin that reads the profile's login itself: the
 // test-only Keychain variant, which reads the macOS Keychain once for the
 // whole pass.
+//
+//sumtype:decl
 type passLoginReader interface {
 	PassLogin
 	readLogin(target *core.CredentialSyncTarget) (*CanonicalLogin, error)
@@ -2391,7 +2477,8 @@ type passLoginReader interface {
 // under the lock, creates a refusal. This only re-checks whether the login has
 // changed since, so during a renewal it can lag but never invent one.
 func CurrentClaudeAccessToken(ctx context.Context, profile *core.HarnessProfile) *string {
-	if profile.Kind != core.HarnessKindClaude || !profile.AuthScheme().UsesNativeLoginFile() {
+	if profile.Kind != core.HarnessKindClaude ||
+		!core.CopiedLoginCustody(profile.Kind, core.LoginSchemeOf(profile.AuthScheme())).HoldsPullableCopy() {
 		return nil
 	}
 	store := profile.Kind.LoginStore(core.HarnessHostCurrent(), profile.Home)
@@ -2414,10 +2501,10 @@ type ProfileLogin struct {
 	// one-slot semaphore, so a waiter can give up with its context.
 	decide chan struct{}
 	// current is the last reading: nil before the first.
-	current    *WatchSender[*Result[*CanonicalLogin]]
+	current    *async.WatchSender[*async.Result[*CanonicalLogin]]
 	deliveries SessionSteps
 	rejected   *DeliveryRegistry
-	events     *core.Unbounded[PassEvent]
+	events     *async.Unbounded[PassEvent]
 	// active counts the passes running with this owner: the coordinator keeps
 	// an owner that one still uses.
 	active atomic.Int32
@@ -2425,9 +2512,8 @@ type ProfileLogin struct {
 
 // NewProfileLogin makes a profile's login owner. events is where it reports
 // a pull (nil: nowhere).
-func NewProfileLogin(events *core.Unbounded[PassEvent], rejected *DeliveryRegistry) *ProfileLogin {
-	current, receiver := NewWatch[*Result[*CanonicalLogin]](nil)
-	receiver.Close()
+func NewProfileLogin(events *async.Unbounded[PassEvent], rejected *DeliveryRegistry) *ProfileLogin {
+	current, _ := async.NewWatch[*async.Result[*CanonicalLogin]](nil)
 	return &ProfileLogin{
 		decide:   make(chan struct{}, 1),
 		current:  current,
@@ -2474,7 +2560,7 @@ func (p *ProfileLogin) Refresh(ctx context.Context, runtime CredentialSyncRuntim
 	if loginErr == nil {
 		published = login
 	}
-	p.current.SendReplace(&Result[*CanonicalLogin]{Value: login, Err: loginErr})
+	p.current.SendReplace(&async.Result[*CanonicalLogin]{Value: login, Err: loginErr})
 	return changed && beforeErr == nil, published
 }
 
@@ -2556,18 +2642,32 @@ func (p *ProfileLogin) fingerprint(target *core.CredentialSyncTarget) *string {
 	return &fingerprint
 }
 
-func (p *ProfileLogin) beginDelivery(runtime CredentialSyncRuntime, target *core.CredentialSyncTarget) {
+func (p *ProfileLogin) beginDelivery(runtime CredentialSyncRuntime, pass core.PassTarget) {
+	target := pass.Target
 	if runtime != nil && runtime.CredentialSessionEnded(target.SessionID) {
+		return
+	}
+	// A session that does not take the profile's login still has one delivery
+	// entry, and it must be this profile's at this generation: a wait on the
+	// entry of a profile the session has left would never end.
+	if target.SkipsLoginFileSync {
+		p.rejected.Mu.Lock()
+		defer p.rejected.Mu.Unlock()
+		p.rejected.Logins.SettleDelivery(pass, notALoginTarget)
 		return
 	}
 	fingerprint := p.fingerprint(target)
 	p.rejected.Mu.Lock()
 	defer p.rejected.Mu.Unlock()
 	if fingerprint == nil {
-		p.rejected.Logins.EndDelivery(target, nil, "profile has no current readable login")
+		// The pass could not read the login. It records that on its own entry
+		// and keeps what the entry saved (a rejected install), so the next
+		// pass with the same login and worker snapshot does not send it
+		// again.
+		p.rejected.Logins.UnreadableDelivery(pass, "profile has no current readable login")
 		return
 	}
-	p.rejected.Logins.StartDelivery(target, *fingerprint)
+	p.rejected.Logins.StartDelivery(pass, *fingerprint)
 }
 
 func (p *ProfileLogin) send(event PassEvent) {
@@ -2597,7 +2697,7 @@ func (p *ProfileLogin) adopt(ctx context.Context, target *core.CredentialSyncTar
 		// A pull and the host's own concurrent renewal both invalidate the
 		// deliveries selected against the previous generation.
 		reread, rereadErr := p.read(ctx, target, false)
-		p.current.SendReplace(&Result[*CanonicalLogin]{Value: reread, Err: rereadErr})
+		p.current.SendReplace(&async.Result[*CanonicalLogin]{Value: reread, Err: rereadErr})
 		p.send(PassEventPulled{ProfileID: target.ProfileID})
 	}
 	return installed, nil
@@ -2653,7 +2753,7 @@ func readCanonicalLogin(target *core.CredentialSyncTarget, login PassLogin) (*Ca
 // one step that needs it.
 type SessionCanonical struct {
 	profile *ProfileLogin
-	Login   Result[*CanonicalLogin]
+	Login   async.Result[*CanonicalLogin]
 	// Pinned is the reading an authentication-triggered pass took at its
 	// start, for the session that failed. Only its evidence is used (that it
 	// was read under the native lock, after this failure); the session is
@@ -2662,6 +2762,10 @@ type SessionCanonical struct {
 	Skills       *CanonicalSkills
 	Github       GithubSync
 	SlopcopLogin HostSlopcopLogin
+	// Generation is the generation of the session's target in the publication
+	// the pass took it from; what a change to the session's delivery entry is
+	// judged by.
+	Generation uint64
 }
 
 func ReadSessionCanonical(target *core.CredentialSyncTarget, skills *CanonicalSkills, github GithubSync, login PassLogin) *SessionCanonical {
@@ -2672,10 +2776,10 @@ func ReadSessionCanonical(target *core.CredentialSyncTarget, skills *CanonicalSk
 	}
 	// A profile without a login file has nothing to read.
 	if target.SkipsLoginFileSync {
-		canonical.Login = Result[*CanonicalLogin]{Err: errors.New("not synchronized")}
+		canonical.Login = async.Result[*CanonicalLogin]{Err: errors.New("not synchronized")}
 	} else {
 		read, err := readCanonicalLogin(target, login)
-		canonical.Login = Result[*CanonicalLogin]{Value: read, Err: err}
+		canonical.Login = async.Result[*CanonicalLogin]{Value: read, Err: err}
 	}
 	if shared, ok := login.(PassLoginShared); ok {
 		canonical.profile = shared.Profile
@@ -2685,6 +2789,8 @@ func ReadSessionCanonical(target *core.CredentialSyncTarget, skills *CanonicalSk
 
 // SyncWork is what a session's worker connection is asked to do: a sealed
 // interface over SyncWorkFull and SyncWorkAws.
+//
+//sumtype:decl
 type SyncWork interface{ isSyncWork() }
 
 // SyncWorkFull: every sync step of the profile's pass.
@@ -2703,6 +2809,7 @@ func ReconcileSession(ctx context.Context, relays SessionRelays, target *core.Cr
 	canonical := ReadSessionCanonical(target, skills, github, host.Harness)
 	canonical.Pinned = host.Pinned
 	canonical.SlopcopLogin = host.Slopcop
+	canonical.Generation = host.Generation
 	return RunOnSession(ctx, relays, target, SyncWorkFull{Canonical: canonical}, hold)
 }
 
@@ -2774,7 +2881,7 @@ func runWork(ctx context.Context, relay *RelayClient, target *core.CredentialSyn
 			if canonical.profile != nil {
 				canonical.profile.Refresh(ctx, runtime, target, false)
 				login, err := canonical.profile.forTarget(target)
-				canonical.Login = Result[*CanonicalLogin]{Value: login, Err: err}
+				canonical.Login = async.Result[*CanonicalLogin]{Value: login, Err: err}
 			} else {
 				type reading struct {
 					login *CanonicalLogin
@@ -2787,7 +2894,7 @@ func runWork(ctx context.Context, relay *RelayClient, target *core.CredentialSyn
 				if err != nil {
 					return SessionSync{}, fmt.Errorf("canonical login reader stopped: %w", err)
 				}
-				canonical.Login = Result[*CanonicalLogin]{Value: read.login, Err: read.err}
+				canonical.Login = async.Result[*CanonicalLogin]{Value: read.login, Err: read.err}
 			}
 		}
 		return ReconcileOn(ctx, relay, target, canonical)
@@ -2808,7 +2915,7 @@ func ReconcileOn(ctx context.Context, relay *RelayClient, target *core.Credentia
 	effectiveLogin := canonical.Login
 	if !target.SkipsLoginFileSync && canonical.profile != nil {
 		login, err := canonical.profile.forTarget(target)
-		effectiveLogin = Result[*CanonicalLogin]{Value: login, Err: err}
+		effectiveLogin = async.Result[*CanonicalLogin]{Value: login, Err: err}
 	}
 	var reads []core.RelayRequest
 	if _, err := canonical.Skills.forFormat(relay.SkillsArchiveFormat(), target.SkillsScope); err == nil {
@@ -2852,14 +2959,25 @@ func ReconcileOn(ctx context.Context, relay *RelayClient, target *core.Credentia
 			// The pinned reading was taken after this failure, so evidence
 			// from an earlier failure's pass can never count. Otherwise the
 			// verdict is unknown.
-			if pinned := canonical.Pinned; pinned != nil &&
-				(login.readUnderLock || (pinned.readUnderLock && slices.Equal(pinned.Bytes, login.Bytes))) {
+			var loginToken *string
+			if canonical.Pinned != nil {
 				if fingerprint, ok := core.ClaudeAccessTokenFingerprint(login.Bytes); ok {
-					sync.CurrentAccessToken = &fingerprint
+					loginToken = &fingerprint
 				}
 			}
+			evidence := core.RefusalEvidence{
+				LoginToken:     loginToken,
+				LoginUnderLock: login.readUnderLock,
+			}
+			if pinned := canonical.Pinned; pinned != nil {
+				evidence.Pinned = &core.PinnedReading{
+					UnderLock: pinned.readUnderLock,
+					SameBytes: slices.Equal(pinned.Bytes, login.Bytes),
+				}
+			}
+			sync.CurrentAccessToken = core.LockedEvidence(&evidence)
 			snapshot, err := reconcileCredentialsObserved(ctx, relay, target, login.Access, &login.Credential, login.Bytes,
-				&sync.Actions, canonical.profile, observed["credential_state"])
+				&sync.Actions, deliveryOwner{profile: canonical.profile, generation: canonical.Generation}, observed["credential_state"])
 			if err == nil {
 				sync.UnchangedLogin = snapshot
 				// A pull made the session's copy the profile's, so the login
@@ -2911,12 +3029,12 @@ func ReconcileOn(ctx context.Context, relay *RelayClient, target *core.Credentia
 }
 
 // observeReads pipelines independent reads and keys each reply by its method.
-func observeReads(ctx context.Context, relay *RelayClient, reads []core.RelayRequest) (map[string]*Result[core.RelayResponsePayload], error) {
+func observeReads(ctx context.Context, relay *RelayClient, reads []core.RelayRequest) (map[string]*async.Result[core.RelayResponsePayload], error) {
 	replies, err := relay.CallMany(ctx, reads)
 	if err != nil {
 		return nil, err
 	}
-	observed := make(map[string]*Result[core.RelayResponsePayload], len(reads))
+	observed := make(map[string]*async.Result[core.RelayResponsePayload], len(reads))
 	for index, request := range reads {
 		observed[core.RelayRequestMethodName(request)] = &replies[index]
 	}
@@ -3110,14 +3228,14 @@ func reconcileAws(ctx context.Context, relay *RelayClient, aws AwsSync) (*core.C
 type CredentialSyncJob struct {
 	Target core.CredentialSyncTarget
 	Work   SyncWork
-	Reply  *OneshotSender[Result[SessionSync]]
+	Reply  *async.OneshotSender[async.Result[SessionSync]]
 	Hold   JobHold
 }
 
 // QueueCredentialSyncJob makes the job, the receiver of its answer, and the
 // guard that abandons the job if the awaiting task stops first.
-func QueueCredentialSyncJob(target core.CredentialSyncTarget, work SyncWork, hold JobHold) (*CredentialSyncJob, *OneshotReceiver[Result[SessionSync]], *QueuedJob) {
-	reply, response := NewOneshot[Result[SessionSync]]()
+func QueueCredentialSyncJob(target core.CredentialSyncTarget, work SyncWork, hold JobHold) (*CredentialSyncJob, *async.OneshotReceiver[async.Result[SessionSync]], *QueuedJob) {
+	reply, response := async.NewOneshot[async.Result[SessionSync]]()
 	queued := &QueuedJob{hold: hold}
 	return &CredentialSyncJob{Target: target, Work: work, Reply: reply, Hold: hold}, response, queued
 }
@@ -3135,26 +3253,26 @@ func (j *CredentialSyncJob) Run(ctx context.Context, relay *RelayClient) {
 		slog.Debug("credential sync dropped: no longer wanted", "session_id", j.Target.SessionID)
 		// Deferred, not failed: the awaiting side, if it is still there, tries
 		// again in the next cycle.
-		j.Reply.Send(Result[SessionSync]{Err: &RelayJobDeferred{Reason: "the credential sync was abandoned before it started"}})
+		j.Reply.Send(async.Result[SessionSync]{Err: &RelayJobDeferred{Reason: "the credential sync was abandoned before it started"}})
 		return
 	}
 	// A lifecycle may have completed since the target was published.
 	current, err := targetIsCurrent(ctx, j.Hold.runtime(), &j.Target)
 	if err != nil {
 		j.Hold.finish()
-		j.Reply.Send(Result[SessionSync]{Err: err})
+		j.Reply.Send(async.Result[SessionSync]{Err: err})
 		return
 	}
 	if !current {
 		j.Hold.finish()
-		j.Reply.Send(Result[SessionSync]{Err: &RelayJobDeferred{Reason: "the session changed before the credential sync ran"}})
+		j.Reply.Send(async.Result[SessionSync]{Err: &RelayJobDeferred{Reason: "the session changed before the credential sync ran"}})
 		return
 	}
 	sync, err := runWork(ctx, relay, &j.Target, j.Work, j.Hold.runtime())
 	// Released before the answer, so whoever awaits it can take the session's
 	// install lock at once.
 	j.Hold.finish()
-	if !j.Reply.Send(Result[SessionSync]{Value: sync, Err: err}) {
+	if !j.Reply.Send(async.Result[SessionSync]{Value: sync, Err: err}) {
 		slog.Debug("credential sync result receiver was already closed", "session_id", j.Target.SessionID)
 	}
 }
@@ -3162,7 +3280,7 @@ func (j *CredentialSyncJob) Run(ctx context.Context, relay *RelayClient) {
 func (j *CredentialSyncJob) Refuse(err error) {
 	slog.Debug("credential sync job refused by the session actor",
 		"session_id", j.Target.SessionID, "reason", err.Error())
-	if !j.Reply.Send(Result[SessionSync]{Err: err}) {
+	if !j.Reply.Send(async.Result[SessionSync]{Err: err}) {
 		slog.Debug("credential sync refusal receiver was already closed", "session_id", j.Target.SessionID)
 	}
 }
@@ -3170,7 +3288,7 @@ func (j *CredentialSyncJob) Refuse(err error) {
 // AdoptCopiedLogin: canonical adoption uses the same locked file/Keychain path
 // as ordinary sync.
 func AdoptCopiedLogin(ctx context.Context, profile *core.HarnessProfile, data []byte) (bool, error) {
-	if !profile.AuthScheme().UsesNativeLoginFile() {
+	if !core.CopiedLoginCustody(profile.Kind, core.LoginSchemeOf(profile.AuthScheme())).HoldsPullableCopy() {
 		return false, errors.New("profile no longer uses a native login")
 	}
 	harvestable, err := core.HarvestableLoginBytes(profile.Kind, data)
@@ -3206,8 +3324,7 @@ func DrainRetiredLogins(ctx context.Context, relay *RelayClient, pending []core.
 		return adopted, nil
 	}
 	var failure error
-	rpcFailed := false
-	deferredScan := false
+	var scan core.ScanEnd
 	seen := map[string]struct{}{}
 	var cursor *string
 	for {
@@ -3216,35 +3333,45 @@ func DrainRetiredLogins(ctx context.Context, relay *RelayClient, pending []core.
 			return adopted, err
 		}
 		// Pre-93 workers cannot prove absence: they have no receipt RPC.
-		deferredScan = deferredScan || deferred || relay.ProtocolVersion() < core.RelayRetiredLoginAndContinuityProtocol
-		if hasMore && (len(logins) == 0 || (cursor != nil && logins[len(logins)-1].ID <= *cursor)) {
-			return adopted, errors.New("retired login cursor did not advance")
-		}
+		scan.Deferred = scan.Deferred || deferred || relay.ProtocolVersion() < core.RelayRetiredLoginAndContinuityProtocol
+		var lastID *string
 		if len(logins) > 0 {
 			last := logins[len(logins)-1].ID
-			cursor = &last
-		} else {
-			cursor = nil
+			lastID = &last
 		}
+		if !core.PageAdvances(cursor, lastID, hasMore) {
+			return adopted, errors.New("retired login cursor did not advance")
+		}
+		cursor = lastID
 		for _, login := range logins {
 			seen[login.ID] = struct{}{}
-			index := slices.IndexFunc(pending, func(auth core.PendingRetiredLogin) bool {
-				return auth.OperationID == login.ID &&
-					auth.SourceProfileID == login.ProfileID &&
-					auth.HarnessKind == login.Harness &&
-					auth.StoreID == login.StoreID
-			})
-			if index < 0 {
+			authorized := core.Authorize(&core.ReceiptIdentity{
+				OperationID: login.ID,
+				ProfileID:   login.ProfileID,
+				Harness:     login.Harness,
+				StoreID:     login.StoreID,
+			}, pending)
+			var sourceProfile *core.HarnessProfile
+			sourceState := core.SourceProfileMissing
+			if authorized != nil {
+				if found, ok := profile(authorized.SourceProfileID); ok {
+					sourceProfile = found
+					sourceState = core.SourceProfilePresent
+					if found.Kind != authorized.HarnessKind {
+						sourceState = core.SourceProfileHarnessDiffers
+					}
+				}
+			}
+			plan := core.ReceiptPlanOf(authorized != nil, sourceState)
+			if authorized == nil {
 				slog.Warn("refusing unauthorized retired login", "operation_id", login.ID)
 				failure = errors.New("unauthorized retired login")
 				continue
 			}
-			auth := pending[index]
+			auth := *authorized
 			err := func() error {
-				if sourceProfile, ok := profile(auth.SourceProfileID); ok {
-					if sourceProfile.Kind != auth.HarnessKind {
-						return errors.New("retired login harness differs from source profile")
-					}
+				switch plan {
+				case core.ReceiptPlanAdopt:
 					installed, err := AdoptCopiedLogin(ctx, sourceProfile, login.Bytes)
 					if err != nil {
 						return err
@@ -3252,11 +3379,15 @@ func DrainRetiredLogins(ctx context.Context, relay *RelayClient, pending []core.
 					if installed {
 						adopted[auth.SourceProfileID] = struct{}{}
 					}
-				} else {
+				case core.ReceiptPlanRetain:
+					return errors.New("retired login harness differs from source profile")
+				case core.ReceiptPlanDiscardWithoutAdopting:
 					slog.Info("retired login source profile no longer exists", "profile_id", auth.SourceProfileID)
+				default:
+					return fmt.Errorf("retired login plan %d cannot proceed", plan)
 				}
 				if err := relay.AckRetiredLogin(ctx, login.ID, core.CredentialFingerprint(login.Bytes)); err != nil {
-					rpcFailed = true
+					scan.RpcFailed = true
 					return err
 				}
 				return clear(login.ID)
@@ -3271,7 +3402,7 @@ func DrainRetiredLogins(ctx context.Context, relay *RelayClient, pending []core.
 			break
 		}
 	}
-	if !deferredScan && !rpcFailed {
+	if scan.ProvesAbsence() {
 		for _, auth := range pending {
 			if _, present := seen[auth.OperationID]; present {
 				continue
@@ -3295,10 +3426,19 @@ func DrainRetiredLogins(ctx context.Context, relay *RelayClient, pending []core.
 }
 
 func ReconcileCredentials(ctx context.Context, relay *RelayClient, target *core.CredentialSyncTarget, access *LoginAccess, canonical *core.CredentialSnapshot, canonicalBytes []byte, actions *[]core.CredentialSyncAction, owner *ProfileLogin) (*core.CredentialSnapshot, error) {
-	return reconcileCredentialsObserved(ctx, relay, target, access, canonical, canonicalBytes, actions, owner, nil)
+	return reconcileCredentialsObserved(ctx, relay, target, access, canonical, canonicalBytes, actions, deliveryOwner{profile: owner}, nil)
 }
 
-func reconcileCredentialsObserved(ctx context.Context, relay *RelayClient, target *core.CredentialSyncTarget, access *LoginAccess, canonicalLogin *core.CredentialSnapshot, canonicalBytes []byte, actions *[]core.CredentialSyncAction, owner *ProfileLogin, observed *Result[core.RelayResponsePayload]) (*core.CredentialSnapshot, error) {
+// deliveryOwner is who a reconciliation delivers for: the profile's owner
+// (none without a coordinator) and the generation of the session's target the
+// pass took.
+type deliveryOwner struct {
+	profile    *ProfileLogin
+	generation uint64
+}
+
+func reconcileCredentialsObserved(ctx context.Context, relay *RelayClient, target *core.CredentialSyncTarget, access *LoginAccess, canonicalLogin *core.CredentialSnapshot, canonicalBytes []byte, actions *[]core.CredentialSyncAction, delivery deliveryOwner, observed *async.Result[core.RelayResponsePayload]) (*core.CredentialSnapshot, error) {
+	owner, generation := delivery.profile, delivery.generation
 	var session core.CredentialSnapshot
 	if observed != nil {
 		if observed.Err != nil {
@@ -3337,7 +3477,7 @@ func reconcileCredentialsObserved(ctx context.Context, relay *RelayClient, targe
 			if installed.Present && installed.Fingerprint == core.CredentialFingerprint(data) {
 				*actions = append(*actions, core.CredentialSyncActionPushed)
 			} else {
-				return nil, loginInstallMismatch(owner, target, canonicalBytes, installed)
+				return nil, loginInstallMismatch(owner, target, generation, canonicalBytes, installed)
 			}
 		}
 		return nil, nil
@@ -3350,93 +3490,114 @@ func reconcileCredentialsObserved(ctx context.Context, relay *RelayClient, targe
 		// What the session should hold: the profile's login, as a harness may
 		// hold it. For Claude that omits the refresh token, so the copy can
 		// never spend the grant the daemon alone refreshes (#1490).
-		desiredBytes := bytes
-		if kind.CopiesOmitRefreshToken() {
-			desiredBytes = core.CredentialCopyForHarness(kind, bytes)
+		desiredBytes, desired := core.DesiredLogin(kind, &current, bytes)
+		view := core.LoginView{
+			Kind:      kind,
+			Canonical: &current,
+			Desired:   &desired,
+			Session:   &session,
+			Unchanged: unchanged,
 		}
-		desired := core.CredentialSnapshotAbsent()
-		if current.Present {
-			desired = core.CredentialSnapshotOf(kind, desiredBytes)
-		}
-		switch sessionCopyAction(kind, &current, &desired, &session) {
-		case core.SyncActionNone:
-			if current.Present && session.Present && current.Fingerprint != session.Fingerprint &&
-				current.FreshnessEpochMs == nil && session.FreshnessEpochMs == nil {
-				slog.Warn("credential copies differ but neither reports a refresh time; leaving both alone",
-					"session_id", target.SessionID, "profile_id", target.ProfileID)
-			}
-			// Only this original, identical snapshot can identify the login
-			// the failing session held. A concurrent refresh is not evidence
-			// that the newly observed login was refused. A copy without the
-			// refresh token holds the same login.
-			if unchanged && current.Present && session.Present && session.Fingerprint == desired.Fingerprint {
-				held := current
-				return &held, nil
-			}
-			return nil, nil
-		case core.SyncActionPush:
-			installed, err := relay.InstallCredentials(ctx, desiredBytes)
-			if err != nil {
-				return nil, fmt.Errorf("push profile login: %w", err)
-			}
-			if installed.Present && installed.Fingerprint == desired.Fingerprint {
-				logCredentialTransfer("pushed", target, &session, &installed)
-				*actions = append(*actions, core.CredentialSyncActionPushed)
-				return nil, nil
-			}
-			if sessionCopyAction(kind, &current, &desired, &installed) != core.SyncActionPull {
-				return nil, loginInstallMismatch(owner, target, bytes, installed)
-			}
-			session = installed
-			continue
-		case core.SyncActionPull:
-			received, err := relay.ReadCredentials(ctx)
-			if err != nil {
-				return nil, err
-			}
-			if err := core.ValidateCredentialPayload(kind, received); err != nil {
-				return nil, fmt.Errorf("session %s returned an unusable credential file: %w", target.SessionID, err)
-			}
-			incoming := core.CredentialSnapshotOf(kind, received)
-			// A copy without the refresh token cannot become the profile's
-			// login, however late it expires, nor bring back a login the host
-			// no longer has (a logout).
-			if kind.CopiesOmitRefreshToken() && !core.CredentialHoldsRefreshToken(kind, received) {
-				slog.Debug("the session's credential copy expires later but holds no refresh token; leaving both alone",
-					"session_id", target.SessionID, "profile_id", target.ProfileID)
-				return nil, nil
-			}
-			// Into where the profile's login is kept: its file, or on a Mac the
-			// Keychain (#1491 review: a session that refreshed the shared
-			// grant holds the only live refresh token).
-			var installed core.CredentialInstall
-			if owner != nil {
-				installed, err = owner.adopt(ctx, target, received)
-			} else {
-				installed, err = access.installIfNewer(ctx, kind, received)
-			}
-			if err != nil {
-				return nil, fmt.Errorf("install fresher credentials from session %s for profile %s: %w", target.SessionID, target.ProfileID, err)
-			}
-			if installed.Installed {
-				logCredentialTransfer("pulled", target, &current, &installed.Snapshot)
-				*actions = append(*actions, core.CredentialSyncActionPulled)
-				if !kind.CopiesOmitRefreshToken() {
+		// Every decision after a reply is LoginStepOf's; this loop only
+		// performs the request it asks for.
+		step := core.LoginStepOf(&view, core.LoginReplyObserved{})
+		var pushed *core.CredentialSnapshot
+	steps:
+		for {
+			switch next := step.(type) {
+			case core.LoginStepDone:
+				switch end := next.End.(type) {
+				case core.LoginEndInSync:
+					if end.Unordered {
+						slog.Warn("credential copies differ but neither reports a refresh time; leaving both alone",
+							"session_id", target.SessionID, "profile_id", target.ProfileID)
+					}
+					if end.Unchanged {
+						held := current
+						return &held, nil
+					}
 					return nil, nil
-				}
-				// The adopted login still sits in the session with its refresh
-				// token: fall through to reread the profile and push the copy
-				// without it back.
-			} else {
-				if installed.Snapshot.Equal(current) && incoming.Equal(session) {
+				case core.LoginEndPushed:
+					return nil, nil
+				case core.LoginEndPushMismatch:
+					if pushed == nil {
+						panic("a push precedes a mismatch")
+					}
+					return nil, loginInstallMismatch(owner, target, generation, bytes, *pushed)
+				case core.LoginEndCopyIgnored:
+					slog.Debug("the session's credential copy expires later but holds no refresh token; leaving both alone",
+						"session_id", target.SessionID, "profile_id", target.ProfileID)
+					return nil, nil
+				case core.LoginEndPulled:
+					return nil, nil
+				case core.LoginEndNoProgress:
 					return nil, fmt.Errorf("profile %s retained its credentials without accepting the newer session login or observing a changed snapshot", target.ProfileID)
 				}
-				session = incoming
+				panic(fmt.Sprintf("unclassified login end %T", next.End))
+			case core.LoginStepPush:
+				installed, err := relay.InstallCredentials(ctx, desiredBytes)
+				if err != nil {
+					return nil, fmt.Errorf("push profile login: %w", err)
+				}
+				// What is reported comes from LoginStepOf's answer alone.
+				step = core.LoginStepOf(&view, core.LoginReplyInstalled{Snapshot: &installed})
+				if done, ok := step.(core.LoginStepDone); ok {
+					if _, pushedEnd := done.End.(core.LoginEndPushed); pushedEnd {
+						logCredentialTransfer("pushed", target, &session, &installed)
+						*actions = append(*actions, core.CredentialSyncActionPushed)
+					}
+				}
+				pushed = &installed
+			case core.LoginStepPull:
+				received, err := relay.ReadCredentials(ctx)
+				if err != nil {
+					return nil, err
+				}
+				if err := core.ValidateCredentialPayload(kind, received); err != nil {
+					return nil, fmt.Errorf("session %s returned an unusable credential file: %w", target.SessionID, err)
+				}
+				incoming := core.CredentialSnapshotOf(kind, received)
+				step = core.LoginStepOf(&view, core.LoginReplyReceived{
+					Incoming:          &incoming,
+					HoldsRefreshToken: core.CredentialHoldsRefreshToken(kind, received),
+				})
+				if _, adopt := step.(core.LoginStepAdopt); adopt {
+					// Into where the profile's login is kept: its file, or on
+					// a Mac the Keychain (#1491 review: a session that
+					// refreshed the shared grant holds the only live refresh
+					// token).
+					var installed core.CredentialInstall
+					if owner != nil {
+						installed, err = owner.adopt(ctx, target, received)
+					} else {
+						installed, err = access.installIfNewer(ctx, kind, received)
+					}
+					if err != nil {
+						return nil, fmt.Errorf("install fresher credentials from session %s for profile %s: %w", target.SessionID, target.ProfileID, err)
+					}
+					if installed.Installed {
+						logCredentialTransfer("pulled", target, &current, &installed.Snapshot)
+						*actions = append(*actions, core.CredentialSyncActionPulled)
+					}
+					step = core.LoginStepOf(&view, core.LoginReplyAdopted{
+						Incoming:  &incoming,
+						Installed: installed.Installed,
+						Retained:  &installed.Snapshot,
+					})
+				}
+			case core.LoginStepAdopt:
+				panic("an adoption follows a received copy")
+			case core.LoginStepReread:
+				// A destination retained a different generation. Reconcile
+				// that actual state now, rather than turning a stale decision
+				// into a clean check. Every repeat follows a changed
+				// snapshot; no lock spans relay I/O.
+				session = next.Session
+				break steps
+			default:
+				panic(fmt.Sprintf("unclassified login step %T", step))
 			}
 		}
-		// A destination retained a different generation. Reconcile that actual
-		// state now, rather than turning a stale decision into a clean check.
-		// Every repeat follows a changed snapshot; no lock spans relay I/O.
 		unchanged = false
 		if owner != nil {
 			login, err := owner.forTarget(target)
@@ -3454,7 +3615,7 @@ func reconcileCredentialsObserved(ctx context.Context, relay *RelayClient, targe
 	}
 }
 
-func loginInstallMismatch(owner *ProfileLogin, target *core.CredentialSyncTarget, requested []byte, observed core.CredentialSnapshot) error {
+func loginInstallMismatch(owner *ProfileLogin, target *core.CredentialSyncTarget, generation uint64, requested []byte, observed core.CredentialSnapshot) error {
 	const reason = "worker did not retain the installed profile login"
 	if owner != nil {
 		if fingerprint := owner.fingerprint(target); fingerprint != nil {
@@ -3469,38 +3630,12 @@ func loginInstallMismatch(owner *ProfileLogin, target *core.CredentialSyncTarget
 			}
 			if requestedFingerprint != nil && *requestedFingerprint == *fingerprint {
 				owner.rejected.Mu.Lock()
-				owner.rejected.Logins.RecordDelivery(target, *fingerprint, core.LoginDeliveryStateConcluded{Reason: reason}, &observed)
+				owner.rejected.Logins.ConcludeDelivery(core.PassTarget{Target: target, Generation: generation}, *fingerprint, core.LoginDeliveryStateConcluded{Reason: reason}, &observed)
 				owner.rejected.Mu.Unlock()
 			}
 		}
 	}
 	return errors.New(reason)
-}
-
-// sessionCopyAction: which way a session's copy and the profile's login
-// converge. desired is the profile's login as the session may hold it.
-//
-// A harness whose copies omit the refresh token never lets a copy replace the
-// profile unless it is strictly newer (it carries its own login): a copy that
-// merely expires later has no refresh token to adopt. Otherwise the session
-// is pushed whenever it differs from desired, so a copy staged before that
-// rule, which still holds the refresh token, converges at the same expiry.
-func sessionCopyAction(kind core.HarnessKind, canonical *core.CredentialSnapshot, desired *core.CredentialSnapshot, session *core.CredentialSnapshot) core.SyncAction {
-	action := core.Reconcile(canonical, session)
-	if !kind.CopiesOmitRefreshToken() || action == core.SyncActionPull {
-		return action
-	}
-	if !canonical.Present {
-		return action
-	}
-	if !session.Present {
-		return core.SyncActionPush
-	}
-	if session.Fingerprint == desired.Fingerprint ||
-		(canonical.FreshnessEpochMs == nil && session.FreshnessEpochMs == nil) {
-		return core.SyncActionNone
-	}
-	return core.SyncActionPush
 }
 
 // logCredentialTransfer records which way a login moved, never its bytes.
@@ -3543,7 +3678,7 @@ func ReconcileGithubToken(ctx context.Context, relay *RelayClient, target *core.
 	return reconcileGithubTokenObserved(ctx, relay, target, canonical, nil)
 }
 
-func reconcileGithubTokenObserved(ctx context.Context, relay *RelayClient, target *core.CredentialSyncTarget, canonical *string, observed *Result[core.RelayResponsePayload]) (*core.CredentialSyncAction, error) {
+func reconcileGithubTokenObserved(ctx context.Context, relay *RelayClient, target *core.CredentialSyncTarget, canonical *string, observed *async.Result[core.RelayResponsePayload]) (*core.CredentialSyncAction, error) {
 	var session core.GithubTokenSnapshot
 	var err error
 	if observed != nil {
@@ -3607,7 +3742,7 @@ func ReconcileSlopcopLogin(ctx context.Context, relay *RelayClient, target *core
 	return reconcileSlopcopLoginObserved(ctx, relay, target, host, nil)
 }
 
-func reconcileSlopcopLoginObserved(ctx context.Context, relay *RelayClient, target *core.CredentialSyncTarget, host HostSlopcopLogin, observed *Result[core.RelayResponsePayload]) (*core.CredentialSyncAction, error) {
+func reconcileSlopcopLoginObserved(ctx context.Context, relay *RelayClient, target *core.CredentialSyncTarget, host HostSlopcopLogin, observed *async.Result[core.RelayResponsePayload]) (*core.CredentialSyncAction, error) {
 	if !syncsSlopcopLogin(*target) {
 		return nil, nil
 	}
@@ -3680,7 +3815,7 @@ func ReconcileSkills(ctx context.Context, relay *RelayClient, target *core.Crede
 	return reconcileSkillsObserved(ctx, relay, target, canonical, nil)
 }
 
-func reconcileSkillsObserved(ctx context.Context, relay *RelayClient, target *core.CredentialSyncTarget, canonical *core.SkillsArchive, observed *Result[core.RelayResponsePayload]) (bool, error) {
+func reconcileSkillsObserved(ctx context.Context, relay *RelayClient, target *core.CredentialSyncTarget, canonical *core.SkillsArchive, observed *async.Result[core.RelayResponsePayload]) (bool, error) {
 	canonicalState := canonical.State()
 	var session core.SkillsSyncState
 	var err error

@@ -7,6 +7,7 @@ package worker
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,10 +56,11 @@ func awaitRuntime(t *testing.T, result <-chan error, wait time.Duration, events 
 // reply.
 func nativeMuseTurn(t *testing.T, adapter, muse, home, cwd string, resume *string, prompt string) (string, string) {
 	t.Helper()
-	environment := map[string]string{
+	environment := liveTestEnvironment(t)
+	maps.Copy(environment, map[string]string{
 		"MUSE_CLI":        muse,
 		"MUSE_SERVE_ARGS": "--disable-shell --disable-write",
-	}
+	})
 	core.HarnessKindMuse.ConfigureHomeEnvironment(home, environment)
 	resuming := resume != nil
 	spec := acpDriveSpec(adapter, core.HarnessKindMuse, core.ExecutionPolicyConfiguredApprovals, cwd)
@@ -107,6 +109,7 @@ func nativeMuseTurn(t *testing.T, adapter, muse, home, cwd string, resume *strin
 			if strings.Contains(event.Message, "ACP runtime failed") {
 				t.Fatal("native Muse ACP runtime failed; check authentication and runtime configuration")
 			}
+		default:
 		}
 	}
 	commands <- CommandRequestClose{RequestID: "native-close"}
@@ -229,6 +232,7 @@ func openMuse(t *testing.T, host string) museOpened {
 				configured = true
 			case core.RuntimeEventWarning:
 				warnings = append(warnings, event.Message)
+			default:
 			}
 		case outcome = <-result:
 			stopped = true
@@ -336,7 +340,7 @@ func TestAMuseHostThatCouldNotStartReportsItsOwnDiagnostic(t *testing.T) {
 }
 
 func TestRealMuseAdapterChatSelectorsImagesPermissionsQuestionsAndResume(t *testing.T) {
-	acpDriveSkipUnlessIgnoredTestsRequested(t, "requires MJ_MUSE_ACP_TEST_BINARY pointing to verified muse-acp 0.27.0")
+	acpDriveSkipUnlessIgnoredTestsRequested(t, "requires MJ_MUSE_ACP_TEST_BINARY pointing to verified muse-acp 0.28.0")
 	adapter, ok := os.LookupEnv("MJ_MUSE_ACP_TEST_BINARY")
 	if !ok {
 		t.Fatal("set adapter path")
@@ -394,6 +398,7 @@ func TestRealMuseAdapterChatSelectorsImagesPermissionsQuestionsAndResume(t *test
 				}
 			case core.RuntimeEventWarning:
 				t.Fatalf("Muse startup failed: %s", event.Message)
+			default:
 			}
 		}
 		commands <- CommandRequestSetConfig{RequestID: "effort", Key: "reasoning_effort", Value: "high"}
@@ -486,6 +491,7 @@ func TestRealMuseAdapterChatSelectorsImagesPermissionsQuestionsAndResume(t *test
 				if strings.Contains(event.Message, "ACP runtime failed") {
 					t.Fatal(event.Message)
 				}
+			default:
 			}
 		}
 		if scenario.name == "chat" && !replied {

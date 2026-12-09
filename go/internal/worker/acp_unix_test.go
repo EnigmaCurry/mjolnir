@@ -26,10 +26,8 @@ import (
 	"weak"
 
 	"github.com/BrokkAi/acp-go/jsonvalue"
-	"golang.org/x/sys/unix"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
-	"github.com/BrokkAi/mjolnir/go/internal/harnessinstall"
 )
 
 // acpTestsHasFifos says whether this platform has the FIFOs the fifo-load
@@ -131,6 +129,7 @@ for line in sys.stdin:
 				if _, ok := event.Event.(core.NativeAgentEventReplayCommit); ok {
 					trace = append(trace, "replay-commit")
 				}
+			default:
 			}
 		}
 		close(requests)
@@ -241,6 +240,7 @@ for line in sys.stdin:
 			case core.RuntimeEventStopped:
 				runner.waitBriefly(ioTimeout)
 				t.Fatalf("%v: runtime stopped while loading the session: %s", harness, runner.describe())
+			default:
 			}
 		}
 		close(requests)
@@ -308,104 +308,6 @@ for line in sys.stdin:
 		if text.String() != strings.Repeat("live output ", 12000) {
 			t.Fatalf("%v: the relayed text is %d bytes", harness, text.Len())
 		}
-	}
-}
-
-// acpTestsFionread is the FIONREAD ioctl: Linux's TIOCINQ, or the BSD value.
-var acpTestsFionread = func() uint {
-	if goruntime.GOOS == "linux" {
-		return 0x541B
-	}
-	return 0x4004667F
-}()
-
-// Hard-won: #1515: a cancelled spawn_blocking read still held Tokio runtime shutdown.
-func TestAStalledLoginReadDoesNotHoldRuntimeShutdown(t *testing.T) {
-	home := t.TempDir()
-	path := filepath.Join(home, ".credentials.json")
-	gate := stalledReadFile(path)
-	// Keep the read blocked until the shutdown result is known. Release it on
-	// failure too, so the fixture never strands its reader.
-	defer gate.Close()
-	if _, err := gate.Write([]byte("{")); err != nil {
-		t.Fatal(err)
-	}
-	ctx, stop := context.WithCancel(context.Background())
-	defer stop()
-	exited := make(chan error, 1)
-	go func() {
-		_, err := readClaudeLoginFingerprint(ctx, path)
-		exited <- err
-	}()
-	testSupportWaitFor("login reader to consume the FIFO header", func() struct{} {
-		for {
-			bytes, err := unix.IoctlGetInt(int(gate.Fd()), acpTestsFionread)
-			if err != nil {
-				panic(err)
-			}
-			if bytes == 0 {
-				return struct{}{}
-			}
-			goruntime.Gosched()
-		}
-	})
-	if err, returned := acpTestsTryRecv(exited); returned {
-		t.Fatalf("the gated read returned: %v", err)
-	}
-	stop()
-	select {
-	case <-exited:
-	case <-time.After(ioTimeout):
-		t.Fatal("a stalled credential read held runtime shutdown")
-	}
-}
-
-// Hard-won: #1515: supplemental credential evidence became a prerequisite for every prompt.
-func TestAPromptDoesNotWaitForAStalledLoginObservation(t *testing.T) {
-	home := t.TempDir()
-	path := filepath.Join(home, ".credentials.json")
-	gate := stalledReadFile(path)
-	defer gate.Close()
-	observationContext, abortObservation := context.WithCancel(context.Background())
-	defer abortObservation()
-	observation := make(chan error, 1)
-	go func() {
-		_, err := readClaudeLoginFingerprint(observationContext, path)
-		observation <- err
-	}()
-	client, bridgeStream := acpTestsDuplex(64 * 1024)
-	identity := &ClaudeLoginIdentity{}
-	prompts := make(chan int, 1)
-	go func() { prompts <- scriptedBridge(t, bridgeStream, filepath.Join(home, "harness-login"), identity) }()
-	requests := make(chan CommandRequest, 4)
-	eventsQueue := newRuntimeEventQueue(64)
-	events := eventsQueue.receiver()
-	spec := silentBridgeSpec(core.StallPolicy{})
-	spec.Harness = core.HarnessKindClaude
-	spec.LoginIdentity = identity
-	spec.Environment["CLAUDE_CONFIG_DIR"] = home
-	driver := acpTestsStartDrive(acpTestsTransport(client), spec, requests, eventsQueue, NewShared[*OpenedSession](nil), false)
-	defer driver.abort()
-	requests <- acpTestsPromptRequest("native-work", "work")
-	waitForRuntimeEvent(t, events, func(event core.RuntimeEvent) bool {
-		finished, ok := event.(core.RuntimeEventPromptFinished)
-		return ok && finished.RequestID == "native-work" && finished.StopReason == "error" &&
-			finished.Diagnostic != nil && finished.Diagnostic.LoginFingerprint == nil
-	})
-	close(requests)
-	if _, err := driver.wait(t, ioTimeout, "timed out waiting for prompt dispatch with unavailable credential evidence"); err != nil {
-		t.Fatal(err)
-	}
-	client.Close()
-	if count := acpTestsReceive(t, prompts, ioTimeout, "the bridge ends with its input"); count != 1 {
-		t.Fatalf("the harness must receive the prompt without waiting for metadata: %d prompts", count)
-	}
-	if err, returned := acpTestsTryRecv(observation); returned {
-		t.Fatalf("the stalled observation returned before it was aborted: %v", err)
-	}
-	abortObservation()
-	if err := acpTestsReceive(t, observation, ioTimeout, "the aborted observation returns"); err == nil {
-		t.Fatal("an aborted observation reports its cancellation")
 	}
 }
 
@@ -542,6 +444,7 @@ for line in sys.stdin:
 		case core.RuntimeEventStopped:
 			runner.waitBriefly(ioTimeout)
 			t.Fatalf("runtime stopped instead of recovering: %s", runner.describe())
+		default:
 		}
 	}
 	wantOpened := []acpTestsOpened{{"thread-1", false, "unused"}, {"thread-2", false, "unused"}}
@@ -678,6 +581,7 @@ for line in sys.stdin:
 			}
 		case core.RuntimeEventStopped:
 			t.Fatal("the worker stopped instead of relaunching")
+		default:
 		}
 	}
 	if !slices.Equal(started, []bool{false, true}) {
@@ -804,6 +708,7 @@ while True:
 			capabilityUpdates++
 		case core.RuntimeEventStopped:
 			t.Fatal("worker stopped before reloading the session")
+		default:
 		}
 	}
 	if capabilityUpdates != 2 {
@@ -886,6 +791,7 @@ while True:
 			case core.RuntimeEventPromptFinished:
 				finished = append(finished, event.RequestID)
 				return
+			default:
 			}
 		}
 	}
@@ -1169,6 +1075,7 @@ func assertUnusedNativeSessionIsReplaced(t *testing.T, harness core.HarnessKind,
 			finished = &id
 		case core.RuntimeEventStopped:
 			t.Fatalf("the runtime stopped instead of replacing the session: %q", warnings)
+		default:
 		}
 	}
 	if opened == nil || *opened != (acpTestsOpened{nativeSessionID: "replacement"}) {
@@ -2070,7 +1977,6 @@ func acpTestsAwaitConfigured(t *testing.T, events <-chan core.RuntimeEvent, driv
 }
 
 func TestReloadLaunchConfigPropagatesReplacementBridgeStartupFailure(t *testing.T) {
-	_ = harnessinstall.InitializeFromParent()
 	temp := t.TempDir()
 	spec := silentBridgeSpec(core.StallPolicy{})
 	spec.Cwd = temp
@@ -2133,7 +2039,6 @@ func TestReloadLaunchConfigSpawnsUpdatedCommandArgsAndWritesSupervisorSpec(t *te
 
 func exercisePlannedReloadContinuity(t *testing.T, resume *string, failRetirement bool) {
 	t.Helper()
-	_ = harnessinstall.InitializeFromParent()
 	temp := t.TempDir()
 	if failRetirement {
 		if err := os.WriteFile(filepath.Join(temp, "fail-retirement"), nil, 0o644); err != nil {
@@ -2307,6 +2212,7 @@ if "%[1]s" == "ses-initial":
 			}
 		case core.RuntimeEventSessionStarted:
 			t.Fatal("replacement opened before the restart barrier")
+		default:
 		}
 	}
 	if event, closed, timedOut := acpTestsNext(events, runtime, 100*time.Millisecond); !timedOut {
@@ -2397,7 +2303,6 @@ func TestReloadLaunchConfigFailedRetirementRefusesBeforeDestructiveCommit(t *tes
 
 // Hard-won: d796c7d91: harness reload retained profile registration and omitted ACP tools.
 func TestReloadLaunchConfigRefreshesSubagentMcpRegistration(t *testing.T) {
-	_ = harnessinstall.InitializeFromParent()
 	temp := t.TempDir()
 	home := filepath.Join(temp, "agy")
 	project := filepath.Join(home, "config", "projects", "default-cli-project.json")

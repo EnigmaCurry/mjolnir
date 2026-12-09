@@ -30,8 +30,8 @@ import (
 	acpschema "github.com/BrokkAi/acp-go/schema"
 	"go.yaml.in/yaml/v3"
 
+	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
-	"github.com/BrokkAi/mjolnir/go/internal/harnessinstall"
 )
 
 // runtimeUnixStreamPair is tokio's UnixStream::pair.
@@ -216,7 +216,7 @@ type preparationControlServer struct {
 	conn   *net.UnixConn
 }
 
-func preparationStartControlServer(t *testing.T, root string, relay *RelayCell, dispatchWake *dispatchWakeChannel, preparation *core.Watch[preparationSnapshot], preparationCancel context.CancelFunc) preparationControlServer {
+func preparationStartControlServer(t *testing.T, root string, relay *RelayCell, dispatchWake *dispatchWakeChannel, preparation *async.WatchCell[preparationSnapshot], preparationCancel context.CancelFunc) preparationControlServer {
 	t.Helper()
 	runtime := defaultConnectionRuntime()
 	runtime.preparation = preparation
@@ -353,7 +353,7 @@ func TestAdoptionWaitCapturesBetweenTurnsAndDisconnectReleasesQueuedWork(t *test
 			temp := t.TempDir()
 			relay := preparationTestRelay(t, temp)
 			wake := newDispatchWakeChannel()
-			preparation := core.NewWatch(preparationSnapshot{})
+			preparation := async.NewWatchCell(preparationSnapshot{})
 			server := preparationStartControlServer(t, temp, relay, wake, preparation, func() {})
 			server.request(t, "hello", preparationHello())
 			for _, submitted := range []struct {
@@ -496,7 +496,7 @@ func TestAnAbortedAcceptLoopLeavesItsConnectionsRelayStateAlone(t *testing.T) {
 			temp := t.TempDir()
 			relay := preparationTestRelay(t, temp)
 			wake := newDispatchWakeChannel()
-			preparation := core.NewWatch(preparationSnapshot{})
+			preparation := async.NewWatchCell(preparationSnapshot{})
 			server := preparationStartControlServer(t, temp, relay, wake, preparation, func() {})
 			server.request(t, "hello", preparationHello())
 			if mode == "barrier" {
@@ -617,7 +617,7 @@ func TestFailingProjectRecipeRecordsNoticeAndContinuesPreparation(t *testing.T) 
 		t.Fatal(err)
 	}
 	relay := preparationTestRelay(t, root)
-	status := core.NewWatch(preparationSnapshot{})
+	status := async.NewWatchCell(preparationSnapshot{})
 	config := launchConfig(root)
 	if config.Environment == nil {
 		config.Environment = map[string]string{}
@@ -708,7 +708,7 @@ func preparationStartedServices(t *testing.T, root string, relay *RelayCell, com
 func TestHelloAttachAndPromptQueueWorkWhileFakePreparationIsBlocked(t *testing.T) {
 	root := t.TempDir()
 	relay := preparationTestRelay(t, root)
-	status := core.NewWatch(preparationSnapshot{})
+	status := async.NewWatchCell(preparationSnapshot{})
 	cancellation, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	dispatchWake := newDispatchWakeChannel()
@@ -823,7 +823,7 @@ func TestPanickingPreparationEndsWithATypedStartupFailure(t *testing.T) {
 		panic("fake profile step panicked")
 	}
 	temp := t.TempDir()
-	status := core.NewWatch(preparationSnapshot{
+	status := async.NewWatchCell(preparationSnapshot{
 		state: core.HarnessPreparationPreparing{Step: "subagent-profile", SinceMs: time.Now().UnixMilli()},
 	})
 	cancellation, cancel := context.WithCancel(context.Background())
@@ -845,7 +845,7 @@ func TestPanickingPreparationEndsWithATypedStartupFailure(t *testing.T) {
 // once: the worker exits, which is the only way to end that thread.
 func TestBlockingPreparationDeadlineFailsWithoutWaitingForItsThread(t *testing.T) {
 	root := t.TempDir()
-	status := core.NewWatch(preparationSnapshot{})
+	status := async.NewWatchCell(preparationSnapshot{})
 	cancellation, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	releaseBlocking := make(chan struct{})
@@ -926,7 +926,7 @@ func TestACloseDuringPreparationAndStartedHaveOneOrder(t *testing.T) {
 		t.Run(string(order), func(t *testing.T) {
 			root := t.TempDir()
 			relay := preparationTestRelay(t, root)
-			status := core.NewWatch(preparationSnapshot{
+			status := async.NewWatchCell(preparationSnapshot{
 				state: core.HarnessPreparationPreparing{Step: "acp-setup", SinceMs: 1},
 			})
 			cancellation, cancel := context.WithCancel(context.Background())
@@ -1029,7 +1029,7 @@ func TestACloseDuringPreparationAndStartedHaveOneOrder(t *testing.T) {
 func TestCloseDuringPreparationKillsTheFakeHarnessProcessGroup(t *testing.T) {
 	root := t.TempDir()
 	relay := preparationTestRelay(t, root)
-	status := core.NewWatch(preparationSnapshot{})
+	status := async.NewWatchCell(preparationSnapshot{})
 	cancellation, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	dispatchWake := newDispatchWakeChannel()
@@ -1569,7 +1569,6 @@ func TestRejectedOptOutRestartPreservesLiveGitSetupAndToken(t *testing.T) {
 
 func exerciseGitSetupRestart(t *testing.T, rejectOptOut bool) {
 	t.Helper()
-	_ = harnessinstall.InitializeFromParent()
 	root := t.TempDir()
 	launch := launchConfig(root)
 	launch.Cwd = root
@@ -1596,7 +1595,7 @@ func exerciseGitSetupRestart(t *testing.T, rejectOptOut bool) {
 	if err := enforceExecutionPolicy(&startupConfig); err != nil {
 		t.Fatal(err)
 	}
-	status := core.NewWatch(preparationSnapshot{})
+	status := async.NewWatchCell(preparationSnapshot{})
 	startup, err := prepareHarnessEnvironment(context.Background(), root, &startupConfig, relay, status, true)
 	if err != nil {
 		t.Fatal(err)
@@ -1803,7 +1802,6 @@ func exerciseTimedOutPreparationWriterRefusal(
 	t *testing.T,
 	runStep func(ctx context.Context, budget *preparationStepBudget, operation func(context.Context) (struct{}, error)) (struct{}, error),
 ) {
-	_ = harnessinstall.InitializeFromParent()
 	root := t.TempDir()
 	relay := preparationTestRelay(t, root)
 	profile := filepath.Join(root, "profile-setting")
@@ -2064,7 +2062,7 @@ func TestWaitForChangeSubscribesToLazilyStartedSubagents(t *testing.T) {
 		t.Fatal(err)
 	}
 	relay := NewRelayCell(durable)
-	preparation := core.NewWatch(preparationSnapshot{
+	preparation := async.NewWatchCell(preparationSnapshot{
 		services: &preparedConnectionServices{
 			commands: newCommandChannel(1),
 			quiesce:  newQuiesceQueue(),
@@ -2179,7 +2177,6 @@ func TestWaitForChangeSubscribesToLazilyStartedSubagents(t *testing.T) {
 
 // Hard-won: d796c7d91: in-place reload discarded the new MCP registration mode.
 func TestRestartHarnessInPlaceLazilyStartsSubagentSocket(t *testing.T) {
-	_ = harnessinstall.InitializeFromParent()
 	root := t.TempDir()
 	durable, err := DurableRelayOpen(root, "session-1", "1.0.0")
 	if err != nil {
@@ -2220,7 +2217,7 @@ func TestRestartHarnessInPlaceLazilyStartsSubagentSocket(t *testing.T) {
 	shutdown := &sharedSubagentsShutdownGuard{owner: shared}
 	defer shutdown.Release()
 	commands := newCommandChannel(1)
-	preparation := core.NewWatch(preparationSnapshot{
+	preparation := async.NewWatchCell(preparationSnapshot{
 		state: core.HarnessPreparationStarted{},
 		services: &preparedConnectionServices{
 			commands: commands,
@@ -2372,7 +2369,7 @@ func TestSubscriptionOnlyEndpointDoesNotExposeSubagentSocket(t *testing.T) {
 	pending := make(chan outcome, 1)
 	caller := endpoint.clone()
 	go func() {
-		result, err := caller.execute(context.Background(), core.SubagentToolActionSubscribeGithub{Target: "#42"})
+		result, err := caller.execute(context.Background(), core.SubagentToolActionSubscribeGithub{Target: subscribeTarget("#42")})
 		pending <- outcome{result, err}
 	}()
 	select {
@@ -2430,7 +2427,6 @@ func TestSubscriptionOnlyEndpointDoesNotExposeSubagentSocket(t *testing.T) {
 
 // Hard-won: e2c147489: an in-place profile switch discarded Claude's agent and review tools.
 func TestRestartHarnessInPlaceDoesNotOverwriteSupervisorSpecWhenRejected(t *testing.T) {
-	_ = harnessinstall.InitializeFromParent()
 	root := t.TempDir()
 	supervisorPath := filepath.Join(root, "acp-supervisor.json")
 	launchPath := filepath.Join(root, "launch.json")
@@ -3042,5 +3038,22 @@ func TestControlSocketModeAndLongPathGuardCleanup(t *testing.T) {
 	}
 	if kept, err := os.ReadFile("control.sock"); err != nil || string(kept) != "keep" {
 		t.Fatalf("the relative control.sock was touched: %q, %v", kept, err)
+	}
+}
+
+func TestInitializeLaunchEnvironmentSessionOverridesTarget(t *testing.T) {
+	root := t.TempDir()
+	config := launchConfig(root)
+	config.TargetEnvironment = map[string]string{"PATH": "target"}
+	config.Environment = map[string]string{"PATH": "session"}
+	initializeLaunchEnvironment(&config, root)
+	var paths []string
+	for key, value := range config.Environment {
+		if strings.EqualFold(key, "PATH") {
+			paths = append(paths, value)
+		}
+	}
+	if len(paths) != 1 || paths[0] != "session" {
+		t.Fatalf("PATH entries = %v", paths)
 	}
 }

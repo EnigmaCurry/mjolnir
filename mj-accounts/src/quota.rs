@@ -15,7 +15,8 @@ use crate::codex_usage::{self, CodexUsageClient, CodexUsageStatus};
 use crate::grok_usage;
 use mj_core::config::{AuthScheme, HarnessKind, HarnessProfile, harness_authentication_marker};
 use mj_core::credentials::{
-    MAX_CREDENTIAL_BYTES, credential_expiry, credential_fingerprint, credential_freshness,
+    Admission, GrantFacts, MAX_CREDENTIAL_BYTES, RefreshDecision, Refusal, credential_expiry,
+    credential_fingerprint, credential_freshness, refresh_decision,
 };
 
 pub use mj_client::quota::{
@@ -611,38 +612,19 @@ pub async fn refresh_claude_grant(
         .iter()
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<HashMap<_, _>>();
-    let source = match request.harness.login_store(
-        mj_core::config::HarnessHost::current(),
-        &request.source_home,
-    ) {
-        // A Keychain login is renewed by Claude Code on this host, never in
-        // a container: the image cannot write the Keychain. A host that
-        // cannot run Claude Code fails visibly in `refresh_grant_if_due`.
-        mj_core::config::HarnessLoginStore::MacKeychain => {
-            let lock_marker = match mj_core::config::HarnessLoginStore::MacKeychain.lock_marker() {
-                Ok(marker) => marker,
-                Err(error) => {
-                    tracing::warn!(
-                        profile_id = %request.profile_id,
-                        error = %format!("{error:#}"),
-                        "could not find where Claude Code locks the Keychain login"
-                    );
-                    return ClaudeGrantCheck::Failed;
-                }
-            };
-            claude_usage::LoginSource::Keychain {
-                lock_marker,
-                // `security` can wait on a Keychain prompt; the same bound
-                // as the other host lookups. The login exchange itself
-                // runs under no deadline.
-                security: std::sync::Arc::new(crate::targets::BoundedProcessExecutor::new(
-                    crate::harness_auth::KEYCHAIN_READ_TIMEOUT,
-                )),
-            }
+    // A Keychain login is renewed by Claude Code on this host, never in a
+    // container: the image cannot write the Keychain. A host that cannot run
+    // Claude Code fails visibly in `refresh_grant_if_due`.
+    let source = match claude_usage::LoginSource::of_profile(&request.source_home) {
+        Ok(source) => source,
+        Err(error) => {
+            tracing::warn!(
+                profile_id = %request.profile_id,
+                %error,
+                "could not find the Claude login"
+            );
+            return ClaudeGrantCheck::Failed;
         }
-        mj_core::config::HarnessLoginStore::File { .. } => claude_usage::LoginSource::File {
-            home: request.source_home.clone(),
-        },
     };
     // No deadline and no cancellation: a started login exchange runs to its
     // own end (see `claude_usage::run_claude_refresh`).
@@ -665,6 +647,17 @@ pub async fn refresh_claude_grant(
         }
         // Due, but a handoff is waiting: the next daemon decides again.
         Ok(claude_usage::GrantRefresh::Deferred) => ClaudeGrantCheck::Deferred,
+        // The provider refused this login's refresh token: it is not sent again
+        // until the stored login changes. Nothing is published from it; a
+        // session that is refused on the login is told, as it always was.
+        Ok(claude_usage::GrantRefresh::Refused { kind }) => {
+            tracing::warn!(
+                profile_id = %request.profile_id,
+                refusal = kind.describe(),
+                "renewal waits for the Claude login to change"
+            );
+            ClaudeGrantCheck::Failed
+        }
         Ok(claude_usage::GrantRefresh::Current { due_at_ms }) => ClaudeGrantCheck::Waiting {
             due_at_ms: Some(due_at_ms),
         },
@@ -1269,11 +1262,6 @@ async fn recent_quota_history(identity: &str, profile_id: &str, since: u64) -> V
     }
 }
 
-/// Shortest gap to expiry Hel will leave a Codex login sitting at. A token with
-/// a long life gets a proportionally wider margin, because the poll interval
-/// buys nothing once the whole life is short.
-const CODEX_MINIMUM_REFRESH_MARGIN_MS: i64 = 60 * 60 * 1000;
-
 /// Whether the profile's Codex login is close enough to expiry that a container
 /// copy of it could reach the single-use refresh race before the next poll.
 async fn codex_login_is_near_expiry(marker: &Path) -> bool {
@@ -1296,20 +1284,30 @@ async fn codex_login_is_near_expiry(marker: &Path) -> bool {
 
 /// The margin is the larger of one hour and a tenth of the token's life, where
 /// the life is what the last refresh bought. A credential that says nothing
-/// about its own age falls back to the flat hour.
+/// about its own age falls back to the flat hour. The rule is
+/// [`HarnessKind::refresh_rule`]; the login is read under the sidecar lock, so
+/// this reading is the one that decides.
 fn codex_login_needs_refresh(
     expiry_millis: Option<i64>,
     last_refresh_millis: Option<i64>,
     now_millis: i64,
 ) -> bool {
-    let Some(expiry) = expiry_millis else {
+    let Some(rule) = HarnessKind::Codex.refresh_rule() else {
         return false;
     };
-    let lifetime = last_refresh_millis
-        .map(|refreshed| expiry.saturating_sub(refreshed))
-        .unwrap_or_default();
-    let margin = CODEX_MINIMUM_REFRESH_MARGIN_MS.max(lifetime / 10);
-    expiry.saturating_sub(now_millis) < margin
+    let facts = GrantFacts {
+        refreshable: true,
+        expires_at_ms: expiry_millis,
+        lifetime_ms: expiry_millis
+            .zip(last_refresh_millis)
+            .map(|(expiry, refreshed)| expiry.saturating_sub(refreshed)),
+        refusal: Refusal::None,
+        access_present: true,
+        refresh_fingerprint: None,
+        refused_fingerprint: None,
+    };
+    refresh_decision(rule, &facts, now_millis, Admission::Open, Some(&facts))
+        == RefreshDecision::Exchange
 }
 
 async fn credential_marker_fingerprint(path: &Path) -> Result<Option<String>> {
@@ -1398,16 +1396,18 @@ impl KimiCredentials {
             || self.expires_at != other.expires_at
     }
 
-    fn needs_refresh(&self) -> bool {
-        if self.expires_at == 0 {
-            return false;
+    /// What a refresher knows about this pair. The login's own arithmetic
+    /// counts seconds: `expires_at == 0` names no expiry.
+    fn grant_facts(&self, refusal: Refusal) -> GrantFacts {
+        GrantFacts {
+            refreshable: true,
+            expires_at_ms: (self.expires_at != 0).then(|| self.expires_at.saturating_mul(1000)),
+            lifetime_ms: Some(self.expires_in.saturating_mul(1000)),
+            refusal,
+            access_present: true,
+            refresh_fingerprint: None,
+            refused_fingerprint: None,
         }
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let threshold = 300.max(self.expires_in / 2);
-        self.expires_at - now < threshold
     }
 }
 
@@ -1467,8 +1467,28 @@ pub async fn ensure_fresh_kimi_token(
     force: bool,
     rejected_token: Option<String>,
 ) -> Result<String> {
+    let rule = HarnessKind::Kimi
+        .refresh_rule()
+        .context("Kimi logins are refreshed ahead of expiry")?;
+    // Kimi counts seconds. Each decision is judged at the moment its login was
+    // read: the wait for the lock can outlast the margin.
+    let now_ms = || {
+        (SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64)
+            .saturating_mul(1000)
+    };
     let initial = read_kimi_credentials(&runtime.credentials_path).await?;
-    if !force && !initial.needs_refresh() {
+    let first = initial.grant_facts(if force {
+        Refusal::Refused
+    } else {
+        Refusal::None
+    });
+    if matches!(
+        refresh_decision(rule, &first, now_ms(), Admission::Open, None),
+        RefreshDecision::Wait { .. }
+    ) {
         return Ok(initial.access_token);
     }
 
@@ -1479,11 +1499,26 @@ pub async fn ensure_fresh_kimi_token(
     )
     .await?;
     let active = read_kimi_credentials(&runtime.credentials_path).await?;
+    let locked_ms = now_ms();
     let changed_while_waiting = active.differs_from(&initial);
-    if (!force && !active.needs_refresh())
-        || (force
-            && (changed_while_waiting
-                || rejected_token.is_some_and(|token| token != active.access_token)))
+    // A refusal names the token the server rejected; a login that has changed
+    // since is another process's renewal.
+    let refusal = if !force {
+        Refusal::None
+    } else if changed_while_waiting
+        || rejected_token.is_some_and(|token| token != active.access_token)
+    {
+        Refusal::Superseded
+    } else {
+        Refusal::Refused
+    };
+    if refresh_decision(
+        rule,
+        &first,
+        locked_ms,
+        Admission::Open,
+        Some(&active.grant_facts(refusal)),
+    ) != RefreshDecision::Exchange
     {
         return Ok(active.access_token);
     }

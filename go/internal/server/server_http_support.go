@@ -39,8 +39,8 @@
 //     named for what it cancels (`shutdown`, `cancellation`), taken after the
 //     call's own ctx; the token a struct owns is a context.Context plus its
 //     context.CancelFunc.
-//   - `watch`, `mpsc` and `oneshot` channels are the sessionruntime types
-//     (runtime_support.go there).
+//   - `watch`, `mpsc` and `oneshot` channels are the types of package
+//     async.
 //   - Option<T> is *T; BTreeMap is a map (serde_json sorts its keys on
 //     output, so Go's encoder matches); BTreeSet<String> is a
 //     map[string]struct{}; Arc<T> is *T or T by whether identity matters
@@ -77,6 +77,7 @@ import (
 	"github.com/andybalholm/brotli"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/serdejson"
 )
 
 // Response is axum's `Response<Body>`: a status, headers and a body.
@@ -92,6 +93,12 @@ type Response struct {
 	// Stream marks a body written as it is produced (server-sent events and
 	// NDJSON): Send flushes after every write.
 	Stream bool
+	// AbortOnReadError marks a body whose end must mean it was delivered whole
+	// (a fetched artifact, a terminal stream): when its Read fails, Send aborts
+	// the response, so the connection is cut instead of the body ending as a
+	// clean, shorter one. net/http recovers http.ErrAbortHandler; a test that
+	// calls the handler directly sees the panic, and serves over a connection.
+	AbortOnReadError bool
 }
 
 // NewResponse is an empty response with the status.
@@ -170,6 +177,9 @@ func (r *Response) Send(w http.ResponseWriter) {
 			}
 		}
 		if err != nil {
+			if err != io.EOF && r.AbortOnReadError {
+				panic(http.ErrAbortHandler)
+			}
 			return
 		}
 	}
@@ -182,13 +192,14 @@ type IntoResponse interface {
 
 // ErrorResponse renders a handler's error: an *ApiError, *ApiFailure or
 // *Rejection by its own IntoResponse, anything else as the 500
-// `ApiFailure::from(anyhow::Error)` makes.
-func ErrorResponse(err error) *Response {
+// `ApiFailure::from(anyhow::Error)` makes, which logs the request context ctx
+// carries.
+func ErrorResponse(ctx context.Context, err error) *Response {
 	var rejection *Rejection
 	if errors.As(err, &rejection) {
 		return rejection.IntoResponse()
 	}
-	return ApiFailureFromError(err).IntoResponse()
+	return ApiFailureFromError(ctx, err).IntoResponse()
 }
 
 // Rejection is an extractor's refusal: the plain-text answer axum makes of a
@@ -434,10 +445,23 @@ func ExtractQuery[T any](r *http.Request, deny bool) (T, error) {
 	if defaults, ok := any(value).(QueryDefault[T]); ok {
 		value = defaults.DefaultQuery()
 	}
-	if err := decodeQuery(reflect.ValueOf(&value).Elem(), parseFormPairs(r.URL.RawQuery), deny); err != nil {
+	pairs := parseFormPairs(r.URL.RawQuery)
+	var err error
+	if unmarshaler, ok := any(&value).(QueryUnmarshaler); ok {
+		err = unmarshaler.UnmarshalQuery(pairs)
+	} else {
+		err = decodeQuery(reflect.ValueOf(&value).Elem(), pairs, deny)
+	}
+	if err != nil {
 		return value, &Rejection{Status: http.StatusBadRequest, Message: "Failed to deserialize query string: " + err.Error()}
 	}
 	return value, nil
+}
+
+// QueryUnmarshaler is implemented by a query type whose Rust `Deserialize` is
+// written by hand (TranscriptQuery): ExtractQuery hands it the query pairs.
+type QueryUnmarshaler interface {
+	UnmarshalQuery(pairs [][2]string) error
 }
 
 type queryField struct {
@@ -497,9 +521,9 @@ func decodeQuery(target reflect.Value, pairs [][2]string, deny bool) error {
 			if deny {
 				names := make([]string, len(fields))
 				for i, known := range fields {
-					names[i] = "`" + known.name + "`"
+					names[i] = known.name
 				}
-				return fmt.Errorf("unknown field `%s`, %s", pair[0], expectedFields(names))
+				return fmt.Errorf("unknown field `%s`, %s", pair[0], serdejson.Expected(names))
 			}
 			continue
 		}
@@ -517,19 +541,6 @@ func decodeQuery(target reflect.Value, pairs [][2]string, deny bool) error {
 		}
 	}
 	return nil
-}
-
-// expectedFields is serde's "expected ..." clause for an unknown field.
-func expectedFields(names []string) string {
-	switch len(names) {
-	case 0:
-		return "there are no fields"
-	case 1:
-		return "expected " + names[0]
-	case 2:
-		return "expected " + names[0] + " or " + names[1]
-	}
-	return "expected one of " + strings.Join(names, ", ")
 }
 
 func setQueryValue(target reflect.Value, text string) error {
@@ -1044,20 +1055,28 @@ func (g *routeGroup) route(method string) (*routerRoute, bool) {
 // runChain runs layers (innermost first) around final. Every layer boundary
 // turns an error into a response, as axum's `from_fn` layers do.
 func (h *routerHandler) runChain(r *http.Request, layers []Middleware, final func(r *http.Request) (*Response, error)) *Response {
-	respond := func(response *Response, err error) *Response {
+	// r is the request the failing layer or handler saw, so a failure logs the
+	// request context the layers outside it recorded.
+	respond := func(r *http.Request, response *Response, err error) *Response {
 		if err != nil {
-			return ErrorResponse(err)
+			return ErrorResponse(r.Context(), err)
 		}
 		if response == nil {
-			return ErrorResponse(errors.New("handler returned no response"))
+			return ErrorResponse(r.Context(), errors.New("handler returned no response"))
 		}
 		return response
 	}
-	next := Next(func(r *http.Request) *Response { return respond(final(r)) })
+	next := Next(func(r *http.Request) *Response {
+		response, err := final(r)
+		return respond(r, response, err)
+	})
 	for _, layer := range layers {
 		inner := next
 		layer := layer
-		next = func(r *http.Request) *Response { return respond(layer(h.state, r, inner)) }
+		next = func(r *http.Request) *Response {
+			response, err := layer(h.state, r, inner)
+			return respond(r, response, err)
+		}
 	}
 	return next(r)
 }
@@ -1186,7 +1205,7 @@ func preferredEncoding(values []string) string {
 				if err != nil || parsed < 0 || parsed > 1 {
 					continue
 				}
-				quality = int(parsed*1000 + 0.5)
+				quality = int(float64(parsed*1000) + 0.5)
 			}
 			if quality == 0 {
 				continue
@@ -1284,8 +1303,11 @@ func compressBody(source io.ReadCloser, encoding string, flushEachRead bool) io.
 				}
 			}
 		}()
-		if closeErr := encoder.Close(); err == nil {
-			err = closeErr
+		// A source that failed leaves the compressed stream unfinished: closing
+		// the encoder would write the end of stream, and a client would take a
+		// truncated download for a complete one (#1544).
+		if err == nil {
+			err = encoder.Close()
 		}
 		body.closeSource()
 		writer.CloseWithError(err)

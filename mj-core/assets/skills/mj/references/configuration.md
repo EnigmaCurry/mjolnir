@@ -138,6 +138,7 @@ session_order = "project"
 | `tool_output_lines` | integer | `5` | Inline output rows including the omission marker; zero hides output. |
 | `auto_afk_minutes` | integer | `0` | Minutes without operator input before AFK; zero disables it. |
 | `symbols` | `"unicode"` or `"ascii"` | unset | Which glyphs the dashboard draws status marks, borders, chart bars, and separators with. Unset follows the terminal: ASCII when `TERM` is `linux` or the locale (`LC_ALL`, `LC_CTYPE`, `LANG`) names no UTF-8 encoding, Unicode otherwise. |
+| `implementation` | `"rust"` or `"go"` | unset | Which build of Mjolnir runs. Unset keeps the installed build, and the startup update check upgrades that build. Set to the other build, the next interactive start of `mj` installs that build of the newest release in place and restarts into it; the restarted `mj` replaces the daemon, and sessions keep running. The Go build is published for Linux release installs (`install.sh`) only; other installs show a notice instead. Settings offers the field only on Linux x86_64 and ARM64, where both builds are published; elsewhere it shows only when the file already sets it, so it can be cleared. |
 
 The terminal Settings screen edits these settings under **Advanced**. Detailed
 clocks do not change how sessions run: the normal `Running` status continues
@@ -979,6 +980,7 @@ workspace_prefix = ".local/share/hel/workspaces"
 | `user` | string | no | unset (SSH/config default) | Cannot be empty, contain whitespace, or contain `@`. |
 | `identity_file` | path string | no | unset (SSH/config default) | Private-key path passed to SSH; it is not required to be absolute. |
 | `extra_args` | array of strings | no | empty | Additional OpenSSH arguments, passed in order. |
+| `os` | string | no | `"posix"` | `"windows"` marks a Windows host whose OpenSSH default shell is `cmd.exe`. Only a bare runtime may run on it, directly in a selected checkout (no managed clone, review gate, git sandbox, or Mjolnir MCP tools); every other runtime kind on the machine is refused. Checkpoint, suspend, resume, and Move are not yet supported there. |
 | `workspace_prefix` | path string | no | `".local/share/hel/workspaces"` | Per-session lifecycle/cleanup path prefix for bare runtimes on this machine. It does not select or relocate the remote Git project. May be home-relative or safely absolute. |
 
 `host` and `user` are combined as `user@host`; put only the host or alias in

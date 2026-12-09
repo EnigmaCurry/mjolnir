@@ -8,13 +8,11 @@
 // submodules: a CancellationToken is a context.Context (observed) together
 // with its context.CancelFunc (cancelled); a JoinHandle is a
 // *core.JoinHandle, aborted through the cancel function of the context its
-// task runs under; a watch channel is a *core.Watch; a TaskTracker is a
+// task runs under; a watch channel is a *async.WatchCell; a TaskTracker is a
 // *sync.WaitGroup. The ACP command channel and the dispatch wake channel are
 // commandChannel (worker_runtime_channels.go) and dispatchWakeChannel below,
 // because their senders must see a receiver that is gone, and dispatch must
 // reserve command capacity before it claims durable work.
-
-//go:build unix
 
 package worker
 
@@ -33,6 +31,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -43,6 +42,7 @@ import (
 
 	acpschema "github.com/BrokkAi/acp-go/schema"
 
+	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/checkpoint"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/harnessinstall"
@@ -471,7 +471,7 @@ func (s *sharedSubagents) currentEndpoint() *SubagentEndpoint {
 // to GitHub items has the endpoint but no socket a model's tools could reach.
 // A newly opened endpoint is published in the preparation's services, so
 // connected clients and their waits see it at once.
-func (s *sharedSubagents) ensureEndpoint(runtime *core.Runtime, root string, relay *RelayCell, subagentKind *core.SubagentKind, handbackTool bool, serveSocket bool, preparation *core.Watch[preparationSnapshot]) (*SubagentEndpoint, error) {
+func (s *sharedSubagents) ensureEndpoint(runtime *core.Runtime, root string, relay *RelayCell, subagentKind *core.SubagentKind, handbackTool bool, serveSocket bool, preparation *async.WatchCell[preparationSnapshot]) (*SubagentEndpoint, error) {
 	endpoint, err := func() (*SubagentEndpoint, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -487,7 +487,7 @@ func (s *sharedSubagents) ensureEndpoint(runtime *core.Runtime, root string, rel
 			s.endpoint = opened
 			endpoint = opened
 		}
-		if serveSocket && s.guard == nil {
+		if serveSocket && supportsWorkerIntegrations() && s.guard == nil {
 			guard, err := subagentsServe(runtime, root, endpoint)
 			if err != nil {
 				return nil, err
@@ -596,6 +596,8 @@ func (h *runningHarness) releaseLeases() {
 
 // preparationOutcome is how a harness preparation ended. There is no failed
 // state to serve: a harness that cannot start ends the worker.
+//
+//sumtype:decl
 type preparationOutcome interface{ isPreparationOutcome() }
 
 // preparationOutcomeStarted is a started harness.
@@ -617,6 +619,8 @@ func (preparationOutcomeFailed) isPreparationOutcome()    {}
 
 // preparationStop is why supervisePreparation did not return a prepared
 // value; nil means it did.
+//
+//sumtype:decl
 type preparationStop interface{ isPreparationStop() }
 
 type preparationStopCancelled struct{}
@@ -855,8 +859,10 @@ func buildACPSetup(setup acpPreparationSetup) (*preparedAcpSetup, error) {
 		return nil, err
 	}
 	unpublished = nil
-	if err := publishGitSetup(root, setup.gitSetup); err != nil {
-		return nil, err
+	if supportsWorkerIntegrations() {
+		if err := publishGitSetup(root, setup.gitSetup); err != nil {
+			return nil, err
+		}
 	}
 	workerExecutable, err := os.Executable()
 	if err != nil {
@@ -881,7 +887,7 @@ func buildACPSetup(setup acpPreparationSetup) (*preparedAcpSetup, error) {
 		}
 	}()
 	var subagents *SubagentEndpoint
-	if setup.subagentRole != nil || config.GithubSubscribe {
+	if supportsWorkerIntegrations() && (setup.subagentRole != nil || config.GithubSubscribe) {
 		subagents, err = setup.sharedSubagents.ensureEndpoint(setup.runtime, root, relay, config.SubagentKind, config.HandbackTool, setup.subagentRole != nil, nil)
 		if err != nil {
 			return nil, err
@@ -889,9 +895,12 @@ func buildACPSetup(setup acpPreparationSetup) (*preparedAcpSetup, error) {
 	} else if err := setup.sharedSubagents.closeSocket(root); err != nil {
 		return nil, err
 	}
-	utilMCPActive, err := controller.reconcile(config.Harness, setup.sessionEnvironment, config.GithubSubscribe, subagents)
-	if err != nil {
-		return nil, err
+	utilMCPActive := false
+	if supportsWorkerIntegrations() {
+		utilMCPActive, err = controller.reconcile(config.Harness, setup.sessionEnvironment, config.GithubSubscribe, subagents)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	var acpActivity core.AcpActivityClock
@@ -1121,7 +1130,7 @@ func (p *preparationThreads) idleNow() <-chan struct{} {
 // token (ctx, cancelled through cancel) is then the one fact that makes this
 // refusal a cancellation rather than a startup failure. On refusal the wakes
 // stay with the preparation for the sealed relay.
-func publishStarted(ctx context.Context, cancel context.CancelFunc, relay *RelayCell, status *core.Watch[preparationSnapshot], dispatchWakes **dispatchWakeChannel, services preparedConnectionServices) (*dispatchWakeChannel, error) {
+func publishStarted(ctx context.Context, cancel context.CancelFunc, relay *RelayCell, status *async.WatchCell[preparationSnapshot], dispatchWakes **dispatchWakeChannel, services preparedConnectionServices) (*dispatchWakeChannel, error) {
 	return RelayWriteResult(relay, func(guard *DurableRelay) (*dispatchWakeChannel, error) {
 
 		if guard.SealedByClose() || guard.isQuiesced() {
@@ -1151,7 +1160,7 @@ func publishStarted(ctx context.Context, cancel context.CancelFunc, relay *Relay
 // exists, and nothing after the publication can fail, so a Started worker
 // always has a coordinator. ctx and cancel are the preparation's
 // cancellation token.
-func startBridge(ctx context.Context, cancel context.CancelFunc, setup *preparedAcpSetup, antigravityRefresh *antigravityRefreshChannel, relay *RelayCell, dispatchWakes **dispatchWakeChannel, monitors *taskMonitors, capture *WorkObserver, runtime *core.Runtime, status *core.Watch[preparationSnapshot]) (*startedBridgeTasks, error) {
+func startBridge(ctx context.Context, cancel context.CancelFunc, setup *preparedAcpSetup, antigravityRefresh *antigravityRefreshChannel, relay *RelayCell, dispatchWakes **dispatchWakeChannel, monitors *taskMonitors, capture *WorkObserver, runtime *core.Runtime, status *async.WatchCell[preparationSnapshot]) (*startedBridgeTasks, error) {
 	quiesce := newQuiesceQueue()
 	wakes, err := publishStarted(ctx, cancel, relay, status, dispatchWakes, preparedConnectionServices{
 		commands:  setup.commandsTx,
@@ -1237,7 +1246,7 @@ func (c cancelPreparationOnDrop) Close() { c() }
 // breadcrumb within the step's budget. ctx is the preparation's cancellation
 // token. Without a status (an in-place restart of a running worker) it only
 // returns the step's budget.
-func preparationStep(ctx context.Context, root string, status *core.Watch[preparationSnapshot], step string, timeout time.Duration) (preparationStepBudget, error) {
+func preparationStep(ctx context.Context, root string, status *async.WatchCell[preparationSnapshot], step string, timeout time.Duration) (preparationStepBudget, error) {
 	budget := newPreparationStepBudget(ctx, step, timeout)
 	if status == nil {
 		return budget, nil
@@ -1314,12 +1323,12 @@ func clearSyncStaging(root string) error {
 // the controller names, or until core.RelayChangeWaitBound passes. The state
 // is built as an attach builds it, preparation included, so its digest is
 // the one the controller holds.
-func waitForChange(ctx context.Context, relay *RelayCell, preparation *core.Watch[preparationSnapshot], subagents *SubagentEndpoint, feed *subagentFeed, guardianGeneration *uint64, gitRefGeneration *uint64, supportsGitRefs bool, afterOrdinal uint64, stateDigest *string) (core.RelayResponseBody, error) {
+func waitForChange(ctx context.Context, relay *RelayCell, preparation *async.WatchCell[preparationSnapshot], subagents *SubagentEndpoint, feed *subagentFeed, guardianGeneration *uint64, gitRefGeneration *uint64, supportsGitRefs bool, afterOrdinal uint64, stateDigest *string) (core.RelayResponseBody, error) {
 	releases := relay.Releases()
 	guardian := relay.guardian.Changes()
 	gitRefs := relay.gitRefChanges
 	jev := core.RateLimitChanges()
-	var generations *core.Watch[uint64]
+	var generations *async.WatchCell[uint64]
 	if subagents != nil {
 		generations = subagents.generations()
 	}
@@ -1588,10 +1597,10 @@ func removeControlSocket(path, phase string) error {
 // records the `bind-socket` and `serving` startup steps. The caller must
 // accept on the listener promptly: the daemon reads the socket's existence
 // as "this worker answers".
-func publishControlSocket(root, socket string) (*net.UnixListener, *core.SocketGuard, error) {
+func publishControlSocket(root, socket string) (*core.LocalListener, *core.SocketGuard, error) {
 	RecordStartupStep(root, "bind-socket")
 	core.LogSocketOperation(socket, "before bind", nil)
-	listener, guard, err := core.BindOwnedUnixListener(socket)
+	listener, guard, err := core.BindOwnedLocalListener(socket)
 	core.LogSocketOperation(socket, "bind", err)
 	if err != nil {
 		return nil, nil, fmt.Errorf("bind worker socket %s: %w", socket, err)
@@ -1672,18 +1681,29 @@ func finishSignalShutdownOf(relay *RelayCell, abortClients context.CancelFunc, c
 // returns once every reply that was admitted before has been delivered.
 func waitForSuspendBeforeHarness(ctx context.Context, signal *SuspendSignal, shutdown *quiesceShutdown) (core.SuspendRequest, error) {
 	waitContext, stop := context.WithCancel(ctx)
-	defer stop()
+	// Rust's select! drops the branch that lost at once. Each branch is a
+	// goroutine here, and the caller goes on to wait on the same signal, so
+	// the losers are stopped and joined first: left running, one would poll
+	// the signal's state beside the next waiter and could take its wakeup.
+	var waiters sync.WaitGroup
+	defer func() {
+		stop()
+		waiters.Wait()
+	}()
 	type signalResult struct {
 		request core.SuspendRequest
 		err     error
 	}
 	signalled := make(chan signalResult, 1)
 	accepted := make(chan core.SuspendRequest, 1)
+	waiters.Add(2)
 	go func() {
+		defer waiters.Done()
 		request, err := waitForSuspend(waitContext, signal)
 		signalled <- signalResult{request, err}
 	}()
 	go func() {
+		defer waiters.Done()
 		request := shutdown.waitForAccepted(waitContext)
 		if waitContext.Err() == nil {
 			accepted <- request
@@ -1741,12 +1761,50 @@ func acceptStopped(result error, joinErr error) error {
 	return errors.New("worker proxy accept task stopped")
 }
 
+// clientsSlot holds the accept task's cancellation until the daemon's
+// wrapper closes it (Rust: AbortSlotOnDrop).
+type clientsSlot struct {
+	abort context.CancelFunc
+	done  <-chan struct{}
+}
+
+func (c *clientsSlot) set(abort context.CancelFunc, done <-chan struct{}) {
+	c.abort, c.done = abort, done
+}
+
+// close aborts the accept task and waits for it, so the control socket is
+// gone before the daemon's caller sees the result.
+func (c *clientsSlot) close() {
+	if c.abort != nil {
+		abortTaskOnDrop{abort: c.abort, done: c.done}.Close()
+	}
+}
+
 // RunDaemonOwned runs the worker daemon in a root it owns.
 func RunDaemonOwned(ctx context.Context, owner *WorkerRootOwner, config core.WorkerLaunchConfig) error {
+	// Clients watch their connection for the worker's death and then read its
+	// exit record, so the record is written before they are disconnected. The
+	// body never disconnects them on a failure; closing the slot does, after
+	// recording on an ordinary error.
+	var clients clientsSlot
+	defer clients.close()
+	err := runDaemonBody(ctx, owner, config, &clients)
+	if err != nil {
+		owner.RecordExitError(err)
+	}
+	return err
+}
+
+func runDaemonBody(ctx context.Context, owner *WorkerRootOwner, config core.WorkerLaunchConfig, clients *clientsSlot) error {
 	root := owner.Root()
 	// The daemon owns its launch config, as Rust's takes it by value; the
 	// caller's maps stay untouched.
 	config.TargetEnvironment = maps.Clone(config.TargetEnvironment)
+	if !supportsWorkerIntegrations() && config.ProjectMemory != nil {
+		memory := *config.ProjectMemory
+		memory.HistorySocket = nil
+		config.ProjectMemory = &memory
+	}
 	delete(config.TargetEnvironment, core.SessionNitroMbxEnv)
 	if key, ok := config.TargetEnvironment[core.FastinoKeyEnvironment]; ok {
 		delete(config.TargetEnvironment, core.FastinoKeyEnvironment)
@@ -1782,11 +1840,15 @@ func RunDaemonOwned(ctx context.Context, owner *WorkerRootOwner, config core.Wor
 	exists := statErr == nil
 	if exists {
 		core.LogSocketOperation(socket, "startup: exists", nil)
-		connection, connectErr := core.ConnectUnixStream(socket)
-		core.LogSocketOperation(socket, "startup: connect", connectErr)
-		if connectErr == nil {
-			_ = connection.Close()
-			return fmt.Errorf("a worker is already running at %s", socket)
+		// Rust probes the socket only on Unix; the lock on the root already
+		// excludes a second worker.
+		if runtime.GOOS != "windows" {
+			connection, connectErr := core.ConnectUnixStream(socket)
+			core.LogSocketOperation(socket, "startup: connect", connectErr)
+			if connectErr == nil {
+				_ = connection.Close()
+				return fmt.Errorf("a worker is already running at %s", socket)
+			}
 		}
 	} else {
 		core.LogSocketOperation(socket, "startup: absent", nil)
@@ -1998,7 +2060,7 @@ func RunDaemonOwned(ctx context.Context, owner *WorkerRootOwner, config core.Wor
 			}
 		})
 	}
-	cpu := core.NewWatch(cpuRead{})
+	cpu := async.NewWatchCell(cpuRead{})
 	cpuContext, stopCPU := context.WithCancel(context.Background())
 	defer stopCPU()
 	cpuTask := core.Spawn(func() struct{} {
@@ -2082,7 +2144,7 @@ func RunDaemonOwned(ctx context.Context, owner *WorkerRootOwner, config core.Wor
 	suspendSessionID := config.SessionID
 
 	initialStep := "login-resolve"
-	preparationStatus := core.NewWatch(preparationSnapshot{
+	preparationStatus := async.NewWatchCell(preparationSnapshot{
 		state: core.HarnessPreparationPreparing{Step: initialStep, SinceMs: time.Now().UnixMilli()},
 	})
 	// Deferred before the preparation's cancellation and the client task's
@@ -2148,7 +2210,7 @@ func RunDaemonOwned(ctx context.Context, owner *WorkerRootOwner, config core.Wor
 	})
 	// Every return below removes control.sock before the daemon's caller
 	// sees the result: the accept loop's socket guard ends with it.
-	defer abortTaskOnDrop{abort: abortClients, done: clientTask.Done()}.Close()
+	clients.set(abortClients, clientTask.Done())
 	clientStopped := func() error {
 		result, joinErr := clientTask.Join(context.Background())
 		return acceptStopped(result, joinErr)
@@ -2217,14 +2279,12 @@ func RunDaemonOwned(ctx context.Context, owner *WorkerRootOwner, config core.Wor
 			if accepted := relay.quiesceShutdown.closeAndWait(context.Background()); accepted != nil {
 				return finishAcceptedSuspend(*accepted)
 			}
-			abortClients()
 			return fmt.Errorf("harness preparation task stopped: %s", joinErr)
 		}
 	case report := <-fatal:
 		stopSuspendWait()
 		relay.quiesceShutdown.close()
 		stopPreparation(ctx, preparationCancel, prepTask)
-		abortClients()
 		return relayFatal(report)
 	case suspended := <-suspendRequests:
 		stopSuspendWait()
@@ -2261,7 +2321,6 @@ func RunDaemonOwned(ctx context.Context, owner *WorkerRootOwner, config core.Wor
 		})
 		// The exit record carries the typed failure, so the daemon stops
 		// restarting this harness and reports why it could not start.
-		abortClients()
 		return outcome.Value
 	case preparationOutcomeCancelled:
 		// A Close sealed the relay before the bridge started. Serve it
@@ -2282,7 +2341,6 @@ func RunDaemonOwned(ctx context.Context, owner *WorkerRootOwner, config core.Wor
 			return finishAcceptedSuspend(suspended.request)
 		case report := <-fatal:
 			relay.quiesceShutdown.close()
-			abortClients()
 			return relayFatal(report)
 		case <-clientTask.Done():
 			return clientStopped()
@@ -2407,16 +2465,34 @@ func RunDaemonOwned(ctx context.Context, owner *WorkerRootOwner, config core.Wor
 		// Includes a harness that did not open its session: the
 		// coordinator's typed startup failure ends the worker and reaches
 		// the exit record.
+		// Flush before disconnecting clients so either an ACP failure or a
+		// shutdown-flush failure is written to `worker-exit.json` before any
+		// client observes EOF. After clients are gone, flush once more to
+		// settle any deferred acknowledgement that raced the disconnect.
+		flush := flushRelay()
+		var result error
+		switch {
+		case acpResult != nil && flush != nil:
+			slog.Warn("clean-shutdown relay flush failed after ACP error", "flush_error", flush)
+			result = acpResult
+		case acpResult != nil:
+			result = acpResult
+		default:
+			result = flush
+		}
+		if result != nil {
+			owner.RecordExitError(result)
+		}
 		abortClients()
 		<-clientTask.Done()
-		flush := flushRelay()
-		if acpResult == nil {
-			return flush
+		finalFlush := flushRelay()
+		if result == nil {
+			return finalFlush
 		}
-		if flush != nil {
-			slog.Warn("clean-shutdown relay flush failed after ACP error", "error", flush)
+		if finalFlush != nil {
+			slog.Warn("clean-shutdown relay flush failed after client disconnect", "error", finalFlush)
 		}
-		return acpResult
+		return result
 	}
 	if acpResult != nil {
 		slog.Warn("ACP stopped with an error after the relay closed", "error", acpResult)
@@ -2426,7 +2502,6 @@ func RunDaemonOwned(ctx context.Context, owner *WorkerRootOwner, config core.Wor
 	select {
 	case report := <-fatal:
 		relay.quiesceShutdown.close()
-		abortClients()
 		return relayFatal(report)
 	case <-clientTask.Done():
 		return clientStopped()
@@ -2440,25 +2515,42 @@ func RunDaemonOwned(ctx context.Context, owner *WorkerRootOwner, config core.Wor
 
 // acceptControlConnections accepts on listener until it fails, closing it when ctx
 // ends (Rust: dropping the accept future drops the listener).
-func acceptControlConnections(ctx context.Context, listener *net.UnixListener, accepted func(*net.UnixConn)) error {
+func acceptControlConnections(ctx context.Context, listener *core.LocalListener, accepted func(net.Conn)) error {
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
 	defer listener.Close()
+	// A peer is authenticated off the accept loop, so one that stalls its
+	// handshake cannot hold up the others (Rust finishes each in its own task).
+	var finishing sync.WaitGroup
+	defer finishing.Wait()
 	for {
-		stream, err := listener.AcceptUnix()
+		pending, err := listener.AcceptPending()
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			return err
 		}
-		accepted(stream)
+		finishing.Go(func() {
+			stopPending := context.AfterFunc(ctx, func() { _ = pending.Close() })
+			stream, err := pending.Finish()
+			if !stopPending() || err != nil {
+				if err != nil && ctx.Err() == nil {
+					slog.Warn("relay socket authentication failed", "error", err)
+				}
+				if err == nil {
+					_ = stream.Close()
+				}
+				return
+			}
+			accepted(stream)
+		})
 	}
 }
 
 // acceptWorkerClients serves every relay connection on listener until
 // accepting fails.
-func acceptWorkerClients(ctx context.Context, listener *net.UnixListener, socketGuard *core.SocketGuard, relay *RelayCell, dispatchWake *dispatchWakeChannel, credentials *sharedCredentials, runtime connectionRuntime, fatal chan<- error) error {
+func acceptWorkerClients(ctx context.Context, listener *core.LocalListener, socketGuard *core.SocketGuard, relay *RelayCell, dispatchWake *dispatchWakeChannel, credentials *sharedCredentials, runtime connectionRuntime, fatal chan<- error) error {
 	defer socketGuard.Drop()
 	// The accept loop owns its connections, as Rust's JoinSet belongs to the
 	// accept future: however the loop ends (aborted, or accept failed), every
@@ -2471,7 +2563,7 @@ func acceptWorkerClients(ctx context.Context, listener *net.UnixListener, socket
 	var clients sync.WaitGroup
 	defer clients.Wait()
 	defer abortConnections()
-	err := acceptControlConnections(ctx, listener, func(stream *net.UnixConn) {
+	err := acceptControlConnections(ctx, listener, func(stream net.Conn) {
 		clients.Go(func() {
 			defer func() {
 				if payload := recover(); payload != nil {
@@ -2643,7 +2735,7 @@ func (w *preparationWriter) release() {
 // superviseHarnessPreparation prepares and starts the harness, owning the
 // dispatch wakes until a coordinator takes them. ctx and cancel are the
 // preparation's cancellation token.
-func superviseHarnessPreparation(ctx context.Context, cancel context.CancelFunc, setup harnessPreparationSetup, dispatchWakes *dispatchWakeChannel, status *core.Watch[preparationSnapshot]) preparationOutcome {
+func superviseHarnessPreparation(ctx context.Context, cancel context.CancelFunc, setup harnessPreparationSetup, dispatchWakes *dispatchWakeChannel, status *async.WatchCell[preparationSnapshot]) preparationOutcome {
 	wakes := dispatchWakes
 	running, stop := supervisePreparation(ctx, setup.root, setup.relay.preparationWriter, status, func(prepCtx context.Context) (*runningHarness, error) {
 		return prepareAndStartHarness(prepCtx, cancel, setup, &wakes, status)
@@ -2673,7 +2765,7 @@ func superviseHarnessPreparation(ctx context.Context, cancel context.CancelFunc,
 // stopping, or it keeps serving a sealed relay while the cancelled threads
 // finish under their step's bound, and the controller stops the worker
 // before it removes any of its files.
-func supervisePreparation[T any](ctx context.Context, root string, gate *preparationGate, status *core.Watch[preparationSnapshot], preparation func(ctx context.Context) (T, error)) (T, preparationStop) {
+func supervisePreparation[T any](ctx context.Context, root string, gate *preparationGate, status *async.WatchCell[preparationSnapshot], preparation func(ctx context.Context) (T, error)) (T, preparationStop) {
 	var zero T
 	writer, refusal := tryAcquirePreparationWriter(gate, "worker startup")
 	if refusal != nil {
@@ -2800,99 +2892,6 @@ func panicPayloadMessage(payload any) string {
 	}
 }
 
-// prepareProjectTools is the fast part of project tools. Whatever mise
-// reports missing is installed by the returned projectToolsInstall in the background;
-// the agent has already been told, so the harness starts at once. Returns
-// whether the project tools environment was applied.
-func prepareProjectTools(ctx context.Context, root string, roots []string, config *core.WorkerLaunchConfig, baseEnvironment map[string]string, status *core.Watch[preparationSnapshot], relay *RelayCell) (bool, *projectToolsInstall, error) {
-	environment := maps.Clone(baseEnvironment)
-	if environment == nil {
-		environment = map[string]string{}
-	}
-	maps.Copy(environment, config.Environment)
-	applied := false
-	install, err := func() (*projectToolsInstall, error) {
-		recipes, err := projectToolsRecipeRoots(ctx, roots)
-		if err != nil {
-			return nil, err
-		}
-		if len(recipes) == 0 {
-			// Without a recipe the image's own environment (its Rust homes,
-			// PATH and tools) is left exactly as it was.
-			return nil, nil
-		}
-		if err := projectToolsApplyEnvironment(environment, roots, nil); err != nil {
-			return nil, err
-		}
-		config.Environment = maps.Clone(environment)
-		applied = true
-		if status == nil {
-			if gate, ok := ctx.Value(activePreparationKey{}).(*preparationGate); ok {
-				gate.setStep("project tools", time.Now())
-			}
-			// The running worker already owns any install in progress.
-			// Resolve the same mise runtime and PATH without starting
-			// another install.
-			mise, err := harnessinstall.EnsureMiseRuntime(ctx, environment)
-			if err != nil {
-				return nil, err
-			}
-			if err := projectToolsApplyEnvironment(environment, roots, &mise); err != nil {
-				return nil, err
-			}
-			config.Environment = environment
-			return nil, nil
-		}
-		snapshot := status.Borrow()
-		snapshot.state = core.HarnessPreparationPreparing{Step: "Install project tools", SinceMs: time.Now().UnixMilli()}
-		// Planning has no bound of its own; its threads get a local step's.
-		snapshot.stepDeadline = time.Now().Add(localPreparationStepTimeout)
-		status.SendReplace(snapshot)
-		if _, err := core.SpawnBlockingIn(ctx, func() struct{} {
-			RecordStartupStep(root, "Install project tools")
-			return struct{}{}
-		}).Join(ctx); err != nil {
-			return nil, fmt.Errorf("record project tools startup step: %w", err)
-		}
-		// Installing mise itself (when the image has none) and asking what is
-		// missing are short; the installation proper runs after the harness
-		// starts. The preparation owner cancels this on close.
-		install, err := projectToolsPlan(ctx, root, recipes, environment)
-		if err != nil {
-			return nil, err
-		}
-		config.Environment = maps.Clone(environment)
-		if install != nil {
-			if err := install.tellAgentStarted(relay); err != nil {
-				return nil, err
-			}
-		}
-		return install, nil
-	}()
-	if err != nil {
-		logPath := filepath.Join(root, projectToolsLogFile)
-		message := fmt.Sprintf("Project tools preparation failed: %s. See %s. The session will continue.", err, logPath)
-		log, openErr := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o666)
-		if openErr != nil {
-			slog.Warn("open project tools failure log", "error", openErr)
-		} else {
-			if _, err := log.WriteString(message + "\n"); err != nil {
-				slog.Warn("write project tools failure log", "error", err)
-			}
-			_ = log.Close()
-		}
-		var err error
-		relay.Write(func(guard *DurableRelay) {
-			_, err = guard.RecordObservation(core.RelayObservationNotice{Message: message})
-		})
-		if err != nil {
-			return false, nil, err
-		}
-		install = nil
-	}
-	return applied, install, nil
-}
-
 // retainChangedEnvironment keeps the explicit entries and those that differ
 // from the base environment: only explicit and Mjolnir-generated overrides
 // are persisted, never shell exports.
@@ -2992,7 +2991,7 @@ func applyProfileConfiguration(
 	config *core.WorkerLaunchConfig,
 	capabilities profileCapabilities,
 	baseEnvironment map[string]string,
-	status *core.Watch[preparationSnapshot],
+	status *async.WatchCell[preparationSnapshot],
 ) (profileRegistration bool, boundaryMailboxHookAvailable bool, mailboxDeliveryMode *core.MailboxDeliveryMode, err error) {
 	credentialsEndpoint, credentialsErr := credentialEndpoint(config)
 	credentialHome := func() (string, error) {
@@ -3338,7 +3337,7 @@ func prepareHarnessEnvironment(
 	root string,
 	config *core.WorkerLaunchConfig,
 	relay *RelayCell,
-	status *core.Watch[preparationSnapshot],
+	status *async.WatchCell[preparationSnapshot],
 	recordLaunchBaseline bool,
 ) (*preparedHarnessEnvironment, error) {
 	prepared, err := prepareHarnessPrivate(ctx, root, config, relay, status, recordLaunchBaseline)
@@ -3377,7 +3376,7 @@ func prepareHarnessPrivate(
 	root string,
 	config *core.WorkerLaunchConfig,
 	relay *RelayCell,
-	status *core.Watch[preparationSnapshot],
+	status *async.WatchCell[preparationSnapshot],
 	recordLaunchBaseline bool,
 ) (_ *preparedHarnessEnvironment, err error) {
 	// setup is the launch's Git setup generation while this function holds
@@ -3418,7 +3417,7 @@ func prepareHarnessPrivate(
 	baseEnvironment, err := boundedPreparationStep(ctx, &loginBudget, func(ctx context.Context) (map[string]string, error) {
 		resolveCtx, stop := context.WithTimeout(ctx, 10*time.Second)
 		defer stop()
-		environment, err := harnessinstall.Resolve(resolveCtx)
+		environment, err := resolveLoginEnvironment(resolveCtx)
 		if err != nil && errors.Is(resolveCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 			return nil, errors.New("login environment resolution exceeded its 10-second bound: deadline has elapsed")
 		}
@@ -3705,7 +3704,7 @@ func (h *stepHandoff[T]) abandon() {
 
 // prepareAndStartHarness prepares the session's harness and starts its
 // bridge. ctx and cancel are the preparation's cancellation token.
-func prepareAndStartHarness(ctx context.Context, cancel context.CancelFunc, setup harnessPreparationSetup, dispatchWakes **dispatchWakeChannel, status *core.Watch[preparationSnapshot]) (*runningHarness, error) {
+func prepareAndStartHarness(ctx context.Context, cancel context.CancelFunc, setup harnessPreparationSetup, dispatchWakes **dispatchWakeChannel, status *async.WatchCell[preparationSnapshot]) (*runningHarness, error) {
 	// The refresh requests are the coordinator's once the bridge starts;
 	// until then a failure ends them, as dropping Rust's setup does.
 	refreshHandedOff := false
@@ -3848,35 +3847,9 @@ func shutdownRunningHarness(ctx context.Context, running *runningHarness) {
 	running.releaseLeases()
 }
 
-// PrepareManagedHarness installs or validates the managed harness named by a
-// proposed launch config without starting, stopping, or otherwise touching
-// the session worker.
-//
-// The preparation owns the runtime lease for the whole call, so preparation
-// and the supervisor that later uses the same runtime never overlap.
-func PrepareManagedHarness(ctx context.Context, config core.WorkerLaunchConfig) error {
-	environment := maps.Clone(config.TargetEnvironment)
-	if environment == nil {
-		environment = map[string]string{}
-	}
-	delete(environment, core.SessionNitroMbxEnv)
-	delete(environment, core.SessionGitConfigIncludePath)
-	maps.Copy(environment, config.Environment)
-	delete(environment, core.SessionGitConfigIncludePath)
-	config.Environment = environment
-	if config.RequiresHarnessPreparation() {
-		prepared, err := PrepareHarnessLaunch(ctx, config.Harness, config.HarnessRuntime, config.ExecutionPolicy, primarySupervisorSpec(&config))
-		if err != nil {
-			return err
-		}
-		prepared.Release()
-	}
-	return nil
-}
-
 // serveTerminalRelay serves a sealed or checkpoint-only relay, which has no
 // harness, until a durable failure is reported.
-func serveTerminalRelay(ctx context.Context, listener *net.UnixListener, relay *RelayCell, dispatchWake *dispatchWakeChannel, credentials credentialEndpointResult, runtime connectionRuntime, fatal chan<- error, fatalReports <-chan error) error {
+func serveTerminalRelay(ctx context.Context, listener *core.LocalListener, relay *RelayCell, dispatchWake *dispatchWakeChannel, credentials credentialEndpointResult, runtime connectionRuntime, fatal chan<- error, fatalReports <-chan error) error {
 	acceptContext, stopAccepting := context.WithCancel(ctx)
 	// The server owns its connections, as acceptWorkerClients does: however
 	// it returns, every connection is aborted and has exited before it does,
@@ -3893,7 +3866,7 @@ func serveTerminalRelay(ctx context.Context, listener *net.UnixListener, relay *
 	}()
 	go func() {
 		defer close(acceptDone)
-		accepted <- acceptControlConnections(acceptContext, listener, func(stream *net.UnixConn) {
+		accepted <- acceptControlConnections(acceptContext, listener, func(stream net.Conn) {
 			clients.Go(func() {
 				// A sealed session has no ACP runtime left, so compaction
 				// cannot be served here.
@@ -3932,8 +3905,8 @@ type connectionRuntime struct {
 	// session has none.
 	reviewer    *reviewCapture
 	subagents   *SubagentEndpoint
-	cpu         *core.Watch[cpuRead]
-	preparation *core.Watch[preparationSnapshot]
+	cpu         *async.WatchCell[cpuRead]
+	preparation *async.WatchCell[preparationSnapshot]
 	// preparationCancel cancels the harness preparation; nil without one.
 	preparationCancel context.CancelFunc
 	hasSubagentTools  bool
@@ -3949,7 +3922,7 @@ func defaultConnectionRuntime() connectionRuntime {
 
 // serveClient serves one connection with only an ACP command channel (Rust:
 // cfg(test)).
-func serveClient(ctx context.Context, stream *net.UnixConn, relay *RelayCell, dispatchWake *dispatchWakeChannel, credentials credentialEndpointResult, commands *commandChannel, fatal chan<- error) error {
+func serveClient(ctx context.Context, stream net.Conn, relay *RelayCell, dispatchWake *dispatchWakeChannel, credentials credentialEndpointResult, commands *commandChannel, fatal chan<- error) error {
 	runtime := defaultConnectionRuntime()
 	runtime.commands = commands
 	return serveClientWithMemory(ctx, stream, relay, dispatchWake, credentials, runtime, fatal)
@@ -3974,25 +3947,35 @@ func (f connectionFrame) disconnected() (bool, error) {
 }
 
 // serveClientWithMemory serves one relay connection until it closes.
-func serveClientWithMemory(ctx context.Context, stream *net.UnixConn, relay *RelayCell, dispatchWake *dispatchWakeChannel, credentials credentialEndpointResult, runtime connectionRuntime, fatal chan<- error) error {
+func serveClientWithMemory(ctx context.Context, stream net.Conn, relay *RelayCell, dispatchWake *dispatchWakeChannel, credentials credentialEndpointResult, runtime connectionRuntime, fatal chan<- error) error {
 	return serveClientWithSharedCredentials(ctx, stream, relay, dispatchWake, newSharedCredentials(credentials), runtime, fatal)
 }
 
 // claimSubagentRequestsBody answers ClaimSubagentRequests from the same
 // serialized queue decision the socket handler uses. Kept separate so tests
 // exercise the exact mapping.
-func claimSubagentRequestsBody(endpoint *SubagentEndpoint, requestIDs []string) core.RelayResponseBody {
+func claimSubagentRequestsBody(endpoint *SubagentEndpoint, requestIDs []string, protocol uint32) core.RelayResponseBody {
+	evidence := protocol >= core.RelayPeerDeliveryEvidenceProtocol
 	if endpoint == nil {
-		return core.RelayResponseBodyOk{Payload: core.RelayResponsePayloadSubagentRequestsClaimed{Claimed: []string{}}}
+		payload := core.RelayResponsePayloadSubagentRequestsClaimed{Claimed: []string{}}
+		if evidence {
+			payload.PeerMayHaveDeliveredRequestIDs = &[]string{}
+		}
+		return core.RelayResponseBodyOk{Payload: payload}
 	}
 	claimed, err := endpoint.claimRequests(requestIDs)
 	var inFlight *claimRequestsPeerSendInFlight
 	switch {
 	case err == nil:
-		return core.RelayResponseBodyOk{Payload: core.RelayResponsePayloadSubagentRequestsClaimed{
+		payload := core.RelayResponsePayloadSubagentRequestsClaimed{
 			Claimed:                claimed.claimed,
 			PeerAcceptedRequestIDs: claimed.peerAcceptedRequestIDs,
-		}}
+		}
+		if evidence {
+			payload.PeerEventKeys = claimed.peerEventKeys
+			payload.PeerMayHaveDeliveredRequestIDs = &claimed.peerMayHaveDeliveredRequestIDs
+		}
+		return core.RelayResponseBodyOk{Payload: payload}
 	case errors.As(err, &inFlight):
 		// A peer submission owns these IDs. Refusing as a retryable protocol
 		// error makes the dispatcher retry instead of retiring them as
@@ -4075,7 +4058,7 @@ func daemonQueueResumed(presence *DaemonPresence, connectionID uint64, queue boo
 // stream closes, which ends any read or write in progress, no further
 // request starts, and the disconnect cleanup (releasing this connection's
 // checkpoint barriers) does not run. It returns ctx.Err() then.
-func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn, relay *RelayCell, dispatchWake *dispatchWakeChannel, credentials *sharedCredentials, runtime connectionRuntime, fatal chan<- error) error {
+func serveClientWithSharedCredentials(ctx context.Context, stream net.Conn, relay *RelayCell, dispatchWake *dispatchWakeChannel, credentials *sharedCredentials, runtime connectionRuntime, fatal chan<- error) error {
 	defer stream.Close()
 	stopClosing := context.AfterFunc(ctx, func() { _ = stream.Close() })
 	defer stopClosing()
@@ -4225,6 +4208,7 @@ func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn,
 					continue
 				}
 				mutationGuard = admitted
+			default:
 			}
 			switch envelope.Request.(type) {
 			case core.RelayRequestPrepareSync, core.RelayRequestReadSyncRange, core.RelayRequestReleaseSync:
@@ -4235,6 +4219,7 @@ func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn,
 					return err
 				}
 				continue
+			default:
 			}
 			var prepSnapshot preparationSnapshot
 			if preparation != nil {
@@ -4450,6 +4435,8 @@ func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn,
 							return answered{err: err}
 						}
 						return answered{payload: core.RelayResponsePayloadAttachmentData{Data: base64.StdEncoding.EncodeToString(data)}}
+					case core.RelayRequestAbortLiveBaseline, core.RelayRequestAckMailbox, core.RelayRequestAckRetiredLogin, core.RelayRequestAcknowledge, core.RelayRequestAntigravityStop, core.RelayRequestAttach, core.RelayRequestAwsCredentialsScope, core.RelayRequestAwsCredentialsState, core.RelayRequestBeginLiveBaseline, core.RelayRequestClaimSubagentRequests, core.RelayRequestCommandRetentionStatus, core.RelayRequestCompleteGuardianRequest, core.RelayRequestCompleteHistoryRequest, core.RelayRequestCompleteSubagentRequest, core.RelayRequestCpuUsage, core.RelayRequestCredentialState, core.RelayRequestDiscardHeldMoveCommands, core.RelayRequestDrainMailbox, core.RelayRequestGithubTokenState, core.RelayRequestGuardianRequests, core.RelayRequestHello, core.RelayRequestHistoryQuery, core.RelayRequestHistoryRequests, core.RelayRequestHoldInPlaceMoveDispatch, core.RelayRequestInstallAwsCredentials, core.RelayRequestInstallCredentials, core.RelayRequestInstallGithubToken, core.RelayRequestInstallProjectMemorySnapshot, core.RelayRequestInstallPromptContext, core.RelayRequestInstallSkills, core.RelayRequestInstallSlopcopLogin, core.RelayRequestPollSubagentQueue, core.RelayRequestPrepareSync, core.RelayRequestProjectMemorySnapshot, core.RelayRequestProjectMemoryTransfer, core.RelayRequestReadCheckpointMailbox, core.RelayRequestReadCheckpointMailboxPage, core.RelayRequestReadCheckpointNativeUse, core.RelayRequestReadCheckpointQuotaInput, core.RelayRequestReadCredentials, core.RelayRequestReadLiveBaselinePage, core.RelayRequestReadPendingElicitation, core.RelayRequestReadQueuedCommand, core.RelayRequestReadRetiredLogins, core.RelayRequestReadSyncRange, core.RelayRequestReleaseInPlaceMoveDispatch, core.RelayRequestReleaseSync, core.RelayRequestRemoveAwsCredentials, core.RelayRequestRemoveGithubToken, core.RelayRequestRemoveSlopcopLogin, core.RelayRequestReplaceProjectMemoryTree, core.RelayRequestRequestQuiesce, core.RelayRequestReserveIdle, core.RelayRequestReserveSuspendIdle, core.RelayRequestRespondElicitation, core.RelayRequestRestartHarnessInPlace, core.RelayRequestReviewer, core.RelayRequestSetOperatorAway, core.RelayRequestSetSubagentAdmission, core.RelayRequestSkillsState, core.RelayRequestSlopcopLoginState, core.RelayRequestStatus, core.RelayRequestStopBackgroundTask, core.RelayRequestSubagentRequests, core.RelayRequestSubmit, core.RelayRequestSubmitFront, core.RelayRequestSubmitPeerMailbox, core.RelayRequestUpdateCommandRetention, core.RelayRequestWaitForChange:
+						panic("unreachable")
 					}
 					panic("unreachable")
 				}).Join(context.Background())
@@ -4530,6 +4517,8 @@ func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn,
 							return answered{err: err}
 						}
 						return answered{payload: core.RelayResponsePayloadRetiredLoginAcknowledged{}}
+					case core.RelayRequestAbortLiveBaseline, core.RelayRequestAckMailbox, core.RelayRequestAcknowledge, core.RelayRequestAntigravityStop, core.RelayRequestAttach, core.RelayRequestAttachmentPresent, core.RelayRequestAwsCredentialsScope, core.RelayRequestAwsCredentialsState, core.RelayRequestBeginLiveBaseline, core.RelayRequestClaimSubagentRequests, core.RelayRequestCommandRetentionStatus, core.RelayRequestCompleteGuardianRequest, core.RelayRequestCompleteHistoryRequest, core.RelayRequestCompleteSubagentRequest, core.RelayRequestCpuUsage, core.RelayRequestCredentialState, core.RelayRequestDiscardHeldMoveCommands, core.RelayRequestDrainMailbox, core.RelayRequestFileAttachmentPresent, core.RelayRequestGithubTokenState, core.RelayRequestGuardianRequests, core.RelayRequestHello, core.RelayRequestHistoryQuery, core.RelayRequestHistoryRequests, core.RelayRequestHoldInPlaceMoveDispatch, core.RelayRequestInstallAttachment, core.RelayRequestInstallAwsCredentials, core.RelayRequestInstallCredentials, core.RelayRequestInstallFileAttachment, core.RelayRequestInstallGithubToken, core.RelayRequestInstallProjectMemorySnapshot, core.RelayRequestInstallPromptContext, core.RelayRequestInstallSkills, core.RelayRequestInstallSlopcopLogin, core.RelayRequestPollSubagentQueue, core.RelayRequestPrepareSync, core.RelayRequestProjectMemorySnapshot, core.RelayRequestProjectMemoryTransfer, core.RelayRequestReadAttachment, core.RelayRequestReadCheckpointMailbox, core.RelayRequestReadCheckpointMailboxPage, core.RelayRequestReadCheckpointNativeUse, core.RelayRequestReadCheckpointQuotaInput, core.RelayRequestReadCredentials, core.RelayRequestReadFileAttachment, core.RelayRequestReadLiveBaselinePage, core.RelayRequestReadPendingElicitation, core.RelayRequestReadQueuedCommand, core.RelayRequestReadSyncRange, core.RelayRequestReleaseInPlaceMoveDispatch, core.RelayRequestReleaseSync, core.RelayRequestRemoveAwsCredentials, core.RelayRequestRemoveGithubToken, core.RelayRequestRemoveSlopcopLogin, core.RelayRequestReplaceProjectMemoryTree, core.RelayRequestRequestQuiesce, core.RelayRequestReserveIdle, core.RelayRequestReserveSuspendIdle, core.RelayRequestRespondElicitation, core.RelayRequestRestartHarnessInPlace, core.RelayRequestReviewer, core.RelayRequestSetOperatorAway, core.RelayRequestSetSubagentAdmission, core.RelayRequestSkillsState, core.RelayRequestSlopcopLoginState, core.RelayRequestStatus, core.RelayRequestStopBackgroundTask, core.RelayRequestSubagentRequests, core.RelayRequestSubmit, core.RelayRequestSubmitFront, core.RelayRequestSubmitPeerMailbox, core.RelayRequestUpdateCommandRetention, core.RelayRequestWaitForChange:
+						panic("unreachable")
 					}
 					panic("unreachable")
 				}).Join(context.Background())
@@ -4748,6 +4737,8 @@ func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn,
 						}
 						return nil
 					}
+				case core.RelayRequestAbortLiveBaseline, core.RelayRequestAckMailbox, core.RelayRequestAckRetiredLogin, core.RelayRequestAcknowledge, core.RelayRequestAntigravityStop, core.RelayRequestAttach, core.RelayRequestAttachmentPresent, core.RelayRequestAwsCredentialsScope, core.RelayRequestAwsCredentialsState, core.RelayRequestBeginLiveBaseline, core.RelayRequestClaimSubagentRequests, core.RelayRequestCommandRetentionStatus, core.RelayRequestCompleteGuardianRequest, core.RelayRequestCompleteHistoryRequest, core.RelayRequestCompleteSubagentRequest, core.RelayRequestCpuUsage, core.RelayRequestCredentialState, core.RelayRequestDiscardHeldMoveCommands, core.RelayRequestDrainMailbox, core.RelayRequestFileAttachmentPresent, core.RelayRequestGithubTokenState, core.RelayRequestGuardianRequests, core.RelayRequestHello, core.RelayRequestHoldInPlaceMoveDispatch, core.RelayRequestInstallAttachment, core.RelayRequestInstallAwsCredentials, core.RelayRequestInstallCredentials, core.RelayRequestInstallFileAttachment, core.RelayRequestInstallGithubToken, core.RelayRequestInstallProjectMemorySnapshot, core.RelayRequestInstallPromptContext, core.RelayRequestInstallSkills, core.RelayRequestInstallSlopcopLogin, core.RelayRequestPollSubagentQueue, core.RelayRequestPrepareSync, core.RelayRequestProjectMemorySnapshot, core.RelayRequestProjectMemoryTransfer, core.RelayRequestReadAttachment, core.RelayRequestReadCheckpointMailbox, core.RelayRequestReadCheckpointMailboxPage, core.RelayRequestReadCheckpointNativeUse, core.RelayRequestReadCheckpointQuotaInput, core.RelayRequestReadCredentials, core.RelayRequestReadFileAttachment, core.RelayRequestReadLiveBaselinePage, core.RelayRequestReadPendingElicitation, core.RelayRequestReadQueuedCommand, core.RelayRequestReadRetiredLogins, core.RelayRequestReadSyncRange, core.RelayRequestReleaseInPlaceMoveDispatch, core.RelayRequestReleaseSync, core.RelayRequestRemoveAwsCredentials, core.RelayRequestRemoveGithubToken, core.RelayRequestRemoveSlopcopLogin, core.RelayRequestReplaceProjectMemoryTree, core.RelayRequestRequestQuiesce, core.RelayRequestReserveIdle, core.RelayRequestReserveSuspendIdle, core.RelayRequestRespondElicitation, core.RelayRequestRestartHarnessInPlace, core.RelayRequestReviewer, core.RelayRequestSetOperatorAway, core.RelayRequestSetSubagentAdmission, core.RelayRequestSkillsState, core.RelayRequestSlopcopLoginState, core.RelayRequestStatus, core.RelayRequestStopBackgroundTask, core.RelayRequestSubagentRequests, core.RelayRequestSubmit, core.RelayRequestSubmitFront, core.RelayRequestSubmitPeerMailbox, core.RelayRequestUpdateCommandRetention, core.RelayRequestWaitForChange:
+					panic("unreachable")
 				}
 				var body core.RelayResponseBody = core.RelayResponseBodyOk{Payload: payload}
 				if err != nil {
@@ -4853,7 +4844,7 @@ func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn,
 							if guard.isQuiesced() {
 								return compactionError(core.RelayErrorCodeInvalidState, "relay session is quiescing")
 							}
-							return claimSubagentRequestsBody(requestSubagents, request.RequestIDs)
+							return claimSubagentRequestsBody(requestSubagents, request.RequestIDs, envelope.ProtocolVersion)
 						})
 					case core.RelayRequestSetSubagentAdmission:
 						if requestSubagents == nil {
@@ -4880,6 +4871,8 @@ func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn,
 						default:
 							body = core.RelayResponseBodyOk{Payload: core.RelayResponsePayloadSubagentAdmissionChanged{Open: request.Open}}
 						}
+					case core.RelayRequestAbortLiveBaseline, core.RelayRequestAckMailbox, core.RelayRequestAckRetiredLogin, core.RelayRequestAcknowledge, core.RelayRequestAntigravityStop, core.RelayRequestAttach, core.RelayRequestAttachmentPresent, core.RelayRequestAwsCredentialsScope, core.RelayRequestAwsCredentialsState, core.RelayRequestBeginLiveBaseline, core.RelayRequestCommandRetentionStatus, core.RelayRequestCompleteGuardianRequest, core.RelayRequestCompleteHistoryRequest, core.RelayRequestCpuUsage, core.RelayRequestCredentialState, core.RelayRequestDiscardHeldMoveCommands, core.RelayRequestDrainMailbox, core.RelayRequestFileAttachmentPresent, core.RelayRequestGithubTokenState, core.RelayRequestGuardianRequests, core.RelayRequestHello, core.RelayRequestHistoryQuery, core.RelayRequestHistoryRequests, core.RelayRequestHoldInPlaceMoveDispatch, core.RelayRequestInstallAttachment, core.RelayRequestInstallAwsCredentials, core.RelayRequestInstallCredentials, core.RelayRequestInstallFileAttachment, core.RelayRequestInstallGithubToken, core.RelayRequestInstallProjectMemorySnapshot, core.RelayRequestInstallPromptContext, core.RelayRequestInstallSkills, core.RelayRequestInstallSlopcopLogin, core.RelayRequestPrepareSync, core.RelayRequestProjectMemorySnapshot, core.RelayRequestProjectMemoryTransfer, core.RelayRequestReadAttachment, core.RelayRequestReadCheckpointMailbox, core.RelayRequestReadCheckpointMailboxPage, core.RelayRequestReadCheckpointNativeUse, core.RelayRequestReadCheckpointQuotaInput, core.RelayRequestReadCredentials, core.RelayRequestReadFileAttachment, core.RelayRequestReadLiveBaselinePage, core.RelayRequestReadPendingElicitation, core.RelayRequestReadQueuedCommand, core.RelayRequestReadRetiredLogins, core.RelayRequestReadSyncRange, core.RelayRequestReleaseInPlaceMoveDispatch, core.RelayRequestReleaseSync, core.RelayRequestRemoveAwsCredentials, core.RelayRequestRemoveGithubToken, core.RelayRequestRemoveSlopcopLogin, core.RelayRequestReplaceProjectMemoryTree, core.RelayRequestRequestQuiesce, core.RelayRequestReserveIdle, core.RelayRequestReserveSuspendIdle, core.RelayRequestRespondElicitation, core.RelayRequestRestartHarnessInPlace, core.RelayRequestReviewer, core.RelayRequestSetOperatorAway, core.RelayRequestSkillsState, core.RelayRequestSlopcopLoginState, core.RelayRequestStatus, core.RelayRequestStopBackgroundTask, core.RelayRequestSubmit, core.RelayRequestSubmitFront, core.RelayRequestSubmitPeerMailbox, core.RelayRequestUpdateCommandRetention, core.RelayRequestWaitForChange:
+						panic("unreachable")
 					}
 				}
 				if err := respond(body, operation); err != nil {
@@ -4930,6 +4923,7 @@ func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn,
 					return err
 				}
 				continue
+			default:
 			}
 			wakesDispatch, hookActivityChanged := false, false
 			switch envelope.Request.(type) {
@@ -4938,6 +4932,7 @@ func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn,
 				wakesDispatch = true
 			case core.RelayRequestAckMailbox, core.RelayRequestAntigravityStop:
 				hookActivityChanged = true
+			default:
 			}
 			_, isDrain := envelope.Request.(core.RelayRequestDrainMailbox)
 			drainAntigravity := isDrain && relay.drainGateIsAntigravity()
@@ -4961,6 +4956,7 @@ func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn,
 				reservationCommandID, isReservation = reserve.CommandID, true
 			case core.RelayRequestReserveSuspendIdle:
 				reservationCommandID, isReservation, suspendReservation = reserve.CommandID, true, true
+			default:
 			}
 			if isReservation {
 				// Admission and the reservation happen under the relay lock;
@@ -5000,8 +4996,10 @@ func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn,
 								Ordinal: nil, Refused: refused,
 							}},
 						}}
+					case reserveIdleRefreshFirst:
+						return immediateReservation{}
 					}
-					return immediateReservation{}
+					panic(fmt.Sprintf("unclassified Antigravity reservation check %d", check))
 				})
 				if immediate.response != nil {
 					response = *immediate.response
@@ -5088,6 +5086,7 @@ func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn,
 					accepted = payload.Ordinal != nil
 				case core.RelayResponsePayloadInPlaceMoveDispatchReleased:
 					accepted = true
+				default:
 				}
 			}
 			if accepted {
@@ -5163,7 +5162,7 @@ func serveClientWithSharedCredentials(ctx context.Context, stream *net.UnixConn,
 // harness is running. ended is true when the connection went away first.
 // The reply is written without waiting for the peer, while the reply guard
 // keeps the worker's shutdown back until the answer is on the wire.
-func serveQuiesce(ctx context.Context, stream *net.UnixConn, relay *RelayCell, frames <-chan connectionFrame, envelope core.RelayRequestEnvelope, preparation *core.Watch[preparationSnapshot], preparationCancel context.CancelFunc, sessionID string, mutationGuard **requestMutationGuard) (ended bool, err error) {
+func serveQuiesce(ctx context.Context, stream net.Conn, relay *RelayCell, frames <-chan connectionFrame, envelope core.RelayRequestEnvelope, preparation *async.WatchCell[preparationSnapshot], preparationCancel context.CancelFunc, sessionID string, mutationGuard **requestMutationGuard) (ended bool, err error) {
 	// The relay protocol is strictly request-then-response per connection:
 	// whatever arrives before the answer is the peer going away or breaking it.
 	interrupted := func(frame connectionFrame) (bool, error) {
@@ -5275,7 +5274,7 @@ func serveQuiesce(ctx context.Context, stream *net.UnixConn, relay *RelayCell, f
 // an answer, or "wait for in-flight mutations first". Until the harness is
 // prepared (or once the relay is quiesced) the worker answers here itself;
 // otherwise the answer comes from the coordinator and body is nil.
-func decideQuiesce(state *DurableRelay, validation *core.RelayRequestEnvelope, request core.RelayRequest, preparation *core.Watch[preparationSnapshot], preparationCancel context.CancelFunc, gate *quiesceMutationGate, shutdown *quiesceShutdown) preparationQuiesce {
+func decideQuiesce(state *DurableRelay, validation *core.RelayRequestEnvelope, request core.RelayRequest, preparation *async.WatchCell[preparationSnapshot], preparationCancel context.CancelFunc, gate *quiesceMutationGate, shutdown *quiesceShutdown) preparationQuiesce {
 	var snapshot preparationSnapshot
 	if preparation != nil {
 		snapshot = preparation.Borrow()
@@ -5613,8 +5612,9 @@ func backgroundWorkPolicyFor(harness core.HarnessKind) BackgroundWorkPolicy {
 		return BackgroundWorkPolicyKimiTasks
 	case core.HarnessKindAntigravity:
 		return BackgroundWorkPolicyAntigravityTasks
+	default:
+		return BackgroundWorkPolicyHostedTerminals
 	}
-	return BackgroundWorkPolicyHostedTerminals
 }
 
 func harnessTurnPolicyFor(harness core.HarnessKind) HarnessTurnPolicy {
@@ -5629,8 +5629,9 @@ func harnessTurnPolicyFor(harness core.HarnessKind) HarnessTurnPolicy {
 	// KimiTaskMonitor; there is no ACP signal for them (#1705).
 	case core.HarnessKindKimi:
 		return HarnessTurnPolicyKimiNative
+	default:
+		return HarnessTurnPolicyDisabled
 	}
-	return HarnessTurnPolicyDisabled
 }
 
 // reloadErrorResponse answers a reload that ended without starting its
@@ -5657,7 +5658,14 @@ func reloadErrorResponse(relay *RelayCell, operationID, message string) core.Rel
 // restart's HarnessRestarting.
 // preparationStatus is the preparation watch a lazily started sub-agent
 // socket is published through; nil without one (Rust's preparation_tx).
-func restartHarnessInPlaceResponse(ctx context.Context, envelope core.RelayRequestEnvelope, commands *commandChannel, relay *RelayCell, credentials *sharedCredentials, relayRoot string, shared *sharedSubagents, preparationStatus *core.Watch[preparationSnapshot]) core.RelayResponseEnvelope {
+func restartHarnessInPlaceResponse(ctx context.Context, envelope core.RelayRequestEnvelope, commands *commandChannel, relay *RelayCell, credentials *sharedCredentials, relayRoot string, shared *sharedSubagents, preparationStatus *async.WatchCell[preparationSnapshot]) core.RelayResponseEnvelope {
+	if runtime.GOOS == "windows" {
+		return core.RelayResponseEnvelope{
+			RequestID:       envelope.RequestID,
+			ProtocolVersion: envelope.ProtocolVersion,
+			Body:            compactionError(core.RelayErrorCodeInvalidState, "in-place harness reload is not yet supported on Windows (#1794)"),
+		}
+	}
 	// Retain the pre-staging handler contract while old reload callers
 	// migrate.
 	legacyReload := envelope.ProtocolVersion >= core.RelayInPlaceMoveProtocol &&

@@ -39,6 +39,8 @@ type peerAttempt struct {
 }
 
 // peerStep is what the test target does with one submit frame.
+//
+//sumtype:decl
 type peerStep interface{ isPeerStep() }
 
 // peerStepRelay runs the real relay admission and replies.
@@ -51,6 +53,9 @@ type peerStepDropConnection struct{}
 // replying.
 type peerStepAcceptThenDrop struct{}
 
+// peerStepRefuse explicitly refuses a submit after the route was committed.
+type peerStepRefuse struct{}
+
 // peerStepDelay waits for the test, then runs the real relay admission and
 // replies.
 type peerStepDelay struct{ release <-chan struct{} }
@@ -62,6 +67,7 @@ type peerStepIncompatibleProtocol struct{}
 func (peerStepRelay) isPeerStep()                {}
 func (peerStepDropConnection) isPeerStep()       {}
 func (peerStepAcceptThenDrop) isPeerStep()       {}
+func (peerStepRefuse) isPeerStep()               {}
 func (peerStepDelay) isPeerStep()                {}
 func (peerStepIncompatibleProtocol) isPeerStep() {}
 
@@ -242,6 +248,12 @@ func (p *testPeer) serveConnection(ctx context.Context, stream net.Conn, stallAf
 			case peerStepAcceptThenDrop:
 				p.handle(envelope)
 				return
+			case peerStepRefuse:
+				body = core.RelayResponseBodyError{Error: core.RelayProtocolError{
+					Code:      core.RelayErrorCodeInvalidState,
+					Message:   "test refusal",
+					Retryable: false,
+				}}
 			case peerStepDelay:
 				select {
 				case <-step.release:

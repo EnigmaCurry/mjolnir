@@ -25,9 +25,9 @@ import (
 
 	"github.com/BrokkAi/mjolnir/go/internal/accounts"
 	"github.com/BrokkAi/mjolnir/go/internal/anvilclient"
-	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
+	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
 const quotaFreshSeconds uint64 = 20 * 60
@@ -163,7 +163,7 @@ func (r *UtilityLlmRuntime) Resolve(ctx context.Context, config *core.Config) ([
 			detail: "no enabled utility model is configured; enable or add a direct utility profile",
 		}
 	}
-	quotas, ok := runUntilCancelled(ctx, func() map[string]client.ProfileQuota { return r.Quotas(supported) })
+	quotas, ok := runUntilCancelled(ctx, func() map[string]wiretypes.ProfileQuota { return r.Quotas(supported) })
 	if !ok {
 		return nil, utilityResolveErrorCancelled()
 	}
@@ -311,11 +311,11 @@ func (r *UtilityLlmRuntime) backend(profileID string, profile *core.HarnessProfi
 
 // Quotas is each profile's stored quota report that is fresh enough to rank
 // by. It reads only the owner's cache and never starts a provider check.
-func (r *UtilityLlmRuntime) Quotas(profiles []UtilityProfile) map[string]client.ProfileQuota {
+func (r *UtilityLlmRuntime) Quotas(profiles []UtilityProfile) map[string]wiretypes.ProfileQuota {
 	now := nowSeconds()
 	type stored struct {
 		profileID string
-		report    *client.ProfileQuota
+		report    *wiretypes.ProfileQuota
 		err       error
 		panicked  any
 	}
@@ -336,7 +336,7 @@ func (r *UtilityLlmRuntime) Quotas(profiles []UtilityProfile) map[string]client.
 		}()
 	}
 
-	reports := map[string]client.ProfileQuota{}
+	reports := map[string]wiretypes.ProfileQuota{}
 	for range profiles {
 		read := <-reads
 		switch {
@@ -451,6 +451,8 @@ func InferStructuredWithFailover(ctx context.Context, candidates []UtilityCandid
 // GuardianUtilityOutcome is GuardianUtilityOutcomeReviewed,
 // GuardianUtilityOutcomeNoUtilityModel or GuardianUtilityOutcomeFailed,
 // serialized internally tagged by "status" (snake_case).
+//
+//sumtype:decl
 type GuardianUtilityOutcome interface {
 	isGuardianUtilityOutcome()
 }
@@ -687,6 +689,7 @@ func inferCandidates[T any](
 			anvilclient.InferErrorKindTransport,
 			anvilclient.InferErrorKindProvider:
 			disable(index)
+		default:
 		}
 		disabled := !enabled(index)
 		if kind != anvilclient.InferErrorKindCancelled {
@@ -790,7 +793,7 @@ func quotaRequest(profileID string, profile *core.HarnessProfile) accounts.Quota
 
 // ClassifyQuota ranks a quota report, or reports false when its quota is
 // exhausted.
-func ClassifyQuota(report *client.ProfileQuota) (UtilityQuotaClass, uint8, bool) {
+func ClassifyQuota(report *wiretypes.ProfileQuota) (UtilityQuotaClass, uint8, bool) {
 	if report.IsUsagePriced() {
 		return UtilityQuotaClassUsagePriced, 100, true
 	}
@@ -840,8 +843,10 @@ func (f utilityFamily) precedence() uint8 {
 		return 3
 	case utilityFamilyKimi:
 		return 2
+	case utilityFamilyDeepSeek:
+		return 1
 	}
-	return 1
+	panic(fmt.Sprintf("unclassified utility family %d", f))
 }
 
 // matches is whether a catalog model id belongs to this family's small,
@@ -858,8 +863,10 @@ func (f utilityFamily) matches(id string) bool {
 		return strings.HasPrefix(id, "kimi-") || ok && tail != "" && tail[0] >= '0' && tail[0] <= '9'
 	case utilityFamilyDeepSeek:
 		return strings.HasPrefix(id, "deepseek-") && strings.Contains(id, "flash")
+	case utilityFamilyMuse:
+		return museSparkModel(id)
 	}
-	return museSparkModel(id)
+	panic(fmt.Sprintf("unclassified utility family %d", f))
 }
 
 // utilityASCIILower is Rust's `to_ascii_lowercase`: only ASCII letters
@@ -908,11 +915,13 @@ func profileUtilityFamily(profile *core.HarnessProfile) (utilityFamily, bool) {
 	case core.HarnessKindDsh:
 		_, ok := dshDeepseekBaseURL(profile)
 		return utilityFamilyDeepSeek, ok
-	}
 	// Claude exposes no direct inference client. OpenCode is a
 	// multi-provider aggregator with no inference client of its own, and
 	// neither it nor Antigravity serves Mjolnir's utility work.
-	return 0, false
+	case core.HarnessKindClaude, core.HarnessKindOpenCode, core.HarnessKindAntigravity, core.HarnessKindMcode:
+		return 0, false
+	}
+	panic(fmt.Sprintf("unclassified harness kind %v", profile.Kind))
 }
 
 // dshDefaultBaseURL is the base URL dsh-acp uses when `DEEPSEEK_BASE_URL`
@@ -1079,10 +1088,12 @@ func backendForProfile(profile *core.HarnessProfile) (anvilclient.LlmBackend, er
 			return nil, nil
 		}
 		return anvilclient.NewOpenAiClientWithDeepseekReasoningSupport(baseURL, key, http.Header{}), nil
-	}
 	// Claude exposes no direct utility inference client independent of its
-	// coding-agent session; OpenCode and Antigravity have none either.
-	return nil, nil
+	// coding-agent session; OpenCode, Antigravity and mcode have none either.
+	case core.HarnessKindClaude, core.HarnessKindOpenCode, core.HarnessKindAntigravity, core.HarnessKindMcode:
+		return nil, nil
+	}
+	panic(fmt.Sprintf("unclassified harness kind %v", profile.Kind))
 }
 
 // utilityLines is Rust's str::lines: lines split at `\n`, a trailing `\r`

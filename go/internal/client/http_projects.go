@@ -10,6 +10,7 @@ import (
 	"github.com/BrokkAi/acp-go/jsonvalue"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
 func (c *HttpDaemonClient) PreflightNewSession(ctx context.Context, request *NewSessionPreflightRequest) (PreflightNew, error) {
@@ -25,6 +26,7 @@ func (c *HttpDaemonClient) CompletePath(ctx context.Context, host core.Completio
 		body.Set("target_id", host.ID)
 	case core.CompletionHostMachine:
 		body.Set("machine", host.Machine)
+	case core.CompletionHostLocal:
 	}
 	return HttpPostJSON[core.PathCompletion](ctx, c, "/api/v1/paths/complete", body)
 }
@@ -48,7 +50,7 @@ type createdProject struct {
 
 func (v *createdProject) UnmarshalJSON(data []byte) error {
 	type plain createdProject
-	return daemonDecodeStruct(data, (*plain)(v), false)
+	return wiretypes.DaemonDecodeStruct(data, (*plain)(v), false)
 }
 
 func (c *HttpDaemonClient) CreateProject(ctx context.Context, sources []string) (core.SavedProject, error) {

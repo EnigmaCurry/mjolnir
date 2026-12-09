@@ -7,10 +7,10 @@ package sessionruntime
 import (
 	"context"
 	"maps"
-	"reflect"
 	"slices"
 	"sync"
 
+	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 )
@@ -138,10 +138,9 @@ func DelegationObservationFromView(view *client.ManagedSessionView) (*Delegation
 	}, true
 }
 
-// equal is Rust's derived PartialEq. Every field comes from
-// DelegationObservationFromView, which never leaves a slice or map nil.
+// equal is Rust's derived PartialEq.
 func (o *DelegationObservation) equal(other *DelegationObservation) bool {
-	return reflect.DeepEqual(o, other)
+	return core.ValueEqual(o, other)
 }
 
 // delegationMailbox is the shared mailbox behind the sender, the publishers
@@ -152,6 +151,9 @@ type delegationMailbox struct {
 	current        map[string]delegationCurrent
 	pending        map[string]*DelegationObservation
 	ready          []string
+	// closed is set by the sender side's Close: the feed has ended (Rust
+	// drops the last sender), so once ready drains the reader sees it closed.
+	closed bool
 }
 
 // delegationCurrent is the latest generation and observation per session.
@@ -173,13 +175,13 @@ func (m *delegationMailbox) enqueue(id string, value *DelegationObservation) {
 // freely.
 type DelegationSender struct {
 	mailbox *delegationMailbox
-	wake    MpscSender[struct{}]
+	wake    async.MpscSender[struct{}]
 }
 
 // DelegationUpdates is the feed's one reader.
 type DelegationUpdates struct {
 	mailbox *delegationMailbox
-	wake    *MpscReceiver[struct{}]
+	wake    *async.MpscReceiver[struct{}]
 }
 
 // DelegationPublisher publishes one session's observations under a
@@ -194,6 +196,16 @@ type DelegationPublisher struct {
 // already holds a wake, which covers this one.
 func (s DelegationSender) wakeReader() {
 	_ = s.wake.TrySend(struct{}{})
+}
+
+// Close ends the feed, as dropping the last Rust sender does: the reader
+// takes what is queued, then sees the feed closed. Closing again does
+// nothing.
+func (s DelegationSender) Close() {
+	s.mailbox.mu.Lock()
+	s.mailbox.closed = true
+	s.mailbox.mu.Unlock()
+	s.wakeReader()
 }
 
 func (s DelegationSender) Register(session string) *DelegationPublisher {
@@ -261,7 +273,11 @@ func (u *DelegationUpdates) Recv(ctx context.Context) (sessionID string, observa
 			u.mailbox.mu.Unlock()
 			return id, value, true
 		}
+		closed := u.mailbox.closed
 		u.mailbox.mu.Unlock()
+		if closed {
+			return "", nil, false
+		}
 		if _, woken := u.wake.Recv(ctx); !woken {
 			return "", nil, false
 		}
@@ -273,6 +289,6 @@ func DelegationChannel() (DelegationSender, *DelegationUpdates) {
 		current: map[string]delegationCurrent{},
 		pending: map[string]*DelegationObservation{},
 	}
-	wake, wakes := NewMpsc[struct{}](1)
+	wake, wakes := async.NewMpsc[struct{}](1)
 	return DelegationSender{mailbox: mailbox, wake: wake}, &DelegationUpdates{mailbox: mailbox, wake: wakes}
 }

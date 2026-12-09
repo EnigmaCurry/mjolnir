@@ -13,6 +13,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/transcript"
+	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
 func (c *ChatState) Phase() core.WorkerPhase {
@@ -215,6 +216,7 @@ func (c *ChatState) turnControlIntent() TurnControlIntent {
 			return TurnControlIntentSteer
 		case core.TurnControlKindApplyQueued:
 			return TurnControlIntentApplyQueued
+		default:
 		}
 	}
 	return TurnControlIntentCancel
@@ -461,7 +463,7 @@ func (c *ChatState) NeedsAnimation() bool {
 	default:
 		primaryWorking = c.sessionActivity.IsWorking(c.turnStartedAtEpochSeconds, len(c.pendingElicitations) > 0)
 	}
-	return (c.activityReachable && primaryWorking) || client.AnyWorking(c.reviewViews())
+	return (c.activityReachable && primaryWorking) || wiretypes.AnyWorking(c.reviewViews())
 }
 
 // ClockChanged reports whether the transcript or task clocks differ from the

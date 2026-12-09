@@ -107,8 +107,9 @@ func RelayCommandPromptBlocks(command RelayCommand) ([]acpschema.ContentBlock, b
 		return []acpschema.ContentBlock{relayTextBlock(RenderMailboxEvents(command.Events))}, true
 	case RelayCommandContinueAuthorizedWork, RelayCommandResumeAfterQuota:
 		return PromptBlocks(), true
+	default:
+		return nil, false
 	}
-	return nil, false
 }
 
 // RelayCommandAcceptsPromptContext reports whether a prompt may receive
@@ -130,6 +131,7 @@ func RelayCommandMinimumProtocol(command RelayCommand) uint32 {
 		if command.PreservesUncertainSteering {
 			return RelayCheckpointUncertainSteeringProtocol
 		}
+		return RelayMinProtocolVersion
 	case RelayCommandSetReviewOpen, RelayCommandRecordLocalHandback, RelayCommandRecordLocalFinish:
 		return RelayColocatedP2PProtocol
 	case RelayCommandDismissQuestion:
@@ -191,8 +193,10 @@ func RelayCommandMinimumProtocol(command RelayCommand) uint32 {
 		if converted && HasReferences(unstable) {
 			return 8
 		}
+		return RelayMinProtocolVersion
+	default:
+		return RelayMinProtocolVersion
 	}
-	return RelayMinProtocolVersion
 }
 
 // relayPromptAsUnstable reads a stable-schema prompt as the unstable ACP
@@ -217,8 +221,9 @@ func RelayCommandIsQueueEntry(command RelayCommand) bool {
 	case RelayCommandPrompt, RelayCommandHandbackReminder, RelayCommandHoldFollowUp, RelayCommandMailboxWake,
 		RelayCommandContinueAuthorizedWork, RelayCommandResumeAfterQuota, RelayCommandSetConfig:
 		return true
+	default:
+		return false
 	}
-	return false
 }
 
 func RelayCommandIsRelayLocal(command RelayCommand) bool {
@@ -230,8 +235,9 @@ func RelayCommandIsRelayLocal(command RelayCommand) bool {
 		RelayCommandSeedAssessmentContext, RelayCommandDismissQuestion, RelayCommandClearNotifications,
 		RelayCommandNotificationsRead, RelayCommandInstallPromptContext, RelayCommandDeliverMailboxEvent:
 		return true
+	default:
+		return false
 	}
-	return false
 }
 
 func RelayCommandIsEffectfulACP(command RelayCommand) bool {
@@ -242,16 +248,18 @@ func RelayCommandIsEffectfulACP(command RelayCommand) bool {
 		RelayCommandSetSessionMode, RelayCommandCancelTurn, RelayCommandSteer, RelayCommandCancelTurnFor,
 		RelayCommandCancelTurnTarget, RelayCommandApplyQueuedFor, RelayCommandCancel, RelayCommandClose:
 		return true
+	default:
+		return false
 	}
-	return false
 }
 
 func RelayCommandIsEffectfulUserShell(command RelayCommand) bool {
 	switch command.(type) {
 	case RelayCommandRunUserShell, RelayCommandCancelUserShell:
 		return true
+	default:
+		return false
 	}
-	return false
 }
 
 // RelayCommandKindOf is Rust's RelayCommand::kind.
@@ -427,6 +435,8 @@ func (o SteeringOperation) HoldsQueue() bool {
 // prompt payload, is never retained for it. The worker's snapshot applies the
 // same events through its stateful transition path, and a differential test
 // keeps the two transitions in step.
+//
+//sumtype:decl
 type SteeringEvent interface {
 	isSteeringEvent()
 }
@@ -496,6 +506,7 @@ func SteeringEventOf(event *RelayEvent) (SteeringEvent, bool) {
 		if observation.Steering != nil {
 			return SteeringEventApplied{CommandID: observation.Steering.CommandID}, true
 		}
+	default:
 	}
 	return nil, false
 }
@@ -730,6 +741,8 @@ func BackgroundCommandOldestAntigravityTaskStart(commands []BackgroundCommand) *
 //
 // This never crosses the relay wire. The worker resolves the opaque public id
 // against its current live state before handing the target to the ACP bridge.
+//
+//sumtype:decl
 type BackgroundTaskStopTarget interface {
 	isBackgroundTaskStopTarget()
 }
@@ -1279,11 +1292,28 @@ func (s *RelayOperationalState) IsComputing(waitingForInput bool) bool {
 
 // HasRunningTurnOrRetry reports whether a turn is open or a retry is armed.
 func (s *RelayOperationalState) HasRunningTurnOrRetry() bool {
-	return s.ActivePrompt != nil ||
-		s.HarnessTurn != nil ||
-		s.Goal.Running() ||
-		(s.CapacityRetry != nil && !s.CapacityRetry.Submitted) ||
-		(s.Continuation.QuotaRecovery != nil && !s.Continuation.QuotaRecovery.Submitted)
+	_, running := s.RunningTurnOrRetry()
+	return running
+}
+
+// RunningTurnOrRetry is the first fact that makes a turn or a retry of one
+// count as running.
+func (s *RelayOperationalState) RunningTurnOrRetry() (string, bool) {
+	for _, check := range []struct {
+		fired bool
+		name  string
+	}{
+		{s.ActivePrompt != nil, "a prompt is active"},
+		{s.HarnessTurn != nil, "the harness is in a turn"},
+		{s.Goal.Running(), "a goal is running"},
+		{s.CapacityRetry != nil && !s.CapacityRetry.Submitted, "a capacity retry is armed"},
+		{s.Continuation.QuotaRecovery != nil && !s.Continuation.QuotaRecovery.Submitted, "a quota recovery is armed"},
+	} {
+		if check.fired {
+			return check.name, true
+		}
+	}
+	return "", false
 }
 
 // IsQuiet reports whether nothing the worker owns would be destroyed by
@@ -1312,19 +1342,21 @@ func (s *RelayOperationalState) SafeToReplace(harness HarnessKind) bool {
 	return s.SafeToReplaceFor(harness, WorkerReplacementOther)
 }
 
+// SafeToReplaceFor is IdleFor at the current time, for a caller with no
+// instant of its own.
 func (s *RelayOperationalState) SafeToReplaceFor(harness HarnessKind, replacement WorkerReplacement) bool {
-	if s.HarnessPreparationFailed() {
-		// This process can never start its harness. Accepted commands stay
-		// in the journal; independently running processes must still settle.
-		return s.CheckpointBarrier == nil &&
-			len(s.ActiveUserShells) == 0 &&
-			len(s.ActiveAgentTerminals) == 0 &&
-			len(s.BackgroundCommands) == 0 &&
-			s.NativeAgentCount == 0 &&
-			len(s.ToolsInFlight) == 0
-	}
+	context := NewIdleContext(harness, replacement)
+	return s.IdleFor(&context, EpochMillis()).IsIdle()
+}
+
+// IdleFor is the idle verdict for this snapshot at the caller's instant. This
+// is the only place the snapshot's terminal-preparation-failure state enters
+// the verdict, so context.PreparationFailed is set here, not by callers.
+func (s *RelayOperationalState) IdleFor(context *IdleContext, nowMs int64) IdleVerdict {
+	adjusted := *context
+	adjusted.PreparationFailed = s.HarnessPreparationFailed()
 	facts := s.Facts()
-	return SafeToReplaceFor(&facts, harness, replacement)
+	return IdleFor(&facts, &adjusted, nowMs)
 }
 
 // SafeToMove is Move's purpose-specific interruption decision.
@@ -2245,6 +2277,7 @@ func (s *RelaySnapshot) ClearContextInProgress() bool {
 			switch dispatch.State {
 			case RelayDispatchStateQueued, RelayDispatchStatePending, RelayDispatchStateInFlight:
 				return true
+			default:
 			}
 		}
 	}
@@ -2287,6 +2320,7 @@ func (s *RelaySnapshot) ValidateNotificationCommand(command RelayCommand) error 
 		if command.Through > s.LatestOrdinal {
 			return errors.New("The read cursor is ahead of the relay")
 		}
+	default:
 	}
 	return nil
 }
@@ -2458,6 +2492,8 @@ func retainedEventOrdinal(protocol uint32, acknowledged, recoveryFloor uint64) u
 }
 
 // RelayCommand is a durable command submitted to the relay.
+//
+//sumtype:decl
 type RelayCommand interface {
 	json.Marshaler
 	isRelayCommand()
@@ -3064,6 +3100,8 @@ func UnmarshalRelayCommandJSON(data []byte) (RelayCommand, error) {
 // a worker that is still preparing from one that is not answering. The
 // worker is the only owner of this fact; it belongs to one worker process
 // and is never carried across a restart.
+//
+//sumtype:decl
 type HarnessPreparation interface {
 	json.Marshaler
 	isHarnessPreparation()
@@ -3135,6 +3173,8 @@ func UnmarshalHarnessPreparationJSON(data []byte) (HarnessPreparation, error) {
 }
 
 // RelayObservation is what one relay event records.
+//
+//sumtype:decl
 type RelayObservation interface {
 	json.Marshaler
 	isRelayObservation()
@@ -3820,6 +3860,8 @@ func UnmarshalRelayObservationJSON(data []byte) (RelayObservation, error) {
 }
 
 // RelayCommandOutcome is how a command reached its terminal state.
+//
+//sumtype:decl
 type RelayCommandOutcome interface {
 	json.Marshaler
 	isRelayCommandOutcome()

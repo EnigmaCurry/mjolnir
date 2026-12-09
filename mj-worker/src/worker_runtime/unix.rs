@@ -1023,14 +1023,6 @@ async fn start_bridge(
     Ok(started)
 }
 
-struct AbortTaskOnDrop(tokio::task::AbortHandle);
-
-impl Drop for AbortTaskOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 struct CancelPreparationOnDrop(CancellationToken);
 
 impl Drop for CancelPreparationOnDrop {
@@ -2544,9 +2536,37 @@ pub async fn run_daemon(root: PathBuf, config: WorkerLaunchConfig) -> Result<()>
     run_daemon_owned(&owner, config).await
 }
 
+struct AbortSlotOnDrop(std::sync::OnceLock<tokio::task::AbortHandle>);
+
+impl Drop for AbortSlotOnDrop {
+    fn drop(&mut self) {
+        if let Some(clients) = self.0.get() {
+            clients.abort();
+        }
+    }
+}
+
 pub async fn run_daemon_owned(
     owner: &super::WorkerRootOwner,
+    config: WorkerLaunchConfig,
+) -> Result<()> {
+    // Clients watch their connection for the worker's death and then read its
+    // exit record, so the record is written before they are disconnected. The
+    // body never disconnects them on a failure; dropping `clients` does, after
+    // recording on an ordinary error and immediately if this future is cancelled.
+    let clients = AbortSlotOnDrop(std::sync::OnceLock::new());
+    let result = run_daemon_body(owner, config, &clients.0).await;
+    if let Err(error) = &result {
+        owner.record_exit_error(error);
+    }
+    drop(clients);
+    result
+}
+
+async fn run_daemon_body(
+    owner: &super::WorkerRootOwner,
     mut config: WorkerLaunchConfig,
+    clients: &std::sync::OnceLock<tokio::task::AbortHandle>,
 ) -> Result<()> {
     let root = owner.root().to_owned();
     if !super::supports_worker_integrations()
@@ -2947,7 +2967,7 @@ pub async fn run_daemon_owned(
         },
         fatal_tx.clone(),
     ));
-    let _abort_clients_on_drop = AbortTaskOnDrop(client_task.abort_handle());
+    let _ = clients.set(client_task.abort_handle());
 
     let preparation_setup = HarnessPreparationSetup {
         dispatch_wake: dispatch_wake_tx.clone(),
@@ -2988,7 +3008,6 @@ pub async fn run_daemon_owned(
         fatal = fatal_rx.recv() => {
             relay.quiesce_shutdown.close();
             stop_preparation(&preparation_cancel, &mut prep_task).await;
-            client_task.abort();
             return Err(fatal.unwrap_or_else(|| anyhow::anyhow!("relay failure report was lost"))
                 .context("relay durable state became unwritable"));
         }
@@ -3027,7 +3046,6 @@ pub async fn run_daemon_owned(
                     && let Err(persist_error) = durable.mark_in_place_harness_failed_after_commit(&operation_id, &store_id, message)
                 { tracing::warn!(%persist_error, "could not persist committed reload preparation failure"); }
             }).await;
-            client_task.abort();
             return Err(error);
         }
         Ok(PreparationOutcome::Cancelled(dispatch_wakes)) => {
@@ -3044,7 +3062,6 @@ pub async fn run_daemon_owned(
                 }
                 fatal = fatal_rx.recv() => {
                     relay.quiesce_shutdown.close();
-                    client_task.abort();
                     return Err(fatal.unwrap_or_else(|| anyhow::anyhow!("relay failure report was lost"))
                         .context("relay durable state became unwritable"));
                 }
@@ -3074,7 +3091,6 @@ pub async fn run_daemon_owned(
                 )
                 .await;
             }
-            client_task.abort();
             return Err(anyhow::anyhow!("harness preparation task stopped: {error}"));
         }
     };
@@ -3228,17 +3244,35 @@ pub async fn run_daemon_owned(
             return finish_accepted_suspend(&relay, client_task, root, suspend_session_id, request)
                 .await;
         }
-        // Includes a harness that did not open its session: the coordinator's
-        // typed startup failure ends the worker and reaches the exit record.
+        // Flush before disconnecting clients so either an ACP failure or a
+        // shutdown-flush failure is written to `worker-exit.json` before any
+        // client observes EOF. After clients are gone, flush once more to
+        // settle any deferred acknowledgement that raced the disconnect.
+        let flush = relay.write(|relay| relay.flush_for_clean_shutdown()).await;
+        let result = match (acp_result, flush) {
+            (Err(error), Err(flush_error)) => {
+                tracing::warn!(%flush_error, "clean-shutdown relay flush failed after ACP error");
+                Err(error)
+            }
+            (Err(error), Ok(())) => Err(error),
+            (Ok(()), Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        };
+        if let Err(error) = &result {
+            owner.record_exit_error(error);
+        }
         client_task.abort();
         let _ = client_task.await;
-        let flush = relay.write(|relay| relay.flush_for_clean_shutdown()).await;
-        if acp_result.is_ok() {
-            flush?;
-        } else if let Err(error) = flush {
-            tracing::warn!(%error, "clean-shutdown relay flush failed after ACP error");
+        let final_flush = relay.write(|relay| relay.flush_for_clean_shutdown()).await;
+        if result.is_ok() {
+            final_flush?;
+        } else if let Err(error) = final_flush {
+            tracing::warn!(
+                %error,
+                "clean-shutdown relay flush failed after client disconnect"
+            );
         }
-        return acp_result;
+        return result;
     }
     if let Err(error) = &acp_result {
         tracing::warn!(%error, "ACP stopped with an error after the relay closed");
@@ -3248,7 +3282,6 @@ pub async fn run_daemon_owned(
     tokio::select! {
         fatal = fatal_rx.recv() => {
             relay.quiesce_shutdown.close();
-            client_task.abort();
             Err(fatal.unwrap_or_else(|| anyhow::anyhow!("relay failure report was lost"))
                 .context("relay durable state became unwritable"))
         }
@@ -4302,7 +4335,7 @@ async fn prepare_harness_private(
     let base_environment = bounded_preparation_step(&login_budget, async {
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            mj_harness_install::login_environment::resolve(),
+            crate::login_environment::resolve(),
         )
         .await
         .context("login environment resolution exceeded its 10-second bound")?
@@ -4844,20 +4877,35 @@ pub(super) async fn serve_client_with_memory(
 pub(crate) fn claim_subagent_requests_body(
     endpoint: Option<&super::subagents::SubagentEndpoint>,
     request_ids: &[String],
+    protocol: u32,
 ) -> RelayResponseBody {
     let Some(endpoint) = endpoint else {
         return RelayResponseBody::Ok {
             payload: RelayResponsePayload::SubagentRequestsClaimed {
                 claimed: Vec::new(),
+                peer_event_keys: Default::default(),
                 peer_accepted_request_ids: Vec::new(),
+                peer_may_have_delivered_request_ids: (protocol
+                    >= mj_core::relay::RELAY_PEER_DELIVERY_EVIDENCE_PROTOCOL)
+                    .then(Vec::new),
             },
         };
     };
     match endpoint.claim_requests(request_ids) {
         Ok(claimed) => RelayResponseBody::Ok {
             payload: RelayResponsePayload::SubagentRequestsClaimed {
+                peer_event_keys: if protocol
+                    >= mj_core::relay::RELAY_PEER_DELIVERY_EVIDENCE_PROTOCOL
+                {
+                    claimed.peer_event_keys
+                } else {
+                    Default::default()
+                },
                 claimed: claimed.claimed,
                 peer_accepted_request_ids: claimed.peer_accepted_request_ids,
+                peer_may_have_delivered_request_ids: (protocol
+                    >= mj_core::relay::RELAY_PEER_DELIVERY_EVIDENCE_PROTOCOL)
+                    .then_some(claimed.peer_may_have_delivered_request_ids),
             },
         },
         // A peer submission owns these IDs. Refusing as a retryable protocol
@@ -5755,11 +5803,11 @@ pub(super) async fn serve_client_with_shared_credentials(
                         relay.write(move |relay| {
                             let _guard = guard;
                             if relay.is_quiesced() { return compaction_error(RelayErrorCode::InvalidState, "relay session is quiescing"); }
-                            claim_subagent_requests_body(Some(&endpoint), &request_ids)
+                            claim_subagent_requests_body(Some(&endpoint), &request_ids, envelope.protocol_version)
                         }).await
                     }
                     (None, RelayRequest::ClaimSubagentRequests { .. }) => {
-                        claim_subagent_requests_body(None, &[])
+                        claim_subagent_requests_body(None, &[], envelope.protocol_version)
                     }
                     (Some(endpoint), RelayRequest::SetSubagentAdmission { open }) => {
                         let endpoint = endpoint.clone();
@@ -6901,6 +6949,13 @@ mod preparation_tests {
                         .version(),
                 },
             },
+            RelayRequest::ProjectMemoryTransfer {
+                action: mj_core::relay::ProjectMemoryTransferAction::BeginTurnManifest {
+                    absorbed: None,
+                    head_version: mj_core::project_memory::ProjectMemorySnapshot::default()
+                        .version(),
+                },
+            },
             RelayRequest::PollSubagentQueue {
                 acknowledged: Some(1),
             },
@@ -6939,6 +6994,10 @@ mod preparation_tests {
                 transfer_id: 1,
                 offset: 0,
                 chunk: String::new(),
+            },
+            Action::ReadTurnBlobs {
+                id: "id".into(),
+                digests: Vec::new(),
             },
             Action::Abort { transfer_id: 1 },
         ] {
@@ -8359,7 +8418,9 @@ mod preparation_tests {
         let pending = mj_core::runtime::spawn(async move {
             caller
                 .execute(mj_core::subagent::SubagentToolAction::SubscribeGithub {
-                    target: "#42".into(),
+                    target: Some("#42".into()),
+                    query: None,
+                    follow: false,
                 })
                 .await
         });
@@ -9867,7 +9928,6 @@ mod preparation_tests {
     }
 
     async fn exercise_git_setup_restart(reject_opt_out: bool) {
-        let _ = mj_harness_install::login_environment::initialize_from_parent();
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
         let mut launch = super::super::relay_tests::launch_config(root.to_str().unwrap());
@@ -10068,7 +10128,6 @@ mod preparation_tests {
 
     #[tokio::test]
     async fn restart_refuses_while_a_timed_out_preparation_writer_is_live() {
-        let _ = mj_harness_install::login_environment::initialize_from_parent();
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let relay = test_relay(root);
@@ -10329,7 +10388,6 @@ mod preparation_tests {
     // Hard-won: d796c7d91: in-place reload discarded the new MCP registration mode.
     #[tokio::test]
     async fn restart_harness_in_place_lazily_starts_subagent_socket() {
-        let _ = mj_harness_install::login_environment::initialize_from_parent();
         let root = tempfile::tempdir().unwrap();
         let relay = Arc::new(RelayCell::new(
             DurableRelay::open(root.path(), "session-1", "1.0.0").unwrap(),
@@ -10497,7 +10555,6 @@ mod preparation_tests {
     // Hard-won: e2c147489: an in-place profile switch discarded Claude's agent and review tools.
     #[tokio::test]
     async fn restart_harness_in_place_does_not_overwrite_supervisor_spec_when_rejected() {
-        let _ = mj_harness_install::login_environment::initialize_from_parent();
         let root = tempfile::tempdir().unwrap();
         let supervisor_path = root.path().join("acp-supervisor.json");
         let launch_path = root.path().join("launch.json");

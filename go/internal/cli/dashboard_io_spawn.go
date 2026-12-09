@@ -1,7 +1,7 @@
 // Port of mj-cli/src/dashboard/io/spawn.rs.
 //
 // The spawn helpers that run the dashboard's background jobs. tokio's
-// UnboundedSender is a core.Unbounded; a JoinHandle<()> is a dashboardTask;
+// UnboundedSender is an async.Unbounded; a JoinHandle<()> is a dashboardTask;
 // tokio_util's DropGuard is the context.CancelFunc the caller must call
 // where Rust drops the guard; Arc<AtomicBool> is *atomic.Bool; a
 // tokio::sync::Semaphore shared by Arc is a buffered channel of slots. An
@@ -17,15 +17,23 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"os"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/BrokkAi/mjolnir/go/internal/async"
+	"github.com/BrokkAi/mjolnir/go/internal/chat"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
-	"github.com/BrokkAi/mjolnir/go/internal/daemon"
+	"github.com/BrokkAi/mjolnir/go/internal/daemonfeed"
 	"github.com/BrokkAi/mjolnir/go/internal/tui"
+	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
 // dashboardTask is a spawned dashboard job, Rust's JoinHandle<()>. Go has no
@@ -76,7 +84,7 @@ func (t *dashboardTask) join(ctx context.Context) error {
 // report hands one finished answer to the dashboard. A closed channel means
 // the dashboard has already shut down, which is not a failure, so every
 // helper reports through here instead of deciding that for itself.
-func report[T any](operation string, updates *core.Unbounded[T], update T) {
+func report[T any](operation string, updates *async.Unbounded[T], update T) {
 	if err := updates.Send(update); err != nil {
 		slog.Debug("dashboard background result dropped after shutdown", "operation", operation, "error", err.Error())
 	}
@@ -100,27 +108,169 @@ func blockingResult[T any](operation string, value T, err, joinErr error) (T, er
 	return value, nil
 }
 
+// taskStatus is how awaiting a spawned job ended.
+type taskStatus uint8
+
+const (
+	// taskFinished: the job returned, normally or by panicking.
+	taskFinished taskStatus = iota
+	// taskAborted: the awaiting task was aborted first. As in Rust, where
+	// the aborted future is dropped at its next await point, nothing is
+	// reported.
+	taskAborted
+	// taskTimedOut: the deadline passed first.
+	taskTimedOut
+)
+
+// taskOutcome is what awaiting a spawned job produced. joinErr is the panic
+// the job died of (tokio's JoinError); err is the job's own failure.
+type taskOutcome[T any] struct {
+	value   T
+	err     error
+	joinErr error
+	status  taskStatus
+}
+
+type taskAnswer[T any] struct {
+	value T
+	err   error
+}
+
+// awaitTask is `AbortOnDropHandle::new(spawn(work)).await`, optionally under
+// `tokio::time::timeout`: the work runs as its own task under a context
+// that ends when ctx does, when the deadline passes, or when the await ends,
+// as dropping the Rust handle aborts the task.
+func awaitTask[T any](ctx context.Context, timeout *time.Duration, work func(ctx context.Context) (T, error)) taskOutcome[T] {
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	handle := core.Spawn(func() taskAnswer[T] {
+		value, err := work(workCtx)
+		return taskAnswer[T]{value: value, err: err}
+	})
+	var expired <-chan time.Time
+	if timeout != nil {
+		timer := time.NewTimer(*timeout)
+		defer timer.Stop()
+		expired = timer.C
+	}
+	select {
+	case <-handle.Done():
+		// An abort that lands together with the answer wins: an aborted
+		// Rust task reports nothing.
+		if ctx.Err() != nil {
+			return taskOutcome[T]{status: taskAborted}
+		}
+		answer, joinErr := handle.Join(context.Background())
+		return taskOutcome[T]{value: answer.value, err: answer.err, joinErr: joinErr}
+	case <-ctx.Done():
+		return taskOutcome[T]{status: taskAborted}
+	case <-expired:
+		return taskOutcome[T]{status: taskTimedOut}
+	}
+}
+
+// awaitBlocking is `spawn_blocking(work).await`. When ctx ends first the
+// blocking work still runs to its end, as Rust's does, but nobody waits.
+func awaitBlocking[T any](ctx context.Context, work func() (T, error)) taskOutcome[T] {
+	handle := core.SpawnBlocking(func() taskAnswer[T] {
+		value, err := work()
+		return taskAnswer[T]{value: value, err: err}
+	})
+	select {
+	case <-handle.Done():
+		// An abort that lands together with the answer wins: an aborted
+		// Rust task reports nothing.
+		if ctx.Err() != nil {
+			return taskOutcome[T]{status: taskAborted}
+		}
+		answer, joinErr := handle.Join(context.Background())
+		return taskOutcome[T]{value: answer.value, err: answer.err, joinErr: joinErr}
+	case <-ctx.Done():
+		return taskOutcome[T]{status: taskAborted}
+	}
+}
+
+// blockOnResult is Rust's `mj_core::runtime::block_on(future)?` for a
+// future that answers a Result: a runtime that is shutting down fails the
+// call, as the `?` on block_on's own result does.
+func blockOnResult[T any](future func(ctx context.Context) (T, error)) (T, error) {
+	answer, err := core.BlockOn(func(ctx context.Context) taskAnswer[T] {
+		value, err := future(ctx)
+		return taskAnswer[T]{value: value, err: err}
+	})
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	return answer.value, answer.err
+}
+
+// unit adapts a call that answers only an error to the result shape of the
+// spawn helpers.
+func unit(err error) (struct{}, error) { return struct{}{}, err }
+
+// logTaskPanic is deferred by a task nobody joins: Rust prints the panic of
+// a task whose JoinHandle it dropped, and a Go task would otherwise lose it.
+func logTaskPanic(operation string) {
+	if recovered := recover(); recovered != nil {
+		slog.Error("dashboard background task panicked", "operation", operation, "panic", fmt.Sprint(recovered))
+	}
+}
+
+// spawnDetached starts a task whose handle is dropped, as
+// `mj_core::runtime::spawn` does when its result is not kept.
+func spawnDetached(operation string, job func() struct{}) {
+	core.Spawn(func() struct{} {
+		defer logTaskPanic(operation)
+		return job()
+	})
+}
+
+// spawnDetachedBlocking is spawnDetached for blocking work
+// (`mj_core::runtime::spawn_blocking`).
+func spawnDetachedBlocking(operation string, job func() struct{}) {
+	core.SpawnBlocking(func() struct{} {
+		defer logTaskPanic(operation)
+		return job()
+	})
+}
+
 // spawnIO runs one blocking job off the loop and reports its outcome on the
 // dashboard's I/O channel. Errors and panics are formatted once, here, so no
 // caller can quietly drop one.
 func spawnIO[T any](
 	operation string,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	work func() (T, error),
 	toUpdate func(T, error) dashboardIoUpdate,
 ) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_io")
+	return spawnDashboardTask(func(ctx context.Context) {
+		outcome := awaitBlocking(ctx, work)
+		if outcome.status == taskAborted {
+			return
+		}
+		value, err := blockingResult(operation, outcome.value, outcome.err, outcome.joinErr)
+		report(operation, updates, toUpdate(value, err))
+	})
 }
 
 // spawnAsyncIO runs one network job off the loop and reports its outcome
 // on the dashboard's I/O channel, as spawnIO does for blocking work.
 func spawnAsyncIO[T any](
 	operation string,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	work func(ctx context.Context) (T, error),
 	toUpdate func(T, error) dashboardIoUpdate,
 ) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_async_io")
+	// Rust returns no handle, so nothing can abort this job.
+	spawnDashboardTask(func(ctx context.Context) {
+		outcome := awaitTask(ctx, nil, work)
+		if outcome.status == taskAborted {
+			return
+		}
+		value, err := blockingResult(operation, outcome.value, outcome.err, outcome.joinErr)
+		report(operation, updates, toUpdate(value, err))
+	})
 }
 
 // spawnCriticalIO runs a user-authored mutation off the event loop and
@@ -129,11 +279,20 @@ func spawnAsyncIO[T any](
 func spawnCriticalIO[T any](
 	tracker client.CriticalOperationTracker,
 	label string,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	work func() (T, error),
 	toUpdate func(T, error) dashboardIoUpdate,
 ) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_critical_io")
+	guard := tracker.Begin(label)
+	return spawnDashboardTask(func(ctx context.Context) {
+		defer guard.Release()
+		outcome := awaitBlocking(ctx, work)
+		if outcome.status == taskAborted {
+			return
+		}
+		value, err := blockingResult(label, outcome.value, outcome.err, outcome.joinErr)
+		report(label, updates, toUpdate(value, err))
+	})
 }
 
 // spawnAsyncJob: network waits must not hold a blocking-pool thread:
@@ -143,18 +302,48 @@ func spawnCriticalIO[T any](
 func spawnAsyncJob[T any](
 	tracker *client.CriticalOperationTracker,
 	label string,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	timeout time.Duration,
 	work func(ctx context.Context) (T, error),
 	toUpdate func(T, error) dashboardIoUpdate,
 ) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_async_job")
+	var guard *client.CriticalOperationGuard
+	if tracker != nil {
+		guard = tracker.Begin(label)
+	}
+	return spawnDashboardTask(func(ctx context.Context) {
+		if guard != nil {
+			defer guard.Release()
+		}
+		outcome := awaitTask(ctx, &timeout, work)
+		var (
+			value T
+			err   error
+		)
+		switch {
+		case outcome.status == taskAborted:
+			return
+		case outcome.status == taskTimedOut:
+			err = fmt.Errorf(
+				"%s: the daemon did not acknowledge the save within %d seconds; it may still complete. Reconnect to verify the saved state",
+				label, int64(timeout/time.Second),
+			)
+		case outcome.joinErr != nil:
+			err = fmt.Errorf("%s task failed: %w", label, outcome.joinErr)
+		default:
+			value, err = outcome.value, outcome.err
+		}
+		if err != nil {
+			slog.Error("dashboard save was not confirmed", "operation", label, "error", err.Error())
+		}
+		report(label, updates, toUpdate(value, err))
+	})
 }
 
 func spawnCriticalAsync[T any](
 	tracker client.CriticalOperationTracker,
 	label string,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	timeout time.Duration,
 	work func(ctx context.Context) (T, error),
 	toUpdate func(T, error) dashboardIoUpdate,
@@ -164,7 +353,7 @@ func spawnCriticalAsync[T any](
 
 func spawnBackgroundAsync[T any](
 	label string,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	timeout time.Duration,
 	work func(ctx context.Context) (T, error),
 	toUpdate func(T, error) dashboardIoUpdate,
@@ -177,17 +366,57 @@ func spawnBackgroundAsync[T any](
 // replaced loaded the whole controller once per workspace for session
 // previews the manager never shows.
 func loadWorkspaceManagementEntries(ctx context.Context, daemonClient *client.HttpDaemonClient) ([]tui.WorkspaceManagementEntry, error) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs load_workspace_management_entries")
+	entries, err := workspaceManagementListings(ctx, daemonClient)
+	if err != nil {
+		return nil, err
+	}
+	if err := fillWorkspaceManagementDrafts(ctx, daemonClient, entries); err != nil {
+		return nil, err
+	}
+	return entries, nil
 }
 
 // workspaceManagementListings is the workspace list alone: names and
 // session counts, no drafts.
 func workspaceManagementListings(ctx context.Context, daemonClient *client.HttpDaemonClient) ([]tui.WorkspaceManagementEntry, error) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs workspace_management_listings")
+	listings, err := daemonClient.ListWorkspaces(ctx)
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]tui.WorkspaceManagementEntry, 0, len(listings))
+	for _, listing := range listings {
+		entries = append(entries, tui.WorkspaceManagementEntry{Workspace: listing, Drafts: []tui.WorkspaceDraftEntry{}})
+	}
+	return entries, nil
 }
 
 func fillWorkspaceManagementDrafts(ctx context.Context, daemonClient *client.HttpDaemonClient, entries []tui.WorkspaceManagementEntry) error {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs fill_workspace_management_drafts")
+	groups, err := daemonClient.ListWorkspaceDrafts(ctx)
+	if err != nil {
+		return err
+	}
+	for _, group := range groups {
+		index := slices.IndexFunc(entries, func(entry tui.WorkspaceManagementEntry) bool {
+			return entry.Workspace.ID == group.WorkspaceID
+		})
+		if index < 0 {
+			continue
+		}
+		drafts := make([]tui.WorkspaceDraftEntry, 0, len(group.Drafts))
+		for _, draft := range group.Drafts {
+			drafts = append(drafts, tui.WorkspaceDraftEntry{
+				ID:           draft.ID,
+				SessionID:    draft.SessionID,
+				SessionTitle: draft.SessionTitle,
+				Preview:      draft.Preview,
+				Source:       draft.Source,
+				SavedAt:      draft.SavedAt,
+				OwnerPID:     draft.OwnerPid,
+			})
+		}
+		entries[index].Drafts = drafts
+	}
+	return nil
 }
 
 // spawnWorkspaceManagementOperation: tracker is nil for an operation that
@@ -195,83 +424,281 @@ func fillWorkspaceManagementDrafts(ctx context.Context, daemonClient *client.Htt
 func spawnWorkspaceManagementOperation(
 	generation uint64,
 	label string,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	tracker *client.CriticalOperationTracker,
 	work func(ctx context.Context) (workspaceManagementResult, error),
 ) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_workspace_management_operation")
+	toUpdate := func(result workspaceManagementResult, err error) dashboardIoUpdate {
+		return dashboardIoUpdateWorkspaceManagement{generation: generation, result: result, err: err}
+	}
+	if tracker != nil {
+		return spawnCriticalAsync(*tracker, label, updates, saveAckTimeout, work, toUpdate)
+	}
+	return spawnBackgroundAsync(label, updates, saveAckTimeout, work, toUpdate)
 }
 
-func spawnWorkspaceManagementLoad(generation uint64, updates *core.Unbounded[dashboardIoUpdate]) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_workspace_management_load")
+func spawnWorkspaceManagementLoad(generation uint64, updates *async.Unbounded[dashboardIoUpdate]) *dashboardTask {
+	namesUpdates := updates
+	return spawnWorkspaceManagementOperation(
+		generation,
+		"loading workspaces",
+		updates,
+		nil,
+		func(ctx context.Context) (workspaceManagementResult, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(daemonClient *client.HttpDaemonClient) (workspaceManagementResult, error) {
+				entries, err := workspaceManagementListings(ctx, daemonClient)
+				if err != nil {
+					return workspaceManagementResult{}, err
+				}
+				// Names first: the dialog opens on this answer while the
+				// drafts query runs. The supervised task's own answer carries
+				// the details. A closed dashboard has nobody to answer.
+				names := slices.Clone(entries)
+				_ = namesUpdates.Send(dashboardIoUpdateWorkspaceManagement{
+					generation: generation,
+					result:     workspaceManagementResult{entries: &names, detailsPending: true},
+				})
+				if err := fillWorkspaceManagementDrafts(ctx, daemonClient, entries); err != nil {
+					return workspaceManagementResult{}, err
+				}
+				return workspaceManagementResult{entries: &entries}, nil
+			})
+		},
+	)
 }
 
 // spawnWorkspacePaneSizesLoad reads layouts for workspace ids discovered
 // after the dashboard opened. Loading is deliberately separate from the
 // runtime snapshot so a late result cannot overwrite a pane size the local
 // client already edited.
-func spawnWorkspacePaneSizesLoad(workspaceIDs []string, updates *core.Unbounded[dashboardIoUpdate]) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_workspace_pane_sizes_load")
+func spawnWorkspacePaneSizesLoad(workspaceIDs []string, updates *async.Unbounded[dashboardIoUpdate]) *dashboardTask {
+	return spawnBackgroundAsync(
+		"load workspace pane sizes",
+		updates,
+		saveAckTimeout,
+		func(ctx context.Context) (map[string]core.PaneSizes, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (map[string]core.PaneSizes, error) {
+				layouts, err := api.WorkspaceLayouts(ctx, workspaceIDs)
+				if err != nil {
+					return nil, err
+				}
+				return layouts.PaneSizes, nil
+			})
+		},
+		func(sizes map[string]core.PaneSizes, err error) dashboardIoUpdate {
+			return dashboardIoUpdateWorkspacePaneSizes{sizes: sizes, err: err}
+		},
+	)
 }
 
 // spawnWorkspaceLayoutsLoad reads conversation layouts for workspace ids
 // discovered after the dashboard opened, for the same reason pane sizes are
 // read separately.
-func spawnWorkspaceLayoutsLoad(workspaceIDs []string, updates *core.Unbounded[dashboardIoUpdate]) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_workspace_layouts_load")
+func spawnWorkspaceLayoutsLoad(workspaceIDs []string, updates *async.Unbounded[dashboardIoUpdate]) *dashboardTask {
+	return spawnBackgroundAsync(
+		"load workspace layouts",
+		updates,
+		saveAckTimeout,
+		func(ctx context.Context) (map[string]core.ConversationLayout, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (map[string]core.ConversationLayout, error) {
+				layouts, err := api.WorkspaceLayouts(ctx, workspaceIDs)
+				if err != nil {
+					return nil, err
+				}
+				return layouts.ConversationLayouts, nil
+			})
+		},
+		func(layouts map[string]core.ConversationLayout, err error) dashboardIoUpdate {
+			return dashboardIoUpdateWorkspaceLayouts{layouts: layouts, err: err}
+		},
+	)
 }
 
 func spawnWorkspaceCreate(
 	generation uint64,
 	name string,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	tracker client.CriticalOperationTracker,
 ) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_workspace_create")
+	return spawnWorkspaceManagementOperation(
+		generation,
+		"creating workspace",
+		updates,
+		&tracker,
+		func(ctx context.Context) (workspaceManagementResult, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (workspaceManagementResult, error) {
+				workspace, err := api.CreateWorkspace(ctx, name)
+				if err != nil {
+					return workspaceManagementResult{}, err
+				}
+				entries, err := loadWorkspaceManagementEntries(ctx, api)
+				if err != nil {
+					return workspaceManagementResult{}, err
+				}
+				selected := workspace.ID
+				return workspaceManagementResult{entries: &entries, selectWorkspace: &selected}, nil
+			})
+		},
+	)
 }
 
 func spawnWorkspaceRename(
 	generation uint64,
 	workspaceID string,
 	name string,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	tracker client.CriticalOperationTracker,
 ) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_workspace_rename")
+	return spawnWorkspaceManagementOperation(
+		generation,
+		"renaming workspace",
+		updates,
+		&tracker,
+		func(ctx context.Context) (workspaceManagementResult, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (workspaceManagementResult, error) {
+				if err := api.RenameWorkspace(ctx, workspaceID, name); err != nil {
+					return workspaceManagementResult{}, err
+				}
+				entries, err := loadWorkspaceManagementEntries(ctx, api)
+				if err != nil {
+					return workspaceManagementResult{}, err
+				}
+				return workspaceManagementResult{entries: &entries}, nil
+			})
+		},
+	)
 }
 
-func spawnWorkspaceCloseCancel(workspaceID string, updates *core.Unbounded[dashboardIoUpdate]) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_workspace_close_cancel")
+func spawnWorkspaceCloseCancel(workspaceID string, updates *async.Unbounded[dashboardIoUpdate]) *dashboardTask {
+	return spawnBackgroundAsync(
+		"cancel workspace close",
+		updates,
+		saveAckTimeout,
+		func(ctx context.Context) (struct{}, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (struct{}, error) {
+				return unit(api.CancelWorkspaceClose(ctx, workspaceID))
+			})
+		},
+		func(_ struct{}, err error) dashboardIoUpdate {
+			return dashboardIoUpdateWorkspaceCloseCancelled{err: err}
+		},
+	)
 }
 
 // spawnWorkspaceClose: the daemon owns stopping. Detaching the UI must not
 // wait for checkpoints, and ordinary save acknowledgement deadlines are too
 // short for them.
-func spawnWorkspaceClose(generation uint64, workspaceID string, updates *core.Unbounded[dashboardIoUpdate]) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_workspace_close")
+func spawnWorkspaceClose(generation uint64, workspaceID string, updates *async.Unbounded[dashboardIoUpdate]) *dashboardTask {
+	return spawnDashboardTask(func(ctx context.Context) {
+		closingWorkspaceID := workspaceID
+		// The close is its own task: aborting this one stops only the
+		// report, as dropping a Rust JoinHandle does not abort its task.
+		work := core.Spawn(func() taskAnswer[struct{}] {
+			closeCtx := context.Background()
+			value, err := actionHTTPRequest(closeCtx, ConnectOrStart, func(api *client.HttpDaemonClient) (struct{}, error) {
+				return unit(api.CloseWorkspace(closeCtx, workspaceID))
+			})
+			return taskAnswer[struct{}]{value: value, err: err}
+		})
+		answer, joinErr := work.Join(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		_, err := blockingResult("closing workspace", answer.value, answer.err, joinErr)
+		report[dashboardIoUpdate]("closing workspace", updates, dashboardIoUpdateWorkspaceClosed{
+			generation:  generation,
+			workspaceID: closingWorkspaceID,
+			err:         err,
+		})
+	})
 }
 
 func spawnWorkspaceDraftRecovery(
 	generation uint64,
 	draftID string,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	tracker client.CriticalOperationTracker,
 ) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_workspace_draft_recovery")
+	return spawnWorkspaceManagementOperation(
+		generation,
+		"reading workspace draft",
+		updates,
+		&tracker,
+		func(ctx context.Context) (workspaceManagementResult, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (workspaceManagementResult, error) {
+				recovered, err := api.RecoverDraft(ctx, draftID)
+				if err != nil {
+					return workspaceManagementResult{}, err
+				}
+				return workspaceManagementResult{recoveredDraft: &recoveredWorkspaceDraft{
+					source:    core.RetiredDetachedDraft{DraftID: draftID, Revision: recovered.Revision},
+					sessionID: recovered.SessionID,
+					text:      recovered.Text,
+				}}, nil
+			})
+		},
+	)
 }
 
-func spawnWorkspaceDraftsReload(generation uint64, updates *core.Unbounded[dashboardIoUpdate]) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_workspace_drafts_reload")
+func spawnWorkspaceDraftsReload(generation uint64, updates *async.Unbounded[dashboardIoUpdate]) *dashboardTask {
+	return spawnWorkspaceManagementOperation(
+		generation,
+		"refreshing workspace drafts",
+		updates,
+		nil,
+		func(ctx context.Context) (workspaceManagementResult, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (workspaceManagementResult, error) {
+				entries, err := loadWorkspaceManagementEntries(ctx, api)
+				if err != nil {
+					return workspaceManagementResult{}, err
+				}
+				return workspaceManagementResult{entries: &entries}, nil
+			})
+		},
+	)
 }
 
 func spawnWorkspaceDraftDiscard(
 	generation uint64,
 	workspaceID string,
 	draftID *string,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	tracker client.CriticalOperationTracker,
 ) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_workspace_draft_discard")
+	discardUpdates := updates
+	return spawnWorkspaceManagementOperation(
+		generation,
+		"discarding workspace drafts",
+		updates,
+		&tracker,
+		func(ctx context.Context) (workspaceManagementResult, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (workspaceManagementResult, error) {
+				single := draftID != nil
+				count, err := api.DiscardDrafts(ctx, workspaceID, draftID)
+				if err != nil {
+					return workspaceManagementResult{}, err
+				}
+				var message string
+				switch {
+				case single:
+					message = "Draft discarded."
+				case count == 1:
+					message = "Discarded 1 draft."
+				default:
+					message = fmt.Sprintf("Discarded %d drafts.", count)
+				}
+				_ = discardUpdates.Send(dashboardIoUpdateWorkspaceManagement{
+					generation: generation,
+					result:     workspaceManagementResult{draftNotice: &message},
+				})
+				entries, err := loadWorkspaceManagementEntries(ctx, api)
+				if err != nil {
+					return workspaceManagementResult{}, err
+				}
+				return workspaceManagementResult{entries: &entries}, nil
+			})
+		},
+	)
 }
 
 const saveAckTimeout = 15 * time.Second
@@ -282,7 +709,7 @@ const saveAckTimeout = 15 * time.Second
 func spawnCancellableIO[T any](
 	tracker client.CriticalOperationTracker,
 	label string,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	work func(cancelled *atomic.Bool) (T, error),
 	toUpdate func(T, error) dashboardIoUpdate,
 ) *dashboardTask {
@@ -293,11 +720,22 @@ func spawnCancellableIO[T any](
 func spawnCancellableIOWithToken[T any](
 	tracker client.CriticalOperationTracker,
 	label string,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	work func(cancelled *atomic.Bool) (T, error),
 	toUpdate func(T, error) dashboardIoUpdate,
 ) (*atomic.Bool, *dashboardTask) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_cancellable_io_with_token")
+	cancelled := new(atomic.Bool)
+	guard := tracker.BeginCancellable(label, cancelled)
+	worker := spawnDashboardTask(func(ctx context.Context) {
+		defer guard.Release()
+		outcome := awaitBlocking(ctx, func() (T, error) { return work(cancelled) })
+		if outcome.status == taskAborted {
+			return
+		}
+		value, err := blockingResult(label, outcome.value, outcome.err, outcome.joinErr)
+		report(label, updates, toUpdate(value, err))
+	})
+	return cancelled, worker
 }
 
 // spawnCancellableHTTP runs HTTP work off the event loop, holding dashboard
@@ -306,43 +744,193 @@ func spawnCancellableIOWithToken[T any](
 func spawnCancellableHTTP[T any](
 	tracker client.CriticalOperationTracker,
 	label string,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	work func(ctx context.Context) (T, error),
 	toUpdate func(T, error) dashboardIoUpdate,
 ) *atomic.Bool {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_cancellable_http")
+	cancelled := new(atomic.Bool)
+	guard := tracker.BeginCancellable(label, cancelled)
+	// Rust returns only the flag, so nothing can abort this job.
+	spawnDashboardTask(func(ctx context.Context) {
+		defer guard.Release()
+		// Dropping the HTTP request on cancellation closes its reply
+		// channel, so the daemon can stop any disposable machine work behind
+		// it: the work's context ends when this function returns.
+		workCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		handle := core.Spawn(func() taskAnswer[T] {
+			value, err := work(workCtx)
+			return taskAnswer[T]{value: value, err: err}
+		})
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+		var (
+			value T
+			err   error
+		)
+	wait:
+		for {
+			if cancelled.Load() {
+				err = errors.New("operation cancelled")
+				break wait
+			}
+			select {
+			case <-handle.Done():
+				answer, joinErr := handle.Join(context.Background())
+				value, err = blockingResult(label, answer.value, answer.err, joinErr)
+				break wait
+			case <-ticker.C:
+			case <-ctx.Done():
+				return
+			}
+		}
+		report(label, updates, toUpdate(value, err))
+	})
+	return cancelled
 }
 
 // spawnFirstRunSetup discovers and saves first-run configuration without
 // blocking terminal input.
-func spawnFirstRunSetup(updates *core.Unbounded[dashboardIoUpdate], tracker client.CriticalOperationTracker) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_first_run_setup")
+func spawnFirstRunSetup(updates *async.Unbounded[dashboardIoUpdate], tracker client.CriticalOperationTracker) *dashboardTask {
+	progress := updates
+	return spawnCancellableIO(
+		tracker,
+		"first-run setup",
+		updates,
+		func(_ *atomic.Bool) (*[]string, error) {
+			// The daemon owns its configuration and its environment. In
+			// container placement this discovery runs inside the container,
+			// not against the client's host home.
+			return blockOnResult(func(ctx context.Context) (*[]string, error) {
+				return actionDaemonRequest(ctx, ConnectOrStart, func(daemonClient *client.DaemonClient) (*[]string, error) {
+					// The welcome takes the keyboard, so it opens only once the
+					// daemon has said this installation needs setup. An
+					// existing installation picks up agents installed since
+					// its last launch through the startup availability check.
+					due, err := daemonClient.FirstRunSetupDue(ctx)
+					if err != nil {
+						return nil, err
+					}
+					if !due {
+						return nil, nil
+					}
+					report[dashboardIoUpdate]("first-run setup", progress, dashboardIoUpdateFirstRunStarted{})
+					// Setup decides again under its lock: another dashboard
+					// may have finished it since the daemon answered.
+					identity, err := daemonClient.Identity(ctx)
+					if err != nil {
+						return nil, err
+					}
+					var projectDirectory *string
+					if daemonClient.SharesClientFilesystem(identity) {
+						if directory, err := os.Getwd(); err == nil {
+							projectDirectory = &directory
+						}
+					}
+					summary, err := daemonClient.RunFirstRunSetup(ctx, projectDirectory)
+					if err != nil {
+						return nil, err
+					}
+					if summary == nil {
+						return nil, nil
+					}
+					report[dashboardIoUpdate]("first-run setup", progress, dashboardIoUpdateFirstRunConfigured{report: *summary})
+					// Setup is saved by now. A daemon handoff abandons the
+					// check, so its failure is reported as a check, not as
+					// failed setup.
+					problems, err := daemonClient.RunDoctor(ctx)
+					if err != nil {
+						problems = []string{fmt.Sprintf("Could not check prerequisites: %s. Run `mj doctor` to check them.", err.Error())}
+					}
+					return &problems, nil
+				})
+			})
+		},
+		func(checked *[]string, err error) dashboardIoUpdate {
+			update := dashboardIoUpdateFirstRunChecked{err: err}
+			if checked != nil {
+				update.checked = true
+				update.problems = *checked
+			}
+			return update
+		},
+	)
 }
 
 // spawnAvailabilityCheck asks the daemon to check launch availability.
 // Results arrive on the feed.
-func spawnAvailabilityCheck(updates *core.Unbounded[dashboardIoUpdate]) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_availability_check")
+func spawnAvailabilityCheck(updates *async.Unbounded[dashboardIoUpdate]) {
+	spawnBackgroundAsync(
+		"asking the daemon to check availability",
+		updates,
+		saveAckTimeout,
+		func(ctx context.Context) (struct{}, error) {
+			return actionHTTPRequest(ctx, client.ConnectExisting, func(api *client.HttpDaemonClient) (struct{}, error) {
+				return unit(api.CheckAvailability(ctx))
+			})
+		},
+		func(_ struct{}, err error) dashboardIoUpdate {
+			return dashboardIoUpdateAvailabilityCheckRequested{err: err}
+		},
+	)
 }
 
 // spawnProfileLoginStatuses reads saved-profile sign-in status off the
 // dashboard's loop.
-func spawnProfileLoginStatuses(generation uint64, updates *core.Unbounded[dashboardIoUpdate]) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_profile_login_statuses")
+func spawnProfileLoginStatuses(generation uint64, updates *async.Unbounded[dashboardIoUpdate]) *dashboardTask {
+	return spawnIO(
+		"reading profile sign-in status",
+		updates,
+		func() (client.ProfileLoginStatuses, error) {
+			return machineRequest(new(atomic.Bool), func(ctx context.Context, api *client.HttpDaemonClient) (client.ProfileLoginStatuses, error) {
+				return api.ProfileLoginStatuses(ctx)
+			})
+		},
+		func(statuses client.ProfileLoginStatuses, err error) dashboardIoUpdate {
+			return dashboardIoUpdateProfileLoginStatuses{generation: generation, statuses: statuses, err: err}
+		},
+	)
 }
 
 func spawnSetupDiscovery(
 	generation uint64,
 	scope tui.DetectScope,
-	machines []client.DaemonPair[core.MachineID, core.Machine],
-	updates *core.Unbounded[dashboardIoUpdate],
+	machines []wiretypes.DaemonPair[core.MachineID, core.Machine],
+	updates *async.Unbounded[dashboardIoUpdate],
 	tracker client.CriticalOperationTracker,
 ) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_setup_discovery")
+	label := "detecting runtimes"
+	if scope == tui.DetectScopeProfiles {
+		label = "detecting agent profiles"
+	}
+	return spawnCancellableIO(
+		tracker,
+		label,
+		updates,
+		func(cancelled *atomic.Bool) (tui.SetupDetection, error) {
+			return machineRequest(cancelled, func(ctx context.Context, api *client.HttpDaemonClient) (tui.SetupDetection, error) {
+				return api.DiscoverSetup(ctx, scope, machines)
+			})
+		},
+		func(detection tui.SetupDetection, err error) dashboardIoUpdate {
+			return dashboardIoUpdateSetupDiscovered{generation: generation, detection: detection, err: err}
+		},
+	)
 }
 
-func spawnGuardianStats(generation uint64, updates *core.Unbounded[dashboardIoUpdate]) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_guardian_stats")
+func spawnGuardianStats(generation uint64, updates *async.Unbounded[dashboardIoUpdate]) {
+	spawnIO(
+		"loading Guardian stats",
+		updates,
+		func() (core.GuardianStatsResponse, error) {
+			return machineRequest(new(atomic.Bool), func(ctx context.Context, api *client.HttpDaemonClient) (core.GuardianStatsResponse, error) {
+				return api.GuardianStats(ctx)
+			})
+		},
+		func(response core.GuardianStatsResponse, err error) dashboardIoUpdate {
+			return dashboardIoUpdateGuardianStats{generation: generation, response: response, err: err}
+		},
+	)
 }
 
 func spawnSetupSave(
@@ -350,27 +938,72 @@ func spawnSetupSave(
 	original string,
 	updated string,
 	loginProfile *string,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	tracker client.CriticalOperationTracker,
 ) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_setup_save")
+	return spawnCriticalAsync(
+		tracker,
+		"saving setup",
+		updates,
+		saveAckTimeout,
+		func(ctx context.Context) (core.Config, error) {
+			// The daemon checks the edit against the stored sessions it would
+			// disturb; only it opens the store.
+			return actionDaemonRequest(ctx, ConnectOrStart, func(daemonClient *client.DaemonClient) (core.Config, error) {
+				return daemonClient.SaveSetup(ctx, original, updated)
+			})
+		},
+		func(config core.Config, err error) dashboardIoUpdate {
+			return dashboardIoUpdateSetupSaved{generation: generation, config: config, err: err, loginProfile: loginProfile}
+		},
+	)
 }
 
 func spawnQuotaPreferredSave(
 	profileID string,
 	preferred bool,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	tracker client.CriticalOperationTracker,
 ) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_quota_preferred_save")
+	return spawnCriticalAsync(
+		tracker,
+		"saving load-balancing preference",
+		updates,
+		saveAckTimeout,
+		func(ctx context.Context) (struct{}, error) {
+			return actionDaemonRequest(ctx, client.ConnectExisting, func(daemonClient *client.DaemonClient) (struct{}, error) {
+				return unit(daemonClient.SetQuotaPreferred(ctx, profileID, preferred))
+			})
+		},
+		func(_ struct{}, err error) dashboardIoUpdate {
+			return dashboardIoUpdateQuotaPreferredSaved{err: err}
+		},
+	)
 }
 
 func spawnSpinnerStyleSave(
 	style core.SpinnerStyle,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	tracker client.CriticalOperationTracker,
 ) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_spinner_style_save")
+	return spawnCriticalIO(
+		tracker,
+		"saving spinner style",
+		updates,
+		func() (core.Config, error) {
+			return blockOnResult(func(ctx context.Context) (core.Config, error) {
+				return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (core.Config, error) {
+					if err := api.SaveSpinnerStyle(ctx, style); err != nil {
+						return core.Config{}, err
+					}
+					return api.Config(ctx)
+				})
+			})
+		},
+		func(config core.Config, err error) dashboardIoUpdate {
+			return dashboardIoUpdateSpinnerStyleSaved{config: config, err: err}
+		},
+	)
 }
 
 // spawnProjectSourceResolution resolves one raw checkout's Git origin off
@@ -379,10 +1012,25 @@ func spawnSpinnerStyleSave(
 func spawnProjectSourceResolution(
 	sessionID string,
 	sessionName string,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	tracker client.CriticalOperationTracker,
 ) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_project_source_resolution")
+	reportedSessionID := sessionID
+	return spawnCancellableIO(
+		tracker,
+		fmt.Sprintf("resolving project for %s", sessionName),
+		updates,
+		func(_ *atomic.Bool) (core.ProjectSourceIdentity, error) {
+			return blockOnResult(func(ctx context.Context) (core.ProjectSourceIdentity, error) {
+				return actionDaemonRequest(ctx, ConnectOrStart, func(daemonClient *client.DaemonClient) (core.ProjectSourceIdentity, error) {
+					return daemonClient.SessionProjectSource(ctx, sessionID)
+				})
+			})
+		},
+		func(source core.ProjectSourceIdentity, err error) dashboardIoUpdate {
+			return dashboardIoUpdateProjectSource{sessionID: reportedSessionID, source: source, err: err}
+		},
+	)
 }
 
 // lifecycleOperationRequest is what every session lifecycle operation needs
@@ -394,7 +1042,7 @@ type lifecycleOperationRequest struct {
 	sessionName string
 	kind        tui.SessionOperationKind
 	cancelled   *atomic.Bool
-	updates     *core.Unbounded[dashboardLifecycleUpdate]
+	updates     *async.Unbounded[dashboardLifecycleUpdate]
 }
 
 // lifecycleSubmission keeps client ownership until the daemon confirms
@@ -437,9 +1085,36 @@ func (s lifecycleSubmission) release() {
 func spawnLifecycleOperation(
 	request lifecycleOperationRequest,
 	tracker client.CriticalOperationTracker,
-	work func(cancelled *atomic.Bool, submission lifecycleSubmission) (daemon.LifecycleSuccess, error),
+	work func(cancelled *atomic.Bool, submission lifecycleSubmission) (daemonfeed.LifecycleSuccess, error),
 ) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_lifecycle_operation")
+	sessionID, sessionName, kind, cancelled, updates := request.sessionID, request.sessionName, request.kind, request.cancelled, request.updates
+	submission := lifecycleSubmission{guard: tracker.Begin(
+		fmt.Sprintf("submitting %s for session %s", strings.ToLower(kind.Label()), sessionName),
+	)}
+	// Rust returns no handle, so nothing can abort this task.
+	spawnDetached("spawnLifecycleOperation", func() struct{} {
+		// Failed or panicking submission must report its uncertainty before
+		// quit is released; successful submission releases at the receipt.
+		outcome := awaitBlocking(context.Background(), func() (daemonfeed.LifecycleSuccess, error) {
+			return work(cancelled, submission)
+		})
+		update := dashboardLifecycleUpdate{sessionID: sessionID, operation: cancelled}
+		switch {
+		case outcome.joinErr != nil:
+			update.failure = &dashboardLifecycleFailure{
+				kind:    dashboardLifecycleFailed,
+				message: fmt.Sprintf("session lifecycle operation task failed: %s", outcome.joinErr.Error()),
+			}
+		case outcome.err != nil:
+			failure := dashboardLifecycleFailureFrom(outcome.err)
+			update.failure = &failure
+		default:
+			update.success = outcome.value
+		}
+		report("session lifecycle operation", updates, update)
+		submission.release()
+		return struct{}{}
+	})
 }
 
 // spawnMaterializedSessionProjection: permits is the projection slots the
@@ -448,26 +1123,134 @@ func spawnMaterializedSessionProjection(
 	projection materializedProjection,
 	viewedThroughEventOrdinal uint64,
 	previous tui.MaterializedProjectionCache,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	permits chan struct{},
 ) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_materialized_session_projection")
+	sessionID := projection.materialized.SessionID
+	// Rust returns no handle, so nothing can abort this task.
+	spawnDetached("spawnMaterializedSessionProjection", func() struct{} {
+		var (
+			detail *tui.PreparedMaterializedSessionDetail
+			err    error
+		)
+		// Acquiring a slot waits as long as the others take; the semaphore
+		// of Rust's never closes while the dashboard runs.
+		permits <- struct{}{}
+		outcome := awaitBlocking(context.Background(), func() (tui.PreparedMaterializedSessionDetail, error) {
+			return tui.PreparedMaterializedSessionDetailFromAssessedMaterialized(
+				projection.materialized,
+				projection.assessment,
+				viewedThroughEventOrdinal,
+				previous,
+			), nil
+		})
+		<-permits
+		if outcome.joinErr != nil {
+			err = fmt.Errorf("session projection task failed: %w", outcome.joinErr)
+		} else {
+			prepared := outcome.value
+			detail = &prepared
+		}
+		report[dashboardIoUpdate]("session projection", updates, dashboardIoUpdateMaterializedSessionProjection{
+			sessionID: sessionID,
+			detail:    detail,
+			err:       err,
+		})
+		return struct{}{}
+	})
 }
 
 // spawnStoppedSubagentTranscript loads the stored tail of a stopped
 // sub-agent's conversation: as much as a live chat keeps, off the event
 // loop.
-func spawnStoppedSubagentTranscript(sessionID string, updates *core.Unbounded[dashboardIoUpdate]) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_stopped_subagent_transcript")
+func spawnStoppedSubagentTranscript(sessionID string, updates *async.Unbounded[dashboardIoUpdate]) {
+	reportedSessionID := sessionID
+	spawnBackgroundAsync(
+		"load a stopped sub-agent's transcript",
+		updates,
+		saveAckTimeout,
+		func(ctx context.Context) (*core.MaterializedSession, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (*core.MaterializedSession, error) {
+				return api.StoredProjectionTail(ctx, sessionID, chat.TailSeedItems)
+			})
+		},
+		func(session *core.MaterializedSession, err error) dashboardIoUpdate {
+			return dashboardIoUpdateStoppedSubagentTranscript{sessionID: reportedSessionID, session: session, err: err}
+		},
+	)
+}
+
+// acquirePermit takes one slot of a semaphore made of a buffered channel,
+// waiting for one to free up unless ctx ends first.
+func acquirePermit(ctx context.Context, permits chan struct{}) bool {
+	select {
+	case permits <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func spawnNotificationMessageRead(
 	request tui.NotificationReadRequest,
 	generation uint64,
 	permits chan struct{},
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 ) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_notification_message_read")
+	sessionID := request.SessionID
+	source := request.Source
+	return spawnDashboardTask(func(ctx context.Context) {
+		if !acquirePermit(ctx, permits) {
+			return
+		}
+		defer func() { <-permits }()
+		task := spawnBackgroundAsync(
+			"read notification message",
+			updates,
+			saveAckTimeout,
+			func(ctx context.Context) (*string, error) {
+				return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (*string, error) {
+					var (
+						item client.StoredTranscriptItem
+						err  error
+					)
+					switch source := source.(type) {
+					case tui.NotificationReadSourceItem:
+						item, err = api.StoredTranscriptItem(ctx, sessionID, source.Value)
+					case tui.NotificationReadSourceThrough:
+						item, err = api.StoredAgentMessageThrough(ctx, sessionID, source.Value)
+					}
+					if err != nil {
+						return nil, err
+					}
+					if found, ok := item.(client.StoredTranscriptItemFound); ok {
+						if text, ok := core.MaterializedAgentMessageText([]core.TranscriptItem{*found.Item}, found.Item.StableID); ok {
+							return &text, nil
+						}
+					}
+					return nil, nil
+				})
+			},
+			func(text *string, err error) dashboardIoUpdate {
+				return dashboardIoUpdateNotificationMessageRead{request: request, generation: generation, text: text, err: err}
+			},
+		)
+		superviseSpawned(ctx, task, "notification read supervisor failed")
+	})
+}
+
+// superviseSpawned waits for a spawned task, aborting it when ctx ends first
+// (Rust: `AbortOnDropHandle::new(task).await`) and reporting a panic it died
+// of.
+func superviseSpawned(ctx context.Context, task *dashboardTask, failure string) {
+	err := task.join(ctx)
+	if ctx.Err() != nil {
+		task.abort()
+		return
+	}
+	if err != nil {
+		slog.Error(failure, "error", err.Error())
+	}
 }
 
 func spawnStoredSessionSummary(
@@ -475,33 +1258,103 @@ func spawnStoredSessionSummary(
 	viewedThroughEventOrdinal uint64,
 	generation uint64,
 	permits chan struct{},
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 ) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_stored_session_summary")
+	reportedSessionID := sessionID
+	return spawnDashboardTask(func(ctx context.Context) {
+		if !acquirePermit(ctx, permits) {
+			return
+		}
+		defer func() { <-permits }()
+		task := spawnBackgroundAsync(
+			"load stored session summary",
+			updates,
+			saveAckTimeout,
+			func(ctx context.Context) (tui.PreparedMaterializedSessionSummary, error) {
+				summary, err := actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (*core.MaterializedSessionSummary, error) {
+					return api.StoredSessionSummary(ctx, sessionID)
+				})
+				if err != nil {
+					return tui.PreparedMaterializedSessionSummary{}, err
+				}
+				if summary == nil {
+					return tui.PreparedMaterializedSessionSummary{}, fmt.Errorf("session %s has no stored projection", sessionID)
+				}
+				// Only CPU preparation needs a blocking thread. Acquiring one
+				// while awaiting the connection can starve its metadata read.
+				prepared := core.SpawnBlocking(func() tui.PreparedMaterializedSessionSummary {
+					return tui.PreparedMaterializedSessionSummaryFromMaterialized(*summary, viewedThroughEventOrdinal)
+				})
+				value, joinErr := prepared.Join(ctx)
+				if joinErr != nil {
+					return tui.PreparedMaterializedSessionSummary{}, fmt.Errorf("prepare stored session summary task failed: %w", joinErr)
+				}
+				return value, nil
+			},
+			func(summary tui.PreparedMaterializedSessionSummary, err error) dashboardIoUpdate {
+				return dashboardIoUpdateStoredSessionSummary{sessionID: reportedSessionID, generation: generation, summary: summary, err: err}
+			},
+		)
+		superviseSpawned(ctx, task, "stored summary supervisor failed")
+	})
 }
 
-func spawnLifecycleReload(reload lifecycleReload, updates *core.Unbounded[dashboardIoUpdate]) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_lifecycle_reload")
+func spawnLifecycleReload(reload lifecycleReload, updates *async.Unbounded[dashboardIoUpdate]) {
+	spawnBackgroundAsync(
+		"reload lifecycle state",
+		updates,
+		saveAckTimeout,
+		storedSessionMetadata,
+		func(metadata dashboardMetadata, err error) dashboardIoUpdate {
+			return dashboardIoUpdateLifecycleReloaded{reloaded: &lifecycleReloaded{reload: reload, metadata: metadata, err: err}}
+		},
+	)
 }
 
 func spawnDashboardRename(
 	sessionID string,
 	sessionName string,
 	title string,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	tracker client.CriticalOperationTracker,
 ) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_dashboard_rename")
+	spawnCriticalAsync(
+		tracker,
+		fmt.Sprintf("renaming session %s", sessionName),
+		updates,
+		saveAckTimeout,
+		func(ctx context.Context) (string, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (string, error) {
+				return api.SetSessionTitle(ctx, sessionID, title)
+			})
+		},
+		func(saved string, err error) dashboardIoUpdate {
+			return dashboardIoUpdateRenameSession{title: title, saved: saved, err: err}
+		},
+	)
 }
 
 func spawnDashboardNotificationsIgnored(
 	sessionID string,
 	sessionName string,
 	ignored bool,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	tracker client.CriticalOperationTracker,
 ) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_dashboard_notifications_ignored")
+	spawnCriticalAsync(
+		tracker,
+		fmt.Sprintf("changing notification setting for %s", sessionName),
+		updates,
+		saveAckTimeout,
+		func(ctx context.Context) (struct{}, error) {
+			return actionHTTPRequest(ctx, client.ConnectExisting, func(api *client.HttpDaemonClient) (struct{}, error) {
+				return unit(api.SetSessionNotificationsIgnored(ctx, sessionID, ignored))
+			})
+		},
+		func(_ struct{}, err error) dashboardIoUpdate {
+			return dashboardIoUpdateNotificationsIgnored{ignored: ignored, err: err}
+		},
+	)
 }
 
 func spawnDashboardChangeWorkspace(
@@ -509,10 +1362,23 @@ func spawnDashboardChangeWorkspace(
 	sessionName string,
 	workspaceID string,
 	workspaceName string,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	tracker client.CriticalOperationTracker,
 ) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_dashboard_change_workspace")
+	spawnCriticalAsync(
+		tracker,
+		fmt.Sprintf("moving session %s to a workspace", sessionName),
+		updates,
+		saveAckTimeout,
+		func(ctx context.Context) (struct{}, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (struct{}, error) {
+				return unit(api.SetSessionWorkspace(ctx, sessionID, workspaceID))
+			})
+		},
+		func(_ struct{}, err error) dashboardIoUpdate {
+			return dashboardIoUpdateChangeWorkspace{sessionID: sessionID, workspaceName: workspaceName, err: err}
+		},
+	)
 }
 
 type configRenameRequest struct {
@@ -524,28 +1390,94 @@ type configRenameRequest struct {
 
 func spawnConfigRename(
 	request configRenameRequest,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	tracker client.CriticalOperationTracker,
 ) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_config_rename")
+	what, oldID, newID, profile := request.what, request.oldID, request.newID, request.profile
+	spawnCriticalAsync(
+		tracker,
+		fmt.Sprintf("renaming %s", what),
+		updates,
+		saveAckTimeout,
+		func(ctx context.Context) (dashboardMetadata, error) {
+			return actionDaemonRequest(ctx, client.ConnectExisting, func(daemonClient *client.DaemonClient) (dashboardMetadata, error) {
+				if profile {
+					if err := daemonClient.RenameProfile(ctx, oldID, newID); err != nil {
+						return dashboardMetadata{}, err
+					}
+				} else if err := daemonClient.RenameTarget(ctx, oldID, newID); err != nil {
+					return dashboardMetadata{}, err
+				}
+				api, err := daemonClient.HTTP(ctx)
+				if err != nil {
+					return dashboardMetadata{}, err
+				}
+				stored, err := api.StoredSessionMetadata(ctx)
+				if err != nil {
+					return dashboardMetadata{}, err
+				}
+				return dashboardMetadataFrom(stored), nil
+			})
+		},
+		func(metadata dashboardMetadata, err error) dashboardIoUpdate {
+			return dashboardIoUpdateConfigRename{what: what, metadata: metadata, err: err}
+		},
+	)
 }
 
 // spawnQuotaRefreshRequest asks the daemon, the only process that probes
 // quota, to probe now. The request returns once the daemon has accepted it;
 // the reports arrive through the runtime feed.
-func spawnQuotaRefreshRequest(updates *core.Unbounded[dashboardIoUpdate]) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_quota_refresh_request")
+func spawnQuotaRefreshRequest(updates *async.Unbounded[dashboardIoUpdate]) {
+	spawnBackgroundAsync(
+		"asking the daemon to refresh quota",
+		updates,
+		saveAckTimeout,
+		func(ctx context.Context) (struct{}, error) {
+			return actionDaemonRequest(ctx, client.ConnectExisting, func(daemonClient *client.DaemonClient) (struct{}, error) {
+				return unit(daemonClient.RefreshQuota(ctx))
+			})
+		},
+		func(_ struct{}, err error) dashboardIoUpdate {
+			return dashboardIoUpdateQuotaRefreshRequested{err: err}
+		},
+	)
 }
 
-func spawnCapacityRefreshRequest(updates *core.Unbounded[dashboardIoUpdate]) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_capacity_refresh_request")
+func spawnCapacityRefreshRequest(updates *async.Unbounded[dashboardIoUpdate]) {
+	spawnBackgroundAsync(
+		"asking the daemon to refresh capacity",
+		updates,
+		saveAckTimeout,
+		func(ctx context.Context) (struct{}, error) {
+			return actionDaemonRequest(ctx, client.ConnectExisting, func(daemonClient *client.DaemonClient) (struct{}, error) {
+				return unit(daemonClient.RefreshCapacity(ctx))
+			})
+		},
+		func(_ struct{}, err error) dashboardIoUpdate {
+			return dashboardIoUpdateCapacityRefreshRequested{err: err}
+		},
+	)
 }
 
 // spawnQuotaProbeRequest asks the daemon to probe one profile's quota now,
 // even a disabled profile's. The answer arrives through the runtime feed
 // like any other.
-func spawnQuotaProbeRequest(profileID string, updates *core.Unbounded[dashboardIoUpdate]) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_quota_probe_request")
+func spawnQuotaProbeRequest(profileID string, updates *async.Unbounded[dashboardIoUpdate]) {
+	completion := profileID
+	spawnBackgroundAsync(
+		fmt.Sprintf("asking the daemon to refresh %s's quota", profileID),
+		updates,
+		saveAckTimeout,
+		func(ctx context.Context) (struct{}, error) {
+			return actionDaemonRequest(ctx, client.ConnectExisting, func(daemonClient *client.DaemonClient) (struct{}, error) {
+				return unit(daemonClient.ProbeQuotaProfiles(ctx, []string{profileID}, true))
+			})
+		},
+		func(_ struct{}, err error) dashboardIoUpdate {
+			return dashboardIoUpdateQuotaProbeRequested{profileID: completion, err: err}
+		},
+	)
 }
 
 // containerSettingsRequest is what the container editor asks the
@@ -560,10 +1492,55 @@ type containerSettingsRequest struct {
 func spawnDashboardContainerSettings(
 	request containerSettingsRequest,
 	sessionName string,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	tracker client.CriticalOperationTracker,
 ) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_dashboard_container_settings")
+	sessionID := request.sessionID
+	spawnCriticalAsync(
+		tracker,
+		fmt.Sprintf("saving container settings for %s", sessionName),
+		updates,
+		saveAckTimeout,
+		func(ctx context.Context) (containerSettingsOutcome, error) {
+			var allocation core.SessionResourceAllocation
+			if request.resourceAllocation != nil {
+				allocation = *request.resourceAllocation
+			}
+			preview, err := actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (*core.ContainerUpgradePreview, error) {
+				return api.SetSessionContainerSettings(ctx, request.sessionID, allocation, request.additionalMounts, request.mountHistory)
+			})
+			if err != nil {
+				return containerSettingsOutcome{}, err
+			}
+			if preview != nil {
+				return containerSettingsOutcome{upgradePreview: preview}, nil
+			}
+			// Return a fresh durable snapshot so the dashboard can update its
+			// state without synchronously reloading the database while it is
+			// applying the worker result.
+			metadata, err := storedSessionMetadata(ctx)
+			if err != nil {
+				return containerSettingsOutcome{}, err
+			}
+			return containerSettingsOutcome{metadata: metadata}, nil
+		},
+		func(outcome containerSettingsOutcome, err error) dashboardIoUpdate {
+			return dashboardIoUpdateContainerSettings{
+				sessionID:      sessionID,
+				metadata:       outcome.metadata,
+				upgradePreview: outcome.upgradePreview,
+				err:            err,
+			}
+		},
+	)
+}
+
+// containerSettingsOutcome is Rust's `Result<DashboardMetadata,
+// ContainerUpgradePreview>` the daemon answers a container settings change
+// with: the upgrade it needs, or the metadata after it applied.
+type containerSettingsOutcome struct {
+	metadata       dashboardMetadata
+	upgradePreview *core.ContainerUpgradePreview
 }
 
 // namedSession is a session by its id and by the name notices give it, for
@@ -580,10 +1557,24 @@ func spawnTerminalDraftPersist(
 	session namedSession,
 	revision uint64,
 	draft core.DetachedSessionDraft,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	tracker client.CriticalOperationTracker,
 ) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_terminal_draft_persist")
+	sessionID, sessionName := session.id, session.name
+	return spawnCriticalAsync(
+		tracker,
+		fmt.Sprintf("saving draft for %s", sessionName),
+		updates,
+		saveAckTimeout,
+		func(ctx context.Context) (struct{}, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (struct{}, error) {
+				return unit(api.PersistTerminalDraft(ctx, clientID, sessionID, uint32(os.Getpid()), revision, draft))
+			})
+		},
+		func(_ struct{}, err error) dashboardIoUpdate {
+			return dashboardIoUpdateTerminalDraft{sessionID: sessionID, revision: revision, err: err}
+		},
+	)
 }
 
 func spawnReadReceiptPersist(
@@ -592,65 +1583,212 @@ func spawnReadReceiptPersist(
 	session namedSession,
 	through uint64,
 	retryDelay time.Duration,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	tracker client.CriticalOperationTracker,
 ) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_read_receipt_persist")
+	sessionID, sessionName := session.id, session.name
+	spawnCriticalAsync(
+		tracker,
+		fmt.Sprintf("saving read status for %s", sessionName),
+		updates,
+		saveAckTimeout,
+		func(ctx context.Context) (uint64, error) {
+			// Give projection persistence or a reconnect time to catch up.
+			timer := time.NewTimer(retryDelay)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (uint64, error) {
+				return api.PersistReadReceipt(ctx, clientID, workspaceID, sessionID, through)
+			})
+		},
+		func(persisted uint64, err error) dashboardIoUpdate {
+			return dashboardIoUpdateReadReceipt{sessionID: sessionID, through: persisted, err: err}
+		},
+	)
 }
 
-func spawnClipboardRead(target tui.DashboardPasteTarget, updates *core.Unbounded[dashboardIoUpdate]) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_clipboard_read")
+func spawnClipboardRead(target tui.DashboardPasteTarget, updates *async.Unbounded[dashboardIoUpdate]) *dashboardTask {
+	return spawnIO(
+		"read clipboard",
+		updates,
+		chat.ReadText,
+		func(text string, err error) dashboardIoUpdate {
+			return dashboardIoUpdateClipboardText{target: target, text: text, err: err}
+		},
+	)
 }
 
 // spawnClipboardWrite writes copied text to the desktop clipboard off the
 // render loop.
-func spawnClipboardWrite(text string, updates *core.Unbounded[dashboardIoUpdate]) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_clipboard_write")
+func spawnClipboardWrite(text string, updates *async.Unbounded[dashboardIoUpdate]) *dashboardTask {
+	return spawnIO(
+		"write clipboard",
+		updates,
+		func() (struct{}, error) { return unit(chat.WriteText(text)) },
+		func(_ struct{}, err error) dashboardIoUpdate {
+			return dashboardIoUpdateClipboardWritten{err: err}
+		},
+	)
 }
 
 func spawnCreateBundle(
 	sources []string,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	tracker client.CriticalOperationTracker,
 ) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_create_bundle")
+	spawnAsyncJob(
+		&tracker,
+		"creating project",
+		updates,
+		60*time.Second,
+		func(ctx context.Context) (createdBundleUpdate, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (createdBundleUpdate, error) {
+				created, err := api.CreateProject(ctx, sources)
+				if err != nil {
+					return createdBundleUpdate{}, err
+				}
+				return createdBundleUpdate{bundle: created.Project.Bundle, bundleID: created.BundleID}, nil
+			})
+		},
+		func(created createdBundleUpdate, err error) dashboardIoUpdate {
+			return dashboardIoUpdateCreatedBundle{created: created, err: err}
+		},
+	)
 }
 
 func spawnRemoveBundle(
 	bundleID string,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	tracker client.CriticalOperationTracker,
 ) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_remove_bundle")
+	removed := bundleID
+	spawnCriticalAsync(
+		tracker,
+		"removing project",
+		updates,
+		60*time.Second,
+		func(ctx context.Context) (struct{}, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (struct{}, error) {
+				return unit(api.RemoveProject(ctx, bundleID))
+			})
+		},
+		func(_ struct{}, err error) dashboardIoUpdate {
+			return dashboardIoUpdateRemovedBundle{bundleID: removed, err: err}
+		},
+	)
 }
 
 func spawnImportedSessionApply(
 	imported dashboardImportSuccess,
 	pending pendingDashboardImport,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 	tracker client.CriticalOperationTracker,
 ) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_imported_session_apply")
+	spawnCriticalAsync(
+		tracker,
+		"saving imported session",
+		updates,
+		saveAckTimeout,
+		func(ctx context.Context) (importedDashboardSessionApply, error) {
+			// The staged archive lives until the apply ends (Rust: the
+			// success's TempDir drops with the async block).
+			if imported.archiveDirectory != "" {
+				defer os.RemoveAll(imported.archiveDirectory)
+			}
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (importedDashboardSessionApply, error) {
+				published, err := api.SessionRecordWithVerdict(ctx, imported.sessionID)
+				if err != nil {
+					return importedDashboardSessionApply{}, err
+				}
+				if published == nil {
+					return importedDashboardSessionApply{}, errors.New("imported session disappeared")
+				}
+				bundle, ok := imported.controller.Config.Bundles[published.Record.BundleID]
+				if !ok {
+					return importedDashboardSessionApply{}, errors.New("import worker did not return its session bundle")
+				}
+				delete(imported.controller.Config.Bundles, published.Record.BundleID)
+				return importedDashboardSessionApply{
+					harness:         imported.harness,
+					nativeSessionID: pending.nativeSessionID,
+					session:         published.Record,
+					verdict:         published.Verdict,
+					bundle:          bundle,
+				}, nil
+			})
+		},
+		func(applied importedDashboardSessionApply, err error) dashboardIoUpdate {
+			return dashboardIoUpdateImportedSessionApplied{applied: applied, err: err}
+		},
+	)
 }
 
 // spawnResumeCandidates loads the stopped sessions the resume dialog lists.
 // The runtime feed carries only live sessions.
-func spawnResumeCandidates(discoveryID uint64, updates *core.Unbounded[dashboardIoUpdate]) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_resume_candidates")
+func spawnResumeCandidates(discoveryID uint64, updates *async.Unbounded[dashboardIoUpdate]) *dashboardTask {
+	return spawnBackgroundAsync(
+		"load suspended sessions",
+		updates,
+		saveAckTimeout,
+		func(ctx context.Context) (client.ResumeCandidates, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (client.ResumeCandidates, error) {
+				return api.ResumeCandidates(ctx)
+			})
+		},
+		func(candidates client.ResumeCandidates, err error) dashboardIoUpdate {
+			return dashboardIoUpdateResumeCandidates{discoveryID: discoveryID, candidates: candidates, err: err}
+		},
+	)
 }
 
 // spawnResumeRecord fetches the whole record of the session picked in the
 // resume dialog.
-func spawnResumeRecord(sessionID string, updates *core.Unbounded[dashboardIoUpdate]) *dashboardTask {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_resume_record")
+func spawnResumeRecord(sessionID string, updates *async.Unbounded[dashboardIoUpdate]) *dashboardTask {
+	requested := sessionID
+	return spawnBackgroundAsync(
+		"load session to resume",
+		updates,
+		saveAckTimeout,
+		func(ctx context.Context) (*client.SessionRecordWithVerdict, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (*client.SessionRecordWithVerdict, error) {
+				return api.SessionRecordWithVerdict(ctx, requested)
+			})
+		},
+		func(record *client.SessionRecordWithVerdict, err error) dashboardIoUpdate {
+			return dashboardIoUpdateResumeRecord{sessionID: sessionID, record: record, err: err}
+		},
+	)
 }
 
 func spawnCheckpointArchiveSizeRefresh(
 	generation uint64,
 	targets map[string]string,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 ) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_checkpoint_archive_size_refresh")
+	// Rust returns no handle, so nothing can wait on this job.
+	spawnDetachedBlocking("spawnCheckpointArchiveSizeRefresh", func() struct{} {
+		paths := maps.Clone(targets)
+		sizes, err := machineRequest(new(atomic.Bool), func(ctx context.Context, api *client.HttpDaemonClient) (client.ArchiveSizes, error) {
+			return api.CheckpointArchiveSizes(ctx, paths)
+		})
+		if err != nil {
+			message := err.Error()
+			sizes = make(client.ArchiveSizes, len(targets))
+			for id := range targets {
+				sizes[id] = client.DaemonErr[*uint64](message)
+			}
+		}
+		report[dashboardIoUpdate]("checkpoint archive sizes", updates, dashboardIoUpdateCheckpointArchiveSizes{
+			generation: generation,
+			targets:    targets,
+			sizes:      sizes,
+		})
+		return struct{}{}
+	})
 }
 
 // goRecipeSave is the fast-start setup a new session saves before it
@@ -671,11 +1809,128 @@ type goRecipeSave struct {
 func spawnDashboardCreateSession(
 	action tui.DashboardAction,
 	goSave *goRecipeSave,
-	updates *core.Unbounded[dashboardIoUpdate],
-	lifecycleUpdates *core.Unbounded[dashboardLifecycleUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
+	lifecycleUpdates *async.Unbounded[dashboardLifecycleUpdate],
 	tracker client.CriticalOperationTracker,
 ) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_dashboard_create_session")
+	cancelled := new(atomic.Bool)
+	guard := tracker.BeginCancellable("creating session", cancelled)
+	// Rust returns no handle, so nothing can wait on this job.
+	spawnDetachedBlocking("spawnDashboardCreateSession", func() struct{} {
+		defer guard.Release()
+		retryLaunch := action
+		create, ok := action.(tui.DashboardActionCreateSession)
+		if !ok {
+			return struct{}{}
+		}
+		registered, err := func() (*registeredDashboardSession, error) {
+			if goSave != nil {
+				if err := core.GoPreferencesSaveRecipe(core.GoPreferencesPath(), goSave.directory, goSave.recipe, goSave.global); err != nil {
+					return nil, fmt.Errorf("save fast-start setup; session has not been started: %w", err)
+				}
+			}
+			// The new-session preflight reads configuration and runs git in
+			// the environment that owns the project paths. A client in
+			// another placement cannot do that itself.
+			if create.ProjectDirectory == nil {
+				repairs, err := blockOnResult(func(ctx context.Context) ([]core.LocalRemoteRepair, error) {
+					return actionDaemonRequest(ctx, ConnectOrStart, func(daemonClient *client.DaemonClient) ([]core.LocalRemoteRepair, error) {
+						return daemonClient.NewSessionRemoteRepairs(ctx, create.BundleID, create.TargetTemplateID)
+					})
+				})
+				if err != nil {
+					return nil, err
+				}
+				if len(repairs) != 0 {
+					if err := updates.Send(dashboardIoUpdateCreateSession{update: dashboardCreateSessionUpdateRemoteRepair{
+						bundleID: create.BundleID,
+						repairs:  repairs,
+						retry:    action,
+					}}); err != nil {
+						return nil, fmt.Errorf("dashboard closed during remote repair preparation: %w", err)
+					}
+					return nil, nil
+				}
+			}
+			if cancelled.Load() {
+				return nil, errors.New("operation cancelled")
+			}
+			title := ""
+			if create.ProfileID != "" {
+				title = core.DefaultSessionTitle(create.ProjectDirectory, create.BundleID, create.ProfileID)
+			}
+			var (
+				review   core.SessionReview
+				provider core.QuotaProvider
+			)
+			if create.Review != nil {
+				review = *create.Review
+			}
+			if create.Provider != nil {
+				provider = *create.Provider
+			}
+			registered, err := blockOnResult(func(ctx context.Context) (client.RegisteredSession, error) {
+				return actionDaemonRequest(ctx, ConnectOrStart, func(daemonClient *client.DaemonClient) (client.RegisteredSession, error) {
+					return daemonClient.StartCreateSession(ctx, client.CreateSessionRequest{
+						Oracle:                create.Oracle,
+						OracleChoice:          create.OracleChoice,
+						RememberLaunchChoices: true,
+						RememberContainerSize: create.RememberContainerSize,
+						Review:                review,
+						NoProjectMemory:       create.Carried.NoProjectMemory,
+						NoGithubEvents:        create.Carried.NoGithubEvents,
+						NoGithubCredentials:   create.Carried.NoGithubCredentials,
+						NotificationsIgnored:  false,
+						At:                    nil,
+						Branch:                nil,
+						Base:                  nil,
+						NoLaterHistory:        false,
+						Subagents:             create.Subagents,
+						CreateManagedWorktree: create.CreateManagedWorktree,
+						InitialPrompt:         nil,
+						WorkspaceID:           create.WorkspaceID,
+						ProfileID:             create.ProfileID,
+						Provider:              provider,
+						BundleID:              create.BundleID,
+						ProjectDirectory:      create.ProjectDirectory,
+						TargetTemplateID:      create.TargetTemplateID,
+						AdditionalMounts:      create.AdditionalMounts,
+						// Local changes are never part of isolated creation;
+						// the compatibility field is intentionally ignored.
+						ResourceAllocation:   create.ResourceAllocation,
+						Title:                title,
+						SessionTitleOverride: nil,
+					})
+				})
+			})
+			if err != nil {
+				return nil, err
+			}
+			return &registeredDashboardSession{
+				retryLaunch:             retryLaunch,
+				session:                 registered.Session,
+				rememberedContainerSize: registered.RememberedContainerSize,
+				cancelled:               cancelled,
+			}, nil
+		}()
+		if err != nil {
+			report[dashboardIoUpdate]("creating session", updates, dashboardIoUpdateCreateSession{update: dashboardCreateSessionUpdateFailed{
+				message:     err.Error(),
+				retryLaunch: retryLaunch,
+			}})
+			return struct{}{}
+		}
+		if registered == nil {
+			return struct{}{}
+		}
+		sessionID := registered.session.ID
+		report[dashboardIoUpdate]("creating session", updates, dashboardIoUpdateCreateSession{
+			update: dashboardCreateSessionUpdateRegistered{registered: registered},
+		})
+		guard.Release()
+		followDaemonCreation("creating session", sessionID, lifecycleUpdates, cancelled)
+		return struct{}{}
+	})
 }
 
 // followDaemonCreation reports how a session the daemon has accepted
@@ -687,10 +1942,20 @@ func spawnDashboardCreateSession(
 func followDaemonCreation(
 	operation string,
 	sessionID string,
-	lifecycleUpdates *core.Unbounded[dashboardLifecycleUpdate],
+	lifecycleUpdates *async.Unbounded[dashboardLifecycleUpdate],
 	cancelled *atomic.Bool,
 ) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs follow_daemon_creation")
+	success, err := blockOnResult(func(ctx context.Context) (daemonfeed.LifecycleSuccess, error) {
+		return awaitDaemonCreation(ctx, sessionID, cancelled)
+	})
+	update := dashboardLifecycleUpdate{sessionID: sessionID, operation: cancelled}
+	if err != nil {
+		failure := dashboardLifecycleFailureFrom(err)
+		update.failure = &failure
+	} else {
+		update.success = success
+	}
+	report(operation, lifecycleUpdates, update)
 }
 
 // awaitDaemonCreation waits for the daemon to finish creating a session,
@@ -703,13 +1968,41 @@ func followDaemonCreation(
 // `StartCreateSession` is never repeated. Each retry follows a lost
 // connection and waits a quarter second, and the loop ends with the
 // daemon's answer or the caller's cancellation.
-func awaitDaemonCreation(ctx context.Context, sessionID string, cancelled *atomic.Bool) (daemon.LifecycleSuccess, error) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs await_daemon_creation")
+func awaitDaemonCreation(ctx context.Context, sessionID string, cancelled *atomic.Bool) (daemonfeed.LifecycleSuccess, error) {
+	return followCreateWait(ctx, sessionID, cancelled, func(ctx context.Context) error {
+		_, err := actionDaemonRequest(ctx, ConnectOrStart, func(daemonClient *client.DaemonClient) (struct{}, error) {
+			return unit(daemonClient.WaitCreateSession(ctx, sessionID))
+		})
+		return err
+	})
 }
 
 // followCreateWaitRetryDelay is follow_create_wait's RETRY_DELAY: the pause
 // after a lost connection before the wait is asked again.
 const followCreateWaitRetryDelay = 250 * time.Millisecond
+
+// cancellationContext is a context that ends with ctx or once cancelled is
+// set, which the flag's pollers see within 50 ms (Rust's `cancellation()`
+// future).
+func cancellationContext(ctx context.Context, cancelled *atomic.Bool) (context.Context, context.CancelFunc) {
+	derived, cancel := context.WithCancel(ctx)
+	go func() {
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if cancelled.Load() {
+				cancel()
+				return
+			}
+			select {
+			case <-derived.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	return derived, cancel
+}
 
 // followCreateWait is the loop of awaitDaemonCreation, with the way it
 // reaches a daemon given, so a test can answer it from a fake daemon.
@@ -718,8 +2011,45 @@ func followCreateWait(
 	sessionID string,
 	cancelled *atomic.Bool,
 	wait func(ctx context.Context) error,
-) (daemon.LifecycleSuccess, error) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs follow_create_wait")
+) (daemonfeed.LifecycleSuccess, error) {
+	// Every wait below, including the connection and the backoff, is watched
+	// beside this, so a cancel ends the follow promptly.
+	watched, stop := cancellationContext(ctx, cancelled)
+	defer stop()
+	for {
+		// One attempt, with no reconnect inside the client: a daemon that
+		// stops drops the connection, and this loop starts the next daemon
+		// through `connect`.
+		err := wait(watched)
+		if err == nil {
+			return daemonfeed.LifecycleSuccessCreated{}, nil
+		}
+		if watched.Err() != nil {
+			if cancelled.Load() {
+				return nil, errors.New("operation cancelled")
+			}
+			return nil, ctx.Err()
+		}
+		// Only a connection that dropped after the wait was sent means "ask
+		// again". A refusal, a failure to connect or start a daemon (which
+		// waits out a handoff before it fails) and a protocol mismatch are
+		// real answers and end the follow with their own error.
+		if !errors.As(err, new(client.DaemonTransportLost)) {
+			return nil, err
+		}
+		slog.Info("lost the daemon while a session was being created; waiting again",
+			"session_id", sessionID, "error", err.Error())
+		timer := time.NewTimer(followCreateWaitRetryDelay)
+		select {
+		case <-timer.C:
+		case <-watched.Done():
+			timer.Stop()
+			if cancelled.Load() {
+				return nil, errors.New("operation cancelled")
+			}
+			return nil, ctx.Err()
+		}
+	}
 }
 
 // supervisedWikiTask keeps each read or follower behind its own join
@@ -730,7 +2060,24 @@ func supervisedWikiTask[T any](
 	operation string,
 	work func(ctx context.Context) (T, error),
 ) (T, error) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs supervised_wiki_task")
+	outcome := awaitTask(ctx, nil, work)
+	if outcome.status == taskAborted {
+		var zero T
+		return zero, ctx.Err()
+	}
+	return blockingResult(operation, outcome.value, outcome.err, outcome.joinErr)
+}
+
+// sleepOrDone waits for delay, or reports false when ctx ends first.
+func sleepOrDone(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // spawnWikiSearch: calling the returned cancel (Rust: dropping the guard)
@@ -739,13 +2086,84 @@ func spawnWikiSearch(
 	requestID uint64,
 	query string,
 	delay time.Duration,
-	updates *core.Unbounded[dashboardIoUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
 ) context.CancelFunc {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_wiki_search")
+	ctx, cancel := context.WithCancel(context.Background())
+	spawnDetached("spawnWikiSearch", func() struct{} {
+		if !sleepOrDone(ctx, delay) {
+			return struct{}{}
+		}
+		liveQuery := query
+		live := core.Spawn(func() struct{} {
+			result, err := supervisedWikiTask(ctx, "searching live session conversations", func(ctx context.Context) (client.SessionTextSearchPage, error) {
+				if strings.TrimSpace(liveQuery) == "" {
+					return client.SessionTextSearchPage{}, nil
+				}
+				return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (client.SessionTextSearchPage, error) {
+					return api.SessionTextSearch(ctx, liveQuery)
+				})
+			})
+			if ctx.Err() != nil {
+				return struct{}{}
+			}
+			report[dashboardIoUpdate]("searching live session conversations", updates, dashboardIoUpdateResumeTextMatches{
+				requestID: requestID,
+				page:      result,
+				err:       err,
+			})
+			return struct{}{}
+		})
+		result, err := supervisedWikiTask(ctx, "searching the session archive", func(ctx context.Context) (client.WikiSearchPage, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (client.WikiSearchPage, error) {
+				return api.WikiSearch(ctx, query, wikiSearchLimit)
+			})
+		})
+		if ctx.Err() == nil {
+			report[dashboardIoUpdate]("searching the session archive", updates, dashboardIoUpdateWikiRows{
+				requestID: requestID,
+				page:      result,
+				err:       err,
+			})
+		}
+		// The supervisor of the live branch never panics: its job reports
+		// its own failure.
+		<-live.Done()
+		return struct{}{}
+	})
+	return cancel
 }
 
-func spawnWikiSync(dialog bool, episode uint64, updates *core.Unbounded[dashboardIoUpdate]) context.CancelFunc {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_wiki_sync")
+func spawnWikiSync(dialog bool, episode uint64, updates *async.Unbounded[dashboardIoUpdate]) context.CancelFunc {
+	ctx, cancel := context.WithCancel(context.Background())
+	spawnDetached("spawnWikiSync", func() struct{} {
+		answers := updates
+		_, err := supervisedWikiTask(ctx, "syncing the session index", func(ctx context.Context) (struct{}, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (struct{}, error) {
+				return unit(followWikiSync(ctx, api, func(status client.WikiSyncStatus) {
+					if ctx.Err() != nil {
+						return
+					}
+					report[dashboardIoUpdate]("syncing the session index", answers, dashboardIoUpdateWikiSync{
+						dialog:  dialog,
+						episode: episode,
+						status:  status,
+					})
+				}))
+			})
+		})
+		if ctx.Err() != nil {
+			return struct{}{}
+		}
+		if err != nil {
+			report[dashboardIoUpdate]("syncing the session index", updates, dashboardIoUpdateWikiSync{
+				dialog:  dialog,
+				episode: episode,
+				err:     err,
+			})
+		}
+		return struct{}{}
+	})
+	return cancel
 }
 
 // followWikiSync: one episode belongs to the daemon that accepted its
@@ -755,7 +2173,30 @@ func followWikiSync(
 	api *client.HttpDaemonClient,
 	answer func(client.WikiSyncStatus),
 ) error {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs follow_wiki_sync")
+	status, err := api.WikiSyncRequest(ctx)
+	if err != nil {
+		return err
+	}
+	if status.Target == nil {
+		return errors.New("sync request returned no target")
+	}
+	target := *status.Target
+	for {
+		current := target
+		status.Target = &current
+		answer(status)
+		if status.Finished >= target {
+			return nil
+		}
+		next, err := api.WikiSyncWatch(ctx, status.Epoch, status.Version)
+		if err != nil {
+			return err
+		}
+		if next.Epoch != status.Epoch {
+			return errors.New("session index daemon changed; reopen to sync again")
+		}
+		status = next
+	}
 }
 
 // spawnSessionsTextSearch searches the conversations of the live sessions
@@ -765,8 +2206,28 @@ func followWikiSync(
 // waits on the index. A task whose request id is no longer the newest when
 // it wakes stops without asking the daemon, and the dashboard drops an
 // answer that names an older request.
-func spawnSessionsTextSearch(requestID uint64, query string, updates *core.Unbounded[dashboardIoUpdate]) context.CancelFunc {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_sessions_text_search")
+func spawnSessionsTextSearch(requestID uint64, query string, updates *async.Unbounded[dashboardIoUpdate]) context.CancelFunc {
+	ctx, cancel := context.WithCancel(context.Background())
+	spawnDetached("spawnSessionsTextSearch", func() struct{} {
+		if !sleepOrDone(ctx, wikiSearchDebounce) {
+			return struct{}{}
+		}
+		result, err := supervisedWikiTask(ctx, "searching session conversations", func(ctx context.Context) (client.SessionTextSearchPage, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (client.SessionTextSearchPage, error) {
+				return api.SessionTextSearch(ctx, query)
+			})
+		})
+		if ctx.Err() != nil {
+			return struct{}{}
+		}
+		report[dashboardIoUpdate]("searching session conversations", updates, dashboardIoUpdateSessionTextMatches{
+			requestID: requestID,
+			page:      result,
+			err:       err,
+		})
+		return struct{}{}
+	})
+	return cancel
 }
 
 // wikiSearchDebounce is how long the dialog waits after a keystroke before
@@ -781,8 +2242,26 @@ const wikiSearchLimit = 50
 // work.
 const wikiBriefChars = 4_000
 
-func spawnWikiBrief(wikiID string, updates *core.Unbounded[dashboardIoUpdate]) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_wiki_brief")
+func spawnWikiBrief(wikiID string, updates *async.Unbounded[dashboardIoUpdate]) {
+	spawnDetached("spawnWikiBrief", func() struct{} {
+		ctx := context.Background()
+		brief, err := actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (string, error) {
+			brief, err := api.WikiBrief(ctx, wikiID, wikiBriefChars)
+			if err != nil {
+				return "", err
+			}
+			if brief == nil {
+				return "", fmt.Errorf("no indexed session %s", wikiID)
+			}
+			return *brief, nil
+		})
+		report[dashboardIoUpdate]("reading an archived transcript", updates, dashboardIoUpdateWikiBrief{
+			wikiID: wikiID,
+			brief:  brief,
+			err:    err,
+		})
+		return struct{}{}
+	})
 }
 
 // wikiHitsContext is how many messages of context the hit preview asks for
@@ -795,8 +2274,20 @@ const wikiHitsContext = 1
 // match.
 const wikiHitsChars = 2_000
 
-func spawnWikiHits(wikiID string, query string, updates *core.Unbounded[dashboardIoUpdate]) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_wiki_hits")
+func spawnWikiHits(wikiID string, query string, updates *async.Unbounded[dashboardIoUpdate]) {
+	spawnDetached("spawnWikiHits", func() struct{} {
+		ctx := context.Background()
+		hits, err := actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (*client.WikiHitTranscript, error) {
+			return api.WikiHits(ctx, wikiID, query, wikiHitsContext, wikiHitsChars)
+		})
+		report[dashboardIoUpdate]("reading an archived transcript's matches", updates, dashboardIoUpdateWikiHits{
+			wikiID: wikiID,
+			query:  query,
+			hits:   hits,
+			err:    err,
+		})
+		return struct{}{}
+	})
 }
 
 // spawnDashboardRestoreSession starts a session from an archived transcript
@@ -804,11 +2295,40 @@ func spawnWikiHits(wikiID string, query string, updates *core.Unbounded[dashboar
 func spawnDashboardRestoreSession(
 	request client.WikiRestoreRequest,
 	retryLaunch tui.DashboardAction,
-	updates *core.Unbounded[dashboardIoUpdate],
-	lifecycleUpdates *core.Unbounded[dashboardLifecycleUpdate],
+	updates *async.Unbounded[dashboardIoUpdate],
+	lifecycleUpdates *async.Unbounded[dashboardLifecycleUpdate],
 	tracker client.CriticalOperationTracker,
 ) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs spawn_dashboard_restore_session")
+	cancelled := new(atomic.Bool)
+	guard := tracker.BeginCancellable("restoring archived session", cancelled)
+	// Rust returns no handle, so nothing can wait on this job.
+	spawnDetachedBlocking("spawnDashboardRestoreSession", func() struct{} {
+		defer guard.Release()
+		registered, err := blockOnResult(func(ctx context.Context) (client.RegisteredSession, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (client.RegisteredSession, error) {
+				return api.WikiRestore(ctx, request)
+			})
+		})
+		if err != nil {
+			report[dashboardIoUpdate]("restoring archived session", updates, dashboardIoUpdateCreateSession{update: dashboardCreateSessionUpdateFailed{
+				message:     err.Error(),
+				retryLaunch: retryLaunch,
+			}})
+			return struct{}{}
+		}
+		sessionID := registered.Session.ID
+		report[dashboardIoUpdate]("restoring archived session", updates, dashboardIoUpdateCreateSession{
+			update: dashboardCreateSessionUpdateRegistered{registered: &registeredDashboardSession{
+				retryLaunch:             retryLaunch,
+				session:                 registered.Session,
+				rememberedContainerSize: registered.RememberedContainerSize,
+				cancelled:               cancelled,
+			}},
+		})
+		guard.Release()
+		followDaemonCreation("restoring archived session", sessionID, lifecycleUpdates, cancelled)
+		return struct{}{}
+	})
 }
 
 // machineRequest: each disposable read owns a connection. Superseding the
@@ -818,5 +2338,35 @@ func machineRequest[T any](
 	cancelled *atomic.Bool,
 	send func(ctx context.Context, http *client.HttpDaemonClient) (T, error),
 ) (T, error) {
-	panic("unported: mj-cli/src/dashboard/io/spawn.rs machine_request")
+	return blockOnResult(func(ctx context.Context) (T, error) {
+		requestCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		var abandoned atomic.Bool
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-ticker.C:
+					if cancelled.Load() {
+						abandoned.Store(true)
+						cancel()
+						return
+					}
+				}
+			}
+		}()
+		value, err := actionHTTPRequest(requestCtx, ConnectOrStart, func(api *client.HttpDaemonClient) (T, error) {
+			return send(requestCtx, api)
+		})
+		if err != nil && abandoned.Load() {
+			var zero T
+			return zero, errors.New("machine request cancelled")
+		}
+		return value, err
+	})
 }

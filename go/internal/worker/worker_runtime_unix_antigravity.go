@@ -3,8 +3,6 @@
 // Antigravity's Stop hook and its native task state, read from the
 // databases the harness keeps in its home.
 
-//go:build unix
-
 package worker
 
 import (
@@ -557,6 +555,7 @@ func prepareAntigravityRuntimeEvent(ctx context.Context, monitor *AntigravityTas
 		return RelayWriteValue(relay, func(guard *DurableRelay) error { return guard.resetAntigravityState() })
 	case core.RuntimeEventPromptFinished:
 		return monitor.refresh(ctx, relay, true)
+	default:
 	}
 	return nil
 }

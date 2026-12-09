@@ -16,6 +16,7 @@ import (
 	"github.com/BrokkAi/acp-go/jsonvalue"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
 func clearReviewLegacy(draft *any) {
@@ -37,6 +38,8 @@ func clearReviewLegacy(draft *any) {
 
 // SettingInput is what a person gave a setting: text typed into a field, or
 // one of the values the setting offers.
+//
+//sumtype:decl
 type SettingInput interface {
 	isSettingInput()
 }
@@ -102,6 +105,7 @@ func ApplyValue(draft *any, path []string, input SettingInput) (*string, error) 
 				if needs {
 					return nil, settingsError("Repository destinations must be safe relative paths; ~ is not supported.")
 				}
+			default:
 			}
 		}
 	}
@@ -147,7 +151,7 @@ func ApplyValue(draft *any, path []string, input SettingInput) (*string, error) 
 	parentPath := slices.Clone(parent)
 	parentNow, _ := settingsPointer(*draft, Pointer(parentPath))
 	defaults = Defaults(parentPath, parentNow)
-	if settingsEqual(value, "") && settingsHasNull(defaults, key) {
+	if wiretypes.SettingsEqual(value, "") && settingsHasNull(defaults, key) {
 		value = nil
 	}
 	if text, ok := value.(string); ok && slices.Equal(path, []string{"jev", "fastino_key"}) {
@@ -156,7 +160,7 @@ func ApplyValue(draft *any, path []string, input SettingInput) (*string, error) 
 			if err != nil {
 				return nil, settingsError(err.Error())
 			}
-			encoded, err := settingsToValue(reference)
+			encoded, err := wiretypes.SettingsToValue(reference)
 			if err != nil {
 				return nil, settingsError(err.Error())
 			}
@@ -178,7 +182,7 @@ func ApplyValue(draft *any, path []string, input SettingInput) (*string, error) 
 	if clear && !settingsHasNull(defaults, key) && !isPrefix && !(isNumber && number.Defaulted) {
 		return nil, settingsError("This setting is required. Choose a value instead of clearing it.")
 	}
-	changed := !settingsEqual(old, value)
+	changed := !wiretypes.SettingsEqual(old, value)
 	if key == "kind" {
 		oldParent, _ := settingsPointer(*draft, Pointer(parentPath))
 		oldParent = settingsClone(oldParent)
@@ -192,7 +196,7 @@ func ApplyValue(draft *any, path []string, input SettingInput) (*string, error) 
 				continue
 			}
 			if replacement[i].Key == "memory_hard_limit" {
-				if standard, ok := settingsObjectGet(defaults, replacement[i].Key); ok && settingsEqual(standard, previous) {
+				if standard, ok := settingsObjectGet(defaults, replacement[i].Key); ok && wiretypes.SettingsEqual(standard, previous) {
 					continue
 				}
 			}
@@ -291,7 +295,7 @@ func Stage(draft *any, path []string, value any) error {
 // applies and the result is a configuration that could be saved. Paths may
 // use the stored spelling of an Interface setting (`theme`, `keys.prefix`).
 // Returns the page path of each edit, in order.
-func StageAll(draft *any, edits []SettingEdit) ([][]string, error) {
+func StageAll(draft *any, edits []wiretypes.SettingEdit) ([][]string, error) {
 	if len(edits) == 0 {
 		return nil, settingsError("name at least one setting to change")
 	}

@@ -100,8 +100,8 @@ use readiness::HarnessStartupWatch;
 pub use readiness::{HarnessFailureHandler, HarnessStartupFailure};
 pub(crate) mod actor;
 pub(crate) mod live_sync_run;
-pub use actor::session_has_ended;
 use actor::*;
+pub use actor::{is_submission_fenced, session_has_ended};
 pub use live_sync_run::run_live_sync;
 #[cfg(all(test, unix))]
 pub(crate) use live_sync_run::run_live_sync_measured;
@@ -110,6 +110,8 @@ mod subagent_queue;
 pub use standalone::*;
 
 // The stand-in relay; the `test-support` feature lends it to mj-daemon's tests.
+#[cfg(all(test, unix))]
+mod memory_delta_tests;
 #[doc(hidden)]
 pub mod stand_in;
 #[cfg(test)]

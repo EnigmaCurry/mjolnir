@@ -40,6 +40,8 @@
 package workerlaunch
 
 import (
+	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -66,14 +68,65 @@ type LinkedProfileHome struct {
 // home. Returns what was linked, in session id order; a session that already
 // has a staged home, or has no installed worker, is left alone.
 func LinkProfileHomesOfEarlierSessions(state *core.StateState) []LinkedProfileHome {
-	panic("unported: mj-worker-launch/src/local_profile_homes.rs link_profile_homes_of_earlier_sessions")
+	var linked []LinkedProfileHome
+	for session := range state.Sessions.Values() {
+		locator, ok := session.Target.(core.TargetLocatorLocalBare)
+		if !ok {
+			continue
+		}
+		// A harness with a nested home always ran from a per-session root
+		// under the data directory.
+		if session.HarnessKind.NestedHome() {
+			continue
+		}
+		profileHome, ok, err := linkProfileHome(locator.WorkerRoot)
+		switch {
+		case err != nil:
+			slog.Warn(
+				fmt.Sprintf("could not link the staged home of a session an earlier release started: %v", err),
+				"session_id", session.ID,
+			)
+		case ok:
+			slog.Info(
+				"this session's worker was started by an earlier release from the profile "+
+					"home; its staged home now links there until the session is next staged",
+				"session_id", session.ID,
+				"profile_home", profileHome,
+			)
+			linked = append(linked, LinkedProfileHome{
+				SessionID:   session.ID,
+				StagedHome:  core.PathPush(locator.WorkerRoot, "profile"),
+				ProfileHome: profileHome,
+			})
+		}
+	}
+	return linked
 }
 
 // linkProfileHome links `<workerRoot>/profile` to the home the installed
 // worker was started with, when that home is not inside the worker root.
 // Returns the linked profile home; ok is false when nothing was linked.
 func linkProfileHome(workerRoot string) (profileHome string, ok bool, err error) {
-	panic("unported: mj-worker-launch/src/local_profile_homes.rs link_profile_home")
+	stagedHome := core.PathPush(workerRoot, "profile")
+	if _, err := os.Lstat(stagedHome); err == nil {
+		return "", false, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return "", false, rustIOError(err)
+	}
+	installedHome, ok, err := core.InstalledHarnessHome(core.PathPush(workerRoot, "launch.json"))
+	if err != nil || !ok {
+		return "", false, err
+	}
+	if core.PathStartsWith(installedHome, workerRoot) {
+		return "", false, nil
+	}
+	if info, err := os.Stat(installedHome); err != nil || !info.IsDir() {
+		return "", false, nil
+	}
+	if err := linkDirectory(installedHome, stagedHome); err != nil {
+		return "", false, rustIOError(err)
+	}
+	return installedHome, true, nil
 }
 
 // SessionHasAStagedHomeOfItsOwn is whether a session's staged home is a
@@ -129,7 +182,7 @@ func ProbeStagedHomeOnTarget(session *core.SessionRecord, config *core.Config, e
 		switch {
 		case !SessionHasAStagedHomeOfItsOwn(session):
 			return StagedProfileSharedHome, true
-		case SessionSharesProfileLogin(session, session.HarnessKind):
+		case SessionSharesProfileLogin(session, session.HarnessKind, owningProfileLoginFile(config, session)):
 			return StagedProfileOwnedSharedLogin, true
 		default:
 			return StagedProfileOwned, true
@@ -180,21 +233,71 @@ func ProbeStagedHomeOnTarget(session *core.SessionRecord, config *core.Config, e
 	return 0, false
 }
 
-// SessionSharesProfileLogin is whether a local session's login file is a link
-// to its profile's own, which install makes for a harness that can share one
-// (see core.HarnessKind.SharesLocalLogin). The credential sync has nothing to
-// reconcile for such a session: both sides are one file.
-//
-// The file itself is checked rather than the harness, so a session an earlier
-// release staged with a copy keeps its sync until it is staged again.
-func SessionSharesProfileLogin(session *core.SessionRecord, harness core.HarnessKind) bool {
+// owningProfileLoginFile is the login file of the session's last profile, or
+// "" when the configuration holds no such profile.
+func owningProfileLoginFile(config *core.Config, session *core.SessionRecord) string {
+	profile, ok := config.Profiles[session.LastProfile]
+	if !ok {
+		return ""
+	}
+	return ProfileLoginFile(&profile)
+}
+
+// ProfileLoginFile is the profile's own login file as a link must name it:
+// absolute, as `shared_profile_login` makes it.
+func ProfileLoginFile(profile *core.HarnessProfile) string {
+	marker := profile.AuthenticationMarker()
+	if absolute, err := core.AbsolutePath(marker); err == nil {
+		return absolute
+	}
+	return marker
+}
+
+// ObserveLocalStagedLogin is how a local session's staged login stands on
+// disk, or core.LinkObservationAbsent for a session that is not a local bare
+// one.
+func ObserveLocalStagedLogin(session *core.SessionRecord, harness core.HarnessKind) core.LinkObservation {
 	locator, ok := session.Target.(core.TargetLocatorLocalBare)
-	if !ok || !harness.SharesLocalLogin() {
-		return false
+	if !ok {
+		return core.LinkObservationAbsent{}
 	}
 	marker := core.HarnessAuthenticationMarker(harness, filepath.Join(locator.WorkerRoot, "profile"))
 	info, err := os.Lstat(marker)
-	return err == nil && info.Mode()&fs.ModeSymlink != 0
+	switch {
+	case err != nil:
+		return core.LinkObservationAbsent{}
+	case info.Mode()&fs.ModeSymlink != 0:
+		target, err := os.Readlink(marker)
+		if err != nil {
+			return core.LinkObservationLink{}
+		}
+		return core.LinkObservationLink{PointsAt: &target}
+	default:
+		return core.LinkObservationRegular{}
+	}
+}
+
+// SessionSharesProfileLogin is whether a local session's login file is a
+// link, which install makes for a harness that can share one (see
+// core.HarnessKind.SharesLocalLogin). The credential sync has nothing to
+// reconcile for such a session: both sides are one file. The answer is the
+// one core.LoginCustody gives; owningProfileFile is the file a link must
+// point at to be the profile's (a link elsewhere is also left to the sync,
+// which never writes through one).
+//
+// The file itself is checked rather than the harness, so a session an earlier
+// release staged with a copy keeps its sync until it is staged again.
+func SessionSharesProfileLogin(session *core.SessionRecord, harness core.HarnessKind, owningProfileFile string) bool {
+	// The link is a fact on disk whatever the profile's scheme says, so the
+	// scheme given here only decides what a session without a link holds.
+	return core.LoginCustody(
+		harness,
+		core.HostRunsWorkers,
+		core.TargetKindLocalBare,
+		core.LoginSchemeNativeFile,
+		ObserveLocalStagedLogin(session, harness),
+		owningProfileFile,
+	).IsLinked()
 }
 
 // runningProcessArgumentsWithoutPs is RunningProcessArguments where there is
@@ -205,5 +308,12 @@ func SessionSharesProfileLogin(session *core.SessionRecord, harness core.Harness
 // failed (ok false, after a warning "could not list running processes: no
 // command line was readable").
 func runningProcessArgumentsWithoutPs() (arguments []string, ok bool) {
-	panic("unported: mj-worker-launch/src/local_profile_homes.rs running_process_arguments_without_ps")
+	arguments = processCommandLines()
+	for _, argument := range arguments {
+		if argument != "" {
+			return arguments, true
+		}
+	}
+	slog.Warn("could not list running processes: no command line was readable")
+	return nil, false
 }

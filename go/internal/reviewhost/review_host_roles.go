@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 
+	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 )
@@ -14,13 +15,13 @@ import (
 func (s *HostState) RunOne(key ReviewKey, request core.ReviewRequest) {
 	switch request := request.(type) {
 	case core.ReviewRequestCaptureDelta:
-		s.ReviewStep(key, client.ReviewerActionCaptureDelta{}, func(outcome Result[client.ReviewerOutcome]) ReviewStep {
+		s.ReviewStep(key, client.ReviewerActionCaptureDelta{Repositories: nil, DefaultBase: false}, func(outcome async.Result[client.ReviewerOutcome]) ReviewStep {
 			if outcome.Err == nil {
 				if delta, ok := outcome.Value.(client.ReviewerOutcomeDelta); ok {
-					return ReviewStepDelta{Result: Result[[]core.RepoDelta]{Value: delta.Repositories}}
+					return ReviewStepDelta{Result: async.Result[[]core.RepoDelta]{Value: delta.Repositories}}
 				}
 			}
-			return ReviewStepDelta{Result: Result[[]core.RepoDelta]{Err: errors.New(Unexpected(outcome))}}
+			return ReviewStepDelta{Result: async.Result[[]core.RepoDelta]{Err: errors.New(Unexpected(outcome))}}
 		})
 	case core.ReviewRequestStartReviewer:
 		s.RegisterReviewerChild(key, request.Role, request.Prompt)
@@ -64,6 +65,7 @@ func (s *HostState) RunOne(key ReviewKey, request core.ReviewRequest) {
 		Answer(slot.StartReply, outcome)
 		slot.StartReply = nil
 		slot.Open.Active = nil
+		releaseActiveGroupReservations(slot.Open.ActiveGroup)
 		slot.Open.ActiveGroup = nil
 		s.Closing[key] = struct{}{}
 		if err := s.Persist(key.SessionID, PersistenceCompletionClose{ReviewID: key.ReviewID, Resolution: resolution}); err != nil {

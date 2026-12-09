@@ -23,6 +23,9 @@ use crate::targets::{AdditionalMount, validate_additional_mounts};
 
 pub const STATE_VERSION: u32 = 1;
 
+pub mod borrow_machine;
+pub mod child_park_machine;
+pub mod handback_machine;
 pub mod source_cut_machine;
 pub mod worker_restart_machine;
 
@@ -41,7 +44,7 @@ pub use session_move::*;
 mod container_upgrade;
 pub use container_upgrade::*;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SessionState {
     Provisioning,
@@ -1402,7 +1405,9 @@ impl TargetLocator {
         }
     }
 
-    fn validate(&self, session_id: &str) -> Result<()> {
+    /// `host_os` is the operating system of the SSH host the session's runtime
+    /// reached: it says whether `\` separates a bare SSH workspace.
+    fn validate(&self, session_id: &str, host_os: crate::config::SshHostOs) -> Result<()> {
         match self {
             Self::LocalBare { worker_root } => {
                 if !crate::target_path::is_absolute(worker_root)
@@ -1444,10 +1449,10 @@ impl TargetLocator {
                 if host.trim().is_empty() {
                     bail!("bare SSH target locator has an empty host");
                 }
+                // A Windows host spells its workspace with `\`; on a POSIX
+                // host `\` is an ordinary file name character.
                 let unsafe_path = workspace.as_os_str().is_empty()
-                    || workspace
-                        .components()
-                        .any(|part| part == Component::ParentDir);
+                    || crate::target_path::has_parent_dir_for_ssh(host_os, workspace);
                 match worker_id {
                     // A sub-agent child works in its parent's workspace under
                     // its own worker identity, as cleanup also requires.
@@ -1462,7 +1467,13 @@ impl TargetLocator {
                         }
                     }
                     None => {
-                        if unsafe_path || !workspace.ends_with(session_id) {
+                        let text = workspace.to_string_lossy();
+                        let last = if host_os.is_windows() {
+                            text.rsplit(['/', '\\']).find(|part| !part.is_empty())
+                        } else {
+                            text.rsplit('/').find(|part| !part.is_empty())
+                        };
+                        if unsafe_path || last != Some(session_id) {
                             bail!(
                                 "bare SSH target locator must be a safe path ending in the session id"
                             );
@@ -2631,8 +2642,17 @@ impl SessionRecord {
         validate_id("workspace", &self.workspace_id)?;
         validate_id("profile", &self.last_profile)?;
         validate_id("bundle", &self.bundle_id)?;
+        let host_os = self
+            .target_runtime
+            .as_deref()
+            .map(TargetRuntimeSettings::host_os)
+            .unwrap_or_default();
         if let Some(project_directory) = &self.project_directory
-            && (!crate::target_path::is_absolute_on_host_or_target(project_directory)
+            && (!(if host_os.is_windows() {
+                crate::target_path::is_windows_absolute(project_directory)
+            } else {
+                crate::target_path::is_absolute_on_host_or_target(project_directory)
+            }) || crate::target_path::has_parent_dir_for_ssh(host_os, project_directory)
                 || project_directory
                     .components()
                     .any(|part| part == Component::ParentDir))
@@ -2665,7 +2685,7 @@ impl SessionRecord {
             bail!("session {:?} has an empty timestamp", self.id);
         }
         if let Some(target) = &self.target {
-            target.validate(&self.id)?;
+            target.validate(&self.id, host_os)?;
         }
         if let Some(checkpoint) = &self.checkpoint {
             checkpoint.validate()?;
@@ -2822,6 +2842,8 @@ pub struct State {
     pub version: u32,
     #[serde(default, skip_serializing_if = "SnapshotMap::is_empty")]
     pub sessions: SnapshotMap<String, SessionRecord>,
+    #[serde(default, skip_serializing_if = "SnapshotMap::is_empty")]
+    pub close_kinds: SnapshotMap<String, move_machine::CloseKind>,
     /// Physical workspace owners, projected from the environment ledger.
     #[serde(default, skip_serializing_if = "SnapshotMap::is_empty")]
     pub environment_owners: SnapshotMap<String, String>,
@@ -2845,6 +2867,7 @@ impl Default for State {
             last_subagent_policies: Default::default(),
             last_oracle_choices: Default::default(),
             sessions: SnapshotMap::new(),
+            close_kinds: SnapshotMap::new(),
             environment_owners: SnapshotMap::new(),
             subagents: SnapshotMap::new(),
             mount_history: SnapshotMap::new(),

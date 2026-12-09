@@ -20,6 +20,7 @@ import (
 
 	"github.com/BrokkAi/acp-go/schema"
 	"github.com/BrokkAi/acp-go/schema/unstable"
+	"github.com/BrokkAi/mjolnir/go/internal/serdejson"
 )
 
 // PlanReviewIDPrefix is the identity prefix every normalized plan decision
@@ -262,6 +263,11 @@ func MissingConfigSelectorRefusal(harness *HarnessKind, key string) string {
 	}
 	return fmt.Sprintf("%s does not offer %s %s setting", subject, article, setting)
 }
+
+// BridgeStderrContext heads the context a failed bridge's stderr tail is
+// attached as. The tail is raw harness output, for diagnostics only: nothing
+// a client receives carries it.
+const BridgeStderrContext = "ACP bridge stderr:"
 
 // EffortOptionIDs are the option ids harnesses use for the effort selector
 // when they publish no thought-level category. The canonical key is `effort`.
@@ -605,10 +611,13 @@ func ErrorReportsMissingNativeSession(harness HarnessKind, nativeSessionID strin
 			}
 		}
 		return false
+	case HarnessKindKimi, HarnessKindGrok, HarnessKindMuse, HarnessKindMuseNative,
+		HarnessKindOpenCode, HarnessKindDsh, HarnessKindAntigravity, HarnessKindMcode:
+		// dsh-acp writes a session's record at `session/new`, before its first
+		// prompt, so a missing one is a real failure.
+		return false
 	}
-	// dsh-acp writes a session's record at `session/new`, before its first
-	// prompt, so a missing one is a real failure.
-	return false
+	panic(fmt.Sprintf("unclassified harness %v", harness))
 }
 
 // agentErrorChain lists err and every error it wraps, depth first, as
@@ -670,6 +679,8 @@ type ClaudeBackgroundTask struct {
 
 // AirTaskUpdate is a change in the adapter-owned AIR background task
 // inventory. Externally tagged on the wire: {"TurnSpawned": {...}}.
+//
+//sumtype:decl
 type AirTaskUpdate interface {
 	isAirTaskUpdate()
 }
@@ -742,6 +753,8 @@ func UnmarshalAirTaskUpdate(data []byte) (AirTaskUpdate, error) {
 }
 
 // RuntimeEvent is internally tagged on the wire by "type" in snake_case.
+//
+//sumtype:decl
 type RuntimeEvent interface {
 	isRuntimeEvent()
 }
@@ -1643,8 +1656,10 @@ func (f *AcpSessionFacts) PlanControl(active bool) (PlanControl, error) {
 		return nil, errors.New("This Codex ACP version does not expose collaboration_mode with plan/default values.")
 	case PlanControlErrorGrokIncompatible:
 		return nil, errors.New("This Grok Build version does not expose compatible plan/default modes.")
+	case PlanControlErrorIncompatible:
+		return nil, errors.New("This ACP harness does not expose compatible plan/default modes.")
 	}
-	return nil, errors.New("This ACP harness does not expose compatible plan/default modes.")
+	panic(fmt.Sprintf("unclassified plan control error %d", *failure))
 }
 
 // PlanReviewAnswer reads the action and the optional revision feedback out of
@@ -1744,18 +1759,14 @@ func agentDecodeStrict(data []byte, v any) error {
 }
 
 // agentRequireFields refuses a JSON object that lacks one of names, with
-// serde's "missing field" error. A non-object is left to the decoder.
+// serde's "missing field" error. A non-object is left to the decoder, except
+// null, which is an object without members.
 func agentRequireFields(data []byte, names ...string) error {
-	var members map[string]json.RawMessage
-	if json.Unmarshal(data, &members) != nil {
-		return nil
+	if string(bytes.TrimSpace(data)) == "null" && len(names) > 0 {
+		return serdejson.MissingField(names[0])
 	}
-	for _, name := range names {
-		if _, ok := members[name]; !ok {
-			return fmt.Errorf("missing field `%s`", name)
-		}
-	}
-	return nil
+	_, err := serdejson.Check(data, nil, serdejson.Options{Required: names, LenientNonObject: true})
+	return err
 }
 
 // agentDecodeInto decodes data as the variant T of the sealed interface I.

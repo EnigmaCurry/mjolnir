@@ -28,6 +28,8 @@ const ProductDir = "mjolnir"
 
 // ConfigLoadError is configuration load context with metadata safe to report
 // without the TOML input. Callers find it with errors.As.
+//
+//sumtype:decl
 type ConfigLoadError interface {
 	error
 	isConfigLoadError()
@@ -618,6 +620,20 @@ func developmentBuildDir(executable string) (string, bool) {
 	return "", false
 }
 
+// IsDevelopmentBuild is whether this executable is a development build: one
+// run from a Go build or test directory, where Rust's `cfg!(debug_assertions)`
+// names the builds a developer runs from Cargo's target directory. An
+// installed mj lives elsewhere. Startup update checks leave a development
+// build alone, which its developer upgrades by building it again.
+func IsDevelopmentBuild() bool {
+	executable, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	_, development := developmentBuildDir(executable)
+	return development
+}
+
 // InstanceIdentity is stamped on every worker and container this store's
 // daemon creates, so a recovery scan can tell a worker it does not own. It is
 // read from `<data_dir>/instance-identity` once, by EnsureInstanceIdentityAt,
@@ -783,7 +799,7 @@ func SyncDirectory(path string) error {
 	if runtime.GOOS == "windows" {
 		return nil
 	}
-	directory, err := os.Open(path)
+	directory, err := openSyncDirectory(path)
 	if err == nil {
 		err = directory.Sync()
 		directory.Close()

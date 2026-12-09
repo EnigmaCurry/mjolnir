@@ -152,27 +152,11 @@ while IFS= read -r request; do :; done
         .purpose("refused relay fixture")
 }
 
-/// Run the named test alone in a child process with a global subscriber, so
-/// the log also has what other threads say, such as the thread that reaps a
-/// dropped relay proxy. Returns the log in the child, and `None` in the
-/// parent once the child has passed.
 #[cfg(unix)]
 fn global_log_in_isolated_child(test: &str) -> Option<CapturedLog> {
-    const CHILD: &str = "MJ_WORKER_CLIENT_GLOBAL_LOG_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let root = tempfile::tempdir().expect("temp dir");
-        crate::test_isolation::IsolatedTest::new(crate::test_isolation::test_name(
-            module_path!(),
-            test,
-        ))
-        .env(CHILD, "1")
-        .isolated_store(root.path())
-        .run();
-        return None;
-    }
     let log = CapturedLog::default();
-    tracing::subscriber::set_global_default(log.clone()).expect("the only global subscriber");
-    Some(log)
+    mj_targets::test_isolation::global_log_in_isolated_child(module_path!(), test, log.clone())
+        .then_some(log)
 }
 
 /// Connect on a runtime of this test's own, for a test that runs with a
@@ -230,14 +214,16 @@ fn a_relay_proxy_refused_by_max_sessions_retries_without_a_warning() {
     );
 }
 
-/// A connection dropped before authentication can mean a master died, so its
-/// retry stays a warning, and it still names what ssh said.
+/// A connection dropped before authentication (`MaxStartups`, a restarting
+/// master) is answered by a later attempt, so its retry is debug-level like a
+/// `MaxSessions` refusal, and it still names what ssh said. A drop that lasts
+/// is reported once, as a warning, when the retries give up.
 #[cfg(unix)]
 #[test]
-fn a_relay_proxy_dropped_before_authentication_still_warns() {
-    let Some(log) =
-        global_log_in_isolated_child("a_relay_proxy_dropped_before_authentication_still_warns")
-    else {
+fn a_relay_proxy_dropped_before_authentication_retries_without_a_warning() {
+    let Some(log) = global_log_in_isolated_child(
+        "a_relay_proxy_dropped_before_authentication_retries_without_a_warning",
+    ) else {
         return;
     };
     mj_core::targets::set_ssh_retry_backoff_for_test(Some(Duration::from_millis(5)));
@@ -249,12 +235,17 @@ fn a_relay_proxy_dropped_before_authentication_still_warns() {
     connect_and_let_reapers_report(&spec).expect("the dropped connection is retried");
 
     let warnings = log.at_or_above(tracing::Level::WARN);
-    assert_eq!(warnings.len(), 1, "{warnings:#?}");
+    assert!(warnings.is_empty(), "no warning expected: {warnings:#?}");
+    let retries = log
+        .at(tracing::Level::DEBUG)
+        .into_iter()
+        .filter(|text| text.contains("before authentication; retrying"))
+        .collect::<Vec<_>>();
+    assert_eq!(retries.len(), 1, "{:#?}", log.events());
     assert!(
-        warnings[0].contains("before authentication; retrying")
-            && warnings[0].contains("kex_exchange_identification"),
-        "{}",
-        warnings[0]
+        retries[0].contains("kex_exchange_identification"),
+        "the retry keeps what ssh said: {}",
+        retries[0]
     );
 }
 
@@ -513,6 +504,7 @@ fn a_missing_worker_socket_retries_on_the_same_shard() {
     let target = mj_core::targets::SshTarget {
         destination: "socket-shard-host".into(),
         ssh_args: Vec::new(),
+        os: Default::default(),
     };
     let mut spec = CommandSpec::new("ssh", [target.destination.clone(), "worker-proxy".into()])
         .ssh_probe_session(&target)
@@ -1454,6 +1446,7 @@ async fn skills_are_pushed_in_the_archive_format_the_worker_reads() {
                 slopcop: &credential_sync::HostSlopcopLogin::Unknown,
                 harness: &credential_sync::PassLogin::PerSession,
                 pinned: None,
+                generation: 0,
             },
             credential_sync::JobHold::new(None, None),
         )
@@ -2897,6 +2890,7 @@ async fn mac_sync_pass(
             slopcop: &credential_sync::HostSlopcopLogin::Unknown,
             harness: &pass,
             pinned: None,
+            generation: 0,
         },
         credential_sync::JobHold::new(None, None),
     )
@@ -3215,7 +3209,39 @@ async fn a_session_that_is_no_longer_current_is_not_minted_for() {
     std::fs::create_dir(&root).unwrap();
     let target = aws_sync_session_named(home.path(), &root, &token, &cli, "gone-session", None);
     // No daemon says it is current, and nothing on disk lists it.
-    super::credential_sync::SESSIONS_ARE_CURRENT.with(|current| current.set(false));
+    super::credential_sync::SESSIONS_ARE_CURRENT.with(|current| current.set(Some(false)));
+
+    let (_, result) = credential_sync::aws_cycle(
+        &access!(),
+        &target,
+        credential_sync::AwsCycleOptions::default(),
+    )
+    .await;
+    let outcomes = result;
+
+    assert!(
+        !scratch.path().join("mints").exists(),
+        "AssumeRole was called: {:?}",
+        outcomes.as_ref().map(|sync| sync.is_some())
+    );
+    assert!(!root.join("aws").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_sync_with_no_owner_and_no_fixture_admits_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let token = scratch.path().join("token-source");
+    std::fs::write(&token, "pat").unwrap();
+    let cli = slow_counting_aws_cli(scratch.path(), 0);
+    let root = scratch.path().join("session");
+    std::fs::create_dir(&root).unwrap();
+    let target =
+        aws_sync_session_named(home.path(), &root, &token, &cli, "ownerless-session", None);
+    // The production shape: no daemon owner, and no fixture says the session is
+    // current. Nothing is minted or reconciled for a target nothing can vouch for.
+    super::credential_sync::SESSIONS_ARE_CURRENT.with(|current| current.set(None));
 
     let (_, result) = credential_sync::aws_cycle(
         &access!(),
@@ -3444,7 +3470,7 @@ async fn a_stopped_renewals_job_is_dropped_if_queued_and_finishes_if_running() {
     let session = target.session_id.clone();
     // The job, if it ran, would withdraw these.
     std::fs::write(root.join("aws"), "host credentials").unwrap();
-    super::credential_sync::SESSIONS_ARE_CURRENT.with(|current| current.set(true));
+    super::credential_sync::SESSIONS_ARE_CURRENT.with(|current| current.set(Some(true)));
     let steps = credential_sync::SessionSteps::default();
     let queue = || async {
         let work =
@@ -3624,7 +3650,7 @@ async fn obsolete_credentials_are_withdrawn_before_a_stuck_mint_and_the_step_say
     // role was configured.
     std::fs::write(root.join("aws"), br#"{"Version":1,"AccessKeyId":"AKIA"}"#).unwrap();
     let target = aws_sync_session_named(home.path(), &root, &token, &cli, "obsolete", None);
-    super::credential_sync::SESSIONS_ARE_CURRENT.with(|current| current.set(true));
+    super::credential_sync::SESSIONS_ARE_CURRENT.with(|current| current.set(Some(true)));
     let (results, mut results_rx) = mpsc::unbounded_channel();
     let env = credential_sync::RenewalEnv {
         relays: SessionRelays::Direct,
@@ -4563,7 +4589,12 @@ for line in sys.stdin:
             .claim_subagent_requests(vec!["claimed".into(), "withdrawn".into()])
             .await
             .unwrap(),
-        (vec!["claimed".to_owned()], vec!["claimed".to_owned()])
+        (
+            vec!["claimed".to_owned()],
+            vec!["claimed".to_owned()],
+            None,
+            Default::default()
+        )
     );
 }
 
@@ -5009,6 +5040,8 @@ async fn pull_only_turn_sync_absorbs_handout_before_delivery() {
     let bytes = serde_json::to_vec(&wire).unwrap();
     let (controller, worker) = tokio::io::duplex(16384);
     let mut client = duplex_relay_client(controller, SESSION_ID);
+    // A worker older than the delta protocol still takes the whole-tree path.
+    client.protocol_version = mj_core::relay::RELAY_PROJECT_MEMORY_DELTA_PROTOCOL - 1;
     let peer_root = root.clone();
     let peer = mj_core::runtime::spawn(async move {
         let (reader, mut writer) = tokio::io::split(worker);
@@ -5063,7 +5096,7 @@ async fn pull_only_turn_sync_absorbs_handout_before_delivery() {
             };
             let response = RelayResponseEnvelope {
                 request_id: request.request_id,
-                protocol_version: RELAY_PROTOCOL_VERSION,
+                protocol_version: request.protocol_version,
                 body: RelayResponseBody::Ok {
                     payload: RelayResponsePayload::ProjectMemoryTransfer { result: reply },
                 },
@@ -5095,42 +5128,52 @@ async fn project_memory_fence_refuses_busy_snapshot() {
     use mj_core::relay::{
         ProjectMemoryTransferAction as Action, ProjectMemoryTransferResult as Reply,
     };
-    let (controller, worker) = tokio::io::duplex(8192);
-    let mut client = duplex_relay_client(controller, SESSION_ID);
-    let peer = mj_core::runtime::spawn(async move {
-        let (reader, mut writer) = tokio::io::split(worker);
-        let mut lines = BufReader::new(reader).lines();
-        let request: RelayRequestEnvelope =
-            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-        assert!(matches!(
-            request.request,
-            RelayRequest::ProjectMemoryTransfer {
-                action: Action::BeginTurnSnapshot { .. }
+    for delta in [false, true] {
+        let (controller, worker) = tokio::io::duplex(8192);
+        let mut client = duplex_relay_client(controller, SESSION_ID);
+        if !delta {
+            client.protocol_version = mj_core::relay::RELAY_PROJECT_MEMORY_DELTA_PROTOCOL - 1;
+        }
+        let peer = mj_core::runtime::spawn(async move {
+            let (reader, mut writer) = tokio::io::split(worker);
+            let mut lines = BufReader::new(reader).lines();
+            let request: RelayRequestEnvelope =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            // A delta worker fences with a manifest, which skips serializing
+            // both whole trees only to discard them.
+            match request.request {
+                RelayRequest::ProjectMemoryTransfer {
+                    action: Action::BeginTurnManifest { .. },
+                } => assert!(delta),
+                RelayRequest::ProjectMemoryTransfer {
+                    action: Action::BeginTurnSnapshot { .. },
+                } => assert!(!delta),
+                other => panic!("unexpected request {other:?}"),
             }
-        ));
-        let response = RelayResponseEnvelope {
-            request_id: request.request_id,
-            protocol_version: RELAY_PROTOCOL_VERSION,
-            body: RelayResponseBody::Ok {
-                payload: RelayResponsePayload::ProjectMemoryTransfer {
-                    result: Reply::Busy,
+            let response = RelayResponseEnvelope {
+                request_id: request.request_id,
+                protocol_version: request.protocol_version,
+                body: RelayResponseBody::Ok {
+                    payload: RelayResponsePayload::ProjectMemoryTransfer {
+                        result: Reply::Busy,
+                    },
                 },
-            },
-        };
-        let mut frame = serde_json::to_vec(&response).unwrap();
-        frame.push(b'\n');
-        writer.write_all(&frame).await.unwrap();
-    });
-    let error = client
-        .fence_project_memory_snapshot(
-            Some("absorbed".into()),
-            mj_core::project_memory::ProjectMemorySnapshot::default().version(),
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("busy"));
-    peer.await.unwrap();
+            };
+            let mut frame = serde_json::to_vec(&response).unwrap();
+            frame.push(b'\n');
+            writer.write_all(&frame).await.unwrap();
+        });
+        let error = client
+            .fence_project_memory_snapshot(
+                Some("absorbed".into()),
+                mj_core::project_memory::ProjectMemorySnapshot::default().version(),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("busy"));
+        peer.await.unwrap();
+    }
 }
 
 // Hard-won: 0d930fcd3: a Busy Snapshot did not retire an earlier turn's handout.
@@ -5424,7 +5467,7 @@ async fn a_login_deferred_by_an_actor_lease_is_pushed_when_the_lease_returns() {
     );
     let login = codex_login("2026-09-25T22:49:05.000Z");
     std::fs::write(home.path().join("auth.json"), &login).unwrap();
-    credential_sync::SESSIONS_ARE_CURRENT.with(|current| current.set(true));
+    credential_sync::SESSIONS_ARE_CURRENT.with(|current| current.set(Some(true)));
     let channels = crate::session_manager::spawn_session_manager().unwrap();
     channels
         .targets
@@ -5451,9 +5494,8 @@ async fn a_login_deferred_by_an_actor_lease_is_pushed_when_the_lease_returns() {
     let registry = Arc::new(std::sync::Mutex::new(
         mj_core::credentials::RejectedLogins::default(),
     ));
-    let sync = CredentialSyncCoordinator::spawn_with_registry(
+    let sync = CredentialSyncCoordinator::spawn_ownerless_with_registry(
         SessionRelays::Actors(channels.control.clone()),
-        None,
         credential_sync::unknown_slopcop_login,
         mj_core::credentials::SYNC_INTERVAL,
         registry.clone(),
@@ -5555,7 +5597,7 @@ async fn a_renewed_login_reaches_a_session_whatever_background_work_holds_it() {
     );
     let auth = home.path().join("auth.json");
     std::fs::write(&auth, codex_login("2026-09-25T21:00:00.000Z")).unwrap();
-    credential_sync::SESSIONS_ARE_CURRENT.with(|current| current.set(true));
+    credential_sync::SESSIONS_ARE_CURRENT.with(|current| current.set(Some(true)));
     let channels = crate::session_manager::spawn_session_manager().unwrap();
     channels
         .targets
@@ -5573,9 +5615,8 @@ async fn a_renewed_login_reaches_a_session_whatever_background_work_holds_it() {
         .unwrap();
     // The gate the session's own actor uses, so a holder is a real one.
     let gate = channels.control.session_gate.clone();
-    let sync = CredentialSyncCoordinator::spawn_with_registry(
+    let sync = CredentialSyncCoordinator::spawn_ownerless_with_registry(
         SessionRelays::Actors(channels.control.clone()),
-        None,
         credential_sync::unknown_slopcop_login,
         mj_core::credentials::SYNC_INTERVAL,
         Default::default(),
@@ -5672,6 +5713,7 @@ async fn judged_token(
             slopcop: &credential_sync::HostSlopcopLogin::Unknown,
             harness: &pass,
             pinned,
+            generation: 0,
         },
         credential_sync::JobHold::new(None, None),
     )
@@ -5838,9 +5880,8 @@ async fn credential_install_readback_mismatch_concludes_the_delivery() {
     let registry = Arc::new(std::sync::Mutex::new(
         mj_core::credentials::RejectedLogins::default(),
     ));
-    let mut coordinator = CredentialSyncCoordinator::spawn_with_registry(
+    let mut coordinator = CredentialSyncCoordinator::spawn_ownerless_with_registry(
         SessionRelays::Direct,
-        None,
         credential_sync::unknown_slopcop_login,
         SYNC_INTERVAL,
         registry.clone(),
@@ -5873,6 +5914,105 @@ async fn credential_install_readback_mismatch_concludes_the_delivery() {
         std::fs::read_to_string(attempts).unwrap().lines().count(),
         1
     );
+}
+
+#[cfg(unix)]
+async fn next_result(
+    coordinator: &mut CredentialSyncCoordinator,
+) -> mj_core::credentials::CredentialSyncResult {
+    tokio::time::timeout(Duration::from_secs(5), coordinator.result())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// A worker whose install of the profile's login reads back as another login,
+/// and the file that counts the installs it was sent.
+#[cfg(unix)]
+struct RejectingWorker {
+    home: tempfile::TempDir,
+    attempts: std::path::PathBuf,
+    login: Vec<u8>,
+    target: CredentialSyncTarget,
+    _scratch: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl RejectingWorker {
+    fn new() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let received = scratch.path().join("held");
+        let attempts = scratch.path().join("attempts");
+        let mismatch = scratch.path().join("mismatch");
+        let login = codex_login("2026-09-25T21:00:00Z");
+        std::fs::write(&mismatch, codex_login("2026-09-25T20:30:00Z")).unwrap();
+        std::fs::write(home.path().join("auth.json"), &login).unwrap();
+        let mut target =
+            codex_sync_target(home.path(), "unreadable", "2026-09-25T20:00:00Z", &received);
+        target.spec.args.extend([
+            String::new(),
+            String::new(),
+            String::new(),
+            mismatch.to_string_lossy().into_owned(),
+        ]);
+        target.spec.env.insert(
+            "MJ_TEST_CREDENTIAL_INSTALLS".into(),
+            attempts.to_string_lossy().into_owned(),
+        );
+        Self {
+            home,
+            attempts,
+            login,
+            target,
+            _scratch: scratch,
+        }
+    }
+
+    fn installs(&self) -> usize {
+        std::fs::read_to_string(&self.attempts)
+            .unwrap()
+            .lines()
+            .count()
+    }
+}
+
+#[cfg(unix)]
+fn assert_rejected(result: &mj_core::credentials::CredentialSyncResult) {
+    assert!(
+        result
+            .failures()
+            .any(|(_, _, detail)| detail.contains("did not retain"))
+    );
+}
+
+// A rejected install is not sent again while the profile login and the worker's
+// copy are the same, and a pass that cannot read the login in between does not
+// make it forget.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unreadable_profile_login_keeps_the_rejected_install() {
+    let worker = RejectingWorker::new();
+    let target = worker.target.clone();
+    let mut coordinator = CredentialSyncCoordinator::spawn();
+    let handle = coordinator.handle();
+    handle.set_targets(vec![target.clone()]);
+    assert_rejected(&next_result(&mut coordinator).await);
+    assert_eq!(worker.installs(), 1);
+    // The profile login cannot be read for one pass: its path is a directory.
+    let auth = worker.home.path().join("auth.json");
+    std::fs::remove_file(&auth).unwrap();
+    std::fs::create_dir(&auth).unwrap();
+    handle.sync_profile_now(&target.profile_id, None);
+    let unreadable = next_result(&mut coordinator).await;
+    assert!(unreadable.failures().next().is_some());
+    // The same login is back and the worker's copy is the one the install
+    // produced: nothing changed on either side, so nothing is sent.
+    std::fs::remove_dir(&auth).unwrap();
+    std::fs::write(&auth, &worker.login).unwrap();
+    handle.sync_profile_now(&target.profile_id, None);
+    assert_rejected(&next_result(&mut coordinator).await);
+    assert_eq!(worker.installs(), 1);
 }
 
 /// AWS's recorded refusal, as a file the stand-in `aws` can print.
@@ -6370,6 +6510,7 @@ for line in sys.stdin:
     let target = mj_core::targets::SshTarget {
         destination: "bulk-fixture".into(),
         ssh_args: Vec::new(),
+        os: Default::default(),
     };
     let control = local
         .clone()
@@ -8423,4 +8564,220 @@ async fn request_quiescence_waits_past_the_ordinary_rpc_timeout() {
     assert!(matches!(reply, RelayResponsePayload::QuiesceAccepted));
     assert!(client.abandoned.is_none());
     peer.await.unwrap();
+}
+
+/// A worker that serves `ReadTurnBlobs` from `contents`, optionally lying.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlobPeer {
+    Honest,
+    Tampers,
+    Omits,
+}
+
+/// Serve every `ReadTurnBlobs` request until the client hangs up. Returns the
+/// number of digests and the frame size of each request it saw.
+fn serve_turn_blobs(
+    worker: tokio::io::DuplexStream,
+    contents: std::collections::HashMap<String, String>,
+    behaviour: BlobPeer,
+) -> mj_core::runtime::JoinHandle<Vec<(usize, usize)>> {
+    use mj_core::relay::{
+        ProjectMemoryBlobBatch, ProjectMemoryTransferAction as Action,
+        ProjectMemoryTransferResult as Reply, encode_gzip_json,
+    };
+    mj_core::runtime::spawn(async move {
+        let (reader, mut writer) = tokio::io::split(worker);
+        let mut lines = BufReader::new(reader);
+        let mut served = Vec::new();
+        let mut active: Option<Vec<u8>> = None;
+        loop {
+            let mut line = String::new();
+            if lines.read_line(&mut line).await.unwrap() == 0 {
+                return served;
+            }
+            let request: RelayRequestEnvelope = serde_json::from_str(&line).unwrap();
+            let RelayRequest::ProjectMemoryTransfer { action } = request.request else {
+                panic!("unexpected request");
+            };
+            let result = match action {
+                Action::ReadTurnBlobs { digests, .. } => {
+                    served.push((digests.len(), line.len()));
+                    let mut blobs = digests
+                        .iter()
+                        .map(|digest| (digest.clone(), contents[digest].clone()))
+                        .collect::<std::collections::BTreeMap<_, _>>();
+                    match behaviour {
+                        BlobPeer::Honest => {}
+                        BlobPeer::Tampers => {
+                            blobs.values_mut().next().unwrap().push_str(" tampered");
+                        }
+                        BlobPeer::Omits => {
+                            blobs.pop_first();
+                        }
+                    }
+                    let bytes = encode_gzip_json(&ProjectMemoryBlobBatch { blobs }).unwrap();
+                    let total_bytes = bytes.len() as u64;
+                    active = Some(bytes);
+                    Reply::SnapshotStarted {
+                        transfer_id: 1,
+                        total_bytes,
+                    }
+                }
+                Action::ReadSnapshotPage { offset, .. } => {
+                    let bytes = active.as_ref().unwrap();
+                    let capacity = mj_core::relay::project_memory_transfer_response_chunk_bytes(
+                        request.protocol_version,
+                        &request.request_id,
+                    )
+                    .unwrap();
+                    let start = offset as usize;
+                    let end = (start + capacity).min(bytes.len());
+                    Reply::SnapshotPage {
+                        transfer_id: 1,
+                        offset,
+                        next_offset: end as u64,
+                        complete: end == bytes.len(),
+                        chunk: BASE64.encode(&bytes[start..end]),
+                    }
+                }
+                other => panic!("unexpected action {other:?}"),
+            };
+            let mut frame = serde_json::to_vec(&RelayResponseEnvelope {
+                request_id: request.request_id,
+                protocol_version: request.protocol_version,
+                body: RelayResponseBody::Ok {
+                    payload: RelayResponsePayload::ProjectMemoryTransfer { result },
+                },
+            })
+            .unwrap();
+            frame.push(b'\n');
+            writer.write_all(&frame).await.unwrap();
+        }
+    })
+}
+
+#[tokio::test]
+async fn turn_blob_requests_split_at_the_relay_frame_budget_and_verify_every_reply() {
+    use mj_core::project_memory::file_content_digest;
+    let client_request_id = |client: &RelayClient| client.request_id_for(u64::MAX);
+
+    let (controller, worker) = tokio::io::duplex(1 << 20);
+    let mut client = duplex_relay_client(controller, SESSION_ID);
+    let per_frame = mj_core::relay::project_memory_read_blobs_max_digests(
+        client.protocol_version,
+        &client_request_id(&client),
+        "handout",
+    )
+    .unwrap();
+    // One more request than fits a frame, so the digest list must split.
+    let wanted = per_frame + 3;
+    let contents = (0..wanted)
+        .map(|index| {
+            let text = format!("memory note {index}");
+            (file_content_digest(&text), text)
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+    let digests = contents.keys().cloned().collect::<Vec<_>>();
+    let peer = serve_turn_blobs(worker, contents.clone(), BlobPeer::Honest);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let blobs = client
+        .read_project_memory_turn_blobs("handout", &digests, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(blobs.len(), wanted);
+    assert!(blobs.iter().all(|(digest, text)| contents[digest] == *text));
+    drop(client);
+    let served = peer.await.unwrap();
+    assert_eq!(
+        served
+            .iter()
+            .map(|(digests, _)| *digests)
+            .collect::<Vec<_>>(),
+        vec![per_frame, 3]
+    );
+    assert!(
+        served
+            .iter()
+            .all(|(_, frame)| *frame <= mj_core::relay::MAX_FRAME_BYTES)
+    );
+    assert!(served[0].1 > mj_core::relay::MAX_FRAME_BYTES - 100);
+
+    // Asking for nothing asks the worker nothing.
+    let (controller, worker) = tokio::io::duplex(4096);
+    let mut client = duplex_relay_client(controller, SESSION_ID);
+    let peer = serve_turn_blobs(worker, Default::default(), BlobPeer::Honest);
+    assert!(
+        client
+            .read_project_memory_turn_blobs("handout", &[], &cancel)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    drop(client);
+    assert!(peer.await.unwrap().is_empty());
+
+    // A worker that alters or drops a requested content is not believed.
+    for (behaviour, message) in [
+        (BlobPeer::Tampers, "does not match its digest"),
+        (BlobPeer::Omits, "omitted requested project-memory content"),
+    ] {
+        let (controller, worker) = tokio::io::duplex(1 << 16);
+        let mut client = duplex_relay_client(controller, SESSION_ID);
+        let text = "memory note".to_owned();
+        let digests = vec![file_content_digest(&text), file_content_digest("second")];
+        let contents = [
+            (digests[0].clone(), text),
+            (digests[1].clone(), "second".to_owned()),
+        ]
+        .into();
+        let peer = serve_turn_blobs(worker, contents, behaviour);
+        let error = client
+            .read_project_memory_turn_blobs("handout", &digests, &cancel)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains(message), "{error:#}");
+        drop(client);
+        peer.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_pre_delta_worker_is_never_sent_a_delta_request() {
+    let (controller, worker) = tokio::io::duplex(4096);
+    let mut client = crate::worker_client::test_fixtures::duplex_relay_client_at(
+        controller,
+        SESSION_ID,
+        mj_core::relay::RELAY_PROJECT_MEMORY_DELTA_PROTOCOL - 1,
+    );
+    assert!(!client.supports_project_memory_delta());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let version = mj_core::project_memory::ProjectMemorySnapshot::default().version();
+    let error = client
+        .project_memory_turn_manifest(None, version.clone(), &cancel)
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("protocol"), "{error:#}");
+    let digest = mj_core::project_memory::file_content_digest("x");
+    client
+        .read_project_memory_turn_blobs("handout", &[digest], &cancel)
+        .await
+        .unwrap_err();
+    client
+        .deliver_project_memory_delta(
+            "handout".into(),
+            mj_core::relay::ProjectMemoryDeliverDelta {
+                manifest: Default::default(),
+                blobs: Default::default(),
+            },
+            version,
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+    drop(client);
+    let mut lines = BufReader::new(worker).lines();
+    assert!(
+        lines.next_line().await.unwrap().is_none(),
+        "a request a worker cannot parse was written to it"
+    );
 }

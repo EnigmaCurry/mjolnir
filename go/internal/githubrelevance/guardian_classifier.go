@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/serdejson"
 )
 
 const modelFile = "onnx/onnx_fp32/model.onnx"
@@ -41,6 +42,8 @@ const (
 var guardianClassifierManifestJSON []byte
 
 // GuardianStage1Result is the approve-only stage's verdict on one review.
+//
+//sumtype:decl
 type GuardianStage1Result interface {
 	isGuardianStage1Result()
 }
@@ -108,6 +111,7 @@ func (m *guardianClassifierMachine[E]) request(wake chan struct{}) (string, bool
 		if time.Now().Before(m.state.retryAt) {
 			return "load failed", false
 		}
+	case guardianClassifierStateDormant:
 	}
 	m.state = guardianClassifierState[E]{kind: guardianClassifierStateLoading}
 	notifyOne(wake)
@@ -392,7 +396,7 @@ type modelConfig struct {
 }
 
 func (c *modelConfig) UnmarshalJSON(data []byte) error {
-	if err := requireFields(data, "max_case_tokens", "max_question_tokens", "max_option_tokens"); err != nil {
+	if err := serdejson.RequireFields(data, "max_case_tokens", "max_question_tokens", "max_option_tokens"); err != nil {
 		return err
 	}
 	type wire modelConfig

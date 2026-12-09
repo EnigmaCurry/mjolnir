@@ -1261,6 +1261,7 @@ mod tests {
                         .to_string_lossy()
                         .into(),
                 ],
+                os: Default::default(),
             },
         };
         recorded.target_runtime = Some(std::sync::Arc::new(runtime));
@@ -1344,6 +1345,7 @@ mod tests {
                     user: None,
                     identity_file: Some(external.join("key")),
                     extra_args: vec![],
+                    os: Default::default(),
                 },
                 workspace_prefix: ".local/workspaces".into(),
                 build_cache: None,
@@ -1452,6 +1454,7 @@ mod tests {
                     user: None,
                     identity_file: Some(identity.clone()),
                     extra_args: vec![],
+                    os: Default::default(),
                 },
                 workspace_prefix: ".local/workspaces".into(),
                 build_cache: None,
@@ -1637,6 +1640,7 @@ mod tests {
                     user: None,
                     identity_file: None,
                     extra_args: vec![],
+                    os: Default::default(),
                 },
                 permissions: mj_core::config::PermissionMode::Guardian,
                 workspace_prefix: ".local/workspaces".into(),

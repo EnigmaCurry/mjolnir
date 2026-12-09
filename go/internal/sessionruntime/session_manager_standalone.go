@@ -18,10 +18,10 @@ import (
 	acpunstable "github.com/BrokkAi/acp-go/schema/unstable"
 
 	"github.com/BrokkAi/mjolnir/go/internal/accounts"
+	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/checkpoint"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/sessiontypes"
-	"github.com/BrokkAi/mjolnir/go/internal/sessionwiki"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
 	"github.com/BrokkAi/mjolnir/go/internal/transcript"
 )
@@ -54,11 +54,18 @@ type GuardianStage1Verdict struct {
 // GuardianStatsRecorder records one guardian review in the daemon's stats.
 type GuardianStatsRecorder func(record core.GuardianReviewRecord)
 
-// GuardianReadActor is the stage 1 classifier and stats recorder that a read
-// syncs guardian work through (either may be absent).
+// HistoryExecutor runs one worker-originated history request. The daemon
+// supplies it (sessionwiki.HistoryExecute), so this package does not import the
+// session index and edits there do not rebuild it.
+type HistoryExecutor func(ctx context.Context, request core.HistoryRequest, callerSessionID *string) core.HistoryResult
+
+// GuardianReadActor is what an actor's read syncs worker-originated work
+// through: the stage 1 classifier and stats recorder for guardian reviews
+// (either may be absent) and the history executor (nil serves no history).
 type GuardianReadActor struct {
 	Classifier GuardianStage1
 	Recorder   GuardianStatsRecorder
+	History    HistoryExecutor
 }
 
 // GuardianStage1 classifies a guardian review request before the utility
@@ -88,8 +95,9 @@ func turnSettledInPage(events []core.RelayEvent, appliedOrdinal uint64) bool {
 		case core.RelayObservationCommandCompleted:
 			_, prompt := observation.Outcome.(core.RelayCommandOutcomePrompt)
 			return prompt
+		default:
+			return false
 		}
-		return false
 	})
 }
 
@@ -126,10 +134,11 @@ type StandaloneSession struct {
 	SubagentPeerAccepted     core.SharedSnapshot[map[string]struct{}]
 	subagentQueue            *SubagentQueueObserver
 	subagentQueueError       *string
-	historyJobs              *JoinSet[core.HistoryResult]
+	historyJobs              *async.JoinSet[core.HistoryResult]
+	historyExecute           HistoryExecutor
 	operatorPresenceRevision *uint64
-	historyActive            map[string]AbortHandle
-	guardianJobs             *JoinSet[core.GuardianReviewResult]
+	historyActive            map[string]async.AbortHandle
+	guardianJobs             *async.JoinSet[core.GuardianReviewResult]
 	guardianActive           map[string]struct{}
 	// lifetime is the context of what this connection starts (history and
 	// guardian jobs, the queue observer); Close cancels it.
@@ -139,6 +148,8 @@ type StandaloneSession struct {
 
 // ConnectionActivity is what wait_for_activity woke for: a sealed interface
 // over ConnectionActivityRelayChanged and ConnectionActivityGuardianCompleted.
+//
+//sumtype:decl
 type ConnectionActivity interface{ isConnectionActivity() }
 
 // ConnectionActivityRelayChanged: the worker reported a change.
@@ -150,7 +161,7 @@ type ConnectionActivityRelayChanged struct {
 // ConnectionActivityGuardianCompleted: a guardian review finished (or its task
 // failed, in which case Result.Err is set).
 type ConnectionActivityGuardianCompleted struct {
-	Result JoinResult[core.GuardianReviewResult]
+	Result async.JoinResult[core.GuardianReviewResult]
 }
 
 func (ConnectionActivityRelayChanged) isConnectionActivity()      {}
@@ -189,6 +200,12 @@ func (s *StandaloneSession) Close() {
 
 func (s *StandaloneSession) CPUUsage(ctx context.Context) (*core.SessionCpuUsage, error) {
 	return s.Client.CPUUsage(ctx)
+}
+
+// SetHistoryExecutor makes this connection serve the worker's history
+// requests. Without one it leaves them unclaimed for a connection that has one.
+func (s *StandaloneSession) SetHistoryExecutor(execute HistoryExecutor) {
+	s.historyExecute = execute
 }
 
 func (s *StandaloneSession) SetProjectMemoryTarget(target *sessiontypes.ProjectMemorySyncTarget) {
@@ -262,9 +279,9 @@ func connectStandaloneInner(ctx context.Context, target *sessiontypes.RelaySessi
 		ProjectMemory:        target.ProjectMemory,
 		memorySyncTrigger:    true,
 		liveSyncTrigger:      &attach,
-		historyJobs:          NewJoinSet[core.HistoryResult](),
-		historyActive:        map[string]AbortHandle{},
-		guardianJobs:         NewJoinSet[core.GuardianReviewResult](),
+		historyJobs:          async.NewJoinSet[core.HistoryResult](),
+		historyActive:        map[string]async.AbortHandle{},
+		guardianJobs:         async.NewJoinSet[core.GuardianReviewResult](),
 		guardianActive:       map[string]struct{}{},
 		lifetime:             lifetime,
 		cancelLifetime:       cancelLifetime,
@@ -642,6 +659,7 @@ func (s *StandaloneSession) StartObserving(ctx context.Context, target *sessiont
 	switch preparation.(type) {
 	case core.HarnessPreparationPreparing, core.HarnessPreparationFailed:
 		blocked = true
+	default:
 	}
 	if operational.Execution == core.RelayExecutionStateClosed || blocked {
 		s.StopObserving(ctx)
@@ -694,11 +712,11 @@ func (s *StandaloneSession) SyncInPlace(ctx context.Context) (bool, error) {
 // CPU usage reply when it was asked for.
 type syncReadsResult struct {
 	Changed  bool
-	CPUReply *Result[*core.SessionCpuUsage]
+	CPUReply *async.Result[*core.SessionCpuUsage]
 }
 
 func (s *StandaloneSession) syncReads(ctx context.Context, actor *GuardianReadActor, cpu bool) (syncReadsResult, error) {
-	var cpuReply *Result[*core.SessionCpuUsage]
+	var cpuReply *async.Result[*core.SessionCpuUsage]
 	if s.ProtocolVersion() >= core.RelayOperatorAwayProtocol {
 		presence, err := relayBlocking(ctx, "read operator away setting", func() (core.OperatorPresence, error) {
 			return store.LoadOperatorPresence()
@@ -747,7 +765,7 @@ func (s *StandaloneSession) syncReads(ctx context.Context, actor *GuardianReadAc
 		if err != nil {
 			return syncReadsResult{}, err
 		}
-		replies := map[string]Result[core.RelayResponsePayload]{}
+		replies := map[string]async.Result[core.RelayResponsePayload]{}
 		for index, method := range methods {
 			replies[method] = answers[index]
 		}
@@ -780,7 +798,7 @@ func (s *StandaloneSession) syncReads(ctx context.Context, actor *GuardianReadAc
 		}
 		if reply, ok := replies["cpu_usage"]; ok {
 			delete(replies, "cpu_usage")
-			cpuResult := Result[*core.SessionCpuUsage]{Err: reply.Err}
+			cpuResult := async.Result[*core.SessionCpuUsage]{Err: reply.Err}
 			if reply.Err == nil {
 				if usage, isUsage := reply.Value.(core.RelayResponsePayloadCpuUsage); isUsage {
 					cpuResult.Value = usage.Usage
@@ -905,7 +923,7 @@ func (s *StandaloneSession) flushHistory(ctx context.Context) error {
 			if err := s.Client.CompleteHistoryRequest(ctx, completed.Value); err != nil {
 				return err
 			}
-		case errors.Is(completed.Err, ErrAborted):
+		case errors.Is(completed.Err, async.ErrAborted):
 			// Aborted because the worker no longer lists the request.
 			continue
 		default:
@@ -916,11 +934,11 @@ func (s *StandaloneSession) flushHistory(ctx context.Context) error {
 				if !more {
 					break
 				}
-				if result.Err != nil && !errors.Is(result.Err, ErrAborted) {
+				if result.Err != nil && !errors.Is(result.Err, async.ErrAborted) {
 					slog.Error("history task failed during cleanup", "error", result.Err.Error())
 				}
 			}
-			s.historyActive = map[string]AbortHandle{}
+			s.historyActive = map[string]async.AbortHandle{}
 		}
 	}
 }
@@ -939,14 +957,15 @@ func (s *StandaloneSession) applyHistory(ctx context.Context, pending []core.His
 		}
 	}
 	for _, request := range pending {
-		if len(s.historyActive) >= core.MaxPending {
+		if s.historyExecute == nil || len(s.historyActive) >= core.MaxPending {
 			break
 		}
 		if _, active := s.historyActive[request.RequestID]; !active {
 			request := request
 			sessionID := s.Materialized.SessionID
+			execute := s.historyExecute
 			s.historyActive[request.RequestID] = s.historyJobs.Spawn(s.lifetime, func(ctx context.Context) core.HistoryResult {
-				return sessionwiki.HistoryExecute(ctx, request, &sessionID)
+				return execute(ctx, request, &sessionID)
 			})
 		}
 	}
@@ -955,7 +974,7 @@ func (s *StandaloneSession) applyHistory(ctx context.Context, pending []core.His
 func (s *StandaloneSession) cancelGuardianJobs() {
 	// Dropping the JoinSet aborts the tasks without waiting for a model.
 	s.guardianJobs.AbortAll()
-	s.guardianJobs = NewJoinSet[core.GuardianReviewResult]()
+	s.guardianJobs = async.NewJoinSet[core.GuardianReviewResult]()
 	s.guardianActive = map[string]struct{}{}
 }
 
@@ -974,7 +993,7 @@ func (s *StandaloneSession) applyGuardian(ctx context.Context, requests []core.G
 	}
 }
 
-func (s *StandaloneSession) deliverGuardianReview(ctx context.Context, result JoinResult[core.GuardianReviewResult]) error {
+func (s *StandaloneSession) deliverGuardianReview(ctx context.Context, result async.JoinResult[core.GuardianReviewResult]) error {
 	if result.Err == nil {
 		delete(s.guardianActive, result.Value.RequestID)
 		return s.Client.CompleteGuardianRequest(ctx, result.Value)
@@ -1430,6 +1449,8 @@ func (s *StandaloneSession) applyEventChunk(ctx context.Context, events []core.R
 					health:     accounts.TurnHealthSucceeded{CompletedAt: time.UnixMilli(event.RecordedAtMs)},
 				})
 			}
+		case core.TurnResultKindInputRequired, core.TurnResultKindCancelled,
+			core.TurnResultKindRejected, core.TurnResultKindInterrupted:
 		}
 	}
 	projectionGeneration := s.projectionGeneration
@@ -1728,6 +1749,9 @@ func (s *StandaloneSession) syncProjectMemoryOn(ctx context.Context, relay *Rela
 // surrounding sync. Returns false when cancelled or when a tool prevented the
 // Snapshot.
 func SyncTurnProjectMemory(ctx context.Context, relay *RelayClient, target *sessiontypes.ProjectMemorySyncTarget, sessionID string, config *core.Config) (bool, error) {
+	if relay.SupportsProjectMemoryDelta() {
+		return syncTurnProjectMemoryDelta(ctx, relay, target, sessionID, config)
+	}
 	resolver := NewUtilityModelConflictResolver(config)
 	resolutions := NewConflictResolutionSession(ctx)
 	defer resolutions.Close()
@@ -1735,24 +1759,7 @@ func SyncTurnProjectMemory(ctx context.Context, relay *RelayClient, target *sess
 	// checkpoint does to ctx.
 	started := context.WithoutCancel(ctx)
 	readCanonical := func() (core.CanonicalMemory, bool, error) {
-		type read struct {
-			state core.CanonicalMemory
-			err   error
-		}
-		reads := make(chan read, 1)
-		go func() {
-			state, err := core.ReadCanonicalState(target.CanonicalRoot)
-			reads <- read{state, err}
-		}()
-		select {
-		case <-ctx.Done():
-			return core.CanonicalMemory{}, false, nil
-		case result := <-reads:
-			if result.err != nil {
-				return core.CanonicalMemory{}, false, fmt.Errorf("canonical read task failed: %w", result.err)
-			}
-			return result.state, true, nil
-		}
+		return readCanonicalCancellable(ctx, target.CanonicalRoot)
 	}
 	dirtyRound := false
 snapshot:
@@ -1839,6 +1846,205 @@ snapshot:
 				continue snapshot
 			case delivery == core.ProjectMemoryDeliveryOutcomeDelivered:
 				if notice, ok := replicaChangeNotice(merged, conflictResolutions, &replica, WorkerInstallOutcomeReplaced); ok {
+					if err := enqueueProjectMemoryNotice(started, sessionID, notice); err != nil {
+						return false, err
+					}
+				}
+				return true, nil
+			default:
+				return true, nil
+			}
+		}
+	}
+}
+
+// readCanonicalCancellable reads the canonical state off the caller's
+// goroutine; false when ctx ended first.
+func readCanonicalCancellable(ctx context.Context, root string) (core.CanonicalMemory, bool, error) {
+	type read struct {
+		state core.CanonicalMemory
+		err   error
+	}
+	reads := make(chan read, 1)
+	go func() {
+		state, err := core.ReadCanonicalState(root)
+		reads <- read{state, err}
+	}()
+	select {
+	case <-ctx.Done():
+		return core.CanonicalMemory{}, false, nil
+	case result := <-reads:
+		if result.err != nil {
+			return core.CanonicalMemory{}, false, fmt.Errorf("canonical read task failed: %w", result.err)
+		}
+		return result.state, true, nil
+	}
+}
+
+// syncTurnProjectMemoryDelta is SyncTurnProjectMemory for a protocol-111
+// worker. The worker sends manifests; the daemon asks only for the contents
+// the merge reads and sends back only the merged contents the worker does not
+// already hold. The merge, the compare-and-swap commit and the
+// handout/absorption rules are the same.
+func syncTurnProjectMemoryDelta(ctx context.Context, relay *RelayClient, target *sessiontypes.ProjectMemorySyncTarget, sessionID string, config *core.Config) (bool, error) {
+	resolver := NewUtilityModelConflictResolver(config)
+	resolutions := NewConflictResolutionSession(ctx)
+	defer resolutions.Close()
+	// A commit or delivery that has started runs to its end, whatever the
+	// checkpoint does to ctx.
+	started := context.WithoutCancel(ctx)
+	dirtyRound := false
+snapshot:
+	for {
+		canonical, ok, err := readCanonicalCancellable(ctx, target.CanonicalRoot)
+		if err != nil {
+			return false, err
+		}
+		if !ok || ctx.Err() != nil {
+			return false, nil
+		}
+		var absorbed *string
+		if value, found := canonical.Absorbed[sessionID]; found {
+			absorbed = &value
+		}
+		taken, err := relay.ProjectMemoryTurnManifest(ctx, absorbed, canonical.Version)
+		if err != nil {
+			return false, err
+		}
+		var manifest core.ProjectMemoryTurnManifest
+		switch result := taken.(type) {
+		case ProjectMemoryTurnManifestBusy:
+			return false, nil
+		case ProjectMemoryTurnManifestInSync:
+			return true, nil
+		case ProjectMemoryTurnManifestTaken:
+			manifest = result.Manifest
+		default:
+			return false, fmt.Errorf("unexpected project-memory turn manifest %T", taken)
+		}
+		id := manifest.ID
+		baseManifest := manifest.Base
+		replicaManifest := baseManifest
+		if manifest.Tree != nil {
+			replicaManifest = *manifest.Tree
+		}
+		workerKnown := map[string]struct{}{}
+		for _, known := range []core.ProjectMemoryManifest{baseManifest, replicaManifest} {
+			for _, digest := range known {
+				workerKnown[digest] = struct{}{}
+			}
+		}
+		// Contents read from the worker stay valid across compare-and-swap
+		// retries of this snapshot; only newly needed ones are requested.
+		fetchedBlobs := map[string]string{}
+		for {
+			if ctx.Err() != nil {
+				return false, nil
+			}
+			// Hashing the canonical tree is blocking work.
+			type hashed struct {
+				manifest core.ProjectMemoryManifest
+				missing  []string
+			}
+			current, fetched := canonical, fetchedBlobs
+			hashing, err := relayBlocking(started, "project-memory manifest task failed", func() (hashed, error) {
+				canonicalManifest := current.Tree.Manifest()
+				available := map[string]struct{}{}
+				for _, digest := range canonicalManifest {
+					available[digest] = struct{}{}
+				}
+				for digest := range fetched {
+					available[digest] = struct{}{}
+				}
+				return hashed{
+					manifest: canonicalManifest,
+					missing:  core.MissingTurnMergeDigests(baseManifest, canonicalManifest, replicaManifest, available),
+				}, nil
+			})
+			if err != nil {
+				return false, err
+			}
+			canonicalManifest := hashing.manifest
+			if len(hashing.missing) != 0 {
+				blobs, err := relay.ReadProjectMemoryTurnBlobs(ctx, id, hashing.missing)
+				if err != nil {
+					return false, err
+				}
+				maps.Copy(fetchedBlobs, blobs)
+			}
+			if ctx.Err() != nil {
+				return false, nil
+			}
+			merged, conflictResolutions, err := resolutions.MergeTurnManifest(ctx, baseManifest, &canonical.Tree, canonicalManifest, replicaManifest, fetchedBlobs, resolver)
+			if err != nil {
+				return false, err
+			}
+			if ctx.Err() != nil {
+				return false, nil
+			}
+			expected := canonical
+			tree := merged
+			handout := id
+			outcome, err := relayBlocking(started, "canonical commit task failed", func() (core.SwapOutcome, error) {
+				return core.CommitCanonical(target.CanonicalRoot, &expected, sessionID, &tree, &handout)
+			})
+			if err != nil {
+				return false, fmt.Errorf("canonical commit task failed: %w", err)
+			}
+			if outcome != core.SwapOutcomeSwapped {
+				previousAbsorbed, hadAbsorbed := canonical.Absorbed[sessionID]
+				reread, ok, err := readCanonicalCancellable(ctx, target.CanonicalRoot)
+				if err != nil {
+					return false, err
+				}
+				if !ok {
+					return false, nil
+				}
+				canonical = reread
+				if current, has := canonical.Absorbed[sessionID]; has != hadAbsorbed || current != previousAbsorbed {
+					continue snapshot
+				}
+				continue
+			}
+			if ctx.Err() != nil {
+				return false, nil
+			}
+			type built struct {
+				manifest core.ProjectMemoryManifest
+				version  core.TreeVersion
+				delta    core.ProjectMemoryDeliverDelta
+			}
+			delivery, err := relayBlocking(started, "project-memory delta task failed", func() (built, error) {
+				mergedManifest := merged.Manifest()
+				blobs := map[string]string{}
+				for path, content := range merged.Files {
+					digest := mergedManifest[path]
+					if _, known := workerKnown[digest]; !known {
+						blobs[digest] = content
+					}
+				}
+				return built{
+					manifest: mergedManifest,
+					version:  merged.Version(),
+					delta:    core.ProjectMemoryDeliverDelta{Manifest: mergedManifest, Blobs: blobs},
+				}, nil
+			})
+			if err != nil {
+				return false, err
+			}
+			// Every delivery, including a pull-only round, follows a commit
+			// recording this handout as absorbed. A later Snapshot can fence
+			// it.
+			outcomeOfDelivery, err := relay.DeliverProjectMemoryDelta(ctx, id, delivery.delta, delivery.version)
+			if err != nil {
+				return false, err
+			}
+			switch {
+			case outcomeOfDelivery == core.ProjectMemoryDeliveryOutcomeDirty && !dirtyRound:
+				dirtyRound = true
+				continue snapshot
+			case outcomeOfDelivery == core.ProjectMemoryDeliveryOutcomeDelivered:
+				if notice, ok := replicaChangeNoticeFromManifests(merged, delivery.manifest, conflictResolutions, replicaManifest); ok {
 					if err := enqueueProjectMemoryNotice(started, sessionID, notice); err != nil {
 						return false, err
 					}

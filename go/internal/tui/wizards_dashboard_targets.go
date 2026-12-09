@@ -13,6 +13,7 @@ import (
 
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
 func (d *DashboardState) selectWizardTarget(wizard WizardDraft, index int) DashboardAction {
@@ -195,6 +196,7 @@ func (d *DashboardState) loneTarget(wizard WizardDraft) (int, bool) {
 	switch config.Targets[ids[found]].(type) {
 	case core.TargetTemplateLocalBare, core.TargetTemplateSshBare:
 		noSize = true
+	default:
 	}
 	if _, rejected := wizard.TargetRejection(d, ids[found]); !noSize || rejected {
 		return 0, false
@@ -248,6 +250,7 @@ func (d *DashboardState) refreshWizardResourceLimits(affected []string) {
 		d.refreshResourceDraft(wizard.NewWizard)
 	case ModeResume:
 		d.refreshResourceDraft(wizard.ResumeWizard)
+	default:
 	}
 	d.mode = mode
 }
@@ -340,6 +343,7 @@ func (d *DashboardState) prepareTarget(targetIndex int, previous core.SessionRes
 	case core.TargetTemplateAwsEc2:
 		notice := core.LegacyEC2TargetNotice
 		return nil, &notice, DashboardActionNone{}
+	case core.TargetTemplateLocalBare, core.TargetTemplateSshBare:
 	}
 	// A bare target, local or over SSH, has no size to set.
 	return nil, nil, DashboardActionNone{}
@@ -372,8 +376,8 @@ func (d *DashboardState) hostContainerCapacity(targetID string) *core.HostContai
 	return nil
 }
 
-func (d *DashboardState) SetContainerCapacities(capacities map[string]client.RuntimeContainerCapacity) {
-	same := func(left, right client.RuntimeContainerCapacity) bool {
+func (d *DashboardState) SetContainerCapacities(capacities map[string]wiretypes.RuntimeContainerCapacity) {
+	same := func(left, right wiretypes.RuntimeContainerCapacity) bool {
 		return slices.Equal(left.TargetIDs, right.TargetIDs) && left.Capacity == right.Capacity
 	}
 	affected := map[string]struct{}{}

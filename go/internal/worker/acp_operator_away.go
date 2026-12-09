@@ -19,6 +19,7 @@ import (
 	"github.com/BrokkAi/acp-go/jsonvalue"
 	"github.com/BrokkAi/acp-go/schema"
 
+	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/transcript"
 )
@@ -54,9 +55,20 @@ type OperatorAwayState struct {
 	// withdrawnTurns are the bridges whose current turn's tool permission
 	// requests were withdrawn. A request that arrives later in that turn is
 	// answered `cancelled` too, until the turn ends.
-	withdrawnTurns     map[uint64]struct{}
+	withdrawnTurns map[uint64]struct{}
+	// settling are the approved guardian verdicts whose ACP write is still
+	// in flight, by bridge: they won settlement before any withdrawal, so a
+	// cancel must reach the agent after them, not before.
+	settling           map[uint64]*settlingAnswers
 	restartAfterPrompt *string
-	changed            *core.Watch[struct{}]
+	changed            *async.WatchCell[struct{}]
+}
+
+// settlingAnswers counts a bridge's approved guardian verdicts that are
+// being written; done is closed when the count returns to zero.
+type settlingAnswers struct {
+	count int
+	done  chan struct{}
 }
 
 type PendingReview struct {
@@ -74,7 +86,7 @@ func DefaultOperatorAwayState() OperatorAwayState {
 		refused:        map[awayIdentity][]any{},
 		bridges:        map[uint64]struct{}{},
 		withdrawnTurns: map[uint64]struct{}{},
-		changed:        core.NewWatch(struct{}{}),
+		changed:        async.NewWatchCell(struct{}{}),
 	}
 }
 
@@ -159,6 +171,8 @@ func questionEvidence(question *core.ElicitationRequest) any {
 }
 
 // AwayRequest is the kind of request the operator-away policy answers.
+//
+//sumtype:decl
 type AwayRequest interface {
 	isAwayRequest()
 }
@@ -318,8 +332,10 @@ func (t *PendingReviewTicket) withdrawn() <-chan struct{} {
 // settle answers the request under the lock that withdraws turns: answer
 // learns whether the turn was withdrawn, so no verdict is sent after a
 // cancel the agent has already been told about. answer must not take that
-// lock itself; an ACP responder only queues a message. settle ends the
-// ticket (Rust takes self), so the caller captures any result in answer.
+// lock itself and must not wait on ACP I/O: acp-go's Respond waits for the
+// harness to read, so a caller records the decision in answer and writes the
+// response after settle returns. settle ends the ticket (Rust takes self),
+// so the caller captures any result in answer.
 func (t *PendingReviewTicket) settle(answer func(withdrawn bool)) {
 	state := t.owner.lockState()
 	_, turnWithdrawn := state.withdrawnTurns[t.bridge]
@@ -328,6 +344,45 @@ func (t *PendingReviewTicket) settle(answer func(withdrawn bool)) {
 	answer(withdrawn)
 	t.owner.mu.Unlock()
 	t.Close()
+}
+
+// settleAllow settles an approved verdict like settle, but leaves the write
+// to the caller: it reports whether the turn was withdrawn and, when it was
+// not, registers the verdict as being written until finishWrite runs. The
+// caller writes its answer after this returns, outside the lock, because
+// acp-go's Respond waits for the harness to read; a cancel that follows
+// waits in waitSettlingAnswers for finishWrite, so `session/cancel` never
+// overtakes a verdict that won settlement first. finishWrite is idempotent.
+// A withdrawn verdict is answered `cancelled` and needs no such ordering.
+func (t *PendingReviewTicket) settleAllow(ctx context.Context) (withdrawn bool, finishWrite func()) {
+	state := t.owner.lockState()
+	_, turnWithdrawn := state.withdrawnTurns[t.bridge]
+	withdrawn = ctx.Err() != nil || t.withdrawnCtx.Err() != nil || turnWithdrawn ||
+		!slices.ContainsFunc(state.reviews, func(review PendingReview) bool { return review.id == t.id })
+	state.reviews = slices.DeleteFunc(state.reviews, func(review PendingReview) bool { return review.id == t.id })
+	if withdrawn {
+		t.owner.mu.Unlock()
+		return true, func() {}
+	}
+	if state.settling == nil {
+		state.settling = map[uint64]*settlingAnswers{}
+	}
+	entry := state.settling[t.bridge]
+	if entry == nil {
+		entry = &settlingAnswers{done: make(chan struct{})}
+		state.settling[t.bridge] = entry
+	}
+	entry.count++
+	t.owner.mu.Unlock()
+	return false, sync.OnceFunc(func() {
+		state := t.owner.lockState()
+		defer t.owner.mu.Unlock()
+		entry.count--
+		if entry.count == 0 {
+			delete(state.settling, t.bridge)
+			close(entry.done)
+		}
+	})
 }
 
 // Close unregisters the review (Rust Drop).
@@ -624,6 +679,25 @@ func (p PendingElicitations) withdrawToolPermissions() {
 	state.withdrawnTurns[p.bridge.id] = struct{}{}
 }
 
+// waitSettlingAnswers waits until every approved guardian verdict of this
+// bridge that settled before the turn's withdrawal has finished its write.
+// It never gives up on the caller's context: the cancel that waits here must
+// still follow those verdicts, and a write ends when it completes, fails or
+// the connection closes. It cannot wait forever on newer work: withdrawal
+// began before this runs (beginWithdrawal), so no verdict settles on the
+// bridge after it, and the count can only fall to zero.
+func (p PendingElicitations) waitSettlingAnswers() {
+	for {
+		state := p.bridge.owner.lockState()
+		entry := state.settling[p.bridge.id]
+		p.bridge.owner.mu.Unlock()
+		if entry == nil {
+			return
+		}
+		<-entry.done
+	}
+}
+
 // endWithdrawal: the withdrawn turn is over, its prompt answered, or a new
 // one began.
 func (p PendingElicitations) endWithdrawal() {
@@ -688,6 +762,8 @@ type PendingElicitation struct {
 }
 
 // PendingResponder is who answers a pending form.
+//
+//sumtype:decl
 type PendingResponder interface {
 	isPendingResponder()
 	acpIdentity() (awayIdentity, bool)
@@ -757,6 +833,8 @@ func (e *PendingElicitation) cancel() {
 }
 
 // PendingAnswer is how a pending form was answered.
+//
+//sumtype:decl
 type PendingAnswer interface {
 	isPendingAnswer()
 	actionName() string

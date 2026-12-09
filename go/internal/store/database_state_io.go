@@ -3,6 +3,7 @@
 package store
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -426,6 +427,29 @@ func LoadStateWith(connection Queryer, sessionsRoot string) (core.StateState, er
 	if err != nil {
 		return core.StateState{}, err
 	}
+	// Migration fixtures load historical schemas before this column exists.
+	hasCloseKind := true
+	if closeKindColumnMayBeMissing {
+		if hasCloseKind, err = tableHasColumn(connection, "sessions", "close_kind"); err != nil {
+			return core.StateState{}, err
+		}
+	}
+	if hasCloseKind {
+		kinds, err := valuesQueryMap(connection, "SELECT session_id, close_kind FROM sessions WHERE close_kind IS NOT NULL", nil,
+			func(rows *sql.Rows) ([2]string, error) {
+				var pair [2]string
+				err := rows.Scan(&pair[0], &pair[1])
+				return pair, err
+			})
+		if err != nil {
+			return core.StateState{}, err
+		}
+		for _, pair := range kinds {
+			if kind, ok := core.CloseKindFromStored(pair[1]); ok {
+				state.CloseKinds.Insert(pair[0], kind)
+			}
+		}
+	}
 	// Rust's cfg(test) hook between the two reads.
 	afterStateSessionsRead()
 	err = func() error {
@@ -830,10 +854,10 @@ func writeMaterializedSession(tx *sql.Tx, materialized *core.MaterializedSession
 		return err
 	}
 	if containsSpills {
-		matchesSpill, err := tx.Prepare(`SELECT EXISTS(SELECT 1 FROM materialized_transcript_items
+		matchesSpill, err := tx.Prepare(`SELECT body_json FROM materialized_transcript_items
              WHERE session_id = ?1 AND stable_id = ?2 AND detail_offset IS NOT NULL
                AND position = ?3 AND latest_content_event_ordinal IS ?4
-               AND created_at_ms = ?5 AND last_changed_at_ms = ?6 AND body_json = ?7)`)
+               AND created_at_ms = ?5 AND last_changed_at_ms = ?6`)
 		if err != nil {
 			return err
 		}
@@ -842,16 +866,25 @@ func writeMaterializedSession(tx *sql.Tx, materialized *core.MaterializedSession
 			if !core.TranscriptBodyDetailTrimmed(item.Body) {
 				continue
 			}
+			var storedBody string
+			err := matchesSpill.QueryRow(sessionID, item.StableID, item.Position, item.LatestContentEventOrdinal,
+				item.CreatedAtMs, item.LastChangedAtMs).Scan(&storedBody)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
 			body, err := databaseMarshalJSON(item.Body)
 			if err != nil {
 				return err
 			}
-			var matches bool
-			if err := matchesSpill.QueryRow(sessionID, item.StableID, item.Position, item.LatestContentEventOrdinal,
-				item.CreatedAtMs, item.LastChangedAtMs, string(body)).Scan(&matches); err != nil {
-				return err
-			}
-			if matches {
+			if storedBody == string(body) {
+				matchedSpills[item.StableID] = struct{}{}
+			} else if legacyBody, err := legacyDatabaseMarshalJSON(item.Body); err == nil && storedBody == string(legacyBody) {
+				// Preserve spill rows written by a baseline build whose
+				// SetEscapeHTML(false) encoder preserved HTML characters while
+				// escaping U+2028/U+2029, without relaxing byte equality.
 				matchedSpills[item.StableID] = struct{}{}
 			}
 		}
@@ -878,6 +911,19 @@ func writeMaterializedSession(tx *sql.Tx, materialized *core.MaterializedSession
 	return nil
 }
 
+// legacyDatabaseMarshalJSON is the pre-SerdeJSON store encoder: compact
+// encoding/json with SetEscapeHTML(false), which kept <, >, & literal while
+// still escaping U+2028 and U+2029.
+func legacyDatabaseMarshalJSON(v any) ([]byte, error) {
+	var buffer bytes.Buffer
+	encoder := json.NewEncoder(&buffer)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buffer.Bytes(), []byte("\n")), nil
+}
+
 // transcriptStorageMetadata is the item kind, settled flag and update
 // ordinal a transcript row stores beside its body.
 func transcriptStorageMetadata(body core.TranscriptBody, position uint64, latestContentEventOrdinal *uint64) (string, bool, uint64) {
@@ -893,6 +939,7 @@ func transcriptStorageMetadata(body core.TranscriptBody, position uint64, latest
 			status = "pending"
 		}
 		settled = status != "pending" && status != "in_progress"
+	default:
 	}
 	updateOrdinal := position
 	if latestContentEventOrdinal != nil {
@@ -1015,8 +1062,10 @@ func materializedExecutionColumns(execution core.MaterializedExecutionState) (st
 		return "closing", nil
 	case core.MaterializedExecutionStateClosed:
 		return "closed", nil
+	case core.MaterializedExecutionStateIdle:
+		return "idle", nil
 	}
-	return "idle", nil
+	panic(fmt.Sprintf("unclassified materialized execution state %T", execution))
 }
 
 func parseMaterializedExecution(execution string, runningStartedAtMs *int64) (core.MaterializedExecutionState, error) {
@@ -1127,6 +1176,7 @@ func insertSessionWithParent(tx *sql.Tx, session *core.SessionRecord, parent *st
              last_profile = excluded.last_profile,
              target_template_id = excluded.target_template_id,
              state = excluded.state,
+             close_kind = CASE WHEN excluded.state IN ('destroying', 'stopped') THEN sessions.close_kind ELSE NULL END,
              native_session_id = excluded.native_session_id,
              acp_session_title = excluded.acp_session_title,
              session_title_override = excluded.session_title_override,
@@ -1285,6 +1335,7 @@ func updateLifecycleFields(tx *sql.Tx, session *core.SessionRecord) error {
              oracle = ?17,
              oracle_choice = ?18,
              staged_aws_profile = ?19,
+             close_kind = CASE WHEN ?6 IN ('destroying', 'stopped') THEN close_kind ELSE NULL END,
              closing_consent = CASE WHEN ?6 = 'closing' THEN closing_consent ELSE NULL END
          WHERE session_id = ?1`,
 		session.ID,

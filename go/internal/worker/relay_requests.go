@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -39,9 +40,11 @@ const (
 // shared project-memory tree.
 func projectMemoryTransferMutates(action core.ProjectMemoryTransferAction) bool {
 	switch action.(type) {
-	case core.ProjectMemoryTransferActionCommitUpload, core.ProjectMemoryTransferActionBeginTurnSnapshot:
+	case core.ProjectMemoryTransferActionCommitUpload, core.ProjectMemoryTransferActionBeginTurnSnapshot,
+		core.ProjectMemoryTransferActionBeginTurnManifest:
 		return true
 	case core.ProjectMemoryTransferActionBeginSnapshot,
+		core.ProjectMemoryTransferActionReadTurnBlobs,
 		core.ProjectMemoryTransferActionReadSnapshotPage,
 		core.ProjectMemoryTransferActionBeginUpload,
 		core.ProjectMemoryTransferActionAppendUpload,
@@ -305,7 +308,7 @@ func (r *DurableRelay) reserveIdleAfterAntigravityRefresh(envelope core.RelayReq
 		commandID = reserve.CommandID
 	case core.RelayRequestReserveSuspendIdle:
 		commandID = reserve.CommandID
-	default:
+	case core.RelayRequestAbortLiveBaseline, core.RelayRequestAckMailbox, core.RelayRequestAckRetiredLogin, core.RelayRequestAcknowledge, core.RelayRequestAntigravityStop, core.RelayRequestAttach, core.RelayRequestAttachmentPresent, core.RelayRequestAwsCredentialsScope, core.RelayRequestAwsCredentialsState, core.RelayRequestBeginLiveBaseline, core.RelayRequestClaimSubagentRequests, core.RelayRequestCommandRetentionStatus, core.RelayRequestCompleteGuardianRequest, core.RelayRequestCompleteHistoryRequest, core.RelayRequestCompleteSubagentRequest, core.RelayRequestCpuUsage, core.RelayRequestCredentialState, core.RelayRequestDiscardHeldMoveCommands, core.RelayRequestDrainMailbox, core.RelayRequestFileAttachmentPresent, core.RelayRequestGithubTokenState, core.RelayRequestGuardianRequests, core.RelayRequestHello, core.RelayRequestHistoryQuery, core.RelayRequestHistoryRequests, core.RelayRequestHoldInPlaceMoveDispatch, core.RelayRequestInstallAttachment, core.RelayRequestInstallAwsCredentials, core.RelayRequestInstallCredentials, core.RelayRequestInstallFileAttachment, core.RelayRequestInstallGithubToken, core.RelayRequestInstallProjectMemorySnapshot, core.RelayRequestInstallPromptContext, core.RelayRequestInstallSkills, core.RelayRequestInstallSlopcopLogin, core.RelayRequestPollSubagentQueue, core.RelayRequestPrepareSync, core.RelayRequestProjectMemorySnapshot, core.RelayRequestProjectMemoryTransfer, core.RelayRequestReadAttachment, core.RelayRequestReadCheckpointMailbox, core.RelayRequestReadCheckpointMailboxPage, core.RelayRequestReadCheckpointNativeUse, core.RelayRequestReadCheckpointQuotaInput, core.RelayRequestReadCredentials, core.RelayRequestReadFileAttachment, core.RelayRequestReadLiveBaselinePage, core.RelayRequestReadPendingElicitation, core.RelayRequestReadQueuedCommand, core.RelayRequestReadRetiredLogins, core.RelayRequestReadSyncRange, core.RelayRequestReleaseInPlaceMoveDispatch, core.RelayRequestReleaseSync, core.RelayRequestRemoveAwsCredentials, core.RelayRequestRemoveGithubToken, core.RelayRequestRemoveSlopcopLogin, core.RelayRequestReplaceProjectMemoryTree, core.RelayRequestRequestQuiesce, core.RelayRequestRespondElicitation, core.RelayRequestRestartHarnessInPlace, core.RelayRequestReviewer, core.RelayRequestSetOperatorAway, core.RelayRequestSetSubagentAdmission, core.RelayRequestSkillsState, core.RelayRequestSlopcopLoginState, core.RelayRequestStatus, core.RelayRequestStopBackgroundTask, core.RelayRequestSubagentRequests, core.RelayRequestSubmit, core.RelayRequestSubmitFront, core.RelayRequestSubmitPeerMailbox, core.RelayRequestUpdateCommandRetention, core.RelayRequestWaitForChange:
 		panic("unreachable: idle reservation only")
 	}
 	if r.isQuiesced() {
@@ -316,7 +319,11 @@ func (r *DurableRelay) reserveIdleAfterAntigravityRefresh(envelope core.RelayReq
 			(r.backgroundWork == BackgroundWorkPolicyAntigravityTasks && *syncedEpoch != r.AntigravityHookEpoch())) {
 		var payload core.RelayResponsePayload = core.RelayResponsePayloadIdleReservation{}
 		if _, suspend := envelope.Request.(core.RelayRequestReserveSuspendIdle); suspend {
-			payload = core.RelayResponsePayloadSuspendReservation{Refused: core.SuspendBusyReasonUnknownBackgroundWork{}}
+			detail := "the Antigravity task inventory changed while suspend was checking it"
+			if syncedEpoch == nil {
+				detail = "the Antigravity task inventory refresh returned no result"
+			}
+			payload = core.RelayResponsePayloadSuspendReservation{Refused: core.SuspendBusyReasonUnknownBackgroundWork{Detail: &detail}}
 		}
 		return core.RelayResponseEnvelope{
 			RequestID:       envelope.RequestID,
@@ -427,6 +434,7 @@ func (r *DurableRelay) handleInner(envelope *core.RelayRequestEnvelope, observed
 		switch quiescedRequestClass(envelope.Request) {
 		case quiescedRequestMutateHousekeeping, quiescedRequestMutateArchivedState:
 			return core.RelayError(core.RelayErrorCodeInvalidState, "relay session is quiescing", false, nil), nil
+		default:
 		}
 	}
 	refused := func(refusal *core.RelayProtocolError) (core.RelayResponseBody, error) {
@@ -677,9 +685,11 @@ func (r *DurableRelay) handleInner(envelope *core.RelayRequestEnvelope, observed
 		}
 		busy := r.suspendBusyReasonIgnoringBarrier(harnessPreparation, ignoreBarrier)
 		if busy == nil && alreadyAccepted && !barrierLive {
-			busy = core.SuspendBusyReasonActiveCheckpointBarrier{}
+			detail := "this suspend reservation was already cancelled or released; a new mj suspend starts a fresh request"
+			busy = core.SuspendBusyReasonActiveCheckpointBarrier{Detail: &detail}
 		}
 		if busy != nil {
+			slog.Info("refusing suspend reservation", "command_id", request.CommandID, "reason", busy.String())
 			payload = core.RelayResponsePayloadSuspendReservation{Refused: busy}
 		} else {
 			barrier := priorCommand
@@ -703,36 +713,32 @@ func (r *DurableRelay) handleInner(envelope *core.RelayRequestEnvelope, observed
 		}
 	case core.RelayRequestReserveIdle:
 		_, alreadyAccepted := r.snapshot.HandledCommands[request.CommandID]
-		idle := false
+		// Monitors and reviewer work are part of the one idle verdict. A
+		// repeated command id confirms a barrier already accepted without
+		// asking again whether the session is idle, but live monitors and
+		// reviewer work still refuse it.
+		var refusedIdle bool
 		if r.verdictHarness != nil {
-			state := r.OperationalState()
-			idle = state.SafeToReplace(*r.verdictHarness)
+			context := core.NewIdleContext(*r.verdictHarness, core.WorkerReplacementOther).
+				WithWorkerAdmissions(len(r.activeMonitors), len(r.reviewerAdmissions))
+			if alreadyAccepted {
+				refusedIdle = context.WorkerAdmissionsBlock()
+			} else {
+				state := r.OperationalState()
+				refusedIdle = !state.IdleFor(&context, core.EpochMillis()).IsIdle()
+			}
+		} else {
+			// Without a harness there is no verdict.
+			refusedIdle = !alreadyAccepted || len(r.activeMonitors) > 0 || len(r.reviewerAdmissions) > 0
 		}
-		if len(r.activeMonitors) > 0 || len(r.reviewerAdmissions) > 0 || (!alreadyAccepted && !idle) {
+		if refusedIdle {
 			payload = core.RelayResponsePayloadIdleReservation{}
 		} else {
-			// Confirming a barrier the controller already submitted (its
-			// legacy-goal path) repeats that exact command under its ID. A
-			// fresh reservation takes the shape this protocol allows: only a
-			// controller that can carry an uncertain steer may checkpoint over
-			// one.
-			var barrier core.RelayCommand
+			var priorCommand core.RelayCommand
 			if dispatch, ok := r.snapshot.Dispatches[request.CommandID]; ok && alreadyAccepted {
-				if accepted, isBarrier := dispatch.Command.(core.RelayCommandBeginCheckpoint); isBarrier {
-					if accepted.Reason != nil {
-						reason := *accepted.Reason
-						accepted.Reason = &reason
-					}
-					barrier = accepted
-				}
+				priorCommand = dispatch.Command
 			}
-			if barrier == nil {
-				reason := "idle worker replacement"
-				barrier = core.RelayCommandBeginCheckpoint{
-					Reason:                     &reason,
-					PreservesUncertainSteering: envelope.ProtocolVersion >= core.RelayCheckpointUncertainSteeringProtocol,
-				}
-			}
+			barrier := core.ReservationBarrier(priorCommand, envelope.ProtocolVersion)
 			answer, refusal, err := r.submitCommand(request.CommandID, barrier)
 			if err != nil {
 				return nil, err
@@ -999,16 +1005,13 @@ func checkpointNativeUsePage(envelope *core.RelayRequestEnvelope, requested *uin
 	}
 	// The response, including JSON escaping, the request ID and newline,
 	// must fit the transport's actual frame limit.
-	fits := func(answer core.RelayResponsePayloadCheckpointNativeUse) (bool, error) {
+	frameLen := func(answer core.RelayResponsePayloadCheckpointNativeUse) (int, error) {
 		encoded, err := core.SerdeJSON(core.RelayResponseEnvelope{
 			RequestID:       envelope.RequestID,
 			ProtocolVersion: envelope.ProtocolVersion,
 			Body:            core.RelayResponseBodyOk{Payload: answer},
 		})
-		if err != nil {
-			return false, err
-		}
-		return len(encoded)+1 <= core.MaxFrameBytes, nil
+		return len(encoded) + 1, err
 	}
 	end := 0
 	if text != nil {
@@ -1016,11 +1019,11 @@ func checkpointNativeUsePage(envelope *core.RelayRequestEnvelope, requested *uin
 	}
 	if end-offset <= core.MaxFrameBytes {
 		whole := page(end, nil)
-		fit, err := fits(whole)
+		size, err := frameLen(whole)
 		if err != nil {
 			return core.RelayResponsePayloadCheckpointNativeUse{}, nil, err
 		}
-		if fit {
+		if size <= core.MaxFrameBytes {
 			return whole, nil, nil
 		}
 	}
@@ -1028,31 +1031,91 @@ func checkpointNativeUsePage(envelope *core.RelayRequestEnvelope, requested *uin
 		return core.RelayResponsePayloadCheckpointNativeUse{}, core.RelayError(core.RelayErrorCodeInvalidState,
 			"checkpoint native-use evidence cannot fit in a relay response frame", false, nil), nil
 	}
-	low, high, best := offset, min(offset+core.MaxFrameBytes, end), offset
-	for low < high {
-		mid := low + (high-low+1)/2
-		boundary := mid
-		for !relayIsCharBoundary(*text, boundary) {
-			boundary--
+	// The page is the longest prefix, ending at a character boundary, whose
+	// frame fits. A frame is a fixed part, the digits of the next offset and
+	// the escaped prefix, and escaping one character does not depend on the
+	// others, so the escaped prefix is measured in chunks: one pass over the
+	// page instead of a serialization of the whole page per probe.
+	zero := uint64(0)
+	fixedLen, err := frameLen(page(offset, &zero))
+	if err != nil {
+		return core.RelayResponsePayloadCheckpointNativeUse{}, nil, err
+	}
+	fixedLen-- // the digit of the zero offset
+	high := min(offset+core.MaxFrameBytes, end)
+	boundaryAtOrBefore := func(index int) int {
+		for !relayIsCharBoundary(*text, index) {
+			index--
 		}
-		next := uint64(boundary)
-		fit, err := fits(page(boundary, &next))
+		return index
+	}
+	// fitsAt is whether a page ending at boundary, whose text escapes to
+	// escaped bytes, fits.
+	fitsAt := func(boundary, escaped int) bool {
+		return fixedLen+len(strconv.FormatUint(uint64(boundary), 10))+escaped <= core.MaxFrameBytes
+	}
+	best, escapedBest := offset, 0
+	for best < high {
+		chunkEnd := boundaryAtOrBefore(min(best+checkpointPageChunkBytes, high))
+		if chunkEnd == best {
+			break
+		}
+		chunk, err := serdeEscapedLen((*text)[best:chunkEnd])
 		if err != nil {
 			return core.RelayResponsePayloadCheckpointNativeUse{}, nil, err
 		}
-		if fit {
-			low = mid
-			best = boundary
-		} else {
-			high = mid - 1
+		if fitsAt(chunkEnd, escapedBest+chunk) {
+			best, escapedBest = chunkEnd, escapedBest+chunk
+			continue
 		}
+		// The limit falls inside this chunk.
+		low, upper := best, chunkEnd-1
+		for low < upper {
+			mid := low + (upper-low+1)/2
+			boundary := boundaryAtOrBefore(mid)
+			if boundary == low {
+				upper = mid - 1
+				continue
+			}
+			escaped, err := serdeEscapedLen((*text)[best:boundary])
+			if err != nil {
+				return core.RelayResponsePayloadCheckpointNativeUse{}, nil, err
+			}
+			if fitsAt(boundary, escapedBest+escaped) {
+				low = boundary
+			} else {
+				upper = mid - 1
+			}
+		}
+		best = low
+		break
 	}
 	if best == offset {
 		return core.RelayResponsePayloadCheckpointNativeUse{}, core.RelayError(core.RelayErrorCodeInvalidState,
 			"checkpoint prompt context cannot fit in a relay response frame", false, nil), nil
 	}
 	next := uint64(best)
-	return page(best, &next), nil, nil
+	answer := page(best, &next)
+	size, err := frameLen(answer)
+	if err != nil {
+		return core.RelayResponsePayloadCheckpointNativeUse{}, nil, err
+	}
+	if size > core.MaxFrameBytes {
+		return core.RelayResponsePayloadCheckpointNativeUse{}, nil,
+			fmt.Errorf("checkpoint page of %d bytes exceeds the %d-byte frame it was sized for", size, core.MaxFrameBytes)
+	}
+	return answer, nil, nil
+}
+
+// checkpointPageChunkBytes is how much prompt context a checkpoint page
+// measures at a time; it only sets the granularity of the measurement.
+const checkpointPageChunkBytes = 64 * 1024
+
+// serdeEscapedLen is the length of text as SerdeJSON writes it inside a
+// string, without the quotes.
+func serdeEscapedLen(text string) (int, error) {
+	encoded, err := core.SerdeJSON(text)
+	return len(encoded) - 2, err
 }
 
 // relayIsCharBoundary is Rust's str::is_char_boundary: index starts a
@@ -1088,14 +1151,24 @@ func (r *DurableRelay) suspendBusyReasonIgnoringBarrier(preparation core.Harness
 		description := r.activeMonitors[first].description
 		return core.SuspendBusyReasonLiveMonitor{Count: len(r.activeMonitors), Description: &description}
 	}
-	if len(r.reviewerAdmissions) != 0 || r.snapshot.ReviewOpen {
-		return core.SuspendBusyReasonReviewInProgress{}
+	if len(r.reviewerAdmissions) != 0 {
+		var work []string
+		for _, id := range slices.Sorted(maps.Keys(r.reviewerAdmissions)) {
+			work = append(work, r.reviewerAdmissions[id])
+		}
+		return core.SuspendBusyReasonReviewInProgress{Detail: stringPointer("reviewer work is running: " + strings.Join(work, ", "))}
+	}
+	if r.snapshot.ReviewOpen {
+		return core.SuspendBusyReasonReviewInProgress{Detail: stringPointer("a review of this session's work is still open")}
 	}
 	state := r.OperationalState()
 	otherActiveBarrier := state.CheckpointBarrier != nil &&
 		(ignoreBarrier == nil || *ignoreBarrier != *state.CheckpointBarrier)
-	if otherActiveBarrier || r.pendingCheckpointBarrierOtherThan(ignoreBarrier) {
-		return core.SuspendBusyReasonActiveCheckpointBarrier{}
+	if otherActiveBarrier {
+		return core.SuspendBusyReasonActiveCheckpointBarrier{Detail: stringPointer("another checkpoint of this session is in progress")}
+	}
+	if r.pendingCheckpointBarrierOtherThan(ignoreBarrier) {
+		return core.SuspendBusyReasonActiveCheckpointBarrier{Detail: stringPointer("another checkpoint of this session is waiting to start")}
 	}
 	if ignoreBarrier != nil && state.CheckpointBarrier != nil && *state.CheckpointBarrier == *ignoreBarrier {
 		state.CheckpointBarrier = nil
@@ -1103,36 +1176,73 @@ func (r *DurableRelay) suspendBusyReasonIgnoringBarrier(preparation core.Harness
 	noLiveHarness := r.hasNoLiveHarness(preparation)
 	facts := state.Facts()
 	nowMs := core.EpochMillis()
-	if state.HasRunningTurnOrRetry() ||
-		(state.Execution != core.RelayExecutionStateIdle && state.Execution != core.RelayExecutionStateClosed) ||
-		len(state.ToolsInFlight) != 0 ||
-		state.ClearContextStartedAtMs != nil ||
-		state.Steering != nil ||
-		state.AuthenticationRetryIntent != nil ||
-		state.RetryAssessmentPending ||
-		r.inPlaceHarnessRestartInFlight != nil ||
-		r.sessionSetup ||
-		len(r.kimiTaskSettlementsPending) != 0 ||
-		facts.GoalPendingResume ||
-		facts.GoalDecision ||
-		core.TurnImminent(&facts, nowMs) ||
-		(!noLiveHarness && facts.AcpReady != nil && !*facts.AcpReady) {
-		return core.SuspendBusyReasonRunningOrStartingTurn{}
+	// The assessment of the last turn (Pending or Failed) is deliberately not
+	// a reason: it lives in the durable snapshot, which a checkpoint carries,
+	// and the resumed worker classifies it again.
+	busyTurnFact, busyTurn := state.RunningTurnOrRetry()
+	if !busyTurn {
+		for _, check := range []struct {
+			fired bool
+			name  string
+		}{
+			{len(state.ToolsInFlight) != 0, "a tool call is in flight"},
+			{state.ClearContextStartedAtMs != nil, "a context clear is in progress"},
+			{state.Steering != nil, "steering is settling"},
+			{state.AuthenticationRetryIntent != nil, "an authentication retry is waiting"},
+			{r.inPlaceHarnessRestartInFlight != nil, "an in-place harness restart is in flight"},
+			{r.sessionSetup, "session setup is running"},
+			{len(r.kimiTaskSettlementsPending) != 0, "Kimi task settlements are pending"},
+			{facts.GoalPendingResume, "a goal is pending resume"},
+			{facts.GoalDecision, "a goal decision is pending"},
+			{core.TurnImminent(&facts, nowMs), "a notification turn is imminent"},
+			{!noLiveHarness && facts.AcpReady != nil && !*facts.AcpReady, "the harness session is still opening"},
+			// Last, so that a specific fact which also sets the flag (a
+			// context clear, a steer) names itself instead.
+			{state.Execution != core.RelayExecutionStateIdle && state.Execution != core.RelayExecutionStateClosed, "execution is not idle"},
+		} {
+			if check.fired {
+				busyTurnFact, busyTurn = check.name, true
+				break
+			}
+		}
 	}
-	count := len(state.BackgroundCommands) + state.NativeAgentCount +
-		len(state.ActiveAgentTerminals) + len(state.ActiveUserShells)
-	if count > 0 {
-		return core.SuspendBusyReasonBackgroundTask{Detail: fmt.Sprintf("%d active task(s)", count)}
+	if busyTurn {
+		return core.SuspendBusyReasonRunningOrStartingTurn{Detail: &busyTurnFact}
 	}
-	if !noLiveHarness &&
-		((state.BackgroundWorkKnown != nil && !*state.BackgroundWorkKnown) ||
-			(r.verdictHarness != nil &&
-				!state.SafeToReplaceFor(*r.verdictHarness, core.WorkerReplacementOther) &&
-				core.QuietAt(&facts, nowMs).IsYes())) {
-		return core.SuspendBusyReasonUnknownBackgroundWork{}
+	var active []string
+	for _, kind := range []struct {
+		count int
+		name  string
+	}{
+		{len(state.BackgroundCommands), "background command(s)"},
+		{state.NativeAgentCount, "native agent(s)"},
+		{len(state.ActiveAgentTerminals), "agent terminal(s)"},
+		{len(state.ActiveUserShells), "open user shell(s)"},
+	} {
+		if kind.count > 0 {
+			active = append(active, fmt.Sprintf("%d %s", kind.count, kind.name))
+		}
+	}
+	if len(active) != 0 {
+		return core.SuspendBusyReasonBackgroundTask{Detail: strings.Join(active, ", ")}
+	}
+	if !noLiveHarness {
+		if state.BackgroundWorkKnown != nil && !*state.BackgroundWorkKnown {
+			return core.SuspendBusyReasonUnknownBackgroundWork{Detail: stringPointer("the provider's background task inventory is not synchronized yet")}
+		}
+		// The idle verdict says busy while the quiet check says quiet: name
+		// what the verdict is waiting for.
+		if r.verdictHarness != nil {
+			context := core.NewIdleContext(*r.verdictHarness, core.WorkerReplacementOther)
+			verdict := state.IdleFor(&context, nowMs)
+			if !verdict.IsIdle() && core.QuietAt(&facts, nowMs).IsYes() {
+				return core.SuspendBusyReasonUnknownBackgroundWork{Detail: stringPointer("the idle check is waiting for: " + strings.Join(verdict.Reasons, "; "))}
+			}
+		}
 	}
 	if len(state.QueuedPrompts) != 0 || facts.QueuedCommands > 0 {
-		return core.SuspendBusyReasonQueuedPrompts{Count: max(len(state.QueuedPrompts), facts.QueuedCommands)}
+		count := max(len(state.QueuedPrompts), facts.QueuedCommands)
+		return core.SuspendBusyReasonQueuedPrompts{Count: count, Detail: stringPointer(fmt.Sprintf("%d queued prompt(s) are waiting to be sent", count))}
 	}
 	mailboxKeys := map[string]struct{}{}
 	for _, key := range state.UndeliveredMailboxEventKeys {
@@ -1144,21 +1254,28 @@ func (r *DurableRelay) suspendBusyReasonIgnoringBarrier(preparation core.Harness
 		}
 	}
 	if len(mailboxKeys) != 0 {
-		return core.SuspendBusyReasonUndeliveredMailbox{Count: len(mailboxKeys)}
+		return core.SuspendBusyReasonUndeliveredMailbox{
+			Count:  len(mailboxKeys),
+			Detail: stringPointer(fmt.Sprintf("%d mailbox event(s) are awaiting delivery", len(mailboxKeys))),
+		}
 	}
 	if !noLiveHarness {
 		switch quiet := core.QuietAt(&facts, nowMs); quiet.Kind {
 		case core.QuietBarrier:
-			return core.SuspendBusyReasonActiveCheckpointBarrier{}
+			return core.SuspendBusyReasonActiveCheckpointBarrier{Detail: stringPointer("a checkpoint barrier is active")}
 		case core.QuietNo:
-			return core.SuspendBusyReasonRunningOrStartingTurn{}
+			return core.SuspendBusyReasonRunningOrStartingTurn{Detail: stringPointer("the session is not quiet: " + quiet.Reason())}
+		case core.QuietYes:
 		}
 	}
 	if ignoreBarrier != nil && r.cutSpoiledFor != nil && *r.cutSpoiledFor == *ignoreBarrier {
 		return core.SuspendBusyReasonBackgroundTask{Detail: "background work started after suspend reservation"}
 	}
 	if ignoreBarrier != nil && r.holdEndedFor != nil && *r.holdEndedFor == *ignoreBarrier {
-		return core.SuspendBusyReasonRunningOrStartingTurn{}
+		return core.SuspendBusyReasonRunningOrStartingTurn{Detail: stringPointer("relay state changed while suspend was checking the session")}
 	}
 	return nil
 }
+
+// stringPointer is a pointer to a copy of text, for an optional detail.
+func stringPointer(text string) *string { return &text }

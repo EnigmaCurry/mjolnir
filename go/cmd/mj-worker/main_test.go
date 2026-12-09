@@ -79,21 +79,31 @@ func buildWorkerExecutable() (string, error) {
 	}
 	stamp := filepath.Join(directory, "stamp.go")
 	if err := os.WriteFile(stamp, []byte(fmt.Sprintf(
-		"package buildid\n\nconst workerBuildStampLiteral = \"\\x00MJ-WORKER-BUILD:%s+%s\\x00\"\n",
+		"package main\n\nconst workerBuildStampLiteral = \"\\x00MJ-WORKER-BUILD:%s+%s\\x00\"\n",
 		core.PackageVersion, inputs)), 0o666); err != nil {
 		return "", err
 	}
 	overlay := filepath.Join(directory, "overlay.json")
 	if err := os.WriteFile(overlay, []byte(fmt.Sprintf(`{"Replace":{%q:%q}}`,
-		filepath.Join(module, "internal", "buildid", "stamp.go"), stamp)), 0o666); err != nil {
+		filepath.Join(module, "cmd", "mj-worker", "stamp.go"), stamp)), 0o666); err != nil {
 		return "", err
 	}
 	const buildid = "github.com/BrokkAi/mjolnir/go/internal/buildid"
 	executable := filepath.Join(directory, "mj-worker")
-	command := exec.Command("go", "build", "-buildvcs=false", "-overlay", overlay,
-		"-ldflags", fmt.Sprintf("-X '%s.buildRevision=%s' -X '%s.workerInputsID=%s'", buildid, revision, buildid, inputs),
-		"-o", executable, "./cmd/mj-worker")
+	ldflags := fmt.Sprintf("-X '%s.buildRevision=%s' -X '%s.workerInputsID=%s'", buildid, revision, buildid, inputs)
+	args := []string{"build", "-buildvcs=false", "-overlay", overlay}
+	if os.Getenv("MJ_GO_DEV") == "1" {
+		args = append(args, "-gcflags=all=-N -l -dwarf=false")
+		ldflags = "-w " + ldflags
+	}
+	args = append(args, "-ldflags", ldflags, "-o", executable, "./cmd/mj-worker")
+	command := exec.Command("go", args...)
 	command.Dir = module
+	if os.Getenv("MJ_GO_DEV") == "1" {
+		if _, ok := os.LookupEnv("GOGC"); !ok {
+			command.Env = append(os.Environ(), "GOGC=400")
+		}
+	}
 	if output, err := command.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("build the worker: %w\n%s", err, output)
 	}

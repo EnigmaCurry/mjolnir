@@ -18,7 +18,6 @@ pub(super) struct RepliedVerdictState {
     /// worker asks once more about a turn it has not asked about itself.
     asked_turn: Option<(String, u64)>,
     /// Typed ACP evidence belongs to this worker and is never journaled.
-    #[cfg(any(unix, test))]
     mcode_stale_turn: Option<String>,
 }
 
@@ -93,8 +92,22 @@ impl RepliedVerdictState {
     }
 }
 
+/// Why an assessment holds this action.
+fn action_reason(action: mj_core::assessment::Action) -> &'static str {
+    use mj_core::assessment::Action;
+    match action {
+        Action::RetryProvider => "server_retry_armed",
+        Action::RecoverQuota => "quota_resolution_required",
+        Action::AwaitInput => "user_input_required",
+        Action::Finished => "work_finished",
+        Action::Wait => "background_work_pending",
+        // `Continue` is legacy: stored assessments may carry it, but nothing
+        // acts on it, so it reads as uncertain.
+        Action::Uncertain | Action::Continue => "assessment_uncertain",
+    }
+}
+
 // Only `apply_assessment_result` uses this, and it exists on the same platforms.
-#[cfg(any(unix, test))]
 fn glide_attention(
     glide: &Option<mj_core::activity::eot_glide::types::Probabilities>,
     action: mj_core::assessment::Action,
@@ -110,7 +123,6 @@ fn glide_attention(
 }
 
 impl DurableRelay {
-    #[cfg(any(unix, test))]
     pub(crate) fn record_mcode_stale_turn(&mut self, command_id: String) {
         self.replied_verdict.mcode_stale_turn = Some(command_id);
     }
@@ -313,6 +325,10 @@ impl DurableRelay {
         let Some(mut a) = self.snapshot.assessment.as_deref().cloned().filter(|a| {
             a.current()
                 && a.status == mj_core::assessment::Status::Assessed
+                // A finished failure keeps its action and has no glide. Asking
+                // again would clear that action, so the new processes stay
+                // unjudged until the next turn.
+                && !mj_core::assessment::TurnAssessment::final_failure(&a.reason)
                 && (a.glide.is_some()
                     || (a.action != Some(mj_core::assessment::Action::RecoverQuota)
                         && self.replied_verdict.asked_turn.as_ref()
@@ -451,7 +467,6 @@ impl DurableRelay {
         self.finish_question_locator(completed, Some(stable_id.to_owned()))
     }
 
-    #[cfg(any(unix, test))]
     pub(crate) fn question_locator_completion(&self, revision: u64) -> Option<u64> {
         self.snapshot
             .assessment
@@ -480,7 +495,6 @@ impl DurableRelay {
         Ok(true)
     }
 
-    #[cfg(any(unix, test))]
     pub(crate) fn glide_runtime(&self) -> (ActivityFacts, usize) {
         (self.activity_facts(), self.native_agent_count())
     }
@@ -497,7 +511,6 @@ impl DurableRelay {
             || !self.snapshot.queued_prompts.is_empty()
     }
 
-    #[cfg(any(unix, test))]
     pub(crate) fn apply_glide_assessment(
         &mut self,
         ordinal: u64,
@@ -558,6 +571,11 @@ impl DurableRelay {
             a.glide = Some(glide);
             a.status = Status::Assessed;
             a.retry_at_ms = None;
+            // The kept action's own reason, not the refresh request's.
+            a.reason = a
+                .action
+                .map_or("assessment_uncertain", action_reason)
+                .into();
             self.store_assessment(a)?;
             return Ok("background_judgment_refreshed");
         }
@@ -573,21 +591,11 @@ impl DurableRelay {
             "automatic_action_suppressed"
         } else {
             match action {
-                Action::RetryProvider => {
-                    a.status = Status::Scheduled;
-                    "server_retry_armed"
-                }
-                Action::RecoverQuota => {
-                    a.status = Status::Deferred;
-                    "quota_resolution_required"
-                }
-                Action::AwaitInput => "user_input_required",
-                Action::Finished => "work_finished",
-                Action::Wait => "background_work_pending",
-                // `Continue` is legacy: stored assessments may carry it, but
-                // nothing acts on it, so it reads as uncertain.
-                Action::Uncertain | Action::Continue => "assessment_uncertain",
+                Action::RetryProvider => a.status = Status::Scheduled,
+                Action::RecoverQuota => a.status = Status::Deferred,
+                _ => {}
             }
+            action_reason(action)
         };
         a.reason = reason.into();
         self.store_assessment(a)?;
@@ -616,16 +624,22 @@ impl DurableRelay {
         else {
             return Ok(());
         };
-        a.status = if reason == "classifier_unavailable" {
-            mj_core::assessment::Status::Assessed
-        } else {
-            mj_core::assessment::Status::Failed
-        };
         a.failures = a.failures.saturating_add(1);
-        a.retry_at_ms = Some(epoch_millis().saturating_add(
-            (60_000_i64 * (1_i64 << a.failures.saturating_sub(1).min(3))).min(300_000),
-        ));
         a.reason = reason.into();
+        if mj_core::assessment::TurnAssessment::final_failure(reason) {
+            a.status = mj_core::assessment::Status::Assessed;
+            a.retry_at_ms = None;
+            a.glide = None;
+        } else {
+            a.status = if reason == "classifier_unavailable" {
+                mj_core::assessment::Status::Assessed
+            } else {
+                mj_core::assessment::Status::Failed
+            };
+            a.retry_at_ms = Some(epoch_millis().saturating_add(
+                (60_000_i64 * (1_i64 << a.failures.saturating_sub(1).min(3))).min(300_000),
+            ));
+        }
         self.replied_verdict.last_generation = None;
         self.store_assessment(a)
     }
@@ -691,7 +705,6 @@ impl DurableRelay {
             .map(|a| (a.turn_id.clone(), a.completed_ordinal))
     }
 
-    #[cfg(any(unix, test))]
     pub(crate) fn replied_verdict_is_current(&self, generation: u64) -> bool {
         self.snapshot
             .assessment

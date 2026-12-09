@@ -130,10 +130,12 @@ impl RuntimeState {
             reviewer_runtime.clone(),
         );
         let inactivity = auto_afk::Inactivity::new(controller.config.advanced.auto_afk_minutes);
-        let owner = Arc::new(Mutex::new(RuntimeStateOwner::new(controller, {
+        let mut runtime_owner = RuntimeStateOwner::new(controller, {
             let review_host = review_host.clone();
             Arc::new(move |child: &str, reason| review_host.child_ended(child.to_owned(), reason))
-        })));
+        });
+        runtime_owner.session_gate = session_gate.clone();
+        let owner = Arc::new(Mutex::new(runtime_owner));
         let quota_reserve_refresh = owner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1551,7 +1553,7 @@ impl RuntimeState {
                 } else {
                     tokio::select! {
                         () = cancel.cancelled() => Err(anyhow!("the daemon stopped before startup delivery settled")),
-                        result = self.run_startup_step(session_id, handle.as_ref().expect("live startup step"), &decoded, &command_id) => result,
+                        result = self.run_startup_step(session_id, handle.as_ref().expect("live startup step"), &decoded, &command_id, step.phase == "delivering") => result,
                     }
                 };
                 let ordinal = match outcome {
@@ -1703,18 +1705,10 @@ impl RuntimeState {
                         blocking(move || mj_controller::database::load_config_result(&id, &command))
                             .await?
                     {
-                        if let Some(error) = result {
-                            if !optional {
-                                return Err(failure(error));
-                            }
-                            tracing::warn!(
-                                session_id,
-                                key,
-                                value,
-                                error,
-                                "optional initial worker configuration was rejected"
-                            );
-                        }
+                        super::startup_followup::settle_configuration_result(
+                            session_id, result, *optional, key, value,
+                        )
+                        .map_err(failure)?;
                         return Ok(None);
                     }
                 }
@@ -1780,6 +1774,7 @@ impl RuntimeState {
         handle: &mj_controller::session_manager::ManagedSessionHandle,
         step: &StartupStep,
         command_id: &str,
+        delivering: bool,
     ) -> Result<Option<u64>> {
         match step {
             StartupStep::InstallHandoff(_) => bail!("archive startup step was not prepared"),
@@ -1822,6 +1817,7 @@ impl RuntimeState {
                 key,
                 value,
                 *optional,
+                delivering,
             )
             .await
             .with_context(|| self.startup_configuration_context(session_id, key, value)),
@@ -2226,20 +2222,33 @@ impl RuntimeState {
                 .and_then(|queue| queue.last_error.clone())
                 .unwrap_or_else(|| "delivery kept failing".to_owned())
         );
+        let decoded: Option<StartupStep> = serde_json::from_str(&step.step_json).ok();
+        if step.phase == "delivering" {
+            // A lost acknowledgement may hide an accepted prompt or an applied
+            // required setting. Keep its identity and reconcile until the
+            // worker's receipt decides; a retry budget proves no refusal.
+            // An optional setting never waits on that: a lost acknowledgement
+            // settles it at once.
+            let unsettled = match &decoded {
+                Some(StartupStep::Prompt { .. }) if step.group_id.is_none() => Some("saved prompt"),
+                Some(StartupStep::Configure {
+                    optional: false, ..
+                }) => Some("startup configuration"),
+                _ => None,
+            };
+            if let Some(what) = unsettled {
+                self.fail_startup_queue(
+                    session_id,
+                    &format!("worker acceptance is still unknown; {what} will keep reconciling with its original command ID"),
+                )
+                .await;
+                return;
+            }
+        }
         if let Some(group_id) = step.group_id {
             if let Err(error) = self.reject_startup(session_id, &group_id, &reason).await {
                 tracing::error!(session_id, %error, "could not fail an abandoned startup group");
             }
-            return;
-        }
-        let decoded: Option<StartupStep> = serde_json::from_str(&step.step_json).ok();
-        if step.group_id.is_none()
-            && step.phase == "delivering"
-            && matches!(&decoded, Some(StartupStep::Prompt { .. }))
-        {
-            // A lost acknowledgement may hide an accepted prompt. Keep its
-            // identity and reconcile forever; a retry budget proves no refusal.
-            self.fail_startup_queue(session_id, "worker acceptance is still unknown; saved prompt will keep reconciling with its original command ID").await;
             return;
         }
         if let Some(StartupStep::Prompt {
@@ -2517,6 +2526,60 @@ fn spawn_role_sync(
         }
     });
     (sender, task)
+}
+
+#[cfg(test)]
+mod session_message_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn session_message_is_not_blocked_by_unfenced_restart() {
+        let state = super::super::tests::test_runtime_state();
+        state.owner().edit_sessions(|sessions| {
+            sessions.insert(
+                "target".into(),
+                super::super::tests::runtime_test_session(
+                    "target",
+                    "workspace",
+                    SessionState::Running,
+                ),
+            );
+        });
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let restart = state
+            .start_or_join_lifecycle(
+                "target".into(),
+                LifecycleKind::Restart,
+                move |_, _, _, _| async move {
+                    started.send(()).unwrap();
+                    wait.await.unwrap();
+                    Ok(DaemonLifecycleResult::Done)
+                },
+            )
+            .await
+            .unwrap();
+        ready.await.unwrap();
+        assert_eq!(state.session_gate.close_kind("target"), None);
+        assert!(!state.close_is_requested("target"));
+        assert_eq!(state.session_state("target"), Some(SessionState::Running));
+        let step = StartupStep::SessionMessage {
+            sender_id: "sender".into(),
+            sender_title: "Sender".into(),
+            text: "keep this".into(),
+            created_at_ms: 1,
+            waited_on_group: None,
+        };
+        assert_eq!(
+            state
+                .session_message_block_reason("target", &step)
+                .await
+                .unwrap(),
+            None
+        );
+        release.send(()).unwrap();
+        RuntimeState::wait_lifecycle_result(restart).await.unwrap();
+    }
 }
 
 #[cfg(test)]
