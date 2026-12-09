@@ -1,5 +1,13 @@
 use super::*;
 
+#[test]
+fn fork_checks_its_own_releases() {
+    assert_eq!(
+        UpdateSources::default().latest_release,
+        "https://api.github.com/repos/EnigmaCurry/mjolnir/releases/latest"
+    );
+}
+
 fn fake_update_executable(path: &Path) -> PathBuf {
     std::fs::create_dir_all(path.parent().unwrap()).expect("executable directory");
     std::fs::write(path, b"test executable").expect("executable file");
@@ -863,4 +871,17 @@ async fn direct_installs_read_the_release_endpoint() {
         }
         other => panic!("expected a direct update, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn direct_install_with_no_published_release_is_up_to_date() {
+    // No route matches /release, so the stub answers 404, as GitHub does for
+    // a repository (the fork) that has published no release yet.
+    let (sources, _) = serve_update_sources(vec![]).await;
+
+    let update = latest_update(&sources, &InstallMethod::Direct)
+        .await
+        .expect("a missing release is not a failed check");
+
+    assert_eq!(update, None);
 }

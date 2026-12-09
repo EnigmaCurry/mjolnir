@@ -27,7 +27,10 @@ use sha2::{Digest, Sha256};
 use mj_core::config::{DaemonConfig, DaemonRuntime, config_path};
 use mj_core::github_rate_limit::github_rate_limit_retry_at;
 
-const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/BrokkAi/mjolnir/releases/latest";
+// Fork (EnigmaCurry/mjolnir): direct installs update from this fork's own
+// GitHub releases, never upstream's, which lack the fork's features.
+const LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/EnigmaCurry/mjolnir/releases/latest";
 const NPM_LATEST_URL: &str = "https://registry.npmjs.org/@brokkai%2Fmjolnir/latest";
 const HOMEBREW_FORMULA_URL: &str =
     "https://raw.githubusercontent.com/BrokkAi/homebrew-tap/main/Formula/mjolnir.rb";
@@ -41,6 +44,14 @@ const NPM_MANAGED_ENV: &str = "MJOLNIR_MANAGED_BY_NPM";
 const NPX_MANAGED_ENV: &str = "MJOLNIR_MANAGED_BY_NPX";
 const HOMEBREW_MANAGED_ENV: &str = "MJOLNIR_MANAGED_BY_HOMEBREW";
 const NO_UPDATE_CHECK_ENV: &str = "MJOLNIR_NO_UPDATE_CHECK";
+/// Fork: a build made with `MJOLNIR_DISABLE_SELF_UPDATE` set (to anything but
+/// empty or `0`) never checks for, offers, or applies an update. It is read at
+/// compile time, so the switch is baked into the binary; cargo rebuilds when
+/// it changes.
+const SELF_UPDATE_DISABLED: bool = match option_env!("MJOLNIR_DISABLE_SELF_UPDATE") {
+    None => false,
+    Some(value) => !matches!(value.as_bytes(), b"" | b"0"),
+};
 
 /// The endpoints a channel consults, grouped so loopback tests can point
 /// every fetch at a local server instead of the real registries.
@@ -331,9 +342,13 @@ async fn latest_update(
     let current = parse_version(env!("CARGO_PKG_VERSION"))
         .with_context(|| format!("parse current version {}", env!("CARGO_PKG_VERSION")))?;
     if *method == InstallMethod::Direct {
-        let release = fetch_latest_release(sources)
+        let Some(release) = fetch_latest_release(sources)
             .await
-            .context("fetch latest mj release")?;
+            .context("fetch latest mj release")?
+        else {
+            // Fork: the repository has published no release yet.
+            return Ok(None);
+        };
         return update_info_from_release(&release, &current, &current_platform()?)
             .map(|update| update.map(AvailableUpdate::Direct));
     }
@@ -345,7 +360,9 @@ async fn latest_update(
     }))
 }
 
-async fn fetch_latest_release(sources: &UpdateSources) -> Result<GitHubRelease> {
+/// `None` when GitHub answers 404: a repository with no published release
+/// (the fork until its first one) has nothing to update to.
+async fn fetch_latest_release(sources: &UpdateSources) -> Result<Option<GitHubRelease>> {
     let url = &sources.latest_release;
     let client = http_client(Duration::from_secs(5))?;
     let mut response = client
@@ -358,8 +375,13 @@ async fn fetch_latest_release(sources: &UpdateSources) -> Result<GitHubRelease> 
     {
         response = retry_with_github_credential(&client, url, response.status()).await?;
     }
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
     let body = success_text(url, response).await?;
-    serde_json::from_str(&body).context("parse release body")
+    serde_json::from_str(&body)
+        .map(Some)
+        .context("parse release body")
 }
 
 /// Whether `url` is GitHub's API over HTTPS, the only place the user's GitHub
@@ -655,6 +677,9 @@ impl StartupUpdateOutcome {
 /// the terminal like any foreground command, so this must never be called
 /// from a UI render path.
 pub async fn check_prompt_and_apply() -> StartupUpdateOutcome {
+    if SELF_UPDATE_DISABLED {
+        return StartupUpdateOutcome::Skipped;
+    }
     // Developers running debug builds upgrade those builds themselves.
     if cfg!(debug_assertions)
         || !io::stdin().is_terminal()
