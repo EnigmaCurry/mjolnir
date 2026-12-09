@@ -8,7 +8,10 @@ set -euo pipefail
 UPSTREAM="${FORK_UPSTREAM:-upstream}"      # remote: BrokkAi/mjolnir
 ORIGIN="${FORK_ORIGIN:-origin}"            # remote: EnigmaCurry/mjolnir
 BRANCH="${FORK_BRANCH:-master}"
-TEST_MEMORY="${FORK_TEST_MEMORY:-10G}"     # build-in-scope cap for builds/tests
+TEST_MEMORY="${FORK_TEST_MEMORY:-7G}"      # build-in-scope cap for builds/tests
+# Parallel rustc jobs for test/clippy builds; linking the release test
+# binaries several at once outgrew 16 GB of RAM beside a running desktop.
+export CARGO_BUILD_JOBS="${FORK_TEST_JOBS:-2}"
 
 # Exit codes an agent can act on.
 E_FAIL=1        # a stage failed (tests, guard, push...)
@@ -47,7 +50,8 @@ Stages (each can be run alone):
   all [REF]         fetch, merge, guard, test, push, install
 
 Exit codes: 0 ok, $E_FAIL failed, $E_CONFLICT conflicts to resolve, $E_RETEST run \`test\` first.
-Environment: FORK_UPSTREAM, FORK_ORIGIN, FORK_BRANCH, FORK_TEST_MEMORY.
+Environment: FORK_UPSTREAM, FORK_ORIGIN, FORK_BRANCH, FORK_TEST_MEMORY (7G),
+FORK_TEST_JOBS (2).
 EOF
 }
 
