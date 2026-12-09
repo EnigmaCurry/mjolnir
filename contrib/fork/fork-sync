@@ -57,14 +57,15 @@ Stages (each can be run alone):
   test [CARGO ARGS] fmt, clippy, and cargo test (records a pass for HEAD
                     only when run with no extra arguments)
   push              push $BRANCH to $ORIGIN (HEAD must have passed the test stage)
-  install           just install, then mj-worker-x86 (restarts the daemon)
+  install           just install, other-arch workers, mj daemon restart
   all [REF]         fetch, merge, guard, test, push, install
 
 Exit codes: 0 ok, $E_FAIL failed, $E_CONFLICT conflicts to resolve, $E_RETEST run \`test\` first.
 Environment: FORK_UPSTREAM, FORK_ORIGIN, FORK_BRANCH, FORK_TEST_MEMORY (7G),
 FORK_TEST_JOBS (2 here; all cores on FORK_TEST_HOST), FORK_TEST_HOST (run cargo test there over ssh),
 FORK_TEST_DIR (its checkout there, default .local/src/mjolnir-fork-sync),
-FORK_TEST_SKIP (test names the full run skips: host-only failures).
+FORK_TEST_SKIP (test names the full run skips: host-only failures),
+FORK_WORKER_HOSTS (ssh hosts to build other-arch workers on; else mj-worker-x86).
 EOF
 }
 
@@ -298,11 +299,21 @@ stage_install() {
   merging && die $E_FAIL "finish the merge first"
   tested_ok || die $E_RETEST "HEAD has not passed \`fork-sync test\`"
   in_scope just install
-  if command -v mj-worker-x86 >/dev/null 2>&1; then
+  # Workers for other architectures, built on a host of that architecture
+  # (upstream's scripts/build-remote-worker.sh), before the daemon restarts.
+  local host
+  if [[ -n "${FORK_WORKER_HOSTS:-}" ]]; then
+    for host in $FORK_WORKER_HOSTS; do
+      scripts/build-remote-worker.sh --dir "$TEST_DIR" "$host"
+    done
+  elif command -v mj-worker-x86 >/dev/null 2>&1; then
     mj-worker-x86
   else
-    say "no mj-worker-x86 on PATH; the x86-64 worker was not rebuilt"
+    say "no FORK_WORKER_HOSTS and no mj-worker-x86: other architectures' workers are stale"
   fi
+  # install.sh does not always replace a running daemon; the new build only
+  # runs (and migrates the store) once it is restarted.
+  mj daemon restart
   mj daemon status | tail -n1
 }
 

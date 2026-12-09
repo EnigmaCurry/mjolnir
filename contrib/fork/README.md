@@ -27,7 +27,7 @@ order and stops at the first that needs attention.
 | `patch [FILE]` | the fork's whole delta against the upstream it last merged (default `.git/fork-sync/fork.patch`) |
 | `test [ARGS]` | `cargo fmt --check`, clippy `-D warnings`, `cargo test --locked --no-fail-fast` (builds through `build-in-scope` when present). A full pass is recorded for HEAD; with ARGS it is a partial run (`test -p brokk-mj-core config::`) and is not recorded |
 | `push` | pushes `master` to `origin`, only if HEAD passed `test`. If the remote moved it merges `origin/master` and asks for `test` again |
-| `install` | `just install`, then `mj-worker-x86` (the exocomps' worker). Restarts the local daemon |
+| `install` | `just install`; the other architectures' workers (`scripts/build-remote-worker.sh` on each of `FORK_WORKER_HOSTS`, else `mj-worker-x86` if on PATH); then `mj daemon restart`, which migrates the store (back up `mj.sqlite3` first across a major version) |
 | `all [REF]` | fetch, merge, guard, test (skipped if HEAD already passed), push, install |
 
 Exit codes: `0` ok, `1` failed, `3` conflicts to resolve (then `continue`),
