@@ -29,8 +29,7 @@ use mj_core::github_rate_limit::github_rate_limit_retry_at;
 
 // Fork (EnigmaCurry/mjolnir): direct installs update from this fork's own
 // GitHub releases, never upstream's, which lack the fork's features.
-const LATEST_RELEASE_URL: &str =
-    "https://api.github.com/repos/EnigmaCurry/mjolnir/releases/latest";
+const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/EnigmaCurry/mjolnir/releases/latest";
 const NPM_LATEST_URL: &str = "https://registry.npmjs.org/@brokkai%2Fmjolnir/latest";
 const HOMEBREW_FORMULA_URL: &str =
     "https://raw.githubusercontent.com/BrokkAi/homebrew-tap/main/Formula/mjolnir.rb";
