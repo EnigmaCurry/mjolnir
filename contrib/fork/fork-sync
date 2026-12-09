@@ -17,6 +17,9 @@ export CARGO_BUILD_JOBS="${FORK_TEST_JOBS:-2}"
 # FORK_TEST_DIR there (relative to its home) and tested detached.
 TEST_HOST="${FORK_TEST_HOST:-}"
 TEST_DIR="${FORK_TEST_DIR:-.local/src/mjolnir-fork-sync}"
+# Test names (substrings, space-separated) the full run skips, for tests that
+# fail only because of the host they run on; the run is still recorded.
+TEST_SKIP="${FORK_TEST_SKIP:-}"
 
 # Exit codes an agent can act on.
 E_FAIL=1        # a stage failed (tests, guard, push...)
@@ -57,7 +60,8 @@ Stages (each can be run alone):
 Exit codes: 0 ok, $E_FAIL failed, $E_CONFLICT conflicts to resolve, $E_RETEST run \`test\` first.
 Environment: FORK_UPSTREAM, FORK_ORIGIN, FORK_BRANCH, FORK_TEST_MEMORY (7G),
 FORK_TEST_JOBS (2), FORK_TEST_HOST (run cargo test there over ssh),
-FORK_TEST_DIR (its checkout there, default .local/src/mjolnir-fork-sync).
+FORK_TEST_DIR (its checkout there, default .local/src/mjolnir-fork-sync),
+FORK_TEST_SKIP (test names the full run skips: host-only failures).
 EOF
 }
 
@@ -255,8 +259,14 @@ stage_test() {
   cargo fmt --all -- --check
   say "cargo clippy"
   in_scope cargo clippy --locked --all-targets -- -D warnings
-  say "cargo test (whole workspace)${TEST_HOST:+ on $TEST_HOST}"
-  run_cargo_test --no-fail-fast
+  say "cargo test (whole workspace)${TEST_HOST:+ on $TEST_HOST}${TEST_SKIP:+, skipping: $TEST_SKIP}"
+  local skip=() name
+  for name in $TEST_SKIP; do skip+=(--skip "$name"); done
+  if ((${#skip[@]})); then
+    run_cargo_test --no-fail-fast -- "${skip[@]}"
+  else
+    run_cargo_test --no-fail-fast
+  fi
   [[ "$(git rev-parse HEAD)" == "$head" ]] || die $E_RETEST "HEAD moved during the test run"
   echo "$head" > "$state/tested"
   say "tests passed at $(git rev-parse --short "$head")"

@@ -39,6 +39,16 @@ them on another computer with `FORK_TEST_HOST=exocomp02-mj fork-sync test`
 `~/.local/src/mjolnir-fork-sync` there and tested detached). Locally they
 build with `FORK_TEST_JOBS` (2) jobs in a `FORK_TEST_MEMORY` (7G) scope.
 
+Tests that fail only because of the computer they run on can be skipped,
+and the run still counts: `FORK_TEST_SKIP="name another"` (cargo's `--skip`,
+matching substrings). Known on Arch, with upstream's code unchanged
+(v3.1.0): `installed_digest_matches_bytes_on_linux_and_darwin` (its stand-in
+runs `/usr/bin/shasum`; Arch has `/usr/bin/core_perl/shasum`); without
+`node` on the host, `image_install_scripts_check_parses_npm_json_with_node`,
+`node_image_branch_uses_compatible_system_node_without_glibc` and
+`opencode_mailbox_plugin_retains_before_ack`; with a system `opencode` on
+PATH (m2mini), `baked_harnesses_preserve_writable_cache_and_launch_overrides`.
+
 It refuses to merge, continue, test or install while `scripts/install.sh` is
 building in this clone, and refuses to merge into a tree with uncommitted
 changes. State lives in `.git/fork-sync/` (never committed).
