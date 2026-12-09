@@ -33,6 +33,12 @@ order and stops at the first that needs attention.
 Exit codes: `0` ok, `1` failed, `3` conflicts to resolve (then `continue`),
 `4` HEAD has not passed `test`.
 
+The workspace tests need more memory than a 16 GB desktop has free; run
+them on another computer with `FORK_TEST_HOST=exocomp02-mj fork-sync test`
+(fmt and clippy stay local, on the pinned toolchain; HEAD is pushed to
+`~/.local/src/mjolnir-fork-sync` there and tested detached). Locally they
+build with `FORK_TEST_JOBS` (2) jobs in a `FORK_TEST_MEMORY` (7G) scope.
+
 It refuses to merge, continue, test or install while `scripts/install.sh` is
 building in this clone, and refuses to merge into a tree with uncommitted
 changes. State lives in `.git/fork-sync/` (never committed).

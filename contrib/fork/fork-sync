@@ -12,6 +12,11 @@ TEST_MEMORY="${FORK_TEST_MEMORY:-7G}"      # build-in-scope cap for builds/tests
 # Parallel rustc jobs for test/clippy builds; linking the release test
 # binaries several at once outgrew 16 GB of RAM beside a running desktop.
 export CARGO_BUILD_JOBS="${FORK_TEST_JOBS:-2}"
+# Run `cargo test` on another computer (an ssh destination) instead: fmt and
+# clippy still run here, on the pinned toolchain. HEAD is pushed to
+# FORK_TEST_DIR there (relative to its home) and tested detached.
+TEST_HOST="${FORK_TEST_HOST:-}"
+TEST_DIR="${FORK_TEST_DIR:-.local/src/mjolnir-fork-sync}"
 
 # Exit codes an agent can act on.
 E_FAIL=1        # a stage failed (tests, guard, push...)
@@ -51,7 +56,8 @@ Stages (each can be run alone):
 
 Exit codes: 0 ok, $E_FAIL failed, $E_CONFLICT conflicts to resolve, $E_RETEST run \`test\` first.
 Environment: FORK_UPSTREAM, FORK_ORIGIN, FORK_BRANCH, FORK_TEST_MEMORY (7G),
-FORK_TEST_JOBS (2).
+FORK_TEST_JOBS (2), FORK_TEST_HOST (run cargo test there over ssh),
+FORK_TEST_DIR (its checkout there, default .local/src/mjolnir-fork-sync).
 EOF
 }
 
@@ -219,12 +225,29 @@ stage_patch() {
   say "fork's delta against upstream $(describe "$base") written to $out"
 }
 
+# cargo test here (memory-capped), or on FORK_TEST_HOST at this HEAD.
+run_cargo_test() {
+  if [[ -z "$TEST_HOST" ]]; then
+    in_scope cargo test --locked "$@"
+    return
+  fi
+  local head args
+  head="$(git rev-parse HEAD)"
+  # shellcheck disable=SC2029  # TEST_DIR and the arguments expand here on purpose
+  ssh "$TEST_HOST" "set -e; d=~/$TEST_DIR; [ -d \"\$d/.git\" ] || git init -q \"\$d\""
+  git push -q -f "$TEST_HOST:$TEST_DIR" "$head:refs/heads/fork-sync-test"
+  printf -v args ' %q' "$@"
+  # shellcheck disable=SC2029
+  ssh "$TEST_HOST" "set -e; cd ~/$TEST_DIR && git checkout -q -f --detach $head &&
+    CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS nice cargo test --locked$args"
+}
+
 stage_test() {
   require_no_install
   merging && die $E_FAIL "finish the merge first"
   local head; head="$(git rev-parse HEAD)"
   if (($#)); then
-    in_scope cargo test --locked "$@"
+    run_cargo_test "$@"
     say "partial test run passed (not recorded)"
     return 0
   fi
@@ -232,8 +255,8 @@ stage_test() {
   cargo fmt --all -- --check
   say "cargo clippy"
   in_scope cargo clippy --locked --all-targets -- -D warnings
-  say "cargo test (whole workspace)"
-  in_scope cargo test --locked --no-fail-fast
+  say "cargo test (whole workspace)${TEST_HOST:+ on $TEST_HOST}"
+  run_cargo_test --no-fail-fast
   [[ "$(git rev-parse HEAD)" == "$head" ]] || die $E_RETEST "HEAD moved during the test run"
   echo "$head" > "$state/tested"
   say "tests passed at $(git rev-parse --short "$head")"
