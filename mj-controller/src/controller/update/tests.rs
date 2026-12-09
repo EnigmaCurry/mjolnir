@@ -1138,9 +1138,14 @@ async fn direct_install_with_no_published_release_is_up_to_date() {
     // a repository (the fork) that has published no release yet.
     let (sources, _) = serve_update_sources(vec![]).await;
 
-    let update = latest_update(&sources, &InstallMethod::Direct)
-        .await
-        .expect("a missing release is not a failed check");
+    let update = latest_update(
+        &sources,
+        &InstallMethod::Direct,
+        RUNNING_IMPLEMENTATION,
+        RUNNING_IMPLEMENTATION,
+    )
+    .await
+    .expect("a missing release is not a failed check");
 
     assert_eq!(update, None);
 }

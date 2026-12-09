@@ -4861,6 +4861,7 @@ printf done > "$1""#,
         let ssh = SshTarget {
             destination: "user@behind-a-jump".into(),
             ssh_args: vec!["-J".into(), "root@jump".into()],
+            os: Default::default(),
         };
         let command = master_open_command(&ssh, Path::new("/tmp/master"));
         assert!(
