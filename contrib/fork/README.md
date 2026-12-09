@@ -50,6 +50,8 @@ runs `/usr/bin/shasum`; Arch has `/usr/bin/core_perl/shasum`); without
 `node_image_branch_uses_compatible_system_node_without_glibc` and
 `opencode_mailbox_plugin_retains_before_ack`; with a system `opencode` on
 PATH (m2mini), `baked_harnesses_preserve_writable_cache_and_launch_overrides`.
+Flaky upstream (v3.1.0 itself passed it 5 of 10 times on exocomp02, the fork
+6 of 10): `guardian_actor_cascades_requests_added_after_attachment`.
 
 It refuses to merge, continue, test or install while `scripts/install.sh` is
 building in this clone, and refuses to merge into a tree with uncommitted
