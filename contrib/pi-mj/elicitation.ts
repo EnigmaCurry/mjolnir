@@ -297,6 +297,11 @@ const BIDI_RE = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 const CTRL_MULTILINE_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 const CTRL_ALL_RE = /[\x00-\x1f\x7f-\x9f]/g;
 
+/** Remove OSC and DCS/SOS/PM/APC sequences whole (payload included), and nothing else. */
+export function stripTerminalStrings(text: string): string {
+  return text.replace(OSC_RE, "").replace(STRING_SEQ_RE, "");
+}
+
 /**
  * Strip terminal escape sequences (OSC, CSI, DCS/APC/PM/SOS, ESC), C0/C1
  * control characters, DEL, and Unicode bidi overrides/isolates from

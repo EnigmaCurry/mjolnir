@@ -10,7 +10,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { cleanLine, cleanMessage, cleanName, cleanOfficer, cleanRow, cleanSettings } from "./display.ts";
+import { cleanColored, cleanLine, cleanMessage, cleanName, cleanOfficer, cleanRow, cleanSettings, endStyled, SGR_RESET } from "./display.ts";
 
 const ESC = "\x1b";
 const BEL = "\x07";
@@ -145,7 +145,15 @@ test("mj.ts hands daemon, CLI and agent-face text to the terminal only through d
   const sets = src.match(/\bsessions\.set\([^)]*\)/g) ?? [];
   assert.ok(sets.length >= 2);
   for (const s of sets) assert.match(s, /sessions\.set\(\w+(?:\.id)?, clean\)/, s);
-  for (const s of src.match(/\bworkspaces\.set\([^;]*;/g) ?? []) assert.match(s, /workspaces\.set\(w\.id, cleanName\(w\.name\)\)/, s);
+  // Workspace names are kept REAL (they go back to the daemon and to `mj new --workspace`) and cleaned where shown.
+  for (const s of src.match(/\bworkspaces\.set\([^;]*;/g) ?? []) assert.match(s, /workspaces\.set\(w\.id, w\.name\)/, s);
+  assert.match(src, /const workspaceLabel = \(id: string\) => cleanName\(workspaces\.get\(id\)/);
+  // Every other read of a real name: list() (into note(), which cleans), a sort key, a comparison, the map's lines (drawn cleaned).
+  assert.equal(count(/workspaces\.get\(/g), 5, "a new read of a workspace's real name: show it through workspaceLabel or cleanName");
+  assert.match(src, /theme\.fg\("accent", cleanName\(l\.workspace \?\? ""\)\)/);
+  assert.match(src, /`workspace \$\{cleanName\(current\.workspace \?\? ""\)\}`/);
+  assert.equal(count(/--workspace "\$\{/g), 0, "the real name goes to mj as an argument, never quoted into text");
+  assert.match(src, /return create\(ctx, "", chosen\.folder, chosen\.workspace\)/);
   assert.match(src, /const values = cleanSettings\(session\.config_options\)/);
   assert.match(src, /next\.set\(o\.session, cleanOfficer\(/);
 
@@ -164,6 +172,102 @@ test("mj.ts hands daemon, CLI and agent-face text to the terminal only through d
   assert.match(src, /function note\(raw: string\[\]\): void \{\n\s+if \(!live\) return;\n(?:\s+\/\/.*\n)?\s+const lines = raw\.map\(cleanLine\);/);
   assert.match(src, /registerEntryRenderer\("mj-note"[\s\S]{0,300}cleanLine\(l\)/);
 
+  // Conversation entries: every renderer draws them through entryLines, which keeps colour only and resets each line.
+  assert.match(src, /officer : cleanColored\(entry\.label \?\? ""\)/);
+  assert.match(src, /`\$\{cleanColored\(entry\.glyph \?\? ""\)\} \$\{label\}`/);
+  assert.match(src, /const raw = entry\.lines\.map\(\(line\) => cleanColored\(line\)\);/);
+  assert.match(src, /return \[truncateToWidth\(head, width\), \.\.\.body\]\.map\(endStyled\);/);
+  for (const kind of ["mj-entry"]) assert.match(src, new RegExp(`registerEntryRenderer\\("${kind}"[\\s\\S]{0,400}entryLines\\(`));
+  assert.equal(count(/\bentry\.lines\b|\be\.lines\b/g), 6, "a new reader of an entry's lines: draw it through entryLines, or clean it");
+  // A `!` command's output, streamed from the session: colour kept, the rest gone.
+  assert.match(src, /onData\(Buffer\.from\(cleanColored\(now\.startsWith\(was\)/);
+  // The session view's flash line and /copy pick's menu.
+  assert.match(src, /flash = \{ text: cleanLine\(text\), tone \}/);
+  assert.match(src, /const labels = choices\.map\(\(c\) => cleanLine\(c\.label\)\)/);
+  // mj_peek is read by a model: strict, no colour.
+  assert.match(src, /lines\.push\(cleanLine\(`\$\{e\.glyph\} \$\{e\.label\}\$\{status\}`\), \.\.\.e\.lines\.map\(\(l\) => cleanLine\(`  \$\{l\}`\)\)\)/);
+  assert.match(src, /text: \[cleanLine\(head\), \.\.\.body\.map\(cleanLine\)\]\.join\("\\n"\)/);
+
   // A confirmation's question (suspend's blockers and lost files) is cleaned in choose().
   assert.match(src, /ctx\.ui\.select\(cleanMessage\(question\), safeFirst/);
+});
+
+// ---- conversation entries: colour kept, nothing else ------------------------
+
+const RED = `${ESC}[31m`;
+const BOLD_TRUECOLOR = `${ESC}[1;38;2;255;128;0m`;
+const UNDERCURL = `${ESC}[4:3m`;
+/** SGR sequences, the one thing cleanColored keeps. */
+const SGR_ANY = /\x1b\[[0-9;:]*m/g;
+
+function onlyColour(text: string, multiline = false): void {
+  printable(text.replace(SGR_ANY, ""), !multiline);
+}
+
+test("colour survives: a red word stays red, and each drawn line is reset at its end", () => {
+  const line = `ok ${RED}red${ESC}[0m and ${BOLD_TRUECOLOR}bold orange${ESC}[22;39m ${UNDERCURL}wavy${ESC}[24m`;
+  assert.equal(cleanColored(line), line);
+  const label = cleanColored(`${RED}Bash${ESC}[39m`);
+  assert.equal(label, `${RED}Bash${ESC}[39m`);
+  // A colour left open does not run on into the next line or the UI.
+  assert.ok(endStyled(cleanColored(`${RED}open red`)).endsWith(SGR_RESET));
+  assert.equal(endStyled(`x${SGR_RESET}`), `x${SGR_RESET}`, "not reset twice");
+});
+
+test("every other control is removed from an entry's label and lines, colour kept beside it", () => {
+  const label = cleanColored(`${RED}Read${ESC}[0m ${HOSTILE}file`);
+  onlyColour(label);
+  assert.ok(label.startsWith(`${RED}Read${ESC}[0m`));
+  for (const kind of [
+    `${ESC}]52;c;cHduZWQ=${BEL}`,
+    `${ESC}]8;;https://evil.example/${ST}`,
+    `${ESC}]0;window title${BEL}`,
+    `${ESC}[2J`, `${ESC}[10;10H`, `${ESC}[?1049h`, `${ESC}[5A`, `${ESC}[K`,
+    `${ESC}P1$qm${ST}`, `${ESC}_apc${ST}`, `${ESC}^pm${ST}`, `${ESC}Xsos${ST}`,
+    `${ESC}7`, `${ESC}8`, `${ESC}=`, `${ESC}c`, `${ESC}M`,
+    "\x9b2J", "\x9d0;c1 title\x9c", "\x9b31m",
+    "\r", BEL, "\b", "\x00", "\x0b", "\x0c", "\x7f", "\x85",
+    "\u202e", "\u2066",
+  ]) {
+    const out = cleanColored(`a${RED}b${kind}c${ESC}[0md`);
+    onlyColour(out);
+    assert.ok(out.includes(`${RED}b`) && out.includes(`c${ESC}[0md`), `${JSON.stringify(kind)}: colour kept, got ${JSON.stringify(out)}`);
+  }
+  // An OSC whose payload holds an ESC is cut there (as a terminal does): no OSC reaches it.
+  const cut = cleanColored(`x${ESC}]0;${RED}title${BEL}y`);
+  assert.ok(!cut.includes(`${ESC}]`));
+  onlyColour(cut);
+  // TAB stays; a newline is a line break only where one is meant.
+  assert.equal(cleanColored("a\tb"), "a\tb");
+  assert.equal(cleanColored("a\nb\r\nc"), "a b c");
+  assert.equal(cleanColored(`a\n${RED}b\r\nc`, { multiline: true }), `a\n${RED}b\nc`);
+  onlyColour(cleanColored(`one${HOSTILE}\ntwo`, { multiline: true }), true);
+});
+
+test("an unterminated SGR and an over-long parameter string are not passed on", () => {
+  for (const tail of [`${ESC}[31`, `${ESC}[`, `${ESC}`, `${ESC}[38;2;255`]) {
+    const out = cleanColored(`text${tail}`);
+    assert.ok(!out.includes(ESC), `${JSON.stringify(tail)} left ${JSON.stringify(out)}`);
+  }
+  // Not an SGR: a run of parameters past any real colour, removed whole.
+  const long = `${ESC}[${"1;".repeat(100)}31m`;
+  assert.equal(cleanColored(`a${long}b`), "ab");
+  // The longest kept is well past a real 24-bit colour with style.
+  const real = `${ESC}[1;4:3;38;2;255;255;255;48;2;255;255;255m`;
+  assert.equal(cleanColored(`a${real}b`), `a${real}b`);
+  // Bytes other than digits, ';' and ':' make it no SGR (private modes, intermediates).
+  for (const notSgr of [`${ESC}[?31m`, `${ESC}[ 31m`, `${ESC}[>4;2m`]) {
+    const out = cleanColored(`a${notSgr}b`);
+    assert.ok(!out.includes(ESC), `${JSON.stringify(notSgr)} left ${JSON.stringify(out)}`);
+  }
+});
+
+test("mj_peek's text (for a model) has no escape at all, colour neither", () => {
+  // As tail() and mj_peek clean each line.
+  const lines = [`⚙ ${RED}Bash${ESC}[0m (done)`, `  ${RED}error${ESC}[0m: ${HOSTILE}`].map(cleanLine);
+  for (const l of lines) {
+    assert.ok(!l.includes(ESC));
+    printable(l);
+  }
+  assert.equal(lines[0], "⚙ Bash (done)");
 });

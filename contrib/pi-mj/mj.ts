@@ -74,7 +74,7 @@ import {
   type ElicitationWatch,
   type ThreadOverlayHandle,
 } from "./elicitation.ts";
-import { cleanLine, cleanMessage, cleanName, cleanOfficer, cleanRow, cleanSettings } from "./display.ts";
+import { cleanColored, cleanLine, cleanMessage, cleanName, cleanOfficer, cleanRow, cleanSettings, endStyled } from "./display.ts";
 import { foldChildren, foldText, isInactive, orderRows, stampRows, type Stamps } from "./order.ts";
 import {
   applyScrollDelta,
@@ -456,7 +456,13 @@ interface Attached {
 export default function (pi: ExtensionAPI) {
   const daemon = new Daemon();
   const sessions = new Map<string, Row>();
+  /**
+   * Workspace id → its REAL name, as the daemon has it: what goes back to
+   * the daemon and `mj` (`--workspace`). Shown only through workspaceLabel.
+   */
   const workspaces = new Map<string, string>();
+  /** A workspace's name as shown: cleaned of control sequences (display.ts). */
+  const workspaceLabel = (id: string) => cleanName(workspaces.get(id) ?? "") || id.slice(0, 8);
   let cursor: Cursor | null = null;
   let feed: AbortController | undefined;
   let link = "connecting";
@@ -630,13 +636,17 @@ export default function (pi: ExtensionAPI) {
     officer?: string,
   ): string[] {
     // (An agent's line is its officer's, rank and name, when it has one aboard.)
-    const label = officer && entry.role === "agent" ? officer : entry.label;
-    const head = theme.fg(toneColor(entry.tone) as never, `${entry.glyph} ${label}`) +
+    // Everything of the entry's is the daemon's: its colours are kept, every
+    // other control sequence goes (display.ts), and each drawn line ends with
+    // a reset so a colour it left open runs on into nothing.
+    const label = officer && entry.role === "agent" ? officer : cleanColored(entry.label ?? "");
+    const head = theme.fg(toneColor(entry.tone) as never, `${cleanColored(entry.glyph ?? "")} ${label}`) +
       (title ? theme.fg("dim", ` · ${title}`) : "");
-    let lines = entry.lines;
+    const raw = entry.lines.map((line) => cleanColored(line));
+    let lines = raw;
     if (!expanded) lines = compactMailbox(lines);
     if (entry.role === "tool" && !expanded && lines.length > 6) {
-      lines = [...lines.slice(0, 6), `… ${entry.lines.length - 6} more lines`];
+      lines = [...lines.slice(0, 6), `… ${raw.length - 6} more lines`];
     }
     let body: string[];
     if (entry.role === "agent" || entry.role === "user" || entry.role === "plan-proposal" || entry.role === "plan") {
@@ -645,7 +655,7 @@ export default function (pi: ExtensionAPI) {
       const color = entry.role === "tool" ? "muted" : "dim";
       body = lines.flatMap((line) => wrapIndented(line, width, "  ").map((part) => theme.fg(color, part)));
     }
-    return [truncateToWidth(head, width), ...body];
+    return [truncateToWidth(head, width), ...body].map(endStyled);
   }
 
   /**
@@ -698,7 +708,7 @@ export default function (pi: ExtensionAPI) {
           if (!a) return [];
           const row = sessions.get(a.id);
           // From the outside in: workspace and target, the session, its state.
-          const where = row ? `${workspaces.get(row.workspace_id) ?? short(row.workspace_id)} on ${row.target_id} → ` : "";
+          const where = row ? `${workspaceLabel(row.workspace_id)} on ${row.target_id} → ` : "";
           const activity = row?.activity && !/^\[?idle\]?$/i.test(row.activity) ? ` · ${row.activity}` : "";
           // The daemon's queue, and prompts this console holds until it takes them.
           const waiting = queuedCount(row) + a.pending.length;
@@ -1203,7 +1213,7 @@ export default function (pi: ExtensionAPI) {
         checkAlert(clean, !alertSeen.has(clean.id));
       }
       workspaces.clear();
-      for (const w of frame.snapshot.workspaces ?? []) workspaces.set(w.id, cleanName(w.name));
+      for (const w of frame.snapshot.workspaces ?? []) workspaces.set(w.id, w.name);
     } else {
       if (cursor && (frame.from.incarnation !== cursor.incarnation || frame.from.sequence !== cursor.sequence)) {
         cursor = null;
@@ -1228,7 +1238,7 @@ export default function (pi: ExtensionAPI) {
       // viewer replaces its list with it): a workspace left out was removed.
       if (frame.metadata?.workspaces) {
         workspaces.clear();
-        for (const w of frame.metadata.workspaces) workspaces.set(w.id, cleanName(w.name));
+        for (const w of frame.metadata.workspaces) workspaces.set(w.id, w.name);
       }
     }
     cursor = frame.cursor;
@@ -1493,7 +1503,7 @@ export default function (pi: ExtensionAPI) {
     // its workspace (named after its folder by /mj new) and its target.
     const labels = rows.map(
       (r) =>
-        `${short(r.id)}  ${phase(r).padEnd(10)} ${r.title}  ·  ${workspaces.get(r.workspace_id) ?? short(r.workspace_id)} on ${r.target_id}`,
+        `${short(r.id)}  ${phase(r).padEnd(10)} ${r.title}  ·  ${workspaceLabel(r.workspace_id)} on ${r.target_id}`,
     );
     const picked = await ctx.ui.select(question, labels);
     return picked ? rows[labels.indexOf(picked)] : undefined;
@@ -1802,7 +1812,7 @@ export default function (pi: ExtensionAPI) {
     }
     // As for destroy: keeping it is the first choice, so a stray Enter keeps it.
     const keep = "No, keep it";
-    const answer = await ctx.ui.select(`Remove the empty workspace "${name}"?`, [keep, "Yes, remove it"]);
+    const answer = await ctx.ui.select(`Remove the empty workspace "${cleanName(name)}"?`, [keep, "Yes, remove it"]);
     if (!answer || answer === keep) return;
     try {
       await daemon.request("POST", `/workspaces/${encodeURIComponent(id)}/close`);
@@ -2475,9 +2485,9 @@ export default function (pi: ExtensionAPI) {
     while (root?.subagent_parent_id && sessions.has(root.subagent_parent_id)) root = sessions.get(root.subagent_parent_id);
     if (root) offer(known.sessions[root.id], `the selected session's folder`, workspace);
     if (workspace) {
-      offer(known.workspaces[workspace], `${workspace}'s folder`, workspace);
+      offer(known.workspaces[workspace], `${cleanName(workspace)}'s folder`, workspace);
       for (const r of sessions.values()) {
-        if (workspaces.get(r.workspace_id) === workspace) offer(known.sessions[r.id], `used in ${workspace}`, workspace);
+        if (workspaces.get(r.workspace_id) === workspace) offer(known.sessions[r.id], `used in ${cleanName(workspace)}`, workspace);
       }
     }
     offer(ctx.cwd, "pi's folder");
@@ -3125,8 +3135,14 @@ export default function (pi: ExtensionAPI) {
     return true;
   }
 
-  async function create(ctx: ExtensionContext, arg: string, folder = ctx.cwd): Promise<void> {
-    const { flags, prompt, workspace } = parseNew(arg);
+  async function create(ctx: ExtensionContext, arg: string, folder = ctx.cwd, inWorkspace?: string): Promise<void> {
+    const parsed = parseNew(arg);
+    const { flags, prompt } = parsed;
+    let workspace = parsed.workspace;
+    if (inWorkspace !== undefined && !workspace) {
+      flags.push("--workspace", inWorkspace);
+      workspace = true;
+    }
     if (!flags.includes("--target")) {
       const target = await chooseTarget(ctx, folder);
       if (!target) return;
@@ -3150,12 +3166,14 @@ export default function (pi: ExtensionAPI) {
       // an existing one).
       const own = folder.split("/").filter(Boolean).pop() ?? "home";
       const existing = [...workspaces.values()];
+      // Shown cleaned; what is chosen is the real name.
       const others = existing.filter((w) => w !== own).sort();
+      const otherLabels = others.map(cleanName);
       const NEW = "New workspace…";
-      const ownLabel = `${own}   (this folder's${existing.includes(own) ? "" : ", new"})`;
-      const answer = await ctx.ui.select("Which workspace?", [ownLabel, ...others, NEW]);
+      const ownLabel = `${cleanName(own)}   (this folder's${existing.includes(own) ? "" : ", new"})`;
+      const answer = await ctx.ui.select("Which workspace?", [ownLabel, ...otherLabels, NEW]);
       if (!answer) return;
-      let name = answer === ownLabel ? own : answer;
+      let name = answer === ownLabel ? own : (others[otherLabels.indexOf(answer)] ?? answer);
       if (answer === NEW) {
         const typed = (await ctx.ui.input(`New workspace name (empty: ${own})`, own))?.trim();
         if (typed === undefined) return;
@@ -3337,7 +3355,7 @@ export default function (pi: ExtensionAPI) {
       let flashTimer: ReturnType<typeof setTimeout> | undefined;
       const showFlash = (text: string, tone: "accent" | "warning" | "error" = "accent"): void => {
         if (closed) return;
-        flash = { text, tone };
+        flash = { text: cleanLine(text), tone };
         if (flashTimer) clearTimeout(flashTimer);
         flashTimer = setTimeout(() => {
           flashTimer = undefined;
@@ -3395,9 +3413,10 @@ export default function (pi: ExtensionAPI) {
             showFlash("nothing in this conversation to copy yet", "warning");
             return;
           }
-          const chosenLabel = await aside(() => ctx.ui.select("Copy which entry?", choices.map((c) => c.label)));
+          const labels = choices.map((c) => cleanLine(c.label));
+          const chosenLabel = await aside(() => ctx.ui.select("Copy which entry?", labels));
           if (!chosenLabel) return;
-          const picked = choices.find((c) => c.label === chosenLabel);
+          const picked = choices[labels.indexOf(chosenLabel)];
           if (!picked) return;
           const who = officerTitle && picked.entry.role === "agent" ? officerTitle : picked.entry.label;
           const res = await copyToClipboard(entryPlainText(picked.entry));
@@ -3773,8 +3792,8 @@ export default function (pi: ExtensionAPI) {
           continue;
         }
         // A folder of the selected workspace goes there; any other asks.
-        const arg = chosen.workspace ? `--workspace "${chosen.workspace}"` : "";
-        return create(ctx, arg, chosen.folder);
+        // (The real name, as an argument of its own: never quoted into text.)
+        return create(ctx, "", chosen.folder, chosen.workspace);
       }
       if (action.kind === "remove-workspace") {
         await removeWorkspace(ctx, action.id, action.name);
@@ -3911,7 +3930,7 @@ export default function (pi: ExtensionAPI) {
               text = theme.fg("dim", (l.guide ?? "") + "  " + foldText(l.folded ?? [], !!l.expanded));
             } else if (l.kind === "workspace") {
               const where = [...(targetsIn.get(l.workspace) ?? [])];
-              text = theme.fg("accent", l.workspace) + (where.length ? theme.fg("dim", ` on ${where.join(", ")}`) : "");
+              text = theme.fg("accent", cleanName(l.workspace ?? "")) + (where.length ? theme.fg("dim", ` on ${where.join(", ")}`) : "");
             } else {
               const r = l.row!;
               const here = attached?.id === r.id ? theme.fg("accent", " ●") : "";
@@ -3988,7 +4007,7 @@ export default function (pi: ExtensionAPI) {
               ),
             );
           } else if (current) {
-            detail.push(theme.fg("dim", `workspace ${current.workspace}`));
+            detail.push(theme.fg("dim", `workspace ${cleanName(current.workspace ?? "")}`));
           }
           const shown = [...pinned, ...detail.slice(-(PREVIEW - pinned.length))];
           while (shown.length < PREVIEW) shown.push("");
@@ -4254,7 +4273,7 @@ export default function (pi: ExtensionAPI) {
     const sent = { out: "", err: "" };
     // Say where it runs before anything else: the block looks like pi's own.
     const row = sessions.get(a.id)!;
-    const workspace = workspaces.get(row.workspace_id) ?? short(row.workspace_id);
+    const workspace = workspaceLabel(row.workspace_id);
     onData(Buffer.from(`◆ in ${workspace} · ${short(a.id)} (${a.title}) on ${row.target_id}\n`));
     return new Promise((resolve, reject) => {
       const cancel = () =>
@@ -4272,14 +4291,15 @@ export default function (pi: ExtensionAPI) {
             const was = sent[k];
             if (now === was) continue;
             // Long output is cut while it runs and replaced by its tail at the end.
-            onData(Buffer.from(now.startsWith(was) ? now.slice(was.length) : `\n[…]\n${now}`));
+            // (The session's command output: colour kept, every other control gone.)
+            onData(Buffer.from(cleanColored(now.startsWith(was) ? now.slice(was.length) : `\n[…]\n${now}`, { multiline: true })));
             sent[k] = now;
           }
           if (/^(queued|running)\b/.test(part.status)) return;
           done();
           if (signal?.aborted) return reject(new Error("aborted"));
           const code = part.status === "done" ? 0 : Number(/exit (\d+)/.exec(part.status)?.[1] ?? NaN);
-          if (Number.isNaN(code)) onData(Buffer.from(`\n[${part.status}]\n`));
+          if (Number.isNaN(code)) onData(Buffer.from(`\n[${cleanLine(part.status)}]\n`));
           resolve({ exitCode: Number.isNaN(code) ? null : code });
         },
         fail(error) {
@@ -4482,7 +4502,8 @@ export default function (pi: ExtensionAPI) {
     const lines: string[] = [];
     for (const e of entries.sort((x, y) => x.id - y.id)) {
       const status = e.tool_status && !e.label.toLowerCase().includes(e.tool_status.toLowerCase()) ? ` (${e.tool_status})` : "";
-      lines.push(`${e.glyph} ${e.label}${status}`, ...e.lines.map((l) => `  ${l}`));
+      // (For a model, not a terminal: no escape of any kind, colour neither.)
+      lines.push(cleanLine(`${e.glyph} ${e.label}${status}`), ...e.lines.map((l) => cleanLine(`  ${l}`)));
     }
     return lines.length > count ? lines.slice(-count) : lines;
   }
@@ -4519,7 +4540,7 @@ export default function (pi: ExtensionAPI) {
         if (!(e instanceof HttpError) || (e.status !== 404 && e.status !== 409)) throw e;
         body = [e.status === 404 ? "(not running: its conversation is readable with `mj transcript`)" : "(changing state)"];
       }
-      return { content: [{ type: "text", text: [head, ...body].join("\n") }], details: { session: hit.id } };
+      return { content: [{ type: "text", text: [cleanLine(head), ...body.map(cleanLine)].join("\n") }], details: { session: hit.id } };
     },
   });
 

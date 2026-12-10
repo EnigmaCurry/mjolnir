@@ -17,7 +17,7 @@
 // Ids (session, workspace, profile, target) are not touched: they go back
 // to the daemon as they came, and the daemon's own configuration names them.
 
-import { sanitizeTerminalLine, sanitizeTerminalText } from "./elicitation.ts";
+import { sanitizeTerminalLine, sanitizeTerminalText, stripTerminalStrings } from "./elicitation.ts";
 
 /** Text for a multi-line message (a notification, a problem): newlines and tabs kept, every control sequence gone. */
 export function cleanMessage(text: string): string {
@@ -59,4 +59,48 @@ export function cleanOfficer<O extends { title: string; place?: string; machine?
     place: o.place === undefined ? undefined : cleanName(o.place) || undefined,
     machine: o.machine === undefined ? undefined : cleanName(o.machine) || undefined,
   };
+}
+
+// ---- conversation entries: colour kept, nothing else -----------------------
+
+/**
+ * The longest SGR parameter string kept. Real colour codes are short: a
+ * 24-bit foreground and background with bold and underline style is
+ * `1;4:3;38;2;255;255;255;48;2;255;255;255` (39 characters); 64 leaves room
+ * and refuses a run of digits sent to make the terminal parse at length.
+ */
+const SGR_PARAMS_MAX = 64;
+/** SGR only: ESC [ parameters m, the parameters digits, `;` and `:` (ITU T.416 colour). */
+const SGR_SPLIT_RE = new RegExp(`(\\x1b\\[[0-9;:]{0,${SGR_PARAMS_MAX}}m)`);
+const SGR_RE = new RegExp(`^\\x1b\\[[0-9;:]{0,${SGR_PARAMS_MAX}}m$`);
+/** Resets every style a line's own SGR may have left open. */
+export const SGR_RESET = "\x1b[0m";
+
+/**
+ * A conversation entry's text (an agent's or a tool's output, a label) with
+ * its colours kept and everything else the strict cleaning removes gone:
+ * OSC of every kind, DCS/SOS/PM/APC, every CSI but SGR (cursor movement,
+ * erase, modes), the C1 CSI, the other ESC sequences, C0 controls but TAB
+ * (and newline when `multiline`), C1, DEL and bidi controls. A CR becomes a
+ * line break (multiline) or a space. Whoever draws it ends each line with
+ * SGR_RESET, so a colour left open does not run on.
+ */
+export function cleanColored(text: string, opts: { multiline?: boolean } = {}): string {
+  const multiline = opts.multiline ?? false;
+  // OSC and string sequences first, on the whole text, so that an SGR inside
+  // one's payload goes with it.
+  const unwrapped = stripTerminalStrings(String(text ?? ""));
+  return unwrapped
+    .split(SGR_SPLIT_RE)
+    .map((part, i) => {
+      if (i % 2 === 1 && SGR_RE.test(part)) return part;
+      const strict = sanitizeTerminalText(part, { preserveNewlines: true });
+      return multiline ? strict : strict.replace(/\n/g, " ");
+    })
+    .join("");
+}
+
+/** A drawn line that may carry an entry's own colour, reset at its end. */
+export function endStyled(line: string): string {
+  return line.endsWith(SGR_RESET) ? line : line + SGR_RESET;
 }
