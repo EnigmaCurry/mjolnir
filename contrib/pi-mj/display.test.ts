@@ -179,8 +179,11 @@ test("mj.ts hands daemon, CLI and agent-face text to the terminal only through d
   assert.match(src, /return \[truncateToWidth\(head, width\), \.\.\.body\]\.map\(endStyled\);/);
   for (const kind of ["mj-entry"]) assert.match(src, new RegExp(`registerEntryRenderer\\("${kind}"[\\s\\S]{0,400}entryLines\\(`));
   assert.equal(count(/\bentry\.lines\b|\be\.lines\b/g), 6, "a new reader of an entry's lines: draw it through entryLines, or clean it");
-  // A `!` command's output, streamed from the session: colour kept, the rest gone.
-  assert.match(src, /onData\(Buffer\.from\(cleanColored\(now\.startsWith\(was\)/);
+  // A `!` command's output, streamed from the session: one stream cleaner a stream (out, err), nothing raw.
+  assert.match(src, /const cleaners = \{ out: createStreamCleaner\(\), err: createStreamCleaner\(\) \}/);
+  assert.match(src, /onData\(Buffer\.from\(cleaners\[k\]\(now\.slice\(was\.length\)\)\)\)/);
+  assert.match(src, /onData\(Buffer\.from\(`\\n\[…\]\\n\$\{cleaners\[k\]\(now\)\}`\)\)/);
+  assert.equal(count(/onData\(Buffer\.from\(/g), 4, "a new write to the ! shell's output: clean it");
   // The session view's flash line and /copy pick's menu.
   assert.match(src, /flash = \{ text: cleanLine\(text\), tone \}/);
   assert.match(src, /const labels = choices\.map\(\(c\) => cleanLine\(c\.label\)\)/);
@@ -189,7 +192,14 @@ test("mj.ts hands daemon, CLI and agent-face text to the terminal only through d
   assert.match(src, /text: \[cleanLine\(head\), \.\.\.body\.map\(cleanLine\)\]\.join\("\\n"\)/);
 
   // A confirmation's question (suspend's blockers and lost files) is cleaned in choose().
-  assert.match(src, /ctx\.ui\.select\(cleanMessage\(question\), safeFirst/);
+  // pi's dialogs: one raw call each, in the wrappers, which clean titles, options, placeholders and messages.
+  assert.equal(count(/\.ui\.select\(/g), 1, "a raw ctx.ui.select: use uiSelect");
+  assert.equal(count(/\.ui\.input\(/g), 1, "a raw ctx.ui.input: use uiInput");
+  assert.equal(count(/\.ui\.confirm\(/g), 1, "a raw ctx.ui.confirm: use uiConfirm");
+  assert.match(src, /const shown = options\.map\(cleanLine\);\n\s+const picked = await ctx\.ui\.select\(cleanMessage\(title\), shown, opts\);/);
+  assert.match(src, /return ctx\.ui\.input\(cleanMessage\(title\), placeholder === undefined \? undefined : cleanLine\(placeholder\), opts\)/);
+  assert.match(src, /return ctx\.ui\.confirm\(cleanMessage\(title\), cleanMessage\(message\), opts\)/);
+  assert.ok(count(/\buiSelect\(ctx,/g) >= 20 && count(/\buiInput\(ctx,/g) >= 9 && count(/\buiConfirm\(ctx,/g) >= 1);
 });
 
 // ---- conversation entries: colour kept, nothing else ------------------------

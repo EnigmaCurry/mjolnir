@@ -104,3 +104,73 @@ export function cleanColored(text: string, opts: { multiline?: boolean } = {}): 
 export function endStyled(line: string): string {
   return line.endsWith(SGR_RESET) ? line : line + SGR_RESET;
 }
+
+// ---- a streamed command's output ---------------------------------------------
+
+/**
+ * Cleans a command's output as it streams in, chunk by chunk, so that a
+ * sequence or a CRLF split between two chunks is treated as it is whole.
+ * A small state machine of the terminal's own (ECMA-48: ground, ESC, CSI,
+ * and the control strings OSC/DCS/SOS/PM/APC) that keeps printable text,
+ * TAB and newline and drops everything else: every escape sequence, colour
+ * included (pi strips colour from this output anyway), C0, C1, DEL, bidi
+ * controls and CR (pi drops CR too, so a progress bar's updates run
+ * together as before). Nothing is held back: a sequence still open at the
+ * end of a chunk is remembered as a state, not as text, so no buffer grows.
+ */
+export function createStreamCleaner(): (chunk: string) => string {
+  type State = "ground" | "esc" | "csi" | "string" | "stringEsc";
+  let state: State = "ground";
+  const BIDI = /[؜‎‏‪-‮⁦-⁩]/;
+  return (chunk: string): string => {
+    let out = "";
+    for (let i = 0; i < chunk.length; i++) {
+      const ch = chunk[i];
+      const c = ch.charCodeAt(0);
+      switch (state) {
+        case "esc":
+          if (ch === "[") state = "csi";
+          else if (ch === "]" || ch === "P" || ch === "X" || ch === "^" || ch === "_") state = "string";
+          else if (c >= 0x20 && c <= 0x2f) state = "esc"; // intermediates: wait for the final byte
+          else if (c >= 0x30 && c <= 0x7e) state = "ground"; // the final byte ends it
+          else if (c === 0x1b) state = "esc";
+          else {
+            state = "ground";
+            i--; // a control inside an escape: taken as itself, in ground
+          }
+          continue;
+        case "csi":
+          if (c >= 0x20 && c <= 0x3f) continue; // parameters and intermediates
+          if (c >= 0x40 && c <= 0x7e) {
+            state = "ground";
+            continue;
+          }
+          state = "ground";
+          i--;
+          continue;
+        case "string":
+          if (c === 0x07 || c === 0x9c) state = "ground";
+          else if (c === 0x1b) state = "stringEsc";
+          continue;
+        case "stringEsc":
+          if (ch === "\\") {
+            state = "ground";
+            continue;
+          }
+          // An ESC that is not ST ends the string and starts a sequence of its own.
+          state = "esc";
+          i--;
+          continue;
+        default:
+          break;
+      }
+      if (c === 0x1b) state = "esc";
+      else if (c === 0x9b) state = "csi";
+      else if (c === 0x9d || c === 0x90 || c === 0x98 || c === 0x9e || c === 0x9f) state = "string";
+      else if (ch === "\n" || ch === "\t") out += ch;
+      else if (c < 0x20 || (c >= 0x7f && c <= 0x9f) || BIDI.test(ch)) continue;
+      else out += ch;
+    }
+    return out;
+  };
+}

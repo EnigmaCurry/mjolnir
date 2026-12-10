@@ -74,7 +74,7 @@ import {
   type ElicitationWatch,
   type ThreadOverlayHandle,
 } from "./elicitation.ts";
-import { cleanColored, cleanLine, cleanMessage, cleanName, cleanOfficer, cleanRow, cleanSettings, endStyled } from "./display.ts";
+import { cleanColored, cleanLine, cleanMessage, cleanName, cleanOfficer, cleanRow, cleanSettings, createStreamCleaner, endStyled } from "./display.ts";
 import { foldChildren, foldText, isInactive, orderRows, stampRows, type Stamps } from "./order.ts";
 import {
   applyScrollDelta,
@@ -493,6 +493,43 @@ export default function (pi: ExtensionAPI) {
    */
   function notify(ctx: Pick<ExtensionContext, "ui">, message: string, type?: Parameters<ExtensionContext["ui"]["notify"]>[1]): void {
     ctx.ui.notify(cleanMessage(message), type);
+  }
+
+  /**
+   * pi's dialogs, the same way: every title, option, placeholder and message
+   * is cleaned (display.ts) at this one boundary, since they carry titles,
+   * paths, names and tools' error text. A menu answers with the caller's own
+   * option, mapped back by position, so values and ids go on untouched.
+   */
+  async function uiSelect(
+    ctx: Pick<ExtensionContext, "ui">,
+    title: string,
+    options: string[],
+    opts?: Parameters<ExtensionContext["ui"]["select"]>[2],
+  ): Promise<string | undefined> {
+    const shown = options.map(cleanLine);
+    const picked = await ctx.ui.select(cleanMessage(title), shown, opts);
+    if (picked === undefined) return undefined;
+    const at = shown.indexOf(picked);
+    return at < 0 ? undefined : options[at];
+  }
+
+  function uiInput(
+    ctx: Pick<ExtensionContext, "ui">,
+    title: string,
+    placeholder?: string,
+    opts?: Parameters<ExtensionContext["ui"]["input"]>[2],
+  ): Promise<string | undefined> {
+    return ctx.ui.input(cleanMessage(title), placeholder === undefined ? undefined : cleanLine(placeholder), opts);
+  }
+
+  function uiConfirm(
+    ctx: Pick<ExtensionContext, "ui">,
+    title: string,
+    message: string,
+    opts?: Parameters<ExtensionContext["ui"]["confirm"]>[2],
+  ): Promise<boolean> {
+    return ctx.ui.confirm(cleanMessage(title), cleanMessage(message), opts);
   }
 
   function phase(row: Row | undefined): string {
@@ -1505,7 +1542,7 @@ export default function (pi: ExtensionAPI) {
       (r) =>
         `${short(r.id)}  ${phase(r).padEnd(10)} ${r.title}  ·  ${workspaceLabel(r.workspace_id)} on ${r.target_id}`,
     );
-    const picked = await ctx.ui.select(question, labels);
+    const picked = await uiSelect(ctx, question, labels);
     return picked ? rows[labels.indexOf(picked)] : undefined;
   }
 
@@ -1564,8 +1601,8 @@ export default function (pi: ExtensionAPI) {
 
   /** A menu whose first answer is the safe one, unless `safeFirst` is false. */
   async function choose(ctx: ExtensionContext, question: string, go: string, stay: string, safeFirst: boolean): Promise<boolean> {
-    // (The question can list the daemon's paths, remedies and stash messages: cleaned here.)
-    const answer = await ctx.ui.select(cleanMessage(question), safeFirst ? [stay, go] : [go, stay]);
+    // (The question can list the daemon's paths, remedies and stash messages: uiSelect cleans it.)
+    const answer = await uiSelect(ctx, question, safeFirst ? [stay, go] : [go, stay]);
     return answer === go;
   }
 
@@ -1687,12 +1724,12 @@ export default function (pi: ExtensionAPI) {
       }
       const targets = options.targets.filter((t) => !t.runtime_missing);
       const tLabels = targets.map((t) => `${t.id} (${t.kind})${t.id === row.target_id ? " · where it is" : ""}`);
-      const t = await ctx.ui.select(`Move "${row.title}" to which target?`, tLabels);
+      const t = await uiSelect(ctx, `Move "${row.title}" to which target?`, tLabels);
       if (!t) return;
       target = targets[tLabels.indexOf(t)].id;
       const profiles = [row.profile_id, ...options.profiles.map((p) => p.id).filter((id) => id !== row.profile_id)];
       const pLabels = profiles.map((id) => (id === row.profile_id ? `${id} · keep it` : id));
-      const pr = await ctx.ui.select("On which profile?", pLabels);
+      const pr = await uiSelect(ctx, "On which profile?", pLabels);
       if (!pr) return;
       profile = profiles[pLabels.indexOf(pr)];
     }
@@ -1779,7 +1816,7 @@ export default function (pi: ExtensionAPI) {
     // A menu, not confirm(): confirm's cursor starts on Yes, and one stray
     // Enter must not destroy anything. Keeping it is the first choice.
     const keep = "No, keep it";
-    const answer = await ctx.ui.select(
+    const answer = await uiSelect(ctx,
       `Destroy "${row.title}"? It is ${phase(row)} on ${row.target_id}. This permanently removes the session, ` +
         `its environment and its recovery copy` +
         (children ? `, and its ${children} sub-agent${children > 1 ? "s" : ""}` : "") +
@@ -1812,7 +1849,7 @@ export default function (pi: ExtensionAPI) {
     }
     // As for destroy: keeping it is the first choice, so a stray Enter keeps it.
     const keep = "No, keep it";
-    const answer = await ctx.ui.select(`Remove the empty workspace "${cleanName(name)}"?`, [keep, "Yes, remove it"]);
+    const answer = await uiSelect(ctx, `Remove the empty workspace "${cleanName(name)}"?`, [keep, "Yes, remove it"]);
     if (!answer || answer === keep) return;
     try {
       await daemon.request("POST", `/workspaces/${encodeURIComponent(id)}/close`);
@@ -1931,7 +1968,7 @@ export default function (pi: ExtensionAPI) {
     }
     const where = row ? ` on ${row.target_id}` : "";
     const yes = ctx.hasUI
-      ? await aside(() => ctx.ui.confirm(
+      ? await aside(() => uiConfirm(ctx,
           `Resume "${a.title}"?`,
           `It is ${phase(row)}. Resuming restores its checkpoint${where}` +
             (prompt ? ", then sends what you typed." : "."),
@@ -2083,7 +2120,7 @@ export default function (pi: ExtensionAPI) {
       (t) =>
         `${t.id}: ${targetMeaning(t.kind, t.host)}${t.availability === "unknown" ? " (not checked yet)" : ""}`,
     );
-    const picked = await ctx.ui.select("Where should the session run?", labels);
+    const picked = await uiSelect(ctx, "Where should the session run?", labels);
     return picked ? targets[labels.indexOf(picked)].id : undefined;
   }
 
@@ -2126,7 +2163,7 @@ export default function (pi: ExtensionAPI) {
       const same = p.id.replace(/[^a-z]/gi, "").toLowerCase() === p.harness.replace(/[^a-z]/gi, "").toLowerCase();
       return same ? name : `${name.padEnd(width)}   (profile ${p.id})`;
     });
-    const picked = await ctx.ui.select("Which harness should run it?", labels);
+    const picked = await uiSelect(ctx, "Which harness should run it?", labels);
     return picked ? profiles[labels.indexOf(picked)].id : undefined;
   }
 
@@ -2219,7 +2256,7 @@ export default function (pi: ExtensionAPI) {
       : forge
         ? "\nFix or remove that origin to publish it."
         : "\nTo publish new projects to a Forgejo of your own, see contrib/forgejo in the Mjolnir fork.";
-    const answer = await ctx.ui.select(`${why}${hint}`, choices);
+    const answer = await uiSelect(ctx, `${why}${hint}`, choices);
     if (answer === LOCAL && local) return { local: local.id };
     if (answer !== PREPARE) return "cancel";
     return (await prepareAndPublish(ctx, cwd, isRepo, hasCommit)) ? "ok" : "cancel";
@@ -2245,8 +2282,8 @@ export default function (pi: ExtensionAPI) {
     const REPUBLISH = "Publish it to your Forgejo again (the push recreates the repository)";
     const LOCAL = local ? `Run on ${local.id} instead (this folder, on this machine)` : undefined;
     const choices = [...(onForge ? [REPUBLISH] : []), ...(LOCAL ? [LOCAL] : []), "Cancel"];
-    const answer = await ctx.ui.select(
-      `${targetId} clones the project from origin, which cannot be reached:\n  ${origin}\n  ${reason}`,
+    const answer = await uiSelect(ctx,
+      `${targetId} clones the project from origin, which cannot be reached:\n  ${cleanLine(origin)}\n  ${cleanLine(reason)}`,
       choices,
     );
     if (answer === LOCAL && local) return { local: local.id };
@@ -2291,7 +2328,7 @@ export default function (pi: ExtensionAPI) {
           const shown = files.slice(0, 15).map((f) => `  ${f}`);
           if (files.length > 15) shown.push(`  … and ${files.length - 15} more`);
           const COMMIT = files.length === 1 ? "Commit this file" : `Commit these ${files.length} files`;
-          const answer = await ctx.ui.select(
+          const answer = await uiSelect(ctx,
             ["The first commit would contain (leave out build output and secrets with a .gitignore first):", ...shown].join("\n"),
             ["Cancel (the folder stays a Git repository; nothing is committed)", COMMIT],
           );
@@ -2314,13 +2351,13 @@ export default function (pi: ExtensionAPI) {
         break;
       } catch (e) {
         const typed = (
-          await ctx.ui.input(`${(e as Error).message.replace(/^forgejo-repo: /, "")}. Repository name:`, name)
+          await uiInput(ctx, `${cleanName((e as Error).message.replace(/^forgejo-repo: /, ""))}. Repository name:`, name)
         )?.trim();
         if (!typed) return false;
         name = typed;
       }
     }
-    const description = (await ctx.ui.input(`One-line description of ${name} (optional)`, ""))?.trim();
+    const description = (await uiInput(ctx, `One-line description of ${name} (optional)`, ""))?.trim();
     try {
       await git(cwd, ["remote", "add", "origin", url]);
       notify(ctx, `mj: publishing to ${url}…`, "info");
@@ -2380,7 +2417,7 @@ export default function (pi: ExtensionAPI) {
     const DEFAULT = `Agents commit and push straight to ${branch}`;
     const preferred = defaultBranchRule();
     const choices = preferred === "default" ? [DEFAULT, BRANCH] : [BRANCH, DEFAULT];
-    const answer = await ctx.ui.select(
+    const answer = await uiSelect(ctx,
       `How should agents treat ${branch}? This is written into AGENTS.md, which every session's agent reads.`,
       [...choices, "Cancel"],
     );
@@ -2492,11 +2529,11 @@ export default function (pi: ExtensionAPI) {
     }
     offer(ctx.cwd, "pi's folder");
     choices.push({ label: "Another folder…" });
-    const answer = await ctx.ui.select("New session for which project?", choices.map((c) => c.label));
+    const answer = await uiSelect(ctx, "New session for which project?", choices.map((c) => c.label));
     const choice = choices.find((c) => c.label === answer);
     if (!choice) return undefined;
     if (choice.folder) return { folder: choice.folder, workspace: choice.workspace };
-    const typed = (await ctx.ui.input("Folder for the new session", tidy(ctx.cwd)))?.trim();
+    const typed = (await uiInput(ctx, "Folder for the new session", tidy(ctx.cwd)))?.trim();
     if (!typed) return undefined;
     const folder = typed.startsWith("~") ? join(homedir(), typed.slice(1)) : typed.startsWith("/") ? typed : join(ctx.cwd, typed);
     if (!existsSync(folder)) {
@@ -2674,7 +2711,7 @@ export default function (pi: ExtensionAPI) {
       const labels = choices.map(
         (c) => `${cleanName(c.name)}${c.description ? `: ${cleanName(c.description)}` : ""}${c.value === option!.current ? "  (current)" : ""}`,
       );
-      const picked = await ctx.ui.select(`${cleanName(option.label)} for ${row.title}`, labels);
+      const picked = await uiSelect(ctx, `${cleanName(option.label)} for ${row.title}`, labels);
       if (picked === undefined) return;
       value = choices[labels.indexOf(picked)].value;
     }
@@ -2728,9 +2765,9 @@ export default function (pi: ExtensionAPI) {
       pi.appendEntry("mj-diff", { title: row.title, heading: `changes since ${summary.base.slice(0, 8)}`, text: summary.diff.trimEnd() });
     }
     const all = `All ${files.length} files`;
-    const labels = [...(files.length > 1 ? [all] : []), ...files.map((f) => `${f.path}  +${f.insertions} −${f.deletions}${f.binary ? " (binary)" : ""}`)];
+    const labels = [...(files.length > 1 ? [all] : []), ...files.map((f) => `${cleanName(f.path)}  +${f.insertions} −${f.deletions}${f.binary ? " (binary)" : ""}`)];
     for (;;) {
-      const picked = await ctx.ui.select(`${row.title}: show the diff of (Esc when done)`, labels);
+      const picked = await uiSelect(ctx, `${row.title}: show the diff of (Esc when done)`, labels);
       if (picked === undefined) return;
       const paths = picked === all ? files.map((f) => f.path) : [files[labels.indexOf(picked) - (files.length > 1 ? 1 : 0)].path];
       await writeDiff(ctx, row, paths);
@@ -2761,12 +2798,12 @@ export default function (pi: ExtensionAPI) {
       "Branch: push its work to the project's remote as a branch",
       "Bundle: a git bundle of its commits",
     ];
-    const picked = await ctx.ui.select(`Export ${row.title}'s work as`, kinds);
+    const picked = await uiSelect(ctx, `Export ${row.title}'s work as`, kinds);
     if (picked === undefined) return;
     const kind = (["patch", "branch", "bundle"] as const)[kinds.indexOf(picked)];
     const slug = row.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || short(row.id);
     if (kind === "branch") {
-      const typed = (await ctx.ui.input(`Branch name (Enter: mj/${slug})`, `mj/${slug}`))?.trim();
+      const typed = (await uiInput(ctx, `Branch name (Enter: mj/${slug})`, `mj/${slug}`))?.trim();
       if (typed === undefined) return;
       const branch = typed || `mj/${slug}`;
       if (!(await choose(ctx, `Push ${row.title}'s work to its project's remote as ${branch}?`, "Push it", "Not now", true))) return;
@@ -2779,7 +2816,7 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     const fallback = join(ctx.cwd, `${slug}.${kind}`);
-    const typed = (await ctx.ui.input(`Save the ${kind} to (Enter: ${fallback})`, fallback))?.trim();
+    const typed = (await uiInput(ctx, `Save the ${kind} to (Enter: ${fallback})`, fallback))?.trim();
     if (typed === undefined) return;
     const target = !typed
       ? fallback
@@ -2969,7 +3006,7 @@ export default function (pi: ExtensionAPI) {
       if (signal?.aborted) return undefined;
       const fTitle = sanitizeTerminalLine(f.title);
       const fDesc = f.description ? sanitizeTerminalLine(f.description) : "";
-      const got = await ctx.ui.input(
+      const got = await uiInput(ctx,
         `${fTitle}${fDesc ? `: ${fDesc}` : ""}${optional ? " (Enter to skip)" : ""}`,
         "",
         { signal },
@@ -3007,7 +3044,7 @@ export default function (pi: ExtensionAPI) {
       if (f.kind === "single_select" || f.kind === "boolean") {
         const choices = f.kind === "boolean" ? ["Yes", "No"] : labels;
         const extra = [...(companion && !detail ? [OWN] : []), ...(f.required ? [] : [SKIP]), DECLINE];
-        const picked = await ctx.ui.select(question, [...choices, ...extra], { signal });
+        const picked = await uiSelect(ctx, question, [...choices, ...extra], { signal });
         if (signal?.aborted) return "closed";
         if (picked === undefined) return undefined;
         if (picked === DECLINE) return "decline";
@@ -3048,7 +3085,7 @@ export default function (pi: ExtensionAPI) {
       } else if (f.kind === "integer" || f.kind === "number") {
         for (;;) {
           if (signal?.aborted) return "closed";
-          const raw = await ctx.ui.input(question, f.required ? "" : "Enter to skip", { signal });
+          const raw = await uiInput(ctx, question, f.required ? "" : "Enter to skip", { signal });
           if (signal?.aborted) return "closed";
           if (raw === undefined) return undefined;
           if (!raw.trim() && !f.required) break;
@@ -3064,7 +3101,7 @@ export default function (pi: ExtensionAPI) {
             `${f.minimum !== undefined ? ` from ${f.minimum}` : ""}${f.maximum !== undefined ? ` to ${f.maximum}` : ""}`, "warning");
         }
       } else {
-        const got = await ctx.ui.input(question, f.required ? "" : "Enter to skip", { signal });
+        const got = await uiInput(ctx, question, f.required ? "" : "Enter to skip", { signal });
         if (signal?.aborted) return "closed";
         if (got === undefined) return undefined;
         if (got.trim()) content[f.id] = got.trim();
@@ -3112,7 +3149,7 @@ export default function (pi: ExtensionAPI) {
     const text = recipeText(chosen);
     const branch = (await git(folder, ["symbolic-ref", "--short", "HEAD"]).catch(() => "")) || "HEAD";
     const COMMIT = `Commit mise.toml and push it to origin ${branch}`;
-    const answer = await ctx.ui.select(
+    const answer = await uiSelect(ctx,
       ["mise.toml:", ...text.trimEnd().split("\n").map((l) => `  ${l}`)].join("\n"),
       [COMMIT, "Write it but do not commit (sessions get it once it is pushed)", "Cancel"],
     );
@@ -3171,11 +3208,11 @@ export default function (pi: ExtensionAPI) {
       const otherLabels = others.map(cleanName);
       const NEW = "New workspace…";
       const ownLabel = `${cleanName(own)}   (this folder's${existing.includes(own) ? "" : ", new"})`;
-      const answer = await ctx.ui.select("Which workspace?", [ownLabel, ...otherLabels, NEW]);
+      const answer = await uiSelect(ctx, "Which workspace?", [ownLabel, ...otherLabels, NEW]);
       if (!answer) return;
       let name = answer === ownLabel ? own : (others[otherLabels.indexOf(answer)] ?? answer);
       if (answer === NEW) {
-        const typed = (await ctx.ui.input(`New workspace name (empty: ${own})`, own))?.trim();
+        const typed = (await uiInput(ctx, `New workspace name (empty: ${own})`, own))?.trim();
         if (typed === undefined) return;
         name = typed || own;
       }
@@ -3414,7 +3451,7 @@ export default function (pi: ExtensionAPI) {
             return;
           }
           const labels = choices.map((c) => cleanLine(c.label));
-          const chosenLabel = await aside(() => ctx.ui.select("Copy which entry?", labels));
+          const chosenLabel = await aside(() => uiSelect(ctx, "Copy which entry?", labels));
           if (!chosenLabel) return;
           const picked = choices[labels.indexOf(chosenLabel)];
           if (!picked) return;
@@ -4271,6 +4308,8 @@ export default function (pi: ExtensionAPI) {
     ranHereIds.add(id);
     pi.appendEntry("mj-shell", { command_id: id }); // so a /reload still leaves it out of the chat
     const sent = { out: "", err: "" };
+    // One cleaner a stream, so a sequence or CRLF split between two updates is cleaned whole (display.ts).
+    const cleaners = { out: createStreamCleaner(), err: createStreamCleaner() };
     // Say where it runs before anything else: the block looks like pi's own.
     const row = sessions.get(a.id)!;
     const workspace = workspaceLabel(row.workspace_id);
@@ -4290,9 +4329,13 @@ export default function (pi: ExtensionAPI) {
             const now = part[k];
             const was = sent[k];
             if (now === was) continue;
-            // Long output is cut while it runs and replaced by its tail at the end.
-            // (The session's command output: colour kept, every other control gone.)
-            onData(Buffer.from(cleanColored(now.startsWith(was) ? now.slice(was.length) : `\n[…]\n${now}`, { multiline: true })));
+            // Long output is cut while it runs and replaced by its tail at the end:
+            // that text starts afresh, and so does its cleaner.
+            if (now.startsWith(was)) onData(Buffer.from(cleaners[k](now.slice(was.length))));
+            else {
+              cleaners[k] = createStreamCleaner();
+              onData(Buffer.from(`\n[…]\n${cleaners[k](now)}`));
+            }
             sent[k] = now;
           }
           if (/^(queued|running)\b/.test(part.status)) return;
