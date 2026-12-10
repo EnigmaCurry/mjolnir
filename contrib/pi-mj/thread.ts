@@ -7,6 +7,7 @@
 // (thread.test.ts).
 
 import { spawn } from "node:child_process";
+import { sanitizeTerminalText } from "./elicitation.ts";
 
 /** Subset of mj.ts's Entry that this module reads and produces. */
 export interface ThreadEntry {
@@ -444,8 +445,18 @@ export function isAnswerEntry(entry: Pick<ThreadEntry, "role" | "lines">): boole
   return (entry.role === "agent" || entry.role === "plan-proposal") && entry.lines.some((l) => l.trim().length > 0);
 }
 
+/**
+ * An entry's text as it is copied: no control sequence of any kind (an
+ * agent's `ESC[201~` must not end a shell's bracketed paste), TAB and
+ * newlines kept.
+ */
 export function entryPlainText(entry: Pick<ThreadEntry, "lines">): string {
-  return entry.lines.join("\n");
+  return clipboardText(entry.lines.join("\n"));
+}
+
+/** Text for the clipboard (wl-copy, pbcopy, OSC 52): strictly cleaned, TAB and newlines kept. */
+export function clipboardText(text: string): string {
+  return sanitizeTerminalText(text, { preserveNewlines: true });
 }
 
 /**
@@ -708,7 +719,9 @@ export function runDetachedClipboardCommand(command: string, args: string[], inp
  *   conservative 100 KB encoded threshold (or as a fallback if no local tool
  *   succeeds).
  */
-export async function copyToClipboard(text: string, deps: ClipboardDeps = {}): Promise<CopyResult> {
+export async function copyToClipboard(raw: string, deps: ClipboardDeps = {}): Promise<CopyResult> {
+  // (The one way to the clipboard: whatever a caller hands in is cleaned here.)
+  const text = clipboardText(raw);
   const platform = deps.platform ?? process.platform;
   const env = deps.env ?? process.env;
   const isTTY = deps.isTTY ?? Boolean(process.stdout.isTTY);

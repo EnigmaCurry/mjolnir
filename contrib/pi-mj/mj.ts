@@ -74,6 +74,7 @@ import {
   type ElicitationWatch,
   type ThreadOverlayHandle,
 } from "./elicitation.ts";
+import { cleanColored, cleanLine, cleanMessage, cleanName, cleanOfficer, cleanRow, cleanSettings, createStreamCleaner, endStyled } from "./display.ts";
 import { foldChildren, foldText, isInactive, orderRows, stampRows, type Stamps } from "./order.ts";
 import {
   applyScrollDelta,
@@ -455,7 +456,13 @@ interface Attached {
 export default function (pi: ExtensionAPI) {
   const daemon = new Daemon();
   const sessions = new Map<string, Row>();
+  /**
+   * Workspace id → its REAL name, as the daemon has it: what goes back to
+   * the daemon and `mj` (`--workspace`). Shown only through workspaceLabel.
+   */
   const workspaces = new Map<string, string>();
+  /** A workspace's name as shown: cleaned of control sequences (display.ts). */
+  const workspaceLabel = (id: string) => cleanName(workspaces.get(id) ?? "") || id.slice(0, 8);
   let cursor: Cursor | null = null;
   let feed: AbortController | undefined;
   let link = "connecting";
@@ -478,6 +485,52 @@ export default function (pi: ExtensionAPI) {
   // ---- display -------------------------------------------------------------
 
   const short = (id: string) => id.slice(0, 8);
+
+  /**
+   * Every notification pi-mj shows goes through here: it carries titles,
+   * names and the daemon's or the CLI's error text, cleaned of control
+   * sequences at this one boundary (display.ts).
+   */
+  function notify(ctx: Pick<ExtensionContext, "ui">, message: string, type?: Parameters<ExtensionContext["ui"]["notify"]>[1]): void {
+    ctx.ui.notify(cleanMessage(message), type);
+  }
+
+  /**
+   * pi's dialogs, the same way: every title, option, placeholder and message
+   * is cleaned (display.ts) at this one boundary, since they carry titles,
+   * paths, names and tools' error text. A menu answers with the caller's own
+   * option, mapped back by position, so values and ids go on untouched.
+   */
+  async function uiSelect(
+    ctx: Pick<ExtensionContext, "ui">,
+    title: string,
+    options: string[],
+    opts?: Parameters<ExtensionContext["ui"]["select"]>[2],
+  ): Promise<string | undefined> {
+    const shown = options.map(cleanLine);
+    const picked = await ctx.ui.select(cleanMessage(title), shown, opts);
+    if (picked === undefined) return undefined;
+    const at = shown.indexOf(picked);
+    return at < 0 ? undefined : options[at];
+  }
+
+  function uiInput(
+    ctx: Pick<ExtensionContext, "ui">,
+    title: string,
+    placeholder?: string,
+    opts?: Parameters<ExtensionContext["ui"]["input"]>[2],
+  ): Promise<string | undefined> {
+    return ctx.ui.input(cleanMessage(title), placeholder === undefined ? undefined : cleanLine(placeholder), opts);
+  }
+
+  function uiConfirm(
+    ctx: Pick<ExtensionContext, "ui">,
+    title: string,
+    message: string,
+    opts?: Parameters<ExtensionContext["ui"]["confirm"]>[2],
+  ): Promise<boolean> {
+    return ctx.ui.confirm(cleanMessage(title), cleanMessage(message), opts);
+  }
 
   function phase(row: Row | undefined): string {
     if (!row) return "gone";
@@ -580,7 +633,7 @@ export default function (pi: ExtensionAPI) {
         const list = (JSON.parse(stdout).officers ?? []) as { session?: string; from?: string; machine?: string; title?: string; name?: string; place?: { name?: string } }[];
         const next = new Map<string, Officer>();
         for (const o of list) {
-          if (o.session && (o.from ?? "mjolnir") === "mjolnir") next.set(o.session, { title: o.title || o.name || "", name: o.name || undefined, place: o.place?.name, machine: o.machine || undefined });
+          if (o.session && (o.from ?? "mjolnir") === "mjolnir") next.set(o.session, cleanOfficer({ title: o.title || o.name || "", name: o.name || undefined, place: o.place?.name, machine: o.machine || undefined }));
         }
         const same = next.size === officers.size && [...next].every(([k, v]) => officers.get(k)?.title === v.title && officers.get(k)?.place === v.place && officers.get(k)?.machine === v.machine);
         if (same) return;
@@ -620,13 +673,17 @@ export default function (pi: ExtensionAPI) {
     officer?: string,
   ): string[] {
     // (An agent's line is its officer's, rank and name, when it has one aboard.)
-    const label = officer && entry.role === "agent" ? officer : entry.label;
-    const head = theme.fg(toneColor(entry.tone) as never, `${entry.glyph} ${label}`) +
+    // Everything of the entry's is the daemon's: its colours are kept, every
+    // other control sequence goes (display.ts), and each drawn line ends with
+    // a reset so a colour it left open runs on into nothing.
+    const label = officer && entry.role === "agent" ? officer : cleanColored(entry.label ?? "");
+    const head = theme.fg(toneColor(entry.tone) as never, `${cleanColored(entry.glyph ?? "")} ${label}`) +
       (title ? theme.fg("dim", ` · ${title}`) : "");
-    let lines = entry.lines;
+    const raw = entry.lines.map((line) => cleanColored(line));
+    let lines = raw;
     if (!expanded) lines = compactMailbox(lines);
     if (entry.role === "tool" && !expanded && lines.length > 6) {
-      lines = [...lines.slice(0, 6), `… ${entry.lines.length - 6} more lines`];
+      lines = [...lines.slice(0, 6), `… ${raw.length - 6} more lines`];
     }
     let body: string[];
     if (entry.role === "agent" || entry.role === "user" || entry.role === "plan-proposal" || entry.role === "plan") {
@@ -635,7 +692,7 @@ export default function (pi: ExtensionAPI) {
       const color = entry.role === "tool" ? "muted" : "dim";
       body = lines.flatMap((line) => wrapIndented(line, width, "  ").map((part) => theme.fg(color, part)));
     }
-    return [truncateToWidth(head, width), ...body];
+    return [truncateToWidth(head, width), ...body].map(endStyled);
   }
 
   /**
@@ -648,8 +705,10 @@ export default function (pi: ExtensionAPI) {
     return compactMailboxLines(lines);
   }
 
-  function note(lines: string[]): void {
+  function note(raw: string[]): void {
     if (!live) return;
+    // (Notes carry daemon and CLI error text: cleaned here, once, for pi's chat and the session's view.)
+    const lines = raw.map(cleanLine);
     // (While a session's view is up, its notes are shown there, not in pi's chat.)
     if (attached && THREAD_VIEW) {
       attached.notes.push(lines);
@@ -686,7 +745,7 @@ export default function (pi: ExtensionAPI) {
           if (!a) return [];
           const row = sessions.get(a.id);
           // From the outside in: workspace and target, the session, its state.
-          const where = row ? `${workspaces.get(row.workspace_id) ?? short(row.workspace_id)} on ${row.target_id} → ` : "";
+          const where = row ? `${workspaceLabel(row.workspace_id)} on ${row.target_id} → ` : "";
           const activity = row?.activity && !/^\[?idle\]?$/i.test(row.activity) ? ` · ${row.activity}` : "";
           // The daemon's queue, and prompts this console holds until it takes them.
           const waiting = queuedCount(row) + a.pending.length;
@@ -772,7 +831,7 @@ export default function (pi: ExtensionAPI) {
       const session = await daemon.request<{ config_options?: ConfigOption[] }>("GET", `/sessions/${id}`);
       // A session that is not running reports no settings; the previous values stay.
       if (session.config_options?.length) {
-        const values = new Map(session.config_options.flatMap((o) => (o.current ? [[o.key, o.current] as const] : [])));
+        const values = cleanSettings(session.config_options);
         if (settings.get(id)?.ref === ref) settings.set(id, { ref, values });
       }
     } catch {
@@ -973,7 +1032,7 @@ export default function (pi: ExtensionAPI) {
                 : "is unreachable";
         const text = attentionText(now);
         const safeTitle = sanitizeTerminalLine(now.title) || short(now.id);
-        ui.ui.notify(
+        notify(ui,
           `mj: ${safeTitle} ${what}${text ? `: ${truncateToWidth(text, 160)}` : ""} (F1)`,
           now.attention === "failed" || now.attention === "unreachable" ? "error" : "warning",
         );
@@ -1062,7 +1121,7 @@ export default function (pi: ExtensionAPI) {
       const n = count(attention);
       if (n) status += ` · ${n} ${label}`;
     }
-    ui.ui.setStatus("mj", status);
+    ui.ui.setStatus("mj", cleanLine(status));
     footer();
 
     if (!attached || THREAD_VIEW) {
@@ -1095,7 +1154,7 @@ export default function (pi: ExtensionAPI) {
           : ["? the agent's reply above asks you something: type your answer, or /mj dismiss to clear this"];
         for (const line of lines) out.push(...wrapIndented(line, width, "").map((part) => theme.fg("warning", part)));
       }
-      if (a.problem) out.push(...wrapIndented(a.problem, width, "").map((part) => theme.fg("error", part)));
+      if (a.problem) out.push(...wrapIndented(cleanLine(a.problem), width, "").map((part) => theme.fg("error", part)));
       // Where input goes and how the session stands is the footer's (footer()).
       const rows = typeof tui?.terminal?.rows === "number" ? tui.terminal.rows : process.stdout.rows || 40;
       const budget = Math.max(6, Math.floor(rows / 2));
@@ -1165,7 +1224,7 @@ export default function (pi: ExtensionAPI) {
       } catch (e) {
         if (signal.aborted) return;
         if (!(e instanceof Error && e.message.startsWith("events:"))) daemon.forget();
-        link = `reconnecting (${(e as Error).message})`;
+        link = `reconnecting (${cleanName((e as Error).message)})`; // (shown on the status line and the map)
         activeFormWatch?.sync();
         refresh();
       } finally {
@@ -1186,8 +1245,9 @@ export default function (pi: ExtensionAPI) {
       sessions.clear();
       // States already there when the console connects are not news.
       for (const row of frame.snapshot.sessions) {
-        sessions.set(row.id, row);
-        checkAlert(row, !alertSeen.has(row.id));
+        const clean = cleanRow(row);
+        sessions.set(clean.id, clean);
+        checkAlert(clean, !alertSeen.has(clean.id));
       }
       workspaces.clear();
       for (const w of frame.snapshot.workspaces ?? []) workspaces.set(w.id, w.name);
@@ -1198,9 +1258,10 @@ export default function (pi: ExtensionAPI) {
       }
       for (const [id, row] of frame.sessions) {
         if (row) {
-          sessions.set(id, row);
-          watch(row);
-          checkAlert(row, false);
+          const clean = cleanRow(row);
+          sessions.set(id, clean);
+          watch(clean);
+          checkAlert(clean, false);
         } else {
           sessions.delete(id);
           const title = destroying.get(id);
@@ -1462,7 +1523,7 @@ export default function (pi: ExtensionAPI) {
     if (ref) {
       const hit = resolve(ref);
       if (typeof hit === "string") {
-        ctx.ui.notify(hit, "warning");
+        notify(ctx, hit, "warning");
         return undefined;
       }
       return hit;
@@ -1472,16 +1533,16 @@ export default function (pi: ExtensionAPI) {
       (x, y) => place(x).localeCompare(place(y)) || x.title.localeCompare(y.title),
     );
     if (!rows.length) {
-      ctx.ui.notify("no sessions", "warning");
+      notify(ctx, "no sessions", "warning");
       return undefined;
     }
     // The title is the agent's to change, so also say where the session is:
     // its workspace (named after its folder by /mj new) and its target.
     const labels = rows.map(
       (r) =>
-        `${short(r.id)}  ${phase(r).padEnd(10)} ${r.title}  ·  ${workspaces.get(r.workspace_id) ?? short(r.workspace_id)} on ${r.target_id}`,
+        `${short(r.id)}  ${phase(r).padEnd(10)} ${r.title}  ·  ${workspaceLabel(r.workspace_id)} on ${r.target_id}`,
     );
-    const picked = await ctx.ui.select(question, labels);
+    const picked = await uiSelect(ctx, question, labels);
     return picked ? rows[labels.indexOf(picked)] : undefined;
   }
 
@@ -1534,13 +1595,14 @@ export default function (pi: ExtensionAPI) {
   async function chosen(ctx: ExtensionContext, ref: string, question: string): Promise<Row | undefined> {
     if (ref || !attached) return pick(ctx, ref, question);
     const row = sessions.get(attached.id);
-    if (!row) ctx.ui.notify("the attached session is gone", "info");
+    if (!row) notify(ctx, "the attached session is gone", "info");
     return row;
   }
 
   /** A menu whose first answer is the safe one, unless `safeFirst` is false. */
   async function choose(ctx: ExtensionContext, question: string, go: string, stay: string, safeFirst: boolean): Promise<boolean> {
-    const answer = await ctx.ui.select(question, safeFirst ? [stay, go] : [go, stay]);
+    // (The question can list the daemon's paths, remedies and stash messages: uiSelect cleans it.)
+    const answer = await uiSelect(ctx, question, safeFirst ? [stay, go] : [go, stay]);
     return answer === go;
   }
 
@@ -1567,7 +1629,7 @@ export default function (pi: ExtensionAPI) {
   async function suspend(ctx: ExtensionContext, ref: string): Promise<void> {
     const row = await chosen(ctx, ref, "Suspend which session?");
     if (!row) return;
-    if (!isLive(row)) return ctx.ui.notify(`"${row.title}" is ${phase(row)}: there is nothing to suspend`, "info");
+    if (!isLive(row)) return notify(ctx, `"${row.title}" is ${phase(row)}: there is nothing to suspend`, "info");
     let p: SuspendPreflight;
     try {
       p = await daemon.request<SuspendPreflight>("GET", `/sessions/${row.id}/suspend-preflight`);
@@ -1583,7 +1645,7 @@ export default function (pi: ExtensionAPI) {
         p = (await daemon.request<{ preflight: SuspendPreflight }>("POST", `/sessions/${row.id}/suspend-resolve-blockers`)).preflight;
       }
     } catch (e) {
-      return ctx.ui.notify(`mj: suspend check failed: ${(e as Error).message}`, "error");
+      return notify(ctx, `mj: suspend check failed: ${(e as Error).message}`, "error");
     }
     const lost = lostLines(p);
     const children = p.owning_children_to_suspend ?? 0;
@@ -1616,7 +1678,7 @@ export default function (pi: ExtensionAPI) {
     } catch (e) {
       // Consent covers only what was shown: anything new is refused, not lost.
       note([`suspend refused: ${(e as Error).message}`, "Its files changed since the preview: /mj suspend again shows them."]);
-      return ctx.ui.notify(`mj: suspend of ${row.title} refused`, "error");
+      return notify(ctx, `mj: suspend of ${row.title} refused`, "error");
     }
     lifecycles.set(row.id, { verb: "suspend", expect: "suspended", title: row.title, moved: false });
     note([`suspending ${short(row.id)} ${row.title}`]);
@@ -1625,7 +1687,7 @@ export default function (pi: ExtensionAPI) {
   async function restart(ctx: ExtensionContext, ref: string): Promise<void> {
     const row = await chosen(ctx, ref, "Restart which session's agent?");
     if (!row) return;
-    if (!isLive(row)) return ctx.ui.notify(`"${row.title}" is ${phase(row)}: /mj resume starts it`, "info");
+    if (!isLive(row)) return notify(ctx, `"${row.title}" is ${phase(row)}: /mj resume starts it`, "info");
     const running = row.chat_phase === "running";
     const ok = await choose(
       ctx,
@@ -1641,7 +1703,7 @@ export default function (pi: ExtensionAPI) {
       (out) => note([`restart: ${out.trim() || "done"}`]),
       (e) => {
         note(["restart failed:", ...(e as Error).message.split("\n")]);
-        ctx.ui.notify(`mj: restart of ${row.title} failed`, "error");
+        notify(ctx, `mj: restart of ${row.title} failed`, "error");
       },
     );
   }
@@ -1658,26 +1720,26 @@ export default function (pi: ExtensionAPI) {
       try {
         options = await daemon.request<LaunchOptions>("GET", "/options");
       } catch (e) {
-        return ctx.ui.notify(`mj: ${(e as Error).message}`, "error");
+        return notify(ctx, `mj: ${(e as Error).message}`, "error");
       }
       const targets = options.targets.filter((t) => !t.runtime_missing);
       const tLabels = targets.map((t) => `${t.id} (${t.kind})${t.id === row.target_id ? " · where it is" : ""}`);
-      const t = await ctx.ui.select(`Move "${row.title}" to which target?`, tLabels);
+      const t = await uiSelect(ctx, `Move "${row.title}" to which target?`, tLabels);
       if (!t) return;
       target = targets[tLabels.indexOf(t)].id;
       const profiles = [row.profile_id, ...options.profiles.map((p) => p.id).filter((id) => id !== row.profile_id)];
       const pLabels = profiles.map((id) => (id === row.profile_id ? `${id} · keep it` : id));
-      const pr = await ctx.ui.select("On which profile?", pLabels);
+      const pr = await uiSelect(ctx, "On which profile?", pLabels);
       if (!pr) return;
       profile = profiles[pLabels.indexOf(pr)];
     }
     if ((target ?? row.target_id) === row.target_id && (profile ?? row.profile_id) === row.profile_id) {
-      return ctx.ui.notify(`"${row.title}" is already on ${row.profile_id}@${row.target_id}`, "info");
+      return notify(ctx, `"${row.title}" is already on ${row.profile_id}@${row.target_id}`, "info");
     }
     const to = [...(target ? ["--target", target] : []), ...(profile ? ["--profile", profile] : [])];
     if (!isLive(row)) {
       // Only a running session moves; a stopped one is resumed where it is to go.
-      if (row.transitioning) return ctx.ui.notify(`"${row.title}" is ${phase(row)}; move it once that is done`, "info");
+      if (row.transitioning) return notify(ctx, `"${row.title}" is ${phase(row)}; move it once that is done`, "info");
       // A failed or lost session still has its environment: the daemon repairs
       // it only where it is, with its own profile and target, and moves it after.
       if (row.lifecycle !== "suspended") {
@@ -1724,7 +1786,7 @@ export default function (pi: ExtensionAPI) {
       () => note([`moved ${short(row.id)} ${row.title} to ${where}`]),
       (e) => {
         note(["move failed:", ...(e as Error).message.split("\n")]);
-        ctx.ui.notify(`mj: move of ${row.title} failed`, "error");
+        notify(ctx, `mj: move of ${row.title} failed`, "error");
       },
     );
   }
@@ -1732,7 +1794,7 @@ export default function (pi: ExtensionAPI) {
   async function cancel(ctx: ExtensionContext, ref: string): Promise<void> {
     const row = await chosen(ctx, ref, "Cancel which session's operation?");
     if (!row) return;
-    if (!row.transitioning) return ctx.ui.notify(`"${row.title}" is ${phase(row)}: nothing is under way`, "info");
+    if (!row.transitioning) return notify(ctx, `"${row.title}" is ${phase(row)}: nothing is under way`, "info");
     if (await act(ctx, "/actions", { action: "cancel", session_id: row.id })) note([`cancelling what ${short(row.id)} ${row.title} was doing`]);
   }
 
@@ -1748,13 +1810,13 @@ export default function (pi: ExtensionAPI) {
   async function destroy(ctx: ExtensionContext, ref: string): Promise<void> {
     const row = await chosen(ctx, ref, "Destroy which session?");
     if (!row) return;
-    if (row.id === ROOT) return ctx.ui.notify("mj: this is the console's root session: it is not destroyed from here", "warning");
-    if (!ctx.hasUI) return ctx.ui.notify("mj: destroy asks first, and there is no UI to ask in", "error");
+    if (row.id === ROOT) return notify(ctx, "mj: this is the console's root session: it is not destroyed from here", "warning");
+    if (!ctx.hasUI) return notify(ctx, "mj: destroy asks first, and there is no UI to ask in", "error");
     const children = [...sessions.values()].filter((r) => r.subagent_parent_id === row.id).length;
     // A menu, not confirm(): confirm's cursor starts on Yes, and one stray
     // Enter must not destroy anything. Keeping it is the first choice.
     const keep = "No, keep it";
-    const answer = await ctx.ui.select(
+    const answer = await uiSelect(ctx,
       `Destroy "${row.title}"? It is ${phase(row)} on ${row.target_id}. This permanently removes the session, ` +
         `its environment and its recovery copy` +
         (children ? `, and its ${children} sub-agent${children > 1 ? "s" : ""}` : "") +
@@ -1765,7 +1827,7 @@ export default function (pi: ExtensionAPI) {
     try {
       await daemon.request("POST", `/sessions/${row.id}/destroy`, {});
     } catch (e) {
-      return ctx.ui.notify(`mj: destroy refused: ${(e as Error).message}`, "error");
+      return notify(ctx, `mj: destroy refused: ${(e as Error).message}`, "error");
     }
     if (attached?.id === row.id) release();
     destroying.set(row.id, row.title);
@@ -1780,19 +1842,19 @@ export default function (pi: ExtensionAPI) {
    * refuses it anyway while one is active.
    */
   async function removeWorkspace(ctx: ExtensionContext, id: string, name: string): Promise<void> {
-    if (ROOT && sessions.get(ROOT)?.workspace_id === id) return ctx.ui.notify(`mj: ${name} holds the console's root session: it is not removed from here`, "warning");
-    if (!ctx.hasUI) return ctx.ui.notify("mj: removing a workspace asks first, and there is no UI to ask in", "error");
+    if (ROOT && sessions.get(ROOT)?.workspace_id === id) return notify(ctx, `mj: ${name} holds the console's root session: it is not removed from here`, "warning");
+    if (!ctx.hasUI) return notify(ctx, "mj: removing a workspace asks first, and there is no UI to ask in", "error");
     if ([...sessions.values()].some((r) => r.workspace_id === id)) {
-      return ctx.ui.notify(`mj: ${name} holds sessions again: destroy them first`, "warning");
+      return notify(ctx, `mj: ${name} holds sessions again: destroy them first`, "warning");
     }
     // As for destroy: keeping it is the first choice, so a stray Enter keeps it.
     const keep = "No, keep it";
-    const answer = await ctx.ui.select(`Remove the empty workspace "${name}"?`, [keep, "Yes, remove it"]);
+    const answer = await uiSelect(ctx, `Remove the empty workspace "${cleanName(name)}"?`, [keep, "Yes, remove it"]);
     if (!answer || answer === keep) return;
     try {
       await daemon.request("POST", `/workspaces/${encodeURIComponent(id)}/close`);
     } catch (e) {
-      return ctx.ui.notify(`mj: removing ${name} refused: ${(e as Error).message}`, "error");
+      return notify(ctx, `mj: removing ${name} refused: ${(e as Error).message}`, "error");
     }
     workspaces.delete(id);
     note([`removed the workspace ${name}`]);
@@ -1891,7 +1953,7 @@ export default function (pi: ExtensionAPI) {
     if (a.resuming) {
       if (prompt) {
         a.pending.push({ text: prompt, commandId: randomUUID() });
-        ctx.ui.notify("queued: it is sent once the session is running", "info");
+        notify(ctx, "queued: it is sent once the session is running", "info");
       }
       return;
     }
@@ -1899,14 +1961,14 @@ export default function (pi: ExtensionAPI) {
     if (row && row.has_checkpoint === false) {
       // It never got as far as a checkpoint (it failed while starting), so a
       // resume has nothing to restore: say so, and what to do instead.
-      if (prompt) ctx.ui.notify("mj: not sent: the session is not running", "warning");
+      if (prompt) notify(ctx, "mj: not sent: the session is not running", "warning");
       await explainFailure(a);
       a.problem = `${a.problem ?? `it is ${phase(row)}`}. There is nothing to resume: /mj destroy removes it; /mj new again once the cause is fixed.`;
       return refresh();
     }
     const where = row ? ` on ${row.target_id}` : "";
     const yes = ctx.hasUI
-      ? await aside(() => ctx.ui.confirm(
+      ? await aside(() => uiConfirm(ctx,
           `Resume "${a.title}"?`,
           `It is ${phase(row)}. Resuming restores its checkpoint${where}` +
             (prompt ? ", then sends what you typed." : "."),
@@ -1933,7 +1995,7 @@ export default function (pi: ExtensionAPI) {
       a.pending = [];
       const why = error.message.split("\n").pop() ?? "";
       a.problem = `resume failed: ${why}${dropped ? ` (${dropped} unsent prompt${dropped > 1 ? "s" : ""} dropped)` : ""}`;
-      if (attached === a) ctx.ui.notify(`mj: ${a.problem}`, "error");
+      if (attached === a) notify(ctx, `mj: ${a.problem}`, "error");
       refresh();
     });
   }
@@ -2033,7 +2095,7 @@ export default function (pi: ExtensionAPI) {
         // The daemon checks targets only when asked; the answer comes back
         // in the options. Show the menu after a few seconds regardless, with
         // the targets still unchecked marked as such.
-        ctx.ui.notify("mj: checking which targets are available…", "info");
+        notify(ctx, "mj: checking which targets are available…", "info");
         await daemon.request("POST", "/actions", { action: "check-availability" });
         for (let i = 0; i < 20 && options.targets.some((t) => t.availability === "unknown"); i++) {
           await sleep(500);
@@ -2041,7 +2103,7 @@ export default function (pi: ExtensionAPI) {
         }
       }
     } catch (e) {
-      ctx.ui.notify(`mj: ${(e as Error).message}`, "error");
+      notify(ctx, `mj: ${(e as Error).message}`, "error");
       return undefined;
     }
     // This folder's last target first, else Mjolnir's saved default.
@@ -2050,7 +2112,7 @@ export default function (pi: ExtensionAPI) {
       .filter((t) => !t.runtime_missing && t.availability !== "unavailable")
       .sort((a, b) => Number(b.id === preferred) - Number(a.id === preferred));
     if (!targets.length) {
-      ctx.ui.notify("mj: no target is available (mj doctor says why)", "error");
+      notify(ctx, "mj: no target is available (mj doctor says why)", "error");
       return undefined;
     }
     if (targets.length === 1) return targets[0].id;
@@ -2058,7 +2120,7 @@ export default function (pi: ExtensionAPI) {
       (t) =>
         `${t.id}: ${targetMeaning(t.kind, t.host)}${t.availability === "unknown" ? " (not checked yet)" : ""}`,
     );
-    const picked = await ctx.ui.select("Where should the session run?", labels);
+    const picked = await uiSelect(ctx, "Where should the session run?", labels);
     return picked ? targets[labels.indexOf(picked)].id : undefined;
   }
 
@@ -2101,7 +2163,7 @@ export default function (pi: ExtensionAPI) {
       const same = p.id.replace(/[^a-z]/gi, "").toLowerCase() === p.harness.replace(/[^a-z]/gi, "").toLowerCase();
       return same ? name : `${name.padEnd(width)}   (profile ${p.id})`;
     });
-    const picked = await ctx.ui.select("Which harness should run it?", labels);
+    const picked = await uiSelect(ctx, "Which harness should run it?", labels);
     return picked ? profiles[labels.indexOf(picked)].id : undefined;
   }
 
@@ -2194,7 +2256,7 @@ export default function (pi: ExtensionAPI) {
       : forge
         ? "\nFix or remove that origin to publish it."
         : "\nTo publish new projects to a Forgejo of your own, see contrib/forgejo in the Mjolnir fork.";
-    const answer = await ctx.ui.select(`${why}${hint}`, choices);
+    const answer = await uiSelect(ctx, `${why}${hint}`, choices);
     if (answer === LOCAL && local) return { local: local.id };
     if (answer !== PREPARE) return "cancel";
     return (await prepareAndPublish(ctx, cwd, isRepo, hasCommit)) ? "ok" : "cancel";
@@ -2220,14 +2282,14 @@ export default function (pi: ExtensionAPI) {
     const REPUBLISH = "Publish it to your Forgejo again (the push recreates the repository)";
     const LOCAL = local ? `Run on ${local.id} instead (this folder, on this machine)` : undefined;
     const choices = [...(onForge ? [REPUBLISH] : []), ...(LOCAL ? [LOCAL] : []), "Cancel"];
-    const answer = await ctx.ui.select(
-      `${targetId} clones the project from origin, which cannot be reached:\n  ${origin}\n  ${reason}`,
+    const answer = await uiSelect(ctx,
+      `${targetId} clones the project from origin, which cannot be reached:\n  ${cleanLine(origin)}\n  ${cleanLine(reason)}`,
       choices,
     );
     if (answer === LOCAL && local) return { local: local.id };
     if (answer !== REPUBLISH) return "cancel";
     try {
-      ctx.ui.notify(`mj: publishing to ${origin}…`, "info");
+      notify(ctx, `mj: publishing to ${origin}…`, "info");
       await git(cwd, ["push", "-u", "origin", "HEAD"]);
     } catch (e) {
       note([`could not publish to ${origin}:`, ...(e as Error).message.split("\n")]);
@@ -2266,7 +2328,7 @@ export default function (pi: ExtensionAPI) {
           const shown = files.slice(0, 15).map((f) => `  ${f}`);
           if (files.length > 15) shown.push(`  … and ${files.length - 15} more`);
           const COMMIT = files.length === 1 ? "Commit this file" : `Commit these ${files.length} files`;
-          const answer = await ctx.ui.select(
+          const answer = await uiSelect(ctx,
             ["The first commit would contain (leave out build output and secrets with a .gitignore first):", ...shown].join("\n"),
             ["Cancel (the folder stays a Git repository; nothing is committed)", COMMIT],
           );
@@ -2289,16 +2351,16 @@ export default function (pi: ExtensionAPI) {
         break;
       } catch (e) {
         const typed = (
-          await ctx.ui.input(`${(e as Error).message.replace(/^forgejo-repo: /, "")}. Repository name:`, name)
+          await uiInput(ctx, `${cleanName((e as Error).message.replace(/^forgejo-repo: /, ""))}. Repository name:`, name)
         )?.trim();
         if (!typed) return false;
         name = typed;
       }
     }
-    const description = (await ctx.ui.input(`One-line description of ${name} (optional)`, ""))?.trim();
+    const description = (await uiInput(ctx, `One-line description of ${name} (optional)`, ""))?.trim();
     try {
       await git(cwd, ["remote", "add", "origin", url]);
-      ctx.ui.notify(`mj: publishing to ${url}…`, "info");
+      notify(ctx, `mj: publishing to ${url}…`, "info");
       await git(cwd, ["push", "-u", "origin", "HEAD"]);
       if (description) await runTool("forgejo-repo", ["describe", name, description]);
     } catch (e) {
@@ -2355,7 +2417,7 @@ export default function (pi: ExtensionAPI) {
     const DEFAULT = `Agents commit and push straight to ${branch}`;
     const preferred = defaultBranchRule();
     const choices = preferred === "default" ? [DEFAULT, BRANCH] : [BRANCH, DEFAULT];
-    const answer = await ctx.ui.select(
+    const answer = await uiSelect(ctx,
       `How should agents treat ${branch}? This is written into AGENTS.md, which every session's agent reads.`,
       [...choices, "Cancel"],
     );
@@ -2460,22 +2522,22 @@ export default function (pi: ExtensionAPI) {
     while (root?.subagent_parent_id && sessions.has(root.subagent_parent_id)) root = sessions.get(root.subagent_parent_id);
     if (root) offer(known.sessions[root.id], `the selected session's folder`, workspace);
     if (workspace) {
-      offer(known.workspaces[workspace], `${workspace}'s folder`, workspace);
+      offer(known.workspaces[workspace], `${cleanName(workspace)}'s folder`, workspace);
       for (const r of sessions.values()) {
-        if (workspaces.get(r.workspace_id) === workspace) offer(known.sessions[r.id], `used in ${workspace}`, workspace);
+        if (workspaces.get(r.workspace_id) === workspace) offer(known.sessions[r.id], `used in ${cleanName(workspace)}`, workspace);
       }
     }
     offer(ctx.cwd, "pi's folder");
     choices.push({ label: "Another folder…" });
-    const answer = await ctx.ui.select("New session for which project?", choices.map((c) => c.label));
+    const answer = await uiSelect(ctx, "New session for which project?", choices.map((c) => c.label));
     const choice = choices.find((c) => c.label === answer);
     if (!choice) return undefined;
     if (choice.folder) return { folder: choice.folder, workspace: choice.workspace };
-    const typed = (await ctx.ui.input("Folder for the new session", tidy(ctx.cwd)))?.trim();
+    const typed = (await uiInput(ctx, "Folder for the new session", tidy(ctx.cwd)))?.trim();
     if (!typed) return undefined;
     const folder = typed.startsWith("~") ? join(homedir(), typed.slice(1)) : typed.startsWith("/") ? typed : join(ctx.cwd, typed);
     if (!existsSync(folder)) {
-      ctx.ui.notify(`mj: ${folder} does not exist`, "error");
+      notify(ctx, `mj: ${folder} does not exist`, "error");
       return undefined;
     }
     return { folder };
@@ -2594,12 +2656,12 @@ export default function (pi: ExtensionAPI) {
     const active = want ?? !row.plan_mode_active;
     try {
       await daemon.request("POST", "/actions", { action: "set-plan-mode", session_id: row.id, active });
-      ctx.ui.notify(
+      notify(ctx,
         `mj: ${row.title}: plan mode ${active ? "on: it plans and asks you to approve before changing anything" : "off"}`,
         "info",
       );
     } catch (e) {
-      ctx.ui.notify(`mj: plan mode was not changed: ${(e as Error).message}`, "error");
+      notify(ctx, `mj: plan mode was not changed: ${(e as Error).message}`, "error");
     }
   }
 
@@ -2618,14 +2680,14 @@ export default function (pi: ExtensionAPI) {
     // A session just made is still starting: its agent offers its settings
     // once it runs. Wait for that (a minute at most) rather than refuse.
     const starting = (r: Row | undefined) => r?.lifecycle === "starting" || (r?.lifecycle === "live" && !!r.transitioning);
-    if (starting(sessions.get(row.id))) ctx.ui.notify(`mj: ${row.title} is starting; the ${word} menu opens when it runs`, "info");
+    if (starting(sessions.get(row.id))) notify(ctx, `mj: ${row.title} is starting; the ${word} menu opens when it runs`, "info");
     for (let tries = 0; ; tries++) {
       try {
         const got = await daemon.request<{ config_options?: ConfigOption[] }>("GET", `/sessions/${row.id}`);
         option = got.config_options?.find((o) => o.key === key);
       } catch (e) {
         if (!starting(sessions.get(row.id))) {
-          return ctx.ui.notify(`mj: could not read ${row.title}'s settings: ${(e as Error).message}`, "error");
+          return notify(ctx, `mj: could not read ${row.title}'s settings: ${(e as Error).message}`, "error");
         }
       }
       if (option?.choices?.length || !starting(sessions.get(row.id)) || tries >= 60) break;
@@ -2633,7 +2695,7 @@ export default function (pi: ExtensionAPI) {
     }
     const choices = option?.choices ?? [];
     if (!option || !choices.length) {
-      return ctx.ui.notify(`mj: ${row.title}'s agent offers no ${word} setting${isLive(row) ? "" : " while it is not running"}`, "info");
+      return notify(ctx, `mj: ${row.title}'s agent offers no ${word} setting${isLive(row) ? "" : " while it is not running"}`, "info");
     }
     let value: string | undefined;
     const wanted = arg.trim().toLowerCase();
@@ -2641,28 +2703,28 @@ export default function (pi: ExtensionAPI) {
     if (wanted) {
       value = choices.find((c) => c.value.toLowerCase() === wanted || c.name.toLowerCase() === wanted)?.value;
       if (!value) {
-        return ctx.ui.notify(`mj: no ${word} "${arg.trim()}" for ${row.title}: ${choices.map((c) => c.value).join(", ")}`, "warning");
+        return notify(ctx, `mj: no ${word} "${arg.trim()}" for ${row.title}: ${choices.map((c) => c.value).join(", ")}`, "warning");
       }
     } else if (onOff) {
       value = option.current === "on" ? "off" : "on";
     } else {
       const labels = choices.map(
-        (c) => `${c.name}${c.description ? `: ${c.description}` : ""}${c.value === option!.current ? "  (current)" : ""}`,
+        (c) => `${cleanName(c.name)}${c.description ? `: ${cleanName(c.description)}` : ""}${c.value === option!.current ? "  (current)" : ""}`,
       );
-      const picked = await ctx.ui.select(`${option.label} for ${row.title}`, labels);
+      const picked = await uiSelect(ctx, `${cleanName(option.label)} for ${row.title}`, labels);
       if (picked === undefined) return;
       value = choices[labels.indexOf(picked)].value;
     }
-    if (value === option.current) return ctx.ui.notify(`mj: ${row.title}'s ${word} is ${value} already`, "info");
+    if (value === option.current) return notify(ctx, `mj: ${row.title}'s ${word} is ${value} already`, "info");
     try {
       await daemon.request("PATCH", `/sessions/${row.id}/config`, { key, value });
       const name = choices.find((c) => c.value === value)?.name ?? value;
-      ctx.ui.notify(
+      notify(ctx,
         `mj: ${row.title}: ${word} ${name}${row.chat_phase === "running" ? " (from its next turn)" : ""}`,
         "info",
       );
     } catch (e) {
-      ctx.ui.notify(`mj: the ${word} was not changed: ${(e as Error).message}`, "error");
+      notify(ctx, `mj: the ${word} was not changed: ${(e as Error).message}`, "error");
     }
   }
 
@@ -2690,22 +2752,22 @@ export default function (pi: ExtensionAPI) {
     try {
       summary = JSON.parse(await runMj(["diff", "--session", row.id, "--json"])) as DiffSummary;
     } catch (e) {
-      return ctx.ui.notify(`mj: could not read ${row.title}'s changes: ${(e as Error).message}`, "error");
+      return notify(ctx, `mj: could not read ${row.title}'s changes: ${(e as Error).message}`, "error");
     }
     const files = summary.tracked_files ?? [];
     const untracked = summary.untracked_total ?? 0;
     const more = untracked ? `\n${untracked} untracked file${untracked === 1 ? "" : "s"} (not in a diff; the agent can show them)` : "";
     if (!files.length) {
-      return ctx.ui.notify(`mj: ${row.title} has no changes to tracked files${more ? `; ${more.trim()}` : ""}`, "info");
+      return notify(ctx, `mj: ${row.title} has no changes to tracked files${more ? `; ${more.trim()}` : ""}`, "info");
     }
     if (live) {
       // Mjolnir's summary lists untracked files itself.
       pi.appendEntry("mj-diff", { title: row.title, heading: `changes since ${summary.base.slice(0, 8)}`, text: summary.diff.trimEnd() });
     }
     const all = `All ${files.length} files`;
-    const labels = [...(files.length > 1 ? [all] : []), ...files.map((f) => `${f.path}  +${f.insertions} −${f.deletions}${f.binary ? " (binary)" : ""}`)];
+    const labels = [...(files.length > 1 ? [all] : []), ...files.map((f) => `${cleanName(f.path)}  +${f.insertions} −${f.deletions}${f.binary ? " (binary)" : ""}`)];
     for (;;) {
-      const picked = await ctx.ui.select(`${row.title}: show the diff of (Esc when done)`, labels);
+      const picked = await uiSelect(ctx, `${row.title}: show the diff of (Esc when done)`, labels);
       if (picked === undefined) return;
       const paths = picked === all ? files.map((f) => f.path) : [files[labels.indexOf(picked) - (files.length > 1 ? 1 : 0)].path];
       await writeDiff(ctx, row, paths);
@@ -2715,10 +2777,10 @@ export default function (pi: ExtensionAPI) {
   async function writeDiff(ctx: ExtensionContext, row: Row, paths: string[]): Promise<void> {
     try {
       const text = await runMj(["diff", "--session", row.id, ...paths]);
-      if (!text.trim()) return ctx.ui.notify(`mj: no changes in ${paths.join(", ")}`, "info");
+      if (!text.trim()) return notify(ctx, `mj: no changes in ${paths.join(", ")}`, "info");
       if (live) pi.appendEntry("mj-diff", { title: row.title, heading: paths.length === 1 ? paths[0] : `${paths.length} files`, text: text.trimEnd() });
     } catch (e) {
-      ctx.ui.notify(`mj: could not read the diff: ${(e as Error).message}`, "error");
+      notify(ctx, `mj: could not read the diff: ${(e as Error).message}`, "error");
     }
   }
 
@@ -2736,12 +2798,12 @@ export default function (pi: ExtensionAPI) {
       "Branch: push its work to the project's remote as a branch",
       "Bundle: a git bundle of its commits",
     ];
-    const picked = await ctx.ui.select(`Export ${row.title}'s work as`, kinds);
+    const picked = await uiSelect(ctx, `Export ${row.title}'s work as`, kinds);
     if (picked === undefined) return;
     const kind = (["patch", "branch", "bundle"] as const)[kinds.indexOf(picked)];
     const slug = row.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || short(row.id);
     if (kind === "branch") {
-      const typed = (await ctx.ui.input(`Branch name (Enter: mj/${slug})`, `mj/${slug}`))?.trim();
+      const typed = (await uiInput(ctx, `Branch name (Enter: mj/${slug})`, `mj/${slug}`))?.trim();
       if (typed === undefined) return;
       const branch = typed || `mj/${slug}`;
       if (!(await choose(ctx, `Push ${row.title}'s work to its project's remote as ${branch}?`, "Push it", "Not now", true))) return;
@@ -2749,12 +2811,12 @@ export default function (pi: ExtensionAPI) {
         const out = await runMj(["export", "--session", row.id, "--kind", "branch", "--branch", branch]);
         note([`exported ${row.title} as branch ${branch}`, ...out.trim().split("\n").filter(Boolean)]);
       } catch (e) {
-        ctx.ui.notify(`mj: the branch was not pushed: ${(e as Error).message}`, "error");
+        notify(ctx, `mj: the branch was not pushed: ${(e as Error).message}`, "error");
       }
       return;
     }
     const fallback = join(ctx.cwd, `${slug}.${kind}`);
-    const typed = (await ctx.ui.input(`Save the ${kind} to (Enter: ${fallback})`, fallback))?.trim();
+    const typed = (await uiInput(ctx, `Save the ${kind} to (Enter: ${fallback})`, fallback))?.trim();
     if (typed === undefined) return;
     const target = !typed
       ? fallback
@@ -2768,7 +2830,7 @@ export default function (pi: ExtensionAPI) {
       const got = JSON.parse(await runMj(["export", "--session", row.id, "--kind", kind, "--out", target, "--json"])) as { path?: string; bytes?: number };
       note([`exported ${row.title}'s work as a ${kind}: ${got.path ?? target} (${got.bytes ?? "?"} bytes)`]);
     } catch (e) {
-      ctx.ui.notify(`mj: the ${kind} was not written: ${(e as Error).message}`, "error");
+      notify(ctx, `mj: the ${kind} was not written: ${(e as Error).message}`, "error");
     }
   }
 
@@ -2789,7 +2851,7 @@ export default function (pi: ExtensionAPI) {
    */
   async function answer(ctx: ExtensionContext, ref: string, opts: AnswerOptions = {}): Promise<void> {
     if (answering) {
-      if (!opts.auto) ctx.ui.notify("mj: a question form is already open", "info");
+      if (!opts.auto) notify(ctx, "mj: a question form is already open", "info");
       return;
     }
     answering = true;
@@ -2828,14 +2890,14 @@ export default function (pi: ExtensionAPI) {
       }
       const msg = `mj: could not read ${row.title}'s question: ${(e as Error).message}`;
       if (THREAD_VIEW && attached?.id === row.id) note([msg]);
-      return ctx.ui.notify(msg, "error");
+      return notify(ctx, msg, "error");
     }
     if (!requests.length) {
       if (opts.auto) {
         if (opts.targetRequestId) autoAsk.markRetryAfter(opts.targetRequestId, Date.now() + 1_500);
         return;
       }
-      return ctx.ui.notify(
+      return notify(ctx,
         row.attention === "needs_input"
           ? `mj: ${row.title} asks in its last reply, not in a form: attach and type your answer (/mj dismiss clears it)`
           : `mj: ${row.title} has no open question`,
@@ -2848,13 +2910,13 @@ export default function (pi: ExtensionAPI) {
         try {
           if (!(await isElicitationStillOpen(elicitationClient.list, holder, request.id))) {
             autoAsk.markAsked(request.id);
-            ctx.ui.notify(`mj: ${row.title}'s question was answered elsewhere`, "info");
+            notify(ctx, `mj: ${row.title}'s question was answered elsewhere`, "info");
             continue;
           }
         } catch (e) {
           const msg = `mj: could not check ${row.title}'s question: ${(e as Error).message}`;
           if (THREAD_VIEW && attached?.id === row.id) note([msg]);
-          return ctx.ui.notify(msg, "error");
+          return notify(ctx, msg, "error");
         }
       }
       autoAsk.markAsked(request.id);
@@ -2875,16 +2937,16 @@ export default function (pi: ExtensionAPI) {
           fill: (signal) => fillForm(ctx, row.title, request, row.id, signal),
         });
         if (outcome.kind === "answered_elsewhere") {
-          ctx.ui.notify(`mj: ${row.title}'s question was answered elsewhere`, "info");
+          notify(ctx, `mj: ${row.title}'s question was answered elsewhere`, "info");
         } else if (outcome.kind === "already_resolved") {
-          ctx.ui.notify(`mj: ${row.title}'s question was already resolved`, "info");
+          notify(ctx, `mj: ${row.title}'s question was already resolved`, "info");
         } else {
-          ctx.ui.notify(`mj: ${outcome.kind === "declined" ? "declined" : "answered"} ${row.title}'s question`, "info");
+          notify(ctx, `mj: ${outcome.kind === "declined" ? "declined" : "answered"} ${row.title}'s question`, "info");
         }
       } catch (e) {
         const msg = `mj: the answer was not taken: ${(e as Error).message}`;
         if (THREAD_VIEW && attached?.id === row.id) note([msg]);
-        return ctx.ui.notify(msg, "error");
+        return notify(ctx, msg, "error");
       }
     }
   }
@@ -2944,7 +3006,7 @@ export default function (pi: ExtensionAPI) {
       if (signal?.aborted) return undefined;
       const fTitle = sanitizeTerminalLine(f.title);
       const fDesc = f.description ? sanitizeTerminalLine(f.description) : "";
-      const got = await ctx.ui.input(
+      const got = await uiInput(ctx,
         `${fTitle}${fDesc ? `: ${fDesc}` : ""}${optional ? " (Enter to skip)" : ""}`,
         "",
         { signal },
@@ -2982,7 +3044,7 @@ export default function (pi: ExtensionAPI) {
       if (f.kind === "single_select" || f.kind === "boolean") {
         const choices = f.kind === "boolean" ? ["Yes", "No"] : labels;
         const extra = [...(companion && !detail ? [OWN] : []), ...(f.required ? [] : [SKIP]), DECLINE];
-        const picked = await ctx.ui.select(question, [...choices, ...extra], { signal });
+        const picked = await uiSelect(ctx, question, [...choices, ...extra], { signal });
         if (signal?.aborted) return "closed";
         if (picked === undefined) return undefined;
         if (picked === DECLINE) return "decline";
@@ -3023,7 +3085,7 @@ export default function (pi: ExtensionAPI) {
       } else if (f.kind === "integer" || f.kind === "number") {
         for (;;) {
           if (signal?.aborted) return "closed";
-          const raw = await ctx.ui.input(question, f.required ? "" : "Enter to skip", { signal });
+          const raw = await uiInput(ctx, question, f.required ? "" : "Enter to skip", { signal });
           if (signal?.aborted) return "closed";
           if (raw === undefined) return undefined;
           if (!raw.trim() && !f.required) break;
@@ -3035,11 +3097,11 @@ export default function (pi: ExtensionAPI) {
             content[f.id] = n;
             break;
           }
-          ctx.ui.notify(`mj: ${fTitle} takes ${f.kind === "integer" ? "a whole number" : "a number"}` +
+          notify(ctx, `mj: ${fTitle} takes ${f.kind === "integer" ? "a whole number" : "a number"}` +
             `${f.minimum !== undefined ? ` from ${f.minimum}` : ""}${f.maximum !== undefined ? ` to ${f.maximum}` : ""}`, "warning");
         }
       } else {
-        const got = await ctx.ui.input(question, f.required ? "" : "Enter to skip", { signal });
+        const got = await uiInput(ctx, question, f.required ? "" : "Enter to skip", { signal });
         if (signal?.aborted) return "closed";
         if (got === undefined) return undefined;
         if (got.trim()) content[f.id] = got.trim();
@@ -3087,7 +3149,7 @@ export default function (pi: ExtensionAPI) {
     const text = recipeText(chosen);
     const branch = (await git(folder, ["symbolic-ref", "--short", "HEAD"]).catch(() => "")) || "HEAD";
     const COMMIT = `Commit mise.toml and push it to origin ${branch}`;
-    const answer = await ctx.ui.select(
+    const answer = await uiSelect(ctx,
       ["mise.toml:", ...text.trimEnd().split("\n").map((l) => `  ${l}`)].join("\n"),
       [COMMIT, "Write it but do not commit (sessions get it once it is pushed)", "Cancel"],
     );
@@ -3100,7 +3162,7 @@ export default function (pi: ExtensionAPI) {
     try {
       await git(folder, ["add", "mise.toml"]);
       await git(folder, ["commit", "-m", "Add mise.toml: tools for container sessions", "--", "mise.toml"]);
-      ctx.ui.notify(`mj: pushing mise.toml to origin ${branch}…`, "info");
+      notify(ctx, `mj: pushing mise.toml to origin ${branch}…`, "info");
       await git(folder, ["push", "origin", "HEAD"]);
     } catch (e) {
       note(["could not commit and push mise.toml:", ...(e as Error).message.split("\n")]);
@@ -3110,8 +3172,14 @@ export default function (pi: ExtensionAPI) {
     return true;
   }
 
-  async function create(ctx: ExtensionContext, arg: string, folder = ctx.cwd): Promise<void> {
-    const { flags, prompt, workspace } = parseNew(arg);
+  async function create(ctx: ExtensionContext, arg: string, folder = ctx.cwd, inWorkspace?: string): Promise<void> {
+    const parsed = parseNew(arg);
+    const { flags, prompt } = parsed;
+    let workspace = parsed.workspace;
+    if (inWorkspace !== undefined && !workspace) {
+      flags.push("--workspace", inWorkspace);
+      workspace = true;
+    }
     if (!flags.includes("--target")) {
       const target = await chooseTarget(ctx, folder);
       if (!target) return;
@@ -3135,14 +3203,16 @@ export default function (pi: ExtensionAPI) {
       // an existing one).
       const own = folder.split("/").filter(Boolean).pop() ?? "home";
       const existing = [...workspaces.values()];
+      // Shown cleaned; what is chosen is the real name.
       const others = existing.filter((w) => w !== own).sort();
+      const otherLabels = others.map(cleanName);
       const NEW = "New workspace…";
-      const ownLabel = `${own}   (this folder's${existing.includes(own) ? "" : ", new"})`;
-      const answer = await ctx.ui.select("Which workspace?", [ownLabel, ...others, NEW]);
+      const ownLabel = `${cleanName(own)}   (this folder's${existing.includes(own) ? "" : ", new"})`;
+      const answer = await uiSelect(ctx, "Which workspace?", [ownLabel, ...otherLabels, NEW]);
       if (!answer) return;
-      let name = answer === ownLabel ? own : answer;
+      let name = answer === ownLabel ? own : (others[otherLabels.indexOf(answer)] ?? answer);
       if (answer === NEW) {
-        const typed = (await ctx.ui.input(`New workspace name (empty: ${own})`, own))?.trim();
+        const typed = (await uiInput(ctx, `New workspace name (empty: ${own})`, own))?.trim();
         if (typed === undefined) return;
         name = typed || own;
       }
@@ -3153,7 +3223,7 @@ export default function (pi: ExtensionAPI) {
       }
       flags.push("--workspace", name);
     }
-    ctx.ui.notify("mj: creating a session…", "info");
+    notify(ctx, "mj: creating a session…", "info");
     let made: { id: string; notice?: string };
     try {
       made = await runNew(folder, flags, prompt);
@@ -3177,23 +3247,23 @@ export default function (pi: ExtensionAPI) {
       await daemon.request("POST", path, body);
       return true;
     } catch (e) {
-      ctx.ui.notify(`mj: ${(e as Error).message}`, "error");
+      notify(ctx, `mj: ${(e as Error).message}`, "error");
       return false;
     }
   }
 
   async function say(ctx: ExtensionContext, text: string): Promise<void> {
-    if (!attached) return ctx.ui.notify("attach to a session first: /mj attach", "warning");
+    if (!attached) return notify(ctx, "attach to a session first: /mj attach", "warning");
     const row = sessions.get(attached.id);
     if (!isLive(row) && !row?.transitioning) return offerResume(ctx, attached, text);
     if (!isLive(row)) {
       attached.pending.push({ text, commandId: randomUUID() });
-      return ctx.ui.notify("queued: it is sent once the session is running", "info");
+      return notify(ctx, "queued: it is sent once the session is running", "info");
     }
     const sent = await act(ctx, `/sessions/${attached.id}/prompt`, { text, command_id: randomUUID() });
     // During a turn the daemon queues it; say so, and what the turn waits for.
     if (sent && row?.chat_phase === "running") {
-      ctx.ui.notify(
+      notify(ctx,
         `queued "${text.length > 60 ? `${text.slice(0, 57)}…` : text}": sent when its turn ends` +
           (row.notification_card?.form ? ", and the turn waits for its form: /mj answer to answer it" : ""),
         "info",
@@ -3208,7 +3278,7 @@ export default function (pi: ExtensionAPI) {
     const { flags, ref } = takeFlags(arg, ["target", "profile"]);
     const row = ref || !attached ? await pick(ctx, ref, "Resume which session?") : sessions.get(attached.id);
     if (!row) return;
-    if (isLive(row)) return ctx.ui.notify(`"${row.title}" is already running`, "info");
+    if (isLive(row)) return notify(ctx, `"${row.title}" is already running`, "info");
     if (row.id !== attached?.id) await follow(ctx, row.id, false);
     if (!attached) return;
     return startResume(ctx, attached, Object.entries(flags).flatMap(([k, v]) => [`--${k}`, v]));
@@ -3322,7 +3392,7 @@ export default function (pi: ExtensionAPI) {
       let flashTimer: ReturnType<typeof setTimeout> | undefined;
       const showFlash = (text: string, tone: "accent" | "warning" | "error" = "accent"): void => {
         if (closed) return;
-        flash = { text, tone };
+        flash = { text: cleanLine(text), tone };
         if (flashTimer) clearTimeout(flashTimer);
         flashTimer = setTimeout(() => {
           flashTimer = undefined;
@@ -3380,9 +3450,10 @@ export default function (pi: ExtensionAPI) {
             showFlash("nothing in this conversation to copy yet", "warning");
             return;
           }
-          const chosenLabel = await aside(() => ctx.ui.select("Copy which entry?", choices.map((c) => c.label)));
+          const labels = choices.map((c) => cleanLine(c.label));
+          const chosenLabel = await aside(() => uiSelect(ctx, "Copy which entry?", labels));
           if (!chosenLabel) return;
-          const picked = choices.find((c) => c.label === chosenLabel);
+          const picked = choices[labels.indexOf(chosenLabel)];
           if (!picked) return;
           const who = officerTitle && picked.entry.role === "agent" ? officerTitle : picked.entry.label;
           const res = await copyToClipboard(entryPlainText(picked.entry));
@@ -3494,7 +3565,7 @@ export default function (pi: ExtensionAPI) {
             title: a.title,
             hiddenLocal,
             loadingHistory: a.loadingHistory,
-            historyError: a.historyError,
+            historyError: a.historyError === undefined ? undefined : cleanLine(a.historyError),
             confirmedMoreHistory: !conv.hasClearMark && a.hasMoreHistory && a.historyCursor !== null,
           });
           if (banner) {
@@ -3533,7 +3604,7 @@ export default function (pi: ExtensionAPI) {
           }
           for (const lines of a.notes) for (const line of lines) body.push(...wrapIndented(line, width, "  ").map((p) => theme.fg("dim", p)));
           if (a.pending.length) body.push(theme.fg("dim", `${a.pending.length} prompt${a.pending.length > 1 ? "s" : ""} waiting to be sent`));
-          if (a.problem) body.push(...wrapIndented(a.problem, width, "").map((p) => theme.fg("error", p)));
+          if (a.problem) body.push(...wrapIndented(cleanLine(a.problem), width, "").map((p) => theme.fg("error", p)));
           const input = editor.render(width);
           const leave = atHome ? "/quit ends the console (it goes on)" : ROOT ? "esc or ctrl+d back to the console's session (it goes on)" : "esc or ctrl+d back to pi (it goes on)";
           const help = flash
@@ -3607,7 +3678,7 @@ export default function (pi: ExtensionAPI) {
   async function home(ctx: ExtensionContext): Promise<void> {
     if (!ROOT || !THREAD_VIEW || !live || !ctx.hasUI || threadClose) return;
     if (attached && attached.id !== ROOT) return;
-    if (!sessions.has(ROOT)) return ctx.ui.notify(`mj: the root session ${short(ROOT)} is gone`, "warning");
+    if (!sessions.has(ROOT)) return notify(ctx, `mj: the root session ${short(ROOT)} is gone`, "warning");
     await follow(ctx, ROOT, false);
   }
 
@@ -3758,8 +3829,8 @@ export default function (pi: ExtensionAPI) {
           continue;
         }
         // A folder of the selected workspace goes there; any other asks.
-        const arg = chosen.workspace ? `--workspace "${chosen.workspace}"` : "";
-        return create(ctx, arg, chosen.folder);
+        // (The real name, as an argument of its own: never quoted into text.)
+        return create(ctx, "", chosen.folder, chosen.workspace);
       }
       if (action.kind === "remove-workspace") {
         await removeWorkspace(ctx, action.id, action.name);
@@ -3896,7 +3967,7 @@ export default function (pi: ExtensionAPI) {
               text = theme.fg("dim", (l.guide ?? "") + "  " + foldText(l.folded ?? [], !!l.expanded));
             } else if (l.kind === "workspace") {
               const where = [...(targetsIn.get(l.workspace) ?? [])];
-              text = theme.fg("accent", l.workspace) + (where.length ? theme.fg("dim", ` on ${where.join(", ")}`) : "");
+              text = theme.fg("accent", cleanName(l.workspace ?? "")) + (where.length ? theme.fg("dim", ` on ${where.join(", ")}`) : "");
             } else {
               const r = l.row!;
               const here = attached?.id === r.id ? theme.fg("accent", " ●") : "";
@@ -3952,7 +4023,7 @@ export default function (pi: ExtensionAPI) {
             }
             // Rendered the way the chat shows them (Markdown, wrapped).
             const shownPreview = previews.get(r.id);
-            if (shownPreview?.note) detail.push(theme.fg("dim", shownPreview.note));
+            if (shownPreview?.note) detail.push(theme.fg("dim", cleanLine(shownPreview.note)));
             for (const entry of shownPreview?.entries ?? []) detail.push(...entryLines(entry, theme, inner, undefined, false, officerOf(r.id)?.title));
           } else if (current?.kind === "root") {
             detail.push(
@@ -3973,12 +4044,12 @@ export default function (pi: ExtensionAPI) {
               ),
             );
           } else if (current) {
-            detail.push(theme.fg("dim", `workspace ${current.workspace}`));
+            detail.push(theme.fg("dim", `workspace ${cleanName(current.workspace ?? "")}`));
           }
           const shown = [...pinned, ...detail.slice(-(PREVIEW - pinned.length))];
           while (shown.length < PREVIEW) shown.push("");
           body.push(...shown);
-          body.push(message ? theme.fg("warning", message) : "");
+          body.push(message ? theme.fg("warning", cleanLine(message)) : "");
           body.push(
             theme.fg("dim", "n new session · x stop turn · s suspend · r resume · R restart · m move · c cancel · d destroy (an empty workspace: remove)"),
             theme.fg("dim", "↑↓ move · enter attach · f fold/unfold old sub-agents · o next needing you · ? answer question · z dismiss · esc or F1 close"),
@@ -4095,7 +4166,7 @@ export default function (pi: ExtensionAPI) {
       try {
         await waitForSnapshot();
       } catch (e) {
-        return ctx.ui.notify(`mj: ${(e as Error).message}`, "error");
+        return notify(ctx, `mj: ${(e as Error).message}`, "error");
       }
       await openMap(ctx);
     },
@@ -4139,7 +4210,7 @@ export default function (pi: ExtensionAPI) {
       try {
         await waitForSnapshot();
       } catch (e) {
-        return ctx.ui.notify(`mj: ${(e as Error).message}`, "error");
+        return notify(ctx, `mj: ${(e as Error).message}`, "error");
       }
       switch (sub) {
         case "map":
@@ -4155,10 +4226,10 @@ export default function (pi: ExtensionAPI) {
           refresh();
           return home(ctx);
         case "say":
-          return arg ? say(ctx, arg) : ctx.ui.notify("/mj say TEXT", "warning");
+          return arg ? say(ctx, arg) : notify(ctx, "/mj say TEXT", "warning");
         case "stop":
-          if (!attached) return ctx.ui.notify("not attached", "warning");
-          if (await act(ctx, `/sessions/${attached.id}/interrupt-turn`)) ctx.ui.notify("interrupt sent", "info");
+          if (!attached) return notify(ctx, "not attached", "warning");
+          if (await act(ctx, `/sessions/${attached.id}/interrupt-turn`)) notify(ctx, "interrupt sent", "info");
           return;
         case "destroy":
           return destroy(ctx, rest.join(" "));
@@ -4186,11 +4257,11 @@ export default function (pi: ExtensionAPI) {
           return exportWork(ctx);
         case "dismiss": {
           const row = await chosen(ctx, arg, "Dismiss which session's notification?");
-          if (row) ctx.ui.notify(`mj: ${await dismiss(ctx, row)}`, "info");
+          if (row) notify(ctx, `mj: ${await dismiss(ctx, row)}`, "info");
           return;
         }
         default:
-          return ctx.ui.notify(`unknown: /mj ${sub} (${SUBCOMMANDS.join(", ")})`, "warning");
+          return notify(ctx, `unknown: /mj ${sub} (${SUBCOMMANDS.join(", ")})`, "warning");
       }
     },
   });
@@ -4237,9 +4308,11 @@ export default function (pi: ExtensionAPI) {
     ranHereIds.add(id);
     pi.appendEntry("mj-shell", { command_id: id }); // so a /reload still leaves it out of the chat
     const sent = { out: "", err: "" };
+    // One cleaner a stream, so a sequence or CRLF split between two updates is cleaned whole (display.ts).
+    const cleaners = { out: createStreamCleaner(), err: createStreamCleaner() };
     // Say where it runs before anything else: the block looks like pi's own.
     const row = sessions.get(a.id)!;
-    const workspace = workspaces.get(row.workspace_id) ?? short(row.workspace_id);
+    const workspace = workspaceLabel(row.workspace_id);
     onData(Buffer.from(`◆ in ${workspace} · ${short(a.id)} (${a.title}) on ${row.target_id}\n`));
     return new Promise((resolve, reject) => {
       const cancel = () =>
@@ -4256,15 +4329,20 @@ export default function (pi: ExtensionAPI) {
             const now = part[k];
             const was = sent[k];
             if (now === was) continue;
-            // Long output is cut while it runs and replaced by its tail at the end.
-            onData(Buffer.from(now.startsWith(was) ? now.slice(was.length) : `\n[…]\n${now}`));
+            // Long output is cut while it runs and replaced by its tail at the end:
+            // that text starts afresh, and so does its cleaner.
+            if (now.startsWith(was)) onData(Buffer.from(cleaners[k](now.slice(was.length))));
+            else {
+              cleaners[k] = createStreamCleaner();
+              onData(Buffer.from(`\n[…]\n${cleaners[k](now)}`));
+            }
             sent[k] = now;
           }
           if (/^(queued|running)\b/.test(part.status)) return;
           done();
           if (signal?.aborted) return reject(new Error("aborted"));
           const code = part.status === "done" ? 0 : Number(/exit (\d+)/.exec(part.status)?.[1] ?? NaN);
-          if (Number.isNaN(code)) onData(Buffer.from(`\n[${part.status}]\n`));
+          if (Number.isNaN(code)) onData(Buffer.from(`\n[${cleanLine(part.status)}]\n`));
           resolve({ exitCode: Number.isNaN(code) ? null : code });
         },
         fail(error) {
@@ -4391,7 +4469,7 @@ export default function (pi: ExtensionAPI) {
     if (!attached && ROOT) {
       ui = ctx;
       if (!sessions.has(ROOT)) {
-        ctx.ui.notify(`mj: the root session ${short(ROOT)} is gone: nothing was sent`, "warning");
+        notify(ctx, `mj: the root session ${short(ROOT)} is gone: nothing was sent`, "warning");
         return { action: "handled" };
       }
       await follow(ctx, ROOT, false);
@@ -4409,7 +4487,7 @@ export default function (pi: ExtensionAPI) {
     if (!data) return new Text(theme.fg("warning", "[mj] missing entry"), 0, 0);
     return {
       invalidate() {},
-      render: (width: number) => entryLines(data.entry, theme, width, data.title, expanded, data.officer ?? officerOf(data.session)?.title),
+      render: (width: number) => entryLines(data.entry, theme, width, cleanName(data.title ?? ""), expanded, data.officer == null ? officerOf(data.session)?.title : cleanName(data.officer)),
     };
   });
 
@@ -4419,7 +4497,8 @@ export default function (pi: ExtensionAPI) {
     return {
       invalidate() {},
       render: (width: number) => {
-        const all = (data?.text ?? "").split("\n");
+        // (Changed files' text, from the daemon: cleaned like everything else it sends.)
+        const all = (data?.text ?? "").split("\n").map(cleanMessage);
         const shown = !expanded && all.length > 60 ? all.slice(0, 60) : all;
         const paint = (line: string) =>
           /^(diff --git|index |--- |\+\+\+ |new file|deleted file|similarity|rename )/.test(line)
@@ -4432,7 +4511,7 @@ export default function (pi: ExtensionAPI) {
                   ? theme.fg("error", line)
                   : line;
         return [
-          truncateToWidth(theme.fg("accent", `± ${data?.heading ?? "diff"}`) + theme.fg("dim", ` · ${data?.title ?? ""}`), width),
+          truncateToWidth(theme.fg("accent", `± ${cleanName(data?.heading ?? "") || "diff"}`) + theme.fg("dim", ` · ${cleanName(data?.title ?? "")}`), width),
           ...shown.map((line) => truncateToWidth(`  ${paint(line)}`, width)),
           ...(shown.length < all.length ? [theme.fg("dim", `  … ${all.length - shown.length} more lines (Ctrl+O)`)] : []),
         ];
@@ -4456,7 +4535,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerEntryRenderer("mj-note", (entry, _options, theme) => {
     const data = entry.data as { lines: string[] } | undefined;
-    return new Text(theme.fg("dim", (data?.lines ?? []).map((l, i) => (i ? l : `◆ ${l}`)).join("\n")), 0, 0);
+    return new Text(theme.fg("dim", (data?.lines ?? []).map((l, i) => (i ? cleanLine(l) : `◆ ${cleanLine(l)}`)).join("\n")), 0, 0);
   });
 
   // ---- for pi's model ---------------------------------------------------------
@@ -4466,7 +4545,8 @@ export default function (pi: ExtensionAPI) {
     const lines: string[] = [];
     for (const e of entries.sort((x, y) => x.id - y.id)) {
       const status = e.tool_status && !e.label.toLowerCase().includes(e.tool_status.toLowerCase()) ? ` (${e.tool_status})` : "";
-      lines.push(`${e.glyph} ${e.label}${status}`, ...e.lines.map((l) => `  ${l}`));
+      // (For a model, not a terminal: no escape of any kind, colour neither.)
+      lines.push(cleanLine(`${e.glyph} ${e.label}${status}`), ...e.lines.map((l) => cleanLine(`  ${l}`)));
     }
     return lines.length > count ? lines.slice(-count) : lines;
   }
@@ -4503,7 +4583,7 @@ export default function (pi: ExtensionAPI) {
         if (!(e instanceof HttpError) || (e.status !== 404 && e.status !== 409)) throw e;
         body = [e.status === 404 ? "(not running: its conversation is readable with `mj transcript`)" : "(changing state)"];
       }
-      return { content: [{ type: "text", text: [head, ...body].join("\n") }], details: { session: hit.id } };
+      return { content: [{ type: "text", text: [cleanLine(head), ...body.map(cleanLine)].join("\n") }], details: { session: hit.id } };
     },
   });
 
@@ -4577,7 +4657,7 @@ export default function (pi: ExtensionAPI) {
         try {
           await waitForSnapshot();
         } catch (e) {
-          return ctx.ui.notify(`mj: could not attach: ${(e as Error).message}`, "warning");
+          return notify(ctx, `mj: could not attach: ${(e as Error).message}`, "warning");
         }
         if (!sessions.has(target)) return note([`the session ${short(target)} is gone`]);
         await follow(ctx, target, carried.offer ?? true);
@@ -4596,9 +4676,9 @@ export default function (pi: ExtensionAPI) {
         try {
           await waitForSnapshot();
         } catch (e) {
-          return ctx.ui.notify(`mj: could not attach to the root session: ${(e as Error).message}`, "warning");
+          return notify(ctx, `mj: could not attach to the root session: ${(e as Error).message}`, "warning");
         }
-        if (!sessions.has(ROOT)) return ctx.ui.notify(`mj: the root session ${short(ROOT)} is gone`, "warning");
+        if (!sessions.has(ROOT)) return notify(ctx, `mj: the root session ${short(ROOT)} is gone`, "warning");
         await follow(ctx, ROOT, false);
       })();
       return;
@@ -4611,7 +4691,7 @@ export default function (pi: ExtensionAPI) {
       try {
         await waitForSnapshot();
       } catch (e) {
-        return ctx.ui.notify(`mj: could not attach again: ${(e as Error).message}`, "warning");
+        return notify(ctx, `mj: could not attach again: ${(e as Error).message}`, "warning");
       }
       if (!sessions.has(restore)) return note([`the attached session ${short(restore)} is gone`]);
       await follow(ctx, restore, false, { committedThrough });

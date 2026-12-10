@@ -291,10 +291,16 @@ export function createAutoAskTracker(): AutoAskTracker {
 const OSC_RE = /(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)/g;
 const STRING_SEQ_RE = /(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c|$)/g;
 const CSI_RE = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g;
-const ESC_SEQ_RE = /\x1b[ -/]*[@-~]/g;
+// (Final byte 0x30-0x7e: ECMA-35's Fp, Fe and Fs, so ESC 7 / ESC 8 / ESC = leave no "7" behind.)
+const ESC_SEQ_RE = /\x1b[ -/]*[0-~]/g;
 const BIDI_RE = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 const CTRL_MULTILINE_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 const CTRL_ALL_RE = /[\x00-\x1f\x7f-\x9f]/g;
+
+/** Remove OSC and DCS/SOS/PM/APC sequences whole (payload included), and nothing else. */
+export function stripTerminalStrings(text: string): string {
+  return text.replace(OSC_RE, "").replace(STRING_SEQ_RE, "");
+}
 
 /**
  * Strip terminal escape sequences (OSC, CSI, DCS/APC/PM/SOS, ESC), C0/C1
