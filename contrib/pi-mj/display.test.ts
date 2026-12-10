@@ -199,6 +199,11 @@ test("mj.ts hands daemon, CLI and agent-face text to the terminal only through d
   assert.match(src, /const shown = options\.map\(cleanLine\);\n\s+const picked = await ctx\.ui\.select\(cleanMessage\(title\), shown, opts\);/);
   assert.match(src, /return ctx\.ui\.input\(cleanMessage\(title\), placeholder === undefined \? undefined : cleanLine\(placeholder\), opts\)/);
   assert.match(src, /return ctx\.ui\.confirm\(cleanMessage\(title\), cleanMessage\(message\), opts\)/);
+  // pi's custom components draw whatever they are given: an allow-list, so a new one is looked at.
+  // The question form's checklist, the session's view and the map; each draws through entryLines and the cleaners.
+  const customs = [...src.matchAll(/\.ui\.custom<([^>]*)>\(/g)].map((m) => m[1]);
+  assert.deepEqual(customs, ["boolean[] | undefined", '"back" | "map" | "gone"', "MapAction"], "a new ctx.ui.custom: check what it draws is cleaned, then add it here");
+  assert.equal(count(/\.ui\.custom\b/g), 3);
   assert.ok(count(/\buiSelect\(ctx,/g) >= 20 && count(/\buiInput\(ctx,/g) >= 9 && count(/\buiConfirm\(ctx,/g) >= 1);
 });
 

@@ -117,21 +117,46 @@ export function endStyled(line: string): string {
  * controls and CR (pi drops CR too, so a progress bar's updates run
  * together as before). Nothing is held back: a sequence still open at the
  * end of a chunk is remembered as a state, not as text, so no buffer grows.
+ *
+ * A control string that is never terminated must not hide the rest of the
+ * command's output: it ends at a newline, after STRING_MAX characters, or
+ * at CAN/SUB (which abort any sequence, ECMA-48 §8.3.6, §8.3.148), and what
+ * it swallowed is shown as one "[…]", so nothing is lost silently. What
+ * follows is cleaned from ground like any other text: no part of it can
+ * form a sequence.
  */
 export function createStreamCleaner(): (chunk: string) => string {
   type State = "ground" | "esc" | "csi" | "string" | "stringEsc";
   let state: State = "ground";
-  const BIDI = /[؜‎‏‪-‮⁦-⁩]/;
+  /** Characters swallowed by the open control string. */
+  let swallowed = 0;
+  const BIDI = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
+  const CAN = 0x18;
+  const SUB = 0x1a;
   return (chunk: string): string => {
     let out = "";
+    /** An open string cut short: back to ground, its payload shown as one marker. */
+    const abandon = () => {
+      state = "ground";
+      swallowed = 0;
+      out += TRUNCATED;
+    };
     for (let i = 0; i < chunk.length; i++) {
       const ch = chunk[i];
       const c = ch.charCodeAt(0);
+      if (state !== "ground" && (c === CAN || c === SUB)) {
+        // CAN and SUB abort whatever sequence is open (and are not shown).
+        if (state === "string" || state === "stringEsc") abandon();
+        else state = "ground";
+        continue;
+      }
       switch (state) {
         case "esc":
           if (ch === "[") state = "csi";
-          else if (ch === "]" || ch === "P" || ch === "X" || ch === "^" || ch === "_") state = "string";
-          else if (c >= 0x20 && c <= 0x2f) state = "esc"; // intermediates: wait for the final byte
+          else if (ch === "]" || ch === "P" || ch === "X" || ch === "^" || ch === "_") {
+            state = "string";
+            swallowed = 0;
+          } else if (c >= 0x20 && c <= 0x2f) state = "esc"; // intermediates: wait for the final byte
           else if (c >= 0x30 && c <= 0x7e) state = "ground"; // the final byte ends it
           else if (c === 0x1b) state = "esc";
           else {
@@ -149,28 +174,58 @@ export function createStreamCleaner(): (chunk: string) => string {
           i--;
           continue;
         case "string":
-          if (c === 0x07 || c === 0x9c) state = "ground";
-          else if (c === 0x1b) state = "stringEsc";
-          continue;
         case "stringEsc":
-          if (ch === "\\") {
+          if (state === "stringEsc") {
+            if (ch === "\\") {
+              state = "ground";
+              continue;
+            }
+            // An ESC that is not ST ends the string and starts a sequence of its own.
+            state = "esc";
+            i--;
+            continue;
+          }
+          if (c === 0x07 || c === 0x9c) {
             state = "ground";
             continue;
           }
-          // An ESC that is not ST ends the string and starts a sequence of its own.
-          state = "esc";
-          i--;
+          if (c === 0x1b) {
+            state = "stringEsc";
+            continue;
+          }
+          if (ch === "\n") {
+            abandon();
+            i--; // the newline itself is output
+            continue;
+          }
+          if (++swallowed > STRING_MAX) {
+            abandon();
+            i--; // this character and the rest are text again, cleaned from ground
+          }
           continue;
         default:
           break;
       }
       if (c === 0x1b) state = "esc";
       else if (c === 0x9b) state = "csi";
-      else if (c === 0x9d || c === 0x90 || c === 0x98 || c === 0x9e || c === 0x9f) state = "string";
-      else if (ch === "\n" || ch === "\t") out += ch;
+      else if (c === 0x9d || c === 0x90 || c === 0x98 || c === 0x9e || c === 0x9f) {
+        state = "string";
+        swallowed = 0;
+      } else if (ch === "\n" || ch === "\t") out += ch;
       else if (c < 0x20 || (c >= 0x7f && c <= 0x9f) || BIDI.test(ch)) continue;
       else out += ch;
     }
     return out;
   };
 }
+
+/**
+ * The longest control string the stream cleaner waits on for its end: pi's
+ * own bound for an unfinished sequence in a command's output
+ * (MAX_PENDING_ANSI_LENGTH, 256, in pi 1.9.0's executeBash). A real title or
+ * hyperlink is shorter; an OSC 52 payload longer than this is cut and shown
+ * as "[…]" (its remainder is printable base64, shown as text).
+ */
+const STRING_MAX = 256;
+/** What an abandoned control string leaves in the output, once. */
+const TRUNCATED = "[…]";
