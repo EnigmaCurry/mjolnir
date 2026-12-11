@@ -30,6 +30,8 @@ To also have new projects published to a Forgejo on the same machine, follow
 | `/mj diff [PATH]` | What the attached session (or one from a menu) has changed since it started (`mj diff`): its diffstat in the chat, then a menu of the changed files; each one picked has its diff written into the chat, coloured (long ones open with Ctrl+O), until Esc. With PATH, that file's diff at once. |
 | `/mj export` | Gets its work out (`mj export`): a patch (for `git apply`) or a git bundle, saved in pi's folder as `TITLE.patch` or `TITLE.bundle` unless you type another path (asking before replacing a file), or its work pushed to the project's remote as a branch (`mj/TITLE` unless you name one), after asking. |
 | `/mj dismiss [ref]` | Dismisses a session's notification, as the web Inbox does (a failure, a question in a reply, an important reply; an open form cannot be dismissed: answer or decline it). |
+| `/mj dismiss-all` | Dismisses all currently visible dismissible notifications (leaving open blocking forms and review check-in gates to be answered). |
+| `/mj attention [show]` | Lists locally hidden notifications to restore one or all (`/attention show` or `/unhide` restores all hidden items in scope). |
 | `/mj ls` | Lists sessions by workspace, with their state, as text. |
 | `/mj new [flags] [PROMPT]` | Creates a session on pi's folder with `mj new` and attaches to it. The flags `--target`, `--profile`, `--model`, `--effort`, `--title` and `--workspace` pass through; without `--target` it asks where the session runs (the targets the daemon reports available; the folder's last target first, else Mjolnir's saved default); without `--profile` or `--model` it asks which harness runs it (Mjolnir's profiles, by their harness: the folder's last one first, else the saved default; not asked when there is only one); in a workspace it asks for: the folder's own first (named after it, created the first time), any other, or a new one. |
 | `/mj attach [ref]` | Follows a session. `ref` is an id prefix or part of a title; without one, a menu opens. |
@@ -53,12 +55,29 @@ web viewer does): a file that appears after the preview makes the daemon
 refuse, and `/mj suspend` again shows it. Move goes through `mj move`, whose
 `--discard-untracked` covers whatever is untracked when it runs.
 
-Mjolnir's notifications reach pi too. When a session you are not attached to
-starts needing you, fails, becomes unreachable, or finishes with an important
-reply, pi shows a notification with its question or reason, after Mjolnir's
-`[notify] delay_seconds` (2 by default) if the state lasts that long; states
-already there when pi connects do not alert, nor do sub-agents (their parent
-handles them). The footer counts each kind. In the map, rows are marked
+Mjolnir's notifications reach pi too. A persistent compact attention strip sits
+directly above the editor (in the thread view and as an `mj-attention` widget
+at pi's prompt): in a single-session helm (`MJ_PI_ROOT`) it shows items for
+that session and its sub-agents; in a plain `/mj` pi session it shows all
+sessions. Each line shows who needs you, the kind (`asked`, `notice`, `form`,
+`decision`, `review`, `failed`, `offline`), the first line of the message, age,
+and `[×]` (capped at 4 rows with `+N more` and `[× all]`). When a new item
+appears after startup (honouring `[notify]` `mode`, `bell`, and `delay_seconds`),
+pi-mj writes ASCII BEL (`\x07`) once — the same signal Mjolnir's TUI uses so
+tmux raises `window_bell_flag` on inactive tabs — skipping BEL when this tmux
+window is currently active in an attached client. Left-clicking an inferred
+question, notice, or failure (or clicking `[×]` on any item, or pressing `Alt+N`
+/ `/dismiss`) dismisses it in the daemon (`dismiss-notification` /
+`respond-decision` `dismiss`, so it clears in Mjolnir's TUI and web viewer too),
+or remembers the dismissal locally in
+`~/.local/state/pi-mj/dismissed-attention.json` for kinds with no daemon
+dismissal (`offline`, local-hidden forms/review gates); clicking the body of a
+real form or Decision Card opens its answer dialog instead of discarding it,
+and `Alt+Shift+N` / `[× all]` / `/dismiss-all` clears all dismissible items.
+Nothing steals focus from typing or pops a modal on its own (`attention.ts`,
+tried by `node --test contrib/pi-mj/attention.test.ts` and
+`python3 contrib/pi-mj/test/attention-pty.py`). The footer also counts each
+kind, and in the map rows are marked
 (`✖` failed, `⚠` unreachable, `!` needs you, `★` important, `•` unread), the
 preview starts with the notification (the text of the agent's message, read
 from `GET /api/v1/sessions/{id}/notification-message` as the Inbox does, and
@@ -141,6 +160,8 @@ neutralised; very large outputs are capped (500 lines / 64 KB) with a
 | Thread view key / mouse | What it does |
 | --- | --- |
 | Left-click a tool chip | Opens that tool call's full command/arguments and output |
+| Left-click an attention item / `[×]` / `[× all]` | Dismisses inferred questions/notices/failures directly; opens the dialog for real forms/decisions (`[×]` dismisses Decision Cards in daemon, hides forms/review gates locally with a clickable `N hidden: /attention show` recovery line) |
+| `Alt+N` / `Alt+Shift+N` (or `/dismiss`, `/dismiss-all`, `/attention show`) | Dismisses the newest dismissible notification / dismisses all dismissible notifications / restores locally hidden items |
 | `Tab` / `Shift+Tab` (empty input) | Moves selection between tool calls (scrolling them into view) |
 | `Enter` (with tool selected, empty input) | Opens the selected tool call |
 | `Ctrl+O` | Opens the selected tool call, or the newest one in the thread |
