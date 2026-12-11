@@ -79,6 +79,8 @@ export interface AttentionSessionRow extends ElicitationRow {
   subagent_parent_id?: string | null;
   subagent_task_name?: string;
   question_message?: string;
+  /** Preview lines of the latest reply, carried directly on Mjolnir SSE rows. */
+  preview?: string[];
   last_activity_at_ms?: number;
   last_message_at_ms?: number;
   updated_at?: string;
@@ -563,8 +565,11 @@ export function collectAttentionState(opts: CollectAttentionOptions): AttentionS
           ? `card:${row.id}:${kind}:${JSON.stringify(target)}`
           : `attn:${row.id}:${kind}:${row.question_message ?? "current"}`;
       const who = sessionDisplayWho(row.id, opts.sessions, opts.resolveOfficer);
-      const notice = opts.resolveNoticeText?.(row);
-      const fallback = isNeedsInput ? "Agent reply flagged as a question" : "Important update";
+      const previewLine = Array.isArray(row.preview)
+        ? row.preview.find((line) => typeof line === "string" && cleanName(line).length > 0)
+        : undefined;
+      const notice = opts.resolveNoticeText?.(row) ?? previewLine;
+      const fallback = isNeedsInput ? "Reply waiting" : "Important update";
       const ts = Math.max(
         card?.since_ms ?? 0,
         newestEntry?.completed_at_ms ?? 0,
@@ -576,7 +581,7 @@ export function collectAttentionState(opts: CollectAttentionOptions): AttentionS
         sessionId: row.id,
         holderId: row.id,
         who,
-        tag: isNeedsInput ? "asked" : "notice",
+        tag: isNeedsInput ? "reply waiting" : "notice",
         glyph: isNeedsInput ? "?" : "!",
         text: firstLineText(notice, fallback),
         timestampMs: ts,
@@ -1551,4 +1556,45 @@ export function findAttentionHitAtPoint(hits: readonly AttentionHit[], x: number
     if (hit.y === y && x >= hit.startX && x < hit.endX) return hit;
   }
   return undefined;
+}
+
+/**
+ * Compute how many rows the aboard-subagent header may claim in `showThread`
+ * without starving the attention strip to 0 rows on short terminals or with
+ * multi-line editor input.
+ */
+export function computeThreadSubagentBudget(opts: {
+  rows: number;
+  inputRows: number;
+  hasAttentionItems: boolean;
+  maxSubagentCap: number;
+}): number {
+  const rows = Math.max(0, Math.trunc(opts.rows));
+  const inputRows = Math.max(0, Math.trunc(opts.inputRows));
+  // Reserve 1 strip row (+ 1 separator row when space allows) whenever items exist.
+  const attentionReserve = opts.hasAttentionItems ? 2 : 0;
+  const subBudget = Math.max(0, rows - 4 - inputRows - 4 - attentionReserve);
+  return Math.min(Math.max(0, Math.trunc(opts.maxSubagentCap)), subBudget);
+}
+
+/**
+ * Compute the maximum number of rows `renderAttentionStrip` may use inside
+ * `showThread` after `headerLines` are measured. Never returns 0 while
+ * `hasAttentionItems` is true and at least 1 conversation line + 1 strip line
+ * fit in the viewport.
+ */
+export function computeThreadAttentionMaxRows(opts: {
+  rows: number;
+  topRows: number;
+  inputRows: number;
+  hasAttentionItems: boolean;
+  maxAttentionCap?: number;
+}): number {
+  if (!opts.hasAttentionItems) return 0;
+  const cap = Math.max(1, Math.trunc(opts.maxAttentionCap ?? MAX_ATTENTION_ROWS));
+  const avail = Math.max(0, Math.trunc(opts.rows) - Math.trunc(opts.topRows) - Math.trunc(opts.inputRows) - 2);
+  if (avail <= 1) return 0;
+  // Prefer keeping at least 4 conversation lines, but guarantee >= 1 strip row whenever avail >= 2.
+  const comfortable = Math.max(1, avail - 4);
+  return Math.min(cap, comfortable, avail - 1);
 }

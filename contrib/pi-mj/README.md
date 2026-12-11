@@ -59,9 +59,11 @@ Mjolnir's notifications reach pi too. A persistent compact attention strip sits
 directly above the editor (in the thread view and as an `mj-attention` widget
 at pi's prompt): in a single-session helm (`MJ_PI_ROOT`) it shows items for
 that session and its sub-agents; in a plain `/mj` pi session it shows all
-sessions. Each line shows who needs you, the kind (`asked`, `notice`, `form`,
-`decision`, `review`, `failed`, `offline`), the first line of the message, age,
-and `[×]` (capped at 4 rows with `+N more` and `[× all]`). When a new item
+sessions. Each line shows who needs you, the kind (`reply waiting`, `notice`,
+`form`, `decision`, `review`, `failed`, `offline`), the first line of the
+message, age, and `[×]` (capped at 4 rows with `+N more` and `[× all]`). Sending
+the next prompt to a session clears its turn-end notice automatically in the
+daemon. When a new item
 appears after startup (honouring `[notify]` `mode`, `bell`, and `delay_seconds`),
 pi-mj writes ASCII BEL (`\x07`) once — the same signal Mjolnir's TUI uses so
 tmux raises `window_bell_flag` on inactive tabs — skipping BEL when this tmux
