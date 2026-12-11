@@ -140,6 +140,17 @@ done
 // the directory, for a credential-free session or when none are configured.
 func InstallSessionGitCredentials(credentials []core.TokenCredential, executor core.CommandExecutor, locator *core.TargetsTargetLocator, workerRoot string) error {
 	if !strings.HasPrefix(workerRoot, "/") {
+		// fork: AWS EC2 targets use a relative worker root (.local/share/hel/workers/<id>),
+		// which cannot be embedded as an absolute token path in git-credentials/config.
+		if locator != nil && locator.Kind == core.TargetsTargetLocatorAwsEc2 {
+			if len(credentials) == 0 {
+				return nil
+			}
+			return fmt.Errorf(
+				"[[git.credentials]] is not supported on AWS EC2 targets (relative worker root %q); use a container target or pass --no-github-credentials",
+				workerRoot,
+			)
+		}
 		return fmt.Errorf("session worker root %s is not an absolute path", workerRoot)
 	}
 	directory := strings.TrimRight(workerRoot, "/") + "/" + core.SessionGitCredentialsDirectory
