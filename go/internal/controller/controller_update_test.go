@@ -800,3 +800,48 @@ func TestDirectInstallsReadTheReleaseEndpoint(t *testing.T) {
 		t.Fatalf("checksum asset = %q", info.checksumAsset.Name)
 	}
 }
+
+// fork: self-update lock tests.
+func TestForkChecksItsOwnReleases(t *testing.T) {
+	if got := defaultUpdateSources().latestRelease; got != "https://api.github.com/repos/EnigmaCurry/mjolnir/releases/latest" {
+		t.Fatalf("latestRelease = %q, want EnigmaCurry/mjolnir releases/latest", got)
+	}
+}
+
+func TestDirectInstallWithNoPublishedReleaseIsUpToDate(t *testing.T) {
+	// No route matches /release, so the stub answers 404, as GitHub does for
+	// a repository (the fork) that has published no release yet.
+	sources := serveUpdateSources(t, nil)
+
+	update, err := latestUpdate(context.Background(), &sources, InstallMethodDirect{})
+	requireNoError(t, err)
+	if update != nil {
+		t.Fatalf("expected nil update on 404, got %#v", update)
+	}
+}
+
+func TestSelfUpdateBuildFlagDefaultsOff(t *testing.T) {
+	if isSelfUpdateEnabled() {
+		t.Fatal("self-update must be disabled by default in local builds")
+	}
+	if outcome := CheckPromptAndApply(context.Background()); outcome != (StartupUpdateOutcomeSkipped{}) {
+		t.Fatalf("CheckPromptAndApply() = %#v, want StartupUpdateOutcomeSkipped", outcome)
+	}
+	original := selfUpdateEnabled
+	defer func() { selfUpdateEnabled = original }()
+
+	for _, tc := range []struct {
+		value string
+		want  bool
+	}{
+		{"", false},
+		{"0", false},
+		{"1", true},
+		{"true", true},
+	} {
+		selfUpdateEnabled = tc.value
+		if got := isSelfUpdateEnabled(); got != tc.want {
+			t.Fatalf("isSelfUpdateEnabled() with %q = %v, want %v", tc.value, got, tc.want)
+		}
+	}
+}

@@ -63,7 +63,9 @@ type StartupUpdateNoticeFailed struct{ Text string }
 func (StartupUpdateNoticeAvailable) isStartupUpdateNotice() {}
 func (StartupUpdateNoticeFailed) isStartupUpdateNotice()    {}
 
-const latestReleaseURL = "https://api.github.com/repos/BrokkAi/mjolnir/releases/latest"
+// fork: direct installs update from this fork's own GitHub releases, never
+// upstream's, which lack the fork's features.
+const latestReleaseURL = "https://api.github.com/repos/EnigmaCurry/mjolnir/releases/latest"
 
 const npmLatestURL = "https://registry.npmjs.org/@brokkai%2Fmjolnir/latest"
 
@@ -87,6 +89,17 @@ const npxManagedEnv = "MJOLNIR_MANAGED_BY_NPX"
 const homebrewManagedEnv = "MJOLNIR_MANAGED_BY_HOMEBREW"
 
 const noUpdateCheckEnv = "MJOLNIR_NO_UPDATE_CHECK"
+
+// fork: the startup update check is enabled only when the build injects a
+// non-empty, non-"0" value via `-ldflags -X` (from MJOLNIR_ENABLE_SELF_UPDATE
+// in go/scripts/build.sh, which .github/workflows/release.yml sets for
+// published binaries). A local build (scripts/install.sh, go/scripts/build.sh)
+// leaves this empty and never checks for, offers, or applies an update.
+var selfUpdateEnabled string
+
+func isSelfUpdateEnabled() bool {
+	return selfUpdateEnabled != "" && selfUpdateEnabled != "0"
+}
 
 // The endpoints a channel consults, grouped so loopback tests can point
 // every fetch at a local server instead of the real registries.
@@ -319,9 +332,13 @@ func latestUpdate(ctx context.Context, sources *updateSources, method InstallMet
 		return nil, fmt.Errorf("parse current version %s: %w", core.PackageVersion, err)
 	}
 	if method == (InstallMethodDirect{}) {
-		release, err := fetchLatestRelease(ctx, sources)
+		release, found, err := fetchLatestRelease(ctx, sources)
 		if err != nil {
 			return nil, fmt.Errorf("fetch latest mj release: %w", err)
+		}
+		if !found {
+			// fork: the repository has published no release yet.
+			return nil, nil
 		}
 		hostPlatform, err := currentPlatform()
 		if err != nil {
@@ -343,15 +360,18 @@ func latestUpdate(ctx context.Context, sources *updateSources, method InstallMet
 	return nil, nil
 }
 
-func fetchLatestRelease(ctx context.Context, sources *updateSources) (gitHubRelease, error) {
+// fetchLatestRelease returns found=false when GitHub answers 404: a repository
+// with no published release (the fork until its first one) has nothing to
+// update to.
+func fetchLatestRelease(ctx context.Context, sources *updateSources) (gitHubRelease, bool, error) {
 	urlArg := sources.latestRelease
 	clientArg, err := httpClient(5 * time.Second)
 	if err != nil {
-		return gitHubRelease{}, err
+		return gitHubRelease{}, false, err
 	}
 	response, err := httpGet(ctx, clientArg, urlArg, nil)
 	if err != nil {
-		return gitHubRelease{}, fmt.Errorf("GET %s: %w", urlArg, err)
+		return gitHubRelease{}, false, fmt.Errorf("GET %s: %w", urlArg, err)
 	}
 	if isGithubAPIURL(urlArg) {
 		if _, limited := core.GithubRateLimitRetryAt(response.StatusCode, response.Header, time.Now().UTC()); limited {
@@ -359,19 +379,24 @@ func fetchLatestRelease(ctx context.Context, sources *updateSources) (gitHubRele
 			_ = response.Body.Close()
 			response, err = retryWithGithubCredential(ctx, clientArg, urlArg, anonymousStatus)
 			if err != nil {
-				return gitHubRelease{}, err
+				return gitHubRelease{}, false, err
 			}
 		}
 	}
+	// fork: 404 means the fork has no published release yet, not a failed check.
+	if response.StatusCode == http.StatusNotFound {
+		_ = response.Body.Close()
+		return gitHubRelease{}, false, nil
+	}
 	body, err := successText(ctx, urlArg, response)
 	if err != nil {
-		return gitHubRelease{}, err
+		return gitHubRelease{}, false, err
 	}
 	var release gitHubRelease
 	if err := decodeJSONText(body, &release); err != nil {
-		return gitHubRelease{}, fmt.Errorf("parse release body: %w", err)
+		return gitHubRelease{}, false, fmt.Errorf("parse release body: %w", err)
 	}
-	return release, nil
+	return release, true, nil
 }
 
 // Whether `url` is GitHub's API over HTTPS, the only place the user's GitHub
@@ -721,6 +746,10 @@ func StartupUpdateOutcomeDashboardNotice(self StartupUpdateOutcome) StartupUpdat
 // the terminal like any foreground command, so this must never be called
 // from a UI render path.
 func CheckPromptAndApply(ctx context.Context) StartupUpdateOutcome {
+	// fork: local builds never check for, offer, or apply an update.
+	if !isSelfUpdateEnabled() {
+		return StartupUpdateOutcomeSkipped{}
+	}
 	// Developers running development builds upgrade those builds themselves.
 	if _, disabled := os.LookupEnv(noUpdateCheckEnv); core.IsDevelopmentBuild() ||
 		!term.IsTerminal(os.Stdin.Fd()) || !term.IsTerminal(os.Stdout.Fd()) || disabled {

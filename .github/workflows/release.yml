@@ -47,6 +47,9 @@ permissions:
 # floating :latest a development build uses. See go/scripts/build.sh.
 env:
   MJ_BUILD_CHANNEL: release
+  # fork: only published binaries carry the startup update check; a local
+  # build leaves it out. See go/internal/controller/controller_update.go.
+  MJOLNIR_ENABLE_SELF_UPDATE: "1"
   RELEASE_TAG: ${{ inputs.backfill_tag || inputs.preflight_tag || github.ref_name }}
 
 jobs:

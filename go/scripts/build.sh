@@ -56,6 +56,7 @@ fi
 
 buildid=github.com/BrokkAi/mjolnir/go/internal/buildid
 core=github.com/BrokkAi/mjolnir/go/internal/core
+controller=github.com/BrokkAi/mjolnir/go/internal/controller
 # The worker identity helper, relative to go/.
 worker_inputs_helper=scripts/worker_build_inputs.py
 
@@ -154,6 +155,13 @@ if [[ -n "${MJ_DAEMON_IMAGE+set}" ]]; then
 elif $release; then
 	repository="$(go_constant ContainerImageRepository internal/core/config.go)"
 	ldflags+=("-X '$core.ReleaseContainerImage=$repository:$version'")
+fi
+
+# fork: only binaries built with MJOLNIR_ENABLE_SELF_UPDATE (non-empty and
+# not "0") enable the startup update check. Local builds (scripts/install.sh)
+# leave it off.
+if [[ -n "${MJOLNIR_ENABLE_SELF_UPDATE-}" && "${MJOLNIR_ENABLE_SELF_UPDATE}" != "0" ]]; then
+	ldflags+=("-X '$controller.selfUpdateEnabled=1'")
 fi
 
 # The worker stamp, as one literal in the executable.
