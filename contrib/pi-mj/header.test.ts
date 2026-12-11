@@ -17,6 +17,7 @@ import {
   displayWidth,
   entrySpeakerLabel,
   isSubagentAboard,
+  LOCAL_POST_POLL_MS,
   localOfficerTitle,
   MAX_ABOARD_SUBAGENT_ROWS,
   nextSubagentExpiryMs,
@@ -24,6 +25,7 @@ import {
   renderThreadHeader,
   resolveSessionOfficer,
   sessionAgentLabel,
+  shouldPollLocalPosts,
   subagentStateLabel,
   truncatePlain,
   type ShipOfficer,
@@ -514,7 +516,47 @@ test("renderThreadHeader: header plus three aboard sub-agent rows at 80 columns"
   assert.equal(rendered[3], "  ↳ Lt. Glyph Bot Solis · finishing · Audit display.ts terminal cleaners and st…");
 });
 
-test("mj.ts wires local officers, thread redraw on officer updates, live stamps, and renderThreadHeader", () => {
+test("local post poll throttle: 15 s routine cadence and immediate forced refresh", () => {
+  assert.equal(LOCAL_POST_POLL_MS, 15_000);
+  // First poll runs immediately when needed.
+  assert.equal(
+    shouldPollLocalPosts({ now: T0, lastReadAt: 0, inFlight: false, noFace: false, needed: true }),
+    true,
+  );
+  // Routine polls inside 15 s are skipped (e.g. every 4 s away tick).
+  for (const elapsed of [1_000, 4_000, 8_000, 12_000, 14_999]) {
+    assert.equal(
+      shouldPollLocalPosts({ now: T0 + elapsed, lastReadAt: T0, inFlight: false, noFace: false, needed: true }),
+      false,
+      `routine poll at +${elapsed} ms should be throttled`,
+    );
+  }
+  // Routine poll runs again at 15 s.
+  assert.equal(
+    shouldPollLocalPosts({ now: T0 + 15_000, lastReadAt: T0, inFlight: false, noFace: false, needed: true }),
+    true,
+  );
+  // Forced refresh (away list changed or F3 / /post returned) runs immediately inside 15 s.
+  assert.equal(
+    shouldPollLocalPosts({ now: T0 + 2_000, lastReadAt: T0, inFlight: false, noFace: false, needed: true, force: true }),
+    true,
+  );
+  // Even forced refresh respects noFace, inFlight, and !needed.
+  assert.equal(
+    shouldPollLocalPosts({ now: T0 + 20_000, lastReadAt: T0, inFlight: true, noFace: false, needed: true, force: true }),
+    false,
+  );
+  assert.equal(
+    shouldPollLocalPosts({ now: T0 + 20_000, lastReadAt: T0, inFlight: false, noFace: true, needed: true, force: true }),
+    false,
+  );
+  assert.equal(
+    shouldPollLocalPosts({ now: T0 + 20_000, lastReadAt: T0, inFlight: false, noFace: false, needed: false, force: true }),
+    false,
+  );
+});
+
+test("mj.ts wires local officers, 15 s post throttle with immediate refresh, live guards, and shutdown cleanup", () => {
   const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "mj.ts"), "utf8");
   assert.match(src, /const CONSOLE_OF = \(process\.env\.AGENT_FACE_CONSOLE_OF \?\? ""\)\.trim\(\)/);
   assert.match(src, /resolveSessionOfficer\(/);
@@ -523,4 +565,18 @@ test("mj.ts wires local officers, thread redraw on officer updates, live stamps,
   assert.match(src, /stampRows\(sessions\.values\(\), stamps, Date\.now\(\)\)/);
   assert.match(src, /renderThreadHeader\(/);
   assert.match(src, /aboardSubagents\(/);
+  // 15 s throttle + immediate refresh on away change and after F3 / /post returns.
+  assert.match(src, /intervalMs:\s*LOCAL_POST_POLL_MS/);
+  assert.match(src, /if \(!same\) \{[\s\S]{0,250}postsRead = 0;\n\s+readLocalPosts\(true\);/);
+  assert.match(src, /if \(text === "\/post"\) return handOver\("ship:post", "", "\/post", refreshPostsNow\);/);
+  assert.match(src, /if \(matchesKey\(data, "f3"\)\) return handOver\("ship:post", "", "F3", refreshPostsNow\);/);
+  // Live guards in both execFile callbacks and cleanup on session_shutdown.
+  const postCb = src.match(/execFile\("agent-face",\s*\["post"\][\s\S]{0,260}\n\s+if \(!live\) return;/);
+  assert.ok(postCb, "agent-face post callback guards on live");
+  const awayCb = src.match(/execFile\("agent-face",\s*\["away"\][\s\S]{0,260}\n\s+if \(!live\) return;/);
+  assert.ok(awayCb, "agent-face away callback guards on live");
+  const shutdown = src.match(/pi\.on\("session_shutdown", async \(\) => \{([\s\S]*?)\n  \}\);/);
+  assert.ok(shutdown, "session_shutdown handler found");
+  assert.match(shutdown[1], /clearInterval\(officersTimer\)/);
+  assert.match(shutdown[1], /threadClose\?\.\(\)/);
 });

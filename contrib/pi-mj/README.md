@@ -74,8 +74,9 @@ its ship as an officer of its own. pi-mj reads away officers from
 attached, and resolves native local officers (such as Glyph Construct's own
 session, which talks directly to the local face instead of the away link) from
 `AGENT_FACE_CONSOLE_OF` (for `MJ_PI_ROOT`), `~/.config/agent-face/construct-session`,
-and `agent-face post` (polled only while a native officer's session is attached
-or the map is open): the map shows each session's officer and where they are
+and `agent-face post` (polled every 15 seconds while a native officer's session
+is attached or the map is open, and refreshed immediately when the away list
+changes or after F3 / `/post` returns): the map shows each session's officer and where they are
 on the ship after its line (`⚑ Lt. Tova Hale · Main Bridge, the conn`), and the
 thread header and agent lines in the attached session, the map's preview and
 pi's own chat use the officer's name instead of `Agent` (`You` stays; a session
