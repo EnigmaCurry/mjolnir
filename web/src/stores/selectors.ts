@@ -1,7 +1,7 @@
 // Derived facts shared by the shell and views. One owner per question: the
 // views ask these functions instead of recomputing from rows.
 
-import type { SessionRow, ViewerLaunchFailure, ViewerWorkspace } from '../api/types';
+import type { DecisionCard, SessionRow, ViewerLaunchFailure, ViewerWorkspace } from '../api/types';
 import type { Route } from './useUiStore';
 
 /** A session that is itself an agent child of another session. */
@@ -10,7 +10,7 @@ export const isSubagentSession = (row: SessionRow): boolean => Boolean(row.subag
 /**
  * Sessions that need the person: a published notification card, or a failed
  * or unreachable session that needs a person. Sessions the person muted are
- * excluded. This is what decides the default screen; the Notifications view
+ * excluded. This is what decides the default screen; the Priority view
  * owns the richer ordering and dismissal handling.
  */
 export function attentionSessions(rows: Iterable<SessionRow>): SessionRow[] {
@@ -30,8 +30,16 @@ export function attentionSessions(rows: Iterable<SessionRow>): SessionRow[] {
 export function attentionCount(
   rows: Iterable<SessionRow>,
   launchFailures: readonly ViewerLaunchFailure[] | undefined,
+  cards?: readonly DecisionCard[],
 ): number {
-  return attentionSessions(rows).length + (launchFailures?.length ?? 0);
+  const all = Array.from(rows);
+  const ids = new Set(attentionSessions(all).map(row => row.id));
+  const byId = new Map(all.map(row => [row.id, row]));
+  for (const card of cards ?? []) {
+    const row = byId.get(card.session_id);
+    if (card.status === 'open' && row && (card.kind === 'review_checkin' || row.detail === false || row.notifications_ignored !== true)) ids.add(row.id);
+  }
+  return ids.size + (launchFailures?.length ?? 0);
 }
 
 /**
@@ -61,8 +69,7 @@ export function selectedWorkspaceId(
 }
 
 /**
- * The route to render. A hash that names no screen opens the notifications
- * inbox when something needs attention, else the active workspace.
+ * The route to render. A hash that names no screen opens Priority when something needs attention, else the active workspace.
  */
 export function effectiveRoute(
   route: Route,
@@ -71,7 +78,7 @@ export function effectiveRoute(
   rememberedWorkspaceId?: string | null,
 ): Route {
   if (implicit && route.name === 'workspace' && !route.workspaceId) {
-    if (hasAttention) return { name: 'notifications' };
+    if (hasAttention) return { name: 'priority' };
     if (rememberedWorkspaceId) return { name: 'workspace', workspaceId: rememberedWorkspaceId };
   }
   return route;

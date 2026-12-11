@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -719,6 +720,16 @@ func (c *Controller) provisionSessionTargetWithFailureDisposition(ctx context.Co
 			return repositorySetup{}, fmt.Errorf("session %s is not provisioning", sessionID)
 		}
 		managedCheckout, err := c.prepareProvisioningPlan(sessionID, &session, executor)
+		// fork: read [[git.credentials]] now so a missing or malformed token
+		// file fails before anything is created, under provisioning's failure
+		// handling.
+		var gitCredentials []core.TokenCredential
+		if err == nil {
+			gitCredentials, err = c.Config.Git.ReadTokens()
+			if err != nil {
+				err = fmt.Errorf("resolve [[git.credentials]] for the session's clone: %w", err)
+			}
+		}
 		if err != nil {
 			if failureDisposition == provisioningFailureDispositionDiscard {
 				return c.discardProvisioning(ctx, sessionID, err, interrupted)
@@ -737,7 +748,7 @@ func (c *Controller) provisionSessionTargetWithFailureDisposition(ctx context.Co
 		projectDirectory, hasProjectDirectory := checkout.ProjectDirectory()
 		// Keep planning, preflight, creation, and locator discovery in one
 		// result so the caller's failure disposition applies to every error.
-		created, resultErr := c.createProvisionedTarget(ctx, sessionID, &session, executor, githubToken, repositorySeed, projectDirectory, hasProjectDirectory)
+		created, resultErr := c.createProvisionedTarget(ctx, sessionID, &session, executor, githubToken, gitCredentials, repositorySeed, projectDirectory, hasProjectDirectory)
 		var plan core.CommandPlan
 		var createdContainer *targets.CreationObservation
 		switch {
@@ -803,7 +814,10 @@ func (c *Controller) provisionSessionTargetWithFailureDisposition(ctx context.Co
 				if created.bundle == nil {
 					return repositorySetup{}, errors.New("AWS provisioning requires a project bundle")
 				}
-				plan, resultErr = targets.ProvisionOnLocatorPlan(&located, sessionID, created.bundle, githubToken)
+				plan, resultErr = targets.ProvisionOnLocatorPlan(&located, sessionID, created.bundle, targets.CloneCredentials{
+					GithubToken: githubToken,
+					Git:         gitCredentials,
+				})
 			} else {
 				plan = created.remainder
 			}
@@ -929,7 +943,7 @@ func sameTargetRuntimeSettings(left, right *core.TargetRuntimeSettings) bool {
 // createProvisionedTarget is the `result` closure of
 // `provision_session_target_with_failure_disposition`: plans the creation,
 // reserves the target, prepares the caches and runs the creation plan.
-func (c *Controller) createProvisionedTarget(ctx context.Context, sessionID string, session *core.SessionRecord, executor core.CommandExecutor, githubToken *string, repositorySeed repositorySeed, projectDirectory string, hasProjectDirectory bool) (provisionedTarget, error) {
+func (c *Controller) createProvisionedTarget(ctx context.Context, sessionID string, session *core.SessionRecord, executor core.CommandExecutor, githubToken *string, gitCredentials []core.TokenCredential, repositorySeed repositorySeed, projectDirectory string, hasProjectDirectory bool) (provisionedTarget, error) {
 	resolvedTemplate, err := SessionTarget(&c.Config, session.BundleID, session.TargetTemplateID, executor)
 	if err != nil {
 		return provisionedTarget{}, err
@@ -944,9 +958,12 @@ func (c *Controller) createProvisionedTarget(ctx context.Context, sessionID stri
 	}
 	runtimeMounts := append([]core.AdditionalMount(nil), session.AdditionalMounts...)
 	// The mounts this container runs with, not the ones the session
-	// stores: a forced downgrade belongs to the host the container
-	// lands on, so it is decided here every time and never written
-	// over the user's choice.
+	// stores: configured defaults and a forced downgrade belong to the
+	// host the container lands on, so they are decided here every time
+	// and never written over the user's choice.
+	for _, notice := range addDefaultContainerMounts(&c.Config, &target, &runtimeMounts, executor) {
+		executor.NotifyNotice(notice)
+	}
 	for _, notice := range enforceOverlayCapableMounts(&target, runtimeMounts, executor) {
 		executor.NotifyNotice(notice)
 	}
@@ -962,7 +979,8 @@ func (c *Controller) createProvisionedTarget(ctx context.Context, sessionID stri
 		if restore, isRestore := repositorySeed.(repositorySeedRestore); isRestore {
 			// Move's verified snapshot owns the checkout being restored.
 			// The session's ordinary checkpoint may predate this checkout.
-			_, hasCutoff, err := sessionHistoryCutoff(session)
+			var hasCutoff bool
+			_, hasCutoff, err = sessionHistoryCutoff(session)
 			if err != nil {
 				return provisionedTarget{}, err
 			}
@@ -1088,13 +1106,18 @@ func (c *Controller) createProvisionedTarget(ctx context.Context, sessionID stri
 		var workerRoot string
 		_, workerRoot, err = c.workerPlacement(ctx, sessionID)
 		if err == nil {
-			provision, err = targets.ProvisionLocalBundlePlan(bundle, workerRoot, githubToken)
+			provision, err = targets.ProvisionLocalBundlePlan(bundle, workerRoot, targets.CloneCredentials{
+				GithubToken: githubToken,
+				Git:         gitCredentials,
+			})
 		}
 	default:
 		var identity core.InstanceIdentity
 		identity, err = store.OwnershipIdentity()
 		if err == nil {
-			options := targets.ProvisionOptions{}
+			options := targets.ProvisionOptions{
+				GitCredentials: gitCredentials,
+			}
 			if session.NoGithubCredentials {
 				options.GithubToken = githubToken
 			}
@@ -1826,6 +1849,48 @@ func dropNitroHostDirectories(target *core.TargetsTargetTemplate, mounts *[]core
 		}
 		*mounts = nil
 		notices = append(notices, fmt.Sprintf("Nitro sandboxes cannot attach host directories, so this session starts without %s. Copy what it needs into the workspace, or use a Podman target.", strings.Join(sources, ", ")))
+	}
+	return notices
+}
+
+// fork: addDefaultContainerMounts appends configured [[containers.mounts]]
+// entries whose destination is not already claimed by the session's own
+// attachments, after probing that each source directory exists on the
+// container host.
+func addDefaultContainerMounts(config *core.Config, target *core.TargetsTargetTemplate, mounts *[]core.AdditionalMount, executor core.CommandExecutor) []string {
+	var defaults []core.AdditionalMount
+	for _, candidate := range config.Containers.DefaultMounts() {
+		if slices.ContainsFunc(*mounts, func(existing core.AdditionalMount) bool {
+			return core.HostPathEqual(existing.Destination, candidate.Destination)
+		}) {
+			continue
+		}
+		defaults = append(defaults, candidate)
+	}
+	if len(defaults) == 0 {
+		return nil
+	}
+	sources := make([]string, len(defaults))
+	for i, mount := range defaults {
+		sources[i] = mount.Source
+	}
+	present, applicable, err := targets.MountSourcesPresent(target, sources, executor)
+	if err != nil {
+		slog.Warn("could not check default container mount sources; mounting them as configured", "error", alternateErrorText(err))
+		present = make([]bool, len(defaults))
+		for i := range present {
+			present[i] = true
+		}
+	} else if !applicable {
+		return nil
+	}
+	var notices []string
+	for i, mount := range defaults {
+		if present[i] {
+			*mounts = append(*mounts, mount)
+		} else {
+			notices = append(notices, fmt.Sprintf("Default mount %s is not a directory on the container host, so this container starts without it.", mount.Source))
+		}
 	}
 	return notices
 }

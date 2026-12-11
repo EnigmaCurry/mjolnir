@@ -336,8 +336,17 @@ const (
 	// RelayProjectMemoryDeltaProtocol: 111 syncs project-memory turns by
 	// per-file digest manifests and only the file contents a merge reads,
 	// instead of whole trees.
-	RelayProjectMemoryDeltaProtocol uint32 = 111
-	RelayProtocolVersion            uint32 = RelayProjectMemoryDeltaProtocol
+	RelayProjectMemoryDeltaProtocol    uint32 = 111
+	RelayOperatorAwayOpenCardsProtocol uint32 = 112
+	// RelayReviewLandingProtocol: a review capture carries the head commit of
+	// each review chain the controller tracks, and reports the roots whose
+	// reviewed commit has landed on the remote default branch so the next
+	// review resets those chains and their declined findings.
+	RelayReviewLandingProtocol uint32 = 113
+	// RelaySyncRepositoryBorrowedProtocol: SyncRepository.borrowed carries
+	// the daemon's owns-environment decision per repository (#1873).
+	RelaySyncRepositoryBorrowedProtocol uint32 = 114
+	RelayProtocolVersion                uint32 = RelaySyncRepositoryBorrowedProtocol
 	// Connection-only worker CPU measurements.
 	RelayCpuUsageProtocol uint32 = 29
 

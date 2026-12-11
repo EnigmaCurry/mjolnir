@@ -14,32 +14,41 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 )
 
+// ReviewCapture is what a worker captured: the changed repositories and the
+// roots whose tracked head commit it found on the remote default branch.
+type ReviewCapture struct {
+	Repositories []core.RepoDelta
+	LandedRoots  []string
+}
+
 // CaptureReviewDelta captures committed work against the worker's push-review
-// base.
-func (c *RelayClient) CaptureReviewDelta(ctx context.Context, role *string, repositories *[]string, defaultBase bool) ([]core.RepoDelta, error) {
+// base. chainHeads names the commit each tracked review chain last reported,
+// and is nil for a worker that cannot check whether it landed.
+func (c *RelayClient) CaptureReviewDelta(ctx context.Context, role *string, repositories *[]string, defaultBase bool, chainHeads map[string]string) (ReviewCapture, error) {
 	if c.protocolVersion < core.RelayPushReviewProtocol {
-		return nil, errors.New("the session's worker predates push review; restart the session")
+		return ReviewCapture{}, errors.New("the session's worker predates push review; restart the session")
 	}
 	if repositories != nil && c.protocolVersion < core.RelayWorktreeReviewProtocol {
-		return nil, errors.New("the session's worker predates worktree review; restart the session")
+		return ReviewCapture{}, errors.New("the session's worker predates worktree review; restart the session")
 	}
 	request, err := c.reviewerRequest(role, core.ReviewerRequestCaptureDelta{
 		Baselines:    map[string]string{},
 		Scope:        core.CaptureScopePushableCommits,
 		Repositories: repositories,
 		DefaultBase:  defaultBase,
+		ChainHeads:   chainHeads,
 	})
 	if err != nil {
-		return nil, err
+		return ReviewCapture{}, err
 	}
 	payload, err := c.CallWithTimeout(ctx, request, reviewCaptureTimeout)
 	if err != nil {
-		return nil, err
+		return ReviewCapture{}, err
 	}
 	if delta, ok := payload.(core.RelayResponsePayloadReviewDelta); ok {
-		return delta.Repositories, nil
+		return ReviewCapture{Repositories: delta.Repositories, LandedRoots: delta.LandedRoots}, nil
 	}
-	return nil, errors.New("relay returned an unexpected review capture response")
+	return ReviewCapture{}, errors.New("relay returned an unexpected review capture response")
 }
 
 // reviewedTrees is trees as the wire holds them: a (tree, commit) pair per
@@ -157,7 +166,9 @@ func (c *RelayClient) reviewerRequest(role *string, request core.ReviewerRequest
 func (c *RelayClient) RespondElicitation(ctx context.Context, elicitationID string, response core.ElicitationResponse) error {
 	payload, err := c.Call(ctx, core.RelayRequestRespondElicitation{ElicitationID: elicitationID, Response: response})
 	if err != nil {
-		return err
+		// fork: wrap already-resolved relay rejections with a 409 refusal while
+		// keeping RelayRejected on the unwrap chain.
+		return classifyElicitationRejection(err)
 	}
 	if resolved, ok := payload.(core.RelayResponsePayloadElicitationResolved); ok {
 		if resolved.ElicitationID == elicitationID {
@@ -166,6 +177,20 @@ func (c *RelayClient) RespondElicitation(ctx context.Context, elicitationID stri
 		return fmt.Errorf("relay resolved elicitation %s, expected %s", core.RustDebugString(resolved.ElicitationID), core.RustDebugString(elicitationID))
 	}
 	return errors.New("relay returned an unexpected elicitation response")
+}
+
+// fork: classifyElicitationRejection attaches ElicitationAlreadyResolvedRefusal
+// to worker InvalidState rejections caused by a stale/cancelled elicitation,
+// keeping the underlying *RelayRejected on the unwrap chain so the session
+// actor recognizes it as a final rejection and keeps its relay connection open.
+func classifyElicitationRejection(err error) error {
+	var rejected *RelayRejected
+	if errors.As(err, &rejected) &&
+		rejected.Err.Code == core.RelayErrorCodeInvalidState &&
+		core.IsElicitationAlreadyResolvedMessage(rejected.Err.Message) {
+		return core.ElicitationAlreadyResolvedRefusal().Wrap(err)
+	}
+	return err
 }
 
 // StopBackgroundTask asks the live worker to stop one process-local

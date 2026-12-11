@@ -107,16 +107,6 @@ func decodeAs[T any](t *testing.T, value any) T {
 	return decoded
 }
 
-// toValue is serde_json::to_value of a typed value, read back generically.
-func toValue(t *testing.T, value any) any {
-	t.Helper()
-	encoded, err := json.Marshal(value)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return decodeJSONValue(t, encoded)
-}
-
 // planProbe is a real ACP transport with the agent side controlled by the
 // test. No fake depends on runtime implementation order beyond the protocol
 // under test.
@@ -405,7 +395,8 @@ func (p *acpProbe) drainEvents() []core.RuntimeEvent {
 	var events []core.RuntimeEvent
 	for {
 		select {
-		case event := <-p.events:
+		case <-p.events.Ready():
+			event, _, _ := p.events.TryRecv()
 			events = append(events, event)
 		default:
 			return events

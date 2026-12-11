@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strconv"
 )
@@ -144,7 +143,9 @@ func WriteDaemonExitRecord(exitDir string, record *DaemonExitRecord) (string, er
 }
 
 func ReadDaemonExitRecord(path string) (DaemonExitRecord, error) {
-	body, err := os.ReadFile(path)
+	// The record is replaced by rename while clients read it, so the reader
+	// must not hold it in a way that refuses the replacement.
+	body, err := ReadSharedFile(path)
 	if err != nil {
 		return DaemonExitRecord{}, fmt.Errorf("read %s: %w", path, err)
 	}

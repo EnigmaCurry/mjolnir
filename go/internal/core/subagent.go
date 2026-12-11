@@ -570,7 +570,7 @@ func deserializeTerminalLastCompletedOrdinal(raw json.RawMessage) *uint64 {
 
 // ReportNotificationNextAction is guidance for parents whose older workers
 // still call a removed wait tool.
-const ReportNotificationNextAction = "Each finished child's report arrives as a message from Mjolnir. Do independent work; when none remains, end your turn with a brief waiting status. Your session stays live and children keep running. While you are working reports arrive between tool calls. When you are idle a report starts a new turn. Use list_agents for status, send_message for follow-ups, and close to cancel."
+const ReportNotificationNextAction = "Each finished child's report arrives as a message from Mjolnir. Do independent work; when none remains, end your turn with a brief waiting status. Your session stays live and children keep running. While you are working reports arrive between tool calls. When you are idle a report starts a new turn. Use list_agents for status (include_stopped true to include closed children), send_message for follow-ups, and close to cancel."
 
 // LineRange is an inclusive, one-based line range within a file.
 type LineRange struct {
@@ -663,6 +663,19 @@ type SubagentToolActionFetch struct {
 	Ls        bool   `json:"ls" serde:"default"`
 }
 
+// SubagentToolActionReadRemote reads one bounded text slice of a file on
+// another session's target, sliced on that target. StartLine and EndLine
+// are 1-based and inclusive; nil means the first line and the end of the
+// file. ByteOffset skips bytes from the start of the start line, for
+// continuing a byte-truncated read.
+type SubagentToolActionReadRemote struct {
+	SessionID  string  `json:"session_id"`
+	Path       string  `json:"path"`
+	StartLine  *uint64 `json:"start_line,omitempty"`
+	EndLine    *uint64 `json:"end_line,omitempty"`
+	ByteOffset *uint64 `json:"byte_offset,omitempty"`
+}
+
 type SubagentToolActionListProfiles struct{}
 
 // SubagentToolActionSubscribeGithub follows one issue or pull request
@@ -735,7 +748,20 @@ type SubagentToolActionSpawnOrchestrator struct {
 	NoGithubCredentials bool      `json:"no_github_credentials" serde:"default"`
 }
 
-type SubagentToolActionListAgents struct{}
+// SubagentToolActionListAgents lists a parent's children, optionally
+// filtered. The zero value is the historical unit form: it marshals
+// without a params member, exactly as before these fields existed, so a
+// daemon that takes list_agents as a unit variant still accepts it. The
+// decoder accepts the unit form, an explicit null params, and a params
+// object with any subset of these fields.
+type SubagentToolActionListAgents struct {
+	State          []string `json:"state,omitempty" serde:"default"`
+	Target         *string  `json:"target,omitempty" serde:"default"`
+	IncludeStopped bool     `json:"include_stopped,omitempty" serde:"default"`
+	Limit          *int     `json:"limit,omitempty" serde:"default"`
+	ChildSessionID *string  `json:"child_session_id,omitempty" serde:"default"`
+	SpawnRequestID *string  `json:"spawn_request_id,omitempty" serde:"default"`
+}
 
 type SubagentToolActionListTargets struct{}
 
@@ -743,6 +769,13 @@ type SubagentToolActionSendInput struct {
 	ChildSessionID string `json:"child_session_id"`
 	Message        string `json:"message"`
 }
+
+// SubagentControlRequestSlots is how many control requests (every
+// sub-agent tool call except spawns) a worker's sub-agent socket runs at
+// once; it refuses more as a full queue. A multi-recipient send_message
+// keeps its fan-out within it so a large batch waits for its own earlier
+// sends instead of being refused.
+const SubagentControlRequestSlots = 32
 
 // SubagentToolActionSendMessage: persisted requests from older workers use
 // this action and its historical child_session_id field for the target.
@@ -770,6 +803,10 @@ type SubagentToolActionLegacyInterruptAgent struct {
 
 type SubagentToolActionCloseAgent struct {
 	ChildSessionID string `json:"child_session_id"`
+	// DryRun reports what a close would do and changes nothing. Omitted
+	// on the wire when false, so requests queued by older workers decode
+	// unchanged.
+	DryRun bool `json:"dry_run,omitempty"`
 }
 
 // SubagentToolActionHandback is a child's report for the session that
@@ -779,7 +816,39 @@ type SubagentToolActionHandback struct {
 	Message string `json:"message"`
 }
 
+// Decision cards are Go-only after the cutover; Rust has no matching actions.
+type SubagentToolActionProposeDecision struct {
+	Proposal DecisionProposalInput `json:"proposal"`
+}
+type SubagentToolActionAppendDecisionContext struct {
+	DecisionID string              `json:"decision_id"`
+	Append     DecisionAppendInput `json:"append"`
+}
+type SubagentToolActionWithdrawDecision struct {
+	DecisionID string `json:"decision_id"`
+}
+
+func (SubagentToolActionProposeDecision) isSubagentToolAction()   {}
+func (SubagentToolActionProposeDecision) MutatesChildState() bool { return false }
+func (a SubagentToolActionProposeDecision) MarshalJSON() ([]byte, error) {
+	type plain SubagentToolActionProposeDecision
+	return transcriptMarshalAdjacent("action", "propose_decision", "params", plain(a))
+}
+func (SubagentToolActionAppendDecisionContext) isSubagentToolAction()   {}
+func (SubagentToolActionAppendDecisionContext) MutatesChildState() bool { return false }
+func (a SubagentToolActionAppendDecisionContext) MarshalJSON() ([]byte, error) {
+	type plain SubagentToolActionAppendDecisionContext
+	return transcriptMarshalAdjacent("action", "append_decision_context", "params", plain(a))
+}
+func (SubagentToolActionWithdrawDecision) isSubagentToolAction()   {}
+func (SubagentToolActionWithdrawDecision) MutatesChildState() bool { return false }
+func (a SubagentToolActionWithdrawDecision) MarshalJSON() ([]byte, error) {
+	type plain SubagentToolActionWithdrawDecision
+	return transcriptMarshalAdjacent("action", "withdraw_decision", "params", plain(a))
+}
+
 func (SubagentToolActionFetch) isSubagentToolAction()                   {}
+func (SubagentToolActionReadRemote) isSubagentToolAction()              {}
 func (SubagentToolActionListProfiles) isSubagentToolAction()            {}
 func (SubagentToolActionSubscribeGithub) isSubagentToolAction()         {}
 func (SubagentToolActionUnsubscribeGithub) isSubagentToolAction()       {}
@@ -805,8 +874,16 @@ func (SubagentToolActionHandback) isSubagentToolAction()                {}
 // call.
 func SubagentToolActionToolName(action SubagentToolAction) string {
 	switch action.(type) {
+	case SubagentToolActionProposeDecision:
+		return "propose_decision"
+	case SubagentToolActionAppendDecisionContext:
+		return "append_decision_context"
+	case SubagentToolActionWithdrawDecision:
+		return "withdraw_decision"
 	case SubagentToolActionFetch:
 		return "fetch"
+	case SubagentToolActionReadRemote:
+		return "read_remote"
 	case SubagentToolActionListProfiles:
 		return "list_profiles"
 	case SubagentToolActionSubscribeGithub:
@@ -850,6 +927,7 @@ func SubagentToolActionToolName(action SubagentToolAction) string {
 }
 
 func (SubagentToolActionFetch) MutatesChildState() bool                   { return false }
+func (SubagentToolActionReadRemote) MutatesChildState() bool              { return false }
 func (SubagentToolActionListProfiles) MutatesChildState() bool            { return false }
 func (SubagentToolActionSubscribeGithub) MutatesChildState() bool         { return true }
 func (SubagentToolActionUnsubscribeGithub) MutatesChildState() bool       { return true }
@@ -867,12 +945,17 @@ func (SubagentToolActionSendMessage) MutatesChildState() bool             { retu
 func (SubagentToolActionLegacyWaitAgents) MutatesChildState() bool        { return false }
 func (SubagentToolActionLegacyAwaitChildren) MutatesChildState() bool     { return false }
 func (SubagentToolActionLegacyInterruptAgent) MutatesChildState() bool    { return false }
-func (SubagentToolActionCloseAgent) MutatesChildState() bool              { return true }
+func (a SubagentToolActionCloseAgent) MutatesChildState() bool            { return !a.DryRun }
 func (SubagentToolActionHandback) MutatesChildState() bool                { return false }
 
 func (a SubagentToolActionFetch) MarshalJSON() ([]byte, error) {
 	type plain SubagentToolActionFetch
 	return transcriptMarshalAdjacent("action", "fetch", "params", plain(a))
+}
+
+func (a SubagentToolActionReadRemote) MarshalJSON() ([]byte, error) {
+	type plain SubagentToolActionReadRemote
+	return transcriptMarshalAdjacent("action", "read_remote", "params", plain(a))
 }
 
 func (SubagentToolActionListProfiles) MarshalJSON() ([]byte, error) {
@@ -931,8 +1014,48 @@ func (a SubagentToolActionSpawnOrchestrator) MarshalJSON() ([]byte, error) {
 	return transcriptMarshalAdjacent("action", "spawn_orchestrator", "params", v)
 }
 
-func (SubagentToolActionListAgents) MarshalJSON() ([]byte, error) {
-	return transcriptMarshalAdjacent("action", "list_agents", "params", nil)
+// SubagentListAgentStates are the entry `state` values list_agents
+// emits: SubagentStatusFor's states plus the failure states FailedTurn
+// and the login verdicts produce. A list_agents state filter accepts
+// exactly these names.
+var SubagentListAgentStates = []string{
+	"preparing", "running", "completed", "failed", "interrupted",
+	"error", "lost", "stopping", "stopped",
+}
+
+// Validate checks a list_agents filter's values: every state name must
+// be one list_agents emits, and a limit, when given, at least 1.
+func (a SubagentToolActionListAgents) Validate() error {
+	// An identity parameter looks up one child on its own; it is
+	// not a filter to combine with the others.
+	if (a.ChildSessionID != nil || a.SpawnRequestID != nil) &&
+		(a.ChildSessionID != nil && a.SpawnRequestID != nil ||
+			a.Target != nil || len(a.State) > 0 || a.Limit != nil || a.IncludeStopped) {
+		return fmt.Errorf("list_agents child_session_id and spawn_request_id look up one child and cannot be combined with other list_agents filters")
+	}
+	for _, state := range a.State {
+		if !slices.Contains(SubagentListAgentStates, state) {
+			return fmt.Errorf("unknown list_agents state %q; allowed states are: %s", state, strings.Join(SubagentListAgentStates, ", "))
+		}
+	}
+	if a.Limit != nil && *a.Limit < 1 {
+		return fmt.Errorf("list_agents limit must be at least 1, got %d", *a.Limit)
+	}
+	if a.ChildSessionID != nil && *a.ChildSessionID == "" {
+		return fmt.Errorf("list_agents child_session_id must not be empty")
+	}
+	if a.SpawnRequestID != nil && *a.SpawnRequestID == "" {
+		return fmt.Errorf("list_agents spawn_request_id must not be empty")
+	}
+	return nil
+}
+
+func (a SubagentToolActionListAgents) MarshalJSON() ([]byte, error) {
+	if len(a.State) == 0 && a.Target == nil && !a.IncludeStopped && a.Limit == nil && a.ChildSessionID == nil && a.SpawnRequestID == nil {
+		return transcriptMarshalAdjacent("action", "list_agents", "params", nil)
+	}
+	type plain SubagentToolActionListAgents
+	return transcriptMarshalAdjacent("action", "list_agents", "params", plain(a))
 }
 
 func (SubagentToolActionListTargets) MarshalJSON() ([]byte, error) {
@@ -1015,11 +1138,28 @@ func DecodeSubagentToolAction(data []byte) (SubagentToolAction, error) {
 	}
 	var err error
 	switch outer.Action {
+	case "propose_decision":
+		var v SubagentToolActionProposeDecision
+		err = json.Unmarshal(params, &v)
+		return v, err
+	case "append_decision_context":
+		var v SubagentToolActionAppendDecisionContext
+		err = json.Unmarshal(params, &v)
+		return v, err
+	case "withdraw_decision":
+		var v SubagentToolActionWithdrawDecision
+		err = json.Unmarshal(params, &v)
+		return v, err
 	case "fetch":
 		type plain SubagentToolActionFetch
 		var v plain
 		err = transcriptStrictDecode(params, &v, true)
 		return SubagentToolActionFetch(v), err
+	case "read_remote":
+		type plain SubagentToolActionReadRemote
+		var v plain
+		err = transcriptStrictDecode(params, &v, true)
+		return SubagentToolActionReadRemote(v), err
 	case "list_profiles":
 		return unit(SubagentToolActionListProfiles{}, "ListProfiles")
 	case "subscribe_github":
@@ -1097,7 +1237,13 @@ func DecodeSubagentToolAction(data []byte) (SubagentToolAction, error) {
 		err = transcriptStrictDecode(params, &v, true)
 		return SubagentToolActionSpawnOrchestrator(v), err
 	case "list_agents":
-		return unit(SubagentToolActionListAgents{}, "ListAgents")
+		if string(params) == "null" {
+			return SubagentToolActionListAgents{}, nil
+		}
+		type plain SubagentToolActionListAgents
+		var v plain
+		err = transcriptStrictDecode(params, &v, true)
+		return SubagentToolActionListAgents(v), err
 	case "list_targets":
 		return unit(SubagentToolActionListTargets{}, "ListTargets")
 	case "send_input":
@@ -1130,7 +1276,7 @@ func DecodeSubagentToolAction(data []byte) (SubagentToolAction, error) {
 		err = transcriptStrictDecode(params, &v, true)
 		return SubagentToolActionHandback(v), err
 	}
-	return nil, transcriptUnknownVariant(outer.Action, "fetch", "list_profiles", "request_review",
+	return nil, transcriptUnknownVariant(outer.Action, "fetch", "read_remote", "list_profiles", "request_review",
 		"ask_oracle", "override_review", "set_review_baseline", "spawn", "spawn_orchestrator", "list_agents",
 		"list_targets", "send_input", "send_message", "wait_agents", "await_children", "interrupt_agent",
 		"close_agent", "handback")
@@ -1673,17 +1819,20 @@ func (r SubagentMcpRole) ToolNames(oracle bool, orchestratorsEnabled bool) []str
 	var tools []string
 	switch r {
 	case SubagentMcpRoleMessageOnly:
-		tools = []string{"send_message", "fetch"}
+		tools = []string{"send_message", "fetch", "read_remote"}
 	case SubagentMcpRoleFetchOnly:
-		tools = []string{"fetch", "send_message"}
+		tools = []string{"fetch", "read_remote", "send_message"}
 	case SubagentMcpRoleChild:
-		tools = []string{"handback", "fetch", "send_message"}
+		tools = []string{"handback", "fetch", "read_remote", "send_message"}
 	default:
 		tools = []string{"spawn_worker"}
 		if r != SubagentMcpRoleOrchestrator && orchestratorsEnabled {
 			tools = append(tools, "spawn_orchestrator", "list_targets")
 		}
-		tools = append(tools, "list_agents", "send_message", "close", "fetch")
+		tools = append(tools, "list_agents", "send_message", "close", "fetch", "read_remote")
+	}
+	if r == SubagentMcpRoleParent || r == SubagentMcpRoleMessageOnly || r == "" {
+		tools = append(tools, "propose_decision", "append_decision_context", "withdraw_decision")
 	}
 	if oracle && r != SubagentMcpRoleChild {
 		tools = append(tools, "ask_oracle")

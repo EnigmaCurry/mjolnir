@@ -69,7 +69,10 @@ const workspaceNameHelp = "Workspace to work in, by name. `mj new` and `mj acp` 
 // bind declares the flattened `--workspace NAME` option on cmd (the clap
 // derive of WorkspaceName).
 func (w *workspaceName) bind(cmd *cobra.Command) {
-	clapOf(cmd).option("workspace_name", workspaceNameHelp, storeOptional(&w.name), withLong("workspace"), withValueName("NAME"))
+	meta := clapOf(cmd)
+	meta.flatten("WorkspaceName", func() {
+		meta.option("workspace_name", workspaceNameHelp, storeOptional(&w.name), withLong("workspace"), withValueName("NAME"))
+	})
 }
 
 // or is the name given with the command, or else the one given before it.
@@ -90,12 +93,8 @@ type removedCommandArgs struct {
 
 // bind declares the hidden trailing arguments on cmd.
 func (args *removedCommandArgs) bind(cmd *cobra.Command, run func() error) {
-	cmd.DisableFlagParsing = true
-	cmd.Args = cobra.ArbitraryArgs
-	cmd.RunE = func(_ *cobra.Command, rest []string) error {
-		args.rest = rest
-		return run()
-	}
+	clapOf(cmd).positional("rest", "", appendString(&args.rest), multiple(), hidden(), trailingHyphenValues())
+	leaf(cmd, run)
 }
 
 // replacementNotice is what a removed command was replaced by, for a command
@@ -435,7 +434,7 @@ func (args *moveArgs) bind(cmd *cobra.Command, run func() error) {
 	meta.flag(&args.abortOperation, "abort_operation", "Abort any in-progress Git operation before moving")
 	meta.flag(&args.dryRun, "dry_run", "Inspect what would be moved and what would be lost without changing anything")
 	meta.option("subagent_effort", "Retired; use the four per-type sub-agent flags", storeOptional(&args.subagentEffort), hidden())
-	meta.option("skip_keep_paths", "Skip a relative path under `.mj/keep/<session-id>/` during cross-target Move (repeatable). Skipped paths are deleted when a managed source is retired, or kept on a raw checkout", appendString(&args.skipKeepPaths), withLong("skip"), multiple())
+	meta.option("skip_keep_paths", "Skip a relative path under `.mj/keep/<session-id>/` during cross-target Move (repeatable). Skipped paths are deleted when a managed source is retired, or kept on a raw checkout", appendString(&args.skipKeepPaths), withLong("skip"), multiple(), pathValue())
 	meta.option("session", "Session to move. The session identity is retained by the operation", storeString(&args.session), required())
 	meta.option("target", "Destination target template. Omit to retain the current target", storeOptional(&args.target))
 	meta.option("profile", "Destination profile. Omit to retain the current profile", storeOptional(&args.profile))
@@ -791,12 +790,6 @@ func runLoggingPanics(parsed cli, logFile *string, hooks DaemonHooks) error {
 	return run(parsed, logFile, hooks)
 }
 
-// maxRuntimeThreads is the cap Rust puts on Tokio's worker threads: the
-// daemon mostly waits on I/O, and on a 120-CPU host the idle workers'
-// wakeups cost more than they add. Whether the Go daemon needs the same cap
-// (as GOMAXPROCS) is measured when the daemon is ported.
-const maxRuntimeThreads = 16
-
 // run runs the parsed command and the bounded shutdown that follows.
 func run(parsed cli, logFile *string, hooks DaemonHooks) error {
 	runtime := core.CurrentRuntime()
@@ -1111,6 +1104,8 @@ func commandName(parsed command) string {
 		return "go"
 	case commandSimple:
 		return "simple"
+	case commandApp:
+		return "app"
 	case commandWorkspaces:
 		return "workspaces"
 	case commandDaemon:
@@ -1322,6 +1317,8 @@ func runCommand(ctx context.Context, parsed command, requestedWorkspace *string,
 		return doctor(ctx, parsed.args)
 	case commandSetup:
 		return printSetupInstructions(parsed.args.command)
+	case commandApp:
+		return runApp(ctx, parsed.args)
 	case commandImport:
 		workspaceID, err := resolveStoreWorkspace(ctx, parsed.args.workspace().or(requestedWorkspace))
 		if err != nil {
@@ -2065,9 +2062,11 @@ func promptQueueChoice(ctx context.Context, pending int) (core.ResumeQueueDispos
 		plural = ""
 	}
 	fmt.Fprintf(os.Stderr, "%d queued command%s found. [D]iscard queued work (default) or [S]tart after move? ", pending, plural)
+	// Rust's `.await.context("queue choice prompt task failed")??` names only
+	// a failed task; the read's own error passes through as it is.
 	line, err := readPromptLine(ctx)
 	if err != nil {
-		return "", fmt.Errorf("queue choice prompt task failed: %w", err)
+		return "", err
 	}
 	if strings.EqualFold(strings.TrimSpace(line), "s") {
 		return core.ResumeQueueDispositionStart, nil
@@ -2178,9 +2177,11 @@ func queuedContentText(content []any) string {
 // answer.
 func confirmMovePrompt(ctx context.Context) (bool, error) {
 	fmt.Fprint(os.Stderr, "Continue? [y/N] ")
+	// Rust's "move confirmation prompt task failed" names only a failed
+	// task; the read's own error passes through as it is.
 	line, err := readPromptLine(ctx)
 	if err != nil {
-		return false, fmt.Errorf("move confirmation prompt task failed: %w", err)
+		return false, err
 	}
 	return strings.EqualFold(strings.TrimSpace(line), "y"), nil
 }
@@ -2385,7 +2386,7 @@ func runWorkspaceDashboard(ctx context.Context, requestedWorkspace *string, open
 			screen, runErr = enterDashboardScreen()
 		}
 		if runErr == nil {
-			result, runErr = runDashboardForWorkspace(ctx, *started.loaded, screen, openWorkspaceManager, startGo, attachment.Presence, resume, updateNotice, hooks)
+			result, runErr = runDashboardForWorkspace(ctx, *started.loaded, screen, openWorkspaceManager, startGo, attachment.Presence, attachment.DaemonBuild, resume, updateNotice, hooks)
 		}
 	} else {
 		printNoninteractiveWelcome()

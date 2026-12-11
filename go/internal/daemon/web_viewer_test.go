@@ -245,7 +245,11 @@ func TestOccupiedPortCanRecoverOnAnotherReservedPortAndServeHTTP(t *testing.T) {
 	if response := viewerHTTPResponse(t, *ready.LocalAddress); !strings.HasPrefix(response, "HTTP/1.1 200") {
 		t.Fatalf("response = %s", response)
 	}
-	if again, err := net.Listen("tcp", address.String()); err == nil {
+	// Probe with an IPv4 socket, as the viewer binds one: plain "tcp" turns
+	// 0.0.0.0 into a dual-stack IPv6 socket, which macOS lets share a port
+	// with an IPv4 listener, so it would bind there even while `occupied`
+	// still holds the port.
+	if again, err := listenViewer(context.Background(), address); err == nil {
 		again.Close()
 		t.Fatal("recovery must leave the existing listener alone")
 	}
@@ -268,7 +272,9 @@ func TestRetryUsesTheOriginalPortAfterItsOwnerReleasesIt(t *testing.T) {
 	task := spawnViewer(options, control)
 	waitViewerAccess(t, control, isFailedAccess)
 	occupied.Close()
-	control.Recover(client.WebViewerRecoveryRetry{})
+	if err := control.Recover(client.WebViewerRecoveryRetry{}); err != nil {
+		t.Fatal(err)
+	}
 	access := waitViewerAccess(t, control, func(access client.WebViewerAccess) bool {
 		return isReadyAccess(access) || isFailedAccess(access)
 	})

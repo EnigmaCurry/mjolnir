@@ -3,8 +3,16 @@
 package core
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -233,5 +241,157 @@ func TestDisplayURLRemovesUserinfo(t *testing.T) {
 	}
 	if got := DisplayURL("git@github.com:org/repo.git"); got != "github.com:org/repo.git" {
 		t.Fatalf("display = %q", got)
+	}
+}
+
+// fork: Tests for TokenCredentialFor, TokenCredentialCloneConfig, and SessionCredentialGitconfig.
+func TestTokenCredentialIsOfferedOnlyToURLsItsEntryCovers(t *testing.T) {
+	creds := []TokenCredential{
+		{URL: "http://192.0.2.10:3000/", Username: "git", Token: "root-token"},
+		{URL: "https://git.example.com/", Username: "git", Token: "host-token"},
+		{URL: "https://git.example.com/team/", Username: "bot", Token: "team-token"},
+	}
+
+	match := func(raw string) string {
+		cred := TokenCredentialFor(creds, raw)
+		if cred == nil {
+			return ""
+		}
+		return cred.Token
+	}
+
+	if got := match("http://192.0.2.10:3000/me/app.git"); got != "root-token" {
+		t.Fatalf("got %q, want root-token", got)
+	}
+	if got := match("https://GIT.EXAMPLE.COM:443/other/repo.git"); got != "host-token" {
+		t.Fatalf("got %q, want host-token", got)
+	}
+	if got := match("https://git.example.com/team/repo.git"); got != "team-token" {
+		t.Fatalf("longest matching prefix must win: got %q, want team-token", got)
+	}
+	// Whole-segment boundary: /team2 must NOT match /team/.
+	if got := match("https://git.example.com/team2/repo.git"); got != "host-token" {
+		t.Fatalf("whole-segment boundary violated: got %q, want host-token", got)
+	}
+	// Wrong scheme, wrong port, wrong host, and SSH remotes get nothing.
+	for _, uncovered := range []string{
+		"https://192.0.2.10:3000/me/app.git",
+		"http://192.0.2.10:3001/me/app.git",
+		"http://git.example.com/team/repo.git",
+		"ssh://git@git.example.com/team/repo.git",
+		"git@git.example.com:team/repo.git",
+	} {
+		if got := match(uncovered); got != "" {
+			t.Fatalf("uncovered URL %q matched %q", uncovered, got)
+		}
+	}
+}
+
+func TestGitAnswersForgeCredentialsFromSessionFileAndCloneConfig(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix only")
+	}
+	directory := t.TempDir()
+	tokenFile := filepath.Join(directory, "token-0")
+	if err := os.WriteFile(tokenFile, []byte("forge-session-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configText, err := SessionCredentialGitconfig([]SessionGitCredentialFile{
+		{URL: "http://192.0.2.10:3000/", Username: "bot", TokenFile: tokenFile},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	configFile := filepath.Join(directory, "config")
+	if err := os.WriteFile(configFile, []byte(configText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command("git", "credential", "fill")
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + directory,
+		"GIT_CONFIG_GLOBAL=" + configFile,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_TERMINAL_PROMPT=0",
+	}
+	res, err := RunWithInput(cmd, []byte("protocol=http\nhost=192.0.2.10:3000\npath=me/repo.git\n\n"))
+	if err != nil || !res.Status.Success() {
+		t.Fatalf("session file credential fill failed: err=%v status=%v stderr=%s", err, res.Status, res.Stderr)
+	}
+	if !strings.Contains(string(res.Stdout), "username=bot\n") || !strings.Contains(string(res.Stdout), "password=forge-session-secret\n") {
+		t.Fatalf("unexpected stdout:\n%s", res.Stdout)
+	}
+
+	// One-shot clone config reads token from MJ_GIT_TOKEN.
+	cloneArgs := append(TokenCredentialCloneConfig("http://192.0.2.10:3000/", "git"), "credential", "fill")
+	cloneCmd := exec.Command("git", cloneArgs...)
+	cloneCmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + directory,
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_TERMINAL_PROMPT=0",
+		GitTokenEnv + "=clone-only-secret",
+	}
+	cloneRes, err := RunWithInput(cloneCmd, []byte("protocol=http\nhost=192.0.2.10:3000\npath=me/repo.git\n\n"))
+	if err != nil || !cloneRes.Status.Success() {
+		t.Fatalf("clone config credential fill failed: err=%v status=%v stderr=%s", err, cloneRes.Status, cloneRes.Stderr)
+	}
+	if !strings.Contains(string(cloneRes.Stdout), "username=git\n") || !strings.Contains(string(cloneRes.Stdout), "password=clone-only-secret\n") {
+		t.Fatalf("unexpected clone stdout:\n%s", cloneRes.Stdout)
+	}
+}
+
+func TestTokenCredentialRedactsInFormatJSONAndSlog(t *testing.T) {
+	const secret = "super-secret-forge-token-999"
+	cred := TokenCredential{
+		URL:      "https://forge.example/",
+		Username: "git",
+		Token:    secret,
+	}
+	for _, rendered := range []string{
+		cred.String(),
+		cred.GoString(),
+		fmt.Sprintf("%s", cred),
+		fmt.Sprintf("%v", cred),
+		fmt.Sprintf("%+v", cred),
+		fmt.Sprintf("%#v", cred),
+	} {
+		if strings.Contains(rendered, secret) {
+			t.Fatalf("format leaked secret: %q", rendered)
+		}
+		if !strings.Contains(rendered, "<redacted>") {
+			t.Fatalf("format missing <redacted>: %q", rendered)
+		}
+	}
+
+	rawJSON, err := json.Marshal(cred)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if strings.Contains(string(rawJSON), secret) {
+		t.Fatalf("json.Marshal leaked secret: %s", rawJSON)
+	}
+	var decoded map[string]string
+	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if decoded["token"] != "<redacted>" {
+		t.Fatalf("json.Marshal token = %q, want <redacted> (raw: %s)", decoded["token"], rawJSON)
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	logger.Info("credential check", "cred", cred)
+	if strings.Contains(logBuf.String(), secret) {
+		t.Fatalf("slog leaked secret: %s", logBuf.String())
+	}
+	var logEntry map[string]any
+	if err := json.Unmarshal(logBuf.Bytes(), &logEntry); err != nil {
+		t.Fatalf("unmarshal slog JSON: %v", err)
+	}
+	if credStr, ok := logEntry["cred"].(string); !ok || !strings.Contains(credStr, "<redacted>") {
+		t.Fatalf("slog cred = %#v, want redacted string", logEntry["cred"])
 	}
 }

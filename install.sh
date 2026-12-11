@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_VERSION="1.0.7"
+SCRIPT_VERSION="1.0.8"
 
 OWNER="${MJOLNIR_GITHUB_OWNER:-BrokkAi}"
 INSTALL_DIR="${MJOLNIR_INSTALL_DIR:-${INSTALL_DIR:-$HOME/.local/bin}}"
@@ -36,9 +36,6 @@ Environment:
   MJOLNIR_INSTALL_DIR      Same as INSTALL_DIR, with higher precedence.
   MJOLNIR_GITHUB_OWNER     GitHub owner to download from. Defaults to BrokkAi.
   MJOLNIR_VERSION          Optional mjolnir tag to install, for example v0.3.4.
-  MJOLNIR_IMPLEMENTATION   rust (default) or go. The Go build is published for
-                           Linux on x86_64 and arm64; without MJOLNIR_VERSION,
-                           go installs the newest release that carries it.
   GITHUB_TOKEN             Optional token for GitHub API rate limits.
   PROFILE                  Optional shell profile to update when INSTALL_DIR is not on PATH.
 EOF
@@ -161,30 +158,9 @@ available_assets() {
     tr '\n' ' '
 }
 
-# newest_release_with <repo> <pattern>: the tag of the newest stable release
-# with an asset whose name matches the pattern. The list names the newest
-# release first and its asset URLs end in /download/<tag>/<name>; a tag with a
-# hyphen is a prerelease, which the latest-release endpoint skips too. One
-# page of 100, the API's largest, reaches back months of nightly releases.
-newest_release_with() {
-  local repo="$1"
-  local pattern="$2"
-  local list="${TMP_DIR}/${repo}-releases.json"
-  local url
-  local tag
-
-  download_file "https://api.github.com/repos/${OWNER}/${repo}/releases?per_page=100" "$list"
-  while IFS= read -r url; do
-    tag="${url%/*}"
-    tag="${tag##*/}"
-    if [[ "${url##*/}" =~ $pattern && "$tag" != *-* ]]; then
-      printf '%s\n' "$tag"
-      return 0
-    fi
-  done < <(release_asset_urls "$list")
-  return 1
-}
-
+# select_asset <release file> <label> <tag> <pattern>...: the first asset that
+# matches the first pattern any asset matches, so an earlier pattern is
+# preferred whatever order the release lists its assets in.
 select_asset() {
   local release_file="$1"
   local label="$2"
@@ -194,15 +170,15 @@ select_asset() {
   local name
   local pattern
 
-  while IFS= read -r url; do
-    name="${url##*/}"
-    for pattern in "$@"; do
+  for pattern in "$@"; do
+    while IFS= read -r url; do
+      name="${url##*/}"
       if [[ "$name" =~ $pattern ]]; then
         printf '%s\n' "$url"
         return 0
       fi
-    done
-  done < <(release_asset_urls "$release_file")
+    done < <(release_asset_urls "$release_file")
+  done
 
   die "no ${label} asset found for ${OS_FAMILY}/${ARCH} in ${OWNER} release ${tag}. Available assets: $(available_assets "$release_file")"
 }
@@ -552,49 +528,24 @@ install_from_asset() {
 
 install_mjolnir() {
   local -a patterns=()
-  local label="mjolnir"
-  local version="${MJOLNIR_VERSION:-}"
 
   # Helpers install beside mj so the controller finds them without PATH
   # probing. Every bundle carries static Linux workers for disposable targets;
   # macOS additionally carries a native worker for local bare sessions.
   local companion="mj-voice-worker mj-worker-x86_64-unknown-linux-musl mj-worker-aarch64-unknown-linux-musl"
 
-  case "${MJOLNIR_IMPLEMENTATION:-rust}" in
-    rust)
-      # macOS publishes one archive per CPU architecture, so RUST_TARGET's
-      # <arch>-apple-darwin form already names the asset the host needs.
-      patterns+=("^brokk-mjolnir-v.*-${RUST_TARGET}[.]tar[.]gz$")
-      if [[ "$OS_FAMILY" == "macos" ]]; then
-        companion="$companion mj-worker"
-      fi
-      if [[ "$OS_FAMILY" == "android" ]]; then
-        companion=""
-      fi
-      ;;
-    go)
-      # Go archives are named by Go platform, not by Rust target triple, so
-      # the Rust pattern above and Rust installs' updaters never match them.
-      [[ "$OS_FAMILY" == "linux" ]] ||
-        die "the Go build is published for Linux only; unset MJOLNIR_IMPLEMENTATION to install the Rust build"
-      local goarch="amd64"
-      if [[ "$ARCH" == "aarch64" ]]; then
-        goarch="arm64"
-      fi
-      patterns+=("^brokk-mjolnir-go-v.*-linux-${goarch}[.]tar[.]gz$")
-      label="mjolnir (Go build)"
-      # A release leaves the Go build out when it failed its release checks,
-      # so take the newest release that has it rather than only the latest.
-      if [[ -z "$version" ]]; then
-        version="$(newest_release_with mjolnir "${patterns[0]}")" ||
-          die "no recent ${OWNER} release has the Go build for linux/${goarch}"
-      fi
-      ;;
-    *)
-      die "MJOLNIR_IMPLEMENTATION must be rust or go, not ${MJOLNIR_IMPLEMENTATION}"
-      ;;
-  esac
-  install_from_asset "$label" "mjolnir" "mj" "$version" "$companion" "${patterns[@]}"
+  if [[ "$OS_FAMILY" == "macos" ]]; then
+    companion="$companion mj-worker"
+  fi
+  if [[ "$OS_FAMILY" == "android" ]]; then
+    companion=""
+  fi
+
+  # One archive per platform, named by target triple. macOS has one per CPU
+  # architecture, so RUST_TARGET's <arch>-apple-darwin form already names the
+  # asset the host needs.
+  patterns+=("^brokk-mjolnir-v.*-${RUST_TARGET}[.]tar[.]gz$")
+  install_from_asset "mjolnir" "mjolnir" "mj" "${MJOLNIR_VERSION:-}" "$companion" "${patterns[@]}"
 }
 
 main() {

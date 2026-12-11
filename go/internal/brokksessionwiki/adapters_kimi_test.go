@@ -44,14 +44,6 @@ func kimiEvent(event kimiMap) kimiMap {
 	return kimiMap{"type": "context.append_loop_event", "event": event, "time": int64(1700000001000)}
 }
 
-func kimiStoreKeys(store *Store) []string {
-	keys := make([]string, len(store.Keys))
-	for i, key := range store.Keys {
-		keys[i] = key.Key
-	}
-	return keys
-}
-
 func kimiAllRegular(t *testing.T, files []string) bool {
 	t.Helper()
 	for _, file := range files {
@@ -576,7 +568,7 @@ func TestKimiModifiedAtIsMetadataOnlyAndIgnoresSharedIndexActivity(t *testing.T)
 }
 
 func TestKimiScopeUsesCanonicalHomeAndNeverSwallowsNeighborHome(t *testing.T) {
-	tmp := t.TempDir()
+	tmp := onDiskTempDir(t)
 	a := filepath.Join(tmp, "a")
 	ab := filepath.Join(tmp, "ab")
 	kgMkdirAll(t, filepath.Join(a, "sessions"))

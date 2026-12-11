@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
@@ -128,6 +129,12 @@ func ExistingDBPath() (string, bool) {
 	}
 	return "", false
 }
+
+// PortedVersion is the release of the brokk-sessionwiki crate this package is
+// a port of. The `sessionwiki` command someone installs beside Mjolnir must
+// be the same release, because the two share one index; the documentation
+// names it, and a test fails when the two differ.
+const PortedVersion = "0.34.30"
 
 // SchemaVersion versions the disposable cache (`user_version`): older
 // versions rebuild except v9 to v10, which removes provenance tables in
@@ -500,6 +507,12 @@ func SetToolOutputMode(conn *store.Connection, mode ToolOutputMode) (bool, error
 		if current == mode {
 			return false, nil
 		}
+		// Resume cursors vouch for message rows written under the old mode, and
+		// the two branches below change those rows (or the way the next parse
+		// writes them) without going through indexOne.
+		if _, err := conn.Exec("UPDATE files SET resume = NULL WHERE resume IS NOT NULL"); err != nil {
+			return false, err
+		}
 		switch mode {
 		case ToolOutputModeFull:
 			// Negative change tokens cannot match filesystem metadata or
@@ -632,7 +645,14 @@ func createCacheSchemaWithTokenizer(conn store.Queryer, tokenizer string) error 
             -- the indexed copy (archive mode). NULL for live sessions.
             archived_at TEXT,
             -- The ` + "`READER`" + ` that parsed the row; 0 from a binary without it.
-            reader     INTEGER NOT NULL DEFAULT 0
+            reader     INTEGER NOT NULL DEFAULT 0,
+            -- When the indexer last wrote this row; NULL from a binary
+            -- without it (or before its first write).
+            indexed_at TEXT,
+            -- An adapter's opaque cursor for resuming a parse of this session.
+            -- It describes the leading message rows written in the same
+            -- transaction as this row, and is NULL on every other write path.
+            resume     BLOB
         );
         CREATE INDEX IF NOT EXISTS idx_files_session ON files(session_id);
         -- Plain transcript rows + external-content FTS. Deleting a session is
@@ -700,6 +720,24 @@ func createCacheSchemaWithTokenizer(conn store.Queryer, tokenizer string) error 
 			return err
 		}
 	}
+	hasIndexedAt, err := filesHasIndexedAt(conn)
+	if err != nil {
+		return err
+	}
+	if !hasIndexedAt {
+		if _, err := conn.Exec("ALTER TABLE files ADD COLUMN indexed_at TEXT"); err != nil {
+			return err
+		}
+	}
+	hasResume, err := filesHasResume(conn)
+	if err != nil {
+		return err
+	}
+	if !hasResume {
+		if _, err := conn.Exec("ALTER TABLE files ADD COLUMN resume BLOB"); err != nil {
+			return err
+		}
+	}
 	if err := createMsgsTable(conn, tokenizer); err != nil {
 		return err
 	}
@@ -732,11 +770,43 @@ func cacheSchemaNeedsWork(conn store.Queryer) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return !hasReader, nil
+	if !hasReader {
+		return true, nil
+	}
+	// A missing indexed_at or resume column is repaired in place by
+	// createCacheSchemaWithTokenizer's ALTER, never by a rebuild: the
+	// index stays at SchemaVersion and no row is dropped.
+	hasIndexedAt, err := filesHasIndexedAt(conn)
+	if err != nil {
+		return false, err
+	}
+	if !hasIndexedAt {
+		return true, nil
+	}
+	hasResume, err := filesHasResume(conn)
+	if err != nil {
+		return false, err
+	}
+	return !hasResume, nil
+}
+
+func filesHasResume(conn store.Queryer) (bool, error) {
+	return queryBool(conn, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('files') WHERE name = 'resume')")
 }
 
 func filesHasReader(conn store.Queryer) (bool, error) {
 	return queryBool(conn, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('files') WHERE name = 'reader')")
+}
+
+func filesHasIndexedAt(conn store.Queryer) (bool, error) {
+	return queryBool(conn, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('files') WHERE name = 'indexed_at')")
+}
+
+// FilesHasIndexedAt reports whether the files table carries the indexed_at
+// column: false for an index no writer of this build has opened yet, where
+// read paths must treat the value as unknown instead of selecting it.
+func FilesHasIndexedAt(conn store.Queryer) (bool, error) {
+	return filesHasIndexedAt(conn)
 }
 
 // busyTimeout is rusqlite's busy_timeout(Duration::from_millis(5000)).
@@ -907,6 +977,7 @@ func prepareIndex(conn *store.Connection, path string) error {
 		resolveGeminiProjects,
 		dropEmptyArchives,
 		reparseCodexForMCPErrors,
+		reparseEnvelopeErrorSnippets,
 		reparseAfterReaderFixes,
 		reparseLargeWindowedSessions,
 	} {
@@ -1200,6 +1271,39 @@ func reparseCodexForMCPErrors(conn store.Queryer) error {
 	}})
 }
 
+// reparseEnvelopeErrorSnippets marks live rows whose stored compact
+// error line kept only the first line of a pretty-printed JSON
+// envelope ("— {" or "— ["), so the unwrapped message/error becomes
+// searchable when they re-parse. Scanning stored messages on every
+// open would re-read each old session's rows forever, so this runs
+// once; the key is not a fix-up mark, so a cache rebuild - which
+// re-parses everything anyway - does not repeat it. 1: envelope
+// first lines.
+func reparseEnvelopeErrorSnippets(conn store.Queryer) error {
+	const key = "error_snippet_reparsed"
+	const revision int64 = 1
+	value, found, err := optionalString(conn, "SELECT value FROM meta WHERE key = ?1", key)
+	if err != nil {
+		return err
+	}
+	done := int64(0)
+	if found {
+		if parsed, err := strconv.ParseInt(value, 10, 64); err == nil {
+			done = parsed
+		}
+	}
+	if done >= revision {
+		return nil
+	}
+	return applyWithoutWaiting(conn, key, revision, []fixupUpdate{{
+		sql: `UPDATE files SET mtime = -1, size = -1
+             WHERE archived_at IS NULL AND EXISTS (
+               SELECT 1 FROM messages
+               WHERE session_id = files.session_id
+                 AND (text LIKE '%⇒ error · % — {%' OR text LIKE '%⇒ error · % — [%'))`,
+	}})
+}
+
 // Reader is stamped on every `files` row this version parses (Rust's
 // `READER`). Raise it with each reader fix listed in
 // reparseAfterReaderFixes.
@@ -1378,10 +1482,10 @@ func rehydrateArchive(conn store.Queryer) error {
 		// content.
 		if _, err := conn.Exec(`INSERT INTO files
              (path, mtime, size, session_id, tool, project, title, started, ended,
-              msg_count, kind, archived_at)
-             VALUES (?1,0,0,?2,?3,?4,?5,?6,?7,?8,?9,?10)`,
+              msg_count, kind, archived_at, indexed_at)
+             VALUES (?1,0,0,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)`,
 			a.Path, a.SessionID, a.Tool, ProjectKey(a.Project), a.Title, a.Started, a.Ended,
-			int64(len(messages)), a.Kind, a.ArchivedAt); err != nil {
+			int64(len(messages)), a.Kind, a.ArchivedAt, indexRFC3339(time.Now())); err != nil {
 			return err
 		}
 		insertRow, err := conn.Prepare(`INSERT INTO messages(session_id, role, text, full_text)

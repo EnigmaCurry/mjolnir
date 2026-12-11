@@ -3,9 +3,11 @@
 //
 // Rust ignores all of them: each needs a signed-in harness, a container
 // runtime, and a session image. MJ_TEST_INCLUDE_IGNORED=1 is Rust's
-// `--ignored`. Run one from go/ on the host, after go/scripts/build.sh built
-// bin/mj-worker from this same commit (the test's own `mj` is stamped with
-// this checkout's worker inputs, so a worker of another commit is refused):
+// `--ignored`. Run them with
+// scripts/test-import-e2e.sh (or the Codex, Kimi and Grok scripts), which
+// build bin/mj-worker from this same commit first: the test's own `mj` is
+// stamped with this checkout's worker inputs and refuses a worker of another
+// commit. By hand, from go/:
 //
 //	MJ_TEST_INCLUDE_IGNORED=1 MJ_WORKER_BINARY=$PWD/bin/mj-worker \
 //	  MJ_IMPORT_E2E_IMAGE=ghcr.io/brokkai/mjolnir/session-base:latest \
@@ -16,12 +18,10 @@
 // CODEX_HOME, MJ_IMPORT_E2E_<HARNESS>_SESSION (the native session to import)
 // and MJ_IMPORT_E2E_<HARNESS>_REPOSITORY instead of the Claude variables.
 //
-// Rust drives the controller inside the test binary, which carries the
-// workspace's own build identity. A Go test binary is not stamped, so its
-// controller would reject a worker built from this checkout; every lifecycle
-// step here (import, resume, prompt, suspend) goes through the stamped `mj`
-// and the daemon it starts for the fixture's own instance instead. The test
-// reads the fixture's store files directly, as Rust does.
+// As in Rust, the daemon owns the store's writer and `mj import` needs the
+// daemon, so every lifecycle step (import, resume, prompt, suspend, destroy)
+// goes through the stamped `mj` and the daemon it starts for the fixture's
+// own instance. The test reads the fixture's store files directly.
 
 package main
 
@@ -80,6 +80,9 @@ type importFixture struct {
 // importInstance is the instance the fixture's daemon runs as.
 const importInstance = "import-e2e"
 
+// importWorkspace is the workspace the fixture imports into.
+const importWorkspace = "import-e2e"
+
 // newImportFixture saves the host test's configuration (one profile, one
 // local Podman target and the bundles) and an empty state into fresh storage.
 // The storage stops the daemon the fixture's `mj` starts before it removes the
@@ -114,6 +117,9 @@ func newImportFixture(t *testing.T, image, profileID string, profile core.Harnes
 	if err := store.SaveStateTo(fixture.database, &empty); err != nil {
 		t.Fatal(err)
 	}
+	// A fresh store lists no workspace (the default one appears once it holds
+	// a session), and `mj import` needs one, as a person's first `mj` makes.
+	runChecked(t, fixture.mj("workspaces", "create", importWorkspace))
 	return fixture
 }
 
@@ -141,6 +147,18 @@ type transcriptItem struct {
 	Seq  uint64 `json:"seq"`
 	Role string `json:"role"`
 	Text string `json:"text"`
+}
+
+// latestSeq is the newest sequence of the session's transcript.
+func (f *importFixture) latestSeq(sessionID string) uint64 {
+	f.t.Helper()
+	var page struct {
+		LatestSeq uint64 `json:"latest_seq"`
+	}
+	if err := json.Unmarshal([]byte(runChecked(f.t, f.mj("transcript", "--session", sessionID, "--limit", "1", "--json"))), &page); err != nil {
+		f.t.Fatalf("read the transcript page: %v", err)
+	}
+	return page.LatestSeq
 }
 
 // transcriptAfter is every item of the roles after seq, and the newest
@@ -178,7 +196,7 @@ type resumeExercise struct {
 	archivedFrontier        uint64
 	prompt                  string
 	expectedReply           string
-	attempts                int
+	timeoutSecs             int
 	caseSensitive           bool
 }
 
@@ -228,32 +246,109 @@ func importAndResume(t *testing.T, fixture *importFixture, importCommand *exec.C
 		t.Fatal("the archived canonical transcript is empty")
 	}
 
-	runChecked(t, fixture.mj("resume", "--session", sessionID, "--profile", profileID, "--target", "podman", "--json"))
-	// The resumed session holds a worker: an assertion that fails inside the
-	// exercise must not leave it running.
-	suspended := false
+	// A completed suspend removes the session's container, and a test that
+	// fails before then would leave it running once the fixture's daemon
+	// stops. So the test destroys the session as it ends, whatever happened;
+	// destroy stops a running worker too.
 	t.Cleanup(func() {
-		if suspended {
+		if output, err := core.RunWithInput(fixture.mj("destroy", "--session", sessionID, "--json"), nil); err != nil {
+			t.Errorf("destroy the imported session: %v", err)
+			return
+		} else if !output.Status.Success() {
+			t.Errorf("destroy the imported session: %s", output.Stderr)
 			return
 		}
-		if output, err := core.RunWithInput(fixture.mj("suspend", "--session", sessionID, "--interrupt"), nil); err != nil {
-			t.Errorf("suspend the resumed session after a failure: %v", err)
-		} else if !output.Status.Success() {
-			t.Errorf("suspend the resumed session after a failure: %s", output.Stderr)
+		// `mj destroy` answers once the daemon accepted it; the fixture's
+		// daemon must not stop before the container is gone.
+		deadline := time.Now().Add(5 * time.Minute)
+		for {
+			if _, exists := fixture.loadState().Sessions.Get(sessionID); !exists {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Errorf("the imported session was not destroyed")
+				return
+			}
+			time.Sleep(time.Second)
 		}
 	})
+	runChecked(t, fixture.mj("resume", "--session", sessionID, "--profile", profileID, "--target", "podman", "--json"))
+	// `mj resume` answers once the daemon has accepted the resume.
+	waitForResumedSession(t, fixture, sessionID)
 	spec := exercise(archive.Manifest.Session.NativeSessionID, canonical.EventFrontier)
 	exerciseResumedSession(t, fixture, sessionID, spec)
-	// The cleanup stays armed until the suspend has succeeded: a suspend that
-	// fails leaves the worker running.
 	runChecked(t, fixture.mj("suspend", "--session", sessionID, "--json"))
-	suspended = true
-	final, ok := fixture.loadState().Sessions.Get(sessionID)
-	if !ok || final.Checkpoint == nil {
-		t.Fatal("the suspended session has no checkpoint")
-	}
+	// `mj suspend` answers once the daemon has accepted the suspend.
+	final := waitForSuspendedSession(t, fixture, sessionID)
 	if _, err := checkpoint.ReadArchiveVerified(final.Checkpoint.ArchivePath); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// waitForResumedSession waits until the resumed session runs, and fails
+// with the session's own error when its resume failed instead: back to
+// Stopped once it had left it, or in Error or Lost.
+func waitForResumedSession(t *testing.T, fixture *importFixture, sessionID string) {
+	t.Helper()
+	// A first resume can pull the session image and install the harness in
+	// the new container, which takes minutes.
+	deadline := time.Now().Add(15 * time.Minute)
+	started := false
+	for {
+		session, ok := fixture.loadState().Sessions.Get(sessionID)
+		if !ok {
+			t.Fatal("the resumed session is missing from the store")
+		}
+		reason := "no error recorded"
+		if session.LastError != nil {
+			reason = *session.LastError
+		}
+		switch session.State {
+		case core.SessionStateRunning:
+			return
+		case core.SessionStateError, core.SessionStateLost:
+			t.Fatalf("the resume ended %s: %s", session.State, reason)
+		case core.SessionStateStopped:
+			if started {
+				t.Fatalf("the resume failed: %s", reason)
+			}
+		default:
+			started = true
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the session is still %s after waiting for its resume", session.State)
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+// waitForSuspendedSession waits until the suspend has stopped the running
+// session, and returns it. The suspend's recovery copy is a sealed session
+// mirror; the checkpoint archive stays the import's.
+func waitForSuspendedSession(t *testing.T, fixture *importFixture, sessionID string) core.SessionRecord {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Minute)
+	for {
+		session, ok := fixture.loadState().Sessions.Get(sessionID)
+		if !ok {
+			t.Fatal("the suspended session is missing from the store")
+		}
+		switch {
+		case session.State == core.SessionStateStopped:
+			if session.Checkpoint == nil {
+				t.Fatal("the suspended session has no checkpoint")
+			}
+			return session
+		case session.State == core.SessionStateError || session.State == core.SessionStateLost:
+			reason := "no error recorded"
+			if session.LastError != nil {
+				reason = *session.LastError
+			}
+			t.Fatalf("the suspend ended %s: %s", session.State, reason)
+		case time.Now().After(deadline):
+			t.Fatalf("the session is still %s after waiting for its suspend", session.State)
+		}
+		time.Sleep(time.Second)
 	}
 }
 
@@ -296,7 +391,7 @@ func TestImportedClaudeSessionResumesNatively(t *testing.T) {
 			archivedFrontier:        frontier,
 			prompt:                  "what word did I ask you to remember?",
 			expectedReply:           "zanzibar",
-			attempts:                60,
+			timeoutSecs:             60,
 			caseSensitive:           false,
 		}
 	}, true)
@@ -321,7 +416,7 @@ func importHarness(t *testing.T, kind core.HarnessKind, name, homeEnv, sessionEn
 			archivedFrontier:        frontier,
 			prompt:                  "Reply exactly " + token + ".",
 			expectedReply:           token,
-			attempts:                120,
+			timeoutSecs:             120,
 			caseSensitive:           true,
 		}
 	}, false)
@@ -344,29 +439,9 @@ func TestImportedCodexSessionResumesNatively(t *testing.T) {
 
 func exerciseResumedSession(t *testing.T, fixture *importFixture, sessionID string, exercise resumeExercise) {
 	t.Helper()
-	// The resume's own notes: the new system messages after what the archive
-	// held.
-	system, _ := fixture.transcriptAfter(sessionID, exercise.archivedFrontier, "system")
-	var messages []string
-	for _, item := range system {
-		messages = append(messages, item.Text)
-	}
-	found := false
-	for _, message := range messages {
-		if message == "harness session resumed" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("resume messages: %q", messages)
-	}
-	for _, message := range messages {
-		if strings.HasPrefix(message, "warning:") {
-			t.Fatalf("resume messages: %q", messages)
-		}
-	}
-
-	// The daemon records the native session the resumed harness reported.
+	// The daemon records the native session the resumed harness reported (a
+	// started session always reports one); a fresh session would have
+	// replaced the imported id.
 	resumed, ok := fixture.loadState().Sessions.Get(sessionID)
 	if !ok {
 		t.Fatal("the resumed session is missing from the store")
@@ -374,27 +449,46 @@ func exerciseResumedSession(t *testing.T, fixture *importFixture, sessionID stri
 	if resumed.NativeSessionID == nil || *resumed.NativeSessionID != exercise.expectedNativeSessionID {
 		t.Fatalf("native session = %v, want %q", resumed.NativeSessionID, exercise.expectedNativeSessionID)
 	}
-	_, beforePrompt := fixture.transcriptAfter(sessionID, 0, "agent")
-	runChecked(t, fixture.mj("prompt", "--session", sessionID, "--timeout", strconv.Itoa(exercise.attempts), "--json", exercise.prompt))
-
+	beforePrompt := fixture.latestSeq(sessionID)
+	// `mj prompt` waits for the turn to end.
+	runChecked(t, fixture.mj("prompt", "--session", sessionID, "--timeout", strconv.Itoa(exercise.timeoutSecs), "--json", exercise.prompt))
+	// The reply reaches the transcript as the daemon projects the turn's
+	// events, a moment after the turn ends.
 	reply := ""
-	for range exercise.attempts {
-		time.Sleep(time.Second)
+	matched := false
+	for range 10 {
 		agent, _ := fixture.transcriptAfter(sessionID, beforePrompt, "agent")
 		var text strings.Builder
 		for _, item := range agent {
 			text.WriteString(item.Text)
 		}
 		reply = text.String()
-		var matched bool
 		if exercise.caseSensitive {
 			matched = strings.Contains(reply, exercise.expectedReply)
 		} else {
 			matched = strings.Contains(strings.ToLower(reply), strings.ToLower(exercise.expectedReply))
 		}
 		if matched {
-			return
+			break
+		}
+		time.Sleep(time.Second)
+	}
+	if !matched {
+		t.Fatalf("reply did not contain %q: %s", exercise.expectedReply, reply)
+	}
+	// The resume's own notes, read once the reply is in so every earlier
+	// event is projected. A harness that could not load the native session
+	// starts a fresh one, which the worker reports as not resumed: the note
+	// "harness session started", and a new native id, checked above. Other
+	// notes, such as a harness's own warnings, say nothing about the resume.
+	system, _ := fixture.transcriptAfter(sessionID, exercise.archivedFrontier, "system")
+	for _, item := range system {
+		if item.Text == "harness session started" {
+			var messages []string
+			for _, item := range system {
+				messages = append(messages, item.Text)
+			}
+			t.Fatalf("resume messages: %q", messages)
 		}
 	}
-	t.Fatalf("reply did not contain %q: %s", exercise.expectedReply, reply)
 }

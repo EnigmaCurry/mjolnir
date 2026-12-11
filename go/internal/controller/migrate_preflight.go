@@ -196,13 +196,21 @@ func InspectPreflight(connection *store.Connection, config *core.Config, oldData
 	if config.Github.App != nil {
 		app = &config.Github.App.PrivateKeyPath
 	}
-	for _, credential := range []struct {
+	credentials := []struct {
 		label string
 		path  *string
 	}{
 		{"GitHub session token", config.Github.SessionTokenPath},
 		{"GitHub App key", app},
-	} {
+	}
+	// fork: check [[git.credentials]] token paths during migration preflight.
+	for i := range config.Git.Credentials {
+		credentials = append(credentials, struct {
+			label string
+			path  *string
+		}{"Git forge token", &config.Git.Credentials[i].TokenPath})
+	}
+	for _, credential := range credentials {
 		if credential.path == nil {
 			continue
 		}

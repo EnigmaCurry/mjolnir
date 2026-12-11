@@ -318,12 +318,16 @@ func applyPhoneAction(ctx context.Context, controllerArg *controller.Controller,
 		}
 		_, err = session.Submit(ctx, commandID, core.RelayCommandRemoveQueuedPrompt{QueuedCommandID: action.QueueID})
 		return err
+	case server.ControllerActionRespondDecision:
+		_, err := services.daemonRuntime.RespondDecision(ctx, store.RespondDecisionInput{SessionID: action.SessionID, DecisionID: action.DecisionID, Kind: action.Kind, OptionID: action.OptionID, Note: action.Note})
+		return err
 	case server.ControllerActionRespondElicitation:
 		sessionID, elicitationID := action.SessionID, action.ElicitationID
 		if target, found := services.daemonRuntime.ReviewHost().QuestionTarget(ctx, sessionID, elicitationID); found {
 			sessionID, elicitationID = target.ChildSessionID, target.QuestionID
 		} else if _, _, reviewer := wiretypes.ParseReviewerQuestionID(elicitationID); reviewer {
-			return errors.New("that reviewer question is no longer active")
+			// fork: return 409 elicitation_already_resolved when reviewer question ended.
+			return core.ElicitationAlreadyResolvedRefusal()
 		}
 		session, err := services.sessions.Session(ctx, sessionID)
 		if err != nil {

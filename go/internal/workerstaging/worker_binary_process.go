@@ -415,18 +415,22 @@ func StartWorker(owner *store.WorkerPermit, executor core.CommandExecutor, locat
 		return err
 	}
 	// A Windows session has no `gh` rules and no git credential helper.
-	if github.SessionTokenPath != nil && WindowsHost(locator) == nil {
+	// fork: `[[git.credentials]]` (a forge token) also needs the helper.
+	if (github.SessionTokenPath != nil || len(config.Git.Credentials) > 0) && WindowsHost(locator) == nil {
 		session, err := store.ReadDurableSessionRecord(owner.SessionID())
 		if err != nil {
 			return err
 		}
 		if session == nil {
-			return errors.New("session disappeared before installing its GitHub token")
+			return errors.New("session disappeared before installing its Git credentials")
 		}
-		if !session.NoGithubCredentials {
+		if github.SessionTokenPath != nil && !session.NoGithubCredentials {
 			if err := InstallConfiguredSessionGithubToken(github, executor, locator, workerRoot); err != nil {
 				return err
 			}
+		}
+		if err := InstallConfiguredSessionGitCredentials(&config.Git, session.NoGithubCredentials, executor, locator, workerRoot); err != nil {
+			return err
 		}
 	}
 	_, err = targets.ExecuteChecked(executor, StartWorkerCommand(locator, workerRoot))

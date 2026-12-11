@@ -181,7 +181,8 @@ func (r *RuntimeState) TerminalRespondElicitation(ctx context.Context, sessionID
 	if target, found := r.ReviewHost().QuestionTarget(ctx, sessionID, elicitationID); found {
 		sessionID, elicitationID = target.ChildSessionID, target.QuestionID
 	} else if _, _, reviewer := wiretypes.ParseReviewerQuestionID(elicitationID); reviewer {
-		return errors.New("that reviewer question is no longer active")
+		// fork: return 409 elicitation_already_resolved when reviewer question ended.
+		return core.ElicitationAlreadyResolvedRefusal()
 	}
 	session, err := r.sessionManager.Session(ctx, sessionID)
 	if err != nil {

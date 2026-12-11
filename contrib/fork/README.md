@@ -25,33 +25,27 @@ order and stops at the first that needs attention.
 | `abort` | gives up the merge in progress |
 | `guard` | checks every fork feature in `guards.tsv` survived |
 | `patch [FILE]` | the fork's whole delta against the upstream it last merged (default `.git/fork-sync/fork.patch`) |
-| `test [ARGS]` | `cargo fmt --check`, clippy `-D warnings`, `cargo test --locked --no-fail-fast` (builds through `build-in-scope` when present). A full pass is recorded for HEAD; with ARGS it is a partial run (`test -p brokk-mj-core config::`) and is not recorded |
+| `test [ARGS]` | `gofmt` check, `go vet` (Linux/macOS/Windows), `sumcheck`, `golangci-lint` (when installed), `voice-worker` vet & test, script tests, and `go/scripts/go-dev test -count=1 ./...` (builds through `build-in-scope` when present). A full pass is recorded for HEAD; with ARGS it is a partial run (`test ./internal/core -run TestGitCredentials`) and is not recorded |
 | `push` | pushes `master` to `origin`, only if HEAD passed `test`. If the remote moved it merges `origin/master` and asks for `test` again |
-| `install` | `just install`; the other architectures' workers (`scripts/build-remote-worker.sh` on each of `FORK_WORKER_HOSTS`, else `mj-worker-x86` if on PATH); then `mj daemon restart`, which migrates the store (back up `mj.sqlite3` first across a major version) |
+| `install` | `scripts/install.sh` (installs `mj`, `mj-worker`, `mj-voice-worker`, and both static `x86_64` and `aarch64` Linux musl workers into `~/.local/bin`); then `mj daemon restart`, which migrates the store (back up `mj.sqlite3` first across a major version) |
 | `all [REF]` | fetch, merge, guard, test (skipped if HEAD already passed), push, install |
 
 Exit codes: `0` ok, `1` failed, `3` conflicts to resolve (then `continue`),
 `4` HEAD has not passed `test`.
 
-The workspace tests need more memory than a 16 GB desktop has free; run
-them on another computer with `FORK_TEST_HOST=exocomp02-mj fork-sync test`
-(fmt and clippy stay local, on the pinned toolchain; HEAD is pushed to
-`~/.local/src/mjolnir-fork-sync` there and tested detached). Locally they
-build with `FORK_TEST_JOBS` (2) jobs in a `FORK_TEST_MEMORY` (7G) scope;
-on `FORK_TEST_HOST` they use every core there (exocomp02 has 4 vCPUs and
-plenty of memory: it is CPU-bound) unless `FORK_TEST_JOBS` is set.
+The full Go test suite is heavy for a 16 GB desktop sharing a live display; run
+it on another computer with `FORK_TEST_HOST=exocomp02-mj fork-sync test`
+(`gofmt` runs locally; HEAD is pushed to `~/.local/src/mjolnir-fork-sync` there
+and tested detached). Locally it caps package concurrency with `FORK_TEST_JOBS`
+(default `2`) in a `FORK_TEST_MEMORY` (`7G`) scope; on `FORK_TEST_HOST` it uses
+Go's default parallelism unless `FORK_TEST_JOBS` is set.
 
 Tests that fail only because of the computer they run on can be skipped,
-and the run still counts: `FORK_TEST_SKIP="name another"` (cargo's `--skip`,
-matching substrings). Known on Arch, with upstream's code unchanged
-(v3.1.0): `installed_digest_matches_bytes_on_linux_and_darwin` (its stand-in
-runs `/usr/bin/shasum`; Arch has `/usr/bin/core_perl/shasum`); without
-`node` on the host, `image_install_scripts_check_parses_npm_json_with_node`,
-`node_image_branch_uses_compatible_system_node_without_glibc` and
-`opencode_mailbox_plugin_retains_before_ack`; with a system `opencode` on
-PATH (m2mini), `baked_harnesses_preserve_writable_cache_and_launch_overrides`.
-Flaky upstream (v3.1.0 itself passed it 5 of 10 times on exocomp02, the fork
-6 of 10): `guardian_actor_cascades_requests_added_after_attachment`.
+and the run still counts: `FORK_TEST_SKIP="name another"` (joined into Go's
+`go test -skip` regex). Known on Arch Linux, with upstream's code unchanged
+(`v3.3.0`): `TestInstalledDigestMatchesBytesOnLinuxAndDarwinWithQuotedPaths`
+when `/usr/bin/core_perl` is not on `PATH` (its stand-in invokes `shasum`,
+which Arch installs at `/usr/bin/core_perl/shasum`).
 
 It refuses to merge, continue, test or install while `scripts/install.sh` is
 building in this clone, and refuses to merge into a tree with uncommitted
@@ -64,7 +58,7 @@ contrib/fork/fork-sync fetch
 contrib/fork/fork-sync status
 contrib/fork/fork-sync merge            # exit 3: resolve, git add, then:
 contrib/fork/fork-sync continue
-contrib/fork/fork-sync test
+FORK_TEST_HOST=exocomp02-mj contrib/fork/fork-sync test
 contrib/fork/fork-sync push
 contrib/fork/fork-sync install
 ```
@@ -84,9 +78,21 @@ fork gains a feature like that.
 ## The fork's self-update
 
 Only the fork's published binaries check for updates: the release workflow
-(`.github/workflows/release.yml`) builds with `MJOLNIR_ENABLE_SELF_UPDATE=1`,
-read at compile time. A local build (`just install`, `cargo build`) has no
-update check at all. A published binary offers updates from **this fork's**
-GitHub releases (`mj-controller/src/controller/update.rs`), never upstream's,
-and treats "no release published" as up to date. To try the checker locally:
-`MJOLNIR_ENABLE_SELF_UPDATE=1 just install`.
+(`.github/workflows/release.yml`) sets `MJOLNIR_ENABLE_SELF_UPDATE="1"`, which
+`go/scripts/build.sh` injects via `-ldflags -X` into
+`github.com/BrokkAi/mjolnir/go/internal/controller.selfUpdateEnabled`. A local
+build (`scripts/install.sh`, `just install`, `go/scripts/build.sh`) leaves it
+empty and has no update check at all. A published binary offers updates from
+**this fork's** GitHub releases (`go/internal/controller/controller_update.go`),
+never upstream's, and treats HTTP 404 ("no release published") as up to date.
+To try the checker locally: `MJOLNIR_ENABLE_SELF_UPDATE=1 scripts/install.sh`.
+
+## GitHub Actions workflows
+
+All 13 upstream workflows under `.github/workflows/` lack repository guards
+(`github.repository == 'BrokkAi/mjolnir'`). Keep GitHub Actions **disabled**
+in repository settings on `EnigmaCurry/mjolnir` (or add repository guards and
+disable cron schedules first): in particular, `nightly.yml` runs on a daily
+cron and automatically bumps the version, pushes a tag, and dispatches
+`release.yml`, while `publish-daemon-image.yml`, `publish-session-base-image.yml`,
+and `docs.yml` push container images or deploy GitHub Pages on push/schedule.

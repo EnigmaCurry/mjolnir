@@ -91,8 +91,6 @@ func DefaultPhoneBindFor(instance *string) string {
 	return fmt.Sprintf("127.0.0.1:%d", uint32(InstanceViewerPortsStart)+offset)
 }
 
-func defaultTrue() bool { return true }
-
 func isTrue(value bool) bool { return value }
 
 // isFalse is shared by every module of this package that skips a false flag.
@@ -1158,6 +1156,41 @@ func (c Config) ProfilesDiscoveryKey() string {
 // OrchestratorsConfigured is whether the orchestrator pool is configured.
 func (c Config) OrchestratorsConfigured() bool { return len(c.Subagents.Primary) > 0 }
 
+// BundleContainerSize is the default container size `[bundles.<id>]`
+// configures, read from live config so an edit applies to the next session
+// sized from it. Nil for an unknown bundle (a raw or ad-hoc project) or one
+// without a size.
+func (c Config) BundleContainerSize(bundleID string) *HostContainerSize {
+	bundle, ok := c.Bundles[bundleID]
+	if !ok {
+		return nil
+	}
+	return bundle.DefaultHostContainerSize()
+}
+
+// ReplaceBundle installs bundle as id's entry. It is the one owner for
+// writing a bundle entry that may have come from a snapshot or catalog
+// copy (which carries repositories only): when the replacement sets no
+// sizing pair, the pair already configured under id — or, on alias
+// consolidation, under a fallback id such as the alias being removed —
+// is kept, so rewriting an entry never silently drops its configured
+// cpus/memory from config.toml. A replacement that sets its own pair
+// wins outright.
+func (c *Config) ReplaceBundle(id string, bundle ProjectBundle, sizingFallbacks ...string) {
+	if c.Bundles == nil {
+		c.Bundles = map[string]ProjectBundle{}
+	}
+	if bundle.CPUs == nil && bundle.Memory == nil {
+		for _, sourceID := range append([]string{id}, sizingFallbacks...) {
+			if existing, ok := c.Bundles[sourceID]; ok && existing.CPUs != nil {
+				bundle.CPUs, bundle.Memory = existing.CPUs, existing.Memory
+				break
+			}
+		}
+	}
+	c.Bundles[id] = bundle
+}
+
 // sha256JSONHex is the lowercase hex SHA-256 of value's serde_json bytes.
 func sha256JSONHex(value any, what string) string {
 	data, err := serdeJSON(value)
@@ -1567,8 +1600,10 @@ type Config struct {
 	Theme   ThemeChoice
 	Phone   PhoneConfig
 	// Daemon is where the daemon runs: on this computer or in a container.
-	Daemon        DaemonConfig
-	Github        GithubConfig
+	Daemon DaemonConfig
+	Github GithubConfig
+	// fork: Credentials for Git forges other than GitHub (`[[git.credentials]]`).
+	Git           GitConfig
 	Guardian      GuardianConfig
 	Review        ReviewConfig
 	Sessionwiki   SessionWikiConfig
@@ -1580,6 +1615,8 @@ type Config struct {
 	Profiles      map[string]HarnessProfile
 	Bundles       map[string]ProjectBundle
 	Images        ImagesConfig
+	// fork: Mounts every session container gets (`[[containers.mounts]]`).
+	Containers ContainersConfig
 	// Mcp is the stdio MCP servers every session receives in addition to
 	// Mjolnir's own.
 	Mcp McpConfig
@@ -1650,6 +1687,7 @@ type storedConfig struct {
 	Phone               PhoneConfig    `json:"phone" toml:"phone"`
 	Daemon              DaemonConfig   `json:"daemon" toml:"daemon"`
 	Github              GithubConfig   `json:"github" toml:"github"`
+	Git                 GitConfig      `json:"git" toml:"git"`
 	Guardian            GuardianConfig `json:"guardian" toml:"guardian"`
 	Review              ReviewConfig   `json:"review" toml:"review"`
 	// Continuation is the legacy [continuation] section, read and ignored,
@@ -1667,6 +1705,7 @@ type storedConfig struct {
 	Profiles      map[string]HarnessProfile `json:"profiles" toml:"profiles"`
 	Bundles       map[string]ProjectBundle  `json:"bundles" toml:"bundles"`
 	Images        ImagesConfig              `json:"images" toml:"images"`
+	Containers    ContainersConfig          `json:"containers" toml:"containers"`
 	Mcp           McpConfig                 `json:"mcp" toml:"mcp"`
 	Machines      map[MachineID]Machine     `json:"machines" toml:"machines"`
 	Targets       map[string]targetEntry    `json:"targets" toml:"targets"`
@@ -1686,6 +1725,7 @@ func (s storedConfig) MarshalJSON() ([]byte, error) {
 	object.fieldUnless(s.Phone.isDefault(), "phone", s.Phone)
 	object.fieldUnless(s.Daemon.IsDefault(), "daemon", s.Daemon)
 	object.fieldUnless(s.Github.IsDefault(), "github", s.Github)
+	object.fieldUnless(s.Git.IsDefault(), "git", s.Git)
 	object.fieldUnless(s.Guardian.IsDefault(), "guardian", s.Guardian)
 	object.field("review", s.Review)
 	object.fieldUnless(s.Sessionwiki.isDefault(), "sessionwiki", s.Sessionwiki)
@@ -1696,6 +1736,7 @@ func (s storedConfig) MarshalJSON() ([]byte, error) {
 	object.fieldUnless(len(s.Profiles) == 0, "profiles", s.Profiles)
 	object.fieldUnless(len(s.Bundles) == 0, "bundles", s.Bundles)
 	object.fieldUnless(s.Images.isDefault(), "images", s.Images)
+	object.fieldUnless(s.Containers.IsDefault(), "containers", s.Containers)
 	object.fieldUnless(s.Mcp.IsEmpty(), "mcp", s.Mcp)
 	object.fieldUnless(len(s.Machines) == 0, "machines", s.Machines)
 	object.fieldUnless(len(s.Targets) == 0, "targets", s.Targets)
@@ -1744,6 +1785,7 @@ func (s *storedConfig) UnmarshalJSON(data []byte) error {
 		"phone":                 &value.Phone,
 		"daemon":                &value.Daemon,
 		"github":                &value.Github,
+		"git":                   &value.Git,
 		"guardian":              &value.Guardian,
 		"review":                &value.Review,
 		"continuation":          &value.Continuation,
@@ -1757,6 +1799,7 @@ func (s *storedConfig) UnmarshalJSON(data []byte) error {
 		"profiles":              &value.Profiles,
 		"bundles":               &value.Bundles,
 		"images":                &value.Images,
+		"containers":            &value.Containers,
 		"mcp":                   &value.Mcp,
 	}
 	for _, key := range sortedKeys(fields) {
@@ -2014,6 +2057,10 @@ func configFromStored(stored storedConfig) (Config, error) {
 	if err := github.Validate(); err != nil {
 		return Config{}, err
 	}
+	// fork: validate [[git.credentials]].
+	if err := stored.Git.Validate(); err != nil {
+		return Config{}, err
+	}
 	profiles := make(map[string]HarnessProfile, len(stored.Profiles))
 	for id, profile := range stored.Profiles {
 		profile.InheritProviderKey()
@@ -2125,6 +2172,7 @@ func configFromStored(stored storedConfig) (Config, error) {
 		Phone:           stored.Phone,
 		Daemon:          stored.Daemon,
 		Github:          github,
+		Git:             stored.Git,
 		Guardian:        stored.Guardian,
 		Review:          stored.Review,
 		Sessionwiki:     stored.Sessionwiki,
@@ -2135,6 +2183,7 @@ func configFromStored(stored storedConfig) (Config, error) {
 		Profiles:        profiles,
 		Bundles:         bundles,
 		Images:          stored.Images,
+		Containers:      stored.Containers,
 		Mcp:             stored.Mcp,
 		Machines:        machines,
 		Targets:         resolved,
@@ -2200,6 +2249,7 @@ func storedConfigFrom(config Config) storedConfig {
 		Phone:        config.Phone,
 		Daemon:       config.Daemon,
 		Github:       config.Github,
+		Git:          config.Git,
 		Guardian:     config.Guardian,
 		Review:       config.Review,
 		Mailbox:      defaultLegacyMailboxConfig(),
@@ -2212,6 +2262,7 @@ func storedConfigFrom(config Config) storedConfig {
 		Profiles:     config.Profiles,
 		Bundles:      config.Bundles,
 		Images:       config.Images,
+		Containers:   config.Containers,
 		Mcp:          config.Mcp,
 		Machines:     machines,
 		Targets:      targets,
@@ -2567,6 +2618,10 @@ func (c Config) Validate() error {
 	if err := c.Phone.validate(); err != nil {
 		return err
 	}
+	// fork: validate [[git.credentials]].
+	if err := c.Git.Validate(); err != nil {
+		return err
+	}
 	for _, id := range sortedKeys(c.Profiles) {
 		if err := c.Profiles[id].validate(id); err != nil {
 			return err
@@ -2589,6 +2644,10 @@ func (c Config) Validate() error {
 		}
 	}
 	if err := c.Images.validate(c.Bundles); err != nil {
+		return err
+	}
+	// fork: validate [[containers.mounts]].
+	if err := c.Containers.Validate(); err != nil {
 		return err
 	}
 	if err := c.Mcp.Validate(); err != nil {
@@ -3073,17 +3132,13 @@ func configLockOpen(configPath string) (*os.File, error) {
 	return file, nil
 }
 
-// Close releases the lock (Rust's Drop), then closes the lock file.
+// Close releases the lock (Rust's Drop), which closes the lock file.
 func (l *ConfigLock) Close() error {
 	if l == nil || l.file == nil {
 		return nil
 	}
-	file := l.file.File()
 	err := l.file.Release()
 	l.file = nil
-	if closeErr := file.Close(); err == nil {
-		err = closeErr
-	}
 	return err
 }
 

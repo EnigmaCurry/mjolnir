@@ -30,7 +30,7 @@ import (
 // minimumCompatibleVersion is the expected compatibility floor shared by
 // migration regressions. Compatible migrations advance the revision without
 // changing this contract.
-const minimumCompatibleVersion int64 = githubQueryRevision
+const minimumCompatibleVersion int64 = reviewCheckinCardsRevision
 
 // forgetVerifiedSchema forgets that this process verified a database's
 // schema. Only tests need it: they simulate a store written by an older
@@ -205,11 +205,44 @@ func restorePre145ReviewColumns(t testing.TB, connection *Connection) {
              ALTER TABLE turn_review_state DROP COLUMN open_reviews;`)
 }
 
+// restorePre191SubagentReportMarks rewinds revision 191: the report counters
+// and every trigger that moves them. Does nothing to a store that already has
+// that shape.
+func restorePre191SubagentReportMarks(t testing.TB, connection *Connection) {
+	t.Helper()
+	for _, name := range subagentReportMarkTriggerNames() {
+		schemaTestExec(t, connection, "DROP TRIGGER IF EXISTS "+name+";")
+	}
+	schemaTestExec(t, connection, "DROP INDEX IF EXISTS subagent_report_marks_unchecked; DROP TABLE IF EXISTS subagent_report_marks;")
+}
+
+func restorePre190ReviewCheckinCards(t testing.TB, connection *Connection) {
+	t.Helper()
+	if !schemaTestExists(t, connection, "SELECT 1 FROM pragma_table_info('decision_cards') WHERE name='kind'") {
+		return
+	}
+	schemaTestExec(t, connection, `DROP INDEX IF EXISTS idx_decision_cards_open_review_gate;
+ ALTER TABLE decision_cards DROP COLUMN kind;
+ ALTER TABLE decision_cards DROP COLUMN review_root;
+ ALTER TABLE decision_cards DROP COLUMN review_round;`)
+}
+
+func restorePre189DecisionCards(t testing.TB, connection *Connection) {
+	t.Helper()
+	if !schemaTestExists(t, connection, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='decision_cards'") {
+		return
+	}
+	schemaTestExec(t, connection, `DROP TRIGGER IF EXISTS session_rows_deleted; DROP TRIGGER IF EXISTS session_rows_destroyed;
+ DROP TABLE decision_card_appends; DROP TABLE decision_cards; DROP TABLE IF EXISTS decision_card_sequence;`)
+	schemaTestExec(t, connection, "CREATE TRIGGER session_rows_deleted AFTER DELETE ON sessions BEGIN "+goneSessionRowsV188SQL("OLD")+" END;"+"CREATE TRIGGER session_rows_destroyed AFTER UPDATE OF state ON sessions WHEN NEW.state = 'destroyed-with-data-loss' BEGIN "+goneSessionRowsV188SQL("NEW")+" END;")
+}
+
 // restorePre188GithubQuery rewinds revision 188 in a current-schema database:
 // the query subscription table and the widened session triggers. Does nothing
 // to a store that already has that shape.
 func restorePre188GithubQuery(t testing.TB, connection *Connection) {
 	t.Helper()
+	restorePre189DecisionCards(t, connection)
 	if !schemaTestExists(t, connection, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='github_query_subscriptions'") {
 		return
 	}
@@ -2773,6 +2806,15 @@ func stampSchemaVersion(t testing.TB, path string, version int64) {
 		return
 	}
 	connection := schemaTestOpen(t, path)
+	if version < subagentReportMarksRevision {
+		restorePre191SubagentReportMarks(t, connection)
+	}
+	if version < reviewCheckinCardsRevision {
+		restorePre190ReviewCheckinCards(t, connection)
+	}
+	if version < decisionCardsRevision {
+		restorePre189DecisionCards(t, connection)
+	}
 	if version < githubQueryRevision {
 		restorePre188GithubQuery(t, connection)
 	}

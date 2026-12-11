@@ -1109,11 +1109,28 @@ func OverlayUnsupportedFilesystem(filesystem string) (string, bool) {
 	return "", false
 }
 
+// fork: hasUnsafeMountPathChars reports whether path contains ':', ',', or any
+// ASCII control character, any of which could split container --volume/--mount
+// arguments.
+func hasUnsafeMountPathChars(path string) bool {
+	for i := 0; i < len(path); i++ {
+		c := path[i]
+		if c == ':' || c == ',' || c < 0x20 || c == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidateMountDestination: container destinations cannot use the
 // controller or login user's home.
 func ValidateMountDestination(path string) error {
 	if !IsAbsolute(path) || slices.Contains(targetsPathComponents(path), "..") {
 		return errors.New("additional mount destination must be a safe absolute container path; ~ is not supported")
+	}
+	// fork: reject ':' / ',' / control characters that can inject container CLI options.
+	if hasUnsafeMountPathChars(path) {
+		return errors.New("additional mount destination must not contain ':', ',', or control characters")
 	}
 	return nil
 }
@@ -1125,6 +1142,10 @@ func ValidateAdditionalMounts(mounts []AdditionalMount) error {
 	for _, mount := range mounts {
 		if !IsAbsoluteOnHostOrTarget(mount.Source) || mount.Source == "" {
 			return errors.New("additional mount source must be an absolute directory path")
+		}
+		// fork: reject '..' components and option-splitting / control characters in source.
+		if slices.Contains(targetsPathComponents(mount.Source), "..") || hasUnsafeMountPathChars(mount.Source) {
+			return errors.New("additional mount source must not contain ':', ',', control characters, or '..' path elements")
 		}
 		if err := ValidateMountDestination(mount.Destination); err != nil {
 			return err

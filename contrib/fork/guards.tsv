@@ -1,15 +1,19 @@
 # The fork's features, checked by `fork-sync guard` after every merge.
 # One per line, tab-separated: PATH, extended regex that must match in it, why.
 # Add a line whenever the fork gains a feature a merge could silently drop.
-mj-core/src/config.rs	pub containers: ContainersConfig	[containers] table wired into Config
-mj-core/src/config/containers.rs	pub mounts: Vec<DefaultMount>	[[containers.mounts]]: the agent-face away link in every container
-mj-core/src/config.rs	pub git: GitConfig	[git] table wired into Config
-mj-core/src/config/git.rs	pub credentials: Vec<GitCredentialConfig>	[[git.credentials]]: Forgejo token for sessions
-mj-core/src/config/tests.rs	fn default_container_mounts_load_from_toml	test proving [[containers.mounts]] parses
-mj-core/src/config/tests.rs	fn git_credentials_load_from_toml	test proving [[git.credentials]] parses
-mj-controller/src/controller/update.rs	repos/EnigmaCurry/mjolnir/releases/latest	self-update from the fork, never upstream
-mj-controller/src/controller/update.rs	if !SELF_UPDATE_ENABLED	update check off unless the build enables it
+go/internal/core/config.go	Containers[[:space:]]+ContainersConfig	[containers] table wired into Config
+go/internal/core/config_containers.go	Mounts[[:space:]]+\[\]DefaultMount	[[containers.mounts]]: the agent-face away link in every container
+go/internal/core/config_containers_test.go	func TestDefaultContainerMountsLoadFromTOML	test proving [[containers.mounts]] parses
+go/internal/core/config.go	Git[[:space:]]+GitConfig	[git] table wired into Config
+go/internal/core/config_git.go	Credentials[[:space:]]+\[\]GitCredentialConfig	[[git.credentials]]: Forgejo token for sessions
+go/internal/core/config_git_test.go	func TestGitCredentialsLoadFromTOML	test proving [[git.credentials]] parses
+go/internal/controller/controller_update.go	repos/EnigmaCurry/mjolnir/releases/latest	self-update from the fork, never upstream
+go/internal/controller/controller_update.go	if !isSelfUpdateEnabled\(\)	update check off unless the build enables it
+go/scripts/build.sh	MJOLNIR_ENABLE_SELF_UPDATE	build.sh injects self-update flag only when enabled
 .github/workflows/release.yml	MJOLNIR_ENABLE_SELF_UPDATE: "1"	release builds enable the update check
-mj-core/src/elicitation.rs	fn elicitation_already_resolved_refusal	409 for stale elicitation answers (agent-face #71)
+go/internal/core/targets_ssh.go	command\.Detaches = true	SSH master opener detaches for ProxyJump helpers
+go/internal/core/elicitation.go	func ElicitationAlreadyResolvedRefusal	409 for stale elicitation answers (agent-face #71)
+go/internal/daemon/server_runtime_phone_actions.go	ControllerActionRespondElicitation	HTTP elicitation answers wait for worker resolution (409 on race)
+tests/e2e/reliability_lab.py	if text == "help":	scripted help prompt for contrib/pi-mj/lab.py
 contrib/forgejo/forgejo-repo	.	Forgejo repository helper
 contrib/pi-mj/mj.ts	.	pi-mj: /mj in pi

@@ -8,20 +8,18 @@ set -euo pipefail
 UPSTREAM="${FORK_UPSTREAM:-upstream}"      # remote: BrokkAi/mjolnir
 ORIGIN="${FORK_ORIGIN:-origin}"            # remote: EnigmaCurry/mjolnir
 BRANCH="${FORK_BRANCH:-master}"
-TEST_MEMORY="${FORK_TEST_MEMORY:-7G}"      # build-in-scope cap for builds/tests
-# Parallel rustc jobs for builds here: m2mini is short of memory, not cores
-# (the whole workspace's tests at full parallelism outgrew 16 GB beside a
-# running desktop), so 2. A FORK_TEST_HOST build uses every core it has
-# (exocomp02 is short of cores, not memory) unless FORK_TEST_JOBS says.
+TEST_MEMORY="${FORK_TEST_MEMORY:-7G}"      # build-in-scope cap for local builds/tests
+# Parallel package build/test limit here: m2mini is short of memory beside a
+# live desktop, so cap `-p` locally unless FORK_TEST_JOBS overrides it. A
+# FORK_TEST_HOST run uses all cores there unless FORK_TEST_JOBS is set.
 TEST_JOBS="${FORK_TEST_JOBS:-}"
-export CARGO_BUILD_JOBS="${TEST_JOBS:-2}"
-# Run `cargo test` on another computer (an ssh destination) instead: fmt and
-# clippy still run here, on the pinned toolchain. HEAD is pushed to
-# FORK_TEST_DIR there (relative to its home) and tested detached.
+# Run the heavy Go vet/lint/test suite on another computer (an ssh destination)
+# instead: gofmt still runs here. HEAD is pushed to FORK_TEST_DIR there
+# (relative to its home) and tested detached.
 TEST_HOST="${FORK_TEST_HOST:-}"
 TEST_DIR="${FORK_TEST_DIR:-.local/src/mjolnir-fork-sync}"
-# Test names (substrings, space-separated) the full run skips, for tests that
-# fail only because of the host they run on; the run is still recorded.
+# Test names (regex fragments, space-separated) the full run skips, for tests
+# that fail only because of the host they run on; the run is still recorded.
 TEST_SKIP="${FORK_TEST_SKIP:-}"
 
 # Exit codes an agent can act on.
@@ -44,28 +42,30 @@ usage() {
 Usage: contrib/fork/fork-sync STAGE [ARGS]
 
 Stages (each can be run alone):
-  status            where the fork stands (default)
-  fetch             fetch $UPSTREAM (with tags) and $ORIGIN
-  merge [REF]       merge REF into $BRANCH (default: newest upstream release
-                    tag v*; pass $UPSTREAM/master for the tip). Stops with
-                    exit $E_CONFLICT on conflicts.
-  conflicts         list files still in conflict
-  continue          finish a merge once every conflict is resolved
-  abort             give up the merge in progress
-  guard             check the fork's features survived (guards.tsv)
-  patch [FILE]      write the fork's whole delta against the merged upstream
-  test [CARGO ARGS] fmt, clippy, and cargo test (records a pass for HEAD
-                    only when run with no extra arguments)
-  push              push $BRANCH to $ORIGIN (HEAD must have passed the test stage)
-  install           just install, other-arch workers, mj daemon restart
-  all [REF]         fetch, merge, guard, test, push, install
+  status              where the fork stands (default)
+  fetch               fetch $UPSTREAM (with tags) and $ORIGIN
+  merge [REF]         merge REF into $BRANCH (default: newest upstream release
+                      tag v*; pass $UPSTREAM/master for the tip). Stops with
+                      exit $E_CONFLICT on conflicts.
+  conflicts           list files still in conflict
+  continue            finish a merge once every conflict is resolved
+  abort               give up the merge in progress
+  guard               check the fork's features survived (guards.tsv)
+  patch [FILE]        write the fork's whole delta against the merged upstream
+  test [GO TEST ARGS] gofmt, go vet (linux/darwin/windows), sumcheck,
+                      golangci-lint (when present), voice-worker, go test, and
+                      script tests (records a pass for HEAD only with no extra
+                      arguments)
+  push                push $BRANCH to $ORIGIN (HEAD must have passed \`test\`)
+  install             scripts/install.sh (mj, both Linux workers, voice helper)
+                      and mj daemon restart
+  all [REF]           fetch, merge, guard, test, push, install
 
 Exit codes: 0 ok, $E_FAIL failed, $E_CONFLICT conflicts to resolve, $E_RETEST run \`test\` first.
 Environment: FORK_UPSTREAM, FORK_ORIGIN, FORK_BRANCH, FORK_TEST_MEMORY (7G),
-FORK_TEST_JOBS (2 here; all cores on FORK_TEST_HOST), FORK_TEST_HOST (run cargo test there over ssh),
+FORK_TEST_JOBS (2 here; default on FORK_TEST_HOST), FORK_TEST_HOST (run Go checks/tests there over ssh),
 FORK_TEST_DIR (its checkout there, default .local/src/mjolnir-fork-sync),
-FORK_TEST_SKIP (test names the full run skips: host-only failures),
-FORK_WORKER_HOSTS (ssh hosts to build other-arch workers on; else mj-worker-x86).
+FORK_TEST_SKIP (space-separated test regexes passed to \`go test -skip\`).
 EOF
 }
 
@@ -233,21 +233,88 @@ stage_patch() {
   say "fork's delta against upstream $(describe "$base") written to $out"
 }
 
-# cargo test here (memory-capped), or on FORK_TEST_HOST at this HEAD.
-run_cargo_test() {
-  if [[ -z "$TEST_HOST" ]]; then
-    in_scope cargo test --locked "$@"
-    return
-  fi
-  local head args
-  head="$(git rev-parse HEAD)"
-  # shellcheck disable=SC2029  # TEST_DIR and the arguments expand here on purpose
+sync_test_host() {
+  local head="$1"
+  # shellcheck disable=SC2029  # TEST_DIR expands locally on purpose
   ssh "$TEST_HOST" "set -e; d=~/$TEST_DIR; [ -d \"\$d/.git\" ] || git init -q \"\$d\""
   git push -q -f "$TEST_HOST:$TEST_DIR" "$head:refs/heads/fork-sync-test"
+}
+
+# Build `-skip` regex from space-separated FORK_TEST_SKIP entries.
+build_skip_regex() {
+  local regex="" name
+  for name in $TEST_SKIP; do
+    regex="${regex:+${regex}|}${name}"
+  done
+  printf '%s' "$regex"
+}
+
+# Run a partial `go/scripts/go-dev test` invocation locally or on FORK_TEST_HOST.
+run_go_test_partial() {
+  local head args
+  head="$(git rev-parse HEAD)"
+  if [[ -z "$TEST_HOST" ]]; then
+    local pflag=()
+    [[ -n "$TEST_JOBS" ]] && pflag=(-p "$TEST_JOBS") || pflag=(-p 2)
+    TZ=UTC LC_ALL=C.UTF-8 LANGUAGE=en in_scope go/scripts/go-dev test "${pflag[@]}" -count=1 "$@"
+    return
+  fi
+  sync_test_host "$head"
   printf -v args ' %q' "$@"
   # shellcheck disable=SC2029
-  ssh "$TEST_HOST" "set -e; cd ~/$TEST_DIR && git checkout -q -f --detach $head &&
-    CARGO_BUILD_JOBS=${TEST_JOBS:-\$(nproc)} nice cargo test --locked$args"
+  ssh "$TEST_HOST" "set -euo pipefail
+export PATH=\"\$HOME/.local/share/mise/shims:\$PATH\"
+cd ~/$TEST_DIR && git checkout -q -f --detach $head
+if [ -f mise.toml ] && command -v mise >/dev/null 2>&1; then mise trust -q mise.toml; fi
+TZ=UTC LC_ALL=C.UTF-8 LANGUAGE=en nice go/scripts/go-dev test${TEST_JOBS:+ -p $TEST_JOBS} -count=1$args"
+}
+
+# Run the full Go static + test + script check suite locally or on FORK_TEST_HOST.
+run_full_go_suite() {
+  local head skip_regex
+  head="$(git rev-parse HEAD)"
+  skip_regex="$(build_skip_regex)"
+
+  local suite_script
+  suite_script=$(cat <<'EOS'
+set -euo pipefail
+export PATH="$HOME/.local/share/mise/shims:$PATH"
+if [ -f mise.toml ] && command -v mise >/dev/null 2>&1; then mise trust -q mise.toml; fi
+echo "fork-sync: go vet (linux, darwin, windows)"
+go/scripts/go-dev vet ./...
+CGO_ENABLED=0 GOOS=darwin go -C go vet ./...
+CGO_ENABLED=0 GOOS=windows go -C go vet ./...
+echo "fork-sync: sumcheck exhaustiveness"
+sumcheck_bin="$(mktemp)"
+trap 'rm -f "$sumcheck_bin"' EXIT
+go -C go/scripts/sumcheck build -o "$sumcheck_bin" .
+CGO_ENABLED=0 go -C go vet -vettool="$sumcheck_bin" ./...
+if command -v golangci-lint >/dev/null 2>&1; then
+  echo "fork-sync: golangci-lint"
+  (cd go && CGO_ENABLED=0 golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...)
+fi
+echo "fork-sync: voice-worker vet and test"
+go -C go/voice-worker vet ./...
+go -C go/voice-worker test -count=1 ./...
+if command -v node >/dev/null 2>&1; then
+  echo "fork-sync: script tests"
+  node --test scripts/install.test.mjs scripts/run.test.mjs scripts/build-alignment.test.mjs
+fi
+echo "fork-sync: go test (whole module)"
+extra=()
+[[ -n "${FORK_PFLAG:-}" ]] && extra+=(-p "$FORK_PFLAG")
+[[ -n "${FORK_SKIP_REGEX:-}" ]] && extra+=(-skip "$FORK_SKIP_REGEX")
+TZ=UTC LC_ALL=C.UTF-8 LANGUAGE=en nice go/scripts/go-dev test "${extra[@]}" -count=1 -timeout 45m ./...
+EOS
+)
+
+  if [[ -z "$TEST_HOST" ]]; then
+    FORK_PFLAG="${TEST_JOBS:-2}" FORK_SKIP_REGEX="$skip_regex" in_scope bash -c "$suite_script"
+    return
+  fi
+  sync_test_host "$head"
+  # shellcheck disable=SC2029
+  ssh "$TEST_HOST" "set -euo pipefail; cd ~/$TEST_DIR && git checkout -q -f --detach $head && FORK_PFLAG=$(printf '%q' "$TEST_JOBS") FORK_SKIP_REGEX=$(printf '%q' "$skip_regex") bash -s" <<< "$suite_script"
 }
 
 stage_test() {
@@ -255,22 +322,19 @@ stage_test() {
   merging && die $E_FAIL "finish the merge first"
   local head; head="$(git rev-parse HEAD)"
   if (($#)); then
-    run_cargo_test "$@"
+    run_go_test_partial "$@"
     say "partial test run passed (not recorded)"
     return 0
   fi
-  say "cargo fmt --check"
-  cargo fmt --all -- --check
-  say "cargo clippy"
-  in_scope cargo clippy --locked --all-targets -- -D warnings
-  say "cargo test (whole workspace)${TEST_HOST:+ on $TEST_HOST}${TEST_SKIP:+, skipping: $TEST_SKIP}"
-  local skip=() name
-  for name in $TEST_SKIP; do skip+=(--skip "$name"); done
-  if ((${#skip[@]})); then
-    run_cargo_test --no-fail-fast -- "${skip[@]}"
-  else
-    run_cargo_test --no-fail-fast
+  say "gofmt check"
+  local unfmt
+  unfmt="$(gofmt -l go/)"
+  if [[ -n "$unfmt" ]]; then
+    printf '%s\n' "$unfmt" >&2
+    die $E_FAIL "the files above are not gofmt-formatted"
   fi
+  say "running Go checks and full test suite${TEST_HOST:+ on $TEST_HOST}${TEST_SKIP:+, skipping: $TEST_SKIP}"
+  run_full_go_suite
   [[ "$(git rev-parse HEAD)" == "$head" ]] || die $E_RETEST "HEAD moved during the test run"
   echo "$head" > "$state/tested"
   say "tests passed at $(git rev-parse --short "$head")"
@@ -298,19 +362,9 @@ stage_install() {
   require_no_install
   merging && die $E_FAIL "finish the merge first"
   tested_ok || die $E_RETEST "HEAD has not passed \`fork-sync test\`"
-  in_scope just install
-  # Workers for other architectures, built on a host of that architecture
-  # (upstream's scripts/build-remote-worker.sh), before the daemon restarts.
-  local host
-  if [[ -n "${FORK_WORKER_HOSTS:-}" ]]; then
-    for host in $FORK_WORKER_HOSTS; do
-      scripts/build-remote-worker.sh --dir "$TEST_DIR" "$host"
-    done
-  elif command -v mj-worker-x86 >/dev/null 2>&1; then
-    mj-worker-x86
-  else
-    say "no FORK_WORKER_HOSTS and no mj-worker-x86: other architectures' workers are stale"
-  fi
+  # Go scripts/install.sh builds mj, mj-worker, mj-voice-worker, and both
+  # static Linux musl workers (x86_64 and aarch64) locally via CGO_ENABLED=0.
+  in_scope scripts/install.sh
   # install.sh does not always replace a running daemon; the new build only
   # runs (and migrates the store) once it is restarted.
   mj daemon restart

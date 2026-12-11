@@ -1734,12 +1734,20 @@ func (c *Controller) recoverMissingCheckout(ctx context.Context, sessionID strin
 					existingRepositories[repository.Destination] = struct{}{}
 				}
 			}
+			// fork: read [[git.credentials]] for missing checkout recovery.
+			gitCredentials, err := c.Config.Git.ReadTokens()
+			if err != nil {
+				return core.MaterializedSession{}, fmt.Errorf("resolve [[git.credentials]] for the session's clone: %w", err)
+			}
 			plan, err := targets.RecoverCheckoutPlan(
 				&backend,
 				sessionID,
 				&bundle,
 				livePath(recovery.Restore.WorkspaceRoot),
-				githubToken,
+				targets.CloneCredentials{
+					GithubToken: githubToken,
+					Git:         gitCredentials,
+				},
 				existingRepositories,
 			)
 			if err != nil {

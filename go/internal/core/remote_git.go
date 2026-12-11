@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -728,6 +729,150 @@ func GithubTokenCredentialConfig() []string {
 		)
 	}
 	return args
+}
+
+// fork: TokenCredential is a token for one Git forge URL other than GitHub's
+// (`[[git.credentials]]`), read from its file and sent as the HTTP basic-auth
+// password. Its String and GoString methods redact Token so it never leaks
+// into logs or error messages.
+type TokenCredential struct {
+	// URL is the normalized URL the token covers (see TokenCredentialFor).
+	URL      string
+	Username string
+	Token    string
+}
+
+func (t TokenCredential) String() string {
+	return fmt.Sprintf("TokenCredential{URL:%q, Username:%q, Token:<redacted>}", t.URL, t.Username)
+}
+
+func (t TokenCredential) GoString() string {
+	return t.String()
+}
+
+// Format guarantees %v, %+v, %#v, and %s always redact Token.
+func (t TokenCredential) Format(state fmt.State, _ rune) {
+	_, _ = fmt.Fprint(state, t.String())
+}
+
+// fork: LogValue implements slog.LogValuer so structured logs never emit Token.
+func (t TokenCredential) LogValue() slog.Value {
+	return slog.StringValue(t.String())
+}
+
+// fork: MarshalJSON implements json.Marshaler so JSON serialization always redacts Token.
+func (t TokenCredential) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		URL      string `json:"url"`
+		Username string `json:"username"`
+		Token    string `json:"token"`
+	}{
+		URL:      t.URL,
+		Username: t.Username,
+		Token:    "<redacted>",
+	})
+}
+
+// fork: GitTokenEnv is the environment variable that carries a forge token
+// into one Git command, read from that command's standard input.
+const GitTokenEnv = "MJ_GIT_TOKEN"
+
+// fork: SessionGitCredentialFile describes one installed session token file
+// for SessionCredentialGitconfig.
+type SessionGitCredentialFile struct {
+	URL       string
+	Username  string
+	TokenFile string
+}
+
+func (u *rustURL) portOrKnownDefault() (uint16, bool) {
+	if u.port != nil {
+		return *u.port, true
+	}
+	port, ok := rustURLDefaultPorts[u.scheme]
+	return port, ok
+}
+
+// fork: TokenCredentialFor returns the credential whose URL covers rawURL,
+// the way Git matches `credential.<url>.*` keys: same scheme, same host
+// (ignoring case and a trailing dot), same port once each scheme's default is
+// applied, and a credential path that is a whole-segment prefix of rawURL's
+// path. The longest matching path wins. Only http and https URLs can match;
+// SSH remotes are never offered a token.
+func TokenCredentialFor(credentials []TokenCredential, rawURL string) *TokenCredential {
+	target, ok := parseRustURL(strings.TrimSpace(rawURL))
+	if !ok || (target.scheme != "http" && target.scheme != "https") {
+		return nil
+	}
+	targetHost := strings.ToLower(strings.TrimRight(target.host, "."))
+	if !target.hasHost || targetHost == "" {
+		return nil
+	}
+	targetPort, targetHasPort := target.portOrKnownDefault()
+	var best *TokenCredential
+	bestLen := -1
+	for i := range credentials {
+		credential := &credentials[i]
+		covered, ok := parseRustURL(credential.URL)
+		if !ok || !covered.hasHost || covered.host == "" {
+			continue
+		}
+		coveredHost := strings.ToLower(strings.TrimRight(covered.host, "."))
+		coveredPort, coveredHasPort := covered.portOrKnownDefault()
+		if covered.scheme != target.scheme ||
+			coveredHost != targetHost ||
+			coveredHasPort != targetHasPort ||
+			coveredPort != targetPort {
+			continue
+		}
+		prefix := strings.TrimRight(covered.path, "/")
+		path := target.path
+		within := prefix == "" ||
+			path == prefix ||
+			(strings.HasPrefix(path, prefix) && strings.HasPrefix(path[len(prefix):], "/"))
+		if within && len(prefix) > bestLen {
+			bestLen = len(prefix)
+			best = credential
+		}
+	}
+	return best
+}
+
+func tokenHelper(username, passwordExpression string) string {
+	return fmt.Sprintf(
+		`!f() { if [ "$1" = get ]; then printf '%%s\n' %s "password=%s"; fi; }; f`,
+		PosixQuote("username="+username),
+		passwordExpression,
+	)
+}
+
+// fork: TokenCredentialCloneConfig returns `git -c` arguments for one fetch
+// from url that answer its credential request with the token in GitTokenEnv.
+// The empty value first clears every helper configured for that URL, so only
+// this one answers, and only for that URL.
+func TokenCredentialCloneConfig(url, username string) []string {
+	key := "credential." + url + ".helper"
+	return []string{
+		"-c", key + "=",
+		"-c", key + "=" + tokenHelper(username, "$"+GitTokenEnv),
+	}
+}
+
+// fork: SessionCredentialGitconfig renders a Git configuration file giving a
+// session its forge credentials: for each entry, a helper for that URL alone
+// that reads the token from its file whenever Git asks, so a replaced token
+// takes effect at once.
+func SessionCredentialGitconfig(entries []SessionGitCredentialFile) (string, error) {
+	lines := make([]GitConfigEntry, 0, len(entries)*2)
+	for _, entry := range entries {
+		key := "credential." + entry.URL + ".helper"
+		read := "$(cat " + PosixQuote(entry.TokenFile) + ")"
+		lines = append(lines,
+			GitConfigEntry{Key: key},
+			GitConfigEntry{Key: key, Value: tokenHelper(entry.Username, read)},
+		)
+	}
+	return RenderGitConfig(lines)
 }
 
 // GithubOwnerRepo is the owner and repository of a GitHub source, in the

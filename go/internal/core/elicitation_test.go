@@ -4,6 +4,8 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -541,5 +543,47 @@ func TestMultiSelectAnswersHonourMembershipAndItemCounts(t *testing.T) {
 	}
 	if request.ValidateResponse(withTargets("plan9")) == nil {
 		t.Fatal("unoffered")
+	}
+}
+
+// fork: Port of already_resolved_refusal_survives_error_context.
+func TestAlreadyResolvedRefusalSurvivesErrorContext(t *testing.T) {
+	raw := errors.New(`elicitation "q1" is no longer pending`)
+	wrapped := fmt.Errorf("answer elicitation: %w", ElicitationAlreadyResolvedRefusal().Wrap(raw))
+	if !IsElicitationAlreadyResolved(wrapped) {
+		t.Fatal("wrapped error lost already-resolved refusal")
+	}
+	refusal, ok := RefusalOf(wrapped)
+	if !ok {
+		t.Fatal("refusal missing")
+	}
+	if refusal.Kind() != RefusalKindPrecondition {
+		t.Fatalf("kind = %v, want Precondition", refusal.Kind())
+	}
+	if code, hasCode := refusal.Code(); !hasCode || code != ElicitationAlreadyResolvedCode {
+		t.Fatalf("code = %q (%v), want %q", code, hasCode, ElicitationAlreadyResolvedCode)
+	}
+	if refusal.Message() != "that question was already resolved" {
+		t.Fatalf("message = %q", refusal.Message())
+	}
+	if !errors.Is(wrapped, raw) {
+		t.Fatal("underlying error must remain on unwrap chain")
+	}
+
+	other := RefusalPrecondition("something else").WithCode("other_code")
+	if IsElicitationAlreadyResolved(other) {
+		t.Fatal("other refusal code matched already-resolved")
+	}
+	if IsElicitationAlreadyResolved(errors.New("relay disconnected")) {
+		t.Fatal("plain error matched already-resolved")
+	}
+	if !IsElicitationAlreadyResolvedMessage(`elicitation "q1" is no longer pending`) {
+		t.Fatal("missing suffix match for no longer pending")
+	}
+	if !IsElicitationAlreadyResolvedMessage(`elicitation "q1" was cancelled before it was answered`) {
+		t.Fatal("missing suffix match for cancelled before answered")
+	}
+	if IsElicitationAlreadyResolvedMessage("required field 'choice' is missing") {
+		t.Fatal("validation error matched already-resolved")
 	}
 }

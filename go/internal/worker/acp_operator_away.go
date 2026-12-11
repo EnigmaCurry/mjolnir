@@ -736,7 +736,8 @@ func (p PendingElicitations) resolve(id string, response core.ElicitationRespons
 		return entry.bridge == p.bridge.id && entry.question.ID == id && acp
 	})
 	if index < 0 {
-		return fmt.Errorf("elicitation %s is no longer pending", sessionConfigDebugString(id))
+		// fork: share the exact suffix with core.IsElicitationAlreadyResolvedMessage.
+		return fmt.Errorf("elicitation %s"+core.ElicitationNoLongerPendingSuffix, sessionConfigDebugString(id))
 	}
 	answer, err := state.pending[index].question.HarnessResponse(response)
 	if err != nil {
@@ -747,7 +748,8 @@ func (p PendingElicitations) resolve(id string, response core.ElicitationRespons
 	switch responder := entry.responder.(type) {
 	case PendingResponderAcp:
 		if !responder.answer.send(PendingAnswerHuman{Value: answer}) {
-			return fmt.Errorf("elicitation %s was cancelled before it was answered", sessionConfigDebugString(id))
+			// fork: share the exact suffix with core.IsElicitationAlreadyResolvedMessage.
+			return fmt.Errorf("elicitation %s"+core.ElicitationCancelledBeforeAnsweredSuffix, sessionConfigDebugString(id))
 		}
 		return nil
 	default:

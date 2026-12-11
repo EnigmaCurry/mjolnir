@@ -280,23 +280,22 @@ func (c *Controller) SettleSupersededMoveForClose(ctx context.Context, sessionAd
 	if operation.Phase != core.MovePhaseCancelled || operation.IsResolved() || operation.QueueAdmissionStarted {
 		return false, nil
 	}
-	if operation.RecoverySession == nil {
-		if operation.InPlace {
-			reconciled, err := c.ReconcileCancelledInPlaceMove(ctx, sessionAdmission, operation, executor, manager, true)
-			if err != nil {
-				return false, err
-			}
-			switch reconciled := reconciled.(type) {
-			case InPlaceMoveReconciliationResolved, InPlaceMoveReconciliationFailedAfterCommit:
-				return false, nil
-			case InPlaceMoveReconciliationNeedsRepair:
-				return false, reconciled.Value
-			}
-			return false, fmt.Errorf("unknown in-place Move reconciliation %T", reconciled)
-		}
-		// An archive written before sealing cannot authorize teardown;
-		// even a Closed source might contain work newer than its checkpoint.
+	if closeRefusedByUnsealedMove(operation) {
 		return false, sessiontypes.LifecycleFailureReasonUnsealedMoveSource
+	}
+	if operation.RecoverySession == nil {
+		// Unsealed and not refused above: an in-place Move.
+		reconciled, err := c.ReconcileCancelledInPlaceMove(ctx, sessionAdmission, operation, executor, manager, true)
+		if err != nil {
+			return false, err
+		}
+		switch reconciled := reconciled.(type) {
+		case InPlaceMoveReconciliationResolved, InPlaceMoveReconciliationFailedAfterCommit:
+			return false, nil
+		case InPlaceMoveReconciliationNeedsRepair:
+			return false, reconciled.Value
+		}
+		return false, fmt.Errorf("unknown in-place Move reconciliation %T", reconciled)
 	}
 	source := *operation.RecoverySession
 	current := c.State.Sessions.GetShared(sessionID)
@@ -533,15 +532,6 @@ func (c *Controller) validateMoveDestinationPaths(source *core.SessionRecord, ta
 	return rawToWorkspaceConversion{}, false, nil
 }
 
-// moveSelectionSerializesEqual is Rust's derived PartialEq on MoveSelection:
-// two selections are equal when they serialize the same (core keeps the same
-// comparison unexported).
-func moveSelectionSerializesEqual(a *core.MoveSelection, b *core.MoveSelection) bool {
-	left, leftErr := core.SerdeJSON(a)
-	right, rightErr := core.SerdeJSON(b)
-	return leftErr == nil && rightErr == nil && string(left) == string(right)
-}
-
 func (c *Controller) moveConfirmation(selection *core.MoveSelection, conversion *core.RawConversionPreview) (bool, []core.MaterializedQueuedPrompt, string, error) {
 	source := c.State.Sessions.GetShared(selection.SessionID)
 	if source == nil {
@@ -556,7 +546,7 @@ func (c *Controller) moveConfirmation(selection *core.MoveSelection, conversion 
 		return false, nil, "", err
 	}
 	if operation != nil && operation.QueueAdmissionStarted && !operation.QueueAdmissionFinished {
-		if !moveSelectionSerializesEqual(&operation.Selection, selection) {
+		if !core.MoveSelectionEqual(&operation.Selection, selection) {
 			return false, nil, "", errors.New("queue admission is incomplete on the live destination; retry that move before selecting another destination")
 		}
 		var capturedPrompts []core.CanonicalQueuedPrompt

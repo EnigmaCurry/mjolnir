@@ -448,6 +448,22 @@ func (c *Controller) recoverRemovedContainerWithMode(ctx context.Context, sessio
 		return errors.New("legacy target is not a supported container")
 	}
 	mounts := slices.Clone(core.AppliedContainerSettingsOf(&record).AdditionalMounts)
+	// fork: the removed container had the configured defaults beside the
+	// session's attachments; a new one gets today's, as provisioning does.
+	var defaults []core.AdditionalMount
+	for _, notice := range addDefaultContainerMounts(&c.Config, &target, &defaults, executor) {
+		executor.NotifyNotice(notice)
+	}
+	for _, notice := range enforceOverlayCapableMounts(&target, defaults, executor) {
+		executor.NotifyNotice(notice)
+	}
+	for _, defaultMount := range defaults {
+		if !slices.ContainsFunc(mounts, func(mount core.AdditionalMount) bool {
+			return core.HostPathEqual(mount.Destination, defaultMount.Destination)
+		}) {
+			mounts = append(mounts, defaultMount)
+		}
+	}
 	// Reattach recorded cache storage without discovery, allocation or
 	// release. Historical applied settings contain only user attachments.
 	retain := func(mountSource string, destination string) error {

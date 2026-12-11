@@ -263,7 +263,9 @@ func pushDeliveryRun(ctx context.Context, state *RuntimeState) error {
 			go func() {
 				defer func() {
 					if recovered := recover(); recovered != nil {
-						completed <- fmt.Errorf("push task disappeared: task panicked: %v", recovered)
+						// Rust's "push task disappeared" names an empty join
+						// set; a panicked send is the bare join error.
+						completed <- fmt.Errorf("task panicked: %v", recovered)
 					}
 				}()
 				completed <- deliver(sendCtx, httpClient, vapid, delivery)
@@ -312,7 +314,7 @@ func pushDeliveryRun(ctx context.Context, state *RuntimeState) error {
 			deadlineTimer.Stop()
 		}
 		if !revisionsDrained {
-			<-revisionChanged
+			<-revisionChanged //nolint:errcheck // joins the stopped waiter; the next pass sees a closed feed again
 		}
 		if outcome != nil {
 			return outcome

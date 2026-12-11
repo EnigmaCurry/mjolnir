@@ -417,7 +417,7 @@ func openWriter(path string) (*Connection, error) {
 // schemaPathParent is Rust's Path::parent: the path without its last
 // component, "" for a bare file name, and false for a root or empty path.
 func schemaPathParent(path string) (string, bool) {
-	trimmed := strings.TrimRight(path, string(filepath.Separator)+"/")
+	trimmed := strings.TrimRight(path, string(filepath.Separator)+"/") //nolint:staticcheck // SA1024: distinct on Windows
 	volume := filepath.VolumeName(path)
 	if trimmed == "" || trimmed == volume {
 		return "", false
@@ -1778,7 +1778,7 @@ func extractV153TranscriptMetadata(bodyJSON string) (string, bool) {
 	var kind *string
 	var streaming *bool
 	var callStatus *v153OptionalString
-	ok := true
+	var ok bool
 	if c, more := p.peek(); more && c == '{' {
 		ok = p.object(func(key string) bool {
 			switch {
@@ -5739,6 +5739,102 @@ PRAGMA user_version=171;`); err != nil {
 		}
 	}
 
+	// Breaking: older strict mailbox decoders cannot read open-card notices.
+	if version < decisionCardsRevision {
+		if err := func() error {
+			tx, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			_, err = tx.Exec(fmt.Sprintf(`
+CREATE TABLE decision_cards (
+ decision_id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+ status TEXT NOT NULL, created_at_ms INTEGER NOT NULL, change_seq INTEGER NOT NULL, resolved_at_ms INTEGER, proposed_away_period INTEGER,
+ response_kind TEXT NOT NULL DEFAULT '', chosen_option_id TEXT NOT NULL DEFAULT '', response_note TEXT NOT NULL DEFAULT '',
+ headline TEXT NOT NULL, recommendation TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL DEFAULT '',
+ options_json TEXT NOT NULL, evidence_json TEXT NOT NULL DEFAULT '[]', context_qa_json TEXT NOT NULL DEFAULT '[]');
+CREATE INDEX idx_decision_cards_open_session ON decision_cards(session_id, created_at_ms DESC) WHERE status = 'open';
+CREATE INDEX idx_decision_cards_change_seq ON decision_cards(change_seq);
+CREATE INDEX idx_decision_cards_session ON decision_cards(session_id);
+-- One row, only ever raised: a card written takes the next number, so a reader
+-- holding the last one it saw reads exactly the cards written since, and
+-- deleting the newest card cannot make a number come round again.
+CREATE TABLE decision_card_sequence (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), seq INTEGER NOT NULL);
+INSERT INTO decision_card_sequence (singleton, seq) VALUES (1, 0);
+CREATE TABLE decision_card_appends (
+ decision_id TEXT NOT NULL REFERENCES decision_cards(decision_id) ON DELETE CASCADE, request_id TEXT NOT NULL,
+ session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE, created_at_ms INTEGER NOT NULL, append_seq INTEGER NOT NULL,
+ evidence_json TEXT NOT NULL DEFAULT '[]', context_qa_json TEXT NOT NULL DEFAULT '[]', PRIMARY KEY(decision_id, request_id), UNIQUE(decision_id, append_seq));
+CREATE INDEX idx_decision_card_appends_session ON decision_card_appends(session_id);
+DROP TRIGGER IF EXISTS session_rows_deleted;
+DROP TRIGGER IF EXISTS session_rows_destroyed;
+CREATE TRIGGER session_rows_deleted AFTER DELETE ON sessions BEGIN %[2]s END;
+CREATE TRIGGER session_rows_destroyed AFTER UPDATE OF state ON sessions WHEN NEW.state = 'destroyed-with-data-loss' BEGIN %[3]s END;
+UPDATE schema_compatibility SET minimum_compatible_version = %[1]d WHERE singleton = 1;
+INSERT INTO schema_migrations(version, applied_at) VALUES (%[1]d, strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now'));
+PRAGMA user_version=%[1]d;`, decisionCardsRevision, goneSessionRowsV189SQL("OLD"), goneSessionRowsV189SQL("NEW")))
+			if err != nil {
+				return err
+			}
+			return tx.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+
+	// Breaking: older versions cannot enforce the review gate on card responses.
+	if version < reviewCheckinCardsRevision {
+		if err := func() error {
+			tx, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			_, err = tx.Exec(fmt.Sprintf(`
+ALTER TABLE decision_cards ADD COLUMN kind TEXT NOT NULL DEFAULT '';
+ALTER TABLE decision_cards ADD COLUMN review_root TEXT;
+ALTER TABLE decision_cards ADD COLUMN review_round INTEGER;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_decision_cards_open_review_gate ON decision_cards(session_id, review_root, review_round) WHERE status = 'open' AND kind = 'review_checkin';
+UPDATE schema_compatibility SET minimum_compatible_version = %[1]d WHERE singleton = 1;
+INSERT INTO schema_migrations(version, applied_at) VALUES (%[1]d, strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now'));
+PRAGMA user_version=%[1]d;`, reviewCheckinCardsRevision))
+			if err != nil {
+				return err
+			}
+			return tx.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+
+	// Compatible: adds one table of report counters, an index over it and
+	// triggers that only write that table. Older daemons neither read nor
+	// write the table, their writes to the watched tables fire the same
+	// triggers (so the counters stay correct whichever build writes), and
+	// their deletes of a child cascade into it. The compatibility floor stays
+	// where it is. O(1) on the large tables: the triggers add one keyed
+	// `UPDATE` per watched write and nothing runs over existing rows except
+	// one row per sub-agent child in the new table.
+	if version < subagentReportMarksRevision {
+		if err := func() error {
+			tx, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			_, err = tx.Exec(subagentReportMarksSQL() + fmt.Sprintf(`
+INSERT INTO schema_migrations(version, applied_at) VALUES (%[1]d, strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now'));
+PRAGMA user_version=%[1]d;`, subagentReportMarksRevision))
+			if err != nil {
+				return err
+			}
+			return tx.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+
 	var recorded sql.NullInt64
 	if err := connection.QueryRow("SELECT max(version) FROM schema_migrations").Scan(&recorded); err != nil {
 		return err
@@ -5806,6 +5902,12 @@ func goneSessionRowsV188SQL(gone string) string {
 	return goneSessionRowsV167SQL(gone) + ` DELETE FROM github_query_subscriptions WHERE session_id = ` + gone + `.session_id;
          DELETE FROM github_query_cancellations WHERE session_id = ` + gone + `.session_id;
          DELETE FROM github_query_requests WHERE session_id = ` + gone + `.session_id;`
+}
+
+// goneSessionRowsV189SQL removes decision cards when a session disappears.
+func goneSessionRowsV189SQL(gone string) string {
+	return goneSessionRowsV188SQL(gone) + ` DELETE FROM decision_card_appends WHERE session_id = ` + gone + `.session_id;
+ DELETE FROM decision_cards WHERE session_id = ` + gone + `.session_id;`
 }
 
 // migrateGithubWatchFollowers is migration 130: a PR watch may have no

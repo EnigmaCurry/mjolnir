@@ -12,7 +12,7 @@ import (
 
 // ProvisionOnLocatorPlan is the clone/bootstrap commands for AWS once the
 // exact instance ID and address are known.
-func ProvisionOnLocatorPlan(locator *core.TargetsTargetLocator, sessionID string, bundle *core.ProjectBundleSpec, githubToken *string) (core.CommandPlan, error) {
+func ProvisionOnLocatorPlan(locator *core.TargetsTargetLocator, sessionID string, bundle *core.ProjectBundleSpec, credentials CloneCredentials) (core.CommandPlan, error) {
 	if err := bundle.Validate(); err != nil {
 		return core.CommandPlan{}, err
 	}
@@ -32,7 +32,7 @@ func ProvisionOnLocatorPlan(locator *core.TargetsTargetLocator, sessionID string
 			WithStage(core.ProvisionStage{Kind: core.ProvisionStageCloning}),
 	}
 	commands = append(commands, InstallGitPlan(ExecutionBoundarySsh{SSH: ssh}).Commands...)
-	commands = append(commands, CloneCommands(bundle, workspace, githubToken, func(args []string) core.CommandSpec {
+	commands = append(commands, CloneCommands(bundle, workspace, credentials, func(args []string) core.CommandSpec {
 		return core.SSHCommandOwned(core.SshTrafficClassBulk, ssh, args)
 	})...)
 	return core.CommandPlan{
@@ -48,7 +48,7 @@ func RecoverCheckoutPlan(
 	sessionID string,
 	bundle *core.ProjectBundleSpec,
 	workspace string,
-	githubToken *string,
+	credentials CloneCredentials,
 	existingRepositories map[string]struct{},
 ) (core.CommandPlan, error) {
 	if err := bundle.Validate(); err != nil {
@@ -68,7 +68,7 @@ func RecoverCheckoutPlan(
 	}
 	return core.CommandPlan{
 		Description: "reconstruct missing checkout in staging",
-		Commands: CloneCommands(&missing, workspace, githubToken, func(args []string) core.CommandSpec {
+		Commands: CloneCommands(&missing, workspace, credentials, func(args []string) core.CommandSpec {
 			return core.LocatorCommand(core.SshTrafficClassBulk, locator, args)
 		}),
 	}, nil

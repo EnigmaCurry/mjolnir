@@ -38,6 +38,47 @@ const OperatorAwayAction = "away"
 // in durable resolution records.
 const ToolPermissionIDPrefix = "tool-permission-"
 
+// fork: ElicitationAlreadyResolvedCode is the refusal code when an elicitation
+// answer arrives after the question was already answered, withdrawn, or
+// cancelled elsewhere (agent-face #71).
+const ElicitationAlreadyResolvedCode = "elicitation_already_resolved"
+
+// fork: Worker relay InvalidState message suffixes returned when an elicitation
+// answer arrives after the question was resolved or cancelled. Shared by the
+// worker (`go/internal/worker/acp_operator_away.go`) and daemon relay classifier
+// (`go/internal/sessionruntime/worker_client_reviewer.go`) so rewording cannot
+// silently turn 409 already-resolved back into HTTP 500.
+const (
+	ElicitationNoLongerPendingSuffix         = " is no longer pending"
+	ElicitationCancelledBeforeAnsweredSuffix = " was cancelled before it was answered"
+)
+
+// fork: IsElicitationAlreadyResolvedMessage reports whether a worker relay
+// InvalidState error message means the elicitation was already resolved or
+// cancelled before the answer arrived.
+func IsElicitationAlreadyResolvedMessage(message string) bool {
+	return strings.HasSuffix(message, ElicitationNoLongerPendingSuffix) ||
+		strings.HasSuffix(message, ElicitationCancelledBeforeAnsweredSuffix)
+}
+
+// fork: ElicitationAlreadyResolvedRefusal is the refusal returned when a
+// question is no longer pending. Maps to HTTP 409 Conflict with
+// ElicitationAlreadyResolvedCode.
+func ElicitationAlreadyResolvedRefusal() Refusal {
+	return RefusalPrecondition("that question was already resolved").WithCode(ElicitationAlreadyResolvedCode)
+}
+
+// fork: IsElicitationAlreadyResolved reports whether err carries
+// ElicitationAlreadyResolvedCode.
+func IsElicitationAlreadyResolved(err error) bool {
+	refusal, ok := RefusalOf(err)
+	if !ok {
+		return false
+	}
+	code, hasCode := refusal.Code()
+	return hasCode && code == ElicitationAlreadyResolvedCode
+}
+
 const MaxElicitationBytes = 64 * 1024
 const maxFields = 32
 const maxOptions = 100
@@ -1110,9 +1151,7 @@ func (r *ElicitationResponse) UnmarshalJSON(data []byte) error {
 		*r = ElicitationResponse{Action: action, Content: content}
 		return nil
 	case ElicitationResponseDecline, ElicitationResponseCancel:
-		if err := transcriptStrictDecode(data, &struct{}{}, true, "action"); err != nil {
-			return err
-		}
+		// A unit variant takes any other member (see transcriptTag).
 		*r = ElicitationResponse{Action: action}
 		return nil
 	}

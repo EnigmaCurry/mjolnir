@@ -30,7 +30,7 @@ func processIsGone(pid int) bool {
 func TestUserShellCompletesAtLeaderExitAndStopsADescendantHoldingThePipes(t *testing.T) {
 	cwd := t.TempDir()
 	eventsQueue := newRuntimeEventQueue(64)
-	events := eventsQueue.receiver()
+	events := eventsQueue.rx
 	shells := NewUserShellRegistry(cwd, map[string]string{}, RuntimeEventSenderFrom(eventsQueue))
 	defer shells.Close()
 	if err := shells.Start(
@@ -65,7 +65,9 @@ func TestUserShellCompletesAtLeaderExitAndStopsADescendantHoldingThePipes(t *tes
 	for !processIsGone(pid) {
 		if !time.Now().Before(deadline) {
 			// Cleans up this test's own fixture.
-			syscall.Kill(pid, syscall.SIGKILL)
+			if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+				t.Errorf("kill descendant %d: %v", pid, err)
+			}
 			t.Fatalf("descendant %d survived the completed command", pid)
 		}
 		time.Sleep(10 * time.Millisecond)

@@ -191,6 +191,97 @@ func TestSessionPatInstallationRotatesAtomicallyWithoutExposingTheSecret(t *test
 	}
 }
 
+// fork: Port of session_git_credentials_install_replaces_and_removes_token_files.
+func TestSessionGitCredentialsInstallReplacesAndRemovesTokenFiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix only")
+	}
+	secrets := []string{"forge_secret_alpha", "forge_secret_beta", "forge_secret_rotated"}
+	observed := &ctExecutor{}
+	observed.execute = func(command *core.CommandSpec) (core.CommandOutput, error) {
+		encoded, err := json.Marshal(command)
+		if err != nil {
+			t.Error(err)
+		}
+		for _, secret := range secrets {
+			if strings.Contains(fmt.Sprintf("%v", command), secret) ||
+				strings.Contains(fmt.Sprintf("%+v", command), secret) ||
+				strings.Contains(fmt.Sprintf("%#v", command), secret) {
+				t.Errorf("the debug form of the command contains %q", secret)
+			}
+			if strings.Contains(string(encoded), secret) {
+				t.Errorf("the serialized command contains %q", secret)
+			}
+		}
+		return core.ProcessExecutor{}.Execute(command)
+	}
+
+	directory := t.TempDir()
+	root := filepath.Join(directory, "worker root")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	locator := &core.TargetsTargetLocator{Kind: core.TargetsTargetLocatorLocalBare, WorkerRoot: root}
+
+	// Install two tokens.
+	two := []core.TokenCredential{
+		{URL: "http://192.0.2.10:3000/", Username: "git", Token: secrets[0]},
+		{URL: "https://git.example/team/", Username: "bot", Token: secrets[1]},
+	}
+	if err := workerstaging.InstallSessionGitCredentials(two, observed, locator, root); err != nil {
+		t.Fatal(err)
+	}
+	credDir := filepath.Join(root, core.SessionGitCredentialsDirectory)
+	for i, secret := range secrets[:2] {
+		tokenPath := filepath.Join(credDir, fmt.Sprintf("token-%d", i))
+		data, err := os.ReadFile(tokenPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != secret+"\n" {
+			t.Fatalf("token-%d = %q, want %q", i, data, secret+"\n")
+		}
+		info, err := os.Stat(tokenPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mode := info.Mode().Perm(); mode != 0o600 {
+			t.Fatalf("token-%d mode = %o, want 0600", i, mode)
+		}
+	}
+	configBytes, err := os.ReadFile(filepath.Join(credDir, "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(configBytes), "http://192.0.2.10:3000/") ||
+		!strings.Contains(string(configBytes), "https://git.example/team/") {
+		t.Fatalf("unexpected git-credentials/config:\n%s", configBytes)
+	}
+
+	// Replace with one rotated token; stale token-1 must be removed.
+	one := []core.TokenCredential{
+		{URL: "http://192.0.2.10:3000/", Username: "git", Token: secrets[2]},
+	}
+	if err := workerstaging.InstallSessionGitCredentials(one, observed, locator, root); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(credDir, "token-0"))
+	if err != nil || string(data) != secrets[2]+"\n" {
+		t.Fatalf("rotated token-0 = %q, err=%v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(credDir, "token-1")); !os.IsNotExist(err) {
+		t.Fatalf("stale token-1 must be removed, stat err=%v", err)
+	}
+
+	// Empty list removes the entire git-credentials directory.
+	if err := workerstaging.InstallSessionGitCredentials(nil, observed, locator, root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(credDir); !os.IsNotExist(err) {
+		t.Fatalf("git-credentials directory must be removed, stat err=%v", err)
+	}
+}
+
 // fakeGithub is the GitHub API the provider talks to in these tests.
 type fakeGithub struct {
 	now                     atomic.Int64
@@ -370,29 +461,6 @@ func TestJwtHasExpectedClaimsAndAValidRs256Signature(t *testing.T) {
 	digest := sha256.Sum256([]byte(signingInput))
 	if err := rsa.VerifyPKCS1v15(&public, crypto.SHA256, digest[:], signature); err != nil {
 		t.Fatalf("the JWT signature does not verify: %v", err)
-	}
-}
-
-func TestPrivateKeyPermissionsRequireDaemonOwnershipAndPrivateMode(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the Rust test is cfg(unix)")
-	}
-	const path = "/var/lib/mj/github-app.pem"
-	if err := validatePrivateKeyMetadata(path, 1000, 0o100600, 1000); err != nil {
-		t.Fatal(err)
-	}
-
-	for _, test := range []struct{ uid, mode uint32 }{{1000, 0o100640}, {1001, 0o100600}} {
-		err := validatePrivateKeyMetadata(path, test.uid, test.mode, 1000)
-		if err == nil {
-			t.Fatalf("uid %d mode %o was accepted", test.uid, test.mode)
-		}
-		if !strings.Contains(err.Error(), path) {
-			t.Fatal(err)
-		}
-		if !strings.Contains(err.Error(), "chmod 600") {
-			t.Fatal(err)
-		}
 	}
 }
 

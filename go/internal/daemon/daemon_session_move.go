@@ -277,17 +277,22 @@ func (r *RuntimeState) prepareMoveSessionFor(ctx context.Context, selection core
 		active          bool
 		hasRequestQueue bool
 		remoteRecovery  bool
+		sourceTarget    string
 	}
 	facts, err := withOwner2(r, func(owner *runtimeStateOwner) (sourceFacts, error) {
 		controllerArg := owner.controller()
 		source := controllerArg.State.Sessions.GetShared(selection.SessionID)
 		if source == nil {
-			return sourceFacts{}, errors.New("Move session is missing")
+			// Say the id is unknown, not that a Move is in a bad state; a
+			// prefix is the usual cause (#1899).
+			return sourceFacts{}, core.RefusalUnusable(fmt.Sprintf(
+				"there is no session %s; Move takes a session's full id, which `mj sessions --all` shows", selection.SessionID))
 		}
 		active := source.State == core.SessionStateRunning || source.State == core.SessionStateDisconnected
 		return sourceFacts{
 			harness:         source.HarnessKind,
 			active:          active,
+			sourceTarget:    source.TargetTemplateID,
 			hasRequestQueue: controllerArg.SourceHasRequestQueue(source.ID),
 			remoteRecovery: (source.State == core.SessionStateError || active) &&
 				controller.RecordedPlacementIsRemote(source.Target),
@@ -370,12 +375,22 @@ func (r *RuntimeState) prepareMoveSessionFor(ctx context.Context, selection core
 	if !installed {
 		panic("catalog installed before serving")
 	}
+	// The destination default is clamped to the destination host's latest
+	// published totals. An omitted target keeps the source target, matching
+	// prepare's own resolution. Prepare never samples the host on demand:
+	// most Moves already carry a size, and capacity admission checks the
+	// sealed size against a real sample before provisioning.
+	destinationTarget := facts.sourceTarget
+	if selection.TargetTemplateID != nil {
+		destinationTarget = *selection.TargetTemplateID
+	}
+	limits := r.containerHostLimits(destinationTarget)
 	preparation, err := blocking(ctx, func() (core.MovePreparation, error) {
 		loaded, err := controller.ControllerLoad()
 		if err != nil {
 			return core.MovePreparation{}, err
 		}
-		return loaded.PrepareMoveSessionControlled(ctx, catalog, selection, core.ProcessExecutor{})
+		return loaded.PrepareMoveSessionControlled(ctx, catalog, selection, core.ProcessExecutor{}, limits)
 	})
 	if err != nil {
 		return core.MovePreparation{}, err

@@ -2389,18 +2389,6 @@ func TestAnAttachSkipsAStateTheControllerAlreadyHolds(t *testing.T) {
 	}
 }
 
-// rtSealedSegments counts the compressed journal segments under a relay root.
-func rtSealedSegments(root string) int {
-	entries := rtMust(os.ReadDir(filepath.Join(root, core.RelayJournalDir)))
-	count := 0
-	for _, entry := range entries {
-		if filepath.Ext(entry.Name()) == ".gz" {
-			count++
-		}
-	}
-	return count
-}
-
 func TestRelayRunsQueuedPromptsInOrderWithoutAController(t *testing.T) {
 	temp := t.TempDir()
 	relay := rtMust(DurableRelayOpen(temp, session, "1.0.0"))
@@ -4110,6 +4098,30 @@ func TestBackgroundTaskStopTargetsAreLiveCapabilityCheckedAndNamespaced(t *testi
 	rtNoErr(relay.AgentTerminalClosed("shared-id"))
 	if _, err := relay.BackgroundTaskStopTarget("terminal:shared-id"); err == nil {
 		t.Fatal("a stale UI id must never resolve after its task exits")
+	}
+
+	// A utility monitor is listed like any other background work, under
+	// every policy, and resolves to its own stop target while it runs.
+	rtMust(relay.registerMonitor("watcher", "watching the log"))
+	listed := false
+	for _, command := range relay.OperationalState().BackgroundCommands {
+		if command.ID == "monitor:watcher" {
+			listed = command.Command == "watching the log" && command.CanStop && command.StartedAtMs > 0
+		}
+	}
+	if !listed {
+		t.Fatalf("the monitor is not listed: %#v", relay.OperationalState().BackgroundCommands)
+	}
+	rtEqual(t, rtMust(relay.BackgroundTaskStopTarget("monitor:watcher")), core.BackgroundTaskStopTarget(core.BackgroundTaskStopTargetUtilMonitor{TaskID: "watcher"}))
+	if !relay.cancelMonitor("watcher") {
+		t.Fatal("the monitor was not running")
+	}
+	if _, err := relay.BackgroundTaskStopTarget("monitor:watcher"); err == nil {
+		t.Fatal("a cancelled monitor cannot be stopped again")
+	}
+	relay.unregisterMonitor("watcher")
+	if _, err := relay.BackgroundTaskStopTarget("monitor:watcher"); err == nil {
+		t.Fatal("a stale UI id must never resolve after its monitor exits")
 	}
 }
 
@@ -7378,25 +7390,31 @@ func TestAHoldFollowUpForACompletionThatIsNoLongerCurrentIsRefusedForGood(t *tes
 func TestReadinessAndTheInstantTheScanReadsCannotDisagree(t *testing.T) {
 	temp := t.TempDir()
 	relay := rtMust(DurableRelayOpen(temp, session, "1.0.0"))
-	clock := relay.HarnessReadyClock()
+	clock := relay.HarnessLaunchClock()
+	readyMs := func() int64 {
+		if record := clock.Load(); record != nil {
+			return record.ReadyMs
+		}
+		return 0
+	}
 	if relay.isAcpReady() {
 		t.Fatal("a fresh relay is not ready")
 	}
-	rtEqual(t, clock.Load(), int64(0))
+	rtEqual(t, readyMs(), int64(0))
 	relay.setAcpReady(true)
-	first := clock.Load()
+	first := readyMs()
 	if !relay.isAcpReady() || first == 0 {
 		t.Fatalf("ready %v at %d", relay.isAcpReady(), first)
 	}
 	rtEqual(t, relay.OperationalState().ACPReady, rtBool(true))
 	// A second configuration of an open session keeps the first instant.
 	relay.setAcpReady(true)
-	rtEqual(t, clock.Load(), first)
+	rtEqual(t, readyMs(), first)
 	relay.ClearAcpReadiness()
 	if relay.isAcpReady() {
 		t.Fatal("readiness was cleared")
 	}
-	rtEqual(t, clock.Load(), int64(0))
+	rtEqual(t, readyMs(), int64(0))
 }
 
 func TestLegacySnapshotOpenRequestUpgradeAndCheckpointRestore(t *testing.T) {

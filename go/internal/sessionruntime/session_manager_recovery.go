@@ -486,26 +486,30 @@ func restartOwnedWorker(ctx context.Context, plan *sessiontypes.WorkerRecoveryPl
 		if err != nil {
 			return err
 		}
-		if config.Github.SessionTokenPath != nil {
+		if config.Github.SessionTokenPath != nil || len(config.Git.Credentials) > 0 {
 			session, err := store.ReadDurableSessionRecord(id)
 			if err != nil {
 				return err
 			}
 			if session == nil {
-				return errors.New("session disappeared before installing its GitHub token")
+				return errors.New("session disappeared before installing its Git credentials")
 			}
-			if !session.NoGithubCredentials {
-				backend, err := targets.BackendLocator(plan.SourceTarget, session, &config)
-				if err != nil {
-					return err
-				}
-				root, err := core.WorkerRoot(&backend, id)
-				if err != nil {
-					return err
-				}
+			backend, err := targets.BackendLocator(plan.SourceTarget, session, &config)
+			if err != nil {
+				return err
+			}
+			root, err := core.WorkerRoot(&backend, id)
+			if err != nil {
+				return err
+			}
+			if config.Github.SessionTokenPath != nil && !session.NoGithubCredentials {
 				if err := workerstaging.InstallConfiguredSessionGithubToken(&config.Github, executor, &backend, root); err != nil {
 					return err
 				}
+			}
+			// fork: refresh session forge credentials before recovery restart.
+			if err := workerstaging.InstallConfiguredSessionGitCredentials(&config.Git, session.NoGithubCredentials, executor, &backend, root); err != nil {
+				return err
 			}
 		}
 	}

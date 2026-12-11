@@ -352,15 +352,13 @@ func (c *dashboardContext) restoreQuestionDraft(sessionID string, active *chat.A
 	active.RestoreElicitationDrafts(restored)
 }
 
-// openChatSession enters an existing pin or opens the session in Browse.
-// The replaced view is saved and the new chat attaches in the background.
+// openChatSession opens the session in the conversation. The replaced view
+// is saved and the new chat attaches in the background.
 func (c *dashboardContext) openChatSession(sessionID string) {
-	pane, ok := c.dashboard.PaneForSession(sessionID)
-	if !ok {
-		pane = c.dashboard.BrowsePane()
-	}
-	c.dashboard.RevealPane(pane)
+	pane := c.dashboard.ConversationPane()
 	c.dashboard.FocusPane(pane)
+	// Opening a session shows it, even over Priority.
+	c.dashboard.ShowSession()
 	c.openChatSessionInto(pane, sessionID)
 }
 
@@ -431,16 +429,30 @@ func (c *dashboardContext) openChatSessionInto(pane tui.PaneId, sessionID string
 	}
 	c.startChatAttach(sessionID)
 	if attachment, ok := c.attachments[sessionID]; ok && attachment.pending() {
-		detach := ""
-		if key, ok := c.dashboard.FirstKeyLabel(tui.CommandIdQuitDetach); ok {
-			detach = fmt.Sprintf("; %s quits", key)
-		}
-		c.dashboard.SetNotice(fmt.Sprintf(
-			"Opening session%s Esc cancels; select another session to switch%s.",
-			chat.ThemeGlyphs().Ellipsis,
-			detach,
-		))
+		c.dashboard.SetNotice(c.openingNotice(!c.dashboard.ViewingPriority()))
 	}
+}
+
+// openingNotice is the notice for a pending attach. It offers Escape only
+// when Escape cancels it (focusedPaneIsOpening): behind Priority it does not.
+func (c *dashboardContext) openingNotice(cancellable bool) string {
+	cancel := ""
+	if cancellable {
+		cancel = " Esc cancels;"
+	}
+	detach := ""
+	if key, ok := c.dashboard.FirstKeyLabel(tui.CommandIdQuitDetach); ok {
+		detach = fmt.Sprintf("; %s quits", key)
+	}
+	return fmt.Sprintf("Opening session%s%s select another session to switch%s.",
+		chat.ThemeGlyphs().Ellipsis, cancel, detach)
+}
+
+// syncOpeningNotice keeps a shown opening notice's Escape offer in step
+// with the main view, which Priority can take over while the attach waits.
+func (c *dashboardContext) syncOpeningNotice() {
+	cancellable := !c.dashboard.ViewingPriority()
+	c.dashboard.ReplaceNoticeIf(c.openingNotice(!cancellable), c.openingNotice(cancellable))
 }
 
 // startChatAttach is one session-keyed background preparation, shared by

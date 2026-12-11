@@ -1,16 +1,16 @@
 === grouped Settings root (140x42) ===
-╭ Workspaces ────────────── ✦ MJOLNIR vX.Y.Z ╮─ Notifications (0) ──────────────────────────────────────────────────────────────────────────
-│ default                                  ≡ │╭ Browse | Conversation ──────────────────────────────────────────────────────────── ◇   ⋯───╮
+╭ Workspaces ────────────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ──────────────────────────────────────────────────────────────────────────────╮
+│ default                                  ≡ ││                                                                                            │
 ╰───────────────────                                                                                                                       │
 ╭ Sessions ─────────                                                                                                                       │
 │ Create   Open   Fi  ╭ × Settings ──────────────────────────────────────────────────────────────────────────────────╮                     │
-│hel ───────────────  │ Changes stay in this draft until you save.                                                   │                     │
-│› ■ ACP pretty name  │                                                                                              │                     │
-│  Stopped  podman    │                                                                                              │                     │
-│  │ No messages yet  │   Setup                                                                                      │                     │
-│  │                  │   Agent Profiles                  claude-1, codex-1, codex-2                                 │                     │
-│                     │   Projects                        hel                                                        │                     │
-│                     │   Runtimes                        podman                                                     │                     │
+│○ Priority           │ Changes stay in this draft until you save.                                                   │                     │
+│                     │                                                                                              │                     │
+│hel ───────────────  │                                                                                              │                     │
+│› ■ ACP pretty name  │   Setup                                                                                      │                     │
+│  Stopped  podman    │   Agent Profiles                  claude-1, codex-1, codex-2                                 │                     │
+│  │ No messages yet  │   Projects                        hel                                                        │                     │
+│  │                  │   Runtimes                        podman                                                     │                     │
 │                     │   Machines                        local                                                      │                     │
 │                     │   Daemon                          Host                                                       │                     │
 │                     │                                                                                              │                     │
@@ -18,6 +18,7 @@
 │                     │   Guardian                        On · local classifier                                      │                     │
 │                     │   Code Review                     Off                                                        │                     │
 │                     │   Sub-agents                      Up to 8 at once                                            │                     │
+│                     │   MCP Servers                     None yet                                                   │                     │
 │                     │   Session History                 Keeps every session                                        │                     │
 │                     │   Web Access                      On · 127.0.0.1:3765                                        │                     │
 │                     │                                                                                              │                     │
@@ -25,13 +26,12 @@
 │                     │   Interface                       Monochrome (NO_COLOR; configured: Midnight) · sidebar left │                     │
 │                     │   Notifications                   Terminal                                                   │                     │
 │                     │   Advanced                        All off                                                    │                     │
+│                     │                                                                                              │  ───────────────────╯
+│                     │   Privacy                                                                                    │  ───────────────────╮
+│                     │   Jev (hosted service)            On · sends turn text for classification                    │                     │
 │                     │                                                                                              │                     │
-│                     │   Privacy                                                                                    │  ───────────────────╯
-│                     │   Jev (hosted service)            On · sends turn text for classification                    │  ───────────────────╮
-│                     │                                                                                              │                     │
-│                     │   Other                                                                                      │                     │
-│                     │   GitHub events                   On · GitHub activity                                       │  ───────────────────╯
-│                     │                                                                                              │  ──────────── ▁   ▄ ╮
+│                     │   Other                                                                                      │  ───────────────────╯
+│                     │   GitHub events                   On · GitHub activity                                       │  ──────────── ▁   ▄ ╮
 │                     │                                                                                              │                     │
 │                     │                                                                                              │  ───────────────────╯
 │                     │   Save and Close                                                                             │  ──────────── ▁   ▄ ╮
@@ -158,15 +158,15 @@ draft paths: theme="light"; interface.theme present=false; keys.prefix="ctrl+b"
   │   Guardian                        On · local classifier                                      │
   │   Code Review                     Off                                                        │
   │   Sub-agents                      Up to 8 at once                                            │
+  │   MCP Servers                     None yet                                                   │
   │   Session History                 Keeps every session                                        │
   │   Web Access                      On · 127.0.0.1:3765                                        │
   │                                                                                              │
   │   Display                                                                                    │
   │   Interface                       Monochrome (NO_COLOR; configured: Midnight) · sidebar left │
   │   Notifications                   Terminal                                                   │
-  │   Advanced                        All off · Rust build                                       │
+  │   Advanced                        All off                                                    │
   │                                                                                              │
-  │   Privacy                                                                                    │
   │   Save and Close                                                                             │
   ╰ ↑/↓ move · Enter apply/open · Tab moves · Esc back ──────────────────────────────────────────╯
 
@@ -253,7 +253,7 @@ modal body: Rect { x: 3, y: 3, width: 94, height: 24 }
   │ Tool calls                        Grouped ▾                                                  │
   │ Tool output lines                 5                                                          │
   │ Auto-AFK after (minutes)          0                                                          │
-  │ Implementation                    rust ▾                                                     │
+  │                                                                                              │
   │                                                                                              │
   │                                                                                              │
   │                                                                                              │
@@ -356,6 +356,7 @@ modal body: Rect { x: 3, y: 3, width: 94, height: 24 }
   │   Guardian                        On · local classifier                                      │
   │   Code Review                     Off                                                        │
   │   Sub-agents                      Up to 8 at once                                            │
+  │   MCP Servers                     None yet                                                   │
   │   Session History                 Keeps every session                                        │
   │   Web Access                      On · 127.0.0.1:3765                                        │
   │                                                                                              │
@@ -364,7 +365,6 @@ modal body: Rect { x: 3, y: 3, width: 94, height: 24 }
   │   Notifications                   Terminal                                                   │
   │   Advanced                        All off                                                    │
   │                                                                                              │
-  │   Privacy                                                                                    │
   │   Save and Close                                                                             │
   ╰ ↑/↓ move · Enter apply/open · Tab moves · Esc back ──────────────────────────────────────────╯
 
@@ -410,7 +410,7 @@ modal body: Rect { x: 3, y: 3, width: 94, height: 24 }
   │ Projects can contain one or more repositories. Choose the main repository where the agent    │
   │ starts.                                                                                      │
   │                                                                                              │
-  │   hel                             2 settings  ›                                     Create   │
+  │   hel                             4 settings  ›                                     Create   │
   │                                                                                              │
   │                                                                                              │
   │                                                                                              │
@@ -531,18 +531,18 @@ modal body: Rect { x: 3, y: 3, width: 94, height: 24 }
 
 
 === Podman runtime RAM admission (120x30) ===
-╭ Workspac                                                                                                    ──────────
-│ default                                                                                                      ◇   ⋯───╮
+╭ Workspac                                                                                                    ─────────╮
+│ default                                                                                                              │
 ╰─────────  ╭ × Settings ──────────────────────────────────────────────────────────────────────────────────╮           │
 ╭ Sessions  │ Settings › Runtimes › podman                                                                 │           │
 │ Create    │ Enter opens or edits a setting. Changes stay in this draft until you save.                   │           │
-│hel ─────  │                                                                                              │           │
-│› ■ ACP p  │                                                                                              │           │
-│  Stopped  │ ☒ Enabled                                                                           Remove   │           │
-│  │ No me  │ Type                              Podman ▾                                                   │           │
-│  │        │ Machine                           local ▾                                                    │           │
-│           │ Container image                   ubuntu:24.04                                               │           │
-│           │ Download image policy             Pull if missing ▾                                          │           │
+│○ Priorit  │                                                                                              │           │
+│           │                                                                                              │           │
+│hel ─────  │ ☒ Enabled                                                                           Remove   │           │
+│› ■ ACP p  │ Type                              Podman ▾                                                   │           │
+│  Stopped  │ Machine                           local ▾                                                    │           │
+│  │ No me  │ Container image                   ubuntu:24.04                                               │           │
+│  │        │ Download image policy             Pull if missing ▾                                          │           │
 │           │ CPU platform                      Default                                                    │           │
 │           │ CPU limit                         Default                                                    │           │
 │           │ Memory limit                      Default                                                    │           │
@@ -668,7 +668,7 @@ action: None; new entry: true
   │ Projects can contain one or more repositories. Choose the main repository where the agent    │
   │ starts.                                                                                      │
   │                                                                                              │
-  │   hel                             2 settings  ›                                     Create   │
+  │   hel                             4 settings  ›                                     Create   │
   │                                                                                              │
   │                                                                                              │
   │                                                                                              │
@@ -695,7 +695,7 @@ entry editor adding: false
   │ Projects can contain one or more repositories. Choose the main repository where the agent    │
   │ starts.                                                                                      │
   │                                                                                              │
-  │   hel                             2 settings  ›                                     Create   │
+  │   hel                             4 settings  ›                                     Create   │
   │                                                                                              │
   │                                                                                              │
   │                                                                                              │
@@ -782,18 +782,18 @@ saved theme: Light
 rendered colors: text fg=Rgb(239, 237, 232) bg=Rgb(32, 39, 43); accent fg=Rgb(157, 229, 202)
 
 === Light theme after save acknowledgement (100x30) ===
-─ Notifications (0) ────────────────────────────────────────────────────────────────────────────────
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Browse | Conversation ────────────────────────── ◇   ⋯───╮
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────╮
 │ default                            ≡ ││                                                          │
 ╰──────────────────────────────────────╯│                                                          │
 ╭ Sessions ───────────────── ▁   ▄   □ ╮│                                                          │
 │ Create   Open   Filter: _____________││                                                          │
-│hel ──────────────────────────────────││                     ✦  M J O L N I R                     │
-│› ■ ACP pretty name               ◇ ⋯ ││                                                          │
-│  Stopped  podman  codex-1            ││        Select a session to open its conversation.        │
+│○ Priority                            ││                     ✦  M J O L N I R                     │
+│                                      ││                                                          │
+│hel ──────────────────────────────────││        Select a session to open its conversation.        │
+│› ■ ACP pretty name                 ⋯ ││                                                          │
+│  Stopped  podman  codex-1            ││                                                          │
 │  │ No messages yet                   ││                                                          │
 │  │                                   ││                                                          │
-│                                      ││                                                          │
 │                                      ││                                                          │
 │                                      ││                                                          │
 │                                      ││                                                          │
@@ -888,11 +888,11 @@ Terminal Light after save acknowledgement: rendered colors: text fg=Reset bg=Res
   │   Grok Build                                                                                 │
   │ Grok Build subscription                                                                      │
   │   Muse Code                                                                                  │
-  │ Muse account; container use is supported                                                     │
+  │ Meta account through the muse-acp bridge; container use is supported                         │
+  │   Muse Code (native)                                                                         │
+  │ Meta account through Muse Code's own `muse acp` server; container use is supported           │
   │   OpenCode                                                                                   │
   │ OpenCode provider login or an API key                                                        │
-  │                                                                                              │
-  │                                                                                              │
   │                                                                                              │
   │                                                                                              │
   │                                                                                              │

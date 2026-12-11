@@ -1601,7 +1601,7 @@ func TestAWSCloneReceivesGithubTokenOnStdinOnly(t *testing.T) {
 	token := "ghs_secret-token"
 	repositories := testBundle()
 	repositories.Repositories[0].URL = stringPointer("https://github.com/example/app.git")
-	plan, err := ProvisionOnLocatorPlan(locator, testSession, &repositories, &token)
+	plan, err := ProvisionOnLocatorPlan(locator, testSession, &repositories, CloneCredentialsGithub(&token))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1631,7 +1631,7 @@ func TestAWSCloneReceivesGithubTokenOnStdinOnly(t *testing.T) {
 	}
 
 	bundle := testBundle()
-	plan, err = ProvisionOnLocatorPlan(locator, testSession, &bundle, nil)
+	plan, err = ProvisionOnLocatorPlan(locator, testSession, &bundle, CloneCredentials{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1678,7 +1678,7 @@ func TestCheckoutAuthenticationUsesRealGitWithoutPersistingTheToken(t *testing.T
 	bundle := testBundle()
 	bundle.Repositories[0].URL = stringPointer("https://github.com/example/app.git")
 	bundle.Repositories[1].URL = stringPointer("https://example.invalid/non-github.git")
-	commands := CloneCommands(&bundle, "/workspace", &token, func(args []string) core.CommandSpec {
+	commands := CloneCommands(&bundle, "/workspace", CloneCredentialsGithub(&token), func(args []string) core.CommandSpec {
 		return core.NewCommandSpec(args[0], args[1:])
 	})
 	if input, ok := findPurpose(t, commands, "clone app").SensitiveStdin(); !ok || string(input) != "checkout-only-secret\n" {
@@ -1686,6 +1686,29 @@ func TestCheckoutAuthenticationUsesRealGitWithoutPersistingTheToken(t *testing.T
 	}
 	if _, ok := findPurpose(t, commands, "clone libs/lib").SensitiveStdin(); ok {
 		t.Fatal("a non-GitHub clone received the token")
+	}
+
+	// fork: forge credentials travel on stdin only for covered URLs, never in argv.
+	forgeCred := core.TokenCredential{
+		URL:      "http://192.0.2.10:3000/",
+		Username: "git",
+		Token:    "forge-checkout-secret",
+	}
+	forgeBundle := testBundle()
+	forgeBundle.Repositories[0].URL = stringPointer("http://192.0.2.10:3000/me/app.git")
+	forgeBundle.Repositories[1].URL = stringPointer("https://other.forge.invalid/me/lib.git")
+	forgeCommands := CloneCommands(&forgeBundle, "/workspace", CloneCredentials{Git: []core.TokenCredential{forgeCred}}, func(args []string) core.CommandSpec {
+		return core.NewCommandSpec(args[0], args[1:])
+	})
+	appClone := findPurpose(t, forgeCommands, "clone app")
+	if input, ok := appClone.SensitiveStdin(); !ok || string(input) != "forge-checkout-secret\n" {
+		t.Fatalf("forge clone stdin = %q %v", input, ok)
+	}
+	if strings.Contains(fmt.Sprintf("%+v", appClone), forgeCred.Token) {
+		t.Fatal("the rendered forge clone command leaks the token")
+	}
+	if _, ok := findPurpose(t, forgeCommands, "clone libs/lib").SensitiveStdin(); ok {
+		t.Fatal("an uncovered forge clone received a token")
 	}
 }
 
@@ -1701,7 +1724,7 @@ func cutoffBundle(reference *string) core.ProjectBundleSpec {
 func TestAHistoryCutoffInitializesAndFetchesByObjectIDInsteadOfCloning(t *testing.T) {
 	wrap := func(args []string) core.CommandSpec { return core.NewCommandSpec(args[0], args[1:]) }
 	bundle := cutoffBundle(nil)
-	commands := CloneCommands(&bundle, "/workspace", nil, wrap)
+	commands := CloneCommands(&bundle, "/workspace", CloneCredentials{}, wrap)
 	argv := make([]string, 0, len(commands))
 	for _, command := range commands {
 		argv = append(argv, strings.Join(append([]string{command.Program}, command.Args...), " "))
@@ -1730,7 +1753,7 @@ func TestAHistoryCutoffInitializesAndFetchesByObjectIDInsteadOfCloning(t *testin
 	}
 
 	bundle = cutoffBundle(stringPointer("/run/hel/git-cache/key.git"))
-	commands = CloneCommands(&bundle, "/workspace", nil, wrap)
+	commands = CloneCommands(&bundle, "/workspace", CloneCredentials{}, wrap)
 	argv = make([]string, 0, len(commands))
 	for _, command := range commands {
 		argv = append(argv, strings.Join(append([]string{command.Program}, command.Args...), " "))
@@ -1751,7 +1774,7 @@ func TestAWSCutoffFetchReceivesGithubTokenOnStdinOnly(t *testing.T) {
 	token := "ghs_secret-token"
 	repositories := cutoffBundle(nil)
 	repositories.Repositories[0].URL = stringPointer("https://github.com/example/app.git")
-	plan, err := ProvisionOnLocatorPlan(awsLocator(), testSession, &repositories, &token)
+	plan, err := ProvisionOnLocatorPlan(awsLocator(), testSession, &repositories, CloneCredentialsGithub(&token))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1771,7 +1794,7 @@ func TestAWSCutoffFetchReceivesGithubTokenOnStdinOnly(t *testing.T) {
 		t.Fatal("the rendered plan leaks the token")
 	}
 	repositories.Repositories[0].Reference = stringPointer("/run/hel/git-cache/key.git")
-	cached, err := ProvisionOnLocatorPlan(awsLocator(), testSession, &repositories, &token)
+	cached, err := ProvisionOnLocatorPlan(awsLocator(), testSession, &repositories, CloneCredentialsGithub(&token))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1836,5 +1859,50 @@ func TestBareProjectPlanLeavesProjectValidationToDialogAndLaunch(t *testing.T) {
 	}
 	if strings.Contains(lastArg(&close.Scripts()[0]), "/srv/project") {
 		t.Fatal(lastArg(&close.Scripts()[0]))
+	}
+}
+
+// fork: Tests for MountSourcesPresent ([[containers.mounts]]).
+func TestMountSourcesPresentProbesContainersAndSkipsBareAndNitro(t *testing.T) {
+	sources := []string{"/home/me/mjolnir/away", "/missing/dir"}
+
+	localPodman := &core.TargetsTargetTemplate{Kind: core.TargetsTargetTemplateLocalPodman}
+	localExec := newPodmanPreflightExecutor(podmanOutput("1\n0\n"))
+	present, applicable, err := MountSourcesPresent(localPodman, sources, localExec)
+	if err != nil || !applicable || !slices.Equal(present, []bool{true, false}) {
+		t.Fatalf("localPodman: present=%v applicable=%v err=%v", present, applicable, err)
+	}
+	if localExec.seen[0].Program != "sh" || !slices.Equal(localExec.seen[0].Args[3:], sources) {
+		t.Fatalf("unexpected local probe command: %+v", localExec.seen[0])
+	}
+
+	ssh := testSSH()
+	sshDocker := &core.TargetsTargetTemplate{Kind: core.TargetsTargetTemplateSshDocker, SSH: &ssh}
+	remoteExec := newPodmanPreflightExecutor(podmanOutput("0\n1\n"))
+	present, applicable, err = MountSourcesPresent(sshDocker, sources, remoteExec)
+	if err != nil || !applicable || !slices.Equal(present, []bool{false, true}) {
+		t.Fatalf("sshDocker: present=%v applicable=%v err=%v", present, applicable, err)
+	}
+	if remoteExec.seen[0].Program != "ssh" {
+		t.Fatalf("expected ssh command, got %q", remoteExec.seen[0].Program)
+	}
+	line := lastArg(&remoteExec.seen[0])
+	if !strings.HasSuffix(line, "'hel-mount-sources' '/home/me/mjolnir/away' '/missing/dir'") {
+		t.Fatalf("unexpected remote probe line: %q", line)
+	}
+
+	bareExec := newPodmanPreflightExecutor()
+	for _, target := range []*core.TargetsTargetTemplate{
+		{Kind: core.TargetsTargetTemplateLocalBare},
+		{Kind: core.TargetsTargetTemplateSshBare, SSH: &ssh},
+		{Kind: core.TargetsTargetTemplateSshNitro, SSH: &ssh},
+	} {
+		present, applicable, err = MountSourcesPresent(target, sources, bareExec)
+		if err != nil || applicable || present != nil {
+			t.Fatalf("%s: expected non-applicable, got present=%v applicable=%v err=%v", target.Kind, present, applicable, err)
+		}
+	}
+	if len(bareExec.seen) != 0 {
+		t.Fatalf("bare/nitro targets must not run mount probe, ran %d commands", len(bareExec.seen))
 	}
 }

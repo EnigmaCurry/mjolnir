@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/BrokkAi/mjolnir/go/internal/checkpoint"
@@ -17,6 +19,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
 	"github.com/BrokkAi/mjolnir/go/internal/targets"
+	"github.com/BrokkAi/mjolnir/go/internal/workerstaging"
 )
 
 // provAArgsContainPair is `args.windows(2).any(|pair| pair == [first, second])`.
@@ -549,6 +552,154 @@ func TestFailedStartupCleanupRetainsCapacityAndResumesWithoutRelaunching(t *test
 	}
 }
 
+// Hard-won: #1876: a borrowed child's retry was refused because attempt 1's restart intent outlived the worker the retry cleanup stopped
+func TestBorrowedRetryCleanupRetiresAttemptOneRestartIntent(t *testing.T) {
+	skipOnWindowsLocalBare(t)
+	if !checkpointTestsInChild(t, "MJ_TEST_BORROWED_RETRY_INTENT", func(test *targets.IsolatedTest, root string) {
+		test.IsolatedStore(root)
+	}) {
+		return
+	}
+	installIsolatedWriter(t)
+	controller, childID := startupCleanupFixture(t, false)
+	target := controller.State.Sessions.Index(childID).Target
+	var mu sync.Mutex
+	var purposes []string
+	executor := &ctlTestExecutor{execute: func(command *core.CommandSpec) (core.CommandOutput, error) {
+		mu.Lock()
+		purposes = append(purposes, command.Purpose)
+		mu.Unlock()
+		return core.CommandOutput{Status: 0}, nil
+	}}
+	recorded := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(purposes)
+	}
+	resetRecorded := func() {
+		mu.Lock()
+		purposes = nil
+		mu.Unlock()
+	}
+	err := store.WorkerTestScope(context.Background(), childID, func(ctx context.Context) error {
+		owner, err := store.Require(ctx, childID)
+		if err != nil {
+			return err
+		}
+		backend, workerRoot, err := controller.workerPlacement(ctx, childID)
+		if err != nil {
+			return err
+		}
+		// Attempt 1's durable sequence, under the create's one permit:
+		// the intent reaches AwaitingReadiness before the worker launches.
+		if err := owner.BeginRestart(ctx, target, ""); err != nil {
+			return err
+		}
+		if err := store.AdvanceWorkerRestart(ctx, childID, owner.OperationID(), store.WorkerRestartPhaseSwapping); err != nil {
+			return err
+		}
+		if err := store.AdvanceWorkerRestart(ctx, childID, owner.OperationID(), store.WorkerRestartPhaseAwaitingReadiness); err != nil {
+			return err
+		}
+		if intent, err := store.LoadWorkerRestart(childID); err != nil || intent == nil {
+			t.Fatalf("attempt 1 left no restart intent: intent=%v err=%v", intent, err)
+		}
+		// Control: with attempt 1's intent left in place, a same-permit
+		// launch on the child's real placement is refused before any
+		// command runs.
+		resetRecorded()
+		err = workerstaging.StartWorkerDurablyWithAwsProfile(ctx, owner, target, executor, &backend, workerRoot, &core.GithubConfig{}, nil)
+		if err == nil || !strings.Contains(err.Error(), "worker replacement has already launched") {
+			t.Fatalf("launch with attempt 1's intent left = %v, want the duplicate-launch refusal", err)
+		}
+		if len(recorded()) != 0 {
+			t.Fatalf("the refused launch ran commands first: %q", recorded())
+		}
+		if err := controller.finishFailedStartupControlled(ctx, childID, executor, true); err != nil {
+			return err
+		}
+		intent, err := store.LoadWorkerRestart(childID)
+		if err != nil {
+			return err
+		}
+		if intent != nil {
+			t.Fatal("retry cleanup left attempt 1's restart intent behind")
+		}
+		// Attempt 2 under the same permit must reach the launch command.
+		resetRecorded()
+		err = workerstaging.StartWorkerDurablyWithAwsProfile(ctx, owner, target, executor, &backend, workerRoot, &core.GithubConfig{}, nil)
+		if err != nil {
+			t.Fatalf("attempt 2 launch failed: %v (purposes=%q)", err, recorded())
+		}
+		if !slices.Contains(recorded(), "start detached Mjolnir worker") {
+			t.Fatalf("attempt 2 never issued the launch command: %q", recorded())
+		}
+		return nil
+	})
+	requireNoError(t, err)
+}
+
+func TestBorrowedRetryCleanupStopsAndRemovesRoots(t *testing.T) {
+	skipOnWindowsLocalBare(t)
+	if !checkpointTestsInChild(t, "MJ_TEST_BORROWED_RETRY_ROOTS_REMOVAL", func(test *targets.IsolatedTest, root string) {
+		test.IsolatedStore(root)
+	}) {
+		return
+	}
+	installIsolatedWriter(t)
+	controller, childID := startupCleanupFixture(t, false)
+	var mu sync.Mutex
+	var purposes []string
+	var commands []string
+	executor := &ctlTestExecutor{execute: func(command *core.CommandSpec) (core.CommandOutput, error) {
+		mu.Lock()
+		purposes = append(purposes, command.Purpose)
+		commands = append(commands, strings.Join(append([]string{command.Program}, command.Args...), " "))
+		mu.Unlock()
+		return core.CommandOutput{Status: 0}, nil
+	}}
+	recorded := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(purposes)
+	}
+	recordedCommands := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return strings.Join(commands, "\n")
+	}
+	// Between attempts the cleanup stops the worker and removes its
+	// private roots outright, so nothing of the stopped attempt (its
+	// profile home included) overlays the retry's staging.
+	assertStopThenRemove := func(what string) {
+		recordedPurposes := recorded()
+		stop := slices.Index(recordedPurposes, "stop Mjolnir worker daemon")
+		remove := slices.Index(recordedPurposes, "remove a stopped borrowed-target sub-agent's private worker state")
+		if stop < 0 || remove < 0 || stop > remove {
+			t.Fatalf("%s did not stop then remove the private roots: %q", what, recordedPurposes)
+		}
+		if !strings.Contains(recordedCommands(), "rm -rf --") {
+			t.Fatalf("%s did not rm -rf the roots:\n%s", what, recordedCommands())
+		}
+	}
+	requireNoError(t, store.WorkerTestScope(context.Background(), childID, func(ctx context.Context) error {
+		return controller.finishFailedStartupControlled(ctx, childID, executor, true)
+	}))
+	assertStopThenRemove("retry cleanup")
+	// Terminal cleanup still reclaims the roots (#1602).
+	record := controller.State.Sessions.GetMut(childID)
+	record.State = core.SessionStateStartupCleanup
+	requireNoError(t, store.SaveLifecycleSession(record))
+	mu.Lock()
+	purposes = nil
+	commands = nil
+	mu.Unlock()
+	requireNoError(t, store.WorkerTestScope(context.Background(), childID, func(ctx context.Context) error {
+		return controller.CleanupFailedStartupControlled(ctx, childID, executor)
+	}))
+	assertStopThenRemove("terminal cleanup")
+}
+
 // cancelledLaunch is an executor whose launch was cancelled: every command
 // fails and cancellation is requested.
 func cancelledLaunch() *ctlTestExecutor {
@@ -715,4 +866,62 @@ func startupCleanupFixtureOn(t *testing.T, ownsEnvironment bool, target func(id 
 	state, err := store.LoadState()
 	requireNoError(t, err)
 	return &Controller{Config: config, State: state}, childID
+}
+
+// fork: Tests for addDefaultContainerMounts ([[containers.mounts]]).
+type mountSourceProbeExecutor struct {
+	*probeExecutor
+	stdout  string
+	failure string
+}
+
+func (e *mountSourceProbeExecutor) Execute(command *core.CommandSpec) (core.CommandOutput, error) {
+	if command.Purpose != "probe default mount sources" {
+		panic(fmt.Sprintf("only the default mount source probe may run here, got %q", command.Purpose))
+	}
+	if e.failure != "" {
+		return core.CommandOutput{Status: 1, Stdout: []byte{}, Stderr: []byte(e.failure)}, nil
+	}
+	return core.CommandOutput{Status: 0, Stdout: []byte(e.stdout), Stderr: []byte{}}, nil
+}
+
+func TestDefaultContainerMountsApplyPresentSkipMissingAndYieldToSession(t *testing.T) {
+	config := core.DefaultConfig()
+	config.Containers = core.ContainersConfig{
+		Mounts: []core.DefaultMount{
+			{Source: "/host/override", Destination: "/etc/agent-face/away", Access: core.MountAccessRo},
+			{Source: "/host/present", Destination: "/mnt/present", Access: core.MountAccessRo},
+			{Source: "/host/missing", Destination: "/mnt/missing", Access: core.MountAccessRw},
+		},
+	}
+	// Session already claims /etc/agent-face/away; its own mount must win.
+	mounts := []core.AdditionalMount{
+		{Source: "/session/away", Destination: "/etc/agent-face/away", Access: core.MountAccessRw},
+	}
+	// Only /host/present and /host/missing are probed (in order): 1 then 0.
+	executor := &mountSourceProbeExecutor{probeExecutor: probeExecutorAnswering(""), stdout: "1\n0\n"}
+
+	notices := addDefaultContainerMounts(&config, podmanTarget(), &mounts, executor)
+
+	want := []core.AdditionalMount{
+		{Source: "/session/away", Destination: "/etc/agent-face/away", Access: core.MountAccessRw},
+		{Source: "/host/present", Destination: "/mnt/present", Access: core.MountAccessRo},
+	}
+	if !slices.Equal(mounts, want) {
+		t.Fatalf("mounts = %+v, want %+v", mounts, want)
+	}
+	if len(notices) != 1 || !strings.Contains(notices[0], "/host/missing") {
+		t.Fatalf("notices = %q, want one notice naming /host/missing", notices)
+	}
+
+	// Probe failure falls back to mounting as configured without breaking launch.
+	fallbackMounts := []core.AdditionalMount{}
+	failExec := &mountSourceProbeExecutor{probeExecutor: probeExecutorAnswering(""), failure: "probe error"}
+	failNotices := addDefaultContainerMounts(&config, podmanTarget(), &fallbackMounts, failExec)
+	if len(failNotices) != 0 {
+		t.Fatalf("unexpected notices on probe error: %q", failNotices)
+	}
+	if len(fallbackMounts) != 3 {
+		t.Fatalf("expected all 3 defaults on probe error, got %+v", fallbackMounts)
+	}
 }

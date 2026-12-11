@@ -16,6 +16,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -115,38 +117,102 @@ func readTermios(t failer, file *os.File) *unix.Termios {
 	return value
 }
 
-// drain takes what the program has written, answering nothing. It reads only
-// what is ready, as Rust's nonblocking master does: the descriptor is polled
-// first, so the read cannot wait.
+// ptyReader is the read side of the fixture terminal. A real terminal takes
+// a program's output as it is written; this does the same from its own
+// goroutine, whatever the test is doing. A terminal that read only when the
+// test polled made the dashboard's progress depend on the test's: a PTY
+// holds little unread output (about 2KB on macOS, where Linux holds far
+// more), so a frame written while the test slept, or read the store, blocked
+// in its write until the next poll.
+//
+// The reader owns the master's read side and nothing else. What it has read
+// waits in pending until the test takes it with drain, so the screen and the
+// raw capture still belong to the test's goroutine alone.
+type ptyReader struct {
+	mu      sync.Mutex
+	pending []byte
+	failure error
+	stop    atomic.Bool
+	done    chan struct{}
+}
+
+// ptyReaders is the reader of each fixture terminal, by its master.
+var ptyReaders sync.Map
+
+func startPtyReader(master *os.File) *ptyReader {
+	reader := &ptyReader{done: make(chan struct{})}
+	fd := int(master.Fd())
+	ptyReaders.Store(master, reader)
+	go func() {
+		defer close(reader.done)
+		buffer := make([]byte, 4096)
+		for !reader.stop.Load() {
+			// The wait is bounded only so that stop is seen; output that
+			// arrives ends it at once.
+			polls := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+			ready, err := unix.Poll(polls, 20)
+			if errors.Is(err, syscall.EINTR) || (err == nil && ready == 0) {
+				continue
+			}
+			if err != nil {
+				reader.fail(fmt.Errorf("poll PTY output: %w", err))
+				return
+			}
+			n, err := unix.Read(fd, buffer)
+			switch {
+			case errors.Is(err, syscall.EINTR), errors.Is(err, syscall.EAGAIN):
+				continue
+			// Linux returns EIO when the slave side closes, and macOS reads
+			// nothing: either way there is no more output.
+			case errors.Is(err, syscall.EIO), err == nil && n == 0:
+				return
+			case err != nil:
+				reader.fail(fmt.Errorf("read PTY output: %w", err))
+				return
+			}
+			reader.mu.Lock()
+			reader.pending = append(reader.pending, buffer[:n]...)
+			reader.mu.Unlock()
+		}
+	}()
+	return reader
+}
+
+func (r *ptyReader) fail(err error) {
+	r.mu.Lock()
+	r.failure = err
+	r.mu.Unlock()
+}
+
+// take is what the program has written since the last take.
+func (r *ptyReader) take() ([]byte, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	taken := r.pending
+	r.pending = nil
+	return taken, r.failure
+}
+
+// close stops the reader and waits for it, so the master can be closed with
+// no read in flight on its descriptor.
+func (r *ptyReader) close(master *os.File) {
+	r.stop.Store(true)
+	<-r.done
+	ptyReaders.Delete(master)
+}
+
+// drain takes what the program has written, answering nothing. It never
+// waits: the fixture terminal's reader has already read it.
 func drain(t failer, master *os.File, output *ptyOutput) {
 	t.Helper()
-	buffer := make([]byte, 4096)
-	fd := int(master.Fd())
-	for {
-		polls := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
-		ready, err := unix.Poll(polls, 0)
-		if errors.Is(err, syscall.EINTR) {
-			continue
-		}
-		if err != nil {
-			t.Fatalf("poll PTY output: %v", err)
-		}
-		if ready == 0 {
-			return
-		}
-		n, err := unix.Read(fd, buffer)
-		switch {
-		case errors.Is(err, syscall.EINTR), errors.Is(err, syscall.EAGAIN):
-			continue
-		// Linux returns EIO when the slave side closes.
-		case errors.Is(err, syscall.EIO):
-			return
-		case err != nil:
-			t.Fatalf("read PTY output: %v", err)
-		case n == 0:
-			return
-		}
-		output.extend(buffer[:n])
+	reader, ok := ptyReaders.Load(master)
+	if !ok {
+		t.Fatalf("the PTY has no reader")
+	}
+	written, err := reader.(*ptyReader).take()
+	output.extend(written)
+	if err != nil {
+		t.Fatalf("%v", err)
 	}
 }
 
@@ -338,7 +404,8 @@ func waitForExit(t failer, c *child, master *os.File, output *ptyOutput, reason 
 }
 
 // dashboardPty is a dashboard running on a PTY: Rust's DashboardPty, whose
-// drop order (the child, then the storage) is the order the cleanups run.
+// drop order (the terminal, the child, then the storage) is the order drop
+// works in.
 type dashboardPty struct {
 	t               testing.TB
 	pty             *xpty.UnixPty
@@ -346,6 +413,8 @@ type dashboardPty struct {
 	slave           *os.File
 	originalTermios *unix.Termios
 	child           *reapChild
+	// reader takes the dashboard's output off the terminal as it is written.
+	reader *ptyReader
 	// output is everything the dashboard wrote, from its first byte: the
 	// fixture reads and answers the terminal while it waits for the daemon.
 	output  *ptyOutput
@@ -366,11 +435,16 @@ func (d *dashboardPty) drop() {
 		return
 	}
 	d.dropped = true
+	// Rust's struct declares the master and the slave before the child, so
+	// they close first. On macOS a killed dashboard with terminal output
+	// nobody read cannot finish exiting while the master is open, and
+	// waiting for it first never returns.
+	d.reader.close(d.master)
+	_ = d.pty.Close()
 	if d.child != nil {
 		d.child.kill()
 	}
 	d.storage.close()
-	_ = d.pty.Close()
 }
 
 func spawnDashboardPty(t *testing.T) *dashboardPty {
@@ -632,6 +706,7 @@ image = "ubuntu:24.04"
 	fixture := &dashboardPty{
 		t: t, pty: pty, master: master, slave: slave, originalTermios: originalTermios,
 		child: startReapChild(t, command), storage: storage,
+		reader: startPtyReader(master),
 	}
 	// Dropped first: the dashboard goes before its storage does.
 	t.Cleanup(fixture.drop)
@@ -820,6 +895,14 @@ func TestEmptyWorkspaceWaitsForExplicitNewBeforeCreatingASession(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// A path reaches a terminal program as one paste. Typed as keys it costs
+	// a frame for each, and the temporary directory's path is as long as the
+	// host makes it: 74 keys on macOS, where a busy runner drew them in more
+	// time than the wait for the next step allows.
+	paste := func(text string) {
+		t.Helper()
+		write("\x1b[200~" + text + "\x1b[201~")
+	}
 	write(newSessionKey)
 	waitForScreen(t, master, output, "New session · 1/3 target", time.Now().Add(ptyTimeout))
 	// The sole profile is skipped; the fixture has two raw targets to choose
@@ -830,7 +913,7 @@ func TestEmptyWorkspaceWaitsForExplicitNewBeforeCreatingASession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	write(project)
+	paste(project)
 	write("\r")
 	waitForScreen(t, master, output, "New session · 3/3 review", time.Now().Add(ptyTimeout))
 	write("\r")
@@ -900,7 +983,7 @@ func TestEmptyWorkspaceWaitsForExplicitNewBeforeCreatingASession(t *testing.T) {
 	waitForScreen(t, master, output, "New session · 2/3 local project", time.Now().Add(ptyTimeout))
 	// Hard-won: 10e6a4981: recent launch metadata can prefill the second form before this input.
 	write("\x15")
-	write(project)
+	paste(project)
 	write("\r")
 	waitForScreen(t, master, output, "New session · 3/3 review", time.Now().Add(ptyTimeout))
 	write("\r")
@@ -1237,6 +1320,13 @@ func TestPendingSessionOpenCanBeCancelledRetriedAndQuitFromARealTerminal(t *test
 	master, output, before := fixture.master, fixture.output, fixture.originalTermios
 	// The quit hint can be split by cursor movements during a differential redraw.
 	waitForReady(t, fixture.child.child, master, output, "quits.")
+	// The dashboard opens on Priority, where Escape does not cancel the
+	// hidden attach; the card's Go to Session (Alt+g) shows its opening pane.
+	output.clear()
+	if _, err := master.WriteString("\x1bg"); err != nil {
+		t.Fatalf("go to the pending session: %v", err)
+	}
+	waitForScreen(t, master, output, "Esc cancels", time.Now().Add(ptyTimeout))
 	if _, err := master.WriteString("\x1b"); err != nil {
 		t.Fatalf("cancel opening: %v", err)
 	}
@@ -1288,7 +1378,8 @@ func TestStartupWaitReportsAChildExitWithoutWaitingForTheDeadline(t *testing.T) 
 	}
 	master := os.NewFile(uintptr(pair[0]), "startup-output")
 	writer := os.NewFile(uintptr(pair[1]), "startup-writer")
-	t.Cleanup(func() { _ = master.Close(); _ = writer.Close() })
+	reader := startPtyReader(master)
+	t.Cleanup(func() { reader.close(master); _ = master.Close(); _ = writer.Close() })
 	failing := startReapChild(t, exec.Command("/bin/sh", "-c", "exit 23"))
 	t.Cleanup(failing.kill)
 	started := time.Now()

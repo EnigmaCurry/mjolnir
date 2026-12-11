@@ -36,7 +36,9 @@ func ProvisionPlan(
 }
 
 type ProvisionOptions struct {
-	GithubToken    *string
+	GithubToken *string
+	// fork: forge credentials from [[git.credentials]] for the initial clone.
+	GitCredentials []core.TokenCredential
 	NitroMbxRemote *NitroMbxRemote
 }
 
@@ -52,7 +54,10 @@ func ProvisionPlanNamed(
 	name string,
 	options ProvisionOptions,
 ) (core.CommandPlan, error) {
-	githubToken := options.GithubToken
+	credentials := CloneCredentials{
+		GithubToken: options.GithubToken,
+		Git:         options.GitCredentials,
+	}
 	belongs, err := core.ResourceNameBelongsTo(name, sessionID)
 	if err != nil {
 		return core.CommandPlan{}, err
@@ -95,7 +100,7 @@ func ProvisionPlanNamed(
 		}
 		commands = append(commands, run)
 		commands = append(commands, InstallGitPlan(ExecutionBoundaryContainer{Engine: "podman", ContainerID: name}).Commands...)
-		commands = append(commands, CloneCommands(bundle, workspace, githubToken, inContainer("podman"))...)
+		commands = append(commands, CloneCommands(bundle, workspace, credentials, inContainer("podman"))...)
 	case core.TargetsTargetTemplateLocalDocker, core.TargetsTargetTemplateSshDocker,
 		core.TargetsTargetTemplateAppleContainer, core.TargetsTargetTemplateSshAppleContainer:
 		var ssh *core.SshTarget
@@ -125,7 +130,7 @@ func ProvisionPlanNamed(
 		}
 		commands = append(commands, run)
 		commands = append(commands, InstallGitPlan(ExecutionBoundaryContainer{Engine: engine, ContainerID: name}).Commands...)
-		commands = append(commands, CloneCommands(bundle, workspace, githubToken, inContainer(engine))...)
+		commands = append(commands, CloneCommands(bundle, workspace, credentials, inContainer(engine))...)
 		if ssh != nil {
 			for i, command := range commands {
 				commands[i] = core.CommandOverSSH(core.SshTrafficClassBulk, command, ssh)
@@ -149,7 +154,7 @@ func ProvisionPlanNamed(
 			WithStage(provisioning).
 			WithCreatesTarget())
 		commands = append(commands, InstallGitPlan(ExecutionBoundarySsh{SSH: ssh}).Commands...)
-		commands = append(commands, CloneCommands(bundle, workspace, githubToken, func(args []string) core.CommandSpec {
+		commands = append(commands, CloneCommands(bundle, workspace, credentials, func(args []string) core.CommandSpec {
 			return core.SSHCommandOwned(core.SshTrafficClassBulk, ssh, args)
 		})...)
 	case core.TargetsTargetTemplateSshNitro:
@@ -169,7 +174,7 @@ func ProvisionPlanNamed(
 		}
 		commands = append(commands, run...)
 		commands = append(commands, InstallGitPlan(ExecutionBoundarySshContainer{Engine: core.MicrovmEngine, SSH: ssh, ContainerID: name}).Commands...)
-		commands = append(commands, CloneCommands(bundle, workspace, githubToken, func(args []string) core.CommandSpec {
+		commands = append(commands, CloneCommands(bundle, workspace, credentials, func(args []string) core.CommandSpec {
 			return core.CommandOverSSH(core.SshTrafficClassBulk, core.ContainerExec(core.MicrovmEngine, name, args), ssh)
 		})...)
 	case core.TargetsTargetTemplateSshPodman:
@@ -187,7 +192,7 @@ func ProvisionPlanNamed(
 		}
 		commands = append(commands, run)
 		commands = append(commands, InstallGitPlan(ExecutionBoundarySshContainer{Engine: "podman", SSH: ssh, ContainerID: name}).Commands...)
-		commands = append(commands, CloneCommands(bundle, workspace, githubToken, func(args []string) core.CommandSpec {
+		commands = append(commands, CloneCommands(bundle, workspace, credentials, func(args []string) core.CommandSpec {
 			return core.CommandOverSSH(core.SshTrafficClassBulk, core.ContainerExec("podman", name, args), ssh)
 		})...)
 	default:
@@ -202,13 +207,13 @@ func ProvisionPlanNamed(
 // ProvisionLocalBundlePlan is an independent bundle workspace on the
 // controller's host. The controller supplies the recorded worker root so
 // provisioning and restoration agree.
-func ProvisionLocalBundlePlan(bundle *core.ProjectBundleSpec, workerRoot string, githubToken *string) (core.CommandPlan, error) {
+func ProvisionLocalBundlePlan(bundle *core.ProjectBundleSpec, workerRoot string, credentials CloneCredentials) (core.CommandPlan, error) {
 	if err := bundle.Validate(); err != nil {
 		return core.CommandPlan{}, err
 	}
 	return core.CommandPlan{
 		Description: "provision local bundle workspace",
-		Commands: CloneCommands(bundle, workerRoot, githubToken, func(args []string) core.CommandSpec {
+		Commands: CloneCommands(bundle, workerRoot, credentials, func(args []string) core.CommandSpec {
 			return core.NewCommandSpec(args[0], append([]string(nil), args[1:]...))
 		}),
 	}, nil

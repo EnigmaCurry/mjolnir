@@ -156,6 +156,33 @@ func TestRejectedSteeringIsNotReportedAsFailedCancellation(t *testing.T) {
 	}
 }
 
+// fork: Port of already_resolved_elicitation_clears_feedback_quietly_without_restoring_form.
+func TestAlreadyResolvedElicitationClearsFeedbackQuietlyWithoutRestoringForm(t *testing.T) {
+	chat := remoteChat()
+	request := core.ElicitationRequest{
+		ID:      "q-race",
+		Message: "Proceed?",
+	}
+	chat.pendingElicitations = []core.ElicitationRequest{request}
+	if chat.operationFeedback == nil {
+		chat.operationFeedback = map[string]string{}
+	}
+	chat.operationFeedback["answer:"+request.ID] = "Sending answer…"
+	noticesBefore := len(chat.conversationNotices)
+
+	applyChatRemoteResult(chat, chatRemoteResultElicitationAlreadyResolved{RequestID: request.ID})
+
+	if _, stillPending := chat.operationFeedback["answer:q-race"]; stillPending {
+		t.Fatal("already-resolved refusal must clear answer feedback")
+	}
+	if chat.elicitation != nil {
+		t.Fatal("already-resolved refusal must not reopen the form")
+	}
+	if len(chat.conversationNotices) != noticesBefore {
+		t.Fatalf("already-resolved refusal must not add a notice, got %d notices", len(chat.conversationNotices)-noticesBefore)
+	}
+}
+
 func TestPromptReacquiresReplacementActorBeforeDispatch(t *testing.T) {
 	fixture := client.NewReplacementSessionTestFixture("session-replaced", 73)
 	remote := spawnChatRemoteSupervisor(fixture.Stopped, fixture.Control)

@@ -13,7 +13,9 @@
 //
 // A daemon publishes these facts as semver build metadata on the
 // `build_version` it already reports, for example
-// `2.24.0+19485f17….c1790824791.m1790830000123456789`. `daemon.json` and the
+// `2.24.0+19485f17….c1790824791.m1790830000123456789.go`. The last part
+// names the build, Rust or Go, so a report can say which daemon and which
+// client were running; it takes no part in the order. `daemon.json` and the
 // status reply reject unknown fields, so a new field would break every older
 // client that reads them. Build metadata is invisible to older clients: they
 // compare versions with `cmp_precedence`, which ignores it.
@@ -85,6 +87,7 @@ func BuildIdentityParse(published string) (BuildIdentity, error) {
 		if rest, ok := strings.CutPrefix(part, executableModifiedPrefix); ok {
 			if nanos, err := parseRustUint64(rest); err == nil {
 				identity.executableModified = &nanos
+				continue
 			}
 		}
 	}
@@ -129,6 +132,17 @@ func (b BuildIdentity) Describe() string {
 		}
 	}
 	return text
+}
+
+// DaemonStamps is how a dashboard names this build as the daemon it is
+// using, longest first so a narrow pane can take the longest that fits:
+// `daemon 3.1.0+19485f17`, `daemon 3.1.0`.
+func (b BuildIdentity) DaemonStamps() []string {
+	var stamps []string
+	if b.revision != nil {
+		stamps = append(stamps, "daemon "+b.version+"+"+(*b.revision)[:8])
+	}
+	return append(stamps, "daemon "+b.version)
 }
 
 // buildIdentityTimestamp is chrono's DateTime::from_timestamp: false outside

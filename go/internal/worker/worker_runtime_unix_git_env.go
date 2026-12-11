@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
@@ -38,12 +37,14 @@ func newGithubCliPaths(root string) GithubCliPaths {
 	}
 }
 
-// gitConfigEntry is one `section.subsection.key` setting and its value
-// (Rust: a (String, String) pair).
-type gitConfigEntry struct {
-	key   string
-	value string
-}
+// fork: GitCredentialsDirectory is the directory beside the worker where the
+// controller installs forge credentials: `token-<n>` files and a `config`
+// that reads them.
+const GitCredentialsDirectory = core.SessionGitCredentialsDirectory
+
+// gitConfigEntry aliases core.GitConfigEntry so worker and controller share
+// the one Git configuration renderer.
+type gitConfigEntry = core.GitConfigEntry
 
 // prependGithubCLIPath puts bin first on the environment's PATH, removing
 // any other occurrence of it.
@@ -249,12 +250,26 @@ export PATH
 // it on every invocation, so a login that credential sync replaces reaches
 // the running session; otherwise the session's own environment and slopcop
 // configuration apply, as on the localhost target.
-func ConfigureSlopcopCLI(root, login string) error {
+//
+// When restoreConfigHome is set, the harness moved XDG_CONFIG_HOME into its
+// staged home, where slopcop would look for its stored login on Linux. The
+// wrapper then runs slopcop with the person's own XDG_CONFIG_HOME
+// (personConfigHome, or none), so a session that reads the host's login
+// finds it (#1401, #1402).
+func ConfigureSlopcopCLI(root, login string, restoreConfigHome bool, personConfigHome *string) error {
 	wrapper := filepath.Join(newGithubCliPaths(root).bin, "slopcop")
 	if gitEnvIsSymlink(wrapper) {
 		return fmt.Errorf("slopcop wrapper %s is a symbolic link", wrapper)
 	}
-	body := "login_file=" + core.PosixQuote(login) + `
+	configHome := ""
+	switch {
+	case !restoreConfigHome:
+	case personConfigHome != nil:
+		configHome = "XDG_CONFIG_HOME=" + core.PosixQuote(*personConfigHome) + "\nexport XDG_CONFIG_HOME\n"
+	default:
+		configHome = "unset XDG_CONFIG_HOME\n"
+	}
+	body := configHome + "login_file=" + core.PosixQuote(login) + `
 if [ -f "$login_file" ]; then
     SLOPCOP_TOKEN=
     SLOPCOP_SERVICE=
@@ -359,7 +374,14 @@ func configureGitSetup(root, tokenPath string, environment map[string]string, sa
 	if noGithubCredentials {
 		return configureGitWithoutCredentials(root, environment, &paths, savedHome, extraGlobalInclude)
 	}
-	return configureGitConfigFile(root, environment, &paths, savedHome, extraGlobalInclude)
+	// fork: the controller installs forge credentials beside the session's
+	// GitHub token (`<worker root>/git-credentials/config`).
+	absoluteToken, err := core.AbsolutePath(tokenPath)
+	if err != nil {
+		return fmt.Errorf("resolve session GitHub token path: %w", err)
+	}
+	forgeCredentials := filepath.Join(filepath.Dir(absoluteToken), GitCredentialsDirectory, "config")
+	return configureGitConfigFile(root, environment, &paths, savedHome, extraGlobalInclude, &forgeCredentials)
 }
 
 // gitAuthorIdentity retains identity without including any source
@@ -397,7 +419,7 @@ func gitAuthorIdentity(root string, environment map[string]string, savedHome, ex
 	var entries []gitConfigEntry
 	for _, entry := range strings.Split(string(output.Stdout), "\x00") {
 		if key, value, found := strings.Cut(entry, "\n"); found {
-			entries = append(entries, gitConfigEntry{key: key, value: value})
+			entries = append(entries, gitConfigEntry{Key: key, Value: value})
 		}
 	}
 	return entries, nil
@@ -476,11 +498,11 @@ func configureGitWithoutCredentials(root string, environment map[string]string, 
 	sshCommand := core.PosixQuote(sshWrapper)
 	for _, host := range []string{"github.com", "gist.github.com"} {
 		entries = append(entries,
-			gitConfigEntry{key: "credential.https://" + host + ".helper"},
-			gitConfigEntry{key: "http.https://" + host + ".extraheader"})
+			gitConfigEntry{Key: "credential.https://" + host + ".helper"},
+			gitConfigEntry{Key: "http.https://" + host + ".extraheader"})
 	}
-	entries = append(entries, gitConfigEntry{key: "core.sshCommand", value: sshCommand})
-	rendered, err := renderGitConfig(entries)
+	entries = append(entries, gitConfigEntry{Key: "core.sshCommand", Value: sshCommand})
+	rendered, err := core.RenderGitConfig(entries)
 	if err != nil {
 		return err
 	}
@@ -547,7 +569,7 @@ const originalGitConfigGlobal = "MJ_ORIGINAL_GIT_CONFIG_GLOBAL"
 // `GIT_CONFIG_COUNT`, so each git command in the session fails with
 // "missing config key GIT_CONFIG_KEY_0". One path variable carries no
 // credential-shaped name, and a file cannot be partly delivered.
-func configureGitConfigFile(root string, environment map[string]string, paths *GithubCliPaths, savedHome, extraGlobalInclude *string) error {
+func configureGitConfigFile(root string, environment map[string]string, paths *GithubCliPaths, savedHome, extraGlobalInclude, forgeCredentials *string) error {
 	path := paths.gitConfig
 	if gitEnvIsSymlink(path) {
 		return fmt.Errorf("Git configuration %s is a symbolic link", path)
@@ -567,7 +589,7 @@ func configureGitConfigFile(root string, environment map[string]string, paths *G
 	var entries []gitConfigEntry
 	if originalGlobal != nil {
 		environment[originalGitConfigGlobal] = *originalGlobal
-		entries = []gitConfigEntry{{key: "include.path", value: *originalGlobal}}
+		entries = []gitConfigEntry{{Key: "include.path", Value: *originalGlobal}}
 	} else {
 		delete(environment, originalGitConfigGlobal)
 		// Git expands `~` in include paths when each command runs. Pin the
@@ -594,8 +616,8 @@ func configureGitConfigFile(root string, environment map[string]string, paths *G
 			}
 		}
 		entries = []gitConfigEntry{
-			{key: "include.path", value: filepath.Join(xdgHome, "git/config")},
-			{key: "include.path", value: filepath.Join(home, ".gitconfig")},
+			{Key: "include.path", Value: filepath.Join(xdgHome, "git/config")},
+			{Key: "include.path", Value: filepath.Join(home, ".gitconfig")},
 		}
 	}
 	if extraGlobalInclude != nil {
@@ -605,13 +627,13 @@ func configureGitConfigFile(root string, environment map[string]string, paths *G
 		}
 		present := false
 		for _, entry := range entries {
-			if entry.key == "include.path" && entry.value == include {
+			if entry.Key == "include.path" && entry.Value == include {
 				present = true
 				break
 			}
 		}
 		if !present {
-			entries = append(entries, gitConfigEntry{key: "include.path", value: include})
+			entries = append(entries, gitConfigEntry{Key: "include.path", Value: include})
 		}
 	}
 	// Inherited entries get their own included file. Folding them into this
@@ -624,7 +646,7 @@ func configureGitConfigFile(root string, environment map[string]string, paths *G
 	}
 	inherited := takeEnvironmentGitConfig(environment)
 	if len(inherited) > 0 {
-		rendered, err := renderGitConfig(inherited)
+		rendered, err := core.RenderGitConfig(inherited)
 		if err != nil {
 			return err
 		}
@@ -635,7 +657,13 @@ func configureGitConfigFile(root string, environment map[string]string, paths *G
 			return err
 		}
 	}
-	entries = append(entries, gitConfigEntry{key: "include.path", value: inheritedPath})
+	entries = append(entries, gitConfigEntry{Key: "include.path", Value: inheritedPath})
+	// fork: forge credentials come after every included file, so their helpers,
+	// each scoped to its forge's URL, replace any configured before them. A
+	// missing file (no forge configured, or an older controller) is ignored.
+	if forgeCredentials != nil {
+		entries = append(entries, gitConfigEntry{Key: "include.path", Value: *forgeCredentials})
+	}
 
 	// The empty value clears image and user helpers before the absolute Hel
 	// helper is added. Settings later in the file win, so these outrank every
@@ -643,10 +671,10 @@ func configureGitConfigFile(root string, environment map[string]string, paths *G
 	helper := "!" + core.PosixQuote(paths.wrapper) + " auth git-credential"
 	for _, host := range []string{"github.com", "gist.github.com"} {
 		key := "credential.https://" + host + ".helper"
-		entries = append(entries, gitConfigEntry{key: key}, gitConfigEntry{key: key, value: helper})
+		entries = append(entries, gitConfigEntry{Key: key}, gitConfigEntry{Key: key, Value: helper})
 	}
 
-	rendered, err := renderGitConfig(entries)
+	rendered, err := core.RenderGitConfig(entries)
 	if err != nil {
 		return err
 	}
@@ -686,7 +714,7 @@ func takeEnvironmentGitConfig(environment map[string]string) []gitConfigEntry {
 		value, hasValue := environment[valueName]
 		delete(environment, valueName)
 		if hasKey && hasValue {
-			entries = append(entries, gitConfigEntry{key: key, value: value})
+			entries = append(entries, gitConfigEntry{Key: key, Value: value})
 			continue
 		}
 		// An incomplete pair cannot be recovered, and the session is more
@@ -723,140 +751,11 @@ func isIndexedGitConfigName(name, kind string) bool {
 	return true
 }
 
-// renderGitConfig renders entries as a Git configuration file. Keys arrive
-// in the `section.subsection.key` form `GIT_CONFIG_KEY_*` and `git -c`
-// accept.
-func renderGitConfig(entries []gitConfigEntry) (string, error) {
-	var text strings.Builder
-	text.WriteString("# Written by Mjolnir for this session; edits are overwritten.\n")
-	openSection, open := "", false
-	for _, entry := range entries {
-		section, name, err := splitGitConfigKey(entry.key)
-		if err != nil {
-			return "", err
-		}
-		if !open || openSection != section {
-			text.WriteString(section + "\n")
-			openSection, open = section, true
-		}
-		quoted, err := quoteGitConfigValue(entry.value)
-		if err != nil {
-			return "", err
-		}
-		text.WriteString("\t" + name + " = " + quoted + "\n")
-	}
-	return text.String(), nil
-}
-
-// splitGitConfigKey splits a configuration key into its rendered section
-// header and its name.
-func splitGitConfigKey(key string) (header, name string, err error) {
-	section, rest, found := strings.Cut(key, ".")
-	if !found {
-		return "", "", fmt.Errorf("Git configuration key %s names no section", sessionConfigDebugString(key))
-	}
-	var subsection *string
-	name = rest
-	if index := strings.LastIndex(rest, "."); index >= 0 {
-		value := rest[:index]
-		subsection, name = &value, rest[index+1:]
-	}
-	for _, part := range [...]struct{ text, label string }{{section, "section"}, {name, "name"}} {
-		usable := part.text != ""
-		for _, character := range part.text {
-			if !gitEnvIsASCIIAlphanumeric(character) && character != '-' {
-				usable = false
-				break
-			}
-		}
-		if !usable {
-			return "", "", fmt.Errorf("Git configuration key %s has an unusable %s", sessionConfigDebugString(key), part.label)
-		}
-	}
-	if subsection == nil {
-		return "[" + section + "]", name, nil
-	}
-	// A subsection name keeps its own quoting rules: only a backslash and a
-	// double quote are escapes, so no other character may be encoded.
-	for _, character := range *subsection {
-		if gitEnvIsControl(character) {
-			return "", "", fmt.Errorf("Git configuration key %s has a control character %s in its subsection",
-				sessionConfigDebugString(key), gitEnvDebugChar(character))
-		}
-	}
-	return "[" + section + " \"" + escapeGitConfigText(*subsection) + "\"]", name, nil
-}
-
-func quoteGitConfigValue(value string) (string, error) {
-	var quoted strings.Builder
-	quoted.Grow(len(value) + 2)
-	quoted.WriteByte('"')
-	for _, character := range value {
-		switch {
-		case character == '\\':
-			quoted.WriteString(`\\`)
-		case character == '"':
-			quoted.WriteString(`\"`)
-		case character == '\n':
-			quoted.WriteString(`\n`)
-		case character == '\t':
-			quoted.WriteString(`\t`)
-		case character == '\b':
-			quoted.WriteString(`\b`)
-		case gitEnvIsControl(character):
-			// Git has no escape for any other control character.
-			return "", fmt.Errorf("Git configuration value %s has a control character %s",
-				sessionConfigDebugString(value), gitEnvDebugChar(character))
-		default:
-			quoted.WriteRune(character)
-		}
-	}
-	quoted.WriteByte('"')
-	return quoted.String(), nil
-}
-
-func escapeGitConfigText(text string) string {
-	return strings.ReplaceAll(strings.ReplaceAll(text, `\`, `\\`), `"`, `\"`)
-}
-
 // gitEnvIsSymlink is whether path itself is a symbolic link (Rust:
 // symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())).
 func gitEnvIsSymlink(path string) bool {
 	info, err := os.Lstat(path)
 	return err == nil && info.Mode()&os.ModeSymlink != 0
-}
-
-func gitEnvIsASCIIAlphanumeric(character rune) bool {
-	return character >= '0' && character <= '9' ||
-		character >= 'a' && character <= 'z' ||
-		character >= 'A' && character <= 'Z'
-}
-
-// gitEnvIsControl is Rust's char::is_control: the Unicode Cc category.
-func gitEnvIsControl(character rune) bool {
-	return unicode.Is(unicode.Cc, character)
-}
-
-// gitEnvDebugChar formats a character as Rust's `{:?}` does for a char.
-func gitEnvDebugChar(character rune) string {
-	switch character {
-	case '\t':
-		return `'\t'`
-	case '\r':
-		return `'\r'`
-	case '\n':
-		return `'\n'`
-	case '\\':
-		return `'\\'`
-	case '\'':
-		return `'\''`
-	case 0:
-		return `'\0'`
-	}
-	if !unicode.IsGraphic(character) || unicode.In(character, unicode.Mn, unicode.Me) {
-		return fmt.Sprintf(`'\u{%x}'`, character)
-	}
-	return "'" + string(character) + "'"
 }
 
 // gitEnvParseIntError is the Display of Rust's ParseIntError for text that

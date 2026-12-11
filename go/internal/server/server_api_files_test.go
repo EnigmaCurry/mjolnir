@@ -50,6 +50,9 @@ func fetchedFixture(t *testing.T, kind checkpoint.FetchedKind, path string, payl
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The backend serves copies (copyFetchedPath), so nothing else closes
+	// the source, and Windows cannot remove a directory holding an open file.
+	t.Cleanup(func() { _ = fetched.Close() })
 	return fetched
 }
 
@@ -833,7 +836,7 @@ func (b *patternBody) Read(p []byte) (int, error) {
 		}
 		b.pending = bytes.Repeat([]byte{b.fill(b.index)}, b.chunk)
 		if b.hash != nil {
-			b.hash.Write(b.pending)
+			_, _ = b.hash.Write(b.pending) // a hash's Write never fails
 		}
 		b.index++
 		b.sent += b.chunk
@@ -1057,6 +1060,26 @@ func TestStructuredInputsAreListedValidatedAndForwarded(t *testing.T) {
 	action.Reply.Send(ActionOutcomeAccepted{})
 	if response := awaitResponse(t, forwarded); response.Code != http.StatusAccepted {
 		t.Fatalf("status = %d, want 202", response.Code)
+	}
+
+	// fork: stale elicitation answer returns HTTP 409 with code elicitation_already_resolved.
+	stale := startViewerRequest(app, http.MethodPost, "/api/v1/sessions/session-1/elicitations/question-1", jsonAPIHeaders,
+		`{"action":"accept","content":{"name":"example"}}`)
+	action, ok = server.actions.Recv(contextWithin(t))
+	if !ok {
+		t.Fatal("the stale answer never reached the controller")
+	}
+	action.Reply.Send(ActionOutcomeRefused{Refusal: core.ElicitationAlreadyResolvedRefusal()})
+	staleResp := awaitResponse(t, stale)
+	if staleResp.Code != http.StatusConflict {
+		t.Fatalf("stale status = %d, want 409; body=%s", staleResp.Code, staleResp.Body.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(staleResp.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode 409 body %q: %v", staleResp.Body.String(), err)
+	}
+	if payload["code"] != core.ElicitationAlreadyResolvedCode {
+		t.Fatalf("409 code = %v, want %q; body=%s", payload["code"], core.ElicitationAlreadyResolvedCode, staleResp.Body.String())
 	}
 }
 

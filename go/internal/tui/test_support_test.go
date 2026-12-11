@@ -15,10 +15,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -225,12 +227,22 @@ func drawn(dashboard *DashboardState, width, height int) []string {
 	return lines
 }
 
+// distantAge is an age of more than a hundred days, which only a fixture's
+// timestamp near the epoch produces.
+var distantAge = regexp.MustCompile(`\d{3,}d ago`)
+
 // pinNotificationAges: notification ages use the wall clock in production.
 // Goldens retain the header and its spacing while replacing just that
 // changing value.
 func pinNotificationAges(lines []string) {
-	headers := []string{"│? ", "│! ", "|? ", "|! "}
+	headers := []string{"│? ", "│! ", "|? ", "|! ", "│┃ ? ", "│┃ ! ", "││ ? ", "││ ! "}
 	for index, line := range lines {
+		// A Priority preview of a card whose only timestamp is a fixture's
+		// tiny one reads as thousands of days.
+		lines[index] = distantAge.ReplaceAllStringFunc(line, func(age string) string {
+			return "<age>" + strings.Repeat(" ", len([]rune(age))-len("<age>"))
+		})
+		line = lines[index]
 		// A menu can cover the title; recognize the card header itself.
 		end := strings.Index(line, "s ago")
 		if end < 0 {
@@ -582,6 +594,10 @@ func dashboardWithSession(session core.SessionRecord) *DashboardState {
 	state.EnvironmentOwners.Insert(sessionID, sessionID)
 	state.Sessions.Insert(session.ID, session)
 	dashboard := NewDashboardState(config(), state, map[string]wiretypes.ProfileQuota{})
+	// Pin Priority render ages relative to this fixture's fixed UpdatedAt so
+	// goldens stay stable even as the wall clock advances across day-width boundaries.
+	fixtureNow := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	dashboard.nowFunc = func() time.Time { return fixtureNow }
 	publishFixtureVerdicts(dashboard)
 	dashboard.quotaProviders.settle()
 	// This fixture represents a conversation already opened by the host.

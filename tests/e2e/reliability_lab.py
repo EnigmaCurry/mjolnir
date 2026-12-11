@@ -51,10 +51,10 @@ INTERNED_VIEWER_FIELDS = (
 # pin moves, and the worker then tries to install a harness the fixture never
 # provided.
 _HARNESS_PINS = (
-    pathlib.Path(__file__).resolve().parents[2] / "mj-core/src/harness_runtime.rs"
+    pathlib.Path(__file__).resolve().parents[2] / "go/internal/core/harness_runtime.go"
 ).read_text()
 MANAGED_CODEX_INSTALL_ID = re.search(
-    r'install_id: "(brokkai-codex-acp-[^"]+)"', _HARNESS_PINS
+    r'InstallID: "(brokkai-codex-acp-[^"]+)"', _HARNESS_PINS
 ).group(1)
 CODEX_ACP_VERSION = MANAGED_CODEX_INSTALL_ID.split("-acp-")[1].split("_")[0]
 
@@ -828,6 +828,17 @@ for line in sys.stdin:
             report_execution("idle")
             send({"jsonrpc": "2.0", "id": ident, "result": {"stopReason": "end_turn"}})
             continue
+        if "uncertain steer" in text:
+            report_execution("running")
+            say("waiting for steering")
+            outcome = wait_for_steer_or_cancel(60.0)
+            say("steering outcome: " + outcome)
+            report_execution("idle")
+            send({"jsonrpc": "2.0", "id": ident, "result": {
+                "stopReason": "cancelled" if outcome == "cancelled" else "end_turn",
+            }})
+            continue
+        # fork: scripted help prompt used by contrib/pi-mj/lab.py.
         if text == "help":
             say("\\n".join([
                 "I am Mjolnir's scripted test agent: no model, no tokens. Type one of these:",
@@ -843,16 +854,6 @@ for line in sys.stdin:
             ]))
             report_execution("idle")
             send({"jsonrpc": "2.0", "id": ident, "result": {"stopReason": "end_turn"}})
-            continue
-        if "uncertain steer" in text:
-            report_execution("running")
-            say("waiting for steering")
-            outcome = wait_for_steer_or_cancel(60.0)
-            say("steering outcome: " + outcome)
-            report_execution("idle")
-            send({"jsonrpc": "2.0", "id": ident, "result": {
-                "stopReason": "cancelled" if outcome == "cancelled" else "end_turn",
-            }})
             continue
         if text in ("live tool call", "live slow turn", "live elicitation", "live permission"):
             if text == "live tool call":

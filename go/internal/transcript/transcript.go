@@ -61,9 +61,90 @@ func truncateUTF8(text string, maxBytes int) string {
 	return text[:maxBytes]
 }
 
+// OneLine collapses every whitespace run to one space and caps the
+// result at limit runes, ending with … when cut (the cap includes the
+// ellipsis).
+func OneLine(text string, limit int) string {
+	flat := strings.Join(strings.Fields(text), " ")
+	if utf8.RuneCountInString(flat) <= limit {
+		return flat
+	}
+	keep := max(limit-1, 0)
+	return string([]rune(flat)[:keep]) + "…"
+}
+
+// ToolErrorSnippet caps, measured on 318 failing mcp_mj-* calls in 23
+// Antigravity transcripts: whitespace-collapsed message||error text had
+// p50=160, p90=739, p95=1,069, p99=1,393 (one 21,706-rune outlier), so
+// its cap is p99*1.5 ~= 2,100; a JSON value without a usable
+// message/error had p99=1,544, so its cap is 2,320. Unstructured output
+// keeps the old 120-rune first-line cap so large stderr does not bloat
+// the index.
+const (
+	toolErrorMessageMaxRunes = 2100
+	toolErrorJSONMaxRunes    = 2320
+	// ToolErrorLineMaxRunes is the first-line cap for unstructured
+	// output, shared with older builds' rendering of a stored legacy
+	// first error line.
+	ToolErrorLineMaxRunes = 120
+)
+
+// ToolErrorSnippet is the one-line error text a failed tool's output
+// contributes to a compact summary and to a trimmed tool presentation.
+// A JSON envelope (an object with a non-blank string message, else
+// error) unwraps to that string; any other JSON object or array keeps
+// its whole collapsed text; unstructured output keeps its first
+// non-blank line. false when the output has no non-blank text.
+func ToolErrorSnippet(output string) (string, bool) {
+	trimmed := strings.TrimSpace(output)
+	if trimmed == "" {
+		return "", false
+	}
+	if value, err := jsonvalue.Parse([]byte(trimmed)); err == nil {
+		switch value.(type) {
+		case jsonvalue.Object:
+			for _, key := range []string{"message", "error"} {
+				text, ok := transcriptGetString(value, key)
+				if !ok {
+					continue
+				}
+				// Decoding restores escaped controls (ANSI, NUL) the
+				// raw output path sanitized before encoding them.
+				text = core.SanitizeTerminalText(text)
+				if strings.TrimSpace(text) != "" {
+					return OneLine(text, toolErrorMessageMaxRunes), true
+				}
+			}
+			return OneLine(trimmed, toolErrorJSONMaxRunes), true
+		case []any:
+			return OneLine(trimmed, toolErrorJSONMaxRunes), true
+		}
+	}
+	for _, line := range rustLines(output) {
+		if strings.TrimSpace(line) != "" {
+			return OneLine(line, ToolErrorLineMaxRunes), true
+		}
+	}
+	return "", false
+}
+
+// toolErrorSnippet is ToolErrorSnippet for a settled tool presentation:
+// nil when the tool did not fail or printed nothing.
+func toolErrorSnippet(output string, isError bool) *string {
+	if !isError {
+		return nil
+	}
+	snippet, ok := ToolErrorSnippet(output)
+	if !ok {
+		return nil
+	}
+	return &snippet
+}
+
 // firstErrorLine is the first non-blank line of a failed tool's output,
 // bounded to errorLineBytes; nil when the tool did not fail or printed
-// nothing.
+// nothing. Only a standalone terminal's trimmed row still uses it; a
+// tool presentation holds its ErrorSnippet instead.
 func firstErrorLine(output string, isError bool) *string {
 	if !isError {
 		return nil
@@ -131,7 +212,8 @@ func enrichSettledTool(body *core.TranscriptBody) {
 	lineCount := uint64(len(rustLines(output)))
 	presentation.OutputLineCount = &lineCount
 	presentation.OutputIsError = &isError
-	presentation.FirstErrorLine = firstErrorLine(output, isError)
+	presentation.ErrorSnippet = toolErrorSnippet(output, isError)
+	presentation.FirstErrorLine = nil
 	presentation.EditSnippets = nil
 	if toolCallStatus(&call) == acp.ToolCallStatusCompleted {
 		for i := range call.Content {
@@ -178,10 +260,12 @@ func CompactToolCallForRetention(body *core.TranscriptBody) bool {
 	if tool.Presentation != nil && tool.Presentation.DetailTrimmed {
 		return false
 	}
-	if tool.Presentation == nil || tool.Presentation.OutputLineCount == nil || tool.Presentation.OutputIsError == nil {
-		enrichSettledTool(body)
-		tool = (*body).(core.TranscriptBodyTool)
-	}
+	// Refresh the recorded summary from the full output while it is
+	// still here: a row settled by an older build holds the old first
+	// line (often just "{"), and compaction is the last chance to
+	// unwrap it.
+	enrichSettledTool(body)
+	tool = (*body).(core.TranscriptBodyTool)
 	if tool.Presentation == nil {
 		return false
 	}
@@ -842,82 +926,31 @@ func presentationFromTitle(title string, toolKind acp.ToolKind) core.ToolCallPre
 // own MCP servers (`mj-agents`, `mj-review`, `mj-memory`; Codex registers
 // them as `mj_agents` and so on): `mj_<tool>`. Harnesses title such a call
 // `mcp__<server>__<tool>`, `mcp:<server>/<tool>`, `mcp.<server>.<tool>`,
-// `<server>.<tool>`, or Antigravity's `Run mcp_<server>_<tool>` /
-// `mcp_<server>_<tool>`, sometimes followed by a bracketed status such as
-// ` [in_progress]`, which is kept. For any other tool titled `Run <tool>`
+// `<server>.<tool>`, `<server>_<tool>` with a hyphen server name (OpenCode
+// titles `mj-agents_spawn_worker`), or Antigravity's `Run mcp_<server>_<tool>` /
+// `mcp_<server>_<tool>`, dsh-acp's spaced `mcp  <server>  <tool words>`
+// (followed by any argument), sometimes followed by a bracketed status
+// such as ` [in_progress]`, which is kept. For any other tool titled
+// `Run <tool>`
 // (a single tool-name token, optionally followed by a bracketed status),
 // the leading `Run ` prefix is stripped. Multi-word titles and other
 // strings are left alone. Stored titles and the logic that matches on them
 // keep the raw spelling.
 func ToolDisplayTitle(title string) string {
-	trimmed := strings.TrimSpace(title)
-	strippedRun, rest := false, trimmed
-	if after, ok := strings.CutPrefix(trimmed, "Run "); ok {
-		strippedRun, rest = true, strings.TrimLeftFunc(after, unicode.IsSpace)
+	if tool, suffix, ok := core.ParseMjolnirMCPToolTitle(title); ok {
+		return "mj_" + tool.Tool + suffix
 	}
-	name, suffix := rest, ""
-	if head, tail, ok := strings.Cut(rest, " "); ok {
-		if !isBracketedStatusSuffix(tail) {
-			return title
-		}
-		name, suffix = head, rest[len(head):]
-	}
-	if strippedRun && !isToolNameToken(name) {
+	name, suffix, strippedRun, ok := core.ToolTitleToken(title)
+	if !ok {
 		return title
 	}
-	// The first spelling that matches decides; its server must then be one
-	// of Mjolnir's.
-	server, tool, found := "", "", false
-	if after, ok := strings.CutPrefix(name, "mcp__"); ok {
-		server, tool, found = strings.Cut(after, "__")
-	}
-	if !found {
-		if after, ok := strings.CutPrefix(name, "mcp:"); ok {
-			server, tool, found = strings.Cut(after, "/")
-		}
-	}
-	if !found {
-		if after, ok := strings.CutPrefix(name, "mcp."); ok {
-			server, tool, found = strings.Cut(after, ".")
-		}
-	}
-	if !found {
-		if after, ok := strings.CutPrefix(name, "mcp_"); ok && strings.HasPrefix(after, "mj-") {
-			server, tool, found = strings.Cut(after, "_")
-		}
-	}
-	if !found {
-		server, tool, found = strings.Cut(name, ".")
-	}
-	if found && (strings.HasPrefix(server, "mj-") || strings.HasPrefix(server, "mj_")) && tool != "" &&
-		strings.IndexFunc(tool, func(c rune) bool {
-			return !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_')
-		}) < 0 {
-		return "mj_" + tool + suffix
+	if strippedRun && !core.IsToolNameToken(name) {
+		return title
 	}
 	if strippedRun {
-		return rest
+		return name + suffix
 	}
 	return title
-}
-
-// isBracketedStatusSuffix is whether tail is one complete `[status]`: a
-// non-empty text between a leading `[` and a trailing `]`, holding no other
-// bracket.
-func isBracketedStatusSuffix(tail string) bool {
-	inner, ok := strings.CutPrefix(tail, "[")
-	if !ok {
-		return false
-	}
-	inner, ok = strings.CutSuffix(inner, "]")
-	return ok && inner != "" && !strings.ContainsAny(inner, "[]")
-}
-
-func isToolNameToken(token string) bool {
-	return token != "" && strings.IndexFunc(token, func(c rune) bool {
-		return !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
-			c == '_' || c == '-' || c == '.' || c == ':' || c == '/')
-	}) < 0
 }
 
 func titleSource(title string) string {

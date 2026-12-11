@@ -324,7 +324,20 @@ func (c *HttpDaemonClient) RespondElicitation(ctx context.Context, sessionID, el
 	if err != nil {
 		return err
 	}
-	return c.PostJSONNoContent(ctx, path, request)
+	return classifyElicitationHTTPError(c.PostJSONNoContent(ctx, path, request))
+}
+
+// fork: classifyElicitationHTTPError attaches ElicitationAlreadyResolvedRefusal
+// when the daemon responds 409 elicitation_already_resolved or 410 Gone.
+func classifyElicitationHTTPError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var api *HttpApiError
+	if errors.As(err, &api) && ((api.Code != nil && *api.Code == core.ElicitationAlreadyResolvedCode) || api.Status == http.StatusGone) {
+		return core.ElicitationAlreadyResolvedRefusal().Wrap(err)
+	}
+	return err
 }
 
 func (c *HttpDaemonClient) RecordAbandonedPrompt(ctx context.Context, sessionID string, request AbandonedPromptRequest) error {
@@ -595,7 +608,7 @@ func (c *HttpDaemonClient) ImportSessionObserved(
 	select {
 	case <-cancel:
 		stop()
-		<-done
+		<-done //nolint:errcheck // the upload's error only reports the stop above
 		err = errUploadCancelled
 	case err = <-done:
 		// Rust's select is biased towards the cancellation.
@@ -611,7 +624,7 @@ func (c *HttpDaemonClient) ImportSessionObserved(
 	// writing, which bounds the wait.
 	stop()
 	owner.Lock()
-	owner.Unlock()
+	owner.Unlock() //nolint:staticcheck // SA2001: waits for the body to close
 	return err
 }
 
