@@ -54,6 +54,14 @@ export const LOCAL_POST_POLL_MS = 15_000;
 /** Maximum sub-agent rows rendered beneath the thread header before folding into "… N more". */
 export const MAX_ABOARD_SUBAGENT_ROWS = 8;
 
+/** Cap applied to the sub-agent name column on narrow terminals before state is ever cut. */
+export const MAX_SUBAGENT_NAME_COL = 28;
+
+const SUBAGENT_LEAD = "  ↳ ";
+const SUBAGENT_GUTTER = "  ";
+/** Minimum task-column width to aim for before capping an overly long name column. */
+const MIN_SUBAGENT_TASK_COL = 12;
+
 export interface LocalPostPollOptions {
   now: number;
   lastReadAt: number;
@@ -115,6 +123,7 @@ export const PLAIN_THEME: HeaderTheme = {
 };
 
 export type TruncateFn = (line: string, width: number) => string;
+export type MeasureFn = (text: string) => number;
 
 // ---------------------------------------------------------------------------
 // Local officer & speaker label resolution (Task A)
@@ -478,9 +487,10 @@ export function truncatePlain(line: string, width: number): string {
 }
 
 /**
- * Render the thread view's header line plus one row per aboard sub-agent (and an
- * optional "… N more" line when capped). With no sub-agents aboard, returns only
- * the single header line, identical to before.
+ * Render the thread view's header line plus an aligned three-column table
+ * (name, state, task) for aboard sub-agents (and an optional "… N more" line
+ * when capped). With no sub-agents aboard, returns only the single header line,
+ * byte-identical to before.
  */
 export function renderThreadHeader(opts: {
   sessionId: string;
@@ -491,9 +501,11 @@ export function renderThreadHeader(opts: {
   width: number;
   theme?: HeaderTheme;
   truncate?: TruncateFn;
+  measure?: MeasureFn;
 }): string[] {
   const theme = opts.theme ?? PLAIN_THEME;
   const truncate = opts.truncate ?? truncatePlain;
+  const measure = opts.measure ?? displayWidth;
   const width = Math.max(1, Math.trunc(opts.width));
 
   const who = sessionAgentLabel(opts.officer);
@@ -510,18 +522,73 @@ export function renderThreadHeader(opts: {
     (machine ? theme.fg("dim", ` · ${machine}`) : "");
 
   const lines = [truncate(head, width)];
-  for (const sub of opts.aboard.shown) {
-    const name = cleanName(sub.name);
-    const stateText = cleanName(sub.state.text);
-    const task = cleanName(sub.task);
-    const nameColor = sub.bucket === SUBAGENT_FINISHED && sub.state.tone !== "error" ? "muted" : "accent";
-    const row =
-      theme.fg("dim", "  ↳ ") +
-      theme.fg(nameColor, name) +
-      theme.fg("dim", " · ") +
-      theme.fg(sub.state.tone, stateText) +
-      (task ? theme.fg("dim", ` · ${task}`) : "");
-    lines.push(truncate(row, width));
+  if (opts.aboard.shown.length > 0) {
+    const cells = opts.aboard.shown.map((sub) => {
+      const name = cleanName(sub.name);
+      const stateText = cleanName(sub.state.text);
+      const task = cleanName(sub.task);
+      const nameColor = sub.bucket === SUBAGENT_FINISHED && sub.state.tone !== "error" ? "muted" : "accent";
+      return {
+        name,
+        stateText,
+        task,
+        nameW: measure(name),
+        stateW: measure(stateText),
+        taskW: measure(task),
+        nameColor,
+        tone: sub.state.tone,
+      };
+    });
+
+    const leadW = measure(SUBAGENT_LEAD);
+    const gutterW = measure(SUBAGENT_GUTTER);
+    const maxName = Math.max(...cells.map((c) => c.nameW));
+    const maxState = Math.max(...cells.map((c) => c.stateW));
+    const maxTask = Math.max(...cells.map((c) => c.taskW));
+    const hasAnyTask = maxTask > 0;
+
+    let nameCol = maxName;
+    const stateCol = maxState;
+    let taskCol = 0;
+
+    if (hasAnyTask) {
+      let availTask = width - (leadW + nameCol + gutterW + stateCol + gutterW);
+      if (availTask < Math.min(maxTask, MIN_SUBAGENT_TASK_COL) && nameCol > MAX_SUBAGENT_NAME_COL) {
+        nameCol = MAX_SUBAGENT_NAME_COL;
+        availTask = width - (leadW + nameCol + gutterW + stateCol + gutterW);
+      }
+      const maxNameBeforeCuttingState = width - (leadW + gutterW + stateCol);
+      if (nameCol > maxNameBeforeCuttingState) {
+        nameCol = Math.max(1, maxNameBeforeCuttingState);
+        availTask = width - (leadW + nameCol + gutterW + stateCol + gutterW);
+      }
+      taskCol = availTask >= 2 ? Math.min(maxTask, availTask) : 0;
+    } else {
+      const maxNameBeforeCuttingState = width - (leadW + gutterW + stateCol);
+      if (nameCol > maxNameBeforeCuttingState) {
+        nameCol = Math.max(1, maxNameBeforeCuttingState);
+      }
+    }
+
+    for (const cell of cells) {
+      const fittedName = cell.nameW > nameCol ? truncate(cell.name, nameCol) : cell.name;
+      const namePad = " ".repeat(Math.max(0, nameCol - measure(fittedName)));
+      const fittedTask =
+        taskCol > 0 && cell.task
+          ? cell.taskW > taskCol
+            ? truncate(cell.task, taskCol)
+            : cell.task
+          : "";
+      const statePad = fittedTask ? " ".repeat(Math.max(0, stateCol - cell.stateW)) : "";
+      const row =
+        theme.fg("dim", SUBAGENT_LEAD) +
+        theme.fg(cell.nameColor, fittedName) +
+        namePad +
+        SUBAGENT_GUTTER +
+        theme.fg(cell.tone, cell.stateText) +
+        (fittedTask ? statePad + SUBAGENT_GUTTER + theme.fg("dim", fittedTask) : "");
+      lines.push(truncate(row, width));
+    }
   }
   if (opts.aboard.overflow > 0) {
     lines.push(truncate(theme.fg("dim", `  … ${opts.aboard.overflow} more`), width));

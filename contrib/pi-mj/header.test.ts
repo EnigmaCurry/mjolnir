@@ -507,13 +507,260 @@ test("renderThreadHeader: header plus three aboard sub-agent rows at 80 columns"
 
   assert.equal(rendered.length, 4);
   for (const line of rendered) {
-    assert.ok([...line].length <= 80, `exceeded 80 cols (${[...line].length}): ${line}`);
+    assert.ok(displayWidth(line) <= 80, `exceeded 80 cols (${displayWidth(line)}): ${line}`);
     assert.doesNotMatch(line, CONTROL_ONE_LINE);
   }
   assert.equal(rendered[0], "◆ Glyph Construct · 9af81c3f Glyph Construct → idle · Main Bridge, the conn");
-  assert.equal(rendered[1], "  ↳ Lt. Glyph Bot Quade · working · Console officer names and aboard sub-agent …");
-  assert.equal(rendered[2], "  ↳ Lt. Glyph Bot Abara · needs you · Confirm shader fallback on Apple M1");
-  assert.equal(rendered[3], "  ↳ Lt. Glyph Bot Solis · finishing · Audit display.ts terminal cleaners and st…");
+  assert.equal(rendered[1], "  ↳ Lt. Glyph Bot Quade  working    Console officer names and aboard sub-agent …");
+  assert.equal(rendered[2], "  ↳ Lt. Glyph Bot Abara  needs you  Confirm shader fallback on Apple M1");
+  assert.equal(rendered[3], "  ↳ Lt. Glyph Bot Solis  finishing  Audit display.ts terminal cleaners and stre…");
+
+  // At 120 columns all three tasks fit untruncated and stay aligned.
+  const rendered120 = renderThreadHeader({
+    sessionId: constructId,
+    sessionTitle: "Glyph Construct",
+    phase: "idle",
+    officer: constructOfficer,
+    aboard,
+    width: 120,
+    theme: PLAIN_THEME,
+  });
+  assert.equal(rendered120.length, 4);
+  for (const line of rendered120) assert.ok(displayWidth(line) <= 120);
+  assert.equal(rendered120[0], "◆ Glyph Construct · 9af81c3f Glyph Construct → idle · Main Bridge, the conn");
+  assert.equal(rendered120[1], "  ↳ Lt. Glyph Bot Quade  working    Console officer names and aboard sub-agent header rows");
+  assert.equal(rendered120[2], "  ↳ Lt. Glyph Bot Abara  needs you  Confirm shader fallback on Apple M1");
+  assert.equal(rendered120[3], "  ↳ Lt. Glyph Bot Solis  finishing  Audit display.ts terminal cleaners and stream boundary handling");
+});
+
+test("table alignment: varying name/state lengths, wide CJK/emoji, narrow 60/40 cols, 1 row, and 8 rows + overflow", () => {
+  const parent = "9af81c3f02e8ed26db6d9521bde86dff";
+  const colOf = (line: string, needle: string): number => {
+    const idx = line.indexOf(needle);
+    assert.ok(idx >= 0, `expected ${JSON.stringify(needle)} in ${JSON.stringify(line)}`);
+    return displayWidth(line.slice(0, idx));
+  };
+
+  // 1. Varying name and state lengths align on exact display columns with two-space gutters.
+  const mixedRows: SubagentRow[] = [
+    subRow("s1", parent, { title: "Short task", state: "running", lifecycle: "live", chat_phase: "running", last_activity_at_ms: T0 - 1_000 }),
+    subRow("s2", parent, { title: "Check bridge shaders", state: "running", lifecycle: "live", chat_phase: "idle", attention: "unreachable", last_activity_at_ms: T0 - 2_000 }),
+    subRow("s3", parent, { title: "Verify idle row", state: "running", lifecycle: "live", chat_phase: "idle", last_activity_at_ms: T0 - 3_000 }),
+    subRow("s4", parent, { title: "Crash triage", state: "error", lifecycle: "failed", chat_phase: "idle", attention: "failed", last_activity_at_ms: T0 - 4_000 }),
+  ];
+  const mixedOfficers = new Map<string, ShipOfficer>([
+    ["s1", { title: "Lt. Hale" }],
+    ["s2", { title: "Lt. Glyph Bot Castell" }],
+    ["s3", { title: "Ens. Bo" }],
+    ["s4", { title: "Lt. Glyph Bot Quade" }],
+  ]);
+  const mixedAboard = aboardSubagents(mixedRows, parent, {
+    now: T0,
+    officers: mixedOfficers,
+    shipAboard: new Set(mixedOfficers.keys()),
+  });
+  const mixedLines = renderThreadHeader({
+    sessionId: parent,
+    sessionTitle: "Glyph Construct",
+    phase: "idle",
+    officer: { title: "Glyph Construct" },
+    aboard: mixedAboard,
+    width: 100,
+  });
+  assert.equal(mixedLines.length, 5);
+  // Longest name is "Lt. Glyph Bot Castell" (21 cols) -> state starts at 4 + 21 + 2 = 27.
+  // Longest state is "unreachable" (11 cols) -> task starts at 27 + 11 + 2 = 40.
+  assert.equal(colOf(mixedLines[1], "working"), 27);
+  assert.equal(colOf(mixedLines[2], "unreachable"), 27);
+  assert.equal(colOf(mixedLines[3], "idle"), 27);
+  assert.equal(colOf(mixedLines[4], "failed"), 27);
+  assert.equal(colOf(mixedLines[1], "Short task"), 40);
+  assert.equal(colOf(mixedLines[2], "Check bridge shaders"), 40);
+  assert.equal(colOf(mixedLines[3], "Verify idle row"), 40);
+  assert.equal(colOf(mixedLines[4], "Crash triage"), 40);
+
+  // 2. Wide CJK, emoji, ZWJ sequences, and combining marks stay aligned by display width.
+  const wideRows: SubagentRow[] = [
+    subRow("w1", parent, { title: "日本語タスク", last_activity_at_ms: T0 - 1_000 }),
+    subRow("w2", parent, { title: "Fix e\u0301clair build", state: "running", lifecycle: "live", chat_phase: "idle", attention: "needs_input", last_activity_at_ms: T0 - 2_000 }),
+    subRow("w3", parent, { title: "Plain ASCII", last_activity_at_ms: T0 - 3_000 }),
+  ];
+  const wideOfficers = new Map<string, ShipOfficer>([
+    ["w1", { title: "Lt. 🚀太郎" }], // display width 10 (code points 7)
+    ["w2", { title: "Lt. 👩‍👩‍👧‍👦 e\u0301" }], // display width 8
+    ["w3", { title: "Lt. Glyph Bot Quade" }], // display width 19
+  ]);
+  const wideAboard = aboardSubagents(wideRows, parent, {
+    now: T0,
+    officers: wideOfficers,
+    shipAboard: new Set(wideOfficers.keys()),
+  });
+  const wideLines = renderThreadHeader({
+    sessionId: parent,
+    sessionTitle: "Glyph Construct",
+    phase: "idle",
+    officer: { title: "Glyph Construct" },
+    aboard: wideAboard,
+    width: 80,
+  });
+  // Max name width = 19 -> state at col 25, task at col 36 on every row regardless of CJK/emoji/ZWJ/combining marks.
+  assert.equal(colOf(wideLines[1], "working"), 25);
+  assert.equal(colOf(wideLines[2], "working"), 25);
+  assert.equal(colOf(wideLines[3], "needs you"), 25);
+  assert.equal(colOf(wideLines[1], "日本語タスク"), 36);
+  assert.equal(colOf(wideLines[2], "Plain ASCII"), 36);
+  assert.equal(colOf(wideLines[3], "Fix e\u0301clair build"), 36);
+
+  // 3. Narrow terminal (60 cols): task truncates first; an oversized name caps at 28 cols before state is ever cut.
+  const longNameRows: SubagentRow[] = [
+    subRow("n1", parent, {
+      title: "Investigate intermittent macOS test hang on apple-m1 runner",
+      state: "running",
+      lifecycle: "live",
+      chat_phase: "running",
+      last_activity_at_ms: T0 - 1_000,
+    }),
+    subRow("n2", parent, {
+      title: "Confirm shader fallback on Apple M1 with extra detail",
+      state: "running",
+      lifecycle: "live",
+      chat_phase: "idle",
+      attention: "needs_input",
+      last_activity_at_ms: T0 - 2_000,
+    }),
+  ];
+  const longNameOfficers = new Map<string, ShipOfficer>([
+    ["n1", { title: "Lt. Commander Very Long Officer Name Exceeding Cap" }], // 50 cols -> capped to 28
+    ["n2", { title: "Lt. Quade" }], // 9 cols
+  ]);
+  const longNameAboard = aboardSubagents(longNameRows, parent, {
+    now: T0,
+    officers: longNameOfficers,
+    shipAboard: new Set(longNameOfficers.keys()),
+  });
+  const narrow60 = renderThreadHeader({
+    sessionId: parent,
+    sessionTitle: "Glyph Construct",
+    phase: "idle",
+    officer: { title: "Glyph Construct" },
+    aboard: longNameAboard,
+    width: 60,
+  });
+  for (const l of narrow60) assert.ok(displayWidth(l) <= 60, `overflow at 60: ${displayWidth(l)} ${l}`);
+  // Name capped at 28 -> state at 4 + 28 + 2 = 34, task at 34 + 9 + 2 = 45 (15 cols with ellipsis).
+  assert.equal(colOf(narrow60[1], "working"), 34);
+  assert.equal(colOf(narrow60[2], "needs you"), 34);
+  assert.ok(narrow60[1].endsWith("…"));
+  assert.ok(narrow60[2].endsWith("…"));
+
+  // 4. Very narrow terminal (40 cols): name shrinks further so state ("needs you") is NEVER cut.
+  const narrow40 = renderThreadHeader({
+    sessionId: parent,
+    sessionTitle: "Glyph Construct",
+    phase: "idle",
+    officer: { title: "Glyph Construct" },
+    aboard: longNameAboard,
+    width: 40,
+  });
+  for (const l of narrow40) assert.ok(displayWidth(l) <= 40, `overflow at 40: ${displayWidth(l)} ${l}`);
+  assert.ok(narrow40[1].includes("working"), `state cut at 40 cols: ${narrow40[1]}`);
+  assert.ok(narrow40[2].includes("needs you"), `state cut at 40 cols: ${narrow40[2]}`);
+  assert.equal(colOf(narrow40[1], "working"), colOf(narrow40[2], "needs you"));
+
+  // 40 cols with normal 19-col names still keeps name + state intact and truncates task with ellipsis.
+  const normal40 = renderThreadHeader({
+    sessionId: parent,
+    sessionTitle: "Glyph Construct",
+    phase: "idle",
+    officer: { title: "Glyph Construct" },
+    aboard: aboardSubagents(
+      [
+        subRow("a1", parent, { title: "Console officer names", last_activity_at_ms: T0 - 1_000 }),
+        subRow("a2", parent, { title: "Confirm shader", state: "running", lifecycle: "live", chat_phase: "idle", attention: "needs_input", last_activity_at_ms: T0 - 2_000 }),
+      ],
+      parent,
+      {
+        now: T0,
+        officers: new Map([
+          ["a1", { title: "Lt. Glyph Bot Quade" }],
+          ["a2", { title: "Lt. Glyph Bot Abara" }],
+        ]),
+        shipAboard: new Set(["a1", "a2"]),
+      },
+    ),
+    width: 40,
+  });
+  for (const l of normal40) assert.ok(displayWidth(l) <= 40);
+  assert.equal(normal40[1], "  ↳ Lt. Glyph Bot Quade  working    Con…");
+  assert.equal(normal40[2], "  ↳ Lt. Glyph Bot Abara  needs you  Con…");
+
+  // 5. One row (with task, and without task — no trailing spaces).
+  const oneWithTask = renderThreadHeader({
+    sessionId: parent,
+    sessionTitle: "Glyph Construct",
+    phase: "idle",
+    officer: { title: "Glyph Construct" },
+    aboard: aboardSubagents(
+      [subRow("o1", parent, { title: "Run tests" })],
+      parent,
+      { now: T0, officers: new Map([["o1", { title: "Lt. Glyph Bot Quade" }]]), shipAboard: new Set(["o1"]) },
+    ),
+    width: 80,
+  });
+  assert.equal(oneWithTask[1], "  ↳ Lt. Glyph Bot Quade  working  Run tests");
+
+  const oneNoTask = renderThreadHeader({
+    sessionId: parent,
+    sessionTitle: "Glyph Construct",
+    phase: "idle",
+    officer: { title: "Glyph Construct" },
+    aboard: aboardSubagents([subRow("o2", parent, { title: "Check shader build", subagent_task_name: "Check shader build" })], parent, { now: T0 }),
+    width: 80,
+  });
+  assert.equal(oneNoTask[1], "  ↳ Check shader build  working");
+
+  // 6. Eight rows (all aligned, no overflow) and 11 rows (7 aligned + "  … 4 more").
+  const eightSubs = Array.from({ length: 8 }, (_, i) =>
+    subRow(`e-${i}`, parent, {
+      title: `Task number ${i}`,
+      state: "running",
+      lifecycle: "live",
+      chat_phase: i === 7 ? "idle" : "running",
+      attention: i === 7 ? "needs_input" : undefined,
+      last_activity_at_ms: T0 - i * 1_000,
+    }),
+  );
+  const eightOfficers = new Map<string, ShipOfficer>(
+    eightSubs.map((r, i) => [r.id, { title: i % 2 === 0 ? `Lt. Bot ${i}` : `Lt. Glyph Bot Longer${i}` }]),
+  );
+  const eightRendered = renderThreadHeader({
+    sessionId: parent,
+    sessionTitle: "Glyph Construct",
+    phase: "idle",
+    officer: { title: "Glyph Construct" },
+    aboard: aboardSubagents(eightSubs, parent, { now: T0, officers: eightOfficers, shipAboard: new Set(eightOfficers.keys()) }),
+    width: 80,
+  });
+  assert.equal(eightRendered.length, 9); // 1 header + 8 aligned rows
+  const stateCol8 = colOf(eightRendered[1], "working");
+  for (let i = 1; i <= 7; i++) assert.equal(colOf(eightRendered[i], "working"), stateCol8);
+  assert.equal(colOf(eightRendered[8], "needs you"), stateCol8);
+
+  const elevenSubs = Array.from({ length: 11 }, (_, i) =>
+    subRow(`x-${i}`, parent, { title: `Overflow task ${i}`, last_activity_at_ms: T0 - i * 1_000 }),
+  );
+  const elevenRendered = renderThreadHeader({
+    sessionId: parent,
+    sessionTitle: "Glyph Construct",
+    phase: "idle",
+    officer: { title: "Glyph Construct" },
+    aboard: aboardSubagents(elevenSubs, parent, { now: T0 }),
+    width: 80,
+  });
+  assert.equal(elevenRendered.length, 9); // 1 header + 7 rows + 1 overflow
+  assert.equal(elevenRendered[8], "  … 4 more");
+  const stateCol11 = colOf(elevenRendered[1], "working");
+  for (let i = 1; i <= 7; i++) assert.equal(colOf(elevenRendered[i], "working"), stateCol11);
 });
 
 test("local post poll throttle: 15 s routine cadence and immediate forced refresh", () => {

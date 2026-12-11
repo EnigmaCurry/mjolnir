@@ -89,10 +89,11 @@ pi's chat, with an input line of its own: the session's conversation (from its
 last context clear), its officer, state, questions and problems. When sub-agents
 of the attached session are currently aboard (working, needing you, or finished
 and still listed by `agent-face away` — or finished within 120 seconds when the
-ship's list is unavailable), the header expands one row per aboard sub-agent
-with its name (lieutenant name where known, else its task name), state
-(`working`, `needs you`, `failed`, `idle`/`finishing`), and task title, ordered
-working first, then needing you, then just-finished, capped at 8 rows total
+ship's list is unavailable), the header expands an aligned three-column table
+under the header line — one row per aboard sub-agent with its name (lieutenant
+name where known, else its task name), state (`working`, `needs you`, `failed`,
+`idle`/`finishing`), and task title — ordered working first, then needing you,
+then just-finished, capped at 8 rows total
 (counting `… N more` inside the budget, and scaled down on small terminals so
 the conversation keeps at least 4 lines; with no sub-agent aboard the header is
 unchanged; `header.ts`, tried by `node --test contrib/pi-mj/header.test.ts`). pi's chat
