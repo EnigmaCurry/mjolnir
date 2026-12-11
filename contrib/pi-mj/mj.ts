@@ -60,6 +60,21 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import {
+  BellController,
+  collectAttentionItems,
+  collectScopedSessionIds,
+  DecisionCardStore,
+  executeDismissAll,
+  executeDismissItem,
+  findAttentionHitAtPoint,
+  LocalDismissalStore,
+  MAX_ATTENTION_ROWS,
+  renderAttentionStrip,
+  type AttentionHit,
+  type AttentionItem,
+  type DecisionCardWire,
+} from "./attention.ts";
+import {
   buildOptionLabels,
   createAutoAskTracker,
   createThreadOverlayGate,
@@ -170,17 +185,19 @@ interface Row {
   chat_phase?: "idle" | "running" | "closing" | "closed";
   /** failed, unreachable, needs_input, important, unread, working, idle, ... */
   attention?: string;
+  notifications_ignored?: boolean;
   /** What the Inbox shows for the session: its question or important reply. */
   notification_card?: {
+    since_ms?: number;
     badge: string;
     /** `message.found` is the id of the agent's message, not its text: see noticeText. */
-    entries?: { completed_ordinal: number; message: string | { found: string } }[];
+    entries?: { completed_ordinal: number; completed_at_ms?: number; kind?: string; message: string | { found: string } }[];
     dismissal: unknown;
     holder?: string | null;
     form?: { request_id: string; raised_at_ms?: number; message?: string } | null;
   } | null;
   /** What dismissing a failure sends back (when there is no card). */
-  notification_dismissal?: { failure?: { last_error?: string } } | Record<string, unknown> | null;
+  notification_dismissal?: { failure?: { generation?: number; state?: string; last_error?: string } } | Record<string, unknown> | null;
   transitioning?: boolean;
   /** Plan mode: the agent plans and asks for approval before it changes anything. */
   plan_mode_active?: boolean;
@@ -208,6 +225,7 @@ interface Row {
   has_error?: boolean;
   updated_at?: string;
   last_activity_at_ms?: number;
+  last_message_at_ms?: number;
 }
 
 /** One of a session's settings, from its `config_options` (`GET /sessions/{id}`). */
@@ -1240,13 +1258,232 @@ export default function (pi: ExtensionAPI) {
     return `${r.attention}:${JSON.stringify(dismissalTarget(r))}:${r.notification_card?.entries?.length ?? 0}`;
   }
 
+  /** Open Decision Cards from Mjolnir v3.3.0's `decision_cards_*` SSE frames. */
+  const decisionCards = new DecisionCardStore();
+  /** Locally dismissed attention items (persisted across pi restarts for kinds with no daemon dismissal). */
+  const localDismissals = new LocalDismissalStore();
+  /** Optimistically hidden item IDs while a daemon dismissal request is in flight or awaiting the next feed delta. */
+  const pendingDismissals = new Set<string>();
+  let initialSnapshotSeen = false;
+  const bellController = new BellController({
+    beforeBell: () => {
+      refresh();
+    },
+  });
+
+  function currentAttentionItems(includePending = false): AttentionItem[] {
+    return collectAttentionItems({
+      sessions,
+      decisionCards: decisionCards.values(),
+      rootSessionId: ROOT || undefined,
+      resolveOfficer: officerOf,
+      resolveNoticeText: (r) => noticeText(r as Row),
+      locallyDismissed: localDismissals,
+      pendingDismissals: includePending ? undefined : pendingDismissals,
+    });
+  }
+
+  function reconcileAttention(baseline: boolean): void {
+    // Prune optimistic pendingDismissals once the daemon's own state drops the item.
+    const rawItems = currentAttentionItems(true);
+    const rawIds = new Set(rawItems.map((i) => i.id));
+    for (const id of [...pendingDismissals]) {
+      if (!rawIds.has(id)) pendingDismissals.delete(id);
+    }
+    // Un-suppress unreachable local dismissals once that outage episode ends.
+    const activeUnreachable = new Set<string>();
+    for (const r of sessions.values()) {
+      if (r.attention !== "unreachable") continue;
+      const ts = r.last_activity_at_ms ?? r.last_message_at_ms ?? (r.updated_at ? Date.parse(r.updated_at) || 0 : 0);
+      activeUnreachable.add(`unreachable:${r.id}:${ts}`);
+    }
+    localDismissals.reconcileActive(activeUnreachable);
+
+    const visible = currentAttentionItems();
+    for (const item of visible) {
+      if (item.kind === "question" || item.kind === "important") {
+        const row = sessions.get(item.sessionId);
+        if (row) noticeText(row);
+      }
+    }
+    bellController.observe(visible, baseline);
+  }
+
+  type AttentionFlash = (text: string, tone?: "accent" | "warning" | "error") => void;
+
+  function reportAttention(ctx: ExtensionContext, text: string, tone: "accent" | "warning" | "error", flashCb?: AttentionFlash): void {
+    if (flashCb) flashCb(text, tone);
+    else notify(ctx, `mj: ${text}`, tone === "accent" ? "info" : tone);
+  }
+
+  async function dismissAttentionItem(ctx: ExtensionContext, item: AttentionItem, flashCb?: AttentionFlash): Promise<void> {
+    pendingDismissals.add(item.id);
+    refresh();
+    const res = await executeDismissItem(item, {
+      postAction: (body) => daemon.request("POST", "/actions", body),
+      localStore: localDismissals,
+    });
+    if (!res.ok) {
+      pendingDismissals.delete(item.id);
+      reportAttention(ctx, res.message, "error", flashCb);
+    } else {
+      if (res.via === "local") pendingDismissals.delete(item.id);
+      reportAttention(ctx, res.message, "accent", flashCb);
+    }
+    refresh();
+  }
+
+  async function dismissAllAttentionItems(ctx: ExtensionContext, flashCb?: AttentionFlash): Promise<void> {
+    const items = currentAttentionItems();
+    const eligible = items.filter((i) => i.dismissAllEligible);
+    for (const item of eligible) pendingDismissals.add(item.id);
+    refresh();
+    const outcome = await executeDismissAll(items, {
+      postAction: (body) => daemon.request("POST", "/actions", body),
+      localStore: localDismissals,
+    });
+    if (outcome.failed > 0) {
+      // Clear pending flags so any failed items reappear until the feed settles.
+      for (const item of eligible) pendingDismissals.delete(item.id);
+      reportAttention(ctx, outcome.message, "warning", flashCb);
+    } else {
+      for (const item of eligible) {
+        if (!item.daemonDismissible) pendingDismissals.delete(item.id);
+      }
+      reportAttention(ctx, outcome.message, "accent", flashCb);
+    }
+    refresh();
+  }
+
+  async function openDecisionDialog(ctx: ExtensionContext, item: AttentionItem, flashCb?: AttentionFlash): Promise<void> {
+    const card: DecisionCardWire | undefined = decisionCards.get(item.decisionCard?.decision_id ?? "") ?? item.decisionCard;
+    if (!card) return;
+    if (card.suspended) {
+      return reportAttention(ctx, `${item.who}: session is suspended — resume it to answer this decision`, "warning", flashCb);
+    }
+    const isReview = card.kind === "review_checkin";
+    const opts = card.options ?? [];
+    const NOTE_CHOICE = "Write a note…";
+    const DISMISS_CHOICE = "Dismiss decision (just a notification)";
+    const CANCEL_CHOICE = "Cancel";
+    const optionEntries = opts.map((o) => {
+      const rec = o.recommended ? " (recommended)" : "";
+      const cons = o.consequence ? ` — ${o.consequence}` : "";
+      return { id: o.id, label: cleanLine(`${o.label}${rec}${cons}`) };
+    });
+    const labels = [...optionEntries.map((o) => o.label), NOTE_CHOICE, ...(isReview ? [] : [DISMISS_CHOICE]), CANCEL_CHOICE];
+    const headerParts = [cleanName(card.headline) || "Decision"];
+    if (card.recommendation) headerParts.push(`Recommendation: ${cleanLine(card.recommendation)}`);
+    else if (card.summary) headerParts.push(cleanLine(card.summary.split(/\r?\n/)[0] ?? ""));
+    const title = `${item.who} — ${headerParts.join("\n")}`;
+
+    const run = async (): Promise<void> => {
+      const picked = await uiSelect(ctx, title, labels);
+      if (!picked || picked === CANCEL_CHOICE) return;
+      if (picked === DISMISS_CHOICE) {
+        await dismissAttentionItem(ctx, item, flashCb);
+        return;
+      }
+      if (picked === NOTE_CHOICE) {
+        const noteText = await uiInput(ctx, `${item.who}: note for "${cleanName(card.headline) || "decision"}"`, "Type your response…");
+        if (!noteText || !noteText.trim()) return;
+        try {
+          pendingDismissals.add(item.id);
+          refresh();
+          await daemon.request("POST", "/actions", {
+            action: "respond-decision",
+            session_id: card.session_id,
+            decision_id: card.decision_id,
+            kind: "note",
+            note: noteText.trim(),
+          });
+          reportAttention(ctx, `sent decision note to ${item.who}`, "accent", flashCb);
+        } catch (e) {
+          pendingDismissals.delete(item.id);
+          reportAttention(ctx, `could not send decision note: ${(e as Error).message}`, "error", flashCb);
+        }
+        refresh();
+        return;
+      }
+      const chosenOpt = optionEntries.find((o) => o.label === picked);
+      if (!chosenOpt) return;
+      try {
+        pendingDismissals.add(item.id);
+        refresh();
+        await daemon.request("POST", "/actions", {
+          action: "respond-decision",
+          session_id: card.session_id,
+          decision_id: card.decision_id,
+          kind: "option",
+          option_id: chosenOpt.id,
+        });
+        reportAttention(ctx, `answered ${item.who}'s decision`, "accent", flashCb);
+      } catch (e) {
+        pendingDismissals.delete(item.id);
+        reportAttention(ctx, `could not answer decision: ${(e as Error).message}`, "error", flashCb);
+      }
+      refresh();
+    };
+    if (threadClose) await aside(run);
+    else await run();
+  }
+
+  function activateAttentionHit(ctx: ExtensionContext, hit: AttentionHit, flashCb?: AttentionFlash): void {
+    if (hit.action === "dismiss_all") {
+      void dismissAllAttentionItems(ctx, flashCb);
+      return;
+    }
+    const item = hit.item;
+    if (!item) return;
+    if (hit.action === "dismiss") {
+      void dismissAttentionItem(ctx, item, flashCb);
+      return;
+    }
+    if (item.kind === "form") {
+      void answer(ctx, item.sessionId, { holder: item.holderId, targetRequestId: item.formRequestId });
+      return;
+    }
+    if (item.kind === "decision" || item.kind === "review_checkin") {
+      void openDecisionDialog(ctx, item, flashCb);
+      return;
+    }
+    void dismissAttentionItem(ctx, item, flashCb);
+  }
+
+  function dismissTopAttentionItem(ctx: ExtensionContext, flashCb?: AttentionFlash): void {
+    const items = currentAttentionItems();
+    if (!items.length) {
+      reportAttention(ctx, "no notifications to dismiss", "accent", flashCb);
+      return;
+    }
+    const dismissible = items.find((i) => i.dismissAllEligible);
+    if (dismissible) {
+      void dismissAttentionItem(ctx, dismissible, flashCb);
+      return;
+    }
+    // Only blocking forms or review check-ins remain: open the top one's dialog instead of discarding.
+    const top = items[0];
+    if (top.kind === "form") {
+      void answer(ctx, top.sessionId, { holder: top.holderId, targetRequestId: top.formRequestId });
+      return;
+    }
+    if (top.kind === "review_checkin" || top.kind === "decision") {
+      void openDecisionDialog(ctx, top, flashCb);
+      return;
+    }
+    void dismissAttentionItem(ctx, top, flashCb);
+  }
+
   /**
    * Alert in pi when a top-level session starts needing the person (a
    * question, a failure, an unreachable worker, an important reply), unless
    * it is the attached session. States seen in the first snapshot are not
    * news. Sub-agents' questions go to their parent, so they do not alert.
+   * In a single-session helm (`ROOT`), alerts stay scoped to its session tree.
    */
   function checkAlert(r: Row, initial: boolean): void {
+    const scoped = ROOT ? collectScopedSessionIds(sessions, ROOT) : null;
+    if (scoped && !scoped.has(r.id)) return;
     const key = r.subagent_parent_id ? null : alertKey(r);
     const before = alertSeen.get(r.id);
     alertSeen.set(r.id, key);
@@ -1363,6 +1600,43 @@ export default function (pi: ExtensionAPI) {
 
     if (!attached || THREAD_VIEW) {
       ui.ui.setWidget("mj", undefined);
+      if (attached && THREAD_VIEW) {
+        ui.ui.setWidget("mj-attention", undefined);
+      } else {
+        const attn = currentAttentionItems();
+        if (!attn.length) {
+          ui.ui.setWidget("mj-attention", undefined);
+        } else {
+          const ctx = ui;
+          ui.ui.setWidget("mj-attention", (tui, theme) => {
+            let widgetHits: AttentionHit[] = [];
+            return {
+              invalidate() {},
+              render(width: number): string[] {
+                const strip = renderAttentionStrip(currentAttentionItems(), {
+                  width,
+                  maxRows: MAX_ATTENTION_ROWS,
+                  now: Date.now(),
+                  screenYOffset: 0,
+                  theme,
+                  measure: visibleWidth,
+                  truncate: truncateToWidth,
+                });
+                widgetHits = strip.hits;
+                return strip.lines;
+              },
+              handleMouse(event: ThreadMouseEvent): ThreadMouseResult | undefined {
+                if (event.type !== "click" || event.button !== "left") return undefined;
+                const hit = findAttentionHitAtPoint(widgetHits, event.x, event.y);
+                if (!hit) return undefined;
+                activateAttentionHit(ctx, hit);
+                tui.requestRender();
+                return { handled: true, render: true };
+              },
+            };
+          });
+        }
+      }
       threadRedraw?.();
       return;
     }
@@ -1477,6 +1751,16 @@ export default function (pi: ExtensionAPI) {
   }
 
   function applyFrame(rawFrame: unknown): "snapshot" | "delta" | null {
+    const dec = decisionCards.applyFrame(rawFrame);
+    if (dec.handled) {
+      if (dec.committed) {
+        feedRevision += 1;
+        reconcileAttention(dec.isInitialCatchUp);
+        mapRedraw?.();
+        refresh();
+      }
+      return null;
+    }
     const classified = classifyFrame<Row>(rawFrame, cursor, { seenUnknownKinds: seenUnknownFrameKinds });
     if (classified.action === "resync") {
       cursor = null;
@@ -1486,7 +1770,9 @@ export default function (pi: ExtensionAPI) {
       return null;
     }
     const frameNow = Date.now();
+    const isInitialSnapshot = classified.action === "snapshot" && !initialSnapshotSeen;
     if (classified.action === "snapshot") {
+      initialSnapshotSeen = true;
       const snap = classified.frame;
       sessions.clear();
       // States already there when the console connects are not news.
@@ -1494,6 +1780,8 @@ export default function (pi: ExtensionAPI) {
         const clean = cleanRow(row);
         sessions.set(clean.id, clean);
         workTimes.observeRow(clean, frameNow);
+      }
+      for (const clean of sessions.values()) {
         checkAlert(clean, !alertSeen.has(clean.id));
       }
       workspaces.clear();
@@ -1539,6 +1827,7 @@ export default function (pi: ExtensionAPI) {
     }
     stampRows(sessions.values(), stamps, Date.now());
     activeFormWatch?.sync();
+    reconcileAttention(isInitialSnapshot);
     for (const [id, version] of Object.entries(frame.conversation_versions ?? {})) {
       versions.set(id, version.latest_seq);
     }
@@ -3650,7 +3939,7 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  const SUBCOMMANDS = ["map", "ls", "answer", "plan", "model", "effort", "fast", "diff", "export", "dismiss", "new", "attach", "detach", "say", "stop", "resume", "suspend", "restart", "move", "cancel", "destroy", "reload"];
+  const SUBCOMMANDS = ["map", "ls", "answer", "plan", "model", "effort", "fast", "diff", "export", "dismiss", "dismiss-all", "new", "attach", "detach", "say", "stop", "resume", "suspend", "restart", "move", "cancel", "destroy", "reload"];
   const TAKES_REF = ["answer", "plan", "dismiss", "attach", "resume", "suspend", "restart", "move", "cancel", "destroy"];
 
   async function resumeSession(ctx: ExtensionContext, arg: string): Promise<void> {
@@ -3786,6 +4075,7 @@ export default function (pi: ExtensionAPI) {
       let detailMaxScroll = 0;
       let detailCloseHit: { screenY: number; startX: number; endX: number } | null = null;
       let visibleToolHits: ScreenToolHit[] = [];
+      let visibleAttentionHits: AttentionHit[] = [];
       let allThreadTools: ToolCallRef[] = [];
       let toolPlacements: BodyToolPlacement[] = [];
       let lastBodyLength = 0;
@@ -4000,6 +4290,8 @@ export default function (pi: ExtensionAPI) {
         // cleared" mark (sinceClear), so no new pi session is needed.
         if (["/new", "/reset", "/clear"].includes(text)) return void say(ctx, "/clear");
         if (text === "/answer" || text === "/mj answer") return void answer(ctx, a.id);
+        if (text === "/dismiss" || text === "/mj dismiss") return void dismissTopAttentionItem(ctx, showFlash);
+        if (text === "/dismiss-all" || text === "/mj dismiss-all") return void dismissAllAttentionItems(ctx, showFlash);
         if (text === "/map" || text === "/mj") return end("map");
         // `/face ...` is agent-face's own command in this pi (face mode, and
         // `/face settings`, which is then this session's officer's): handed
@@ -4070,6 +4362,7 @@ export default function (pi: ExtensionAPI) {
             detailScroll = overlay.clampedScroll;
             detailMaxScroll = overlay.maxScroll;
             detailCloseHit = overlay.closeHit;
+            visibleAttentionHits = [];
             editorStartRow = rows;
             editorHeight = 0;
             return overlay.lines;
@@ -4215,8 +4508,20 @@ export default function (pi: ExtensionAPI) {
             for (const id of renderedEntries.keys()) if (!keep.has(id)) renderedEntries.delete(id);
           }
           if (!conv.all.length) body.push(theme.fg("dim", a.problem ? "" : "… reading its conversation"));
+          const attentionItems = currentAttentionItems();
+          const topRows = headerLines.length + 1;
+          const maxAttentionRows = Math.min(MAX_ATTENTION_ROWS, Math.max(0, rows - topRows - input.length - 2 - 4));
+          const strip = renderAttentionStrip(attentionItems, {
+            width,
+            maxRows: maxAttentionRows,
+            now,
+            screenYOffset: 0,
+            theme,
+            measure: visibleWidth,
+            truncate: truncateToWidth,
+          });
           const pendingForm = row ? pendingFormsInRow(row)[0] : undefined;
-          if ((row?.attention === "needs_input" || pendingForm) && !answering) {
+          if ((row?.attention === "needs_input" || pendingForm) && !answering && strip.lines.length === 0) {
             const asks = pendingForm
               ? [
                   `? ${sanitizeTerminalLine((pendingForm.message ?? "the agent has a question for you").split("\n")[0]) || "the agent has a question for you"} (/answer to answer it)`,
@@ -4233,11 +4538,12 @@ export default function (pi: ExtensionAPI) {
             ? theme.fg(flash.tone, flash.text)
             : theme.fg(
                 "dim",
-                `enter send · click/tab tools · !cmd · /answer · /copy · wheel/pgup/pgdn scroll · ${leave} · F1 map · F2 rooms · F3 post`,
+                `enter send · click/tab tools · alt+n dismiss · !cmd · /answer · /copy · wheel/pgup/pgdn scroll · ${leave} · F1 map · F2 rooms · F3 post`,
               );
-          const topRows = headerLines.length + 1;
-          const room = Math.max(1, rows - topRows - input.length - 2);
-          editorStartRow = topRows + room + 1;
+          const room = Math.max(1, rows - topRows - strip.lines.length - input.length - 2);
+          const attentionStartRow = topRows + room;
+          visibleAttentionHits = strip.hits.map((h) => ({ ...h, y: h.y + attentionStartRow }));
+          editorStartRow = topRows + room + strip.lines.length + 1;
           editorHeight = input.length;
           lastBodyLength = body.length;
           lastRoom = room;
@@ -4260,7 +4566,7 @@ export default function (pi: ExtensionAPI) {
             const cut = truncateToWidth(line, width);
             return cut + " ".repeat(Math.max(0, width - visibleWidth(cut)));
           };
-          return [...headerLines, rule, ...shown, rule, ...input, help].map(fit).slice(0, rows);
+          return [...headerLines, rule, ...shown, ...strip.lines, rule, ...input, help].map(fit).slice(0, rows);
         },
         handleMouse(event: ThreadMouseEvent): ThreadMouseResult | undefined {
           if (openTool) {
@@ -4292,6 +4598,11 @@ export default function (pi: ExtensionAPI) {
               forwardToEditor: editorMouse ? (e) => editorMouse.call(editor, e) : undefined,
               onWheel: (deltaUp) => stepScroll(deltaUp),
               onClick: (e) => {
+                const attnHit = findAttentionHitAtPoint(visibleAttentionHits, e.x, e.y);
+                if (attnHit) {
+                  activateAttentionHit(ctx, attnHit, showFlash);
+                  return true;
+                }
                 const hit = findToolAtPoint(visibleToolHits, e.x, e.y);
                 if (!hit) return false;
                 openToolCall(hit);
@@ -4366,6 +4677,16 @@ export default function (pi: ExtensionAPI) {
           if (matchesKey(data, "f1")) return end("map");
           if (matchesKey(data, "f2")) return handOver("ship:rooms", "", "F2");
           if (matchesKey(data, "f3")) return handOver("ship:post", "", "F3", refreshPostsNow);
+          if (matchesKey(data, "alt+n")) {
+            dismissTopAttentionItem(ctx, showFlash);
+            tui.requestRender();
+            return;
+          }
+          if (matchesKey(data, "alt+shift+n")) {
+            void dismissAllAttentionItems(ctx, showFlash);
+            tui.requestRender();
+            return;
+          }
           if (matchesKey(data, "ctrl+o") && allThreadTools.length > 0) {
             const target =
               (selectedToolKey ? allThreadTools.find((t) => t.key === selectedToolKey) : undefined) ??
@@ -4923,6 +5244,24 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  // Alt+N / Alt+Shift+N dismiss notifications from pi's prompt (and inside showThread).
+  pi.registerShortcut("alt+n", {
+    description: "Mjolnir: dismiss the newest notification (or open a blocking question)",
+    handler: async (ctx) => {
+      ui = ctx;
+      if (!ctx.hasUI || !feed) return;
+      dismissTopAttentionItem(ctx);
+    },
+  });
+  pi.registerShortcut("alt+shift+n", {
+    description: "Mjolnir: dismiss all dismissible notifications",
+    handler: async (ctx) => {
+      ui = ctx;
+      if (!ctx.hasUI || !feed) return;
+      await dismissAllAttentionItems(ctx);
+    },
+  });
+
   pi.registerCommand("mj", {
     description: "Mjolnir: /mj (map) | ls | new [--target T …] [PROMPT] | attach [ref] | detach | say TEXT | stop | answer | plan [on|off] | model [MODEL] | effort [LEVEL] | fast [on|off] | diff [PATH] | export | dismiss | resume | suspend | restart | move | cancel | destroy [ref] | reload (pi's /reload)",
     getArgumentCompletions: (prefix: string) => {
@@ -5011,6 +5350,9 @@ export default function (pi: ExtensionAPI) {
           if (row) notify(ctx, `mj: ${await dismiss(ctx, row)}`, "info");
           return;
         }
+        case "dismiss-all":
+          await dismissAllAttentionItems(ctx);
+          return;
         default:
           return notify(ctx, `unknown: /mj ${sub} (${SUBCOMMANDS.join(", ")})`, "warning");
       }
@@ -5452,6 +5794,10 @@ export default function (pi: ExtensionAPI) {
     threadClose?.();
     workTimes.clear();
     toolDetails.clear();
+    bellController.stop();
+    decisionCards.clear();
+    pendingDismissals.clear();
+    initialSnapshotSeen = false;
     ui = undefined; // refresh, footer, alerts and dialogs all need it
     mapRedraw = undefined;
     widgetRedraw = undefined;
