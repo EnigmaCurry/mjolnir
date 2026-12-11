@@ -74,7 +74,8 @@ its ship as an officer of its own. pi-mj reads away officers from
 attached, and resolves native local officers (such as Glyph Construct's own
 session, which talks directly to the local face instead of the away link) from
 `AGENT_FACE_CONSOLE_OF` (for `MJ_PI_ROOT`), `~/.config/agent-face/construct-session`,
-and `agent-face post`: the map shows each session's officer and where they are
+and `agent-face post` (polled only while a native officer's session is attached
+or the map is open): the map shows each session's officer and where they are
 on the ship after its line (`⚑ Lt. Tova Hale · Main Bridge, the conn`), and the
 thread header and agent lines in the attached session, the map's preview and
 pi's own chat use the officer's name instead of `Agent` (`You` stays; a session
@@ -89,11 +90,11 @@ of the attached session are currently aboard (working, needing you, or finished
 and still listed by `agent-face away` — or finished within 120 seconds when the
 ship's list is unavailable), the header expands one row per aboard sub-agent
 with its name (lieutenant name where known, else its task name), state
-(`working`, `needs you`, `idle`/`finishing`), and task title, ordered working
-first, then needing you, then just-finished, capped at 8 rows (plus `… N more`
-and scaled down on small terminals so the conversation stays visible; with no
-sub-agent aboard the header is unchanged; `header.ts`, tried by
-`node --test contrib/pi-mj/header.test.ts`). pi's chat
+(`working`, `needs you`, `failed`, `idle`/`finishing`), and task title, ordered
+working first, then needing you, then just-finished, capped at 8 rows total
+(counting `… N more` inside the budget, and scaled down on small terminals so
+the conversation keeps at least 4 lines; with no sub-agent aboard the header is
+unchanged; `header.ts`, tried by `node --test contrib/pi-mj/header.test.ts`). pi's chat
 stays pi's own agent's thread: nothing of the session is written into it, and
 pi's agent goes on working underneath while the view is up. Esc (or Ctrl+D
 on an empty input line, or `/detach`) pops out: back to pi, the session going on in the background as it

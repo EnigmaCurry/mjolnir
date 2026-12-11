@@ -203,6 +203,9 @@ export function subagentStateLabel(row: OrderRow): SubagentStateLabel {
   if (bucket === SUBAGENT_WORKING) {
     return { text: "working", tone: "success" };
   }
+  if (row.attention === "failed" || row.lifecycle === "failed" || row.state === "error") {
+    return { text: "failed", tone: "error" };
+  }
   if (row.state === "parked" || (row.lifecycle && row.lifecycle !== "live")) {
     return { text: "finishing", tone: "dim" };
   }
@@ -324,22 +327,128 @@ export function aboardSubagents(
   }
   all.sort((a, b) => a.bucket - b.bucket || b.at - a.at || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
   const cap = Math.max(0, Math.trunc(opts.maxRows ?? MAX_ABOARD_SUBAGENT_ROWS));
+  if (cap === 0) return { shown: [], overflow: 0, total: all.length };
   if (all.length <= cap) return { shown: all, overflow: 0, total: all.length };
-  return { shown: all.slice(0, cap), overflow: all.length - cap, total: all.length };
+  // Count the "… N more" line inside `cap` so total block height never exceeds the row budget.
+  const kept = cap - 1;
+  return { shown: all.slice(0, kept), overflow: all.length - kept, total: all.length };
 }
 
 // ---------------------------------------------------------------------------
 // Thread view header rendering (pure, directly testable at any width)
 // ---------------------------------------------------------------------------
 
-/** Plain-text single-line width truncator used when no ANSI-aware truncator is supplied. */
+const GRAPHEME_SEGMENTER = new Intl.Segmenter("en", { granularity: "grapheme" });
+const ZERO_WIDTH_CLUSTER_RE = /^[\p{Mn}\p{Me}\p{Cf}\u0000-\u001f\u007f-\u009f\ufe00-\ufe0f\u{e0100}-\u{e01ef}]+$/u;
+const EMOJI_PRESENTATION_RE = /\p{Extended_Pictographic}/u;
+const REGIONAL_INDICATOR_RE = /[\u{1f1e6}-\u{1f1ff}]/u;
+const KEYCAP_RE = /^[#*0-9]\ufe0f?\u20e3$/;
+const SGR_STRIP_RE = /\x1b\[[0-9;:]*m/g;
+
+function isWideCodePoint(cp: number): boolean {
+  return (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    cp === 0x231a ||
+    cp === 0x231b ||
+    cp === 0x2329 ||
+    cp === 0x232a ||
+    (cp >= 0x23e9 && cp <= 0x23ec) ||
+    cp === 0x23f0 ||
+    cp === 0x23f3 ||
+    cp === 0x25fd ||
+    cp === 0x25fe ||
+    cp === 0x2614 ||
+    cp === 0x2615 ||
+    (cp >= 0x2648 && cp <= 0x2653) ||
+    cp === 0x267f ||
+    cp === 0x2693 ||
+    cp === 0x26a1 ||
+    cp === 0x26aa ||
+    cp === 0x26ab ||
+    cp === 0x26bd ||
+    cp === 0x26be ||
+    cp === 0x26c4 ||
+    cp === 0x26c5 ||
+    cp === 0x26ce ||
+    cp === 0x26d4 ||
+    cp === 0x26ea ||
+    cp === 0x26f2 ||
+    cp === 0x26f3 ||
+    cp === 0x26f5 ||
+    cp === 0x26fa ||
+    cp === 0x26fd ||
+    cp === 0x2705 ||
+    cp === 0x270a ||
+    cp === 0x270b ||
+    cp === 0x2728 ||
+    cp === 0x274c ||
+    cp === 0x274e ||
+    (cp >= 0x2753 && cp <= 0x2755) ||
+    cp === 0x2757 ||
+    (cp >= 0x2795 && cp <= 0x2797) ||
+    cp === 0x27b0 ||
+    cp === 0x27bf ||
+    cp === 0x2b1b ||
+    cp === 0x2b1c ||
+    cp === 0x2b50 ||
+    cp === 0x2b55 ||
+    (cp >= 0x2e80 && cp <= 0x303e) ||
+    (cp >= 0x3041 && cp <= 0x33ff) ||
+    (cp >= 0x3400 && cp <= 0x4dbf) ||
+    (cp >= 0x4e00 && cp <= 0xa4cf) ||
+    (cp >= 0xa960 && cp <= 0xa97f) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe19) ||
+    (cp >= 0xfe30 && cp <= 0xfe6f) ||
+    (cp >= 0xff01 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    cp === 0x1f004 ||
+    cp === 0x1f0cf ||
+    cp === 0x1f18e ||
+    (cp >= 0x1f191 && cp <= 0x1f19a) ||
+    (cp >= 0x1f1e6 && cp <= 0x1f1ff) ||
+    (cp >= 0x1f200 && cp <= 0x1f2ff) ||
+    (cp >= 0x1f300 && cp <= 0x1faff) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  );
+}
+
+function graphemeWidth(segment: string): number {
+  if (!segment || ZERO_WIDTH_CLUSTER_RE.test(segment)) return 0;
+  if (KEYCAP_RE.test(segment) || REGIONAL_INDICATOR_RE.test(segment)) return 2;
+  if (EMOJI_PRESENTATION_RE.test(segment) && !segment.includes("\ufe0e")) return 2;
+  const cp = segment.codePointAt(0);
+  if (cp === undefined) return 0;
+  return isWideCodePoint(cp) ? 2 : 1;
+}
+
+/** Terminal display width of `text` in columns (grapheme-safe: wide CJK/emoji = 2, combining/ZW = 0). */
+export function displayWidth(text: string): number {
+  const plain = text.includes("\x1b") ? text.replace(SGR_STRIP_RE, "") : text;
+  let total = 0;
+  for (const { segment } of GRAPHEME_SEGMENTER.segment(plain)) {
+    total += graphemeWidth(segment);
+  }
+  return total;
+}
+
+/** Plain-text single-line display-width truncator used when no ANSI-aware truncator is supplied. */
 export function truncatePlain(line: string, width: number): string {
   const safe = Math.max(0, Math.trunc(width));
   if (safe === 0) return "";
-  const chars = [...line];
-  if (chars.length <= safe) return line;
+  if (displayWidth(line) <= safe) return line;
   if (safe === 1) return "…";
-  return chars.slice(0, safe - 1).join("") + "…";
+  const budget = safe - 1;
+  let used = 0;
+  let out = "";
+  for (const { segment } of GRAPHEME_SEGMENTER.segment(line)) {
+    const w = graphemeWidth(segment);
+    if (used + w > budget) break;
+    out += segment;
+    used += w;
+  }
+  return `${out}…`;
 }
 
 /**
@@ -362,6 +471,7 @@ export function renderThreadHeader(opts: {
   const width = Math.max(1, Math.trunc(opts.width));
 
   const who = sessionAgentLabel(opts.officer);
+  const shortId = cleanName(opts.sessionId).slice(0, 8);
   const title = cleanName(opts.sessionTitle);
   const phase = cleanName(opts.phase);
   const place = opts.officer?.place ? cleanName(opts.officer.place) : "";
@@ -369,20 +479,21 @@ export function renderThreadHeader(opts: {
 
   const head =
     theme.fg("accent", `◆ ${who}`) +
-    theme.fg("dim", ` · ${opts.sessionId.slice(0, 8)} ${title} → ${phase}`) +
+    theme.fg("dim", ` · ${shortId} ${title} → ${phase}`) +
     (place ? theme.fg("dim", ` · ${place}`) : "") +
     (machine ? theme.fg("dim", ` · ${machine}`) : "");
 
   const lines = [truncate(head, width)];
   for (const sub of opts.aboard.shown) {
     const name = cleanName(sub.name);
+    const stateText = cleanName(sub.state.text);
     const task = cleanName(sub.task);
-    const nameColor = sub.bucket === SUBAGENT_FINISHED ? "muted" : "accent";
+    const nameColor = sub.bucket === SUBAGENT_FINISHED && sub.state.tone !== "error" ? "muted" : "accent";
     const row =
       theme.fg("dim", "  ↳ ") +
       theme.fg(nameColor, name) +
       theme.fg("dim", " · ") +
-      theme.fg(sub.state.tone, sub.state.text) +
+      theme.fg(sub.state.tone, stateText) +
       (task ? theme.fg("dim", ` · ${task}`) : "");
     lines.push(truncate(row, width));
   }

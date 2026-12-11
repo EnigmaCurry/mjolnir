@@ -14,6 +14,7 @@ import { cleanRow } from "./display.ts";
 import {
   ABOARD_LINGER_MS,
   aboardSubagents,
+  displayWidth,
   entrySpeakerLabel,
   isSubagentAboard,
   localOfficerTitle,
@@ -23,6 +24,8 @@ import {
   renderThreadHeader,
   resolveSessionOfficer,
   sessionAgentLabel,
+  subagentStateLabel,
+  truncatePlain,
   type ShipOfficer,
   type SubagentRow,
 } from "./header.ts";
@@ -100,12 +103,13 @@ test("label choice: away officer, local Construct console, unknown officer, and 
   assert.equal(entrySpeakerLabel("user", "You", vesna?.title), "You");
   assert.equal(entrySpeakerLabel("tool", "Tool · done", vesna?.title), "Tool · done");
 
-  // 4. Session with no officer still says "Agent"; "You" stays "You".
+  // 4. Session with no officer still says "Agent"; "You" stays "You"; empty agent label falls back to "Agent".
   const none = resolveSessionOfficer(plainId, away, { rootSessionId: plainId, consoleOf: "session" });
   assert.equal(none, undefined);
   assert.equal(sessionAgentLabel(none), "Agent");
-  assert.equal(entrySpeakerLabel("agent", "Agent", none?.title), "Agent");
-  assert.equal(entrySpeakerLabel("user", "You", none?.title), "You");
+  assert.equal(entrySpeakerLabel("agent", "Agent", undefined), "Agent");
+  assert.equal(entrySpeakerLabel("agent", "", undefined), "Agent");
+  assert.equal(entrySpeakerLabel("user", "You", undefined), "You");
 
   // 5. Sub-agent's own view opened from Construct's console: shows THAT sub-agent's
   //    lieutenant name (never inherits "Glyph Construct"), and "Agent" if not aboard.
@@ -117,7 +121,7 @@ test("label choice: away officer, local Construct console, unknown officer, and 
   const subGone = resolveSessionOfficer(subGoneId, away, constructCtx);
   assert.equal(subGone, undefined);
   assert.equal(sessionAgentLabel(subGone), "Agent");
-  assert.equal(entrySpeakerLabel("agent", "Agent", subGone?.title), "Agent");
+  assert.equal(entrySpeakerLabel("agent", "Agent", undefined), "Agent");
 });
 
 test("localOfficerTitle maps native Construct keys and rejects session/empty", () => {
@@ -386,13 +390,13 @@ test("cap: at most 8 rows, then '… N more'; 0 aboard leaves the header untouch
   });
   assert.equal(eightLines.length, 9); // 1 header + 8 sub-agents
 
-  // 11 aboard -> 8 shown + "  … 3 more".
+  // 11 aboard -> 7 shown + "  … 4 more" (8 block lines total, counting overflow inside the cap).
   const elevenRows = Array.from({ length: 11 }, (_, i) =>
     subRow(`w-${i}`, parent, { title: `Task ${i}`, last_activity_at_ms: T0 - i * 1000 }),
   );
   const eleven = aboardSubagents(elevenRows, parent, { now: T0 });
-  assert.equal(eleven.shown.length, 8);
-  assert.equal(eleven.overflow, 3);
+  assert.equal(eleven.shown.length, 7);
+  assert.equal(eleven.overflow, 4);
   assert.equal(eleven.total, 11);
   const elevenLines = renderThreadHeader({
     sessionId: "9af81c3f02e8ed26",
@@ -402,8 +406,38 @@ test("cap: at most 8 rows, then '… N more'; 0 aboard leaves the header untouch
     aboard: eleven,
     width: 80,
   });
-  assert.equal(elevenLines.length, 10); // 1 header + 8 sub-agents + 1 overflow
-  assert.equal(elevenLines[9], "  … 3 more");
+  assert.equal(elevenLines.length, 9); // 1 header + 7 sub-agents + 1 overflow (8 block lines)
+  assert.equal(elevenLines[8], "  … 4 more");
+});
+
+test("failed aboard sub-agent shows 'failed' (error tone), never 'finishing'", () => {
+  for (const row of [
+    subRow("f1", "p", { state: "error", lifecycle: "failed", chat_phase: "idle", attention: "failed" }),
+    subRow("f2", "p", { state: "stopped", lifecycle: "failed", chat_phase: "closed" }),
+    subRow("f3", "p", { state: "error", lifecycle: "stopped", chat_phase: "closed" }),
+  ]) {
+    assert.deepEqual(subagentStateLabel(row), { text: "failed", tone: "error" });
+  }
+});
+
+test("displayWidth and truncatePlain handle CJK, emoji, ZWJ sequences, and combining marks without splitting", () => {
+  assert.equal(displayWidth("日本語"), 6);
+  assert.equal(displayWidth("🚀"), 2);
+  assert.equal(displayWidth("👩‍👩‍👧‍👦"), 2);
+  assert.equal(displayWidth("e\u0301"), 1);
+
+  // Combining mark stays attached to its base character when truncated.
+  const accented = "e\u0301".repeat(10); // 10 columns
+  const cutAccented = truncatePlain(accented, 5);
+  assert.equal(displayWidth(cutAccented), 5);
+  assert.equal(cutAccented, "e\u0301e\u0301e\u0301e\u0301…");
+
+  // ZWJ family emoji is never split mid-sequence.
+  const families = "👩‍👩‍👧‍👦".repeat(10); // 20 columns
+  const cutFamilies = truncatePlain(families, 7);
+  assert.ok(displayWidth(cutFamilies) <= 7);
+  assert.equal(cutFamilies, "👩‍👩‍👧‍👦👩‍👩‍👧‍👦👩‍👩‍👧‍👦…");
+  assert.ok(!cutFamilies.endsWith("\u200d…"));
 });
 
 // ---------------------------------------------------------------------------
