@@ -3776,6 +3776,7 @@ export default function (pi: ExtensionAPI) {
             width,
             theme,
             truncate: truncateToWidth,
+            measure: visibleWidth,
           });
           const rule = theme.fg("dim", "─".repeat(width));
           // The conversation, from its last context clear (with any earlier pages loaded on demand).
