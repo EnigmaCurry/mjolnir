@@ -9,6 +9,7 @@
 
 import { cleanColored, cleanName, cleanOfficer } from "./display.ts";
 import { activityGroup, NEEDS_YOU, WORKING, type OrderRow, type Stamps } from "./order.ts";
+import { formatTimeCell } from "./worktime.ts";
 
 /** An officer on agent-face's ship, as pi-mj displays them. */
 export interface ShipOfficer {
@@ -54,6 +55,17 @@ export const LOCAL_POST_POLL_MS = 15_000;
 /** Maximum sub-agent rows rendered beneath the thread header before folding into "… N more". */
 export const MAX_ABOARD_SUBAGENT_ROWS = 8;
 
+/** Cap applied to the sub-agent name column on narrow terminals before state is ever cut. */
+export const MAX_SUBAGENT_NAME_COL = 28;
+
+/** Minimum terminal width at which sub-agent turn/total columns are shown before dropping them. */
+export const MIN_TIMES_WIDTH = 70;
+
+const SUBAGENT_LEAD = "  ↳ ";
+const SUBAGENT_GUTTER = "  ";
+/** Minimum task-column width to aim for before dropping times or capping an overly long name column. */
+const MIN_SUBAGENT_TASK_COL = 12;
+
 export interface LocalPostPollOptions {
   now: number;
   lastReadAt: number;
@@ -86,7 +98,7 @@ export type SubagentBucket = typeof SUBAGENT_WORKING | typeof SUBAGENT_NEEDS_YOU
 
 export interface SubagentStateLabel {
   text: string;
-  tone: "success" | "warning" | "error" | "dim";
+  tone: "success" | "warning" | "error" | "dim" | "accent";
 }
 
 export interface AboardSubagent {
@@ -98,6 +110,21 @@ export interface AboardSubagent {
   /** Task title / job description (empty when identical to a fallback name). */
   task: string;
   state: SubagentStateLabel;
+  /** Formatted elapsed time on the current turn ("" when not in a turn). */
+  turn?: string;
+  /** Formatted total work time in turns so far ("" when unavailable). */
+  total?: string;
+  /** Formatted session token count (e.g. "45.6k", "≥1.9M", or "" when unavailable). */
+  tokens?: string;
+}
+
+export interface HeaderWorkTime {
+  /** Formatted elapsed time on the current turn ("" when not in a turn). */
+  turn?: string;
+  /** Formatted total work time in turns so far ("" when unavailable). */
+  total?: string;
+  /** Formatted session token count (e.g. "45.6k", "≥1.9M", or "" when unavailable). */
+  tokens?: string;
 }
 
 export interface AboardSubagentsResult {
@@ -115,6 +142,7 @@ export const PLAIN_THEME: HeaderTheme = {
 };
 
 export type TruncateFn = (line: string, width: number) => string;
+export type MeasureFn = (text: string) => number;
 
 // ---------------------------------------------------------------------------
 // Local officer & speaker label resolution (Task A)
@@ -178,6 +206,27 @@ export function resolveSessionOfficer(
     return cleanOfficer({ title: "Glyph Construct", name: "construct", ...(place ? { place } : {}) });
   }
   return undefined;
+}
+
+const RANK_PREFIX_RE =
+  /^(?:capt\.?|captain|cmdr\.?|commander|lt\.?\s*cmdr\.?|lieutenant\s+commander|lt\.?\s*j\.?g\.?|lieutenant\s+junior\s+grade|lt\.?|lieutenant|ens\.?|ensign)\s+/i;
+
+/**
+ * Whether `sessionTitle` repeats `officerTitle` (cleaned, case-insensitively,
+ * ignoring surrounding whitespace, with or without the officer's rank prefix)
+ * or is empty — in which case the header omits the title and shows only the ID.
+ */
+export function isRedundantSessionTitle(sessionTitle: string, officerTitle: string | undefined): boolean {
+  const cleanTitle = cleanName(sessionTitle).trim();
+  if (!cleanTitle) return true;
+  if (!officerTitle) return false;
+  const cleanOfficerTitle = cleanName(officerTitle).trim();
+  if (!cleanOfficerTitle) return false;
+  const normTitle = cleanTitle.toLowerCase();
+  const normOfficer = cleanOfficerTitle.toLowerCase();
+  if (normTitle === normOfficer) return true;
+  const unranked = cleanOfficerTitle.replace(RANK_PREFIX_RE, "").trim().toLowerCase();
+  return Boolean(unranked) && normTitle === unranked;
 }
 
 /** Header / agent display name for a session: the sanitized officer title, or `"Agent"`. */
@@ -322,6 +371,7 @@ export function aboardSubagents(
     shipAboard?: ReadonlySet<string> | null;
     lingerMs?: number;
     maxRows?: number;
+    workTimes?: (row: SubagentRow, now: number) => HeaderWorkTime | undefined;
   },
 ): AboardSubagentsResult {
   const all: AboardSubagent[] = [];
@@ -342,14 +392,21 @@ export function aboardSubagents(
     } else if (officerTask && officerTask !== name) {
       task = officerTask;
     }
-    all.push({
+    const times = opts.workTimes?.(r, opts.now);
+    const entry: AboardSubagent = {
       id: r.id,
       bucket: subagentBucket(r),
       at: subagentLastChangedAt(r, opts.stamps),
       name,
       task,
       state: subagentStateLabel(r),
-    });
+    };
+    if (times) {
+      entry.turn = times.turn ? cleanName(times.turn) : "";
+      entry.total = times.total ? cleanName(times.total) : "";
+      if (times.tokens !== undefined) entry.tokens = times.tokens ? cleanName(times.tokens) : "";
+    }
+    all.push(entry);
   }
   all.sort((a, b) => a.bucket - b.bucket || b.at - a.at || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
   const cap = Math.max(0, Math.trunc(opts.maxRows ?? MAX_ABOARD_SUBAGENT_ROWS));
@@ -478,50 +535,206 @@ export function truncatePlain(line: string, width: number): string {
 }
 
 /**
- * Render the thread view's header line plus one row per aboard sub-agent (and an
- * optional "… N more" line when capped). With no sub-agents aboard, returns only
- * the single header line, identical to before.
+ * Render the thread view's header line (optionally with the officer's own
+ * turn/total time and token count) plus an aligned table (name, state, time,
+ * tokens, task) for aboard sub-agents (and an optional "… N more" line when
+ * capped).
+ * On narrow terminals, `task` truncates first, then `time`/`tokens` drop (below
+ * `MIN_TIMES_WIDTH` or before `name` would be capped), then `name` caps before
+ * `state` is ever cut. With no sub-agents aboard and no `workTime`, returns the
+ * single header line byte-identical to before.
  */
 export function renderThreadHeader(opts: {
   sessionId: string;
   sessionTitle: string;
   phase: string;
   officer?: ShipOfficer;
+  workTime?: HeaderWorkTime;
   aboard: AboardSubagentsResult;
   width: number;
   theme?: HeaderTheme;
   truncate?: TruncateFn;
+  measure?: MeasureFn;
 }): string[] {
   const theme = opts.theme ?? PLAIN_THEME;
   const truncate = opts.truncate ?? truncatePlain;
+  const measure = opts.measure ?? displayWidth;
   const width = Math.max(1, Math.trunc(opts.width));
 
   const who = sessionAgentLabel(opts.officer);
   const shortId = cleanName(opts.sessionId).slice(0, 8);
-  const title = cleanName(opts.sessionTitle);
+  const rawTitle = cleanName(opts.sessionTitle).trim();
+  const title = isRedundantSessionTitle(rawTitle, opts.officer?.title) ? "" : rawTitle;
   const phase = cleanName(opts.phase);
   const place = opts.officer?.place ? cleanName(opts.officer.place) : "";
   const machine = opts.officer?.machine ? cleanName(opts.officer.machine) : "";
+  const ownTurn = opts.workTime?.turn ? cleanName(opts.workTime.turn) : "";
+  const ownTotal = opts.workTime?.total ? cleanName(opts.workTime.total) : "";
+  const ownTokens = opts.workTime?.tokens ? cleanName(opts.workTime.tokens) : "";
+  const ownTime =
+    ownTurn && ownTotal
+      ? ` · ${ownTurn}/${ownTotal}`
+      : ownTurn
+        ? ` · ${ownTurn}`
+        : ownTotal
+          ? ` · total ${ownTotal}`
+          : "";
+  const ownTok = ownTokens ? ` · ${ownTokens} tok` : "";
+  const ownMetrics = `${ownTime}${ownTok}`;
+
+  // Truncate the session title first when the officer line would overflow `width`,
+  // preserving `→ phase · time · tokens · place · host` on 80-column terminals
+  // while keeping unconstrained lines byte-identical when everything already fits.
+  const fixedHeadW =
+    measure(`◆ ${who} · ${shortId}`) +
+    (title ? 1 : 0) +
+    measure(` → ${phase}${ownMetrics}`) +
+    (place ? measure(` · ${place}`) : 0) +
+    (machine ? measure(` · ${machine}`) : 0);
+  let fittedTitle = title;
+  if (title && fixedHeadW + measure(title) > width) {
+    const availTitle = width - fixedHeadW;
+    if (availTitle >= 2) {
+      fittedTitle = truncate(title, availTitle);
+    } else if (availTitle <= 0) {
+      fittedTitle = "";
+    } else {
+      fittedTitle = truncate(title, 1);
+    }
+  }
+  const titlePart = fittedTitle ? ` ${fittedTitle}` : "";
 
   const head =
     theme.fg("accent", `◆ ${who}`) +
-    theme.fg("dim", ` · ${shortId} ${title} → ${phase}`) +
+    theme.fg("dim", ` · ${shortId}${titlePart} → ${phase}${ownMetrics}`) +
     (place ? theme.fg("dim", ` · ${place}`) : "") +
     (machine ? theme.fg("dim", ` · ${machine}`) : "");
 
   const lines = [truncate(head, width)];
-  for (const sub of opts.aboard.shown) {
-    const name = cleanName(sub.name);
-    const stateText = cleanName(sub.state.text);
-    const task = cleanName(sub.task);
-    const nameColor = sub.bucket === SUBAGENT_FINISHED && sub.state.tone !== "error" ? "muted" : "accent";
-    const row =
-      theme.fg("dim", "  ↳ ") +
-      theme.fg(nameColor, name) +
-      theme.fg("dim", " · ") +
-      theme.fg(sub.state.tone, stateText) +
-      (task ? theme.fg("dim", ` · ${task}`) : "");
-    lines.push(truncate(row, width));
+  if (opts.aboard.shown.length > 0) {
+    const cells = opts.aboard.shown.map((sub) => {
+      const name = cleanName(sub.name);
+      const stateText = cleanName(sub.state.text);
+      const turn = sub.turn ? cleanName(sub.turn) : "";
+      const total = sub.total ? cleanName(sub.total) : "";
+      const time = formatTimeCell(turn, total);
+      const tokens = sub.tokens ? cleanName(sub.tokens) : "";
+      const task = cleanName(sub.task);
+      const nameColor = sub.bucket === SUBAGENT_FINISHED && sub.state.tone !== "error" ? "muted" : "accent";
+      return {
+        name,
+        stateText,
+        time,
+        tokens,
+        task,
+        nameW: measure(name),
+        stateW: measure(stateText),
+        timeW: measure(time),
+        tokensW: measure(tokens),
+        taskW: measure(task),
+        nameColor,
+        tone: sub.state.tone,
+      };
+    });
+
+    const leadW = measure(SUBAGENT_LEAD);
+    const gutterW = measure(SUBAGENT_GUTTER);
+    const maxName = Math.max(...cells.map((c) => c.nameW));
+    const maxState = Math.max(...cells.map((c) => c.stateW));
+    const maxTime = Math.max(...cells.map((c) => c.timeW));
+    const maxTokens = Math.max(...cells.map((c) => c.tokensW));
+    const maxTask = Math.max(...cells.map((c) => c.taskW));
+    const hasAnyTask = maxTask > 0;
+    const hasMetrics = maxTime > 0 || maxTokens > 0;
+    const metricsExtraW = (maxTime > 0 ? gutterW + maxTime : 0) + (maxTokens > 0 ? gutterW + maxTokens : 0);
+
+    let showMetrics = hasMetrics && width >= MIN_TIMES_WIDTH;
+    if (showMetrics) {
+      const minNeededWithMetrics =
+        leadW +
+        maxName +
+        gutterW +
+        maxState +
+        metricsExtraW +
+        (hasAnyTask ? gutterW + Math.min(maxTask, MIN_SUBAGENT_TASK_COL) : 0);
+      if (minNeededWithMetrics > width) {
+        showMetrics = false;
+      }
+    }
+
+    const shownTimeCol = showMetrics ? maxTime : 0;
+    const shownTokensCol = showMetrics ? maxTokens : 0;
+    const effectiveMetricsW = showMetrics ? metricsExtraW : 0;
+
+    let nameCol = maxName;
+    const stateCol = maxState;
+    let taskCol = 0;
+
+    if (hasAnyTask) {
+      let availTask = width - (leadW + nameCol + gutterW + stateCol + effectiveMetricsW + gutterW);
+      if (availTask < Math.min(maxTask, MIN_SUBAGENT_TASK_COL) && nameCol > MAX_SUBAGENT_NAME_COL) {
+        nameCol = MAX_SUBAGENT_NAME_COL;
+        availTask = width - (leadW + nameCol + gutterW + stateCol + effectiveMetricsW + gutterW);
+      }
+      const maxNameBeforeCuttingState = width - (leadW + gutterW + stateCol + effectiveMetricsW);
+      if (nameCol > maxNameBeforeCuttingState) {
+        nameCol = Math.max(1, maxNameBeforeCuttingState);
+        availTask = width - (leadW + nameCol + gutterW + stateCol + effectiveMetricsW + gutterW);
+      }
+      taskCol = availTask >= 2 ? Math.min(maxTask, availTask) : 0;
+    } else {
+      const maxNameBeforeCuttingState = width - (leadW + gutterW + stateCol + effectiveMetricsW);
+      if (nameCol > maxNameBeforeCuttingState) {
+        nameCol = Math.max(1, maxNameBeforeCuttingState);
+      }
+    }
+
+    for (const cell of cells) {
+      const fittedName = cell.nameW > nameCol ? truncate(cell.name, nameCol) : cell.name;
+      const namePad = " ".repeat(Math.max(0, nameCol - measure(fittedName)));
+      const fittedTask =
+        taskCol > 0 && cell.task
+          ? cell.taskW > taskCol
+            ? truncate(cell.task, taskCol)
+            : cell.task
+          : "";
+      const hasTask = Boolean(fittedTask);
+      const hasTokens = shownTokensCol > 0 && Boolean(cell.tokens);
+      const hasTime = shownTimeCol > 0 && Boolean(cell.time);
+      const anyAfterTime = hasTokens || hasTask;
+      const anyAfterState = hasTime || anyAfterTime;
+
+      let row =
+        theme.fg("dim", SUBAGENT_LEAD) +
+        theme.fg(cell.nameColor, fittedName) +
+        namePad +
+        SUBAGENT_GUTTER +
+        theme.fg(cell.tone, cell.stateText);
+
+      if (anyAfterState) {
+        row += " ".repeat(Math.max(0, stateCol - cell.stateW));
+        if (shownTimeCol > 0 && (hasTime || anyAfterTime)) {
+          if (hasTime) {
+            const pad = " ".repeat(Math.max(0, shownTimeCol - cell.timeW));
+            row += SUBAGENT_GUTTER + pad + theme.fg("dim", cell.time);
+          } else {
+            row += SUBAGENT_GUTTER + " ".repeat(shownTimeCol);
+          }
+        }
+        if (shownTokensCol > 0 && (hasTokens || hasTask)) {
+          if (hasTokens) {
+            const pad = " ".repeat(Math.max(0, shownTokensCol - cell.tokensW));
+            row += SUBAGENT_GUTTER + pad + theme.fg("dim", cell.tokens);
+          } else {
+            row += SUBAGENT_GUTTER + " ".repeat(shownTokensCol);
+          }
+        }
+        if (hasTask) {
+          row += SUBAGENT_GUTTER + theme.fg("dim", fittedTask);
+        }
+      }
+      lines.push(truncate(row, width));
+    }
   }
   if (opts.aboard.overflow > 0) {
     lines.push(truncate(theme.fg("dim", `  … ${opts.aboard.overflow} more`), width));

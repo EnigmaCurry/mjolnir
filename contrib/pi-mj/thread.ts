@@ -21,6 +21,10 @@ export interface ThreadEntry {
   tone: string;
   tool_status?: string;
   command_id?: string;
+  stable_id?: string;
+  tool_detail_trimmed?: boolean;
+  recorded_at_ms?: number;
+  tool_ended_at_ms?: number;
 }
 
 /** One stored history row from `GET /api/v1/sessions/{id}/history`. */
@@ -112,7 +116,9 @@ export function applyScrollDelta(
  * - Remaining wheel events scroll the conversation (`wheelDelta < 0` scrolls up,
  *   `wheelDelta > 0` scrolls down) and are always consumed so they never leak to
  *   pi's hidden transcript behind the overlay.
- * - All other events (left-button press/drag/release/click in the conversation,
+ * - Left clicks outside the editor are offered to `onClick` (e.g., clickable
+ *   tool chips); only when `onClick` returns `true` is the event consumed.
+ * - All other events (left-button press/drag/release, non-hit clicks,
  *   right-click paste) return `undefined` so pi-tui's own selection, OSC 8 links,
  *   and right-click paste continue working unchanged.
  */
@@ -122,6 +128,7 @@ export function routeThreadMouse(
   handlers: {
     forwardToEditor?: (event: ThreadMouseEvent) => ThreadMouseResult | undefined;
     onWheel: (deltaUp: number) => boolean;
+    onClick?: (event: ThreadMouseEvent) => boolean;
   },
 ): ThreadMouseResult | undefined {
   if (
@@ -141,6 +148,9 @@ export function routeThreadMouse(
     const deltaUp = -(event.wheelDelta ?? 0);
     const changed = deltaUp !== 0 && handlers.onWheel(deltaUp);
     return { handled: true, render: changed };
+  }
+  if (event.type === "click" && event.button === "left" && handlers.onClick?.(event)) {
+    return { handled: true, render: true };
   }
   return undefined;
 }
@@ -240,6 +250,9 @@ export function historyItemToEntry(item: HistoryItem): ThreadEntry {
     lines,
     glyph: meta.glyph,
     tone: meta.tone,
+    ...(item.stable_id ? { stable_id: item.stable_id } : {}),
+    ...(item.tool_detail_trimmed !== undefined ? { tool_detail_trimmed: item.tool_detail_trimmed } : {}),
+    ...(item.recorded_at_ms !== undefined ? { recorded_at_ms: item.recorded_at_ms } : {}),
   };
 }
 

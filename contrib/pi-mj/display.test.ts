@@ -207,6 +207,20 @@ test("mj.ts hands daemon, CLI and agent-face text to the terminal only through d
   assert.deepEqual(customs, ["boolean[] | undefined", '"back" | "map" | "gone"', "MapAction"], "a new ctx.ui.custom: check what it draws is cleaned, then add it here");
   assert.equal(count(/\.ui\.custom\b/g), 3);
   assert.ok(count(/\buiSelect\(ctx,/g) >= 20 && count(/\buiInput\(ctx,/g) >= 9 && count(/\buiConfirm\(ctx,/g) >= 1);
+
+  // Tool rows, tool detail overlay, diff renderer, and tool clipboard copy: every draw path goes through display.ts.
+  const toolsSrc = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "tools.ts"), "utf8");
+  assert.match(toolsSrc, /import \{ cleanLine, cleanMessage, cleanName \} from "\.\/display\.ts";/);
+  assert.match(toolsSrc, /function splitCleanLines\(text: string\): string\[\] \{\n\s+return cleanMessage\(String\(text \?\? ""\)\)\n\s+\.split\("\\n"\)\n\s+\.map\(\(line\) => cleanLine\(line\)\);/);
+  assert.match(toolsSrc, /const whole = cleanMessage\(v\);/);
+  assert.match(toolsSrc, /const rawLabel = `\$\{glyph\} \$\{cleanName\(chip\.summary\)\}`;/);
+  assert.match(toolsSrc, /allLines\.push\(\{ text: cleanLine\(heading\), tone: "accent" \}\);/);
+  assert.match(toolsSrc, /footer = theme\.fg\(opts\.flash\.tone, cleanLine\(opts\.flash\.text\)\);/);
+  assert.equal((toolsSrc.match(/\bcleanColored\(/g) ?? []).length, 0, "tools.ts must strictly neutralise escapes, never pass raw SGR");
+  assert.match(src, /const all = cleanMessage\(data\?\.text \?\? ""\)\.split\("\\n"\)\.map\(cleanLine\);/);
+  assert.match(src, /const res = await copyToClipboard\(lastOpenPlainText\);/);
+  assert.match(src, /const rendered = renderToolRow\(chips,/);
+  assert.match(src, /const overlay = renderToolDetailOverlay\(formatted,/);
 });
 
 // ---- conversation entries: colour kept, nothing else ------------------------
