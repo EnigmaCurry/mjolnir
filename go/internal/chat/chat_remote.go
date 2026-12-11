@@ -39,6 +39,16 @@ func reviewerAnswerKey(role *string, request *core.ElicitationRequest) string {
 	return "reviewer-answer:" + strings.TrimSuffix(encoded.String(), "\n")
 }
 
+// fork: recognize both the legacy suffix and the typed 409 refusal message.
+func isReviewerElicitationAlreadyResolved(err error) bool {
+	if core.IsElicitationAlreadyResolved(err) {
+		return true
+	}
+	message := err.Error()
+	return strings.Contains(message, "is no longer pending") ||
+		message == core.ElicitationAlreadyResolvedRefusal().Message()
+}
+
 func (s *ChatState) deferredFormResultDrafts() []ChatElicitationDraft {
 	var drafts []ChatElicitationDraft
 	for _, result := range s.deferredFormResults {
@@ -46,10 +56,10 @@ func (s *ChatState) deferredFormResultDrafts() []ChatElicitationDraft {
 		if !ok || answer.Draft == nil || answer.Err == nil {
 			continue
 		}
-		message := answer.Err.Error()
-		if strings.Contains(message, "is no longer pending") {
+		if isReviewerElicitationAlreadyResolved(answer.Err) {
 			continue
 		}
+		message := answer.Err.Error()
 		draft := *answer.Draft
 		draft.form = answer.Draft.form.clone()
 		if answer.Draft.reviewerRole != nil {
@@ -93,13 +103,13 @@ func finishReviewerAnswer(chat *ChatState, draft *ChatElicitationDraft, result e
 	if result == nil {
 		return
 	}
-	message := result.Error()
-	if strings.Contains(message, "is no longer pending") {
+	if isReviewerElicitationAlreadyResolved(result) {
 		if draft != nil {
 			chat.conversationNotice("The reviewer's request had already ended (answered elsewhere, withdrawn, or expired), so this answer was not delivered.")
 		}
 		return
 	}
+	message := result.Error()
 	if draft != nil && !chat.restoreFailedReviewerElicitation(*draft, message) {
 		return
 	}
@@ -316,6 +326,12 @@ type chatRemoteResultRespondElicitation struct {
 	Err               error
 }
 
+// fork: already-resolved elicitation race clears feedback quietly without
+// reopening the form or posting a failure notice.
+type chatRemoteResultElicitationAlreadyResolved struct {
+	RequestID string
+}
+
 type chatRemoteResultDeliveryUnconfirmed struct {
 	CommandID string
 	Error     string
@@ -333,21 +349,22 @@ type chatRemoteResultWorkerFailed struct {
 	Error string
 }
 
-func (chatRemoteResultSync) isChatRemoteResult()                {}
-func (chatRemoteResultNoticeRecorded) isChatRemoteResult()      {}
-func (chatRemoteResultPrompt) isChatRemoteResult()              {}
-func (chatRemoteResultRunShell) isChatRemoteResult()            {}
-func (chatRemoteResultRemoveQueuedPrompt) isChatRemoteResult()  {}
-func (chatRemoteResultStopBackgroundTask) isChatRemoteResult()  {}
-func (chatRemoteResultGoalControl) isChatRemoteResult()         {}
-func (chatRemoteResultSetConfig) isChatRemoteResult()           {}
-func (chatRemoteResultPlanCommand) isChatRemoteResult()         {}
-func (chatRemoteResultCancel) isChatRemoteResult()              {}
-func (chatRemoteResultReviewerAnswer) isChatRemoteResult()      {}
-func (chatRemoteResultRespondElicitation) isChatRemoteResult()  {}
-func (chatRemoteResultDeliveryUnconfirmed) isChatRemoteResult() {}
-func (chatRemoteResultFollowupUnconfirmed) isChatRemoteResult() {}
-func (chatRemoteResultWorkerFailed) isChatRemoteResult()        {}
+func (chatRemoteResultSync) isChatRemoteResult()                       {}
+func (chatRemoteResultNoticeRecorded) isChatRemoteResult()             {}
+func (chatRemoteResultPrompt) isChatRemoteResult()                     {}
+func (chatRemoteResultRunShell) isChatRemoteResult()                   {}
+func (chatRemoteResultRemoveQueuedPrompt) isChatRemoteResult()         {}
+func (chatRemoteResultStopBackgroundTask) isChatRemoteResult()         {}
+func (chatRemoteResultGoalControl) isChatRemoteResult()                {}
+func (chatRemoteResultSetConfig) isChatRemoteResult()                  {}
+func (chatRemoteResultPlanCommand) isChatRemoteResult()                {}
+func (chatRemoteResultCancel) isChatRemoteResult()                     {}
+func (chatRemoteResultReviewerAnswer) isChatRemoteResult()             {}
+func (chatRemoteResultRespondElicitation) isChatRemoteResult()         {}
+func (chatRemoteResultElicitationAlreadyResolved) isChatRemoteResult() {}
+func (chatRemoteResultDeliveryUnconfirmed) isChatRemoteResult()        {}
+func (chatRemoteResultFollowupUnconfirmed) isChatRemoteResult()        {}
+func (chatRemoteResultWorkerFailed) isChatRemoteResult()               {}
 
 // chatRemoteResultFeedbackKey is the feedback row a result clears
 // (ChatRemoteResult::feedback_key).
@@ -371,6 +388,8 @@ func chatRemoteResultFeedbackKey(result chatRemoteResult) (string, bool) {
 		}
 	case chatRemoteResultRespondElicitation:
 		return "answer:" + result.Request.ID, true
+	case chatRemoteResultElicitationAlreadyResolved:
+		return "answer:" + result.RequestID, true
 	default:
 	}
 	return "", false
@@ -405,6 +424,8 @@ func chatRemoteResultFailureMessage(result chatRemoteResult) (string, bool) {
 		err = result.Err
 	case chatRemoteResultRespondElicitation:
 		err = result.Err
+	case chatRemoteResultElicitationAlreadyResolved:
+		return "", false
 	case chatRemoteResultFollowupUnconfirmed:
 		return result.Error, true
 	case chatRemoteResultDeliveryUnconfirmed:
@@ -948,7 +969,7 @@ func enqueueChatRemoteOperation(
 	case chatRemoteOperationRespondElicitation:
 		pending.spawn(func() {
 			request := operation.Request
-			answered, unconfirmed := false, false
+			answered, alreadyResolved, unconfirmed := false, false, false
 			var desiredPlanActive *bool
 			if operation.PlanFollowup != nil {
 				desired := operation.PlanFollowup.desiredActive
@@ -956,6 +977,7 @@ func enqueueChatRemoteOperation(
 			}
 			err := func() error {
 				if err := session.RespondElicitation(ctx, request.ID, operation.Response); err != nil {
+					alreadyResolved = core.IsElicitationAlreadyResolved(err)
 					return err
 				}
 				answered = true
@@ -976,6 +998,10 @@ func enqueueChatRemoteOperation(
 				}
 				return nil
 			}()
+			if alreadyResolved {
+				publish(chatRemoteResultElicitationAlreadyResolved{RequestID: request.ID})
+				return
+			}
 			if unconfirmed {
 				publish(chatRemoteResultFollowupUnconfirmed{
 					CommandID:         "plan-review-" + request.ID + "-feedback",
@@ -1179,6 +1205,8 @@ func applyChatRemoteResult(chat *ChatState, result chatRemoteResult) {
 		} else {
 			chat.conversationNotice("Answer was not sent: " + result.Err.Error())
 		}
+	case chatRemoteResultElicitationAlreadyResolved:
+		chat.finishSubmission("plan-review-"+result.RequestID+"-feedback", false)
 	case chatRemoteResultFollowupUnconfirmed:
 		if result.PlanCommand {
 			chat.planCommandPending = false

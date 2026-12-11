@@ -322,3 +322,36 @@ func TestCorrelatedPromptReplyWaitsForRelaySubmissionWithoutDelayingLegacyAdmiss
 		t.Fatalf("legacy reply = %#v, want %#v", got, server.AcceptedOutcome())
 	}
 }
+
+// fork: Port of daemon elicitation_already_resolved refusal & quiet-notice tests.
+func TestRespondElicitationWaitsAndAnswers409AlreadyResolvedQuietly(t *testing.T) {
+	replies := pendingActionReplies{}
+	tx, rx := async.NewOneshot[server.ActionOutcome]()
+	replies.accept(11, server.ControllerActionRespondElicitation{
+		SessionID:     "session-1",
+		ElicitationID: "q-race",
+		Response:      core.ElicitationResponse{Action: core.ElicitationResponseDecline},
+	}, tx)
+	if _, pending, err := rx.TryRecv(); !pending || err != nil {
+		t.Fatalf("RespondElicitation must wait for completion instead of answering at admission: pending=%v err=%v", pending, err)
+	}
+
+	failure := phoneActionFailureOf(core.ElicitationAlreadyResolvedRefusal())
+	if !failure.isElicitationAlreadyResolved() {
+		t.Fatal("expected failure.isElicitationAlreadyResolved() to be true")
+	}
+	replies.resolve(11, failure.outcome("ref-11"))
+	got, pending, err := rx.TryRecv()
+	if pending || err != nil {
+		t.Fatalf("resolved reply not ready: pending=%v err=%v", pending, err)
+	}
+	want := server.ActionOutcome(server.ActionOutcomeRefused{Refusal: core.ElicitationAlreadyResolvedRefusal()})
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("reply = %#v, want %#v", got, want)
+	}
+
+	other := phoneActionFailureOf(errors.New("relay disconnected"))
+	if other.isElicitationAlreadyResolved() {
+		t.Fatal("generic failure must not match isElicitationAlreadyResolved()")
+	}
+}

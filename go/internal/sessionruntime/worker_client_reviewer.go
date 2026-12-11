@@ -166,7 +166,9 @@ func (c *RelayClient) reviewerRequest(role *string, request core.ReviewerRequest
 func (c *RelayClient) RespondElicitation(ctx context.Context, elicitationID string, response core.ElicitationResponse) error {
 	payload, err := c.Call(ctx, core.RelayRequestRespondElicitation{ElicitationID: elicitationID, Response: response})
 	if err != nil {
-		return err
+		// fork: wrap already-resolved relay rejections with a 409 refusal while
+		// keeping RelayRejected on the unwrap chain.
+		return classifyElicitationRejection(err)
 	}
 	if resolved, ok := payload.(core.RelayResponsePayloadElicitationResolved); ok {
 		if resolved.ElicitationID == elicitationID {
@@ -175,6 +177,20 @@ func (c *RelayClient) RespondElicitation(ctx context.Context, elicitationID stri
 		return fmt.Errorf("relay resolved elicitation %s, expected %s", core.RustDebugString(resolved.ElicitationID), core.RustDebugString(elicitationID))
 	}
 	return errors.New("relay returned an unexpected elicitation response")
+}
+
+// fork: classifyElicitationRejection attaches ElicitationAlreadyResolvedRefusal
+// to worker InvalidState rejections caused by a stale/cancelled elicitation,
+// keeping the underlying *RelayRejected on the unwrap chain so the session
+// actor recognizes it as a final rejection and keeps its relay connection open.
+func classifyElicitationRejection(err error) error {
+	var rejected *RelayRejected
+	if errors.As(err, &rejected) &&
+		rejected.Err.Code == core.RelayErrorCodeInvalidState &&
+		core.IsElicitationAlreadyResolvedMessage(rejected.Err.Message) {
+		return core.ElicitationAlreadyResolvedRefusal().Wrap(err)
+	}
+	return err
 }
 
 // StopBackgroundTask asks the live worker to stop one process-local

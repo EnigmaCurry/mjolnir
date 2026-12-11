@@ -326,7 +326,8 @@ func applyPhoneAction(ctx context.Context, controllerArg *controller.Controller,
 		if target, found := services.daemonRuntime.ReviewHost().QuestionTarget(ctx, sessionID, elicitationID); found {
 			sessionID, elicitationID = target.ChildSessionID, target.QuestionID
 		} else if _, _, reviewer := wiretypes.ParseReviewerQuestionID(elicitationID); reviewer {
-			return errors.New("that reviewer question is no longer active")
+			// fork: return 409 elicitation_already_resolved when reviewer question ended.
+			return core.ElicitationAlreadyResolvedRefusal()
 		}
 		session, err := services.sessions.Session(ctx, sessionID)
 		if err != nil {

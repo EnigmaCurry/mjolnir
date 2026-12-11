@@ -324,7 +324,20 @@ func (c *HttpDaemonClient) RespondElicitation(ctx context.Context, sessionID, el
 	if err != nil {
 		return err
 	}
-	return c.PostJSONNoContent(ctx, path, request)
+	return classifyElicitationHTTPError(c.PostJSONNoContent(ctx, path, request))
+}
+
+// fork: classifyElicitationHTTPError attaches ElicitationAlreadyResolvedRefusal
+// when the daemon responds 409 elicitation_already_resolved or 410 Gone.
+func classifyElicitationHTTPError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var api *HttpApiError
+	if errors.As(err, &api) && ((api.Code != nil && *api.Code == core.ElicitationAlreadyResolvedCode) || api.Status == http.StatusGone) {
+		return core.ElicitationAlreadyResolvedRefusal().Wrap(err)
+	}
+	return err
 }
 
 func (c *HttpDaemonClient) RecordAbandonedPrompt(ctx context.Context, sessionID string, request AbandonedPromptRequest) error {

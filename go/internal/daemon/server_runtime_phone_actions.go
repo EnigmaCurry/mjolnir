@@ -75,6 +75,17 @@ func (p *phoneActionFailure) outcome(reference string) server.ActionOutcome {
 	return server.ActionOutcomeFailed{Reference: reference}
 }
 
+// fork: isElicitationAlreadyResolved reports whether this failure is an
+// already-resolved elicitation race, which should answer HTTP 409 quietly
+// without adding a session error notice.
+func (p *phoneActionFailure) isElicitationAlreadyResolved() bool {
+	if p.refusal == nil {
+		return false
+	}
+	code, ok := p.refusal.Code()
+	return ok && code == core.ElicitationAlreadyResolvedCode
+}
+
 func nextPhoneActionID() uint64 {
 	// The counter wraps, as Rust's `wrapping_add` does.
 	return nextPhoneActionIDLastID.Add(1)
@@ -119,7 +130,10 @@ type pendingActionReplies struct {
 func (p *pendingActionReplies) accept(actionID uint64, action server.ControllerAction, reply *async.OneshotSender[server.ActionOutcome]) {
 	waits := false
 	switch action := action.(type) {
-	case server.ControllerActionNew, server.ControllerActionSetPlanMode, server.ControllerActionStartReview:
+	// fork: RespondElicitation waits for worker resolution so an answer that
+	// lost a race gets HTTP 409 elicitation_already_resolved directly instead
+	// of 202 followed by a failed-answer notice.
+	case server.ControllerActionNew, server.ControllerActionSetPlanMode, server.ControllerActionStartReview, server.ControllerActionRespondElicitation:
 		waits = true
 	case server.ControllerActionPrompt:
 		waits = action.CommandID != nil

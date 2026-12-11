@@ -532,3 +532,33 @@ func TestConcurrentAfkQuestionsReclassifyAfterAnotherQuestionIsAnswered(t *testi
 	afkResolve(t, pending, "two")
 	afkHuman(t, <-two)
 }
+
+// fork: Port of resolve_already_resolved_and_cancelled_strings_match_classifier.
+func TestResolveAlreadyResolvedAndCancelledStringsMatchClassifier(t *testing.T) {
+	owner := &OperatorAway{}
+	pending := owner.pendingForBridgeWithSource(nil, nil)
+
+	missingErr := pending.resolve("missing-q", core.ElicitationResponse{Action: core.ElicitationResponseDecline})
+	if missingErr == nil {
+		t.Fatal("expected error for missing elicitation")
+	}
+	if missingErr.Error() != `elicitation "missing-q" is no longer pending` {
+		t.Fatalf("missingErr = %q", missingErr.Error())
+	}
+	if !core.IsElicitationAlreadyResolvedMessage(missingErr.Error()) {
+		t.Fatalf("classifier rejected %q", missingErr.Error())
+	}
+
+	answer := pending.register(afkQuestion("cancelled-q", "Still there?"), "", AwayRequestQuestion{})
+	answer.Close()
+	cancelledErr := pending.resolve("cancelled-q", core.ElicitationResponse{Action: core.ElicitationResponseDecline})
+	if cancelledErr == nil {
+		t.Fatal("expected error for cancelled elicitation")
+	}
+	if cancelledErr.Error() != `elicitation "cancelled-q" was cancelled before it was answered` {
+		t.Fatalf("cancelledErr = %q", cancelledErr.Error())
+	}
+	if !core.IsElicitationAlreadyResolvedMessage(cancelledErr.Error()) {
+		t.Fatalf("classifier rejected %q", cancelledErr.Error())
+	}
+}

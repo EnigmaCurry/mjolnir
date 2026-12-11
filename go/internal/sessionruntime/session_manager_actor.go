@@ -1805,8 +1805,14 @@ func (a *sessionActor) relayOperation(operation string, failed string, receiverC
 		a.dropConnection()
 	}
 	if err != nil {
-		slog.Warn(failed, "session_id", id, "operation", operation, "error", err)
-		err = errors.New(err.Error())
+		// fork: preserve ElicitationAlreadyResolvedRefusal across the actor
+		// channel and avoid warning logs on benign already-resolved races.
+		if core.IsElicitationAlreadyResolved(err) {
+			slog.Debug("elicitation answer arrived after question was already resolved", "session_id", id, "operation", operation, "error", err)
+		} else {
+			slog.Warn(failed, "session_id", id, "operation", operation, "error", err)
+			err = errors.New(err.Error())
+		}
 	}
 	if !reply.Send(err) {
 		slog.Debug(receiverClosed, "session_id", id, "operation", operation)

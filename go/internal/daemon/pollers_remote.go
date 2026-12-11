@@ -729,9 +729,7 @@ func forwardRemoteSessionRequest(ctx context.Context, request sessionruntime.Rem
 			}
 			return daemon.RespondElicitation(ctx, request.SessionID, request.ElicitationID, request.Response)
 		}()
-		if err != nil {
-			err = errors.New(strings.Join(core.ErrorChain(err), ": "))
-		}
+		// fork: preserve typed core.Refusal (e.g. elicitation_already_resolved) across the bridge.
 		request.Reply.Send(err)
 	case sessionruntime.RemoteSessionRequestStopBackgroundTask:
 		err := func() error {

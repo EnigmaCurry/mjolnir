@@ -1061,6 +1061,26 @@ func TestStructuredInputsAreListedValidatedAndForwarded(t *testing.T) {
 	if response := awaitResponse(t, forwarded); response.Code != http.StatusAccepted {
 		t.Fatalf("status = %d, want 202", response.Code)
 	}
+
+	// fork: stale elicitation answer returns HTTP 409 with code elicitation_already_resolved.
+	stale := startViewerRequest(app, http.MethodPost, "/api/v1/sessions/session-1/elicitations/question-1", jsonAPIHeaders,
+		`{"action":"accept","content":{"name":"example"}}`)
+	action, ok = server.actions.Recv(contextWithin(t))
+	if !ok {
+		t.Fatal("the stale answer never reached the controller")
+	}
+	action.Reply.Send(ActionOutcomeRefused{Refusal: core.ElicitationAlreadyResolvedRefusal()})
+	staleResp := awaitResponse(t, stale)
+	if staleResp.Code != http.StatusConflict {
+		t.Fatalf("stale status = %d, want 409; body=%s", staleResp.Code, staleResp.Body.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(staleResp.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode 409 body %q: %v", staleResp.Body.String(), err)
+	}
+	if payload["code"] != core.ElicitationAlreadyResolvedCode {
+		t.Fatalf("409 code = %v, want %q; body=%s", payload["code"], core.ElicitationAlreadyResolvedCode, staleResp.Body.String())
+	}
 }
 
 // contextWithin is a context that ends when the test's wait time does.

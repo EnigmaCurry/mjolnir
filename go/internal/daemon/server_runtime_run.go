@@ -773,10 +773,15 @@ func startAPI(ctx context.Context, listener net.Listener, loopbackToken string, 
 					if sessionID != nil {
 						attributes = append(attributes, "session_id", *sessionID)
 					}
-					slog.Warn("phone action failed", attributes...)
+					// fork: downgrade already-resolved elicitation race to Debug.
+					if completed.failure.isElicitationAlreadyResolved() {
+						slog.Debug("elicitation answer arrived after question was already resolved", attributes...)
+					} else {
+						slog.Warn("phone action failed", attributes...)
+					}
 				}
 				var recordedError *string
-				if completed.failure != nil {
+				if completed.failure != nil && !completed.failure.isElicitationAlreadyResolved() {
 					detail := completed.failure.detail
 					recordedError = &detail
 				}
@@ -919,7 +924,8 @@ func spawnPhoneAction(ctx context.Context, spawn phoneActionSpawn) {
 			}, spawn.lifecycleFailurePrefix)
 		}
 		var noticeSession, noticeText string
-		notices := failure != nil && spawn.noticeAction != "" && spawn.sessionID != nil
+		// fork: suppress conversation failure notice on already-resolved elicitation race.
+		notices := failure != nil && !failure.isElicitationAlreadyResolved() && spawn.noticeAction != "" && spawn.sessionID != nil
 		if notices {
 			noticeSession = *spawn.sessionID
 			noticeText = failure.conversationNotice(spawn.noticeAction, spawn.actionID)
