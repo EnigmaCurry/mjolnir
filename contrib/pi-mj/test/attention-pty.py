@@ -368,7 +368,7 @@ class MockServer:
         self.s.shutdown()
 
 
-def run_pi(ms):
+def run_pi(ms, rows=40, cols=120):
     tmp = tempfile.mkdtemp(prefix="pimj-attn-pty-")
     bindir = os.path.join(tmp, "bin")
     os.makedirs(bindir)
@@ -400,7 +400,7 @@ def run_pi(ms):
     )
 
     master, slave = pty.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
     proc = subprocess.Popen(
         ["pi", "--no-session", "--no-extensions", "--no-mcp", "--offline", "-e", MJ_TS],
         stdin=slave,
@@ -410,7 +410,7 @@ def run_pi(ms):
         close_fds=True,
     )
     os.close(slave)
-    screen = MiniScreen(40, 120)
+    screen = MiniScreen(rows, cols)
 
     def pump_raw(dur):
         chunks = []
@@ -646,6 +646,98 @@ def main():
     finally:
         cleanup()
         ms.close()
+
+    # Scenario 2 (#172): Short 20-row pane with 10 sub-agents aboard + real turn-end
+    # NotificationCard shape (`entries: [{ completed_ordinal, kind: "needs_input", message: { found } }]`,
+    # `holder: null`, `form: null`, `dismissal: { stack: { revision } }`) -> never starved to 0 rows,
+    # shows "reply waiting", rings BEL once, click on [×] dismisses in daemon.
+    ms2 = MockServer()
+    ms2.rows = {ROOT_ID: dict(ms2.rows[ROOT_ID])}
+    for i in range(10):
+        sid = f"sub-aboard-{i:02d}"
+        ms2.rows[sid] = {
+            "id": sid,
+            "workspace_id": "ws-1",
+            "title": f"Subagent {i}",
+            "subagent_parent_id": ROOT_ID,
+            "subagent_task_name": f"task-{i}",
+            "state": "running",
+            "lifecycle": "live",
+            "chat_phase": "running",
+            "attention": "working",
+            "notifications_ignored": True,
+            "notification_card": None,
+            "notification_dismissal": None,
+            "last_activity_at_ms": 1797000001000 + i * 100,
+        }
+    pump_raw2, _send2, sgr_click2, screen2, cleanup2 = run_pi(ms2, rows=20, cols=110)
+    try:
+        pump_raw2(2.5)
+        ms2.notice_messages[ROOT_ID] = "Synthetic turn-end reply without a trailing question mark."
+        ms2.update_row(
+            ROOT_ID,
+            {
+                "attention": "needs_input",
+                "chat_phase": "idle",
+                "is_idle": True,
+                "unread_frontier": 10309,
+                "question_message": "agent:msg_synth_172",
+                "notification_dismissal": {"stack": {"revision": 10315}},
+                "notification_card": {
+                    "since_ms": 1797017034820,
+                    "badge": "needs_input",
+                    "entries": [
+                        {
+                            "completed_ordinal": 10311,
+                            "completed_at_ms": 1797017034820,
+                            "kind": "needs_input",
+                            "message": {"found": "agent:msg_synth_172"},
+                        }
+                    ],
+                    "dismissal": {"stack": {"revision": 10315}},
+                    "holder": None,
+                    "form": None,
+                },
+                "preview": ["Synthetic turn-end reply without a trailing question mark."],
+            },
+        )
+        raw_172 = pump_raw2(1.5)
+        check(
+            "Short 20-row pane with 10 sub-agents still renders 'reply waiting' strip",
+            screen2.find_text("reply waiting") is not None
+            and screen2.find_text("Synthetic turn-end reply") is not None,
+            screen2.dump(),
+        )
+        check(
+            "Turn-end NotificationCard emits BEL once",
+            count_standalone_bells(raw_172) == 1,
+            f"bells={count_standalone_bells(raw_172)}",
+        )
+        pos2 = screen2.find_text("Synthetic turn-end reply")
+        if pos2 is not None:
+            r2, _ = pos2
+            l2 = screen2.line_text(r2)
+            x2 = l2.rfind("[×]")
+            check("Turn-end strip line renders clickable [×]", x2 >= 0, l2)
+            if x2 >= 0:
+                sgr_click2(r2, x2 + 2)
+                pump_raw2(1.0)
+                dismiss_posts = [
+                    b
+                    for p, b in ms2.posts
+                    if p == "/api/v1/actions"
+                    and b.get("action") == "dismiss-notification"
+                    and b.get("session_id") == ROOT_ID
+                    and b.get("target") == {"stack": {"revision": 10315}}
+                ]
+                check(
+                    "Click on [×] dismisses turn-end NotificationCard in daemon and clears strip",
+                    len(dismiss_posts) == 1 and screen2.find_text("Synthetic turn-end reply") is None,
+                    str(dismiss_posts),
+                )
+    finally:
+        cleanup2()
+        ms2.close()
 
     print(f"\nSummary: {len(failures)} failures", flush=True)
     sys.exit(1 if failures else 0)

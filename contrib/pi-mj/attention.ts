@@ -79,6 +79,8 @@ export interface AttentionSessionRow extends ElicitationRow {
   subagent_parent_id?: string | null;
   subagent_task_name?: string;
   question_message?: string;
+  /** Preview lines of the latest reply, carried directly on Mjolnir SSE rows. */
+  preview?: string[];
   last_activity_at_ms?: number;
   last_message_at_ms?: number;
   updated_at?: string;
@@ -563,8 +565,11 @@ export function collectAttentionState(opts: CollectAttentionOptions): AttentionS
           ? `card:${row.id}:${kind}:${JSON.stringify(target)}`
           : `attn:${row.id}:${kind}:${row.question_message ?? "current"}`;
       const who = sessionDisplayWho(row.id, opts.sessions, opts.resolveOfficer);
-      const notice = opts.resolveNoticeText?.(row);
-      const fallback = isNeedsInput ? "Agent reply flagged as a question" : "Important update";
+      const previewLine = Array.isArray(row.preview)
+        ? row.preview.find((line) => typeof line === "string" && cleanName(line).length > 0)
+        : undefined;
+      const notice = opts.resolveNoticeText?.(row) ?? previewLine;
+      const fallback = isNeedsInput ? "Reply waiting" : "Important update";
       const ts = Math.max(
         card?.since_ms ?? 0,
         newestEntry?.completed_at_ms ?? 0,
@@ -576,7 +581,7 @@ export function collectAttentionState(opts: CollectAttentionOptions): AttentionS
         sessionId: row.id,
         holderId: row.id,
         who,
-        tag: isNeedsInput ? "asked" : "notice",
+        tag: isNeedsInput ? "reply waiting" : "notice",
         glyph: isNeedsInput ? "?" : "!",
         text: firstLineText(notice, fallback),
         timestampMs: ts,
@@ -1551,4 +1556,152 @@ export function findAttentionHitAtPoint(hits: readonly AttentionHit[], x: number
     if (hit.y === y && x >= hit.startX && x < hit.endX) return hit;
   }
   return undefined;
+}
+
+/**
+ * Compute how many rows the aboard-subagent header may claim in `showThread`
+ * without starving the attention strip to 0 rows on short terminals or with
+ * multi-line editor input.
+ */
+export function computeThreadSubagentBudget(opts: {
+  rows: number;
+  inputRows: number;
+  hasAttentionItems: boolean;
+  maxSubagentCap: number;
+}): number {
+  const rows = Math.max(0, Math.trunc(opts.rows));
+  const inputRows = Math.max(0, Math.trunc(opts.inputRows));
+  // Reserve 1 strip row (+ 1 separator row when space allows) whenever items exist.
+  const attentionReserve = opts.hasAttentionItems ? 2 : 0;
+  const subBudget = Math.max(0, rows - 4 - inputRows - 4 - attentionReserve);
+  return Math.min(Math.max(0, Math.trunc(opts.maxSubagentCap)), subBudget);
+}
+
+/**
+ * Compute the maximum number of rows `renderAttentionStrip` may use inside
+ * `showThread` after `headerLines` are measured. Never returns 0 while
+ * `hasAttentionItems` is true and at least 1 conversation line + 1 strip line
+ * fit in the viewport.
+ */
+export function computeThreadAttentionMaxRows(opts: {
+  rows: number;
+  topRows: number;
+  inputRows: number;
+  hasAttentionItems: boolean;
+  maxAttentionCap?: number;
+}): number {
+  if (!opts.hasAttentionItems) return 0;
+  const cap = Math.max(1, Math.trunc(opts.maxAttentionCap ?? MAX_ATTENTION_ROWS));
+  const avail = Math.max(0, Math.trunc(opts.rows) - Math.trunc(opts.topRows) - Math.trunc(opts.inputRows) - 2);
+  if (avail <= 1) return 0;
+  // Prefer keeping at least 4 conversation lines, but guarantee >= 1 strip row whenever avail >= 2.
+  const comfortable = Math.max(1, avail - 4);
+  return Math.min(cap, comfortable, avail - 1);
+}
+
+// ---------------------------------------------------------------------------
+// Notification-message fetch retry backoff
+// ---------------------------------------------------------------------------
+
+export interface NoticeFetchBackoffOptions {
+  /** Initial retry delay in ms after the first miss (default 2 000 ms). */
+  baseMs?: number;
+  /** Maximum retry delay ceiling in ms (default 60 000 ms). */
+  maxDelayMs?: number;
+  /** Maximum total attempts per key before giving up and keeping preview fallback (default 8). */
+  maxAttempts?: number;
+}
+
+interface NoticeBackoffEntry {
+  attempts: number;
+  nextRetryAt: number;
+  stopped: boolean;
+}
+
+export const DEFAULT_NOTICE_BACKOFF_BASE_MS = 2_000;
+export const DEFAULT_NOTICE_BACKOFF_MAX_MS = 60_000;
+export const DEFAULT_NOTICE_BACKOFF_MAX_ATTEMPTS = 8;
+
+/**
+ * Bounded exponential backoff for `GET /sessions/{id}/notification-message`
+ * fetches shared by `noticeText` and `stackEntryNoticeText`.
+ *
+ * - Schedule: 2 s, 4 s, 8 s, 16 s, 32 s, capped at 60 s (`<= 5` requests in
+ *   the first minute), stopping permanently after `maxAttempts` (default 8) so
+ *   a never-found or deleted message keeps its `row.preview` fallback without
+ *   polling forever.
+ * - Permanent failures (e.g. HTTP 404) stop immediately after 1 attempt.
+ * - Resets automatically when a session's active notification entry key changes
+ *   (`syncSessionKey`) or its card clears (`clearSession`).
+ */
+export class NoticeFetchBackoff {
+  private readonly baseMs: number;
+  private readonly maxDelayMs: number;
+  private readonly maxAttempts: number;
+  private readonly entries = new Map<string, NoticeBackoffEntry>();
+  private readonly sessionActiveKey = new Map<string, string>();
+
+  constructor(opts: NoticeFetchBackoffOptions = {}) {
+    this.baseMs = Math.max(1, Math.trunc(opts.baseMs ?? DEFAULT_NOTICE_BACKOFF_BASE_MS));
+    this.maxDelayMs = Math.max(this.baseMs, Math.trunc(opts.maxDelayMs ?? DEFAULT_NOTICE_BACKOFF_MAX_MS));
+    this.maxAttempts = Math.max(1, Math.trunc(opts.maxAttempts ?? DEFAULT_NOTICE_BACKOFF_MAX_ATTEMPTS));
+  }
+
+  /**
+   * Associate `sessionId` with its current entry `key`. If the session moved to
+   * a different entry, drop the old key's backoff state so memory stays bounded
+   * and returning to an entry later starts fresh.
+   */
+  syncSessionKey(sessionId: string, key: string): void {
+    const prev = this.sessionActiveKey.get(sessionId);
+    if (prev !== undefined && prev !== key) {
+      this.entries.delete(prev);
+    }
+    this.sessionActiveKey.set(sessionId, key);
+  }
+
+  /** Clear backoff state for a session whose notification card vanished. */
+  clearSession(sessionId: string): void {
+    const prev = this.sessionActiveKey.get(sessionId);
+    if (prev !== undefined) {
+      this.entries.delete(prev);
+      this.sessionActiveKey.delete(sessionId);
+    }
+  }
+
+  /** Whether a fetch for `key` may start at `nowMs`. */
+  canAttempt(key: string, nowMs = Date.now()): boolean {
+    const state = this.entries.get(key);
+    if (!state) return true;
+    if (state.stopped) return false;
+    return nowMs >= state.nextRetryAt;
+  }
+
+  /** Record a successful non-empty text fetch and clear backoff state for `key`. */
+  recordSuccess(key: string): void {
+    this.entries.delete(key);
+  }
+
+  /**
+   * Record an empty (`{ text: null }`) or failed fetch. Pass `{ permanent: true }`
+   * for HTTP 404 to stop retrying immediately. Returns the scheduled delay in ms,
+   * or `null` once retries have stopped permanently.
+   */
+  recordMiss(key: string, nowMs = Date.now(), opts: { permanent?: boolean } = {}): number | null {
+    const prev = this.entries.get(key);
+    const attempts = (prev?.attempts ?? 0) + 1;
+    if (opts.permanent || attempts >= this.maxAttempts) {
+      this.entries.set(key, { attempts, nextRetryAt: Number.POSITIVE_INFINITY, stopped: true });
+      return null;
+    }
+    const delayMs = Math.min(this.maxDelayMs, this.baseMs * 2 ** (attempts - 1));
+    this.entries.set(key, { attempts, nextRetryAt: nowMs + delayMs, stopped: false });
+    return delayMs;
+  }
+
+  /** Clear all tracked state (e.g. on extension shutdown). */
+  clear(): void {
+    this.entries.clear();
+    this.sessionActiveKey.clear();
+  }
 }

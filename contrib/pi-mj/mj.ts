@@ -64,12 +64,15 @@ import {
   collectAttentionItems,
   collectAttentionState,
   collectScopedSessionIds,
+  computeThreadAttentionMaxRows,
+  computeThreadSubagentBudget,
   DecisionCardStore,
   executeDismissAll,
   executeDismissItem,
   findAttentionHitAtPoint,
   LocalDismissalStore,
   MAX_ATTENTION_ROWS,
+  NoticeFetchBackoff,
   renderAttentionStrip,
   type AttentionHit,
   type AttentionItem,
@@ -205,6 +208,8 @@ interface Row {
   plan_mode_active?: boolean;
   /** A locator of the question's message (`agent:msg_...`), not its text. */
   question_message?: string;
+  /** Preview lines of the latest reply carried on SSE rows. */
+  preview?: string[];
   /** A summary row (a session not running) counts its queue... */
   queued_prompt_count?: number;
   /** ...and a full row (a running one) lists it (web/src/api/types.ts). */
@@ -1123,6 +1128,7 @@ export default function (pi: ExtensionAPI) {
   /** Texts of notification cards, by session and selector; null while it is fetched or when it failed. */
   const notices = new Map<string, string | null>();
   const noticeFetches = new Map<string, Promise<void>>();
+  const noticeBackoff = new NoticeFetchBackoff();
 
   /** Open question forms, by request id; null while one is read. */
   const forms = new Map<string, ElicitationRequest | null>();
@@ -1167,6 +1173,40 @@ export default function (pi: ExtensionAPI) {
   }
 
   /**
+   * Shared bounded-backoff fetcher for `GET /sessions/{id}/notification-message`
+   * used by both `noticeText` and `stackEntryNoticeText`.
+   */
+  function fetchNoticeText(sessionId: string, selector: Record<string, string | number>): string | undefined {
+    const query = new URLSearchParams(Object.entries(selector).map(([k, v]) => [k, String(v)])).toString();
+    const key = `${sessionId}?${query}`;
+    const cached = notices.get(key);
+    if (cached) return gist(cached) || undefined;
+    noticeBackoff.syncSessionKey(sessionId, key);
+    if (!noticeFetches.has(key) && noticeBackoff.canAttempt(key, Date.now())) {
+      const p = daemon
+        .request<{ text: string | null }>("GET", `/sessions/${sessionId}/notification-message?${query}`)
+        .then((m) => {
+          if (m.text) {
+            notices.set(key, m.text);
+            noticeBackoff.recordSuccess(key);
+            refresh();
+          } else {
+            noticeBackoff.recordMiss(key, Date.now());
+          }
+        })
+        .catch((e) => {
+          const permanent = e instanceof HttpError && e.status === 404;
+          noticeBackoff.recordMiss(key, Date.now(), { permanent });
+        })
+        .finally(() => {
+          noticeFetches.delete(key);
+        });
+      noticeFetches.set(key, p);
+    }
+    return undefined;
+  }
+
+  /**
    * The text the Inbox shows for a session's card: its open form, or the
    * message of its newest entry. The card names the message; its text comes
    * from `GET /sessions/{id}/notification-message`, as the web viewer reads it.
@@ -1182,29 +1222,14 @@ export default function (pi: ExtensionAPI) {
       card.form?.raised_at_ms != null
         ? { holder: card.holder ?? r.id, request_id: card.form.request_id, raised_at_ms: card.form.raised_at_ms }
         : newest
-          ? typeof newest.message === "object" && "found" in newest.message
-            ? { message_id: newest.message.found }
-            : { through: newest.completed_ordinal }
+          ? newest.message === "locating"
+            ? undefined
+            : newest.message !== null && typeof newest.message === "object" && "found" in newest.message
+              ? { message_id: newest.message.found }
+              : { through: newest.completed_ordinal }
           : undefined;
     if (!selector) return undefined;
-    const query = new URLSearchParams(Object.entries(selector).map(([k, v]) => [k, String(v)])).toString();
-    const key = `${r.id}?${query}`;
-    if (!notices.has(key)) {
-      notices.set(key, null);
-      noticeFetches.set(
-        key,
-        daemon
-          .request<{ text: string }>("GET", `/sessions/${r.id}/notification-message?${query}`)
-          .then((m) => {
-            notices.set(key, m.text);
-            refresh();
-          })
-          .catch(() => {}), // the card still says what kind it is
-      );
-    }
-    const text = notices.get(key);
-    if (!text) return undefined;
-    return gist(text) || undefined;
+    return fetchNoticeText(r.id, selector);
   }
 
   /**
@@ -1216,28 +1241,14 @@ export default function (pi: ExtensionAPI) {
     const card = r.notification_card;
     const newest = card?.entries?.[card.entries.length - 1];
     if (!newest) return undefined;
+    // EntryMessageLocating always yields `{ text: null }` on the server; wait for
+    // the locator delta (`{ found }` or `"none"`) while preview text fills in.
+    if (newest.message === "locating") return undefined;
     const selector: Record<string, string | number> =
-      typeof newest.message === "object" && "found" in newest.message
+      newest.message !== null && typeof newest.message === "object" && "found" in newest.message
         ? { message_id: newest.message.found }
         : { through: newest.completed_ordinal };
-    const query = new URLSearchParams(Object.entries(selector).map(([k, v]) => [k, String(v)])).toString();
-    const key = `${r.id}?${query}`;
-    if (!notices.has(key)) {
-      notices.set(key, null);
-      noticeFetches.set(
-        key,
-        daemon
-          .request<{ text: string }>("GET", `/sessions/${r.id}/notification-message?${query}`)
-          .then((m) => {
-            notices.set(key, m.text);
-            refresh();
-          })
-          .catch(() => {}),
-      );
-    }
-    const text = notices.get(key);
-    if (!text) return undefined;
-    return gist(text) || undefined;
+    return fetchNoticeText(r.id, selector);
   }
 
   /** attentionText, once the card's text has been read. */
@@ -1375,10 +1386,26 @@ export default function (pi: ExtensionAPI) {
   async function dismissAttentionItem(ctx: ExtensionContext, item: AttentionItem, flashCb?: AttentionFlash): Promise<void> {
     pendingDismissals.add(item.id);
     refresh();
-    const res = await executeDismissItem(item, {
+    let res = await executeDismissItem(item, {
       postAction: (body) => daemon.request("POST", "/actions", body),
       localStore: localDismissals,
     });
+    // If Mjolnir's locator advanced `notification_card.dismissal.stack.revision`
+    // while the click was in flight, retry once with the fresh target for the same item id.
+    if (!res.ok && item.daemonDismissible && item.kind !== "decision" && item.kind !== "review_checkin") {
+      const fresh = currentAttentionState(true).visible.find((i) => i.id === item.id);
+      if (
+        fresh &&
+        fresh.daemonDismissible &&
+        fresh.dismissalTarget != null &&
+        JSON.stringify(fresh.dismissalTarget) !== JSON.stringify(item.dismissalTarget)
+      ) {
+        res = await executeDismissItem(fresh, {
+          postAction: (body) => daemon.request("POST", "/actions", body),
+          localStore: localDismissals,
+        });
+      }
+    }
     if (!res.ok) {
       pendingDismissals.delete(item.id);
       reportAttention(ctx, res.message, "error", flashCb);
@@ -1937,6 +1964,7 @@ export default function (pi: ExtensionAPI) {
           const clean = cleanRow(row);
           if (clean.notifications_ignored === true) knownIgnoredSessions.add(id);
           else if (clean.notifications_ignored === false) knownIgnoredSessions.delete(id);
+          if (!clean.notification_card) noticeBackoff.clearSession(id);
           sessions.set(id, clean);
           workTimes.observeRow(clean, frameNow);
           watch(clean);
@@ -1944,6 +1972,7 @@ export default function (pi: ExtensionAPI) {
         } else {
           sessions.delete(id);
           knownIgnoredSessions.delete(id);
+          noticeBackoff.clearSession(id);
           workTimes.delete(id);
           const title = destroying.get(id);
           if (title !== undefined) {
@@ -4520,9 +4549,16 @@ export default function (pi: ExtensionAPI) {
           const row = sessions.get(a.id);
           const officer = officerOf(a.id);
           const input = editor.render(width);
-          // Leave room for the header, rules, input, help, and at least 4 lines of conversation.
-          const subBudget = Math.max(0, rows - 4 - input.length - 4);
-          const maxSubRows = Math.min(MAX_ABOARD_SUBAGENT_ROWS, subBudget);
+          const attentionState = currentAttentionState();
+          const attentionItems = attentionState.visible;
+          const hasAttentionItems = attentionItems.length > 0 || attentionState.hidden.length > 0;
+          // Leave room for the header, rules, attention strip, input, help, and conversation.
+          const maxSubRows = computeThreadSubagentBudget({
+            rows,
+            inputRows: input.length,
+            hasAttentionItems,
+            maxSubagentCap: MAX_ABOARD_SUBAGENT_ROWS,
+          });
           const now = Date.now();
           const aboardKey = `${feedRevision}:${officersRevision}:${maxSubRows}:${expiryGeneration}`;
           if (aboardKey !== cachedAboardKey) {
@@ -4658,10 +4694,14 @@ export default function (pi: ExtensionAPI) {
             for (const id of renderedEntries.keys()) if (!keep.has(id)) renderedEntries.delete(id);
           }
           if (!conv.all.length) body.push(theme.fg("dim", a.problem ? "" : "… reading its conversation"));
-          const attentionState = currentAttentionState();
-          const attentionItems = attentionState.visible;
           const topRows = headerLines.length + 1;
-          const maxAttentionRows = Math.min(MAX_ATTENTION_ROWS, Math.max(0, rows - topRows - input.length - 2 - 4));
+          const maxAttentionRows = computeThreadAttentionMaxRows({
+            rows,
+            topRows,
+            inputRows: input.length,
+            hasAttentionItems,
+            maxAttentionCap: MAX_ATTENTION_ROWS,
+          });
           const strip = renderAttentionStrip(attentionItems, {
             width,
             maxRows: maxAttentionRows,
@@ -4672,13 +4712,14 @@ export default function (pi: ExtensionAPI) {
             measure: visibleWidth,
             truncate: truncateToWidth,
           });
+          const shownAttentionItems = attentionItems.slice(0, strip.visibleCount);
           const pendingForm = row ? pendingFormsInRow(row)[0] : undefined;
           const attachedFormInStrip = pendingForm
-            ? attentionItems.some(
+            ? shownAttentionItems.some(
                 (i) => i.kind === "form" && i.holderId === pendingForm.holder && i.formRequestId === pendingForm.requestId,
               )
             : false;
-          const attachedQuestionInStrip = attentionItems.some(
+          const attachedQuestionInStrip = shownAttentionItems.some(
             (i) => i.sessionId === a.id && (i.kind === "question" || i.kind === "form"),
           );
           if (pendingForm && !answering && !attachedFormInStrip) {
@@ -4700,10 +4741,12 @@ export default function (pi: ExtensionAPI) {
                 "dim",
                 `enter send · click/tab tools · alt+n dismiss · !cmd · /answer · /copy · wheel/pgup/pgdn scroll · ${leave} · F1 map · F2 rooms · F3 post`,
               );
-          const room = Math.max(1, rows - topRows - strip.lines.length - input.length - 2);
-          const attentionStartRow = topRows + room;
+          const showStripTopRule = strip.lines.length > 0 && rows - topRows - strip.lines.length - input.length - 2 >= 2;
+          const stripBlockRows = strip.lines.length + (showStripTopRule ? 1 : 0);
+          const room = Math.max(1, rows - topRows - stripBlockRows - input.length - 2);
+          const attentionStartRow = topRows + room + (showStripTopRule ? 1 : 0);
           visibleAttentionHits = strip.hits.map((h) => ({ ...h, y: h.y + attentionStartRow }));
-          editorStartRow = topRows + room + strip.lines.length + 1;
+          editorStartRow = attentionStartRow + strip.lines.length + 1;
           editorHeight = input.length;
           lastBodyLength = body.length;
           lastRoom = room;
@@ -4726,7 +4769,8 @@ export default function (pi: ExtensionAPI) {
             const cut = truncateToWidth(line, width);
             return cut + " ".repeat(Math.max(0, width - visibleWidth(cut)));
           };
-          return [...headerLines, rule, ...shown, ...strip.lines, rule, ...input, help].map(fit).slice(0, rows);
+          const stripBlock = showStripTopRule ? [rule, ...strip.lines] : strip.lines;
+          return [...headerLines, rule, ...shown, ...stripBlock, rule, ...input, help].map(fit).slice(0, rows);
         },
         handleMouse(event: ThreadMouseEvent): ThreadMouseResult | undefined {
           if (openTool) {
@@ -5962,6 +6006,7 @@ export default function (pi: ExtensionAPI) {
     decisionCards.clear();
     pendingDismissals.clear();
     knownIgnoredSessions.clear();
+    noticeBackoff.clear();
     initialSnapshotSeen = false;
     attentionWidgetShown = false;
     attentionWidgetRedraw = undefined;

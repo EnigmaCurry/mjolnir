@@ -11,12 +11,15 @@ import {
   collectAttentionItems,
   collectAttentionState,
   collectScopedSessionIds,
+  computeThreadAttentionMaxRows,
+  computeThreadSubagentBudget,
   DecisionCardStore,
   executeDismissAll,
   executeDismissItem,
   findAttentionHitAtPoint,
   formatAttentionAge,
   LocalDismissalStore,
+  NoticeFetchBackoff,
   parseNotifyConfig,
   renderAttentionStrip,
   type AttentionItem,
@@ -859,4 +862,223 @@ test("[× all] hitbox carries exact eligible items drawn on that frame, and Deci
   assert.equal(res.handled, true);
   assert.equal(res.committed, true);
   assert.equal(store.size, 2);
+});
+
+// 8. Real live-captured turn-end NotificationCard shape (#172):
+//    two forms answered cleanly (leaving 0 items), then turn finishes with
+//    `attention: "needs_input"`, `notification_card.entries[0]` (locating -> found),
+//    `holder: null`, `form: null`, `dismissal: { stack: { revision } }`.
+
+test("turn-end NotificationCard stack entry (real #172 frame shape) shows 'reply waiting', rings once across locating->found, and dismisses in daemon", async () => {
+  const ROOT = "9af81c3f02e8ed26db6d9521bde86dff";
+  let nowMs = 1_797_017_000_000;
+  let bells = 0;
+  const bell = new BellController({
+    readConfig: () => ({ mode: "terminal", bell: true, delayMs: 0 }),
+    isWindowActive: async () => false,
+    writeBell: () => {
+      bells += 1;
+    },
+    minIntervalMs: 0,
+    now: () => nowMs,
+  });
+
+  // Initial idle baseline (no items, no bells).
+  const sessions = new Map<string, AttentionSessionRow>([
+    [ROOT, makeRow(ROOT, { title: "Helm Root", attention: "idle", notification_card: null, notification_dismissal: null })],
+  ]);
+  bell.observe(collectAttentionItems({ sessions, decisionCards: [], rootSessionId: ROOT }), true);
+
+  // Two elicitation forms asked and answered in a row: each clears cleanly leaving nothing behind.
+  for (const reqId of ["req-q1", "req-q2"]) {
+    nowMs += 3_000;
+    sessions.set(
+      ROOT,
+      makeRow(ROOT, {
+        title: "Helm Root",
+        attention: "needs_input",
+        pending_elicitations: [{ id: reqId, message: `Question ${reqId}?` }],
+        notification_card: {
+          since_ms: nowMs,
+          badge: "needs_input",
+          entries: [],
+          dismissal: null,
+          holder: ROOT,
+          form: { request_id: reqId, raised_at_ms: nowMs, message: `Question ${reqId}?` },
+        },
+      }),
+    );
+    const duringForm = collectAttentionItems({ sessions, decisionCards: [], rootSessionId: ROOT });
+    assert.equal(duringForm.length, 1);
+    assert.equal(duringForm[0].kind, "form");
+    bell.observe(duringForm, false);
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Form answered -> daemon clears PendingElicitations and notification_card -> 0 items left behind.
+    nowMs += 3_000;
+    sessions.set(
+      ROOT,
+      makeRow(ROOT, {
+        title: "Helm Root",
+        attention: "working",
+        pending_elicitations: [],
+        notification_card: null,
+        notification_dismissal: null,
+      }),
+    );
+    const afterForm = collectAttentionItems({ sessions, decisionCards: [], rootSessionId: ROOT });
+    assert.equal(afterForm.length, 0, "answered form must leave nothing behind in strip");
+    bell.observe(afterForm, false);
+  }
+  assert.equal(bells, 2, "each of the two forms rang once");
+
+  // Turn ends with a plain reply that Mjolnir's semantic classifier flags as needs_input:
+  // Frame 1: EntryMessageLocating ("locating"), preview already carries the reply line.
+  nowMs += 5_000;
+  sessions.set(
+    ROOT,
+    makeRow(ROOT, {
+      title: "Helm Root",
+      attention: "needs_input",
+      notification_dismissal: { stack: { revision: 10313 } },
+      notification_card: {
+        since_ms: nowMs,
+        badge: "needs_input",
+        entries: [{ completed_ordinal: 10311, completed_at_ms: nowMs, kind: "needs_input", message: "locating" }],
+        dismissal: { stack: { revision: 10313 } },
+        holder: null,
+        form: null,
+      },
+      preview: ["Synthetic reply summary without a trailing question mark."],
+    }),
+  );
+  const locatingItems = collectAttentionItems({ sessions, decisionCards: [], rootSessionId: ROOT });
+  assert.equal(locatingItems.length, 1);
+  assert.equal(locatingItems[0].id, `card:${ROOT}:question:10311`);
+  assert.equal(locatingItems[0].tag, "reply waiting");
+  assert.equal(locatingItems[0].glyph, "?");
+  assert.equal(locatingItems[0].text, "Synthetic reply summary without a trailing question mark.");
+  assert.equal(locatingItems[0].daemonDismissible, true);
+  assert.equal(locatingItems[0].bellEligible, true);
+  bell.observe(locatingItems, false);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(bells, 3, "turn-end reply waiting must ring BEL once");
+
+  // Frame 2: locator resolves message to { found: "agent:msg_synth" } and bumps stack.revision 10313 -> 10315.
+  // Item id stays stable so BEL does NOT ring a second time.
+  sessions.set(
+    ROOT,
+    makeRow(ROOT, {
+      title: "Helm Root",
+      attention: "needs_input",
+      question_message: "agent:msg_synth",
+      notification_dismissal: { stack: { revision: 10315 } },
+      notification_card: {
+        since_ms: nowMs,
+        badge: "needs_input",
+        entries: [{ completed_ordinal: 10311, completed_at_ms: nowMs, kind: "needs_input", message: { found: "agent:msg_synth" } }],
+        dismissal: { stack: { revision: 10315 } },
+        holder: null,
+        form: null,
+      },
+      preview: ["Synthetic reply summary without a trailing question mark."],
+    }),
+  );
+  const foundItems = collectAttentionItems({
+    sessions,
+    decisionCards: [],
+    rootSessionId: ROOT,
+    resolveNoticeText: () => "Fetched full synthetic reply line from notification-message.",
+  });
+  assert.equal(foundItems.length, 1);
+  assert.equal(foundItems[0].id, locatingItems[0].id, "id must stay stable across locating -> found");
+  assert.equal(foundItems[0].text, "Fetched full synthetic reply line from notification-message.");
+  assert.deepEqual(foundItems[0].dismissalTarget, { stack: { revision: 10315 } });
+  bell.observe(foundItems, false);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(bells, 3, "locating -> found update must NOT re-ring BEL");
+
+  // Strip renders "reply waiting" with [×] and click dismisses via daemon `dismiss-notification`.
+  const strip = renderAttentionStrip(foundItems, { width: 100, maxRows: 4, now: nowMs + 60_000 });
+  assert.equal(strip.lines.length, 1);
+  assert.match(strip.lines[0], /^\? Helm Root · reply waiting: Fetched full synthetic reply.*1m \[×\]$/);
+  const posted: Record<string, unknown>[] = [];
+  const res = await executeDismissItem(foundItems[0], {
+    postAction: async (body) => {
+      posted.push(body);
+    },
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.via, "daemon");
+  assert.deepEqual(posted, [
+    { action: "dismiss-notification", session_id: ROOT, target: { stack: { revision: 10315 } } },
+  ]);
+  bell.stop();
+});
+
+test("showThread viewport budgets never starve the attention strip to 0 rows under many sub-agents on a short pane", () => {
+  // On an 18- or 20-row split pane with 8+ aboard sub-agents and a 3-row input editor,
+  // the old subBudget formula left 0 rows for the attention strip.
+  for (const rows of [16, 18, 20, 24, 40]) {
+    const inputRows = 3;
+    const maxSub = computeThreadSubagentBudget({ rows, inputRows, hasAttentionItems: true, maxSubagentCap: 8 });
+    // Worst-case headerLines: 1 officer + maxSub subagent rows + 1 overflow row; topRows = headerLines + 1 rule.
+    const topRows = 1 + maxSub + (maxSub > 0 ? 1 : 0) + 1;
+    const maxAttn = computeThreadAttentionMaxRows({
+      rows,
+      topRows,
+      inputRows,
+      hasAttentionItems: true,
+    });
+    assert.ok(
+      maxAttn >= 1,
+      `expected >= 1 attention row at rows=${rows} (maxSub=${maxSub}, topRows=${topRows}), got ${maxAttn}`,
+    );
+  }
+  // When no attention items exist, sub-agent budget keeps its full allocation and maxAttn is 0.
+  assert.equal(computeThreadAttentionMaxRows({ rows: 40, topRows: 11, inputRows: 3, hasAttentionItems: false }), 0);
+  assert.equal(computeThreadSubagentBudget({ rows: 40, inputRows: 3, hasAttentionItems: false, maxSubagentCap: 8 }), 8);
+});
+
+test("NoticeFetchBackoff backs off 2s..60s up to 8 tries, stops immediately on 404, and resets when entry changes", () => {
+  const backoff = new NoticeFetchBackoff();
+  const sid = "s1";
+  const keyA = `${sid}?through=101`;
+  const delays: (number | null)[] = [];
+  let now = 0;
+  let attemptsInFirstMinute = 0;
+
+  // Simulate 1 Hz ticks over 5 minutes for a permanently-null message.
+  for (let sec = 0; sec <= 300; sec += 1) {
+    now = sec * 1_000;
+    backoff.syncSessionKey(sid, keyA);
+    if (backoff.canAttempt(keyA, now)) {
+      if (sec < 60) attemptsInFirstMinute += 1;
+      delays.push(backoff.recordMiss(keyA, now));
+    }
+  }
+  assert.deepEqual(delays, [2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000, null]);
+  assert.equal(attemptsInFirstMinute, 5, "first 60 s must emit at most 5 requests (0s, 2s, 6s, 14s, 30s)");
+  assert.equal(backoff.canAttempt(keyA, 1_000_000), false, "must stay stopped after 8 tries");
+
+  // Permanent 404 stops after a single attempt.
+  const key404 = `${sid}?message_id=agent%3Adeleted`;
+  backoff.syncSessionKey(sid, key404);
+  assert.equal(backoff.canAttempt(key404, 0), true);
+  assert.equal(backoff.recordMiss(key404, 0, { permanent: true }), null);
+  assert.equal(backoff.canAttempt(key404, 1_000_000), false);
+
+  // Entry changes to a new key -> fresh backoff, and old key is evicted so returning to it also starts fresh.
+  const keyB = `${sid}?message_id=agent%3Amsg_new`;
+  backoff.syncSessionKey(sid, keyB);
+  assert.equal(backoff.canAttempt(keyB, 0), true);
+  assert.equal(backoff.recordMiss(keyB, 0), 2_000);
+  backoff.recordSuccess(keyB);
+  assert.equal(backoff.canAttempt(keyB, 100), true);
+
+  // clearSession drops backoff state when a session's card vanishes.
+  backoff.recordMiss(keyB, 100, { permanent: true });
+  assert.equal(backoff.canAttempt(keyB, 200), false);
+  backoff.clearSession(sid);
+  assert.equal(backoff.canAttempt(keyB, 200), true);
 });
