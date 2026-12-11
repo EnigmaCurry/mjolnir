@@ -76,6 +76,7 @@ import {
   type ThreadOverlayHandle,
 } from "./elicitation.ts";
 import { cleanColored, cleanLine, cleanMessage, cleanName, cleanOfficer, cleanRow, cleanSettings, createStreamCleaner, endStyled } from "./display.ts";
+import { classifyFrame, SseParser, type FeedConversationVersion, type FeedCursor, type FeedFrame, type FeedWorkspace } from "./feed.ts";
 import {
   aboardSubagents,
   entrySpeakerLabel,
@@ -115,15 +116,9 @@ import {
 // Wire types (the subset this console reads; see web/src/api/types.ts)
 // ---------------------------------------------------------------------------
 
-interface Cursor {
-  incarnation: string;
-  sequence: number;
-}
+type Cursor = FeedCursor;
 
-interface ConversationVersion {
-  latest_seq: number;
-  presentation_key: string;
-}
+type ConversationVersion = FeedConversationVersion;
 
 interface Row {
   id: string;
@@ -182,27 +177,9 @@ interface ConfigOption {
   choices?: { value: string; name: string; description?: string | null }[];
 }
 
-interface Workspace {
-  id: string;
-  name: string;
-}
+type Workspace = FeedWorkspace;
 
-type Frame =
-  | {
-      kind: "snapshot";
-      cursor: Cursor;
-      snapshot: { sessions: Row[]; workspaces?: Workspace[] };
-      conversation_versions?: Record<string, ConversationVersion>;
-    }
-  | {
-      kind: "delta";
-      from: Cursor;
-      cursor: Cursor;
-      metadata?: { workspaces?: Workspace[] };
-      sessions: [string, Row | null][];
-      conversation_versions?: Record<string, ConversationVersion>;
-    }
-  | { kind: "reset_required" };
+type Frame = FeedFrame<Row>;
 
 interface Entry {
   id: number;
@@ -492,6 +469,8 @@ export default function (pi: ExtensionAPI) {
   /** A workspace's name as shown: cleaned of control sequences (display.ts). */
   const workspaceLabel = (id: string) => cleanName(workspaces.get(id) ?? "") || id.slice(0, 8);
   let cursor: Cursor | null = null;
+  const seenUnknownFrameKinds = new Set<string>();
+  const seenUnknownSseEvents = new Set<string>();
   let feed: AbortController | undefined;
   let link = "connecting";
   let ui: ExtensionContext | undefined;
@@ -1362,23 +1341,12 @@ export default function (pi: ExtensionAPI) {
         }
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
-        let buffer = "";
+        const parser = new SseParser({ seenUnknownEvents: seenUnknownSseEvents });
         for (;;) {
           const { value, done } = await reader.read();
           if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          let split: number;
-          while ((split = buffer.indexOf("\n\n")) >= 0) {
-            const block = buffer.slice(0, split);
-            buffer = buffer.slice(split + 2);
-            let event = "message";
-            const data: string[] = [];
-            for (const line of block.split("\n")) {
-              if (line.startsWith("event:")) event = line.slice(6).trim();
-              else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
-            }
-            if (event !== "runtime" || !data.length) continue;
-            applyFrame(JSON.parse(data.join("\n")) as Frame);
+          for (const frame of parser.push(decoder.decode(value, { stream: true }))) {
+            if (!applyFrame(frame)) continue;
             if (link !== "live") {
               link = "live";
               delay = 250;
@@ -1403,12 +1371,17 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  function applyFrame(frame: Frame): void {
-    if (frame.kind === "reset_required") {
+  function applyFrame(rawFrame: unknown): boolean {
+    const classified = classifyFrame<Row>(rawFrame, cursor, { seenUnknownKinds: seenUnknownFrameKinds });
+    if (classified.action === "resync") {
       cursor = null;
-      throw new Error("events: reset required");
+      throw new Error(`events: ${classified.reason}`);
     }
-    if (frame.kind === "snapshot") {
+    if (classified.action === "ignore") {
+      return false;
+    }
+    const frame = classified.frame;
+    if (classified.action === "snapshot") {
       sessions.clear();
       // States already there when the console connects are not news.
       for (const row of frame.snapshot.sessions) {
@@ -1418,11 +1391,7 @@ export default function (pi: ExtensionAPI) {
       }
       workspaces.clear();
       for (const w of frame.snapshot.workspaces ?? []) workspaces.set(w.id, w.name);
-    } else {
-      if (cursor && (frame.from.incarnation !== cursor.incarnation || frame.from.sequence !== cursor.sequence)) {
-        cursor = null;
-        throw new Error("events: missed a change");
-      }
+    } else if (classified.action === "delta") {
       for (const [id, row] of frame.sessions) {
         if (row) {
           const clean = cleanRow(row);
@@ -1486,6 +1455,7 @@ export default function (pi: ExtensionAPI) {
       }
     }
     refresh();
+    return true;
   }
 
   // ---- the attached conversation --------------------------------------------
