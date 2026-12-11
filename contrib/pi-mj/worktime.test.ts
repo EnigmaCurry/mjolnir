@@ -608,11 +608,13 @@ test("renderThreadHeader: 5-column alignment (name, state, turn, total, task), o
   assert.equal(new Set(wideTaskCols).size, 1, `wide 5-col misaligned:\n${wideRendered.join("\n")}`);
 });
 
-test("mj.ts wires WorkTimeCache, 1 Hz headerClock with cleanup, and Row activity fields", () => {
+test("mj.ts wires WorkTimeCache, 1 Hz headerClock with cleanup, fallback reset on reconnect, role=agent omission, and Row activity fields", () => {
   const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "mj.ts"), "utf8");
   assert.match(src, /activity_details\?:\s*ActivityDetailsWire/);
   assert.match(src, /activity_state\?:\s*ActivityStateWire/);
   assert.match(src, /new WorkTimeCache\(/);
+  assert.match(src, /opts\?\.includeAgent === false \? "role=user&role=system" : "role=user&role=agent&role=system"/);
+  assert.match(src, /workTimes\.resetFallbacks\(\)/);
   assert.match(src, /workTimes\.observeRow\(/);
   assert.match(src, /workTimes\.ensureSeeded\(/);
   assert.match(src, /workTimes\.snapshot\(/);
@@ -620,4 +622,138 @@ test("mj.ts wires WorkTimeCache, 1 Hz headerClock with cleanup, and Row activity
   assert.match(src, /headerClock\.sync\(\)/);
   assert.match(src, /headerClock\.stop\(\)/);
   assert.match(src, /workTimes\.clear\(\)/);
+});
+
+test("mid-turn steering: skips active turn + steering prompts, absorbs completed steered turns without false '≥'", () => {
+  // Active turn 2 started at T0, steered twice mid-turn (T0+60s, T0+120s).
+  // Completed turn 1 started at pos 10, steered at pos 15, ended in /usage at completed_ordinal 20 (90s).
+  const items: TranscriptItemWire[] = [
+    { stable_id: "user:1", position: 10, seq: 10, role: "user", created_at_ms: T0 - 400_000, last_changed_at_ms: T0 - 400_000 },
+    { stable_id: "user:1-steer", position: 15, seq: 15, role: "user", created_at_ms: T0 - 360_000, last_changed_at_ms: T0 - 360_000 },
+    { stable_id: "user:2", position: 100, seq: 100, role: "user", created_at_ms: T0, last_changed_at_ms: T0 },
+    { stable_id: "agent:2a", position: 110, seq: 110, role: "agent", created_at_ms: T0 + 40_000, last_changed_at_ms: T0 + 40_000 },
+    { stable_id: "user:2-steer-1", position: 120, seq: 120, role: "user", created_at_ms: T0 + 60_000, last_changed_at_ms: T0 + 60_000 },
+    { stable_id: "agent:2b", position: 130, seq: 130, role: "agent", created_at_ms: T0 + 100_000, last_changed_at_ms: T0 + 100_000 },
+    { stable_id: "user:2-steer-2", position: 140, seq: 140, role: "user", created_at_ms: T0 + 120_000, last_changed_at_ms: T0 + 120_000 },
+  ];
+  const usage = [{ turn_start_position: 10, completed_ordinal: 20, completed_at_ms: T0 - 310_000 }];
+  const res = sumTranscriptWorkMs(items, usage, T0);
+  assert.equal(res.completedMs, 90_000);
+  assert.equal(res.openTurnStartMs, T0);
+  assert.equal(res.hasUncountedTurn, false, "steering prompt inside completed turn 1 must not trigger false '≥'");
+});
+
+test("uncounted non-/usage tool-only turns mark total approximate ('≥') and role='message' counts as a turn work item", async () => {
+  // Completed turn with NO /usage and NO work item (e.g. tool-only turn omitted by role filter): must set hasUncountedTurn=true.
+  const toolOnlyItems: TranscriptItemWire[] = [
+    { stable_id: "user:1", position: 10, seq: 10, role: "user", created_at_ms: T0 - 300_000, last_changed_at_ms: T0 - 300_000 },
+    { stable_id: "user:2", position: 20, seq: 20, role: "user", created_at_ms: T0 - 120_000, last_changed_at_ms: T0 - 120_000 },
+  ];
+  const usageForTurn1 = [{ turn_start_position: 10, completed_ordinal: 15, completed_at_ms: T0 - 240_000 }];
+  const summed = sumTranscriptWorkMs(toolOnlyItems, usageForTurn1, null);
+  assert.equal(summed.completedMs, 60_000);
+  assert.equal(summed.hasUncountedTurn, true);
+
+  // role="message" within a turn counts as a turn work item.
+  const msgItems: TranscriptItemWire[] = [
+    { stable_id: "user:1", position: 10, seq: 10, role: "user", created_at_ms: T0 - 300_000, last_changed_at_ms: T0 - 300_000 },
+    { stable_id: "message:1", position: 12, seq: 12, role: "message", created_at_ms: T0 - 255_000, last_changed_at_ms: T0 - 255_000 },
+  ];
+  const msgSummed = sumTranscriptWorkMs(msgItems, [], null);
+  assert.equal(msgSummed.completedMs, 45_000);
+  assert.equal(msgSummed.hasUncountedTurn, false);
+
+  // WorkTimeCache surfaces hasUncountedTurn as approximate ("≥"), never silently low.
+  const cache = new WorkTimeCache({
+    fetcher: {
+      async fetchUsagePage() {
+        return { next_after_seq: 15, latest_seq: 15, turns: usageForTurn1 };
+      },
+      async fetchTranscriptPage() {
+        return { next_after_seq: 20, latest_seq: 20, items: toolOnlyItems };
+      },
+    },
+  });
+  const idleRow: WorkTimeRow = { id: "s-uncounted", state: "running", lifecycle: "live", activity_details: { kind: "idle" } };
+  await cache.ensureSeeded("s-uncounted", idleRow, T0);
+  const snap = cache.snapshot("s-uncounted", idleRow, T0);
+  assert.equal(snap.approximate, true);
+  assert.equal(snap.totalText, "≥1m");
+});
+
+test("WorkTimeCache omits role=agent when /usage is non-empty, includes it when /usage is empty, and resetFallbacks recovers on reconnect", async () => {
+  const includeAgentSeen: Array<boolean | undefined> = [];
+  let failOnce = true;
+
+  const cache = new WorkTimeCache({
+    fetcher: {
+      async fetchUsagePage(id) {
+        if (id === "with-usage") {
+          return {
+            next_after_seq: 15,
+            latest_seq: 15,
+            turns: [{ turn_start_position: 10, completed_ordinal: 15, completed_at_ms: T0 - 240_000 }],
+          };
+        }
+        return { next_after_seq: 0, latest_seq: 0, turns: [] };
+      },
+      async fetchTranscriptPage(id, _after, _limit, opts) {
+        includeAgentSeen.push(opts?.includeAgent);
+        if (id === "transient" && failOnce) {
+          failOnce = false;
+          throw new Error("503 restarting");
+        }
+        return {
+          next_after_seq: 15,
+          latest_seq: 15,
+          items: [
+            { stable_id: "user:1", position: 10, seq: 10, role: "user", created_at_ms: T0 - 300_000, last_changed_at_ms: T0 - 300_000 },
+            ...(opts?.includeAgent !== false
+              ? [{ stable_id: "agent:1", position: 15, seq: 15, role: "agent", created_at_ms: T0 - 240_000, last_changed_at_ms: T0 - 240_000 }]
+              : []),
+          ],
+        };
+      },
+    },
+  });
+
+  const idle = (id: string): WorkTimeRow => ({ id, state: "running", lifecycle: "live", activity_details: { kind: "idle" } });
+
+  // Non-empty /usage -> includeAgent: false.
+  await cache.ensureSeeded("with-usage", idle("with-usage"), T0);
+  assert.equal(includeAgentSeen[0], false);
+  assert.equal(cache.snapshot("with-usage", idle("with-usage"), T0).totalText, "1m");
+
+  // Empty /usage -> includeAgent: true.
+  await cache.ensureSeeded("empty-usage", idle("empty-usage"), T0);
+  assert.equal(includeAgentSeen[1], true);
+  assert.equal(cache.snapshot("empty-usage", idle("empty-usage"), T0).totalText, "1m");
+
+  // Transient error -> fallback ("≥"), then resetFallbacks() on SSE reconnect re-seeds cleanly (without touching already-seeded sessions).
+  await cache.ensureSeeded("transient", idle("transient"), T0);
+  assert.equal(cache.statusOf("transient"), "fallback");
+  assert.equal(cache.resetFallbacks(), 1);
+  assert.equal(cache.statusOf("transient"), "unseeded");
+  assert.equal(cache.statusOf("with-usage"), "seeded");
+  await cache.ensureSeeded("transient", idle("transient"), T0);
+  assert.equal(cache.statusOf("transient"), "seeded");
+  assert.equal(cache.snapshot("transient", idle("transient"), T0).totalText, "1m");
+  assert.equal(cache.snapshot("transient", idle("transient"), T0).approximate, false);
+});
+
+test("renderThreadHeader: officer line at 80 columns truncates title first so phase, times, place, and host stay visible", () => {
+  const empty = { shown: [], overflow: 0, total: 0 };
+  const at80 = renderThreadHeader({
+    sessionId: "9af81c3f02e8ed26",
+    sessionTitle: "Glyph Construct with a long working title",
+    phase: "working",
+    officer: { title: "Glyph Construct", place: "Bridge", machine: "exocomp01" },
+    workTime: { turn: "4m", total: "1h43m" },
+    aboard: empty,
+    width: 80,
+  });
+  assert.equal(at80.length, 1);
+  assert.ok(displayWidth(at80[0]) <= 80, `overflowed 80 cols: ${at80[0]}`);
+  assert.ok(at80[0].includes("→ working · 4m / 1h43m · Bridge · exocomp01"), `suffix was clipped: ${at80[0]}`);
+  assert.ok(at80[0].includes("…"), `title should be truncated with ellipsis: ${at80[0]}`);
 });

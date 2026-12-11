@@ -97,7 +97,7 @@ export type SubagentBucket = typeof SUBAGENT_WORKING | typeof SUBAGENT_NEEDS_YOU
 
 export interface SubagentStateLabel {
   text: string;
-  tone: "success" | "warning" | "error" | "dim";
+  tone: "success" | "warning" | "error" | "dim" | "accent";
 }
 
 export interface AboardSubagent {
@@ -550,9 +550,30 @@ export function renderThreadHeader(opts: {
           ? ` · total ${ownTotal}`
           : "";
 
+  // Truncate the session title first when the officer line would overflow `width`,
+  // preserving `→ phase · times · place · host` on 80-column terminals while keeping
+  // unconstrained lines byte-identical when everything already fits.
+  const fixedHeadW =
+    measure(`◆ ${who} · ${shortId} `) +
+    measure(` → ${phase}${ownTime}`) +
+    (place ? measure(` · ${place}`) : 0) +
+    (machine ? measure(` · ${machine}`) : 0);
+  let fittedTitle = title;
+  if (title && fixedHeadW + measure(title) > width) {
+    const availTitle = width - fixedHeadW;
+    if (availTitle >= 2) {
+      fittedTitle = truncate(title, availTitle);
+    } else if (availTitle <= 0) {
+      fittedTitle = "";
+    } else {
+      fittedTitle = truncate(title, 1);
+    }
+  }
+  const titlePart = fittedTitle ? ` ${fittedTitle}` : "";
+
   const head =
     theme.fg("accent", `◆ ${who}`) +
-    theme.fg("dim", ` · ${shortId} ${title} → ${phase}${ownTime}`) +
+    theme.fg("dim", ` · ${shortId}${titlePart} → ${phase}${ownTime}`) +
     (place ? theme.fg("dim", ` · ${place}`) : "") +
     (machine ? theme.fg("dim", ` · ${machine}`) : "");
 

@@ -484,11 +484,13 @@ export default function (pi: ExtensionAPI) {
   /** Per-session historical + live work-time cache (seeded once per displayed session, never on a timer). */
   const workTimes = new WorkTimeCache({
     fetcher: {
-      fetchTranscriptPage: (id, afterSeq, limit) =>
-        daemon.request<TranscriptPageWire>(
+      fetchTranscriptPage: (id, afterSeq, limit, opts) => {
+        const roles = opts?.includeAgent === false ? "role=user&role=system" : "role=user&role=agent&role=system";
+        return daemon.request<TranscriptPageWire>(
           "GET",
-          `/sessions/${encodeURIComponent(id)}/transcript?role=user&role=agent&role=system&after_seq=${afterSeq}&limit=${limit}`,
-        ),
+          `/sessions/${encodeURIComponent(id)}/transcript?${roles}&after_seq=${afterSeq}&limit=${limit}`,
+        );
+      },
       fetchUsagePage: (id, afterSeq, limit) =>
         daemon.request<UsagePageWire>(
           "GET",
@@ -1394,6 +1396,7 @@ export default function (pi: ExtensionAPI) {
             }
             if (link !== "live") {
               link = "live";
+              if (workTimes.resetFallbacks() > 0) feedRevision += 1;
               if (!backoff.isHealthy() && !healthyTimer) {
                 healthyTimer = setTimeout(() => {
                   healthyTimer = undefined;

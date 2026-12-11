@@ -176,6 +176,7 @@ function isTurnWorkItem(item: Pick<TranscriptItemWire, "role" | "stable_id">): b
     case "plan":
     case "plan_proposal":
     case "terminal_output":
+    case "message":
       return true;
     case "user":
       return item.stable_id.startsWith(ELICITATION_REPLY_PREFIX);
@@ -193,6 +194,8 @@ export interface SummedTranscriptWork {
   maxCompletedStartMs: number | null;
   /** Start timestamp of the open turn skipped because it is currently running, or null. */
   openTurnStartMs: number | null;
+  /** True when at least one completed turn had neither a /usage record nor a work item (render with "≥"). */
+  hasUncountedTurn: boolean;
 }
 
 /**
@@ -203,9 +206,17 @@ export interface SummedTranscriptWork {
  * Its end timestamp prefers the matching `/usage` record's `completed_at_ms`
  * (exact wall-clock end, even when a turn ends on a tool call like `handback`
  * with no trailing agent text), and falls back to the latest `last_changed_at_ms`
- * among work items within that turn (ignoring idle-gap mailbox/system notices).
- * When `activeTurnStartMs` is non-null, the open final turn is excluded so live
- * turn time is never double-counted.
+ * among work items within that turn (ignoring idle-gap system notices).
+ *
+ * - When `activeTurnStartMs` is non-null, every turn start at or after
+ *   `activeTurnStartMs - TURN_MATCH_TOLERANCE_MS` is skipped (preventing
+ *   double-counting when a mid-turn steering user prompt arrives after the turn
+ *   opened).
+ * - When a `/usage` record covers through `completed_ordinal`, any mid-turn
+ *   steering turn-start at or before that ordinal is skipped as already counted.
+ * - Any remaining completed turn with neither a `/usage` record nor a work item
+ *   sets `hasUncountedTurn = true` so the caller marks the total approximate ("≥")
+ *   rather than silently undercounting.
  */
 export function sumTranscriptWorkMs(
   items: readonly TranscriptItemWire[],
@@ -213,7 +224,7 @@ export function sumTranscriptWorkMs(
   activeTurnStartMs: number | null,
 ): SummedTranscriptWork {
   if (!items.length) {
-    return { completedMs: 0, maxCompletedStartMs: null, openTurnStartMs: null };
+    return { completedMs: 0, maxCompletedStartMs: null, openTurnStartMs: null, hasUncountedTurn: false };
   }
   const sorted = [...items].sort((a, b) => a.position - b.position || a.seq - b.seq);
   const starts: Array<{ position: number; startMs: number; index: number }> = [];
@@ -224,19 +235,30 @@ export function sumTranscriptWorkMs(
     }
   }
   if (!starts.length) {
-    return { completedMs: 0, maxCompletedStartMs: null, openTurnStartMs: null };
+    return { completedMs: 0, maxCompletedStartMs: null, openTurnStartMs: null, hasUncountedTurn: false };
   }
 
   let completedMs = 0;
   let maxCompletedStartMs: number | null = null;
   let openTurnStartMs: number | null = null;
+  let hasUncountedTurn = false;
+  let coveredThroughOrdinal = -1;
 
   for (let t = 0; t < starts.length; t++) {
     const cur = starts[t];
+    if (cur.position <= coveredThroughOrdinal) {
+      continue;
+    }
+    if (activeTurnStartMs !== null && cur.startMs >= activeTurnStartMs - TURN_MATCH_TOLERANCE_MS) {
+      openTurnStartMs = cur.startMs;
+      break;
+    }
+
     const nextPos = t + 1 < starts.length ? starts[t + 1].position : Number.POSITIVE_INFINITY;
     const nextIdx = t + 1 < starts.length ? starts[t + 1].index : sorted.length;
 
     let usageEndMs: number | null = null;
+    let usageCompletedOrdinal = -1;
     for (const u of usageTurns) {
       const end = finiteNonNeg(u.completed_at_ms);
       if (end === null) continue;
@@ -245,31 +267,30 @@ export function sumTranscriptWorkMs(
         u.turn_start_position == null && u.completed_ordinal >= cur.position && u.completed_ordinal < nextPos;
       if (directMatch || rangeMatch) {
         if (usageEndMs === null || end > usageEndMs) usageEndMs = end;
+        if (u.completed_ordinal > usageCompletedOrdinal) usageCompletedOrdinal = u.completed_ordinal;
       }
     }
 
-    const isLast = t === starts.length - 1;
-    if (
-      isLast &&
-      activeTurnStartMs !== null &&
-      (usageEndMs === null || Math.abs(cur.startMs - activeTurnStartMs) <= TURN_MATCH_TOLERANCE_MS)
-    ) {
-      openTurnStartMs = cur.startMs;
-      continue;
+    if (usageEndMs !== null && usageCompletedOrdinal > coveredThroughOrdinal) {
+      coveredThroughOrdinal = usageCompletedOrdinal;
     }
 
     let transcriptEndMs: number | null = null;
-    for (let j = cur.index + 1; j < nextIdx; j++) {
-      const item = sorted[j];
-      if (!isTurnWorkItem(item)) continue;
-      const changed = finiteNonNeg(item.last_changed_at_ms) ?? finiteNonNeg(item.created_at_ms);
-      if (changed !== null && (transcriptEndMs === null || changed > transcriptEndMs)) {
-        transcriptEndMs = changed;
+    if (usageEndMs === null) {
+      for (let j = cur.index + 1; j < nextIdx; j++) {
+        const item = sorted[j];
+        if (!isTurnWorkItem(item)) continue;
+        const changed = finiteNonNeg(item.last_changed_at_ms) ?? finiteNonNeg(item.created_at_ms);
+        if (changed !== null && (transcriptEndMs === null || changed > transcriptEndMs)) {
+          transcriptEndMs = changed;
+        }
       }
     }
 
     const endMs = usageEndMs ?? transcriptEndMs;
-    if (endMs !== null && endMs > cur.startMs) {
+    if (endMs === null) {
+      hasUncountedTurn = true;
+    } else if (endMs > cur.startMs) {
       completedMs += endMs - cur.startMs;
     }
     if (maxCompletedStartMs === null || cur.startMs > maxCompletedStartMs) {
@@ -277,7 +298,7 @@ export function sumTranscriptWorkMs(
     }
   }
 
-  return { completedMs, maxCompletedStartMs, openTurnStartMs };
+  return { completedMs, maxCompletedStartMs, openTurnStartMs, hasUncountedTurn };
 }
 
 interface ClosedTurnSpan {
@@ -293,8 +314,18 @@ interface SessionWorkEntry {
   closedWhileSeeding: ClosedTurnSpan[];
 }
 
+export interface TranscriptFetchOptions {
+  /** Include `role=agent` in the transcript query (omitted when `/usage` is non-empty to cut payload ~34%). */
+  includeAgent?: boolean;
+}
+
 export interface WorkTimeFetcher {
-  fetchTranscriptPage(sessionId: string, afterSeq: number, limit: number): Promise<TranscriptPageWire>;
+  fetchTranscriptPage(
+    sessionId: string,
+    afterSeq: number,
+    limit: number,
+    opts?: TranscriptFetchOptions,
+  ): Promise<TranscriptPageWire>;
   fetchUsagePage?(sessionId: string, afterSeq: number, limit: number): Promise<UsagePageWire>;
 }
 
@@ -388,10 +419,15 @@ export class WorkTimeCache {
 
   private async seed(sessionId: string, entry: SessionWorkEntry): Promise<void> {
     try {
-      const [transcriptResult, usageResult] = await Promise.all([
-        this.loadAllTranscriptPages(sessionId),
-        this.loadAllUsagePages(sessionId),
-      ]);
+      // Fetch `/usage` first (small): when it has turns, omit `role=agent` from
+      // the transcript query to save ~34% of bytes; any non-`/usage` turn with
+      // no work item sets `hasUncountedTurn` -> "≥" so totals never silently drop.
+      const usageResult = this.fetcher.fetchUsagePage
+        ? await this.loadAllUsagePages(sessionId)
+        : { turns: [], truncated: false };
+      if (this.entries.get(sessionId) !== entry) return;
+      const includeAgent = usageResult.turns.length === 0;
+      const transcriptResult = await this.loadAllTranscriptPages(sessionId, includeAgent);
       // Ignore late results if this session was deleted or cleared while seeding.
       if (this.entries.get(sessionId) !== entry) return;
 
@@ -406,7 +442,7 @@ export class WorkTimeCache {
         }
       }
       entry.completedMs = summed.completedMs + folded;
-      entry.approximate = transcriptResult.truncated || usageResult.truncated;
+      entry.approximate = transcriptResult.truncated || usageResult.truncated || summed.hasUncountedTurn;
       entry.closedWhileSeeding = [];
       entry.status = "seeded";
     } catch {
@@ -423,12 +459,13 @@ export class WorkTimeCache {
 
   private async loadAllTranscriptPages(
     sessionId: string,
+    includeAgent: boolean,
   ): Promise<{ items: TranscriptItemWire[]; truncated: boolean }> {
     const items: TranscriptItemWire[] = [];
     let afterSeq = 0;
     let truncated = false;
     for (let pageIndex = 0; pageIndex < this.maxPages; pageIndex++) {
-      const page = await this.fetcher.fetchTranscriptPage(sessionId, afterSeq, this.pageLimit);
+      const page = await this.fetcher.fetchTranscriptPage(sessionId, afterSeq, this.pageLimit, { includeAgent });
       if (page.items.length) items.push(...page.items);
       if (page.next_after_seq >= page.latest_seq || page.next_after_seq <= afterSeq || !page.items.length) {
         return { items, truncated: false };
@@ -492,6 +529,22 @@ export class WorkTimeCache {
   /** Inspection helper for tests and diagnostics. */
   statusOf(sessionId: string): "unseeded" | "seeding" | "seeded" | "fallback" {
     return this.entries.get(sessionId)?.status ?? "unseeded";
+  }
+
+  /**
+   * Reset all `"fallback"` entries back to `"unseeded"` so they are re-seeded
+   * after the SSE feed reconnects to `"live"`. Preserves accumulated time while
+   * re-seeding. Returns how many entries were reset.
+   */
+  resetFallbacks(): number {
+    let reset = 0;
+    for (const entry of this.entries.values()) {
+      if (entry.status === "fallback") {
+        entry.status = "unseeded";
+        reset += 1;
+      }
+    }
+    return reset;
   }
 
   delete(sessionId: string): void {
