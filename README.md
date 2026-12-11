@@ -63,8 +63,9 @@ without you.
 - **Multi-repository projects** that start, move, and restore together.
 - **Scriptable.** Drive sessions with `mj new`, `mj prompt`, `mj wait`, an HTTP
   API, or `mj acp` for editors.
-- **Terminal and Web UI.** A full terminal dashboard, plus a Web UI you can
-  open from your phone over Tailscale.
+- **Terminal, desktop and Web UI.** A full terminal dashboard, a desktop app
+  with an attention-ordered inbox and side-by-side sessions, and a Web UI you
+  can open from your phone over Tailscale.
 
 ## Install
 
@@ -80,9 +81,8 @@ Or with npm:
 npm install -g @brokkai/mjolnir
 ```
 
-Linux releases need glibc 2.28 or newer on x86-64 or ARM64. See the
-[installation guide](https://mjolnir.brokk.ai/install/) for Cargo and source
-builds.
+See the [installation guide](https://mjolnir.brokk.ai/install/) for platform
+requirements, other ways to install, and building from source.
 
 **Upgrades only:** Mjolnir supports forward upgrades across releases and does
 not support downgrading an installation or data directory to an older release.
@@ -101,6 +101,8 @@ found. If you have none, choose **Set up a managed agent** and sign in. Press
 `ctrl+b s`.
 
 - `mj doctor` checks prerequisites and says how to fix anything missing.
+- `mj --version` and the first line of `mj daemon status` say which build the
+  client and the daemon are; include both in a bug report.
 - `mj go` returns you to a folder's last conversation.
 - `mj simple` is a minimal mode for tmux (no `ctrl+b` prefix).
 
@@ -119,7 +121,8 @@ session end to end.
 - [Sessions](https://mjolnir.brokk.ai/sessions/) and
   [durability](https://mjolnir.brokk.ai/durability/): adoption, move, resume,
   checkpoints, and recovery.
-- [Terminal](https://mjolnir.brokk.ai/terminal-surface/) and
+- [Terminal](https://mjolnir.brokk.ai/terminal-surface/),
+  [Desktop app](https://mjolnir.brokk.ai/desktop/) and
   [Web UI](https://mjolnir.brokk.ai/web-viewer/): controls and remote
   access.
 - [Notifications](https://mjolnir.brokk.ai/notifications/),

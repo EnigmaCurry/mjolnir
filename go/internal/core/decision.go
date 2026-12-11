@@ -1,0 +1,640 @@
+package core
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+type DecisionCardStatus string
+
+const (
+	DecisionCardStatusOpen      DecisionCardStatus = "open"
+	DecisionCardStatusAnswered  DecisionCardStatus = "answered"
+	DecisionCardStatusWithdrawn DecisionCardStatus = "withdrawn"
+)
+
+type DecisionCardKind string
+
+const (
+	// DecisionCardKindDecision is the default agent-authored Decision Card
+	// (omitted on the wire for backward compatibility with Slice 1).
+	DecisionCardKindDecision DecisionCardKind = ""
+	// DecisionCardKindReviewCheckin is a reviewhost-owned Round-3 design-
+	// fragility check-in card bound to (session_id, review_root, review_round).
+	DecisionCardKindReviewCheckin DecisionCardKind = "review_checkin"
+)
+
+type DecisionResponseKind string
+
+const (
+	DecisionResponseKindOption  DecisionResponseKind = "option"
+	DecisionResponseKindNote    DecisionResponseKind = "note"
+	DecisionResponseKindDismiss DecisionResponseKind = "dismiss"
+)
+
+type DecisionOption struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Consequence string `json:"consequence,omitempty"`
+	Recommended bool   `json:"recommended,omitempty"`
+}
+type DecisionQA struct {
+	ID       string `json:"id"`
+	Question string `json:"question"`
+	Answer   string `json:"answer"`
+	Citation string `json:"citation,omitempty"`
+}
+
+//sumtype:decl
+type DecisionEvidenceBlock interface{ isDecisionEvidenceBlock() }
+type DecisionEvidenceTable struct {
+	Title   string     `json:"title,omitempty"`
+	Headers []string   `json:"headers"`
+	Rows    [][]string `json:"rows"`
+	Note    string     `json:"note,omitempty"`
+}
+type DecisionEvidenceMarkdown struct {
+	Title string `json:"title,omitempty"`
+	Text  string `json:"text"`
+}
+
+func (DecisionEvidenceTable) isDecisionEvidenceBlock()    {}
+func (DecisionEvidenceMarkdown) isDecisionEvidenceBlock() {}
+func (b DecisionEvidenceTable) MarshalJSON() ([]byte, error) {
+	type plain DecisionEvidenceTable
+	return transcriptMarshalTagged("type", "table", plain(b))
+}
+func (b DecisionEvidenceMarkdown) MarshalJSON() ([]byte, error) {
+	type plain DecisionEvidenceMarkdown
+	return transcriptMarshalTagged("type", "markdown", plain(b))
+}
+
+// DecodeDecisionEvidence decodes the tagged evidence array used by cards and appends.
+func DecodeDecisionEvidence(data []byte) ([]DecisionEvidenceBlock, error) {
+	var raw []json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, err
+	}
+	var out []DecisionEvidenceBlock
+	for _, item := range raw {
+		var tag struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(item, &tag); err != nil {
+			return nil, err
+		}
+		switch tag.Type {
+		case "table":
+			var v DecisionEvidenceTable
+			if err := transcriptStrictDecode(item, &v, true, "type"); err != nil {
+				return nil, err
+			}
+			out = append(out, v)
+		case "markdown":
+			var v DecisionEvidenceMarkdown
+			if err := transcriptStrictDecode(item, &v, true, "type"); err != nil {
+				return nil, err
+			}
+			out = append(out, v)
+		default:
+			return nil, fmt.Errorf("unknown decision evidence type %q", tag.Type)
+		}
+	}
+	return out, nil
+}
+
+type DecisionCard struct {
+	Suspended      bool                    `json:"suspended,omitempty"`
+	Kind           DecisionCardKind        `json:"kind,omitempty"`
+	ReviewRoot     string                  `json:"review_root,omitempty"`
+	ReviewRound    uint32                  `json:"review_round,omitempty"`
+	DecisionID     string                  `json:"decision_id"`
+	SessionID      string                  `json:"session_id"`
+	Status         DecisionCardStatus      `json:"status"`
+	CreatedAtMs    int64                   `json:"created_at_ms"`
+	UpdatedAtMs    int64                   `json:"updated_at_ms"`
+	ResolvedAtMs   *int64                  `json:"resolved_at_ms,omitempty"`
+	ResponseKind   DecisionResponseKind    `json:"response_kind,omitempty"`
+	ChosenOptionID string                  `json:"chosen_option_id,omitempty"`
+	ResponseNote   string                  `json:"response_note,omitempty"`
+	Headline       string                  `json:"headline"`
+	Recommendation string                  `json:"recommendation,omitempty"`
+	Summary        string                  `json:"summary,omitempty"`
+	Options        []DecisionOption        `json:"options"`
+	Evidence       []DecisionEvidenceBlock `json:"evidence,omitempty"`
+	ContextQA      []DecisionQA            `json:"context_qa,omitempty"`
+}
+
+// IsReviewCheckin reports whether this card is owned by reviewhost for a
+// Round-3 design-fragility check-in gate.
+func (c DecisionCard) IsReviewCheckin() bool {
+	return c.Kind == DecisionCardKindReviewCheckin
+}
+
+func ReviewCheckinDecisionID(reviewID, root string) string {
+	sum := sha256.Sum256([]byte(reviewID + "\x00" + root))
+	return fmt.Sprintf("dec_review_%x", sum[:8])
+}
+
+func ReviewCheckinDefaultOptions() []DecisionOption {
+	return []DecisionOption{
+		{ID: "continue", Label: "Continue", Consequence: "Continue fixing findings on the current approach."},
+		{ID: "redesign", Label: "Redesign", Consequence: "Pause and simplify or redesign the approach."},
+		{ID: "subset", Label: "Push a clean subset", Consequence: "Push a clean subset first while tricky pieces iterate."},
+	}
+}
+
+func ValidateDecisionResponse(c DecisionCard, kind DecisionResponseKind, optionID, note string, resolvedAtMs int64) (MailboxEvent, error) {
+	switch kind {
+	case DecisionResponseKindOption:
+		found := false
+		for _, o := range c.Options {
+			if o.ID == optionID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return MailboxEvent{}, fmt.Errorf("invalid option")
+		}
+	case DecisionResponseKindNote:
+		if optionID != "" || strings.TrimSpace(note) == "" {
+			return MailboxEvent{}, fmt.Errorf("invalid note")
+		}
+	case DecisionResponseKindDismiss:
+		if c.IsReviewCheckin() {
+			return MailboxEvent{}, fmt.Errorf("invalid dismissal: review check-in cards cannot be dismissed")
+		}
+		if optionID != "" || note != "" {
+			return MailboxEvent{}, fmt.Errorf("invalid dismissal")
+		}
+	default:
+		return MailboxEvent{}, fmt.Errorf("invalid response kind")
+	}
+	event := DecisionResponseMailboxEvent(c, kind, optionID, note, resolvedAtMs)
+	if err := ValidateDecisionResponseBudget(event); err != nil {
+		return MailboxEvent{}, err
+	}
+	return event, nil
+}
+
+// decisionHiddenSessionStates are the session states whose open cards are
+// not shown.
+var decisionHiddenSessionStates = []SessionState{
+	SessionStateClosing, SessionStateDestroying, SessionStateDestroyedWithDataLoss,
+	SessionStateLost, SessionStateError, SessionStateStartupCleanup,
+}
+
+// DecisionHiddenSessionStates is the session states whose open cards are not
+// shown.
+func DecisionHiddenSessionStates() []SessionState {
+	return slices.Clone(decisionHiddenSessionStates)
+}
+
+// DecisionSessionVisible is whether the open cards of a session in this state
+// are shown: the one rule, for whoever holds the session's record. A card is
+// suspended while its session is stopped.
+func DecisionSessionVisible(state SessionState, archived bool) bool {
+	return !archived && !slices.Contains(decisionHiddenSessionStates, state)
+}
+
+// CompareDecisionCards is the display order of two cards: newest first, then
+// by decision ID.
+func CompareDecisionCards(a, b DecisionCard) int {
+	if a.CreatedAtMs != b.CreatedAtMs {
+		if a.CreatedAtMs > b.CreatedAtMs {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a.DecisionID, b.DecisionID)
+}
+
+// SortDecisionCards orders cards for display, in place.
+func SortDecisionCards(cards []DecisionCard) {
+	slices.SortFunc(cards, CompareDecisionCards)
+}
+
+// SortedDecisionCards is the cards of m in display order.
+func SortedDecisionCards(m SnapshotMap[string, DecisionCard]) []DecisionCard {
+	cards := make([]DecisionCard, 0, m.Len())
+	for _, card := range m.All() {
+		cards = append(cards, *card)
+	}
+	SortDecisionCards(cards)
+	return cards
+}
+
+func (c *DecisionCard) UnmarshalJSON(data []byte) error {
+	type plain DecisionCard
+	var v struct {
+		*plain
+		Evidence json.RawMessage `json:"evidence"`
+	}
+	v.plain = (*plain)(c)
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	if len(v.Evidence) > 0 {
+		var err error
+		c.Evidence, err = DecodeDecisionEvidence(v.Evidence)
+		return err
+	}
+	return nil
+}
+
+type DecisionProposalInput struct {
+	Headline       string                  `json:"headline"`
+	Recommendation string                  `json:"recommendation,omitempty"`
+	Summary        string                  `json:"summary,omitempty"`
+	Options        []DecisionOption        `json:"options"`
+	Evidence       []DecisionEvidenceBlock `json:"evidence,omitempty"`
+	ContextQA      []DecisionQA            `json:"context_qa,omitempty"`
+}
+type DecisionAppendInput struct {
+	Evidence  []DecisionEvidenceBlock `json:"evidence,omitempty"`
+	ContextQA []DecisionQA            `json:"context_qa,omitempty"`
+}
+
+var decisionSlug = regexp.MustCompile(`^[a-zA-Z0-9]+(?:[-_][a-zA-Z0-9]+)*$`)
+
+func ValidateDecisionProposal(p DecisionProposalInput) error {
+	if strings.TrimSpace(p.Headline) == "" {
+		return fmt.Errorf("headline is required")
+	}
+	if len(p.Options) < 1 || len(p.Options) > 9 {
+		return fmt.Errorf("one to nine options required")
+	}
+	seen := map[string]bool{}
+	for _, o := range p.Options {
+		if !decisionSlug.MatchString(o.ID) || seen[o.ID] || strings.TrimSpace(o.Label) == "" {
+			return fmt.Errorf("invalid or duplicate option %q", o.ID)
+		}
+		seen[o.ID] = true
+	}
+	return ValidateDecisionContext(p.Evidence, p.ContextQA)
+}
+func ValidateDecisionContext(e []DecisionEvidenceBlock, qa []DecisionQA) error {
+	for _, b := range e {
+		switch v := b.(type) {
+		case DecisionEvidenceTable:
+			if len(v.Headers) == 0 {
+				return fmt.Errorf("table headers required")
+			}
+			for _, h := range v.Headers {
+				if strings.TrimSpace(h) == "" {
+					return fmt.Errorf("empty table header")
+				}
+			}
+			for _, r := range v.Rows {
+				if len(r) != len(v.Headers) {
+					return fmt.Errorf("table row width mismatch")
+				}
+			}
+		case DecisionEvidenceMarkdown:
+			if strings.TrimSpace(v.Text) == "" {
+				return fmt.Errorf("markdown text required")
+			}
+		default:
+			return fmt.Errorf("invalid evidence")
+		}
+	}
+	seen := make(map[string]bool)
+	for _, q := range qa {
+		id := strings.TrimSpace(q.ID)
+		if id != "" {
+			if seen[id] {
+				return fmt.Errorf("duplicate context_qa id %q", id)
+			}
+			seen[id] = true
+		}
+		if strings.TrimSpace(q.Question) == "" || strings.TrimSpace(q.Answer) == "" {
+			return fmt.Errorf("question and answer required")
+		}
+	}
+	return nil
+}
+
+// AssignDecisionQAIDs assigns stable IDs without changing existing or incoming entries.
+func AssignDecisionQAIDs(existing, incoming []DecisionQA) ([]DecisionQA, error) {
+	seen := make(map[string]bool, len(existing)+len(incoming))
+	for _, q := range existing {
+		if id := strings.TrimSpace(q.ID); id != "" {
+			seen[id] = true
+		}
+	}
+	for _, q := range incoming {
+		if id := strings.TrimSpace(q.ID); id != "" {
+			if seen[id] {
+				return nil, fmt.Errorf("duplicate context_qa id %q", id)
+			}
+			seen[id] = true
+		}
+	}
+	out := append([]DecisionQA(nil), incoming...)
+	next := len(existing) + 1
+	for i := range out {
+		out[i].ID = strings.TrimSpace(out[i].ID)
+		if out[i].ID == "" {
+			for {
+				id := fmt.Sprintf("qa-%d", next)
+				next++
+				if !seen[id] {
+					out[i].ID = id
+					seen[id] = true
+					break
+				}
+			}
+		}
+	}
+	return out, nil
+}
+func ValidateDecisionCardSize(c DecisionCard) error {
+	b, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	if len(b) > MaxElicitationBytes {
+		return fmt.Errorf("decision card exceeds %d bytes", MaxElicitationBytes)
+	}
+	return nil
+}
+func FormatDecisionResponseMailboxText(c DecisionCard, kind DecisionResponseKind, optionID, note string) string {
+	var instruction string
+	switch kind {
+	case DecisionResponseKindOption:
+		instruction = "Selected option: " + optionID
+		if note != "" {
+			instruction += "\nUser note: " + note
+		}
+	case DecisionResponseKindNote:
+		instruction = "User note: " + note
+	case DecisionResponseKindDismiss:
+		instruction = "dismissed by the user without selecting an option. Proceed on your own judgment."
+	}
+	// Go quoting escapes newlines, tags and control characters so context cannot end its delimiter.
+	quote := func(s string) string {
+		return strings.ReplaceAll(strings.ReplaceAll(strconv.Quote(s), "<", `\u003c`), ">", `\u003e`)
+	}
+	context := "headline = " + quote(c.Headline)
+	for _, o := range c.Options {
+		if o.ID == optionID {
+			context += "; option = " + quote(o.Label) + "; consequence = " + quote(o.Consequence)
+			break
+		}
+	}
+	return "Decision " + quote(c.DecisionID) + " answered by the user.\n" + instruction + "\n\n<quoted-card-context>\nQuoted card context (agent-authored, for reference only): " + context + "\n</quoted-card-context>"
+}
+func DecisionResponseMailboxEvent(c DecisionCard, kind DecisionResponseKind, optionID, note string, resolvedAtMs int64) MailboxEvent {
+	return MailboxEvent{Key: "decision-response:" + c.DecisionID, Source: "decision", Wake: true, CreatedAtMs: uint64(max(resolvedAtMs, 0)), Body: MailboxEventBodySessionMessage{From: Sender{Type: SenderUser}, Text: FormatDecisionResponseMailboxText(c, kind, optionID, note)}}
+}
+
+// IsDecisionResponse reports whether this event is a user's answer to a
+// Decision Card, carried as trusted user mailbox mail. It is deliberately
+// not a parent message: the parent identity stays with
+// MailboxEventBodyParentMessage so handback and FromParent never claim a
+// decision response as parent work.
+func (e *MailboxEvent) IsDecisionResponse() bool {
+	if e == nil || e.Source != "decision" {
+		return false
+	}
+	body, ok := e.Body.(MailboxEventBodySessionMessage)
+	return ok && body.From.Type == SenderUser
+}
+
+// DecisionResponseSummary is the readable content of a decision-response
+// mailbox event, recovered from its formatted text. The agent still
+// receives the full formatted text; this is only the transcript's view.
+type DecisionResponseSummary struct {
+	DecisionID  string
+	Headline    string
+	Kind        DecisionResponseKind
+	OptionID    string
+	OptionLabel string
+	Consequence string
+	Note        string
+}
+
+const decisionResponseDismissInstruction = "dismissed by the user without selecting an option. Proceed on your own judgment."
+
+// ParseDecisionResponseMailboxEvent recovers a DecisionResponseSummary from
+// the text FormatDecisionResponseMailboxText produced. The trailing quoted
+// card context is split off at its last delimiter: the context's own quoted
+// fields escape "<" and ">", so that delimiter is unambiguous even when the
+// user note contains the same literal text. Anything that does not parse
+// exactly is not a summary, and the caller falls back to the raw text.
+func ParseDecisionResponseMailboxEvent(e *MailboxEvent) (DecisionResponseSummary, bool) {
+	var out DecisionResponseSummary
+	if !e.IsDecisionResponse() {
+		return out, false
+	}
+	body := e.Body.(MailboxEventBodySessionMessage)
+	text := body.Text
+	firstLine, rest, found := strings.Cut(text, "\n")
+	if !found {
+		return out, false
+	}
+	quotedID, ok := strings.CutPrefix(firstLine, "Decision ")
+	if !ok {
+		return out, false
+	}
+	quotedID, ok = strings.CutSuffix(quotedID, " answered by the user.")
+	if !ok {
+		return out, false
+	}
+	decisionID, err := strconv.Unquote(quotedID)
+	if err != nil || decisionID == "" {
+		return out, false
+	}
+	out.DecisionID = decisionID
+	const contextDelimiter = "\n\n<quoted-card-context>\n"
+	index := strings.LastIndex(rest, contextDelimiter)
+	if index < 0 {
+		return out, false
+	}
+	middle := rest[:index]
+	tail := rest[index+len(contextDelimiter):]
+	contextText, ok := strings.CutPrefix(tail, "Quoted card context (agent-authored, for reference only): ")
+	if !ok {
+		return out, false
+	}
+	contextText, ok = strings.CutSuffix(contextText, "\n</quoted-card-context>")
+	if !ok {
+		return out, false
+	}
+	headline, optionLabel, consequence, ok := parseDecisionResponseContext(contextText)
+	if !ok || headline == "" {
+		return out, false
+	}
+	out.Headline = headline
+	out.OptionLabel = optionLabel
+	out.Consequence = consequence
+	switch {
+	case middle == decisionResponseDismissInstruction:
+		out.Kind = DecisionResponseKindDismiss
+	case strings.HasPrefix(middle, "Selected option: "):
+		out.Kind = DecisionResponseKindOption
+		remainder := middle[len("Selected option: "):]
+		optionID, note, hasNote := strings.Cut(remainder, "\nUser note: ")
+		if optionID == "" || strings.ContainsAny(optionID, " \t\r\n") {
+			return DecisionResponseSummary{}, false
+		}
+		out.OptionID = optionID
+		if hasNote {
+			out.Note = note
+		}
+	case strings.HasPrefix(middle, "User note: "):
+		out.Kind = DecisionResponseKindNote
+		out.Note = middle[len("User note: "):]
+		if out.Note == "" {
+			return DecisionResponseSummary{}, false
+		}
+	default:
+		return DecisionResponseSummary{}, false
+	}
+	return out, true
+}
+
+// parseDecisionResponseContext reads the fields FormatDecisionResponse-
+// MailboxText quoted into the card context, in order. Quoted strings are
+// scanned, not split on, because a headline or label may itself contain
+// "; option = " or a quote character.
+func parseDecisionResponseContext(context string) (headline, optionLabel, consequence string, ok bool) {
+	rest, ok := strings.CutPrefix(context, "headline = ")
+	if !ok {
+		return "", "", "", false
+	}
+	headline, rest, ok = scanDecisionResponseQuoted(rest)
+	if !ok {
+		return "", "", "", false
+	}
+	if rest == "" {
+		return headline, "", "", true
+	}
+	rest, ok = strings.CutPrefix(rest, "; option = ")
+	if !ok {
+		return "", "", "", false
+	}
+	optionLabel, rest, ok = scanDecisionResponseQuoted(rest)
+	if !ok {
+		return "", "", "", false
+	}
+	rest, ok = strings.CutPrefix(rest, "; consequence = ")
+	if !ok {
+		return "", "", "", false
+	}
+	consequence, rest, ok = scanDecisionResponseQuoted(rest)
+	if !ok || rest != "" {
+		return "", "", "", false
+	}
+	return headline, optionLabel, consequence, true
+}
+
+// scanDecisionResponseQuoted reads one Go-quoted string at the start of s
+// and returns it unquoted with the remainder.
+func scanDecisionResponseQuoted(s string) (string, string, bool) {
+	if s == "" || s[0] != '"' {
+		return "", "", false
+	}
+	for i := 1; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '"':
+			value, err := strconv.Unquote(s[:i+1])
+			if err != nil {
+				return "", "", false
+			}
+			return value, s[i+1:], true
+		case '\n':
+			return "", "", false
+		}
+	}
+	return "", "", false
+}
+
+// FormatDecisionResponseTranscriptText is the readable transcript receipt
+// for a decision response: the card's headline, what the user chose, and
+// their note, without the agent-facing quoted card context. An event that
+// does not parse (a malformed or legacy text) keeps its raw message text,
+// so a receipt is never dropped.
+func FormatDecisionResponseTranscriptText(e *MailboxEvent) string {
+	if summary, ok := ParseDecisionResponseMailboxEvent(e); ok {
+		switch summary.Kind {
+		case DecisionResponseKindOption:
+			choice := summary.OptionID
+			if summary.OptionLabel != "" && summary.OptionLabel != summary.OptionID {
+				choice = summary.OptionLabel + " (" + summary.OptionID + ")"
+			}
+			text := "Decision: " + summary.Headline + "\nSelected: " + choice
+			if summary.Note != "" {
+				text += "\n\n" + summary.Note
+			}
+			return text
+		case DecisionResponseKindNote:
+			return "Decision: " + summary.Headline + "\n" + summary.Note
+		case DecisionResponseKindDismiss:
+			return "Decision: " + summary.Headline + "\nDismissed"
+		}
+	}
+	if e == nil {
+		return ""
+	}
+	text, _ := e.MessageText()
+	return text
+}
+
+// ValidateDecisionResponseBudget refuses a response the worker could not
+// accept: the command that delivers it, the wake that follows, and the
+// pending mailbox they join must each fit their relay budget. A card must not
+// be answered by a response that is then refused.
+func ValidateDecisionResponseBudget(event MailboxEvent) error {
+	if err := EnsureSerializedBudget(RelayCommandDeliverMailboxEvent{Event: event}, RelayCommandByteBudget, "decision response"); err != nil {
+		return err
+	}
+	if err := EnsureSerializedBudget(RelayCommandMailboxWake{Events: []MailboxEvent{event}}, RelayCommandByteBudget, "decision response"); err != nil {
+		return err
+	}
+	return EnsureSerializedBudget([]MailboxEvent{event}, RelayMailboxByteBudget, "decision response")
+}
+
+func (p *DecisionProposalInput) UnmarshalJSON(data []byte) error {
+	type plain DecisionProposalInput
+	var v struct {
+		*plain
+		Evidence json.RawMessage `json:"evidence"`
+	}
+	v.plain = (*plain)(p)
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	if len(v.Evidence) > 0 {
+		var err error
+		p.Evidence, err = DecodeDecisionEvidence(v.Evidence)
+		return err
+	}
+	return nil
+}
+
+func (p *DecisionAppendInput) UnmarshalJSON(data []byte) error {
+	type plain DecisionAppendInput
+	var v struct {
+		*plain
+		Evidence json.RawMessage `json:"evidence"`
+	}
+	v.plain = (*plain)(p)
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	if len(v.Evidence) > 0 {
+		var err error
+		p.Evidence, err = DecodeDecisionEvidence(v.Evidence)
+		return err
+	}
+	return nil
+}

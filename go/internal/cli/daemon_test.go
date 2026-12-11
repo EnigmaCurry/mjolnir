@@ -167,7 +167,9 @@ func TestStoppingAnAbsentDaemonWaitsForALaunchInProgress(t *testing.T) {
 		t.Fatal("stop must wait until the launcher finishes before deciding whether the daemon is absent")
 	}
 	stopping.cancel()
-	<-stopping.done
+	if err := <-stopping.done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("the cancelled stop = %v", err)
+	}
 	startup.release()
 	stopped, err := stopInstance(context.Background(), false)
 	check(t, err)
@@ -221,28 +223,6 @@ func TestStartupAnnouncesWhileAPingIsStillPending(t *testing.T) {
 	if outcome.kind != startupOutcomeReady {
 		t.Fatalf("outcome = %+v", outcome)
 	}
-}
-
-// noticeTestLock serializes the tests that touch the process-wide notice
-// router (Rust's NOTICE_TEST_LOCK).
-var noticeTestLock sync.Mutex
-
-// captureNoticeStderr collects what the router would write to stderr.
-func captureNoticeStderr() {
-	terminalNotices.mu.Lock()
-	defer terminalNotices.mu.Unlock()
-	captured := []string{}
-	terminalNotices.stderr = &captured
-}
-
-// takeNoticeStderr is what the router would have written to stderr since
-// captureNoticeStderr, and stops collecting it.
-func takeNoticeStderr() []string {
-	terminalNotices.mu.Lock()
-	defer terminalNotices.mu.Unlock()
-	taken := *terminalNotices.stderr
-	terminalNotices.stderr = nil
-	return taken
 }
 
 func TestTerminalNoticeRoutesFollowOwnershipAndSplashLifetime(t *testing.T) {
@@ -523,6 +503,10 @@ func TestAttachmentReportsUpgradeRefusalWithinTheSameRefresh(t *testing.T) {
 	})
 	cancellation, cancel := context.WithCancel(context.Background())
 	attachment := MaintainAttachment(cancellation, "display-client")
+	// No refresh has attached yet, so no daemon is named as the one in use.
+	if build := attachment.DaemonBuild.Borrow(); build != "" {
+		t.Fatalf("daemon build = %q before any refresh attached", build)
+	}
 	changed := attachment.Presence.Changed()
 	select {
 	case <-changed:
@@ -540,6 +524,10 @@ func TestAttachmentReportsUpgradeRefusalWithinTheSameRefresh(t *testing.T) {
 	}
 	if presence := attachment.Presence.Borrow(); presence != (DaemonPresenceMissing{Reason: "daemon upgrade handoff is in progress"}) {
 		t.Fatalf("presence = %#v", presence)
+	}
+	// A daemon that refuses the attachment is not the daemon in use.
+	if build := attachment.DaemonBuild.Borrow(); build != "" {
+		t.Fatalf("daemon build = %q after the refusal", build)
 	}
 	controlErr, err := control.Join(context.Background())
 	check(t, err)
@@ -1062,8 +1050,12 @@ func TestHostDaemonEnvironmentRestoresLoginAndPreservesInstance(t *testing.T) {
 				t.Fatalf("%s = %q (present %t), want %q", name, got, present, expected)
 			}
 		}
-		_, underWorker := core.FindWorkerAncestor(uint32(os.Getpid()))
-		if mode == "session" || underWorker {
+		// The session markers alone decide here. Both children name their
+		// configuration and data directories, and such a client keeps its
+		// caller's environment even beneath a worker (restoreDaemonLogin),
+		// so running these tests from a session's shell must not change
+		// what the ordinary child sees.
+		if mode == "session" {
 			for _, name := range []string{"MJ_SESSION_ID", "MJ_SESSION_BASH_ENV", "MJ_PROFILE_CUSTOM", "BASH_ENV"} {
 				if _, present := seen[name]; present {
 					t.Fatalf("leaked %s", name)

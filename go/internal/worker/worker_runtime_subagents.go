@@ -30,7 +30,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/BrokkAi/acp-go/jsonvalue"
-	"go.yaml.in/yaml/v3"
+	"go.yaml.in/yaml/v4"
 
 	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
@@ -1337,7 +1337,7 @@ const subagentQueue = "subagents.json"
 
 const maxSocketTasks = 96
 const longSocketTasks = 32
-const controlSocketTasks = 32
+const controlSocketTasks = core.SubagentControlRequestSlots
 const socketIODeadline = 2 * time.Second
 
 // socketAdmission is two tokio semaphores: a buffered channel holds one
@@ -1809,7 +1809,7 @@ func daemonUnavailableOutcomeUnknownResult(requestID, tool string, seconds uint6
 			{Key: "tool", Value: tool},
 			{Key: "daemon_disconnected_seconds", Value: seconds},
 			{Key: "will_notify_on_return", Value: true},
-			{Key: "error", Value: fmt.Sprintf("The Mjolnir daemon claimed this %s request before stopping collection, so its outcome is unknown. Do not retry a mutating call; wait for the daemon-return mailbox notification and then inspect state with list_agents.", tool)},
+			{Key: "error", Value: fmt.Sprintf("The Mjolnir daemon claimed this %s request before stopping collection, so its outcome is unknown. Do not retry a mutating call; wait for the daemon-return mailbox notification and then inspect state with list_agents (child_session_id or spawn_request_id for a specific child, include_stopped true for closed children).", tool)},
 		}),
 	}
 }
@@ -3981,11 +3981,34 @@ type liveWaiter struct {
 // finishAndTakeResult ends the waiter and inspects its result under the same
 // lock used by Complete, so timeout and completion have one serialized
 // winner.
+//
+// Without a result the caller is answered that the request is still
+// pending, and its call ends: every call has a fresh request ID, so no
+// caller ever acknowledges the reply a later completion stores. Recording
+// the request as answered without an acknowledgement here lets that
+// completion transfer the receipt, so the reply retires once the daemon
+// acknowledges it instead of holding a slot of the admission bound forever
+// (#1866).
 func (w *liveWaiter) finishAndTakeResult(endpoint *SubagentEndpoint) (*core.SubagentToolResult, error) {
 	w.cell.mu.Lock()
 	defer w.cell.mu.Unlock()
-	liveWaiterRemoveFrom(&w.active, w.requestID, &w.cell.state)
-	return endpoint.readResult(&w.cell.state, w.requestID)
+	state := &w.cell.state
+	liveWaiterRemoveFrom(&w.active, w.requestID, state)
+	result, err := endpoint.readResult(state, w.requestID)
+	if err != nil || result != nil {
+		return result, err
+	}
+	_, queued := state.requests[w.requestID]
+	_, answered := state.answeredWithoutAck[w.requestID]
+	if queued && !answered {
+		next := state.clone()
+		next.answeredWithoutAck[w.requestID] = struct{}{}
+		if err := endpoint.persist(&next); err != nil {
+			return nil, err
+		}
+		*state = next
+	}
+	return nil, nil
 }
 
 func (w *liveWaiter) finish() {

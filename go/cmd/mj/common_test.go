@@ -142,7 +142,16 @@ func agentIsolationUnder(t testing.TB, root string) agentIsolation {
 			{"CODEX_HOME", filepath.Join(root, ".codex")},
 			{"CLAUDE_CONFIG_DIR", filepath.Join(root, ".claude")},
 		},
-		remove: []string{"MJ_BIFROST_BIN", "KIMI_CODE_HOME", "GROK_HOME", "MUSE_HOME"},
+		// Setup discovers a profile from each harness's home variable
+		// (HarnessKind.HomeEnv) and, for a harness with no login of its own,
+		// from its API key (HarnessKind.APIKeyVariable). The ones not set
+		// above are removed, so a host that exports DEEPSEEK_API_KEY does
+		// not give every fixture a DSH profile.
+		remove: []string{
+			"MJ_BIFROST_BIN", "KIMI_CODE_HOME", "GROK_HOME", "MUSE_HOME",
+			"DSH_ACP_DATA_DIR", "MJ_ANTIGRAVITY_HOME", "MINIMAX_DATA_DIR",
+			"DEEPSEEK_API_KEY", "MINIMAX_API_KEY",
+		},
 	}
 }
 
@@ -305,7 +314,7 @@ func (s *daemonStorage) stopWriter() error {
 // A file being written, or removed by a shutdown in progress, simply has no
 // pid to offer yet.
 func (s *daemonStorage) daemonPID(metadata string) (uint32, bool) {
-	body, err := os.ReadFile(metadata)
+	body, err := core.ReadSharedFile(metadata)
 	if err != nil {
 		return 0, false
 	}
@@ -455,6 +464,12 @@ func (s *daemonStorage) close() {
 			}
 			s.t.Logf("fixture log tail: %s", tail)
 		}
+		// A daemon that panics or dies on a fatal runtime error says so only
+		// on its standard error, which the launcher appends to this file. The
+		// tail is long enough for the goroutine that failed.
+		if tail, err := fileTail(core.DataLayoutAt(s.data).DaemonLog(), 65536); err == nil && len(tail) > 0 {
+			s.t.Logf("fixture daemon output tail: %s", tail)
+		}
 	}
 	if stopped && s.retain != "" {
 		s.t.Logf("retained fixture %s: %s", s.root, s.retain)
@@ -505,7 +520,7 @@ func processExists(pid uint32) bool {
 // readDaemonMetadata reads the daemon metadata file at path.
 func readDaemonMetadata(t testing.TB, path string) client.DaemonMetadata {
 	t.Helper()
-	body, err := os.ReadFile(path)
+	body, err := core.ReadSharedFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -94,6 +95,10 @@ func (GithubSubscriptionQuery) isGithubSubscription() {}
 // built in a test without one. Startup admission and status also go through
 // this runtime, keeping their durable owner shared by every control surface.
 type ExportRuntime interface {
+	ProposeDecision(context.Context, store.ProposeDecisionInput) (store.ProposeDecisionOutcome, error)
+	AppendDecisionContext(context.Context, store.AppendDecisionContextInput) (core.DecisionCard, error)
+	WithdrawDecision(context.Context, string, string) (store.WithdrawDecisionOutcome, error)
+	RespondDecision(context.Context, store.RespondDecisionInput) (store.RespondDecisionOutcome, error)
 	// (Rust provides a default body.)
 	RecordSupervisorCheckin(sessionID string)
 	// (Rust provides a default body.)
@@ -200,10 +205,11 @@ type ExportRuntime interface {
 	CloseSubagentRequest(ctx context.Context, sessionID string, parent string, request string) error
 	// (Rust provides a default body.)
 	CloseSubagent(ctx context.Context, sessionID string) error
-	// The child's record and whether it is parked or parking, read together.
+	// The child's record, whether it is parked or parking, and whether
+	// a close is requested, read together under the owner lock.
 	// A backend without a daemon parks nothing.
 	// (Rust provides a default body.)
-	ChildParkSnapshot(sessionID string) (core.SessionRecord, core.ChildLife, bool)
+	ChildParkSnapshot(sessionID string) (core.SessionRecord, core.ChildLife, bool, bool)
 	// Stop an idle child's worker and keep everything else, once its parent
 	// has been told its turn ended (#1161).
 	// (Rust provides a default body.)
@@ -790,6 +796,19 @@ type childObservation struct {
 	view   *client.ManagedSessionView
 }
 
+// childLifecycleObservation is one lifecycle read for a child: the
+// record and park life read together, and whether a close was
+// requested at that moment. life is nil when the park snapshot did
+// not know the child. A caller that decides visibility from this
+// observation threads it into childSnapshotsWithDeliveries and its
+// own rendering, so no second lifecycle read can pair states that
+// never coexisted.
+type childLifecycleObservation struct {
+	record         *core.SessionRecord
+	life           *core.ChildLife
+	closeRequested bool
+}
+
 type notificationChildSnapshot struct {
 	relation core.SubagentRecord
 	progress childProgress
@@ -1231,6 +1250,8 @@ func (a *ApiBackend) canonicalizeSubagentTarget(ctx context.Context, parentSessi
 		requestedID = action.ChildSessionID
 	case core.SubagentToolActionFetch:
 		requestedID = action.SessionID
+	case core.SubagentToolActionReadRemote:
+		requestedID = action.SessionID
 	default:
 		return nil
 	}
@@ -1264,12 +1285,15 @@ func (a *ApiBackend) canonicalizeSubagentTarget(ctx context.Context, parentSessi
 	case core.SubagentToolActionFetch:
 		action.SessionID = resolved
 		request.Action = action
+	case core.SubagentToolActionReadRemote:
+		action.SessionID = resolved
+		request.Action = action
 	case core.SubagentToolActionListProfiles, core.SubagentToolActionSubscribeGithub, core.SubagentToolActionRequestReview,
 		core.SubagentToolActionUnsubscribeGithub, core.SubagentToolActionListGithubSubscriptions,
 		core.SubagentToolActionAskOracle, core.SubagentToolActionOverrideReview, core.SubagentToolActionSetReviewBaseline,
 		core.SubagentToolActionSpawn, core.SubagentToolActionSpawnOrchestrator, core.SubagentToolActionListAgents,
 		core.SubagentToolActionListTargets, core.SubagentToolActionSendInput, core.SubagentToolActionLegacyWaitAgents,
-		core.SubagentToolActionLegacyAwaitChildren, core.SubagentToolActionLegacyInterruptAgent, core.SubagentToolActionHandback:
+		core.SubagentToolActionLegacyAwaitChildren, core.SubagentToolActionLegacyInterruptAgent, core.SubagentToolActionHandback, core.SubagentToolActionProposeDecision, core.SubagentToolActionAppendDecisionContext, core.SubagentToolActionWithdrawDecision:
 		panic("only target-bearing actions are canonicalized")
 	default:
 		panic(fmt.Sprintf("unclassified subagent tool action %T", action))
@@ -1313,8 +1337,43 @@ func (a *ApiBackend) handbackReview(ctx context.Context, requester string, reque
 	return a.exports.ChildReview(ctx, requester), true, nil
 }
 
+// logSubagentToolCall writes the one line every executed session tool call
+// leaves in the daemon log: the tool, the calling session, how long the daemon
+// took and whether it succeeded. It is the single place for this, so a tool
+// added to the dispatch is logged without further work. Tool calls are made by
+// models, a few per turn at most, so Info is the level; the line carries no
+// arguments and no result, which can hold prompts, messages and file text.
+// A call that returns a stored result executes nothing and is not logged here.
+func logSubagentToolCall(sessionID string, request *core.SubagentToolRequest, started time.Time, outcome any, outcomeErr error) {
+	attributes := []any{
+		"tool", core.SubagentToolActionToolName(request.Action),
+		"session_id", sessionID,
+		"request_id", request.RequestID,
+		"duration_ms", time.Since(started).Milliseconds(),
+	}
+	if outcomeErr != nil {
+		attributes = append(attributes, "outcome", "error", "error", errorChainText(outcomeErr))
+	} else {
+		attributes = append(attributes, "outcome", "ok")
+		// A listing's size says how much work it did; the other tools return
+		// no collection worth counting.
+		if _, isListing := request.Action.(core.SubagentToolActionListAgents); isListing {
+			if listing, ok := outcome.(jsonvalue.Object); ok {
+				if agents, found := listing.Get("agents"); found {
+					if entries, ok := agents.([]any); ok {
+						attributes = append(attributes, "agents", len(entries))
+					}
+				}
+			}
+		}
+	}
+	slog.Info("session tool call", attributes...)
+}
+
 func (a *ApiBackend) executeSubagentToolPrepared(ctx context.Context, parentSessionID string, request core.SubagentToolRequest, prepared *store.PreparedDelegation, handbackReview *childReview, peerAccepted core.PeerEvidence, peerEventKey *string) core.SubagentToolResult {
+	started := time.Now()
 	outcome, outcomeErr := a.executeSubagentToolInner(ctx, parentSessionID, &request, prepared, handbackReview, peerAccepted, peerEventKey)
+	logSubagentToolCall(parentSessionID, &request, started, outcome, outcomeErr)
 	var childSessionID, kind string
 	switch action := request.Action.(type) {
 	case core.SubagentToolActionSendInput:
@@ -1412,6 +1471,8 @@ func (a *ApiBackend) executeSubagentToolInner(ctx context.Context, parentSession
 		return a.exports.ListGithubSubscriptions(ctx, parentSessionID)
 	case core.SubagentToolActionFetch:
 		return a.executeFetch(ctx, parentSessionID, &action)
+	case core.SubagentToolActionReadRemote:
+		return a.executeReadRemote(ctx, &action)
 	case core.SubagentToolActionRequestReview:
 		return a.exports.RequestReview(ctx, parentSessionID, action.Paths, action.DefaultBase)
 	case core.SubagentToolActionAskOracle:
@@ -1447,7 +1508,7 @@ func (a *ApiBackend) executeSubagentToolInner(ctx context.Context, parentSession
 		}
 		return listTargets(&projection, parentSessionID, core.EpochSeconds())
 	case core.SubagentToolActionListAgents:
-		return a.executeListAgents(ctx, parentSessionID)
+		return a.executeListAgents(ctx, parentSessionID, action)
 	case core.SubagentToolActionSendInput:
 		if err := a.requireOwnedChild(ctx, parentSessionID, action.ChildSessionID); err != nil {
 			return nil, err
@@ -1489,6 +1550,43 @@ func (a *ApiBackend) executeSubagentToolInner(ctx context.Context, parentSession
 		if err != nil {
 			return nil, err
 		}
+		if action.DryRun {
+			// A dry-run close changes nothing and admits no lifecycle. It
+			// reports the route a real close takes (daemonCloseRoute on
+			// the durable record) and, for the graceful route, the
+			// suspend preflight `mj suspend --dry-run` prints. The other
+			// routes report only their name: interrupted-close recovery
+			// may only clean up a target whose checkout is already gone,
+			// and whether it captures again depends on recovery state the
+			// route does not show. The preview does not describe routes in
+			// prose: what each one does is the close's to say.
+			record, err := apiBlocking(ctx, "read child for close preview", func() (*core.SessionRecord, error) {
+				return store.ReadDurableSessionRecord(childSessionID)
+			})
+			if err != nil {
+				return nil, err
+			}
+			if record == nil {
+				return nil, fmt.Errorf("unknown session %s", childSessionID)
+			}
+			route := daemonCloseRoute(record, ownsEnvironment)
+			response := jsonvalue.Object{
+				{Key: "child_session_id", Value: childSessionID},
+				{Key: "closed", Value: false},
+				{Key: "dry_run", Value: true},
+				{Key: "route", Value: route.String()},
+			}
+			switch route {
+			case closeRouteGraceful:
+				preflight, err := a.exports.SuspendPreflight(ctx, childSessionID, true, false, false)
+				if err != nil {
+					return nil, err
+				}
+				response.Set("preflight", *apiValueObject(preflight))
+			case closeRouteBorrower, closeRouteRecoverInterrupted, closeRouteSettleWithoutCheckpoint, closeRouteDeferredCleanup, closeRouteDone:
+			}
+			return response, nil
+		}
 		if ownsEnvironment {
 			result, err := a.exports.CloseOrchestrator(ctx, childSessionID)
 			if err != nil {
@@ -1509,6 +1607,38 @@ func (a *ApiBackend) executeSubagentToolInner(ctx context.Context, parentSession
 			{Key: "child_session_id", Value: childSessionID},
 			{Key: "closed", Value: true},
 		}, nil
+	case core.SubagentToolActionProposeDecision:
+		out, err := a.exports.ProposeDecision(ctx, store.ProposeDecisionInput{SessionID: parentSessionID, RequestID: request.RequestID, Proposal: action.Proposal})
+		if err != nil {
+			return nil, err
+		}
+		note := "Card is open in Notifications. Continue independent work while waiting for the mailbox reply."
+		if out.OperatorAway {
+			note = "The operator is currently away. The card remains open for their return. You may proceed with a safe reversible recommendation then call withdraw_decision, or continue independent work while waiting."
+		}
+		return jsonvalue.Object{{Key: "decision_id", Value: out.Card.DecisionID}, {Key: "status", Value: out.Card.Status}, {Key: "operator_away", Value: out.OperatorAway}, {Key: "note", Value: note}}, nil
+	case core.SubagentToolActionAppendDecisionContext:
+		card, err := a.exports.AppendDecisionContext(ctx, store.AppendDecisionContextInput{SessionID: parentSessionID, RequestID: request.RequestID, DecisionID: action.DecisionID, Append: action.Append})
+		if err != nil {
+			return nil, err
+		}
+		return jsonvalue.Object{{Key: "decision_id", Value: card.DecisionID}, {Key: "status", Value: card.Status}, {Key: "updated_at_ms", Value: card.UpdatedAtMs}}, nil
+	case core.SubagentToolActionWithdrawDecision:
+		out, err := a.exports.WithdrawDecision(ctx, parentSessionID, action.DecisionID)
+		if err != nil {
+			return nil, err
+		}
+		result := jsonvalue.Object{{Key: "decision_id", Value: out.Card.DecisionID}, {Key: "status", Value: out.Status}}
+		if out.Card.ChosenOptionID != "" {
+			result.Set("chosen_option_id", out.Card.ChosenOptionID)
+		}
+		if out.Card.ResponseNote != "" {
+			result.Set("response_note", out.Card.ResponseNote)
+		}
+		if out.Card.ResponseKind != "" {
+			result.Set("response_kind", out.Card.ResponseKind)
+		}
+		return result, nil
 	case core.SubagentToolActionHandback:
 		// The requester is the child itself: only a child's worker serves
 		// this action.
@@ -1522,7 +1652,7 @@ func (a *ApiBackend) executeSubagentToolInner(ctx context.Context, parentSession
 // running child with no park in progress needs nothing and returns
 // false. A failed wake reports the outcome of the lifecycle operation.
 func (a *ApiBackend) unparkChild(ctx context.Context, childID string) (bool, error) {
-	_, life, found := a.exports.ChildParkSnapshot(childID)
+	_, life, _, found := a.exports.ChildParkSnapshot(childID)
 	if !found || !life.WantsWake() {
 		return false, nil
 	}
@@ -1580,13 +1710,31 @@ func (a *ApiBackend) childSnapshots(ctx context.Context, ids []string) ([]struct
 	V1 *core.MaterializedSessionSummary
 	V2 childProgress
 }, map[string]sessionruntime.StartStatus, error) {
+	summaries, starts, _, err := a.childSnapshotsWithDeliveries(ctx, ids, nil)
+	return summaries, starts, err
+}
+
+// childSnapshotsWithDeliveries is childSnapshots plus each child's
+// projected mailbox deliveries, from the same store snapshot that
+// supplied the turns and handbacks, so a caller that needs both reads
+// each child's turns at most once. lifecycle, when it holds an id's
+// observation captured by the caller, replaces the ChildParkSnapshot
+// read for that id; a nil map (childSnapshots) reads it here as
+// before.
+func (a *ApiBackend) childSnapshotsWithDeliveries(ctx context.Context, ids []string, lifecycle map[string]childLifecycleObservation) ([]struct {
+	V0 string
+	V1 *core.MaterializedSessionSummary
+	V2 childProgress
+}, map[string]sessionruntime.StartStatus, map[string][]store.ProjectedMailboxDelivery, error) {
 	// The worker owns whether the processes a finished turn left are still
 	// alive, so each child's liveness is read before its report is judged.
 	observations := make([]childObservation, 0, len(ids))
 	for _, id := range ids {
 		var record *core.SessionRecord
 		var life *core.ChildLife
-		if found, foundLife, ok := a.exports.ChildParkSnapshot(id); ok {
+		if captured, ok := lifecycle[id]; ok {
+			record, life = captured.record, captured.life
+		} else if found, foundLife, _, ok := a.exports.ChildParkSnapshot(id); ok {
 			record, life = &found, &foundLife
 		}
 		active := record != nil && recordMayBeRunning(record.State)
@@ -1594,7 +1742,7 @@ func (a *ApiBackend) childSnapshots(ctx context.Context, ids []string) ([]struct
 		if active {
 			handle, found, err := a.sessionHandleOf(ctx, id)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			if found {
 				held := handle.View()
@@ -1609,7 +1757,7 @@ func (a *ApiBackend) childSnapshots(ctx context.Context, ids []string) ([]struct
 			operational = &held
 		}
 		if err := syncChildHandbacksFromView(ctx, id, operational); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		observations = append(observations, childObservation{record: record, life: life, active: active, view: view})
 	}
@@ -1627,6 +1775,7 @@ func (a *ApiBackend) childSnapshots(ctx context.Context, ids []string) ([]struct
 		V1 *core.MaterializedSessionSummary
 		V2 childProgress
 	}
+	deliveries := make(map[string][]store.ProjectedMailboxDelivery, len(ids))
 	summarize := func(snapshots map[string]store.ChildProgressSnapshot) ([]childSummary, error) {
 		summaries := make([]childSummary, 0, len(ids))
 		for _, id := range ids {
@@ -1634,6 +1783,7 @@ func (a *ApiBackend) childSnapshots(ctx context.Context, ids []string) ([]struct
 			if !found {
 				return nil, fmt.Errorf("missing child snapshot for %s", id)
 			}
+			deliveries[id] = snapshot.MailboxDeliveries
 			var summary *core.MaterializedSessionSummary
 			if snapshot.TurnState != nil {
 				synthesized := synthesizedChildSummary(id, snapshot.TurnState.Execution)
@@ -1641,6 +1791,17 @@ func (a *ApiBackend) childSnapshots(ctx context.Context, ids []string) ([]struct
 			}
 			liveness := live[id]
 			progress := childProgressFromSnapshot(&snapshot, &liveness)
+			// A caller that decided from a captured lifecycle
+			// observation (list_agents) reads the wake error from
+			// that observation's record, not from the store record
+			// the snapshot loaded; the two may disagree if the
+			// record changed since the observation was taken.
+			if captured, ok := lifecycle[id]; ok {
+				progress.wakeError = nil
+				if message, found := childWakeError(captured.record); found {
+					progress.wakeError = &message
+				}
+			}
 			applyProjectedChildReport(&progress, snapshot.ReportView, snapshot.MailboxDeliveries)
 			summaries = append(summaries, childSummary{id, summary, progress})
 		}
@@ -1648,14 +1809,14 @@ func (a *ApiBackend) childSnapshots(ctx context.Context, ids []string) ([]struct
 	}
 	committed, err := store.WriterCommittedState()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if committed != nil {
 		starts := map[string]sessionruntime.StartStatus{}
 		for _, id := range ids {
 			_, status, err := startupContext(committed.StartupGroups.GetShared(id))
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			if status != nil {
 				starts[id] = status
@@ -1665,16 +1826,16 @@ func (a *ApiBackend) childSnapshots(ctx context.Context, ids []string) ([]struct
 			return store.LoadChildProgressSnapshots(ids)
 		})
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		summaries, err := summarize(snapshots)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if err := a.resolveChildStates(ctx, summaries, observations); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
-		return summaries, starts, nil
+		return summaries, starts, deliveries, nil
 	}
 	// An offline backend has no writer publication to observe; one store
 	// snapshot supplies the turn, report, and delivery facts together.
@@ -1682,26 +1843,26 @@ func (a *ApiBackend) childSnapshots(ctx context.Context, ids []string) ([]struct
 		return store.LoadChildProgressSnapshots(ids)
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	summaries, err := summarize(snapshots)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	starts := map[string]sessionruntime.StartStatus{}
 	for _, id := range ids {
 		status, err := a.StartStatus(ctx, id)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if status != nil {
 			starts[id] = status
 		}
 	}
 	if err := a.resolveChildStates(ctx, summaries, observations); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return summaries, starts, nil
+	return summaries, starts, deliveries, nil
 }
 
 // What the child's worker says about the processes its last turn left.
@@ -1733,6 +1894,10 @@ func (a *ApiBackend) resolveChildStates(ctx context.Context, children []struct {
 		id, progress := children[index].V0, &children[index].V2
 		observation := observations[index]
 		record, view := observation.record, observation.view
+		if record == nil || observation.active ||
+			(observation.life != nil && (*observation.life == core.ChildLifeParking || *observation.life == core.ChildLifeClosing)) {
+			progress.memoryDependent = true
+		}
 		if record != nil && record.State == core.SessionStateParked && observation.life != nil && *observation.life == core.ChildLifeParking {
 			progress.state = childStateWaitingForWorker{}
 			continue
@@ -1772,10 +1937,11 @@ func (a *ApiBackend) resolveChildStates(ctx context.Context, children []struct {
 		if record != nil {
 			profile = &record.LastProfile
 		}
-		state, err := a.childState(ctx, id, progress, profile, connected != nil)
+		state, memoryDependent, err := a.childState(ctx, id, progress, profile, connected != nil)
 		if err != nil {
 			return err
 		}
+		progress.memoryDependent = progress.memoryDependent || memoryDependent
 		_, noFailure := state.(childStateNoFailure)
 		_, failed := state.(childStateFailed)
 		if observation.active && connected == nil && (noFailure || failed) {
@@ -1787,20 +1953,25 @@ func (a *ApiBackend) resolveChildStates(ctx context.Context, children []struct {
 	return nil
 }
 
-func (a *ApiBackend) childState(ctx context.Context, id string, progress *childProgress, profile *string, actorConnected bool) (childState, error) {
+// childState also says whether the verdict read the daemon's memory (a
+// rejected login, the login on disk, a profile's health), which a stored
+// counter cannot see change.
+func (a *ApiBackend) childState(ctx context.Context, id string, progress *childProgress, profile *string, actorConnected bool) (childState, bool, error) {
 	if progress.wakeError != nil {
 		detail, evidence := core.WakeFailureDecode(*progress.wakeError)
 		if evidence != nil && evidence.Kind == core.WakeFailureAuthentication {
 			current, err := a.currentChildProfileLogin(ctx, evidence.ProfileID)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			rejected := a.rejectedLogins.Lock()
 			verdict := rejected.WakeVerdict(evidence.StagedLogin, current)
 			a.rejectedLogins.Unlock()
-			return childStateFromLoginVerdict(evidence.ProfileID, verdict, detail), nil
+			return childStateFromLoginVerdict(evidence.ProfileID, verdict, detail), true, nil
 		}
-		return childStateRetryableFailure{reason: detail}, nil
+		// Any other failed wake is a plain failure: its verdict reads only the
+		// stored error.
+		return childStateRetryableFailure{reason: detail}, false, nil
 	}
 	var turn *core.MaterializedTurnOutcome
 	var failureMessage *string
@@ -1818,16 +1989,16 @@ func (a *ApiBackend) childState(ctx context.Context, id string, progress *childP
 		_, handback = progress.Report.(core.ReportStateDelivered)
 	}
 	if turn == nil {
-		return childStateNoFailure{}, nil
+		return childStateNoFailure{}, false, nil
 	}
 	if completed, ok := turn.Outcome.(core.TurnOutcomeKindCompleted); handback && ok &&
 		(completed.StopReason == core.PromptUnansweredStopReason ||
 			core.ClassifyPromptCompletion(completed.StopReason) == core.PromptCompletionQuotaLimit) {
-		return childStateNoFailure{}, nil
+		return childStateNoFailure{}, false, nil
 	}
 	state, reason, failed := core.FailedTurn(turn, failureMessage)
 	if !failed {
-		return childStateNoFailure{}, nil
+		return childStateNoFailure{}, false, nil
 	}
 	if cause := core.CredentialSyncCauseForFailedTurn(id, turn); profile != nil && cause != nil {
 		command := turn.CommandID
@@ -1836,7 +2007,7 @@ func (a *ApiBackend) childState(ctx context.Context, id string, progress *childP
 			return loadedTurnProfile{profile, model, found}, err
 		})
 		if err != nil {
-			return nil, err
+			return nil, true, err
 		}
 		loginProfile := *profile
 		if selection.found {
@@ -1844,19 +2015,19 @@ func (a *ApiBackend) childState(ctx context.Context, id string, progress *childP
 		}
 		current, err := a.currentChildProfileLogin(ctx, loginProfile)
 		if err != nil {
-			return nil, err
+			return nil, true, err
 		}
 		rejected := a.rejectedLogins.Lock()
 		verdict := rejected.FailureVerdict(loginProfile, cause, current, actorConnected)
 		a.rejectedLogins.Unlock()
-		return childStateFromLoginVerdict(loginProfile, verdict, reason), nil
+		return childStateFromLoginVerdict(loginProfile, verdict, reason), true, nil
 	}
 	providerFailure := false
 	if diagnostic := turn.Diagnostic; diagnostic != nil && state == "failed" {
 		if _, faulted := accounts.ProfileFaultOf(diagnostic); faulted {
 			description, described, err := a.describeChildProfileFailure(ctx, id, turn.CommandID, *diagnostic)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			if described {
 				reason = description
@@ -1864,7 +2035,10 @@ func (a *ApiBackend) childState(ctx context.Context, id string, progress *childP
 			providerFailure = true
 		}
 	}
-	return childStateFailed{state: state, reason: reason, providerFailure: providerFailure}, nil
+	// A provider fault's reason reads the profile's health, which only the
+	// daemon holds, but only the report's text depends on it: the state, and
+	// so the finish identity, does not.
+	return childStateFailed{state: state, reason: reason, providerFailure: providerFailure}, false, nil
 }
 
 func (a *ApiBackend) currentChildProfileLogin(ctx context.Context, profileID string) (core.LoginFingerprint, error) {
@@ -1956,18 +2130,22 @@ func (a *ApiBackend) describeChildProfileFailure(ctx context.Context, id string,
 // Resolve every child that can still be reported, and the existing
 // finished predicate, from one current observation for a parent
 // notification. A cleanly stopped child is never news (see
-// [`subagent_status`]), so its record is not read; a parent can hold
-// thousands of them.
-func (a *ApiBackend) notificationChildren(ctx context.Context, parentID string) (inputProgress, []notificationChildSnapshot, error) {
-	inputs, err := a.subagentInputProgress(ctx, parentID)
-	if err != nil {
-		return inputProgress{}, nil, err
-	}
-	listed, err := apiBlocking(ctx, "list the parent's children", func() ([]string, error) {
-		return store.ListSubagentIDs(parentID)
-	})
-	if err != nil {
-		return inputProgress{}, nil, err
+// [`subagent_status`]), so neither its record nor its mailbox deliveries
+// are read; a parent can hold thousands of them.
+//
+// `among` names the children to resolve; nil resolves every child of the
+// parent. A parent can hold thousands, so the reconcile names only those it
+// must examine.
+func (a *ApiBackend) notificationChildren(ctx context.Context, parentID string, among []string) (inputProgress, []notificationChildSnapshot, error) {
+	listed := among
+	if listed == nil {
+		var err error
+		listed, err = apiBlocking(ctx, "list the parent's children", func() ([]string, error) {
+			return store.ListSubagentIDs(parentID)
+		})
+		if err != nil {
+			return inputProgress{}, nil, err
+		}
 	}
 	ids := make([]string, 0, len(listed))
 	for _, id := range listed {
@@ -1985,6 +2163,10 @@ func (a *ApiBackend) notificationChildren(ctx context.Context, parentID string) 
 	reportable := make([]string, 0, len(relations))
 	for _, relation := range relations {
 		reportable = append(reportable, relation.ChildSessionID)
+	}
+	inputs, err := a.subagentInputProgressAmong(ctx, parentID, reportable)
+	if err != nil {
+		return inputProgress{}, nil, err
 	}
 	observed, starts, err := a.childSnapshots(ctx, reportable)
 	if err != nil {
@@ -2046,7 +2228,7 @@ func (a *ApiBackend) reconcileParentReports(ctx context.Context, parentID string
 // marker is the fact: it is read from the store after the reconcile, not
 // from the committed snapshot, which refreshes after the write returns.
 func (a *ApiBackend) reconcileChildReport(ctx context.Context, parentID string, childID string, ordinal uint64) (childReport, error) {
-	reconciledChildren, err := a.reconcileChildren(ctx, parentID)
+	reconciledChildren, err := a.reconcileChildren(ctx, parentID, childID)
 	if err != nil {
 		return nil, err
 	}
@@ -2116,13 +2298,93 @@ func (a *ApiBackend) orchestratorActiveChildren(ctx context.Context, orchestrato
 	})
 }
 
-func (a *ApiBackend) reconcileChildren(ctx context.Context, parentID string) (reconciled, error) {
-	reconciledChildren := reconciled{children: map[string]childDisposition{}}
-	if a.exports.CloseIsRequested(parentID) {
-		reconciledChildren.parentClosing = true
-		return reconciledChildren, nil
+// The children of the parent that the parent's worker queue names, whether as
+// a message still waiting or as the outcome of one. The queue lives in the
+// parent's worker, so a change to it moves no counter in the store.
+func (a *ApiBackend) queuedChildren(ctx context.Context, parentID string) ([]string, error) {
+	snapshot, found, err := a.subagentQueueSnapshot(ctx, parentID)
+	if err != nil || !found {
+		return nil, err
 	}
-	inputs, children, err := a.notificationChildren(ctx, parentID)
+	progress := inputProgressFromSnapshot(&snapshot)
+	named := map[string]struct{}{}
+	for id := range progress.pending {
+		named[id] = struct{}{}
+	}
+	for id := range progress.deliveries {
+		named[id] = struct{}{}
+	}
+	return slices.Sorted(maps.Keys(named)), nil
+}
+
+// Reconcile the parent's reports for the children that can have news: those
+// whose stored inputs changed since a reconcile last checked them, those the
+// parent's worker queue names, and `asked`. Every other child was checked at
+// its current stored inputs, and a check is recorded only for a conclusion
+// that rests on those inputs and the queue alone, so it still holds.
+//
+// Each examined child's counter is read before anything the decision reads,
+// and the committed in-memory records are settled to at least that read (the
+// writer publishes a commit after it becomes visible to readers). A check is
+// recorded at the counter value read, so a write that lands after the read
+// leaves the child unchecked and it is examined again.
+func (a *ApiBackend) reconcileChildren(ctx context.Context, parentID string, asked ...string) (reconciled, error) {
+	if a.exports.CloseIsRequested(parentID) {
+		return reconciled{children: map[string]childDisposition{}, parentClosing: true}, nil
+	}
+	queued, err := a.queuedChildren(ctx, parentID)
+	if err != nil {
+		return reconciled{}, err
+	}
+	also := append(slices.Clone(asked), queued...)
+	marks, err := apiBlocking(ctx, "read the parent's changed children", func() ([]store.SubagentReportMark, error) {
+		return store.ReadSubagentReportMarks(parentID, also)
+	})
+	if err != nil {
+		return reconciled{}, err
+	}
+	if len(marks) == 0 {
+		return reconciled{children: map[string]childDisposition{}}, nil
+	}
+	if _, err := apiBlocking(ctx, "settle committed records", func() (struct{}, error) {
+		return struct{}{}, store.SettleCommittedPublication()
+	}); err != nil {
+		return reconciled{}, err
+	}
+	ids := make([]string, 0, len(marks))
+	for _, mark := range marks {
+		ids = append(ids, mark.ChildSessionID)
+	}
+	result, err := a.reconcileExamined(ctx, parentID, ids)
+	if err != nil {
+		return reconciled{}, err
+	}
+	// A child the examination left out (cleanly stopped, or no longer the
+	// parent's) rests on its stored row alone.
+	var checks []store.SubagentReportMark
+	for _, mark := range marks {
+		if _, memory := result.memory[mark.ChildSessionID]; !memory {
+			checks = append(checks, mark)
+		}
+	}
+	if len(checks) != 0 {
+		if _, err := apiBlocking(ctx, "record checked children", func() (struct{}, error) {
+			return struct{}{}, store.RecordSubagentReportChecks(checks)
+		}); err != nil {
+			// The reports are enqueued; an unrecorded check only means the
+			// children are examined again.
+			slog.Warn("could not record the checked sub-agent reports; they will be examined again",
+				"parent_session_id", parentID, "children", len(checks), "error", errorChainText(err))
+		}
+	}
+	return result, nil
+}
+
+// The decision for the named children. `memory` of the result holds each
+// child whose disposition read what the store cannot say has changed.
+func (a *ApiBackend) reconcileExamined(ctx context.Context, parentID string, among []string) (reconciled, error) {
+	reconciledChildren := reconciled{children: map[string]childDisposition{}, memory: map[string]struct{}{}}
+	inputs, children, err := a.notificationChildren(ctx, parentID, among)
 	if err != nil {
 		return reconciled{}, err
 	}
@@ -2141,16 +2403,30 @@ func (a *ApiBackend) reconcileChildren(ctx context.Context, parentID string) (re
 		child := &children[index]
 		id := child.relation.ChildSessionID
 		var disposition childDisposition
+		// A report still owed waits on the clock (the reminder's grace
+		// period) and on the worker's liveness, which no counter records.
+		switch child.progress.Report.(type) {
+		case core.ReportStatePending, core.ReportStateHeld:
+			reconciledChildren.memory[id] = struct{}{}
+		case core.ReportStateDelivered, core.ReportStateFallback:
+			// A delivered or fallen-back report is settled: it rests on
+			// the stored handback and last turn, which the counters cover.
+		}
+		if child.progress.memoryDependent {
+			reconciledChildren.memory[id] = struct{}{}
+		}
 		switch {
 		case child.relation.Kind == core.SubagentKindReviewer:
 			disposition = childDispositionNotNews{value: "a reviewer is reported by its review"}
 		case a.exports.CloseIsRequested(id):
+			reconciledChildren.memory[id] = struct{}{}
 			disposition = childDispositionNotNews{value: "a close of the child was requested"}
 		case child.state == "stopping" || child.state == "stopped":
 			disposition = childDispositionNotNews{value: "the child is stopping or stopped"}
 		case a.exports.ChildReview(ctx, id).holds():
 			// A child whose review is open is still pending: it may end
 			// turns while it waits, and handback refuses until the verdict.
+			reconciledChildren.memory[id] = struct{}{}
 			disposition = childDispositionNotNews{value: "the child awaits its review's verdict"}
 		default:
 			if child.relation.Orchestrator {
@@ -2159,6 +2435,7 @@ func (a *ApiBackend) reconcileChildren(ctx context.Context, parentID string) (re
 					return reconciled{}, err
 				}
 				if len(active) != 0 {
+					reconciledChildren.memory[id] = struct{}{}
 					reconciledChildren.children[id] = childDispositionNotNews{value: "the orchestrator awaits its sub-agents"}
 					continue
 				}
@@ -2182,6 +2459,9 @@ func (a *ApiBackend) reconcileChildren(ctx context.Context, parentID string) (re
 				if err != nil {
 					return reconciled{}, err
 				}
+				if handbackPending {
+					reconciledChildren.memory[id] = struct{}{}
+				}
 			}
 			switch core.FinishDispositionOf(
 				child.identity != nil,
@@ -2193,6 +2473,8 @@ func (a *ApiBackend) reconcileChildren(ctx context.Context, parentID string) (re
 			case core.FinishDispositionReported:
 				disposition = childDispositionReported{}
 			case core.FinishDispositionReady:
+				// Its report is written below, which moves its counter.
+				reconciledChildren.memory[id] = struct{}{}
 				ready = append(ready, *child)
 				continue
 			}
@@ -2289,6 +2571,9 @@ func (a *ApiBackend) reconcileChildren(ctx context.Context, parentID string) (re
 		if err != nil {
 			return reconciled{}, err
 		}
+	}
+	for _, notice := range failures {
+		reconciledChildren.memory[notice.Report.ChildSessionID] = struct{}{}
 	}
 	if len(ready) == 0 && len(failures) == 0 {
 		return reconciledChildren, nil
@@ -2467,6 +2752,21 @@ func (a *ApiBackend) resolveOwnedChild(ctx context.Context, parentID string, req
 			return "", fmt.Errorf("session %s does not belong to parent %s", requestedID, parentID)
 		}
 		return childID, nil
+	})
+}
+
+// resolveListedChild resolves a list_agents child_session_id: the
+// same exact-or-unique-prefix rule as close, scoped to the parent's
+// own worker children only, so a top-level peer sharing the prefix
+// neither resolves nor makes the lookup ambiguous. The scope
+// itself enforces ownership and kind, so no post-check is needed.
+func (a *ApiBackend) resolveListedChild(ctx context.Context, parentID string, requestedID string) (string, error) {
+	return apiBlocking(ctx, "resolve list_agents child", func() (string, error) {
+		loaded, err := controller.ControllerLoad()
+		if err != nil {
+			return "", err
+		}
+		return resolveSessionTarget(&loaded.State, targetResolutionScopeOwnChildren{owner: parentID}, requestedID)
 	})
 }
 
@@ -2706,7 +3006,7 @@ func recordMayBeRunning(state core.SessionState) bool {
 	}
 }
 
-func pendingSpawnEntries(ctx context.Context, parent string, snapshot *core.ManagedSessionSnapshot) (map[string]any, error) {
+func pendingSpawnEntries(ctx context.Context, parent string, snapshot *core.ManagedSessionSnapshot, onlyRequestID *string) (map[string]any, error) {
 	type spawnRequest struct {
 		id       string
 		taskName string
@@ -2722,6 +3022,13 @@ func pendingSpawnEntries(ctx context.Context, parent string, snapshot *core.Mana
 			default:
 			}
 		}
+	}
+	// A spawn_request_id lookup loads only that spawn's delegation:
+	// unrelated pending spawns are not read at all.
+	if onlyRequestID != nil {
+		requests = slices.DeleteFunc(requests, func(request spawnRequest) bool {
+			return request.id != *onlyRequestID
+		})
 	}
 	if len(requests) == 0 {
 		return map[string]any{}, nil
@@ -2966,6 +3273,10 @@ func loadChildTurns(childID string) (*uint64, bool, error) {
 type reconciled struct {
 	parentClosing bool
 	children      map[string]childDisposition
+	// The children whose disposition read something the store cannot say has
+	// changed (see childProgress.memoryDependent), or that this reconcile
+	// wrote a report for. None of them can be recorded as checked.
+	memory map[string]struct{}
 }
 
 //sumtype:decl
@@ -3046,6 +3357,11 @@ type childProgress struct {
 	state          childState
 	failureMessage *string
 	wakeError      *string
+	// Whether the decision about this child read something the store cannot
+	// say has changed: a live worker, a close or park in flight, or the
+	// daemon's record of rejected logins and profile health. The conclusion
+	// then cannot be recorded as checked (see reconcileChildren).
+	memoryDependent bool
 	// The directory on the parent's target where the child writes the
 	// details its report points to.
 	ReportDir *string
@@ -3382,6 +3698,7 @@ func listTargets(projection *wiretypes.RuntimeProjection, parentID string, now u
 		}
 	}
 	gib := func(bytes uint64) float64 { return float64(bytes) / float64(uint64(1)<<30) }
+	bundleSize := config.BundleContainerSize(parent.BundleID)
 	targets := []any{}
 	for id, template := range config.EnabledTargets() {
 		host := hostCapacityForTarget(metadata, id)
@@ -3395,14 +3712,16 @@ func listTargets(projection *wiretypes.RuntimeProjection, parentID string, now u
 				memory = &usage
 			}
 		}
-		sizing, hasSizing := snapshotTargetContainerSizing(template, metadata, host)
+		sizing, hasSizing := snapshotTargetContainerSizing(template, metadata, host, bundleSize)
 		var defaultContainerSize any
+		var defaultContainerSizeSource any
 		var capacity any
 		if hasSizing {
 			defaultContainerSize = jsonvalue.Object{
 				{Key: "cpus", Value: sizing.def.Cpus},
 				{Key: "memory_gib", Value: gib(sizing.def.MemoryBytes)},
 			}
+			defaultContainerSizeSource = string(sizing.source)
 			if sizing.capacity != nil {
 				var remainingMemory any
 				if sizing.capacity.Complete {
@@ -3494,6 +3813,7 @@ func listTargets(projection *wiretypes.RuntimeProjection, parentID string, now u
 				{Key: "total_memory_gib", Value: totalMemory},
 			}},
 			{Key: "default_container_size", Value: defaultContainerSize},
+			{Key: "default_container_size_source", Value: defaultContainerSizeSource},
 			{Key: "active_sessions", Value: activeSessions[id]},
 			{Key: "capacity", Value: capacity},
 			{Key: "usage", Value: jsonvalue.Object{
@@ -3595,6 +3915,18 @@ func liveChildName(record *core.SessionRecord, taskName string) string {
 // child; only a parked child carries the field.
 func markParked(entry any, record *core.SessionRecord) {
 	if record != nil && record.State == core.SessionStateParked {
+		jsonObjectSet(entry, "parked", true)
+	}
+}
+
+// markParkedObserved is markParked for a `list_agents` entry, whose
+// facts come from the one lifecycle observation captured for the
+// child: the entry is parked only when that observation's record is
+// parked with no close requested, so a child whose close is
+// registered reads stopping without also carrying parked, and a
+// child merely parking (record still running) is not parked yet.
+func markParkedObserved(entry any, observation childLifecycleObservation) {
+	if observation.record != nil && observation.record.State == core.SessionStateParked && !observation.closeRequested {
 		jsonObjectSet(entry, "parked", true)
 	}
 }
@@ -3878,23 +4210,9 @@ func exportRootAndPath(layout *controller.SessionExportLayout, relative string) 
 // only inside the export root, the session's sub-agent report root, or the
 // target's temporary directory (#1327): the places a session's evidence lives.
 func fetchArguments(layout *controller.SessionExportLayout, path string, mode checkpoint.FetchMode) ([]string, error) {
-	// The path is target-side POSIX text whatever host the daemon runs on, so
-	// classify it by its root component: on a Windows daemon a Linux target's
-	// `/tmp/x` has no prefix and `is_absolute` would misfire, treating it as
-	// relative and refusing it as a climb out of the boundary.
-	var root, targetPath string
-	if pathHasRoot(path) {
-		exportRoot, _, err := exportRootAndPath(layout, ".")
-		if err != nil {
-			return nil, err
-		}
-		root, targetPath = exportRoot, path
-	} else {
-		exportRoot, relative, err := exportRootAndPath(layout, path)
-		if err != nil {
-			return nil, err
-		}
-		root, targetPath = exportRoot, targets.TargetJoin(exportRoot, relative)
+	root, targetPath, err := fetchTargetPath(layout, path)
+	if err != nil {
+		return nil, err
 	}
 	arguments := []string{
 		"fetch",
@@ -3910,6 +4228,60 @@ func fetchArguments(layout *controller.SessionExportLayout, path string, mode ch
 		arguments = append(arguments, "--list")
 	}
 	return arguments, nil
+}
+
+// The worker `read-lines` invocation for a path a caller asked to read:
+// fetch's roots, plus the line range the caller asked for. Only the slice
+// crosses back, so the result may be read from standard output directly.
+func readLinesArguments(layout *controller.SessionExportLayout, path string, action *core.SubagentToolActionReadRemote) ([]string, error) {
+	root, targetPath, err := fetchTargetPath(layout, path)
+	if err != nil {
+		return nil, err
+	}
+	arguments := []string{
+		"read-lines",
+		"--path",
+		targetPath,
+		"--root",
+		root,
+		"--root",
+		layout.ReportRoot,
+		"--temp",
+	}
+	if action.StartLine != nil {
+		arguments = append(arguments, "--start-line", strconv.FormatUint(*action.StartLine, 10))
+	}
+	if action.EndLine != nil {
+		arguments = append(arguments, "--end-line", strconv.FormatUint(*action.EndLine, 10))
+	}
+	if action.ByteOffset != nil {
+		arguments = append(arguments, "--byte-offset", strconv.FormatUint(*action.ByteOffset, 10))
+	}
+	return arguments, nil
+}
+
+// fetchTargetPath resolves a caller path to the export root it resolves
+// under and the target-side path the worker receives.
+func fetchTargetPath(layout *controller.SessionExportLayout, path string) (string, string, error) {
+	// The path is target-side POSIX text whatever host the daemon runs on, so
+	// classify it by its root component: on a Windows daemon a Linux target's
+	// `/tmp/x` has no prefix and `is_absolute` would misfire, treating it as
+	// relative and refusing it as a climb out of the boundary.
+	var root, targetPath string
+	if pathHasRoot(path) {
+		exportRoot, _, err := exportRootAndPath(layout, ".")
+		if err != nil {
+			return "", "", err
+		}
+		root, targetPath = exportRoot, path
+	} else {
+		exportRoot, relative, err := exportRootAndPath(layout, path)
+		if err != nil {
+			return "", "", err
+		}
+		root, targetPath = exportRoot, targets.TargetJoin(exportRoot, relative)
+	}
+	return root, targetPath, nil
 }
 
 type countingReader struct {
@@ -4907,13 +5279,24 @@ func (a *ApiBackend) WaitRevision(sessionID string) (*uint64, error) {
 	return &revision, nil
 }
 
+// BundleContainerSize reads the bundle's configured size from live
+// config, loaded fresh so a consolidation that just installed it (alias
+// sizing transferred to the canonical bundle) is already reflected.
+func (a *ApiBackend) BundleContainerSize(ctx context.Context, bundleID string) (*core.HostContainerSize, error) {
+	loaded, err := blockingTask(ctx, "configuration load task failed", core.ConfigLoad)
+	if err != nil {
+		return nil, err
+	}
+	return loaded.BundleContainerSize(bundleID), nil
+}
+
 // Rust: `SubagentBackend::validate_github_bundle`.
 func (a *ApiBackend) ValidateGithubBundle(ctx context.Context, bundleID string) error {
-	loaded, err := joinBlocking(ctx, func() (core.Config, error) {
-		return core.ConfigLoad()
-	})
+	// Rust names only a failed task "configuration load task failed"; the
+	// load's own error is the provider failure as it is.
+	loaded, err := blockingTask(ctx, "configuration load task failed", core.ConfigLoad)
 	if err != nil {
-		return &sessionruntime.GithubBundleSelectionError{Kind: sessionruntime.GithubBundleSelectionErrorKindProvider, Err: fmt.Errorf("configuration load task failed: %w", err)}
+		return &sessionruntime.GithubBundleSelectionError{Kind: sessionruntime.GithubBundleSelectionErrorKindProvider, Err: err}
 	}
 	configOnly := controller.ConfigOnlyController(loaded)
 	return configOnly.ValidateGithubBundleInstallations(ctx, bundleID)
@@ -4922,11 +5305,11 @@ func (a *ApiBackend) ValidateGithubBundle(ctx context.Context, bundleID string) 
 // Rust: `SubagentBackend::github_token`.
 // Rust: `SubagentBackend::github_token`.
 func (a *ApiBackend) GithubToken(ctx context.Context, owner *string, repositories [][2]string) (string, error) {
-	config, err := joinBlocking(ctx, func() (core.Config, error) {
-		return core.ConfigLoad()
-	})
+	// Rust's `.await.context(..)??` names only a failed task; the load's own
+	// error passes through as it is.
+	config, err := blockingTask(ctx, "GitHub token configuration task failed", core.ConfigLoad)
 	if err != nil {
-		return "", fmt.Errorf("GitHub token configuration task failed: %w", err)
+		return "", err
 	}
 	if config.Github.App == nil {
 		return "", errors.New("GitHub App credentials are not configured; set [github.app] in config.toml")

@@ -105,6 +105,10 @@ func startTestHTTPAPI(t *testing.T, state *RuntimeState) testHTTPAPI {
 			if err == nil {
 				err = delegationResult.Err
 			}
+			// The delegation coordinator ended its quota refresher, which
+			// runs real harness programs against the test's profile homes;
+			// the test must not remove them under it.
+			<-services.quotaRefresherStopped
 		}
 		stopped <- err
 	}()
@@ -168,6 +172,25 @@ func startTestDashboardHTTPAPIOn(t *testing.T, state *RuntimeState, listener net
 	return testHTTPAPI{HTTP: http, Shutdown: shutdown, stopped: stopped}
 }
 
+// testRuntimeStateLoadingTheStore is `test_runtime_state_loading_the_store`: a
+// runtime whose controller comes from the real store, for the tests that
+// exercise a daemon operation end to end in an isolated data directory.
+func testRuntimeStateLoadingTheStore(t *testing.T) *RuntimeState {
+	t.Helper()
+	remote, err := sessionruntime.SpawnRemoteSessionManager(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(remote.Shutdown.Close)
+	recovery := remote.Control.SessionGate
+	upgrades := WorkerUpgradeCoordinatorSpawn(remote.Control, recovery)
+	loaded, err := controller.ControllerLoad()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return runtimeStateNewWithControllerLoader(remote.Control, loaded, recovery, upgrades.Observer(), nil, controller.ControllerLoad)
+}
+
 // testRuntimeStateLoadingTheStoreWithLiveRecovery is
 // `test_runtime_state_loading_the_store_with_live_recovery`: the runtime over
 // the real store, with the recovery gate and the worker upgrade coordinator
@@ -218,29 +241,21 @@ func testMetadata(address netip.AddrPort) client.DaemonMetadata {
 	}
 }
 
-// controlForTest is `TestRemoteManager::control_for_test`: the session
-// manager's control, for starting the delegation loop on it.
-func (m *testRemoteManager) controlForTest() sessionruntime.SessionManagerControl {
-	return m.control
-}
-
 // nextSubmit is the free `next_submit`: the text of the next prompt the
 // daemon submits, and the reply to answer it with.
 func nextSubmit(t *testing.T, manager *testRemoteManager) (string, *async.OneshotSender[sessionruntime.ClientSubmitReply]) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	for {
-		request, ok := manager.requests.Recv(ctx)
-		if !ok {
-			t.Fatal("a queued prompt did not reach the session manager")
-		}
-		submit, isSubmit := request.(sessionruntime.RemoteSessionRequestSubmit)
-		if !isSubmit {
-			t.Fatalf("expected a submitted prompt, got %T", request)
-		}
-		return submittedPromptText(t, submit.Command), submit.Reply
+	request, ok := manager.requests.Recv(ctx)
+	if !ok {
+		t.Fatal("a queued prompt did not reach the session manager")
 	}
+	submit, isSubmit := request.(sessionruntime.RemoteSessionRequestSubmit)
+	if !isSubmit {
+		t.Fatalf("expected a submitted prompt, got %T", request)
+	}
+	return submittedPromptText(t, submit.Command), submit.Reply
 }
 
 // submittedPromptText is `submitted_prompt_text`.

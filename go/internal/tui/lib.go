@@ -25,7 +25,7 @@
 //     structs (DashboardActionOpen{SessionID: id}). Mode's variants embed a
 //     pointer to the open dialog (ModeNew{NewWizard: wizard}), so a type
 //     switch can edit the dialog in place.
-//   - Rust tuples are client.DaemonPair values, except terminal coordinates,
+//   - Rust tuples are wiretypes.DaemonPair values, except terminal coordinates,
 //     which are uv.Position, and the few named structs declared beside the
 //     fields that hold them.
 //   - BTreeSet<String> is map[string]struct{}; BTreeMap<String, T> is
@@ -116,8 +116,15 @@ type SessionsRowSession struct {
 	Expanded bool
 }
 
+// SessionsRowPriority is the Priority row pinned above every project and
+// session. It stands for the Priority view, not for a session record: it is
+// always first, whatever the filter, project groups or workspace, and it is
+// drawn outside the scrolling table.
+type SessionsRowPriority struct{}
+
 func (SessionsRowProjectHeading) isSessionsRow() {}
 func (SessionsRowSession) isSessionsRow()        {}
+func (SessionsRowPriority) isSessionsRow()       {}
 
 // SessionsFilter is the Sessions pane's filter: free text and an optional
 // attention state.
@@ -303,46 +310,17 @@ type DashboardActionNotificationSkip struct {
 	Card NotificationCard
 }
 
-// DashboardActionPinSession opens a session in a new conversation pane beside
-// or under the focused one. Horizontal puts the new pane to the right,
-// Vertical below.
-type DashboardActionPinSession struct {
-	SessionID string
-	Pane      PaneId
-}
-
-type DashboardActionUnpinSession struct {
-	SessionID string
-}
-
-type DashboardActionSplitConversation struct {
-	Pane      PaneId
-	Direction chat.Direction
-}
-
-type DashboardActionOpenSessionInSplit struct {
-	SessionID string
-	Direction chat.Direction
-}
-
-// DashboardActionSplitPane splits the focused conversation pane and leaves
-// the new pane empty. The keyboard split falls back to this when no session
-// is selected.
-type DashboardActionSplitPane struct {
-	Direction chat.Direction
-}
-
-// DashboardActionClosePane removes one conversation pane, saving what it
-// held.
-type DashboardActionClosePane struct {
-	Pane PaneId
-}
-
-// DashboardActionConversationPanesChanged reports that the conversation
-// panes were focused or resized. The controller saves the arrangement, and a
-// focus move also re-reads which conversation the keyboard is now in.
-type DashboardActionConversationPanesChanged struct {
-	FocusMoved bool
+// DashboardActionRespondDecision answers one Decision Card through the
+// daemon's respond endpoint. It is deliberately not a notification reply:
+// a card answer is not a prompt, and submitting it as one would leave the
+// card open. CommandID only matches the completion to this submission.
+type DashboardActionRespondDecision struct {
+	SessionID  string
+	DecisionID string
+	CommandID  string
+	Kind       core.DecisionResponseKind
+	OptionID   string
+	Note       string
 }
 
 type DashboardActionPreviewContainerUpgrade struct {
@@ -950,13 +928,7 @@ func (DashboardActionGoPrepareProject) isDashboardAction()               {}
 func (DashboardActionOpen) isDashboardAction()                           {}
 func (DashboardActionNotificationReply) isDashboardAction()              {}
 func (DashboardActionNotificationSkip) isDashboardAction()               {}
-func (DashboardActionPinSession) isDashboardAction()                     {}
-func (DashboardActionUnpinSession) isDashboardAction()                   {}
-func (DashboardActionSplitConversation) isDashboardAction()              {}
-func (DashboardActionOpenSessionInSplit) isDashboardAction()             {}
-func (DashboardActionSplitPane) isDashboardAction()                      {}
-func (DashboardActionClosePane) isDashboardAction()                      {}
-func (DashboardActionConversationPanesChanged) isDashboardAction()       {}
+func (DashboardActionRespondDecision) isDashboardAction()                {}
 func (DashboardActionPreviewContainerUpgrade) isDashboardAction()        {}
 func (DashboardActionUpgradeContainer) isDashboardAction()               {}
 func (DashboardActionRestartSession) isDashboardAction()                 {}
@@ -1132,9 +1104,10 @@ func (k SessionOperationKind) TransitionKind() *core.SessionTransitionKind {
 
 // Focus is which part of the combined surface owns the keyboard.
 //
-// Workspaces, the four support panes, the transcript, and the composer share
-// a Tab ring. The transcript is a stop so it can be read and scrolled without
-// the pointer, and while it has focus the composer keeps its draft untouched.
+// Workspaces, the support panes, and the main viewport's stops (the Priority
+// deck, or the transcript and composer) share a Tab ring. The transcript is a
+// stop so it can be read and scrolled without the pointer, and while it has
+// focus the composer keeps its draft untouched.
 type Focus uint8
 
 const (
@@ -1154,7 +1127,6 @@ const (
 	SupportPaneSessions SupportPane = iota
 	SupportPaneTargets
 	SupportPaneQuota
-	SupportPaneNotifications
 )
 
 func (p SupportPane) Focus() Focus {
@@ -1163,10 +1135,8 @@ func (p SupportPane) Focus() Focus {
 		return FocusSessions
 	case SupportPaneTargets:
 		return FocusTargets
-	case SupportPaneQuota:
-		return FocusQuota
 	default:
-		return FocusNotifications
+		return FocusQuota
 	}
 }
 
@@ -1180,16 +1150,16 @@ func (f Focus) SupportPane() (pane SupportPane, ok bool) {
 		return SupportPaneTargets, true
 	case FocusQuota:
 		return SupportPaneQuota, true
-	case FocusNotifications:
-		return SupportPaneNotifications, true
 	default:
 		return 0, false
 	}
 }
 
 // focusOrder is the Tab order: Tab visits Workspaces, Sessions, the
-// transcript, Notifications, the composer, Targets and Profiles. Shift-Tab
-// reverses it.
+// transcript, Notifications, the composer, Targets and Profiles; the
+// Notifications stop is the Priority deck and exists only while Priority is
+// the main viewport, as the transcript and composer exist only while a
+// conversation is. Shift-Tab reverses it.
 var focusOrder = [7]Focus{
 	FocusWorkspaces,
 	FocusSessions,
@@ -1435,7 +1405,6 @@ type DashboardState struct {
 	// key completes a chord. Cleared by that key, by Esc, and by any mouse
 	// press.
 	prefixPending   bool
-	resizeMode      bool
 	state           Tracked[core.StateState]
 	quotas          map[string]wiretypes.ProfileQuota
 	quotaRefreshing map[string]struct{}
@@ -1486,9 +1455,13 @@ type DashboardState struct {
 	// The daemon is the only judge of a full disk; this surface shows what
 	// it says.
 	targetStorage []core.TargetStorageView
-	// versionLabel is the build stamped on the workspace pane, as `v2.11.0`.
+	// versionLabel is the build stamped on the workspace pane, as `v2.11.0 go`.
 	// Tests render testVersionLabel instead.
 	versionLabel string
+	// daemonStamps is how the Workspaces pane names the daemon this
+	// dashboard is using, longest first; the pane draws the longest that
+	// fits. Empty while no daemon answers. See SetDaemonBuild.
+	daemonStamps []string
 	// availability is the one answer to which profiles and runtimes are
 	// there.
 	availability AvailabilityAvailability
@@ -1555,19 +1528,15 @@ type DashboardState struct {
 	// navigation is the active pane and its assignment, the sole session
 	// selection.
 	navigation        ConversationNavigation
-	browsePane        *PaneId
-	pinIDs            map[string]uint32
 	pendingNavigation *PendingNavigation
 	// navigationSubagentParent is set when a workspace switch was requested
 	// for a child: open its parent's Sub-agents view before restoring
 	// pendingNavigation.
 	navigationSubagentParent *string
 	paneMenu                 *PaneMenu
-	// conversationZoomed is whether the focused pane fills the conversation
-	// band on its own. The arrangement underneath is untouched, so unzooming
-	// puts every pane back where it was. It is a view state, not part of the
-	// stored layout: a restart comes back unzoomed.
-	conversationZoomed bool
+	// mainView is what the single main viewport shows: Priority or the
+	// selected session. Nothing else records it.
+	mainView MainView
 	// openingSession is the session an attach is running for, while it is
 	// still in flight. The conversation band draws as empty for as long as
 	// this is set to a session other than the one on screen, so the
@@ -1624,7 +1593,7 @@ type DashboardState struct {
 	// resumeFactsInputs are the session-facts revisions the last build read,
 	// so derived attention and activity changes without their own
 	// invalidation still rebuild.
-	resumeFactsInputs *[7]uint64
+	resumeFactsInputs *[8]uint64
 	// resumeBuildGeneration is bumped by every invalidation. One build is in
 	// flight at most (resumeBuildInFlight is its generation), and the dirty
 	// flag asks for exactly one more when the inputs changed since it took
@@ -1648,6 +1617,9 @@ type DashboardState struct {
 	// the row selects it.
 	sessionRowAreas     []wiretypes.DaemonPair[int, uv.Rectangle]
 	projectHeadingAreas []wiretypes.DaemonPair[string, uv.Rectangle]
+	// priorityRowArea is the pinned Priority row's hitbox; nil when the
+	// Sessions list is not on screen.
+	priorityRowArea *uv.Rectangle
 	// paneSizeControlAreas are click targets for the visible size controls
 	// in each support-pane title.
 	paneSizeControlAreas []paneSizeControlArea
@@ -1663,6 +1635,11 @@ type DashboardState struct {
 	pendingAlerts             []PendingAlert
 	attentionNavigation       *AttentionNavigation
 	renderedFailureDismissals map[string]struct{}
+	// decisionCards are the daemon's open Decision Cards in the order it
+	// publishes them (see decision_cards.go). Tracked because the Sessions
+	// `?` badge derives from them.
+	decisionCards    Tracked[[]core.DecisionCard]
+	decisionSessions map[string]struct{}
 	// lastRowClick is the pane, row index, and time of the most recent left
 	// click on a session row, so the next click can be recognized as a
 	// double click.
@@ -1774,6 +1751,16 @@ type DashboardState struct {
 	// lastEventConsumed is whether a handler took responsibility for the
 	// event being dispatched.
 	lastEventConsumed bool
+	// nowFunc overrides time.Now for Priority age rendering when tests need
+	// deterministic timestamps.
+	nowFunc func() time.Time
+}
+
+func (d *DashboardState) now() time.Time {
+	if d.nowFunc != nil {
+		return d.nowFunc()
+	}
+	return time.Now()
 }
 
 // WorkspaceViewState is dashboard-only state retained while the user
@@ -1820,6 +1807,8 @@ func NewDashboardState(config core.Config, state core.StateState, quotas map[str
 	operatorPresence := state.OperatorPresence
 	launchRecency := wiretypes.LaunchRecencyOf(state.Sessions)
 	sidebarSize := config.SidebarSize
+	// The dashboard is a client: the stamp names its own version.
+	// `mj daemon status` names the daemon's.
 	versionLabel := "v" + core.PackageVersion
 	if testing.Testing() {
 		versionLabel = testVersionLabel
@@ -1880,7 +1869,6 @@ func NewDashboardState(config core.Config, state core.StateState, quotas map[str
 		paneSizes:                  paneSizes,
 		notifications:              newNotificationsPane(),
 		navigation:                 newConversationNavigation(),
-		pinIDs:                     map[string]uint32{},
 		frameSurfaces:              chat.NewFrameSurfaces(),
 		surfaceForm:                chat.NewForm[SurfaceControl](),
 		sessionsFilter:             NewTracked[*SessionsFilter](nil),
@@ -1916,15 +1904,6 @@ func NewDashboardState(config core.Config, state core.StateState, quotas map[str
 	dashboard.clampSelections()
 	dashboard.SetOperatorPresence(operatorPresence)
 	return dashboard
-}
-
-// dashboardVersionLabel is the build stamped on the workspace pane:
-// testVersionLabel in tests, `v` and the package version otherwise.
-func dashboardVersionLabel() string {
-	if testing.Testing() {
-		return testVersionLabel
-	}
-	return "v" + core.PackageVersion
 }
 
 func rectContains(area uv.Rectangle, column, row int) bool {

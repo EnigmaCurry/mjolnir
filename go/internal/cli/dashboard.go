@@ -518,7 +518,11 @@ type dashboardContext struct {
 	// starts a daemon, so a daemon that goes away stays away until the user
 	// asks for it back.
 	daemonPresence *async.WatchCell[DaemonPresence]
-	autoAfk        *autoAfkReporter
+	// daemonBuild is the build of the daemon the keep-alive last attached
+	// to, which the Workspaces pane stamps so a person can see which daemon
+	// is in use.
+	daemonBuild *async.WatchCell[string]
+	autoAfk     *autoAfkReporter
 
 	// quota is what the daemon says about quota. The daemon is the only
 	// prober; this process never asks a provider.
@@ -553,6 +557,9 @@ type dashboardContext struct {
 	// attaches late does not replay a backlog.
 	runtimeNotices   *daemonfeed.Feed[[]wiretypes.RuntimeNotice]
 	reportedNoticeID *uint64
+	// runtimeDecisionCards are the daemon's open Decision Cards. The cards
+	// already open at attach are recorded without alerting.
+	runtimeDecisionCards *daemonfeed.Feed[[]core.DecisionCard]
 	// runtimeUIRequests are dashboard requests made on the person's behalf
 	// (`mj ui`). Only ones newer than those present at attach are applied.
 	runtimeUIRequests *daemonfeed.Feed[[]wiretypes.UiRequest]
@@ -726,7 +733,7 @@ func (c *dashboardContext) cancelSessionPreflight() {
 // visibleChat, which also answers for the standby composers that stand in
 // front of a session.
 func (c *dashboardContext) focusedChat() *chat.ActiveChat {
-	sessionID, ok := c.dashboard.CurrentSessionID()
+	sessionID, ok := c.dashboard.AttachedSessionID()
 	if !ok {
 		return nil
 	}
@@ -736,6 +743,11 @@ func (c *dashboardContext) focusedChat() *chat.ActiveChat {
 // focusedPaneIsOpening reports whether the focused pane is still waiting
 // for an attach, which is what Escape cancels.
 func (c *dashboardContext) focusedPaneIsOpening() bool {
+	// Behind Priority the attach is not what the viewport shows, so Escape
+	// is not its cancel.
+	if c.dashboard.ViewingPriority() {
+		return false
+	}
 	_, opening := c.openingChatSessions[c.dashboard.FocusedPane()]
 	return opening
 }
@@ -822,104 +834,6 @@ func (c *dashboardContext) retireChatsOutsideTheLayout() {
 		c.recordChatDetach(sessionID)
 		delete(c.chats, sessionID)
 	}
-}
-
-func (c *dashboardContext) openSessionInSplit(sessionID string, direction chat.Direction) {
-	if _, pinned := c.dashboard.PinID(sessionID); pinned {
-		c.openChatSession(sessionID)
-		return
-	}
-	if !c.controller.State.Sessions.ContainsKey(sessionID) && !c.dashboard.IsNativeAgent(sessionID) {
-		return
-	}
-	browse := c.dashboard.BrowsePane()
-	newPane, ok := c.dashboard.SplitConversationPane(browse, direction)
-	if !ok {
-		return
-	}
-	c.pinSessionIn(sessionID, browse)
-	c.dashboard.FocusPane(newPane)
-	c.dashboard.FocusSessions()
-	c.syncOpeningSession()
-	c.saveActiveWorkspaceLayout()
-}
-
-func (c *dashboardContext) splitEmptyPane(direction chat.Direction) {
-	c.splitConversationPane(c.dashboard.FocusedPane(), direction)
-}
-
-func (c *dashboardContext) splitConversationPane(target tui.PaneId, direction chat.Direction) {
-	if _, ok := c.dashboard.SplitConversationPane(target, direction); !ok {
-		return
-	}
-	c.selection.Clear()
-	c.syncOpeningSession()
-	c.saveActiveWorkspaceLayout()
-}
-
-func (c *dashboardContext) pinSessionIn(sessionID string, pane tui.PaneId) {
-	if pane == c.dashboard.BrowsePane() || !c.dashboard.HasConversationPane(pane) {
-		return
-	}
-	if !c.controller.State.Sessions.ContainsKey(sessionID) && !c.dashboard.IsNativeAgent(sessionID) {
-		return
-	}
-	if source, ok := c.dashboard.PaneForSession(sessionID); ok {
-		if source == pane {
-			return
-		}
-		c.cancelChatOpenIn(source)
-	}
-	c.openChatSessionInto(pane, sessionID)
-	c.syncOpeningSession()
-	c.saveActiveWorkspaceLayout()
-}
-
-func (c *dashboardContext) unpinSession(sessionID string) {
-	pane, ok := c.dashboard.PaneForSession(sessionID)
-	if !ok || pane == c.dashboard.BrowsePane() {
-		return
-	}
-	c.captureComposerDraft(sessionID)
-	c.saveQuestionDraft(sessionID)
-	c.cancelChatOpenIn(pane)
-	c.dashboard.SetPaneSession(pane, nil)
-	c.retireChatsOutsideTheLayout()
-	c.saveActiveWorkspaceLayout()
-}
-
-// focusConversationPane moves the keyboard into one conversation pane and
-// its composer. The arrangement is saved, because which pane has the focus
-// is part of it.
-func (c *dashboardContext) focusConversationPane(pane tui.PaneId) {
-	if c.dashboard.FocusedPane() != pane {
-		c.dashboard.FocusPane(pane)
-		c.selection.Clear()
-		c.syncOpeningSession()
-		c.saveActiveWorkspaceLayout()
-	}
-	c.dashboard.FocusPrompt()
-}
-
-// closePane removes a pinned or empty pane while preserving its
-// conversation state.
-func (c *dashboardContext) closePane(pane tui.PaneId) {
-	if pane == c.dashboard.BrowsePane() {
-		c.dashboard.SetNotice("Browse must remain; move it with Swap pane.")
-		return
-	}
-	if sessionID, ok := c.dashboard.PaneSession(pane); ok {
-		c.captureComposerDraft(sessionID)
-		c.saveQuestionDraft(sessionID)
-	}
-	delete(c.openingChatSessions, pane)
-	c.cancelChatOpenIn(pane)
-	if _, closed := c.dashboard.ClosePane(pane); closed {
-		c.retireChatsOutsideTheLayout()
-		c.selection.Clear()
-	}
-	c.syncOpeningSession()
-	c.saveActiveWorkspaceLayout()
 }
 
 // saveActiveWorkspaceLayout queues the active workspace's arrangement for
@@ -1131,10 +1045,12 @@ func (c *dashboardContext) acknowledgeVisibleChats() {
 
 // conversationsOnScreen is the conversations the user is reading: those the
 // last frame drew plus the one the focused pane would draw. Nothing while a
-// modal covers them. Read receipts and the notification cards both follow
+// modal covers them or Priority is the main viewport. Read receipts and the notification cards both follow
 // this set.
 func (c *dashboardContext) conversationsOnScreen() []string {
-	if c.login != nil {
+	// Priority replaces the conversation in the one main viewport: the chat
+	// stays attached behind it, but nobody is reading it.
+	if c.login != nil || c.dashboard.ViewingPriority() {
 		return []string{}
 	}
 	sessions := slices.Clone(c.drawnChatSessions)
@@ -1386,23 +1302,6 @@ func markActiveChatRetiringForRemoteLifecycle(activeChat *chat.ActiveChat, sessi
 	}
 }
 
-// nextTerminalEvent is the next terminal event; false once input has ended
-// or ctx ended. Cancel-safe, so losing the select race cannot drop one. A
-// missing stream is never ready: it is absent only while the setup dialog
-// owns the terminal, which is not while this loop is waiting.
-func nextTerminalEvent(ctx context.Context, events terminalEvents) (terminalEvent, bool) {
-	if events == nil {
-		<-ctx.Done()
-		return terminalEvent{}, false
-	}
-	select {
-	case event, ok := <-events:
-		return event, ok
-	case <-ctx.Done():
-		return terminalEvent{}, false
-	}
-}
-
 // discardSessionComposer: lifecycle disposal must drop the editor itself
 // before retiring its cached value, or the next capture would adopt the
 // abandoned standby text again.
@@ -1525,28 +1424,17 @@ func dispatchEvent(context *dashboardContext, event tea.Msg, action *tui.Dashboa
 		return chatResult(result)
 	}
 	dashboardPointer := isMouse && context.dashboard.ComponentHandlesMouse(mouse)
-	// The wheel belongs to the pane under the pointer. Only an unfocused
-	// pane needs saying so: over the focused pane the conversation below is
-	// the one visibleChat already returns.
-	var wheelPane *tui.PaneId
-	if wheel, ok := event.(tea.MouseWheelMsg); ok && !dashboardPointer && !context.dashboard.ModalOpen() &&
-		(wheel.Button == tea.MouseWheelUp || wheel.Button == tea.MouseWheelDown) {
-		if pane, ok := context.dashboard.ChatRegionContains(wheel.X, wheel.Y); ok && pane != context.dashboard.FocusedPane() {
-			wheelPane = &pane
-		}
-	}
 	_, isKey := event.(tea.KeyMsg)
 	transcriptKey := isKey && !dashboardPointer && !context.dashboard.ModalOpen() && context.dashboard.TranscriptHasFocus()
 	toChat := false
 	if !dashboardPointer {
 		if isMouse && !context.dashboard.ModalOpen() {
 			pointer := mouse.Mouse()
-			pane, overPane := context.dashboard.ChatRegionContains(pointer.X, pointer.Y)
+			_, overPane := context.dashboard.ChatRegionContains(pointer.X, pointer.Y)
 			if click, ok := event.(tea.MouseClickMsg); ok && overPane && click.Button == tea.MouseLeft {
-				// A click in a pane takes the keyboard there before the event
-				// reaches a conversation, so it reaches the conversation the
-				// user just pointed at.
-				context.focusConversationPane(pane)
+				// A click in the conversation takes the keyboard there before
+				// the event reaches it.
+				context.dashboard.FocusPrompt()
 			}
 			visible := context.visibleChat()
 			toChat = overPane || (visible != nil && visible.ComponentHandlesMouse(mouse))
@@ -1565,11 +1453,7 @@ func dispatchEvent(context *dashboardContext, event tea.Msg, action *tui.Dashboa
 	toChat = toChat || transcriptKey
 	var target *chat.ActiveChat
 	if toChat {
-		if wheelPane != nil {
-			target = context.paneChatMut(*wheelPane)
-		} else {
-			target = context.visibleChat()
-		}
+		target = context.visibleChat()
 	}
 	if target == nil {
 		return dashboardResult()
@@ -1612,7 +1496,7 @@ func drawSelection(frame *chat.Frame, selection *chat.SelectionState, surfaces *
 	frameSurface := *surface
 	chat.Highlight(frame.Buffer(), &frameSurface, &selected)
 	switch id.(type) {
-	case chat.SurfaceIdTranscript, chat.SurfaceIdElicitationMessage, chat.SurfaceIdNotificationText:
+	case chat.SurfaceIdTranscript, chat.SurfaceIdElicitationMessage, chat.SurfaceIdNotificationText, chat.SurfaceIdNotificationFormText:
 		return nil
 	default:
 	}

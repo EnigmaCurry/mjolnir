@@ -166,7 +166,7 @@ func TestAGuardianAllowIsRecordedOnlyWhenItsAnswerIsWritten(t *testing.T) {
 				if len(reviews) != 1 {
 					t.Fatalf("recorded %#v", reviews)
 				}
-				if _, ok := (<-events.receiver()).(core.RuntimeEventGuardianReviewed); !ok {
+				if _, ok := recvTest(events.rx).(core.RuntimeEventGuardianReviewed); !ok {
 					t.Fatal("the review's journal entry was not sent")
 				}
 				return
@@ -174,7 +174,7 @@ func TestAGuardianAllowIsRecordedOnlyWhenItsAnswerIsWritten(t *testing.T) {
 			if len(reviews) != 0 {
 				t.Fatalf("a review the peer never received was recorded: %#v", reviews)
 			}
-			if free := events.availableCapacity(); free != 1 {
+			if free := events.AvailableCapacity(); free != 1 {
 				t.Fatalf("the journal slot was not released: %d free", free)
 			}
 		})
@@ -234,7 +234,8 @@ func TestPlanHandoffReportsWhetherTheAnswerWasWritten(t *testing.T) {
 			var form core.ElicitationRequest
 			for found := false; !found; {
 				select {
-				case event := <-events.receiver():
+				case <-events.rx.Ready():
+					event, _, _ := events.rx.TryRecv()
 					if requested, ok := event.(core.RuntimeEventElicitationRequested); ok {
 						form, found = requested.Request, true
 					}
@@ -314,7 +315,7 @@ func TestAGuardianAnswerStalledOnTheHarnessDoesNotHoldTheWithdrawalLock(t *testi
 	if reviews := spec.TurnContext.PriorGuardianReviews(); len(reviews) != 0 {
 		t.Fatalf("a review the peer never received was recorded: %#v", reviews)
 	}
-	if free := events.availableCapacity(); free != 1 {
+	if free := events.AvailableCapacity(); free != 1 {
 		t.Fatalf("the journal slot was not released: %d free", free)
 	}
 }
@@ -371,8 +372,8 @@ func TestACancelWaitsForAnApprovedGuardianAnswerBeforeSendingSessionCancel(t *te
 		time.Sleep(time.Millisecond)
 	}
 	select {
-	case <-cancelled:
-		t.Fatal("the cancel finished before the settled verdict was written")
+	case err := <-cancelled:
+		t.Fatalf("the cancel finished before the settled verdict was written: %v", err)
 	case <-time.After(100 * time.Millisecond):
 	}
 	if at := output.index("session/cancel"); at >= 0 {
@@ -426,8 +427,8 @@ func TestClosingTheConnectionEndsAStalledGuardianAnswerAndTheCancelWaitingOnIt(t
 		cancelled <- cancelPromptTurn(context.Background(), connection, "session", terminals, d.pending)
 	}()
 	select {
-	case <-cancelled:
-		t.Fatal("the cancel finished while the verdict was still being written")
+	case err := <-cancelled:
+		t.Fatalf("the cancel finished while the verdict was still being written: %v", err)
 	case <-time.After(100 * time.Millisecond):
 	}
 	_ = connection.Close()
@@ -438,7 +439,10 @@ func TestClosingTheConnectionEndsAStalledGuardianAnswerAndTheCancelWaitingOnIt(t
 		{"the review", returned},
 		{"the cancel", func() <-chan struct{} {
 			done := make(chan struct{})
-			go func() { <-cancelled; close(done) }()
+			go func() {
+				<-cancelled //nolint:errcheck // the closed connection fails its write; only its end is checked
+				close(done)
+			}()
 			return done
 		}()},
 	} {
@@ -451,7 +455,7 @@ func TestClosingTheConnectionEndsAStalledGuardianAnswerAndTheCancelWaitingOnIt(t
 	if reviews := spec.TurnContext.PriorGuardianReviews(); len(reviews) != 0 {
 		t.Fatalf("a review the peer never received was recorded: %#v", reviews)
 	}
-	if free := events.availableCapacity(); free != 1 {
+	if free := events.AvailableCapacity(); free != 1 {
 		t.Fatalf("the journal slot was not released: %d free", free)
 	}
 }
@@ -494,8 +498,8 @@ func TestAGuardianVerdictIsRecordedBeforeTheCancelReturnsAndSparesTheNextRequest
 		cancelled <- cancelPromptTurn(context.Background(), connection, "session", terminals, d.pending)
 	}()
 	select {
-	case <-cancelled:
-		t.Fatal("the cancel returned before the written verdict was recorded")
+	case err := <-cancelled:
+		t.Fatalf("the cancel returned before the written verdict was recorded: %v", err)
 	case <-time.After(100 * time.Millisecond):
 	}
 	proceedOnce.Do(func() { close(proceed) })

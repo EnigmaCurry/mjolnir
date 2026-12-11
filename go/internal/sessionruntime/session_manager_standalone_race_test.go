@@ -31,7 +31,7 @@ import (
 // `duplex` pipe has: a writer is not held up until its peer reads.
 func bufferedDuplex(t *testing.T) (controller net.Conn, peer net.Conn) {
 	t.Helper()
-	listener, err := net.Listen("unix", filepath.Join(t.TempDir(), "relay.sock"))
+	listener, err := net.Listen("unix", filepath.Join(core.ShortTempDir(t), "relay.sock"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,9 +362,8 @@ func relayAckRace(t *testing.T, commitWinner bool) {
 	firstOrdinal := relay.record(t, "observer's frontier")
 
 	type raced struct {
-		cursor      core.RelayCursor
-		expected    *core.MaterializedSession
-		operational core.RelayOperationalState
+		cursor   core.RelayCursor
+		expected *core.MaterializedSession
 	}
 	race := make(chan raced, 1)
 	go func() {

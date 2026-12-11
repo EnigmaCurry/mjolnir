@@ -44,10 +44,12 @@ func TestNewChoosesTheWorkspaceTheCurrentFolderIsBoundTo(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Without --profile the command refuses and names what it lacks, so no
-	// session is started.
+	// session is started. The target is a local one every host offers:
+	// a Windows host has no localhost target (core.HostRunsWorkers), and the
+	// folder names a workspace only for a target on this machine.
 	refusal := func() string {
 		t.Helper()
-		command := upgradeCommand(t, storage, "new", "--target", "localhost", "--project-directory", project)
+		command := upgradeCommand(t, storage, "new", "--target", "docker", "--project-directory", project)
 		agentIsolationUnder(t, storage.path()).apply(command)
 		output := runCaptured(t, command)
 		if output.Status.Success() {
@@ -66,7 +68,10 @@ func TestNewChoosesTheWorkspaceTheCurrentFolderIsBoundTo(t *testing.T) {
 	}
 	bound := refusal()
 	if strings.Contains(bound, "--workspace") {
-		t.Fatalf("the folder is bound to a workspace, yet the refusal asks for one: %s", bound)
+		canonical, canonicalErr := core.Canonicalize(project)
+		preferences, _ := os.ReadFile(filepath.Join(config, "go.json"))
+		t.Fatalf("the folder is bound to a workspace, yet the refusal asks for one: %s\nbound %q; the command's canonical folder %q (%v); go.json: %s",
+			bound, folder, canonical, canonicalErr, preferences)
 	}
 	if !strings.Contains(bound, "--profile ID") {
 		t.Fatalf("the refusal does not name the missing profile: %s", bound)

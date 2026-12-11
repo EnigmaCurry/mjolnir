@@ -1,16 +1,16 @@
 === close failure (100x28) ===
-─ Notifications (0) ────────────────────────────────────────────────────────────────────────────────
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Browse | Conversation ────────────────────────── ◇   ⋯───╮
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────╮
 │ default                            ≡ ││                                                          │
 ╰──────────────────────────────────────╯│                                                          │
-╭ Sessions ─                                                                                       │
+╭ Sessions ───────────────── ▁   ▄   □ ╮│                                                          │
 │ Create   O                                                                                       │
-│hel ───────  ╭ × Suspension could not complete ─────────────────────────────────────╮             │
-│› · ACP pre  │Session: ACP pretty name                                              │  on.        │
-│  Idle  pod  │                                                                      │             │
-│  │ No mess  │Suspension failed: archive unavailable                                │             │
-│  │          │                                                                      │             │
-│             │c Cancel  ·  r Retry suspension  ·  s Suspend without checkpoint…     │             │
+│○ Priority                                                                                        │
+│             ╭ × Suspension could not complete ─────────────────────────────────────╮  on.        │
+│hel ───────  │Session: ACP pretty name                                              │             │
+│› · ACP pre  │                                                                      │             │
+│  Idle  pod  │Suspension failed: archive unavailable                                │             │
+│  │ No mess  │                                                                      │             │
+│  │          │c Cancel  ·  r Retry suspension  ·  s Suspend without checkpoint…     │             │
 │             │                                                                      │             │
 │             │                                                                      │  ───────────╯
 │             │                                                                      │  ───────────╮
@@ -30,18 +30,18 @@ Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b th
 action: Suspend { session_id: "session-1", consent: SuspendConsent { interrupt: false, discard_untracked: None, abort_operations: None, without_checkpoint: false, confirm_no_checkpoint: false, history_only: false } }
 
 === suspend dialog with untracked files (100x28) ===
-─ Notifications (0) ────────────────────────────────────────────────────────────────────────────────
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Browse | Conversation ────────────────────────── ◇   ⋯───╮
-│ default                                                                                          │
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────╮
+│ default                            ≡ ││                                                          │
 ╰───────────                                                                                       │
-╭ Sessions ─  ╭ × Suspend session? ──────────────────────────────────────────────────╮             │
-│ Create   O  │Session: session-1                                                    │             │
-│hel ───────  │Save a recovery copy and release the environment.                     │             │
-│› · ACP pre  │You can resume this session later.                                    │  on.        │
-│  Idle  pod  │7 untracked files will not be kept (ignored files are never kept):    │             │
-│  │ No mess  │  scratch-1.txt                                                       │             │
-│  │          │  scratch-2.txt                                                       │             │
-│             │  scratch-3.txt                                                       │             │
+╭ Sessions ─                                                                                       │
+│ Create   O  ╭ × Suspend session? ──────────────────────────────────────────────────╮             │
+│○ Priority   │Session: session-1                                                    │             │
+│             │Save a recovery copy and release the environment.                     │  on.        │
+│hel ───────  │You can resume this session later.                                    │             │
+│› · ACP pre  │7 untracked files will not be kept (ignored files are never kept):    │             │
+│  Idle  pod  │  scratch-1.txt                                                       │             │
+│  │ No mess  │  scratch-2.txt                                                       │             │
+│  │          │  scratch-3.txt                                                       │             │
 │             │  scratch-4.txt                                                       │             │
 │             │  scratch-5.txt                                                       │  ───────────╯
 │             │  and 2 more (v to view all)                                          │  ───────────╮
@@ -60,18 +60,18 @@ action: Suspend { session_id: "session-1", consent: SuspendConsent { interrupt: 
 Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b then : / ? palette
 
 === suspend dialog with in-progress operation (100x28) ===
-─ Notifications (0) ────────────────────────────────────────────────────────────────────────────────
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Browse | Conversation ────────────────────────── ◇   ⋯───╮
-│ default                                                                                          │
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────╮
+│ default                            ≡ ││                                                          │
 ╰───────────                                                                                       │
-╭ Sessions ─  ╭ × Suspend session? ──────────────────────────────────────────────────╮             │
-│ Create   O  │Session: session-1                                                    │             │
-│hel ───────  │Save a recovery copy and release the environment.                     │             │
-│› · ACP pre  │You can resume this session later.                                    │  on.        │
-│  Idle  pod  │In-progress Git operation (rebase) will be aborted, discarding        │             │
-│  │ No mess  │conflict resolution.                                                  │             │
-│  │          │                                                                      │             │
-│             │c Cancel  ·  a Continue anyway                                        │             │
+╭ Sessions ─                                                                                       │
+│ Create   O  ╭ × Suspend session? ──────────────────────────────────────────────────╮             │
+│○ Priority   │Session: session-1                                                    │             │
+│             │Save a recovery copy and release the environment.                     │  on.        │
+│hel ───────  │You can resume this session later.                                    │             │
+│› · ACP pre  │In-progress Git operation (rebase) will be aborted, discarding        │             │
+│  Idle  pod  │conflict resolution.                                                  │             │
+│  │ No mess  │                                                                      │             │
+│  │          │c Cancel  ·  a Continue anyway                                        │             │
 │             │                                                                      │             │
 │             │                                                                      │  ───────────╯
 │             │                                                                      │  ───────────╮
@@ -90,18 +90,18 @@ Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b th
 Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b then : / ? palette
 
 === suspend dialog with raw checkout (100x28) ===
-─ Notifications (0) ────────────────────────────────────────────────────────────────────────────────
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Browse | Conversation ────────────────────────── ◇   ⋯───╮
-│ default                                                                                          │
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────╮
+│ default                            ≡ ││                                                          │
 ╰───────────                                                                                       │
-╭ Sessions ─  ╭ × Suspend session? ──────────────────────────────────────────────────╮             │
-│ Create   O  │Session: session-1                                                    │             │
-│hel ───────  │Save a recovery copy and release the environment.                     │             │
-│› · ACP pre  │You can resume this session later.                                    │  on.        │
-│  Idle  pod  │Raw checkout is kept in place; untracked files do not travel with the │             │
-│  │ No mess  │snapshot.                                                             │             │
-│  │          │7 untracked files stay in the raw checkout:                           │             │
-│             │  scratch-1.txt                                                       │             │
+╭ Sessions ─                                                                                       │
+│ Create   O  ╭ × Suspend session? ──────────────────────────────────────────────────╮             │
+│○ Priority   │Session: session-1                                                    │             │
+│             │Save a recovery copy and release the environment.                     │  on.        │
+│hel ───────  │You can resume this session later.                                    │             │
+│› · ACP pre  │Raw checkout is kept in place; untracked files do not travel with the │             │
+│  Idle  pod  │snapshot.                                                             │             │
+│  │ No mess  │7 untracked files stay in the raw checkout:                           │             │
+│  │          │  scratch-1.txt                                                       │             │
 │             │  scratch-2.txt                                                       │             │
 │             │  scratch-3.txt                                                       │  ───────────╯
 │             │  scratch-4.txt                                                       │  ───────────╮
@@ -120,18 +120,18 @@ Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b th
 Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b then : / ? palette
 
 === raw checkout files expanded (100x28) ===
-─ Notifications (0) ────────────────────────────────────────────────────────────────────────────────
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Browse | Conversation ────────────────────────── ◇   ⋯───╮
-│ default                                                                                          │
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────╮
+│ default                            ≡ ││                                                          │
 ╰───────────                                                                                       │
-╭ Sessions ─  ╭ × Suspend session? ──────────────────────────────────────────────────╮             │
-│ Create   O  │Session: session-1                                                    │             │
-│hel ───────  │Save a recovery copy and release the environment.                     │             │
-│› · ACP pre  │You can resume this session later.                                    │  on.        │
-│  Idle  pod  │Raw checkout is kept in place; untracked files do not travel with the │             │
-│  │ No mess  │snapshot.                                                             │             │
-│  │          │7 untracked files stay in the raw checkout:                           │             │
-│             │  scratch-1.txt                                                       │             │
+╭ Sessions ─                                                                                       │
+│ Create   O  ╭ × Suspend session? ──────────────────────────────────────────────────╮             │
+│○ Priority   │Session: session-1                                                    │             │
+│             │Save a recovery copy and release the environment.                     │  on.        │
+│hel ───────  │You can resume this session later.                                    │             │
+│› · ACP pre  │Raw checkout is kept in place; untracked files do not travel with the │             │
+│  Idle  pod  │snapshot.                                                             │             │
+│  │ No mess  │7 untracked files stay in the raw checkout:                           │             │
+│  │          │  scratch-1.txt                                                       │             │
 │             │  scratch-2.txt                                                       │             │
 │             │  scratch-3.txt                                                       │  ───────────╯
 │             │  scratch-4.txt                                                       │  ───────────╮
@@ -150,18 +150,18 @@ Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b th
 Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b then : / ? palette
 
 === suspend dialog with blockers (100x28) ===
-─ Notifications (0) ────────────────────────────────────────────────────────────────────────────────
-╭ Workspaces                                                                            ── ◇   ⋯───╮
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────╮
 │ default                                                                                          │
-╰───────────  ╭ × Suspend session? ──────────────────────────────────────────────────╮             │
-╭ Sessions ─  │Session: session-1                                                    │             │
-│ Create   O  │Cannot suspend until these blockers are resolved:                     │             │
-│hel ───────  │1. Hidden tracked edits (7 items)                                     │             │
-│› · ACP pre  │  - linked/file-1.txt                                                 │  on.        │
-│  Idle  pod  │  - linked/file-2.txt                                                 │             │
-│  │ No mess  │  - linked/file-3.txt                                                 │             │
-│  │          │  - linked/file-4.txt                                                 │             │
-│             │  - linked/file-5.txt                                                 │             │
+╰───────────                                                                                       │
+╭ Sessions ─  ╭ × Suspend session? ──────────────────────────────────────────────────╮             │
+│ Create   O  │Session: session-1                                                    │             │
+│○ Priority   │Cannot suspend until these blockers are resolved:                     │             │
+│             │1. Hidden tracked edits (7 items)                                     │  on.        │
+│hel ───────  │  - linked/file-1.txt                                                 │             │
+│› · ACP pre  │  - linked/file-2.txt                                                 │             │
+│  Idle  pod  │  - linked/file-3.txt                                                 │             │
+│  │ No mess  │  - linked/file-4.txt                                                 │             │
+│  │          │  - linked/file-5.txt                                                 │             │
 │             │  and 2 more (v to view all)                                          │             │
 │             │  Fix: Clear index flags in the linked checkout before suspending.    │  ───────────╯
 │             │                                                                      │  ───────────╮
@@ -180,18 +180,18 @@ Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b th
 Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b then : / ? palette
 
 === suspend blockers expanded (100x28) ===
-─ Notifications (0) ────────────────────────────────────────────────────────────────────────────────
-╭ Workspaces                                                                            ── ◇   ⋯───╮
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────╮
 │ default                                                                                          │
-╰───────────  ╭ × Suspend session? ──────────────────────────────────────────────────╮             │
-╭ Sessions ─  │Session: session-1                                                    │             │
-│ Create   O  │Cannot suspend until these blockers are resolved:                     │             │
-│hel ───────  │1. Hidden tracked edits (7 items)                                     │             │
-│› · ACP pre  │  - linked/file-1.txt                                                 │  on.        │
-│  Idle  pod  │  - linked/file-2.txt                                                 │             │
-│  │ No mess  │  - linked/file-3.txt                                                 │             │
-│  │          │  - linked/file-4.txt                                                 │             │
-│             │  - linked/file-5.txt                                                 │             │
+╰───────────                                                                                       │
+╭ Sessions ─  ╭ × Suspend session? ──────────────────────────────────────────────────╮             │
+│ Create   O  │Session: session-1                                                    │             │
+│○ Priority   │Cannot suspend until these blockers are resolved:                     │             │
+│             │1. Hidden tracked edits (7 items)                                     │  on.        │
+│hel ───────  │  - linked/file-1.txt                                                 │             │
+│› · ACP pre  │  - linked/file-2.txt                                                 │             │
+│  Idle  pod  │  - linked/file-3.txt                                                 │             │
+│  │ No mess  │  - linked/file-4.txt                                                 │             │
+│  │          │  - linked/file-5.txt                                                 │             │
 │             │  - linked/file-6.txt                                                 │             │
 │             │  - linked/file-7.txt                                                 │  ───────────╯
 │             │  Fix: Clear index flags in the linked checkout before suspending.    │  ───────────╮
@@ -210,18 +210,18 @@ Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b th
 Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b then : / ? palette
 
 === history-only external worktree warning (100x28) ===
-─ Notifications (0) ────────────────────────────────────────────────────────────────────────────────
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Browse | Conversation ────────────────────────── ◇   ⋯───╮
-│ default                                                                                          │
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────╮
+│ default                            ≡ ││                                                          │
 ╰───────────                                                                                       │
-╭ Sessions ─  ╭ × Suspend session? ──────────────────────────────────────────────────╮             │
-│ Create   O  │Session: session-1                                                    │             │
-│hel ───────  │Discard workspace Git changes and save session history only?          │             │
-│› · ACP pre  │Resuming will start from a fresh checkout with your conversation      │  on.        │
-│  Idle  pod  │history intact.                                                       │             │
-│  │ No mess  │Removing the clone removes its shared .git directory, invalidating    │             │
-│  │          │linked worktrees outside the clone (including locked ones) and        │             │
-│             │discarding their unpushed commits and staged changes.                 │             │
+╭ Sessions ─                                                                                       │
+│ Create   O  ╭ × Suspend session? ──────────────────────────────────────────────────╮             │
+│○ Priority   │Session: session-1                                                    │             │
+│             │Discard workspace Git changes and save session history only?          │  on.        │
+│hel ───────  │Resuming will start from a fresh checkout with your conversation      │             │
+│› · ACP pre  │history intact.                                                       │             │
+│  Idle  pod  │Removing the clone removes its shared .git directory, invalidating    │             │
+│  │ No mess  │linked worktrees outside the clone (including locked ones) and        │             │
+│  │          │discarding their unpushed commits and staged changes.                 │             │
 │             │                                                                      │             │
 │             │b Back  ·  s Suspend with history only                                │  ───────────╯
 │             │                                                                      │  ───────────╮
@@ -240,18 +240,18 @@ Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b th
 Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b then : / ? palette
 
 === suspend dialog with backend-only warnings (100x28) ===
-─ Notifications (0) ────────────────────────────────────────────────────────────────────────────────
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Browse | Conversation ────────────────────────── ◇   ⋯───╮
-│ default                                                                                          │
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────╮
+│ default                            ≡ ││                                                          │
 ╰───────────                                                                                       │
-╭ Sessions ─  ╭ × Suspend session? ──────────────────────────────────────────────────╮             │
-│ Create   O  │Session: session-1                                                    │             │
-│hel ───────  │Save a recovery copy and release the environment.                     │             │
-│› · ACP pre  │You can resume this session later.                                    │  on.        │
-│  Idle  pod  │A turn is currently running; suspend will ask before interrupting.    │             │
-│  │ No mess  │Sub-agent "native-child" has not handed back; suspending stops it.    │             │
-│  │          │                                                                      │             │
-│             │c Cancel  ·  a Continue anyway                                        │             │
+╭ Sessions ─                                                                                       │
+│ Create   O  ╭ × Suspend session? ──────────────────────────────────────────────────╮             │
+│○ Priority   │Session: session-1                                                    │             │
+│             │Save a recovery copy and release the environment.                     │  on.        │
+│hel ───────  │You can resume this session later.                                    │             │
+│› · ACP pre  │A turn is currently running; suspend will ask before interrupting.    │             │
+│  Idle  pod  │Sub-agent "native-child" has not handed back; suspending stops it.    │             │
+│  │ No mess  │                                                                      │             │
+│  │          │c Cancel  ·  a Continue anyway                                        │             │
 │             │                                                                      │             │
 │             │                                                                      │  ───────────╯
 │             │                                                                      │  ───────────╮
@@ -271,18 +271,18 @@ Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b th
 action: None
 
 === target actions (120x34) ===
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮─ Notifications (0) ────────────────────────────────────────────────────────────
-│ default                            ≡ │╭ Browse | Conversation ────────────────────────────────────────────── ◇   ⋯───╮
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────────────────────────╮
+│ default                            ≡ ││                                                                              │
 ╰──────────────────────────────────────╯│                                                                              │
 ╭ Sessions ───────────────── ▁   ▄   □ ╮│                                                                              │
 │ Create   Open   Filter: _____________││                                                                              │
-│hel ──────────────────────────────────││                                                                              │
-│› · ACP pretty name               ◇ ⋯ ││                                                                              │
-│  Idle  podman  codex-1               ││                                                                              │
-│  │ No messages yet                   ││                               ✦  M J O L N I R                               │
-│  │                                                                                                                   │
-│                                                                                                                      │
-│                ╭ × Target actions ──────────────────────────────────────────────────────────────────╮                │
+│○ Priority                            ││                                                                              │
+│                                      ││                                                                              │
+│hel ──────────────────────────────────││                               ✦  M J O L N I R                               │
+│› · ACP pretty name                 ⋯ ││                                                                              │
+│  Idle  podman                                                                                                        │
+│  │ No message                                                                                                        │
+│  │             ╭ × Target actions ──────────────────────────────────────────────────────────────────╮                │
 │                │podman                   local Podman                                               │                │
 │                │                                                                                    │                │
 │                │                                                                                    │                │
@@ -308,18 +308,18 @@ Enter actions · . menu · Tab pane │ ctrl+b then g sessions · b panes · q d
 action: TestTarget { target_id: "podman" }
 
 === target test result (120x34) ===
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮─ Notifications (0) ────────────────────────────────────────────────────────────
-│ default                            ≡ │╭ Browse | Conversation ────────────────────────────────────────────── ◇   ⋯───╮
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────────────────────────╮
+│ default                            ≡ ││                                                                              │
 ╰──────────────────────────────────────╯│                                                                              │
 ╭ Sessions ───────────────── ▁   ▄   □ ╮│                                                                              │
 │ Create   Open   Filter: _____________││                                                                              │
-│hel ──────────────────────────────────││                                                                              │
-│› · ACP pretty name               ◇ ⋯ ││                                                                              │
-│  Idle  podman  codex-1               ││                                                                              │
-│  │ No messages yet                   ││                               ✦  M J O L N I R                               │
-│  │                                                                                                                   │
-│                                                                                                                      │
-│                ╭ × Target actions ──────────────────────────────────────────────────────────────────╮                │
+│○ Priority                            ││                                                                              │
+│                                      ││                                                                              │
+│hel ──────────────────────────────────││                               ✦  M J O L N I R                               │
+│› · ACP pretty name                 ⋯ ││                                                                              │
+│  Idle  podman                                                                                                        │
+│  │ No message                                                                                                        │
+│  │             ╭ × Target actions ──────────────────────────────────────────────────────────────────╮                │
 │                │podman                   local Podman                                               │                │
 │                │                                                                                    │                │
 │                │podman: ready                                                                       │                │
@@ -344,18 +344,18 @@ action: TestTarget { target_id: "podman" }
 Enter actions · . menu · Tab pane │ ctrl+b then g sessions · b panes · q detach · u web · : / ? palette
 
 === target ID editor (120x34) ===
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮─ Notifications (0) ────────────────────────────────────────────────────────────
-│ default                            ≡ │╭ Browse | Conversation ────────────────────────────────────────────── ◇   ⋯───╮
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────────────────────────╮
+│ default                            ≡ ││                                                                              │
 ╰──────────────────────────────────────╯│                                                                              │
 ╭ Sessions ───────────────── ▁   ▄   □ ╮│                                                                              │
 │ Create   Open   Filter: _____________││                                                                              │
-│hel ──────────────────────────────────││                                                                              │
-│› · ACP pretty name               ◇ ⋯ ││                                                                              │
-│  Idle  podman  codex-1               ││                                                                              │
-│  │ No messages yet                   ││                               ✦  M J O L N I R                               │
-│  │                                   ││                                                                              │
-│                                      ││                  Select a session to open its conversation.                  │
-│                                                                                                                      │
+│○ Priority                            ││                                                                              │
+│                                      ││                                                                              │
+│hel ──────────────────────────────────││                               ✦  M J O L N I R                               │
+│› · ACP pretty name                 ⋯ ││                                                                              │
+│  Idle  podman  codex-1               ││                  Select a session to open its conversation.                  │
+│  │ No messages yet                   ││                                                                              │
+│  │                                                                                                                   │
 │                                                                                                                      │
 │                       ╭ × Rename target ID ──────────────────────────────────────────────────╮                       │
 │                       │Current target ID: podman                                             │                       │
@@ -380,18 +380,18 @@ Enter actions · . menu · Tab pane │ ctrl+b then g sessions · b panes · q d
 Enter actions · . menu · Tab pane │ ctrl+b then g sessions · b panes · q detach · u web · : / ? palette
 
 === edited target ID (120x34) ===
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮─ Notifications (0) ────────────────────────────────────────────────────────────
-│ default                            ≡ │╭ Browse | Conversation ────────────────────────────────────────────── ◇   ⋯───╮
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────────────────────────╮
+│ default                            ≡ ││                                                                              │
 ╰──────────────────────────────────────╯│                                                                              │
 ╭ Sessions ───────────────── ▁   ▄   □ ╮│                                                                              │
 │ Create   Open   Filter: _____________││                                                                              │
-│hel ──────────────────────────────────││                                                                              │
-│› · ACP pretty name               ◇ ⋯ ││                                                                              │
-│  Idle  podman  codex-1               ││                                                                              │
-│  │ No messages yet                   ││                               ✦  M J O L N I R                               │
-│  │                                   ││                                                                              │
-│                                      ││                  Select a session to open its conversation.                  │
-│                                                                                                                      │
+│○ Priority                            ││                                                                              │
+│                                      ││                                                                              │
+│hel ──────────────────────────────────││                               ✦  M J O L N I R                               │
+│› · ACP pretty name                 ⋯ ││                                                                              │
+│  Idle  podman  codex-1               ││                  Select a session to open its conversation.                  │
+│  │ No messages yet                   ││                                                                              │
+│  │                                                                                                                   │
 │                                                                                                                      │
 │                       ╭ × Rename target ID ──────────────────────────────────────────────────╮                       │
 │                       │Current target ID: podman                                             │                       │
@@ -419,18 +419,18 @@ action: None
 action: None
 
 === cancelled target ID editor returns to actions (120x34) ===
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮─ Notifications (0) ────────────────────────────────────────────────────────────
-│ default                            ≡ │╭ Browse | Conversation ────────────────────────────────────────────── ◇   ⋯───╮
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────────────────────────╮
+│ default                            ≡ ││                                                                              │
 ╰──────────────────────────────────────╯│                                                                              │
 ╭ Sessions ───────────────── ▁   ▄   □ ╮│                                                                              │
 │ Create   Open   Filter: _____________││                                                                              │
-│hel ──────────────────────────────────││                                                                              │
-│› · ACP pretty name               ◇ ⋯ ││                                                                              │
-│  Idle  podman  codex-1               ││                                                                              │
-│  │ No messages yet                   ││                               ✦  M J O L N I R                               │
-│  │                                                                                                                   │
-│                                                                                                                      │
-│                ╭ × Target actions ──────────────────────────────────────────────────────────────────╮                │
+│○ Priority                            ││                                                                              │
+│                                      ││                                                                              │
+│hel ──────────────────────────────────││                               ✦  M J O L N I R                               │
+│› · ACP pretty name                 ⋯ ││                                                                              │
+│  Idle  podman                                                                                                        │
+│  │ No message                                                                                                        │
+│  │             ╭ × Target actions ──────────────────────────────────────────────────────────────────╮                │
 │                │podman                   local Podman                                               │                │
 │                │                                                                                    │                │
 │                │                                                                                    │                │
@@ -456,18 +456,18 @@ Enter actions · . menu · Tab pane │ ctrl+b then g sessions · b panes · q d
 action: ProbeGitStatus { session_id: "session-1" }
 
 === changed files while the checkout probe is pending (100x24) ===
-─ Notifications (0) ────────────────────────────────────────────────────────────────────────────────
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Browse | Conversation ────────────────────────── ◇   ⋯───╮
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────╮
 │ default                            ≡ ││                                                          │
 ╰──────────────────────────────────────╯│                     ✦  M J O L N I R                     │
 ╭ Sessions ───────────────── ▁   ▄   □ ╮│                                                          │
-│ Create                                                                                           │
-│hel ───                                                                                           │
-│› · ACP  ╭ × Changed files · ACP pretty name ───────────────────────────────────────────╮         │
-│  Idle   │Reading the checkout…                                                         │         │
-│  │ No   │                                                                              │  ───────╯
-│  │      │                                                                              │  ───────╮
-│         │                                                                              │         │
+│ Create   Open   Filter: _____________││        Select a session to open its conversation.        │
+│○ Prior                                                                                           │
+│                                                                                                  │
+│hel ───  ╭ × Changed files · ACP pretty name ───────────────────────────────────────────╮         │
+│› · ACP  │Reading the checkout…                                                         │         │
+│  Idle   │                                                                              │  ───────╯
+│  │ No   │                                                                              │  ───────╮
+│  │      │                                                                              │         │
 │         │                                                                              │  en.    │
 ╰───────  │                                                                              │  ───────╯
 ╭ Target  │  Refresh (r)     Close                                                       │   ▁   ▄ ╮
@@ -482,18 +482,18 @@ action: ProbeGitStatus { session_id: "session-1" }
 Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b then : / ? palette
 
 === changed files first page (100x24) ===
-─ Notifi                                                                                    ────────
-╭ Worksp                                                                                       ⋯───╮
-│ defaul  ╭ × Changed files · ACP pretty name ───────────────────────────────────────────╮         │
-╰───────  │⎇ feature/dialogs ↑3 ↓1 ±36   36 files · +666 −630                            │         │
-╭ Sessio  │                                                                              │         │
-│ Create  │modified src/module-00.rs         +1 −0                                       │         │
-│hel ───  │modified src/module-01.rs         +2 −1                                      ▐│         │
-│› · ACP  │modified src/module-02.rs         +3 −2                                      ▐│         │
-│  Idle   │modified src/module-03.rs         +4 −3                                      ▐│         │
-│  │ No   │modified src/module-04.rs         +5 −4                                      ▐│  ───────╯
-│  │      │modified src/module-05.rs         +6 −5                                      ││  ───────╮
-│         │modified src/module-06.rs         +7 −6                                      ││         │
+╭ Worksp                                                                                    ───────╮
+│ defaul                                                                                           │
+╰───────  ╭ × Changed files · ACP pretty name ───────────────────────────────────────────╮         │
+╭ Sessio  │⎇ feature/dialogs ↑3 ↓1 ±36   36 files · +666 −630                            │         │
+│ Create  │                                                                              │         │
+│○ Prior  │modified src/module-00.rs         +1 −0                                       │         │
+│         │modified src/module-01.rs         +2 −1                                      ▐│         │
+│hel ───  │modified src/module-02.rs         +3 −2                                      ▐│         │
+│› · ACP  │modified src/module-03.rs         +4 −3                                      ▐│         │
+│  Idle   │modified src/module-04.rs         +5 −4                                      ▐│  ───────╯
+│  │ No   │modified src/module-05.rs         +6 −5                                      ││  ───────╮
+│  │      │modified src/module-06.rs         +7 −6                                      ││         │
 │         │modified src/module-07.rs         +8 −7                                      ││  en.    │
 ╰───────  │modified src/module-08.rs         +9 −8                                      ││  ───────╯
 ╭ Target  │modified src/module-09.rs        +10 −9                                      ││   ▁   ▄ ╮
@@ -508,18 +508,18 @@ Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b th
 Enter op
 
 === changed files after paging down (100x24) ===
-─ Notifi                                                                                    ────────
-╭ Worksp                                                                                       ⋯───╮
-│ defaul  ╭ × Changed files · ACP pretty name ───────────────────────────────────────────╮         │
-╰───────  │⎇ feature/dialogs ↑3 ↓1 ±36   36 files · +666 −630                            │         │
-╭ Sessio  │                                                                              │         │
-│ Create  │modified src/module-10.rs       +11 −10                                       │         │
-│hel ───  │modified src/module-11.rs       +12 −11                                      ││         │
-│› · ACP  │modified src/module-12.rs       +13 −12                                      ││         │
-│  Idle   │modified src/module-13.rs       +14 −13                                      ││         │
-│  │ No   │modified src/module-14.rs       +15 −14                                      ▐│  ───────╯
-│  │      │modified src/module-15.rs       +16 −15                                      ▐│  ───────╮
-│         │modified src/module-16.rs       +17 −16                                      ▐│         │
+╭ Worksp                                                                                    ───────╮
+│ defaul                                                                                           │
+╰───────  ╭ × Changed files · ACP pretty name ───────────────────────────────────────────╮         │
+╭ Sessio  │⎇ feature/dialogs ↑3 ↓1 ±36   36 files · +666 −630                            │         │
+│ Create  │                                                                              │         │
+│○ Prior  │modified src/module-10.rs       +11 −10                                       │         │
+│         │modified src/module-11.rs       +12 −11                                      ││         │
+│hel ───  │modified src/module-12.rs       +13 −12                                      ││         │
+│› · ACP  │modified src/module-13.rs       +14 −13                                      ││         │
+│  Idle   │modified src/module-14.rs       +15 −14                                      ▐│  ───────╯
+│  │ No   │modified src/module-15.rs       +16 −15                                      ▐│  ───────╮
+│  │      │modified src/module-16.rs       +17 −16                                      ▐│         │
 │         │modified src/module-17.rs       +18 −17                                      ▐│  en.    │
 ╰───────  │modified src/module-18.rs       +19 −18                                      ││  ───────╯
 ╭ Target  │modified src/module-19.rs       +20 −19                                      ││   ▁   ▄ ╮
@@ -536,18 +536,18 @@ action: ProbeGitStatus { session_id: "session-1" }
 action: None
 
 === dashboard after closing changed files (100x24) ===
-─ Notifications (0) ────────────────────────────────────────────────────────────────────────────────
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Browse | Conversation ────────────────────────── ◇   ⋯───╮
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────╮
 │ default                            ≡ ││                                                          │
 ╰──────────────────────────────────────╯│                     ✦  M J O L N I R                     │
 ╭ Sessions ───────────────── ▁   ▄   □ ╮│                                                          │
 │ Create   Open   Filter: _____________││        Select a session to open its conversation.        │
+│○ Priority                            ││                                                          │
+│                                      ││                                                          │
 │hel ──────────────────────────────────││                                                          │
-│› · ACP pretty name  ⎇ featu…logs ◇ ⋯ ││                                                          │
-│  Idle  podman  codex-1               ││                                                          │
-│  │ No messages yet                   │╰──────────────────────────────────────────────────────────╯
-│  │                                   │╭ No conversation open ────────────────────────────────────╮
-│                                      ││No conversation open.                                     │
+│› · ACP pretty name  ⎇ featur…logs  ⋯ ││                                                          │
+│  Idle  podman  codex-1               │╰──────────────────────────────────────────────────────────╯
+│  │ No messages yet                   │╭ No conversation open ────────────────────────────────────╮
+│  │                                   ││No conversation open.                                     │
 │                                      ││Press Tab for Sessions, then Enter on the one to open.    │
 ╰──────────────────────────────────────╯╰──────────────────────────────────────────────────────────╯
 ╭ Targets ▾ ──────────────────────────────────────────────────────────────────────────────── ▁   ▄ ╮
@@ -562,18 +562,18 @@ action: None
 Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b then : / ? palette
 
 === command palette search for recent messages (100x28) ===
-─ Notifications (0) ────────────────────────────────────────────────────────────────────────────────
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Browse | Conversation ────────────────────────── ◇   ⋯───╮
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────╮
 │ default                            ≡ ││                                                          │
 ╰──────────────────────────────────────╯│                                                          │
 ╭ Sessions ───────────────── ▁   ▄   □ ╮│                                                          │
 │ Create   Open   Filter: _____________││                     ✦  M J O L N I R                     │
+│○ Priority                            ││                                                          │
+│                                      ││        Select a session to open its conversation.        │
 │hel ──────────────────────────────────││                                                          │
-│› · ACP pretty name               ◇ ⋯ ││        Select a session to open its conversation.        │
+│› · ACP pre                                                                                       │
 │  Idle  pod                                                                                       │
-│  │ No mess                                                                                       │
-│  │          ╭ × ✦ Commands ───────────────────────────────────────────── 1 command ╮             │
-│             │Recent messages                                                       │             │
+│  │ No mess  ╭ × ✦ Commands ───────────────────────────────────────────── 1 command ╮             │
+│  │          │Recent messages                                                       │             │
 │             │  Anywhere  ────────────────────────────────────────────────────────  │             │
 │             │› Recent messages                                                     │  ───────────╯
 │             │Show the last notices the footer reported, newest first, including fai│  ───────────╮
@@ -593,18 +593,18 @@ Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b th
 action: None
 
 === recent messages (100x28) ===
-─ Notifications (0) ────────────────────────────────────────────────────────────────────────────────
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Browse | Conversation ────────────────────────── ◇   ⋯───╮
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────╮
 │ default                            ≡ ││                                                          │
-╰───────                                                                                           │
+╰──────────────────────────────────────╯│                                                          │
 ╭ Sessio                                                                                           │
-│ Create  ╭ × Recent messages ───────────────────────────────────────────────────────────╮         │
-│hel ───  ????? ago Build step 11 failed: the remote worker could not start its checkout or│         │
-│› · ACP  │load the requested profile                                                    │         │
-│  Idle   ????? ago Build step 10 failed: the remote worker could not start its checkout or│         │
-│  │ No   │load the requested profile                                                    │         │
-│  │      ????? ago Build step 09 failed: the remote worker could not start its checkout or│         │
-│         │load the requested profile                                                    │         │
+│ Create                                                                                           │
+│○ Prior  ╭ × Recent messages ───────────────────────────────────────────────────────────╮         │
+│         ????? ago Build step 11 failed: the remote worker could not start its checkout or│         │
+│hel ───  │load the requested profile                                                    │         │
+│› · ACP  ????? ago Build step 10 failed: the remote worker could not start its checkout or│         │
+│  Idle   │load the requested profile                                                    │         │
+│  │ No   ????? ago Build step 09 failed: the remote worker could not start its checkout or│         │
+│  │      │load the requested profile                                                    │         │
 │         ????? ago Build step 08 failed: the remote worker could not start its checkout or│         │
 │         │load the requested profile                                                    │  ───────╯
 │         ????? ago Build step 07 failed: the remote worker could not start its checkout or│  ───────╮
@@ -623,18 +623,18 @@ action: None
 12 failures · latest: Build step 11 failed: the remote worker could not start its checkout or load t
 
 === recent messages after paging down (100x28) ===
-─ Notifications (0) ────────────────────────────────────────────────────────────────────────────────
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Browse | Conversation ────────────────────────── ◇   ⋯───╮
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────╮
 │ default                            ≡ ││                                                          │
-╰───────                                                                                           │
+╰──────────────────────────────────────╯│                                                          │
 ╭ Sessio                                                                                           │
-│ Create  ╭ × Recent messages ───────────────────────────────────────────────────────────╮         │
-│hel ───  ????? ago Build step 06 failed: the remote worker could not start its checkout or│         │
-│› · ACP  │load the requested profile                                                    │         │
-│  Idle   ????? ago Build step 05 failed: the remote worker could not start its checkout or│         │
-│  │ No   │load the requested profile                                                    │         │
-│  │      ????? ago Build step 04 failed: the remote worker could not start its checkout or│         │
-│         │load the requested profile                                                    │         │
+│ Create                                                                                           │
+│○ Prior  ╭ × Recent messages ───────────────────────────────────────────────────────────╮         │
+│         ????? ago Build step 06 failed: the remote worker could not start its checkout or│         │
+│hel ───  │load the requested profile                                                    │         │
+│› · ACP  ????? ago Build step 05 failed: the remote worker could not start its checkout or│         │
+│  Idle   │load the requested profile                                                    │         │
+│  │ No   ????? ago Build step 04 failed: the remote worker could not start its checkout or│         │
+│  │      │load the requested profile                                                    │         │
 │         ????? ago Build step 03 failed: the remote worker could not start its checkout or│         │
 │         │load the requested profile                                                    │  ───────╯
 │         ????? ago Build step 02 failed: the remote worker could not start its checkout or│  ───────╮
@@ -654,134 +654,134 @@ action: None
 action: None
 
 === command palette search for CPU by session (120x36) ===
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮─ Notifications (0) ────────────────────────────────────────────────────────────
-│ default                            ≡ │╭ Browse | Conversation ────────────────────────────────────────────── ◇   ⋯───╮
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────────────────────────╮
+│ default                            ≡ ││                                                                              │
 ╰──────────────────────────────────────╯│                                                                              │
 ╭ Sessions ───────────────── ▁   ▄   □ ╮│                                                                              │
 │ Create   Open   Filter: _____________││                                                                              │
-│  · CPU session 06            11% ◇ ⋯ ││                                                                              │
-│  Idle  podman [5]  codex-1           ││                                                                              │
+│○ Priority                            ││                                                                              │
+│                                      ││                                                                              │
+│  · CPU session 06             11%  ⋯ ││                                                                              │
+│  Idle  podman [5]  codex-1           ││                               ✦  M J O L N I R                               │
 │  │ No messages yet                   ││                                                                              │
-│  │                                   ││                                                                              │
-│                                      ││                               ✦  M J O L N I R                               │
-│  · CPU session 07            11% ◇ ⋯ ▐│                                                                              │
-│  Idle  podman [6]  codex-1           ▐│                  Select a session to open its conversation.                  │
-│  │ No message                                                                                                        │
-│  │                                                                                                                   │
-│                ╭ × ✦ Commands ─────────────────────────────────────────────────────────── 1 command ╮                │
-│  · CPU sessio  │CPU by session                                                                      │                │
-│  Idle  podman  │  Anywhere  ──────────────────────────────────────────────────────────────────────  │                │
-│  │ No message  │› CPU by session                                                                    │                │
-│  │             │Show live sessions grouped by machine, with each session's CPU share over about the │                │
-│                │  Run                                                                               │                │
-│  · CPU sessio  ╰ ↑↓ browse · Click/Enter runs · Tab moves · Esc closes ─────────────────────────────╯                │
-│  Idle  podman                                                                                          ──────────────╯
-│  │ No message                                                                                          ──────────────╮
-│  │                                   ││No conversation open.                                                         │
-│                                      ││Press Tab for Sessions, then Enter on the one to open.                        │
-│› · ACP pretty name           23% ◇ ⋯ │╰──────────────────────────────────────────────────────────────────────────────╯
-│  Idle  podman [9]  codex-1           │╭ Targets ▾ ──────────────────────────────────────────────────────────── ▁   ▄ ╮
-│  │ No messages yet                   ││  Host / fleet  Targets  CPU  RAM                                             │
+│  │                                   ▐│                  Select a session to open its conversation.                  │
+│                                      ▐│                                                                              │
+│  · CPU sessio                                                                                                        │
+│  Idle  podman                                                                                                        │
+│  │ No message  ╭ × ✦ Commands ─────────────────────────────────────────────────────────── 1 command ╮                │
+│  │             │CPU by session                                                                      │                │
+│                │  Anywhere  ──────────────────────────────────────────────────────────────────────  │                │
+│  · CPU sessio  │› CPU by session                                                                    │                │
+│  Idle  podman  │Show live sessions grouped by machine, with each session's CPU share over about the │                │
+│  │ No message  │  Run                                                                               │                │
+│  │             ╰ ↑↓ browse · Click/Enter runs · Tab moves · Esc closes ─────────────────────────────╯                │
+│                                                                                                        ──────────────╯
+│  · CPU sessio                                                                                          ──────────────╮
+│  Idle  podman [8]  codex-1           ││No conversation open.                                                         │
+│  │ No messages yet                   ││Press Tab for Sessions, then Enter on the one to open.                        │
 │  │                                   │╰──────────────────────────────────────────────────────────────────────────────╯
-│                                      │╭ Profiles ▾ (not refreshed)──────────────────────────────────────────── ▁   ▄ ╮
-│  · CPU session 10            11% ◇ ⋯ ││ANTHROPIC                                                                     │
-│  Idle  podman [10]  codex-1          ││ + refreshing…                                                                │
-│  │ No messages yet                   ││OPENAI                                                                        │
-│  │                                   ││ + 2 refreshing…                                                              │
+│                                      │╭ Targets ▾ ──────────────────────────────────────────────────────────── ▁   ▄ ╮
+│› · ACP pretty name            23%  ⋯ ││  Host / fleet  Targets  CPU  RAM                                             │
+│  Idle  podman [9]  codex-1           │╰──────────────────────────────────────────────────────────────────────────────╯
+│  │ No messages yet                   │╭ Profiles ▾ (not refreshed)──────────────────────────────────────────── ▁   ▄ ╮
+│  │                                   ││ANTHROPIC                                                                     │
+│                                      ││ + refreshing…                                                                │
+│  · CPU session 10             11%  ⋯ ││OPENAI                                                                        │
+│  Idle  podman [10]  codex-1          ││ + 2 refreshing…                                                              │
 ╰──────────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────╯
 Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b then c create · g sessions · : / ? palette
 action: None
 
 === CPU by session (120x36) ===
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮─ Notifications (0) ────────────────────────────────────────────────────────────
-│ default                                                                                                      ◇   ⋯───╮
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────────────────────────╮
+│ default                                                                                                              │
 ╰─────────                                                                                                             │
 ╭ Sessions  ╭ × CPU by session ────────────────────────────────────────────────────────────────────────────╮           │
 │ Create    │  podman · 171% hourly                                                                        │           │
-│  · CPU s  │                                                                                              │           │
-│  Idle  p  │  ACP pretty name  [codex-1]  18% hourly (process tree)                             ✓ Hourly  │           │
-│  │ No me  │                                                                                      Recent  │           │
-│  │        │  CPU session 18  [codex-1]  9.8% hourly (process tree)                                       │           │
+│○ Priorit  │                                                                                              │           │
+│           │  ACP pretty name  [codex-1]  18% hourly (process tree)                             ✓ Hourly  │           │
+│  · CPU s  │                                                                                      Recent  │           │
+│  Idle  p  │  CPU session 18  [codex-1]  9.8% hourly (process tree)                                       │           │
+│  │ No me  │                                                                                              │           │
+│  │        │  CPU session 17  [codex-1]  9.7% hourly (process tree)                                       │           │
 │           │                                                                                              │           │
-│  · CPU s  │  CPU session 17  [codex-1]  9.7% hourly (process tree)                                       │           │
+│  · CPU s  │  CPU session 16  [codex-1]  9.6% hourly (process tree)                                       │           │
 │  Idle  p  │                                                                                              │           │
-│  │ No me  │  CPU session 16  [codex-1]  9.6% hourly (process tree)                                       │           │
+│  │ No me  │  CPU session 15  [codex-1]  9.5% hourly (process tree)                                       │           │
 │  │        │                                                                                              │           │
-│           │  CPU session 15  [codex-1]  9.5% hourly (process tree)                                       │           │
+│           │  CPU session 14  [codex-1]  9.4% hourly (process tree)                                       │           │
 │  · CPU s  │                                                                                              │           │
+│  Idle  p  │  CPU session 13  [codex-1]  9.3% hourly (process tree)                                       │           │
+│  │ No me  │                                                                                              │           │
+│  │        │  CPU session 12  [codex-1]  9.2% hourly (process tree)                                       │           │
+│           │                                                                                              │  ─────────╯
+│  · CPU s  │  CPU session 11  [codex-1]  9.1% hourly (process tree)                                       │  ─────────╮
+│  Idle  p  │                                                                                              │           │
+│  │ No me  │  CPU session 10  [codex-1]  9.0% hourly (process tree)                                       │           │
+│  │        │                                                                                              │  ─────────╯
+│           │  CPU session 09  [codex-1]  8.9% hourly (process tree)                                       │  ── ▁   ▄ ╮
+│› · ACP p  │                                                                                              │           │
+│  Idle  p  │  CPU session 08  [codex-1]  8.8% hourly (process tree)                                       │  ─────────╯
+│  │ No me  │                                                                                              │  ── ▁   ▄ ╮
+│  │        │←/→ tabs · ↑/↓ sessions · Enter opens · Esc closes                                            │           │
+│           │  Close                                                                                       │           │
+│  · CPU s  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯           │
+│  Idle  p                                                                                                             │
+╰─────────                                                                                                    ─────────╯
+Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b then c create · g sessions · : / ? palette
+
+=== CPU by session after paging down (120x36) ===
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────────────────────────╮
+│ default                                                                                                              │
+╰─────────                                                                                                             │
+╭ Sessions  ╭ × CPU by session ────────────────────────────────────────────────────────────────────────────╮           │
+│ Create    │  podman · 171% hourly                                                                        │           │
+│○ Priorit  │                                                                                              │           │
+│           │  CPU session 15  [codex-1]  9.5% hourly (process tree)                             ✓ Hourly  │           │
+│  · CPU s  │                                                                                      Recent  │           │
 │  Idle  p  │  CPU session 14  [codex-1]  9.4% hourly (process tree)                                       │           │
 │  │ No me  │                                                                                              │           │
 │  │        │  CPU session 13  [codex-1]  9.3% hourly (process tree)                                       │           │
 │           │                                                                                              │           │
 │  · CPU s  │  CPU session 12  [codex-1]  9.2% hourly (process tree)                                       │           │
-│  Idle  p  │                                                                                              │  ─────────╯
-│  │ No me  │  CPU session 11  [codex-1]  9.1% hourly (process tree)                                       │  ─────────╮
+│  Idle  p  │                                                                                              │           │
+│  │ No me  │  CPU session 11  [codex-1]  9.1% hourly (process tree)                                       │           │
 │  │        │                                                                                              │           │
 │           │  CPU session 10  [codex-1]  9.0% hourly (process tree)                                       │           │
-│› · ACP p  │                                                                                              │  ─────────╯
-│  Idle  p  │  CPU session 09  [codex-1]  8.9% hourly (process tree)                                       │  ── ▁   ▄ ╮
-│  │ No me  │                                                                                              │           │
-│  │        │  CPU session 08  [codex-1]  8.8% hourly (process tree)                                       │  ─────────╯
-│           │                                                                                              │  ── ▁   ▄ ╮
-│  · CPU s  │←/→ tabs · ↑/↓ sessions · Enter opens · Esc closes                                            │           │
-│  Idle  p  │  Close                                                                                       │           │
-│  │ No me  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯           │
-│  │                                                                                                                   │
-╰─────────                                                                                                    ─────────╯
-Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b then c create · g sessions · : / ? palette
-
-=== CPU by session after paging down (120x36) ===
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮─ Notifications (0) ────────────────────────────────────────────────────────────
-│ default                                                                                                      ◇   ⋯───╮
-╰─────────                                                                                                             │
-╭ Sessions  ╭ × CPU by session ────────────────────────────────────────────────────────────────────────────╮           │
-│ Create    │  podman · 171% hourly                                                                        │           │
 │  · CPU s  │                                                                                              │           │
-│  Idle  p  │  CPU session 15  [codex-1]  9.5% hourly (process tree)                             ✓ Hourly  │           │
-│  │ No me  │                                                                                      Recent  │           │
-│  │        │  CPU session 14  [codex-1]  9.4% hourly (process tree)                                       │           │
-│           │                                                                                              │           │
-│  · CPU s  │  CPU session 13  [codex-1]  9.3% hourly (process tree)                                       │           │
+│  Idle  p  │  CPU session 09  [codex-1]  8.9% hourly (process tree)                                       │           │
+│  │ No me  │                                                                                              │           │
+│  │        │  CPU session 08  [codex-1]  8.8% hourly (process tree)                                       │           │
+│           │                                                                                              │  ─────────╯
+│  · CPU s  │  CPU session 07  [codex-1]  8.7% hourly (process tree)                                       │  ─────────╮
 │  Idle  p  │                                                                                              │           │
-│  │ No me  │  CPU session 12  [codex-1]  9.2% hourly (process tree)                                       │           │
-│  │        │                                                                                              │           │
-│           │  CPU session 11  [codex-1]  9.1% hourly (process tree)                                       │           │
-│  · CPU s  │                                                                                              │           │
-│  Idle  p  │  CPU session 10  [codex-1]  9.0% hourly (process tree)                                       │           │
-│  │ No me  │                                                                                              │           │
-│  │        │  CPU session 09  [codex-1]  8.9% hourly (process tree)                                       │           │
-│           │                                                                                              │           │
-│  · CPU s  │  CPU session 08  [codex-1]  8.8% hourly (process tree)                                       │           │
-│  Idle  p  │                                                                                              │  ─────────╯
-│  │ No me  │  CPU session 07  [codex-1]  8.7% hourly (process tree)                                       │  ─────────╮
-│  │        │                                                                                              │           │
-│           │  CPU session 06  [codex-1]  8.6% hourly (process tree)                                       │           │
-│› · ACP p  │                                                                                              │  ─────────╯
-│  Idle  p  │  CPU session 05  [codex-1]  8.5% hourly (process tree)                                       │  ── ▁   ▄ ╮
-│  │ No me  │                                                                                              │           │
-│  │        │  CPU session 04  [codex-1]  8.4% hourly (process tree)                                       │  ─────────╯
-│           │                                                                                              │  ── ▁   ▄ ╮
-│  · CPU s  │←/→ tabs · ↑/↓ sessions · Enter opens · Esc closes                                            │           │
-│  Idle  p  │  Close                                                                                       │           │
-│  │ No me  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯           │
-│  │                                                                                                                   │
+│  │ No me  │  CPU session 06  [codex-1]  8.6% hourly (process tree)                                       │           │
+│  │        │                                                                                              │  ─────────╯
+│           │  CPU session 05  [codex-1]  8.5% hourly (process tree)                                       │  ── ▁   ▄ ╮
+│› · ACP p  │                                                                                              │           │
+│  Idle  p  │  CPU session 04  [codex-1]  8.4% hourly (process tree)                                       │  ─────────╯
+│  │ No me  │                                                                                              │  ── ▁   ▄ ╮
+│  │        │←/→ tabs · ↑/↓ sessions · Enter opens · Esc closes                                            │           │
+│           │  Close                                                                                       │           │
+│  · CPU s  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯           │
+│  Idle  p                                                                                                             │
 ╰─────────                                                                                                    ─────────╯
 Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b then c create · g sessions · : / ? palette
 action: None
 
 === Profiles menu with usage report (120x36) ===
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮─ Notifications (0) ────────────────────────────────────────────────────────────
-│ default                            ≡ │╭ Browse | Conversation ────────────────────────────────────────────── ◇   ⋯───╮
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────────────────────────╮
+│ default                            ≡ ││                                                                              │
 ╰──────────────────────────────────────╯│                                                                              │
 ╭ Sessions ───────────────── ▁   ▄   □ ╮│                                                                              │
 │ Create   Open   Filter: _____________││                                                                              │
-│hel ──────────────────────────────────││                                                                              │
-│› · ACP pretty name               ◇ ⋯ ││                                                                              │
-│  Idle  podman  codex-1               ││                                                                              │
-│  │ No messages yet                   ││                                                                              │
-│  │                                   ││                               ✦  M J O L N I R                               │
+│○ Priority                            ││                                                                              │
 │                                      ││                                                                              │
-│                                      ││                  Select a session to open its conversation.                  │
+│hel ──────────────────────────────────││                                                                              │
+│› · ACP pretty name                 ⋯ ││                               ✦  M J O L N I R                               │
+│  Idle  podman  codex-1               ││                                                                              │
+│  │ No messages yet                   ││                  Select a session to open its conversation.                  │
+│  │                                   ││                                                                              │
 │                                      ││                                                                              │
 │                                      ││                                                                              │
 │                                      ││                                                                              │
@@ -1542,18 +1542,18 @@ new session while the check runs: None
 notice while the check runs: Some("Still checking the Git identity on this host…")
 
 === Git identity with the email typed (100x24) ===
-─ Notifications (0) ────────────────────────────────────────────────────────────────────────────────
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Browse | Conversation ────────────────────────── ◇   ⋯───╮
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────╮
 │ default                            ≡ ││                                                          │
 ╰──────────────────────────────────────╯│                     ✦  M J O L N I R                     │
-╭ Sessions ───────                                                                                 │
+╭ Sessions ───────────────── ▁   ▄   □ ╮│                                                          │
 │ Create   Open                                                                   ersation.        │
-│hel ─────────────  ╭ × Set up Git identity ───────────────────────────────────╮                   │
-│› · ACP pretty na  │Git on this host has no commit author, so sessions cannot │                   │
-│  Idle  podman  c  │commit. Mjolnir saves this to your global Git             │                   │
-│  │ No messages y  │configuration.                                            │  ─────────────────╯
-│  │                │                                                          │  ─────────────────╮
-│                   │Name:  Ada Lovelace                                       │                   │
+│○ Priority                                                                                        │
+│                   ╭ × Set up Git identity ───────────────────────────────────╮                   │
+│hel ─────────────  │Git on this host has no commit author, so sessions cannot │                   │
+│› · ACP pretty na  │commit. Mjolnir saves this to your global Git             │                   │
+│  Idle  podman  c  │configuration.                                            │  ─────────────────╯
+│  │ No messages y  │                                                          │  ─────────────────╮
+│  │                │Name:  Ada Lovelace                                       │                   │
 │                   │Email: ada.example.com                                    │   one to open.    │
 ╰─────────────────  │                                                          │  ─────────────────╯
 ╭ Targets ▾ ──────  │                                                          │  ────────── ▁   ▄ ╮
@@ -1570,18 +1570,18 @@ action: SaveGitIdentity { name: "Ada Lovelace", email: "ada.example.com" }
 escape while saving: None
 
 === Git identity saving (100x24) ===
-─ Notifications (0) ────────────────────────────────────────────────────────────────────────────────
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Browse | Conversation ────────────────────────── ◇   ⋯───╮
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────╮
 │ default                            ≡ ││                                                          │
 ╰──────────────────────────────────────╯│                     ✦  M J O L N I R                     │
-╭ Sessions ───────                                                                                 │
+╭ Sessions ───────────────── ▁   ▄   □ ╮│                                                          │
 │ Create   Open                                                                   ersation.        │
-│hel ─────────────  ╭ × Set up Git identity ───────────────────────────────────╮                   │
-│› · ACP pretty na  │Git on this host has no commit author, so sessions cannot │                   │
-│  Idle  podman  c  │commit. Mjolnir saves this to your global Git             │                   │
-│  │ No messages y  │configuration.                                            │  ─────────────────╯
-│  │                │                                                          │  ─────────────────╮
-│                   │Name:  Ada Lovelace                                       │                   │
+│○ Priority                                                                                        │
+│                   ╭ × Set up Git identity ───────────────────────────────────╮                   │
+│hel ─────────────  │Git on this host has no commit author, so sessions cannot │                   │
+│› · ACP pretty na  │commit. Mjolnir saves this to your global Git             │                   │
+│  Idle  podman  c  │configuration.                                            │  ─────────────────╯
+│  │ No messages y  │                                                          │  ─────────────────╮
+│  │                │Name:  Ada Lovelace                                       │                   │
 │                   │Email: ada.example.com                                    │   one to open.    │
 ╰─────────────────  │                                                          │  ─────────────────╯
 ╭ Targets ▾ ──────  │Saving Git identity…                                      │  ────────── ▁   ▄ ╮
@@ -1596,18 +1596,18 @@ escape while saving: None
 Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b then : / ? palette
 
 === Git identity save failure keeps the fields (100x24) ===
-─ Notifications (0) ────────────────────────────────────────────────────────────────────────────────
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Browse | Conversation ────────────────────────── ◇   ⋯───╮
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────╮
 │ default                            ≡ ││                                                          │
 ╰──────────────────────────────────────╯│                     ✦  M J O L N I R                     │
-╭ Sessions ───────                                                                                 │
+╭ Sessions ───────────────── ▁   ▄   □ ╮│                                                          │
 │ Create   Open                                                                   ersation.        │
-│hel ─────────────  ╭ × Set up Git identity ───────────────────────────────────╮                   │
-│› · ACP pretty na  │Git on this host has no commit author, so sessions cannot │                   │
-│  Idle  podman  c  │commit. Mjolnir saves this to your global Git             │                   │
-│  │ No messages y  │configuration.                                            │  ─────────────────╯
-│  │                │                                                          │  ─────────────────╮
-│                   │Name:  Ada Lovelace                                       │                   │
+│○ Priority                                                                                        │
+│                   ╭ × Set up Git identity ───────────────────────────────────╮                   │
+│hel ─────────────  │Git on this host has no commit author, so sessions cannot │                   │
+│› · ACP pretty na  │commit. Mjolnir saves this to your global Git             │                   │
+│  Idle  podman  c  │configuration.                                            │  ─────────────────╯
+│  │ No messages y  │                                                          │  ─────────────────╮
+│  │                │Name:  Ada Lovelace                                       │                   │
 │                   │Email: ada.example.com                                    │   one to open.    │
 ╰─────────────────  │                                                          │  ─────────────────╯
 ╭ Targets ▾ ──────  │Git email "ada.example.com" needs an @                    │  ────────── ▁   ▄ ╮

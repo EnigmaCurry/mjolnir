@@ -138,7 +138,7 @@ session_order = "project"
 | `tool_output_lines` | integer | `5` | Inline output rows including the omission marker; zero hides output. |
 | `auto_afk_minutes` | integer | `0` | Minutes without operator input before AFK; zero disables it. |
 | `symbols` | `"unicode"` or `"ascii"` | unset | Which glyphs the dashboard draws status marks, borders, chart bars, and separators with. Unset follows the terminal: ASCII when `TERM` is `linux` or the locale (`LC_ALL`, `LC_CTYPE`, `LANG`) names no UTF-8 encoding, Unicode otherwise. |
-| `implementation` | `"rust"` or `"go"` | unset | Which build of Mjolnir runs. Unset keeps the installed build, and the startup update check upgrades that build. Set to the other build, the next interactive start of `mj` installs that build of the newest release in place and restarts into it; the restarted `mj` replaces the daemon, and sessions keep running. The Go build is published for Linux release installs (`install.sh`) only; other installs show a notice instead. Settings offers the field only on Linux x86_64 and ARM64, where both builds are published; elsewhere it shows only when the file already sets it, so it can be cleared. |
+| `implementation` | `"rust"` or `"go"` | unset | Left over from v3.1.0, which offered the Go build beside the Rust one; leave it unset. Mjolnir is released as the Go build only, and the move from a Rust install is one way: the Go build upgrades the store and the Rust build cannot open it afterwards. `"go"` changes nothing, and `"rust"` is ignored with a notice that says so. Settings shows the field only when the file already sets it, so it can be cleared. |
 
 The terminal Settings screen edits these settings under **Advanced**. Detailed
 clocks do not change how sessions run: the normal `Running` status continues
@@ -889,6 +889,11 @@ A bundle is a non-empty repository set. The primary repository becomes the
 agent's working directory; other repositories are additional workspace roots.
 
 ```toml
+[bundles.bifrost-dev]
+primary_repo = "app"
+cpus = "16"
+memory = "16g"
+
 [bundles.product]
 primary_repo = "app"
 
@@ -909,6 +914,8 @@ Bundle fields:
 | --- | --- | --- | --- |
 | `primary_repo` | string | yes | Must exactly match one repository `id` in this bundle. |
 | `repositories` | array of tables | yes | Must contain at least one repository. |
+| `cpus` | string | no | Unset. The default container CPU count for this bundle's sessions, for example `"16"`. Set both `cpus` and `memory`, or neither. |
+| `memory` | string | no | Unset. The default container memory for this bundle's sessions, for example `"16g"`. Set both `cpus` and `memory`, or neither. |
 
 Repository fields:
 
@@ -1188,11 +1195,18 @@ work when Git is older.
 | `image` | string | no | the project image or `ghcr.io/brokkai/mjolnir/session-base:latest` | A non-blank reference pins the session image. |
 | `pull_policy` | string enum | no | `"auto"` | `auto`, `always`, `newer`, `missing`, or `never`. |
 | `platform` | string | no | unset (runtime selection) | Image platform such as `linux/amd64` or `linux/arm64`; it also determines the required worker architecture when recognizable. |
-| `cpus` | string | no | unset (no template override) | Runtime CPU value, for example `"8"`. Per-session selection can override it. |
-| `memory` | string | no | unset (no template override) | Runtime memory value, for example `"32g"`. Per-session selection can override it. |
+| `cpus` | string | no | unset (no template override) | Runtime CPU value, for example `"8"`. Per-session selection can override it. See the size precedence below. |
+| `memory` | string | no | unset (no template override) | Runtime memory value, for example `"32g"`. Per-session selection can override it. See the size precedence below. |
 | `memory_hard_limit` | boolean | no | false on Docker and Podman, true on Apple containers and Nitro | Require a known budget with sufficient RAM to start a container. Nitro uses a fixed memory pool and requires this setting to stay enabled. |
 | `environment` | table of strings or references | no | empty | Environment placed inside the target container. Values take the same forms as a profile's; see [Secrets](#secrets-secretstoml). Keys cannot be blank or contain `=`. |
 | `workspace_storage` | table | no | `{ kind = "podman-volume" }` | Podman accepts all variants. Docker and Apple Container reject non-default variants. |
+
+A session's container size comes from the first of these that applies: a size
+given for that session (a flag or the size picker), the bundle's `cpus` and
+`memory`, the target's `cpus` and `memory` above, the size last saved for the
+host, then 4 CPUs and 8 GiB. The result is capped at what the host reports.
+A bundle or target size needs both fields set; a size saved for the host never
+overrides a size written in this file.
 
 The schema checks that `image` is non-blank but leaves CPU, memory, and platform
 syntax to the selected runtime. A key a target table does not use is ignored,

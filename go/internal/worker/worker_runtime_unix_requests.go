@@ -381,7 +381,7 @@ func awaitCommandResolution(ctx context.Context, commands *commandChannel, resol
 	select {
 	case err := <-resolution:
 		return err, false
-	case <-commands.closed:
+	case <-commands.Closed():
 		// A runtime that resolved before it stopped still answered.
 		select {
 		case err := <-resolution:
@@ -440,7 +440,7 @@ func elicitationResponse(ctx context.Context, envelope core.RelayRequestEnvelope
 			message string
 		}
 		var refused *admission
-		permit, err := commands.reserve(ctx)
+		permit, err := commands.Reserve(ctx)
 		if err != nil {
 			refused = &admission{core.RelayErrorCodeInternal, "ACP runtime stopped before accepting the elicitation answer"}
 		} else {
@@ -452,7 +452,7 @@ func elicitationResponse(ctx context.Context, envelope core.RelayRequestEnvelope
 				if err := guard.spoilCheckpointCut(); err != nil {
 					return &admission{core.RelayErrorCodeInternal, err.Error()}
 				}
-				permit.send(CommandRequestResolveElicitation{
+				permit.Send(CommandRequestResolveElicitation{
 					ElicitationID: request.ElicitationID,
 					Response:      request.Response,
 					Resolved:      resolution,
@@ -461,7 +461,7 @@ func elicitationResponse(ctx context.Context, envelope core.RelayRequestEnvelope
 				return nil
 			})
 			if !sent {
-				permit.release()
+				permit.Drop()
 			}
 		}
 		if refused != nil {
@@ -488,7 +488,12 @@ func elicitationResponse(ctx context.Context, envelope core.RelayRequestEnvelope
 // and waits for it to accept the stop. The runtime's command slot is reserved
 // first and the stop is sent on the relay writer, after the checkpoint cut is
 // spoiled, so a quiescence either sees the stop sent or refuses it.
-func backgroundTaskStopResponse(ctx context.Context, envelope core.RelayRequestEnvelope, commands *commandChannel, relay *RelayCell) core.RelayResponseEnvelope {
+//
+// A utility monitor is the exception: it is stopped here, on the request
+// goroutine, because its stop waits for a supervisor behind the service-wide
+// monitor lock and must never occupy the ACP command loop ahead of turn
+// cancellation and steering.
+func backgroundTaskStopResponse(ctx context.Context, envelope core.RelayRequestEnvelope, commands *commandChannel, relay *RelayCell, stopMonitor func(context.Context, string) error) core.RelayResponseEnvelope {
 	request, ok := envelope.Request.(core.RelayRequestStopBackgroundTask)
 	if !ok {
 		panic("backgroundTaskStopResponse only serves task stops")
@@ -503,11 +508,14 @@ func backgroundTaskStopResponse(ctx context.Context, envelope core.RelayRequestE
 	if RelayReadValue(relay, func(guard *DurableRelay) bool { return guard.isQuiesced() }) {
 		return respond(compactionError(core.RelayErrorCodeInvalidState, "relay session is quiescing"))
 	}
+	if strings.HasPrefix(request.BackgroundTaskID, backgroundTaskID("monitor", "")) {
+		return monitorStopResponse(ctx, envelope, relay, stopMonitor, respond)
+	}
 	if commands == nil {
 		return respond(compactionError(core.RelayErrorCodeInvalidState,
 			"session is closed; no ACP runtime can stop the background task"))
 	}
-	permit, err := commands.reserve(ctx)
+	permit, err := commands.Reserve(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
 			// Aborted: Rust drops the request at this await. The caller
@@ -543,12 +551,12 @@ func backgroundTaskStopResponse(ctx context.Context, envelope core.RelayRequestE
 			}
 			return admission{}, err
 		}
-		permit.send(CommandRequestStopBackgroundTask{Target: target, Resolved: resolution})
+		permit.Send(CommandRequestStopBackgroundTask{Target: target, Resolved: resolution})
 		sent = true
 		return admission{claudeTask: claude}, nil
 	})
 	if !sent {
-		permit.release()
+		permit.Drop()
 	}
 	if admitErr != nil {
 		return respond(compactionError(core.RelayErrorCodeInvalidState, admitErr.Error()))
@@ -579,6 +587,44 @@ func backgroundTaskStopResponse(ctx context.Context, envelope core.RelayRequestE
 	return respond(core.RelayResponseBodyOk{Payload: core.RelayResponsePayloadBackgroundTaskStopRequested{
 		BackgroundTaskID: request.BackgroundTaskID,
 	}})
+}
+
+// monitorStopResponse stops one utility monitor on the request goroutine.
+// The caller has matched the monitor: id prefix; only monitors carry it, so
+// a resolved non-monitor target is an internal error, never an ACP stop.
+func monitorStopResponse(ctx context.Context, envelope core.RelayRequestEnvelope, relay *RelayCell, stopMonitor func(context.Context, string) error, respond func(core.RelayResponseBody) core.RelayResponseEnvelope) core.RelayResponseEnvelope {
+	request := envelope.Request.(core.RelayRequestStopBackgroundTask)
+	target, admitErr := RelayWriteResult(relay, func(guard *DurableRelay) (core.BackgroundTaskStopTarget, error) {
+		if guard.isQuiesced() {
+			return nil, errors.New("relay session is quiescing")
+		}
+		resolved, err := guard.BackgroundTaskStopTarget(request.BackgroundTaskID)
+		if err != nil {
+			return nil, err
+		}
+		if err := guard.spoilCheckpointCut(); err != nil {
+			return nil, err
+		}
+		return resolved, nil
+	})
+	if admitErr != nil {
+		return respond(compactionError(core.RelayErrorCodeInvalidState, admitErr.Error()))
+	}
+	monitor, ok := target.(core.BackgroundTaskStopTargetUtilMonitor)
+	if !ok {
+		return respond(compactionError(core.RelayErrorCodeInternal,
+			fmt.Sprintf("monitor stop for %s resolved a non-monitor target %T", request.BackgroundTaskID, target)))
+	}
+	if stopMonitor == nil {
+		return respond(compactionError(core.RelayErrorCodeInvalidState, "unknown monitor"))
+	}
+	if err := stopMonitor(ctx, monitor.TaskID); err != nil {
+		if ctx.Err() != nil {
+			return respond(nil)
+		}
+		return respond(compactionError(core.RelayErrorCodeInvalidState, err.Error()))
+	}
+	return respond(core.RelayResponseBodyOk{Payload: core.RelayResponsePayloadBackgroundTaskStopRequested(request)})
 }
 
 // credentialResponse serves a credential or skills request against this

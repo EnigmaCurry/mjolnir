@@ -109,9 +109,25 @@ func defaultTempDirectory() string {
 // holds its installation lease. Release is Rust's Drop of the leases.
 type PreparedHarnessLaunch struct {
 	Spec        AcpSupervisorSpec
+	harness     core.HarnessKind
 	environment map[string]string
 	managed     *harnessinstall.ManagedHarness
 	managedNode *harnessinstall.ManagedNodeRuntime
+}
+
+// harnessLaunch is the directory this launch's harness executables were
+// installed under and the harness's declared lazy-helper basenames, or
+// the zero value for a launch Mjolnir did not manage (the harness's own
+// install, whose root nobody names). ReadyMs is stamped by the relay
+// when the session is configured.
+func (l *PreparedHarnessLaunch) harnessLaunch() harnessLaunchRecord {
+	if l == nil || l.managed == nil {
+		return harnessLaunchRecord{}
+	}
+	return harnessLaunchRecord{
+		Root:    l.managed.InstallRoot(),
+		Helpers: l.harness.LazyHelperExecutables(),
+	}
 }
 
 // Release drops the installation leases this preparation holds.
@@ -185,7 +201,7 @@ func prepareHarnessLaunchInner(ctx context.Context, harness core.HarnessKind, po
 			return nil, err
 		}
 	}
-	launch := &PreparedHarnessLaunch{}
+	launch := &PreparedHarnessLaunch{harness: harness}
 	// The image's harnesses bring their own Node.js; only a source that may
 	// install prepares Mjolnir's.
 	if policy.MayInstall() {
@@ -399,8 +415,10 @@ func freezeNodeEntrypoints(ctx context.Context, setup string, launch *PreparedHa
 	}
 	var launchers []launcher
 	if len(providers) > 0 {
+		// Rust's "prepare Node entrypoint launchers" names only a failed
+		// task; the writer's own errors pass through as they are.
 		if err := os.MkdirAll(root, 0o777); err != nil {
-			return fmt.Errorf("prepare Node entrypoint launchers: %w", err)
+			return err
 		}
 	}
 	for _, provider := range providers {
@@ -410,7 +428,7 @@ func freezeNodeEntrypoints(ctx context.Context, setup string, launch *PreparedHa
 		// multithreaded process, so a concurrent fork cannot make the
 		// published launcher fail with ETXTBSY.
 		if err := writeExecutable(path, script); err != nil {
-			return fmt.Errorf("prepare Node entrypoint launchers: %w", err)
+			return err
 		}
 		launchers = append(launchers, launcher{name: provider.name, path: path})
 	}

@@ -78,7 +78,7 @@ func surfaceControlsModifierDebug(style uv.Style) string {
 		{style.Attrs&uv.AttrBold != 0, "BOLD"},
 		{style.Attrs&uv.AttrFaint != 0, "DIM"},
 		{style.Attrs&uv.AttrItalic != 0, "ITALIC"},
-		{style.Underline != uv.UnderlineStyleNone, "UNDERLINED"},
+		{style.Underline != uv.UnderlineNone, "UNDERLINED"},
 		{style.Attrs&uv.AttrBlink != 0, "SLOW_BLINK"},
 		{style.Attrs&uv.AttrRapidBlink != 0, "RAPID_BLINK"},
 		{style.Attrs&uv.AttrReverse != 0, "REVERSED"},
@@ -226,12 +226,9 @@ func TestSessionActionsTargetTheClickedRowWithoutSwitchingConversations(t *testi
 	publishFixtureVerdicts(dashboard)
 	area := uv.Rect(0, 0, 120, 40)
 	dashboard.conversationAreaField = &area
-	pinned := dashboard.BrowsePane()
+	pinned := dashboard.ConversationPane()
 	sessionOne := "session-1"
 	dashboard.SetPaneSession(pinned, &sessionOne)
-	if _, ok := dashboard.SplitFocusedPane(chat.DirectionHorizontal, nil); !ok {
-		t.Fatal("the pane splits")
-	}
 	dashboard.FocusPane(pinned)
 	dashboard.focus = FocusPrompt
 	surfaceControlsDraw(dashboard, 120, 40)

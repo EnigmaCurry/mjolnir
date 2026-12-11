@@ -212,13 +212,14 @@ func sameQuotaRequest(a, b accounts.QuotaRefreshRequest) bool {
 // probes every profile.
 //
 // The poller ends when the batch sender closes or the update receiver
-// closes.
-func SpawnQuotaRefresher(cache QuotaCacheLoader) (*async.WatchSender[QuotaRefreshBatch], *async.MpscReceiver[QuotaUpdate]) {
+// closes. The returned channel closes once it has ended: its idle
+// `codex app-server` clients are stopped and its running checks are over.
+func SpawnQuotaRefresher(cache QuotaCacheLoader) (*async.WatchSender[QuotaRefreshBatch], *async.MpscReceiver[QuotaUpdate], <-chan struct{}) {
 	return spawnQuotaRefresherWith(cache, accounts.ClaudeLauncherManaged{})
 }
 
 // [`spawn_quota_refresher`] with the program Claude grant renewals run.
-func spawnQuotaRefresherWith(cache QuotaCacheLoader, launcher accounts.ClaudeLauncher) (*async.WatchSender[QuotaRefreshBatch], *async.MpscReceiver[QuotaUpdate]) {
+func spawnQuotaRefresherWith(cache QuotaCacheLoader, launcher accounts.ClaudeLauncher) (*async.WatchSender[QuotaRefreshBatch], *async.MpscReceiver[QuotaUpdate], <-chan struct{}) {
 	profilesTx, profilesRx := async.NewWatch(QuotaRefreshBatch{})
 	updatesTx, updatesRx := async.NewMpsc[QuotaUpdate](32)
 	// Grant renewal is its own task: a slow lock, harness preparation or
@@ -230,8 +231,12 @@ func spawnQuotaRefresherWith(cache QuotaCacheLoader, launcher accounts.ClaudeLau
 		grantRenewal{launcher: launcher, gate: core.UpgradeGate()},
 		&updatesTx,
 	)
-	goLogged("the quota refresher", func() { runQuotaRefresher(cache, profilesRx, updatesTx) })
-	return profilesTx, updatesRx
+	stopped := make(chan struct{})
+	goLogged("the quota refresher", func() {
+		defer close(stopped)
+		runQuotaRefresher(cache, profilesRx, updatesTx)
+	})
+	return profilesTx, updatesRx, stopped
 }
 
 // owedStart is a re-check a refresh-all owes a profile, now that its check
@@ -536,6 +541,12 @@ func spawnClaudeGrantRefresher(batches *async.WatchReceiver[QuotaRefreshBatch], 
 // leaves the batch or is configured differently.
 func renewClaudeGrantWhenDue(ctx context.Context, request accounts.QuotaRefreshRequest, batches *async.WatchReceiver[QuotaRefreshBatch], recheck time.Duration, renewal grantRenewal, updates *async.MpscSender[QuotaUpdate]) {
 	var previousDueAtMs *int64
+	// failing is the cause of the renewal failure last reported. A failure
+	// is reported when its cause changes and its recovery once, because the
+	// loop retries every interval: one broken login once logged a warning
+	// on every attempt (#1865). The report is still the only record when no
+	// session has been refused on the login yet.
+	var failing *string
 	for {
 		batch := batches.BorrowAndUpdate()
 		var current *accounts.QuotaRefreshRequest
@@ -551,6 +562,23 @@ func renewClaudeGrantWhenDue(ctx context.Context, request accounts.QuotaRefreshR
 		}
 		nowMs := core.EpochMillis()
 		check := accounts.RefreshClaudeGrant(ctx, &request, nowMs, renewal.launcher, renewal.gate, rejectedLogins)
+		switch check := check.(type) {
+		case accounts.ClaudeGrantCheckFailed:
+			level := slog.LevelWarn
+			if failing != nil && *failing == check.Cause {
+				level = slog.LevelDebug
+			}
+			slog.Log(ctx, level, "could not renew the Claude login",
+				"profile_id", request.ProfileID, "cause", check.Cause, "error", check.Detail)
+			cause := check.Cause
+			failing = &cause
+		case accounts.ClaudeGrantCheckWaiting, accounts.ClaudeGrantCheckRenewed:
+			if failing != nil {
+				slog.Info("the Claude login renews again", "profile_id", request.ProfileID)
+				failing = nil
+			}
+		case accounts.ClaudeGrantCheckDeferred, accounts.ClaudeGrantCheckNotApplicable:
+		}
 		var dueAtMs *int64
 		renewed := false
 		switch check := check.(type) {

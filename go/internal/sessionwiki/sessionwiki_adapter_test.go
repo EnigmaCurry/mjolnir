@@ -614,7 +614,10 @@ func TestToolRetentionPreservesWikiSummaryAndCompactsRawDetails(t *testing.T) {
 
 		relay(sessionUpdate("tool_call_update", json.RawMessage(`{"toolCallId":"call-9","status":"`+attempt.status+`"}`)))
 		if attempt.terminalExit != nil {
-			old := projectedTranscriptOf(&projection)
+			old, err := projectedTranscriptOf(&projection)
+			if err != nil {
+				t.Fatalf("projected transcript: %v", err)
+			}
 			if !strings.Contains(old.messages[0].Text, " ⇒ ok · ") {
 				t.Errorf("before the terminal output the call is ok: %q", old.messages[0].Text)
 			}
@@ -638,8 +641,17 @@ func TestToolRetentionPreservesWikiSummaryAndCompactsRawDetails(t *testing.T) {
 		if settled.Presentation.OutputIsError == nil || !*settled.Presentation.OutputIsError {
 			t.Errorf("settled output is error = %v, want true", settled.Presentation.OutputIsError)
 		}
+		if settled.Presentation.ErrorSnippet == nil || *settled.Presentation.ErrorSnippet != "error[E0063]: missing field" {
+			t.Errorf("settled error snippet = %v, want the first error line", settled.Presentation.ErrorSnippet)
+		}
+		if settled.Presentation.FirstErrorLine != nil {
+			t.Errorf("settled legacy first line = %q, want none", *settled.Presentation.FirstErrorLine)
+		}
 
-		before := projectedTranscriptOf(&projection)
+		before, err := projectedTranscriptOf(&projection)
+		if err != nil {
+			t.Fatalf("projected transcript: %v", err)
+		}
 		wantText := "→ execute(cargo test) ⇒ error · " + strconv.FormatUint(attempt.lines, 10) + " lines — error[E0063]: missing field"
 		if before.messages[0].Text != wantText {
 			t.Errorf("before = %q, want %q", before.messages[0].Text, wantText)
@@ -653,7 +665,10 @@ func TestToolRetentionPreservesWikiSummaryAndCompactsRawDetails(t *testing.T) {
 		legacy.Body = legacyBody
 		stored := legacy
 		projection.Transcript[0] = &stored
-		raw := projectedTranscriptOf(&projection)
+		raw, err := projectedTranscriptOf(&projection)
+		if err != nil {
+			t.Fatalf("projected transcript: %v", err)
+		}
 		if raw.messages[0].Text != before.messages[0].Text {
 			t.Errorf("the raw fallback = %q, want %q", raw.messages[0].Text, before.messages[0].Text)
 		}
@@ -685,10 +700,362 @@ func TestToolRetentionPreservesWikiSummaryAndCompactsRawDetails(t *testing.T) {
 				t.Errorf("compacted presentation = %+v", trimmed.Presentation)
 			}
 			projection.Transcript[0] = &item
-			after := projectedTranscriptOf(&projection)
+			after, err := projectedTranscriptOf(&projection)
+			if err != nil {
+				t.Fatalf("projected transcript: %v", err)
+			}
 			if after.messages[0].Text != before.messages[0].Text {
 				t.Errorf("after = %q, want %q", after.messages[0].Text, before.messages[0].Text)
 			}
+		}
+	}
+}
+
+// Retention-compacted mj-agents rows index from their spilled detail:
+// the identifier fields and the send_message outcome survive compaction,
+// the instructions and message do not reach the index. A legacy trimmed
+// row with no spill indexes title-only. A settled inline send_message
+// (compact presentation, result only in content) also keeps its outcome.
+func TestProjectedTranscriptRendersCompactedMjolnirToolsFromSpilledDetail(t *testing.T) {
+	defer SkipWhileBrokkSessionwikiUnported(t)
+	directory := t.TempDir()
+	path := filepath.Join(directory, "mj.sqlite3")
+	sessionID := "mj-detail-session"
+	record := store.TestSession(sessionID, "project")
+	if err := store.SaveSessionTo(path, &record); err != nil {
+		t.Fatalf("save the session: %v", err)
+	}
+	padding := strings.Repeat("padding ", 800)
+	toolItem := func(stableID string, position uint64, call string) *core.TranscriptItem {
+		return &core.TranscriptItem{
+			StableID:        stableID,
+			Position:        position,
+			CreatedAtMs:     int64(position) * 1000,
+			LastChangedAtMs: int64(position) * 1000,
+			Body: core.TranscriptBodyTool{
+				Call: core.OpaqueToolCallFromValue(json.RawMessage(call)),
+			},
+		}
+	}
+	spawn := toolItem("tool:spawn", 1, `{"toolCallId":"c1","title":"mcp__mj-agents__spawn_worker","kind":"other","status":"completed","rawInput":{"task_name":"fix-parser","task_type":"straightforward","instructions":"SENTINEL-INSTRUCTIONS `+padding+`"}}`)
+	send := toolItem("tool:send", 2, `{"toolCallId":"c2","title":"mcp_mj-agents_send_message","kind":"other","status":"completed","rawInput":{"session_id":"0123456789abcdef0123","message":"SENTINEL-MESSAGE `+padding+`"},"rawOutput":{"status":"accepted","via":"mailbox"}}`)
+	legacy := toolItem("tool:fetch", 3, `{"toolCallId":"c3","title":"Run mcp_mj-agents_fetch","kind":"other","status":"completed","rawInput":{"session_id":"aaaaaaaaaaaaaaaa","path":"/tmp/x","instructions":"SENTINEL-FETCH"}}`)
+	legacyBody := legacy.Body
+	if !transcript.CompactToolCallForRetention(&legacyBody) {
+		t.Fatal("compacting the legacy row changed nothing")
+	}
+	legacy.Body = legacyBody
+	inline := toolItem("tool:send-inline", 4, `{"toolCallId":"c4","title":"mcp__mj-agents__send_message","kind":"other","status":"completed","rawInput":{"session_id":"fedcba9876543210","message":"SENTINEL-INLINE"},"content":[{"type":"content","content":{"type":"text","text":"{\"status\":\"accepted\",\"via\":\"mailbox\"}"}}]}`)
+	inlineLines := uint64(1)
+	inlineOK := false
+	inlineBody := inline.Body.(core.TranscriptBodyTool)
+	inlineBody.Presentation = &core.ToolCallPresentation{OutputLineCount: &inlineLines, OutputIsError: &inlineOK}
+	inline.Body = inlineBody
+	dsh := toolItem("tool:fetch-dsh", 5, `{"toolCallId":"c5","title":"mcp  mj-agents  fetch /repo/y","kind":"other","status":"completed","rawInput":{"session_id":"bbbbbbbbbbbbbbbb","path":"/repo/y"}}`)
+	dshBody := dsh.Body
+	if !transcript.CompactToolCallForRetention(&dshBody) {
+		t.Fatal("compacting the dsh row changed nothing")
+	}
+	dsh.Body = dshBody
+	rawFirst := toolItem("tool:send-rawfirst", 6, `{"toolCallId":"c6","title":"mcp__mj-agents__send_message","kind":"other","status":"completed","rawInput":{"session_id":"0badc0de12345678","message":"SENTINEL-RAW"},"rawOutput":"queued elsewhere","content":[{"type":"content","content":{"type":"text","text":"{\"status\":\"accepted\",\"via\":\"mailbox\"}"}}]}`)
+	rawFirstBody := rawFirst.Body.(core.TranscriptBodyTool)
+	rawFirstBody.Presentation = &core.ToolCallPresentation{OutputLineCount: &inlineLines, OutputIsError: &inlineOK}
+	rawFirst.Body = rawFirstBody
+
+	envelope := toolItem("tool:fetch-codex", 7, `{"toolCallId":"c7","title":"mcp.mj_agents.fetch","kind":"other","status":"completed","rawInput":{"server":"mj_agents","tool":"fetch","arguments":{"session_id":"1111222233334444","path":"/repo/codex.go","instructions":"SENTINEL-ENVELOPE"}}}`)
+	envelopeBody := envelope.Body.(core.TranscriptBodyTool)
+	envelopeBody.Presentation = &core.ToolCallPresentation{OutputLineCount: &inlineLines, OutputIsError: &inlineOK}
+	envelope.Body = envelopeBody
+	resultEnvelope := toolItem("tool:send-result", 8, `{"toolCallId":"c8","title":"mcp__mj-agents__send_message","kind":"other","status":"completed","rawInput":{"session_id":"2222333344445555","message":"SENTINEL-RESULT"},"rawOutput":{"result":{"content":[{"type":"text","text":"{\"status\":\"accepted\",\"via\":\"mailbox\"}"}]},"error":null}}`)
+	resultBody := resultEnvelope.Body.(core.TranscriptBodyTool)
+	resultBody.Presentation = &core.ToolCallPresentation{OutputLineCount: &inlineLines, OutputIsError: &inlineOK}
+	resultEnvelope.Body = resultBody
+	stringRaw := toolItem("tool:send-string", 9, `{"toolCallId":"c9","title":"mcp__mj-agents__send_message","kind":"other","status":"completed","rawInput":{"session_id":"3333444455556666","message":"SENTINEL-STRING"},"rawOutput":"{\"status\":\"accepted\",\"via\":\"mailbox\"}"}`)
+	stringBody := stringRaw.Body.(core.TranscriptBodyTool)
+	stringBody.Presentation = &core.ToolCallPresentation{OutputLineCount: &inlineLines, OutputIsError: &inlineOK}
+	stringRaw.Body = stringBody
+
+	projection := core.MaterializedSessionEmpty(sessionID)
+	projection.AppliedEventOrdinal = 9
+	projection.AppliedEventDigest = strings.Repeat("a", 64)
+	projection.Transcript = []*core.TranscriptItem{spawn, send, legacy, inline, dsh, rawFirst, envelope, resultEnvelope, stringRaw}
+	if err := store.SaveMaterializedSessionTo(path, &projection); err != nil {
+		t.Fatalf("save the projection: %v", err)
+	}
+	spilled, err := store.SpillAndTrimSettledToolsThroughFrom(path, sessionID, 9)
+	if err != nil {
+		t.Fatalf("spill settled tools: %v", err)
+	}
+	if len(spilled) != 2 {
+		t.Fatalf("spilled %d rows, want the spawn and send_message rows", len(spilled))
+	}
+
+	adapter := adapterTestAdapterWithLive(directory, sessionID, map[string]int64{sessionID: 1})
+	adapter.databasePath = &path
+	indexed, err := adapter.projectedTranscript(sessionID)
+	if err != nil {
+		t.Fatalf("project the transcript: %v", err)
+	}
+	var texts []string
+	for _, message := range indexed.messages {
+		texts = append(texts, message.Text)
+	}
+	want := []string{
+		"→ mj-agents.spawn_worker(fix-parser, straightforward) ⇒ ok · 0 lines",
+		"→ mj-agents.send_message(01234567, accepted via mailbox) ⇒ ok · 0 lines",
+		"→ mj-agents.fetch() ⇒ ok · 0 lines",
+		"→ mj-agents.send_message(fedcba98, accepted via mailbox) ⇒ ok · 1 line",
+		"→ mj-agents.fetch() ⇒ ok · 0 lines",
+		"→ mj-agents.send_message(0badc0de, accepted via mailbox) ⇒ ok · 1 line",
+		"→ mj-agents.fetch(11112222, /repo/codex.go) ⇒ ok · 1 line",
+		"→ mj-agents.send_message(22223333, accepted via mailbox) ⇒ ok · 1 line",
+		"→ mj-agents.send_message(33334444, accepted via mailbox) ⇒ ok · 1 line",
+	}
+	if !reflect.DeepEqual(texts, want) {
+		t.Fatalf("got %q, want %q", texts, want)
+	}
+	// The send_message outcomes behind those lines live only in
+	// Outcome: Output (what full-output storage persists) stays
+	// untouched, and Args holds only the projected allowlist fields.
+	for _, index := range []int{1, 3, 5, 7, 8} {
+		event, ok := indexed.messages[index].Tool.(*brokksessionwiki.ToolEventSummary)
+		if !ok {
+			t.Fatalf("message %d tool = %T", index, indexed.messages[index].Tool)
+		}
+		if event.Summary.Output != nil {
+			t.Errorf("message %d Output = %q, want nil", index, *event.Summary.Output)
+		}
+		if event.Summary.Outcome != "accepted via mailbox" {
+			t.Errorf("message %d Outcome = %q, want accepted via mailbox", index, event.Summary.Outcome)
+		}
+	}
+	for _, sentinel := range []string{"SENTINEL-INSTRUCTIONS", "SENTINEL-MESSAGE", "SENTINEL-FETCH", "SENTINEL-INLINE", "SENTINEL-RAW", "SENTINEL-ENVELOPE", "SENTINEL-RESULT", "SENTINEL-STRING", "padding"} {
+		for _, text := range texts {
+			if strings.Contains(text, sentinel) {
+				t.Errorf("line %q carries %q", text, sentinel)
+			}
+		}
+	}
+}
+
+// A compacted mj row before a context reset is never read: its missing
+// spill cannot fail indexing, and only retained rows index. The same
+// unreadable spill on a retained row indexes title-only.
+func TestProjectedTranscriptSkipsDetailReadsBeforeContextBoundary(t *testing.T) {
+	defer SkipWhileBrokkSessionwikiUnported(t)
+	build := func(sessionID string, boundary bool) *MjolnirAdapter {
+		t.Helper()
+		directory := t.TempDir()
+		path := filepath.Join(directory, "mj.sqlite3")
+		record := store.TestSession(sessionID, "project")
+		if err := store.SaveSessionTo(path, &record); err != nil {
+			t.Fatalf("save the session: %v", err)
+		}
+		padding := strings.Repeat("padding ", 800)
+		transcriptItems := []*core.TranscriptItem{{
+			StableID: "tool:fetch", Position: 1, CreatedAtMs: 1000, LastChangedAtMs: 1000,
+			Body: core.TranscriptBodyTool{Call: core.OpaqueToolCallFromValue(json.RawMessage(
+				`{"toolCallId":"c1","title":"mcp__mj-agents__fetch","kind":"other","status":"completed","rawInput":{"session_id":"0123456789abcdef","path":"/repo/x","instructions":"` + padding + `"}}`))},
+		}}
+		position := uint64(1)
+		if boundary {
+			position++
+			transcriptItems = append(transcriptItems, &core.TranscriptItem{
+				StableID: core.ContextBoundaryPrefix + "clear-1", Position: position,
+				CreatedAtMs: int64(position) * 1000, LastChangedAtMs: int64(position) * 1000,
+				Body: core.TranscriptBodyUser{Content: []json.RawMessage{json.RawMessage(`{"type":"text","text":"cleared"}`)}},
+			})
+		}
+		position++
+		transcriptItems = append(transcriptItems, &core.TranscriptItem{
+			StableID: "item:after", Position: position, LatestContentEventOrdinal: &position,
+			CreatedAtMs: int64(position) * 1000, LastChangedAtMs: int64(position) * 1000,
+			Body: core.TranscriptBodyAgent{Chunks: []json.RawMessage{json.RawMessage(`{"content":{"type":"text","text":"after reset"}}`)}},
+		})
+		projection := core.MaterializedSessionEmpty(sessionID)
+		projection.AppliedEventOrdinal = position
+		projection.AppliedEventDigest = strings.Repeat("a", 64)
+		projection.Transcript = transcriptItems
+		if err := store.SaveMaterializedSessionTo(path, &projection); err != nil {
+			t.Fatalf("save the projection: %v", err)
+		}
+		spilled, err := store.SpillAndTrimSettledToolsThroughFrom(path, sessionID, position)
+		if err != nil {
+			t.Fatalf("spill settled tools: %v", err)
+		}
+		if len(spilled) != 1 {
+			t.Fatalf("spilled %d rows, want the fetch row", len(spilled))
+		}
+		frame := filepath.Join(directory, "tool-details", sessionID+".mjtd")
+		if err := os.Remove(frame); err != nil {
+			t.Fatalf("remove the spill frame: %v", err)
+		}
+		adapter := adapterTestAdapterWithLive(directory, sessionID, map[string]int64{sessionID: 1})
+		adapter.databasePath = &path
+		return adapter
+	}
+
+	adapter := build("mj-before-boundary", true)
+	indexed, err := adapter.projectedTranscript("mj-before-boundary")
+	if err != nil {
+		t.Fatalf("projecting past a reset hid the row: %v", err)
+	}
+	var texts []string
+	for _, message := range indexed.messages {
+		texts = append(texts, message.Text)
+	}
+	if want := []string{"after reset"}; !reflect.DeepEqual(texts, want) {
+		t.Fatalf("got %q, want %q", texts, want)
+	}
+
+	adapter = build("mj-after-boundary", false)
+	indexed, err = adapter.projectedTranscript("mj-after-boundary")
+	if err != nil {
+		t.Fatalf("projecting with an unreadable spill: %v", err)
+	}
+	texts = texts[:0]
+	for _, message := range indexed.messages {
+		texts = append(texts, message.Text)
+	}
+	if want := []string{"→ mj-agents.fetch() ⇒ ok · 0 lines", "after reset"}; !reflect.DeepEqual(texts, want) {
+		t.Fatalf("got %q, want %q", texts, want)
+	}
+}
+
+// A trimmed mj row whose summary shows no input field (handback) never
+// queues a spill read; a trimmed fetch row does.
+func TestOnlyMjolnirToolsWithSummaryFieldsReadTheirSpill(t *testing.T) {
+	defer SkipWhileBrokkSessionwikiUnported(t)
+	index := newTranscriptIndex[core.TerminalOutputRecord]()
+	for i, call := range []string{
+		`{"toolCallId":"h","title":"mcp__mj-agents__handback","kind":"other","status":"completed","rawInput":{"message":"report"},"content":[{"type":"content","content":{"type":"text","text":"ok"}}]}`,
+		`{"toolCallId":"f","title":"mcp__mj-agents__fetch","kind":"other","status":"completed","rawInput":{"session_id":"0123456789abcdef","path":"/repo/x"},"content":[{"type":"content","content":{"type":"text","text":"ok"}}]}`,
+	} {
+		item := &core.TranscriptItem{
+			StableID: "tool:" + strconv.Itoa(i), Position: uint64(i + 1), CreatedAtMs: 1000, LastChangedAtMs: 1000,
+			Body: core.TranscriptBodyTool{Call: core.OpaqueToolCallFromValue(json.RawMessage(call))},
+		}
+		if !transcript.CompactToolCallForRetention(&item.Body) {
+			t.Fatalf("compacting %s changed nothing", item.StableID)
+		}
+		body := item.Body.(core.TranscriptBodyTool)
+		index.tool(item.StableID, item.Position, item.CreatedAtMs, body.Call.Value(), body.Presentation, nil, nil, item)
+	}
+	if len(index.pendingDetails) != 1 || index.pendingDetails[0].tool.Tool != "fetch" {
+		t.Fatalf("pending spill reads = %+v, want only the fetch row", index.pendingDetails)
+	}
+}
+
+func TestATrimmedToolRowShowsTheUnwrappedErrorMessage(t *testing.T) {
+	defer SkipWhileBrokkSessionwikiUnported(t)
+	call := json.RawMessage(`{"toolCallId":"c1","title":"Run mcp_mj-agents_fetch","kind":"other","status":"failed","rawInput":{"session_id":"0123456789abcdef","path":"/repo/x"},"content":[{"type":"content","content":{"type":"text","text":"{\n  \"message\": \"backend exploded\",\n  \"is_error\": true\n}"}}]}`)
+	item := &core.TranscriptItem{
+		StableID:        "tool:c1",
+		Position:        1,
+		CreatedAtMs:     1000,
+		LastChangedAtMs: 1000,
+		Body:            core.TranscriptBodyTool{Call: core.OpaqueToolCallFromValue(call)},
+	}
+	if !transcript.CompactToolCallForRetention(&item.Body) {
+		t.Fatal("compaction changed nothing")
+	}
+	trimmed, ok := item.Body.(core.TranscriptBodyTool)
+	if !ok || trimmed.Presentation == nil || !trimmed.Presentation.DetailTrimmed {
+		t.Fatalf("missing trimmed presentation: %T %+v", item.Body, trimmed.Presentation)
+	}
+	if trimmed.Presentation.ErrorSnippet == nil || *trimmed.Presentation.ErrorSnippet != "backend exploded" {
+		t.Fatalf("stored snippet %v, want the unwrapped message", trimmed.Presentation.ErrorSnippet)
+	}
+	if trimmed.Presentation.FirstErrorLine != nil {
+		t.Fatalf("legacy first line kept: %q", *trimmed.Presentation.FirstErrorLine)
+	}
+	projection := core.MaterializedSessionEmpty("trimmed-envelope")
+	projection.Transcript = append(projection.Transcript, item)
+	indexed, err := projectedTranscriptOf(&projection)
+	if err != nil {
+		t.Fatalf("projected transcript: %v", err)
+	}
+	messages := indexed.messages
+	if len(messages) != 1 {
+		t.Fatalf("messages = %d, want 1", len(messages))
+	}
+	want := "→ mj-agents.fetch() ⇒ error · 4 lines — backend exploded"
+	if messages[0].Text != want {
+		t.Fatalf("got %q, want %q", messages[0].Text, want)
+	}
+}
+
+// Rows settled before ErrorSnippet existed: an untrimmed failed row
+// still has its full output, so the legacy "{" first line must not
+// win; a legacy trimmed row has only its raw first line, which renders
+// collapsed and capped as older builds rendered it.
+func TestUntrimmedLegacyAndLegacyTrimmedToolRowsRenderTheirErrorText(t *testing.T) {
+	defer SkipWhileBrokkSessionwikiUnported(t)
+	envelopeCall := json.RawMessage(`{"toolCallId":"c1","title":"Run mcp_mj-agents_fetch","kind":"other","status":"failed","rawInput":{"session_id":"0123456789abcdef","path":"/repo/x"},"content":[{"type":"content","content":{"type":"text","text":"{\n  \"message\": \"backend exploded\",\n  \"is_error\": true\n}"}}]}`)
+	brace := "{"
+	fourLines := uint64(4)
+	failed := true
+	rawLine := "   alpha\t beta   " + strings.Repeat("y", 130)
+	threeLines := uint64(3)
+	jsonLine := `{"message": "fragment", "code": 7}`
+	twoLines := uint64(2)
+	for _, c := range []struct {
+		name string
+		item *core.TranscriptItem
+		want string
+	}{
+		{
+			"untrimmed legacy row renders its full output",
+			&core.TranscriptItem{
+				StableID: "tool:c1", Position: 1, CreatedAtMs: 1000, LastChangedAtMs: 1000,
+				Body: core.TranscriptBodyTool{
+					Call: core.OpaqueToolCallFromValue(envelopeCall),
+					Presentation: &core.ToolCallPresentation{
+						OutputLineCount: &fourLines, OutputIsError: &failed, FirstErrorLine: &brace,
+					},
+				},
+			},
+			"→ mj-agents.fetch(01234567, /repo/x) ⇒ error · 4 lines — backend exploded",
+		},
+		{
+			"legacy trimmed row renders its raw line collapsed and capped",
+			&core.TranscriptItem{
+				StableID: "tool:c2", Position: 1, CreatedAtMs: 1000, LastChangedAtMs: 1000,
+				Body: core.TranscriptBodyTool{
+					Call: core.OpaqueToolCallFromValue(json.RawMessage(`{"toolCallId":"c2","title":"Run mcp_mj-agents_fetch","kind":"other","status":"failed"}`)),
+					Presentation: &core.ToolCallPresentation{
+						OutputLineCount: &threeLines, OutputIsError: &failed, FirstErrorLine: &rawLine, DetailTrimmed: true,
+					},
+				},
+			},
+			"→ mj-agents.fetch() ⇒ error · 3 lines — alpha beta " + strings.Repeat("y", 108) + "…",
+		},
+		{
+			"legacy trimmed row with a json first line renders it whole",
+			&core.TranscriptItem{
+				StableID: "tool:c3", Position: 1, CreatedAtMs: 1000, LastChangedAtMs: 1000,
+				Body: core.TranscriptBodyTool{
+					Call: core.OpaqueToolCallFromValue(json.RawMessage(`{"toolCallId":"c3","title":"Run mcp_mj-agents_fetch","kind":"other","status":"failed"}`)),
+					Presentation: &core.ToolCallPresentation{
+						OutputLineCount: &twoLines, OutputIsError: &failed, FirstErrorLine: &jsonLine, DetailTrimmed: true,
+					},
+				},
+			},
+			`→ mj-agents.fetch() ⇒ error · 2 lines — {"message": "fragment", "code": 7}`,
+		},
+	} {
+		projection := core.MaterializedSessionEmpty("legacy-" + c.item.StableID)
+		projection.Transcript = append(projection.Transcript, c.item)
+		indexed, err := projectedTranscriptOf(&projection)
+		if err != nil {
+			t.Fatalf("%s: projected transcript: %v", c.name, err)
+		}
+		messages := indexed.messages
+		if len(messages) != 1 {
+			t.Fatalf("%s: messages = %d, want 1", c.name, len(messages))
+		}
+		if messages[0].Text != c.want {
+			t.Fatalf("%s: got %q, want %q", c.name, messages[0].Text, c.want)
 		}
 	}
 }
@@ -715,7 +1082,10 @@ func TestProjectedTranscriptIndexesPlanThoughtsAndSystemNotices(t *testing.T) {
 		})
 	}
 
-	indexed := projectedTranscriptOf(&projection)
+	indexed, err := projectedTranscriptOf(&projection)
+	if err != nil {
+		t.Fatalf("projected transcript: %v", err)
+	}
 
 	type roleText struct {
 		role brokksessionwiki.Role
@@ -971,33 +1341,16 @@ func TestAnIndexAnOlderSessionwikiWroteIsUpgradedOrRebuiltAndNeedsAFullPass(t *t
 
 // Hard-won: a0eaab301: the documented install stayed at schema-8 sessionwiki 0.33.1, which rebuilt the daemon's schema-9 index down.
 func TestTheDocumentedSessionwikiInstallIsTheLinkedVersion(t *testing.T) {
-	// Rust reads both files relative to the module's source; here they are
-	// read from the repository.
-	lockBytes, err := os.ReadFile(filepath.Join("..", "..", "..", "Cargo.lock"))
-	if err != nil {
-		t.Fatalf("read Cargo.lock: %v", err)
-	}
+	// The library is the port in internal/brokksessionwiki, which names the
+	// release it is a port of; the page is read from the repository.
 	docsBytes, err := os.ReadFile(filepath.Join("..", "..", "..", "docs", "src", "content", "docs", "sessions.md"))
 	if err != nil {
 		t.Fatalf("read sessions.md: %v", err)
 	}
 	const crate = "brokk-sessionwiki"
-	var linked string
-	found := false
-	for _, pkg := range strings.Split(string(lockBytes), "[[package]]\n") {
-		rest, ok := strings.CutPrefix(pkg, "name = \""+crate+"\"\nversion = \"")
-		if !ok {
-			continue
-		}
-		linked, _, _ = strings.Cut(rest, "\"")
-		found = true
-		break
-	}
-	if !found {
-		t.Fatal("Cargo.lock resolves the SessionWiki crate")
-	}
+	linked := brokksessionwiki.PortedVersion
 	for _, line := range []string{
-		"This build links the `" + crate + "` crate, version " + linked + ".",
+		"`" + crate + "` crate, version " + linked + ".",
 		"cargo install --locked " + crate + "@" + linked + "\n",
 	} {
 		if !strings.Contains(string(docsBytes), line) {
@@ -1097,10 +1450,10 @@ func TestARowFromThePreviousParseFormatIsReparsedOnce(t *testing.T) {
 	adapterTestWriteArchive(t, directory, sessionID, 1)
 	record := adapterTestBundleRecord(sessionID)
 	record.UpdatedAt = "2099-01-01T00:00:00Z"
-	// The token a build with parse format 2 wrote for the same timestamp.
+	// The token a build with parse format 5 wrote for the same timestamp.
 	// Pinning it here makes a revert of sessionParseFormatVersion stop the
 	// reparse this test expects.
-	const previousParseFormatVersion int64 = 2
+	const previousParseFormatVersion int64 = 5
 	updated, ok := parseTime(record.UpdatedAt)
 	if !ok {
 		t.Fatal("the timestamp does not parse")
@@ -1461,4 +1814,169 @@ func TestAdaptersCoverEverySupportedHarnessAndNoUnsupportedTool(t *testing.T) {
 	if museAdapters != 1 {
 		t.Errorf("muse adapters = %d, want 1", museAdapters)
 	}
+}
+
+// ended is the newest message's timestamp. The record's UpdatedAt moves only
+// on lifecycle changes, so taking ended from it froze a running session's
+// header days behind its conversation. Lifecycle changes that re-index the
+// row without a new message (a restart adds a timestamped notice and moves
+// the activity watermark, a rename moves UpdatedAt) must not move ended
+// either; UpdatedAt is only the fallback when no message carries a
+// timestamp.
+func TestEndedFollowsTheNewestMessageAndNotLifecycleChanges(t *testing.T) {
+	TagsTestingLock(t)
+	connection := TagsTestingIsolatedIndex(t)
+	directory := t.TempDir()
+	sessionID := "0123456789abcdef0123456789abcdef"
+	database := filepath.Join(directory, "wiki-test.sqlite3")
+
+	record := adapterTestRecordTemplate()
+	record.ID = sessionID
+	record.State = core.SessionStateRunning
+	if err := store.SaveSessionTo(database, &record); err != nil {
+		t.Fatalf("save the record: %v", err)
+	}
+	var state core.StateState
+	state.Sessions.Insert(sessionID, record)
+	state.EnvironmentOwners.Insert(sessionID, sessionID)
+
+	item := func(position uint64, createdAtMs int64, text string) *core.TranscriptItem {
+		return &core.TranscriptItem{
+			StableID:        "prompt-" + strconv.FormatUint(position, 10),
+			Position:        position,
+			CreatedAtMs:     createdAtMs,
+			LastChangedAtMs: createdAtMs,
+			Body: core.TranscriptBodyUser{
+				Content: []json.RawMessage{json.RawMessage(`{"type":"text","text":"` + text + `"}`)},
+			},
+		}
+	}
+	ordinal := uint64(0)
+	saveProjection := func(watermarkMs int64, items ...*core.TranscriptItem) {
+		t.Helper()
+		ordinal++
+		projection := core.MaterializedSessionEmpty(sessionID)
+		projection.LastActivityAtMs = &watermarkMs
+		projection.AppliedEventOrdinal = ordinal
+		projection.AppliedEventDigest = strings.Repeat("a", 64)
+		projection.Transcript = append(projection.Transcript, items...)
+		if err := store.SaveMaterializedSessionTo(database, &projection); err != nil {
+			t.Fatalf("save the projection: %v", err)
+		}
+	}
+	liveOf := func() map[string]int64 {
+		t.Helper()
+		activity, err := store.LoadTranscribedSessionActivityFrom(database)
+		if err != nil {
+			t.Fatalf("load the session activity: %v", err)
+		}
+		live := map[string]int64{}
+		for id, at := range activity {
+			var watermark int64
+			if at != nil {
+				watermark = *at
+			}
+			live[id] = watermark / 1000
+		}
+		return live
+	}
+
+	const (
+		firstMs  = int64(1_900_000_000_000)
+		secondMs = int64(1_900_200_000_000)
+	)
+	saveProjection(firstMs, item(1, firstMs, "first prompt"))
+	adapter := &MjolnirAdapter{
+		sessionsDir: directory,
+		sessions: indexedSessions{
+			records:            state.Sessions,
+			ownership:          topLevelSnapshotFromState(&state, store.NativeConversations{}),
+			projectDirectories: projectDirectoriesOf(&state, nil),
+			live:               liveOf(),
+			activityError:      false,
+		},
+		reload:       false,
+		databasePath: &database,
+	}
+	parse := func(step, value string) time.Time {
+		t.Helper()
+		at, ok := parseTime(value)
+		if !ok {
+			t.Fatalf("%s: %q does not parse as a time", step, value)
+		}
+		return at
+	}
+	var lastIndexedAt time.Time
+	// sync re-indexes the session and checks that the row was rewritten
+	// (indexed_at advanced) and that ended is wantEnded.
+	sync := func(step string, wantEnded time.Time, wantMessages int64) {
+		t.Helper()
+		adapter.mu.Lock()
+		adapter.sessions.records = state.Sessions
+		adapter.sessions.live = liveOf()
+		adapter.mu.Unlock()
+		adapterTestSync(t, connection, adapter)
+		var ended, indexedAt string
+		var msgCount int64
+		if err := connection.QueryRow(
+			"SELECT ended, indexed_at, msg_count FROM files WHERE session_id = ?1", sessionID,
+		).Scan(&ended, &indexedAt, &msgCount); err != nil {
+			t.Fatalf("%s: read the indexed row: %v", step, err)
+		}
+		if msgCount != wantMessages {
+			t.Fatalf("%s: msg_count = %d, want %d", step, msgCount, wantMessages)
+		}
+		indexed := parse(step+" indexed_at", indexedAt)
+		if !indexed.After(lastIndexedAt) {
+			t.Fatalf("%s: indexed_at = %v, want after %v (the row was not rewritten)", step, indexed, lastIndexedAt)
+		}
+		lastIndexedAt = indexed
+		if got := parse(step+" ended", ended); got.Unix() != wantEnded.Unix() {
+			t.Errorf("%s: ended = %v, want %v", step, got, wantEnded)
+		}
+	}
+
+	sync("first sync", time.UnixMilli(firstMs), 1)
+
+	// A restart moves the activity watermark and adds a timestamped
+	// notice, as the projector does, but no conversation message.
+	restartMs := firstMs + 3_600_000
+	restart := &core.TranscriptItem{
+		StableID:        core.SessionRestartItemPrefix + "2",
+		Position:        2,
+		CreatedAtMs:     restartMs,
+		LastChangedAtMs: restartMs,
+		Body:            core.TranscriptBodySystem{Text: core.SessionRestartText},
+	}
+	saveProjection(restartMs, item(1, firstMs, "first prompt"), restart)
+	sync("after a restart", time.UnixMilli(firstMs), 2)
+
+	// A new turn moves ended to its message.
+	saveProjection(secondMs, item(1, firstMs, "first prompt"), restart, item(3, secondMs, "second prompt"))
+	sync("after a new turn", time.UnixMilli(secondMs), 3)
+
+	// A rename moves UpdatedAt (and the change token) and adds no message.
+	renamed := record
+	renamed.UpdatedAt = core.FormatChronoRFC3339(time.UnixMilli(secondMs + 3_600_000))
+	state.Sessions.Insert(sessionID, renamed)
+	sync("after a rename", time.UnixMilli(secondMs), 3)
+
+	// A context reset hides the earlier messages from the index but not
+	// from the conversation: ended keeps the last message before it. The
+	// watermark passes UpdatedAt so the change token moves.
+	clearMs := secondMs + 5_400_000
+	cleared := &core.TranscriptItem{
+		StableID:        core.ContextBoundaryPrefix + "clear-1",
+		Position:        4,
+		CreatedAtMs:     clearMs,
+		LastChangedAtMs: clearMs,
+		Body:            core.TranscriptBodySystem{Text: "context cleared"},
+	}
+	saveProjection(clearMs, item(1, firstMs, "first prompt"), restart, item(3, secondMs, "second prompt"), cleared)
+	sync("after a context reset", time.UnixMilli(secondMs), 0)
+
+	// Messages without a timestamp of their own leave only the fallback.
+	// The watermark passes UpdatedAt so the change token moves.
+	saveProjection(secondMs+7_200_000, item(1, 0, "first prompt"), restart, item(3, 0, "second prompt"))
+	sync("without message timestamps", parse("UpdatedAt", renamed.UpdatedAt), 3)
 }

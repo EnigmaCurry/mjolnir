@@ -25,6 +25,7 @@ import (
 	"github.com/BrokkAi/acp-go/jsonvalue"
 	"github.com/BrokkAi/acp-go/schema"
 
+	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 )
 
@@ -183,7 +184,7 @@ func (d *bridgeDriver) observeRequest(method string, params json.RawMessage) {
 	}
 }
 
-func driveWithTerminals(ctx context.Context, transport ByteStreams, spec LaunchSpec, requests <-chan CommandRequest, events *RuntimeEventSender, opened *Shared[*OpenedSession], sessionOpen BridgeSessionOpen, owned BridgeOwned) (SessionRestart, error) {
+func driveWithTerminals(ctx context.Context, transport ByteStreams, spec LaunchSpec, requests *async.MpscReceiver[CommandRequest], events *RuntimeEventSender, opened *Shared[*OpenedSession], sessionOpen BridgeSessionOpen, owned BridgeOwned) (SessionRestart, error) {
 	bridgeCtx, endBridge := context.WithCancel(ctx)
 	defer endBridge()
 	pendingElicitations := spec.OperatorAway.pendingForBridgeWithSource(spec.Verdict, spec.TurnContext)
@@ -1375,6 +1376,9 @@ type responseTap struct {
 	onResponse func(success bool)
 	// watching are the watched requests by their id.
 	watching map[string]func(success bool)
+	// writtenWatchers are one-shot signals that an outgoing request with
+	// their method has been written to the transport.
+	writtenWatchers []writtenWatcher
 
 	// The rest belongs to the connection's reader, its only caller.
 	// rest is what is left of the frame being handed out, and after the
@@ -1400,6 +1404,33 @@ func newResponseTap(transport ByteStreams) *responseTap {
 		watching:     map[string]func(bool){},
 		outputClosed: make(chan struct{}),
 	}
+}
+
+// writtenWatcher is one watchWritten registration.
+type writtenWatcher struct {
+	method string
+	ch     chan struct{}
+}
+
+// watchWritten registers a one-shot signal closed once an outgoing
+// request with method has been written to the transport. The returned
+// cancel removes the registration; after the signal fires it is a no-op.
+func (t *responseTap) watchWritten(method string) (<-chan struct{}, func()) {
+	ch := make(chan struct{})
+	t.mu.Lock()
+	t.writtenWatchers = append(t.writtenWatchers, writtenWatcher{method: method, ch: ch})
+	t.mu.Unlock()
+	cancel := func() {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		for index, watcher := range t.writtenWatchers {
+			if watcher.ch == ch {
+				t.writtenWatchers = slices.Delete(t.writtenWatchers, index, index+1)
+				return
+			}
+		}
+	}
+	return ch, cancel
 }
 
 // expect watches the response to the next request sent with method.
@@ -1474,19 +1505,40 @@ type tapOutgoing struct{ tap *responseTap }
 
 func (w tapOutgoing) Write(p []byte) (int, error) {
 	t := w.tap
+	var frame struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+	}
+	// A frame is parsed only while something watches outgoing requests.
 	t.mu.Lock()
-	if t.expecting != "" {
-		var frame struct {
-			ID     json.RawMessage `json:"id"`
-			Method string          `json:"method"`
-		}
-		if json.Unmarshal(p, &frame) == nil && frame.Method == t.expecting && len(frame.ID) > 0 {
-			t.watching[canonicalID(frame.ID)] = t.onResponse
-			t.expecting, t.onResponse = "", nil
-		}
+	watched := t.expecting != "" || len(t.writtenWatchers) > 0
+	t.mu.Unlock()
+	request := watched && json.Unmarshal(p, &frame) == nil && len(frame.ID) > 0
+	t.mu.Lock()
+	if t.expecting != "" && request && frame.Method == t.expecting {
+		t.watching[canonicalID(frame.ID)] = t.onResponse
+		t.expecting, t.onResponse = "", nil
 	}
 	t.mu.Unlock()
-	return t.out.Write(p)
+	n, err := t.out.Write(p)
+	if err == nil && request {
+		t.mu.Lock()
+		var fire []chan struct{}
+		kept := make([]writtenWatcher, 0, len(t.writtenWatchers))
+		for _, watcher := range t.writtenWatchers {
+			if watcher.method == frame.Method {
+				fire = append(fire, watcher.ch)
+			} else {
+				kept = append(kept, watcher)
+			}
+		}
+		t.writtenWatchers = kept
+		t.mu.Unlock()
+		for _, ch := range fire {
+			close(ch)
+		}
+	}
+	return n, err
 }
 
 func (w tapOutgoing) Close() error {
@@ -2120,7 +2172,7 @@ func promptReturnedWithoutUpdates(stopReason schema.StopReason, updatesBefore, u
 	return stopReason == schema.StopReasonEndTurn && updatesBefore == updatesAfter
 }
 
-func driveConnection(ctx context.Context, connection *acp.Connection, spec *LaunchSpec, requests <-chan CommandRequest, events *RuntimeEventSender, terminals *TerminalRegistry, pendingElicitations *PendingElicitations, planImplementationSlot *PlanImplementationSlot, opened *Shared[*OpenedSession], agentOutputCount *AgentOutputCount, lastAgentMessage *LastAgentMessage, liveHistoryEnabled *atomic.Bool, nativeSessionUsed *atomic.Bool, sessionOpen BridgeSessionOpen, grokUsage *Collector, boundary *responseTap) (SessionRestart, error) {
+func driveConnection(ctx context.Context, connection *acp.Connection, spec *LaunchSpec, requests *async.MpscReceiver[CommandRequest], events *RuntimeEventSender, terminals *TerminalRegistry, pendingElicitations *PendingElicitations, planImplementationSlot *PlanImplementationSlot, opened *Shared[*OpenedSession], agentOutputCount *AgentOutputCount, lastAgentMessage *LastAgentMessage, liveHistoryEnabled *atomic.Bool, nativeSessionUsed *atomic.Bool, sessionOpen BridgeSessionOpen, grokUsage *Collector, boundary *responseTap) (SessionRestart, error) {
 	// Terminals belong to the connection. However the session ends —
 	// closed, failed, or with its command channel dropped — their process
 	// groups must not outlive it.
@@ -2428,16 +2480,10 @@ func settleSteerAtTurnEnd(ctx context.Context, events *RuntimeEventSender, pendi
 // drainRequestsFromThePreviousBridge discards requests left in the channel
 // by the bridge that just restarted. See the call site in serveSession for
 // why nothing is reported back.
-func drainRequestsFromThePreviousBridge(requests <-chan CommandRequest) {
+func drainRequestsFromThePreviousBridge(requests *async.MpscReceiver[CommandRequest]) {
 	for {
-		var request CommandRequest
-		select {
-		case received, ok := <-requests:
-			if !ok {
-				return
-			}
-			request = received
-		default:
+		request, ok, _ := requests.TryRecv()
+		if !ok {
 			return
 		}
 		variant, requestID := "", "-"

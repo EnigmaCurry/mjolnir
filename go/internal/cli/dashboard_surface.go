@@ -153,6 +153,7 @@ func (c *dashboardContext) drawFrame() (bool, error) {
 		}
 		c.splash = nil
 	}
+	c.syncOpeningNotice()
 	c.drawnNoticeGeneration = c.notices.Generation()
 	_, transcriptSelected := c.selection.ActiveSurface().(chat.SurfaceIdTranscript)
 	loginOpen := c.login != nil
@@ -285,12 +286,15 @@ func (c *dashboardContext) applyAutoscroll() error {
 	if !ok {
 		return nil
 	}
-	if _, notification := surface.(chat.SurfaceIdNotificationText); notification {
-		if active := c.notificationFormChat(); active != nil {
-			active.AutoscrollElicitationIn(chat.ElicitationSurfaceNotification, int(direction))
-		} else {
-			c.dashboard.AutoscrollNotificationSelection(direction)
+	if _, text := surface.(chat.SurfaceIdNotificationText); text {
+		// The stream's own text: the form beside it is a surface of its own.
+		c.dashboard.AutoscrollNotificationSelection(direction)
+	} else if _, form := surface.(chat.SurfaceIdNotificationFormText); form {
+		active := c.notificationFormChat()
+		if active == nil {
+			return nil
 		}
+		active.AutoscrollElicitationIn(chat.ElicitationSurfaceNotification, int(direction))
 	} else if focused := c.focusedChat(); focused != nil {
 		focused.AutoscrollSelection(surface, int(direction))
 	} else {
@@ -369,15 +373,17 @@ func (c *dashboardContext) copySelection(surface chat.SurfaceId, selectionRange 
 		if !c.dashboard.NotificationSelectionIsCurrent(generation) {
 			return nil
 		}
-		var text string
-		var ok bool
-		if active := c.notificationFormChat(); active != nil {
-			text, ok = active.ElicitationSelectionTextIn(chat.ElicitationSurfaceNotification, &selectionRange)
-		} else {
-			text, ok = c.dashboard.NotificationSelectionText(generation, &selectionRange)
-		}
-		if ok {
+		if text, ok := c.dashboard.NotificationSelectionText(generation, &selectionRange); ok {
 			extracted = &text
+		}
+	case chat.SurfaceIdNotificationFormText:
+		if !c.dashboard.NotificationFormSelectionIsCurrent(uint64(surface)) {
+			return nil
+		}
+		if active := c.notificationFormChat(); active != nil {
+			if text, ok := active.ElicitationSelectionTextIn(chat.ElicitationSurfaceNotification, &selectionRange); ok {
+				extracted = &text
+			}
 		}
 	case chat.SurfaceIdTranscript:
 		if focused := c.focusedChat(); focused != nil {

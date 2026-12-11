@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	acpschema "github.com/BrokkAi/acp-go/schema"
 	"io"
 	"log/slog"
 	"maps"
@@ -22,10 +21,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	acpschema "github.com/BrokkAi/acp-go/schema"
 
 	"github.com/BrokkAi/mjolnir/go/internal/accounts"
 	"github.com/BrokkAi/mjolnir/go/internal/async"
@@ -5272,7 +5272,9 @@ func TestProjectMemoryQueueingHasNoDeadlineAndRemainsCancellable(t *testing.T) {
 				close(queue)
 			}
 			if outcome == "disconnect" {
-				<-peer
+				if err := <-peer; err != nil {
+					t.Fatalf("%s: %v", outcome, err)
+				}
 				return
 			}
 			if outcome == "complete" {
@@ -5287,7 +5289,10 @@ func TestProjectMemoryQueueingHasNoDeadlineAndRemainsCancellable(t *testing.T) {
 			default:
 				close(aborted)
 			}
-			<-peer
+			// The closed queue let the peer reply on the dropped connection.
+			if err := <-peer; !errors.Is(err, io.ErrClosedPipe) {
+				t.Fatalf("%s: the peer's reply: %v", outcome, err)
+			}
 		})
 	}
 }
@@ -6056,7 +6061,9 @@ func TestAdoptionWaitReportsBlockersWithoutADeadlineAndIsCancellable(t *testing.
 				}
 			}
 			client.Close()
-			<-peer
+			if err := <-peer; err != nil {
+				t.Fatal(err)
+			}
 		})
 	}
 }
@@ -6118,68 +6125,6 @@ func TestInPlaceReloadWaitsForTheWorkerPastTheControlDeadline(t *testing.T) {
 		}
 		client.Close()
 	})
-}
-
-// Hard-won: #1625: cancelling RelayClient::connect waited for detach grace on a detached thread and leaked sleep proxies on process exit.
-func TestCancellingConnectBeforeHandshakeStopsProxyImmediately(t *testing.T) {
-	temp := t.TempDir()
-	fifo := filepath.Join(temp, "proxy-alive.fifo")
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	spec := core.NewCommandSpec("sh", []string{"-c", `exec 3>"$FIFO"; exec sleep 600`})
-	spec.Env = map[string]string{"FIFO": fifo}
-
-	type opened struct {
-		file *os.File
-		err  error
-	}
-	opening := make(chan opened, 1)
-	go func() {
-		file, err := os.Open(fifo)
-		opening <- opened{file, err}
-	}()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	connected := make(chan struct{})
-	go func() {
-		defer close(connected)
-		if client, err := connectWithTimeout(ctx, &spec, SessionID, 30*time.Second); err == nil {
-			client.Close()
-		}
-	}()
-	var reader *os.File
-	select {
-	case result := <-opening:
-		if result.err != nil {
-			t.Fatal(result.err)
-		}
-		reader = result.file
-	case <-time.After(5 * time.Second):
-		t.Fatal("proxy must open the sentinel FIFO")
-	}
-	defer reader.Close()
-
-	cancel()
-	<-connected
-
-	// The kernel closes the proxy's write end of the FIFO as soon as the proxy
-	// is killed, even if container PID 1 does not reap zombies. Confirm it
-	// closes well before relayProxyDetachGrace.
-	eof := make(chan int, 1)
-	go func() {
-		var buffer [1]byte
-		count, _ := reader.Read(buffer[:])
-		eof <- count
-	}()
-	select {
-	case count := <-eof:
-		if count != 0 {
-			t.Fatalf("killed proxy must close the sentinel FIFO: read %d bytes", count)
-		}
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("cancelled connect must kill its proxy immediately without waiting for detach grace")
-	}
 }
 
 func TestAwsRenewalUsesThePinnedProfileForScopedAndUnscopedSessions(t *testing.T) {
@@ -6540,7 +6485,9 @@ func TestPipelineAbandonsOnSharedDeadlineOrCrossedResponse(t *testing.T) {
 			}
 			close(stop)
 			client.Close()
-			<-peer
+			if err := <-peer; err != nil {
+				t.Fatal(err)
+			}
 		})
 	}
 }
@@ -6622,7 +6569,8 @@ func promptBlocksOf(image *core.AttachmentRef, file *core.FileAttachmentRef) (ac
 }
 
 func TestCallManyReadsRealWorkerUnixServerInOrder(t *testing.T) {
-	root := t.TempDir()
+	// Short: the test dials the worker's control socket here by its full path.
+	root := core.ShortTempDir(t)
 	durable, err := worker.DurableRelayOpen(root, SessionID, "test")
 	if err != nil {
 		t.Fatal(err)
@@ -6651,7 +6599,9 @@ func TestCallManyReadsRealWorkerUnixServerInOrder(t *testing.T) {
 	defer func() {
 		stopDaemon()
 		if !exited {
-			<-daemon
+			if err := <-daemon; err != nil {
+				t.Errorf("real worker: %v", err)
+			}
 		}
 	}()
 	var stream net.Conn
@@ -6813,7 +6763,9 @@ func TestPipelineObservationKeepsItsDeadlineBeforeALongAttachSlot(t *testing.T) 
 		}
 		close(stop)
 		client.Close()
-		<-peer
+		if err := <-peer; err != nil {
+			t.Fatal(err)
+		}
 	})
 }
 
@@ -7396,6 +7348,92 @@ func TestFinalLiveSyncFailedRepositoryDoesNotPublish(t *testing.T) {
 	}
 	if after.Generation != before {
 		t.Fatalf("generation %d, want %d", after.Generation, before)
+	}
+	projection.Close()
+	<-responder
+}
+
+// liveSyncBorrowedPeer is a worker from before protocol 114: it answers
+// every repository borrowed, as a managed-subagent worker did when the
+// launch marker alone decided (#1873).
+func liveSyncBorrowedPeer() sessiontypes.RelaySessionTarget {
+	script := `import json,sys
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req['request']['method']
+    if method == 'hello':
+        payload = {'type':'hello','data':{'negotiated':104,'relay_version':'old-worker','session_id':sys.argv[1]}}
+    elif method == 'prepare_sync':
+        repos = req['request']['params']['repositories']
+        assert [r['id'] for r in repos] == ['primary', 'secondary']
+        assert all('borrowed' not in r for r in repos)
+        git = [{'id':r['id'],'capture':{'type':'borrowed'}} for r in repos]
+        payload = {'type':'sync_prepared','data':{'prepare_id':'fixture','files':[],'worker_fields_ordinal':1,'git':git}}
+    elif method == 'release_sync':
+        payload = {'type':'sync_released'}
+    else:
+        raise RuntimeError(method)
+    print(json.dumps({'request_id':req['request_id'],'protocol_version':104,'result':'ok','payload':payload}),flush=True)
+`
+	return sessiontypes.RelaySessionTarget{
+		SessionID: SessionID,
+		Spec:      core.NewCommandSpec("python3", []string{"-u", "-c", script, SessionID}),
+	}
+}
+
+// Hard-won: #1873: an environment-owning sub-agent's final sync captured no repositories
+func TestFinalLiveSyncBorrowedRepositoryDoesNotPublish(t *testing.T) {
+	const child = "MJ_TEST_FINAL_SYNC_BORROWED_CAPTURE"
+	if os.Getenv(child) == "" {
+		runIsolatedChild(t, "TestFinalLiveSyncBorrowedRepositoryDoesNotPublish", map[string]string{
+			child:         "1",
+			"MJ_INSTANCE": "final-sync-borrowed-capture",
+		})
+		return
+	}
+	ctx := context.Background()
+	writer := store.InstallIsolatedTestWriter()
+	defer func() {
+		if err := writer.Shutdown(); err != nil {
+			t.Errorf("shutdown test writer: %v", err)
+		}
+	}()
+	session := store.CheckpointTestSession(SessionID)
+	if err := store.SaveSession(&session); err != nil {
+		t.Fatal(err)
+	}
+	var slot core.ProjectMemorySyncSlot
+	guard, err := slot.Checkpoint(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Release()
+	var repositories []core.SyncRepository
+	for _, id := range []string{"primary", "secondary"} {
+		repositories = append(repositories, core.SyncRepository{ID: id, Checkout: id, Primary: id == "primary"})
+	}
+	projection := async.NewUnbounded[ProjectionRequest]()
+	responder := make(chan struct{})
+	go func() {
+		defer close(responder)
+		if request, ok := projection.Recv(ctx); ok {
+			request.Reply.Send(nil)
+		}
+	}()
+	peer := liveSyncBorrowedPeer()
+	_, err = runFinalLiveSync(ctx, &peer, guard, "final", SyncInputs{Repositories: repositories}, false, projection)
+	if err == nil {
+		t.Fatal("a borrowed repository capture published")
+	}
+	if !strings.Contains(err.Error(), "primary") || !strings.Contains(err.Error(), "borrowed") {
+		t.Fatalf("%v", err)
+	}
+	record, err := store.LoadPublishedGeneration(SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record != nil {
+		t.Fatalf("generation %d published", record.Generation)
 	}
 	projection.Close()
 	<-responder

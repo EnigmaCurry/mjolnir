@@ -51,10 +51,10 @@ INTERNED_VIEWER_FIELDS = (
 # pin moves, and the worker then tries to install a harness the fixture never
 # provided.
 _HARNESS_PINS = (
-    pathlib.Path(__file__).resolve().parents[2] / "mj-core/src/harness_runtime.rs"
+    pathlib.Path(__file__).resolve().parents[2] / "go/internal/core/harness_runtime.go"
 ).read_text()
 MANAGED_CODEX_INSTALL_ID = re.search(
-    r'install_id: "(brokkai-codex-acp-[^"]+)"', _HARNESS_PINS
+    r'InstallID: "(brokkai-codex-acp-[^"]+)"', _HARNESS_PINS
 ).group(1)
 CODEX_ACP_VERSION = MANAGED_CODEX_INSTALL_ID.split("-acp-")[1].split("_")[0]
 
@@ -825,22 +825,6 @@ for line in sys.stdin:
                             },
                         },
                     })
-            report_execution("idle")
-            send({"jsonrpc": "2.0", "id": ident, "result": {"stopReason": "end_turn"}})
-            continue
-        if text == "help":
-            say("\\n".join([
-                "I am Mjolnir's scripted test agent: no model, no tokens. Type one of these:",
-                "",
-                "- `help`: this list",
-                "- `live tool call`: a tool call that runs and shows its output",
-                "- `live slow turn`: a 20-second turn, to interrupt",
-                "- `live elicitation`: a form with every kind of field (text, yes/no, one choice, several)",
-                "- `live permission`: a permission request to run a command (Allow once / Reject once)",
-                "",
-                "Anything else gets the reply `reliability reply: <what you typed>`.",
-                "None of these takes arguments: type them exactly.",
-            ]))
             report_execution("idle")
             send({"jsonrpc": "2.0", "id": ident, "result": {"stopReason": "end_turn"}})
             continue

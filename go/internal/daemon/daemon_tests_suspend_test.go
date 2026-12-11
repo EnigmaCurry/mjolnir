@@ -31,6 +31,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
 	"github.com/BrokkAi/mjolnir/go/internal/sessiontypes"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
+	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 	"github.com/BrokkAi/mjolnir/go/internal/worker"
 )
 
@@ -142,7 +143,7 @@ func TestCloseRefusesRealWorkerStartingWithoutHoldingBarrier(t *testing.T) {
 	defer func() {
 		stopWorker()
 		if !workerFinished {
-			<-workerDone
+			<-workerDone //nolint:errcheck // the stop this asked for
 		}
 	}()
 	for deadline := time.Now().Add(suspendTestBound); ; time.Sleep(10 * time.Millisecond) {
@@ -188,11 +189,9 @@ func TestCloseRefusesRealWorkerStartingWithoutHoldingBarrier(t *testing.T) {
 	if got, found := resumeDurableState(t, id); !found || got != core.SessionStateRunning {
 		t.Fatalf("session state = %v (found %v), want Running", got, found)
 	}
-	released := false
-	for deadline := time.Now().Add(suspendTestBound); !released; time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(suspendTestBound); ; time.Sleep(10 * time.Millisecond) {
 		if handle.SyncNow(ctx) == nil {
 			if snapshot := handle.CurrentView().Snapshot; snapshot != nil && snapshot.Operational.Get().CheckpointBarrier == nil {
-				released = true
 				break
 			}
 		}
@@ -848,6 +847,99 @@ func TestSpawnOrchestratorChecksDestinationAndPersistsOnlyExplicitRepositoryBund
 	}
 }
 
+// The orchestrator a parent spawns is sized from the bundle it is created
+// with, ahead of the destination target's default and the host's remembered
+// row -- the same resolution list_targets reports for that target. Bundle
+// sizes below the useful minimum are refused by config validation now, so
+// the spawn probe uses a plain (sizeless) bundle on a target configured
+// below the minimum: a spawn sized from the baseline or the remembered row
+// instead would pass the minimum check and fail later at placement.
+func TestSpawnOrchestratorSizesTheChildFromTheParentBundleDefault(t *testing.T) {
+	suspendSkipUnlessUnix(t)
+	if !inIsolatedParkedTest(t) {
+		return
+	}
+	installIsolatedWriter(t)
+	ctx, cancel := context.WithTimeout(t.Context(), suspendTestBound)
+	defer cancel()
+	config := core.DefaultConfig()
+	config.Targets["local"] = core.TargetTemplateLocalBare{}
+	template, err := core.UnmarshalTargetTemplateJSON([]byte(`{"kind": "local-podman", "cpus": "1", "memory": "2g"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.Targets["container"] = template
+	bundleCPUs, bundleMemory := "20", "64g"
+	github := "https://github.com/example/p1.git"
+	config.Bundles["sized"] = core.ProjectBundle{
+		PrimaryRepo:  "app",
+		Repositories: []core.ProjectRepository{{ID: "app", Github: &github, Destination: "app"}},
+		CPUs:         &bundleCPUs,
+		Memory:       &bundleMemory,
+	}
+	config.Bundles["plain"] = core.ProjectBundle{
+		PrimaryRepo:  "app",
+		Repositories: []core.ProjectRepository{{ID: "app", Github: &github, Destination: "app"}},
+	}
+	config = config.WithLocalTargets()
+	for id := range config.DefaultTargets {
+		config.DisabledTargets[id] = struct{}{}
+	}
+	if err := config.Save(); err != nil {
+		t.Fatal(err)
+	}
+	workspace, err := store.CreateWorkspace("Sized orchestrator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const parentID = "11111111111111111111111111111111"
+	parent := runtimeTestSession(parentID, workspace.ID, core.SessionStateRunning)
+	policy := core.SubagentPolicy{Mode: core.SubagentPolicyMjolnir, Orchestrators: true}
+	parent.Subagents = &policy
+	parent.BundleID = "plain"
+	parent.Project = &core.ProjectBundleSnapshot{
+		Bundle: core.ProjectBundle{
+			PrimaryRepo:  "app",
+			Repositories: []core.ProjectRepository{{ID: "app", Github: &github, Destination: "app"}},
+		},
+		Identities:     map[string]core.RepositoryIdentity{"app": core.RepositoryIdentityFromRemote(github)},
+		NetworkSources: map[string]core.NetworkGitSource{},
+	}
+	resumeSaveSession(t, &parent)
+	runtime := testRuntimeStateLoadingTheStore(t)
+
+	// The sizing the spawn uses for this target resolves to the bundle
+	// default even with a remembered row on the host.
+	metadata := wiretypes.RuntimeMetadata{}
+	metadata.ContainerSizes.Insert("local", core.HostContainerSize{Cpus: 6, MemoryBytes: 64 << 30})
+	sizing, sized := snapshotTargetContainerSizing(template, &metadata, nil, config.BundleContainerSize("sized"))
+	if !sized {
+		t.Fatal("the container target has no sizing")
+	}
+	if want := (core.HostContainerSize{Cpus: 20, MemoryBytes: 64 << 30}); sizing.def != want || sizing.source != core.ContainerSizeSourceBundle {
+		t.Fatalf("sizing = %+v (%s), want the bundle default %+v (bundle)", sizing.def, sizing.source, want)
+	}
+
+	target := "container"
+	request := core.SubagentToolRequest{
+		RequestID:            "spawn-orchestrator-sized",
+		OriginatingCommandID: nil,
+		CreatedAtMs:          0,
+		Action: core.SubagentToolActionSpawnOrchestrator{
+			TaskName:     "orchestrate",
+			Instructions: "coordinate",
+			Target:       &target,
+		},
+	}
+	_, failure := runtime.startOrchestratorSession(ctx, parentID, request, nil)
+	if failure == nil {
+		t.Fatal("the spawn was accepted, want the bundle-sized minimum refusal")
+	}
+	if text := errorChainText(failure); !strings.Contains(text, "at least 2 CPUs") || strings.Contains(text, "placement backend") {
+		t.Fatalf("the spawn failed with %q, want the minimum-size refusal from the resolved default", text)
+	}
+}
+
 func TestSpawnOrchestratorCloseClearsResumeForAnAlreadyStoppedOwner(t *testing.T) {
 	suspendSkipUnlessUnix(t)
 	if !inIsolatedParkedTest(t) {
@@ -921,7 +1013,7 @@ func TestCloseOfParkedOwningChildRollsBackAfterCheckpointOnlyStartFails(t *testi
 	parentSession := runtimeTestSession(parent, workspace.ID, core.SessionStateRunning)
 	resumeSaveSession(t, &parentSession)
 	record := runtimeTestSession(child, workspace.ID, core.SessionStateParked)
-	root := t.TempDir()
+	root := core.ShortTempDir(t)
 	workerRoot := filepath.Join(root, child)
 	if err := os.Mkdir(workerRoot, 0o777); err != nil {
 		t.Fatal(err)
@@ -961,6 +1053,61 @@ func TestCloseOfParkedOwningChildRollsBackAfterCheckpointOnlyStartFails(t *testi
 	for _, call := range strings.Split(string(calls), "\n") {
 		if strings.HasPrefix(call, "worker run") {
 			t.Fatalf("checkpoint-only start should fail before launching a worker: %s", calls)
+		}
+	}
+}
+
+// A close that fails inside its lifecycle answers the MCP caller with the
+// reference the persisted public failure carries, so the caller can find
+// the daemon-log entry for the same operation.
+func TestCloseOrchestratorFailureCarriesTheLifecycleReference(t *testing.T) {
+	suspendSkipUnlessUnix(t)
+	if !inIsolatedParkedTest(t) {
+		return
+	}
+	installIsolatedWriter(t)
+	ctx, cancel := context.WithTimeout(t.Context(), suspendTestBound)
+	defer cancel()
+	workspace, err := store.CreateWorkspace("Already quiescent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		parent = "55555555555555555555555555555555"
+		child  = "66666666666666666666666666666666"
+	)
+	parentSession := runtimeTestSession(parent, workspace.ID, core.SessionStateRunning)
+	resumeSaveSession(t, &parentSession)
+	record := runtimeTestSession(child, workspace.ID, core.SessionStateParked)
+	root := core.ShortTempDir(t)
+	workerRoot := filepath.Join(root, child)
+	if err := os.Mkdir(workerRoot, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	record.Target = core.TargetLocatorLocalBare{WorkerRoot: workerRoot}
+	project := filepath.Join(root, "project")
+	if err := os.Mkdir(project, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	record.ProjectDirectory = &project
+	resumeRegisterSubagent(t, &record, runtimeTestSubagent(child, parent), true)
+	// Fail before spawning any worker, while attempting to read the installed launch.
+	if err := os.WriteFile(filepath.Join(workerRoot, "launch.json"), []byte("{"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	state := testRuntimeStateLoadingTheStore(t)
+	if _, err := state.closeOrchestrator(ctx, child); err == nil {
+		t.Fatal("closing a parked child with an unreadable launch succeeded")
+	} else {
+		text := errorChainText(err)
+		if !strings.Contains(text, core.CloseFailurePrefix) {
+			t.Fatalf("the close failure %q lacks the public prefix %q", text, core.CloseFailurePrefix)
+		}
+		if !strings.Contains(text, "Reference lifecycle-") {
+			t.Fatalf("the close failure %q lacks the lifecycle reference", text)
+		}
+		if strings.Count(text, "Reference lifecycle-") != 1 {
+			t.Fatalf("the close failure %q repeats the lifecycle reference", text)
 		}
 	}
 }

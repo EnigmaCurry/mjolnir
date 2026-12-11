@@ -92,7 +92,7 @@ func ReadAPIEndpoint() (*APIEndpointMetadata, error) {
 }
 
 func ReadAPIEndpointFrom(path string) (*APIEndpointMetadata, error) {
-	body, err := os.ReadFile(path)
+	body, err := core.ReadSharedFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -243,7 +243,7 @@ func ReadContainerOwner() (*ContainerDaemonRecord, error) {
 }
 
 func readContainerOwnerAt(path string) (*ContainerDaemonRecord, error) {
-	body, err := os.ReadFile(path)
+	body, err := core.ReadSharedFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -2080,7 +2080,7 @@ func ReadMetadataAny() (DaemonMetadata, error) {
 }
 
 func readMetadataAt(path string) (DaemonMetadata, error) {
-	body, err := os.ReadFile(path)
+	body, err := core.ReadSharedFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return DaemonMetadata{}, DaemonNotRunning{MetadataPath: path}
 	}
@@ -2221,6 +2221,9 @@ func (c *DaemonClient) replace(next *DaemonClient) {
 }
 
 func (c *DaemonClient) Pid() uint32 { return c.metadata.Pid }
+
+// BuildVersion is the `build_version` the connected daemon published.
+func (c *DaemonClient) BuildVersion() string { return c.metadata.BuildVersion }
 
 // Connector is the connector-owned SSH origin; never inferred from
 // daemon-host placement.

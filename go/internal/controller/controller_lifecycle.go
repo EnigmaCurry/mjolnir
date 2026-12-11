@@ -311,7 +311,6 @@ func (c *Controller) prepareCheckpointStop(ctx context.Context, admission *core.
 			}
 			if !owningSuspend && restart != nil {
 				reason := *restart
-				restart = nil
 				dropHeldRelay(heldRelay)
 				return false, false, c.restartAfterRefusedOriginDelta(ctx, admission, sessionID, executor, manager, attempt, previous, errors.New(reason))
 			}
@@ -721,6 +720,28 @@ func (c *Controller) rollbackFinalCapture(ctx context.Context, admission *core.S
 	return errorArg
 }
 
+// finalCheckpointWorkerProtocol is the oldest worker protocol the final
+// checkpoint accepts. Managed linked-worktree capture needs 106. An
+// environment-owning sub-agent needs 114 as well (#1873): a worker kept
+// across a daemon upgrade at 106-113 still answers every repository
+// borrowed from the managed-subagent launch marker, so replacing it
+// here, before the final sync, is what keeps a valid close from rolling
+// back after quiescence. Top-level sessions and borrowing sub-agents
+// keep the older requirement: their pre-114 workers already capture, or
+// borrow, correctly, so they are not sent through an extra restart.
+func (c *Controller) finalCheckpointWorkerProtocol(sessionID string, repositories *[]core.SyncRepository, historyOnly bool) uint32 {
+	if historyOnly || !c.State.Subagents.ContainsKey(sessionID) {
+		return core.RelayManagedWorktreeSyncProtocol
+	}
+	if owns, known := c.State.OwnsEnvironment(sessionID); !known || !owns {
+		return core.RelayManagedWorktreeSyncProtocol
+	}
+	if repositories != nil && !slices.ContainsFunc(*repositories, func(repository core.SyncRepository) bool { return !repository.Borrowed }) {
+		return core.RelayManagedWorktreeSyncProtocol
+	}
+	return core.RelaySyncRepositoryBorrowedProtocol
+}
+
 func (c *Controller) takeFinalCheckpoint(ctx context.Context, admission *core.SessionAdmission, sessionID string, operation string, repositories *[]core.SyncRepository, historyOnly bool, consent *core.SuspendConsent, moveKeep *core.MoveKeep, acceptedOrigins map[string]core.AcceptedOrigin, executor core.CommandExecutor, manager *sessionruntime.SessionManagerControl, originDelta *originDeltaSuspend, previous *core.SessionRecord, heldRelay *controllerRelayLease, beforeClose BeforeClose, harnessFailure *core.WorkerHarnessStartupFailure, owningSuspend bool, settlement SuspendSettlement, exclusivity latchExclusivity, relaySealed *bool) (finalCheckpointOutcome, error) {
 	legacy, sealed, err := c.prepareCheckpointStop(
 		ctx,
@@ -771,7 +792,8 @@ func (c *Controller) takeFinalCheckpoint(ctx context.Context, admission *core.Se
 	}
 	// Recovery may reattach an older checkpoint-only worker. Replace it
 	// with the current build before asking the actor for its final sync.
-	if *heldRelay != nil && controllerRelayLeaseConnectionMut(heldRelay).ProtocolVersion() < core.RelayManagedWorktreeSyncProtocol {
+	requiredProtocol := c.finalCheckpointWorkerProtocol(sessionID, repositories, historyOnly)
+	if *heldRelay != nil && controllerRelayLeaseConnectionMut(heldRelay).ProtocolVersion() < requiredProtocol {
 		if relay := takeHeldRelay(heldRelay); relay != nil {
 			controllerRelayLeaseRelease(relay)
 		}
@@ -793,7 +815,7 @@ func (c *Controller) takeFinalCheckpoint(ctx context.Context, admission *core.Se
 				sessiontypes.LifecycleFailureReasonCheckpoint,
 			)
 		}
-		if controllerRelayLeaseConnectionMut(&relay).ProtocolVersion() < core.RelayManagedWorktreeSyncProtocol {
+		if controllerRelayLeaseConnectionMut(&relay).ProtocolVersion() < requiredProtocol {
 			controllerRelayLeaseRelease(relay)
 			err := checkpointWorkerUpgradeError(errors.New("upgraded worker does not support final live sync"), true)
 			return nil, withLifecycleFailureReason(
@@ -921,7 +943,6 @@ seal:
 				return nil, errors.New("source-cut rollback has no failure")
 			}
 			rolledBack := c.rollbackFinalCapture(ctx, admission, sessionID, executor, manager, attempt, previous, heldRelay, failure)
-			failure = nil
 			if checkpointFailure {
 				rolledBack = withLifecycleFailureReason(rolledBack, sessiontypes.LifecycleFailureReasonCheckpoint)
 			}
@@ -1260,7 +1281,23 @@ func (c *Controller) ResolveSuspendBlockers(sessionID string, executor core.Comm
 
 func (c *Controller) SuspendPreflight(sessionID string, dryRun bool, withoutCheckpoint bool, historyOnly bool, executor core.CommandExecutor) (core.SuspendPreflight, error) {
 	preflight, _, err := c.checkpointPreflight(sessionID, dryRun, withoutCheckpoint, historyOnly, preflightCapture{}, executor)
-	return preflight, err
+	if err != nil {
+		return preflight, err
+	}
+	// The close refuses this Move before it looks at Git, so a preflight
+	// that left it out would report a session ready that cannot suspend.
+	operation, err := store.LoadMoveOperation(sessionID)
+	if err != nil {
+		return core.SuspendPreflight{}, err
+	}
+	if operation != nil && closeRefusedByUnsealedMove(operation) {
+		preflight.Blockers = append(preflight.Blockers, core.SuspendBlocker{
+			Kind:   core.SuspendBlockerUnsealedMoveSource,
+			Paths:  []string{},
+			Remedy: sessiontypes.UnsealedMoveSourceRemedy,
+		})
+	}
+	return preflight, nil
 }
 
 func (c *Controller) checkpointPreflight(sessionID string, dryRun bool, withoutCheckpoint bool, historyOnly bool, capture preflightCapture, executor core.CommandExecutor) (core.SuspendPreflight, []struct {
@@ -4298,7 +4335,9 @@ func verifyPublishedSuspendMirror(sessionID string, record *core.SessionRecord, 
 			return err
 		}
 		if len(missing) != 0 {
-			return errors.New("mirror is missing repositories")
+			// Name them: the repository and its capture are what an
+			// operator has to look at (#1873).
+			return fmt.Errorf("mirror is missing repositories: %s", strings.Join(missing, ", "))
 		}
 	}
 	return nil
