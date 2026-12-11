@@ -1913,6 +1913,18 @@ func TestAMasterOpenTimesOutDuringHandshakeAndHonorsTheUsersShorterBudget(t *tes
 	}
 }
 
+// fork: Port of the_master_opener_detaches_so_a_jump_helper_survives_it.
+func TestMasterOpenerDetachesSoAJumpHelperSurvivesIt(t *testing.T) {
+	ssh := sshPlainTarget("host")
+	socket := "/tmp/mj-ssh-test-master"
+	if open := masterOpenCommand(&ssh, socket); !open.Detaches {
+		t.Fatal("masterOpenCommand must set Detaches = true so ProxyJump/ProxyCommand helpers survive opener exit")
+	}
+	if check := masterCheckCommand(&ssh, socket); check.Detaches {
+		t.Fatal("masterCheckCommand must not detach")
+	}
+}
+
 func TestSessionArgsForbidADirectConnection(t *testing.T) {
 	skipUnlessUnix(t)
 	dir := sshSharingSocketDir(t)

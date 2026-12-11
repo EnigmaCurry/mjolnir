@@ -2020,7 +2020,12 @@ func masterOpenCommand(ssh *SshTarget, socket string) CommandSpec {
 		"-o", "ControlPersist="+controlPersist,
 		ssh.Destination,
 	)
-	return NewCommandSpec("ssh", args).WithSSHDestination(ssh.Destination).WithPurpose("open a shared SSH connection")
+	// fork: the opener detaches so a ProxyJump / -J / ProxyCommand helper
+	// started in the opener's process group before `ssh -f` forks the master
+	// survives when the opener exits; ssh stops the helper when the master exits.
+	command := NewCommandSpec("ssh", args).WithSSHDestination(ssh.Destination).WithPurpose("open a shared SSH connection")
+	command.Detaches = true
+	return command
 }
 
 // LeasedSlot is the shard a lease holds.
