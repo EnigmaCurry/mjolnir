@@ -370,14 +370,28 @@ func TestTokenCredentialRedactsInFormatJSONAndSlog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("json.Marshal: %v", err)
 	}
-	if strings.Contains(string(rawJSON), secret) || !strings.Contains(string(rawJSON), "<redacted>") {
-		t.Fatalf("json.Marshal leaked or failed to redact: %s", rawJSON)
+	if strings.Contains(string(rawJSON), secret) {
+		t.Fatalf("json.Marshal leaked secret: %s", rawJSON)
+	}
+	var decoded map[string]string
+	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if decoded["token"] != "<redacted>" {
+		t.Fatalf("json.Marshal token = %q, want <redacted> (raw: %s)", decoded["token"], rawJSON)
 	}
 
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
 	logger.Info("credential check", "cred", cred)
-	if strings.Contains(logBuf.String(), secret) || !strings.Contains(logBuf.String(), "<redacted>") {
-		t.Fatalf("slog leaked or failed to redact: %s", logBuf.String())
+	if strings.Contains(logBuf.String(), secret) {
+		t.Fatalf("slog leaked secret: %s", logBuf.String())
+	}
+	var logEntry map[string]any
+	if err := json.Unmarshal(logBuf.Bytes(), &logEntry); err != nil {
+		t.Fatalf("unmarshal slog JSON: %v", err)
+	}
+	if credStr, ok := logEntry["cred"].(string); !ok || !strings.Contains(credStr, "<redacted>") {
+		t.Fatalf("slog cred = %#v, want redacted string", logEntry["cred"])
 	}
 }
