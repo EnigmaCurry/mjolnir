@@ -173,7 +173,9 @@ test("mj.ts hands daemon, CLI and agent-face text to the terminal only through d
   assert.match(src, /registerEntryRenderer\("mj-note"[\s\S]{0,300}cleanLine\(l\)/);
 
   // Conversation entries: every renderer draws them through entryLines, which keeps colour only and resets each line.
-  assert.match(src, /officer : cleanColored\(entry\.label \?\? ""\)/);
+  assert.match(src, /const label = entrySpeakerLabel\(entry\.role, entry\.label, officer\);/);
+  const headerSrc = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "header.ts"), "utf8");
+  assert.match(headerSrc, /const clean = officerTitle \? cleanName\(officerTitle\) : "";[\s\S]{0,120}cleanColored\(rawLabel \?\? ""\)/);
   assert.match(src, /`\$\{cleanColored\(entry\.glyph \?\? ""\)\} \$\{label\}`/);
   assert.match(src, /const raw = entry\.lines\.map\(\(line\) => cleanColored\(line\)\);/);
   assert.match(src, /return \[truncateToWidth\(head, width\), \.\.\.body\]\.map\(endStyled\);/);

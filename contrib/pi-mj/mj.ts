@@ -54,6 +54,7 @@ import { Editor, type EditorTheme, Markdown, matchesKey, Text, truncateToWidth, 
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -75,6 +76,16 @@ import {
   type ThreadOverlayHandle,
 } from "./elicitation.ts";
 import { cleanColored, cleanLine, cleanMessage, cleanName, cleanOfficer, cleanRow, cleanSettings, createStreamCleaner, endStyled } from "./display.ts";
+import {
+  aboardSubagents,
+  entrySpeakerLabel,
+  MAX_ABOARD_SUBAGENT_ROWS,
+  nextSubagentExpiryMs,
+  renderThreadHeader,
+  resolveSessionOfficer,
+  type AboardSubagentsResult,
+  type ShipOfficer,
+} from "./header.ts";
 import { foldChildren, foldText, isInactive, orderRows, stampRows, type Stamps } from "./order.ts";
 import {
   applyScrollDelta,
@@ -150,6 +161,7 @@ interface Row {
   /** Summary rows carry only the ids of open question forms. */
   pending_elicitation_ids?: string[];
   subagent_parent_id?: string | null;
+  subagent_task_name?: string;
   activity?: string;
   /** Changes whenever the session's config options (model, effort, ...) do. */
   config_options_ref?: string;
@@ -315,6 +327,16 @@ const sleep = (ms: number, signal?: AbortSignal) =>
  * `agent-construct` sets it: Glyph Construct's own session.
  */
 const ROOT = (process.env.MJ_PI_ROOT ?? "").trim();
+/**
+ * Local ship officer key when pi is launched as a native officer's console
+ * (`AGENT_FACE_CONSOLE_OF=construct` in `agent-construct`; `"session"` in
+ * `agent-officer`, whose officer comes from `agent-face away` instead).
+ */
+const CONSOLE_OF = (process.env.AGENT_FACE_CONSOLE_OF ?? "").trim();
+
+function constructSessionFile(): string {
+  return join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "agent-face", "construct-session");
+}
 
 class Daemon {
   private endpoint: Promise<Endpoint> | undefined;
@@ -456,6 +478,10 @@ interface Attached {
 export default function (pi: ExtensionAPI) {
   const daemon = new Daemon();
   const sessions = new Map<string, Row>();
+  /** Monotonic counter bumped whenever `sessions` changes in `applyFrame`. */
+  let feedRevision = 0;
+  /** Direct children indexed by `subagent_parent_id`, rebuilt once per feed frame. */
+  const childrenByParent = new Map<string, Row[]>();
   /**
    * Workspace id → its REAL name, as the daemon has it: what goes back to
    * the daemon and `mj` (`--workspace`). Shown only through workspaceLabel.
@@ -588,16 +614,33 @@ export default function (pi: ExtensionAPI) {
    * Mjolnir runs aboard as an officer of its own. Who they are ("Lt. Tova
    * Hale") and where they are on the ship ("Main Bridge, the conn"), from
    * `agent-face away` on this computer; nothing where agent-face is not
-   * installed. Read every few seconds while the map is open or a session
-   * is attached, and the map redrawn when it changes.
+   * installed. Native local officers (such as Glyph Construct's own session,
+   * which connects directly to the local face with `AGENT_FACE_AWAY=0` and
+   * therefore never appears in `agent-face away`) are resolved from
+   * `AGENT_FACE_CONSOLE_OF` (for `ROOT`) and `~/.config/agent-face/construct-session`,
+   * with their post read from `agent-face post` when available.
    */
-  interface Officer {
-    title: string;
-    /** Their name on the ship: the key they are known by there. */
-    name?: string;
-    place?: string;
-    /** The computer its agent runs on. */
-    machine?: string;
+  type Officer = ShipOfficer;
+  const officers = new Map<string, Officer>();
+  const localPlaces = new Map<string, string>();
+  let constructSessionId: string | undefined;
+  let constructReading = false;
+  let officersRevision = 0;
+  let shipAboardSet: ReadonlySet<string> | null = null;
+  let officersRead = 0;
+  let officersReading = false;
+  let officersReady = false;
+  let postsRead = 0;
+  let postsReading = false;
+  let noFace = false;
+  let officersTimer: ReturnType<typeof setInterval> | undefined;
+  function currentOfficerOf(id: string | undefined): Officer | undefined {
+    return resolveSessionOfficer(id, officers, {
+      rootSessionId: ROOT || undefined,
+      consoleOf: CONSOLE_OF || undefined,
+      constructSessionId,
+      localPlaces,
+    });
   }
   /**
    * Tells pi's other extensions whose officer the attached session is (or
@@ -606,20 +649,95 @@ export default function (pi: ExtensionAPI) {
    */
   let announced = "";
   function announce(): void {
-    const o = attached ? officers.get(attached.id) : undefined;
+    const o = attached ? currentOfficerOf(attached.id) : undefined;
     const now = o ? { ...o, session: attached!.id } : null;
     const key = JSON.stringify(now);
     if (key === announced) return;
     announced = key;
     pi.events.emit("ship:officer", now);
   }
-  const officers = new Map<string, Officer>();
-  let officersRead = 0;
-  let officersReading = false;
-  let noFace = false;
-  let officersTimer: ReturnType<typeof setInterval> | undefined;
+  function redrawOfficers(): void {
+    officersRevision += 1;
+    announce();
+    mapRedraw?.();
+    widgetRedraw?.();
+    threadRedraw?.();
+  }
+  function refreshConstructSessionId(): void {
+    if (constructReading) return;
+    constructReading = true;
+    void readFile(constructSessionFile(), "utf8")
+      .then(
+        (raw) => raw.trim() || undefined,
+        () => undefined,
+      )
+      .then((next) => {
+        constructReading = false;
+        if (!live || next === constructSessionId) return;
+        constructSessionId = next;
+        redrawOfficers();
+      });
+  }
+  // Prime the Construct session id asynchronously at startup (never synchronously on render).
+  refreshConstructSessionId();
+  function needsLocalPosts(): boolean {
+    const hasConsoleLocal = Boolean(CONSOLE_OF && CONSOLE_OF.toLowerCase() !== "session");
+    const hasConstruct = Boolean(constructSessionId);
+    if (!hasConsoleLocal && !hasConstruct) return false;
+    if (mapRedraw) return true;
+    return Boolean(
+      attached &&
+        ((hasConsoleLocal && attached.id === ROOT) || (hasConstruct && attached.id === constructSessionId)),
+    );
+  }
+  function clearLocalPlaces(): void {
+    if (localPlaces.size > 0) {
+      localPlaces.clear();
+      redrawOfficers();
+    }
+  }
+  function readLocalPosts(): void {
+    if (noFace || postsReading || Date.now() - postsRead < 3000 || !needsLocalPosts()) return;
+    postsReading = true;
+    // AGENT_FACE_AWAY=0: `agent-face post` talks to the local face even when MJ_SESSION_ID is set.
+    execFile("agent-face", ["post"], { timeout: 3000, env: { ...process.env, AGENT_FACE_AGENT: "none", AGENT_FACE_AWAY: "0" } }, (error, stdout) => {
+      postsReading = false;
+      postsRead = Date.now();
+      if (error) {
+        clearLocalPlaces();
+        return;
+      }
+      try {
+        const places = (JSON.parse(stdout).places ?? []) as { name?: string; who?: string | null; crowd?: string[] }[];
+        const next = new Map<string, string>();
+        for (const p of places) {
+          const placeName = cleanName(p.name ?? "");
+          if (!placeName) continue;
+          if (typeof p.who === "string" && p.who.trim()) next.set(p.who.trim().toLowerCase(), placeName);
+          if (Array.isArray(p.crowd)) {
+            for (const member of p.crowd) {
+              if (typeof member === "string" && member.trim()) next.set(member.trim().toLowerCase(), placeName);
+            }
+          }
+        }
+        const same = next.size === localPlaces.size && [...next].every(([k, v]) => localPlaces.get(k) === v);
+        if (same) return;
+        localPlaces.clear();
+        for (const [k, v] of next) localPlaces.set(k, v);
+        redrawOfficers();
+      } catch {
+        clearLocalPlaces();
+        // (Not JSON: an older agent-face. Nothing to show.)
+      }
+    });
+  }
   function readOfficers(): void {
-    if (noFace || officersReading || Date.now() - officersRead < 3000) return;
+    if (officersReading || Date.now() - officersRead < 3000) return;
+    refreshConstructSessionId();
+    if (noFace) {
+      officersRead = Date.now();
+      return;
+    }
     officersReading = true;
     // (As nobody's: run from pi, the face would take pi for an agent of its own.)
     execFile("agent-face", ["away"], { timeout: 3000, env: { ...process.env, AGENT_FACE_AGENT: "none" } }, (error, stdout) => {
@@ -627,22 +745,36 @@ export default function (pi: ExtensionAPI) {
       officersRead = Date.now();
       if (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") noFace = true;
+        if (officersReady) {
+          officersReady = false;
+          shipAboardSet = null;
+          clearLocalPlaces();
+          redrawOfficers();
+        }
         return;
       }
       try {
-        const list = (JSON.parse(stdout).officers ?? []) as { session?: string; from?: string; machine?: string; title?: string; name?: string; place?: { name?: string } }[];
+        const list = (JSON.parse(stdout).officers ?? []) as { session?: string; from?: string; machine?: string; title?: string; name?: string; task?: string; place?: { name?: string } }[];
         const next = new Map<string, Officer>();
         for (const o of list) {
-          if (o.session && (o.from ?? "mjolnir") === "mjolnir") next.set(o.session, cleanOfficer({ title: o.title || o.name || "", name: o.name || undefined, place: o.place?.name, machine: o.machine || undefined }));
+          if (o.session && (o.from ?? "mjolnir") === "mjolnir") next.set(o.session, cleanOfficer({ title: o.title || o.name || "", name: o.name || undefined, place: o.place?.name, machine: o.machine || undefined, task: o.task || undefined }));
         }
-        const same = next.size === officers.size && [...next].every(([k, v]) => officers.get(k)?.title === v.title && officers.get(k)?.place === v.place && officers.get(k)?.machine === v.machine);
+        const wasReady = officersReady;
+        officersReady = true;
+        readLocalPosts();
+        const same = wasReady && next.size === officers.size && [...next].every(([k, v]) => officers.get(k)?.title === v.title && officers.get(k)?.place === v.place && officers.get(k)?.machine === v.machine && officers.get(k)?.task === v.task);
         if (same) return;
         officers.clear();
         for (const [k, v] of next) officers.set(k, v);
-        announce();
-        mapRedraw?.();
-        widgetRedraw?.();
+        shipAboardSet = new Set(officers.keys());
+        redrawOfficers();
       } catch {
+        if (officersReady) {
+          officersReady = false;
+          shipAboardSet = null;
+          clearLocalPlaces();
+          redrawOfficers();
+        }
         // (Not JSON: an older agent-face. Nothing to show.)
       }
     });
@@ -653,10 +785,10 @@ export default function (pi: ExtensionAPI) {
       officersTimer.unref?.();
     }
   }
-  /** Session `id`'s officer on the ship, if it has one aboard. */
+  /** Session `id`'s officer on the ship, if it has one aboard (cached; polls asynchronously). */
   function officerOf(id: string | undefined): Officer | undefined {
     readOfficers();
-    return id ? officers.get(id) : undefined;
+    return currentOfficerOf(id);
   }
 
   /**
@@ -676,7 +808,7 @@ export default function (pi: ExtensionAPI) {
     // Everything of the entry's is the daemon's: its colours are kept, every
     // other control sequence goes (display.ts), and each drawn line ends with
     // a reset so a colour it left open runs on into nothing.
-    const label = officer && entry.role === "agent" ? officer : cleanColored(entry.label ?? "");
+    const label = entrySpeakerLabel(entry.role, entry.label, officer);
     const head = theme.fg(toneColor(entry.tone) as never, `${cleanColored(entry.glyph ?? "")} ${label}`) +
       (title ? theme.fg("dim", ` · ${title}`) : "");
     const raw = entry.lines.map((line) => cleanColored(line));
@@ -1279,6 +1411,18 @@ export default function (pi: ExtensionAPI) {
       }
     }
     cursor = frame.cursor;
+    feedRevision += 1;
+    childrenByParent.clear();
+    for (const r of sessions.values()) {
+      if (!r.subagent_parent_id) continue;
+      let list = childrenByParent.get(r.subagent_parent_id);
+      if (!list) {
+        list = [];
+        childrenByParent.set(r.subagent_parent_id, list);
+      }
+      list.push(r);
+    }
+    stampRows(sessions.values(), stamps, Date.now());
     activeFormWatch?.sync();
     for (const [id, version] of Object.entries(frame.conversation_versions ?? {})) {
       versions.set(id, version.latest_seq);
@@ -3390,6 +3534,11 @@ export default function (pi: ExtensionAPI) {
       const renderedEntries = new Map<number, { seq: number; lines: string[] }>();
       let flash: { text: string; tone: "accent" | "warning" | "error" } | undefined;
       let flashTimer: ReturnType<typeof setTimeout> | undefined;
+      let subagentExpiryTimer: ReturnType<typeof setTimeout> | undefined;
+      let cachedAboardKey = "";
+      let cachedAboard: AboardSubagentsResult = { shown: [], overflow: 0, total: 0 };
+      let cachedExpiryAt: number | null = null;
+      let expiryGeneration = 0;
       const showFlash = (text: string, tone: "accent" | "warning" | "error" = "accent"): void => {
         if (closed) return;
         flash = { text: cleanLine(text), tone };
@@ -3409,6 +3558,8 @@ export default function (pi: ExtensionAPI) {
         closed = true;
         if (flashTimer) clearTimeout(flashTimer);
         flashTimer = undefined;
+        if (subagentExpiryTimer) clearTimeout(subagentExpiryTimer);
+        subagentExpiryTimer = undefined;
         threadRedraw = undefined;
         threadClose = undefined;
         overlayGate.unmount(handle);
@@ -3455,7 +3606,7 @@ export default function (pi: ExtensionAPI) {
           if (!chosenLabel) return;
           const picked = choices[labels.indexOf(chosenLabel)];
           if (!picked) return;
-          const who = officerTitle && picked.entry.role === "agent" ? officerTitle : picked.entry.label;
+          const who = entrySpeakerLabel(picked.entry.role, picked.entry.label, officerTitle);
           const res = await copyToClipboard(entryPlainText(picked.entry));
           showFlash(formatCopyNotice(who, res), !res.ok ? "error" : res.multiplexer ? "warning" : "accent");
           return;
@@ -3545,11 +3696,51 @@ export default function (pi: ExtensionAPI) {
           const rows = typeof tui?.terminal?.rows === "number" ? tui.terminal.rows : process.stdout.rows || 40;
           const row = sessions.get(a.id);
           const officer = officerOf(a.id);
-          const head =
-            theme.fg("accent", `◆ ${officer?.title ?? "Agent"}`) +
-            theme.fg("dim", ` · ${short(a.id)} ${a.title} → ${phase(row)}`) +
-            (officer?.place ? theme.fg("dim", ` · ${officer.place}`) : "") +
-            (officer?.machine ? theme.fg("dim", ` · ${officer.machine}`) : "");
+          const input = editor.render(width);
+          // Leave room for the header, rules, input, help, and at least 4 lines of conversation.
+          const subBudget = Math.max(0, rows - 4 - input.length - 4);
+          const maxSubRows = Math.min(MAX_ABOARD_SUBAGENT_ROWS, subBudget);
+          const aboardKey = `${feedRevision}:${officersRevision}:${maxSubRows}:${expiryGeneration}`;
+          if (aboardKey !== cachedAboardKey) {
+            cachedAboardKey = aboardKey;
+            const now = Date.now();
+            const kids = childrenByParent.get(a.id) ?? [];
+            cachedAboard =
+              maxSubRows > 0
+                ? aboardSubagents(kids, a.id, { now, stamps, officers, shipAboard: shipAboardSet, maxRows: maxSubRows })
+                : { shown: [], overflow: 0, total: 0 };
+            const expiryMs = nextSubagentExpiryMs(kids, a.id, { now, stamps, shipAboard: shipAboardSet });
+            const nextExpiryAt = expiryMs === null ? null : now + expiryMs;
+            if (nextExpiryAt === null) {
+              if (subagentExpiryTimer) {
+                clearTimeout(subagentExpiryTimer);
+                subagentExpiryTimer = undefined;
+              }
+              cachedExpiryAt = null;
+            } else if (cachedExpiryAt === null || Math.abs(nextExpiryAt - cachedExpiryAt) > 100) {
+              if (subagentExpiryTimer) clearTimeout(subagentExpiryTimer);
+              cachedExpiryAt = nextExpiryAt;
+              if (!closed) {
+                subagentExpiryTimer = setTimeout(() => {
+                  subagentExpiryTimer = undefined;
+                  cachedExpiryAt = null;
+                  expiryGeneration += 1;
+                  if (!closed) tui.requestRender();
+                }, expiryMs!);
+                subagentExpiryTimer.unref?.();
+              }
+            }
+          }
+          const headerLines = renderThreadHeader({
+            sessionId: a.id,
+            sessionTitle: a.title,
+            phase: phase(row),
+            officer,
+            aboard: cachedAboard,
+            width,
+            theme,
+            truncate: truncateToWidth,
+          });
           const rule = theme.fg("dim", "─".repeat(width));
           // The conversation, from its last context clear (with any earlier pages loaded on demand).
           const body: string[] = [];
@@ -3605,13 +3796,13 @@ export default function (pi: ExtensionAPI) {
           for (const lines of a.notes) for (const line of lines) body.push(...wrapIndented(line, width, "  ").map((p) => theme.fg("dim", p)));
           if (a.pending.length) body.push(theme.fg("dim", `${a.pending.length} prompt${a.pending.length > 1 ? "s" : ""} waiting to be sent`));
           if (a.problem) body.push(...wrapIndented(cleanLine(a.problem), width, "").map((p) => theme.fg("error", p)));
-          const input = editor.render(width);
           const leave = atHome ? "/quit ends the console (it goes on)" : ROOT ? "esc or ctrl+d back to the console's session (it goes on)" : "esc or ctrl+d back to pi (it goes on)";
           const help = flash
             ? theme.fg(flash.tone, flash.text)
             : theme.fg("dim", `enter send · !cmd · /answer · /copy · wheel/pgup/pgdn scroll · ${leave} · F1 map · F2 rooms · F3 post`);
-          const room = Math.max(1, rows - 2 - input.length - 2);
-          editorStartRow = 2 + room + 1;
+          const topRows = headerLines.length + 1;
+          const room = Math.max(1, rows - topRows - input.length - 2);
+          editorStartRow = topRows + room + 1;
           editorHeight = input.length;
           lastMaxScroll = Math.max(0, body.length - room);
           scroll = Math.min(scroll, lastMaxScroll);
@@ -3624,7 +3815,7 @@ export default function (pi: ExtensionAPI) {
             const cut = truncateToWidth(line, width);
             return cut + " ".repeat(Math.max(0, width - visibleWidth(cut)));
           };
-          return [head, rule, ...shown, rule, ...input, help].map(fit).slice(0, rows);
+          return [...headerLines, rule, ...shown, rule, ...input, help].map(fit).slice(0, rows);
         },
         handleMouse(event: ThreadMouseEvent): ThreadMouseResult | undefined {
           const editorMouse = (editor as unknown as { handleMouse?: (e: ThreadMouseEvent) => ThreadMouseResult | undefined }).handleMouse;

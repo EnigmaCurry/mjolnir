@@ -38,12 +38,18 @@ export function cleanName(text: string): string {
   return sanitizeTerminalLine(String(text ?? ""));
 }
 
-/** A row of the daemon's feed as pi-mj keeps it: its title and activity cleaned, everything else as it came. */
-export function cleanRow<R extends { title: string; activity?: string }>(row: R): R {
+/** A row of the daemon's feed as pi-mj keeps it: its title, activity and sub-agent task name cleaned, everything else as it came. */
+export function cleanRow<R extends { title: string; activity?: string; subagent_task_name?: string }>(row: R): R {
   const title = cleanName(row.title ?? "");
   const activity = row.activity === undefined ? undefined : cleanName(row.activity);
-  if (title === row.title && activity === row.activity) return row;
-  return { ...row, title, ...(row.activity === undefined ? {} : { activity }) };
+  const subagentTaskName = row.subagent_task_name === undefined ? undefined : cleanName(row.subagent_task_name);
+  if (title === row.title && activity === row.activity && subagentTaskName === row.subagent_task_name) return row;
+  return {
+    ...row,
+    title,
+    ...(row.activity === undefined ? {} : { activity }),
+    ...(row.subagent_task_name === undefined ? {} : { subagent_task_name: subagentTaskName }),
+  };
 }
 
 /** A session's settings ("model", "effort", ...) as shown: keys and values cleaned. */
@@ -52,12 +58,13 @@ export function cleanSettings(options: { key: string; current?: string }[]): Map
 }
 
 /** An officer from `agent-face away`: what is shown cleaned; `name`, the key the ship knows them by, kept. */
-export function cleanOfficer<O extends { title: string; place?: string; machine?: string }>(o: O): O {
+export function cleanOfficer<O extends { title: string; place?: string; machine?: string; task?: string }>(o: O): O {
   return {
     ...o,
     title: cleanName(o.title),
     place: o.place === undefined ? undefined : cleanName(o.place) || undefined,
     machine: o.machine === undefined ? undefined : cleanName(o.machine) || undefined,
+    ...(o.task === undefined ? {} : { task: cleanName(o.task) || undefined }),
   };
 }
 
