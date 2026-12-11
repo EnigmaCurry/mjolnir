@@ -86,26 +86,31 @@ changes.
 
 **Attaching opens the session's own view.** It covers the whole screen, over
 pi's chat, with an input line of its own: the session's conversation (from its
-last context clear), its officer, state, current-turn and total work times,
+last context clear), its officer (omitting a redundant session title when it
+matches the officer's name), state, turn/total work time, token count,
 questions and problems. When sub-agents
 of the attached session are currently aboard (working, needing you, or finished
 and still listed by `agent-face away` — or finished within 120 seconds when the
 ship's list is unavailable), the header expands an aligned five-column table
 under the header line — one row per aboard sub-agent with its name (lieutenant
 name where known, else its task name), state (`working`, `needs you`, `failed`,
-`idle`/`finishing`), current turn time (blank when idle), total time in turns,
+`idle`/`finishing`), time (`turn/total` in a turn, `total` when idle),
+session work tokens (new input + output + cache writes, excluding cache reads;
+blank when unrecorded, `≥` when some turns lack usage records),
 and task title — ordered working first, then needing you,
 then just-finished, capped at 8 rows total
 (counting `… N more` inside the budget, and scaled down on small terminals so
 the conversation keeps at least 4 lines; on narrow terminals the task column
-truncates first, then turn/total drop below 70 columns before the name is
+truncates first, then time/tokens drop below 70 columns before the name is
 capped; with no sub-agent aboard the header is a single line; `header.ts` and
 `worktime.ts`, tried by `node --test contrib/pi-mj/header.test.ts contrib/pi-mj/worktime.test.ts`).
-Historical turn totals are seeded once per displayed session from Mjolnir's
-`/sessions/{id}/transcript` turn boundaries and `/sessions/{id}/usage`
-completion stamps (cached in memory, falling back to `≥`-prefixed in-console
-accumulation if unavailable), and a 1 Hz clock ticks the header only while an
-officer shown there is in a turn, with zero requests or process spawns per tick. pi's chat
+Historical turn totals and initial token counts are seeded once per displayed
+session from Mjolnir's `/sessions/{id}/transcript` turn boundaries and
+`/sessions/{id}/usage` (omitting `role=agent` when `/usage` is non-empty,
+cached in memory, falling back to `≥`-prefixed accumulation if unavailable);
+tokens refresh via one summary-only `/usage` GET per completed turn, and a
+1 Hz clock ticks the header only while an officer shown there is in a turn,
+with zero requests or process spawns per tick. pi's chat
 stays pi's own agent's thread: nothing of the session is written into it, and
 pi's agent goes on working underneath while the view is up. Esc (or Ctrl+D
 on an empty input line, or `/detach`) pops out: back to pi, the session going on in the background as it

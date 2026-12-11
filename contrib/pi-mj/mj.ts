@@ -3838,7 +3838,7 @@ export default function (pi: ExtensionAPI) {
                   ...cachedAboard,
                   shown: cachedAboard.shown.map((sub) => {
                     const s = workTimes.snapshot(sub.id, sessions.get(sub.id), now);
-                    return { ...sub, turn: s.turnText, total: s.totalText };
+                    return { ...sub, turn: s.turnText, total: s.totalText, tokens: s.tokensText };
                   }),
                 }
               : cachedAboard;
@@ -3847,7 +3847,7 @@ export default function (pi: ExtensionAPI) {
             sessionTitle: a.title,
             phase: phase(row),
             officer,
-            workTime: { turn: ownSnap.turnText, total: ownSnap.totalText },
+            workTime: { turn: ownSnap.turnText, total: ownSnap.totalText, tokens: ownSnap.tokensText },
             aboard: aboardWithTimes,
             width,
             theme,

@@ -9,16 +9,21 @@ import { fileURLToPath } from "node:url";
 import {
   aboardSubagents,
   displayWidth,
+  isRedundantSessionTitle,
   MIN_TIMES_WIDTH,
   renderThreadHeader,
   type SubagentRow,
 } from "./header.ts";
 import {
+  computeSessionTokens,
   createHeaderClock,
   currentTurnStartedAtMs,
   formatDuration,
+  formatTimeCell,
+  formatTokens,
   isTurnStartItem,
   sumTranscriptWorkMs,
+  USAGE_SUMMARY_ONLY_AFTER_SEQ,
   WorkTimeCache,
   type HeaderClockTimers,
   type TranscriptItemWire,
@@ -459,11 +464,11 @@ test("renderThreadHeader: 5-column alignment (name, state, turn, total, task), o
     ["s3", { title: "Ens. Tavi Olin" }],
     ["s4", { title: "Lt. Dax" }],
   ]);
-  const fakeTimes = new Map<string, { turn: string; total: string }>([
-    ["s1", { turn: "45s", total: "12m" }],
-    ["s2", { turn: "12m", total: "1h05m" }],
-    ["s3", { turn: "", total: "24m" }],
-    ["s4", { turn: "", total: "8m" }],
+  const fakeTimes = new Map<string, { turn: string; total: string; tokens?: string }>([
+    ["s1", { turn: "45s", total: "12m", tokens: "276k" }],
+    ["s2", { turn: "12m", total: "1h05m", tokens: "783k" }],
+    ["s3", { turn: "", total: "24m", tokens: "12.3k" }],
+    ["s4", { turn: "", total: "8m", tokens: "950" }],
   ]);
 
   const aboard = aboardSubagents(rows, parent, {
@@ -473,77 +478,86 @@ test("renderThreadHeader: 5-column alignment (name, state, turn, total, task), o
     workTimes: (r) => fakeTimes.get(r.id),
   });
 
-  // 100 columns: officer line shows own turn / total; all 5 sub-agent columns aligned cleanly.
+  // 100 columns: officer line shows own turn/total and tokens; all 5 sub-agent columns aligned cleanly.
   const at100 = renderThreadHeader({
     sessionId: parent,
     sessionTitle: "Glyph Construct",
     phase: "working",
     officer: { title: "Glyph Construct", place: "Cargo Bay", machine: "m2mini" },
-    workTime: { turn: "3m", total: "2h14m" },
+    workTime: { turn: "3m", total: "2h14m", tokens: "≥1.9M" },
     aboard,
     width: 100,
   });
   assert.equal(at100.length, 5);
-  assert.match(at100[0], /→ working · 3m \/ 2h14m/);
+  assert.match(at100[0], /◆ Glyph Construct · 9af81c3f → working · 3m\/2h14m · ≥1\.9M tok/);
   for (const line of at100) assert.ok(displayWidth(line) <= 100, `overflow at 100: ${line}`);
 
-  // All 4 sub-agent rows align state, total, and task at the exact same display-width columns.
+  // All 4 sub-agent rows align state, time, tokens, and task at the exact same display-width columns.
   const sub100 = at100.slice(1);
   const stateCols = sub100.map((l) => displayWidth(l.slice(0, l.search(/(working|needs you|finishing)/))));
   assert.equal(new Set(stateCols).size, 1, `state misaligned:\n${sub100.join("\n")}`);
   const taskCols = sub100.map((l) => displayWidth(l.slice(0, l.search(/(Add turn|Verify Go|Review ODN|Check header)/))));
   assert.equal(new Set(taskCols).size, 1, `task misaligned:\n${sub100.join("\n")}`);
-  // Idle/needs-you rows have blank turn and still show their total right-aligned under working rows' totals.
-  assert.ok(sub100[2].includes("24m") && !sub100[2].includes("45s"));
-  assert.ok(sub100[3].includes("8m"));
-  const totalEndCols = [
-    displayWidth(sub100[0].slice(0, sub100[0].indexOf("12m") + 3)),
-    displayWidth(sub100[1].slice(0, sub100[1].indexOf("1h05m") + 5)),
+  // Combined time cells right-aligned ("45s/12m", "12m/1h05m", "24m", "8m").
+  const timeEndCols = [
+    displayWidth(sub100[0].slice(0, sub100[0].indexOf("45s/12m") + 7)),
+    displayWidth(sub100[1].slice(0, sub100[1].indexOf("12m/1h05m") + 9)),
     displayWidth(sub100[2].slice(0, sub100[2].indexOf("24m") + 3)),
     displayWidth(sub100[3].slice(0, sub100[3].indexOf("8m") + 2)),
   ];
-  assert.equal(new Set(totalEndCols).size, 1, `total right-edge misaligned:\n${sub100.join("\n")}`);
+  assert.equal(new Set(timeEndCols).size, 1, `time right-edge misaligned:\n${sub100.join("\n")}`);
+  // Token cells right-aligned ("276k", "783k", "12.3k", "950").
+  const tokEndCols = [
+    displayWidth(sub100[0].slice(0, sub100[0].indexOf("276k") + 4)),
+    displayWidth(sub100[1].slice(0, sub100[1].indexOf("783k") + 4)),
+    displayWidth(sub100[2].slice(0, sub100[2].indexOf("12.3k") + 5)),
+    displayWidth(sub100[3].slice(0, sub100[3].indexOf("950") + 3)),
+  ];
+  assert.equal(new Set(tokEndCols).size, 1, `tokens right-edge misaligned:\n${sub100.join("\n")}`);
 
-  // Officer idle: blank turn, total kept as "· total 2h14m".
+  // Officer idle: blank turn, total kept as "· total 2h14m · 45.6k tok".
   const idleHead = renderThreadHeader({
     sessionId: parent,
     sessionTitle: "Glyph Construct",
     phase: "idle",
     officer: { title: "Glyph Construct", place: "Cargo Bay" },
-    workTime: { turn: "", total: "2h14m" },
+    workTime: { turn: "", total: "2h14m", tokens: "45.6k" },
     aboard: { shown: [], overflow: 0, total: 0 },
     width: 100,
   });
-  assert.match(idleHead[0], /→ idle · total 2h14m · Cargo Bay/);
+  assert.match(idleHead[0], /→ idle · total 2h14m · 45\.6k tok · Cargo Bay/);
 
-  // 75 columns: keeps turn and total, truncates task first with ellipsis.
+  // 75 columns: keeps time and tokens, truncates task first with ellipsis.
   const at75 = renderThreadHeader({
     sessionId: parent,
     sessionTitle: "Glyph Construct",
     phase: "working",
     officer: { title: "Glyph Construct" },
-    workTime: { turn: "3m", total: "2h14m" },
+    workTime: { turn: "3m", total: "2h14m", tokens: "45.6k" },
     aboard,
     width: 75,
   });
   for (const line of at75) assert.ok(displayWidth(line) <= 75, `overflow at 75: ${line}`);
-  assert.ok(at75[1].includes("45s") && at75[1].includes("12m") && at75[1].endsWith("…"));
-  assert.ok(at75[2].includes("1h05m"));
+  assert.ok(at75[1].includes("45s/12m") && at75[1].includes("276k") && at75[1].endsWith("…"));
+  assert.ok(at75[2].includes("12m/1h05m") && at75[2].includes("783k"));
 
-  // 68 columns (< MIN_TIMES_WIDTH = 70): drops turn/total BEFORE capping name!
+  // 68 and 60 columns (< MIN_TIMES_WIDTH = 70): drops time and tokens BEFORE capping name!
   assert.equal(MIN_TIMES_WIDTH, 70);
-  const at68 = renderThreadHeader({
-    sessionId: parent,
-    sessionTitle: "Glyph Construct",
-    phase: "working",
-    officer: { title: "Glyph Construct" },
-    aboard,
-    width: 68,
-  });
-  for (const line of at68) assert.ok(displayWidth(line) <= 68, `overflow at 68: ${line}`);
-  assert.ok(at68[1].includes("Lt. Glyph Bot Quade"), "name stays uncapped at 68 cols");
-  assert.ok(!at68[1].includes("45s") && !at68[2].includes("1h05m"), "turn/total dropped below 70 cols");
-  assert.ok(at68[1].includes("Add turn"), "task stays visible after dropping times");
+  for (const w of [68, 60]) {
+    const narrow = renderThreadHeader({
+      sessionId: parent,
+      sessionTitle: "Glyph Construct",
+      phase: "working",
+      officer: { title: "Glyph Construct" },
+      aboard,
+      width: w,
+    });
+    for (const line of narrow) assert.ok(displayWidth(line) <= w, `overflow at ${w}: ${line}`);
+    assert.ok(narrow[1].includes("Lt. Glyph Bot Quade"), `name stays uncapped at ${w} cols`);
+    assert.ok(!narrow[1].includes("45s/12m") && !narrow[1].includes("276k"), `time/tokens dropped at ${w} cols`);
+    assert.ok(!narrow[2].includes("1h05m") && !narrow[2].includes("783k"));
+    assert.ok(narrow[1].includes("Add turn"), `task stays visible at ${w} cols`);
+  }
 
   // 72 columns (>= 70) with an oversized 35-col name: keeping times would squeeze task below 12 cols
   // (4 + 35 + 2 + 7 + 2 + 3 + 2 + 5 + 2 + 12 = 74 > 72), so turn/total drop BEFORE capping name at 28!
@@ -741,21 +755,309 @@ test("WorkTimeCache omits role=agent when /usage is non-empty, includes it when 
   assert.equal(cache.snapshot("transient", idle("transient"), T0).approximate, false);
 });
 
-test("renderThreadHeader: officer line at 80 columns truncates title first so phase, times, place, and host stay visible", () => {
+test("renderThreadHeader: officer line at 80 columns truncates title first so phase, time, tokens, place, and host stay visible", () => {
   const empty = { shown: [], overflow: 0, total: 0 };
+  // With a 41-char title + 79-char fixed suffix (Bridge · m2mini): title gives way before any metadata is clipped.
   const at80 = renderThreadHeader({
     sessionId: "9af81c3f02e8ed26",
-    sessionTitle: "Glyph Construct with a long working title",
+    sessionTitle: "Long working task title that should truncate first",
     phase: "working",
-    officer: { title: "Glyph Construct", place: "Bridge", machine: "exocomp01" },
-    workTime: { turn: "4m", total: "1h43m" },
+    officer: { title: "Lt. Dax", place: "Bridge", machine: "exocomp01" },
+    workTime: { turn: "4m", total: "1h43m", tokens: "45.6k" },
     aboard: empty,
     width: 80,
   });
   assert.equal(at80.length, 1);
   assert.ok(displayWidth(at80[0]) <= 80, `overflowed 80 cols: ${at80[0]}`);
-  assert.ok(at80[0].includes("→ working · 4m / 1h43m · Bridge · exocomp01"), `suffix was clipped: ${at80[0]}`);
+  assert.ok(at80[0].includes("→ working · 4m/1h43m · 45.6k tok · Bridge · exocomp01"), `suffix was clipped: ${at80[0]}`);
   assert.ok(at80[0].includes("…"), `title should be truncated with ellipsis: ${at80[0]}`);
+
+  // Even when Construct's fixed suffix alone fills 80 cols, title drops first so phase, time, and tokens never clip.
+  const construct80 = renderThreadHeader({
+    sessionId: "9af81c3f02e8ed26",
+    sessionTitle: "Long working task title that drops when tight",
+    phase: "working",
+    officer: { title: "Glyph Construct", place: "Bridge", machine: "m2mini" },
+    workTime: { turn: "4m", total: "1h43m", tokens: "45.6k" },
+    aboard: empty,
+    width: 80,
+  });
+  assert.ok(displayWidth(construct80[0]) <= 80);
+  assert.ok(construct80[0].includes("→ working · 4m/1h43m · 45.6k tok · Bridge · m2mini"), `Construct suffix clipped: ${construct80[0]}`);
+});
+
+test("formatTokens and formatTimeCell format compactly across boundaries", () => {
+  assert.equal(formatTokens(-10), "0");
+  assert.equal(formatTokens(Number.NaN), "0");
+  assert.equal(formatTokens(0), "0");
+  assert.equal(formatTokens(950), "950");
+  assert.equal(formatTokens(999), "999");
+  assert.equal(formatTokens(1_000), "1.0k");
+  assert.equal(formatTokens(12_340), "12.3k");
+  assert.equal(formatTokens(99_949), "99.9k");
+  assert.equal(formatTokens(99_950), "100k");
+  assert.equal(formatTokens(850_000), "850k");
+  assert.equal(formatTokens(999_499), "999k");
+  assert.equal(formatTokens(999_500), "1.0M");
+  assert.equal(formatTokens(1_234_567), "1.2M");
+  assert.equal(formatTokens(100_000_000), "100M");
+  assert.equal(formatTokens(1_200_000_000), "1.2B");
+
+  assert.equal(formatTimeCell("49m", "1h23m"), "49m/1h23m");
+  assert.equal(formatTimeCell("49m", "≥1h23m"), "49m/≥1h23m");
+  assert.equal(formatTimeCell("", "1h23m"), "1h23m");
+  assert.equal(formatTimeCell("", "≥1h23m"), "≥1h23m");
+  assert.equal(formatTimeCell("49m", ""), "49m");
+  assert.equal(formatTimeCell("", ""), "");
+});
+
+test("computeSessionTokens handles Claude, Gemini/Antigravity, DSH, missing, and odd usage records", () => {
+  // 1. Live Construct (Claude): uncached input + output + cache_write, partial 181/192 -> ≥1.9M.
+  const construct = computeSessionTokens(
+    {
+      input_tokens: { tokens: 91_026, reported_turns: 181 },
+      output_tokens: { tokens: 479_527, reported_turns: 181 },
+      cached_write_tokens: { tokens: 1_342_140, reported_turns: 181 },
+      cached_read_tokens: { tokens: 316_520_352, reported_turns: 181 },
+      total_tokens: { tokens: 318_433_045, reported_turns: 181 },
+    },
+    { recorded_turns: 192, full_turn_reports: 181, missing_reports: 11, unfinished_turns: 0 },
+  );
+  assert.deepEqual(construct, { tokens: 1_912_693, approximate: true });
+  assert.equal(formatTokens(construct!.tokens), "1.9M");
+
+  // 2. Live Claude sub-agent (09463008): complete 2/2 -> 276k, exact.
+  const claudeSub = computeSessionTokens(
+    {
+      input_tokens: { tokens: 3_109, reported_turns: 2 },
+      output_tokens: { tokens: 62_613, reported_turns: 2 },
+      cached_write_tokens: { tokens: 209_981, reported_turns: 2 },
+      cached_read_tokens: { tokens: 11_234_713, reported_turns: 2 },
+      total_tokens: { tokens: 11_510_416, reported_turns: 2 },
+    },
+    { recorded_turns: 2, full_turn_reports: 2, missing_reports: 0, unfinished_turns: 0 },
+  );
+  assert.deepEqual(claudeSub, { tokens: 275_703, approximate: false });
+  assert.equal(formatTokens(claudeSub!.tokens), "276k");
+
+  // 3. Live Gemini/Antigravity sub-agent (0258bee4): input + output (includes thought) + 0 cache_write -> 783k, exact.
+  const geminiSub = computeSessionTokens(
+    {
+      input_tokens: { tokens: 629_213, reported_turns: 2 },
+      output_tokens: { tokens: 153_677, reported_turns: 2 },
+      thought_tokens: { tokens: 60_076, reported_turns: 2 },
+      cached_write_tokens: { tokens: 0, reported_turns: 2 },
+      cached_read_tokens: { tokens: 27_819_734, reported_turns: 2 },
+      total_tokens: { tokens: 28_602_624, reported_turns: 2 },
+    },
+    { recorded_turns: 2, full_turn_reports: 2, missing_reports: 0, unfinished_turns: 0 },
+  );
+  assert.deepEqual(geminiSub, { tokens: 782_890, approximate: false });
+  assert.equal(formatTokens(geminiSub!.tokens), "783k");
+
+  // 4. Live DSH sub-agent (e5e0d66b): input includes cached_read (input+output==total) -> excludes cache_read -> 118k!
+  const dshSub = computeSessionTokens(
+    {
+      input_tokens: { tokens: 4_396_239, reported_turns: 1 },
+      output_tokens: { tokens: 36_897, reported_turns: 1 },
+      cached_write_tokens: { tokens: 0, reported_turns: 1 },
+      cached_read_tokens: { tokens: 4_314_880, reported_turns: 1 },
+      total_tokens: { tokens: 4_433_136, reported_turns: 1 },
+    },
+    { recorded_turns: 1, full_turn_reports: 1, missing_reports: 0, unfinished_turns: 0 },
+  );
+  assert.deepEqual(dshSub, { tokens: 118_256, approximate: false });
+  assert.equal(formatTokens(dshSub!.tokens), "118k");
+
+  // 5. Running session with unfinished_turns=1 (its own active turn) is NOT approximate; idle with unfinished_turns=1 IS.
+  const covActive = { recorded_turns: 7, full_turn_reports: 7, unfinished_turns: 1 };
+  const sampleTotals = {
+    input_tokens: { tokens: 10_000, reported_turns: 7 },
+    output_tokens: { tokens: 2_300, reported_turns: 7 },
+    total_tokens: { tokens: 12_300, reported_turns: 7 },
+  };
+  assert.equal(computeSessionTokens(sampleTotals, covActive, true)?.approximate, false);
+  assert.equal(computeSessionTokens(sampleTotals, covActive, false)?.approximate, true);
+
+  // 6. Missing / empty / zero-report records return null (blank cell).
+  assert.equal(computeSessionTokens(undefined, undefined), null);
+  assert.equal(computeSessionTokens({}, { recorded_turns: 2, full_turn_reports: 0, missing_reports: 2 }), null);
+  assert.equal(computeSessionTokens(sampleTotals, { recorded_turns: 2, full_turn_reports: 0 }), null);
+
+  // 7. Odd record: total_tokens absent, or partial counter reported_turns < full_turn_reports.
+  const noTotal = computeSessionTokens(
+    {
+      input_tokens: { tokens: 400, reported_turns: 2 },
+      output_tokens: { tokens: 550, reported_turns: 1 },
+    },
+    { recorded_turns: 2, full_turn_reports: 2 },
+  );
+  assert.deepEqual(noTotal, { tokens: 950, approximate: true });
+});
+
+test("WorkTimeCache refreshes tokens once per completed turn via summary-only /usage, zero per tick", async () => {
+  const usageCalls: Array<{ afterSeq: number; limit: number }> = [];
+  let turnCount = 1;
+  let updates = 0;
+
+  const cache = new WorkTimeCache({
+    fetcher: {
+      async fetchTranscriptPage() {
+        return {
+          next_after_seq: 10,
+          latest_seq: 10,
+          items: [
+            { stable_id: "user:1", position: 1, seq: 1, role: "user", created_at_ms: T0 - 120_000, last_changed_at_ms: T0 - 120_000 },
+          ],
+        };
+      },
+      async fetchUsagePage(_id, afterSeq, limit) {
+        usageCalls.push({ afterSeq, limit });
+        return {
+          next_after_seq: 10,
+          latest_seq: 10,
+          turns:
+            afterSeq === 0
+              ? [{ turn_start_position: 1, completed_ordinal: 2, completed_at_ms: T0 - 60_000 }]
+              : [],
+          totals: {
+            input_tokens: { tokens: turnCount * 10_000, reported_turns: turnCount },
+            output_tokens: { tokens: turnCount * 2_300, reported_turns: turnCount },
+            cached_write_tokens: { tokens: 0, reported_turns: turnCount },
+            cached_read_tokens: { tokens: turnCount * 500_000, reported_turns: turnCount },
+            total_tokens: { tokens: turnCount * 512_300, reported_turns: turnCount },
+          },
+          coverage: { recorded_turns: turnCount, full_turn_reports: turnCount, unfinished_turns: 0 },
+        };
+      },
+    },
+    onUpdate: () => {
+      updates += 1;
+    },
+  });
+
+  const active1: WorkTimeRow = {
+    id: "tok-1",
+    state: "running",
+    lifecycle: "live",
+    activity_details: { kind: "turn", turn_started_at_ms: T0 },
+  };
+
+  // Initial seed fetches /usage once (populates tokens at zero extra request cost).
+  await cache.ensureSeeded("tok-1", active1, T0 + 10_000);
+  assert.equal(usageCalls.length, 1);
+  assert.deepEqual(usageCalls[0], { afterSeq: 0, limit: 1000 });
+  assert.equal(cache.snapshot("tok-1", active1, T0 + 10_000).tokensText, "12.3k");
+  assert.equal(cache.snapshot("tok-1", active1, T0 + 10_000).timeText, "10s/1m");
+
+  // Repeated ticks / renders while turn runs make ZERO /usage requests.
+  for (let s = 1; s <= 15; s++) {
+    assert.equal(cache.ensureSeeded("tok-1", active1, T0 + (10 + s) * 1_000), undefined);
+    cache.snapshot("tok-1", active1, T0 + (10 + s) * 1_000);
+  }
+  assert.equal(usageCalls.length, 1);
+
+  // Turn completes -> observeRow marks tokens dirty -> next ensureSeeded sends ONE summary-only /usage request!
+  turnCount = 2;
+  const idle1: WorkTimeRow = {
+    id: "tok-1",
+    state: "running",
+    lifecycle: "live",
+    activity_details: { kind: "idle", idle_since_ms: T0 + 30_000 },
+  };
+  cache.observeRow(idle1, T0 + 30_000);
+  await cache.ensureSeeded("tok-1", idle1, T0 + 30_000);
+  assert.equal(usageCalls.length, 2);
+  assert.deepEqual(usageCalls[1], { afterSeq: USAGE_SUMMARY_ONLY_AFTER_SEQ, limit: 1 });
+  assert.equal(cache.snapshot("tok-1", idle1, T0 + 30_000).tokensText, "24.6k");
+  assert.equal(updates, 2);
+
+  // Subsequent idle renders send ZERO requests.
+  assert.equal(cache.ensureSeeded("tok-1", idle1, T0 + 60_000), undefined);
+  assert.equal(usageCalls.length, 2);
+});
+
+test("isRedundantSessionTitle and renderThreadHeader omit redundant or empty session titles on officer and sub-agent views", () => {
+  const empty = { shown: [], overflow: 0, total: 0 };
+
+  // Equal, equal-but-for-case/whitespace, rank-stripped, and empty -> redundant (omitted).
+  assert.equal(isRedundantSessionTitle("Glyph Construct", "Glyph Construct"), true);
+  assert.equal(isRedundantSessionTitle("  glyph construct  ", "Glyph Construct"), true);
+  assert.equal(isRedundantSessionTitle("Vesna Eskel", "Lt. Cmdr. Vesna Eskel"), true);
+  assert.equal(isRedundantSessionTitle("glyph bot quade", "Lt. Glyph Bot Quade"), true);
+  assert.equal(isRedundantSessionTitle("", "Glyph Construct"), true);
+  assert.equal(isRedundantSessionTitle("   ", undefined), true);
+
+  // Differing or no officer -> kept.
+  assert.equal(isRedundantSessionTitle("Ratchet", "Lt. Cmdr. Vesna Eskel"), false);
+  assert.equal(isRedundantSessionTitle("Fix header tokens", "Lt. Glyph Bot Quade"), false);
+  assert.equal(isRedundantSessionTitle("Glyph Construct", undefined), false);
+
+  // Rendered officer line: equal -> omits duplicate title.
+  const dup = renderThreadHeader({
+    sessionId: "9af81c3f02e8ed26",
+    sessionTitle: "Glyph Construct",
+    phase: "needs you",
+    officer: { title: "Glyph Construct", place: "Main Bridge, science 1" },
+    workTime: { turn: "", total: "≥1h45m", tokens: "≥1.9M" },
+    aboard: empty,
+    width: 120,
+  });
+  assert.equal(dup[0], "◆ Glyph Construct · 9af81c3f → needs you · total ≥1h45m · ≥1.9M tok · Main Bridge, science 1");
+
+  // Equal-but-for-case -> omitted.
+  const caseDup = renderThreadHeader({
+    sessionId: "9af81c3f02e8ed26",
+    sessionTitle: "  glyph construct ",
+    phase: "idle",
+    officer: { title: "Glyph Construct" },
+    aboard: empty,
+    width: 120,
+  });
+  assert.equal(caseDup[0], "◆ Glyph Construct · 9af81c3f → idle");
+
+  // Sub-agent own view: rank-stripped match omitted, differing task title kept.
+  const subSame = renderThreadHeader({
+    sessionId: "1e568d8100000000",
+    sessionTitle: "Glyph Bot Quade",
+    phase: "working",
+    officer: { title: "Lt. Glyph Bot Quade" },
+    aboard: empty,
+    width: 120,
+  });
+  assert.equal(subSame[0], "◆ Lt. Glyph Bot Quade · 1e568d81 → working");
+
+  const subDiff = renderThreadHeader({
+    sessionId: "1e568d8100000000",
+    sessionTitle: "Fix header tokens",
+    phase: "working",
+    officer: { title: "Lt. Glyph Bot Quade" },
+    aboard: empty,
+    width: 120,
+  });
+  assert.equal(subDiff[0], "◆ Lt. Glyph Bot Quade · 1e568d81 Fix header tokens → working");
+
+  // Differing officer & title (e.g. Vesna Eskel / Ratchet) -> keeps both.
+  const diff = renderThreadHeader({
+    sessionId: "9af81c3f02e8ed26",
+    sessionTitle: "Ratchet",
+    phase: "working",
+    officer: { title: "Lt. Cmdr. Vesna Eskel" },
+    aboard: empty,
+    width: 120,
+  });
+  assert.equal(diff[0], "◆ Lt. Cmdr. Vesna Eskel · 9af81c3f Ratchet → working");
+
+  // Empty title -> omits title with no double space.
+  const blank = renderThreadHeader({
+    sessionId: "9af81c3f02e8ed26",
+    sessionTitle: "   ",
+    phase: "idle",
+    officer: { title: "Lt. Cmdr. Vesna Eskel" },
+    aboard: empty,
+    width: 120,
+  });
+  assert.equal(blank[0], "◆ Lt. Cmdr. Vesna Eskel · 9af81c3f → idle");
 });
 
 test("two short completed turns back to back within 10 s before the active turn are both counted", () => {

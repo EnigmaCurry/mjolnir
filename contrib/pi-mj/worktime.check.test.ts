@@ -250,11 +250,10 @@ test("rendering: 5-column alignment, right-aligned times, narrow widths (<70 dro
   ];
   assert.equal(taskCols[0], taskCols[1]);
   assert.equal(taskCols[1], taskCols[2]);
-  // Right-aligned turn: end of "5s" equals end of "12m".
-  assert.equal(rows100[0].indexOf("5s") + 2, rows100[1].indexOf("12m") + 3);
-  // Right-aligned total: end of "45m", "1h05m", and "8m" match.
-  assert.equal(rows100[0].indexOf("45m") + 3, rows100[1].indexOf("1h05m") + 5);
-  assert.equal(rows100[1].indexOf("1h05m") + 5, rows100[2].indexOf("8m") + 2);
+  // Right-aligned combined time cell ("5s/45m", "12m/1h05m", "8m"): right edges align.
+  assert.ok(rows100[0].includes("5s/45m") && rows100[1].includes("12m/1h05m"));
+  assert.equal(rows100[0].indexOf("5s/45m") + 6, rows100[1].indexOf("12m/1h05m") + 9);
+  assert.equal(rows100[1].indexOf("12m/1h05m") + 9, rows100[2].indexOf("8m") + 2);
 
   // 4. Below MIN_TIMES_WIDTH (69 cols): times drop, state stays intact, every line <= width.
   const narrow69 = renderThreadHeader({

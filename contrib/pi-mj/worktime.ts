@@ -62,10 +62,26 @@ export interface UsageTurnWire {
   completed_at_ms: number;
 }
 
+export interface UsageCounterTotalWire {
+  tokens: number;
+  reported_turns: number;
+}
+
+export interface UsageCoverageWire {
+  recorded_turns?: number;
+  full_turn_reports?: number;
+  last_request_reports?: number;
+  unspecified_reports?: number;
+  missing_reports?: number;
+  unfinished_turns?: number;
+}
+
 export interface UsagePageWire {
   next_after_seq: number;
   latest_seq: number;
   turns: UsageTurnWire[];
+  totals?: Record<string, UsageCounterTotalWire>;
+  coverage?: UsageCoverageWire;
 }
 
 export interface WorkTimeSnapshot {
@@ -79,6 +95,14 @@ export interface WorkTimeSnapshot {
   turnText: string;
   /** Formatted TOTAL text ("" when unknown and idle). */
   totalText: string;
+  /** Combined TIME cell ("49m/1h23m", "49m/≥1h23m", "1h23m", or ""). */
+  timeText: string;
+  /** Session work tokens (input + output + cache-write, excluding cache reads), or null when no usage. */
+  tokens: number | null;
+  /** True when some turns lack usage records (tokens render with leading "≥"). */
+  tokensApproximate: boolean;
+  /** Formatted TOKENS text ("950", "12.3k", "850k", "1.2M", "≥1.9M", or "" when unavailable). */
+  tokensText: string;
 }
 
 /** Maximum pages fetched when seeding one session's historical turns (10 * 1000 items). */
@@ -86,6 +110,13 @@ export const MAX_SEED_PAGES = 10;
 
 /** Page size for one-time transcript and usage seeding (daemon maximum is 1000). */
 export const SEED_PAGE_LIMIT = 1000;
+
+/**
+ * Sentinel `after_seq` for summary-only `/usage` refreshes: returns `turns: []`
+ * plus the full session `totals` and `coverage` (~1.1–1.5 KB instead of ~118 KB)
+ * in both Rust and Go 3.3.0 daemons.
+ */
+export const USAGE_SUMMARY_ONLY_AFTER_SEQ = Number.MAX_SAFE_INTEGER;
 
 /** Default clock refresh cadence while at least one displayed officer is in a turn. */
 export const HEADER_CLOCK_INTERVAL_MS = 1000;
@@ -123,6 +154,129 @@ export function formatDuration(ms: number): string {
   const days = Math.floor(totalHours / 24);
   const remHours = totalHours % 24;
   return `${days}d${String(remHours).padStart(2, "0")}h`;
+}
+
+/**
+ * Combine current-turn and total time into one compact cell:
+ *   in a turn + total -> "49m/1h23m" (or "49m/≥1h23m" when total is approximate)
+ *   idle + total      -> "1h23m" (or "≥1h23m")
+ *   in a turn only    -> "49m"
+ *   neither           -> ""
+ */
+export function formatTimeCell(turn: string | undefined, total: string | undefined): string {
+  const t = turn ?? "";
+  const tot = total ?? "";
+  if (t && tot) return `${t}/${tot}`;
+  return t || tot;
+}
+
+/**
+ * Format a token count compactly:
+ *   < 1,000     -> "0", "950", "999"
+ *   < 100k      -> "1.0k", "12.3k", "99.9k"
+ *   100k..999k  -> "100k", "850k", "999k"
+ *   1M..99.9M   -> "1.0M", "1.2M", "99.9M"
+ *   100M..999M  -> "100M", "850M"
+ *   >= 1B       -> "1.0B", "1.2B"
+ */
+export function formatTokens(tokens: number): string {
+  const n = Number.isFinite(tokens) && tokens > 0 ? tokens : 0;
+  if (n < 1_000) return String(Math.round(n));
+  if (n < 99_950) return `${(n / 1_000).toFixed(1)}k`;
+  if (n < 999_500) return `${Math.round(n / 1_000)}k`;
+  if (n < 99_950_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n < 999_500_000) return `${Math.round(n / 1_000_000)}M`;
+  return `${(n / 1_000_000_000).toFixed(1)}B`;
+}
+
+export interface ComputedSessionTokens {
+  tokens: number;
+  approximate: boolean;
+}
+
+function validCounter(
+  totals: Record<string, UsageCounterTotalWire>,
+  name: string,
+): { tokens: number; reported_turns: number } | null {
+  const c = totals[name];
+  if (!c || typeof c !== "object") return null;
+  const tokens = finiteNonNeg(c.tokens);
+  const reported = finiteNonNeg(c.reported_turns);
+  if (tokens === null) return null;
+  return { tokens, reported_turns: reported ?? 0 };
+}
+
+/**
+ * Compute one session's headline work-token count (new input + output +
+ * cache-creation, excluding repeated cache reads) from Mjolnir's `/usage`
+ * `totals` and `coverage`.
+ *
+ * Matches `mj-core/src/usage/pricing.rs` across both harness conventions:
+ * - Claude & Antigravity (Gemini): `input_tokens` is uncached input, cache
+ *   counters are separate tallies, `output_tokens` includes `thought_tokens`,
+ *   and `input + output + cached_read + cached_write == total`.
+ *   -> `input + output + cached_write` (== `total - cached_read`).
+ * - DSH / Codex / Muse / Kimi / Grok: `input_tokens` includes cache tokens and
+ *   `input + output == total`.
+ *   -> `(input - cached_read) + output` (== `total - cached_read`).
+ *
+ * Returns `null` when the session has no usage records (blank cell).
+ * Marks `approximate = true` ("≥") only when coverage shows missing/incomplete
+ * turn records (or partial counter coverage across reported turns).
+ */
+export function computeSessionTokens(
+  totals: Record<string, UsageCounterTotalWire> | undefined,
+  coverage: UsageCoverageWire | undefined,
+  inActiveTurn = false,
+): ComputedSessionTokens | null {
+  if (!totals || typeof totals !== "object") return null;
+  const full = finiteNonNeg(coverage?.full_turn_reports);
+  if (full !== null && full === 0) return null;
+
+  const input = validCounter(totals, "input_tokens");
+  const output = validCounter(totals, "output_tokens");
+  const cachedRead = validCounter(totals, "cached_read_tokens");
+  const cachedWrite = validCounter(totals, "cached_write_tokens");
+  const total = validCounter(totals, "total_tokens");
+
+  if (!input && !output && !cachedWrite && !total) return null;
+
+  const read = cachedRead?.tokens ?? 0;
+  const write = cachedWrite?.tokens ?? 0;
+  let workTokens: number;
+
+  if (input && output && total && input.tokens + output.tokens + read + write === total.tokens) {
+    // Claude & Antigravity convention: uncached input + output + cache writes.
+    workTokens = input.tokens + output.tokens + write;
+  } else if (
+    input &&
+    output &&
+    total &&
+    input.tokens + output.tokens === total.tokens &&
+    input.tokens >= read + write
+  ) {
+    // Codex / DSH / Muse / Kimi / Grok convention: input already includes cache reads & writes.
+    workTokens = input.tokens - read + output.tokens;
+  } else if (total && total.tokens >= read) {
+    // Odd/partial counter set where total_tokens is present: exclude cache reads.
+    workTokens = total.tokens - read;
+  } else {
+    workTokens = (input?.tokens ?? 0) + (output?.tokens ?? 0) + write;
+  }
+
+  const recorded = finiteNonNeg(coverage?.recorded_turns) ?? 0;
+  const fullCount = full ?? 0;
+  const unfinished = finiteNonNeg(coverage?.unfinished_turns) ?? 0;
+  const missingCompleted = full !== null && fullCount < recorded;
+  const missingPastUnfinished = inActiveTurn ? unfinished > 1 : unfinished > 0;
+  const partialCounter =
+    fullCount > 0 &&
+    ((input !== null && input.reported_turns < fullCount) || (output !== null && output.reported_turns < fullCount));
+
+  return {
+    tokens: Math.max(0, workTokens),
+    approximate: missingCompleted || missingPastUnfinished || partialCounter,
+  };
 }
 
 /**
@@ -327,6 +481,11 @@ interface SessionWorkEntry {
   approximate: boolean;
   activeTurnStartMs: number | null;
   closedWhileSeeding: ClosedTurnSpan[];
+  usageTotals?: Record<string, UsageCounterTotalWire>;
+  usageCoverage?: UsageCoverageWire;
+  tokensDirty: boolean;
+  tokensRefreshing: boolean;
+  tokensRefreshFailed: boolean;
 }
 
 export interface TranscriptFetchOptions {
@@ -382,13 +541,16 @@ export class WorkTimeCache {
         approximate: false,
         activeTurnStartMs: null,
         closedWhileSeeding: [],
+        tokensDirty: false,
+        tokensRefreshing: false,
+        tokensRefreshFailed: false,
       };
       this.entries.set(sessionId, entry);
     }
     return entry;
   }
 
-  /** Record a live feed update for `row`, folding any turn that just closed. */
+  /** Record a live feed update for `row`, folding any turn that just closed and marking tokens dirty. */
   observeRow(row: WorkTimeRow, now: number): void {
     const entry = this.getOrCreate(row.id);
     const turnStart = currentTurnStartedAtMs(row);
@@ -414,33 +576,63 @@ export class WorkTimeCache {
           entry.completedMs += endMs - prevStart;
         }
       }
+      // A turn completed: mark tokens for a single summary-only `/usage` refresh when displayed.
+      entry.tokensDirty = true;
     }
 
     entry.activeTurnStartMs = turnStart;
   }
 
   /**
-   * Seed historical work time for `sessionId` once when it first appears.
-   * Subsequent calls for the same session are no-ops (returns the existing
-   * promise or undefined if already settled). Never called on a timer.
+   * Seed historical work time and usage tokens for `sessionId` once when it
+   * first appears, and trigger a single summary-only `/usage` refresh when a
+   * completed turn marked tokens dirty. Never called on a timer or clock tick.
    */
   ensureSeeded(sessionId: string, row: WorkTimeRow | undefined, now: number): Promise<void> | undefined {
     if (row) this.observeRow(row, now);
     const entry = this.getOrCreate(sessionId);
-    if (entry.status !== "unseeded") return undefined;
-    entry.status = "seeding";
-    return this.seed(sessionId, entry);
+    if (entry.status === "unseeded") {
+      entry.status = "seeding";
+      entry.tokensDirty = false;
+      return this.seed(sessionId, entry);
+    }
+    if (entry.status !== "seeding" && entry.tokensDirty) {
+      return this.refreshTokens(sessionId, entry);
+    }
+    return undefined;
+  }
+
+  private async refreshTokens(sessionId: string, entry: SessionWorkEntry): Promise<void> {
+    if (entry.tokensRefreshing || !this.fetcher.fetchUsagePage) return;
+    entry.tokensDirty = false;
+    entry.tokensRefreshing = true;
+    try {
+      const page = await this.fetcher.fetchUsagePage(sessionId, USAGE_SUMMARY_ONLY_AFTER_SEQ, 1);
+      if (this.entries.get(sessionId) !== entry) return;
+      if (page.totals !== undefined) entry.usageTotals = page.totals;
+      if (page.coverage !== undefined) entry.usageCoverage = page.coverage;
+      entry.tokensRefreshFailed = false;
+      this.onUpdate?.(sessionId);
+    } catch {
+      if (this.entries.get(sessionId) !== entry) return;
+      entry.tokensRefreshFailed = true;
+    } finally {
+      entry.tokensRefreshing = false;
+    }
   }
 
   private async seed(sessionId: string, entry: SessionWorkEntry): Promise<void> {
     try {
-      // Fetch `/usage` first (small): when it has turns, omit `role=agent` from
-      // the transcript query to save ~34% of bytes; any non-`/usage` turn with
-      // no work item sets `hasUncountedTurn` -> "≥" so totals never silently drop.
+      // Fetch `/usage` first (small): gives token totals+coverage at zero extra
+      // request cost, and lets us omit `role=agent` from `/transcript` when
+      // `/usage` is non-empty (saving ~34% of bytes).
       const usageResult = this.fetcher.fetchUsagePage
         ? await this.loadAllUsagePages(sessionId)
-        : { turns: [], truncated: false };
+        : { turns: [], truncated: false, totals: undefined, coverage: undefined };
       if (this.entries.get(sessionId) !== entry) return;
+      if (usageResult.totals !== undefined) entry.usageTotals = usageResult.totals;
+      if (usageResult.coverage !== undefined) entry.usageCoverage = usageResult.coverage;
+      entry.tokensRefreshFailed = false;
       const includeAgent = usageResult.turns.length === 0;
       const transcriptResult = await this.loadAllTranscriptPages(sessionId, includeAgent);
       // Ignore late results if this session was deleted or cleared while seeding.
@@ -470,6 +662,10 @@ export class WorkTimeCache {
       entry.status = "fallback";
     }
     this.onUpdate?.(sessionId);
+    // If a turn completed while initial seeding was in flight, pick up its usage once.
+    if (this.entries.get(sessionId) === entry && entry.tokensDirty) {
+      void this.refreshTokens(sessionId, entry);
+    }
   }
 
   private async loadAllTranscriptPages(
@@ -491,22 +687,31 @@ export class WorkTimeCache {
     return { items, truncated };
   }
 
-  private async loadAllUsagePages(sessionId: string): Promise<{ turns: UsageTurnWire[]; truncated: boolean }> {
+  private async loadAllUsagePages(sessionId: string): Promise<{
+    turns: UsageTurnWire[];
+    truncated: boolean;
+    totals?: Record<string, UsageCounterTotalWire>;
+    coverage?: UsageCoverageWire;
+  }> {
     if (!this.fetcher.fetchUsagePage) return { turns: [], truncated: false };
     try {
       const turns: UsageTurnWire[] = [];
       let afterSeq = 0;
       let truncated = false;
+      let totals: Record<string, UsageCounterTotalWire> | undefined;
+      let coverage: UsageCoverageWire | undefined;
       for (let pageIndex = 0; pageIndex < this.maxPages; pageIndex++) {
         const page = await this.fetcher.fetchUsagePage(sessionId, afterSeq, this.pageLimit);
+        if (page.totals !== undefined) totals = page.totals;
+        if (page.coverage !== undefined) coverage = page.coverage;
         if (page.turns.length) turns.push(...page.turns);
         if (page.next_after_seq >= page.latest_seq || page.next_after_seq <= afterSeq || !page.turns.length) {
-          return { turns, truncated: false };
+          return { turns, truncated: false, totals, coverage };
         }
         afterSeq = page.next_after_seq;
         if (pageIndex === this.maxPages - 1) truncated = true;
       }
-      return { turns, truncated };
+      return { turns, truncated, totals, coverage };
     } catch {
       // Usage is an optional refinement for exact tool-ending turns; fall back cleanly to transcript timestamps.
       return { turns: [], truncated: false };
@@ -538,7 +743,25 @@ export class WorkTimeCache {
 
     const turnText = turnMs !== null ? formatDuration(turnMs) : "";
     const totalText = totalMs !== null ? `${approximate ? "≥" : ""}${formatDuration(totalMs)}` : "";
-    return { turnMs, totalMs, approximate, turnText, totalText };
+    const timeText = formatTimeCell(turnText, totalText);
+
+    const computedTokens = computeSessionTokens(entry?.usageTotals, entry?.usageCoverage, turnStart !== null);
+    const tokens = computedTokens ? computedTokens.tokens : null;
+    const tokensApproximate = computedTokens ? computedTokens.approximate : false;
+    const tokensText =
+      computedTokens !== null ? `${tokensApproximate ? "≥" : ""}${formatTokens(computedTokens.tokens)}` : "";
+
+    return {
+      turnMs,
+      totalMs,
+      approximate,
+      turnText,
+      totalText,
+      timeText,
+      tokens,
+      tokensApproximate,
+      tokensText,
+    };
   }
 
   /** Inspection helper for tests and diagnostics. */
@@ -547,15 +770,20 @@ export class WorkTimeCache {
   }
 
   /**
-   * Reset all `"fallback"` entries back to `"unseeded"` so they are re-seeded
-   * after the SSE feed reconnects to `"live"`. Preserves accumulated time while
-   * re-seeding. Returns how many entries were reset.
+   * Reset all `"fallback"` entries back to `"unseeded"` (and retry any failed
+   * token refreshes) so they recover after SSE reconnects to `"live"`.
+   * Returns how many entries were queued for retry.
    */
   resetFallbacks(): number {
     let reset = 0;
     for (const entry of this.entries.values()) {
       if (entry.status === "fallback") {
         entry.status = "unseeded";
+        entry.tokensRefreshFailed = false;
+        reset += 1;
+      } else if (entry.tokensRefreshFailed) {
+        entry.tokensRefreshFailed = false;
+        entry.tokensDirty = true;
         reset += 1;
       }
     }
