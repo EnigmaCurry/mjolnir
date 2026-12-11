@@ -249,10 +249,6 @@ export function sumTranscriptWorkMs(
     if (cur.position <= coveredThroughOrdinal) {
       continue;
     }
-    if (activeTurnStartMs !== null && cur.startMs >= activeTurnStartMs - TURN_MATCH_TOLERANCE_MS) {
-      openTurnStartMs = cur.startMs;
-      break;
-    }
 
     const nextPos = t + 1 < starts.length ? starts[t + 1].position : Number.POSITIVE_INFINITY;
     const nextIdx = t + 1 < starts.length ? starts[t + 1].index : sorted.length;
@@ -268,6 +264,25 @@ export function sumTranscriptWorkMs(
       if (directMatch || rangeMatch) {
         if (usageEndMs === null || end > usageEndMs) usageEndMs = end;
         if (u.completed_ordinal > usageCompletedOrdinal) usageCompletedOrdinal = u.completed_ordinal;
+      }
+    }
+
+    if (
+      activeTurnStartMs !== null &&
+      cur.startMs >= activeTurnStartMs - TURN_MATCH_TOLERANCE_MS &&
+      (usageEndMs === null || usageEndMs > activeTurnStartMs)
+    ) {
+      const curDist = Math.abs(cur.startMs - activeTurnStartMs);
+      let laterCloser = false;
+      for (let k = t + 1; k < starts.length; k++) {
+        if (Math.abs(starts[k].startMs - activeTurnStartMs) < curDist) {
+          laterCloser = true;
+          break;
+        }
+      }
+      if (!laterCloser) {
+        openTurnStartMs = cur.startMs;
+        break;
       }
     }
 

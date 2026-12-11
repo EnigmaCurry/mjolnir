@@ -757,3 +757,39 @@ test("renderThreadHeader: officer line at 80 columns truncates title first so ph
   assert.ok(at80[0].includes("→ working · 4m / 1h43m · Bridge · exocomp01"), `suffix was clipped: ${at80[0]}`);
   assert.ok(at80[0].includes("…"), `title should be truncated with ellipsis: ${at80[0]}`);
 });
+
+test("two short completed turns back to back within 10 s before the active turn are both counted", () => {
+  // Turn 1: T0 .. T0+2s (2 s), Turn 2: T0+3s .. T0+6s (3 s), Active Turn 3: T0+8s (with mid-turn steer at T0+30s).
+  // All three start within 8 s (< 10 s tolerance) of activeTurnStartMs.
+  const items: TranscriptItemWire[] = [
+    { stable_id: "user:short-1", position: 10, seq: 10, role: "user", created_at_ms: T0, last_changed_at_ms: T0 },
+    { stable_id: "agent:short-1", position: 12, seq: 12, role: "agent", created_at_ms: T0 + 2_000, last_changed_at_ms: T0 + 2_000 },
+    { stable_id: "user:short-2", position: 20, seq: 20, role: "user", created_at_ms: T0 + 3_000, last_changed_at_ms: T0 + 3_000 },
+    { stable_id: "agent:short-2", position: 22, seq: 22, role: "agent", created_at_ms: T0 + 6_000, last_changed_at_ms: T0 + 6_000 },
+    { stable_id: "user:active-3", position: 30, seq: 30, role: "user", created_at_ms: T0 + 8_000, last_changed_at_ms: T0 + 8_000 },
+    { stable_id: "agent:active-3", position: 32, seq: 32, role: "agent", created_at_ms: T0 + 20_000, last_changed_at_ms: T0 + 20_000 },
+    { stable_id: "user:active-3-steer", position: 35, seq: 35, role: "user", created_at_ms: T0 + 30_000, last_changed_at_ms: T0 + 30_000 },
+  ];
+  const usage = [
+    { turn_start_position: 10, completed_ordinal: 12, completed_at_ms: T0 + 2_000 },
+    { turn_start_position: 20, completed_ordinal: 22, completed_at_ms: T0 + 6_000 },
+  ];
+
+  // With /usage records: both short turns counted (2s + 3s = 5s), active turn 3 + steer skipped.
+  const withUsage = sumTranscriptWorkMs(items, usage, T0 + 8_000);
+  assert.equal(withUsage.completedMs, 5_000);
+  assert.equal(withUsage.openTurnStartMs, T0 + 8_000);
+  assert.equal(withUsage.hasUncountedTurn, false);
+
+  // Without /usage records: Turn 3 is closer to activeTurnStartMs than Turn 1 and Turn 2, so both still count (5s).
+  const withoutUsage = sumTranscriptWorkMs(items, [], T0 + 8_000);
+  assert.equal(withoutUsage.completedMs, 5_000);
+  assert.equal(withoutUsage.openTurnStartMs, T0 + 8_000);
+  assert.equal(withoutUsage.hasUncountedTurn, false);
+
+  // Also when Turn 3 has not landed in SQLite yet, /usage ends <= activeTurnStartMs keep both short turns counted.
+  const beforeActiveLanded = sumTranscriptWorkMs(items.slice(0, 4), usage, T0 + 8_000);
+  assert.equal(beforeActiveLanded.completedMs, 5_000);
+  assert.equal(beforeActiveLanded.openTurnStartMs, null);
+  assert.equal(beforeActiveLanded.hasUncountedTurn, false);
+});
