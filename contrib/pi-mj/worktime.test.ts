@@ -1,0 +1,623 @@
+// Run with:
+//   PATH="$(dirname "$(mise which node)"):$PATH" node --test contrib/pi-mj/worktime.test.ts
+
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  aboardSubagents,
+  displayWidth,
+  MIN_TIMES_WIDTH,
+  renderThreadHeader,
+  type SubagentRow,
+} from "./header.ts";
+import {
+  createHeaderClock,
+  currentTurnStartedAtMs,
+  formatDuration,
+  isTurnStartItem,
+  sumTranscriptWorkMs,
+  WorkTimeCache,
+  type HeaderClockTimers,
+  type TranscriptItemWire,
+  type TranscriptPageWire,
+  type UsagePageWire,
+  type WorkTimeRow,
+} from "./worktime.ts";
+
+const T0 = Date.UTC(2026, 11, 10, 22, 0, 0);
+
+function subRow(id: string, parentId: string, overrides: Partial<SubagentRow & WorkTimeRow> = {}): SubagentRow & WorkTimeRow {
+  return {
+    id,
+    title: `Task ${id}`,
+    state: "running",
+    lifecycle: "live",
+    chat_phase: "running",
+    subagent_parent_id: parentId,
+    last_activity_at_ms: T0,
+    ...overrides,
+  };
+}
+
+test("formatDuration formats seconds, minutes, hours, days, and clamps invalid inputs", () => {
+  assert.equal(formatDuration(-5000), "0s");
+  assert.equal(formatDuration(Number.NaN), "0s");
+  assert.equal(formatDuration(0), "0s");
+  assert.equal(formatDuration(999), "0s");
+  assert.equal(formatDuration(45_000), "45s");
+  assert.equal(formatDuration(59_999), "59s");
+  assert.equal(formatDuration(60_000), "1m");
+  assert.equal(formatDuration(12 * 60_000 + 34_000), "12m");
+  assert.equal(formatDuration(59 * 60_000 + 59_000), "59m");
+  assert.equal(formatDuration(60 * 60_000), "1h00m");
+  assert.equal(formatDuration(65 * 60_000 + 20_000), "1h05m");
+  assert.equal(formatDuration((23 * 60 + 59) * 60_000), "23h59m");
+  assert.equal(formatDuration(24 * 60 * 60_000), "1d00h");
+  assert.equal(formatDuration((2 * 24 + 5) * 60 * 60_000 + 40 * 60_000), "2d05h");
+});
+
+test("currentTurnStartedAtMs reads activity_details, falls back to activity_state, and returns null when idle or stopped", () => {
+  assert.equal(currentTurnStartedAtMs(undefined), null);
+  assert.equal(
+    currentTurnStartedAtMs({
+      id: "s1",
+      state: "running",
+      lifecycle: "live",
+      activity_details: { kind: "turn", turn_started_at_ms: T0 - 45_000 },
+    }),
+    T0 - 45_000,
+  );
+  // Tool-only harness without explicit turn wrapper uses step_started_at_ms.
+  assert.equal(
+    currentTurnStartedAtMs({
+      id: "s2",
+      state: "running",
+      lifecycle: "live",
+      activity_details: { kind: "step", step_started_at_ms: T0 - 15_000 },
+    }),
+    T0 - 15_000,
+  );
+  // Idle, background, and lifecycle details report no active turn even if activity_state were stale.
+  assert.equal(
+    currentTurnStartedAtMs({
+      id: "s3",
+      state: "running",
+      lifecycle: "live",
+      activity_details: { kind: "idle", idle_since_ms: T0 - 5_000 },
+      activity_state: { state: "turn", started_at_ms: T0 - 10_000 },
+    }),
+    null,
+  );
+  assert.equal(
+    currentTurnStartedAtMs({
+      id: "s4",
+      state: "running",
+      lifecycle: "live",
+      activity_details: { kind: "background", background_started_at_ms: T0 - 30_000 },
+    }),
+    null,
+  );
+  // Fallback to activity_state (including unknown -> last_known unwrap).
+  assert.equal(
+    currentTurnStartedAtMs({
+      id: "s5",
+      state: "running",
+      lifecycle: "live",
+      activity_state: { state: "unknown", last_known: { state: "turn", started_at_ms: T0 - 20_000 } },
+    }),
+    T0 - 20_000,
+  );
+  // Parked / stopped / non-live / closed never report an active turn.
+  for (const stopped of [
+    { id: "p1", state: "parked", lifecycle: "live", activity_details: { kind: "turn", turn_started_at_ms: T0 - 5_000 } },
+    { id: "p2", state: "stopped", lifecycle: "stopped", activity_details: { kind: "turn", turn_started_at_ms: T0 - 5_000 } },
+    { id: "p3", state: "running", lifecycle: "live", chat_phase: "closed", activity_details: { kind: "turn", turn_started_at_ms: T0 - 5_000 } },
+  ]) {
+    assert.equal(currentTurnStartedAtMs(stopped), null);
+  }
+});
+
+test("sumTranscriptWorkMs sums user and harness turns, uses /usage completion for tool-ending turns, ignores idle notices, and excludes open turn", () => {
+  assert.equal(isTurnStartItem({ role: "user", stable_id: "user:1" }), true);
+  assert.equal(isTurnStartItem({ role: "user", stable_id: "elicitation-reply:1" }), false);
+  assert.equal(isTurnStartItem({ role: "system", stable_id: "harness-turn:wake-1" }), true);
+  assert.equal(isTurnStartItem({ role: "system", stable_id: "system:mailbox:delivered:1" }), false);
+
+  // Deliberately unsorted (as update_ordinal ordering can place updated agent items later).
+  const items: TranscriptItemWire[] = [
+    // Turn 1: user prompt at +0s, agent last chunk at +30s, then unrelated mailbox notice during idle gap at +500s.
+    { stable_id: "agent:1", position: 2, seq: 15, role: "agent", created_at_ms: T0 + 5_000, last_changed_at_ms: T0 + 30_000 },
+    { stable_id: "user:1", position: 1, seq: 1, role: "user", created_at_ms: T0, last_changed_at_ms: T0 },
+    { stable_id: "system:mailbox:delivered:9", position: 3, seq: 16, role: "system", created_at_ms: T0 + 500_000, last_changed_at_ms: T0 + 500_000 },
+    // Turn 2: autonomous harness-turn at +600s, ended via tool call (handback) with no agent text; /usage has exact completed_at_ms at +690s (90s).
+    { stable_id: "harness-turn:wake-2", position: 10, seq: 20, role: "system", created_at_ms: T0 + 600_000, last_changed_at_ms: T0 + 600_000 },
+    // Turn 3: interrupted user turn at +1000s, interrupted at +1020s (20s), no usage record.
+    { stable_id: "user:3", position: 20, seq: 30, role: "user", created_at_ms: T0 + 1_000_000, last_changed_at_ms: T0 + 1_000_000 },
+    { stable_id: "system:turn-interrupted:3", position: 22, seq: 32, role: "system", created_at_ms: T0 + 1_020_000, last_changed_at_ms: T0 + 1_020_000 },
+    // Turn 4: currently open turn started at +1200s (must be excluded when activeTurnStartMs matches).
+    { stable_id: "user:4", position: 30, seq: 40, role: "user", created_at_ms: T0 + 1_200_000, last_changed_at_ms: T0 + 1_200_000 },
+    { stable_id: "agent:4", position: 31, seq: 41, role: "agent", created_at_ms: T0 + 1_205_000, last_changed_at_ms: T0 + 1_215_000 },
+  ];
+  const usageTurns = [
+    { command_id: "cmd-1", turn_start_position: 1, completed_ordinal: 2, completed_at_ms: T0 + 35_000 }, // 35s
+    { command_id: "cmd-2", turn_start_position: 10, completed_ordinal: 14, completed_at_ms: T0 + 690_000 }, // 90s
+  ];
+
+  // With Turn 4 open: Turn 1 (35s) + Turn 2 (90s) + Turn 3 (20s) = 145s.
+  const whileOpen = sumTranscriptWorkMs(items, usageTurns, T0 + 1_200_000);
+  assert.equal(whileOpen.completedMs, 145_000);
+  assert.equal(whileOpen.openTurnStartMs, T0 + 1_200_000);
+  assert.equal(whileOpen.maxCompletedStartMs, T0 + 1_000_000);
+
+  // When idle (no active turn): Turn 4 also counts (15s) -> 160s.
+  const whenIdle = sumTranscriptWorkMs(items, usageTurns, null);
+  assert.equal(whenIdle.completedMs, 160_000);
+  assert.equal(whenIdle.openTurnStartMs, null);
+});
+
+test("WorkTimeCache seeds once per session, adds live turn time without refetching, and keeps total when idle", async () => {
+  let transcriptFetches = 0;
+  let usageFetches = 0;
+  let updates = 0;
+
+  const cache = new WorkTimeCache({
+    fetcher: {
+      async fetchTranscriptPage(_id, afterSeq): Promise<TranscriptPageWire> {
+        transcriptFetches += 1;
+        assert.equal(afterSeq, 0);
+        return {
+          next_after_seq: 10,
+          latest_seq: 10,
+          items: [
+            { stable_id: "user:1", position: 1, seq: 1, role: "user", created_at_ms: T0 - 600_000, last_changed_at_ms: T0 - 600_000 },
+            { stable_id: "agent:1", position: 2, seq: 2, role: "agent", created_at_ms: T0 - 590_000, last_changed_at_ms: T0 - 300_000 }, // 5m completed
+            { stable_id: "user:2", position: 3, seq: 3, role: "user", created_at_ms: T0 - 45_000, last_changed_at_ms: T0 - 45_000 }, // open turn
+          ],
+        };
+      },
+      async fetchUsagePage(): Promise<UsagePageWire> {
+        usageFetches += 1;
+        return {
+          next_after_seq: 2,
+          latest_seq: 2,
+          turns: [{ turn_start_position: 1, completed_ordinal: 2, completed_at_ms: T0 - 300_000 }],
+        };
+      },
+    },
+    onUpdate: () => {
+      updates += 1;
+    },
+  });
+
+  const activeRow: WorkTimeRow = {
+    id: "sess-a",
+    state: "running",
+    lifecycle: "live",
+    activity_details: { kind: "turn", turn_started_at_ms: T0 - 45_000 },
+  };
+
+  // Before seeding finishes, snapshot shows approximate live turn time ("≥45s").
+  const p1 = cache.ensureSeeded("sess-a", activeRow, T0);
+  const whileLoading = cache.snapshot("sess-a", activeRow, T0);
+  assert.equal(whileLoading.turnText, "45s");
+  assert.equal(whileLoading.totalText, "≥45s");
+  assert.equal(whileLoading.approximate, true);
+
+  // Repeated ensureSeeded calls never trigger a second fetch.
+  assert.equal(cache.ensureSeeded("sess-a", activeRow, T0 + 1_000), undefined);
+  await p1;
+  assert.equal(transcriptFetches, 1);
+  assert.equal(usageFetches, 1);
+  assert.equal(updates, 1);
+  assert.equal(cache.statusOf("sess-a"), "seeded");
+
+  // Snapshot after seeding: 5m completed + 45s live = 5m45s -> "5m" (exact, no "≥").
+  const at0 = cache.snapshot("sess-a", activeRow, T0);
+  assert.equal(at0.turnText, "45s");
+  assert.equal(at0.totalText, "5m");
+  assert.equal(at0.approximate, false);
+
+  // Advance clock by 20s -> turn is 65s ("1m"), total is 6m05s ("6m"), still zero refetches.
+  const at20 = cache.snapshot("sess-a", activeRow, T0 + 20_000);
+  assert.equal(at20.turnText, "1m");
+  assert.equal(at20.totalText, "6m");
+  assert.equal(cache.ensureSeeded("sess-a", activeRow, T0 + 20_000), undefined);
+  assert.equal(transcriptFetches, 1);
+
+  // Turn finishes at T0 + 75s (turn lasted 2m = 120s). Observe idle row: turn becomes blank, total kept at 7m!
+  const idleRow: WorkTimeRow = {
+    id: "sess-a",
+    state: "running",
+    lifecycle: "live",
+    activity_details: { kind: "idle", idle_since_ms: T0 + 75_000 },
+  };
+  cache.observeRow(idleRow, T0 + 75_000);
+  const idleSnap = cache.snapshot("sess-a", idleRow, T0 + 120_000);
+  assert.equal(idleSnap.turnMs, null);
+  assert.equal(idleSnap.turnText, "");
+  assert.equal(idleSnap.totalMs, 420_000);
+  assert.equal(idleSnap.totalText, "7m");
+  assert.equal(idleSnap.approximate, false);
+  assert.equal(transcriptFetches, 1);
+});
+
+test("WorkTimeCache falls back honestly with leading '≥' when history fetch fails or truncates", async () => {
+  const failing = new WorkTimeCache({
+    fetcher: {
+      async fetchTranscriptPage(): Promise<TranscriptPageWire> {
+        throw new Error("503 unavailable");
+      },
+    },
+  });
+  const active: WorkTimeRow = {
+    id: "sess-fail",
+    state: "running",
+    lifecycle: "live",
+    activity_details: { kind: "turn", turn_started_at_ms: T0 - 30_000 },
+  };
+  await failing.ensureSeeded("sess-fail", active, T0);
+  assert.equal(failing.statusOf("sess-fail"), "fallback");
+  assert.equal(failing.snapshot("sess-fail", active, T0).turnText, "30s");
+  assert.equal(failing.snapshot("sess-fail", active, T0).totalText, "≥30s");
+
+  // Turn finishes at T0 + 30s (60s total) -> idle still shows "≥1m", blank turn.
+  const idle: WorkTimeRow = {
+    id: "sess-fail",
+    state: "running",
+    lifecycle: "live",
+    activity_details: { kind: "idle", idle_since_ms: T0 + 30_000 },
+  };
+  failing.observeRow(idle, T0 + 30_000);
+  assert.equal(failing.snapshot("sess-fail", idle, T0 + 90_000).turnText, "");
+  assert.equal(failing.snapshot("sess-fail", idle, T0 + 90_000).totalText, "≥1m");
+
+  // Multi-page truncation at maxPages=2 also marks total approximate with "≥".
+  let pagesRead = 0;
+  const truncated = new WorkTimeCache({
+    maxPages: 2,
+    pageLimit: 2,
+    fetcher: {
+      async fetchTranscriptPage(_id, afterSeq): Promise<TranscriptPageWire> {
+        pagesRead += 1;
+        return {
+          next_after_seq: afterSeq + 2,
+          latest_seq: 100,
+          items: [
+            { stable_id: `user:${pagesRead}`, position: pagesRead * 10, seq: afterSeq + 1, role: "user", created_at_ms: T0 - 200_000 + pagesRead * 60_000, last_changed_at_ms: T0 - 200_000 + pagesRead * 60_000 },
+            { stable_id: `agent:${pagesRead}`, position: pagesRead * 10 + 1, seq: afterSeq + 2, role: "agent", created_at_ms: T0 - 190_000 + pagesRead * 60_000, last_changed_at_ms: T0 - 170_000 + pagesRead * 60_000 },
+          ],
+        };
+      },
+    },
+  });
+  await truncated.ensureSeeded("sess-trunc", { id: "sess-trunc", state: "running", lifecycle: "live", activity_details: { kind: "idle" } }, T0);
+  assert.equal(pagesRead, 2);
+  const snap = truncated.snapshot("sess-trunc", { id: "sess-trunc", state: "running", lifecycle: "live", activity_details: { kind: "idle" } }, T0);
+  assert.equal(snap.approximate, true);
+  assert.equal(snap.totalText, "≥1m");
+});
+
+test("WorkTimeCache avoids double-counting or dropping a turn that closes while seeding is in flight", async () => {
+  let resolveSeed!: (p: TranscriptPageWire) => void;
+  const cache = new WorkTimeCache({
+    fetcher: {
+      fetchTranscriptPage(): Promise<TranscriptPageWire> {
+        return new Promise((resolve) => {
+          resolveSeed = resolve;
+        });
+      },
+    },
+  });
+
+  const turn2Start = T0 - 30_000;
+  const active: WorkTimeRow = {
+    id: "sess-race",
+    state: "running",
+    lifecycle: "live",
+    activity_details: { kind: "turn", turn_started_at_ms: turn2Start },
+  };
+  const seedPromise = cache.ensureSeeded("sess-race", active, T0);
+
+  // Turn 2 finishes at T0 + 30s (60s duration) BEFORE the seed resolves.
+  const idle: WorkTimeRow = {
+    id: "sess-race",
+    state: "running",
+    lifecycle: "live",
+    activity_details: { kind: "idle", idle_since_ms: T0 + 30_000 },
+  };
+  cache.observeRow(idle, T0 + 30_000);
+
+  // Seed returns a snapshot taken BEFORE Turn 2 committed (only Turn 1 = 120s).
+  resolveSeed({
+    next_after_seq: 2,
+    latest_seq: 2,
+    items: [
+      { stable_id: "user:1", position: 1, seq: 1, role: "user", created_at_ms: T0 - 500_000, last_changed_at_ms: T0 - 500_000 },
+      { stable_id: "agent:1", position: 2, seq: 2, role: "agent", created_at_ms: T0 - 490_000, last_changed_at_ms: T0 - 380_000 }, // 2m
+    ],
+  });
+  await seedPromise;
+
+  // Turn 1 (2m) + folded Turn 2 (1m) = 3m.
+  assert.equal(cache.snapshot("sess-race", idle, T0 + 40_000).totalMs, 180_000);
+  assert.equal(cache.snapshot("sess-race", idle, T0 + 40_000).totalText, "3m");
+});
+
+test("createHeaderClock ticks at most once per second with fake time, skips unchanged minutes, and stops when idle", () => {
+  let fakeNow = T0;
+  let active = false;
+  const turnStart = T0 - 45_000; // starts at 45s
+  let ticks = 0;
+  let scheduledFn: (() => void) | null = null;
+  let scheduledMs = 0;
+  let clearCount = 0;
+
+  const timers: HeaderClockTimers = {
+    setInterval(fn, ms) {
+      scheduledFn = fn;
+      scheduledMs = ms;
+      return { id: 1 };
+    },
+    clearInterval() {
+      scheduledFn = null;
+      clearCount += 1;
+    },
+  };
+
+  const clock = createHeaderClock({
+    now: () => fakeNow,
+    hasActiveTurn: () => active,
+    clockSignature: (now) => (active ? formatDuration(now - turnStart) : ""),
+    onTick: () => {
+      ticks += 1;
+    },
+    timers,
+  });
+
+  // Idle: does not arm an interval.
+  clock.sync();
+  assert.equal(clock.isRunning(), false);
+  assert.equal(scheduledFn, null);
+
+  // Becomes active at 45s -> arms 1000ms interval.
+  active = true;
+  clock.sync();
+  assert.equal(clock.isRunning(), true);
+  assert.equal(scheduledMs, 1000);
+  assert.equal(ticks, 0);
+
+  // Same second (45.4s): tick fires, signature still "45s" -> no redundant render.
+  fakeNow = T0 + 400;
+  scheduledFn!();
+  assert.equal(ticks, 0);
+
+  // Next second (46s): signature flips "45s" -> "46s" -> 1 render.
+  fakeNow = T0 + 1_000;
+  scheduledFn!();
+  assert.equal(ticks, 1);
+
+  // Cross into 1m (60s): flips "46s" -> "1m" -> render #2.
+  fakeNow = T0 + 15_000;
+  scheduledFn!();
+  assert.equal(ticks, 2);
+
+  // Next 10 seconds inside 1m (70s): still "1m" -> zero extra renders!
+  for (let s = 1; s <= 10; s++) {
+    fakeNow = T0 + 15_000 + s * 1_000;
+    scheduledFn!();
+  }
+  assert.equal(ticks, 2);
+
+  // Minute boundary (120s -> "2m"): render #3.
+  fakeNow = T0 + 75_000;
+  scheduledFn!();
+  assert.equal(ticks, 3);
+
+  // Goes idle: next sync stops and clears interval immediately.
+  active = false;
+  clock.sync();
+  assert.equal(clock.isRunning(), false);
+  assert.equal(clearCount, 1);
+  assert.equal(scheduledFn, null);
+});
+
+test("renderThreadHeader: 5-column alignment (name, state, turn, total, task), officer times, wide chars, and narrow degradation", () => {
+  const parent = "9af81c3f02e8ed26db6d9521bde86dff";
+  const rows = [
+    subRow("s1", parent, {
+      title: "Add turn and total work-time columns to pi-mj header",
+      state: "running",
+      chat_phase: "running",
+      last_activity_at_ms: T0 - 1_000,
+    }),
+    subRow("s2", parent, {
+      title: "Verify Go 3.3.0 viewer feed and usage APIs",
+      state: "running",
+      chat_phase: "running",
+      last_activity_at_ms: T0 - 2_000,
+    }),
+    subRow("s3", parent, {
+      title: "Review ODN-DS fleet record timestamps",
+      state: "running",
+      chat_phase: "idle",
+      attention: "needs_input",
+      last_activity_at_ms: T0 - 5_000,
+    }),
+    subRow("s4", parent, {
+      title: "Check header column alignment on narrow panes",
+      state: "parked",
+      chat_phase: "idle",
+      last_activity_at_ms: T0 - 40_000,
+    }),
+  ];
+  const officers = new Map([
+    ["s1", { title: "Lt. Glyph Bot Quade" }],
+    ["s2", { title: "Lt. Maren Solberg" }],
+    ["s3", { title: "Ens. Tavi Olin" }],
+    ["s4", { title: "Lt. Dax" }],
+  ]);
+  const fakeTimes = new Map<string, { turn: string; total: string }>([
+    ["s1", { turn: "45s", total: "12m" }],
+    ["s2", { turn: "12m", total: "1h05m" }],
+    ["s3", { turn: "", total: "24m" }],
+    ["s4", { turn: "", total: "8m" }],
+  ]);
+
+  const aboard = aboardSubagents(rows, parent, {
+    now: T0,
+    officers,
+    shipAboard: new Set(["s1", "s2", "s3", "s4"]),
+    workTimes: (r) => fakeTimes.get(r.id),
+  });
+
+  // 100 columns: officer line shows own turn / total; all 5 sub-agent columns aligned cleanly.
+  const at100 = renderThreadHeader({
+    sessionId: parent,
+    sessionTitle: "Glyph Construct",
+    phase: "working",
+    officer: { title: "Glyph Construct", place: "Cargo Bay", machine: "m2mini" },
+    workTime: { turn: "3m", total: "2h14m" },
+    aboard,
+    width: 100,
+  });
+  assert.equal(at100.length, 5);
+  assert.match(at100[0], /→ working · 3m \/ 2h14m/);
+  for (const line of at100) assert.ok(displayWidth(line) <= 100, `overflow at 100: ${line}`);
+
+  // All 4 sub-agent rows align state, total, and task at the exact same display-width columns.
+  const sub100 = at100.slice(1);
+  const stateCols = sub100.map((l) => displayWidth(l.slice(0, l.search(/(working|needs you|finishing)/))));
+  assert.equal(new Set(stateCols).size, 1, `state misaligned:\n${sub100.join("\n")}`);
+  const taskCols = sub100.map((l) => displayWidth(l.slice(0, l.search(/(Add turn|Verify Go|Review ODN|Check header)/))));
+  assert.equal(new Set(taskCols).size, 1, `task misaligned:\n${sub100.join("\n")}`);
+  // Idle/needs-you rows have blank turn and still show their total right-aligned under working rows' totals.
+  assert.ok(sub100[2].includes("24m") && !sub100[2].includes("45s"));
+  assert.ok(sub100[3].includes("8m"));
+  const totalEndCols = [
+    displayWidth(sub100[0].slice(0, sub100[0].indexOf("12m") + 3)),
+    displayWidth(sub100[1].slice(0, sub100[1].indexOf("1h05m") + 5)),
+    displayWidth(sub100[2].slice(0, sub100[2].indexOf("24m") + 3)),
+    displayWidth(sub100[3].slice(0, sub100[3].indexOf("8m") + 2)),
+  ];
+  assert.equal(new Set(totalEndCols).size, 1, `total right-edge misaligned:\n${sub100.join("\n")}`);
+
+  // Officer idle: blank turn, total kept as "· total 2h14m".
+  const idleHead = renderThreadHeader({
+    sessionId: parent,
+    sessionTitle: "Glyph Construct",
+    phase: "idle",
+    officer: { title: "Glyph Construct", place: "Cargo Bay" },
+    workTime: { turn: "", total: "2h14m" },
+    aboard: { shown: [], overflow: 0, total: 0 },
+    width: 100,
+  });
+  assert.match(idleHead[0], /→ idle · total 2h14m · Cargo Bay/);
+
+  // 75 columns: keeps turn and total, truncates task first with ellipsis.
+  const at75 = renderThreadHeader({
+    sessionId: parent,
+    sessionTitle: "Glyph Construct",
+    phase: "working",
+    officer: { title: "Glyph Construct" },
+    workTime: { turn: "3m", total: "2h14m" },
+    aboard,
+    width: 75,
+  });
+  for (const line of at75) assert.ok(displayWidth(line) <= 75, `overflow at 75: ${line}`);
+  assert.ok(at75[1].includes("45s") && at75[1].includes("12m") && at75[1].endsWith("…"));
+  assert.ok(at75[2].includes("1h05m"));
+
+  // 68 columns (< MIN_TIMES_WIDTH = 70): drops turn/total BEFORE capping name!
+  assert.equal(MIN_TIMES_WIDTH, 70);
+  const at68 = renderThreadHeader({
+    sessionId: parent,
+    sessionTitle: "Glyph Construct",
+    phase: "working",
+    officer: { title: "Glyph Construct" },
+    aboard,
+    width: 68,
+  });
+  for (const line of at68) assert.ok(displayWidth(line) <= 68, `overflow at 68: ${line}`);
+  assert.ok(at68[1].includes("Lt. Glyph Bot Quade"), "name stays uncapped at 68 cols");
+  assert.ok(!at68[1].includes("45s") && !at68[2].includes("1h05m"), "turn/total dropped below 70 cols");
+  assert.ok(at68[1].includes("Add turn"), "task stays visible after dropping times");
+
+  // 72 columns (>= 70) with an oversized 35-col name: keeping times would squeeze task below 12 cols
+  // (4 + 35 + 2 + 7 + 2 + 3 + 2 + 5 + 2 + 12 = 74 > 72), so turn/total drop BEFORE capping name at 28!
+  const longNameRows = [
+    subRow("ln1", parent, { title: "Long task description that needs room to display cleanly" }),
+  ];
+  const longNameAboard = aboardSubagents(longNameRows, parent, {
+    now: T0,
+    officers: new Map([["ln1", { title: "Lt. Cmdr. Bartholomew Featherstoneh" }]]), // 35 cols
+    shipAboard: new Set(["ln1"]),
+    workTimes: () => ({ turn: "12m", total: "1h05m" }),
+  });
+  const at72Long = renderThreadHeader({
+    sessionId: parent,
+    sessionTitle: "Construct",
+    phase: "working",
+    officer: { title: "Glyph Construct" },
+    aboard: longNameAboard,
+    width: 72,
+  });
+  assert.ok(displayWidth(at72Long[1]) <= 72);
+  assert.ok(at72Long[1].includes("Lt. Cmdr. Bartholomew Featherstoneh"), "times dropped before capping 35-col name");
+  assert.ok(!at72Long[1].includes("1h05m"));
+
+  // 40 columns: drops turn/total and shrinks name before state is ever cut.
+  const at40 = renderThreadHeader({
+    sessionId: parent,
+    sessionTitle: "Construct",
+    phase: "working",
+    officer: { title: "Glyph Construct" },
+    aboard: longNameAboard,
+    width: 40,
+  });
+  assert.ok(displayWidth(at40[1]) <= 40);
+  assert.ok(at40[1].includes("working"), "state is never cut at 40 cols");
+
+  // Wide CJK + emoji alignment across 5 columns.
+  const wideRows = [
+    subRow("w1", parent, { title: "Alpha task" }),
+    subRow("w2", parent, { title: "Beta task" }),
+  ];
+  const wideAboard = aboardSubagents(wideRows, parent, {
+    now: T0,
+    officers: new Map([
+      ["w1", { title: "Lt. 日本語" }], // 10 cols
+      ["w2", { title: "Lt. 🚀🚀" }], // 8 cols
+    ]),
+    shipAboard: new Set(["w1", "w2"]),
+    workTimes: (r) => (r.id === "w1" ? { turn: "5s", total: "10m" } : { turn: "12m", total: "1h05m" }),
+  });
+  const wideRendered = renderThreadHeader({
+    sessionId: parent,
+    sessionTitle: "Wide",
+    phase: "working",
+    officer: { title: "Glyph Construct" },
+    aboard: wideAboard,
+    width: 100,
+  });
+  const wideTaskCols = wideRendered
+    .slice(1)
+    .map((l) => displayWidth(l.slice(0, l.search(/(Alpha|Beta)/))));
+  assert.equal(new Set(wideTaskCols).size, 1, `wide 5-col misaligned:\n${wideRendered.join("\n")}`);
+});
+
+test("mj.ts wires WorkTimeCache, 1 Hz headerClock with cleanup, and Row activity fields", () => {
+  const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "mj.ts"), "utf8");
+  assert.match(src, /activity_details\?:\s*ActivityDetailsWire/);
+  assert.match(src, /activity_state\?:\s*ActivityStateWire/);
+  assert.match(src, /new WorkTimeCache\(/);
+  assert.match(src, /workTimes\.observeRow\(/);
+  assert.match(src, /workTimes\.ensureSeeded\(/);
+  assert.match(src, /workTimes\.snapshot\(/);
+  assert.match(src, /createHeaderClock\(/);
+  assert.match(src, /headerClock\.sync\(\)/);
+  assert.match(src, /headerClock\.stop\(\)/);
+  assert.match(src, /workTimes\.clear\(\)/);
+});

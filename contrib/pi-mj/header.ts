@@ -57,9 +57,12 @@ export const MAX_ABOARD_SUBAGENT_ROWS = 8;
 /** Cap applied to the sub-agent name column on narrow terminals before state is ever cut. */
 export const MAX_SUBAGENT_NAME_COL = 28;
 
+/** Minimum terminal width at which sub-agent turn/total columns are shown before dropping them. */
+export const MIN_TIMES_WIDTH = 70;
+
 const SUBAGENT_LEAD = "  ↳ ";
 const SUBAGENT_GUTTER = "  ";
-/** Minimum task-column width to aim for before capping an overly long name column. */
+/** Minimum task-column width to aim for before dropping times or capping an overly long name column. */
 const MIN_SUBAGENT_TASK_COL = 12;
 
 export interface LocalPostPollOptions {
@@ -106,6 +109,17 @@ export interface AboardSubagent {
   /** Task title / job description (empty when identical to a fallback name). */
   task: string;
   state: SubagentStateLabel;
+  /** Formatted elapsed time on the current turn ("" when not in a turn). */
+  turn?: string;
+  /** Formatted total work time in turns so far ("" when unavailable). */
+  total?: string;
+}
+
+export interface HeaderWorkTime {
+  /** Formatted elapsed time on the current turn ("" when not in a turn). */
+  turn?: string;
+  /** Formatted total work time in turns so far ("" when unavailable). */
+  total?: string;
 }
 
 export interface AboardSubagentsResult {
@@ -331,6 +345,7 @@ export function aboardSubagents(
     shipAboard?: ReadonlySet<string> | null;
     lingerMs?: number;
     maxRows?: number;
+    workTimes?: (row: SubagentRow, now: number) => HeaderWorkTime | undefined;
   },
 ): AboardSubagentsResult {
   const all: AboardSubagent[] = [];
@@ -351,14 +366,20 @@ export function aboardSubagents(
     } else if (officerTask && officerTask !== name) {
       task = officerTask;
     }
-    all.push({
+    const times = opts.workTimes?.(r, opts.now);
+    const entry: AboardSubagent = {
       id: r.id,
       bucket: subagentBucket(r),
       at: subagentLastChangedAt(r, opts.stamps),
       name,
       task,
       state: subagentStateLabel(r),
-    });
+    };
+    if (times) {
+      entry.turn = times.turn ? cleanName(times.turn) : "";
+      entry.total = times.total ? cleanName(times.total) : "";
+    }
+    all.push(entry);
   }
   all.sort((a, b) => a.bucket - b.bucket || b.at - a.at || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
   const cap = Math.max(0, Math.trunc(opts.maxRows ?? MAX_ABOARD_SUBAGENT_ROWS));
@@ -487,16 +508,20 @@ export function truncatePlain(line: string, width: number): string {
 }
 
 /**
- * Render the thread view's header line plus an aligned three-column table
- * (name, state, task) for aboard sub-agents (and an optional "… N more" line
- * when capped). With no sub-agents aboard, returns only the single header line,
- * byte-identical to before.
+ * Render the thread view's header line (optionally with the officer's own turn
+ * and total work times) plus an aligned table (name, state, turn, total, task)
+ * for aboard sub-agents (and an optional "… N more" line when capped).
+ * On narrow terminals, `task` truncates first, then `turn`/`total` drop (below
+ * `MIN_TIMES_WIDTH` or before `name` would be capped), then `name` caps before
+ * `state` is ever cut. With no sub-agents aboard and no `workTime`, returns the
+ * single header line byte-identical to before.
  */
 export function renderThreadHeader(opts: {
   sessionId: string;
   sessionTitle: string;
   phase: string;
   officer?: ShipOfficer;
+  workTime?: HeaderWorkTime;
   aboard: AboardSubagentsResult;
   width: number;
   theme?: HeaderTheme;
@@ -514,10 +539,20 @@ export function renderThreadHeader(opts: {
   const phase = cleanName(opts.phase);
   const place = opts.officer?.place ? cleanName(opts.officer.place) : "";
   const machine = opts.officer?.machine ? cleanName(opts.officer.machine) : "";
+  const ownTurn = opts.workTime?.turn ? cleanName(opts.workTime.turn) : "";
+  const ownTotal = opts.workTime?.total ? cleanName(opts.workTime.total) : "";
+  const ownTime =
+    ownTurn && ownTotal
+      ? ` · ${ownTurn} / ${ownTotal}`
+      : ownTurn
+        ? ` · ${ownTurn}`
+        : ownTotal
+          ? ` · total ${ownTotal}`
+          : "";
 
   const head =
     theme.fg("accent", `◆ ${who}`) +
-    theme.fg("dim", ` · ${shortId} ${title} → ${phase}`) +
+    theme.fg("dim", ` · ${shortId} ${title} → ${phase}${ownTime}`) +
     (place ? theme.fg("dim", ` · ${place}`) : "") +
     (machine ? theme.fg("dim", ` · ${machine}`) : "");
 
@@ -526,14 +561,20 @@ export function renderThreadHeader(opts: {
     const cells = opts.aboard.shown.map((sub) => {
       const name = cleanName(sub.name);
       const stateText = cleanName(sub.state.text);
+      const turn = sub.turn ? cleanName(sub.turn) : "";
+      const total = sub.total ? cleanName(sub.total) : "";
       const task = cleanName(sub.task);
       const nameColor = sub.bucket === SUBAGENT_FINISHED && sub.state.tone !== "error" ? "muted" : "accent";
       return {
         name,
         stateText,
+        turn,
+        total,
         task,
         nameW: measure(name),
         stateW: measure(stateText),
+        turnW: measure(turn),
+        totalW: measure(total),
         taskW: measure(task),
         nameColor,
         tone: sub.state.tone,
@@ -544,27 +585,49 @@ export function renderThreadHeader(opts: {
     const gutterW = measure(SUBAGENT_GUTTER);
     const maxName = Math.max(...cells.map((c) => c.nameW));
     const maxState = Math.max(...cells.map((c) => c.stateW));
+    const maxTurn = Math.max(...cells.map((c) => c.turnW));
+    const maxTotal = Math.max(...cells.map((c) => c.totalW));
     const maxTask = Math.max(...cells.map((c) => c.taskW));
     const hasAnyTask = maxTask > 0;
+    const hasTimes = maxTurn > 0 || maxTotal > 0;
+    const timesExtraW = (maxTurn > 0 ? gutterW + maxTurn : 0) + (maxTotal > 0 ? gutterW + maxTotal : 0);
+
+    let showTimes = hasTimes && width >= MIN_TIMES_WIDTH;
+    if (showTimes) {
+      const minNeededWithTimes =
+        leadW +
+        maxName +
+        gutterW +
+        maxState +
+        timesExtraW +
+        (hasAnyTask ? gutterW + Math.min(maxTask, MIN_SUBAGENT_TASK_COL) : 0);
+      if (minNeededWithTimes > width) {
+        showTimes = false;
+      }
+    }
+
+    const shownTurnCol = showTimes ? maxTurn : 0;
+    const shownTotalCol = showTimes ? maxTotal : 0;
+    const effectiveTimesW = showTimes ? timesExtraW : 0;
 
     let nameCol = maxName;
     const stateCol = maxState;
     let taskCol = 0;
 
     if (hasAnyTask) {
-      let availTask = width - (leadW + nameCol + gutterW + stateCol + gutterW);
+      let availTask = width - (leadW + nameCol + gutterW + stateCol + effectiveTimesW + gutterW);
       if (availTask < Math.min(maxTask, MIN_SUBAGENT_TASK_COL) && nameCol > MAX_SUBAGENT_NAME_COL) {
         nameCol = MAX_SUBAGENT_NAME_COL;
-        availTask = width - (leadW + nameCol + gutterW + stateCol + gutterW);
+        availTask = width - (leadW + nameCol + gutterW + stateCol + effectiveTimesW + gutterW);
       }
-      const maxNameBeforeCuttingState = width - (leadW + gutterW + stateCol);
+      const maxNameBeforeCuttingState = width - (leadW + gutterW + stateCol + effectiveTimesW);
       if (nameCol > maxNameBeforeCuttingState) {
         nameCol = Math.max(1, maxNameBeforeCuttingState);
-        availTask = width - (leadW + nameCol + gutterW + stateCol + gutterW);
+        availTask = width - (leadW + nameCol + gutterW + stateCol + effectiveTimesW + gutterW);
       }
       taskCol = availTask >= 2 ? Math.min(maxTask, availTask) : 0;
     } else {
-      const maxNameBeforeCuttingState = width - (leadW + gutterW + stateCol);
+      const maxNameBeforeCuttingState = width - (leadW + gutterW + stateCol + effectiveTimesW);
       if (nameCol > maxNameBeforeCuttingState) {
         nameCol = Math.max(1, maxNameBeforeCuttingState);
       }
@@ -579,14 +642,41 @@ export function renderThreadHeader(opts: {
             ? truncate(cell.task, taskCol)
             : cell.task
           : "";
-      const statePad = fittedTask ? " ".repeat(Math.max(0, stateCol - cell.stateW)) : "";
-      const row =
+      const hasTask = Boolean(fittedTask);
+      const hasTotal = shownTotalCol > 0 && Boolean(cell.total);
+      const hasTurn = shownTurnCol > 0 && Boolean(cell.turn);
+      const anyAfterTurn = hasTotal || hasTask;
+      const anyAfterState = hasTurn || anyAfterTurn;
+
+      let row =
         theme.fg("dim", SUBAGENT_LEAD) +
         theme.fg(cell.nameColor, fittedName) +
         namePad +
         SUBAGENT_GUTTER +
-        theme.fg(cell.tone, cell.stateText) +
-        (fittedTask ? statePad + SUBAGENT_GUTTER + theme.fg("dim", fittedTask) : "");
+        theme.fg(cell.tone, cell.stateText);
+
+      if (anyAfterState) {
+        row += " ".repeat(Math.max(0, stateCol - cell.stateW));
+        if (shownTurnCol > 0 && (hasTurn || anyAfterTurn)) {
+          if (hasTurn) {
+            const pad = " ".repeat(Math.max(0, shownTurnCol - cell.turnW));
+            row += SUBAGENT_GUTTER + pad + theme.fg("dim", cell.turn);
+          } else {
+            row += SUBAGENT_GUTTER + " ".repeat(shownTurnCol);
+          }
+        }
+        if (shownTotalCol > 0 && (hasTotal || hasTask)) {
+          if (hasTotal) {
+            const pad = " ".repeat(Math.max(0, shownTotalCol - cell.totalW));
+            row += SUBAGENT_GUTTER + pad + theme.fg("dim", cell.total);
+          } else {
+            row += SUBAGENT_GUTTER + " ".repeat(shownTotalCol);
+          }
+        }
+        if (hasTask) {
+          row += SUBAGENT_GUTTER + theme.fg("dim", fittedTask);
+        }
+      }
       lines.push(truncate(row, width));
     }
   }

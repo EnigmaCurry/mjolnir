@@ -120,6 +120,15 @@ import {
   type ThreadMouseResult,
   type TopScrollAction,
 } from "./thread.ts";
+import {
+  createHeaderClock,
+  currentTurnStartedAtMs,
+  WorkTimeCache,
+  type ActivityDetailsWire,
+  type ActivityStateWire,
+  type TranscriptPageWire,
+  type UsagePageWire,
+} from "./worktime.ts";
 
 // ---------------------------------------------------------------------------
 // Wire types (the subset this console reads; see web/src/api/types.ts)
@@ -169,6 +178,8 @@ interface Row {
   subagent_parent_id?: string | null;
   subagent_task_name?: string;
   activity?: string;
+  activity_details?: ActivityDetailsWire | null;
+  activity_state?: ActivityStateWire | null;
   /** Changes whenever the session's config options (model, effort, ...) do. */
   config_options_ref?: string;
   /** Whether a verified checkpoint exists to resume from. */
@@ -470,6 +481,24 @@ export default function (pi: ExtensionAPI) {
   let feedRevision = 0;
   /** Direct children indexed by `subagent_parent_id`, rebuilt once per feed frame. */
   const childrenByParent = new Map<string, Row[]>();
+  /** Per-session historical + live work-time cache (seeded once per displayed session, never on a timer). */
+  const workTimes = new WorkTimeCache({
+    fetcher: {
+      fetchTranscriptPage: (id, afterSeq, limit) =>
+        daemon.request<TranscriptPageWire>(
+          "GET",
+          `/sessions/${encodeURIComponent(id)}/transcript?role=user&role=agent&role=system&after_seq=${afterSeq}&limit=${limit}`,
+        ),
+      fetchUsagePage: (id, afterSeq, limit) =>
+        daemon.request<UsagePageWire>(
+          "GET",
+          `/sessions/${encodeURIComponent(id)}/usage?after_seq=${afterSeq}&limit=${limit}`,
+        ),
+    },
+    onUpdate: () => {
+      if (live) threadRedraw?.();
+    },
+  });
   /**
    * Workspace id → its REAL name, as the daemon has it: what goes back to
    * the daemon and `mj` (`--workspace`). Shown only through workspaceLabel.
@@ -1402,6 +1431,7 @@ export default function (pi: ExtensionAPI) {
     if (classified.action === "ignore") {
       return null;
     }
+    const frameNow = Date.now();
     if (classified.action === "snapshot") {
       const snap = classified.frame;
       sessions.clear();
@@ -1409,6 +1439,7 @@ export default function (pi: ExtensionAPI) {
       for (const row of snap.snapshot.sessions) {
         const clean = cleanRow(row);
         sessions.set(clean.id, clean);
+        workTimes.observeRow(clean, frameNow);
         checkAlert(clean, !alertSeen.has(clean.id));
       }
       workspaces.clear();
@@ -1419,10 +1450,12 @@ export default function (pi: ExtensionAPI) {
         if (row) {
           const clean = cleanRow(row);
           sessions.set(id, clean);
+          workTimes.observeRow(clean, frameNow);
           watch(clean);
           checkAlert(clean, false);
         } else {
           sessions.delete(id);
+          workTimes.delete(id);
           const title = destroying.get(id);
           if (title !== undefined) {
             destroying.delete(id);
@@ -3569,6 +3602,28 @@ export default function (pi: ExtensionAPI) {
       let cachedAboard: AboardSubagentsResult = { shown: [], overflow: 0, total: 0 };
       let cachedExpiryAt: number | null = null;
       let expiryGeneration = 0;
+      const headerClock = createHeaderClock({
+        now: () => Date.now(),
+        hasActiveTurn: () => {
+          if (currentTurnStartedAtMs(sessions.get(a.id)) !== null) return true;
+          for (const sub of cachedAboard.shown) {
+            if (currentTurnStartedAtMs(sessions.get(sub.id)) !== null) return true;
+          }
+          return false;
+        },
+        clockSignature: (now) => {
+          const own = workTimes.snapshot(a.id, sessions.get(a.id), now);
+          const parts = [`${own.turnText}/${own.totalText}`];
+          for (const sub of cachedAboard.shown) {
+            const s = workTimes.snapshot(sub.id, sessions.get(sub.id), now);
+            parts.push(`${sub.id}:${s.turnText}/${s.totalText}`);
+          }
+          return parts.join("|");
+        },
+        onTick: () => {
+          if (!closed) tui.requestRender();
+        },
+      });
       const showFlash = (text: string, tone: "accent" | "warning" | "error" = "accent"): void => {
         if (closed) return;
         flash = { text: cleanLine(text), tone };
@@ -3586,6 +3641,7 @@ export default function (pi: ExtensionAPI) {
       const end = (how: "back" | "map" | "gone") => {
         if (closed) return;
         closed = true;
+        headerClock.stop();
         if (flashTimer) clearTimeout(flashTimer);
         flashTimer = undefined;
         if (subagentExpiryTimer) clearTimeout(subagentExpiryTimer);
@@ -3736,15 +3792,19 @@ export default function (pi: ExtensionAPI) {
           // Leave room for the header, rules, input, help, and at least 4 lines of conversation.
           const subBudget = Math.max(0, rows - 4 - input.length - 4);
           const maxSubRows = Math.min(MAX_ABOARD_SUBAGENT_ROWS, subBudget);
+          const now = Date.now();
           const aboardKey = `${feedRevision}:${officersRevision}:${maxSubRows}:${expiryGeneration}`;
           if (aboardKey !== cachedAboardKey) {
             cachedAboardKey = aboardKey;
-            const now = Date.now();
             const kids = childrenByParent.get(a.id) ?? [];
             cachedAboard =
               maxSubRows > 0
                 ? aboardSubagents(kids, a.id, { now, stamps, officers, shipAboard: shipAboardSet, maxRows: maxSubRows })
                 : { shown: [], overflow: 0, total: 0 };
+            void workTimes.ensureSeeded(a.id, row, now);
+            for (const sub of cachedAboard.shown) {
+              void workTimes.ensureSeeded(sub.id, sessions.get(sub.id), now);
+            }
             const expiryMs = nextSubagentExpiryMs(kids, a.id, { now, stamps, shipAboard: shipAboardSet });
             const nextExpiryAt = expiryMs === null ? null : now + expiryMs;
             if (nextExpiryAt === null) {
@@ -3767,12 +3827,25 @@ export default function (pi: ExtensionAPI) {
               }
             }
           }
+          headerClock.sync();
+          const ownSnap = workTimes.snapshot(a.id, row, now);
+          const aboardWithTimes: AboardSubagentsResult =
+            cachedAboard.shown.length > 0
+              ? {
+                  ...cachedAboard,
+                  shown: cachedAboard.shown.map((sub) => {
+                    const s = workTimes.snapshot(sub.id, sessions.get(sub.id), now);
+                    return { ...sub, turn: s.turnText, total: s.totalText };
+                  }),
+                }
+              : cachedAboard;
           const headerLines = renderThreadHeader({
             sessionId: a.id,
             sessionTitle: a.title,
             phase: phase(row),
             officer,
-            aboard: cachedAboard,
+            workTime: { turn: ownSnap.turnText, total: ownSnap.totalText },
+            aboard: aboardWithTimes,
             width,
             theme,
             truncate: truncateToWidth,
@@ -4933,6 +5006,7 @@ export default function (pi: ExtensionAPI) {
       officersTimer = undefined;
     }
     threadClose?.();
+    workTimes.clear();
     ui = undefined; // refresh, footer, alerts and dialogs all need it
     mapRedraw = undefined;
     widgetRedraw = undefined;
