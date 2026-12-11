@@ -631,3 +631,12 @@ this pattern explicitly instead of asking for full validation in every round.
 ## GitHub Authentication
 
 Do not run `gh auth login` or ask the user to reauthenticate because a sandboxed authentication check failed. Run normal GitHub push and PR operations with escalated sandbox permissions; treat authentication as blocked only when the actual escalated operation returns an explicit authentication error.
+
+## Fork notes (EnigmaCurry/mjolnir)
+
+This repository is the `EnigmaCurry/mjolnir` fork of `BrokkAi/mjolnir`.
+
+- **Merge-only upstream sync**: follow upstream by merging (`contrib/fork/fork-sync`), never rebasing or force-pushing. Keep every fork feature guarded in `contrib/fork/guards.tsv` and marked in Go source with short `// fork: ...` comments so future merges show them clearly.
+- **Self-update lock**: direct-install updates target `EnigmaCurry/mjolnir` releases only, treat HTTP 404 as up-to-date, and are disabled unless built with `MJOLNIR_ENABLE_SELF_UPDATE=1` (`go/scripts/build.sh` `-ldflags -X`, set by `.github/workflows/release.yml`). Local `scripts/install.sh` builds never check for or apply updates.
+- **Ported fork features**: `[[containers.mounts]]` default container mounts (`go/internal/core/config_containers.go`), `[[git.credentials]]` self-hosted forge credentials (`go/internal/core/config_git.go`), SSH shared master keep-alive (`Detaches = true` in `go/internal/core/targets_ssh.go`), HTTP 409 `elicitation_already_resolved` (`go/internal/core/elicitation.go`), scripted `"help"` prompt in `tests/e2e/reliability_lab.py`, and `contrib/` (`pi-mj`, `forgejo`, `fork`).
+- **Cross-arch Linux workers**: `scripts/install.sh` natively cross-compiles both `mj-worker-x86_64-unknown-linux-musl` and `mj-worker-aarch64-unknown-linux-musl` locally (`CGO_ENABLED=0`); no `zig` or remote x86 worker build host is needed.
