@@ -131,6 +131,7 @@ import {
 } from "./worktime.ts";
 import {
   cycleToolSelection,
+  diffLineTone,
   extractToolMeta,
   findToolAtPoint,
   formatToolDetail,
@@ -140,6 +141,7 @@ import {
   renderToolRow,
   resolveEntryTools,
   scrollForBodyLine,
+  shouldStopToolMetaPaging,
   ToolDetailCache,
   type BodyToolPlacement,
   type ScreenToolHit,
@@ -1629,7 +1631,7 @@ export default function (pi: ExtensionAPI) {
    * incrementally by `after_seq`. Output payloads are discarded immediately; full
    * tool output is fetched only on demand when a tool call is opened.
    */
-  async function syncToolMeta(a: Attached, fromPos?: number): Promise<void> {
+  async function syncToolMeta(a: Attached, fromPos?: number, stopBeforePos?: number): Promise<void> {
     if (a.fetchingTools || attached !== a) return;
     let startAfter: number;
     if (fromPos !== undefined) {
@@ -1661,17 +1663,23 @@ export default function (pi: ExtensionAPI) {
     let changed = false;
     try {
       let cursorSeq = startAfter;
+      const limit = 1000;
       for (let pageCount = 0; pageCount < 8 && attached === a; pageCount++) {
         const page = await daemon.request<ToolTranscriptPageWire>(
           "GET",
-          `/sessions/${encodeURIComponent(a.id)}/transcript?role=tool&after_seq=${cursorSeq}&limit=1000`,
+          `/sessions/${encodeURIComponent(a.id)}/transcript?role=tool&after_seq=${cursorSeq}&limit=${limit}`,
           undefined,
           feed?.signal,
         );
         if (attached !== a) return;
         const items = page.items ?? [];
+        let maxItemPos: number | null = null;
         for (const item of items) {
           if (item.role !== "tool" || !item.stable_id) continue;
+          if (maxItemPos === null || item.position > maxItemPos) maxItemPos = item.position;
+          if (stopBeforePos !== undefined && item.position >= stopBeforePos && a.toolMetaByPos.has(item.position)) {
+            continue;
+          }
           const meta = extractToolMeta(item);
           const prev = a.toolMeta.get(meta.stableId);
           if (!prev || prev.seq !== meta.seq || prev.status !== meta.status || prev.summary !== meta.summary) {
@@ -1685,7 +1693,18 @@ export default function (pi: ExtensionAPI) {
           const latest = Math.max(nextSeq, page.latest_seq ?? 0);
           a.toolAfterSeq = a.toolAfterSeq === null ? latest : Math.max(a.toolAfterSeq, latest);
         }
-        if (items.length < 1000 || nextSeq <= cursorSeq) break;
+        if (
+          shouldStopToolMetaPaging({
+            itemCount: items.length,
+            limit,
+            cursorSeq,
+            nextSeq,
+            maxItemPos,
+            stopBeforePos,
+          })
+        ) {
+          break;
+        }
         cursorSeq = nextSeq;
       }
     } catch {
@@ -1816,6 +1835,7 @@ export default function (pi: ExtensionAPI) {
     announce();
     if (!a) return;
     for (const shell of shells.values()) shell.fail(new Error(`detached from ${a.title}; the command may still be running there`));
+    toolDetails.clear(a.id);
     threadClose?.();
     if (!THREAD_VIEW) {
       const rest = [...a.entries.values()].filter((e) => e.id > a.committedThrough && !a.ahead.has(e.id)).sort((x, y) => x.id - y.id);
@@ -3702,7 +3722,13 @@ export default function (pi: ExtensionAPI) {
           if (minMissingToolPos === null || oldItem.id < minMissingToolPos) minMissingToolPos = oldItem.id;
         }
       }
-      if (minMissingToolPos !== null) void syncToolMeta(a, minMissingToolPos);
+      if (minMissingToolPos !== null) {
+        let oldestHeldPos: number | undefined;
+        for (const pos of a.toolMetaByPos.keys()) {
+          if (oldestHeldPos === undefined || pos < oldestHeldPos) oldestHeldPos = pos;
+        }
+        void syncToolMeta(a, minMissingToolPos, oldestHeldPos);
+      }
     } catch (e) {
       if (attached !== a || a.historyGeneration !== gen) return;
       if (e instanceof HttpError && e.status === 404) {
@@ -3812,6 +3838,7 @@ export default function (pi: ExtensionAPI) {
         if (closed) return;
         closed = true;
         headerClock.stop();
+        toolDetails.clear(a.id);
         if (flashTimer) clearTimeout(flashTimer);
         flashTimer = undefined;
         if (subagentExpiryTimer) clearTimeout(subagentExpiryTimer);
@@ -4282,6 +4309,14 @@ export default function (pi: ExtensionAPI) {
             if (matchesKey(data, "f1")) {
               closeToolDetail();
               return end("map");
+            }
+            if (matchesKey(data, "f2")) {
+              handOver("ship:rooms", "", "F2");
+              return;
+            }
+            if (matchesKey(data, "f3")) {
+              handOver("ship:post", "", "F3", refreshPostsNow);
+              return;
             }
             if (keybindings.matches(data, "app.message.copy") || data === "c") {
               const t = tui as unknown as {
@@ -5213,19 +5248,13 @@ export default function (pi: ExtensionAPI) {
     return {
       invalidate() {},
       render: (width: number) => {
-        // (Changed files' text, from the daemon: cleaned like everything else it sends.)
-        const all = (data?.text ?? "").split("\n").map(cleanMessage);
+        // (Changed files' text, from the daemon: cleaned whole first so multi-line sequences drop cleanly.)
+        const all = cleanMessage(data?.text ?? "").split("\n").map(cleanLine);
         const shown = !expanded && all.length > 60 ? all.slice(0, 60) : all;
-        const paint = (line: string) =>
-          /^(diff --git|index |--- |\+\+\+ |new file|deleted file|similarity|rename )/.test(line)
-            ? theme.fg("dim", line)
-            : line.startsWith("@@")
-              ? theme.fg("accent", line)
-              : line.startsWith("+")
-                ? theme.fg("success", line)
-                : line.startsWith("-")
-                  ? theme.fg("error", line)
-                  : line;
+        const paint = (line: string) => {
+          const tone = diffLineTone(line);
+          return tone === "plain" ? line : theme.fg(tone as never, line);
+        };
         return [
           truncateToWidth(theme.fg("accent", `± ${cleanName(data?.heading ?? "") || "diff"}`) + theme.fg("dim", ` · ${cleanName(data?.title ?? "")}`), width),
           ...shown.map((line) => truncateToWidth(`  ${paint(line)}`, width)),

@@ -9,11 +9,14 @@ import { historyItemToEntry, routeThreadMouse, type ThreadMouseEvent } from "./t
 import {
   compactFilePath,
   cycleToolSelection,
+  diffLineTone,
+  extractDiffPath,
   extractToolMeta,
   findToolAtPoint,
   formatToolDetail,
   formatToolDuration,
   MAX_TOOL_DETAIL_BYTES,
+  MAX_TOOL_DETAIL_CACHE,
   MAX_TOOL_DETAIL_LINES,
   projectToolHits,
   renderToolDetailOverlay,
@@ -21,6 +24,7 @@ import {
   resolveEntryTools,
   scrollForBodyLine,
   shortToolName,
+  shouldStopToolMetaPaging,
   summarizeToolCall,
   ToolDetailCache,
   transcriptHintCommand,
@@ -445,8 +449,8 @@ test("formatToolDetail strictly neutralises hostile escape sequences in command,
       rawInput: { command: `printf '${HOSTILE}hello'` },
     },
     entry: {
-      tool_error: `err:${HOSTILE} boom`,
       tool_content: [`extra ${HOSTILE} line`],
+      tool_presentation: { output_is_error: false },
     },
     terminal_outputs: [
       {
@@ -457,9 +461,7 @@ test("formatToolDetail strictly neutralises hostile escape sequences in command,
     ],
     diffs: [
       {
-        path: `src/${HOSTILE}app.ts`,
-        old_text: `old ${HOSTILE} val`,
-        new_text: `new ${HOSTILE} val`,
+        text: `--- a/src/${HOSTILE}app.ts\n+++ b/src/${HOSTILE}app.ts\n@@ -1 +1 @@\n-old ${HOSTILE} val\n+new ${HOSTILE} val\n`,
         insertions: 1,
         deletions: 1,
       },
@@ -605,9 +607,196 @@ test("historyItemToEntry preserves stable_id and mj.ts wires tool metadata, on-d
   assert.match(src, /new ToolDetailCache\(/);
   assert.match(src, /\/sessions\/\$\{encodeURIComponent\(id\)\}\/items\/\$\{encodeURIComponent\(stableId\)\}\/detail/);
   assert.match(src, /async function syncToolMeta\(/);
+  assert.match(src, /shouldStopToolMetaPaging\(/);
   assert.match(src, /renderToolRow\(chips,/);
   assert.match(src, /renderToolDetailOverlay\(formatted,/);
   assert.match(src, /findToolAtPoint\(visibleToolHits,/);
   assert.match(src, /cycleToolSelection\(allThreadTools,/);
   assert.match(src, /toolDetails\.clear\(\);/);
+  assert.ok((src.match(/toolDetails\.clear\(a\.id\);/g) ?? []).length >= 2, "toolDetails.clear(a.id) expected in release() and end()");
+  // F2 and F3 stay active while the tool reader is open.
+  assert.match(src, /if \(openTool\) \{[\s\S]{0,600}matchesKey\(data, "f2"\)[\s\S]{0,120}handOver\("ship:rooms"/);
+  assert.match(src, /if \(openTool\) \{[\s\S]{0,700}matchesKey\(data, "f3"\)[\s\S]{0,120}handOver\("ship:post"/);
+});
+
+test("formatToolDetail renders real Mjolnir DiffPatch shapes (edit, created, truncated) with /mj diff tones", () => {
+  // 1. Standard file edit (matches edit_file audit shape: {text, insertions, deletions})
+  const editTool: ToolCallRef = {
+    key: "tool:edit-1",
+    stableId: "tool:edit-1",
+    position: 120,
+    entryId: 120,
+    summary: "edit contrib/pi-mj/header.ts",
+    toolName: "edit_file",
+    status: "completed",
+    startedAtMs: 10_000,
+    endedAtMs: 10_420,
+  };
+  const editFormatted = formatToolDetail({
+    sessionId: "9af81c3f02e8ed26",
+    tool: editTool,
+    detail: {
+      status: "full",
+      stable_id: "tool:edit-1",
+      entry: { role: "tool", tool_status: "completed", tool_content: [], tool_locations: [{ path: "contrib/pi-mj/header.ts" }] },
+      call: {
+        name: "edit_file",
+        kind: "edit",
+        status: "completed",
+        locations: [{ path: "contrib/pi-mj/header.ts" }],
+        rawInput: { Path: "contrib/pi-mj/header.ts" },
+      },
+      diffs: [
+        {
+          text: [
+            "--- a/contrib/pi-mj/header.ts",
+            "+++ b/contrib/pi-mj/header.ts",
+            "@@ -10,3 +10,4 @@",
+            " const a = 1;",
+            "-const b = 2;",
+            "+const b = 3;",
+            "+const c = 4;",
+            "",
+          ].join("\n"),
+          insertions: 2,
+          deletions: 1,
+        },
+      ],
+      terminal_outputs: [],
+    },
+  });
+  const diffHeading = editFormatted.lines.find((l) => l.tone === "accent" && l.text.startsWith("Diff"));
+  assert.equal(diffHeading?.text, "Diff · contrib/pi-mj/header.ts (+2 -1)");
+  assert.equal(editFormatted.lines.find((l) => l.text.startsWith("--- "))?.tone, "dim");
+  assert.equal(editFormatted.lines.find((l) => l.text.startsWith("+++ "))?.tone, "dim");
+  assert.equal(editFormatted.lines.find((l) => l.text.startsWith("@@ "))?.tone, "accent");
+  assert.equal(editFormatted.lines.find((l) => l.text === "-const b = 2;")?.tone, "error");
+  assert.equal(editFormatted.lines.find((l) => l.text === "+const b = 3;")?.tone, "success");
+  assert.equal(editFormatted.lines.find((l) => l.text === " const a = 1;")?.tone, "plain");
+  assert.equal(diffLineTone("diff --git a/x b/x"), "dim");
+
+  // 2. Created + truncated file write (matches Write / write_file audit shape: {text, insertions, deletions, created, truncated})
+  const writeFormatted = formatToolDetail({
+    sessionId: "9af81c3f02e8ed26",
+    tool: { ...editTool, summary: "write contrib/pi-mj/new.ts", toolName: "Write" },
+    detail: {
+      status: "full",
+      stable_id: "tool:write-1",
+      call: {
+        name: "Write",
+        kind: "edit",
+        status: "completed",
+        locations: [{ path: "contrib/pi-mj/new.ts" }],
+      },
+      diffs: [
+        {
+          text: "--- /dev/null\n+++ b/contrib/pi-mj/new.ts\n@@ -0,0 +1,2 @@\n+export const x = 1;\n",
+          insertions: 400,
+          deletions: 0,
+          created: true,
+          truncated: true,
+        },
+      ],
+      terminal_outputs: [],
+    },
+  });
+  const writeHeading = writeFormatted.lines.find((l) => l.tone === "accent" && l.text.startsWith("Diff"));
+  assert.equal(writeHeading?.text, "Diff · contrib/pi-mj/new.ts [new] (+400 -0)");
+  assert.ok(
+    writeFormatted.lines.some((l) => l.tone === "warning" && l.text.includes("diff truncated by daemon")),
+    "expected truncation notice for DiffPatch.truncated",
+  );
+
+  // 3. Fallback path from call.locations when diff text lacks +++ header
+  assert.equal(extractDiffPath({ text: "@@ -1 +1 @@\n-a\n+b\n" }, "src/fallback.ts"), "src/fallback.ts");
+  assert.equal(extractDiffPath({ text: "--- a/deleted.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n" }), "deleted.ts");
+});
+
+test("formatToolDetail deduplicates Output (exit N) and Result when they differ only by whitespace", () => {
+  const tool: ToolCallRef = {
+    key: "tool:sh-1",
+    stableId: "tool:sh-1",
+    position: 50,
+    entryId: 50,
+    summary: "$ cargo check",
+    toolName: "Bash",
+    status: "failed",
+  };
+  const sameText = formatToolDetail({
+    sessionId: "9af81c3f",
+    tool,
+    detail: {
+      status: "full",
+      stable_id: "tool:sh-1",
+      call: { name: "Bash", kind: "execute", status: "failed", rawInput: { command: "cargo check" } },
+      terminal_outputs: [{ output: "error[E0308]: mismatched types\r\n  --> src/lib.rs:10\n", exit_code: 1 }],
+      entry: {
+        tool_status: "failed",
+        tool_content: ["  error[E0308]: mismatched types\n  --> src/lib.rs:10  "],
+      },
+    },
+  });
+  const headingsSame = sameText.lines.filter((l) => l.tone === "accent").map((l) => l.text);
+  assert.deepEqual(headingsSame, ["Command", "Output (exit 1)"]);
+
+  // Distinct entry.tool_content still shows under Result
+  const distinctText = formatToolDetail({
+    sessionId: "9af81c3f",
+    tool,
+    detail: {
+      status: "full",
+      stable_id: "tool:sh-1",
+      call: { name: "Bash", kind: "execute", status: "failed", rawInput: { command: "cargo check" } },
+      terminal_outputs: [{ output: "stdout line\n", exit_code: 1 }],
+      entry: {
+        tool_status: "failed",
+        tool_content: [{ type: "text", text: "Command exited with status 1 (additional note)" }],
+      },
+    },
+  });
+  const headingsDistinct = distinctText.lines.filter((l) => l.tone === "accent").map((l) => l.text);
+  assert.deepEqual(headingsDistinct, ["Command", "Output (exit 1)", "Result"]);
+});
+
+test("ToolDetailCache enforces LRU cap and shouldStopToolMetaPaging stops scrollback at already-held positions", async () => {
+  let fetches = 0;
+  const cache = new ToolDetailCache({
+    maxEntries: 3,
+    fetcher: {
+      async fetchToolDetail(_sid, stableId): Promise<ToolCallDetailWire> {
+        fetches += 1;
+        return { status: "full", stable_id: stableId, terminal_outputs: [{ output: stableId, exit_code: 0 }] };
+      },
+    },
+  });
+  assert.equal(MAX_TOOL_DETAIL_CACHE, 32);
+
+  await cache.load("s1", "t1");
+  await cache.load("s1", "t2");
+  await cache.load("s1", "t3");
+  assert.equal(cache.size, 3);
+  // Touch t1 so t2 becomes least-recently-used
+  await cache.load("s1", "t1");
+  assert.equal(fetches, 3);
+  // Loading t4 evicts t2 (keeping t1, t3, t4)
+  await cache.load("s1", "t4");
+  assert.equal(cache.size, 3);
+  assert.equal(cache.peek("s1", "t2").detail, undefined);
+  assert.ok(cache.peek("s1", "t1").detail);
+  assert.ok(cache.peek("s1", "t3").detail);
+  assert.ok(cache.peek("s1", "t4").detail);
+
+  // Bounded scrollback paging stops once page crosses stopBeforePos
+  assert.equal(
+    shouldStopToolMetaPaging({ itemCount: 1000, limit: 1000, cursorSeq: 100, nextSeq: 1200, maxItemPos: 1190, stopBeforePos: 2000 }),
+    false,
+  );
+  assert.equal(
+    shouldStopToolMetaPaging({ itemCount: 1000, limit: 1000, cursorSeq: 1200, nextSeq: 2200, maxItemPos: 2050, stopBeforePos: 2000 }),
+    true,
+  );
+  assert.equal(
+    shouldStopToolMetaPaging({ itemCount: 1000, limit: 1000, cursorSeq: 1200, nextSeq: 2000, maxItemPos: 1995, stopBeforePos: 2000 }),
+    true,
+  );
 });

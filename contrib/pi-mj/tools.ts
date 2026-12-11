@@ -13,7 +13,7 @@
 //
 // Pure and independent of pi so `node --test` can exercise it directly (tools.test.ts).
 
-import { cleanLine, cleanName } from "./display.ts";
+import { cleanLine, cleanMessage, cleanName } from "./display.ts";
 import {
   displayWidth,
   PLAIN_THEME,
@@ -66,12 +66,17 @@ export interface TerminalOutputWire {
   signal?: string | null;
 }
 
+/** Real Mjolnir DiffPatch wire shape (Rust `mj-core/src/diff.rs` & Go `go/internal/core/diff.go`). */
 export interface DiffPatchWire {
+  text?: string;
+  insertions?: number;
+  deletions?: number;
+  created?: boolean;
+  truncated?: boolean;
+  /** Optional legacy/raw ACP diff fields (fallback when `text` is absent). */
   path?: string;
   old_text?: string | null;
   new_text?: string;
-  insertions?: number;
-  deletions?: number;
 }
 
 export interface ToolTranscriptBodyWire {
@@ -98,20 +103,24 @@ export interface ToolTranscriptPageWire {
   next_after_seq?: number;
 }
 
+/** Real `entry` wire shape returned by `GET /sessions/{id}/items/{stable_id}/detail` (Rust & Go 3.3.0). */
 export interface DetailChatEntryWire {
-  id?: number;
-  stable_id?: string;
+  start_seq?: number;
+  seq?: number;
   role?: string;
   text?: string;
-  tool_name?: string;
-  tool_title?: string;
-  tool_status?: string;
-  tool_kind?: string;
-  tool_content?: string[];
-  tool_error?: string;
   recorded_at_ms?: number;
-  tool_ended_at_ms?: number;
-  diffstats?: { insertions: number; deletions: number };
+  revision?: number;
+  message_id?: string;
+  stable_id?: string;
+  tool_call_id?: string;
+  tool_status?: string;
+  tool_summary?: string;
+  tool_presentation?: ToolPresentationWire;
+  tool_input?: unknown;
+  tool_content?: unknown[];
+  tool_diffstats?: { insertions?: number; deletions?: number };
+  tool_locations?: ToolLocationWire[];
   [key: string]: unknown;
 }
 
@@ -144,6 +153,9 @@ export const MAX_TOOL_DETAIL_BYTES = 64 * 1024;
 
 /** Maximum display columns for a single collapsed tool chip summary. */
 export const MAX_TOOL_CHIP_WIDTH = 42;
+
+/** Maximum number of full tool details retained in `ToolDetailCache` (LRU eviction). */
+export const MAX_TOOL_DETAIL_CACHE = 32;
 
 /** Lightweight per-tool metadata retained in memory (full output is discarded until opened). */
 export interface ToolCallMeta {
@@ -356,15 +368,16 @@ function asRecord(val: unknown): Record<string, unknown> | null {
 
 function pickStringArg(input: unknown, keys: string[], firstLineOnly = false): string | undefined {
   const formatStr = (v: string): string | undefined => {
-    if (firstLineOnly && /[\r\n]/.test(v)) {
-      const nonEmpty = v
-        .split(/\r?\n/)
+    const whole = cleanMessage(v);
+    if (firstLineOnly && whole.includes("\n")) {
+      const nonEmpty = whole
+        .split("\n")
         .map((l) => cleanName(l).replace(/\s+/g, " ").trim())
         .filter(Boolean);
       if (!nonEmpty.length) return undefined;
       return nonEmpty.length > 1 ? `${nonEmpty[0]} …` : nonEmpty[0];
     }
-    const c = cleanName(v).replace(/\s+/g, " ").trim();
+    const c = cleanName(whole).replace(/\s+/g, " ").trim();
     return c || undefined;
   };
   const rec = asRecord(input);
@@ -835,25 +848,65 @@ export interface ToolDetailState {
 }
 
 /**
- * On-demand cache for `GET /sessions/{id}/items/{stable_id}/detail`.
+ * Decide whether `syncToolMeta` should stop paging `/sessions/{id}/transcript?role=tool`.
+ * During scrollback (`stopBeforePos` set to the oldest position already synced),
+ * paging stops as soon as the page reaches or crosses `stopBeforePos` instead of
+ * re-fetching already-synced newer tools all the way to `latest_seq`.
+ */
+export function shouldStopToolMetaPaging(opts: {
+  itemCount: number;
+  limit: number;
+  cursorSeq: number;
+  nextSeq: number;
+  maxItemPos: number | null;
+  stopBeforePos?: number;
+}): boolean {
+  if (opts.itemCount < opts.limit || opts.nextSeq <= opts.cursorSeq) return true;
+  if (opts.stopBeforePos !== undefined) {
+    if (opts.maxItemPos !== null && opts.maxItemPos >= opts.stopBeforePos) return true;
+    if (opts.nextSeq >= opts.stopBeforePos) return true;
+  }
+  return false;
+}
+
+/**
+ * On-demand LRU cache for `GET /sessions/{id}/items/{stable_id}/detail`.
  * Fetches ONLY when `load()` is explicitly called on opening a tool call.
- * Caches completed `"full"` details; re-fetches running tools on reopen;
- * deduplicates concurrent fetches for the same key.
+ * Caches up to `maxEntries` (default `MAX_TOOL_DETAIL_CACHE = 32`) completed
+ * details, evicting least-recently-used entries; re-fetches running tools on
+ * reopen; deduplicates concurrent fetches for the same key.
  */
 export class ToolDetailCache {
   private readonly fetcher: ToolDetailFetcher;
   private readonly onUpdate?: () => void;
+  private readonly maxEntries: number;
   private readonly cache = new Map<string, { detail: ToolCallDetailWire; complete: boolean }>();
   private readonly inFlight = new Map<string, Promise<ToolCallDetailWire | undefined>>();
   private readonly errors = new Map<string, string>();
 
-  constructor(opts: { fetcher: ToolDetailFetcher; onUpdate?: () => void }) {
+  constructor(opts: { fetcher: ToolDetailFetcher; onUpdate?: () => void; maxEntries?: number }) {
     this.fetcher = opts.fetcher;
     this.onUpdate = opts.onUpdate;
+    this.maxEntries = Math.max(1, Math.trunc(opts.maxEntries ?? MAX_TOOL_DETAIL_CACHE));
+  }
+
+  get size(): number {
+    return this.cache.size;
   }
 
   private key(sessionId: string, stableId: string): string {
     return `${sessionId}\0${stableId}`;
+  }
+
+  private touch(k: string, value: { detail: ToolCallDetailWire; complete: boolean }): void {
+    this.cache.delete(k);
+    this.cache.set(k, value);
+    while (this.cache.size > this.maxEntries) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest === undefined) break;
+      this.cache.delete(oldest);
+      this.errors.delete(oldest);
+    }
   }
 
   /** Inspect current cached/in-flight state without triggering any network request. */
@@ -880,6 +933,7 @@ export class ToolDetailCache {
     const k = this.key(sessionId, stableId);
     const existing = this.cache.get(k);
     if (existing && existing.complete && !opts.isRunning && !opts.force) {
+      this.touch(k, existing);
       return existing.detail;
     }
     const pending = this.inFlight.get(k);
@@ -891,7 +945,7 @@ export class ToolDetailCache {
         const res = await this.fetcher.fetchToolDetail(sessionId, stableId);
         const wireStatus = res.status === "full" ? (res.call?.status ?? res.entry?.tool_status) : undefined;
         const complete = !(opts.isRunning || isToolRunning(wireStatus));
-        this.cache.set(k, { detail: res, complete });
+        this.touch(k, { detail: res, complete });
         return res;
       } catch (err) {
         this.errors.set(k, cleanName((err as Error)?.message ?? String(err)) || "request failed");
@@ -907,7 +961,7 @@ export class ToolDetailCache {
     return promise;
   }
 
-  /** Clear cached entries for one session (e.g. on `/clear`) or all sessions (on shutdown). */
+  /** Clear cached entries for one session (e.g. on detach or `/clear`) or all sessions (on shutdown). */
   clear(sessionId?: string): void {
     if (!sessionId) {
       this.cache.clear();
@@ -949,10 +1003,14 @@ export function transcriptHintCommand(sessionId: string, position?: number): str
   return base;
 }
 
+/**
+ * Clean a multi-line untrusted string WHOLE first (`cleanMessage`) so OSC 52,
+ * DCS, APC, and other control strings spanning newlines are removed completely
+ * without leaking subsequent lines' payload text, then split and pass every
+ * line through `cleanLine`.
+ */
 function splitCleanLines(text: string): string[] {
-  return String(text ?? "")
-    .replace(/\r\n/g, "\n")
-    .replace(/\r/g, "\n")
+  return cleanMessage(String(text ?? ""))
     .split("\n")
     .map((line) => cleanLine(line));
 }
@@ -968,10 +1026,55 @@ function formatJsonLines(value: unknown): string[] {
 }
 
 /**
+ * Colour classifier for unified diff lines, matching `/mj diff`'s `mj-diff`
+ * entry renderer (`dim` for file headers, `accent` for `@@` hunks, `success`
+ * for `+` additions, `error` for `-` deletions, `plain` for context).
+ */
+export function diffLineTone(line: string): DetailTone {
+  if (/^(diff --git|index |--- |\+\+\+ |new file|deleted file|similarity|rename )/.test(line)) {
+    return "dim";
+  }
+  if (line.startsWith("@@")) return "accent";
+  if (line.startsWith("+")) return "success";
+  if (line.startsWith("-")) return "error";
+  return "plain";
+}
+
+/** Extract a clean display path for a `DiffPatchWire` from `+++`/`---` headers or fallback locations. */
+export function extractDiffPath(diff: DiffPatchWire, fallbackPath?: string): string {
+  if (typeof diff.text === "string" && diff.text.length > 0) {
+    const lines = splitCleanLines(diff.text);
+    for (const line of lines) {
+      const m = /^\+\+\+ (?:b\/)?(.+?)(?:\t.*)?$/.exec(line);
+      if (m && m[1] && m[1] !== "/dev/null") return cleanName(m[1]);
+    }
+    for (const line of lines) {
+      const m = /^--- (?:a\/)?(.+?)(?:\t.*)?$/.exec(line);
+      if (m && m[1] && m[1] !== "/dev/null") return cleanName(m[1]);
+    }
+  }
+  if (diff.path) return cleanName(diff.path);
+  if (fallbackPath) return cleanName(fallbackPath);
+  return "diff";
+}
+
+function normalizeForDedup(text: string): string {
+  return cleanMessage(text).replace(/\s+/g, " ").trim();
+}
+
+function extractContentChunkText(chunk: unknown): string {
+  if (typeof chunk === "string") return chunk;
+  const rec = asRecord(chunk);
+  if (rec && typeof rec.text === "string") return rec.text;
+  return "";
+}
+
+/**
  * Format an opened tool call's full detail for the scrollable reader pane and
  * clipboard copy. Every single line is strictly cleaned via `display.ts`
- * (`cleanName` / `cleanLine`), and outputs exceeding `maxLines` or `maxBytes`
- * are capped with an explicit omission notice and `mj transcript` command.
+ * (`cleanMessage` / `cleanName` / `cleanLine`), and outputs exceeding `maxLines`
+ * or `maxBytes` are capped with an explicit omission notice and `mj transcript`
+ * command.
  */
 export function formatToolDetail(opts: {
   sessionId: string;
@@ -989,16 +1092,19 @@ export function formatToolDetail(opts: {
   const full = detail && detail.status === "full" ? detail : undefined;
   const call = full?.call ?? full?.body?.call;
   const entry = full?.entry;
-  const pres = full?.body?.presentation ?? (detail && detail.status === "unavailable" ? detail.summary?.presentation : undefined);
+  const pres =
+    full?.body?.presentation ??
+    entry?.tool_presentation ??
+    (detail && detail.status === "unavailable" ? detail.summary?.presentation : undefined);
   const terms = full?.terminal_outputs ?? full?.body?.terminal_outputs ?? [];
   const diffs = full?.diffs ?? [];
 
   const status = cleanName(entry?.tool_status ?? call?.status ?? tool.status) || "completed";
-  const outputIsError = Boolean(pres?.output_is_error || entry?.tool_error || tool.outputIsError);
+  const outputIsError = Boolean(pres?.output_is_error || tool.outputIsError);
   const { glyph: statusGlyph, tone: statusTone } = toolStatusGlyph(status, outputIsError);
 
   const startedAt = entry?.recorded_at_ms ?? tool.startedAtMs;
-  const endedAt = entry?.tool_ended_at_ms ?? tool.endedAtMs;
+  const endedAt = tool.endedAtMs;
   const durationText =
     startedAt !== undefined && endedAt !== undefined && endedAt >= startedAt
       ? formatToolDuration(endedAt - startedAt)
@@ -1010,7 +1116,7 @@ export function formatToolDetail(opts: {
     else if (t.signal) exitParts.push(`signal ${cleanName(t.signal)}`);
   }
 
-  const rawToolName = shortToolName(call?.name ?? entry?.tool_name ?? tool.toolName);
+  const rawToolName = shortToolName(call?.name ?? tool.toolName);
   const title = cleanName(tool.summary || rawToolName);
   const subParts = [rawToolName, status, ...exitParts, durationText].filter(Boolean);
   const subtitle = subParts.join(" · ");
@@ -1037,8 +1143,8 @@ export function formatToolDetail(opts: {
     }
   } else if (full) {
     // 1. Command / Arguments
-    const rawInput = call?.rawInput ?? call?.raw_input;
-    const kind = cleanName(call?.kind ?? entry?.tool_kind ?? pres?.tool_kind ?? "").toLowerCase();
+    const rawInput = call?.rawInput ?? call?.raw_input ?? entry?.tool_input;
+    const kind = cleanName(call?.kind ?? pres?.tool_kind ?? "").toLowerCase();
     const isShell = kind === "execute" || SHELL_NAMES.has(rawToolName.toLowerCase());
     const termCmd = terms.find((t) => t.command)?.command;
     const inputCmd = isShell ? pickStringArg(rawInput, SHELL_ARG_KEYS) : undefined;
@@ -1072,15 +1178,7 @@ export function formatToolDetail(opts: {
       }
     }
 
-    // 2. Tool error
-    if (entry?.tool_error) {
-      pushSection(
-        "Error",
-        splitCleanLines(entry.tool_error).map((text) => ({ text, tone: "error" })),
-      );
-    }
-
-    // 3. Terminal outputs (stdout/stderr + exit status)
+    // 2. Terminal outputs (stdout/stderr + exit status)
     const seenOutputs = new Set<string>();
     for (let i = 0; i < terms.length; i++) {
       const term = terms[i];
@@ -1093,7 +1191,8 @@ export function formatToolDetail(opts: {
       const heading = terms.length > 1 ? `Output #${i + 1}${exitLabel}` : `Output${exitLabel}`;
       const rawOut = term.output ?? "";
       const outLines = rawOut.length > 0 ? splitCleanLines(rawOut) : ["(no output)"];
-      if (rawOut.length > 0) seenOutputs.add(rawOut.trim());
+      const norm = normalizeForDedup(rawOut);
+      if (norm) seenOutputs.add(norm);
       const sectionLines: FormattedDetailLine[] = outLines.map((text) => ({
         text,
         tone: rawOut.length === 0 ? "dim" : "plain",
@@ -1104,19 +1203,61 @@ export function formatToolDetail(opts: {
       pushSection(heading, sectionLines);
     }
 
-    // 4. Entry tool_content (when not already duplicated by terminal_outputs)
+    // 3. Entry tool_content (deduplicated against terminal_outputs modulo whitespace)
     const contentLines: FormattedDetailLine[] = [];
     for (const chunk of entry?.tool_content ?? []) {
-      const trimmed = String(chunk ?? "").trim();
-      if (!trimmed) continue;
-      if (seenOutputs.has(trimmed)) continue;
-      seenOutputs.add(trimmed);
-      for (const line of splitCleanLines(chunk)) {
+      const rawChunk = extractContentChunkText(chunk);
+      const norm = normalizeForDedup(rawChunk);
+      if (!norm || seenOutputs.has(norm)) continue;
+      seenOutputs.add(norm);
+      for (const line of splitCleanLines(rawChunk)) {
         contentLines.push({ text: line, tone: "plain" });
       }
     }
     if (contentLines.length > 0) {
       pushSection(terms.length > 0 ? "Result" : "Output", contentLines);
+    }
+
+    // 4. Diffs (real Mjolnir unified `DiffPatch` shape + fallback for old_text/new_text)
+    const locations = call?.locations ?? entry?.tool_locations ?? [];
+    const fallbackFile = pickStringArg(rawInput, FILE_ARG_KEYS);
+    for (let i = 0; i < diffs.length; i++) {
+      const diff = diffs[i];
+      const locPath = locations[i]?.path ?? locations[0]?.path ?? fallbackFile;
+      const diffPath = extractDiffPath(diff, locPath);
+      const createdTag = diff.created ? " [new]" : "";
+      const stats =
+        typeof diff.insertions === "number" || typeof diff.deletions === "number"
+          ? ` (+${diff.insertions ?? 0} -${diff.deletions ?? 0})`
+          : "";
+      const diffLines: FormattedDetailLine[] = [];
+      if (typeof diff.text === "string" && diff.text.length > 0) {
+        const cleaned = splitCleanLines(diff.text);
+        if (cleaned.length > 1 && cleaned[cleaned.length - 1] === "") cleaned.pop();
+        for (const l of cleaned) {
+          diffLines.push({ text: l, tone: diffLineTone(l) });
+        }
+        if (diff.truncated) {
+          diffLines.push({
+            text: "… (diff truncated by daemon; counts above cover the full edit)",
+            tone: "warning",
+          });
+        }
+      } else {
+        if (typeof diff.old_text === "string" && diff.old_text.length > 0) {
+          for (const l of splitCleanLines(diff.old_text)) {
+            diffLines.push({ text: `- ${l}`, tone: "error" });
+          }
+        }
+        if (typeof diff.new_text === "string" && diff.new_text.length > 0) {
+          for (const l of splitCleanLines(diff.new_text)) {
+            diffLines.push({ text: `+ ${l}`, tone: "success" });
+          }
+        }
+      }
+      if (diffLines.length > 0) {
+        pushSection(`Diff · ${diffPath}${createdTag}${stats}`, diffLines);
+      }
     }
 
     // 5. Fallback to call.rawOutput / raw_output when no terminal or tool_content existed
@@ -1130,29 +1271,6 @@ export function formatToolDetail(opts: {
             outLines.map((text) => ({ text, tone: "plain" })),
           );
         }
-      }
-    }
-
-    // 6. Diffs
-    for (const diff of diffs) {
-      const diffPath = cleanName(diff.path ?? "diff");
-      const stats =
-        typeof diff.insertions === "number" || typeof diff.deletions === "number"
-          ? ` (+${diff.insertions ?? 0} -${diff.deletions ?? 0})`
-          : "";
-      const diffLines: FormattedDetailLine[] = [];
-      if (typeof diff.old_text === "string" && diff.old_text.length > 0) {
-        for (const l of splitCleanLines(diff.old_text)) {
-          diffLines.push({ text: `- ${l}`, tone: "error" });
-        }
-      }
-      if (typeof diff.new_text === "string" && diff.new_text.length > 0) {
-        for (const l of splitCleanLines(diff.new_text)) {
-          diffLines.push({ text: `+ ${l}`, tone: "success" });
-        }
-      }
-      if (diffLines.length > 0) {
-        pushSection(`Diff · ${diffPath}${stats}`, diffLines);
       }
     }
 
