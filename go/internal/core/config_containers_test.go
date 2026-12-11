@@ -114,3 +114,67 @@ func TestDefaultContainerMountsLoadFromTOML(t *testing.T) {
 		t.Fatal("expected unknown key in [[containers.mounts]] to be refused")
 	}
 }
+
+func TestValidateAdditionalMountsRejectsOptionInjectionAndTraversal(t *testing.T) {
+	// Plain absolute paths (including spaces and dots in filenames) remain valid.
+	valid := []AdditionalMount{
+		{Source: "/home/me/mjolnir/away", Destination: "/etc/agent-face/away", Access: MountAccessRo},
+		{Source: "/srv/my data/v1.2", Destination: "/mnt/my data/v1.2", Access: MountAccessRw},
+	}
+	if err := ValidateAdditionalMounts(valid); err != nil {
+		t.Fatalf("expected valid mounts to pass, got: %v", err)
+	}
+
+	badSources := []string{
+		"/tmp/a:rw",
+		"/tmp/a,readonly=false",
+		"/tmp/a\n/etc",
+		"/tmp/a\r/etc",
+		"/tmp/a\x00/etc",
+		"/tmp/a\t/etc",
+		"/tmp/a\x7f/etc",
+		"/tmp/safe/../etc",
+		"/../etc",
+	}
+	for _, src := range badSources {
+		err := ValidateAdditionalMounts([]AdditionalMount{
+			{Source: src, Destination: "/mnt/data", Access: MountAccessRo},
+		})
+		if err == nil {
+			t.Errorf("expected bad source %q to be refused", src)
+		}
+	}
+
+	badDestinations := []string{
+		"/mnt/a:rw",
+		"/mnt/a,readonly=false",
+		"/mnt/a\n/etc",
+		"/mnt/a\r/etc",
+		"/mnt/a\x00/etc",
+		"/mnt/a\t/etc",
+		"/mnt/a\x7f/etc",
+		"/mnt/safe/../etc",
+	}
+	for _, dst := range badDestinations {
+		err := ValidateAdditionalMounts([]AdditionalMount{
+			{Source: "/srv/data", Destination: dst, Access: MountAccessRo},
+		})
+		if err == nil {
+			t.Errorf("expected bad destination %q to be refused", dst)
+		}
+	}
+
+	// ConfigLoadFrom also rejects option injection via [[containers.mounts]].
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+	injected := fmt.Sprintf("version = %d\n"+
+		"[[containers.mounts]]\n"+
+		"source = \"/srv/data:rw\"\n"+
+		"destination = \"/etc/agent-face/away\"\n", ConfigVersion)
+	if err := os.WriteFile(cfgPath, []byte(injected), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ConfigLoadFrom(cfgPath); err == nil {
+		t.Fatal("expected colon-injected [[containers.mounts]] source to be refused")
+	}
+}
