@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { classifyFrame, FeedModel, KNOWN_IGNORED_FRAME_KINDS, SseParser } from "./feed.ts";
+import { classifyFrame, FeedModel, HEALTHY_STREAM_MS, KNOWN_IGNORED_FRAME_KINDS, ReconnectBackoff, SseParser } from "./feed.ts";
 
 interface TestRow {
   id: string;
@@ -208,9 +208,15 @@ test("malformed delta frames and cursor gaps trigger resync instead of throwing"
     assert.equal(model.cursor, null, `${label}: cursor should be cleared for resync`);
   }
 
-  // Malformed snapshot also triggers resync without throwing.
-  const badSnap = classifyFrame({ kind: "snapshot", cursor: { incarnation: "i", sequence: 1 } }, null);
-  assert.equal(badSnap.action, "resync");
+  // Malformed snapshot (missing sessions or invalid session entries) triggers resync without throwing.
+  for (const bad of [
+    { kind: "snapshot", cursor: { incarnation: "i", sequence: 1 } },
+    { kind: "snapshot", cursor: { incarnation: "i", sequence: 1 }, snapshot: { sessions: [null, {}] } },
+    { kind: "snapshot", cursor: { incarnation: "i", sequence: 1 }, snapshot: { sessions: [{ id: "" }] } },
+    { kind: "delta", from: { incarnation: "i", sequence: 1 }, cursor: { incarnation: "i", sequence: 2 }, sessions: [["s1", {}]] },
+  ]) {
+    assert.equal(classifyFrame(bad, null).action, "resync");
+  }
 
   // Non-object or missing-kind frames are ignored without throwing, logged once.
   const logs: string[] = [];
@@ -231,14 +237,41 @@ test("malformed delta frames and cursor gaps trigger resync instead of throwing"
   }
 });
 
-test("mj.ts wires SseParser and classifyFrame with explicit snapshot/delta/resync/ignore dispatch", () => {
+test("ReconnectBackoff grows across snapshot+malformed-delta cycles and resets only on valid delta or 10 s healthy stretch", () => {
+  const backoff = new ReconnectBackoff(250, 30_000, HEALTHY_STREAM_MS);
+  const waits: number[] = [];
+  let now = 1_000;
+  for (let i = 0; i < 9; i++) {
+    backoff.onAttemptStart();
+    assert.equal(backoff.onApplied("snapshot", now), false);
+    waits.push(backoff.onFailure(now + 10));
+    now += 1_000;
+  }
+  assert.deepEqual(waits, [250, 500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
+
+  // A valid delta resets backoff back to initialMs.
+  backoff.onAttemptStart();
+  assert.equal(backoff.onApplied("snapshot", now), false);
+  assert.equal(backoff.onApplied("delta", now + 20), true);
+  assert.equal(backoff.delayMs, 250);
+  assert.equal(backoff.onFailure(now + 50), 250);
+
+  // Stay connected quietly for >= 10 s after snapshot: resets backoff on failure/close.
+  backoff.onAttemptStart();
+  backoff.onApplied("snapshot", now + 100);
+  assert.equal(backoff.delayMs, 500);
+  assert.equal(backoff.onFailure(now + 100 + HEALTHY_STREAM_MS), 250);
+});
+
+test("mj.ts wires SseParser, classifyFrame, and ReconnectBackoff with explicit snapshot/delta/resync/ignore dispatch", () => {
   const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "mj.ts"), "utf8");
-  assert.match(src, /import \{[^}]*classifyFrame[^}]*SseParser[^}]*\} from "\.\/feed\.ts"/);
+  assert.match(src, /import \{[\s\S]*classifyFrame[\s\S]*ReconnectBackoff[\s\S]*SseParser[\s\S]*\} from "\.\/feed\.ts"/);
+  assert.match(src, /const backoff = new ReconnectBackoff\(250, 30_000, HEALTHY_STREAM_MS\);/);
   assert.match(src, /const parser = new SseParser\(/);
-  assert.match(src, /if \(!applyFrame\(frame\)\) continue;/);
+  assert.match(src, /const applied = applyFrame\(frame\);\n\s+if \(!applied\) continue;/);
   assert.match(src, /const classified = classifyFrame<Row>\(/);
   assert.match(src, /if \(classified\.action === "resync"\)/);
-  assert.match(src, /if \(classified\.action === "ignore"\) \{\n\s+return false;/);
+  assert.match(src, /if \(classified\.action === "ignore"\) \{\n\s+return null;/);
   assert.match(src, /if \(classified\.action === "snapshot"\)/);
   assert.match(src, /\} else if \(classified\.action === "delta"\)/);
 });

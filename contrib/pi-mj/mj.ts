@@ -76,7 +76,16 @@ import {
   type ThreadOverlayHandle,
 } from "./elicitation.ts";
 import { cleanColored, cleanLine, cleanMessage, cleanName, cleanOfficer, cleanRow, cleanSettings, createStreamCleaner, endStyled } from "./display.ts";
-import { classifyFrame, SseParser, type FeedConversationVersion, type FeedCursor, type FeedFrame, type FeedWorkspace } from "./feed.ts";
+import {
+  classifyFrame,
+  HEALTHY_STREAM_MS,
+  ReconnectBackoff,
+  SseParser,
+  type FeedConversationVersion,
+  type FeedCursor,
+  type FeedFrame,
+  type FeedWorkspace,
+} from "./feed.ts";
 import {
   aboardSubagents,
   entrySpeakerLabel,
@@ -1321,12 +1330,14 @@ export default function (pi: ExtensionAPI) {
   }
 
   async function runFeed(signal: AbortSignal): Promise<void> {
-    let delay = 250;
+    const backoff = new ReconnectBackoff(250, 30_000, HEALTHY_STREAM_MS);
     while (!signal.aborted) {
       // One connection per pass: a frame that forces a reconnect closes it.
+      backoff.onAttemptStart();
       const conn = new AbortController();
       const onAbort = () => conn.abort();
       signal.addEventListener("abort", onAbort);
+      let healthyTimer: ReturnType<typeof setTimeout> | undefined;
       try {
         const ep = await daemon.current();
         const since = cursor ? `&since=${encodeURIComponent(`${cursor.incarnation}:${cursor.sequence}`)}` : "";
@@ -1346,10 +1357,21 @@ export default function (pi: ExtensionAPI) {
           const { value, done } = await reader.read();
           if (done) break;
           for (const frame of parser.push(decoder.decode(value, { stream: true }))) {
-            if (!applyFrame(frame)) continue;
+            const applied = applyFrame(frame);
+            if (!applied) continue;
+            if (backoff.onApplied(applied) && healthyTimer) {
+              clearTimeout(healthyTimer);
+              healthyTimer = undefined;
+            }
             if (link !== "live") {
               link = "live";
-              delay = 250;
+              if (!backoff.isHealthy() && !healthyTimer) {
+                healthyTimer = setTimeout(() => {
+                  healthyTimer = undefined;
+                  backoff.markHealthy();
+                }, HEALTHY_STREAM_MS);
+                healthyTimer.unref?.();
+              }
               activeFormWatch?.sync();
               refresh();
             }
@@ -1363,36 +1385,37 @@ export default function (pi: ExtensionAPI) {
         activeFormWatch?.sync();
         refresh();
       } finally {
+        if (healthyTimer) clearTimeout(healthyTimer);
         conn.abort();
         signal.removeEventListener("abort", onAbort);
       }
-      await sleep(delay, signal);
-      delay = Math.min(delay * 2, 30_000);
+      await sleep(backoff.onFailure(), signal);
     }
   }
 
-  function applyFrame(rawFrame: unknown): boolean {
+  function applyFrame(rawFrame: unknown): "snapshot" | "delta" | null {
     const classified = classifyFrame<Row>(rawFrame, cursor, { seenUnknownKinds: seenUnknownFrameKinds });
     if (classified.action === "resync") {
       cursor = null;
       throw new Error(`events: ${classified.reason}`);
     }
     if (classified.action === "ignore") {
-      return false;
+      return null;
     }
-    const frame = classified.frame;
     if (classified.action === "snapshot") {
+      const snap = classified.frame;
       sessions.clear();
       // States already there when the console connects are not news.
-      for (const row of frame.snapshot.sessions) {
+      for (const row of snap.snapshot.sessions) {
         const clean = cleanRow(row);
         sessions.set(clean.id, clean);
         checkAlert(clean, !alertSeen.has(clean.id));
       }
       workspaces.clear();
-      for (const w of frame.snapshot.workspaces ?? []) workspaces.set(w.id, w.name);
+      for (const w of snap.snapshot.workspaces ?? []) workspaces.set(w.id, w.name);
     } else if (classified.action === "delta") {
-      for (const [id, row] of frame.sessions) {
+      const delta = classified.frame;
+      for (const [id, row] of delta.sessions) {
         if (row) {
           const clean = cleanRow(row);
           sessions.set(id, clean);
@@ -1409,11 +1432,12 @@ export default function (pi: ExtensionAPI) {
       }
       // When a change carries the workspaces, it carries all of them (the web
       // viewer replaces its list with it): a workspace left out was removed.
-      if (frame.metadata?.workspaces) {
+      if (delta.metadata?.workspaces) {
         workspaces.clear();
-        for (const w of frame.metadata.workspaces) workspaces.set(w.id, w.name);
+        for (const w of delta.metadata.workspaces) workspaces.set(w.id, w.name);
       }
     }
+    const frame = classified.frame;
     cursor = frame.cursor;
     feedRevision += 1;
     childrenByParent.clear();
@@ -1455,7 +1479,7 @@ export default function (pi: ExtensionAPI) {
       }
     }
     refresh();
-    return true;
+    return classified.action;
   }
 
   // ---- the attached conversation --------------------------------------------

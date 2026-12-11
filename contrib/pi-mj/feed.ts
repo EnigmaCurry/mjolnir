@@ -42,20 +42,18 @@ export interface DeltaFrame<R> {
   decision_cards_changed?: boolean;
 }
 
+export type KnownIgnoredFrameKind =
+  | "decision_cards_reset"
+  | "decision_cards_batch"
+  | "decision_card"
+  | "decision_cards_synced"
+  | "decision_card_removed";
+
 export type FeedFrame<R> =
   | SnapshotFrame<R>
   | DeltaFrame<R>
   | { kind: "reset_required" }
-  | {
-      kind:
-        | "decision_cards_reset"
-        | "decision_cards_batch"
-        | "decision_card"
-        | "decision_cards_synced"
-        | "decision_card_removed";
-      [key: string]: unknown;
-    }
-  | { kind: string; [key: string]: unknown };
+  | { kind: KnownIgnoredFrameKind };
 
 /** Frame kinds Mjolnir v3.3.0+ emits on `event: runtime` that pi-mj does not render. */
 export const KNOWN_IGNORED_FRAME_KINDS: ReadonlySet<string> = new Set([
@@ -114,11 +112,16 @@ function isValidConversationVersions(value: unknown): boolean {
   return true;
 }
 
+function isValidSessionRow(value: unknown): boolean {
+  return isPlainObject(value) && typeof value.id === "string" && value.id.length > 0;
+}
+
 function isValidSnapshotFrame<R>(frame: Record<string, unknown>): frame is SnapshotFrame<R> & Record<string, unknown> {
   if (frame.kind !== "snapshot") return false;
   if (!isValidCursor(frame.cursor)) return false;
   if (!isPlainObject(frame.snapshot)) return false;
   if (!Array.isArray(frame.snapshot.sessions)) return false;
+  if (!frame.snapshot.sessions.every(isValidSessionRow)) return false;
   if (frame.snapshot.workspaces !== undefined && !isValidWorkspaces(frame.snapshot.workspaces)) return false;
   if (!isValidConversationVersions(frame.conversation_versions)) return false;
   return true;
@@ -132,7 +135,7 @@ function isValidDeltaFrame<R>(frame: Record<string, unknown>): frame is DeltaFra
   for (const entry of frame.sessions) {
     if (!Array.isArray(entry) || entry.length !== 2) return false;
     if (typeof entry[0] !== "string") return false;
-    if (entry[1] !== null && !isPlainObject(entry[1])) return false;
+    if (entry[1] !== null && !isValidSessionRow(entry[1])) return false;
   }
   if (frame.metadata !== undefined) {
     if (!isPlainObject(frame.metadata)) return false;
@@ -309,5 +312,64 @@ export class FeedModel<R extends { id: string }> {
       this.versions.set(id, version.latest_seq);
     }
     return { status: "applied", kind: classified.action };
+  }
+}
+
+/** Minimum healthy connected duration before reconnect backoff resets on a quiet stream. */
+export const HEALTHY_STREAM_MS = 10_000;
+
+/**
+ * Exponential reconnect backoff that resets only once the stream proves healthy:
+ * either a valid `delta` frame is applied, or the connection stays live for at
+ * least `healthyMs` (10 s) without error. A valid `snapshot` followed by a
+ * malformed `delta` does not reset the delay, preventing tight reconnect loops.
+ */
+export class ReconnectBackoff {
+  readonly initialMs: number;
+  readonly maxMs: number;
+  readonly healthyMs: number;
+  delayMs: number;
+  private liveSinceMs: number | null = null;
+  private healthy = false;
+
+  constructor(initialMs: number, maxMs: number, healthyMs = HEALTHY_STREAM_MS) {
+    this.initialMs = initialMs;
+    this.maxMs = maxMs;
+    this.healthyMs = healthyMs;
+    this.delayMs = initialMs;
+  }
+
+  onAttemptStart(): void {
+    this.liveSinceMs = null;
+    this.healthy = false;
+  }
+
+  onApplied(kind: "snapshot" | "delta", now = Date.now()): boolean {
+    if (this.liveSinceMs === null) this.liveSinceMs = now;
+    if (kind === "delta" || now - this.liveSinceMs >= this.healthyMs) {
+      this.markHealthy();
+    }
+    return this.healthy;
+  }
+
+  markHealthy(): void {
+    this.healthy = true;
+    this.delayMs = this.initialMs;
+  }
+
+  isHealthy(): boolean {
+    return this.healthy;
+  }
+
+  /** Record a failed/closed attempt and return how long to wait before retrying. */
+  onFailure(now = Date.now()): number {
+    if (!this.healthy && this.liveSinceMs !== null && now - this.liveSinceMs >= this.healthyMs) {
+      this.markHealthy();
+    }
+    const waitMs = this.delayMs;
+    this.delayMs = Math.min(this.delayMs * 2, this.maxMs);
+    this.liveSinceMs = null;
+    this.healthy = false;
+    return waitMs;
   }
 }
