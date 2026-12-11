@@ -86,3 +86,13 @@ empty and has no update check at all. A published binary offers updates from
 **this fork's** GitHub releases (`go/internal/controller/controller_update.go`),
 never upstream's, and treats HTTP 404 ("no release published") as up to date.
 To try the checker locally: `MJOLNIR_ENABLE_SELF_UPDATE=1 scripts/install.sh`.
+
+## GitHub Actions workflows
+
+All 13 upstream workflows under `.github/workflows/` lack repository guards
+(`github.repository == 'BrokkAi/mjolnir'`). Keep GitHub Actions **disabled**
+in repository settings on `EnigmaCurry/mjolnir` (or add repository guards and
+disable cron schedules first): in particular, `nightly.yml` runs on a daily
+cron and automatically bumps the version, pushes a tag, and dispatches
+`release.yml`, while `publish-daemon-image.yml`, `publish-session-base-image.yml`,
+and `docs.yml` push container images or deploy GitHub Pages on push/schedule.

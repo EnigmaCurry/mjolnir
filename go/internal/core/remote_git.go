@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -752,6 +753,24 @@ func (t TokenCredential) GoString() string {
 // Format guarantees %v, %+v, %#v, and %s always redact Token.
 func (t TokenCredential) Format(state fmt.State, _ rune) {
 	_, _ = fmt.Fprint(state, t.String())
+}
+
+// fork: LogValue implements slog.LogValuer so structured logs never emit Token.
+func (t TokenCredential) LogValue() slog.Value {
+	return slog.StringValue(t.String())
+}
+
+// fork: MarshalJSON implements json.Marshaler so JSON serialization always redacts Token.
+func (t TokenCredential) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		URL      string `json:"url"`
+		Username string `json:"username"`
+		Token    string `json:"token"`
+	}{
+		URL:      t.URL,
+		Username: t.Username,
+		Token:    "<redacted>",
+	})
 }
 
 // fork: GitTokenEnv is the environment variable that carries a forge token

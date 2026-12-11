@@ -99,6 +99,8 @@ func WriteSessionGithubToken(token string, executor core.CommandExecutor, locato
 // when count is 0). Tokens travel only on stdin.
 const sessionGitCredentialsInstallScript = `set -eu
 umask 077
+temporary=''
+trap 'rm -f -- "$temporary"' EXIT
 root=$1
 count=$2
 config=$3
@@ -112,17 +114,20 @@ if [ "$count" -eq 0 ]; then
     exit 0
 fi
 mkdir -p -- "$dir"
+chmod -- 700 "$dir"
 i=0
 while [ "$i" -lt "$count" ]; do
     IFS= read -r token || { echo 'a session Git token is missing' >&2; exit 1; }
     temporary=$(mktemp "$dir/token-$i.XXXXXXXX")
     printf '%s\n' "$token" > "$temporary"
     mv -f -- "$temporary" "$dir/token-$i"
+    temporary=''
     i=$((i + 1))
 done
 temporary=$(mktemp "$dir/config.XXXXXXXX")
 printf '%s' "$config" > "$temporary"
 mv -f -- "$temporary" "$dir/config"
+temporary=''
 for file in "$dir"/token-*; do
     [ -e "$file" ] || continue
     number=${file##*/token-}

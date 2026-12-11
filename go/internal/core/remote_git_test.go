@@ -3,7 +3,10 @@
 package core
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -337,5 +340,44 @@ func TestGitAnswersForgeCredentialsFromSessionFileAndCloneConfig(t *testing.T) {
 	}
 	if !strings.Contains(string(cloneRes.Stdout), "username=git\n") || !strings.Contains(string(cloneRes.Stdout), "password=clone-only-secret\n") {
 		t.Fatalf("unexpected clone stdout:\n%s", cloneRes.Stdout)
+	}
+}
+
+func TestTokenCredentialRedactsInFormatJSONAndSlog(t *testing.T) {
+	const secret = "super-secret-forge-token-999"
+	cred := TokenCredential{
+		URL:      "https://forge.example/",
+		Username: "git",
+		Token:    secret,
+	}
+	for _, rendered := range []string{
+		cred.String(),
+		cred.GoString(),
+		fmt.Sprintf("%s", cred),
+		fmt.Sprintf("%v", cred),
+		fmt.Sprintf("%+v", cred),
+		fmt.Sprintf("%#v", cred),
+	} {
+		if strings.Contains(rendered, secret) {
+			t.Fatalf("format leaked secret: %q", rendered)
+		}
+		if !strings.Contains(rendered, "<redacted>") {
+			t.Fatalf("format missing <redacted>: %q", rendered)
+		}
+	}
+
+	rawJSON, err := json.Marshal(cred)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if strings.Contains(string(rawJSON), secret) || !strings.Contains(string(rawJSON), "<redacted>") {
+		t.Fatalf("json.Marshal leaked or failed to redact: %s", rawJSON)
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	logger.Info("credential check", "cred", cred)
+	if strings.Contains(logBuf.String(), secret) || !strings.Contains(logBuf.String(), "<redacted>") {
+		t.Fatalf("slog leaked or failed to redact: %s", logBuf.String())
 	}
 }

@@ -3,6 +3,9 @@
 package workerstaging
 
 import (
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -38,5 +41,39 @@ func TestInstallSessionGitCredentialsRefusesAwsEc2RelativeWorkerRoot(t *testing.
 	// Passing --no-github-credentials (empty credential slice) succeeds as a no-op.
 	if err := InstallSessionGitCredentials(nil, nil, locator, workerRoot); err != nil {
 		t.Fatalf("expected empty credentials on AWS EC2 to succeed, got: %v", err)
+	}
+}
+
+func TestInstallSessionGitCredentialsHardensDirModeAndTrapsTempFiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell install script")
+	}
+	root := t.TempDir()
+	credDir := filepath.Join(root, core.SessionGitCredentialsDirectory)
+	if err := os.Mkdir(credDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(credDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	locator := &core.TargetsTargetLocator{
+		Kind:       core.TargetsTargetLocatorLocalBare,
+		WorkerRoot: root,
+	}
+	creds := []core.TokenCredential{
+		{URL: "https://forge.example/", Username: "git", Token: "tok-mode-check"},
+	}
+	if err := InstallSessionGitCredentials(creds, core.ProcessExecutor{}, locator, root); err != nil {
+		t.Fatalf("InstallSessionGitCredentials: %v", err)
+	}
+	info, err := os.Stat(credDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("git-credentials dir mode = %#o, want 0700", perm)
+	}
+	if !strings.Contains(sessionGitCredentialsInstallScript, "trap 'rm -f -- \"$temporary\"' EXIT") {
+		t.Fatal("install script missing EXIT temp-file cleanup trap")
 	}
 }
