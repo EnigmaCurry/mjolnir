@@ -1838,3 +1838,48 @@ func TestBareProjectPlanLeavesProjectValidationToDialogAndLaunch(t *testing.T) {
 		t.Fatal(lastArg(&close.Scripts()[0]))
 	}
 }
+
+// fork: Tests for MountSourcesPresent ([[containers.mounts]]).
+func TestMountSourcesPresentProbesContainersAndSkipsBareAndNitro(t *testing.T) {
+	sources := []string{"/home/me/mjolnir/away", "/missing/dir"}
+
+	localPodman := &core.TargetsTargetTemplate{Kind: core.TargetsTargetTemplateLocalPodman}
+	localExec := newPodmanPreflightExecutor(podmanOutput("1\n0\n"))
+	present, applicable, err := MountSourcesPresent(localPodman, sources, localExec)
+	if err != nil || !applicable || !slices.Equal(present, []bool{true, false}) {
+		t.Fatalf("localPodman: present=%v applicable=%v err=%v", present, applicable, err)
+	}
+	if localExec.seen[0].Program != "sh" || !slices.Equal(localExec.seen[0].Args[3:], sources) {
+		t.Fatalf("unexpected local probe command: %+v", localExec.seen[0])
+	}
+
+	ssh := testSSH()
+	sshDocker := &core.TargetsTargetTemplate{Kind: core.TargetsTargetTemplateSshDocker, SSH: &ssh}
+	remoteExec := newPodmanPreflightExecutor(podmanOutput("0\n1\n"))
+	present, applicable, err = MountSourcesPresent(sshDocker, sources, remoteExec)
+	if err != nil || !applicable || !slices.Equal(present, []bool{false, true}) {
+		t.Fatalf("sshDocker: present=%v applicable=%v err=%v", present, applicable, err)
+	}
+	if remoteExec.seen[0].Program != "ssh" {
+		t.Fatalf("expected ssh command, got %q", remoteExec.seen[0].Program)
+	}
+	line := lastArg(&remoteExec.seen[0])
+	if !strings.HasSuffix(line, "'hel-mount-sources' '/home/me/mjolnir/away' '/missing/dir'") {
+		t.Fatalf("unexpected remote probe line: %q", line)
+	}
+
+	bareExec := newPodmanPreflightExecutor()
+	for _, target := range []*core.TargetsTargetTemplate{
+		{Kind: core.TargetsTargetTemplateLocalBare},
+		{Kind: core.TargetsTargetTemplateSshBare, SSH: &ssh},
+		{Kind: core.TargetsTargetTemplateSshNitro, SSH: &ssh},
+	} {
+		present, applicable, err = MountSourcesPresent(target, sources, bareExec)
+		if err != nil || applicable || present != nil {
+			t.Fatalf("%s: expected non-applicable, got present=%v applicable=%v err=%v", target.Kind, present, applicable, err)
+		}
+	}
+	if len(bareExec.seen) != 0 {
+		t.Fatalf("bare/nitro targets must not run mount probe, ran %d commands", len(bareExec.seen))
+	}
+}

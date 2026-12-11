@@ -1948,6 +1948,54 @@ for path do
     printf '%s\n' "$filesystem"
 done`
 
+// fork: MountSourcesPresent checks which of sources are directories on the
+// host that runs target's containers, in source order. Returns applicable=false
+// for a target that mounts no host directories (bare or Nitro).
+func MountSourcesPresent(target *core.TargetsTargetTemplate, sources []string, executor core.CommandExecutor) ([]bool, bool, error) {
+	var host podmanHost
+	switch target.Kind {
+	case core.TargetsTargetTemplateLocalPodman,
+		core.TargetsTargetTemplateLocalDocker,
+		core.TargetsTargetTemplateAppleContainer:
+		host = podmanHost{}
+	case core.TargetsTargetTemplateSshPodman,
+		core.TargetsTargetTemplateSshDocker,
+		core.TargetsTargetTemplateSshAppleContainer:
+		host = podmanHost{ssh: target.SSH}
+	case core.TargetsTargetTemplateLocalBare,
+		core.TargetsTargetTemplateSshBare,
+		core.TargetsTargetTemplateSshNitro:
+		return nil, false, nil
+	}
+	if len(sources) == 0 {
+		return []bool{}, true, nil
+	}
+	args := []string{
+		"sh",
+		"-c",
+		`for path; do if [ -d "$path" ]; then echo 1; else echo 0; fi; done`,
+		"hel-mount-sources",
+	}
+	args = append(args, sources...)
+	command := host.command(args, "probe default mount sources")
+	output, err := executor.Execute(&command)
+	if err != nil {
+		return nil, false, err
+	}
+	if output.Status != 0 {
+		return nil, false, fmt.Errorf("mount source probe failed with status %d: %s", output.Status, strings.TrimSpace(preflightLossy(output.Stderr)))
+	}
+	lines := preflightLines(preflightLossy(output.Stdout))
+	present := make([]bool, 0, len(lines))
+	for _, line := range lines {
+		present = append(present, strings.TrimSpace(line) == "1")
+	}
+	if len(present) != len(sources) {
+		return nil, false, fmt.Errorf("mount source probe answered for %d of %d directories", len(present), len(sources))
+	}
+	return present, true, nil
+}
+
 // ProbeFilesystemTypes is the filesystem type of each directory, probed on
 // the host that owns it: the one that runs the container engine, or a bare
 // session's own machine. ssh names that host; nil probes this machine.

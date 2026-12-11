@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -944,9 +945,12 @@ func (c *Controller) createProvisionedTarget(ctx context.Context, sessionID stri
 	}
 	runtimeMounts := append([]core.AdditionalMount(nil), session.AdditionalMounts...)
 	// The mounts this container runs with, not the ones the session
-	// stores: a forced downgrade belongs to the host the container
-	// lands on, so it is decided here every time and never written
-	// over the user's choice.
+	// stores: configured defaults and a forced downgrade belong to the
+	// host the container lands on, so they are decided here every time
+	// and never written over the user's choice.
+	for _, notice := range addDefaultContainerMounts(&c.Config, &target, &runtimeMounts, executor) {
+		executor.NotifyNotice(notice)
+	}
 	for _, notice := range enforceOverlayCapableMounts(&target, runtimeMounts, executor) {
 		executor.NotifyNotice(notice)
 	}
@@ -1827,6 +1831,48 @@ func dropNitroHostDirectories(target *core.TargetsTargetTemplate, mounts *[]core
 		}
 		*mounts = nil
 		notices = append(notices, fmt.Sprintf("Nitro sandboxes cannot attach host directories, so this session starts without %s. Copy what it needs into the workspace, or use a Podman target.", strings.Join(sources, ", ")))
+	}
+	return notices
+}
+
+// fork: addDefaultContainerMounts appends configured [[containers.mounts]]
+// entries whose destination is not already claimed by the session's own
+// attachments, after probing that each source directory exists on the
+// container host.
+func addDefaultContainerMounts(config *core.Config, target *core.TargetsTargetTemplate, mounts *[]core.AdditionalMount, executor core.CommandExecutor) []string {
+	var defaults []core.AdditionalMount
+	for _, candidate := range config.Containers.DefaultMounts() {
+		if slices.ContainsFunc(*mounts, func(existing core.AdditionalMount) bool {
+			return core.HostPathEqual(existing.Destination, candidate.Destination)
+		}) {
+			continue
+		}
+		defaults = append(defaults, candidate)
+	}
+	if len(defaults) == 0 {
+		return nil
+	}
+	sources := make([]string, len(defaults))
+	for i, mount := range defaults {
+		sources[i] = mount.Source
+	}
+	present, applicable, err := targets.MountSourcesPresent(target, sources, executor)
+	if err != nil {
+		slog.Warn("could not check default container mount sources; mounting them as configured", "error", alternateErrorText(err))
+		present = make([]bool, len(defaults))
+		for i := range present {
+			present[i] = true
+		}
+	} else if !applicable {
+		return nil
+	}
+	var notices []string
+	for i, mount := range defaults {
+		if present[i] {
+			*mounts = append(*mounts, mount)
+		} else {
+			notices = append(notices, fmt.Sprintf("Default mount %s is not a directory on the container host, so this container starts without it.", mount.Source))
+		}
 	}
 	return notices
 }

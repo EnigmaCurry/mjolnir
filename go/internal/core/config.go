@@ -1613,6 +1613,8 @@ type Config struct {
 	Profiles      map[string]HarnessProfile
 	Bundles       map[string]ProjectBundle
 	Images        ImagesConfig
+	// fork: Mounts every session container gets (`[[containers.mounts]]`).
+	Containers ContainersConfig
 	// Mcp is the stdio MCP servers every session receives in addition to
 	// Mjolnir's own.
 	Mcp McpConfig
@@ -1700,6 +1702,7 @@ type storedConfig struct {
 	Profiles      map[string]HarnessProfile `json:"profiles" toml:"profiles"`
 	Bundles       map[string]ProjectBundle  `json:"bundles" toml:"bundles"`
 	Images        ImagesConfig              `json:"images" toml:"images"`
+	Containers    ContainersConfig          `json:"containers" toml:"containers"`
 	Mcp           McpConfig                 `json:"mcp" toml:"mcp"`
 	Machines      map[MachineID]Machine     `json:"machines" toml:"machines"`
 	Targets       map[string]targetEntry    `json:"targets" toml:"targets"`
@@ -1729,6 +1732,7 @@ func (s storedConfig) MarshalJSON() ([]byte, error) {
 	object.fieldUnless(len(s.Profiles) == 0, "profiles", s.Profiles)
 	object.fieldUnless(len(s.Bundles) == 0, "bundles", s.Bundles)
 	object.fieldUnless(s.Images.isDefault(), "images", s.Images)
+	object.fieldUnless(s.Containers.IsDefault(), "containers", s.Containers)
 	object.fieldUnless(s.Mcp.IsEmpty(), "mcp", s.Mcp)
 	object.fieldUnless(len(s.Machines) == 0, "machines", s.Machines)
 	object.fieldUnless(len(s.Targets) == 0, "targets", s.Targets)
@@ -1790,6 +1794,7 @@ func (s *storedConfig) UnmarshalJSON(data []byte) error {
 		"profiles":              &value.Profiles,
 		"bundles":               &value.Bundles,
 		"images":                &value.Images,
+		"containers":            &value.Containers,
 		"mcp":                   &value.Mcp,
 	}
 	for _, key := range sortedKeys(fields) {
@@ -2168,6 +2173,7 @@ func configFromStored(stored storedConfig) (Config, error) {
 		Profiles:        profiles,
 		Bundles:         bundles,
 		Images:          stored.Images,
+		Containers:      stored.Containers,
 		Mcp:             stored.Mcp,
 		Machines:        machines,
 		Targets:         resolved,
@@ -2245,6 +2251,7 @@ func storedConfigFrom(config Config) storedConfig {
 		Profiles:     config.Profiles,
 		Bundles:      config.Bundles,
 		Images:       config.Images,
+		Containers:   config.Containers,
 		Mcp:          config.Mcp,
 		Machines:     machines,
 		Targets:      targets,
@@ -2622,6 +2629,10 @@ func (c Config) Validate() error {
 		}
 	}
 	if err := c.Images.validate(c.Bundles); err != nil {
+		return err
+	}
+	// fork: validate [[containers.mounts]].
+	if err := c.Containers.Validate(); err != nil {
 		return err
 	}
 	if err := c.Mcp.Validate(); err != nil {

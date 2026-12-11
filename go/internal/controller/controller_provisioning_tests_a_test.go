@@ -867,3 +867,61 @@ func startupCleanupFixtureOn(t *testing.T, ownsEnvironment bool, target func(id 
 	requireNoError(t, err)
 	return &Controller{Config: config, State: state}, childID
 }
+
+// fork: Tests for addDefaultContainerMounts ([[containers.mounts]]).
+type mountSourceProbeExecutor struct {
+	*probeExecutor
+	stdout  string
+	failure string
+}
+
+func (e *mountSourceProbeExecutor) Execute(command *core.CommandSpec) (core.CommandOutput, error) {
+	if command.Purpose != "probe default mount sources" {
+		panic(fmt.Sprintf("only the default mount source probe may run here, got %q", command.Purpose))
+	}
+	if e.failure != "" {
+		return core.CommandOutput{Status: 1, Stdout: []byte{}, Stderr: []byte(e.failure)}, nil
+	}
+	return core.CommandOutput{Status: 0, Stdout: []byte(e.stdout), Stderr: []byte{}}, nil
+}
+
+func TestDefaultContainerMountsApplyPresentSkipMissingAndYieldToSession(t *testing.T) {
+	config := core.DefaultConfig()
+	config.Containers = core.ContainersConfig{
+		Mounts: []core.DefaultMount{
+			{Source: "/host/override", Destination: "/etc/agent-face/away", Access: core.MountAccessRo},
+			{Source: "/host/present", Destination: "/mnt/present", Access: core.MountAccessRo},
+			{Source: "/host/missing", Destination: "/mnt/missing", Access: core.MountAccessRw},
+		},
+	}
+	// Session already claims /etc/agent-face/away; its own mount must win.
+	mounts := []core.AdditionalMount{
+		{Source: "/session/away", Destination: "/etc/agent-face/away", Access: core.MountAccessRw},
+	}
+	// Only /host/present and /host/missing are probed (in order): 1 then 0.
+	executor := &mountSourceProbeExecutor{probeExecutor: probeExecutorAnswering(""), stdout: "1\n0\n"}
+
+	notices := addDefaultContainerMounts(&config, podmanTarget(), &mounts, executor)
+
+	want := []core.AdditionalMount{
+		{Source: "/session/away", Destination: "/etc/agent-face/away", Access: core.MountAccessRw},
+		{Source: "/host/present", Destination: "/mnt/present", Access: core.MountAccessRo},
+	}
+	if !slices.Equal(mounts, want) {
+		t.Fatalf("mounts = %+v, want %+v", mounts, want)
+	}
+	if len(notices) != 1 || !strings.Contains(notices[0], "/host/missing") {
+		t.Fatalf("notices = %q, want one notice naming /host/missing", notices)
+	}
+
+	// Probe failure falls back to mounting as configured without breaking launch.
+	fallbackMounts := []core.AdditionalMount{}
+	failExec := &mountSourceProbeExecutor{probeExecutor: probeExecutorAnswering(""), failure: "probe error"}
+	failNotices := addDefaultContainerMounts(&config, podmanTarget(), &fallbackMounts, failExec)
+	if len(failNotices) != 0 {
+		t.Fatalf("unexpected notices on probe error: %q", failNotices)
+	}
+	if len(fallbackMounts) != 3 {
+		t.Fatalf("expected all 3 defaults on probe error, got %+v", fallbackMounts)
+	}
+}
