@@ -1600,8 +1600,10 @@ type Config struct {
 	Theme   ThemeChoice
 	Phone   PhoneConfig
 	// Daemon is where the daemon runs: on this computer or in a container.
-	Daemon        DaemonConfig
-	Github        GithubConfig
+	Daemon DaemonConfig
+	Github GithubConfig
+	// fork: Credentials for Git forges other than GitHub (`[[git.credentials]]`).
+	Git           GitConfig
 	Guardian      GuardianConfig
 	Review        ReviewConfig
 	Sessionwiki   SessionWikiConfig
@@ -1685,6 +1687,7 @@ type storedConfig struct {
 	Phone               PhoneConfig    `json:"phone" toml:"phone"`
 	Daemon              DaemonConfig   `json:"daemon" toml:"daemon"`
 	Github              GithubConfig   `json:"github" toml:"github"`
+	Git                 GitConfig      `json:"git" toml:"git"`
 	Guardian            GuardianConfig `json:"guardian" toml:"guardian"`
 	Review              ReviewConfig   `json:"review" toml:"review"`
 	// Continuation is the legacy [continuation] section, read and ignored,
@@ -1722,6 +1725,7 @@ func (s storedConfig) MarshalJSON() ([]byte, error) {
 	object.fieldUnless(s.Phone.isDefault(), "phone", s.Phone)
 	object.fieldUnless(s.Daemon.IsDefault(), "daemon", s.Daemon)
 	object.fieldUnless(s.Github.IsDefault(), "github", s.Github)
+	object.fieldUnless(s.Git.IsDefault(), "git", s.Git)
 	object.fieldUnless(s.Guardian.IsDefault(), "guardian", s.Guardian)
 	object.field("review", s.Review)
 	object.fieldUnless(s.Sessionwiki.isDefault(), "sessionwiki", s.Sessionwiki)
@@ -1781,6 +1785,7 @@ func (s *storedConfig) UnmarshalJSON(data []byte) error {
 		"phone":                 &value.Phone,
 		"daemon":                &value.Daemon,
 		"github":                &value.Github,
+		"git":                   &value.Git,
 		"guardian":              &value.Guardian,
 		"review":                &value.Review,
 		"continuation":          &value.Continuation,
@@ -2052,6 +2057,10 @@ func configFromStored(stored storedConfig) (Config, error) {
 	if err := github.Validate(); err != nil {
 		return Config{}, err
 	}
+	// fork: validate [[git.credentials]].
+	if err := stored.Git.Validate(); err != nil {
+		return Config{}, err
+	}
 	profiles := make(map[string]HarnessProfile, len(stored.Profiles))
 	for id, profile := range stored.Profiles {
 		profile.InheritProviderKey()
@@ -2163,6 +2172,7 @@ func configFromStored(stored storedConfig) (Config, error) {
 		Phone:           stored.Phone,
 		Daemon:          stored.Daemon,
 		Github:          github,
+		Git:             stored.Git,
 		Guardian:        stored.Guardian,
 		Review:          stored.Review,
 		Sessionwiki:     stored.Sessionwiki,
@@ -2239,6 +2249,7 @@ func storedConfigFrom(config Config) storedConfig {
 		Phone:        config.Phone,
 		Daemon:       config.Daemon,
 		Github:       config.Github,
+		Git:          config.Git,
 		Guardian:     config.Guardian,
 		Review:       config.Review,
 		Mailbox:      defaultLegacyMailboxConfig(),
@@ -2605,6 +2616,10 @@ func (c Config) Validate() error {
 		return errors.New("guardian.gpu_device exceeds the supported device index")
 	}
 	if err := c.Phone.validate(); err != nil {
+		return err
+	}
+	// fork: validate [[git.credentials]].
+	if err := c.Git.Validate(); err != nil {
 		return err
 	}
 	for _, id := range sortedKeys(c.Profiles) {

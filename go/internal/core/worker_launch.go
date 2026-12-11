@@ -189,6 +189,12 @@ var MbxRemoteEnvironment = [3]string{"MBX_REMOTE_URL", "MBX_REMOTE_NAMESPACE", "
 // remove the key before harness use.
 const SessionGitConfigIncludePath = "MJ_SESSION_GIT_CONFIG_INCLUDE_PATH"
 
+// fork: SessionGitCredentialsDirectory is the directory beside a session's
+// worker where the controller installs the session's forge credentials
+// (`[[git.credentials]]`): `token-<n>` files and a Git `config` whose helpers
+// read them. The worker includes the `config`.
+const SessionGitCredentialsDirectory = "git-credentials"
+
 // SessionManagedSubagentEnv is a controller-authored environment marker so
 // old launch.json readers remain compatible while a new worker can
 // distinguish a managed child whose historical handback tool is disabled.

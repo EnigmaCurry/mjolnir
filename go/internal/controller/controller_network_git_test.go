@@ -852,7 +852,7 @@ func (f *cutoffFixture) clone(t *testing.T, base *string, reference *string) {
 		t.Fatal(err)
 	}
 	transport := fixtureTransport(f.host, f.host)
-	plan, err := targets.ProvisionLocalBundlePlan(&bundle, f.workspace, nil)
+	plan, err := targets.ProvisionLocalBundlePlan(&bundle, f.workspace, targets.CloneCredentials{})
 	if err != nil {
 		t.Fatal(err)
 	}

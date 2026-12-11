@@ -160,7 +160,21 @@ func InstallGitPlan(boundary ExecutionBoundary) core.CommandPlan {
 // never mixes batches across plans.
 const bundleRepositoriesParallelGroup uint32 = 1
 
-func CloneCommands(bundle *core.ProjectBundleSpec, workspace string, githubToken *string, wrap func(args []string) core.CommandSpec) []core.CommandSpec {
+// fork: CloneCredentials holds credentials a session's clone may use: GitHub's
+// token, and the tokens of other Git forges (`[[git.credentials]]`), each
+// offered only to repository URLs its entry covers.
+type CloneCredentials struct {
+	GithubToken *string
+	Git         []core.TokenCredential
+}
+
+// fork: CloneCredentialsGithub builds CloneCredentials with only a GitHub token.
+func CloneCredentialsGithub(githubToken *string) CloneCredentials {
+	return CloneCredentials{GithubToken: githubToken}
+}
+
+func CloneCommands(bundle *core.ProjectBundleSpec, workspace string, credentials CloneCredentials, wrap func(args []string) core.CommandSpec) []core.CommandSpec {
+	githubToken := credentials.GithubToken
 	cloning := core.ProvisionStage{Kind: core.ProvisionStageCloning}
 	commands := []core.CommandSpec{
 		wrap([]string{"mkdir", "-p", workspace}).WithPurpose("create bundle workspace").WithStage(cloning),
@@ -180,6 +194,11 @@ func CloneCommands(bundle *core.ProjectBundleSpec, workspace string, githubToken
 		wrapFetch := func(args []string) core.CommandSpec {
 			if githubToken != nil && core.IsGithubHTTPSURL(url) && fetchesRepository(args) {
 				wrapped, input := cloneWithGithubToken(args, *githubToken)
+				return wrap(wrapped).WithSensitiveStdin(input)
+			}
+			// fork: offer matching [[git.credentials]] token on stdin only.
+			if credential := core.TokenCredentialFor(credentials.Git, url); credential != nil && fetchesRepository(args) {
+				wrapped, input := cloneWithForgeToken(args, credential)
 				return wrap(wrapped).WithSensitiveStdin(input)
 			}
 			return wrap(args)
@@ -361,6 +380,29 @@ func cloneWithGithubToken(args []string, token string) ([]string, []byte) {
 	}
 	wrapped = append(wrapped, args[1:]...)
 	input := append([]byte(token), '\n')
+	return wrapped, input
+}
+
+// fork: cloneWithForgeToken runs one checkout fetch with a forge token that
+// only that process sees, the way cloneWithGithubToken does for GitHub: the
+// token arrives on stdin, so it stays out of argv, the environment of other
+// processes, and Git configuration, and the helper answers only for the
+// forge's URL.
+func cloneWithForgeToken(args []string, credential *core.TokenCredential) ([]string, []byte) {
+	tokenEnv := core.GitTokenEnv
+	wrapped := []string{
+		"sh",
+		"-c",
+		fmt.Sprintf("IFS= read -r %s || exit 1; export %s GIT_TERMINAL_PROMPT=0; exec \"$@\"", tokenEnv, tokenEnv),
+		"mj-git-token",
+		"git",
+	}
+	wrapped = append(wrapped, core.TokenCredentialCloneConfig(credential.URL, credential.Username)...)
+	if len(args) == 0 || args[0] != "git" {
+		panic("a checkout fetch runs git")
+	}
+	wrapped = append(wrapped, args[1:]...)
+	input := append([]byte(credential.Token), '\n')
 	return wrapped, input
 }
 

@@ -394,6 +394,12 @@ func RewriteStagedConfigAndFiles(sourceConfigPath string, outputConfigPath strin
 		}
 		config.Github.App = &app
 	}
+	// fork: relocate [[git.credentials]] token paths during migration.
+	for i := range config.Git.Credentials {
+		if err := relocateCredential(&config.Git.Credentials[i].TokenPath); err != nil {
+			return nil, err
+		}
+	}
 	config.Daemon = core.DefaultDaemonConfig()
 	if err := config.Validate(); err != nil {
 		return nil, err

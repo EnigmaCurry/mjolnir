@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
+	"strings"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/targets"
@@ -90,4 +92,113 @@ func WriteSessionGithubToken(token string, executor core.CommandExecutor, locato
 		WithSensitiveStdin([]byte(token + "\n"))
 	_, err := targets.ExecuteChecked(executor, command)
 	return err
+}
+
+// fork: sessionGitCredentialsInstallScript installs token-<n> files and
+// git-credentials/config beside a session's worker (or removes the directory
+// when count is 0). Tokens travel only on stdin.
+const sessionGitCredentialsInstallScript = `set -eu
+umask 077
+root=$1
+count=$2
+config=$3
+dir=$root/git-credentials
+[ -d "$root" ] || { echo 'session worker root is missing' >&2; exit 1; }
+if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
+    echo 'session Git credentials path is not a directory' >&2; exit 1
+fi
+if [ "$count" -eq 0 ]; then
+    rm -rf -- "$dir"
+    exit 0
+fi
+mkdir -p -- "$dir"
+i=0
+while [ "$i" -lt "$count" ]; do
+    IFS= read -r token || { echo 'a session Git token is missing' >&2; exit 1; }
+    temporary=$(mktemp "$dir/token-$i.XXXXXXXX")
+    printf '%s\n' "$token" > "$temporary"
+    mv -f -- "$temporary" "$dir/token-$i"
+    i=$((i + 1))
+done
+temporary=$(mktemp "$dir/config.XXXXXXXX")
+printf '%s' "$config" > "$temporary"
+mv -f -- "$temporary" "$dir/config"
+for file in "$dir"/token-*; do
+    [ -e "$file" ] || continue
+    number=${file##*/token-}
+    case $number in
+        ''|*[!0-9]*) rm -f -- "$file" ;;
+        *) [ "$number" -lt "$count" ] || rm -f -- "$file" ;;
+    esac
+done
+`
+
+// fork: InstallSessionGitCredentials installs a session's forge credentials
+// beside its worker (whose root must already exist): `git-credentials/token-<n>`
+// (each replaced atomically) and then `git-credentials/config`, which the
+// worker includes in the session's Git configuration. An empty list removes
+// the directory, for a credential-free session or when none are configured.
+func InstallSessionGitCredentials(credentials []core.TokenCredential, executor core.CommandExecutor, locator *core.TargetsTargetLocator, workerRoot string) error {
+	if !strings.HasPrefix(workerRoot, "/") {
+		return fmt.Errorf("session worker root %s is not an absolute path", workerRoot)
+	}
+	directory := strings.TrimRight(workerRoot, "/") + "/" + core.SessionGitCredentialsDirectory
+	entries := make([]core.SessionGitCredentialFile, len(credentials))
+	var input []byte
+	for index, credential := range credentials {
+		entries[index] = core.SessionGitCredentialFile{
+			URL:       credential.URL,
+			Username:  credential.Username,
+			TokenFile: fmt.Sprintf("%s/token-%d", directory, index),
+		}
+		input = append(input, credential.Token...)
+		input = append(input, '\n')
+	}
+	config, err := core.SessionCredentialGitconfig(entries)
+	if err != nil {
+		return err
+	}
+	command := core.LocatorCommand(core.SshTrafficClassControl, locator, []string{
+		"sh", "-c", sessionGitCredentialsInstallScript, "mj-session-git-credentials",
+		workerRoot, strconv.Itoa(len(credentials)), config,
+	}).WithPurpose("install session Git forge credentials").
+		WithSensitiveStdin(input)
+	_, err = targets.ExecuteChecked(executor, command)
+	return err
+}
+
+// fork: ReceivesSessionGitCredentials reports whether a target gets forge
+// credentials from Mjolnir. Bare targets (this machine, or a host over SSH
+// without a container) use that host's own Git configuration instead, as they
+// do for GitHub. Windows targets also have no git credential helper.
+func ReceivesSessionGitCredentials(locator *core.TargetsTargetLocator) bool {
+	if WindowsHost(locator) != nil {
+		return false
+	}
+	switch locator.Kind {
+	case core.TargetsTargetLocatorLocalBare,
+		core.TargetsTargetLocatorSshBare,
+		core.TargetsTargetLocatorSshHostBare:
+		return false
+	default:
+		return true
+	}
+}
+
+// fork: InstallConfiguredSessionGitCredentials installs the configured forge
+// credentials before a worker starts, or removes them for a credential-free
+// session. Does nothing for a bare target or when `[[git.credentials]]` is empty.
+func InstallConfiguredSessionGitCredentials(git *core.GitConfig, noCredentials bool, executor core.CommandExecutor, locator *core.TargetsTargetLocator, workerRoot string) error {
+	if len(git.Credentials) == 0 || !ReceivesSessionGitCredentials(locator) {
+		return nil
+	}
+	var credentials []core.TokenCredential
+	if !noCredentials {
+		var err error
+		credentials, err = git.ReadTokens()
+		if err != nil {
+			return err
+		}
+	}
+	return InstallSessionGitCredentials(credentials, executor, locator, workerRoot)
 }

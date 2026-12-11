@@ -720,6 +720,16 @@ func (c *Controller) provisionSessionTargetWithFailureDisposition(ctx context.Co
 			return repositorySetup{}, fmt.Errorf("session %s is not provisioning", sessionID)
 		}
 		managedCheckout, err := c.prepareProvisioningPlan(sessionID, &session, executor)
+		// fork: read [[git.credentials]] now so a missing or malformed token
+		// file fails before anything is created, under provisioning's failure
+		// handling.
+		var gitCredentials []core.TokenCredential
+		if err == nil {
+			gitCredentials, err = c.Config.Git.ReadTokens()
+			if err != nil {
+				err = fmt.Errorf("resolve [[git.credentials]] for the session's clone: %w", err)
+			}
+		}
 		if err != nil {
 			if failureDisposition == provisioningFailureDispositionDiscard {
 				return c.discardProvisioning(ctx, sessionID, err, interrupted)
@@ -738,7 +748,7 @@ func (c *Controller) provisionSessionTargetWithFailureDisposition(ctx context.Co
 		projectDirectory, hasProjectDirectory := checkout.ProjectDirectory()
 		// Keep planning, preflight, creation, and locator discovery in one
 		// result so the caller's failure disposition applies to every error.
-		created, resultErr := c.createProvisionedTarget(ctx, sessionID, &session, executor, githubToken, repositorySeed, projectDirectory, hasProjectDirectory)
+		created, resultErr := c.createProvisionedTarget(ctx, sessionID, &session, executor, githubToken, gitCredentials, repositorySeed, projectDirectory, hasProjectDirectory)
 		var plan core.CommandPlan
 		var createdContainer *targets.CreationObservation
 		switch {
@@ -804,7 +814,10 @@ func (c *Controller) provisionSessionTargetWithFailureDisposition(ctx context.Co
 				if created.bundle == nil {
 					return repositorySetup{}, errors.New("AWS provisioning requires a project bundle")
 				}
-				plan, resultErr = targets.ProvisionOnLocatorPlan(&located, sessionID, created.bundle, githubToken)
+				plan, resultErr = targets.ProvisionOnLocatorPlan(&located, sessionID, created.bundle, targets.CloneCredentials{
+					GithubToken: githubToken,
+					Git:         gitCredentials,
+				})
 			} else {
 				plan = created.remainder
 			}
@@ -930,7 +943,7 @@ func sameTargetRuntimeSettings(left, right *core.TargetRuntimeSettings) bool {
 // createProvisionedTarget is the `result` closure of
 // `provision_session_target_with_failure_disposition`: plans the creation,
 // reserves the target, prepares the caches and runs the creation plan.
-func (c *Controller) createProvisionedTarget(ctx context.Context, sessionID string, session *core.SessionRecord, executor core.CommandExecutor, githubToken *string, repositorySeed repositorySeed, projectDirectory string, hasProjectDirectory bool) (provisionedTarget, error) {
+func (c *Controller) createProvisionedTarget(ctx context.Context, sessionID string, session *core.SessionRecord, executor core.CommandExecutor, githubToken *string, gitCredentials []core.TokenCredential, repositorySeed repositorySeed, projectDirectory string, hasProjectDirectory bool) (provisionedTarget, error) {
 	resolvedTemplate, err := SessionTarget(&c.Config, session.BundleID, session.TargetTemplateID, executor)
 	if err != nil {
 		return provisionedTarget{}, err
@@ -1093,13 +1106,18 @@ func (c *Controller) createProvisionedTarget(ctx context.Context, sessionID stri
 		var workerRoot string
 		_, workerRoot, err = c.workerPlacement(ctx, sessionID)
 		if err == nil {
-			provision, err = targets.ProvisionLocalBundlePlan(bundle, workerRoot, githubToken)
+			provision, err = targets.ProvisionLocalBundlePlan(bundle, workerRoot, targets.CloneCredentials{
+				GithubToken: githubToken,
+				Git:         gitCredentials,
+			})
 		}
 	default:
 		var identity core.InstanceIdentity
 		identity, err = store.OwnershipIdentity()
 		if err == nil {
-			options := targets.ProvisionOptions{}
+			options := targets.ProvisionOptions{
+				GitCredentials: gitCredentials,
+			}
 			if session.NoGithubCredentials {
 				options.GithubToken = githubToken
 			}

@@ -95,6 +95,13 @@ func TestStagedConfigRewritesProfileHomesAndEc2PathsWithNativeDaemon(t *testing.
 	requireNoError(t, os.WriteFile(filepath.Join(staged, "secrets.toml"), []byte("KEY = \"retained-secret\"\n"), 0o666))
 	requireNoError(t, os.WriteFile(filepath.Join(out, "secrets.toml"), []byte("KEY = \"retained-secret\"\n"), 0o666))
 	config.Github.SessionTokenPath = configMigrationString("/outside/token")
+	// fork: verify [[git.credentials]] token_path is relocated under newHome.
+	config.Git.Credentials = []core.GitCredentialConfig{
+		{
+			URL:       "https://git.example/",
+			TokenPath: "~/.config/forgejo/session-token",
+		},
+	}
 	enabled := true
 	config.Machines[core.MachineID(core.LocalMachineID)] = core.MachineLocal{
 		TargetBuildCache: &core.TargetBuildCache{Enabled: &enabled, Directory: configMigrationString("/cache/source")},
@@ -227,6 +234,9 @@ func TestStagedConfigRewritesProfileHomesAndEc2PathsWithNativeDaemon(t *testing.
 	}
 	if reloaded.Github.App == nil || reloaded.Github.App.PrivateKeyPath != filepath.Join(newHome, ".secrets/app.pem") {
 		t.Fatalf("app = %+v", reloaded.Github.App)
+	}
+	if len(reloaded.Git.Credentials) != 1 || reloaded.Git.Credentials[0].TokenPath != filepath.Join(newHome, ".config/forgejo/session-token") {
+		t.Fatalf("git credentials = %+v", reloaded.Git.Credentials)
 	}
 	if got := reloaded.Profiles["personal"].Environment.Resolved()["API_KEY"]; got != "retained-secret" {
 		t.Fatalf("API_KEY = %q, want retained-secret", got)
