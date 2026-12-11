@@ -79,10 +79,12 @@ import { cleanColored, cleanLine, cleanMessage, cleanName, cleanOfficer, cleanRo
 import {
   aboardSubagents,
   entrySpeakerLabel,
+  LOCAL_POST_POLL_MS,
   MAX_ABOARD_SUBAGENT_ROWS,
   nextSubagentExpiryMs,
   renderThreadHeader,
   resolveSessionOfficer,
+  shouldPollLocalPosts,
   type AboardSubagentsResult,
   type ShipOfficer,
 } from "./header.ts";
@@ -632,6 +634,7 @@ export default function (pi: ExtensionAPI) {
   let officersReady = false;
   let postsRead = 0;
   let postsReading = false;
+  let postsRefreshPending = false;
   let noFace = false;
   let officersTimer: ReturnType<typeof setInterval> | undefined;
   function currentOfficerOf(id: string | undefined): Officer | undefined {
@@ -696,43 +699,70 @@ export default function (pi: ExtensionAPI) {
       redrawOfficers();
     }
   }
-  function readLocalPosts(): void {
-    if (noFace || postsReading || Date.now() - postsRead < 3000 || !needsLocalPosts()) return;
+  function readLocalPosts(force = false): void {
+    if (!live) return;
+    const needed = needsLocalPosts();
+    if (force && postsReading && !noFace && needed) {
+      postsRefreshPending = true;
+      return;
+    }
+    if (
+      !shouldPollLocalPosts({
+        now: Date.now(),
+        lastReadAt: postsRead,
+        inFlight: postsReading,
+        noFace,
+        needed,
+        force,
+        intervalMs: LOCAL_POST_POLL_MS,
+      })
+    ) {
+      return;
+    }
     postsReading = true;
+    postsRefreshPending = false;
     // AGENT_FACE_AWAY=0: `agent-face post` talks to the local face even when MJ_SESSION_ID is set.
     execFile("agent-face", ["post"], { timeout: 3000, env: { ...process.env, AGENT_FACE_AGENT: "none", AGENT_FACE_AWAY: "0" } }, (error, stdout) => {
       postsReading = false;
+      if (!live) return;
       postsRead = Date.now();
+      const rerun = postsRefreshPending;
+      postsRefreshPending = false;
       if (error) {
         clearLocalPlaces();
-        return;
-      }
-      try {
-        const places = (JSON.parse(stdout).places ?? []) as { name?: string; who?: string | null; crowd?: string[] }[];
-        const next = new Map<string, string>();
-        for (const p of places) {
-          const placeName = cleanName(p.name ?? "");
-          if (!placeName) continue;
-          if (typeof p.who === "string" && p.who.trim()) next.set(p.who.trim().toLowerCase(), placeName);
-          if (Array.isArray(p.crowd)) {
-            for (const member of p.crowd) {
-              if (typeof member === "string" && member.trim()) next.set(member.trim().toLowerCase(), placeName);
+      } else {
+        try {
+          const places = (JSON.parse(stdout).places ?? []) as { name?: string; who?: string | null; crowd?: string[] }[];
+          const next = new Map<string, string>();
+          for (const p of places) {
+            const placeName = cleanName(p.name ?? "");
+            if (!placeName) continue;
+            if (typeof p.who === "string" && p.who.trim()) next.set(p.who.trim().toLowerCase(), placeName);
+            if (Array.isArray(p.crowd)) {
+              for (const member of p.crowd) {
+                if (typeof member === "string" && member.trim()) next.set(member.trim().toLowerCase(), placeName);
+              }
             }
           }
+          const same = next.size === localPlaces.size && [...next].every(([k, v]) => localPlaces.get(k) === v);
+          if (!same) {
+            localPlaces.clear();
+            for (const [k, v] of next) localPlaces.set(k, v);
+            redrawOfficers();
+          }
+        } catch {
+          clearLocalPlaces();
+          // (Not JSON: an older agent-face. Nothing to show.)
         }
-        const same = next.size === localPlaces.size && [...next].every(([k, v]) => localPlaces.get(k) === v);
-        if (same) return;
-        localPlaces.clear();
-        for (const [k, v] of next) localPlaces.set(k, v);
-        redrawOfficers();
-      } catch {
-        clearLocalPlaces();
-        // (Not JSON: an older agent-face. Nothing to show.)
+      }
+      if (rerun) {
+        postsRead = 0;
+        readLocalPosts(true);
       }
     });
   }
   function readOfficers(): void {
-    if (officersReading || Date.now() - officersRead < 3000) return;
+    if (!live || officersReading || Date.now() - officersRead < 3000) return;
     refreshConstructSessionId();
     if (noFace) {
       officersRead = Date.now();
@@ -742,6 +772,7 @@ export default function (pi: ExtensionAPI) {
     // (As nobody's: run from pi, the face would take pi for an agent of its own.)
     execFile("agent-face", ["away"], { timeout: 3000, env: { ...process.env, AGENT_FACE_AGENT: "none" } }, (error, stdout) => {
       officersReading = false;
+      if (!live) return;
       officersRead = Date.now();
       if (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") noFace = true;
@@ -761,13 +792,17 @@ export default function (pi: ExtensionAPI) {
         }
         const wasReady = officersReady;
         officersReady = true;
-        readLocalPosts();
         const same = wasReady && next.size === officers.size && [...next].every(([k, v]) => officers.get(k)?.title === v.title && officers.get(k)?.place === v.place && officers.get(k)?.machine === v.machine && officers.get(k)?.task === v.task);
-        if (same) return;
-        officers.clear();
-        for (const [k, v] of next) officers.set(k, v);
-        shipAboardSet = new Set(officers.keys());
-        redrawOfficers();
+        if (!same) {
+          officers.clear();
+          for (const [k, v] of next) officers.set(k, v);
+          shipAboardSet = new Set(officers.keys());
+          redrawOfficers();
+          postsRead = 0;
+          readLocalPosts(true);
+        } else {
+          readLocalPosts(false);
+        }
       } catch {
         if (officersReady) {
           officersReady = false;
@@ -780,7 +815,7 @@ export default function (pi: ExtensionAPI) {
     });
     if (!officersTimer) {
       officersTimer = setInterval(() => {
-        if (mapRedraw || attached) readOfficers();
+        if (live && (mapRedraw || attached)) readOfficers();
       }, 4000);
       officersTimer.unref?.();
     }
@@ -2054,6 +2089,7 @@ export default function (pi: ExtensionAPI) {
     announce();
     // (At once, not at the next reading: whose officer this is.)
     officersRead = 0;
+    postsRead = 0;
     readOfficers();
     // Remembered in pi's session, so a /reload or a resumed pi attaches again.
     // (Not with the view: a reload is back in pi, the session in the background.)
@@ -3622,7 +3658,7 @@ export default function (pi: ExtensionAPI) {
       // Something of agent-face's in this pi (its `/face`, the helm's F2, an
       // officer's F3), asked for from the view: handed to it on `event`, the
       // view hidden while it has a screen of its own up.
-      const handOver = (event: string, args: string, what: string): void =>
+      const handOver = (event: string, args: string, what: string, onDone?: () => void): void =>
         void aside(
           () =>
             new Promise<void>((resolve) => {
@@ -3633,7 +3669,13 @@ export default function (pi: ExtensionAPI) {
                 resolve();
               }
             }),
-        );
+        ).finally(() => {
+          if (live) onDone?.();
+        });
+      const refreshPostsNow = (): void => {
+        postsRead = 0;
+        readLocalPosts(true);
+      };
       editor.onSubmit = (value: string) => {
         const text = value.trim();
         editor.setText("");
@@ -3674,7 +3716,7 @@ export default function (pi: ExtensionAPI) {
         if (text === "/face" || text.startsWith("/face ")) return handOver("ship:face", text.slice(5).trim(), "/face");
         // (And the ship's rooms and this officer's post, as F2 and F3 are.)
         if (text === "/rooms") return handOver("ship:rooms", "", "/rooms");
-        if (text === "/post") return handOver("ship:post", "", "/post");
+        if (text === "/post") return handOver("ship:post", "", "/post", refreshPostsNow);
         if (text.startsWith("!")) return void shellInSession(a, text.replace(/^!+/, "").trim());
         // Anything else, slash commands too (/compact, /clear...), is for the session.
         void say(ctx, value);
@@ -3834,7 +3876,7 @@ export default function (pi: ExtensionAPI) {
           if (matchesKey(data, "ctrl+d") && !editor.getText()) return atHome ? quit() : end("back");
           if (matchesKey(data, "f1")) return end("map");
           if (matchesKey(data, "f2")) return handOver("ship:rooms", "", "F2");
-          if (matchesKey(data, "f3")) return handOver("ship:post", "", "F3");
+          if (matchesKey(data, "f3")) return handOver("ship:post", "", "F3", refreshPostsNow);
           if (keybindings.matches(data, "app.message.copy")) {
             const t = tui as unknown as {
               hasActiveSelection?: () => boolean;
@@ -4891,8 +4933,14 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_shutdown", async () => {
     live = false;
+    if (officersTimer) {
+      clearInterval(officersTimer);
+      officersTimer = undefined;
+    }
+    threadClose?.();
     ui = undefined; // refresh, footer, alerts and dialogs all need it
     mapRedraw = undefined;
+    widgetRedraw = undefined;
     for (const timer of alertTimers.values()) clearTimeout(timer);
     alertTimers.clear();
     for (const q of quiet.values()) if (q.timer) clearTimeout(q.timer);

@@ -48,8 +48,34 @@ export interface LocalOfficerContext {
 /** How long a finished sub-agent lingers aboard before beaming out when the ship's own list is unavailable. */
 export const ABOARD_LINGER_MS = 120_000;
 
+/** Minimum interval between routine `agent-face post` polls (15 s). */
+export const LOCAL_POST_POLL_MS = 15_000;
+
 /** Maximum sub-agent rows rendered beneath the thread header before folding into "… N more". */
 export const MAX_ABOARD_SUBAGENT_ROWS = 8;
+
+export interface LocalPostPollOptions {
+  now: number;
+  lastReadAt: number;
+  inFlight: boolean;
+  noFace: boolean;
+  needed: boolean;
+  force?: boolean;
+  intervalMs?: number;
+}
+
+/**
+ * Decide whether to spawn `agent-face post` now.
+ * Routine polls are throttled to `intervalMs` (default 15 s); `force` (away list
+ * changed or F3 / `/post` returned) bypasses the 15 s throttle while still
+ * respecting `noFace`, `inFlight`, and `needed`.
+ */
+export function shouldPollLocalPosts(opts: LocalPostPollOptions): boolean {
+  if (opts.noFace || opts.inFlight || !opts.needed) return false;
+  if (opts.force) return true;
+  const interval = opts.intervalMs ?? LOCAL_POST_POLL_MS;
+  return opts.lastReadAt <= 0 || opts.now - opts.lastReadAt >= interval;
+}
 
 /** Ordering bucket for aboard sub-agent rows: working first, then needs-you, then just-finished. */
 export const SUBAGENT_WORKING = 0;
