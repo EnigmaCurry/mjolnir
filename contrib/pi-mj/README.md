@@ -69,17 +69,31 @@ unread), and `z` dismisses the selected session's notification.
 **Officers on agent-face's ship.** Where
 [agent-face](https://github.com/EnigmaCurry/agent-face) is installed (its
 `agent-face` on the PATH), each Claude Code session Mjolnir runs comes aboard
-its ship as an officer of its own. pi-mj reads them from `agent-face away`
-every few seconds while the map is open or a session is attached: the map
-shows each session's officer and where they are on the ship after its line
-(`⚑ Lt. Tova Hale · Main Bridge, the conn`), and the agent's lines in the
-attached session, the map's preview and pi's own chat are headed with the
-officer's rank and name instead of `Agent` (in the chat, as they were when
-the line came). Without agent-face, nothing changes.
+its ship as an officer of its own. pi-mj reads away officers from
+`agent-face away` every few seconds while the map is open or a session is
+attached, and resolves native local officers (such as Glyph Construct's own
+session, which talks directly to the local face instead of the away link) from
+`AGENT_FACE_CONSOLE_OF` (for `MJ_PI_ROOT`), `~/.config/agent-face/construct-session`,
+and `agent-face post`: the map shows each session's officer and where they are
+on the ship after its line (`⚑ Lt. Tova Hale · Main Bridge, the conn`), and the
+thread header and agent lines in the attached session, the map's preview and
+pi's own chat use the officer's name instead of `Agent` (`You` stays; a session
+with no officer still says `Agent`, and a sub-agent's own view uses that
+sub-agent's officer rather than its parent's). Without agent-face, nothing
+changes.
 
 **Attaching opens the session's own view.** It covers the whole screen, over
 pi's chat, with an input line of its own: the session's conversation (from its
-last context clear), its officer, state, questions and problems. pi's chat
+last context clear), its officer, state, questions and problems. When sub-agents
+of the attached session are currently aboard (working, needing you, or finished
+and still listed by `agent-face away` — or finished within 120 seconds when the
+ship's list is unavailable), the header expands one row per aboard sub-agent
+with its name (lieutenant name where known, else its task name), state
+(`working`, `needs you`, `idle`/`finishing`), and task title, ordered working
+first, then needing you, then just-finished, capped at 8 rows (plus `… N more`
+and scaled down on small terminals so the conversation stays visible; with no
+sub-agent aboard the header is unchanged; `header.ts`, tried by
+`node --test contrib/pi-mj/header.test.ts`). pi's chat
 stays pi's own agent's thread: nothing of the session is written into it, and
 pi's agent goes on working underneath while the view is up. Esc (or Ctrl+D
 on an empty input line, or `/detach`) pops out: back to pi, the session going on in the background as it

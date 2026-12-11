@@ -7,6 +7,7 @@
 // (thread.test.ts).
 
 import { spawn } from "node:child_process";
+import { cleanName } from "./display.ts";
 import { sanitizeTerminalText } from "./elicitation.ts";
 
 /** Subset of mj.ts's Entry that this module reads and produces. */
@@ -508,9 +509,10 @@ export function compactLinesForCopyAll(entry: Pick<ThreadEntry, "role" | "lines"
 }
 
 export function formatAllEntriesText(entries: ThreadEntry[], officerTitle?: string): string {
+  const cleanOfficer = officerTitle ? cleanName(officerTitle) : "";
   const blocks: string[] = [];
   for (const entry of entries) {
-    const label = officerTitle && entry.role === "agent" ? officerTitle : entry.label;
+    const label = cleanOfficer && entry.role === "agent" ? cleanOfficer : entry.label;
     const body = compactLinesForCopyAll(entry).join("\n");
     blocks.push(body ? `${entry.glyph} ${label}\n${body}` : `${entry.glyph} ${label}`);
   }
@@ -562,11 +564,12 @@ export function selectCopyTarget(
 
 /** Build picker choices for `/copy pick`, newest entry first. */
 export function buildCopyPickChoices(entries: ThreadEntry[], officerTitle?: string): { label: string; entry: ThreadEntry }[] {
+  const cleanOfficer = officerTitle ? cleanName(officerTitle) : "";
   const nonEmpty = entries.filter((e) => e.lines.some((l) => l.trim().length > 0));
   const choices: { label: string; entry: ThreadEntry }[] = [];
   for (let i = nonEmpty.length - 1, rank = 1; i >= 0; i--, rank++) {
     const entry = nonEmpty[i];
-    const who = officerTitle && entry.role === "agent" ? officerTitle : entry.label;
+    const who = cleanOfficer && entry.role === "agent" ? cleanOfficer : entry.label;
     const firstLine = (entry.lines.find((l) => l.trim().length > 0) ?? "").trim().replace(/\s+/g, " ");
     const preview = firstLine.length > 60 ? `${firstLine.slice(0, 59)}…` : firstLine;
     const bytes = Buffer.byteLength(entryPlainText(entry), "utf8");
