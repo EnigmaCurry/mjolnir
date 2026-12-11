@@ -72,6 +72,7 @@ import {
   findAttentionHitAtPoint,
   LocalDismissalStore,
   MAX_ATTENTION_ROWS,
+  NoticeFetchBackoff,
   renderAttentionStrip,
   type AttentionHit,
   type AttentionItem,
@@ -1127,7 +1128,7 @@ export default function (pi: ExtensionAPI) {
   /** Texts of notification cards, by session and selector; null while it is fetched or when it failed. */
   const notices = new Map<string, string | null>();
   const noticeFetches = new Map<string, Promise<void>>();
-  const noticeRetryAt = new Map<string, number>();
+  const noticeBackoff = new NoticeFetchBackoff();
 
   /** Open question forms, by request id; null while one is read. */
   const forms = new Map<string, ElicitationRequest | null>();
@@ -1172,6 +1173,40 @@ export default function (pi: ExtensionAPI) {
   }
 
   /**
+   * Shared bounded-backoff fetcher for `GET /sessions/{id}/notification-message`
+   * used by both `noticeText` and `stackEntryNoticeText`.
+   */
+  function fetchNoticeText(sessionId: string, selector: Record<string, string | number>): string | undefined {
+    const query = new URLSearchParams(Object.entries(selector).map(([k, v]) => [k, String(v)])).toString();
+    const key = `${sessionId}?${query}`;
+    const cached = notices.get(key);
+    if (cached) return gist(cached) || undefined;
+    noticeBackoff.syncSessionKey(sessionId, key);
+    if (!noticeFetches.has(key) && noticeBackoff.canAttempt(key, Date.now())) {
+      const p = daemon
+        .request<{ text: string | null }>("GET", `/sessions/${sessionId}/notification-message?${query}`)
+        .then((m) => {
+          if (m.text) {
+            notices.set(key, m.text);
+            noticeBackoff.recordSuccess(key);
+            refresh();
+          } else {
+            noticeBackoff.recordMiss(key, Date.now());
+          }
+        })
+        .catch((e) => {
+          const permanent = e instanceof HttpError && e.status === 404;
+          noticeBackoff.recordMiss(key, Date.now(), { permanent });
+        })
+        .finally(() => {
+          noticeFetches.delete(key);
+        });
+      noticeFetches.set(key, p);
+    }
+    return undefined;
+  }
+
+  /**
    * The text the Inbox shows for a session's card: its open form, or the
    * message of its newest entry. The card names the message; its text comes
    * from `GET /sessions/{id}/notification-message`, as the web viewer reads it.
@@ -1194,32 +1229,7 @@ export default function (pi: ExtensionAPI) {
               : { through: newest.completed_ordinal }
           : undefined;
     if (!selector) return undefined;
-    const query = new URLSearchParams(Object.entries(selector).map(([k, v]) => [k, String(v)])).toString();
-    const key = `${r.id}?${query}`;
-    const cached = notices.get(key);
-    if (cached) return gist(cached) || undefined;
-    const now = Date.now();
-    if (!noticeFetches.has(key) && now >= (noticeRetryAt.get(key) ?? 0)) {
-      const p = daemon
-        .request<{ text: string | null }>("GET", `/sessions/${r.id}/notification-message?${query}`)
-        .then((m) => {
-          if (m.text) {
-            notices.set(key, m.text);
-            noticeRetryAt.delete(key);
-            refresh();
-          } else {
-            noticeRetryAt.set(key, Date.now() + 2_000);
-          }
-        })
-        .catch(() => {
-          noticeRetryAt.set(key, Date.now() + 5_000);
-        })
-        .finally(() => {
-          noticeFetches.delete(key);
-        });
-      noticeFetches.set(key, p);
-    }
-    return undefined;
+    return fetchNoticeText(r.id, selector);
   }
 
   /**
@@ -1238,32 +1248,7 @@ export default function (pi: ExtensionAPI) {
       newest.message !== null && typeof newest.message === "object" && "found" in newest.message
         ? { message_id: newest.message.found }
         : { through: newest.completed_ordinal };
-    const query = new URLSearchParams(Object.entries(selector).map(([k, v]) => [k, String(v)])).toString();
-    const key = `${r.id}?${query}`;
-    const cached = notices.get(key);
-    if (cached) return gist(cached) || undefined;
-    const now = Date.now();
-    if (!noticeFetches.has(key) && now >= (noticeRetryAt.get(key) ?? 0)) {
-      const p = daemon
-        .request<{ text: string | null }>("GET", `/sessions/${r.id}/notification-message?${query}`)
-        .then((m) => {
-          if (m.text) {
-            notices.set(key, m.text);
-            noticeRetryAt.delete(key);
-            refresh();
-          } else {
-            noticeRetryAt.set(key, Date.now() + 2_000);
-          }
-        })
-        .catch(() => {
-          noticeRetryAt.set(key, Date.now() + 5_000);
-        })
-        .finally(() => {
-          noticeFetches.delete(key);
-        });
-      noticeFetches.set(key, p);
-    }
-    return undefined;
+    return fetchNoticeText(r.id, selector);
   }
 
   /** attentionText, once the card's text has been read. */
@@ -1979,6 +1964,7 @@ export default function (pi: ExtensionAPI) {
           const clean = cleanRow(row);
           if (clean.notifications_ignored === true) knownIgnoredSessions.add(id);
           else if (clean.notifications_ignored === false) knownIgnoredSessions.delete(id);
+          if (!clean.notification_card) noticeBackoff.clearSession(id);
           sessions.set(id, clean);
           workTimes.observeRow(clean, frameNow);
           watch(clean);
@@ -1986,6 +1972,7 @@ export default function (pi: ExtensionAPI) {
         } else {
           sessions.delete(id);
           knownIgnoredSessions.delete(id);
+          noticeBackoff.clearSession(id);
           workTimes.delete(id);
           const title = destroying.get(id);
           if (title !== undefined) {
@@ -6019,7 +6006,7 @@ export default function (pi: ExtensionAPI) {
     decisionCards.clear();
     pendingDismissals.clear();
     knownIgnoredSessions.clear();
-    noticeRetryAt.clear();
+    noticeBackoff.clear();
     initialSnapshotSeen = false;
     attentionWidgetShown = false;
     attentionWidgetRedraw = undefined;

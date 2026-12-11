@@ -1598,3 +1598,110 @@ export function computeThreadAttentionMaxRows(opts: {
   const comfortable = Math.max(1, avail - 4);
   return Math.min(cap, comfortable, avail - 1);
 }
+
+// ---------------------------------------------------------------------------
+// Notification-message fetch retry backoff
+// ---------------------------------------------------------------------------
+
+export interface NoticeFetchBackoffOptions {
+  /** Initial retry delay in ms after the first miss (default 2 000 ms). */
+  baseMs?: number;
+  /** Maximum retry delay ceiling in ms (default 60 000 ms). */
+  maxDelayMs?: number;
+  /** Maximum total attempts per key before giving up and keeping preview fallback (default 8). */
+  maxAttempts?: number;
+}
+
+interface NoticeBackoffEntry {
+  attempts: number;
+  nextRetryAt: number;
+  stopped: boolean;
+}
+
+export const DEFAULT_NOTICE_BACKOFF_BASE_MS = 2_000;
+export const DEFAULT_NOTICE_BACKOFF_MAX_MS = 60_000;
+export const DEFAULT_NOTICE_BACKOFF_MAX_ATTEMPTS = 8;
+
+/**
+ * Bounded exponential backoff for `GET /sessions/{id}/notification-message`
+ * fetches shared by `noticeText` and `stackEntryNoticeText`.
+ *
+ * - Schedule: 2 s, 4 s, 8 s, 16 s, 32 s, capped at 60 s (`<= 5` requests in
+ *   the first minute), stopping permanently after `maxAttempts` (default 8) so
+ *   a never-found or deleted message keeps its `row.preview` fallback without
+ *   polling forever.
+ * - Permanent failures (e.g. HTTP 404) stop immediately after 1 attempt.
+ * - Resets automatically when a session's active notification entry key changes
+ *   (`syncSessionKey`) or its card clears (`clearSession`).
+ */
+export class NoticeFetchBackoff {
+  private readonly baseMs: number;
+  private readonly maxDelayMs: number;
+  private readonly maxAttempts: number;
+  private readonly entries = new Map<string, NoticeBackoffEntry>();
+  private readonly sessionActiveKey = new Map<string, string>();
+
+  constructor(opts: NoticeFetchBackoffOptions = {}) {
+    this.baseMs = Math.max(1, Math.trunc(opts.baseMs ?? DEFAULT_NOTICE_BACKOFF_BASE_MS));
+    this.maxDelayMs = Math.max(this.baseMs, Math.trunc(opts.maxDelayMs ?? DEFAULT_NOTICE_BACKOFF_MAX_MS));
+    this.maxAttempts = Math.max(1, Math.trunc(opts.maxAttempts ?? DEFAULT_NOTICE_BACKOFF_MAX_ATTEMPTS));
+  }
+
+  /**
+   * Associate `sessionId` with its current entry `key`. If the session moved to
+   * a different entry, drop the old key's backoff state so memory stays bounded
+   * and returning to an entry later starts fresh.
+   */
+  syncSessionKey(sessionId: string, key: string): void {
+    const prev = this.sessionActiveKey.get(sessionId);
+    if (prev !== undefined && prev !== key) {
+      this.entries.delete(prev);
+    }
+    this.sessionActiveKey.set(sessionId, key);
+  }
+
+  /** Clear backoff state for a session whose notification card vanished. */
+  clearSession(sessionId: string): void {
+    const prev = this.sessionActiveKey.get(sessionId);
+    if (prev !== undefined) {
+      this.entries.delete(prev);
+      this.sessionActiveKey.delete(sessionId);
+    }
+  }
+
+  /** Whether a fetch for `key` may start at `nowMs`. */
+  canAttempt(key: string, nowMs = Date.now()): boolean {
+    const state = this.entries.get(key);
+    if (!state) return true;
+    if (state.stopped) return false;
+    return nowMs >= state.nextRetryAt;
+  }
+
+  /** Record a successful non-empty text fetch and clear backoff state for `key`. */
+  recordSuccess(key: string): void {
+    this.entries.delete(key);
+  }
+
+  /**
+   * Record an empty (`{ text: null }`) or failed fetch. Pass `{ permanent: true }`
+   * for HTTP 404 to stop retrying immediately. Returns the scheduled delay in ms,
+   * or `null` once retries have stopped permanently.
+   */
+  recordMiss(key: string, nowMs = Date.now(), opts: { permanent?: boolean } = {}): number | null {
+    const prev = this.entries.get(key);
+    const attempts = (prev?.attempts ?? 0) + 1;
+    if (opts.permanent || attempts >= this.maxAttempts) {
+      this.entries.set(key, { attempts, nextRetryAt: Number.POSITIVE_INFINITY, stopped: true });
+      return null;
+    }
+    const delayMs = Math.min(this.maxDelayMs, this.baseMs * 2 ** (attempts - 1));
+    this.entries.set(key, { attempts, nextRetryAt: nowMs + delayMs, stopped: false });
+    return delayMs;
+  }
+
+  /** Clear all tracked state (e.g. on extension shutdown). */
+  clear(): void {
+    this.entries.clear();
+    this.sessionActiveKey.clear();
+  }
+}

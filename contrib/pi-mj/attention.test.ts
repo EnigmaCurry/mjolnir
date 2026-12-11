@@ -19,6 +19,7 @@ import {
   findAttentionHitAtPoint,
   formatAttentionAge,
   LocalDismissalStore,
+  NoticeFetchBackoff,
   parseNotifyConfig,
   renderAttentionStrip,
   type AttentionItem,
@@ -1037,4 +1038,47 @@ test("showThread viewport budgets never starve the attention strip to 0 rows und
   // When no attention items exist, sub-agent budget keeps its full allocation and maxAttn is 0.
   assert.equal(computeThreadAttentionMaxRows({ rows: 40, topRows: 11, inputRows: 3, hasAttentionItems: false }), 0);
   assert.equal(computeThreadSubagentBudget({ rows: 40, inputRows: 3, hasAttentionItems: false, maxSubagentCap: 8 }), 8);
+});
+
+test("NoticeFetchBackoff backs off 2s..60s up to 8 tries, stops immediately on 404, and resets when entry changes", () => {
+  const backoff = new NoticeFetchBackoff();
+  const sid = "s1";
+  const keyA = `${sid}?through=101`;
+  const delays: (number | null)[] = [];
+  let now = 0;
+  let attemptsInFirstMinute = 0;
+
+  // Simulate 1 Hz ticks over 5 minutes for a permanently-null message.
+  for (let sec = 0; sec <= 300; sec += 1) {
+    now = sec * 1_000;
+    backoff.syncSessionKey(sid, keyA);
+    if (backoff.canAttempt(keyA, now)) {
+      if (sec < 60) attemptsInFirstMinute += 1;
+      delays.push(backoff.recordMiss(keyA, now));
+    }
+  }
+  assert.deepEqual(delays, [2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000, null]);
+  assert.equal(attemptsInFirstMinute, 5, "first 60 s must emit at most 5 requests (0s, 2s, 6s, 14s, 30s)");
+  assert.equal(backoff.canAttempt(keyA, 1_000_000), false, "must stay stopped after 8 tries");
+
+  // Permanent 404 stops after a single attempt.
+  const key404 = `${sid}?message_id=agent%3Adeleted`;
+  backoff.syncSessionKey(sid, key404);
+  assert.equal(backoff.canAttempt(key404, 0), true);
+  assert.equal(backoff.recordMiss(key404, 0, { permanent: true }), null);
+  assert.equal(backoff.canAttempt(key404, 1_000_000), false);
+
+  // Entry changes to a new key -> fresh backoff, and old key is evicted so returning to it also starts fresh.
+  const keyB = `${sid}?message_id=agent%3Amsg_new`;
+  backoff.syncSessionKey(sid, keyB);
+  assert.equal(backoff.canAttempt(keyB, 0), true);
+  assert.equal(backoff.recordMiss(keyB, 0), 2_000);
+  backoff.recordSuccess(keyB);
+  assert.equal(backoff.canAttempt(keyB, 100), true);
+
+  // clearSession drops backoff state when a session's card vanishes.
+  backoff.recordMiss(keyB, 100, { permanent: true });
+  assert.equal(backoff.canAttempt(keyB, 200), false);
+  backoff.clearSession(sid);
+  assert.equal(backoff.canAttempt(keyB, 200), true);
 });
