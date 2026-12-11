@@ -265,6 +265,7 @@ run_go_test_partial() {
   ssh "$TEST_HOST" "set -euo pipefail
 export PATH=\"\$HOME/.local/share/mise/shims:\$PATH\"
 cd ~/$TEST_DIR && git checkout -q -f --detach $head
+if [ -f mise.toml ] && command -v mise >/dev/null 2>&1; then mise trust -q mise.toml; fi
 TZ=UTC LC_ALL=C.UTF-8 LANGUAGE=en nice go/scripts/go-dev test${TEST_JOBS:+ -p $TEST_JOBS} -count=1$args"
 }
 
@@ -278,6 +279,7 @@ run_full_go_suite() {
   suite_script=$(cat <<'EOS'
 set -euo pipefail
 export PATH="$HOME/.local/share/mise/shims:$PATH"
+if [ -f mise.toml ] && command -v mise >/dev/null 2>&1; then mise trust -q mise.toml; fi
 echo "fork-sync: go vet (linux, darwin, windows)"
 go/scripts/go-dev vet ./...
 CGO_ENABLED=0 GOOS=darwin go -C go vet ./...
