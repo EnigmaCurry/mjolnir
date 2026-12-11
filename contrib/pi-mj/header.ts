@@ -9,6 +9,7 @@
 
 import { cleanColored, cleanName, cleanOfficer } from "./display.ts";
 import { activityGroup, NEEDS_YOU, WORKING, type OrderRow, type Stamps } from "./order.ts";
+import { formatTimeCell } from "./worktime.ts";
 
 /** An officer on agent-face's ship, as pi-mj displays them. */
 export interface ShipOfficer {
@@ -113,6 +114,8 @@ export interface AboardSubagent {
   turn?: string;
   /** Formatted total work time in turns so far ("" when unavailable). */
   total?: string;
+  /** Formatted session token count (e.g. "45.6k", "≥1.9M", or "" when unavailable). */
+  tokens?: string;
 }
 
 export interface HeaderWorkTime {
@@ -120,6 +123,8 @@ export interface HeaderWorkTime {
   turn?: string;
   /** Formatted total work time in turns so far ("" when unavailable). */
   total?: string;
+  /** Formatted session token count (e.g. "45.6k", "≥1.9M", or "" when unavailable). */
+  tokens?: string;
 }
 
 export interface AboardSubagentsResult {
@@ -201,6 +206,27 @@ export function resolveSessionOfficer(
     return cleanOfficer({ title: "Glyph Construct", name: "construct", ...(place ? { place } : {}) });
   }
   return undefined;
+}
+
+const RANK_PREFIX_RE =
+  /^(?:capt\.?|captain|cmdr\.?|commander|lt\.?\s*cmdr\.?|lieutenant\s+commander|lt\.?\s*j\.?g\.?|lieutenant\s+junior\s+grade|lt\.?|lieutenant|ens\.?|ensign)\s+/i;
+
+/**
+ * Whether `sessionTitle` repeats `officerTitle` (cleaned, case-insensitively,
+ * ignoring surrounding whitespace, with or without the officer's rank prefix)
+ * or is empty — in which case the header omits the title and shows only the ID.
+ */
+export function isRedundantSessionTitle(sessionTitle: string, officerTitle: string | undefined): boolean {
+  const cleanTitle = cleanName(sessionTitle).trim();
+  if (!cleanTitle) return true;
+  if (!officerTitle) return false;
+  const cleanOfficerTitle = cleanName(officerTitle).trim();
+  if (!cleanOfficerTitle) return false;
+  const normTitle = cleanTitle.toLowerCase();
+  const normOfficer = cleanOfficerTitle.toLowerCase();
+  if (normTitle === normOfficer) return true;
+  const unranked = cleanOfficerTitle.replace(RANK_PREFIX_RE, "").trim().toLowerCase();
+  return Boolean(unranked) && normTitle === unranked;
 }
 
 /** Header / agent display name for a session: the sanitized officer title, or `"Agent"`. */
@@ -378,6 +404,7 @@ export function aboardSubagents(
     if (times) {
       entry.turn = times.turn ? cleanName(times.turn) : "";
       entry.total = times.total ? cleanName(times.total) : "";
+      if (times.tokens !== undefined) entry.tokens = times.tokens ? cleanName(times.tokens) : "";
     }
     all.push(entry);
   }
@@ -508,10 +535,11 @@ export function truncatePlain(line: string, width: number): string {
 }
 
 /**
- * Render the thread view's header line (optionally with the officer's own turn
- * and total work times) plus an aligned table (name, state, turn, total, task)
- * for aboard sub-agents (and an optional "… N more" line when capped).
- * On narrow terminals, `task` truncates first, then `turn`/`total` drop (below
+ * Render the thread view's header line (optionally with the officer's own
+ * turn/total time and token count) plus an aligned table (name, state, time,
+ * tokens, task) for aboard sub-agents (and an optional "… N more" line when
+ * capped).
+ * On narrow terminals, `task` truncates first, then `time`/`tokens` drop (below
  * `MIN_TIMES_WIDTH` or before `name` would be capped), then `name` caps before
  * `state` is ever cut. With no sub-agents aboard and no `workTime`, returns the
  * single header line byte-identical to before.
@@ -535,27 +563,32 @@ export function renderThreadHeader(opts: {
 
   const who = sessionAgentLabel(opts.officer);
   const shortId = cleanName(opts.sessionId).slice(0, 8);
-  const title = cleanName(opts.sessionTitle);
+  const rawTitle = cleanName(opts.sessionTitle).trim();
+  const title = isRedundantSessionTitle(rawTitle, opts.officer?.title) ? "" : rawTitle;
   const phase = cleanName(opts.phase);
   const place = opts.officer?.place ? cleanName(opts.officer.place) : "";
   const machine = opts.officer?.machine ? cleanName(opts.officer.machine) : "";
   const ownTurn = opts.workTime?.turn ? cleanName(opts.workTime.turn) : "";
   const ownTotal = opts.workTime?.total ? cleanName(opts.workTime.total) : "";
+  const ownTokens = opts.workTime?.tokens ? cleanName(opts.workTime.tokens) : "";
   const ownTime =
     ownTurn && ownTotal
-      ? ` · ${ownTurn} / ${ownTotal}`
+      ? ` · ${ownTurn}/${ownTotal}`
       : ownTurn
         ? ` · ${ownTurn}`
         : ownTotal
           ? ` · total ${ownTotal}`
           : "";
+  const ownTok = ownTokens ? ` · ${ownTokens} tok` : "";
+  const ownMetrics = `${ownTime}${ownTok}`;
 
   // Truncate the session title first when the officer line would overflow `width`,
-  // preserving `→ phase · times · place · host` on 80-column terminals while keeping
-  // unconstrained lines byte-identical when everything already fits.
+  // preserving `→ phase · time · tokens · place · host` on 80-column terminals
+  // while keeping unconstrained lines byte-identical when everything already fits.
   const fixedHeadW =
-    measure(`◆ ${who} · ${shortId} `) +
-    measure(` → ${phase}${ownTime}`) +
+    measure(`◆ ${who} · ${shortId}`) +
+    (title ? 1 : 0) +
+    measure(` → ${phase}${ownMetrics}`) +
     (place ? measure(` · ${place}`) : 0) +
     (machine ? measure(` · ${machine}`) : 0);
   let fittedTitle = title;
@@ -573,7 +606,7 @@ export function renderThreadHeader(opts: {
 
   const head =
     theme.fg("accent", `◆ ${who}`) +
-    theme.fg("dim", ` · ${shortId}${titlePart} → ${phase}${ownTime}`) +
+    theme.fg("dim", ` · ${shortId}${titlePart} → ${phase}${ownMetrics}`) +
     (place ? theme.fg("dim", ` · ${place}`) : "") +
     (machine ? theme.fg("dim", ` · ${machine}`) : "");
 
@@ -584,18 +617,20 @@ export function renderThreadHeader(opts: {
       const stateText = cleanName(sub.state.text);
       const turn = sub.turn ? cleanName(sub.turn) : "";
       const total = sub.total ? cleanName(sub.total) : "";
+      const time = formatTimeCell(turn, total);
+      const tokens = sub.tokens ? cleanName(sub.tokens) : "";
       const task = cleanName(sub.task);
       const nameColor = sub.bucket === SUBAGENT_FINISHED && sub.state.tone !== "error" ? "muted" : "accent";
       return {
         name,
         stateText,
-        turn,
-        total,
+        time,
+        tokens,
         task,
         nameW: measure(name),
         stateW: measure(stateText),
-        turnW: measure(turn),
-        totalW: measure(total),
+        timeW: measure(time),
+        tokensW: measure(tokens),
         taskW: measure(task),
         nameColor,
         tone: sub.state.tone,
@@ -606,49 +641,49 @@ export function renderThreadHeader(opts: {
     const gutterW = measure(SUBAGENT_GUTTER);
     const maxName = Math.max(...cells.map((c) => c.nameW));
     const maxState = Math.max(...cells.map((c) => c.stateW));
-    const maxTurn = Math.max(...cells.map((c) => c.turnW));
-    const maxTotal = Math.max(...cells.map((c) => c.totalW));
+    const maxTime = Math.max(...cells.map((c) => c.timeW));
+    const maxTokens = Math.max(...cells.map((c) => c.tokensW));
     const maxTask = Math.max(...cells.map((c) => c.taskW));
     const hasAnyTask = maxTask > 0;
-    const hasTimes = maxTurn > 0 || maxTotal > 0;
-    const timesExtraW = (maxTurn > 0 ? gutterW + maxTurn : 0) + (maxTotal > 0 ? gutterW + maxTotal : 0);
+    const hasMetrics = maxTime > 0 || maxTokens > 0;
+    const metricsExtraW = (maxTime > 0 ? gutterW + maxTime : 0) + (maxTokens > 0 ? gutterW + maxTokens : 0);
 
-    let showTimes = hasTimes && width >= MIN_TIMES_WIDTH;
-    if (showTimes) {
-      const minNeededWithTimes =
+    let showMetrics = hasMetrics && width >= MIN_TIMES_WIDTH;
+    if (showMetrics) {
+      const minNeededWithMetrics =
         leadW +
         maxName +
         gutterW +
         maxState +
-        timesExtraW +
+        metricsExtraW +
         (hasAnyTask ? gutterW + Math.min(maxTask, MIN_SUBAGENT_TASK_COL) : 0);
-      if (minNeededWithTimes > width) {
-        showTimes = false;
+      if (minNeededWithMetrics > width) {
+        showMetrics = false;
       }
     }
 
-    const shownTurnCol = showTimes ? maxTurn : 0;
-    const shownTotalCol = showTimes ? maxTotal : 0;
-    const effectiveTimesW = showTimes ? timesExtraW : 0;
+    const shownTimeCol = showMetrics ? maxTime : 0;
+    const shownTokensCol = showMetrics ? maxTokens : 0;
+    const effectiveMetricsW = showMetrics ? metricsExtraW : 0;
 
     let nameCol = maxName;
     const stateCol = maxState;
     let taskCol = 0;
 
     if (hasAnyTask) {
-      let availTask = width - (leadW + nameCol + gutterW + stateCol + effectiveTimesW + gutterW);
+      let availTask = width - (leadW + nameCol + gutterW + stateCol + effectiveMetricsW + gutterW);
       if (availTask < Math.min(maxTask, MIN_SUBAGENT_TASK_COL) && nameCol > MAX_SUBAGENT_NAME_COL) {
         nameCol = MAX_SUBAGENT_NAME_COL;
-        availTask = width - (leadW + nameCol + gutterW + stateCol + effectiveTimesW + gutterW);
+        availTask = width - (leadW + nameCol + gutterW + stateCol + effectiveMetricsW + gutterW);
       }
-      const maxNameBeforeCuttingState = width - (leadW + gutterW + stateCol + effectiveTimesW);
+      const maxNameBeforeCuttingState = width - (leadW + gutterW + stateCol + effectiveMetricsW);
       if (nameCol > maxNameBeforeCuttingState) {
         nameCol = Math.max(1, maxNameBeforeCuttingState);
-        availTask = width - (leadW + nameCol + gutterW + stateCol + effectiveTimesW + gutterW);
+        availTask = width - (leadW + nameCol + gutterW + stateCol + effectiveMetricsW + gutterW);
       }
       taskCol = availTask >= 2 ? Math.min(maxTask, availTask) : 0;
     } else {
-      const maxNameBeforeCuttingState = width - (leadW + gutterW + stateCol + effectiveTimesW);
+      const maxNameBeforeCuttingState = width - (leadW + gutterW + stateCol + effectiveMetricsW);
       if (nameCol > maxNameBeforeCuttingState) {
         nameCol = Math.max(1, maxNameBeforeCuttingState);
       }
@@ -664,10 +699,10 @@ export function renderThreadHeader(opts: {
             : cell.task
           : "";
       const hasTask = Boolean(fittedTask);
-      const hasTotal = shownTotalCol > 0 && Boolean(cell.total);
-      const hasTurn = shownTurnCol > 0 && Boolean(cell.turn);
-      const anyAfterTurn = hasTotal || hasTask;
-      const anyAfterState = hasTurn || anyAfterTurn;
+      const hasTokens = shownTokensCol > 0 && Boolean(cell.tokens);
+      const hasTime = shownTimeCol > 0 && Boolean(cell.time);
+      const anyAfterTime = hasTokens || hasTask;
+      const anyAfterState = hasTime || anyAfterTime;
 
       let row =
         theme.fg("dim", SUBAGENT_LEAD) +
@@ -678,20 +713,20 @@ export function renderThreadHeader(opts: {
 
       if (anyAfterState) {
         row += " ".repeat(Math.max(0, stateCol - cell.stateW));
-        if (shownTurnCol > 0 && (hasTurn || anyAfterTurn)) {
-          if (hasTurn) {
-            const pad = " ".repeat(Math.max(0, shownTurnCol - cell.turnW));
-            row += SUBAGENT_GUTTER + pad + theme.fg("dim", cell.turn);
+        if (shownTimeCol > 0 && (hasTime || anyAfterTime)) {
+          if (hasTime) {
+            const pad = " ".repeat(Math.max(0, shownTimeCol - cell.timeW));
+            row += SUBAGENT_GUTTER + pad + theme.fg("dim", cell.time);
           } else {
-            row += SUBAGENT_GUTTER + " ".repeat(shownTurnCol);
+            row += SUBAGENT_GUTTER + " ".repeat(shownTimeCol);
           }
         }
-        if (shownTotalCol > 0 && (hasTotal || hasTask)) {
-          if (hasTotal) {
-            const pad = " ".repeat(Math.max(0, shownTotalCol - cell.totalW));
-            row += SUBAGENT_GUTTER + pad + theme.fg("dim", cell.total);
+        if (shownTokensCol > 0 && (hasTokens || hasTask)) {
+          if (hasTokens) {
+            const pad = " ".repeat(Math.max(0, shownTokensCol - cell.tokensW));
+            row += SUBAGENT_GUTTER + pad + theme.fg("dim", cell.tokens);
           } else {
-            row += SUBAGENT_GUTTER + " ".repeat(shownTotalCol);
+            row += SUBAGENT_GUTTER + " ".repeat(shownTokensCol);
           }
         }
         if (hasTask) {

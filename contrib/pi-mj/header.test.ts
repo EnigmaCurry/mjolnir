@@ -373,7 +373,7 @@ test("cap: at most 8 rows, then '… N more'; 0 aboard leaves the header untouch
     aboard: none,
     width: 80,
   });
-  assert.deepEqual(headerAlone, ["◆ Glyph Construct · 9af81c3f Glyph Construct → idle · Main Bridge, the conn"]);
+  assert.deepEqual(headerAlone, ["◆ Glyph Construct · 9af81c3f → idle · Main Bridge, the conn"]);
 
   // Exactly 8 aboard -> all 8 shown, no overflow line.
   const eightRows = Array.from({ length: MAX_ABOARD_SUBAGENT_ROWS }, (_, i) =>
@@ -510,7 +510,7 @@ test("renderThreadHeader: header plus three aboard sub-agent rows at 80 columns"
     assert.ok(displayWidth(line) <= 80, `exceeded 80 cols (${displayWidth(line)}): ${line}`);
     assert.doesNotMatch(line, CONTROL_ONE_LINE);
   }
-  assert.equal(rendered[0], "◆ Glyph Construct · 9af81c3f Glyph Construct → idle · Main Bridge, the conn");
+  assert.equal(rendered[0], "◆ Glyph Construct · 9af81c3f → idle · Main Bridge, the conn");
   assert.equal(rendered[1], "  ↳ Lt. Glyph Bot Quade  working    Console officer names and aboard sub-agent …");
   assert.equal(rendered[2], "  ↳ Lt. Glyph Bot Abara  needs you  Confirm shader fallback on Apple M1");
   assert.equal(rendered[3], "  ↳ Lt. Glyph Bot Solis  finishing  Audit display.ts terminal cleaners and stre…");
@@ -527,7 +527,7 @@ test("renderThreadHeader: header plus three aboard sub-agent rows at 80 columns"
   });
   assert.equal(rendered120.length, 4);
   for (const line of rendered120) assert.ok(displayWidth(line) <= 120);
-  assert.equal(rendered120[0], "◆ Glyph Construct · 9af81c3f Glyph Construct → idle · Main Bridge, the conn");
+  assert.equal(rendered120[0], "◆ Glyph Construct · 9af81c3f → idle · Main Bridge, the conn");
   assert.equal(rendered120[1], "  ↳ Lt. Glyph Bot Quade  working    Console officer names and aboard sub-agent header rows");
   assert.equal(rendered120[2], "  ↳ Lt. Glyph Bot Abara  needs you  Confirm shader fallback on Apple M1");
   assert.equal(rendered120[3], "  ↳ Lt. Glyph Bot Solis  finishing  Audit display.ts terminal cleaners and stream boundary handling");
