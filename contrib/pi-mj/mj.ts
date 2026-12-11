@@ -77,6 +77,16 @@ import {
 } from "./elicitation.ts";
 import { cleanColored, cleanLine, cleanMessage, cleanName, cleanOfficer, cleanRow, cleanSettings, createStreamCleaner, endStyled } from "./display.ts";
 import {
+  classifyFrame,
+  HEALTHY_STREAM_MS,
+  ReconnectBackoff,
+  SseParser,
+  type FeedConversationVersion,
+  type FeedCursor,
+  type FeedFrame,
+  type FeedWorkspace,
+} from "./feed.ts";
+import {
   aboardSubagents,
   entrySpeakerLabel,
   LOCAL_POST_POLL_MS,
@@ -115,15 +125,9 @@ import {
 // Wire types (the subset this console reads; see web/src/api/types.ts)
 // ---------------------------------------------------------------------------
 
-interface Cursor {
-  incarnation: string;
-  sequence: number;
-}
+type Cursor = FeedCursor;
 
-interface ConversationVersion {
-  latest_seq: number;
-  presentation_key: string;
-}
+type ConversationVersion = FeedConversationVersion;
 
 interface Row {
   id: string;
@@ -182,27 +186,9 @@ interface ConfigOption {
   choices?: { value: string; name: string; description?: string | null }[];
 }
 
-interface Workspace {
-  id: string;
-  name: string;
-}
+type Workspace = FeedWorkspace;
 
-type Frame =
-  | {
-      kind: "snapshot";
-      cursor: Cursor;
-      snapshot: { sessions: Row[]; workspaces?: Workspace[] };
-      conversation_versions?: Record<string, ConversationVersion>;
-    }
-  | {
-      kind: "delta";
-      from: Cursor;
-      cursor: Cursor;
-      metadata?: { workspaces?: Workspace[] };
-      sessions: [string, Row | null][];
-      conversation_versions?: Record<string, ConversationVersion>;
-    }
-  | { kind: "reset_required" };
+type Frame = FeedFrame<Row>;
 
 interface Entry {
   id: number;
@@ -492,6 +478,8 @@ export default function (pi: ExtensionAPI) {
   /** A workspace's name as shown: cleaned of control sequences (display.ts). */
   const workspaceLabel = (id: string) => cleanName(workspaces.get(id) ?? "") || id.slice(0, 8);
   let cursor: Cursor | null = null;
+  const seenUnknownFrameKinds = new Set<string>();
+  const seenUnknownSseEvents = new Set<string>();
   let feed: AbortController | undefined;
   let link = "connecting";
   let ui: ExtensionContext | undefined;
@@ -1342,12 +1330,14 @@ export default function (pi: ExtensionAPI) {
   }
 
   async function runFeed(signal: AbortSignal): Promise<void> {
-    let delay = 250;
+    const backoff = new ReconnectBackoff(250, 30_000, HEALTHY_STREAM_MS);
     while (!signal.aborted) {
       // One connection per pass: a frame that forces a reconnect closes it.
+      backoff.onAttemptStart();
       const conn = new AbortController();
       const onAbort = () => conn.abort();
       signal.addEventListener("abort", onAbort);
+      let healthyTimer: ReturnType<typeof setTimeout> | undefined;
       try {
         const ep = await daemon.current();
         const since = cursor ? `&since=${encodeURIComponent(`${cursor.incarnation}:${cursor.sequence}`)}` : "";
@@ -1362,26 +1352,26 @@ export default function (pi: ExtensionAPI) {
         }
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
-        let buffer = "";
+        const parser = new SseParser({ seenUnknownEvents: seenUnknownSseEvents });
         for (;;) {
           const { value, done } = await reader.read();
           if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          let split: number;
-          while ((split = buffer.indexOf("\n\n")) >= 0) {
-            const block = buffer.slice(0, split);
-            buffer = buffer.slice(split + 2);
-            let event = "message";
-            const data: string[] = [];
-            for (const line of block.split("\n")) {
-              if (line.startsWith("event:")) event = line.slice(6).trim();
-              else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+          for (const frame of parser.push(decoder.decode(value, { stream: true }))) {
+            const applied = applyFrame(frame);
+            if (!applied) continue;
+            if (backoff.onApplied(applied) && healthyTimer) {
+              clearTimeout(healthyTimer);
+              healthyTimer = undefined;
             }
-            if (event !== "runtime" || !data.length) continue;
-            applyFrame(JSON.parse(data.join("\n")) as Frame);
             if (link !== "live") {
               link = "live";
-              delay = 250;
+              if (!backoff.isHealthy() && !healthyTimer) {
+                healthyTimer = setTimeout(() => {
+                  healthyTimer = undefined;
+                  backoff.markHealthy();
+                }, HEALTHY_STREAM_MS);
+                healthyTimer.unref?.();
+              }
               activeFormWatch?.sync();
               refresh();
             }
@@ -1395,35 +1385,37 @@ export default function (pi: ExtensionAPI) {
         activeFormWatch?.sync();
         refresh();
       } finally {
+        if (healthyTimer) clearTimeout(healthyTimer);
         conn.abort();
         signal.removeEventListener("abort", onAbort);
       }
-      await sleep(delay, signal);
-      delay = Math.min(delay * 2, 30_000);
+      await sleep(backoff.onFailure(), signal);
     }
   }
 
-  function applyFrame(frame: Frame): void {
-    if (frame.kind === "reset_required") {
+  function applyFrame(rawFrame: unknown): "snapshot" | "delta" | null {
+    const classified = classifyFrame<Row>(rawFrame, cursor, { seenUnknownKinds: seenUnknownFrameKinds });
+    if (classified.action === "resync") {
       cursor = null;
-      throw new Error("events: reset required");
+      throw new Error(`events: ${classified.reason}`);
     }
-    if (frame.kind === "snapshot") {
+    if (classified.action === "ignore") {
+      return null;
+    }
+    if (classified.action === "snapshot") {
+      const snap = classified.frame;
       sessions.clear();
       // States already there when the console connects are not news.
-      for (const row of frame.snapshot.sessions) {
+      for (const row of snap.snapshot.sessions) {
         const clean = cleanRow(row);
         sessions.set(clean.id, clean);
         checkAlert(clean, !alertSeen.has(clean.id));
       }
       workspaces.clear();
-      for (const w of frame.snapshot.workspaces ?? []) workspaces.set(w.id, w.name);
-    } else {
-      if (cursor && (frame.from.incarnation !== cursor.incarnation || frame.from.sequence !== cursor.sequence)) {
-        cursor = null;
-        throw new Error("events: missed a change");
-      }
-      for (const [id, row] of frame.sessions) {
+      for (const w of snap.snapshot.workspaces ?? []) workspaces.set(w.id, w.name);
+    } else if (classified.action === "delta") {
+      const delta = classified.frame;
+      for (const [id, row] of delta.sessions) {
         if (row) {
           const clean = cleanRow(row);
           sessions.set(id, clean);
@@ -1440,11 +1432,12 @@ export default function (pi: ExtensionAPI) {
       }
       // When a change carries the workspaces, it carries all of them (the web
       // viewer replaces its list with it): a workspace left out was removed.
-      if (frame.metadata?.workspaces) {
+      if (delta.metadata?.workspaces) {
         workspaces.clear();
-        for (const w of frame.metadata.workspaces) workspaces.set(w.id, w.name);
+        for (const w of delta.metadata.workspaces) workspaces.set(w.id, w.name);
       }
     }
+    const frame = classified.frame;
     cursor = frame.cursor;
     feedRevision += 1;
     childrenByParent.clear();
@@ -1486,6 +1479,7 @@ export default function (pi: ExtensionAPI) {
       }
     }
     refresh();
+    return classified.action;
   }
 
   // ---- the attached conversation --------------------------------------------
