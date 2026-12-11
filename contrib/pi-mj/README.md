@@ -31,6 +31,7 @@ To also have new projects published to a Forgejo on the same machine, follow
 | `/mj export` | Gets its work out (`mj export`): a patch (for `git apply`) or a git bundle, saved in pi's folder as `TITLE.patch` or `TITLE.bundle` unless you type another path (asking before replacing a file), or its work pushed to the project's remote as a branch (`mj/TITLE` unless you name one), after asking. |
 | `/mj dismiss [ref]` | Dismisses a session's notification, as the web Inbox does (a failure, a question in a reply, an important reply; an open form cannot be dismissed: answer or decline it). |
 | `/mj dismiss-all` | Dismisses all currently visible dismissible notifications (leaving open blocking forms and review check-in gates to be answered). |
+| `/mj attention [show]` | Lists locally hidden notifications to restore one or all (`/attention show` or `/unhide` restores all hidden items in scope). |
 | `/mj ls` | Lists sessions by workspace, with their state, as text. |
 | `/mj new [flags] [PROMPT]` | Creates a session on pi's folder with `mj new` and attaches to it. The flags `--target`, `--profile`, `--model`, `--effort`, `--title` and `--workspace` pass through; without `--target` it asks where the session runs (the targets the daemon reports available; the folder's last target first, else Mjolnir's saved default); without `--profile` or `--model` it asks which harness runs it (Mjolnir's profiles, by their harness: the folder's last one first, else the saved default; not asked when there is only one); in a workspace it asks for: the folder's own first (named after it, created the first time), any other, or a new one. |
 | `/mj attach [ref]` | Follows a session. `ref` is an id prefix or part of a title; without one, a menu opens. |
@@ -159,8 +160,8 @@ neutralised; very large outputs are capped (500 lines / 64 KB) with a
 | Thread view key / mouse | What it does |
 | --- | --- |
 | Left-click a tool chip | Opens that tool call's full command/arguments and output |
-| Left-click an attention item / `[×]` / `[× all]` | Dismisses inferred questions/notices/failures directly; opens the dialog for real forms/decisions (`[×]` dismisses explicitly) |
-| `Alt+N` / `Alt+Shift+N` (or `/dismiss`, `/dismiss-all`) | Dismisses the newest dismissible notification / dismisses all dismissible notifications |
+| Left-click an attention item / `[×]` / `[× all]` | Dismisses inferred questions/notices/failures directly; opens the dialog for real forms/decisions (`[×]` dismisses Decision Cards in daemon, hides forms/review gates locally with a clickable `N hidden: /attention show` recovery line) |
+| `Alt+N` / `Alt+Shift+N` (or `/dismiss`, `/dismiss-all`, `/attention show`) | Dismisses the newest dismissible notification / dismisses all dismissible notifications / restores locally hidden items |
 | `Tab` / `Shift+Tab` (empty input) | Moves selection between tool calls (scrolling them into view) |
 | `Enter` (with tool selected, empty input) | Opens the selected tool call |
 | `Ctrl+O` | Opens the selected tool call, or the newest one in the thread |

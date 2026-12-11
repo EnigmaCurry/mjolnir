@@ -606,6 +606,43 @@ def main():
             len(child_dismiss) == 1 and screen.find_text("Initial notice from builder") is None,
             str(child_dismiss),
         )
+
+        # Hide a review_checkin with [×] -> dim `1 hidden: /attention show` remains visible -> `/attention show` restores it!
+        ms.push_decision(
+            {
+                "decision_id": "rev-round3",
+                "session_id": ROOT_ID,
+                "status": "open",
+                "kind": "review_checkin",
+                "created_at_ms": 1797000020000,
+                "headline": "Round 3 design fragility check-in",
+                "options": [
+                    {"id": "continue", "label": "Continue"},
+                    {"id": "redesign", "label": "Redesign"},
+                ],
+            }
+        )
+        pump_raw(1.0)
+        rev_pos = screen.find_text("Round 3 design fragility check-in")
+        check("Review check-in renders in persistent strip", rev_pos is not None, f"pos={rev_pos}")
+        if rev_pos is not None:
+            r_row, _ = rev_pos
+            r_line = screen.line_text(r_row)
+            rx_idx = r_line.rfind("[×]")
+            if rx_idx >= 0:
+                sgr_click(r_row, rx_idx + 2)
+                pump_raw(0.8)
+                check(
+                    "Hiding review_checkin shows dim '1 hidden: /attention show' indicator",
+                    screen.find_text("1 hidden: /attention show") is not None
+                    and screen.find_text("Round 3 design fragility check-in") is None,
+                )
+                send("/attention show\r")
+                pump_raw(0.8)
+                check(
+                    "/attention show restores hidden review_checkin back into strip",
+                    screen.find_text("Round 3 design fragility check-in") is not None,
+                )
     finally:
         cleanup()
         ms.close()

@@ -7,7 +7,7 @@
 // never `cleanColored`.
 
 import { execFile } from "node:child_process";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { cleanLine, cleanMessage, cleanName } from "./display.ts";
@@ -175,6 +175,12 @@ export class DecisionCardStore {
     this.hasInitialSync = false;
   }
 
+  /** Discard any unfinished reset/batch staging buffer (e.g. on mid-batch SSE disconnect). */
+  discardStaging(): void {
+    this.staging = null;
+    this.stagingIsReset = false;
+  }
+
   applyFrame(rawFrame: unknown): DecisionFrameResult {
     if (!isPlainObject(rawFrame) || typeof rawFrame.kind !== "string") return { handled: false };
     switch (rawFrame.kind) {
@@ -259,6 +265,12 @@ export interface AttentionItem {
   daemonDismissible: boolean;
   /** Whether "dismiss all" should include this item (false for blocking forms & review gates). */
   dismissAllEligible: boolean;
+  /**
+   * Whether this item should ring ASCII BEL when newly appearing (matches
+   * Mjolnir TUI `alert_events` in `web_push.go`: false for failed, unreachable,
+   * and suspended Decision Cards).
+   */
+  bellEligible?: boolean;
   /** Daemon dismissal payload for `POST /actions` `dismiss-notification`, if applicable. */
   dismissalTarget?: unknown;
   /** Elicitation request id when `kind === "form"`. */
@@ -358,7 +370,7 @@ function failureDismissalId(sessionId: string, row: AttentionSessionRow): string
   if (failure) {
     return `failure:${sessionId}:${failure.generation ?? 0}:${failure.state ?? ""}:${(failure.last_error ?? "").slice(0, 64)}`;
   }
-  return `failure:${sessionId}:${row.state ?? ""}:${rowTimestampMs(row)}`;
+  return `failure:${sessionId}:${row.state ?? ""}`;
 }
 
 export interface CollectAttentionOptions {
@@ -374,6 +386,13 @@ export interface CollectAttentionOptions {
   locallyDismissed?: ReadonlySet<string> | { isDismissed(id: string): boolean };
   /** In-flight or optimistically accepted dismissal item ids. */
   pendingDismissals?: ReadonlySet<string>;
+  /** Session IDs previously observed with `notifications_ignored: true` (preserved across `detail: false` summary rows). */
+  knownIgnored?: ReadonlySet<string>;
+}
+
+export interface AttentionState {
+  visible: AttentionItem[];
+  hidden: AttentionItem[];
 }
 
 function isLocallyDismissed(
@@ -385,24 +404,50 @@ function isLocallyDismissed(
 }
 
 /**
- * Derive the ordered list of attention items currently active and visible for
- * this pi instance (scoped to `rootSessionId` + descendants when set, else all
- * sessions). Deduplicates sub-agent forms promoted to their parent row.
+ * Determine whether a session's notifications are muted.
+ * Mjolnir's `summaryFields` (`detail: false`) omits `notifications_ignored`,
+ * and all managed sub-agents (`subagent_parent_id`) are created with
+ * `notifications_ignored = true`. When `detail === false` omits the field,
+ * treat sub-agents (and any session in `knownIgnored`) as muted.
  */
-export function collectAttentionItems(opts: CollectAttentionOptions): AttentionItem[] {
+function isRowMuted(row: AttentionSessionRow, knownIgnored?: ReadonlySet<string>): boolean {
+  if (row.notifications_ignored === true) return true;
+  if (row.notifications_ignored === false) return false;
+  if (row.detail === false && (Boolean(row.subagent_parent_id) || Boolean(knownIgnored?.has(row.id)))) {
+    return true;
+  }
+  return false;
+}
+
+function isRowUnavailableForBell(row: AttentionSessionRow | undefined): boolean {
+  if (!row) return false;
+  return row.attention === "failed" || row.attention === "unreachable" || row.attention === "unknown";
+}
+
+/**
+ * Derive both visible and locally-hidden attention items currently active in
+ * scope (`rootSessionId` + descendants when set, else all sessions).
+ * Deduplicates sub-agent forms promoted to their parent row.
+ */
+export function collectAttentionState(opts: CollectAttentionOptions): AttentionState {
   const scoped = collectScopedSessionIds(opts.sessions, opts.rootSessionId);
   const inScope = (id: string) => scoped === null || scoped.has(id);
-  const items: AttentionItem[] = [];
+  const visible: AttentionItem[] = [];
+  const hidden: AttentionItem[] = [];
   const seenFormKeys = new Set<string>();
   const formHolders = new Set<string>();
+  const decisionSessions = new Set<string>();
   const seenIds = new Set<string>();
 
-  const pushIfVisible = (item: AttentionItem): void => {
+  const pushItem = (item: AttentionItem): void => {
     if (seenIds.has(item.id)) return;
     seenIds.add(item.id);
-    if (isLocallyDismissed(opts.locallyDismissed, item.id)) return;
     if (opts.pendingDismissals?.has(item.id)) return;
-    items.push(item);
+    if (isLocallyDismissed(opts.locallyDismissed, item.id)) {
+      hidden.push(item);
+      return;
+    }
+    visible.push(item);
   };
 
   // 1. Open Decision Cards (including review_checkin gates).
@@ -412,11 +457,12 @@ export function collectAttentionItems(opts: CollectAttentionOptions): AttentionI
     const row = opts.sessions.get(card.session_id);
     if (!row) continue;
     const isReview = card.kind === "review_checkin";
-    if (row.notifications_ignored === true && !isReview) continue;
+    if (isRowMuted(row, opts.knownIgnored) && !isReview) continue;
+    decisionSessions.add(card.session_id);
     const who = sessionDisplayWho(card.session_id, opts.sessions, opts.resolveOfficer);
     const fallback = isReview ? "Review check-in requires a decision" : "Decision requested";
     const text = firstLineText(card.headline || card.summary, fallback);
-    pushIfVisible({
+    pushItem({
       id: `decision:${card.decision_id}`,
       kind: isReview ? "review_checkin" : "decision",
       sessionId: card.session_id,
@@ -430,6 +476,7 @@ export function collectAttentionItems(opts: CollectAttentionOptions): AttentionI
       opensDialog: true,
       daemonDismissible: !isReview && card.suspended !== true,
       dismissAllEligible: !isReview && card.suspended !== true,
+      bellEligible: card.suspended !== true && !isRowUnavailableForBell(row),
       decisionCard: card,
     });
   }
@@ -445,7 +492,7 @@ export function collectAttentionItems(opts: CollectAttentionOptions): AttentionI
 
   for (const row of orderedRows) {
     if (!inScope(row.id)) continue;
-    if (row.notifications_ignored === true) continue;
+    if (isRowMuted(row, opts.knownIgnored)) continue;
     const card = row.notification_card ?? null;
 
     // 2a. Open structured forms (from notification_card.form and pending_elicitations).
@@ -457,12 +504,13 @@ export function collectAttentionItems(opts: CollectAttentionOptions): AttentionI
       seenFormKeys.add(formKey);
       formHolders.add(form.holder);
       const who = sessionDisplayWho(form.holder, opts.sessions, opts.resolveOfficer);
+      const holderRow = opts.sessions.get(form.holder);
       const raisedAt =
         card?.form && card.form.request_id === form.requestId && (card.holder ?? row.id) === form.holder && card.form.raised_at_ms
           ? card.form.raised_at_ms
-          : rowTimestampMs(opts.sessions.get(form.holder) ?? row);
+          : rowTimestampMs(holderRow ?? row);
       const rawMsg = form.message ?? (card?.form?.request_id === form.requestId ? card.form.message : undefined);
-      pushIfVisible({
+      pushItem({
         id: `form:${form.holder}:${form.requestId}`,
         kind: "form",
         sessionId: row.id,
@@ -476,6 +524,7 @@ export function collectAttentionItems(opts: CollectAttentionOptions): AttentionI
         opensDialog: true,
         daemonDismissible: false,
         dismissAllEligible: false,
+        bellEligible: !isRowUnavailableForBell(row) && !isRowUnavailableForBell(holderRow),
         formRequestId: form.requestId,
       });
     }
@@ -489,8 +538,16 @@ export function collectAttentionItems(opts: CollectAttentionOptions): AttentionI
       formHolders.has(row.id) ||
       (row.pending_elicitations?.length ?? 0) > 0 ||
       (row.pending_elicitation_ids?.length ?? 0) > 0;
+    // When Mjolnir publishes `notification_card: null` explicitly, `attention: "needs_input"`
+    // is inherited from a child or Decision Card — never fabricate a phantom question row
+    // (mirrors go/internal/tui/notifications_pane.go:639-650).
+    const daemonExplicitlyOmittedCard = row.notification_card === null;
     const hasInferredOnly =
-      !card && (row.attention === "needs_input" || row.attention === "important") && !hasOpenFormForRow;
+      !card &&
+      !daemonExplicitlyOmittedCard &&
+      !decisionSessions.has(row.id) &&
+      (row.attention === "needs_input" || row.attention === "important") &&
+      !hasOpenFormForRow;
 
     if (hasCardEntries || hasCardDismissal || hasInferredOnly) {
       const newestEntry = hasCardEntries ? entries[entries.length - 1] : undefined;
@@ -504,7 +561,7 @@ export function collectAttentionItems(opts: CollectAttentionOptions): AttentionI
         ? `card:${row.id}:${kind}:${newestEntry.completed_ordinal}`
         : target != null
           ? `card:${row.id}:${kind}:${JSON.stringify(target)}`
-          : `attn:${row.id}:${kind}:${row.question_message ?? rowTimestampMs(row)}`;
+          : `attn:${row.id}:${kind}:${row.question_message ?? "current"}`;
       const who = sessionDisplayWho(row.id, opts.sessions, opts.resolveOfficer);
       const notice = opts.resolveNoticeText?.(row);
       const fallback = isNeedsInput ? "Agent reply flagged as a question" : "Important update";
@@ -513,7 +570,7 @@ export function collectAttentionItems(opts: CollectAttentionOptions): AttentionI
         newestEntry?.completed_at_ms ?? 0,
         ...entries.map((e) => e.completed_at_ms ?? 0),
       ) || rowTimestampMs(row);
-      pushIfVisible({
+      pushItem({
         id,
         kind,
         sessionId: row.id,
@@ -527,11 +584,12 @@ export function collectAttentionItems(opts: CollectAttentionOptions): AttentionI
         opensDialog: false,
         daemonDismissible: target != null,
         dismissAllEligible: true,
+        bellEligible: !isRowUnavailableForBell(row),
         ...(target != null ? { dismissalTarget: target } : {}),
       });
     }
 
-    // 2c. Failed or unreachable sessions.
+    // 2c. Failed or unreachable sessions (displayed in strip, never ring BEL).
     if (row.attention === "failed" || row.attention === "unreachable") {
       const isFailed = row.attention === "failed";
       const target = isFailed ? (card ? card.dismissal ?? null : row.notification_dismissal ?? null) : null;
@@ -539,8 +597,8 @@ export function collectAttentionItems(opts: CollectAttentionOptions): AttentionI
         ? formatFailureSummary((row.notification_dismissal as { failure?: { last_error?: string } } | null)?.failure?.last_error)
         : undefined;
       const who = sessionDisplayWho(row.id, opts.sessions, opts.resolveOfficer);
-      const id = isFailed ? failureDismissalId(row.id, row) : `unreachable:${row.id}:${rowTimestampMs(row)}`;
-      pushIfVisible({
+      const id = isFailed ? failureDismissalId(row.id, row) : `unreachable:${row.id}`;
+      pushItem({
         id,
         kind: isFailed ? "failed" : "unreachable",
         sessionId: row.id,
@@ -554,17 +612,27 @@ export function collectAttentionItems(opts: CollectAttentionOptions): AttentionI
         opensDialog: false,
         daemonDismissible: target != null,
         dismissAllEligible: true,
+        bellEligible: false,
         ...(target != null ? { dismissalTarget: target } : {}),
       });
     }
   }
 
-  return items.sort(
-    (a, b) =>
-      b.timestampMs - a.timestampMs ||
-      KIND_RANK[a.kind] - KIND_RANK[b.kind] ||
-      a.id.localeCompare(b.id),
-  );
+  const cmp = (a: AttentionItem, b: AttentionItem) =>
+    b.timestampMs - a.timestampMs || KIND_RANK[a.kind] - KIND_RANK[b.kind] || a.id.localeCompare(b.id);
+  return {
+    visible: visible.sort(cmp),
+    hidden: hidden.sort(cmp),
+  };
+}
+
+/**
+ * Derive the ordered list of attention items currently active and visible for
+ * this pi instance (scoped to `rootSessionId` + descendants when set, else all
+ * sessions). Deduplicates sub-agent forms promoted to their parent row.
+ */
+export function collectAttentionItems(opts: CollectAttentionOptions): AttentionItem[] {
+  return collectAttentionState(opts).visible;
 }
 
 // ---------------------------------------------------------------------------
@@ -573,6 +641,16 @@ export function collectAttentionItems(opts: CollectAttentionOptions): AttentionI
 
 const MAX_LOCAL_DISMISSALS = 500;
 const LOCAL_DISMISSAL_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const LOCK_STALE_MS = 5_000;
+const LOCK_WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSyncMs(ms: number): void {
+  try {
+    Atomics.wait(LOCK_WAIT_BUF, 0, 0, ms);
+  } catch {
+    // Fallback if Atomics.wait is disallowed on a thread.
+  }
+}
 
 export function defaultDismissalStatePath(): string {
   const stateBase = process.env.XDG_STATE_HOME || join(homedir(), ".local", "state");
@@ -588,6 +666,10 @@ interface PersistedDismissals {
  * Persists locally dismissed attention item IDs across pi restarts for kinds
  * that have no daemon dismissal (e.g. unreachable, local-hidden forms/gates,
  * current-condition failures without a failure target).
+ *
+ * Safe across concurrent pi helms: every mutation reloads and merges on-disk
+ * entries under an `O_EXCL` lockfile before writing atomically (`0o600` file,
+ * `0o700` dir, bounded to 500 entries / 30 days).
  */
 export class LocalDismissalStore {
   private readonly filePath: string;
@@ -612,10 +694,62 @@ export class LocalDismissalStore {
     return this.items.size;
   }
 
-  dismiss(id: string, now: number = Date.now()): void {
-    this.items.set(id, now);
-    this.prune(now);
-    this.save();
+  list(): string[] {
+    return [...this.items.keys()];
+  }
+
+  dismiss(id: string, now: number = this.now()): void {
+    this.mutate(
+      (merged) => {
+        merged.set(id, now);
+        return true;
+      },
+      now,
+    );
+  }
+
+  /** Restore one locally hidden item ID so it appears in the strip again. */
+  unhide(id: string): boolean {
+    let removed = false;
+    this.mutate(
+      (merged) => {
+        removed = merged.delete(id) || this.items.delete(id);
+        return removed;
+      },
+      this.now(),
+    );
+    return removed;
+  }
+
+  /** Restore a set of locally hidden item IDs; returns how many were restored. */
+  unhideMany(ids: Iterable<string>): number {
+    const targets = [...ids];
+    if (!targets.length) return 0;
+    let count = 0;
+    this.mutate(
+      (merged) => {
+        for (const id of targets) {
+          const hadDisk = merged.delete(id);
+          const hadMem = this.items.delete(id);
+          if (hadDisk || hadMem) count += 1;
+        }
+        return count > 0;
+      },
+      this.now(),
+    );
+    return count;
+  }
+
+  /** Restore all locally hidden item IDs. */
+  clear(): void {
+    this.mutate(
+      (merged) => {
+        const had = merged.size > 0 || this.items.size > 0;
+        merged.clear();
+        return had;
+      },
+      this.now(),
+    );
   }
 
   /**
@@ -624,58 +758,157 @@ export class LocalDismissalStore {
    */
   reconcileActive(activeUnreachableIds: ReadonlySet<string>): boolean {
     let changed = false;
-    for (const id of [...this.items.keys()]) {
+    // Fast path: check in-memory map before touching disk if nothing to remove.
+    const toRemove: string[] = [];
+    for (const id of this.items.keys()) {
       if (id.startsWith("unreachable:") && !activeUnreachableIds.has(id)) {
-        this.items.delete(id);
-        changed = true;
+        toRemove.push(id);
       }
     }
-    if (changed) this.save();
+    if (!toRemove.length) return false;
+    this.mutate(
+      (merged) => {
+        for (const id of toRemove) {
+          if (merged.delete(id)) changed = true;
+        }
+        return changed;
+      },
+      this.now(),
+    );
     return changed;
   }
 
-  private prune(now: number): void {
+  /**
+   * Prune locally hidden entries whose underlying daemon items no longer exist.
+   * Only call after the first full snapshot has been received so entries are
+   * never wiped before daemon state is loaded.
+   */
+  pruneMissing(liveIds: ReadonlySet<string>, opts: { includeDecisions?: boolean } = {}): boolean {
+    const includeDecisions = opts.includeDecisions ?? true;
+    const toRemove: string[] = [];
+    for (const id of this.items.keys()) {
+      if (id.startsWith("decision:") && !includeDecisions) continue;
+      if (!liveIds.has(id)) toRemove.push(id);
+    }
+    if (!toRemove.length) return false;
+    let changed = false;
+    this.mutate(
+      (merged) => {
+        for (const id of toRemove) {
+          if (merged.delete(id)) changed = true;
+        }
+        return changed;
+      },
+      this.now(),
+    );
+    return changed;
+  }
+
+  private pruneMap(map: Map<string, number>, now: number): void {
     const cutoff = now - LOCAL_DISMISSAL_TTL_MS;
-    for (const [id, at] of this.items) {
-      if (!Number.isFinite(at) || at < cutoff) this.items.delete(id);
+    for (const [id, at] of map) {
+      if (!Number.isFinite(at) || at < cutoff) map.delete(id);
     }
-    if (this.items.size > MAX_LOCAL_DISMISSALS) {
-      const sorted = [...this.items.entries()].sort((a, b) => b[1] - a[1]).slice(0, MAX_LOCAL_DISMISSALS);
-      this.items.clear();
-      for (const [id, at] of sorted) this.items.set(id, at);
+    if (map.size > MAX_LOCAL_DISMISSALS) {
+      const sorted = [...map.entries()].sort((a, b) => b[1] - a[1]).slice(0, MAX_LOCAL_DISMISSALS);
+      map.clear();
+      for (const [id, at] of sorted) map.set(id, at);
     }
+  }
+
+  private readDiskMap(): Map<string, number> {
+    const out = new Map<string, number>();
+    try {
+      const raw = JSON.parse(readFileSync(this.filePath, "utf8")) as Partial<PersistedDismissals>;
+      if (!raw || !isPlainObject(raw.items)) return out;
+      for (const [id, at] of Object.entries(raw.items)) {
+        if (typeof id === "string" && typeof at === "number" && Number.isFinite(at)) {
+          out.set(id, at);
+        }
+      }
+    } catch {
+      // Missing or corrupt JSON: treat disk as empty.
+    }
+    return out;
   }
 
   private load(): void {
+    const loaded = this.readDiskMap();
+    this.pruneMap(loaded, this.now());
+    this.items.clear();
+    for (const [id, at] of loaded) this.items.set(id, at);
+  }
+
+  private withLock<T>(fn: () => T): T {
+    const dir = dirname(this.filePath);
     try {
-      const raw = JSON.parse(readFileSync(this.filePath, "utf8")) as Partial<PersistedDismissals>;
-      if (!raw || !isPlainObject(raw.items)) return;
-      const now = this.now();
-      for (const [id, at] of Object.entries(raw.items)) {
-        if (typeof id === "string" && typeof at === "number" && Number.isFinite(at)) {
-          this.items.set(id, at);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+    } catch {
+      // Best-effort dir creation; handled below if unwritable.
+    }
+    const lockPath = `${this.filePath}.lock`;
+    let acquired = false;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      try {
+        const fd = openSync(lockPath, "wx", 0o600);
+        closeSync(fd);
+        acquired = true;
+        break;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== "EEXIST") break;
+        try {
+          const st = statSync(lockPath);
+          if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+            unlinkSync(lockPath);
+            continue;
+          }
+        } catch {
+          continue;
+        }
+        sleepSyncMs(5);
+      }
+    }
+    try {
+      return fn();
+    } finally {
+      if (acquired) {
+        try {
+          unlinkSync(lockPath);
+        } catch {
+          // Ignore lock cleanup failure.
         }
       }
-      this.prune(now);
-    } catch {
-      // Missing or unreadable file: start empty.
     }
   }
 
-  private save(): void {
-    try {
-      const dir = dirname(this.filePath);
-      mkdirSync(dir, { recursive: true });
-      const payload: PersistedDismissals = {
-        version: 1,
-        items: Object.fromEntries(this.items),
-      };
-      const tmp = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
-      writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", { mode: 0o600 });
-      renameSync(tmp, this.filePath);
-    } catch {
-      // Best-effort persistence: never crash pi on a read-only FS.
-    }
+  private mutate(apply: (merged: Map<string, number>) => boolean, now: number): void {
+    this.withLock(() => {
+      const merged = this.readDiskMap();
+      // Preserve any in-memory additions not yet on disk (e.g. if a previous save failed).
+      for (const [id, at] of this.items) {
+        const prev = merged.get(id);
+        if (prev === undefined || at > prev) merged.set(id, at);
+      }
+      const shouldWrite = apply(merged);
+      this.pruneMap(merged, now);
+      this.items.clear();
+      for (const [id, at] of merged) this.items.set(id, at);
+      if (!shouldWrite) return;
+      try {
+        const dir = dirname(this.filePath);
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        const payload: PersistedDismissals = {
+          version: 1,
+          items: Object.fromEntries(merged),
+        };
+        const tmp = `${this.filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+        writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", { mode: 0o600 });
+        renameSync(tmp, this.filePath);
+      } catch {
+        // Best-effort persistence: never crash pi on a read-only FS.
+      }
+    });
   }
 }
 
@@ -751,31 +984,56 @@ export interface BellControllerOptions {
   writeBell?: () => void;
   /** Called right before emitting BEL so the rendered strip never lags the bell. */
   beforeBell?: () => void;
+  /** Minimum interval between BEL emissions (coalesces bursts); default 2000 ms. */
+  minIntervalMs?: number;
+  now?: () => number;
   setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   clearTimer?: (handle: ReturnType<typeof setTimeout>) => void;
 }
 
+export type BellObservableItem = Pick<AttentionItem, "id"> &
+  Partial<Pick<AttentionItem, "kind" | "bellEligible" | "decisionCard">>;
+
+function isItemBellEligible(item: BellObservableItem): boolean {
+  if (item.bellEligible === false) return false;
+  if (item.kind === "failed" || item.kind === "unreachable") return false;
+  if (item.decisionCard?.suspended === true) return false;
+  return true;
+}
+
+const DEFAULT_BELL_COALESCE_MS = 2000;
+
 /**
- * Rings ASCII BEL (`\x07`) at most once per newly appearing attention item ID,
- * matching Mjolnir's TUI (`terminalGuard.ringBell`):
+ * Rings ASCII BEL (`\x07`) at most once per newly appearing bell-eligible
+ * attention item, matching Mjolnir's TUI (`terminalGuard.ringBell` +
+ * `web_push.go` `CardEntries`):
  * - Items already open on initial connection (initial snapshot + initial
  *   `decision_cards_reset`..`synced`) are seeded without ringing.
+ * - Never rings for `failed`, `unreachable`, or `suspended` Decision Cards.
  * - New items wait out `[notify] delay_seconds` (default 2 s) and ring only if
- *   the item is still open when the delay elapses.
+ *   still open when the delay elapses.
+ * - Coalesces simultaneous bursts into ONE `isWindowActive()` probe and ONE BEL
+ *   (rate-limited to at most one BEL per `minIntervalMs`, default 2 s).
  * - Skips BEL if `[notify] mode = "off"`, `bell = false`, or this pi's tmux
  *   window is currently active in an attached client.
  * - Never rings on redraws.
  */
 export class BellController {
   private readonly seenIds = new Set<string>();
-  private readonly pendingTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly pendingDueAt = new Map<string, number>();
   private readonly activeIds = new Set<string>();
   private readonly readConfig: () => NotifyConfig;
   private readonly isWindowActive: () => Promise<boolean>;
   private readonly writeBell: () => void;
   private readonly beforeBell?: () => void;
+  private readonly minIntervalMs: number;
+  private readonly now: () => number;
   private readonly setTimer: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   private readonly clearTimer: (handle: ReturnType<typeof setTimeout>) => void;
+  private flushTimer: ReturnType<typeof setTimeout> | undefined;
+  private scheduledAtMs: number | null = null;
+  private lastBellAtMs: number | null = null;
+  private probeInFlight = false;
   private stopped = false;
 
   constructor(opts: BellControllerOptions = {}) {
@@ -783,6 +1041,8 @@ export class BellController {
     this.isWindowActive = opts.isWindowActive ?? (() => isTmuxWindowActive());
     this.writeBell = opts.writeBell ?? (() => { process.stdout.write("\x07"); });
     this.beforeBell = opts.beforeBell;
+    this.minIntervalMs = Math.max(0, Math.trunc(opts.minIntervalMs ?? DEFAULT_BELL_COALESCE_MS));
+    this.now = opts.now ?? (() => Date.now());
     this.setTimer =
       opts.setTimer ??
       ((fn, ms) => {
@@ -794,56 +1054,129 @@ export class BellController {
   }
 
   /** Record current items. When `baseline` is true, seed all items without ringing. */
-  observe(items: readonly Pick<AttentionItem, "id">[], baseline: boolean): void {
+  observe(items: readonly BellObservableItem[], baseline: boolean): void {
     if (this.stopped) return;
-    const nextActive = new Set(items.map((i) => i.id));
+    const eligibleItems = items.filter(isItemBellEligible);
+    const nextActive = new Set(eligibleItems.map((i) => i.id));
     this.activeIds.clear();
     for (const id of nextActive) this.activeIds.add(id);
 
-    // Cancel pending delay timers for items that vanished before the delay elapsed.
-    for (const [id, timer] of this.pendingTimers) {
-      if (!nextActive.has(id)) {
-        this.clearTimer(timer);
-        this.pendingTimers.delete(id);
-      }
+    // Drop pending items that vanished before their delay elapsed.
+    for (const id of [...this.pendingDueAt.keys()]) {
+      if (!nextActive.has(id)) this.pendingDueAt.delete(id);
+    }
+    if (this.pendingDueAt.size === 0 && this.flushTimer !== undefined) {
+      this.clearTimer(this.flushTimer);
+      this.flushTimer = undefined;
+      this.scheduledAtMs = null;
     }
 
     if (baseline) {
-      for (const id of nextActive) this.seenIds.add(id);
+      for (const item of items) this.seenIds.add(item.id);
       return;
     }
 
     const cfg = this.readConfig();
-    for (const id of nextActive) {
-      if (this.seenIds.has(id)) continue;
-      this.seenIds.add(id);
-      if (cfg.mode === "off" || !cfg.bell) continue;
-      if (cfg.delayMs <= 0) {
-        void this.fireIfStillOpen(id);
-      } else {
-        const handle = this.setTimer(() => {
-          this.pendingTimers.delete(id);
-          void this.fireIfStillOpen(id);
-        }, cfg.delayMs);
-        this.pendingTimers.set(id, handle);
+    const nowMs = this.now();
+    let added = false;
+    for (const item of items) {
+      if (!isItemBellEligible(item)) {
+        // Track seen so non-eligible items never unexpectedly fire later if mutated.
+        this.seenIds.add(item.id);
+        continue;
       }
+      if (this.seenIds.has(item.id)) continue;
+      this.seenIds.add(item.id);
+      if (cfg.mode === "off" || !cfg.bell) continue;
+      this.pendingDueAt.set(item.id, nowMs + Math.max(0, cfg.delayMs));
+      added = true;
     }
+    if (added) this.scheduleFlush(nowMs);
   }
 
   /** Forget pending timers on shutdown. */
   stop(): void {
     this.stopped = true;
-    for (const timer of this.pendingTimers.values()) this.clearTimer(timer);
-    this.pendingTimers.clear();
+    if (this.flushTimer !== undefined) {
+      this.clearTimer(this.flushTimer);
+      this.flushTimer = undefined;
+    }
+    this.scheduledAtMs = null;
+    this.pendingDueAt.clear();
     this.activeIds.clear();
   }
 
-  private async fireIfStillOpen(id: string): Promise<void> {
-    if (this.stopped || !this.activeIds.has(id)) return;
-    const active = await this.isWindowActive().catch(() => false);
-    if (this.stopped || !this.activeIds.has(id) || active) return;
-    this.beforeBell?.();
-    this.writeBell();
+  private scheduleFlush(nowMs: number): void {
+    if (this.stopped || this.probeInFlight || this.pendingDueAt.size === 0) return;
+    let earliest = Infinity;
+    for (const dueAt of this.pendingDueAt.values()) {
+      if (dueAt < earliest) earliest = dueAt;
+    }
+    if (!Number.isFinite(earliest)) return;
+    const cooldownAt = this.lastBellAtMs === null ? 0 : this.lastBellAtMs + this.minIntervalMs;
+    const targetAt = Math.max(earliest, cooldownAt);
+    const waitMs = Math.max(0, targetAt - nowMs);
+    if (waitMs === 0) {
+      if (this.flushTimer !== undefined) {
+        this.clearTimer(this.flushTimer);
+        this.flushTimer = undefined;
+        this.scheduledAtMs = null;
+      }
+      void this.flush(nowMs);
+      return;
+    }
+    if (this.flushTimer !== undefined && this.scheduledAtMs !== null && this.scheduledAtMs <= targetAt) {
+      return;
+    }
+    if (this.flushTimer !== undefined) {
+      this.clearTimer(this.flushTimer);
+    }
+    this.scheduledAtMs = targetAt;
+    this.flushTimer = this.setTimer(() => {
+      this.flushTimer = undefined;
+      this.scheduledAtMs = null;
+      void this.flush(Math.max(this.now(), targetAt));
+    }, waitMs);
+  }
+
+  private async flush(nowMs: number): Promise<void> {
+    if (this.stopped || this.probeInFlight) return;
+    const ready: string[] = [];
+    for (const [id, dueAt] of this.pendingDueAt) {
+      if (dueAt <= nowMs) {
+        this.pendingDueAt.delete(id);
+        if (this.activeIds.has(id)) ready.push(id);
+      }
+    }
+    if (ready.length === 0) {
+      this.scheduleFlush(this.now());
+      return;
+    }
+    this.probeInFlight = true;
+    let active = false;
+    try {
+      active = await this.isWindowActive().catch(() => false);
+    } finally {
+      this.probeInFlight = false;
+    }
+    if (this.stopped) return;
+    // Also absorb any additional items that became ready while the probe ran so a
+    // burst never fires a second BEL right behind the first.
+    const postNow = Math.max(nowMs, this.now());
+    const stillActive = ready.some((id) => this.activeIds.has(id));
+    let moreReadyActive = false;
+    for (const [id, dueAt] of this.pendingDueAt) {
+      if (dueAt <= postNow) {
+        this.pendingDueAt.delete(id);
+        if (this.activeIds.has(id)) moreReadyActive = true;
+      }
+    }
+    if (!active && (stillActive || moreReadyActive)) {
+      this.beforeBell?.();
+      this.writeBell();
+      this.lastBellAtMs = postNow;
+    }
+    this.scheduleFlush(postNow);
   }
 }
 
@@ -901,10 +1234,10 @@ export async function executeDismissItem(item: AttentionItem, deps: DismissDeps)
     deps.localStore.dismiss(item.id, now);
     const note =
       item.kind === "form"
-        ? `hid ${item.who}'s form alert locally (/answer still answers it)`
+        ? `hid ${item.who}'s form alert locally (/attention show restores it; /answer answers it)`
         : item.kind === "review_checkin"
-          ? `hid ${item.who}'s review check-in locally (must be answered to unblock review)`
-          : `dismissed ${item.who}'s ${item.tag} locally`;
+          ? `hid ${item.who}'s review check-in locally (/attention show restores it)`
+          : `dismissed ${item.who}'s ${item.tag} locally (/attention show restores it)`;
     return { ok: true, via: "local", message: cleanLine(note) };
   }
   try {
@@ -964,8 +1297,10 @@ export interface AttentionHit {
   y: number;
   startX: number;
   endX: number;
-  action: "primary" | "dismiss" | "dismiss_all";
+  action: "primary" | "dismiss" | "dismiss_all" | "show_hidden";
   item?: AttentionItem;
+  /** Snapshot of dismiss-all-eligible items drawn on this frame (for `action === "dismiss_all"`). */
+  dismissAllItems?: readonly AttentionItem[];
 }
 
 export interface RenderedAttentionStrip {
@@ -995,6 +1330,8 @@ export interface RenderAttentionStripOptions {
   now?: number;
   /** Screen Y offset of the strip's row 0 (0 for relative widget coordinates). */
   screenYOffset?: number;
+  /** Number of still-active items currently hidden locally (shows a dim recovery hint). */
+  locallyHiddenCount?: number;
   theme?: HeaderTheme;
   measure?: MeasureFn;
   truncate?: TruncateFn;
@@ -1005,10 +1342,12 @@ export interface RenderAttentionStripOptions {
  * - One line per item: `<glyph> <who> · <tag>: <first line>  <age>  [×]`
  *   (real questions/decisions also show `[answer]` / `[decide]` before `[×]`).
  * - Capped to `maxRows` (default 4). Overflow folds into `+N more  [× all]`.
- * - When `>= 2` dismissible items fit with a spare row in `maxRows`, appends a
- *   compact `[× all]` action row.
+ * - When locally hidden pending items exist (`locallyHiddenCount > 0`), always
+ *   keeps a dim clickable `N hidden: /attention show` line visible so hidden
+ *   forms/gates are never lost.
  * - Produces exact column hitboxes for `primary` (click row), `dismiss` (`[×]`),
- *   and `dismiss_all` (`[× all]`).
+ *   `dismiss_all` (`[× all]`, bound to the eligible items drawn on this frame),
+ *   and `show_hidden` (`N hidden: /attention show`).
  */
 export function renderAttentionStrip(
   items: readonly AttentionItem[],
@@ -1016,16 +1355,28 @@ export function renderAttentionStrip(
 ): RenderedAttentionStrip {
   const width = Math.max(1, Math.trunc(opts.width));
   const maxRows = Math.max(0, Math.trunc(opts.maxRows ?? MAX_ATTENTION_ROWS));
-  if (!items.length || maxRows === 0) {
-    return { lines: [], hits: [], visibleCount: 0, hiddenCount: items.length };
-  }
-  const now = opts.now ?? Date.now();
-  const yOff = opts.screenYOffset ?? 0;
+  const locallyHidden = Math.max(0, Math.trunc(opts.locallyHiddenCount ?? 0));
   const theme = opts.theme ?? PLAIN_THEME;
   const measure = opts.measure ?? displayWidth;
   const truncate = opts.truncate ?? truncatePlain;
+  const yOff = opts.screenYOffset ?? 0;
 
-  const dismissAllCount = items.filter((i) => i.dismissAllEligible).length;
+  if (maxRows === 0 || (!items.length && locallyHidden === 0)) {
+    return { lines: [], hits: [], visibleCount: 0, hiddenCount: items.length };
+  }
+  if (!items.length && locallyHidden > 0) {
+    const label = truncate(`  ${locallyHidden} hidden: /attention show`, width);
+    return {
+      lines: [theme.fg("dim", label)],
+      hits: [{ y: yOff, startX: 0, endX: width, action: "show_hidden" }],
+      visibleCount: 0,
+      hiddenCount: 0,
+    };
+  }
+  const now = opts.now ?? Date.now();
+
+  const dismissAllItems = items.filter((i) => i.dismissAllEligible);
+  const dismissAllCount = dismissAllItems.length;
   let visibleCount: number;
   let showSummaryRow = false;
 
@@ -1037,6 +1388,10 @@ export function renderAttentionStrip(
       visibleCount = maxRows - 1;
       showSummaryRow = true;
     }
+  } else if (locallyHidden > 0 && maxRows >= 2) {
+    // Always reserve 1 row for the `N hidden: /attention show` recovery indicator.
+    visibleCount = Math.min(items.length, maxRows - 1);
+    showSummaryRow = true;
   } else {
     visibleCount = items.length;
     if (dismissAllCount >= 2 && items.length + 1 <= maxRows) {
@@ -1145,11 +1500,12 @@ export function renderAttentionStrip(
   if (showSummaryRow) {
     const rowY = yOff + lines.length;
     const moreLabel = hiddenCount > 0 ? `+${hiddenCount} more` : "";
-    const hint = width >= 54 ? "alt+n dismiss · alt+shift+n all" : "";
+    const hiddenLabel = locallyHidden > 0 ? `${locallyHidden} hidden: /attention show` : "";
+    const hint = !hiddenLabel && width >= 54 ? "alt+n dismiss · alt+shift+n all" : "";
     const allLabel = dismissAllCount > 0 ? "[× all]" : "";
     const allW = allLabel ? measure(allLabel) : 0;
 
-    const leftText = [moreLabel, hint].filter(Boolean).join("  ");
+    const leftText = [moreLabel, hiddenLabel, hint].filter(Boolean).join(" · ");
     const leftBudget = Math.max(0, width - allW - (allLabel ? 3 : 2));
     const cutLeft = leftText ? truncate(leftText, leftBudget) : "";
     const leftPart = cutLeft ? `  ${cutLeft}` : "  ";
@@ -1158,14 +1514,31 @@ export function renderAttentionStrip(
     if (allLabel && leftW + 1 + allW <= width) {
       const gap = width - leftW - allW;
       lines.push(`${theme.fg("dim", leftPart)}${" ".repeat(gap)}${theme.fg("dim", allLabel)}`);
+      if (locallyHidden > 0 && leftW > 2) {
+        hits.push({
+          y: rowY,
+          startX: 0,
+          endX: Math.min(width - allW, leftW),
+          action: "show_hidden",
+        });
+      }
       hits.push({
         y: rowY,
         startX: width - allW,
         endX: width,
         action: "dismiss_all",
+        dismissAllItems,
       });
     } else {
       lines.push(theme.fg("dim", truncate(leftPart, width)));
+      if (locallyHidden > 0) {
+        hits.push({
+          y: rowY,
+          startX: 0,
+          endX: width,
+          action: "show_hidden",
+        });
+      }
     }
   }
 

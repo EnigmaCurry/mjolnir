@@ -9,6 +9,7 @@ import {
   BellController,
   buildDismissRequest,
   collectAttentionItems,
+  collectAttentionState,
   collectScopedSessionIds,
   DecisionCardStore,
   executeDismissAll,
@@ -657,4 +658,205 @@ test("attention.ts strictly avoids cleanColored and mj.ts wires attention strip,
   assert.match(mjSrc, /registerShortcut\("alt\+n"/);
   assert.match(mjSrc, /registerShortcut\("alt\+shift\+n"/);
   assert.match(mjSrc, /bellController\.stop\(\)/);
+});
+
+// ---------------------------------------------------------------------------
+// 7. Parent helm with 30 sub-agents finishing in a minute: zero items, zero bells
+// ---------------------------------------------------------------------------
+
+test("parent helm with 30 sub-agents finishing and handing back in a minute produces zero strip items and zero bells", async () => {
+  const rootId = "helm-root";
+  let clock = 1_700_000_000_000;
+  let bells = 0;
+  const bell = new BellController({
+    readConfig: () => ({ mode: "terminal", bell: true, delayMs: 0 }),
+    isWindowActive: async () => false,
+    writeBell: () => {
+      bells += 1;
+    },
+    now: () => clock,
+  });
+
+  const sessions = new Map<string, AttentionSessionRow>([
+    [
+      rootId,
+      makeRow(rootId, {
+        title: "Glyph Construct",
+        attention: "working",
+        notification_card: null,
+        last_activity_at_ms: clock,
+      }),
+    ],
+  ]);
+
+  // Initial snapshot baseline
+  const initState = collectAttentionState({ sessions, decisionCards: [], rootSessionId: rootId });
+  assert.equal(initState.visible.length, 0);
+  bell.observe(initState.visible, true);
+
+  // Over 60 seconds, 30 sub-agents spawn, work, hand back to parent, and transition
+  // through idle/unread/parked/stopped (including summary rows with detail:false).
+  for (let i = 0; i < 30; i++) {
+    clock += 1000;
+    const subId = `sub-${i}`;
+    // Sub-agent running (Mjolnir creates sub-agents with notifications_ignored: true).
+    sessions.set(
+      subId,
+      makeRow(subId, {
+        title: `Task ${i}`,
+        subagent_parent_id: rootId,
+        subagent_task_name: `worker-${i}`,
+        notifications_ignored: true,
+        state: "running",
+        lifecycle: "live",
+        attention: "working",
+        notification_card: null,
+        last_activity_at_ms: clock,
+      }),
+    );
+    let state = collectAttentionState({ sessions, decisionCards: [], rootSessionId: rootId });
+    assert.equal(state.visible.length, 0, `running subagent ${i} must produce 0 strip items`);
+    bell.observe(state.visible, false);
+
+    // Sub-agent finishes and reports back to parent (attention: "unread" / "idle", then parked/stopped summary row).
+    clock += 500;
+    sessions.set(
+      subId,
+      makeRow(subId, {
+        title: `Task ${i}`,
+        subagent_parent_id: rootId,
+        subagent_task_name: `worker-${i}`,
+        notifications_ignored: true,
+        state: "running",
+        lifecycle: "live",
+        attention: "unread",
+        notification_card: null,
+        last_activity_at_ms: clock,
+      }),
+    );
+    // Parent receives handback and works on it (attention: "working" or "unread", no human question card).
+    sessions.set(
+      rootId,
+      makeRow(rootId, {
+        title: "Glyph Construct",
+        attention: i % 2 === 0 ? "working" : "unread",
+        notification_card: null,
+        last_activity_at_ms: clock,
+      }),
+    );
+    state = collectAttentionState({ sessions, decisionCards: [], rootSessionId: rootId });
+    assert.equal(state.visible.length, 0, `finished subagent ${i} handback must produce 0 strip items`);
+    bell.observe(state.visible, false);
+
+    // Sub-agent parks/stops into a summary row (`detail: false`, `notifications_ignored` omitted).
+    clock += 500;
+    sessions.set(
+      subId,
+      makeRow(subId, {
+        title: `Task ${i}`,
+        subagent_parent_id: rootId,
+        subagent_task_name: `worker-${i}`,
+        detail: false,
+        state: "parked",
+        lifecycle: "live",
+        attention: "inactive",
+        notification_card: null,
+        last_activity_at_ms: clock,
+      }),
+    );
+    state = collectAttentionState({ sessions, decisionCards: [], rootSessionId: rootId });
+    assert.equal(state.visible.length, 0, `parked summary subagent ${i} must produce 0 strip items`);
+    bell.observe(state.visible, false);
+  }
+
+  await new Promise((r) => setImmediate(r));
+  assert.equal(bells, 0, "30 sub-agents finishing in a minute must emit 0 BELs");
+});
+
+// ---------------------------------------------------------------------------
+// 8. Hidden pending recovery, pruneMissing, drawn-frame [× all], discardStaging
+// ---------------------------------------------------------------------------
+
+test("hidden pending review_checkin/form stays visible via dim recovery indicator, unhide restores it, and pruneMissing cleans gone items", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pimj-hidden-recovery-"));
+  const statePath = join(dir, "dismissed-attention.json");
+  try {
+    const now = () => 1_700_000_000_000;
+    const store = new LocalDismissalStore(statePath, now);
+    const sessions = new Map<string, AttentionSessionRow>([["root", makeRow("root", { title: "Construct" })]]);
+    const decisions = [makeDecision("rev-9", "root", { kind: "review_checkin", headline: "Round 3 check-in" })];
+
+    store.dismiss("decision:rev-9", now());
+    const state1 = collectAttentionState({ sessions, decisionCards: decisions, rootSessionId: "root", locallyDismissed: store });
+    assert.equal(state1.visible.length, 0);
+    assert.equal(state1.hidden.length, 1);
+
+    // Even with 0 visible items, strip shows dim `1 hidden: /attention show` with clickable show_hidden hit.
+    const strip = renderAttentionStrip(state1.visible, { width: 80, maxRows: 4, now: now(), locallyHiddenCount: state1.hidden.length });
+    assert.equal(strip.lines.length, 1);
+    assert.match(strip.lines[0], /1 hidden: \/attention show/);
+    assert.equal(findAttentionHitAtPoint(strip.hits, 5, 0)?.action, "show_hidden");
+
+    // Un-hiding restores it immediately.
+    assert.equal(store.unhide("decision:rev-9"), true);
+    const state2 = collectAttentionState({ sessions, decisionCards: decisions, rootSessionId: "root", locallyDismissed: store });
+    assert.equal(state2.visible.length, 1);
+    assert.equal(state2.hidden.length, 0);
+
+    // pruneMissing removes entries that no longer exist on the daemon while respecting includeDecisions=false.
+    store.dismiss("decision:rev-9", now());
+    store.dismiss("form:root:old-req", now());
+    assert.equal(store.pruneMissing(new Set(), { includeDecisions: false }), true);
+    assert.equal(store.isDismissed("form:root:old-req"), false);
+    assert.equal(store.isDismissed("decision:rev-9"), true, "must not prune decisions before initial decision sync");
+    assert.equal(store.pruneMissing(new Set(), { includeDecisions: true }), true);
+    assert.equal(store.isDismissed("decision:rev-9"), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("[× all] hitbox carries exact eligible items drawn on that frame, and DecisionCardStore.discardStaging recovers mid-batch drops", () => {
+  const now = 1_700_000_050_000;
+  const q1: AttentionItem = {
+    id: "card:s1:question:1",
+    kind: "question",
+    sessionId: "s1",
+    holderId: "s1",
+    who: "A",
+    tag: "asked",
+    glyph: "?",
+    text: "Q1",
+    timestampMs: now - 10_000,
+    tone: "warning",
+    opensDialog: false,
+    daemonDismissible: true,
+    dismissAllEligible: true,
+    dismissalTarget: { stack: { revision: 1 } },
+  };
+  const q2: AttentionItem = { ...q1, id: "card:s2:question:2", sessionId: "s2", holderId: "s2", who: "B", text: "Q2" };
+  const strip = renderAttentionStrip([q1, q2], { width: 80, maxRows: 4, now });
+  const allHit = strip.hits.find((h) => h.action === "dismiss_all");
+  assert.ok(allHit);
+  assert.deepEqual(
+    allHit.dismissAllItems?.map((i) => i.id),
+    [q1.id, q2.id],
+  );
+
+  // DecisionCardStore mid-batch disconnect recovery via discardStaging().
+  const store = new DecisionCardStore();
+  store.applyFrame({ kind: "decision_cards_reset" });
+  store.applyFrame({ kind: "decision_card", card: makeDecision("d1", "s1") });
+  store.applyFrame({ kind: "decision_cards_synced" });
+  store.applyFrame({ kind: "decision_cards_batch" });
+  store.applyFrame({ kind: "decision_card", card: makeDecision("d-partial", "s1") });
+  // Disconnect mid-batch: discardStaging drops partial batch without corrupting committed d1.
+  store.discardStaging();
+  assert.equal(store.size, 1);
+  assert.equal(store.get("d-partial"), undefined);
+  // Subsequent standalone card commits immediately (not trapped in staging).
+  const res = store.applyFrame({ kind: "decision_card", card: makeDecision("d2", "s1") });
+  assert.equal(res.handled, true);
+  assert.equal(res.committed, true);
+  assert.equal(store.size, 2);
 });
