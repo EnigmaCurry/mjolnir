@@ -121,8 +121,36 @@ agent-face's command in this pi (`/face settings` there is the session's
 officer's: their uniform, face and voice); F2 and F3 (or `/rooms`, `/post`)
 are agent-face's too, where it is loaded: the ship's rooms, and where the
 session's officer is posted; `!command` runs in the session's
-checkout and its block shows in the conversation; PgUp and PgDn scroll. A
-dialog it needs (a form's questions, whether to resume it) is put over pi
+checkout and its block shows in the conversation; PgUp and PgDn scroll.
+
+**Tool calls in the thread view.** Consecutive tool calls pack onto compact
+lines (`✓ $ git status --short  ·  ✓ read contrib/pi-mj/header.ts  ·  ✖ $ cargo test`):
+shell tools show the first words of the command, file tools the verb and path,
+and other tools their name and first argument (summaries come incrementally from
+`GET /api/v1/sessions/{id}/transcript?role=tool`; output payloads are discarded
+until opened). Click any tool chip — or cycle with `Tab`/`Shift+Tab` on an empty
+input line and press `Enter` (or `Ctrl+O` for the selected/newest tool) — to
+open a full-screen scrollable reader pane showing the full command or arguments,
+output, exit status, diffs, and duration (`GET /api/v1/sessions/{id}/items/{stable_id}/detail`,
+fetched only on demand and cached for completed calls). Every line passes
+through `display.ts` cleaners so terminal escape sequences in tool output are
+neutralised; very large outputs are capped (500 lines / 64 KB) with a
+`mj transcript` command to inspect the rest (`tools.ts`, tried by
+`node --test contrib/pi-mj/tools.test.ts`).
+
+| Thread view key / mouse | What it does |
+| --- | --- |
+| Left-click a tool chip | Opens that tool call's full command/arguments and output |
+| `Tab` / `Shift+Tab` (empty input) | Moves selection between tool calls (scrolling them into view) |
+| `Enter` (with tool selected, empty input) | Opens the selected tool call |
+| `Ctrl+O` | Opens the selected tool call, or the newest one in the thread |
+| `PgUp` / `PgDn` / mouse wheel | Scrolls the conversation (or the opened tool output) |
+| `c` / copy key (in opened tool) | Copies the cleaned tool detail to the clipboard |
+| `Tab` / `Shift+Tab` or `]` / `[` (in opened tool) | Jumps to the next / previous tool call |
+| `Esc` / `q` / `Enter` / click `[× close]` | Closes the opened tool reader (second `Esc` pops out of the thread) |
+| `F1` / `F2` / `F3` | Map / ship rooms / officer post |
+
+A dialog it needs (a form's questions, whether to resume it) is put over pi
 with the view hidden while it is open. `/reload` typed in the view is pi's own,
 not the session's: the view closes and pi reloads its extensions, skills and
 settings as `/reload` at its prompt does (`/mj reload` is the same, from
@@ -299,6 +327,11 @@ The rest uses routes that only the web viewer uses (`web/src/api/client.ts`,
   `latest_seq`;
 - `GET /api/v1/conversations/{id}?after_seq=N&presentation_key=K`: the
   entries changed since `N`, or all of them with `reset: true`;
+- `GET /api/v1/sessions/{id}/transcript?role=tool&after_seq=N&limit=1000`:
+  lightweight per-tool metadata (`stable_id`, name, kind, arguments) for the
+  attached session's tool chips;
+- `GET /api/v1/sessions/{id}/items/{stable_id}/detail`: full tool call arguments,
+  terminal outputs, exit status, and diffs, fetched only when a tool is opened;
 - `GET /api/v1/sessions/{id}/row` for a launch error, and
   `GET /api/v1/sessions/{id}/notification-message`;
 - `POST /api/v1/actions` with `set-plan-mode`, `run-shell` and `cancel-shell`

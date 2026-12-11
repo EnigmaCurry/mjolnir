@@ -129,6 +129,27 @@ import {
   type TranscriptPageWire,
   type UsagePageWire,
 } from "./worktime.ts";
+import {
+  cycleToolSelection,
+  diffLineTone,
+  extractToolMeta,
+  findToolAtPoint,
+  formatToolDetail,
+  isToolRunning,
+  projectToolHits,
+  renderToolDetailOverlay,
+  renderToolRow,
+  resolveEntryTools,
+  scrollForBodyLine,
+  shouldStopToolMetaPaging,
+  ToolDetailCache,
+  type BodyToolPlacement,
+  type ScreenToolHit,
+  type ToolCallDetailWire,
+  type ToolCallMeta,
+  type ToolCallRef,
+  type ToolTranscriptPageWire,
+} from "./tools.ts";
 
 // ---------------------------------------------------------------------------
 // Wire types (the subset this console reads; see web/src/api/types.ts)
@@ -212,6 +233,12 @@ interface Entry {
   tool_status?: string;
   /** Set on the entry of a shell command (`run-shell`): the command's id. */
   command_id?: string;
+  /** Daemon item identifier for on-demand detail fetches (`GET /sessions/{id}/items/{stable_id}/detail`). */
+  stable_id?: string;
+  recorded_at_ms?: number;
+  tool_ended_at_ms?: number;
+  tool_detail_trimmed?: boolean;
+  diffstats?: { insertions: number; deletions: number };
 }
 
 interface Checkout {
@@ -472,6 +499,15 @@ interface Attached {
   historyGeneration: number;
   /** Highest live `Context cleared` entry id already reconciled. */
   liveClearId: number | null;
+  /** Lightweight per-tool metadata from `/sessions/{id}/transcript?role=tool`, keyed by stable_id and position. */
+  toolMeta: Map<string, ToolCallMeta>;
+  toolMetaByPos: Map<number, ToolCallMeta>;
+  /** Highest transcript seq already synced for `toolMeta` (`null` until first sync). */
+  toolAfterSeq: number | null;
+  /** True while a `/sessions/{id}/transcript?role=tool` metadata sync is in flight. */
+  fetchingTools: boolean;
+  /** Bumped whenever `toolMeta` changes so tool rows re-render cleanly. */
+  toolMetaRevision: number;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -495,6 +531,21 @@ export default function (pi: ExtensionAPI) {
         daemon.request<UsagePageWire>(
           "GET",
           `/sessions/${encodeURIComponent(id)}/usage?after_seq=${afterSeq}&limit=${limit}`,
+        ),
+    },
+    onUpdate: () => {
+      if (live) threadRedraw?.();
+    },
+  });
+  /** On-demand full tool output cache (`GET /sessions/{id}/items/{stable_id}/detail`, fetched only when opened). */
+  const toolDetails = new ToolDetailCache({
+    fetcher: {
+      fetchToolDetail: (id, stableId) =>
+        daemon.request<ToolCallDetailWire>(
+          "GET",
+          `/sessions/${encodeURIComponent(id)}/items/${encodeURIComponent(stableId)}/detail`,
+          undefined,
+          feed?.signal,
         ),
     },
     onUpdate: () => {
@@ -1542,20 +1593,132 @@ export default function (pi: ExtensionAPI) {
         }
         if (attached !== a) return;
         a.problem = undefined;
-        if (t.reset) a.entries.clear();
+        if (t.reset) {
+          a.entries.clear();
+          a.toolMeta.clear();
+          a.toolMetaByPos.clear();
+          a.toolAfterSeq = null;
+          a.toolMetaRevision += 1;
+          toolDetails.clear(a.id);
+        }
         for (const entry of t.entries) {
           a.entries.set(entry.id, entry);
           if (entry.command_id) shells.get(entry.command_id)?.update(entry);
         }
-        reconcileHistoryOnTranscript(a, a.entries.values(), Boolean(t.reset));
+        const resetHistory = reconcileHistoryOnTranscript(a, a.entries.values(), Boolean(t.reset));
+        if (resetHistory && !t.reset) {
+          a.toolMeta.clear();
+          a.toolMetaByPos.clear();
+          a.toolAfterSeq = null;
+          a.toolMetaRevision += 1;
+          toolDetails.clear(a.id);
+        }
         a.afterSeq = t.latest_seq;
         a.presentationKey = t.presentation_key;
         if (a.wanted < t.latest_seq) a.wanted = t.latest_seq;
         settle(a);
       } while (attached === a && (a.afterSeq ?? 0) < a.wanted);
+      if (attached === a) void syncToolMeta(a);
     } finally {
       a.fetching = false;
       refresh();
+    }
+  }
+
+  /**
+   * Fetch lightweight per-tool metadata (`stable_id`, name, kind, args summary)
+   * for the attached session's visible window from `/sessions/{id}/transcript?role=tool`,
+   * incrementally by `after_seq`. Output payloads are discarded immediately; full
+   * tool output is fetched only on demand when a tool call is opened.
+   */
+  async function syncToolMeta(a: Attached, fromPos?: number, stopBeforePos?: number): Promise<void> {
+    if (a.fetchingTools || attached !== a) return;
+    let startAfter: number;
+    if (fromPos !== undefined) {
+      startAfter = Math.max(0, Math.trunc(fromPos) - 1);
+    } else if (a.toolAfterSeq === null) {
+      const liveSorted = sinceClear([...a.entries.values()].sort((x, y) => x.id - y.id));
+      let minToolId: number | null = null;
+      for (const item of liveSorted) {
+        if (item.role === "tool" && (minToolId === null || item.id < minToolId)) {
+          minToolId = item.id;
+        }
+      }
+      if (minToolId === null) return;
+      startAfter = Math.max(0, minToolId - 1);
+    } else {
+      if (a.afterSeq !== null && a.afterSeq <= a.toolAfterSeq) return;
+      let hasTool = false;
+      for (const item of a.entries.values()) {
+        if (item.role === "tool") {
+          hasTool = true;
+          break;
+        }
+      }
+      if (!hasTool) return;
+      startAfter = a.toolAfterSeq;
+    }
+
+    a.fetchingTools = true;
+    let changed = false;
+    try {
+      let cursorSeq = startAfter;
+      const limit = 1000;
+      for (let pageCount = 0; pageCount < 8 && attached === a; pageCount++) {
+        const page = await daemon.request<ToolTranscriptPageWire>(
+          "GET",
+          `/sessions/${encodeURIComponent(a.id)}/transcript?role=tool&after_seq=${cursorSeq}&limit=${limit}`,
+          undefined,
+          feed?.signal,
+        );
+        if (attached !== a) return;
+        const items = page.items ?? [];
+        let maxItemPos: number | null = null;
+        for (const item of items) {
+          if (item.role !== "tool" || !item.stable_id) continue;
+          if (maxItemPos === null || item.position > maxItemPos) maxItemPos = item.position;
+          if (stopBeforePos !== undefined && item.position >= stopBeforePos && a.toolMetaByPos.has(item.position)) {
+            continue;
+          }
+          const meta = extractToolMeta(item);
+          const prev = a.toolMeta.get(meta.stableId);
+          if (!prev || prev.seq !== meta.seq || prev.status !== meta.status || prev.summary !== meta.summary) {
+            changed = true;
+          }
+          a.toolMeta.set(meta.stableId, meta);
+          a.toolMetaByPos.set(meta.position, meta);
+        }
+        const nextSeq = page.next_after_seq ?? page.latest_seq ?? cursorSeq;
+        if (fromPos === undefined) {
+          const latest = Math.max(nextSeq, page.latest_seq ?? 0);
+          a.toolAfterSeq = a.toolAfterSeq === null ? latest : Math.max(a.toolAfterSeq, latest);
+        }
+        if (
+          shouldStopToolMetaPaging({
+            itemCount: items.length,
+            limit,
+            cursorSeq,
+            nextSeq,
+            maxItemPos,
+            stopBeforePos,
+          })
+        ) {
+          break;
+        }
+        cursorSeq = nextSeq;
+      }
+    } catch {
+      // Tool metadata is best-effort; fallback chips stay clickable via entry.stable_id.
+    } finally {
+      a.fetchingTools = false;
+      if (changed && attached === a) {
+        a.toolMetaRevision += 1;
+        threadRedraw?.();
+      }
+      // If a newer transcript update arrived while we were syncing, catch up once.
+      if (fromPos === undefined && attached === a && a.afterSeq !== null && a.toolAfterSeq !== null && a.afterSeq > a.toolAfterSeq) {
+        void syncToolMeta(a);
+      }
     }
   }
 
@@ -1672,6 +1835,7 @@ export default function (pi: ExtensionAPI) {
     announce();
     if (!a) return;
     for (const shell of shells.values()) shell.fail(new Error(`detached from ${a.title}; the command may still be running there`));
+    toolDetails.clear(a.id);
     threadClose?.();
     if (!THREAD_VIEW) {
       const rest = [...a.entries.values()].filter((e) => e.id > a.committedThrough && !a.ahead.has(e.id)).sort((x, y) => x.id - y.id);
@@ -2114,6 +2278,11 @@ export default function (pi: ExtensionAPI) {
       loadingHistory: false,
       historyGeneration: 0,
       liveClearId: null,
+      toolMeta: new Map(),
+      toolMetaByPos: new Map(),
+      toolAfterSeq: null,
+      fetchingTools: false,
+      toolMetaRevision: 0,
     };
     attached = a;
     announce();
@@ -3547,6 +3716,19 @@ export default function (pi: ExtensionAPI) {
       a.olderEntries = merged.olderEntries;
       a.historyCursor = page.before ?? null;
       a.hasMoreHistory = !merged.hitClear && page.before !== null;
+      let minMissingToolPos: number | null = null;
+      for (const oldItem of merged.olderEntries) {
+        if (oldItem.role === "tool" && !a.toolMetaByPos.has(oldItem.id)) {
+          if (minMissingToolPos === null || oldItem.id < minMissingToolPos) minMissingToolPos = oldItem.id;
+        }
+      }
+      if (minMissingToolPos !== null) {
+        let oldestHeldPos: number | undefined;
+        for (const pos of a.toolMetaByPos.keys()) {
+          if (oldestHeldPos === undefined || pos < oldestHeldPos) oldestHeldPos = pos;
+        }
+        void syncToolMeta(a, minMissingToolPos, oldestHeldPos);
+      }
     } catch (e) {
       if (attached !== a || a.historyGeneration !== gen) return;
       if (e instanceof HttpError && e.status === 404) {
@@ -3598,6 +3780,17 @@ export default function (pi: ExtensionAPI) {
       let renderCacheWidth = 0;
       let renderCacheOfficer: string | undefined;
       const renderedEntries = new Map<number, { seq: number; lines: string[] }>();
+      let selectedToolKey: string | null = null;
+      let openTool: ToolCallRef | null = null;
+      let detailScroll = 0;
+      let detailMaxScroll = 0;
+      let detailCloseHit: { screenY: number; startX: number; endX: number } | null = null;
+      let visibleToolHits: ScreenToolHit[] = [];
+      let allThreadTools: ToolCallRef[] = [];
+      let toolPlacements: BodyToolPlacement[] = [];
+      let lastBodyLength = 0;
+      let lastRoom = 1;
+      let lastOpenPlainText = "";
       let flash: { text: string; tone: "accent" | "warning" | "error" } | undefined;
       let flashTimer: ReturnType<typeof setTimeout> | undefined;
       let subagentExpiryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -3645,6 +3838,7 @@ export default function (pi: ExtensionAPI) {
         if (closed) return;
         closed = true;
         headerClock.stop();
+        toolDetails.clear(a.id);
         if (flashTimer) clearTimeout(flashTimer);
         flashTimer = undefined;
         if (subagentExpiryTimer) clearTimeout(subagentExpiryTimer);
@@ -3675,6 +3869,50 @@ export default function (pi: ExtensionAPI) {
         const res = applyScrollDelta(scroll, deltaUp, lastMaxScroll, onScrollPastTop);
         scroll = res.scroll;
         return res.changed;
+      };
+      const openToolCall = (tool: ToolCallRef): void => {
+        selectedToolKey = tool.key;
+        openTool = tool;
+        detailScroll = 0;
+        detailMaxScroll = 0;
+        if (tool.stableId) {
+          void toolDetails.load(a.id, tool.stableId, { isRunning: isToolRunning(tool.status) });
+        }
+        tui.requestRender();
+      };
+      const closeToolDetail = (): void => {
+        openTool = null;
+        detailCloseHit = null;
+        detailScroll = 0;
+        detailMaxScroll = 0;
+        tui.requestRender();
+      };
+      const selectAndScrollTool = (direction: "next" | "prev"): boolean => {
+        if (!allThreadTools.length) return false;
+        let preferred: string | null = null;
+        if (selectedToolKey === null) {
+          if (visibleToolHits.length > 0) {
+            preferred =
+              direction === "prev"
+                ? visibleToolHits[visibleToolHits.length - 1].tool.key
+                : visibleToolHits[0].tool.key;
+          } else {
+            preferred = allThreadTools[allThreadTools.length - 1].key;
+          }
+        }
+        const next = cycleToolSelection(allThreadTools, selectedToolKey, direction, preferred);
+        if (!next) return false;
+        selectedToolKey = next.key;
+        const place = toolPlacements.find((p) => p.tool.key === next.key);
+        if (place) {
+          scroll = scrollForBodyLine(place.bodyLine, lastBodyLength, lastRoom, scroll);
+        }
+        return true;
+      };
+      const copyOpenedTool = async (): Promise<void> => {
+        if (!openTool || !lastOpenPlainText) return;
+        const res = await copyToClipboard(lastOpenPlainText);
+        showFlash(formatCopyNotice(openTool.summary, res), !res.ok ? "error" : res.multiplexer ? "warning" : "accent");
       };
       const runCopy = async (raw: string): Promise<void> => {
         const req = parseCopyCommand(raw);
@@ -3789,6 +4027,53 @@ export default function (pi: ExtensionAPI) {
         },
         render(width: number): string[] {
           const rows = typeof tui?.terminal?.rows === "number" ? tui.terminal.rows : process.stdout.rows || 40;
+          if (openTool) {
+            const openStableId = openTool.stableId;
+            if (openStableId) {
+              const latestMeta = a.toolMeta.get(openStableId);
+              if (latestMeta) {
+                const wasRunning = isToolRunning(openTool.status);
+                const nowRunning = isToolRunning(latestMeta.status);
+                openTool = {
+                  ...openTool,
+                  summary: latestMeta.summary,
+                  status: latestMeta.status,
+                  endedAtMs: nowRunning ? undefined : (openTool.endedAtMs ?? latestMeta.lastChangedAtMs),
+                  outputLineCount: latestMeta.outputLineCount,
+                  outputIsError: latestMeta.outputIsError,
+                };
+                if (wasRunning && !nowRunning) {
+                  void toolDetails.load(a.id, openStableId, { isRunning: false, force: true });
+                }
+              }
+            }
+            const state = openStableId ? toolDetails.peek(a.id, openStableId) : { loading: false };
+            const formatted = formatToolDetail({
+              sessionId: a.id,
+              tool: openTool,
+              detail: state.detail,
+              loading: state.loading,
+              error: state.error,
+            });
+            lastOpenPlainText = formatted.plainText;
+            const posIdx = allThreadTools.findIndex((t) => t.key === openTool!.key);
+            const overlay = renderToolDetailOverlay(formatted, {
+              width,
+              rows,
+              scroll: detailScroll,
+              theme,
+              measure: visibleWidth,
+              truncate: truncateToWidth,
+              flash,
+              toolPosition: posIdx >= 0 ? { index: posIdx, total: allThreadTools.length } : undefined,
+            });
+            detailScroll = overlay.clampedScroll;
+            detailMaxScroll = overlay.maxScroll;
+            detailCloseHit = overlay.closeHit;
+            editorStartRow = rows;
+            editorHeight = 0;
+            return overlay.lines;
+          }
           const row = sessions.get(a.id);
           const officer = officerOf(a.id);
           const input = editor.render(width);
@@ -3857,6 +4142,9 @@ export default function (pi: ExtensionAPI) {
           const rule = theme.fg("dim", "─".repeat(width));
           // The conversation, from its last context clear (with any earlier pages loaded on demand).
           const body: string[] = [];
+          const bodyToolHits: { bodyLine: number; startX: number; endX: number; tool: ToolCallRef }[] = [];
+          allThreadTools = [];
+          toolPlacements = [];
           const conv = buildVisibleConversation(a.entries.values(), a.olderEntries, historyWindow.visibleCount);
           const oldestVisibleId = conv.all.length ? conv.all[0].id : null;
           const limit = historyWindow.sync(conv.all.length, conv.clearMarkId, oldestVisibleId);
@@ -3880,7 +4168,35 @@ export default function (pi: ExtensionAPI) {
             renderCacheWidth = width;
             renderCacheOfficer = officer?.title;
           }
-          for (const entry of visible) {
+          for (let i = 0; i < visible.length; i++) {
+            const entry = visible[i];
+            if (entry.role === "tool") {
+              // Coalesce consecutive tool entries onto compact, individually clickable chip rows.
+              const chips: ToolCallRef[] = [];
+              let j = i;
+              while (j < visible.length && visible[j].role === "tool") {
+                const nextId = j + 1 < visible.length ? visible[j + 1].id : null;
+                chips.push(...resolveEntryTools(visible[j], nextId, a.toolMeta, a.toolMetaByPos));
+                j += 1;
+              }
+              const blockStart = body.length;
+              const rendered = renderToolRow(chips, {
+                width,
+                selectedKey: selectedToolKey,
+                theme,
+                measure: visibleWidth,
+                truncate: truncateToWidth,
+              });
+              body.push(...rendered.lines, "");
+              for (const hit of rendered.hits) {
+                const bodyLine = blockStart + hit.lineOffset;
+                bodyToolHits.push({ bodyLine, startX: hit.startX, endX: hit.endX, tool: hit.tool });
+                allThreadTools.push(hit.tool);
+                toolPlacements.push({ bodyLine, tool: hit.tool });
+              }
+              i = j - 1;
+              continue;
+            }
             const cached = renderedEntries.get(entry.id);
             let lines: string[];
             if (cached && cached.seq === entry.updated_seq) {
@@ -3890,6 +4206,9 @@ export default function (pi: ExtensionAPI) {
               renderedEntries.set(entry.id, { seq: entry.updated_seq, lines });
             }
             body.push(...lines, "");
+          }
+          if (selectedToolKey !== null && !allThreadTools.some((t) => t.key === selectedToolKey)) {
+            selectedToolKey = null;
           }
           if (renderedEntries.size > visible.length + 100) {
             const keep = new Set(visible.map((e) => e.id));
@@ -3912,18 +4231,31 @@ export default function (pi: ExtensionAPI) {
           const leave = atHome ? "/quit ends the console (it goes on)" : ROOT ? "esc or ctrl+d back to the console's session (it goes on)" : "esc or ctrl+d back to pi (it goes on)";
           const help = flash
             ? theme.fg(flash.tone, flash.text)
-            : theme.fg("dim", `enter send · !cmd · /answer · /copy · wheel/pgup/pgdn scroll · ${leave} · F1 map · F2 rooms · F3 post`);
+            : theme.fg(
+                "dim",
+                `enter send · click/tab tools · !cmd · /answer · /copy · wheel/pgup/pgdn scroll · ${leave} · F1 map · F2 rooms · F3 post`,
+              );
           const topRows = headerLines.length + 1;
           const room = Math.max(1, rows - topRows - input.length - 2);
           editorStartRow = topRows + room + 1;
           editorHeight = input.length;
+          lastBodyLength = body.length;
+          lastRoom = room;
           lastMaxScroll = Math.max(0, body.length - room);
           scroll = Math.min(scroll, lastMaxScroll);
           const from = Math.max(0, body.length - room - scroll);
           const shown = body.slice(from, from + room);
           const top = from > 0 ? theme.fg("dim", `… ${from} lines above`) : "";
           if (top && shown.length) shown[0] = top;
+          const padTop = Math.max(0, room - shown.length);
           while (shown.length < room) shown.unshift("");
+          visibleToolHits = projectToolHits(bodyToolHits, {
+            topRows,
+            room,
+            from,
+            padTop,
+            hasAboveBanner: from > 0,
+          });
           const fit = (line: string) => {
             const cut = truncateToWidth(line, width);
             return cut + " ".repeat(Math.max(0, width - visibleWidth(cut)));
@@ -3931,6 +4263,27 @@ export default function (pi: ExtensionAPI) {
           return [...headerLines, rule, ...shown, rule, ...input, help].map(fit).slice(0, rows);
         },
         handleMouse(event: ThreadMouseEvent): ThreadMouseResult | undefined {
+          if (openTool) {
+            if (event.type === "wheel") {
+              const delta = event.wheelDelta ?? 0;
+              const next = Math.max(0, Math.min(detailMaxScroll, detailScroll + delta));
+              const changed = next !== detailScroll;
+              detailScroll = next;
+              return { handled: true, render: changed };
+            }
+            if (
+              event.type === "click" &&
+              event.button === "left" &&
+              detailCloseHit &&
+              event.y === detailCloseHit.screenY &&
+              event.x >= detailCloseHit.startX &&
+              event.x < detailCloseHit.endX
+            ) {
+              closeToolDetail();
+              return { handled: true, render: true };
+            }
+            return undefined;
+          }
           const editorMouse = (editor as unknown as { handleMouse?: (e: ThreadMouseEvent) => ThreadMouseResult | undefined }).handleMouse;
           return routeThreadMouse(
             event,
@@ -3938,16 +4291,107 @@ export default function (pi: ExtensionAPI) {
             {
               forwardToEditor: editorMouse ? (e) => editorMouse.call(editor, e) : undefined,
               onWheel: (deltaUp) => stepScroll(deltaUp),
+              onClick: (e) => {
+                const hit = findToolAtPoint(visibleToolHits, e.x, e.y);
+                if (!hit) return false;
+                openToolCall(hit);
+                return true;
+              },
             },
           );
         },
         handleInput(data: string): void {
-          if (matchesKey(data, "escape")) return atHome ? undefined : end("back");
+          if (openTool) {
+            if (matchesKey(data, "escape") || matchesKey(data, "enter") || data === "q") {
+              closeToolDetail();
+              return;
+            }
+            if (matchesKey(data, "f1")) {
+              closeToolDetail();
+              return end("map");
+            }
+            if (matchesKey(data, "f2")) {
+              handOver("ship:rooms", "", "F2");
+              return;
+            }
+            if (matchesKey(data, "f3")) {
+              handOver("ship:post", "", "F3", refreshPostsNow);
+              return;
+            }
+            if (keybindings.matches(data, "app.message.copy") || data === "c") {
+              const t = tui as unknown as {
+                hasActiveSelection?: () => boolean;
+                copyActiveSelectionToClipboard?: () => Promise<boolean>;
+              };
+              if (t.hasActiveSelection?.()) void t.copyActiveSelectionToClipboard?.();
+              else void copyOpenedTool();
+              return;
+            }
+            if (matchesKey(data, "tab") || data === "]" || data === "n") {
+              const next = cycleToolSelection(allThreadTools, openTool.key, "next");
+              if (next && next.key !== openTool.key) openToolCall(next);
+              return;
+            }
+            if (matchesKey(data, "shift+tab") || data === "[" || data === "p") {
+              const prev = cycleToolSelection(allThreadTools, openTool.key, "prev");
+              if (prev && prev.key !== openTool.key) openToolCall(prev);
+              return;
+            }
+            if (keybindings.matches(data, "tui.select.up") || data === "k") {
+              detailScroll = Math.max(0, detailScroll - 1);
+            } else if (keybindings.matches(data, "tui.select.down") || data === "j") {
+              detailScroll = Math.min(detailMaxScroll, detailScroll + 1);
+            } else if (matchesKey(data, "pageUp") || data === "b") {
+              detailScroll = Math.max(0, detailScroll - 12);
+            } else if (matchesKey(data, "pageDown") || data === " ") {
+              detailScroll = Math.min(detailMaxScroll, detailScroll + 12);
+            } else if (matchesKey(data, "home") || data === "g") {
+              detailScroll = 0;
+            } else if (matchesKey(data, "end") || data === "G") {
+              detailScroll = detailMaxScroll;
+            }
+            tui.requestRender();
+            return;
+          }
+          if (matchesKey(data, "escape")) {
+            if (selectedToolKey !== null) {
+              selectedToolKey = null;
+              tui.requestRender();
+              return;
+            }
+            return atHome ? undefined : end("back");
+          }
           // Ctrl+D on an empty line: ends the console at home, elsewhere is Esc.
           if (matchesKey(data, "ctrl+d") && !editor.getText()) return atHome ? quit() : end("back");
           if (matchesKey(data, "f1")) return end("map");
           if (matchesKey(data, "f2")) return handOver("ship:rooms", "", "F2");
           if (matchesKey(data, "f3")) return handOver("ship:post", "", "F3", refreshPostsNow);
+          if (matchesKey(data, "ctrl+o") && allThreadTools.length > 0) {
+            const target =
+              (selectedToolKey ? allThreadTools.find((t) => t.key === selectedToolKey) : undefined) ??
+              allThreadTools[allThreadTools.length - 1];
+            if (target) {
+              openToolCall(target);
+              return;
+            }
+          }
+          if (!editor.getText()) {
+            if (matchesKey(data, "tab") && selectAndScrollTool("next")) {
+              tui.requestRender();
+              return;
+            }
+            if (matchesKey(data, "shift+tab") && selectAndScrollTool("prev")) {
+              tui.requestRender();
+              return;
+            }
+            if (matchesKey(data, "enter") && selectedToolKey !== null) {
+              const hit = allThreadTools.find((t) => t.key === selectedToolKey);
+              if (hit) {
+                openToolCall(hit);
+                return;
+              }
+            }
+          }
           if (keybindings.matches(data, "app.message.copy")) {
             const t = tui as unknown as {
               hasActiveSelection?: () => boolean;
@@ -3959,7 +4403,10 @@ export default function (pi: ExtensionAPI) {
           }
           if (matchesKey(data, "pageUp")) stepScroll(10);
           else if (matchesKey(data, "pageDown")) stepScroll(-10);
-          else editor.handleInput(data);
+          else {
+            editor.handleInput(data);
+            if (selectedToolKey !== null && editor.getText()) selectedToolKey = null;
+          }
           tui.requestRender();
         },
       };
@@ -4801,19 +5248,13 @@ export default function (pi: ExtensionAPI) {
     return {
       invalidate() {},
       render: (width: number) => {
-        // (Changed files' text, from the daemon: cleaned like everything else it sends.)
-        const all = (data?.text ?? "").split("\n").map(cleanMessage);
+        // (Changed files' text, from the daemon: cleaned whole first so multi-line sequences drop cleanly.)
+        const all = cleanMessage(data?.text ?? "").split("\n").map(cleanLine);
         const shown = !expanded && all.length > 60 ? all.slice(0, 60) : all;
-        const paint = (line: string) =>
-          /^(diff --git|index |--- |\+\+\+ |new file|deleted file|similarity|rename )/.test(line)
-            ? theme.fg("dim", line)
-            : line.startsWith("@@")
-              ? theme.fg("accent", line)
-              : line.startsWith("+")
-                ? theme.fg("success", line)
-                : line.startsWith("-")
-                  ? theme.fg("error", line)
-                  : line;
+        const paint = (line: string) => {
+          const tone = diffLineTone(line);
+          return tone === "plain" ? line : theme.fg(tone as never, line);
+        };
         return [
           truncateToWidth(theme.fg("accent", `± ${cleanName(data?.heading ?? "") || "diff"}`) + theme.fg("dim", ` · ${cleanName(data?.title ?? "")}`), width),
           ...shown.map((line) => truncateToWidth(`  ${paint(line)}`, width)),
@@ -5010,6 +5451,7 @@ export default function (pi: ExtensionAPI) {
     }
     threadClose?.();
     workTimes.clear();
+    toolDetails.clear();
     ui = undefined; // refresh, footer, alerts and dialogs all need it
     mapRedraw = undefined;
     widgetRedraw = undefined;
