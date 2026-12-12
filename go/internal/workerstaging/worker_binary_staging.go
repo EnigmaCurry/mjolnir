@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"runtime"
 	"strings"
 
 	"github.com/BrokkAi/mjolnir/go/internal/accounts"
@@ -26,13 +27,21 @@ import (
 // cannot lose the single-use refresh race with the host. A profile that
 // sets the variable itself stays authoritative.
 func ApplyClaudeSetupToken(environment map[string]string, kind core.HarnessKind, tokenPath string) bool {
+	target := core.SshHostOsPosix
+	if runtime.GOOS == "windows" {
+		target = core.SshHostOsWindows
+	}
+	return ApplyClaudeSetupTokenForTarget(environment, kind, tokenPath, target)
+}
+
+func ApplyClaudeSetupTokenForTarget(environment map[string]string, kind core.HarnessKind, tokenPath string, target core.SshHostOs) bool {
 	if kind != core.HarnessKindClaude {
 		return false
 	}
-	if value, ok := environment[core.ClaudeOauthTokenEnv]; ok && strings.TrimSpace(value) != "" {
+	if value, ok := core.LookupEnvironmentForTarget(environment, core.ClaudeOauthTokenEnv, target); ok && strings.TrimSpace(value) != "" {
 		return true
 	}
-	delete(environment, core.ClaudeOauthTokenEnv)
+	core.RemoveEnvironmentForTarget(environment, core.ClaudeOauthTokenEnv, target)
 	token, ok, err := core.ReadClaudeOauthToken(tokenPath)
 	if err != nil {
 		// A stored token Hel cannot read is worth reporting, but the session
@@ -43,7 +52,7 @@ func ApplyClaudeSetupToken(environment map[string]string, kind core.HarnessKind,
 	if !ok {
 		return false
 	}
-	environment[core.ClaudeOauthTokenEnv] = token
+	core.SetEnvironmentForTarget(environment, core.ClaudeOauthTokenEnv, token, target)
 	return true
 }
 
@@ -67,10 +76,18 @@ func ApplyClaudeSetupToken(environment map[string]string, kind core.HarnessKind,
 // The setup token takes precedence: when that environment variable is
 // present, Claude never reads this file.
 func StageClaudeKeychainLogin(profile *core.HarnessProfile, host core.HarnessHost, destination string, environment map[string]string, executor core.CommandExecutor) error {
+	target := core.SshHostOsPosix
+	if runtime.GOOS == "windows" {
+		target = core.SshHostOsWindows
+	}
+	return StageClaudeKeychainLoginForTarget(profile, host, destination, environment, executor, target)
+}
+
+func StageClaudeKeychainLoginForTarget(profile *core.HarnessProfile, host core.HarnessHost, destination string, environment map[string]string, executor core.CommandExecutor, target core.SshHostOs) error {
 	if profile.Kind != core.HarnessKindClaude || !profile.AuthScheme().UsesNativeLoginFile() {
 		return nil
 	}
-	if _, ok := core.ClaudeEnvironmentAuthFrom(environment); ok {
+	if _, ok := core.ClaudeEnvironmentAuthFromForTarget(environment, target); ok {
 		return nil
 	}
 	if _, keychain := profile.Kind.LoginStore(host, profile.Home).(core.HarnessLoginStoreMacKeychain); !keychain {
@@ -161,12 +178,17 @@ func ConfigureKimiHistoryMCP(profileStage, workerRoot string, historySocket *str
 // Claude's session-private settings. The command is finalized on the worker
 // because remote worker roots are home-relative while staging runs on the
 // controller.
-func ConfigureClaudeMailboxHook(profileStage, workerRoot string) error {
+func ConfigureClaudeMailboxHook(profileStage, workerRoot string, targetOS core.SshHostOs) error {
 	path := pathJoin(profileStage, "settings.json")
 	worker := core.Join(workerRoot, "hel")
 	socket := core.Join(workerRoot, "control.sock")
 	command := fmt.Sprintf("MJOLNIR_MAILBOX_HOOK=1 %s worker mailbox-hook --socket %s --event PostToolBatch",
 		core.PosixQuote(core.Text(worker)), core.PosixQuote(core.Text(socket)))
+	var args []any
+	if targetOS.IsWindows() {
+		command = core.JoinForSSH(targetOS, workerRoot, "hel.exe")
+		args = []any{"worker", "mailbox-hook", "--socket", core.JoinForSSH(targetOS, workerRoot, "control.sock"), "--event", "PostToolBatch"}
+	}
 	return EditStagedJSONObject(path, "staged Claude settings", func(root map[string]any) error {
 		hooksEntry, ok := root["hooks"]
 		if !ok {
@@ -203,7 +225,9 @@ func ConfigureClaudeMailboxHook(profileStage, workerRoot string) error {
 				}
 				kind, _ := hook["type"].(string)
 				text, isText := hook["command"].(string)
-				if kind == "command" && isText && strings.HasPrefix(text, "MJOLNIR_MAILBOX_HOOK=1 ") {
+				hookArgs, _ := hook["args"].([]any)
+				ownedExec := targetOS.IsWindows() && strings.EqualFold(core.TextForSSH(targetOS, text), core.TextForSSH(targetOS, command)) && len(hookArgs) >= 2 && hookArgs[0] == "worker" && hookArgs[1] == "mailbox-hook"
+				if kind == "command" && isText && (strings.HasPrefix(text, "MJOLNIR_MAILBOX_HOOK=1 ") || ownedExec) {
 					existing = hook
 					break search
 				}
@@ -212,14 +236,17 @@ func ConfigureClaudeMailboxHook(profileStage, workerRoot string) error {
 		if existing != nil {
 			existing["command"] = command
 			existing["timeout"] = core.MailboxHookTimeoutSecs
+			if args != nil {
+				existing["args"] = args
+			} else {
+				delete(existing, "args")
+			}
 		} else {
-			groups = append(groups, map[string]any{
-				"hooks": []any{map[string]any{
-					"type":    "command",
-					"command": command,
-					"timeout": core.MailboxHookTimeoutSecs,
-				}},
-			})
+			hook := map[string]any{"type": "command", "command": command, "timeout": core.MailboxHookTimeoutSecs}
+			if args != nil {
+				hook["args"] = args
+			}
+			groups = append(groups, map[string]any{"hooks": []any{hook}})
 		}
 		hooks["PostToolBatch"] = groups
 		return nil

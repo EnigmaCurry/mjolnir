@@ -29,6 +29,7 @@ import (
 
 	"github.com/BrokkAi/mjolnir/go/internal/buildcache"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/sessiontypes"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
 	"github.com/BrokkAi/mjolnir/go/internal/targets"
@@ -201,17 +202,18 @@ func StageWorkerFilesFor(ctx context.Context, config *core.Config, state *core.S
 	// does not imply that its executable can read this launch format.
 	upgradeRetainedWorker := false
 	if preparation.Kind == workerstaging.WorkerFilePreparationRefreshProfile {
-		executable := core.Join(workerRoot, "hel")
-		command, err := core.CommandOnLocator(
-			core.SshTrafficClassControl,
-			backend,
-			sessionID,
-			[]string{core.Text(executable), "worker", "build-id"},
-			"read retained worker build",
-		)
-		if err != nil {
-			return fail(err)
+		var command core.CommandSpec
+		if ssh := workerstaging.WindowsHost(backend); ssh != nil {
+			command = targets.WindowsWorkerSubcommand(core.SshTrafficClassControl, ssh, targets.WindowsWorkerBinary(workerRoot), []string{"build-id"}).WithPurpose("read retained worker build")
+		} else {
+			executable := core.Join(workerRoot, "hel")
+			var err error
+			command, err = core.CommandOnLocator(core.SshTrafficClassControl, backend, sessionID, []string{core.Text(executable), "worker", "build-id"}, "read retained worker build")
+			if err != nil {
+				return fail(err)
+			}
 		}
+
 		output, err := targets.ExecuteChecked(executor, command)
 		if err != nil {
 			return fail(err)
@@ -269,7 +271,7 @@ func StageWorkerFilesFor(ctx context.Context, config *core.Config, state *core.S
 	if err != nil {
 		return fail(fmt.Errorf("create worker staging directory: %w", rustIOError(err)))
 	}
-	defer os.RemoveAll(staging)
+	defer core.RemoveAllLeftover(staging, core.LeftoverSecret)
 	seedStage := filepath.Join(staging, "project-memory-seed")
 	if launch.ProjectMemory != nil {
 		if err := workerstaging.StageMemorySeed(launch.ProjectMemory, seedStage); err != nil {
@@ -277,6 +279,26 @@ func StageWorkerFilesFor(ctx context.Context, config *core.Config, state *core.S
 		}
 	}
 	projectMemory := launch.ProjectMemory
+	targetOS := core.SshHostOsPosix
+	if windows, ok := targets.WindowsTargetOf(backend); ok {
+		targetOS = core.SshHostOsWindows
+		if projectMemory != nil && preparation.Kind != workerstaging.WorkerFilePreparationInstall && !windows.Local() && preparation.WindowsMemorySeedRunner == nil {
+			return fail(workerstaging.ErrWindowsWorkerNeedsPreparation)
+		}
+	}
+	installSeed := func(source string) error {
+		if projectMemory == nil {
+			return nil
+		}
+		destination := core.ProjectMemorySeedRootForTarget(projectMemory.BaselineRoot, targetOS)
+		if _, windows := targets.WindowsTargetOf(backend); windows {
+			if preparation.Kind == workerstaging.WorkerFilePreparationInstall {
+				return workerstaging.InstallWindowsMemorySeed(executor, backend, sessionID, source, seedStage, destination)
+			}
+			return workerstaging.InstallPreparedWindowsMemorySeed(executor, backend, sessionID, seedStage, destination, preparation.WindowsMemorySeedRunner)
+		}
+		return workerstaging.InstallMemorySeed(executor, backend, sessionID, seedStage, destination)
+	}
 	launchPath := filepath.Join(staging, "launch.json")
 	if err := launch.Write(launchPath); err != nil {
 		return fail(err)
@@ -341,6 +363,17 @@ func StageWorkerFilesFor(ctx context.Context, config *core.Config, state *core.S
 	if err != nil {
 		return fail(err)
 	}
+	_, windowsTarget := targets.WindowsTargetOf(backend)
+	if windowsTarget && profile.Kind == core.HarnessKindCodex {
+		removed, err := workerstaging.FilterWindowsCodexFilesystemGrants(profileStage)
+		if err != nil {
+			return fail(err)
+		}
+		if len(removed) > 0 {
+			slog.Info("omitted Linux filesystem grants from Windows Codex session", "session_id", sessionID, "paths", removed)
+			executor.NotifyNotice(l10n.F("Codex on Windows: omitted %d Linux filesystem grants (full list: daemon log): %s", len(removed), strings.Join(removed, ", ")))
+		}
+	}
 	var stagedProfile StagedWorkerProfile
 	if awsSource != nil {
 		credentials, err := targets.Obtain(sessionID, awsSource, executor)
@@ -360,12 +393,13 @@ func StageWorkerFilesFor(ctx context.Context, config *core.Config, state *core.S
 	); ok {
 		executor.NotifyNotice(notice)
 	}
-	if err := workerstaging.StageClaudeKeychainLogin(
+	if err := workerstaging.StageClaudeKeychainLoginForTarget(
 		&profile,
 		core.HarnessHostCurrent(),
 		profileStage,
 		launch.Environment,
 		executor,
+		backend.HostOS(),
 	); err != nil {
 		return fail(err)
 	}
@@ -407,11 +441,7 @@ func StageWorkerFilesFor(ctx context.Context, config *core.Config, state *core.S
 	if err := workerstaging.ApplyStagedExecutionSetting(profile.Kind, launch.ExecutionPolicy, profileStage); err != nil {
 		return fail(err)
 	}
-	// A Windows worker binds no Mjolnir helper sockets, so a staged profile
-	// that names one (review MCP, mailbox hook, history MCP) would point the
-	// harness at a server that is not there. The launch file says the same.
-	mjolnirTools := !backend.HostOS().IsWindows()
-	if reviewer := launch.ReviewerLaunch; mjolnirTools && reviewer != nil &&
+	if reviewer := launch.ReviewerLaunch; reviewer != nil &&
 		core.ReviewMcpDeliveryForHarness(profile.Kind) == core.ReviewMcpDeliveryHarnessProfile {
 		if err := ConfigureStagedReviewMCP(profile.Kind, profileStage, reviewer.MCPServers); err != nil {
 			return fail(err)
@@ -420,14 +450,14 @@ func StageWorkerFilesFor(ctx context.Context, config *core.Config, state *core.S
 	// The `mj-agents` registration is not staged here: the worker writes
 	// it on every start, because an upgrade or recovery replaces the
 	// launch configuration without restaging this profile.
-	if mjolnirTools && profile.Kind == core.HarnessKindClaude {
-		if err := workerstaging.ConfigureClaudeMailboxHook(profileStage, workerRoot); err != nil {
+	if profile.Kind == core.HarnessKindClaude {
+		if err := workerstaging.ConfigureClaudeMailboxHook(profileStage, workerRoot, targetOS); err != nil {
 			return fail(err)
 		}
 	}
 	sharedPaths := slices.Clone(workerstaging.SharedProfilePaths(profile.Kind))
 	if projectMemory != nil && candidate && preparation.WorkerProtocol < core.RelayProjectMemorySeedProtocol {
-		legacy, err := stageLegacyCandidateMemory(projectMemory, targetProfileHome, profileStage, seedStage)
+		legacy, err := stageLegacyCandidateMemory(projectMemory, targetProfileHome, profileStage, seedStage, targetOS)
 		if err != nil {
 			return fail(err)
 		}
@@ -435,7 +465,7 @@ func StageWorkerFilesFor(ctx context.Context, config *core.Config, state *core.S
 	}
 	// A session without project memory gets no replica, no baseline and
 	// no history server: nothing of the workspace's memory reaches it.
-	if mjolnirTools && projectMemory != nil && projectMemory.MCPDelivery == core.ProjectMemoryMcpDeliveryHarnessProfile {
+	if !backend.HostOS().IsWindows() && projectMemory != nil && projectMemory.MCPDelivery == core.ProjectMemoryMcpDeliveryHarnessProfile {
 		if err := workerstaging.ConfigureKimiHistoryMCP(profileStage, workerRoot, projectMemory.HistorySocket); err != nil {
 			return fail(err)
 		}
@@ -513,13 +543,7 @@ func StageWorkerFilesFor(ctx context.Context, config *core.Config, state *core.S
 			return fail(err)
 		}
 		if preparation.WorkerProtocol >= core.RelayProjectMemorySeedProtocol && projectMemory != nil {
-			if err := workerstaging.InstallMemorySeed(
-				executor,
-				backend,
-				sessionID,
-				seedStage,
-				core.ProjectMemorySeedRoot(projectMemory.BaselineRoot),
-			); err != nil {
+			if err := installSeed(""); err != nil {
 				return fail(err)
 			}
 		}
@@ -576,13 +600,7 @@ func StageWorkerFilesFor(ctx context.Context, config *core.Config, state *core.S
 			return fail(err)
 		}
 		if projectMemory != nil {
-			if err := workerstaging.InstallMemorySeed(
-				executor,
-				backend,
-				sessionID,
-				seedStage,
-				core.ProjectMemorySeedRoot(projectMemory.BaselineRoot),
-			); err != nil {
+			if err := installSeed(""); err != nil {
 				return fail(err)
 			}
 		}
@@ -617,16 +635,9 @@ func StageWorkerFilesFor(ctx context.Context, config *core.Config, state *core.S
 	); err != nil {
 		return fail(err)
 	}
-	if projectMemory != nil {
-		if err := workerstaging.InstallMemorySeed(
-			executor,
-			backend,
-			sessionID,
-			seedStage,
-			core.ProjectMemorySeedRoot(projectMemory.BaselineRoot),
-		); err != nil {
-			return fail(err)
-		}
+	source, _ := worker.HostBinary()
+	if err := installSeed(source); err != nil {
+		return fail(err)
 	}
 	if session.BuildCache != nil {
 		if err := InstallBuildCacheShim(session, backend, &launch, executor); err != nil {
@@ -640,19 +651,19 @@ func StageWorkerFilesFor(ctx context.Context, config *core.Config, state *core.S
 // a reload candidate's profile overlay, for a worker older than seed
 // installation. Remove this compatibility path once workers older than seed
 // installation are gone.
-func stageLegacyCandidateMemory(memory *core.ProjectMemoryLaunchConfig, targetProfileHome, profileStage, seed string) ([2]string, error) {
-	replica, ok := core.PathStripPrefix(memory.Root, targetProfileHome)
+func stageLegacyCandidateMemory(memory *core.ProjectMemoryLaunchConfig, targetProfileHome, profileStage, seed string, targetOS core.SshHostOs) ([2]string, error) {
+	replica, ok := core.StripPrefixForSSH(targetOS, memory.Root, targetProfileHome)
 	if !ok {
 		return [2]string{}, errors.New("prefix not found")
 	}
-	baseline, ok := core.PathStripPrefix(memory.BaselineRoot, targetProfileHome)
+	baseline, ok := core.StripPrefixForSSH(targetOS, memory.BaselineRoot, targetProfileHome)
 	if !ok {
 		return [2]string{}, errors.New("prefix not found")
 	}
-	if err := workerstaging.CopyProfileEntry(seed, core.PathPush(profileStage, replica)); err != nil {
+	if err := workerstaging.CopyProfileEntry(seed, filepath.Join(profileStage, filepath.FromSlash(replica))); err != nil {
 		return [2]string{}, err
 	}
-	if err := workerstaging.CopyProfileEntry(seed, core.PathPush(profileStage, baseline)); err != nil {
+	if err := workerstaging.CopyProfileEntry(seed, filepath.Join(profileStage, filepath.FromSlash(baseline))); err != nil {
 		return [2]string{}, err
 	}
 	return [2]string{replica, baseline}, nil
@@ -699,7 +710,7 @@ func InstallBuildCacheShim(session *core.SessionRecord, backend *core.TargetsTar
 		}
 		return workerstaging.InstallMbxShims(executor, backend, workerRoot, binary)
 	}
-	configRoots := workerstaging.BuildCacheConfigRoots(launch)
+	configRoots := workerstaging.BuildCacheConfigRootsForTarget(launch, backend.HostOS())
 	// The build cache is optional: whatever keeps the host's policy or
 	// executable from reaching the container turns the cache off for this
 	// session, with a notice, instead of blocking the session from starting.
@@ -832,6 +843,10 @@ func DiagnoseWorkerControlled(config *core.Config, state *core.StateState, sessi
 // files. The session manager runs both off its async actor. ctx carries the
 // session's worker permit, when there is one (see WorkerPlacement).
 func WorkerRecoveryPlan(ctx context.Context, config *core.Config, state *core.StateState, sessionID string, operation *core.MoveOperation) (sessiontypes.WorkerRecoveryPlan, error) {
+	return WorkerRecoveryPlanWithResolver(ctx, config, state, sessionID, operation, nil)
+}
+
+func WorkerRecoveryPlanWithResolver(ctx context.Context, config *core.Config, state *core.StateState, sessionID string, operation *core.MoveOperation, resolver *core.CodexProviderResolver) (sessiontypes.WorkerRecoveryPlan, error) {
 	fail := func(err error) (sessiontypes.WorkerRecoveryPlan, error) {
 		return sessiontypes.WorkerRecoveryPlan{}, err
 	}
@@ -839,7 +854,7 @@ func WorkerRecoveryPlan(ctx context.Context, config *core.Config, state *core.St
 	if err != nil {
 		return fail(err)
 	}
-	launch, err := WorkerLaunchConfigForMove(config, state, sessionID, &backend, operation)
+	launch, err := workerLaunchConfigForMoveWithResolver(config, state, sessionID, &backend, operation, resolver)
 	if err != nil {
 		return fail(err)
 	}
@@ -861,7 +876,13 @@ func WorkerRecoveryPlan(ctx context.Context, config *core.Config, state *core.St
 	if err != nil {
 		return fail(err)
 	}
-	exitRecord := workerstaging.WorkerExitRecordCommand(&backend, workerRoot)
+
+	var exitRecord *targets.WorkerExitRecordRead
+	if workerstaging.WindowsHost(&backend) == nil {
+		record := workerstaging.WorkerExitRecordReadOf(&backend, workerRoot)
+		exitRecord = &record
+	}
+
 	binaryRefresh, err := workerstaging.WorkerBinaryRefreshPlan(&backend, sessionID)
 	if err != nil {
 		return fail(err)
@@ -887,10 +908,17 @@ func WorkerRecoveryPlan(ctx context.Context, config *core.Config, state *core.St
 		Target:        target,
 		Workspace:     workspace,
 		LivenessProbe: livenessProbe,
-		ExitRecord:    &exitRecord,
-		BinaryRefresh: binaryRefresh,
-		LaunchRefresh: &launchRefresh,
-		Restart:       restart,
+		ExitRecord:    exitRecord,
+		WindowsProbeLocator: func() *core.TargetsTargetLocator {
+			if workerstaging.WindowsHost(&backend) != nil {
+				return &backend
+			}
+			return nil
+		}(),
+		WindowsProbeRoot: workerRoot,
+		BinaryRefresh:    binaryRefresh,
+		LaunchRefresh:    &launchRefresh,
+		Restart:          restart,
 	}, nil
 }
 
@@ -900,6 +928,10 @@ func WorkerRecoveryPlan(ctx context.Context, config *core.Config, state *core.St
 // relaunch use this, so a relaunched worker keeps its delegation tools and a
 // relaunched child keeps its parent's workspace.
 func SessionLaunchConfig(config *core.Config, state *core.StateState, sessionID string, backend *core.TargetsTargetLocator, history workerstaging.LaunchHistory) (core.WorkerLaunchConfig, *core.ProjectMemoryLaunchConfig, string, error) {
+	return sessionLaunchConfigWithResolver(config, state, sessionID, backend, history, nil)
+}
+
+func sessionLaunchConfigWithResolver(config *core.Config, state *core.StateState, sessionID string, backend *core.TargetsTargetLocator, history workerstaging.LaunchHistory, resolver *core.CodexProviderResolver) (core.WorkerLaunchConfig, *core.ProjectMemoryLaunchConfig, string, error) {
 	fail := func(err error) (core.WorkerLaunchConfig, *core.ProjectMemoryLaunchConfig, string, error) {
 		return core.WorkerLaunchConfig{}, nil, "", err
 	}
@@ -919,11 +951,11 @@ func SessionLaunchConfig(config *core.Config, state *core.StateState, sessionID 
 	if err != nil {
 		return fail(err)
 	}
-	awsSource, err := targets.SourceForStagedProfile(&profile, backend, targetEnvironment, session.StagedAwsProfile)
+	awsSource, err := targets.SourceForStagedProfileWithResolver(&profile, backend, targetEnvironment, session.StagedAwsProfile, resolver)
 	if err != nil {
 		return fail(err)
 	}
-	return sessionLaunchConfigWithSource(config, state, sessionID, backend, history, targetEnvironment, awsSource)
+	return sessionLaunchConfigWithSourceAndResolver(config, state, sessionID, backend, history, targetEnvironment, awsSource, resolver)
 }
 
 // sessionLaunchConfigWithSource is SessionLaunchConfig with the AWS
@@ -931,6 +963,10 @@ func SessionLaunchConfig(config *core.Config, state *core.StateState, sessionID 
 // and targetEnvironment, the target environment resolved once for this
 // launch.
 func sessionLaunchConfigWithSource(config *core.Config, state *core.StateState, sessionID string, backend *core.TargetsTargetLocator, history workerstaging.LaunchHistory, targetEnvironment map[string]string, awsSource *core.AwsCredentialSource) (core.WorkerLaunchConfig, *core.ProjectMemoryLaunchConfig, string, error) {
+	return sessionLaunchConfigWithSourceAndResolver(config, state, sessionID, backend, history, targetEnvironment, awsSource, nil)
+}
+
+func sessionLaunchConfigWithSourceAndResolver(config *core.Config, state *core.StateState, sessionID string, backend *core.TargetsTargetLocator, history workerstaging.LaunchHistory, targetEnvironment map[string]string, awsSource *core.AwsCredentialSource, resolver *core.CodexProviderResolver) (core.WorkerLaunchConfig, *core.ProjectMemoryLaunchConfig, string, error) {
 	fail := func(err error) (core.WorkerLaunchConfig, *core.ProjectMemoryLaunchConfig, string, error) {
 		return core.WorkerLaunchConfig{}, nil, "", err
 	}
@@ -984,7 +1020,7 @@ func sessionLaunchConfigWithSource(config *core.Config, state *core.StateState, 
 	if err != nil {
 		return fail(err)
 	}
-	launch, projectMemory, targetProfileHome, err := workerstaging.WorkerLaunchConfigWithCheckout(
+	launch, projectMemory, targetProfileHome, err := workerstaging.WorkerLaunchConfigWithCheckoutAndResolver(
 		session,
 		checkout,
 		&profile,
@@ -1002,13 +1038,14 @@ func sessionLaunchConfigWithSource(config *core.Config, state *core.StateState, 
 		config,
 		awsSource,
 		pinnedMemoryKey,
+		resolver,
 	)
 	if err != nil {
 		return fail(err)
 	}
 	launch.GithubSubscribe = githubSubscribeEnabled(config, session, subagent)
 	launch.ReviewerLaunch = nil
-	if subagent != nil && !backend.HostOS().IsWindows() {
+	if subagent != nil {
 		record, err := store.LoadSubagent(sessionID)
 		if err != nil {
 			return fail(err)
@@ -1027,14 +1064,14 @@ func sessionLaunchConfigWithSource(config *core.Config, state *core.StateState, 
 		launch.BridgeCommand, launch.BridgeArgs = core.FallbackLaunch(reviewer.Harness, reviewer.ExecutionPolicy)
 		launch.ExecutionPolicy = reviewer.ExecutionPolicy
 		if awsSource != nil {
-			workerstaging.ApplyAwsLaunchEnvironment(launch.Environment, targetProfileHome, awsSource)
+			workerstaging.ApplyAwsLaunchEnvironment(launch.Environment, targetProfileHome, awsSource, backend.HostOS())
 		}
 		launch.ExcludedEnvironment = slices.Clone(reviewer.ExcludedEnvironment)
 	}
 	// Read by the target-side MCP server from launch.json beside its socket,
 	// independently of how each harness starts or registers that server.
 	for _, name := range []string{core.ChildReportDirEnv, core.ChildReportLimitEnv} {
-		delete(launch.Environment, name)
+		core.RemoveEnvironmentForTarget(launch.Environment, name, backend.HostOS())
 	}
 	if subagent != nil {
 		report, err := store.LoadSubagentReport(sessionID)
@@ -1042,40 +1079,34 @@ func sessionLaunchConfigWithSource(config *core.Config, state *core.StateState, 
 			return fail(err)
 		}
 		if report.ReportDir != nil {
-			launch.Environment[core.ChildReportDirEnv] = *report.ReportDir
-			launch.Environment[core.ChildReportLimitEnv] = strconv.FormatUint(
-				core.MaxChildReportBytes(config.Subagents.MaxConcurrent), 10)
+			core.SetEnvironmentForTarget(launch.Environment, core.ChildReportDirEnv, *report.ReportDir, backend.HostOS())
+			core.SetEnvironmentForTarget(launch.Environment, core.ChildReportLimitEnv, strconv.FormatUint(
+				core.MaxChildReportBytes(config.Subagents.MaxConcurrent), 10), backend.HostOS())
 		}
 	}
 	if subagent != nil {
-		launch.Environment[core.SessionManagedSubagentEnv] = "1"
-		delete(launch.Environment, core.SessionMessageMCPEnv)
+		core.SetEnvironmentForTarget(launch.Environment, core.SessionManagedSubagentEnv, "1", backend.HostOS())
+		core.RemoveEnvironmentForTarget(launch.Environment, core.SessionMessageMCPEnv, backend.HostOS())
 	} else {
-		delete(launch.Environment, core.SessionManagedSubagentEnv)
+		core.RemoveEnvironmentForTarget(launch.Environment, core.SessionManagedSubagentEnv, backend.HostOS())
 		// This controller grants the message-only server to every
-		// top-level session; the worker trusts only this marker. A Windows
-		// worker serves no Mjolnir MCP tools, so it gets none.
-		if backend.HostOS().IsWindows() {
-			delete(launch.Environment, core.SessionMessageMCPEnv)
-		} else {
-			launch.Environment[core.SessionMessageMCPEnv] = "1"
-		}
+		// top-level session; the worker trusts only this marker.
+		core.SetEnvironmentForTarget(launch.Environment, core.SessionMessageMCPEnv, "1", backend.HostOS())
 	}
 	_, attached := checkout.(core.CheckoutAttached)
 	_, storedHistory := history.(workerstaging.LaunchHistoryStored)
 	if subagent == nil &&
-		!backend.HostOS().IsWindows() &&
 		attached &&
 		!(session.Project != nil && session.Project.PrimaryIsPlainDirectory()) &&
 		storedHistory &&
 		session.Checkpoint == nil &&
 		session.NativeSessionID == nil {
-		launch.Environment[core.SessionRawLaunchRecordEnv] = "1"
+		core.SetEnvironmentForTarget(launch.Environment, core.SessionRawLaunchRecordEnv, "1", backend.HostOS())
 	} else {
-		delete(launch.Environment, core.SessionRawLaunchRecordEnv)
+		core.RemoveEnvironmentForTarget(launch.Environment, core.SessionRawLaunchRecordEnv, backend.HostOS())
 	}
-	workerstaging.ApplyJevSettings(&launch, &config.Jev)
-	launch.AgentMailboxesEnabled = !backend.HostOS().IsWindows()
+	workerstaging.ApplyJevSettingsForTarget(&launch, &config.Jev, backend.HostOS())
+	launch.AgentMailboxesEnabled = true
 	var subagentView *core.SubagentRecord
 	if subagent != nil {
 		view := subagent.ToRecordView()
@@ -1225,11 +1256,15 @@ func CurrentWorkerLaunchConfig(config *core.Config, state *core.StateState, sess
 // (nil when there is none): a checkpoint-only move of the session's own
 // source runs the worker in checkpoint-only mode.
 func WorkerLaunchConfigForMove(config *core.Config, state *core.StateState, sessionID string, backend *core.TargetsTargetLocator, operation *core.MoveOperation) (core.WorkerLaunchConfig, error) {
+	return workerLaunchConfigForMoveWithResolver(config, state, sessionID, backend, operation, nil)
+}
+
+func workerLaunchConfigForMoveWithResolver(config *core.Config, state *core.StateState, sessionID string, backend *core.TargetsTargetLocator, operation *core.MoveOperation, resolver *core.CodexProviderResolver) (core.WorkerLaunchConfig, error) {
 	session := state.Sessions.GetShared(sessionID)
 	if session == nil {
 		return core.WorkerLaunchConfig{}, fmt.Errorf("unknown session %s", sessionID)
 	}
-	launch, _, _, err := SessionLaunchConfig(config, state, sessionID, backend, workerstaging.LaunchHistoryStored{})
+	launch, _, _, err := sessionLaunchConfigWithResolver(config, state, sessionID, backend, workerstaging.LaunchHistoryStored{}, resolver)
 	if err != nil {
 		return core.WorkerLaunchConfig{}, err
 	}
@@ -1304,7 +1339,7 @@ func ProjectMemorySyncTarget(config *core.Config, state *core.StateState, sessio
 	if err != nil {
 		return nil, err
 	}
-	launch, err := workerstaging.ProjectMemoryLaunch(session, checkout, bundle, primary, additional, targetHome, owner.ManagedWorktree, pinnedMemoryKey)
+	launch, err := workerstaging.ProjectMemoryLaunch(session, checkout, bundle, primary, additional, targetHome, &backend, owner.ManagedWorktree, pinnedMemoryKey)
 	if err != nil {
 		return nil, err
 	}

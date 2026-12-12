@@ -262,7 +262,7 @@ func driveWithTerminals(ctx context.Context, transport ByteStreams, spec LaunchS
 	case <-ctx.Done():
 		// The runtime is shutting down: Rust drops the driver. Closing the
 		// connection fails every request it waits for.
-		go connection.Close()
+		go connection.Close() //nolint:errcheck // acp Connection.Close always returns nil
 		releaseSessionRestart((<-done).restart)
 		return nil, ctx.Err()
 	}
@@ -281,11 +281,11 @@ func driveWithTerminals(ctx context.Context, transport ByteStreams, spec LaunchS
 		select {
 		case <-boundary.outputClosed:
 		case <-ctx.Done():
-			go connection.Close()
+			go connection.Close() //nolint:errcheck // acp Connection.Close always returns nil
 		}
 		return outcome.restart, nil
 	}
-	go connection.Close()
+	go connection.Close() //nolint:errcheck // acp Connection.Close always returns nil
 	// Rust's Err carries no restart; a failed drive applies none.
 	releaseSessionRestart(outcome.restart)
 	// Set when the session itself failed (an agent error answer, for
@@ -975,7 +975,7 @@ func (d *bridgeDriver) createTerminal(request schema.CreateTerminalRequest) (any
 		environment = map[string]string{}
 	}
 	for _, variable := range request.Env {
-		environment[variable.Name] = variable.Value
+		applyEnvOverrides(environment, map[string]string{variable.Name: variable.Value})
 	}
 	names := slices.Sorted(maps.Keys(environment))
 	env := make([][2]string, 0, len(names))
@@ -1970,9 +1970,10 @@ func turnStallTranscriptMessage(harness core.HarnessKind, reason string) string 
 // credential sync reads it there when the warning is left out.
 func promptErrorOutcome(harness core.HarnessKind, err *acp.RPCError, diagnostic *core.TurnDiagnostic, lastAgentMessage string) (string, *string) {
 	stopReason := failedTurnStopReason(harness, diagnostic)
-	warning := promptFailureWarning(harness, err)
+	warning := promptFailureWarning(harness, err, diagnostic)
 	if line, ok := readablePromptError(err); ok &&
-		warning == "prompt failed: "+line && strings.Contains(singleSpaced(lastAgentMessage), line) {
+		(warning == "prompt failed: "+line || warning == "prompt failed (usage limit reached): "+line) &&
+		strings.Contains(singleSpaced(lastAgentMessage), line) {
 		return stopReason, nil
 	}
 	return stopReason, &warning
@@ -2010,15 +2011,18 @@ func sessionFailureOutcome(diagnostic *core.TurnDiagnostic) (string, string) {
 // error. When the raw text carries an authentication code and that line does
 // not, the warning keeps the raw text, because credential sync reads the
 // code from this warning.
-func promptFailureWarning(harness core.HarnessKind, err *acp.RPCError) string {
+func promptFailureWarning(harness core.HarnessKind, err *acp.RPCError, diagnostic *core.TurnDiagnostic) string {
 	// A usage limit is named as one before anything else: Kimi sends its
 	// weekly limit as ACP `auth_required` with a 403 message (R4-7), and the
 	// credential marker would both mislabel it and ask for a credential sync.
-	if err.Code == acp.ErrorCodeAuthRequired {
-		diagnostic := core.TurnDiagnosticFromACP(err)
-		if diagnostic.IsUsageLimit() {
-			return "prompt failed (usage limit reached): " + acpErrorText(err)
+	if diagnostic.IsUsageLimit() {
+		line, ok := readablePromptError(err)
+		if !ok {
+			line = singleSpaced(err.Message)
 		}
+		return "prompt failed (usage limit reached): " + line
+	}
+	if err.Code == acp.ErrorCodeAuthRequired {
 		return fmt.Sprintf("prompt failed (%s): %s", core.PromptAuthRequiredMarker, acpErrorText(err))
 	}
 	raw := acpErrorText(err)

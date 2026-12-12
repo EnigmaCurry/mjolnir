@@ -8,7 +8,7 @@
 // own protocol entry points, not a mock, so the test proves the pieces agree
 // rather than that a stub was called.
 
-//go:build unix
+//go:build unix || windows
 
 package worker
 
@@ -108,10 +108,7 @@ func colocatedWaitUntil(t *testing.T, what string, condition func() bool) {
 // protocol until the returned abort runs, which also joins every connection.
 func colocatedServeRoot(t *testing.T, root string, relay *RelayCell, endpoint *SubagentEndpoint, presence *DaemonPresence) func() {
 	t.Helper()
-	listener, err := core.BindUnixListener(filepath.Join(root, peerControlSocket))
-	if err != nil {
-		t.Fatal(err)
-	}
+	listener := testListenLocal(t, filepath.Join(root, peerControlSocket))
 	ctx, cancel := context.WithCancel(context.Background())
 	wake := newDispatchWakeChannel()
 	fatal := make(chan error, 8)
@@ -120,7 +117,7 @@ func colocatedServeRoot(t *testing.T, root string, relay *RelayCell, endpoint *S
 	served.Go(func() {
 		defer stop()
 		for {
-			stream, err := listener.AcceptUnix()
+			stream, err := listener.Accept()
 			if err != nil {
 				return
 			}
@@ -176,8 +173,8 @@ func colocatedReturnedEvents(relay *RelayCell) []core.MailboxEvent {
 // while the daemon is absent, then catch up when it returns.
 func TestOfflineColocatedLifecycleReportsLocallyAndRecoversOnDaemonReturn(t *testing.T) {
 	pair := newWorkerPair(t, peerTestInstance)
-	parentRelay := NewRelayCell(rtMust(DurableRelayOpen(pair.parentRoot, peerTestParentID, "test")))
-	childRelay := NewRelayCell(rtMust(DurableRelayOpen(pair.childRoot, peerTestChildID, "test")))
+	parentRelay := NewRelayCell(rtMust(openRelay(t, pair.parentRoot, peerTestParentID, "test")))
+	childRelay := NewRelayCell(rtMust(openRelay(t, pair.childRoot, peerTestChildID, "test")))
 	clock := newPausedClock()
 	parentPresence := openDaemonPresenceOn(pair.parentRoot, 80*time.Millisecond, clock)
 	childPresence := openDaemonPresenceOn(pair.childRoot, 80*time.Millisecond, clock)
@@ -348,7 +345,7 @@ func TestOfflineColocatedLifecycleReportsLocallyAndRecoversOnDaemonReturn(t *tes
 // durable, and the returning daemon completes it with no leaked slot.
 func TestAClaimedSpawnRecoversWhenTheDaemonVanishes(t *testing.T) {
 	pair := newWorkerPair(t, peerTestInstance)
-	relay := NewRelayCell(rtMust(DurableRelayOpen(pair.parentRoot, peerTestParentID, "test")))
+	relay := NewRelayCell(rtMust(openRelay(t, pair.parentRoot, peerTestParentID, "test")))
 	clock := newPausedClock()
 	presence := openDaemonPresenceOn(pair.parentRoot, 80*time.Millisecond, clock)
 	endpoint, err := SubagentEndpointOpen(pair.parentRoot)
@@ -423,7 +420,7 @@ func TestAClaimedSpawnRecoversWhenTheDaemonVanishes(t *testing.T) {
 // routes.
 func TestAPeerMessageWaitsForTheDaemonQueuedPredecessor(t *testing.T) {
 	pair := newWorkerPair(t, peerTestInstance)
-	childRelay := NewRelayCell(rtMust(DurableRelayOpen(pair.childRoot, peerTestChildID, "test")))
+	childRelay := NewRelayCell(rtMust(openRelay(t, pair.childRoot, peerTestChildID, "test")))
 	clock := newPausedClock()
 	childPresence := openDaemonPresenceOn(pair.childRoot, 80*time.Millisecond, clock)
 	child, err := SubagentEndpointOpen(pair.childRoot)

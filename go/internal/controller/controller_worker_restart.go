@@ -84,21 +84,33 @@ func (w workerSwapPurpose) interruptCommandPrefix() string {
 	}
 }
 
-func (w workerSwapPurpose) busyRefusalMessage(sessionID string, state string) string {
-	switch w {
-	case workerSwapPurposeRestart:
-		return fmt.Sprintf("cannot restart session worker: %s; wait for active work to finish (or run `mj interrupt-turn --session %s`) and retry `mj restart --session %s`", state, sessionID, sessionID)
+// busyRefusal is the refusal for a worker the swap found working: noLongerIdle
+// is whether it was idle when the swap first looked.
+func (w workerSwapPurpose) busyRefusal(sessionID string, noLongerIdle bool) core.Refusal {
+	switch {
+	case w == workerSwapPurposeRestart && noLongerIdle:
+		return core.RefusalPreconditionf("cannot restart session worker: worker is no longer idle; wait for active work to finish (or run `mj interrupt-turn --session %s`) and retry `mj restart --session %s`", sessionID, sessionID)
+	case w == workerSwapPurposeRestart:
+		return core.RefusalPreconditionf("cannot restart session worker: worker is not idle; wait for active work to finish (or run `mj interrupt-turn --session %s`) and retry `mj restart --session %s`", sessionID, sessionID)
+	case noLongerIdle:
+		return core.RefusalPreconditionf("cannot upgrade older worker before suspend: worker is no longer idle; wait for active work to finish (or run `mj interrupt-turn --session %s`) and retry", sessionID)
 	default:
-		return fmt.Sprintf("cannot upgrade older worker before suspend: %s; wait for active work to finish (or run `mj interrupt-turn --session %s`) and retry", state, sessionID)
+		return core.RefusalPreconditionf("cannot upgrade older worker before suspend: worker is not idle; wait for active work to finish (or run `mj interrupt-turn --session %s`) and retry", sessionID)
 	}
 }
 
-func (w workerSwapPurpose) containerUpgradeRefusal() string {
-	return fmt.Sprintf("cannot %s: container upgrade owns target; wait for the container upgrade to finish and retry", w.actionPhrase())
+func (w workerSwapPurpose) containerUpgradeRefusal() core.Refusal {
+	if w == workerSwapPurposeRestart {
+		return core.RefusalPreconditionf("cannot restart session worker: container upgrade owns target; wait for the container upgrade to finish and retry")
+	}
+	return core.RefusalPreconditionf("cannot upgrade older worker before suspend: container upgrade owns target; wait for the container upgrade to finish and retry")
 }
 
-func (w workerSwapPurpose) restartInProgressRefusal() string {
-	return fmt.Sprintf("cannot %s: another worker restart is already in progress; wait for it to finish and retry", w.actionPhrase())
+func (w workerSwapPurpose) restartInProgressRefusal() core.Refusal {
+	if w == workerSwapPurposeRestart {
+		return core.RefusalPreconditionf("cannot restart session worker: another worker restart is already in progress; wait for it to finish and retry")
+	}
+	return core.RefusalPreconditionf("cannot upgrade older worker before suspend: another worker restart is already in progress; wait for it to finish and retry")
 }
 
 func (w workerSwapPurpose) drainingContext() string {
@@ -412,6 +424,19 @@ func (c *Controller) restartParentAfterCheckoutRecoveryAttempt(ctx context.Conte
 // snapshot read from the worker itself, because a session can start
 // working between an observation and this call.
 func (c *Controller) UpgradeSessionWorker(ctx context.Context, admission *core.SessionAdmission, sessionID string, executor core.CommandExecutor, manager *sessionruntime.SessionManagerControl, reportedBuild *string) (WorkerUpgradeOutcome, error) {
+	return c.upgradeSessionWorker(ctx, admission, sessionID, executor, manager, reportedBuild, false)
+}
+
+// UpgradeSessionWorkerUnverified is UpgradeSessionWorker for a worker whose
+// events failed the daemon's verification: the idle reservation is taken
+// without syncing (the actor's bare connection holds ReserveIdle), because
+// syncing is exactly what fails. Everything after the reservation is the
+// ordinary swap. Only an older build is ever replaced this way.
+func (c *Controller) UpgradeSessionWorkerUnverified(ctx context.Context, admission *core.SessionAdmission, sessionID string, executor core.CommandExecutor, manager *sessionruntime.SessionManagerControl, reportedBuild *string) (WorkerUpgradeOutcome, error) {
+	return c.upgradeSessionWorker(ctx, admission, sessionID, executor, manager, reportedBuild, true)
+}
+
+func (c *Controller) upgradeSessionWorker(ctx context.Context, admission *core.SessionAdmission, sessionID string, executor core.CommandExecutor, manager *sessionruntime.SessionManagerControl, reportedBuild *string, unverified bool) (WorkerUpgradeOutcome, error) {
 	backend, workerRoot, err := c.workerPlacement(ctx, sessionID)
 	if err != nil {
 		return nil, err
@@ -534,12 +559,22 @@ func (c *Controller) UpgradeSessionWorker(ctx context.Context, admission *core.S
 	harness := session.HarnessKind
 	// Reserve handoff admission before taking the worker's atomic idle
 	// reservation. A draining daemon must not take a worker connection.
-	swap, err := core.UpgradeActivityUnlessDraining("worker swap")
+	swapLabel := "worker swap"
+	if unverified {
+		swapLabel = "worker swap (unverified)"
+	}
+	swap, err := core.UpgradeActivityUnlessDraining(swapLabel)
 	if err != nil {
 		return WorkerUpgradeOutcomeDeferred{}, nil
 	}
 	defer swap.Release()
-	lease, acquired, err := IdleWorkspaceLeaseAcquireForUpgrade(ctx, admission, handle, harness)
+	var lease IdleWorkspaceLease
+	var acquired bool
+	if unverified {
+		lease, acquired, err = IdleWorkspaceLeaseAcquireUnverified(ctx, admission, handle, harness)
+	} else {
+		lease, acquired, err = IdleWorkspaceLeaseAcquireForUpgrade(ctx, admission, handle, harness)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -549,12 +584,35 @@ func (c *Controller) UpgradeSessionWorker(ctx context.Context, admission *core.S
 	// The lease is dropped on every exit that has not handed it to its
 	// replacement connection.
 	defer dropIdleWorkspaceLease(&lease)
-	reserved, idle, err := lease.reservedSnapshot(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if !idle {
-		return WorkerUpgradeOutcomeDeferred{}, nil
+	var reserved core.ManagedSessionSnapshot
+	if lease.unverified {
+		// The actor's bare connection already holds ReserveIdle, and there
+		// is no projection to sync a barrier snapshot from. The harness
+		// can still start its own turn while dispatch is frozen, so
+		// revalidate the reservation against a fresh Status from that
+		// connection, with the same check the synced path applies to its
+		// snapshot. The build check below reads the hello build.
+		status, err := lease.lease.ConnectionMut().Client.Status(ctx)
+		if err != nil {
+			return nil, err
+		}
+		valid, err := reservedBarrierValid(&status, lease.harness, lease.replacement, lease.commandID, &lease.readyCursor)
+		if err != nil {
+			return nil, err
+		}
+		if !valid {
+			return WorkerUpgradeOutcomeDeferred{}, nil
+		}
+		reserved = core.ManagedSessionSnapshot{WorkerBuild: lease.lease.ConnectionMut().Client.WorkerBuild()}
+	} else {
+		var idle bool
+		reserved, idle, err = lease.reservedSnapshot(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !idle {
+			return WorkerUpgradeOutcomeDeferred{}, nil
+		}
 	}
 	// Relay recovery may run beside preparation and restart the
 	// worker onto this build; replacing it again would only reload
@@ -574,7 +632,7 @@ func (c *Controller) UpgradeSessionWorker(ctx context.Context, admission *core.S
 		return nil, err
 	}
 	preStop := func() error {
-		if err := workerstaging.InstallStagedWorkerBinary(owner, staging.Name(), executor, &backend, sessionID); err != nil {
+		if err := staging.Install(owner); err != nil {
 			return fmt.Errorf("install the prepared worker under its idle reservation: %w", err)
 		}
 		return store.AdvanceWorkerRestart(ctx, sessionID, operationID, store.WorkerRestartPhaseSwapping)
@@ -592,7 +650,7 @@ func (c *Controller) UpgradeSessionWorker(ctx context.Context, admission *core.S
 	if err := workerstaging.StopWorkerAfterTargetRecovery(ctx, executor, &backend, sessionID, workerRoot); err != nil {
 		return nil, fmt.Errorf("%s: %w", restartForUpgrade.Stop, err)
 	}
-	slog.Info("worker restart confirmed old process tree stopped", "session_id", sessionID, "worker_root", workerRoot)
+	slog.Debug("worker restart confirmed old process tree stopped", "session_id", sessionID, "worker_root", workerRoot)
 	// Old workers reject unknown launch fields and may reread on stop.
 	if err := workerstaging.ReplaceInstalledWorkerLaunchConfig(ctx, executor, &backend, sessionID, &launch); err != nil {
 		return nil, withWorkerRestartLeftNoWorker(fmt.Errorf("install the worker launch configuration under its idle reservation: %w", err))
@@ -646,7 +704,7 @@ func (c *Controller) UpgradeSessionWorker(ctx context.Context, admission *core.S
 func (c *Controller) projectMemoryTargetAfterRestart(sessionID string, message string) *sessiontypes.ProjectMemorySyncTarget {
 	target, present, err := c.ProjectMemorySyncTarget(sessionID)
 	if err != nil {
-		slog.Warn(message, "session_id", sessionID, "error", err.Error())
+		slog.Warn("project memory target unavailable after restart", "detail", message, "session_id", sessionID, "error", err.Error())
 		return nil
 	}
 	if !present {
@@ -690,7 +748,7 @@ func (c *Controller) replaceSessionWorkerFor(_ context.Context, admission *core.
 			return err
 		}
 		if owned {
-			return core.RefusalPrecondition(purpose.containerUpgradeRefusal())
+			return purpose.containerUpgradeRefusal()
 		}
 		// Worker-upgrade preparation can download a managed harness and take
 		// minutes; release daemon handoff admission until the swap itself.
@@ -748,14 +806,14 @@ func (c *Controller) replaceSessionWorkerFor(_ context.Context, admission *core.
 			return err
 		}
 		if owned {
-			return core.RefusalPrecondition(purpose.containerUpgradeRefusal())
+			return purpose.containerUpgradeRefusal()
 		}
 		existing, err := store.LoadWorkerRestart(sessionID)
 		if err != nil {
 			return err
 		}
 		if core.WorkerRestartMachineAdmission(false, existing != nil) == core.WorkerRestartMachineEffectRefuse {
-			return core.RefusalPrecondition(purpose.restartInProgressRefusal())
+			return purpose.restartInProgressRefusal()
 		}
 
 		handle, err := manager.WaitForSession(ctx, sessionID, upgradeLeaseTimeout)
@@ -784,7 +842,7 @@ func (c *Controller) replaceSessionWorkerFor(_ context.Context, admission *core.
 				deferred := CheckpointDeferredHarnessBusy()
 				return &deferred
 			}
-			return core.RefusalPrecondition(purpose.busyRefusalMessage(sessionID, "worker is not idle"))
+			return purpose.busyRefusal(sessionID, false)
 		}
 		// The lease is dropped on every exit that has not handed it to its
 		// replacement connection.
@@ -798,7 +856,7 @@ func (c *Controller) replaceSessionWorkerFor(_ context.Context, admission *core.
 				deferred := CheckpointDeferredHarnessBusy()
 				return &deferred
 			}
-			return core.RefusalPrecondition(purpose.busyRefusalMessage(sessionID, "worker is no longer idle"))
+			return purpose.busyRefusal(sessionID, true)
 		}
 
 		operationID := owner.OperationID()
@@ -812,7 +870,7 @@ func (c *Controller) replaceSessionWorkerFor(_ context.Context, admission *core.
 		}
 		onAccepted()
 		preStop := func() error {
-			if err := workerstaging.InstallStagedWorkerBinary(owner, staging.Name(), executor, &backend, sessionID); err != nil {
+			if err := staging.Install(owner); err != nil {
 				return fmt.Errorf("install the prepared worker under its idle reservation: %w", err)
 			}
 			return store.AdvanceWorkerRestart(ctx, sessionID, operationID, store.WorkerRestartPhaseSwapping)
@@ -1074,26 +1132,19 @@ func (c *Controller) startInstalledWorker(ctx context.Context, sessionID string,
 				}
 			}
 			if restart.DiscardQueuedPrompts != nil {
-				command, err := core.CommandOnLocator(
-					core.SshTrafficClassControl,
-					restart.Backend,
-					sessionID,
-					[]string{
-						restart.WorkerRoot + "/hel",
-						"worker",
-						"discard-queued-prompts",
-						"--root",
-						restart.WorkerRoot,
-						"--session-id",
-						sessionID,
-						"--command-id",
-						*restart.DiscardQueuedPrompts,
-					},
-					"discard queued prompts before repaired worker startup",
-				)
-				if err != nil {
-					return err
+				var command core.CommandSpec
+				arguments := []string{"discard-queued-prompts", "--root", restart.WorkerRoot, "--session-id", sessionID, "--command-id", *restart.DiscardQueuedPrompts}
+				if ssh := workerstaging.WindowsHost(restart.Backend); ssh != nil {
+					command = targets.WindowsWorkerSubcommand(core.SshTrafficClassControl, ssh, targets.WindowsWorkerBinary(restart.WorkerRoot), arguments).WithPurpose("discard queued prompts before repaired worker startup")
+				} else {
+					argv := append([]string{restart.WorkerRoot + "/hel", "worker"}, arguments...)
+					var err error
+					command, err = core.CommandOnLocator(core.SshTrafficClassControl, restart.Backend, sessionID, argv, "discard queued prompts before repaired worker startup")
+					if err != nil {
+						return err
+					}
 				}
+
 				if _, err := targets.ExecuteChecked(executor, command); err != nil {
 					return err
 				}

@@ -27,7 +27,7 @@ Then:
    ```
 
 `--smoke` goes beyond static prerequisite checks for Podman, Docker, and Apple
-Container, on this machine or over SSH: it launches, executes in, and removes a
+container, on this machine or over SSH: it launches, executes in, and removes a
 disposable container. It does not smoke-test a bare runtime on any machine. The Docker test also proves the writable OverlayFS attachment path
 and cleanup.
 
@@ -68,9 +68,8 @@ hand.
 
 When **Create isolated checkout** is checked for a new bare session, Mjolnir
 creates an independent clone. Source changes do not enter that clone. If you
-expected to see uncommitted files from the selected directory, inspect them there:
-
-Inspect the selected checkout on the local or remote target:
+expected to see uncommitted files from the selected directory, inspect them
+there, in the selected checkout on the local or remote target:
 
 ```console
 git -C <project-directory> status --short --untracked-files=all
@@ -173,7 +172,7 @@ the session; an already running worker does not continuously reread shell
 startup files. Bare sessions on this machine and SSH do not launch an
 ambient harness from this path: they use the exact Mjolnir-managed version,
 Node-based harnesses reuse compatible Node.js from the host. DSH manages
-`@brokkai/dsh-acp@0.8.2` in its harness cache and needs Node.js 24.9 or newer;
+`@brokkai/dsh-acp@0.8.4` in its harness cache and needs Node.js 24.9 or newer;
 Mjolnir supplies managed Node.js 24.22.1 when needed. A compatible `dsh-acp`
 already on `PATH` may be reused. Kimi, Grok, Muse, and OpenCode likewise
 download and verify their pinned artifacts without requiring `curl`, `tar`, or
@@ -429,8 +428,12 @@ Check the device's push status and test delivery in the Web UI; see
 If dictation is unavailable, install `mj-voice-worker` beside `mj` or set
 `MJ_VOICE_WORKER` to its executable. Allow microphone access and check the
 selected input device; WSL may need a reachable WSLg Pulse server. For
-transcription failures, check the reported error and ensure a daemon Codex
-profile is signed in with a ChatGPT account, then retry. See
+transcription failures, check the reported error, which names what the daemon
+transcribed with. Without a Codex profile signed in with ChatGPT or holding an
+OpenAI API key, the daemon's own speech engine transcribes, and the first
+dictation waits while about 250 MB downloads from GitHub: a failed download is
+reported and the next dictation tries again. That engine needs the C++
+standard library (`libstdc++`) on a Linux daemon host. See
 [Voice dictation](/terminal-surface/#voice-dictation).
 
 ## Which build is running
@@ -472,7 +475,9 @@ When the built-in remediation is not enough, collect:
 Set `MJ_DATA_DIR` only when you intentionally override that platform data
 directory. Worker connection failures include the worker exit record and the
 tail of `worker.log` when Mjolnir can still reach the target, so preserve the
-complete error chain.
+complete error chain. On Linux and macOS, a fresh worker start keeps the
+previous run's log as `worker.previous.log` next to the current `worker.log`;
+on Windows, each start writes its own `worker-launch-<id>.log`.
 
 Do not attach raw harness authentication files, GitHub tokens, TLS private
 keys, recovery archives, or a full profile home to an issue. Paths and

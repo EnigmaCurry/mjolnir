@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -31,7 +30,7 @@ func init() { core.EnableTestFixtures() }
 // record in `state` of `workspace`.
 func ownerTestSession(id, workspaceID string, state core.SessionState) core.SessionRecord {
 	return core.SessionRecord{
-		Oracle:           true,
+
 		ID:               id,
 		WorkspaceID:      workspaceID,
 		Title:            id,
@@ -101,16 +100,13 @@ func TestAReviewerChildPassingThroughStartupCleanupHasNotEnded(t *testing.T) {
 }
 
 func TestCredentialStagingChangesAreObservedWithoutRecordChanges(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Rust: #[cfg(unix)]")
-	}
 	root := t.TempDir()
 	profile := filepath.Join(root, "profile")
 	original := filepath.Join(root, "original")
 	if err := os.Mkdir(original, 0o777); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(original, profile); err != nil {
+	if err := core.InstallDirectoryLink(original, profile); err != nil {
 		t.Fatal(err)
 	}
 	state := core.NewStateState()
@@ -138,7 +134,7 @@ func TestCredentialStagingChangesAreObservedWithoutRecordChanges(t *testing.T) {
 	if err := os.Remove(profile); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(original, profile); err != nil {
+	if err := core.InstallDirectoryLink(original, profile); err != nil {
 		t.Fatal(err)
 	}
 	if staged := inputs.stagedCredentialsWithCache(nil, nil, false); len(staged) != 0 {
@@ -224,7 +220,7 @@ func TestCredentialFanoutRevalidatesOnlyTheSessionWhoseRecordChanged(t *testing.
 	}
 	for _, id := range []string{"a", "b", "c"} {
 		record := ownerTestSession(id, "workspace", core.SessionStateRunning)
-		record.Target = core.TargetLocatorLocalBare{WorkerRoot: filepath.Join("/worker", id)}
+		record.Target = core.TargetLocatorLocalBare{WorkerRoot: core.LocalPathFixture(filepath.Join("/worker", id))}
 		state.Sessions.Insert(id, record)
 	}
 	owner := ownerTestState(t, controller.Controller{Config: core.DefaultConfig(), State: state}, func(string, string) {})
@@ -345,9 +341,6 @@ func TestAReviewerChildsEndIsReportedOnceAndOtherSessionsNever(t *testing.T) {
 }
 
 func TestInPlaceMoveFencesCredentialSyncUntilRestartedOrCleared(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Rust: #[cfg(unix)]")
-	}
 	temp := t.TempDir()
 	workerRoot := filepath.Join(temp, core.LatchRelaySession)
 	if err := os.MkdirAll(filepath.Join(workerRoot, "profile"), 0o777); err != nil {

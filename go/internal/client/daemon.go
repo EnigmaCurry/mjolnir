@@ -27,6 +27,7 @@ import (
 	acpschema "github.com/BrokkAi/acp-go/schema"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
@@ -435,16 +436,16 @@ func (v *FirstRunSetupReport) UnmarshalJSON(data []byte) error {
 func (r FirstRunSetupReport) Summary() []string {
 	var lines []string
 	if len(r.Agents) == 0 {
-		lines = append(lines, "No coding agent found yet. Mjolnir can install one and sign you in.")
+		lines = append(lines, l10n.T("No coding agent found yet. Mjolnir can install one and sign you in."))
 	} else {
 		names := make([]string, 0, len(r.Agents))
 		for _, kind := range r.Agents {
 			names = append(names, kind.DisplayName())
 		}
-		lines = append(lines, fmt.Sprintf("Agents: %s.", strings.Join(names, ", ")))
+		lines = append(lines, l10n.F("Agents: %s.", strings.Join(names, ", ")))
 	}
 	if r.Repository != nil {
-		lines = append(lines, fmt.Sprintf("Project: %s.", *r.Repository))
+		lines = append(lines, l10n.F("Project: %s.", *r.Repository))
 	}
 	return lines
 }
@@ -1183,7 +1184,6 @@ type CreateSessionRequest struct {
 	// read under its old name, `mjolnir_subagents`, through
 	// core.DeserializeOptionalPolicy.
 	Subagents    *core.SubagentPolicy `json:"subagents" serde:"default"`
-	Oracle       *bool                `json:"oracle,omitempty" serde:"default"`
 	OracleChoice *core.SubagentChoice `json:"oracle_choice,omitempty" serde:"default"`
 	// Review: omitted (nil) follows `[review]`.
 	Review core.SessionReview `json:"review,omitempty" serde:"default"`
@@ -1207,11 +1207,17 @@ type CreateSessionRequest struct {
 	// `[[subagents.primary]]`. A named profile with a provider keeps that
 	// automatic selection pinned; creation still validates its target
 	// eligibility and accounts for its placement. Nil is none.
-	Provider         core.QuotaProvider     `json:"provider,omitempty"`
-	BundleID         string                 `json:"bundle_id"`
-	ProjectDirectory *string                `json:"project_directory"`
-	TargetTemplateID string                 `json:"target_template_id"`
-	AdditionalMounts []core.AdditionalMount `json:"additional_mounts"`
+	Provider core.QuotaProvider `json:"provider,omitempty"`
+	// ProviderOfProfile is decided once at admission. The daemon resolves the
+	// source profile's provider through the same configuration path and draws
+	// from that pool as for Provider. If it cannot start a session, it widens
+	// to weaker delegation, then any enabled profile, with one combined notice.
+	// Mid-create configuration consistency is the same as Provider (#1970).
+	ProviderOfProfile *string                `json:"provider_of_profile,omitempty" serde:"default"`
+	BundleID          string                 `json:"bundle_id"`
+	ProjectDirectory  *string                `json:"project_directory"`
+	TargetTemplateID  string                 `json:"target_template_id"`
+	AdditionalMounts  []core.AdditionalMount `json:"additional_mounts"`
 	// ResourceAllocation is nil for none (Rust's Option).
 	ResourceAllocation   core.SessionResourceAllocation `json:"resource_allocation" serde:"default"`
 	Title                string                         `json:"title"`
@@ -1535,14 +1541,70 @@ func (v *RequestEnvelope) UnmarshalJSON(data []byte) error {
 // said why it did not carry it out.
 type DaemonRefusal struct {
 	Message string
+	// Code names the refusal's reason when the daemon gave one.
+	Code string
 }
 
 func (e DaemonRefusal) Error() string { return e.Message }
 
+// DeliveryUnconfirmedCode is the code of a daemon answer for a submission
+// whose delivery the daemon itself could not confirm.
+const DeliveryUnconfirmedCode = "delivery_unconfirmed"
+
+// ElicitationNotPendingCode is the code of a daemon answer for an answer to
+// an elicitation that had already ended.
+const ElicitationNotPendingCode = "elicitation_not_pending"
+
+// ElicitationNotPending: the answered elicitation had already ended on the
+// worker (answered elsewhere, withdrawn, or expired). Err is the worker's
+// refusal, whose text this error keeps.
+type ElicitationNotPending struct{ Err error }
+
+func (e ElicitationNotPending) Error() string { return e.Err.Error() }
+func (e ElicitationNotPending) Unwrap() error { return e.Err }
+
+// IsElicitationNotPending is whether err, from a session handle of either
+// kind, says the answered elicitation had already ended.
+func IsElicitationNotPending(err error) bool {
+	if errors.As(err, new(ElicitationNotPending)) {
+		return true
+	}
+	var failure *HttpApiError
+	if errors.As(err, &failure) {
+		return failure.Code != nil && *failure.Code == ElicitationNotPendingCode
+	}
+	var refusal DaemonRefusal
+	return errors.As(err, &refusal) && refusal.Code == ElicitationNotPendingCode
+}
+
+// FailureCodeOf is the code a daemon answer carries for err: the fact the
+// client decides by, so the answer's words are free to change.
+func FailureCodeOf(err error) *string {
+	code := ""
+	switch {
+	case errors.As(err, new(DeliveryUnconfirmed)):
+		code = DeliveryUnconfirmedCode
+	case errors.As(err, new(ElicitationNotPending)):
+		code = ElicitationNotPendingCode
+	default:
+		return nil
+	}
+	return &code
+}
+
+// refusalOf is the refusal for a failed HTTP answer, with its code.
+func refusalOf(failure *HttpApiError) DaemonRefusal {
+	refusal := DaemonRefusal{Message: failure.Message}
+	if failure.Code != nil {
+		refusal.Code = *failure.Code
+	}
+	return refusal
+}
+
 // DeliveryUnconfirmed reports whether the daemon itself could not confirm
-// delivery. Its message is then led by session's DeliveryUnconfirmed.
+// delivery: the answer's code says so, never its words.
 func (e DaemonRefusal) DeliveryUnconfirmed() bool {
-	return strings.HasPrefix(e.Message, DeliveryUnconfirmed{}.Error())
+	return e.Code == DeliveryUnconfirmedCode
 }
 
 // DaemonTransportLost: the connection to the daemon dropped after the request
@@ -1581,6 +1643,10 @@ type ResponseEnvelope struct {
 	RequestID       uint64 `json:"request_id"`
 	// Result is the reply, or the daemon's refusal text.
 	Result DaemonResult[DaemonReply] `json:"result"`
+	// FailureCode names the reason of a failed Result for a client that
+	// decides by it (DeliveryUnconfirmedCode). Written only to a client of
+	// FailureCodeProtocol or later.
+	FailureCode *string `json:"failure_code,omitempty"`
 }
 
 func (v ResponseEnvelope) MarshalJSON() ([]byte, error) {
@@ -2001,17 +2067,18 @@ func UnmarshalWebViewerStatusJSON(data []byte) (WebViewerStatus, error) {
 	return nil, wiretypes.DaemonUnknownVariant(name, []string{"disabled", "starting", "ready", "stopped", "error"})
 }
 
-func (WebViewerStatusDisabled) String() string { return "disabled" }
-func (WebViewerStatusStarting) String() string { return "starting" }
-func (WebViewerStatusStopped) String() string  { return "stopped unexpectedly" }
-func (v WebViewerStatusError) String() string  { return "error: " + v.Message }
+// String says the web viewer's state in this process's language: a status
+// line for a person (the daemon's logs run in English).
+func (WebViewerStatusDisabled) String() string { return l10n.T("disabled") }
+func (WebViewerStatusStarting) String() string { return l10n.T("starting") }
+func (WebViewerStatusStopped) String() string  { return l10n.T("stopped unexpectedly") }
+func (v WebViewerStatusError) String() string  { return l10n.F("error: %s", v.Message) }
 
 func (v WebViewerStatusReady) String() string {
-	text := fmt.Sprintf("%s; viewer code %s", v.ViewerURL, v.ViewerCode)
 	if v.FallbackReason != nil {
-		text += "; local only because Tailscale HTTPS is unavailable: " + *v.FallbackReason
+		return l10n.F("%s; viewer code %s; local only because Tailscale HTTPS is unavailable: %s", v.ViewerURL, v.ViewerCode, *v.FallbackReason)
 	}
-	return text
+	return l10n.F("%s; viewer code %s", v.ViewerURL, v.ViewerCode)
 }
 
 func (WebViewerStatusDisabled) GoString() string { return "Disabled" }
@@ -2162,6 +2229,11 @@ type DaemonClient struct {
 	metadata      DaemonMetadata
 	stream        net.Conn
 	nextRequestID uint64
+}
+
+// NewDaemonClient returns a DaemonClient speaking over an existing stream.
+func NewDaemonClient(metadata DaemonMetadata, stream net.Conn) *DaemonClient {
+	return &DaemonClient{metadata: metadata, stream: stream, nextRequestID: 1}
 }
 
 // DaemonClientConnect dials the daemon metadata advertises, within one
@@ -2384,7 +2456,11 @@ func (c *DaemonClient) requestOnce(ctx context.Context, action DaemonAction) (Da
 		return nil, err
 	}
 	if response.Result.Err != nil {
-		return nil, DaemonRefusal{Message: *response.Result.Err}
+		refusal := DaemonRefusal{Message: *response.Result.Err}
+		if response.FailureCode != nil {
+			refusal.Code = *response.FailureCode
+		}
+		return nil, refusal
 	}
 	return response.Result.Ok, nil
 }
@@ -2847,7 +2923,7 @@ func (c *DaemonClient) StartSessionLifecycle(ctx context.Context, request Sessio
 	}
 	var failure *HttpApiError
 	if errors.As(err, &failure) {
-		return LifecycleReceipt{}, DaemonRefusal{Message: failure.Message}
+		return LifecycleReceipt{}, refusalOf(failure)
 	}
 	var refusal DaemonRefusal
 	if errors.As(err, &refusal) {
@@ -3019,7 +3095,7 @@ func (c *DaemonClient) MoveSession(ctx context.Context, request core.MoveSession
 func terminalActionRefusal(err error) error {
 	var failure *HttpApiError
 	if errors.As(err, &failure) {
-		return DaemonRefusal{Message: failure.Message}
+		return refusalOf(failure)
 	}
 	return err
 }
@@ -3073,7 +3149,7 @@ func (m *ManagementClient) Status(ctx context.Context) (DaemonStatus, error) {
 // Stop asks the daemon to stop, waiting up to StopTimeout for it to
 // acknowledge.
 func (m *ManagementClient) Stop(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, StopTimeout)
+	ctx, cancel := context.WithTimeout(ctx, stopTimeout())
 	defer cancel()
 	err := m.inner.Stop(ctx)
 	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -3081,6 +3157,9 @@ func (m *ManagementClient) Stop(ctx context.Context) error {
 	}
 	return err
 }
+
+// StopTimeoutDuration is the deadline for stopping a daemon.
+func StopTimeoutDuration() time.Duration { return stopTimeout() }
 
 // ConnectManagement dials whatever daemon the metadata file advertises.
 func ConnectManagement(ctx context.Context) (*ManagementClient, error) {
@@ -3235,10 +3314,19 @@ const (
 	// policy.
 	OrchestratorsProtocol         = SupervisorsProtocol + 1
 	preHTTPSessionActionsProtocol = OrchestratorsProtocol + 1
-	// ProtocolVersion: SshHostBare adds a locator variant that older
+	// sshHostBareProtocol: SshHostBare adds a locator variant that older
 	// clients cannot decode.
-	ProtocolVersion = preHTTPSessionActionsProtocol + 7
-	MaxFrameBytes   = 8 * 1024 * 1024
+	sshHostBareProtocol = preHTTPSessionActionsProtocol + 7
+	// unverifiedFeedErrorProtocol adds the unverified_events view error.
+	unverifiedFeedErrorProtocol = sshHostBareProtocol + 1
+	// Older daemons silently ignore provider_of_profile with an empty profile_id,
+	// launching Auto (Primary) instead of placing the copied session.
+	providerOfProfileProtocol = unverifiedFeedErrorProtocol + 1
+	// FailureCodeProtocol: a failed reply names its reason with
+	// `failure_code`, which an older client's strict reader rejects.
+	FailureCodeProtocol = providerOfProfileProtocol + 1
+	ProtocolVersion     = FailureCodeProtocol
+	MaxFrameBytes       = 8 * 1024 * 1024
 	// StopTimeout is how long a daemon is given to exit after it accepts a
 	// stop.
 	//

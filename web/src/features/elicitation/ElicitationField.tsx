@@ -1,3 +1,4 @@
+import { ActionCardOption } from '../../components/ActionCard';
 // One question control. Every option is a full-width touch row with a compact
 // 20px indicator, so the text uses the screen instead of a wide empty gutter.
 //
@@ -5,10 +6,11 @@
 // sanitized Markdown, and a preview that runs past ~6 lines collapses behind
 // an "Expand preview" toggle rather than pushing the answer off the sheet.
 
-import { Check, ChevronDown, ChevronUp, Eye, EyeOff } from 'lucide-react';
+import { Check, Eye, EyeOff } from 'lucide-react';
 import { useId, useState } from 'react';
-import type { ElicitationField, ElicitationOption } from '../../api/types';
+import type { ElicitationField } from '../../api/types';
 import { MarkdownContent } from '../../components/MarkdownContent';
+import { t, tf } from '../../l10n';
 import {
   FREE_TEXT_CHOICE,
   listValue,
@@ -45,7 +47,7 @@ function FieldHeading({
             *
           </span>
         )}
-        {field.required && <span className="sr-only"> (required)</span>}
+        {field.required && <span className="sr-only">{t(' (required)')}</span>}
       </label>
     </div>
   );
@@ -79,57 +81,6 @@ function OptionIndicator({ selected, multiple }: { selected: boolean; multiple: 
       } ${selected ? 'border-accent bg-accent text-accent-fg' : 'border-muted bg-transparent text-transparent'}`}
     >
       {selected && <Check className={multiple ? 'size-3.5' : 'size-3.5'} strokeWidth={3} />}
-    </span>
-  );
-}
-
-function OptionPreview({ text }: { text: string }) {
-  const [expanded, setExpanded] = useState(false);
-  const lineCount = text.split('\n').length;
-  const longPreview = lineCount > 6 || text.length > 480;
-  return (
-    <div className="mt-2 min-w-0">
-      <div className={longPreview && !expanded ? 'max-h-[7.5rem] overflow-hidden' : ''}>
-        <pre className="overflow-x-auto overflow-y-hidden rounded-md border border-line bg-bg p-2 font-mono text-[12px] leading-relaxed text-fg [overflow-anchor:none]">
-          <code>{text}</code>
-        </pre>
-      </div>
-      {longPreview && (
-        <button
-          type="button"
-          aria-expanded={expanded}
-          onClick={event => {
-            // The whole row is a label: keep the toggle from picking the option.
-            event.preventDefault();
-            event.stopPropagation();
-            setExpanded(current => !current);
-          }}
-          className="mt-1 inline-flex min-h-11 items-center gap-1 rounded px-1 text-xs font-medium text-accent hover:underline"
-        >
-          {expanded ? <ChevronUp className="size-3.5" aria-hidden /> : <ChevronDown className="size-3.5" aria-hidden />}
-          {expanded ? 'Collapse preview' : 'Expand preview'}
-        </button>
-      )}
-    </div>
-  );
-}
-
-function OptionBody({ option }: { option: ElicitationOption }) {
-  const { title, recommended } = splitRecommended(option.title);
-  return (
-    <span className="min-w-0 flex-1">
-      <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-        <span className="min-w-0 break-words text-[15px] font-medium text-fg">
-          {title || option.value}
-        </span>
-        {recommended && (
-          <span className="shrink-0 rounded-full border border-accent/40 bg-accent/15 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-accent">
-            Recommended
-          </span>
-        )}
-      </span>
-      {option.description && <FieldDescription text={option.description} />}
-      {option.preview && <OptionPreview text={option.preview} />}
     </span>
   );
 }
@@ -193,7 +144,7 @@ function TextControl({
           <button
             type="button"
             onClick={() => setRevealed(current => !current)}
-            aria-label={revealed ? 'Hide value' : 'Show value'}
+            aria-label={revealed ? t('Hide value') : t('Show value')}
             aria-pressed={revealed}
             disabled={disabled}
             className="absolute inset-y-0 right-0 inline-flex min-w-11 items-center justify-center rounded-r-lg text-muted hover:text-fg"
@@ -254,10 +205,10 @@ function NumberControl({
       {(field.minimum != null || field.maximum != null) && (
         <p className="mt-1 text-[13px] text-muted">
           {field.minimum != null && field.maximum != null
-            ? `Between ${field.minimum} and ${field.maximum}.`
+            ? tf('Between %v and %v.', field.minimum, field.maximum)
             : field.minimum != null
-              ? `At least ${field.minimum}.`
-              : `At most ${field.maximum}.`}
+              ? tf('At least %v.', field.minimum)
+              : tf('At most %v.', field.maximum ?? '')}
         </p>
       )}
       <FieldError id={`${id}-error`} message={error} />
@@ -298,7 +249,7 @@ function BooleanControl({
         />
         <OptionIndicator selected={value} multiple />
         <span className="min-w-0 flex-1 break-words text-[15px] font-medium text-fg">
-          {value ? 'Yes' : 'No'}
+          {value ? t('Yes') : t('No')}
         </span>
       </label>
       <FieldError id={`${id}-error`} message={error} />
@@ -327,6 +278,7 @@ function ChoiceControl({
   const multiple = field.kind === 'multi_select';
   const selectedList = listValue(value);
   const selectedSingle = textValue(value);
+  const firstSelectedIndex = field.options.findIndex(option => selectedList.includes(option.value));
   const multiField = field.kind === 'multi_select' ? field : null;
   const minimum = multiField
     ? multiField.required
@@ -356,57 +308,26 @@ function ChoiceControl({
             *
           </span>
         )}
-        {field.required && <span className="sr-only"> (required)</span>}
+        {field.required && <span className="sr-only">{t(' (required)')}</span>}
       </legend>
       {field.description && <FieldDescription text={field.description} />}
       {multiple && (minimum != null || maxItems != null) && (
         <p className="mt-1 text-[13px] text-muted">
           {minimum != null && maxItems != null
-            ? `Select ${minimum} to ${maxItems}.`
+            ? tf('Select %d to %d.', minimum, maxItems)
             : minimum != null
-              ? `Select at least ${minimum}.`
-              : `Select at most ${maxItems}.`}
+              ? tf('Select at least %d.', minimum)
+              : tf('Select at most %d.', maxItems ?? '')}
         </p>
       )}
       <div className="mt-2 space-y-2">
-        {field.options.map(option => {
-          const selected = multiple
-            ? selectedList.includes(option.value)
-            : selectedSingle === option.value;
-          return (
-            <label key={option.value} className={optionRowClass(selected)}>
-              <input
-                type={multiple ? 'checkbox' : 'radio'}
-                name={id}
-                value={option.value}
-                checked={selected}
-                onChange={() => toggle(option.value)}
-                disabled={disabled}
-                autoFocus={autoFocus && !multiple && selected}
-                className="sr-only"
-              />
-              <OptionIndicator selected={selected} multiple={multiple} />
-              <OptionBody option={option} />
-            </label>
-          );
+        {field.options.map((option, index) => {
+          const selected = multiple ? selectedList.includes(option.value) : selectedSingle === option.value;
+          const { title, recommended } = splitRecommended(option.title);
+          return <ActionCardOption key={option.value} index={index} label={title || option.value} recommended={recommended} description={option.description} markdownDescription preview={option.preview} selected={selected} multiple={multiple} radioName={multiple ? undefined : id} autoFocus={autoFocus && (multiple ? (firstSelectedIndex >= 0 ? index === firstSelectedIndex : index === 0) : (selectedSingle ? selected : index === 0))} disabled={disabled} onSelect={() => toggle(option.value)} />;
         })}
-        {showCustomChoice && (
-          <label className={optionRowClass(selectedSingle === FREE_TEXT_CHOICE)}>
-            <input
-              type="radio"
-              name={id}
-              value={FREE_TEXT_CHOICE}
-              checked={selectedSingle === FREE_TEXT_CHOICE}
-              onChange={() => onChange(FREE_TEXT_CHOICE)}
-              disabled={disabled}
-              className="sr-only"
-            />
-            <OptionIndicator selected={selectedSingle === FREE_TEXT_CHOICE} multiple={false} />
-            <span className="min-w-0 flex-1 break-words text-[15px] font-medium text-fg">
-              {customChoiceTitle || 'Other / Custom answer'}
-            </span>
-          </label>
-        )}
+        {showCustomChoice && <ActionCardOption index={field.options.length} label={customChoiceTitle || t('Other / Custom answer')} selected={selectedSingle === FREE_TEXT_CHOICE} radioName={id} autoFocus={autoFocus && selectedSingle === FREE_TEXT_CHOICE} disabled={disabled} onSelect={() => onChange(FREE_TEXT_CHOICE)} />}
+
       </div>
       <FieldError id={`${id}-error`} message={error} />
     </fieldset>
@@ -520,7 +441,7 @@ export function CompanionField({
       />
       <FieldError id={`${id}-error`} message={error} />
       {!error && (
-        <p className="mt-1 text-[12px] text-muted">Ctrl/Cmd+Enter submits.</p>
+        <p className="mt-1 text-[12px] text-muted">{t('Ctrl/Cmd+Enter submits.')}</p>
       )}
     </div>
   );

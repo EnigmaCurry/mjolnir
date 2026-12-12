@@ -193,7 +193,7 @@ func TestTheGitCacheCleanupHoldsNoAdmissionAndAHandoffCancelsIt(t *testing.T) {
 //
 // Hard-won: 8a928a08b: harness preflight inspected an unfinished checkout.
 func TestManagedCheckoutOverlapsPayloadAndFinishesBeforeFailedLaunchCleanup(t *testing.T) {
-	checkpointTestsRequireUnix(t)
+	skipLocalBareOnWindows(t)
 	const child = "MJ_TEST_CHECKOUT_PAYLOAD_OVERLAP"
 	if !checkpointTestsInChild(t, child, func(test *targets.IsolatedTest, root string) {
 		test.IsolatedStore(root).
@@ -204,7 +204,7 @@ func TestManagedCheckoutOverlapsPayloadAndFinishesBeforeFailedLaunchCleanup(t *t
 	}
 	installIsolatedWriter(t)
 	source := CommittedRepository(t)
-	root, err := filepath.EvalSymlinks(source)
+	root, err := core.EvalSymlinks(source)
 	requireNoError(t, err)
 	home := filepath.Join(core.CurrentDataLayout().Root(), "codex-home")
 	requireNoError(t, os.MkdirAll(home, 0o777))
@@ -219,7 +219,6 @@ func TestManagedCheckoutOverlapsPayloadAndFinishesBeforeFailedLaunchCleanup(t *t
 	createManagedWorktree := true
 	record.CreateManagedWorktree = &createManagedWorktree
 	record.NoProjectMemory = true
-	record.Oracle = false
 	requireNoError(t, store.SaveSession(&record))
 	controller, err := ControllerLoad()
 	requireNoError(t, err)
@@ -394,12 +393,27 @@ func TestProvisioningPermissionChangesRespectTargetOwnership(t *testing.T) {
 			}
 			detail := alternateErrorText(err)
 			if container {
-				if strings.Contains(detail, "target access settings changed") {
+				if strings.Contains(strings.ToLower(detail), "target access settings changed") {
 					t.Fatalf("%s", detail)
 				}
-			} else if !strings.Contains(detail, "target access settings changed before provisioning") {
+			} else if !strings.Contains(strings.ToLower(detail), "target access settings changed before provisioning") {
 				t.Fatalf("%s", detail)
 			}
 		})
+	}
+}
+
+func TestFailedStartupClearsPriorLifecycleFailureKind(t *testing.T) {
+	state := core.NewStateState()
+	session := store.CheckpointTestSession("startup-failure-kind")
+	session.SetLastFailure(core.SessionFailureDestruction, "worker bootstrap failed: cause")
+	state.Sessions.Insert(session.ID, session)
+	applyFailedNewSessionLaunch(&state, session.ID, "cause")
+	current := state.Sessions.GetShared(session.ID)
+	if current.FailureKind() != "" || current.LastFailure != nil {
+		t.Fatalf("raw startup failure retained kind: %+v", current.LastFailure)
+	}
+	if _, public := current.PublicError(); public {
+		t.Fatal("raw startup failure became a public lifecycle failure")
 	}
 }

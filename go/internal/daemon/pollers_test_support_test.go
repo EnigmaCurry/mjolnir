@@ -32,7 +32,7 @@ func podmanController(state core.SessionState) controller.Controller {
 	}
 	appState := core.NewStateState()
 	appState.Sessions.Insert(sessionID, core.SessionRecord{
-		Oracle:           true,
+
 		WorkspaceID:      core.DefaultWorkspaceID,
 		ID:               sessionID,
 		Title:            "poll target",
@@ -80,7 +80,7 @@ func (r *refreshReports) taken() []daemonfeed.ImageRefreshReport {
 // and answers to an event-triggered reconciliation are worth a notice.
 func (c *CredentialSyncNotices) notice(result *core.CredentialSyncResult, state *core.StateState) (string, bool) {
 	notice, ok := c.LeveledNotice(result, state, nil)
-	return notice.Text, ok
+	return notice.Text(), ok
 }
 
 // requireNoError fails t when err is not nil, as Rust's `unwrap()` panics.

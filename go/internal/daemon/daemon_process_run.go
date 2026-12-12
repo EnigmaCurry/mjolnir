@@ -28,6 +28,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/daemonfeed"
 	"github.com/BrokkAi/mjolnir/go/internal/githubrelevance"
 	"github.com/BrokkAi/mjolnir/go/internal/githubwatch"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/profilecatalog"
 	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
 	"github.com/BrokkAi/mjolnir/go/internal/sessionwiki"
@@ -37,12 +38,131 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/workerstaging"
 )
 
+// mailboxActorDigest contains only facts report reconciliation reads; transcript
+// chunks and relay cursors deliberately do not enter it.
+type mailboxActorDigest struct {
+	connected, hasSnapshot, hasLast, live, retry, protocolKnown                                  bool
+	last, liveOrdinal, finishOrdinal                                                             uint64
+	alive                                                                                        uint32
+	protocol                                                                                     uint32
+	execution                                                                                    core.RelayExecutionState
+	handbacks, finishes                                                                          int
+	queueError, loginFingerprint, retryIntent, recoveryCommand, recoveryNotice                   string
+	materializedExecution                                                                        uint8
+	recoverySubmitted                                                                            bool
+	activeTurn                                                                                   bool
+	activeCommand, steeredInto, queuedCommands, assessmentStatus, assessmentAction, retryCommand string
+	assessmentRevision                                                                           uint64
+	retrySubmitted                                                                               bool
+	requests                                                                                     core.SharedSnapshot[[]core.SubagentToolRequest]
+	completions                                                                                  core.SharedSnapshot[[]core.SubagentCompletion]
+}
+
+func mailboxDigest(view client.ManagedSessionView) mailboxActorDigest {
+	d := mailboxActorDigest{connected: view.Connected}
+	snapshot := view.Snapshot
+	if snapshot == nil {
+		return d
+	}
+	d.hasSnapshot = true
+	switch snapshot.Materialized.Execution.(type) {
+	case core.MaterializedExecutionStateIdle:
+		d.materializedExecution = 1
+	case core.MaterializedExecutionStateRunning:
+		d.materializedExecution = 2
+	case core.MaterializedExecutionStateClosing:
+		d.materializedExecution = 3
+	case core.MaterializedExecutionStateClosed:
+		d.materializedExecution = 4
+	}
+	d.activeTurn = snapshot.Materialized.ActiveTurn != nil
+	if active := snapshot.Materialized.ActiveTurn; active != nil {
+		d.activeCommand = active.CommandID
+		if active.SteeredInto != nil {
+			d.steeredInto = *active.SteeredInto
+		}
+	}
+	if len(snapshot.Materialized.QueuedPrompts) > 0 {
+		var ids strings.Builder
+		for _, prompt := range snapshot.Materialized.QueuedPrompts {
+			ids.WriteString(prompt.CommandID)
+			ids.WriteByte(0)
+		}
+		d.queuedCommands = ids.String()
+	}
+	d.requests, d.completions = snapshot.SubagentRequests, snapshot.SubagentCompletions
+	if snapshot.SubagentQueueError != nil {
+		d.queueError = *snapshot.SubagentQueueError
+	}
+	if last := snapshot.Materialized.LastTurnOutcome; last != nil {
+		d.hasLast, d.last = true, last.CompletedOrdinal
+	}
+	op := snapshot.Operational.Get()
+	if assessment := op.Assessment; assessment != nil {
+		d.assessmentRevision, d.assessmentStatus = assessment.Revision, string(assessment.Status)
+		if assessment.Action != nil {
+			d.assessmentAction = string(*assessment.Action)
+		}
+	}
+	if retry := op.CapacityRetry; retry != nil {
+		d.retryCommand, d.retrySubmitted = retry.CommandID, retry.Submitted
+	}
+	d.execution = op.Execution
+	d.handbacks, d.finishes = len(op.RecordedHandbacks), len(op.LocallyReportedFinishes)
+	for _, receipt := range op.LocallyReportedFinishes {
+		d.finishOrdinal = max(d.finishOrdinal, receipt.CompletedOrdinal)
+	}
+	if protocol := store.PublishedWorkerRelayProtocol(snapshot); protocol != nil {
+		d.protocolKnown, d.protocol = true, *protocol
+	}
+	if op.WorkLiveness != nil {
+		d.live, d.liveOrdinal, d.alive = true, op.WorkLiveness.CompletedOrdinal, op.WorkLiveness.Alive
+	}
+	d.retry = op.CapacityRetry != nil || op.RetryAssessmentPending || op.AuthenticationRetryIntent != nil || op.AuthenticationRetryWaiting != nil || op.JevRateLimit != nil
+	if recovery := op.Continuation.QuotaRecovery; recovery != nil {
+		d.retry = true
+		d.recoveryCommand, d.recoveryNotice, d.recoverySubmitted = recovery.CompletedCommandID, recovery.Notice, recovery.Submitted
+	}
+	if op.HeldLoginFingerprint != nil {
+		d.loginFingerprint = *op.HeldLoginFingerprint
+	}
+	if op.AuthenticationRetryIntent != nil {
+		d.retryIntent = *op.AuthenticationRetryIntent
+	}
+	return d
+}
+
+func (d mailboxActorDigest) deliveryChanged(other mailboxActorDigest) bool {
+	return d.connected != other.connected || d.protocolKnown != other.protocolKnown || d.protocol != other.protocol
+}
+
+func (r *RuntimeState) wakeMailboxActorChange(id string, old, next mailboxActorDigest) {
+	if old == next || r.ownerField == nil {
+		return
+	}
+	withOwner(r, func(owner *runtimeStateOwner) struct{} {
+		if _, ok := owner.indexes.reportParents.Get(id); ok &&
+			(old.connected != next.connected || old.hasSnapshot != next.hasSnapshot || old.requests != next.requests || old.completions != next.completions || old.queueError != next.queueError) {
+			r.mailboxWake.wakeParents(id)
+		}
+		// The child's delegation queue also affects its handback.
+		if relation := owner.controller().State.Subagents.GetShared(id); relation != nil {
+			r.mailboxWake.wakeChild(relation.ParentSessionID, id)
+		}
+		return struct{}{}
+	})
+}
+
 // RunDaemonProcess runs the daemon until it is asked to stop. ctx is the
 // process's runtime: it bounds the startup waits, and never the shutdown ones,
 // which always finish (the writer commits what it accepted before it stops).
 func RunDaemonProcess(ctx context.Context, launchID *string, logFile *string) error {
+	// The daemon serves clients in different languages, so its own text is
+	// English whatever its environment says; what it draws for a client takes
+	// that client's l10n.Localizer.
+	l10n.Configure(string(l10n.English))
 	if worker, found := core.FindWorkerAncestor(uint32(os.Getpid())); found {
-		slog.Warn(core.DaemonAncestryWarning(&worker), "worker_root", worker.Root)
+		slog.Warn("daemon ancestry warning", "detail", core.DaemonAncestryWarning(&worker), "worker_root", worker.Root)
 	}
 	// Checked before the store is locked so a bad value fails fast and leaves
 	// no daemon state behind.
@@ -110,7 +230,7 @@ func RunDaemonProcess(ctx context.Context, launchID *string, logFile *string) er
 		slog.Warn("could not read previous daemon launch identity", "error", readErr)
 	}
 	// Preserve the predecessor's identity until its crash has been reported.
-	reportUncleanPreviousDaemon(previousLaunch)
+	reportUncleanPreviousDaemon(previousLaunch, logFile)
 	maintainDaemonLaunchSidecar(sidecar, launchID, logFile)
 	databaseWriter, err := guard.StartDatabaseWriter()
 	if err != nil {
@@ -143,6 +263,19 @@ func RunDaemonProcess(ctx context.Context, launchID *string, logFile *string) er
 		maintainDaemonLaunchSidecar(sidecar, nil, nil)
 	}
 	return outcome.Err
+}
+
+func imageRefreshFailureNotice(report daemonfeed.ImageRefreshReportFailed) string {
+	return imageRefreshFailureWords(report).English()
+}
+
+// imageRefreshFailureWords is imageRefreshFailureNotice in pieces, for each
+// client's language to word.
+func imageRefreshFailureWords(report daemonfeed.ImageRefreshReportFailed) l10n.Message {
+	if report.Platform != "" {
+		return l10n.Msg("Could not pull image %s for %s on %s: %s", report.Image, report.Platform, report.Host, report.Error)
+	}
+	return l10n.Msg("Could not pull image %s on %s: %s", report.Image, report.Host, report.Error)
 }
 
 // listenerAddress is `listener.local_addr()`.
@@ -431,6 +564,7 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 	if !state.reviewerRuntime.Set(state) {
 		panic("reviewer runtime installed once")
 	}
+	state.mailboxWake.wakeUnchecked()
 	// Fires once the startup start of Apple's container service has finished,
 	// however it ended, so the image refresher's first look sees the service
 	// as startup left it instead of mid-start.
@@ -498,7 +632,7 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 			return retired
 		})
 		creates := len(createIntents)
-		created, err := state.recoverCreates(ctx, createIntents)
+		created, err := state.recoverCreates(ctx, cancellation, createIntents)
 		if err != nil {
 			return startupOwnership{}, err
 		}
@@ -517,7 +651,7 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 			return counts
 		})
 		state.resumeRetainedCleanups(ctx)
-		state.resumeStartupCleanups(ctx, true)
+		state.resumeStartupCleanups(ctx, cancellation, true)
 		slog.Info("daemon startup: recovery of moves, restarts and cleanups queued",
 			"moves", moves, "restarts", restarts, "creates", creates,
 			"retained_cleanups", counts.retained, "startup_cleanups", counts.startup)
@@ -781,16 +915,25 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 			// A background download is the daemon's own work, not a session's,
 			// so these notices carry an empty session id and reach every
 			// workspace.
-			var text string
+			var words l10n.Message
 			switch report := report.(type) {
 			case daemonfeed.ImageRefreshReportStarted:
-				text = fmt.Sprintf("Downloading image %s for %s…", report.Image, report.Host)
+				words = l10n.Msg("Downloading image %s for %s…", report.Image, report.Host)
 			case daemonfeed.ImageRefreshReportPulled:
-				text = fmt.Sprintf("Image %s is ready on %s.", report.Image, report.Host)
+				words = l10n.Msg("Image %s is ready on %s.", report.Image, report.Host)
 			case daemonfeed.ImageRefreshReportFailed:
-				text = fmt.Sprintf("Could not pull image %s on %s: %s", report.Image, report.Host, report.Error)
+				words = imageRefreshFailureWords(report)
+			case daemonfeed.ImageRefreshReportHostFailed:
+				switch report.Step {
+				case refreshStepPrepare:
+					words = l10n.Msg("Could not prepare the image refresh on %s: %s", report.Host, report.Error)
+				case refreshStepEngineStatus:
+					words = l10n.Msg("Could not check the container engine on %s: %s", report.Host, report.Error)
+				case refreshStepReconcile:
+					words = l10n.Msg("Could not reconcile Nitro sandbox images on %s: %s", report.Host, report.Error)
+				}
 			}
-			state.pushNotice("", text)
+			state.pushNoticeMsg("", words)
 		},
 		appleContainerSettled,
 		cancellation,
@@ -829,7 +972,9 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 		// An accepted origin-delta suspend waits on its worker, which owns the
 		// durable stop request; the next daemon resumes that wait.
 		var upgradeWork *core.UpgradeWork
-		if !loaded.State.Subagents.ContainsKey(sessionID) && !loaded.SuspendWaitIsWorkerOwned(sessionID) {
+		hosts, hostErr := windowsCleanupHosts(ctx, sessionID)
+		deferred := hostErr != nil || len(hosts) != 0
+		if !deferred && !loaded.State.Subagents.ContainsKey(sessionID) && !loaded.SuspendWaitIsWorkerOwned(sessionID) {
 			upgradeWork = startupWork.Clone()
 		}
 		id := sessionID
@@ -838,8 +983,15 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 			recoverCtx, stopRecovering := context.WithCancel(ctx)
 			defer stopRecovering()
 			defer context.AfterFunc(recoveryShutdown, stopRecovering)()
-			recovered := recoveryState.recoverSuspension(recoverCtx, id)
-			if recovered != nil && recoveryShutdown.Err() != nil && recoverCtx.Err() != nil {
+			var recovered error
+			if deferred {
+				recovered = afterStartupWindowsCleanupRecovery(recoverCtx, recoveryShutdown, func(ctx context.Context) error { return recoveryState.recoverSuspension(ctx, id) })
+			} else {
+				recovered = recoveryState.recoverSuspension(recoverCtx, id)
+			}
+			if recovered != nil && ((recoveryShutdown.Err() != nil && recoverCtx.Err() != nil) ||
+				(deferred && errors.Is(recovered, context.Canceled))) {
+				// A handoff leaves the durable operation for its successor.
 				return struct{}{}
 			}
 			update := LifecycleUpdate{SessionID: id, DeferredCleanup: false}
@@ -863,15 +1015,27 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 		recoveryState := state
 		recoveryShutdown := cancellation
 		updates := interruptedClose
-		upgradeWork := startupWork.Clone()
+		hosts, hostErr := windowsCleanupHosts(ctx, sessionID)
+		deferred := hostErr != nil || len(hosts) != 0
+		var upgradeWork *core.UpgradeWork
+		if !deferred {
+			upgradeWork = startupWork.Clone()
+		}
 		id := sessionID
 		interruptedCloseTasks = append(interruptedCloseTasks, core.Spawn(func() struct{} {
 			defer upgradeWork.Release()
 			recoverCtx, stopRecovering := context.WithCancel(ctx)
 			defer stopRecovering()
 			defer context.AfterFunc(recoveryShutdown, stopRecovering)()
-			recovered := recoveryState.recoverDestruction(recoverCtx, id)
-			if recovered != nil && recoveryShutdown.Err() != nil && recoverCtx.Err() != nil {
+			var recovered error
+			if deferred {
+				recovered = afterStartupWindowsCleanupRecovery(recoverCtx, recoveryShutdown, func(ctx context.Context) error { return recoveryState.recoverDestruction(ctx, id) })
+			} else {
+				recovered = recoveryState.recoverDestruction(recoverCtx, id)
+			}
+			if recovered != nil && ((recoveryShutdown.Err() != nil && recoverCtx.Err() != nil) ||
+				(deferred && errors.Is(recovered, context.Canceled))) {
+				// A handoff leaves the durable operation for its successor.
 				return struct{}{}
 			}
 			update := LifecycleUpdate{SessionID: id, DeferredCleanup: false}
@@ -1039,6 +1203,7 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 		}
 		feedUpdates := make(chan feedUpdate, 1)
 		feedPending := false
+		mailboxDigests := make(map[string]mailboxActorDigest)
 		defer func() {
 			// Stop both waits before the epilogue touches what they use. The
 			// listener stays open until the function returns, as Rust's does:
@@ -1124,7 +1289,7 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 			case <-backgroundPolicyTick:
 				progress.phase(servingPhaseBackgroundPolicy)
 				state.refreshBackgroundPolicies()
-				state.resumeStartupCleanups(ctx, false)
+				state.resumeStartupCleanups(ctx, cancellation, false)
 			case <-interruptedClose.Ready():
 				progress.phase(servingPhaseSuspensionRecovery)
 				completed, received, _ := interruptedClose.TryRecv()
@@ -1140,7 +1305,7 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 					cleanup, err := state.startDeferredCleanup(ctx, completed.SessionID)
 					if err != nil {
 						slog.Warn("could not continue cleanup after interrupted close", "session_id", completed.SessionID, "error", alternateText(err))
-						state.pushNotice(completed.SessionID, fmt.Sprintf("Could not continue container storage cleanup: %s", alternateText(err)))
+						state.pushNoticef(completed.SessionID, "Could not continue container storage cleanup: %s", alternateText(err))
 					} else {
 						cleanup.Close()
 					}
@@ -1180,6 +1345,9 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 					return nil
 				}
 				update := delivered.update
+				digest := mailboxDigest(update.View)
+				previousDigest, seenDigest := mailboxDigests[update.SessionID]
+				changedDigest := !seenDigest || digest != previousDigest
 				if raw := update.RawObservation; raw != nil && raw.Get().NativeSessionIsReady() &&
 					update.View.Snapshot != nil && update.View.Snapshot.WorkerBuild != nil {
 					build := *update.View.Snapshot.WorkerBuild
@@ -1212,6 +1380,7 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 							case changed:
 								if backend := state.quotaReportBackend(); backend != nil {
 									backend.profileCatalogField.RereadFailed(profile)
+									state.mailboxWake.wakeUnchecked()
 								}
 							}
 							return struct{}{}
@@ -1234,9 +1403,19 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 				if err := state.publishSession(ctx, update.SessionID, update.View); err != nil {
 					return err
 				}
-				// State is published before waking the delivery owner, so
-				// its readiness check observes the same session update.
-				store.NotifyMailboxOutboxChanged()
+				if changedDigest {
+					if !digest.connected && !digest.hasSnapshot {
+						delete(mailboxDigests, update.SessionID)
+					} else {
+						mailboxDigests[update.SessionID] = digest
+					}
+					state.wakeMailboxActorChange(update.SessionID, previousDigest, digest)
+				}
+				if previousDigest.deliveryChanged(digest) {
+					// State is published before waking the delivery owner, so
+					// its readiness check observes the same session update.
+					store.NotifyMailboxDeliveryTargetChanged(update.SessionID)
+				}
 			}
 		}
 	}()}

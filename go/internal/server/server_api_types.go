@@ -149,6 +149,10 @@ type ApiSession struct {
 	// a running session. Why a turn failed travels in LastTurnDiagnostic,
 	// which a single-session query fills.
 	Error *string `json:"error,omitempty" serde:"default"`
+	// ErrorKind is what kind of failure Error is, when the controller
+	// recorded one: "close", "restart", "move", "container_upgrade" or
+	// "destruction" for a lifecycle operation that did not finish.
+	ErrorKind core.SessionFailureKind `json:"error_kind,omitempty" serde:"default"`
 	// StorageProblem is why this session's target cannot take writes: its
 	// disk is full.
 	StorageProblem *string `json:"storage_problem,omitempty" serde:"default"`
@@ -238,7 +242,6 @@ type StartSessionRequest struct {
 	// Subagents omitted tries Mjolnir and may fall back to the selected
 	// harness's default.
 	Subagents    *core.SubagentPolicy `json:"subagents" serde:"default"`
-	Oracle       *bool                `json:"oracle,omitempty" serde:"default"`
 	OracleChoice *core.SubagentChoice `json:"oracle_choice,omitempty" serde:"default"`
 	// Review for this session: `off`, `push` or `inherit`. Omitted (nil)
 	// follows `[review]`.
@@ -393,6 +396,9 @@ const (
 	// RelayStateProjectionIntegrity: the event stream did not line up with
 	// what the daemon had projected.
 	RelayStateProjectionIntegrity RelayState = "projection_integrity"
+	// RelayStateUnverifiedEvents: the worker answered, but its events
+	// failed the daemon's digest-chain verification.
+	RelayStateUnverifiedEvents RelayState = "unverified_events"
 )
 
 // RelayStateOf is the state of a view: a recorded error outranks the
@@ -406,6 +412,8 @@ func RelayStateOf(connected bool, viewError *wiretypes.ViewError) RelayState {
 			return RelayStateTargetMissing
 		case wiretypes.ViewErrorKindProjectionIntegrity:
 			return RelayStateProjectionIntegrity
+		case wiretypes.ViewErrorKindUnverifiedEvents:
+			return RelayStateUnverifiedEvents
 		}
 	}
 	if connected {
@@ -659,6 +667,11 @@ type LaunchOptions struct {
 	Profiles          []LaunchProfile `json:"profiles"`
 	Targets           []LaunchTarget  `json:"targets"`
 	Bundles           []LaunchBundle  `json:"bundles"`
+	// RecentBundles lists the bundles of all stored sessions, including
+	// stopped rows omitted from the live feed, most recently active first.
+	// Each carries its latest session activity so a client can merge the
+	// live feed's newer activity into the same order.
+	RecentBundles []RecentBundle `json:"recent_bundles,omitempty" serde:"default"`
 	// Hosts has one entry per host that has published a capacity reading.
 	// The label is how a person names the host; it is never a locator or an
 	// address.
@@ -668,6 +681,12 @@ type LaunchOptions struct {
 	// never an error: a caller that cannot read a preference still has the
 	// lists.
 	Default *LaunchDefault `json:"default,omitempty" serde:"default"`
+}
+
+// RecentBundle is one bundle's latest session activity in LaunchOptions.
+type RecentBundle struct {
+	BundleID         string `json:"bundle_id"`
+	LastActivityAtMs int64  `json:"last_activity_at_ms"`
 }
 
 // LaunchProfile is one account this daemon can run work under. Rust:
@@ -922,6 +941,7 @@ func ApiSessionFromViewer(session *ViewerSession) ApiSession {
 		Relay:                     nil,
 		HasError:                  session.HasError,
 		Error:                     session.LaunchError,
+		ErrorKind:                 session.LaunchErrorKind,
 		StorageProblem:            session.StorageProblem,
 		ProfileLoginError:         nil,
 		CreatedAt:                 session.CreatedAt,
@@ -1144,8 +1164,9 @@ type FinishedReviewQuery struct {
 
 // WikiSearchQuery is the query of the wiki search. Rust: deny_unknown_fields.
 type WikiSearchQuery struct {
-	Q     *string `json:"q" serde:"default"`
-	Limit *uint   `json:"limit" serde:"default"`
+	Q        *string `json:"q" serde:"default"`
+	Limit    *uint   `json:"limit" serde:"default"`
+	UserOnly *bool   `json:"user_only" serde:"default"`
 }
 
 // WikiBriefQuery is the query of the wiki brief. Rust: deny_unknown_fields.
@@ -1164,4 +1185,5 @@ type WikiHitsQuery struct {
 	Q               string `json:"q"`
 	ContextMessages *uint  `json:"context_messages" serde:"default"`
 	PerMessageChars *uint  `json:"per_message_chars" serde:"default"`
+	UserOnly        *bool  `json:"user_only" serde:"default"`
 }

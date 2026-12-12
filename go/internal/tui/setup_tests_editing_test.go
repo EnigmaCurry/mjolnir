@@ -22,6 +22,13 @@ func TestSetupAddsARemoteRuntimeAndReportsInvalidFieldsWithoutLosingTheDraft(t *
 	dashboard.HandleKey(key('a'))
 	dashboard.HandlePaste("builder")
 	dashboard.HandleKey(key(tea.KeyEnter))
+	// The destination filled in the host. Emptied, it is the invalid field
+	// the save reports.
+	setupChoose(t, dashboard, "host")
+	for range "builder" {
+		dashboard.HandleKey(key(tea.KeyBackspace))
+	}
+	dashboard.HandleKey(key(tea.KeyEnter))
 	action := dashboard.HandleKey(setupCtrl('s'))
 	save, ok := action.(DashboardActionSaveSetup)
 	if !ok {
@@ -35,7 +42,7 @@ func TestSetupAddsARemoteRuntimeAndReportsInvalidFieldsWithoutLosingTheDraft(t *
 	if validation == nil {
 		t.Fatal("a machine without a host validates")
 	}
-	dashboard.SetupSaved(save.Generation, core.Config{}, errors.New(validation.Error()))
+	dashboard.SetupSaved(save.Generation, core.Config{}, false, errors.New(validation.Error()))
 	dialog := setupDialog(t, dashboard)
 	if dialog.notice == nil || !strings.Contains(*dialog.notice, "SSH host") {
 		t.Fatalf("notice = %v", dialog.notice)
@@ -71,7 +78,7 @@ func TestSetupAddsARemoteRuntimeAndReportsInvalidFieldsWithoutLosingTheDraft(t *
 		t.Fatalf("builder-docker = %#v", saved.Targets["builder-docker"])
 	}
 	generation := setupDialog(t, dashboard).generation
-	dashboard.SetupSaved(generation, core.Config{}, errors.New("disk full"))
+	dashboard.SetupSaved(generation, core.Config{}, false, errors.New("disk full"))
 	dialog = setupDialog(t, dashboard)
 	if dialog.saving {
 		t.Fatal("a failed save leaves Settings saving")

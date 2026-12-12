@@ -576,6 +576,12 @@ func (r ReviewConfig) Trigger() ReviewTrigger {
 
 func (r ReviewConfig) IsPush() bool { return r.Trigger() == ReviewTriggerPush }
 
+// ReviewWithoutOracle reports whether Settings enables before-push review
+// by default without configuring a [[subagents.oracle]] model.
+func (c *Config) ReviewWithoutOracle() bool {
+	return c != nil && c.Review.IsPush() && !c.Subagents.OracleConfigured()
+}
+
 // ForSession is this configuration as it applies to a session with session's
 // choice (nil for none). The effective reviewer list enables review unless
 // the session chose Off.
@@ -1027,7 +1033,7 @@ type JevConfig struct {
 func DefaultJevConfig() JevConfig { return JevConfig{Enabled: true} }
 
 // String is Rust's Debug for JevConfig, which never shows the key.
-func (j JevConfig) String() string {
+func (j JevConfig) String() string { //l10n:ignore debug form for logs and test failures
 	return fmt.Sprintf("JevConfig { enabled: %t, fastino_key_set: %t }", j.Enabled, j.FastinoKey != nil)
 }
 
@@ -1552,8 +1558,7 @@ func (i ImagesConfig) validate(bundles map[string]ProjectBundle) error {
 			imagesReportedUnknownBundles.ids[bundleID] = struct{}{}
 			imagesReportedUnknownBundles.Unlock()
 			if !reported {
-				slog.Warn(fmt.Sprintf("image assignments for unknown bundle %s are ignored; the entry is retained in config.toml",
-					debugString(bundleID)), "bundle", bundleID)
+				slog.Warn("image assignments for unknown bundle are ignored; the entry is retained in config.toml", "bundle_id", bundleID)
 			}
 			continue
 		}
@@ -1587,6 +1592,8 @@ func (i ImagesConfig) isDefault() bool { return i.Repository == nil && len(i.Bun
 // actually look like. Machines is carried through from the file so the
 // Settings screen can edit hosts directly.
 type Config struct {
+	// Language is the language the interface is shown in.
+	Language     LanguageChoice
 	SessionsSide SessionsSide
 	// SidebarSize is the shared Sessions sidebar size, independent of the
 	// selected workspace.
@@ -1677,6 +1684,7 @@ type storedConfig struct {
 	// ShowStoppedSessions is a retired session filter. Files written before
 	// version 7 may still carry it, so it is accepted and dropped.
 	ShowStoppedSessions bool           `json:"show_stopped_sessions" toml:"show_stopped_sessions"`
+	Language            LanguageChoice `json:"language" toml:"language"`
 	SessionsSide        SessionsSide   `json:"sessions_side" toml:"sessions_side"`
 	SidebarSize         PaneSize       `json:"sidebar_size" toml:"sidebar_size"`
 	Advanced            AdvancedConfig `json:"advanced" toml:"advanced"`
@@ -1715,6 +1723,7 @@ type storedConfig struct {
 // order.
 func (s storedConfig) MarshalJSON() ([]byte, error) {
 	var object serdeObject
+	object.fieldUnless(s.Language.isDefault(), "language", s.Language)
 	object.fieldUnless(s.SessionsSide.isDefault(), "sessions_side", s.SessionsSide)
 	object.fieldUnless(s.SidebarSize.IsDefault(), "sidebar_size", s.SidebarSize)
 	object.fieldUnless(s.Advanced.isDefault(), "advanced", s.Advanced)
@@ -1751,6 +1760,7 @@ func (s *storedConfig) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	value := storedConfig{
+		Language:     DefaultLanguageChoice(),
 		SessionsSide: DefaultSessionsSide(),
 		SidebarSize:  PaneSizeStandard,
 		Advanced:     DefaultAdvancedConfig(),
@@ -1776,6 +1786,7 @@ func (s *storedConfig) UnmarshalJSON(data []byte) error {
 	}
 	plain := map[string]any{
 		"show_stopped_sessions": &value.ShowStoppedSessions,
+		"language":              &value.Language,
 		"sessions_side":         &value.SessionsSide,
 		"sidebar_size":          &value.SidebarSize,
 		"advanced":              &value.Advanced,
@@ -2026,8 +2037,7 @@ func interpretTarget(id string, value any, version uint32) (interpretedTarget, e
 		fused := kind == "apple-container" && !hasMachine && version <= 11
 		if !fused {
 			for _, key := range newlyUnknownTargetKeys(id, kind, table) {
-				slog.Warn(fmt.Sprintf("target %s (%s) has a key Mjolnir does not use, %s; it is ignored",
-					debugString(id), kind, debugString(key)), "target", id, "key", key)
+				slog.Warn("target has an unused key; it is ignored", "target_id", id, "kind", kind, "key", key)
 			}
 			target, err := UnmarshalStoredTargetJSON(data)
 			if err != nil {
@@ -2162,6 +2172,7 @@ func configFromStored(stored storedConfig) (Config, error) {
 		bundles = map[string]ProjectBundle{}
 	}
 	return Config{
+		Language:        stored.Language,
 		SessionsSide:    stored.SessionsSide,
 		SidebarSize:     stored.SidebarSize,
 		Advanced:        stored.Advanced,
@@ -2239,6 +2250,7 @@ func storedConfigFrom(config Config) storedConfig {
 		delete(machines, LocalMachineID)
 	}
 	return storedConfig{
+		Language:     config.Language,
 		SessionsSide: config.SessionsSide,
 		SidebarSize:  config.SidebarSize,
 		Advanced:     config.Advanced,
@@ -2272,6 +2284,7 @@ func storedConfigFrom(config Config) storedConfig {
 // DefaultConfig is Config's Default.
 func DefaultConfig() Config {
 	return Config{
+		Language:        DefaultLanguageChoice(),
 		SessionsSide:    DefaultSessionsSide(),
 		SidebarSize:     PaneSizeStandard,
 		Advanced:        DefaultAdvancedConfig(),
@@ -2557,8 +2570,8 @@ func (c Config) EnsureTargetEnabled(id string) (TargetTemplate, error) {
 		return nil, errors.New(notice)
 	}
 	if _, disabled := c.DisabledTargets[id]; disabled {
-		return nil, RefusalPrecondition(fmt.Sprintf(
-			"runtime %s is turned off; turn it on in Settings › Runtimes or choose another", debugString(id)))
+		return nil, RefusalPreconditionf(
+			"runtime %s is turned off; turn it on in Settings › Runtimes or choose another", debugString(id))
 	}
 	return target, nil
 }
@@ -2718,10 +2731,7 @@ func (c Config) WithLocalTargets() Config {
 		id       string
 		template TargetTemplate
 	}
-	var defaults []candidate
-	if HostRunsWorkers {
-		defaults = append(defaults, candidate{"localhost", TargetTemplateLocalBare{}})
-	}
+	defaults := []candidate{{"localhost", TargetTemplateLocalBare{}}}
 	if runtime.GOOS != "darwin" {
 		defaults = append(defaults, candidate{"podman", TargetTemplateLocalPodman{ContainerTemplate: container}})
 	}
@@ -2778,6 +2788,23 @@ var warnedYoloPaths = struct {
 	sync.Mutex
 	paths map[string]struct{}
 }{paths: map[string]struct{}{}}
+
+// ConfigLanguageFrom is the `language` setting of the config at path, read
+// without loading the rest: it is what a command line needs to word its first
+// message. ok is false when the file is missing, unreadable or malformed
+// (normal startup reports that) or names no language.
+func ConfigLanguageFrom(path string) (language string, ok bool) {
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		return "", false
+	}
+	document, err := parseTOMLDocument(string(contents))
+	if err != nil {
+		return "", false
+	}
+	language, ok = document["language"].(string)
+	return language, ok
+}
 
 // ConfigLoadFrom reads the config from path, returning DefaultConfig when the
 // file is missing and an error when it is malformed or was written by a newer
@@ -2852,11 +2879,17 @@ func ConfigLoadFrom(path string) (Config, error) {
 		config Config
 		err    error
 	}
-	result := WithSecretResolver(SecretResolverBeside(path), func() read {
+	load := func() read {
 		var config Config
 		err := json.Unmarshal(data, &config)
 		return read{config, err}
-	})
+	}
+	var result read
+	if currentSecretScope().resolver == nil && SecretsPathBeside(path) == SecretsPath() {
+		result = load()
+	} else {
+		result = WithSecretResolver(SecretResolverBeside(path), load)
+	}
 	if result.err != nil {
 		return Config{}, configSchemaError(path, sourceForLocation, result.err)
 	}
@@ -2905,7 +2938,7 @@ func ConfigUpdateWithLocalTargetsAt[T any](path string, edit func(*Config) (T, e
 		return Config{}, zero, err
 	}
 	guard := &ConfigReadGuard{lock: lock, path: path}
-	defer guard.Close()
+	defer guard.Close() //nolint:errcheck // lock file: closing releases the lock; nothing is written
 	return ConfigUpdateLocked(guard, edit)
 }
 
@@ -2953,7 +2986,7 @@ func ConfigUpdateTo[T any](path string, edit func(*Config) (T, error)) (Config, 
 		var zero T
 		return Config{}, zero, err
 	}
-	defer lock.Close()
+	defer lock.Close() //nolint:errcheck // lock file: closing releases the lock; nothing is written
 	return configUpdateToLocked(path, edit)
 }
 
@@ -3037,7 +3070,7 @@ func (c Config) SaveTo(path string) error {
 	if err != nil {
 		return err
 	}
-	defer lock.Close()
+	defer lock.Close() //nolint:errcheck // lock file: closing releases the lock; nothing is written
 	return c.saveToLocked(path)
 }
 

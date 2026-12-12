@@ -5,6 +5,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -12,12 +13,15 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/BrokkAi/acp-go/jsonvalue"
 
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
+	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
 // settingsRequest is `settings_request`: a GET without a body, a POST with one,
@@ -229,7 +233,16 @@ func TestSettingsRoutesHideLiteralSecretsAndSaveThroughTheSharedModel(t *testing
 		{editURI, `{"page": ["subagents", "straightforward", "1"], "edit": {"kind": "set", "path": ["subagents", "straightforward", "1", "model"], "choice": "sonnet"}}`},
 		{saveURI, `{"page": ["subagents", "straightforward", "1"]}`},
 		{editURI, `{"page": ["subagents", "straightforward", "1"], "edit": {"kind": "remove", "path": ["subagents", "straightforward", "1"]}}`},
+		// Machines asks for an SSH destination where other collections ask
+		// for a name: the page says so, and the destination names the
+		// machine after its host and fills in the host and the user.
+		{pageURI, `{"path": ["machines"]}`},
+		{editURI, `{"page": ["machines"], "edit": {"kind": "add", "path": ["machines"], "name": "ops@builder.example.test"}}`},
 		{saveURI, `{"page": ["subagents", "straightforward"]}`},
+		// A browser in French: the page and the refusal come back in its
+		// language.
+		{pageURI, `{"path": [], "language": "fr"}`},
+		{editURI, `{"page": ["subagents"], "edit": {"kind": "set", "path": ["subagents", "max_concurrent"], "text": "99"}, "language": "fr"}`},
 	}
 	saves := 0
 	for _, step := range steps {
@@ -269,6 +282,9 @@ func TestSettingsRoutesHideLiteralSecretsAndSaveThroughTheSharedModel(t *testing
 				if status != http.StatusOK {
 					t.Fatalf("%d %s", status, body)
 				}
+				if strings.Contains(body, `"warnings"`) {
+					t.Fatalf("unexpected warning when review is off: %s", body)
+				}
 			}
 		} else if status != http.StatusOK {
 			t.Fatalf("%s: %d %s", uri, status, body)
@@ -280,6 +296,27 @@ func TestSettingsRoutesHideLiteralSecretsAndSaveThroughTheSharedModel(t *testing
 	}
 	if saves != 3 {
 		t.Fatalf("saves = %d, want 3: subtle refusal, same-provider refusal, then a clean save", saves)
+	}
+
+	// Saving with push review enabled and no oracle returns a non-blocking warning.
+	openedAgainStatus, openedAgainBody := settingsRequest(app, cookie, "/api/v1/settings", nil)
+	if openedAgainStatus != http.StatusOK {
+		t.Fatal(openedAgainBody)
+	}
+	openedAgain := mustParse(t, openedAgainBody)
+	pushDraft := valueMember(openedAgain, "draft").(jsonvalue.Object)
+	pushDraft.Set("review", jsonvalue.Object{
+		{Key: "reviewers", Value: []any{jsonvalue.Object{{Key: "model", Value: "claude-sonnet-4-6"}}}},
+	})
+	pushRequest := jsonvalue.Object{
+		{Key: "original", Value: valueMember(openedAgain, "original")},
+		{Key: "draft", Value: pushDraft},
+		{Key: "page", Value: []any{}},
+	}
+	pushEncoded := mustMarshal(t, pushRequest)
+	pushStatus, pushBody := settingsRequest(app, cookie, saveURI, &pushEncoded)
+	if pushStatus != http.StatusOK || !strings.Contains(pushBody, "Before-push review is enabled by default") {
+		t.Fatalf("review on without oracle: %d %s", pushStatus, pushBody)
 	}
 
 	for _, body := range bodies {
@@ -461,15 +498,18 @@ func TestSettingsReviewAutoconfigureReturnsPresetDraftWithoutSaving(t *testing.T
 	}
 }
 
-func TestSettingsGuardianPageInjectsDetectedGpus(t *testing.T) {
-	if !inIsolatedStore(t, "TestSettingsGuardianPageInjectsDetectedGpus") {
+func TestSettingsGuardianPageClearsGpuDevice(t *testing.T) {
+	if !inIsolatedStore(t, "TestSettingsGuardianPageClearsGpuDevice") {
 		return
 	}
 	server := newTestServer(t, anySnapshot())
-	server.options.SetSubagentBackend(&viewerTestBackend{guardianGPUs: []core.GuardianGpuDevice{{Index: 2, Name: "Test GPU"}}})
+	server.options.SetSubagentBackend(&viewerTestBackend{})
 	app := serve(server.options)
 	cookie := loginCookie(t, app)
-	_, draft := client.DraftOpen(&core.Config{})
+	configuration := &core.Config{}
+	index := uint32(7)
+	configuration.Guardian.GpuDevice = &index
+	_, draft := client.DraftOpen(configuration)
 	page := mustMarshal(t, jsonvalue.Object{
 		{Key: "path", Value: []any{"guardian"}},
 		{Key: "draft", Value: draft},
@@ -495,15 +535,26 @@ func TestSettingsGuardianPageInjectsDetectedGpus(t *testing.T) {
 	if valueMember(gpu, "control") != "choice" {
 		t.Fatalf("control = %v, want choice", valueMember(gpu, "control"))
 	}
-	found := false
 	choices, _ := valueMember(gpu, "choices").([]any)
+	labels := map[string]bool{}
 	for _, choice := range choices {
-		if valueMember(choice, "label") == "GPU 2: Test GPU" {
-			found = true
+		if label, ok := valueMember(choice, "label").(string); ok {
+			labels[label] = true
 		}
 	}
-	if !found {
-		t.Fatalf("no choice offers the detected GPU: %s", body)
+	if len(choices) != 2 || !labels["Automatic"] || !labels["GPU 7 (configured)"] {
+		t.Fatalf("unexpected choices: %s", body)
+	}
+	edit := mustMarshal(t, jsonvalue.Object{
+		{Key: "draft", Value: draft}, {Key: "page", Value: []any{"guardian"}},
+		{Key: "edit", Value: mustParse(t, `{"kind":"set","path":["guardian","gpu_device"],"choice":null}`)},
+	})
+	status, body = settingsRequest(app, cookie, "/api/v1/settings/edit", &edit)
+	if status != http.StatusOK {
+		t.Fatalf("%d %s", status, body)
+	}
+	if got := valueMember(valueMember(valueMember(mustParse(t, body), "draft"), "guardian"), "gpu_device"); got != nil {
+		t.Fatalf("gpu_device = %v", got)
 	}
 }
 
@@ -610,5 +661,233 @@ func TestSettingsSaveAcceptsOmittedDefaultedSection(t *testing.T) {
 	}
 	if config.Phone.Enabled {
 		t.Fatal("phone.enabled was not saved")
+	}
+}
+
+// machineProbeBackend answers a machine check from the web Settings page the
+// way the daemon's probe would, and records what it was asked.
+type machineProbeBackend struct {
+	*profileBackend
+	findings map[core.MachineID]wiretypes.MachineFinding
+	asked    []client.DiscoverSetupRequest
+}
+
+func (b *machineProbeBackend) MachineDiscoverSetup(_ context.Context, request client.DiscoverSetupRequest) (client.SetupDetection, error) {
+	b.asked = append(b.asked, request)
+	detection := client.SetupDetection{ProfileReadiness: map[string]*string{}, Scope: request.Scope, Config: core.DefaultConfig()}
+	for _, machine := range request.Machines {
+		detection.Machines = append(detection.Machines, wiretypes.MachineRuntimeProbe{
+			MachineID: machine.First,
+			Machine:   machine.Second,
+			Finding:   b.findings[machine.First],
+		})
+	}
+	return detection, nil
+}
+
+// The web Settings page asks machines what they run through the settings
+// edit route, as the terminal's Settings asks through the machine route. The
+// two sides change independently: the browser holds a draft whose secrets are
+// hidden, sends it with a machine's Test or the Runtimes page's Detect
+// runtimes, and must get back the same draft with the runtimes found added,
+// the answer to show, and no secret.
+func TestTheWebSettingsMachineActionsAddWhatMachinesRunAndSayWhyOneDidNot(t *testing.T) {
+	if !inIsolatedStore(t, "TestTheWebSettingsMachineActionsAddWhatMachinesRunAndSayWhyOneDidNot") {
+		return
+	}
+	const secret = "sk-literal-secret-0d93e1"
+	path := core.ConfigPath()
+	home := filepath.Join(filepath.Dir(path), "claude-home")
+	if err := os.MkdirAll(home, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	writeConfig(t, path, fmt.Sprintf(
+		"version = %d\n\n[profiles.claude]\nkind = \"claude\"\nhome = %s\n\n[profiles.claude.environment]\nANTHROPIC_API_KEY = \"%s\"\n",
+		core.ConfigVersion, strconv.Quote(home), secret,
+	))
+	user := "dev"
+	builder := core.SshConnection{Host: "builder.example.test", User: &user, ExtraArgs: []string{}}
+	backend := &machineProbeBackend{
+		profileBackend: &profileBackend{},
+		findings: map[core.MachineID]wiretypes.MachineFinding{
+			"builder": wiretypes.MachineFindingAnswered{
+				Runtimes: []wiretypes.DaemonPair[string, core.TargetTemplate]{
+					{First: "builder", Second: core.TargetTemplateSshBare{SSH: builder, Permissions: core.PermissionModeGuardian, WorkspacePrefix: core.DefaultWorkspacePrefix}},
+					{First: "builder-docker", Second: core.TargetTemplateSshDocker{SSH: builder, ContainerTemplate: core.ContainerTemplate{
+						Image: client.DefaultImage, PullPolicy: core.ImagePullPolicyAuto, WorkspaceStorage: core.PodmanWorkspaceStoragePodmanVolume{},
+					}}},
+				},
+				Rejected: []wiretypes.RejectedRuntime{
+					{Kind: "podman", Label: "Podman", Detail: "Podman is not installed."},
+					{Kind: "apple-container", Label: "Apple container", Detail: "Apple container runs on macOS only.", Unsupported: true},
+				},
+			},
+			"refuser": wiretypes.MachineFindingUnreachable{
+				Detail:      "`ssh refuser true` failed: Permission denied (publickey).",
+				Remediation: "Install your public key on the host with `ssh-copy-id refuser`.",
+			},
+		},
+	}
+	server := apiOptionsWithClientState(t, &FakeBackend{dashboardBackend: backend}, nil, absentPreferencesPath(t), nil)
+	app := serve(server.options)
+	cookie := loginCookie(t, app)
+
+	status, body := settingsRequest(app, cookie, "/api/v1/settings", nil)
+	if status != http.StatusOK {
+		t.Fatalf("%d %s", status, body)
+	}
+	draft := valueMember(mustParse(t, body), "draft")
+	edit := func(page []string, change string) any {
+		t.Helper()
+		request := jsonvalue.Object{{Key: "draft", Value: draft}, {Key: "page", Value: mustParse(t, mustMarshal(t, page))}, {Key: "edit", Value: mustParse(t, change)}}
+		text := mustMarshal(t, request)
+		status, body := settingsRequest(app, cookie, "/api/v1/settings/edit", &text)
+		if status != http.StatusOK {
+			t.Fatalf("%v %s: %d %s", page, change, status, body)
+		}
+		if strings.Contains(body, secret) {
+			t.Fatalf("a literal secret reached the browser: %s", body)
+		}
+		response := mustParse(t, body)
+		draft = valueMember(response, "draft")
+		return response
+	}
+	answer := func(response any, field string) string {
+		text, _ := valueMember(response, field).(string)
+		return text
+	}
+
+	added := edit([]string{"machines"}, `{"kind": "add", "path": ["machines"], "name": "dev@builder.example.test"}`)
+	if !strings.Contains(mustMarshal(t, valueMember(valueMember(added, "page"), "actions")), `"machine.test"`) {
+		t.Fatalf("the new machine's page offers no Test: %s", mustMarshal(t, valueMember(added, "page")))
+	}
+	tested := edit([]string{"machines", "builder"}, `{"kind": "action", "id": "machine.test"}`)
+	if len(backend.asked) != 1 || len(backend.asked[0].Machines) != 1 || backend.asked[0].Machines[0].First != "builder" {
+		t.Fatalf("asked %+v, want builder alone", backend.asked)
+	}
+	if asked, ok := backend.asked[0].Machines[0].Second.(core.MachineSsh); !ok || asked.SSH.Host != "builder.example.test" || asked.SSH.User == nil || *asked.SSH.User != "dev" {
+		t.Fatalf("asked %+v, want the draft's connection", backend.asked[0].Machines[0].Second)
+	}
+	const want = "dev@builder.example.test answered. Added its runtimes: builder, builder-docker. Save to use them. " +
+		"Not available there: Podman. Detect runtimes on the Runtimes page says why."
+	if got := answer(tested, "notice"); got != want {
+		t.Fatalf("notice = %q\nwant      %q", got, want)
+	}
+	for _, runtime := range []string{"builder", "builder-docker"} {
+		if machine := valueMember(valueMember(valueMember(draft, "targets"), runtime), "machine"); machine != "builder" {
+			t.Fatalf("%s runs on %v, want builder", runtime, machine)
+		}
+	}
+
+	edit([]string{"machines"}, `{"kind": "add", "path": ["machines"], "name": "refuser"}`)
+	refused := edit([]string{"machines", "refuser"}, `{"kind": "action", "id": "machine.test"}`)
+	if got := answer(refused, "error"); !strings.Contains(got, "SSH to refuser failed.") || !strings.Contains(got, "ssh-copy-id refuser") {
+		t.Fatalf("error = %q", got)
+	}
+	if runtime := valueMember(valueMember(draft, "targets"), "refuser"); runtime != nil {
+		t.Fatalf("a machine that did not answer gained a runtime: %v", runtime)
+	}
+
+	// Detect runtimes on the Runtimes page asks every machine in the draft
+	// at once and says, a line each, what it left out and why.
+	backend.asked = nil
+	detected := edit([]string{"targets"}, `{"kind": "action", "id": "targets.detect"}`)
+	if len(backend.asked) != 1 || backend.asked[0].Scope != client.DetectScopeRuntimes ||
+		len(backend.asked[0].Machines) != 2 || backend.asked[0].Machines[0].First != "builder" || backend.asked[0].Machines[1].First != "refuser" {
+		t.Fatalf("asked %+v, want builder and refuser for runtimes", backend.asked)
+	}
+	const detectedWant = "Every usable runtime found is already listed.\n\nLeft out:\n" +
+		"Podman on builder: Podman is not installed.\n" +
+		"refuser: `ssh refuser true` failed: Permission denied (publickey). Fix: Install your public key on the host with `ssh-copy-id refuser`."
+	if got := answer(detected, "notice"); got != detectedWant {
+		t.Fatalf("notice = %q\nwant      %q", got, detectedWant)
+	}
+}
+
+// The daemon draws each browser's settings in that browser's language while
+// its own stays English. French and English requests made at the same time
+// each get exactly the page they would get alone, so no request's language
+// reaches another's text.
+func TestSettingsPagesAreDrawnInTheLanguageOfEachRequest(t *testing.T) {
+	if !inIsolatedStore(t, "TestSettingsPagesAreDrawnInTheLanguageOfEachRequest") {
+		return
+	}
+	writeConfig(t, core.ConfigPath(), fmt.Sprintf("version = %d\n", core.ConfigVersion))
+	app := serve(newTestServer(t, anySnapshot()).options)
+	cookie := loginCookie(t, app)
+	status, body := settingsRequest(app, cookie, "/api/v1/settings", nil)
+	if status != http.StatusOK {
+		t.Fatalf("%d %s", status, body)
+	}
+	draft := valueMember(mustParse(t, body), "draft")
+
+	type call struct{ uri, body string }
+	pageAt := func(language any, path ...any) call {
+		request := jsonvalue.Object{{Key: "draft", Value: draft}, {Key: "path", Value: append([]any{}, path...)}}
+		if language != nil {
+			request.Set("language", language)
+		}
+		return call{"/api/v1/settings/page", mustMarshal(t, request)}
+	}
+	page := func(language any) call { return pageAt(language) }
+	// A refused edit answers with a reason, which is the model's own text.
+	edit := func(language any) call {
+		request := jsonvalue.Object{
+			{Key: "draft", Value: draft},
+			{Key: "page", Value: []any{"subagents"}},
+			{Key: "edit", Value: mustParse(t, `{"kind": "set", "path": ["subagents", "max_concurrent"], "text": "99"}`)},
+		}
+		if language != nil {
+			request.Set("language", language)
+		}
+		return call{"/api/v1/settings/edit", mustMarshal(t, request)}
+	}
+	answer := func(c call) string {
+		status, body := settingsRequest(app, cookie, c.uri, &c.body)
+		if status != http.StatusOK {
+			t.Errorf("%s: %d %s", c.uri, status, body)
+		}
+		return body
+	}
+	// What each request answers when it is the only one.
+	// The Interface page words the theme from core's labels, which take the
+	// request's language like the rest of the page.
+	calls := []call{page("fr"), page(nil), page("xx"), page(nil), edit("fr"), edit(nil), pageAt("fr", "interface"), pageAt(nil, "interface")}
+	alone := make([]string, len(calls))
+	for i, c := range calls {
+		alone[i] = answer(c)
+	}
+	if !strings.Contains(alone[0], `"breadcrumb":["Paramètres"]`) || !strings.Contains(alone[4], `"error":"Saisissez un nombre entier de 1 à 64."`) {
+		t.Fatalf("the French requests were not answered in French:\n%s\n%s", alone[0], alone[4])
+	}
+	if !strings.Contains(alone[1], `"breadcrumb":["Settings"]`) || !strings.Contains(alone[5], `"error":"Enter a whole number from 1 to 64."`) {
+		t.Fatalf("the requests without a language were not answered in English:\n%s\n%s", alone[1], alone[5])
+	}
+	if !strings.Contains(alone[6], "Minuit") || !strings.Contains(alone[7], "Midnight") || strings.Contains(alone[7], "Minuit") {
+		t.Fatalf("the Interface page did not word the theme in each request's language:\n%s\n%s", alone[6], alone[7])
+	}
+	if alone[2] != alone[1] {
+		t.Fatalf("a language without a catalog was not answered in English:\n%s", alone[2])
+	}
+	status, body = settingsRequest(app, cookie, "/api/v1/settings?language=fr", nil)
+	if status != http.StatusOK || !strings.Contains(body, `"breadcrumb":["Paramètres"]`) {
+		t.Fatalf("opening Settings in French: %d %s", status, body)
+	}
+
+	var wait sync.WaitGroup
+	for round := range 8 {
+		for i, c := range calls {
+			wait.Add(1)
+			go func() {
+				defer wait.Done()
+				if got := answer(c); got != alone[i] {
+					t.Errorf("round %d: %s %s answered\n%s\nwhen alone it answers\n%s", round, c.uri, c.body, got, alone[i])
+				}
+			}()
+		}
+	}
+	wait.Wait()
+	if got := l10n.Active(); got != l10n.English {
+		t.Fatalf("the daemon's own language became %s", got)
 	}
 }

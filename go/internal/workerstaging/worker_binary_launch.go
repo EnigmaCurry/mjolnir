@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -38,6 +39,8 @@ type WorkerFilePreparation struct {
 	ExpectedStoreID string
 	CandidateID     string
 	WorkerProtocol  uint32
+	// WindowsMemorySeedRunner is prepared before the session permit for refresh or candidate staging.
+	WindowsMemorySeedRunner *WindowsStoreRunner
 }
 
 const (
@@ -96,11 +99,16 @@ func PromptStarted(sessionID string, history LaunchHistory, commandID string) (b
 func DisableMbxCacheShims(sessionID string, backend *core.TargetsTargetLocator, workerRoot string, executor core.CommandExecutor, reason string) {
 	cleanup := RemoveGeneratedMbxShims(executor, backend, workerRoot)
 	cleanupNote := ""
+	switch {
+	case errors.Is(cleanup, core.ErrOperationCancelled):
+		slog.Debug("removing marked shared-mbx launchers was cancelled", "error", cleanup, "session_id", sessionID)
+	case cleanup != nil:
+		slog.Warn("could not remove marked shared-mbx launchers", "error", cleanup, "session_id", sessionID)
+	}
 	if cleanup != nil {
-		slog.Warn("could not remove marked shared-mbx launchers: "+cleanup.Error(), "session_id", sessionID)
 		cleanupNote = fmt.Sprintf(" Mjolnir could not remove its marked launchers: %s.", cleanup)
 	}
-	slog.Warn("shared mbx is unavailable in this container: "+reason, "session_id", sessionID)
+	slog.Warn("shared mbx is unavailable in this container", "reason", reason, "session_id", sessionID)
 	executor.NotifyNotice(fmt.Sprintf(
 		"The Rust build cache is unavailable in this container: %s.%s The session will start without it.",
 		reason, cleanupNote))
@@ -109,9 +117,17 @@ func DisableMbxCacheShims(sessionID string, backend *core.TargetsTargetLocator, 
 // BuildCacheConfigRoots is the distinct `XDG_CONFIG_HOME` values of the
 // launch's target and harness environments, in Rust path order.
 func BuildCacheConfigRoots(launch *core.WorkerLaunchConfig) []string {
+	target := core.SshHostOsPosix
+	if runtime.GOOS == "windows" {
+		target = core.SshHostOsWindows
+	}
+	return BuildCacheConfigRootsForTarget(launch, target)
+}
+
+func BuildCacheConfigRootsForTarget(launch *core.WorkerLaunchConfig, target core.SshHostOs) []string {
 	var roots []string
 	for _, environment := range []map[string]string{launch.TargetEnvironment, launch.Environment} {
-		root, ok := environment["XDG_CONFIG_HOME"]
+		root, ok := core.LookupEnvironmentForTarget(environment, "XDG_CONFIG_HOME", target)
 		if !ok || slices.ContainsFunc(roots, func(existing string) bool { return comparePathOrder(existing, root) == 0 }) {
 			continue
 		}
@@ -138,6 +154,14 @@ func comparePathOrder(a, b string) int {
 // ApplyJevSettings carries the Jev settings to the worker's launch
 // environment. The harness supervisor excludes the worker's Fastino key.
 func ApplyJevSettings(launch *core.WorkerLaunchConfig, config *core.JevConfig) {
+	target := core.SshHostOsPosix
+	if runtime.GOOS == "windows" {
+		target = core.SshHostOsWindows
+	}
+	ApplyJevSettingsForTarget(launch, config, target)
+}
+
+func ApplyJevSettingsForTarget(launch *core.WorkerLaunchConfig, config *core.JevConfig, target core.SshHostOs) {
 	if launch.TargetEnvironment == nil {
 		launch.TargetEnvironment = map[string]string{}
 	}
@@ -145,9 +169,9 @@ func ApplyJevSettings(launch *core.WorkerLaunchConfig, config *core.JevConfig) {
 		launch.Environment = map[string]string{}
 	}
 	for _, environment := range []map[string]string{launch.TargetEnvironment, launch.Environment} {
-		delete(environment, core.FastinoKeyEnvironment)
+		core.RemoveEnvironmentForTarget(environment, core.FastinoKeyEnvironment, target)
 		if !config.Enabled {
-			environment[core.DisabledEnvironment] = "1"
+			core.SetEnvironmentForTarget(environment, core.DisabledEnvironment, "1", target)
 		}
 	}
 	key, err := config.ResolveFastinoKey()
@@ -156,7 +180,7 @@ func ApplyJevSettings(launch *core.WorkerLaunchConfig, config *core.JevConfig) {
 		slog.Warn("Jev will use the shared proxy key", "error", err.Error())
 	case key != nil:
 		// The worker takes the key from its target launch environment.
-		launch.TargetEnvironment[core.FastinoKeyEnvironment] = *key
+		core.SetEnvironmentForTarget(launch.TargetEnvironment, core.FastinoKeyEnvironment, *key, target)
 	}
 }
 
@@ -207,14 +231,14 @@ func LaunchWorkspacePaths(checkout core.Checkout, bundle *core.ProjectBundle, ba
 
 // ApplyAwsLaunchEnvironment points the harness at the AWS provider files
 // installed by staging.
-func ApplyAwsLaunchEnvironment(environment map[string]string, targetProfileHome string, source *core.AwsCredentialSource) {
-	delete(environment, "AWS_DEFAULT_PROFILE")
-	environment["AWS_PROFILE"] = source.Environment["AWS_PROFILE"]
+func ApplyAwsLaunchEnvironment(environment map[string]string, targetProfileHome string, source *core.AwsCredentialSource, targetOS core.SshHostOs) {
+	core.RemoveEnvironmentForTarget(environment, "AWS_DEFAULT_PROFILE", targetOS)
+	core.SetEnvironmentForTarget(environment, "AWS_PROFILE", source.Environment["AWS_PROFILE"], targetOS)
 	for _, file := range [][2]string{
 		{"AWS_SHARED_CREDENTIALS_FILE", core.AwsCredentialsEmptyCredentialsFile},
 		{"AWS_CONFIG_FILE", core.AwsCredentialsConfigFile},
 	} {
-		environment[file[0]] = core.Text(core.Join(targetProfileHome, file[1]))
+		core.SetEnvironmentForTarget(environment, file[0], core.Text(core.Join(targetProfileHome, file[1])), targetOS)
 	}
 }
 
@@ -241,6 +265,10 @@ func WorkerLaunchConfig(session *core.SessionRecord, profile *core.HarnessProfil
 // the caller; this function takes ownership of it. pinnedMemoryKey is the
 // legacy project-memory key a host migration pinned; nil when none is.
 func WorkerLaunchConfigWithCheckout(session *core.SessionRecord, checkout core.Checkout, profile *core.HarnessProfile, bundle *core.ProjectBundle, backend *core.TargetsTargetLocator, workerWorkspace LaunchWorkspace, target *core.TargetRuntimeSettings, targetEnvironment map[string]string, config *core.Config, awsSource *core.AwsCredentialSource, pinnedMemoryKey *string) (core.WorkerLaunchConfig, *core.ProjectMemoryLaunchConfig, string, error) {
+	return WorkerLaunchConfigWithCheckoutAndResolver(session, checkout, profile, bundle, backend, workerWorkspace, target, targetEnvironment, config, awsSource, pinnedMemoryKey, nil)
+}
+
+func WorkerLaunchConfigWithCheckoutAndResolver(session *core.SessionRecord, checkout core.Checkout, profile *core.HarnessProfile, bundle *core.ProjectBundle, backend *core.TargetsTargetLocator, workerWorkspace LaunchWorkspace, target *core.TargetRuntimeSettings, targetEnvironment map[string]string, config *core.Config, awsSource *core.AwsCredentialSource, pinnedMemoryKey *string, resolver *core.CodexProviderResolver) (core.WorkerLaunchConfig, *core.ProjectMemoryLaunchConfig, string, error) {
 	fail := func(err error) (core.WorkerLaunchConfig, *core.ProjectMemoryLaunchConfig, string, error) {
 		return core.WorkerLaunchConfig{}, nil, "", err
 	}
@@ -258,7 +286,7 @@ func WorkerLaunchConfigWithCheckout(session *core.SessionRecord, checkout core.C
 	// discovery and Muse's single-repository check read that list.
 	visited := []string{primary}
 	for _, directory := range workerWorkspace.WorkingDirectories {
-		visited = append(visited, core.Join(visited[len(visited)-1], directory))
+		visited = append(visited, core.ResolveChildDirectoryForSSH(backend.HostOS(), visited[len(visited)-1], directory))
 	}
 	cwd := visited[len(visited)-1]
 	visited = visited[:len(visited)-1]
@@ -286,21 +314,14 @@ func WorkerLaunchConfigWithCheckout(session *core.SessionRecord, checkout core.C
 		return fail(fmt.Errorf("%s ACP does not support multiple workspace roots; use a single-repository bundle",
 			profile.Kind.DisplayName()))
 	}
-	// A Windows host has no `sh` for the generated launcher: it runs the
-	// harness's own executable from `PATH` (`Ambient`).
-	var bridgeCommand string
-	var bridgeArgs []string
-	if backend.HostOS().IsWindows() {
-		var err error
-		bridgeCommand, bridgeArgs, err = core.WindowsAmbientLaunch(profile.Kind, executionPolicy)
-		if err != nil {
-			return fail(err)
-		}
-	} else {
-		bridgeCommand, bridgeArgs = BridgeLaunch(profile.Kind, executionPolicy)
-	}
+	bridgeCommand, bridgeArgs := BridgeLaunch(profile.Kind, executionPolicy)
 	if targetEnvironment == nil {
 		targetEnvironment = map[string]string{}
+	}
+	if backend.HostOS().IsWindows() {
+		normalized := make(map[string]string, len(targetEnvironment))
+		core.ApplyEnvironmentForTarget(normalized, targetEnvironment, backend.HostOS())
+		targetEnvironment = normalized
 	}
 	engine, isContainer := backend.ContainerEngine()
 	podmanContainer := isContainer && engine == "podman"
@@ -309,7 +330,7 @@ func WorkerLaunchConfigWithCheckout(session *core.SessionRecord, checkout core.C
 		// Provisioning writes inherited settings to this file under the
 		// container's configured home. A root Podman worker can have
 		// HOME=/root, so the session Git config includes the file by path.
-		targetEnvironment[core.SessionGitConfigIncludePath] = "/home/hel/.gitconfig"
+		core.SetEnvironmentForTarget(targetEnvironment, core.SessionGitConfigIncludePath, "/home/hel/.gitconfig", backend.HostOS())
 	}
 	// The turn bounds are read by the worker process, which re-execs with a
 	// cleared environment, so a value set for the daemon cannot reach it by
@@ -322,22 +343,22 @@ func WorkerLaunchConfigWithCheckout(session *core.SessionRecord, checkout core.C
 	// re-execs with a cleared environment.
 	for _, name := range []string{"MJ_TURN_STALL_TIMEOUT_MS", "MJ_TURN_TOOL_STALL_TIMEOUT_MS", "RUST_LOG"} {
 		if value, ok := os.LookupEnv(name); ok && utf8.ValidString(value) {
-			targetEnvironment[name] = value
+			core.SetEnvironmentForTarget(targetEnvironment, name, value, backend.HostOS())
 		}
 	}
 	// The build cache reaches the harness, its terminals, and the reviewer
 	// sidecar, all of which run Cargo through the mbx shim.
 	if buildCache := session.BuildCache; buildCache != nil {
-		targetEnvironment["MBX_CACHE_DIR"] = buildCache.Directory
+		core.SetEnvironmentForTarget(targetEnvironment, "MBX_CACHE_DIR", buildCache.Directory, backend.HostOS())
 		if nitroBuildCache {
-			delete(targetEnvironment, "MJ_MBX_CONFIG_DIR")
+			core.RemoveEnvironmentForTarget(targetEnvironment, "MJ_MBX_CONFIG_DIR", backend.HostOS())
 		} else {
 			// A private snapshot of the host's policy, staged before launch.
-			targetEnvironment["MJ_MBX_CONFIG_DIR"] = ContainerMbxConfigDirectory
+			core.SetEnvironmentForTarget(targetEnvironment, "MJ_MBX_CONFIG_DIR", ContainerMbxConfigDirectory, backend.HostOS())
 			// The root the container was created with, whatever the host's
 			// configuration says now.
 			if root := buildCache.TargetRoot; root != nil {
-				targetEnvironment["MBX_TARGET_ROOT"] = core.Text(*root)
+				core.SetEnvironmentForTarget(targetEnvironment, "MBX_TARGET_ROOT", core.Text(*root), backend.HostOS())
 			}
 		}
 		// Compiler symlinks name this worker's private executable. Sharing
@@ -346,39 +367,40 @@ func WorkerLaunchConfigWithCheckout(session *core.SessionRecord, checkout core.C
 		if err != nil {
 			return fail(err)
 		}
-		targetEnvironment[core.SessionMbxBinEnv] = core.Text(core.Join(workerRoot, "bin"))
-		targetEnvironment["MBX_SHIMS_DIR"] = core.Text(core.Join(workerRoot, "mbx-shims"))
+		core.SetEnvironmentForTarget(targetEnvironment, core.SessionMbxBinEnv, core.Text(core.Join(workerRoot, "bin")), backend.HostOS())
+		core.SetEnvironmentForTarget(targetEnvironment, "MBX_SHIMS_DIR", core.Text(core.Join(workerRoot, "mbx-shims")), backend.HostOS())
 		// The per-build summary and savings lines are for a human at a
 		// terminal; in a harness session they only add noise to Cargo
 		// output.
-		targetEnvironment["MBX_SUMMARY"] = "off"
-		targetEnvironment["MBX_SAVINGS"] = "off"
+		core.SetEnvironmentForTarget(targetEnvironment, "MBX_SUMMARY", "off", backend.HostOS())
+		core.SetEnvironmentForTarget(targetEnvironment, "MBX_SAVINGS", "off", backend.HostOS())
 	}
-	environment := maps.Clone(targetEnvironment)
-	maps.Copy(environment, profile.Environment.Resolved())
+	environment := make(map[string]string, len(targetEnvironment))
+	core.ApplyEnvironmentForTarget(environment, targetEnvironment, backend.HostOS())
+	core.ApplyEnvironmentForTarget(environment, profile.Environment.Resolved(), backend.HostOS())
 	// Only the placement may set the Nitro mbx launch directive.
 	nitroMbxDirective := core.SessionNitroMbxEnv
-	delete(targetEnvironment, nitroMbxDirective)
-	delete(environment, nitroMbxDirective)
+	core.RemoveEnvironmentForTarget(targetEnvironment, nitroMbxDirective, backend.HostOS())
+	core.RemoveEnvironmentForTarget(environment, nitroMbxDirective, backend.HostOS())
 	if nitroBuildCache {
-		targetEnvironment[nitroMbxDirective] = "1"
+		core.SetEnvironmentForTarget(targetEnvironment, nitroMbxDirective, "1", backend.HostOS())
 		// The engine owns the remote settings in the guest process
 		// environment.
 		remotePrefix := core.MbxRemoteEnvPrefix
 		maps.DeleteFunc(targetEnvironment, func(name, _ string) bool { return strings.HasPrefix(name, remotePrefix) })
 		maps.DeleteFunc(environment, func(name, _ string) bool { return strings.HasPrefix(name, remotePrefix) })
 		for _, key := range []string{"MBX_CACHE_DIR", "MBX_SHIMS_DIR", "MJ_MBX_BIN"} {
-			environment[key] = targetEnvironment[key]
+			core.SetEnvironmentForTarget(environment, key, targetEnvironment[key], backend.HostOS())
 		}
-		delete(environment, "MJ_MBX_CONFIG_DIR")
+		core.RemoveEnvironmentForTarget(environment, "MJ_MBX_CONFIG_DIR", backend.HostOS())
 	}
 	if awsSource != nil {
-		ApplyAwsLaunchEnvironment(environment, targetProfileHome, awsSource)
+		ApplyAwsLaunchEnvironment(environment, targetProfileHome, awsSource, backend.HostOS())
 	}
 	// This ownership fact is generated by the controller, so a profile
 	// cannot impersonate another session or turn a child into a top-level
 	// sender.
-	environment["MJ_SESSION_ID"] = sessionID
+	core.SetEnvironmentForTarget(environment, "MJ_SESSION_ID", sessionID, backend.HostOS())
 	if session.Target != nil && session.Target.SkillsScope() == core.SkillsScopeLocalhost {
 		// Harnesses clear their environment. Host CLI commands must still
 		// address the daemon that created this session, including named
@@ -387,26 +409,26 @@ func WorkerLaunchConfigWithCheckout(session *core.SessionRecord, checkout core.C
 		if err != nil {
 			return fail(fmt.Errorf("resolve host Mjolnir configuration directory: %w", err))
 		}
-		environment["MJ_CONFIG_DIR"] = configDir
+		core.SetEnvironmentForTarget(environment, "MJ_CONFIG_DIR", configDir, backend.HostOS())
 		dataDir, err := core.AbsolutePath(core.CurrentDataLayout().Root())
 		if err != nil {
 			return fail(fmt.Errorf("resolve host Mjolnir data directory: %w", err))
 		}
-		environment["MJ_DATA_DIR"] = dataDir
+		core.SetEnvironmentForTarget(environment, "MJ_DATA_DIR", dataDir, backend.HostOS())
 		if instance, ok := core.InstanceName(); ok {
-			environment["MJ_INSTANCE"] = instance
+			core.SetEnvironmentForTarget(environment, "MJ_INSTANCE", instance, backend.HostOS())
 		} else {
-			delete(environment, "MJ_INSTANCE")
+			core.RemoveEnvironmentForTarget(environment, "MJ_INSTANCE", backend.HostOS())
 		}
 	}
-	profile.Kind.ConfigureStagedHomeEnvironment(targetProfileHome, environment)
-	if err := profile.ConfigureExecutionEnvironment(executionPolicy, environment); err != nil {
+	profile.Kind.ConfigureStagedHomeEnvironmentForTarget(targetProfileHome, backend.HostOS(), environment)
+	if err := profile.ConfigureExecutionEnvironmentForTarget(executionPolicy, environment, backend.HostOS()); err != nil {
 		return fail(err)
 	}
 	// The project's identity also keys the shared tool cache and names the
 	// Claude project directory, so it is worked out for every session. Only
 	// the memory launch config below depends on the session's choice.
-	projectMemory, err := ProjectMemoryLaunch(session, checkout, bundle, primary, additional, targetProfileHome, workerWorkspace.ParentWorktree, pinnedMemoryKey)
+	projectMemory, err := ProjectMemoryLaunch(session, checkout, bundle, primary, additional, targetProfileHome, backend, workerWorkspace.ParentWorktree, pinnedMemoryKey)
 	if err != nil {
 		return fail(err)
 	}
@@ -415,7 +437,11 @@ func WorkerLaunchConfigWithCheckout(session *core.SessionRecord, checkout core.C
 	if err != nil {
 		return fail(err)
 	}
-	historySocket := core.Join(sessionWorkerRoot, "control.sock")
+	historyOS := core.SshHostOsPosix
+	if _, windows := targets.WindowsTargetOf(backend); windows {
+		historyOS = core.SshHostOsWindows
+	}
+	historySocket := core.JoinForSSH(historyOS, sessionWorkerRoot, "control.sock")
 	projectMemory.HistorySocket = &historySocket
 	if cache := target.ToolCache; cache != nil {
 		workerRoot, err := core.WorkerRoot(backend, sessionID)
@@ -429,30 +455,28 @@ func WorkerLaunchConfigWithCheckout(session *core.SessionRecord, checkout core.C
 			{"MJ_TOOL_CACHE_HOME", core.Text(private)},
 			{"MJ_NX_HOME_DIR", cache.NxHome},
 		} {
-			targetEnvironment[setting[0]] = setting[1]
-			environment[setting[0]] = setting[1]
+			core.SetEnvironmentForTarget(targetEnvironment, setting[0], setting[1], backend.HostOS())
+			core.SetEnvironmentForTarget(environment, setting[0], setting[1], backend.HostOS())
 		}
 	}
 	if profile.Kind == core.HarnessKindClaude {
-		environment["CLAUDE_CODE_PROJECT_DIR_NAME"] = ProjectMemoryReplicaSlug(projectMemory.ProjectKey, sessionID)
+		core.SetEnvironmentForTarget(environment, "CLAUDE_CODE_PROJECT_DIR_NAME", ProjectMemoryReplicaSlug(projectMemory.ProjectKey, sessionID), backend.HostOS())
 		if session.NoProjectMemory {
 			// Claude Code reads and offers its auto-memory directory unless
 			// told not to. Set after the profile's own environment so the
 			// session's choice wins.
-			environment[ClaudeDisableAutoMemoryEnv] = "1"
+			core.SetEnvironmentForTarget(environment, ClaudeDisableAutoMemoryEnv, "1", backend.HostOS())
 		}
 	}
 	var memory *core.ProjectMemoryLaunchConfig
-	// A Windows worker binds no helper sockets, so it has no project memory
-	// replica or history server to point at.
-	if !session.NoProjectMemory && !backend.HostOS().IsWindows() {
+	if !session.NoProjectMemory {
 		memory = &projectMemory
 	}
-	ApplyClaudeSetupToken(environment, profile.Kind, core.ClaudeOauthTokenPath(session.LastProfile))
-	excludedEnvironment := ExcludeHarnessEnvironment(session.LastProfile, profile, environment)
+	ApplyClaudeSetupTokenForTarget(environment, profile.Kind, core.ClaudeOauthTokenPath(session.LastProfile), backend.HostOS())
+	excludedEnvironment := excludeHarnessEnvironmentWithResolverForTarget(session.LastProfile, profile, environment, resolver, backend.HostOS())
 	if session.NoGithubCredentials {
-		core.RemoveGithubAuthenticationEnvironment(environment)
-		core.RemoveGithubAuthenticationEnvironment(targetEnvironment)
+		core.RemoveGithubAuthenticationEnvironmentForTarget(environment, backend.HostOS())
+		core.RemoveGithubAuthenticationEnvironmentForTarget(targetEnvironment, backend.HostOS())
 	}
 	if isContainer && profile.Kind == core.HarnessKindClaude {
 		// Claude Code rejects bypassPermissions under uid 0 unless it is
@@ -460,22 +484,30 @@ func WorkerLaunchConfigWithCheckout(session *core.SessionRecord, checkout core.C
 		// container engine can run the session as root. Podman and Nitro
 		// always do. Docker and Apple container do when the image user is
 		// root, as on the default session-base image.
-		environment["IS_SANDBOX"] = "1"
+		core.SetEnvironmentForTarget(environment, "IS_SANDBOX", "1", backend.HostOS())
 	}
 	// Placement owns this directive; profile/target environment cannot
 	// enable system-package installation on a bare target.
-	delete(environment, core.SessionProjectToolsRoots)
-	delete(targetEnvironment, core.SessionProjectToolsRoots)
+	core.RemoveEnvironmentForTarget(environment, core.SessionProjectToolsRoots, backend.HostOS())
+	core.RemoveEnvironmentForTarget(targetEnvironment, core.SessionProjectToolsRoots, backend.HostOS())
 	if isContainer {
 		roots, err := launchJSONString(append([]string{primary}, additional...))
 		if err != nil {
 			return fail(err)
 		}
-		environment[core.SessionProjectToolsRoots] = roots
+		core.SetEnvironmentForTarget(environment, core.SessionProjectToolsRoots, roots, backend.HostOS())
+	}
+	if backend.HostOS().IsWindows() {
+		normalized := make(map[string]string, len(environment))
+		core.ApplyEnvironmentForTarget(normalized, environment, backend.HostOS())
+		environment = normalized
+		normalizedTarget := make(map[string]string, len(targetEnvironment))
+		core.ApplyEnvironmentForTarget(normalizedTarget, targetEnvironment, backend.HostOS())
+		targetEnvironment = normalizedTarget
 	}
 	approvalChoices := config.ProfileApprovalChoices(*profile)
 	var authenticationMarker *string
-	if name, ok := pathStripPrefix(profile.AuthenticationMarker(), profile.Home); ok {
+	if name, ok := pathStripPrefix(profile.AuthenticationMarkerWithResolver(resolver), profile.Home); ok {
 		authenticationMarker = &name
 	}
 	// A Windows host spells every path with `\`. Only these fields name
@@ -501,7 +533,15 @@ func WorkerLaunchConfigWithCheckout(session *core.SessionRecord, checkout core.C
 		copied.RepositoryRoots = maps.Clone(memory.RepositoryRoots)
 		launchMemory = &copied
 	}
+	var windowsWorkerStore string
+	if _, windows := targets.WindowsTargetOf(backend); windows {
+		windowsWorkerStore, err = StoreRoot(backend, sessionID)
+		if err != nil {
+			return fail(err)
+		}
+	}
 	launch := core.WorkerLaunchConfig{
+		WindowsWorkerStore:    windowsWorkerStore,
 		CPUAccounting:         backend.CPUAccounting(),
 		NoGithubCredentials:   session.NoGithubCredentials,
 		Oracle:                false,
@@ -566,11 +606,23 @@ var reportedExclusions struct {
 // Saying so once per profile is enough: the launch config is rebuilt for
 // every recovery check, and the variables do not change between them.
 func ExcludeHarnessEnvironment(profileID string, profile *core.HarnessProfile, environment map[string]string) []string {
+	return excludeHarnessEnvironmentWithResolver(profileID, profile, environment, nil)
+}
+
+func excludeHarnessEnvironmentWithResolver(profileID string, profile *core.HarnessProfile, environment map[string]string, resolver *core.CodexProviderResolver) []string {
+	target := core.SshHostOsPosix
+	if runtime.GOOS == "windows" {
+		target = core.SshHostOsWindows
+	}
+	return excludeHarnessEnvironmentWithResolverForTarget(profileID, profile, environment, resolver, target)
+}
+
+func excludeHarnessEnvironmentWithResolverForTarget(profileID string, profile *core.HarnessProfile, environment map[string]string, resolver *core.CodexProviderResolver, target core.SshHostOs) []string {
 	before := maps.Clone(environment)
-	excluded := profile.ExcludeHarnessEnvironment(environment)
+	excluded := profile.ExcludeHarnessEnvironmentForTarget(environment, resolver, target)
 	var removed []string
 	for _, name := range excluded {
-		if _, ok := before[name]; ok {
+		if _, _, ok := core.LookupEnvironmentKeyForTarget(before, name, target); ok {
 			removed = append(removed, name)
 		}
 	}
@@ -596,19 +648,67 @@ func ExcludeHarnessEnvironment(profileID string, profile *core.HarnessProfile, e
 // HarnessRuntimePolicy is where a worker on backend gets its harness. Local
 // work follows core.LocalHarnessRuntime.
 func HarnessRuntimePolicy(backend *core.TargetsTargetLocator) core.HarnessRuntimePolicy {
+	if _, ok := targets.WindowsTargetOf(backend); ok {
+		return core.HarnessRuntimePolicyManaged
+	}
+	host := harnessHostImage
 	switch backend.Kind {
 	case core.TargetsTargetLocatorLocalBare:
-		return core.LocalHarnessRuntime()
+		host = harnessHostThisMachine
 	case core.TargetsTargetLocatorAwsEc2, core.TargetsTargetLocatorSshBare, core.TargetsTargetLocatorSshHostBare:
-		// A Windows host has no managed Node.js install; the harness runs as
-		// the host provides it.
-		if WindowsHost(backend) != nil {
-			return core.HarnessRuntimePolicyAmbient
-		}
-		return core.HarnessRuntimePolicyManaged
+		host = harnessHostBareMachine
 	default:
+	}
+	return harnessRuntimeOn(backend.HostOS(), host)
+}
+
+// TemplateHarnessRuntimePolicy is HarnessRuntimePolicy for the sessions
+// template places, before any of them has a locator.
+func TemplateHarnessRuntimePolicy(template core.TargetTemplate) core.HarnessRuntimePolicy {
+	host := harnessHostImage
+	switch template.(type) {
+	case core.TargetTemplateLocalBare:
+		host = harnessHostThisMachine
+	case core.TargetTemplateSshBare, core.TargetTemplateAwsEc2:
+		host = harnessHostBareMachine
+	case core.TargetTemplateAppleContainer, core.TargetTemplateLocalDocker, core.TargetTemplateLocalPodman,
+		core.TargetTemplateSshAppleContainer, core.TargetTemplateSshDocker, core.TargetTemplateSshNitro,
+		core.TargetTemplateSshPodman:
+	}
+	return harnessRuntimeOn(template.HostOS(), host)
+}
+
+// harnessHost is where a worker runs, as far as where its harness comes from
+// goes.
+type harnessHost int
+
+const (
+	// harnessHostThisMachine is this controller's machine: a local bare
+	// session.
+	harnessHostThisMachine harnessHost = iota
+	// harnessHostBareMachine is another machine the worker runs on directly:
+	// an SSH host or an EC2 instance.
+	harnessHostBareMachine
+	// harnessHostImage is a container, whose image provides the harness.
+	harnessHostImage
+)
+
+// harnessRuntimeOn is the one answer HarnessRuntimePolicy and
+// TemplateHarnessRuntimePolicy give.
+func harnessRuntimeOn(os core.SshHostOs, host harnessHost) core.HarnessRuntimePolicy {
+	// Windows bare hosts prepare the same managed harness as other bare hosts.
+	if os.IsWindows() && host != harnessHostImage {
+		return core.HarnessRuntimePolicyManaged
+	}
+	switch host {
+	case harnessHostThisMachine:
+		return core.LocalHarnessRuntime()
+	case harnessHostBareMachine:
+		return core.HarnessRuntimePolicyManaged
+	case harnessHostImage:
 		return core.HarnessRuntimePolicyAmbient
 	}
+	panic("unclassified harness host")
 }
 
 // WorkerRunsInImage is whether the worker's own environment is an image's:

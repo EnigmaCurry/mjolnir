@@ -21,6 +21,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/checkpoint"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/sessiontypes"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
 	"github.com/BrokkAi/mjolnir/go/internal/transcript"
@@ -150,6 +151,7 @@ type StandaloneSession struct {
 	LatestCredentialSyncSignal *core.CredentialSyncSignal
 	ProjectMemory              *sessiontypes.ProjectMemorySyncTarget
 	memorySyncTrigger          bool
+	memoryMetaCache            *core.CanonicalMemoryMetaCache
 	liveSyncTrigger            *string
 	SubagentRequests           core.SharedSnapshot[[]core.SubagentToolRequest]
 	SubagentCompletions        core.SharedSnapshot[[]core.SubagentCompletion]
@@ -343,7 +345,15 @@ func connectStandaloneInner(ctx context.Context, target *sessiontypes.RelaySessi
 	}
 	loadedOrdinal := connection.Materialized.AppliedEventOrdinal
 	if _, err := connection.SyncInPlace(ctx); err != nil {
-		return nil, err
+		// A verification failure must not throw away what this connect
+		// already obtained: the actor publishes the connection's
+		// snapshot (the durable projection it loaded, plus any pages
+		// committed before the failure; Snapshot already carries the
+		// hello build and the Status state) with its failure view, so
+		// dashboards keep the real transcript and the daemon can
+		// replace an idle worker it cannot verify.
+		snapshot := connection.Snapshot()
+		return nil, withVerificationObservation(err, &snapshot)
 	}
 	if connection.Materialized.AppliedEventOrdinal == loadedOrdinal {
 		// An already-current projection can predate title publication.
@@ -448,7 +458,7 @@ func reconcileCommandRetentionOwners(ctx context.Context, sessionID string, stat
 			// Keep the worker's legacy receipt hold intact. Queue replay
 			// reports this error; ordinary attachment must still expose the
 			// live destination and its status.
-			slog.Warn(fmt.Sprintf("could not reconcile pending Move receipts; retaining legacy protection: %v", err), "session_id", sessionID)
+			slog.Warn("could not reconcile pending Move receipts; retaining legacy protection", "error", err, "session_id", sessionID)
 			legacy = nil
 		}
 		return retentionReconciliation{legacy: legacy, completed: completed}, nil
@@ -603,8 +613,8 @@ func (s *StandaloneSession) ReserveSuspendIdle(ctx context.Context, commandID st
 	return s.Client.ReserveSuspendIdle(ctx, commandID)
 }
 
-func (s *StandaloneSession) ReserveIdle(ctx context.Context, commandID string) (bool, error) {
-	return s.Client.ReserveIdle(ctx, commandID)
+func (s *StandaloneSession) ReserveIdle(ctx context.Context, commandID string, unrequested bool) (bool, error) {
+	return s.Client.ReserveIdle(ctx, commandID, unrequested)
 }
 
 // Detach consumes the connection: it detaches the client and retires the
@@ -857,6 +867,25 @@ func (s *StandaloneSession) syncReads(ctx context.Context, actor *GuardianReadAc
 		if !isAdvancement && !RelayDesynchronized(result) {
 			return syncReadsResult{}, result
 		}
+		// Unreadable history is not ordinary desynchronization: repairing
+		// from below the damage would hit it again. When the refusal names
+		// the very next event, tombstone just that event through the normal
+		// projection path and continue; never fall through to repair for
+		// this refusal, and never guess at a cursor further away.
+		if detail, unreadable := unreadableHistoryRefusal(result); unreadable {
+			if applied := s.Materialized.AppliedEventOrdinal; detail.EarliestAvailable != applied+1 {
+				return syncReadsResult{}, fmt.Errorf("worker reports unreadable history at event %d for %s, but the projection is at %d: refusing to guess past it", detail.EarliestAvailable, s.Materialized.SessionID, applied)
+			}
+			// A racing connection that tombstoned it first surfaces as an
+			// advancement, adopted below like any other.
+			result = s.skipUnreadableHistoryEvent(ctx, detail)
+			if result == nil {
+				continue
+			}
+			if isAdvancement = errors.As(result, &advancement); !isAdvancement {
+				return syncReadsResult{}, result
+			}
+		}
 		// Another connection can commit and ACK beyond our cursor. Try its
 		// durable projection first, then attach from that exact cursor.
 		durable, window, generation, err := LoadProjection(ctx, s.Materialized.SessionID)
@@ -889,16 +918,17 @@ func (s *StandaloneSession) syncReads(ctx context.Context, actor *GuardianReadAc
 		behindRetention := afterOrdinal < s.Operational.Get().RetainedEventOrdinal()
 		if err := s.RepairProjection(ctx); err != nil {
 			if behindRetention {
+				// Replacing the worker cannot bring back pruned history.
 				return syncReadsResult{}, fmt.Errorf("controller store is behind the worker's retained journal for %s at ordinal %d: %v: %w", s.Materialized.SessionID, afterOrdinal, result, err)
 			}
-			return syncReadsResult{}, fmt.Errorf("controller projection for %s cannot catch up from ordinal %d: %v: %w", s.Materialized.SessionID, afterOrdinal, result, err)
+			return syncReadsResult{}, s.olderWorkerRefusal(result, afterOrdinal+1, fmt.Errorf("controller projection for %s cannot catch up from ordinal %d: %v: %w", s.Materialized.SessionID, afterOrdinal, result, err))
 		}
 		repaired = true
 		// Repair rebuilds from the same durable checkpoint every time. If
 		// catch-up still desyncs there, another repair cannot help.
 		frontier := s.Materialized.AppliedEventOrdinal
 		if _, seen := repairedFrontiers[frontier]; seen {
-			return syncReadsResult{}, fmt.Errorf("controller projection for %s cannot catch up: relay history is unreadable and rebuilding from checkpoint frontier %d does not get past it", s.Materialized.SessionID, frontier)
+			return syncReadsResult{}, s.olderWorkerRefusal(result, afterOrdinal+1, fmt.Errorf("controller projection for %s cannot catch up: relay history is unreadable and rebuilding from checkpoint frontier %d does not get past it", s.Materialized.SessionID, frontier))
 		}
 		repairedFrontiers[frontier] = struct{}{}
 	}
@@ -926,6 +956,115 @@ func (s *StandaloneSession) syncReads(ctx context.Context, actor *GuardianReadAc
 	return syncReadsResult{Changed: changed, CPUReply: cpuReply}, nil
 }
 
+// unreadableHistoryRefusal reports whether err carries the worker's
+// unreadable-history refusal: a Desynchronized rejection whose detail the
+// worker itself flagged. The flag travels on the detail, so the daemon
+// never infers unreadability from cursor arithmetic.
+func unreadableHistoryRefusal(err error) (core.RelayErrorDetailDesynchronized, bool) {
+	detail, ok := desynchronizedRefusal(err)
+	return detail, ok && detail.UnreadableHistory
+}
+
+// desynchronizedRefusal is the detail of the worker's Desynchronized
+// rejection in err's chain.
+func desynchronizedRefusal(err error) (core.RelayErrorDetailDesynchronized, bool) {
+	var rejected *RelayRejected
+	if !errors.As(err, &rejected) || !rejected.IsDesynchronized() {
+		return core.RelayErrorDetailDesynchronized{}, false
+	}
+	detail, ok := rejected.Err.Detail.(core.RelayErrorDetailDesynchronized)
+	return detail, ok
+}
+
+// olderWorkerRefusal classifies err, a failure to catch up, as unverified
+// history when refusal, the worker's refusal of a cursor this daemon holds,
+// has the shape of unreadable history and the worker is on an older build.
+// Such a worker predates the unreadable_history flag and checks each
+// event's digest itself, so its refusal of an event this daemon cannot
+// verify arrives as ordinary desynchronization, and repair from below the
+// damage meets it again. Its shape still tells it apart: the refused cursor
+// is within the worker's retained history, yet the worker offers to resume
+// past it (EarliestAvailable > RequestedAfter), which it does only when it
+// cannot read what lies between. An ordinary cursor refusal reports the
+// retained boundary instead, at or below the cursor, and a pruned cursor is
+// below the boundary; neither is classified, because a new worker inherits
+// the same journal and refuses them the same way. Replacing the worker is
+// the way past damage: the current build names the event with the flag, or,
+// being current, gets the ordinary error, so the classification cannot
+// repeat. What a repair attempt said does not matter. ordinal is the first
+// event the daemon could not get. No message text is matched.
+func (s *StandaloneSession) olderWorkerRefusal(refusal error, ordinal uint64, err error) error {
+	detail, desynchronized := desynchronizedRefusal(refusal)
+	if !desynchronized || workerBuildIsCurrent(s.Client.WorkerBuild()) ||
+		detail.RequestedAfter < s.Operational.Get().RetainedEventOrdinal() ||
+		detail.EarliestAvailable <= detail.RequestedAfter {
+		return err
+	}
+	return &RelayEventVerificationError{Ordinal: ordinal, Err: err}
+}
+
+// skipUnreadableHistoryEvent tombstones the one event the worker refused
+// as unreadable, through the same durable page commit normal catch-up uses:
+// a notice-only mutation committed under this connection's generation, then
+// published in memory. The in-memory apply checks ordinal contiguity but
+// never the event itself, which the daemon never received. The caller has
+// checked the named ordinal is the next one. When another connection
+// tombstoned it first, the result is a ProjectionAdvancedError, as for any
+// event. Acknowledgement follows the normal catch-up path once the loop
+// reaches the frontier.
+func (s *StandaloneSession) skipUnreadableHistoryEvent(ctx context.Context, detail core.RelayErrorDetailDesynchronized) error {
+	ordinal := detail.EarliestAvailable
+	digest := detail.EarliestDigest
+	nowMs := core.EpochMillis()
+	skipped := l10n.Msg("1 event (%d) could not be verified and was skipped", ordinal)
+	mutation := core.MaterializedSessionMutation{
+		LastActivityAtMs: &nowMs,
+		Transcript: []core.TranscriptMutation{
+			core.TranscriptMutationUpsert{Item: core.TranscriptItem{
+				StableID:        fmt.Sprintf("system:unreadable-history-skipped:%d", ordinal),
+				Position:        ordinal,
+				CreatedAtMs:     nowMs,
+				LastChangedAtMs: nowMs,
+				Body:            core.TranscriptBodySystem{Text: skipped.English(), Words: &skipped},
+			}},
+		},
+	}
+	projection := cloneMaterializedSession(&s.Materialized)
+	window := s.Window
+	if err := transcript.ApplyCommittedSkippedProjectionEvent(&projection, ordinal, digest, mutation); err != nil {
+		return err
+	}
+	sessionID := s.Materialized.SessionID
+	generation := s.projectionGeneration
+	previousDigest := s.Materialized.AppliedEventDigest
+	result, err := relayBlocking(ctx, "unreadable-history skip projection task failed", func() (projectedChunk, error) {
+		return store.ApplyProjectionPage(sessionID, generation, func(committed *store.ProjectionPage) (projectedChunk, error) {
+			outcome, err := committed.Apply(ordinal, previousDigest, digest, &mutation)
+			if err != nil {
+				return projectedChunk{}, err
+			}
+			if outcome == core.ProjectionApplyOutcomeAlreadyApplied {
+				return projectedChunk{}, &ProjectionAdvancedError{Required: core.RelayCursor{Ordinal: ordinal, Digest: digest}}
+			}
+			window.Trim(&projection, store.ProjectionTailItems)
+			var title *string
+			if resolved, ok := window.ResolvedTitle(&projection); ok {
+				title = &resolved
+			}
+			if err := committed.SetResolvedTitle(title); err != nil {
+				return projectedChunk{}, err
+			}
+			return projectedChunk{projection: projection, window: window}, nil
+		})
+	})
+	if err != nil {
+		return err
+	}
+	s.Materialized = result.projection
+	s.Window = result.window
+	return nil
+}
+
 // sharedSnapshotEqual is Rust's `==` on two Arc-shared values: the same
 // published value, or equal ones.
 func sharedSnapshotEqual[T any](a, b core.SharedSnapshot[T]) bool {
@@ -951,7 +1090,7 @@ func (s *StandaloneSession) flushHistory(ctx context.Context) error {
 			// Aborted because the worker no longer lists the request.
 			continue
 		default:
-			slog.Error("history task failed; pending requests will retry", "error", completed.Err.Error())
+			slog.Warn("history task failed; pending requests will retry", "error", completed.Err.Error())
 			s.historyJobs.AbortAll()
 			for !s.historyJobs.IsEmpty() {
 				result, more := s.historyJobs.JoinNext(ctx)
@@ -1022,7 +1161,7 @@ func (s *StandaloneSession) deliverGuardianReview(ctx context.Context, result as
 		delete(s.guardianActive, result.Value.RequestID)
 		return s.Client.CompleteGuardianRequest(ctx, result.Value)
 	}
-	slog.Error("guardian review task failed; pending requests will retry", "error", result.Err.Error())
+	slog.Warn("guardian review task failed; pending requests will retry", "error", result.Err.Error())
 	s.cancelGuardianJobs()
 	return nil
 }
@@ -1410,6 +1549,8 @@ func (s *StandaloneSession) ApplyEventPage(ctx context.Context, page RelayEventP
 		case err == nil:
 		case errors.As(err, &superseded):
 			return core.RelayCursor{}, err
+		case errors.Is(err, context.Canceled):
+			slog.Debug("tool detail spill cancelled", "session_id", s.Materialized.SessionID, "error", err)
 		default:
 			slog.Warn("could not spill settled tool details at committed relay frontier",
 				"session_id", s.Materialized.SessionID, "error", err.Error())
@@ -1660,12 +1801,12 @@ func (s *StandaloneSession) SyncProjectMemory(ctx context.Context, memoryRelay *
 		return nil
 	}
 	if ctx.Err() != nil {
-		return errors.New("project-memory synchronization for checkpoint was cancelled")
+		return core.OperationCancelled("project-memory synchronization for checkpoint was cancelled")
 	}
 	relay, err := ConnectRelayClient(ctx, memoryRelay, s.Materialized.SessionID)
 	if err != nil {
 		if ctx.Err() != nil {
-			return errors.New("project-memory synchronization for checkpoint was cancelled")
+			return core.OperationCancelled("project-memory synchronization for checkpoint was cancelled")
 		}
 		return fmt.Errorf("open the project-memory relay connection: %w", err)
 	}
@@ -1687,7 +1828,7 @@ func (s *StandaloneSession) FenceProjectMemory(ctx context.Context, memoryRelay 
 	root := target.CanonicalRoot
 	canonical, err := core.ReadCanonicalState(root)
 	if ctx.Err() != nil {
-		return errors.New("project-memory fence was cancelled")
+		return core.OperationCancelled("project-memory fence was cancelled")
 	}
 	// Rust's "canonical read task failed" names only a failed task; the
 	// read's own error passes through as it is.
@@ -1696,7 +1837,7 @@ func (s *StandaloneSession) FenceProjectMemory(ctx context.Context, memoryRelay 
 	}
 	relay, err := ConnectRelayClient(ctx, memoryRelay, s.Materialized.SessionID)
 	if ctx.Err() != nil {
-		return errors.New("project-memory fence was cancelled")
+		return core.OperationCancelled("project-memory fence was cancelled")
 	}
 	if err != nil {
 		return fmt.Errorf("open project-memory fence relay: %w", err)
@@ -1720,7 +1861,10 @@ func (s *StandaloneSession) syncProjectMemoryOn(ctx context.Context, relay *Rela
 		return nil
 	}
 	if relay.ProtocolVersion() >= core.RelayProjectMemoryTurnSyncProtocol {
-		completed, err := SyncTurnProjectMemory(ctx, relay, target, s.Materialized.SessionID, config)
+		if s.memoryMetaCache == nil {
+			s.memoryMetaCache = &core.CanonicalMemoryMetaCache{}
+		}
+		completed, err := syncTurnProjectMemory(ctx, relay, target, s.Materialized.SessionID, config, s.memoryMetaCache)
 		if err != nil {
 			return err
 		}
@@ -1730,11 +1874,11 @@ func (s *StandaloneSession) syncProjectMemoryOn(ctx context.Context, relay *Rela
 		return nil
 	}
 	if ctx.Err() != nil {
-		return errors.New("project-memory synchronization for checkpoint was cancelled")
+		return core.OperationCancelled("project-memory synchronization for checkpoint was cancelled")
 	}
 	baseline, replica, err := relay.ProjectMemorySnapshot(ctx)
 	if ctx.Err() != nil {
-		return errors.New("project-memory synchronization for checkpoint was cancelled")
+		return core.OperationCancelled("project-memory synchronization for checkpoint was cancelled")
 	}
 	if err != nil {
 		// Upgraded workers receive the current matching memory launch config.
@@ -1775,8 +1919,15 @@ func (s *StandaloneSession) syncProjectMemoryOn(ctx context.Context, relay *Rela
 // surrounding sync. Returns false when cancelled or when a tool prevented the
 // Snapshot.
 func SyncTurnProjectMemory(ctx context.Context, relay *RelayClient, target *sessiontypes.ProjectMemorySyncTarget, sessionID string, config *core.Config) (bool, error) {
+	return syncTurnProjectMemory(ctx, relay, target, sessionID, config, nil)
+}
+
+func syncTurnProjectMemory(ctx context.Context, relay *RelayClient, target *sessiontypes.ProjectMemorySyncTarget, sessionID string, config *core.Config, cache *core.CanonicalMemoryMetaCache) (bool, error) {
+	if cache == nil {
+		cache = &core.CanonicalMemoryMetaCache{}
+	}
 	if relay.SupportsProjectMemoryDelta() {
-		return syncTurnProjectMemoryDelta(ctx, relay, target, sessionID, config)
+		return syncTurnProjectMemoryDelta(ctx, relay, target, sessionID, config, cache)
 	}
 	resolver := NewUtilityModelConflictResolver(config)
 	resolutions := NewConflictResolutionSession(ctx)
@@ -1790,18 +1941,14 @@ func SyncTurnProjectMemory(ctx context.Context, relay *RelayClient, target *sess
 	dirtyRound := false
 snapshot:
 	for {
-		canonical, ok, err := readCanonical()
+		version, absorbed, loaded, ok, err := readCanonicalMetaCancellable(ctx, target.CanonicalRoot, sessionID, cache)
 		if err != nil {
 			return false, err
 		}
 		if !ok || ctx.Err() != nil {
 			return false, nil
 		}
-		var absorbed *string
-		if value, found := canonical.Absorbed[sessionID]; found {
-			absorbed = &value
-		}
-		taken, err := relay.ProjectMemoryTurnSnapshot(ctx, absorbed, canonical.Version)
+		taken, err := relay.ProjectMemoryTurnSnapshot(ctx, absorbed, version)
 		if err != nil {
 			return false, err
 		}
@@ -1817,6 +1964,21 @@ snapshot:
 			base, id, replica = result.Base, result.ID, result.Tree
 		default:
 			return false, fmt.Errorf("unexpected project-memory turn snapshot %T", taken)
+		}
+		var canonical core.CanonicalMemory
+		if loaded != nil {
+			canonical = *loaded
+		} else {
+			canonical, ok, err = readCanonical()
+			if err != nil {
+				return false, err
+			}
+			if !ok || ctx.Err() != nil {
+				return false, nil
+			}
+			if !canonicalAbsorbedMatches(canonical, sessionID, absorbed) {
+				continue snapshot
+			}
 		}
 		for {
 			if ctx.Err() != nil {
@@ -1884,6 +2046,31 @@ snapshot:
 	}
 }
 
+func canonicalAbsorbedMatches(state core.CanonicalMemory, session string, absorbed *string) bool {
+	value, found := state.Absorbed[session]
+	return found == (absorbed != nil) && (!found || value == *absorbed)
+}
+
+func readCanonicalMetaCancellable(ctx context.Context, root, session string, cache *core.CanonicalMemoryMetaCache) (core.TreeVersion, *string, *core.CanonicalMemory, bool, error) {
+	type result struct {
+		version  core.TreeVersion
+		absorbed *string
+		loaded   *core.CanonicalMemory
+		err      error
+	}
+	results := make(chan result, 1)
+	go func() {
+		version, absorbed, loaded, err := core.ReadCanonicalMemoryMeta(root, session, cache)
+		results <- result{version, absorbed, loaded, err}
+	}()
+	select {
+	case <-ctx.Done():
+		return "", nil, nil, false, nil
+	case r := <-results:
+		return r.version, r.absorbed, r.loaded, true, r.err
+	}
+}
+
 // readCanonicalCancellable reads the canonical state off the caller's
 // goroutine; false when ctx ended first.
 func readCanonicalCancellable(ctx context.Context, root string) (core.CanonicalMemory, bool, error) {
@@ -1914,7 +2101,7 @@ func readCanonicalCancellable(ctx context.Context, root string) (core.CanonicalM
 // the merge reads and sends back only the merged contents the worker does not
 // already hold. The merge, the compare-and-swap commit and the
 // handout/absorption rules are the same.
-func syncTurnProjectMemoryDelta(ctx context.Context, relay *RelayClient, target *sessiontypes.ProjectMemorySyncTarget, sessionID string, config *core.Config) (bool, error) {
+func syncTurnProjectMemoryDelta(ctx context.Context, relay *RelayClient, target *sessiontypes.ProjectMemorySyncTarget, sessionID string, config *core.Config, cache *core.CanonicalMemoryMetaCache) (bool, error) {
 	resolver := NewUtilityModelConflictResolver(config)
 	resolutions := NewConflictResolutionSession(ctx)
 	defer resolutions.Close()
@@ -1924,18 +2111,14 @@ func syncTurnProjectMemoryDelta(ctx context.Context, relay *RelayClient, target 
 	dirtyRound := false
 snapshot:
 	for {
-		canonical, ok, err := readCanonicalCancellable(ctx, target.CanonicalRoot)
+		version, absorbed, loaded, ok, err := readCanonicalMetaCancellable(ctx, target.CanonicalRoot, sessionID, cache)
 		if err != nil {
 			return false, err
 		}
 		if !ok || ctx.Err() != nil {
 			return false, nil
 		}
-		var absorbed *string
-		if value, found := canonical.Absorbed[sessionID]; found {
-			absorbed = &value
-		}
-		taken, err := relay.ProjectMemoryTurnManifest(ctx, absorbed, canonical.Version)
+		taken, err := relay.ProjectMemoryTurnManifest(ctx, absorbed, version)
 		if err != nil {
 			return false, err
 		}
@@ -1949,6 +2132,21 @@ snapshot:
 			manifest = result.Manifest
 		default:
 			return false, fmt.Errorf("unexpected project-memory turn manifest %T", taken)
+		}
+		var canonical core.CanonicalMemory
+		if loaded != nil {
+			canonical = *loaded
+		} else {
+			canonical, ok, err = readCanonicalCancellable(ctx, target.CanonicalRoot)
+			if err != nil {
+				return false, err
+			}
+			if !ok || ctx.Err() != nil {
+				return false, nil
+			}
+			if !canonicalAbsorbedMatches(canonical, sessionID, absorbed) {
+				continue snapshot
+			}
 		}
 		id := manifest.ID
 		baseManifest := manifest.Base
@@ -2087,12 +2285,12 @@ snapshot:
 
 func installProjectMemoryAndNotify(ctx context.Context, worker ProjectMemoryWorker, sessionID string, baseline *core.ProjectMemorySnapshot, replica *core.ProjectMemorySnapshot, sync CanonicalSync) error {
 	if ctx.Err() != nil {
-		return errors.New("project-memory synchronization for checkpoint was cancelled")
+		return core.OperationCancelled("project-memory synchronization for checkpoint was cancelled")
 	}
 	install, installed, err := InstallMergedTree(ctx, worker, baseline, replica, sync.Tree)
 	if err != nil {
 		if ctx.Err() != nil {
-			return errors.New("project-memory synchronization for checkpoint was cancelled")
+			return core.OperationCancelled("project-memory synchronization for checkpoint was cancelled")
 		}
 		return err
 	}

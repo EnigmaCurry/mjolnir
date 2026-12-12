@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 
+	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 )
 
@@ -166,8 +167,8 @@ func (c *RelayClient) reviewerRequest(role *string, request core.ReviewerRequest
 func (c *RelayClient) RespondElicitation(ctx context.Context, elicitationID string, response core.ElicitationResponse) error {
 	payload, err := c.Call(ctx, core.RelayRequestRespondElicitation{ElicitationID: elicitationID, Response: response})
 	if err != nil {
-		// fork: wrap already-resolved relay rejections with a 409 refusal while
-		// keeping RelayRejected on the unwrap chain.
+		// fork: wrap already-resolved relay rejections with both a 409 refusal
+		// and client.ElicitationNotPending while keeping *RelayRejected on the unwrap chain.
 		return classifyElicitationRejection(err)
 	}
 	if resolved, ok := payload.(core.RelayResponsePayloadElicitationResolved); ok {
@@ -180,17 +181,31 @@ func (c *RelayClient) RespondElicitation(ctx context.Context, elicitationID stri
 }
 
 // fork: classifyElicitationRejection attaches ElicitationAlreadyResolvedRefusal
-// to worker InvalidState rejections caused by a stale/cancelled elicitation,
-// keeping the underlying *RelayRejected on the unwrap chain so the session
-// actor recognizes it as a final rejection and keeps its relay connection open.
+// and client.ElicitationNotPending to worker rejections caused by an ended
+// elicitation, keeping the underlying *RelayRejected on the unwrap chain so the
+// session actor recognizes it as a final rejection and keeps its relay open.
 func classifyElicitationRejection(err error) error {
-	var rejected *RelayRejected
-	if errors.As(err, &rejected) &&
-		rejected.Err.Code == core.RelayErrorCodeInvalidState &&
-		core.IsElicitationAlreadyResolvedMessage(rejected.Err.Message) {
-		return core.ElicitationAlreadyResolvedRefusal().Wrap(err)
+	if elicitationHadEnded(err) {
+		return core.ElicitationAlreadyResolvedRefusal().Wrap(client.ElicitationNotPending{Err: err})
 	}
 	return err
+}
+
+// elicitationHadEnded is whether the worker refused an answer because the
+// elicitation was no longer pending. The worker says so in the error's
+// detail; a worker from before that detail says it only in its message, and
+// that one sentence of an older worker is read here, the single place that
+// turns it into the typed fact.
+func elicitationHadEnded(err error) bool {
+	var rejected *RelayRejected
+	if !errors.As(err, &rejected) {
+		return false
+	}
+	if _, ended := rejected.Err.Detail.(core.RelayErrorDetailElicitationNotPending); ended {
+		return true
+	}
+	return rejected.Err.Detail == nil && rejected.Err.Code == core.RelayErrorCodeInvalidState &&
+		core.IsElicitationAlreadyResolvedMessage(rejected.Err.Message)
 }
 
 // StopBackgroundTask asks the live worker to stop one process-local

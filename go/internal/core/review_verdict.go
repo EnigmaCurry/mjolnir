@@ -97,17 +97,18 @@ func UnmarshalReviewVerdict(data []byte) (ReviewVerdict, error) {
 type ReviewCheckinTarget string
 
 const (
+	ReviewCheckinTargetCard   ReviewCheckinTarget = "card"
 	ReviewCheckinTargetUser   ReviewCheckinTarget = "user"
 	ReviewCheckinTargetParent ReviewCheckinTarget = "parent"
 )
 
 func (t *ReviewCheckinTarget) UnmarshalText(text []byte) error {
 	switch value := ReviewCheckinTarget(text); value {
-	case ReviewCheckinTargetUser, ReviewCheckinTargetParent:
+	case ReviewCheckinTargetCard, ReviewCheckinTargetUser, ReviewCheckinTargetParent:
 		*t = value
 		return nil
 	}
-	return serdeUnknownVariant(string(text), "user", "parent")
+	return serdeUnknownVariant(string(text), "card", "user", "parent")
 }
 
 // ReviewPassEvidence is legacy lane evidence retained so persisted pending
@@ -188,9 +189,9 @@ func (LaneOutcomeCompleted) isLaneOutcome() {}
 func (LaneOutcomeCancelled) isLaneOutcome() {}
 func (LaneOutcomeFailed) isLaneOutcome()    {}
 
-func (LaneOutcomeCompleted) Describe() string { return "completed" }
-func (LaneOutcomeCancelled) Describe() string { return "cancelled" }
-func (o LaneOutcomeFailed) Describe() string  { return "failed: " + o.Reason }
+func (LaneOutcomeCompleted) Describe() string { return "completed" }           //l10n:ignore review record text for the agent and the log
+func (LaneOutcomeCancelled) Describe() string { return "cancelled" }           //l10n:ignore review record text for the agent and the log
+func (o LaneOutcomeFailed) Describe() string  { return "failed: " + o.Reason } //l10n:ignore review record text for the agent and the log
 
 func (LaneOutcomeCompleted) MarshalJSON() ([]byte, error) {
 	return agentTaggedJSON("outcome", "completed", nil)

@@ -13,6 +13,7 @@ import (
 
 	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/sessiontypes"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
 )
@@ -410,7 +411,6 @@ type ControllerActionNew struct {
 	NoLaterHistory bool `json:"no_later_history,omitempty" serde:"default"`
 	// Subagents omitted uses the selected profile's subagent setting.
 	Subagents    *core.SubagentPolicy `json:"subagents" serde:"default"`
-	Oracle       *bool                `json:"oracle,omitempty" serde:"default"`
 	OracleChoice *core.SubagentChoice `json:"oracle_choice,omitempty" serde:"default"`
 	// Review for this session. Omitted (nil) follows `[review]`; decoded by
 	// deserializeSessionReview.
@@ -896,10 +896,10 @@ func (ActionOutcomeFailed) SessionID() *string         { return nil }
 
 func (ActionOutcomeAccepted) rejection() *apiError { return nil }
 func (ActionOutcomeSessionBusy) rejection() *apiError {
-	return newApiError(http.StatusConflict, "another operation is already running for this session")
+	return newApiErrorf(http.StatusConflict, "another operation is already running for this session")
 }
 func (ActionOutcomeNotCancellable) rejection() *apiError {
-	return newApiError(http.StatusConflict, "the session has no cancellable operation")
+	return newApiErrorf(http.StatusConflict, "the session has no cancellable operation")
 }
 
 // rejection: a refusal is a precondition the caller can fix, so it answers 4xx
@@ -910,11 +910,7 @@ func (o ActionOutcomeRefused) rejection() *apiError {
 	if o.Refusal.Kind() == core.RefusalKindPrecondition {
 		status = http.StatusConflict
 	}
-	var code *string
-	if value, ok := o.Refusal.Code(); ok {
-		code = &value
-	}
-	return newApiError(status, o.Refusal.Message()).withCode(code)
+	return apiErrorFromRefusal(status, o.Refusal)
 }
 func (o ActionOutcomeFailed) rejection() *apiError {
 	return newApiError(
@@ -1168,16 +1164,31 @@ func deserializeAPISessionReview(data []byte) (core.SessionReview, error) {
 // LifecycleFailureMessage renders only trusted boundary guidance; raw
 // diagnostic chains stay in logs.
 func LifecycleFailureMessage(prefix string, refusal *core.Refusal, reason *sessiontypes.LifecycleFailureReason, reference string) string {
-	var text string
+	return LifecycleFailureWords(l10n.Msg("%s", prefix), refusal, reason, reference).English()
+}
+
+// LifecycleFailureWords is the sentence published for a lifecycle operation
+// that did not finish, in pieces. prefix names the operation.
+func LifecycleFailureWords(prefix l10n.Message, refusal *core.Refusal, reason *sessiontypes.LifecycleFailureReason, reference string) l10n.Message {
+	var text l10n.Message
 	switch {
 	case refusal != nil && reason != nil && *reason == sessiontypes.LifecycleFailureReasonRestartCheckpoint:
-		text = fmt.Sprintf("Environment kept; the worker refused the checkpoint: %s.", refusal.Message())
+		text = l10n.Msg("Environment kept; the worker refused the checkpoint: %s.", refusalWords(refusal))
 	case refusal != nil:
-		text = fmt.Sprintf("%s. Follow this guidance, then retry the action.", refusal.Message())
+		text = l10n.Msg("%s. Follow this guidance, then retry the action.", refusalWords(refusal))
 	case reason != nil:
-		text = reason.String()
+		text = reason.Words()
 	default:
-		text = "The lifecycle operation could not finish. Retry the action; if the runtime is unavailable, Resume the session to repair it first."
+		text = l10n.Msg("The lifecycle operation could not finish. Retry the action; if the runtime is unavailable, Resume the session to repair it first.")
 	}
-	return fmt.Sprintf("%s: %s Reference %s.", prefix, text, reference)
+	return l10n.Msg("%s: %s Reference %s.", prefix, text, reference)
+}
+
+// refusalWords is the refusal in pieces: its English sentence as it stands
+// when it was not made in pieces.
+func refusalWords(refusal *core.Refusal) l10n.Message {
+	if words := refusal.Words(); !words.IsZero() {
+		return words
+	}
+	return l10n.Msg("%s", refusal.Message())
 }

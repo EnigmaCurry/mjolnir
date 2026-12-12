@@ -17,6 +17,7 @@ import (
 	uv "github.com/charmbracelet/ultraviolet"
 
 	"github.com/BrokkAi/mjolnir/go/internal/chat"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 )
 
 const (
@@ -89,10 +90,41 @@ type priorityStream struct {
 	rows  []streamRow
 	spans []streamSpan
 	block *streamBlock
+	// signature hashes every row's card, continuation flag and text as the
+	// stream is laid out, so registering the stream's text can tell an
+	// unchanged deck from a changed one without rescanning it.
+	signature uint64
+}
+
+// appendRow adds a row and folds it into the stream signature.
+func (s *priorityStream) appendRow(row streamRow) {
+	hash := s.signature
+	mixByte := func(b byte) {
+		hash ^= uint64(b)
+		hash *= 1099511628211
+	}
+	mixUint := func(value uint64) {
+		for range 8 {
+			mixByte(byte(value))
+			value >>= 8
+		}
+	}
+	mixUint(uint64(int64(row.card)))
+	if row.continuation {
+		mixByte(1)
+	} else {
+		mixByte(0)
+	}
+	mixUint(uint64(len(row.text)))
+	for index := range len(row.text) {
+		mixByte(row.text[index])
+	}
+	s.signature = hash
+	s.rows = append(s.rows, row)
 }
 
 func (s *priorityStream) add(card int, text string, paint func(*chat.Frame, uv.Rectangle)) {
-	s.rows = append(s.rows, streamRow{card: card, text: text, paint: paint})
+	s.appendRow(streamRow{card: card, text: text, paint: paint})
 }
 
 // addLine adds a row of styled text that cannot be selected.
@@ -100,22 +132,6 @@ func (s *priorityStream) addLine(card int, line chat.Line) {
 	s.add(card, "", func(frame *chat.Frame, row uv.Rectangle) {
 		frame.RenderWidget(chat.NewParagraph(chat.TextFrom(line)), row)
 	})
-}
-
-// addText adds text, wrapped to width, as rows that can be selected. A hard
-// line break starts a new logical line.
-func (s *priorityStream) addText(card int, text string, width int) {
-	for _, logical := range strings.Split(text, "\n") {
-		for index, line := range wrappedRows(logical, width) {
-			shown := ""
-			if index == 0 {
-				shown = logical
-			}
-			s.rows = append(s.rows, streamRow{card: card, text: shown, continuation: index > 0, paint: func(frame *chat.Frame, row uv.Rectangle) {
-				frame.RenderWidget(chat.NewParagraph(chat.TextFrom(line)), row)
-			}})
-		}
-	}
 }
 
 // streamContext is what laying out and drawing the stream's cards shares.
@@ -193,13 +209,21 @@ func (c *streamContext) drawButtons(frame *chat.Frame, row uv.Rectangle, entry *
 	}
 }
 
+// fnvOffsetBasis64 is the 64-bit FNV-1a offset basis. Starting at zero
+// would leave any number of leading all-zero rows (card 0, non-continuation,
+// empty text) hashing to zero, colliding different row counts.
+const fnvOffsetBasis64 uint64 = 14695981039346656037
+
 // layoutPriorityStream lays out every card of the deck. Whitespace separates
 // cards (no horizontal rules). On the Decisions tab a session's cards share one
 // header row; on Activity adjacent cards from the same session chain together
 // without repeating the session title.
 func layoutPriorityStream(c *streamContext, deck []NotificationEntry, active int) *priorityStream {
 	dashboard := c.dashboard
-	stream := &priorityStream{spans: make([]streamSpan, len(deck))}
+	stream := &priorityStream{
+		spans:     make([]streamSpan, len(deck)),
+		signature: fnvOffsetBasis64,
+	}
 	grouped := dashboard.PriorityTab() == PriorityTabDecisions
 	for index := range deck {
 		entry := &deck[index]
@@ -207,7 +231,7 @@ func layoutPriorityStream(c *streamContext, deck []NotificationEntry, active int
 		opensGroup := grouped && !sameSession
 		chained := !grouped && sameSession
 		if index > 0 {
-			stream.rows = append(stream.rows, streamRow{card: -1, chained: sameSession})
+			stream.appendRow(streamRow{card: -1, chained: sameSession})
 		}
 		reveal := len(stream.rows)
 		if opensGroup {
@@ -248,6 +272,17 @@ func (d *DashboardState) settlePriorityView(
 	focused bool,
 ) (int, *streamContext, *priorityStream, int, int) {
 	state := d.notifications.priority.current()
+	// Whether the person is still on the card they chose, and whether they
+	// asked the window to move, decide below what a window that has left
+	// the active card does.
+	live := state.active != nil && *state.active == deck[active].key()
+	scrolled := state.scrollPending || state.scrollToEnd
+	// A resolved active card leaves the last card standing in for it. That
+	// stand-in is the card the keyboard is on now: a newer card arriving
+	// below must not take its place.
+	if key := deck[active].key(); state.active != nil && *state.active != key {
+		state.active = &key
+	}
 	height := inner.Dy()
 	layout := func(active int) (*streamContext, *priorityStream) {
 		context := &streamContext{
@@ -264,12 +299,23 @@ func (d *DashboardState) settlePriorityView(
 	}
 	context, stream := layout(active)
 
+	// A tab opens on its newest card, the last.
+	opening := !state.opened
+	if opening {
+		state.opened = true
+		state.reveal = true
+	}
 	// Bring the active card into view when asked to, with the least scrolling;
 	// else keep what the person was reading under the window, whatever above
 	// it grew or went away; then keep the window inside the stream.
 	revealed := state.reveal
+	toEnd := state.scrollToEnd
 	switch {
 	case revealed:
+		// The card revealed is the one the keyboard is on from now: a newer
+		// card arriving below must not take its place.
+		key := deck[active].key()
+		state.active = &key
 		span := stream.spans[active]
 		scroll := state.scroll
 		inWindow := func(row int) bool { return row >= scroll && row < scroll+height }
@@ -280,8 +326,9 @@ func (d *DashboardState) settlePriorityView(
 			scroll = min(max(scroll, span.end-height), span.reveal)
 		default:
 			// A card taller than the viewport opens at its top, unless its
-			// top is already in view; typing keeps its Quick reply in view.
-			if !inWindow(span.reveal) {
+			// top is already in view and the person was reading there (a tab
+			// that is opening was not); typing keeps its Quick reply in view.
+			if opening || !inWindow(span.reveal) {
 				scroll = span.reveal
 			}
 			if state.revealInput && span.reply >= scroll+height {
@@ -299,13 +346,27 @@ func (d *DashboardState) settlePriorityView(
 			state.scroll = span.start + min(max(state.anchor.offset, earliest), max(span.end-span.start-1, 0))
 		}
 	}
-	state.reveal, state.revealInput, state.scrollPending = false, false, false
+	state.reveal, state.revealInput, state.scrollPending, state.scrollToEnd = false, false, false, false
 	maxScroll := max(len(stream.rows)-height, 0)
-	state.scroll = min(max(state.scroll, 0), maxScroll)
+	if toEnd {
+		state.scroll = maxScroll
+	} else {
+		state.scroll = min(max(state.scroll, 0), maxScroll)
+	}
 
 	// The keyboard acts on the active card, so it must be one the person can
-	// see: when the window has left it, the topmost card in view takes over.
-	if span := stream.spans[active]; !revealed && (span.end <= state.scroll || span.start >= state.scroll+height) {
+	// see. When cards around it grew or shrank while the person stayed on it,
+	// the window follows it back into view: a keystroke never lands on a card
+	// they did not choose. When they scrolled away, or the card resolved, the
+	// topmost card in view takes over.
+	if span := stream.spans[active]; !revealed && live && !scrolled && (span.end <= state.scroll || span.start >= state.scroll+height) {
+		if span.end-span.reveal <= height {
+			state.scroll = min(max(state.scroll, span.end-height), span.reveal)
+		} else {
+			state.scroll = span.reveal
+		}
+		state.scroll = min(max(state.scroll, 0), maxScroll)
+	} else if span := stream.spans[active]; !revealed && (span.end <= state.scroll || span.start >= state.scroll+height) {
 		next := slices.IndexFunc(stream.spans, func(span streamSpan) bool { return span.end > state.scroll })
 		if next < 0 {
 			next = len(deck) - 1
@@ -322,11 +383,15 @@ func (d *DashboardState) settlePriorityView(
 		state.reveal, state.revealInput = false, false
 		context, stream = layout(active)
 		maxScroll = max(len(stream.rows)-height, 0)
-		state.scroll = min(max(stream.spans[next].start+oldOffset, 0), maxScroll)
+		if toEnd {
+			state.scroll = maxScroll
+		} else {
+			state.scroll = min(max(stream.spans[next].start+oldOffset, 0), maxScroll)
+		}
 	}
 
-	// Remember the card at the top of the window. An unmoved stream with no
-	// chosen card stays unanchored, so a new card arriving at its head shows.
+	// Remember the card at the top of the window, so the view keeps its place
+	// as cards above it grow or resolve and new ones arrive below.
 	state.anchor = nil
 	if state.scroll > 0 || state.active != nil {
 		if index := slices.IndexFunc(stream.spans, func(span streamSpan) bool { return span.end > state.scroll }); index >= 0 {
@@ -339,6 +404,7 @@ func (d *DashboardState) settlePriorityView(
 // renderPriority draws the Priority stream into area. chats are the warm
 // conversations, which hold the forms an inline card answers.
 func renderPriority(frame *chat.Frame, area uv.Rectangle, dashboard *DashboardState, chats map[string]*chat.ActiveChat) {
+	dashboard.syncSharedElicitationSubmissions(chats)
 	pane := &dashboard.notifications
 	pane.formArea = nil
 	pane.controls = nil
@@ -354,14 +420,18 @@ func renderPriority(frame *chat.Frame, area uv.Rectangle, dashboard *DashboardSt
 	}
 	dashboard.refreshNotificationItems(dashboard.displayableNotificationEntries())
 	inner := chat.Panel(focused).Inner(area)
+	tabsArea := uv.Rect(inner.Min.X, inner.Min.Y, inner.Dx(), min(inner.Dy(), 1))
+	streamArea := uv.Rect(inner.Min.X, inner.Min.Y+min(inner.Dy(), 2), inner.Dx(), max(inner.Dy()-2, 0))
+	if inner.Dy() == 2 {
+		streamArea = uv.Rect(inner.Min.X, inner.Min.Y+1, inner.Dx(), 1)
+	}
 	var (
-		context   *streamContext
-		stream    *priorityStream
-		top       int
-		maxScroll int
+		context *streamContext
+		stream  *priorityStream
+		top     int
 	)
-	if len(deck) > 0 && inner.Dy() > 0 && inner.Dx() > 0 {
-		active, context, stream, top, maxScroll = dashboard.settlePriorityView(chats, deck, active, inner, focused)
+	if len(deck) > 0 && streamArea.Dy() > 0 && streamArea.Dx() > 0 {
+		active, context, stream, top, _ = dashboard.settlePriorityView(chats, deck, active, streamArea, focused)
 		context.chainTitled = make([]bool, len(deck))
 	}
 	presentation := notificationPresentation{selectionRevision: pane.selectionRevision, shown: true}
@@ -377,107 +447,92 @@ func renderPriority(frame *chat.Frame, area uv.Rectangle, dashboard *DashboardSt
 			clearing++
 		}
 	}
-	clearingLabel := ""
+	name := l10n.T("Priority")
 	if clearing > 0 {
-		clearingLabel = " clearing…"
+		name = l10n.T("Priority · clearing…")
 	}
-	// On the Decisions tab the title steps from decision to decision; stepStart
-	// is where its buttons begin, counted from the title's first cell, or -1.
-	stepStart := -1
-	title := fmt.Sprintf(" Priority (%d)%s ", waiting, clearingLabel)
-	if dashboard.PriorityTab() == PriorityTabDecisions && len(deck) > 0 {
-		lead := fmt.Sprintf(" Priority (%d)%s · ", waiting, clearingLabel)
-		if len(deck) > 1 {
-			stepStart = chat.RawLine(lead).Width()
-			title = fmt.Sprintf("%s‹ %d/%d › ", lead, active+1, len(deck))
-		} else {
-			title = fmt.Sprintf("%s1/1 ", lead)
-		}
-	}
-
-	// The tab chips sit in the title's right-hand end, clear of the border's
-	// corner.
-	chips := priorityTabChips(area.Dx()-2-chat.RawLine(title).Width(), waiting, decisions)
-	chipsWidth := chat.RawLine(chips[0]).Width() + 1 + chat.RawLine(chips[1]).Width()
-	chipLine := func() chat.Line {
-		spans := make([]chat.Span, 0, 3)
-		for index, label := range chips {
-			style := chat.Actionable().Background(chat.ThemePalette().Surface)
-			if PriorityTab(index) == dashboard.PriorityTab() {
-				style = chat.ActiveControl()
-			}
-			if index > 0 {
-				spans = append(spans, chat.RawSpan(" "))
-			}
-			spans = append(spans, chat.StyledSpan(label, style))
-		}
-		return chat.LineFrom(spans...).RightAligned()
-	}
-	block := chat.Panel(focused).WithTitle(chat.RawLine(title))
+	block := chat.Panel(focused).WithTitle(chat.RawLine(" " + name + " "))
 	if context != nil {
 		if errorText, ok := pane.errors[deck[active].sessionID]; ok && context.activeChat != nil && context.activeChat.HasElicitation() {
 			block = block.WithTitleBottom(chat.StyledLine(
-				fmt.Sprintf(" Could not clear: %s ", errorText),
+				" "+l10n.F("Could not clear: %s", errorText)+" ",
 				chat.Style{}.Foreground(chat.ThemePalette().Error),
 			))
 		}
 	}
-	if chipsWidth+chat.RawLine(title).Width()+2 <= area.Dx() {
-		block = block.WithTitle(chipLine())
-	} else {
-		chipsWidth = 0
-	}
 	frame.RenderWidget(block, area)
-	if chipsWidth > 0 {
-		x := area.Max.X - 1 - chipsWidth
+	if tabsArea.Dy() > 0 && tabsArea.Dx() > 0 {
+		stepLabel := ""
+		if dashboard.PriorityTab() == PriorityTabDecisions && len(deck) > 0 {
+			stepLabel = fmt.Sprintf("%d/%d", active+1, len(deck))
+			if len(deck) > 1 {
+				stepLabel = "‹ " + stepLabel + " ›"
+			}
+		}
+		stepWidth := chat.RawLine(stepLabel).Width()
+		chips := priorityTabChips(tabsArea.Dx(), waiting, decisions)
+		if stepWidth > 0 {
+			withStep := priorityTabChips(tabsArea.Dx()-stepWidth-2, waiting, decisions)
+			if chat.RawLine(withStep[0]).Width()+1+chat.RawLine(withStep[1]).Width()+1+stepWidth+1 <= tabsArea.Dx() {
+				chips = withStep
+			}
+		}
+		x := tabsArea.Min.X
 		for index, label := range chips {
-			width := chat.RawLine(label).Width()
-			dashboard.surfaceForm.Register(
-				SurfaceControlPriority{Kind: priorityControlFilter, Index: index},
-				chat.ControlKindButton{},
-				uv.Rect(x, area.Min.Y, width, 1),
-				true,
-			)
+			if x >= tabsArea.Max.X {
+				break
+			}
+			width := min(chat.RawLine(label).Width(), tabsArea.Max.X-x)
+			style := chat.Actionable()
+			if PriorityTab(index) == dashboard.PriorityTab() {
+				style = chat.ActiveControl()
+			}
+			rect := uv.Rect(x, tabsArea.Min.Y, width, 1)
+			frame.RenderWidget(chat.NewParagraph(chat.RawText(label)).WithStyle(style), rect)
+			dashboard.surfaceForm.Register(SurfaceControlPriority{Kind: priorityControlFilter, Index: index}, chat.ControlKindButton{}, rect, true)
 			x += width + 1
 		}
-	}
-	if stepStart >= 0 {
-		// The title starts one cell in, after the border's corner.
-		x := area.Min.X + 1 + stepStart
-		label := fmt.Sprintf("%d/%d", active+1, len(deck))
-		for _, step := range []struct {
-			delta   int
-			at      int
-			glyph   string
-			enabled bool
-		}{
-			{-1, x, "‹", active > 0},
-			{1, x + 2 + chat.RawLine(label).Width() + 1, "›", active < len(deck)-1},
-		} {
-			rect := uv.Rect(step.at, area.Min.Y, 1, 1)
-			dashboard.surfaceForm.Register(
-				SurfaceControlPriority{Kind: priorityControlStep, Index: step.delta},
-				chat.ControlKindButton{},
-				rect,
-				step.enabled,
-			)
-			style := chat.Muted()
-			if step.enabled {
-				style = chat.Actionable().Add(chat.ModifierBold)
+		if stepWidth > 0 && x <= tabsArea.Max.X-1-stepWidth {
+			stepX := tabsArea.Max.X - 1 - stepWidth
+			frame.RenderWidget(chat.NewParagraph(chat.RawText(stepLabel)).WithStyle(chat.Muted()), uv.Rect(stepX, tabsArea.Min.Y, stepWidth, 1))
+			if len(deck) > 1 {
+				for _, step := range []struct {
+					delta, at int
+					glyph     string
+					enabled   bool
+				}{
+					{-1, stepX, "‹", active > 0}, {1, stepX + stepWidth - 1, "›", active < len(deck)-1},
+				} {
+					rect := uv.Rect(step.at, tabsArea.Min.Y, 1, 1)
+					dashboard.surfaceForm.Register(SurfaceControlPriority{Kind: priorityControlStep, Index: step.delta}, chat.ControlKindButton{}, rect, step.enabled)
+					style := chat.Muted()
+					if step.enabled {
+						style = chat.Actionable().Add(chat.ModifierBold)
+					}
+					frame.RenderWidget(chat.NewParagraph(chat.RawText(step.glyph)).WithStyle(style), rect)
+				}
 			}
-			frame.RenderWidget(chat.NewParagraph(chat.RawText(step.glyph)).WithStyle(style), rect)
 		}
 	}
+	var geometry chat.ScrollbarGeometry
+	hasGeometry := false
+	if stream != nil && len(stream.rows) > streamArea.Dy() && area.Dx() > 0 && streamArea.Dy() > 0 {
+		geometry, hasGeometry = chat.NewScrollbarGeometry(uv.Rect(area.Max.X-1, streamArea.Min.Y, 1, streamArea.Dy()), len(stream.rows), top, streamArea.Dy())
+	}
+	pane.scrollbar.SetGeometry(geometry, hasGeometry)
+	if hasGeometry {
+		chat.RenderScrollbar(frame, geometry)
+	}
 	if stream == nil {
-		if len(deck) == 0 && inner.Dy() > 0 && inner.Dx() > 0 {
-			renderPriorityEmpty(frame, inner, dashboard, waiting)
+		if len(deck) == 0 && streamArea.Dy() > 0 && streamArea.Dx() > 0 {
+			renderPriorityEmpty(frame, streamArea, dashboard, waiting)
 		}
 		return
 	}
-	height := inner.Dy()
+	height := streamArea.Dy()
 	total := len(stream.rows)
 
-	textX := inner.Min.X + priorityRailWidth
+	textX := streamArea.Min.X + priorityRailWidth
 	live := stream.block != nil && stream.block.start >= top && stream.block.start+stream.block.height <= top+height
 	// The stream's text is registered first: where the live form's own
 	// surfaces overlap it, the later registration wins the pointer, so the
@@ -485,9 +540,9 @@ func renderPriority(frame *chat.Frame, area uv.Rectangle, dashboard *DashboardSt
 	if !live {
 		pane.formText = nil
 	}
-	registerPriorityText(frame, dashboard, stream, uv.Rect(textX, inner.Min.Y, context.width, height), top)
+	registerPriorityText(frame, dashboard, stream, uv.Rect(textX, streamArea.Min.Y, context.width, height), top)
 	for offset := range min(height, total-top) {
-		y := inner.Min.Y + offset
+		y := streamArea.Min.Y + offset
 		row := &stream.rows[top+offset]
 		if row.card >= 0 {
 			rail, style := "│ ", chat.Muted()
@@ -497,9 +552,9 @@ func renderPriority(frame *chat.Frame, area uv.Rectangle, dashboard *DashboardSt
 					style = chat.Style{}.Foreground(chat.ThemePalette().Accent).Add(chat.ModifierBold)
 				}
 			}
-			frame.RenderWidget(chat.NewParagraph(chat.RawText(rail)).WithStyle(style), uv.Rect(inner.Min.X, y, priorityRailWidth, 1))
+			frame.RenderWidget(chat.NewParagraph(chat.RawText(rail)).WithStyle(style), uv.Rect(streamArea.Min.X, y, priorityRailWidth, 1))
 		} else if row.chained {
-			frame.RenderWidget(chat.NewParagraph(chat.RawText("│ ")).WithStyle(chat.Muted()), uv.Rect(inner.Min.X, y, priorityRailWidth, 1))
+			frame.RenderWidget(chat.NewParagraph(chat.RawText("│ ")).WithStyle(chat.Muted()), uv.Rect(streamArea.Min.X, y, priorityRailWidth, 1))
 		}
 		if block := stream.block; live && top+offset >= block.start && top+offset < block.start+block.height {
 			if top+offset == block.start {
@@ -512,45 +567,41 @@ func renderPriority(frame *chat.Frame, area uv.Rectangle, dashboard *DashboardSt
 		}
 	}
 
-	// Marks on the border say what lies beyond the window.
-	mark := func(glyph string, y int) {
-		frame.RenderWidget(
-			chat.NewParagraph(chat.RawText(glyph)).WithStyle(chat.Actionable()),
-			uv.Rect(area.Max.X-1, y, 1, 1),
-		)
-	}
-	if top > 0 {
-		mark("▲", inner.Min.Y)
-	}
-	if top < maxScroll {
-		mark("▼", inner.Max.Y-1)
-	}
 }
 
 // registerPriorityText makes the stream's message text selectable: one row
 // space over the whole stream, so a selection can run from card to card.
+// The stream's signature and the width say whether the rows already
+// registered are this stream's; a scroll, a spinner tick or a pointer
+// move then registers them again without rescanning every row or
+// rebuilding the source text.
 func registerPriorityText(frame *chat.Frame, dashboard *DashboardState, stream *priorityStream, area uv.Rectangle, top int) {
 	pane := &dashboard.notifications
-	var source strings.Builder
-	selectable := false
-	for index := range stream.rows {
-		if stream.rows[index].continuation {
-			continue
+	if pane.textRows == nil || !pane.textSignatureValid ||
+		pane.textSignature != stream.signature || pane.textSignatureWidth != area.Dx() {
+		var source strings.Builder
+		selectable := false
+		for index := range stream.rows {
+			if stream.rows[index].continuation {
+				continue
+			}
+			if index > 0 {
+				source.WriteByte('\n')
+			}
+			source.WriteString(stream.rows[index].text)
+			selectable = selectable || stream.rows[index].text != ""
 		}
-		if index > 0 {
-			source.WriteByte('\n')
+		if !selectable {
+			pane.textRows = nil
+			pane.textSignatureValid = false
+			return
 		}
-		source.WriteString(stream.rows[index].text)
-		selectable = selectable || stream.rows[index].text != ""
-	}
-	if !selectable {
-		pane.textRows = nil
-		return
-	}
-	if pane.textRows == nil || !pane.textRows.Matches(source.String(), area.Dx()) {
 		pane.textGeneration++
 		rows := chat.NewSelectableText(source.String(), area.Dx())
 		pane.textRows = &rows
+		pane.textSignature = stream.signature
+		pane.textSignatureWidth = area.Dx()
+		pane.textSignatureValid = true
 	}
 	rows := pane.textRows.Rows()
 	if len(rows) != len(stream.rows) {
@@ -567,28 +618,31 @@ func registerPriorityText(frame *chat.Frame, dashboard *DashboardState, stream *
 // renderPriorityEmpty says why the stream is empty, and when only the tab
 // hides cards, how to see them.
 func renderPriorityEmpty(frame *chat.Frame, inner uv.Rectangle, dashboard *DashboardState, waiting int) {
-	lines := []chat.Line{chat.RawLine("Nothing needs you")}
+	lines := []chat.Line{chat.RawLine(l10n.T("Nothing needs you"))}
 	// With no live session the main area used to say how to start one, and
 	// a person who lands here has the same need.
 	if len(dashboard.orderedSessions()) == 0 {
 		create, hasCreate := dashboard.FirstKeyLabel(CommandIdNewSessionWizard)
 		sessions, hasSessions := dashboard.FirstKeyLabel(CommandIdResumeDialog)
-		advice := "Create a session, or find an existing one, from the buttons at the left."
+		advice := l10n.T("Create a session, or find an existing one, from the buttons at the left.")
 		if hasCreate && hasSessions {
-			advice = fmt.Sprintf("Press %s to create a session or %s to find one.", create, sessions)
+			advice = l10n.F("Press %s to create a session or %s to find one.", create, sessions)
 		}
-		lines = append(lines, chat.Line{}, chat.RawLine("No live session in this workspace."), chat.RawLine(advice))
+		lines = append(lines, chat.Line{}, chat.RawLine(l10n.T("No live session in this workspace.")), chat.RawLine(advice))
 	}
 	if dashboard.PriorityTab() == PriorityTabDecisions && waiting > 0 {
-		lines = []chat.Line{chat.RawLine("No decisions are waiting")}
-		hint := "Other updates need you"
-		if waiting == 1 {
-			hint = "One other update needs you"
-		}
+		lines = []chat.Line{chat.RawLine(l10n.T("No decisions or questions are waiting"))}
+		// The count is of the other updates, which the sentence does not
+		// number: it picks the singular or the plural.
+		var hint string
 		if key, ok := dashboard.FirstKeyLabel(CommandIdPriorityFilter); ok {
-			hint += fmt.Sprintf("; choose Activity (%s) to see them.", key)
+			hint = l10n.Count(waiting,
+				"One other update needs you; choose Activity (%s) to see them.",
+				"Other updates need you; choose Activity (%s) to see them.", key)
 		} else {
-			hint += "; choose Activity to see them."
+			hint = l10n.Count(waiting,
+				"One other update needs you; choose Activity to see them.",
+				"Other updates need you; choose Activity to see them.")
 		}
 		lines = append(lines, chat.StyledLine(hint, chat.Muted()))
 	}
@@ -605,7 +659,7 @@ func (d *DashboardState) waitingChipLabel() string {
 	if count == 0 {
 		return ""
 	}
-	return fmt.Sprintf(" %d waiting ", count)
+	return " " + l10n.Count(count, "%d waiting", "%d waiting", count) + " "
 }
 
 // waitingChipReserve is the columns a conversation's title leaves clear for

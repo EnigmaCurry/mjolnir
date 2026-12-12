@@ -109,7 +109,9 @@ type TerminalOperations interface {
 	SetupOperations
 	RepositoriesOperations
 	TerminalStreams
-	TerminalTranscriptionAvailable(ctx context.Context, preferredProfile string) (bool, error)
+	// TerminalTranscriptionStatus says what would transcribe a recording made
+	// in a session of preferredProfile.
+	TerminalTranscriptionStatus(ctx context.Context, preferredProfile string) (client.TranscriptionStatus, error)
 	TerminalTranscribeAudio(ctx context.Context, preferredProfile string, bytes []byte) (string, error)
 	TerminalRefreshImportedSession(ctx context.Context)
 	TerminalInterruptAll(ctx context.Context, sessionID string) (client.InterruptAllResult, error)
@@ -207,7 +209,7 @@ func startupPromptOutcomes(ctx context.Context, state *serverState, r *http.Requ
 		return nil, err
 	}
 	if len(request.CommandIDs) > 128 {
-		return nil, ApiFailureBadRequest("request at most 128 startup prompt outcomes")
+		return nil, ApiFailureBadRequestf("request at most 128 startup prompt outcomes")
 	}
 	backend, err := dashboardBackend(state)
 	if err != nil {
@@ -400,7 +402,7 @@ func resumeSession(ctx context.Context, state *serverState, r *http.Request) (*R
 		return nil, err
 	}
 	if request.SessionID != sessionID {
-		return nil, ApiFailureBadRequest("session id differs from request path")
+		return nil, ApiFailureBadRequestf("session id differs from request path")
 	}
 	recordRequestSession(ctx, request.SessionID)
 	backend, err := dashboardBackend(state)
@@ -421,7 +423,7 @@ func moveSession(ctx context.Context, state *serverState, r *http.Request) (*Res
 		return nil, err
 	}
 	if request.Preparation.Selection.SessionID != sessionID {
-		return nil, ApiFailureBadRequest("session id differs from request path")
+		return nil, ApiFailureBadRequestf("session id differs from request path")
 	}
 	recordRequestSession(ctx, request.Preparation.Selection.SessionID)
 	backend, err := dashboardBackend(state)
@@ -514,7 +516,7 @@ func cancelMove(ctx context.Context, state *serverState, r *http.Request) (*Resp
 		// deliver its operation id instead of silently dropping it.
 		request, err := DecodeCancelMoveRequest(body)
 		if err != nil {
-			return nil, ApiFailureBadRequest(fmt.Sprintf("invalid cancel move request: %v", err))
+			return nil, ApiFailureBadRequestf("invalid cancel move request: %v", err)
 		}
 		operationID = request.OperationID
 	}
@@ -534,11 +536,31 @@ func transcriptionAvailable(ctx context.Context, state *serverState, r *http.Req
 	if err != nil {
 		return nil, err
 	}
-	available, err := backend.TerminalTranscriptionAvailable(ctx, profile.PreferredProfile)
+	status, err := backend.TerminalTranscriptionStatus(ctx, profile.PreferredProfile)
 	if err != nil {
 		return nil, err
 	}
-	return JSONResponse(http.StatusOK, available), nil
+	return JSONResponse(http.StatusOK, status.Backend != client.TranscriptionBackendNone), nil
+}
+
+// transcriptionStatus is `GET /api/v1/viewer/audio/transcription-status`:
+// Query<client.TranscriptionProfile>. It is transcriptionAvailable with the
+// reason behind the answer, so a viewer can say that the first dictation
+// downloads the local speech engine instead of only waiting for it.
+func transcriptionStatus(ctx context.Context, state *serverState, r *http.Request) (*Response, error) {
+	profile, err := ExtractQuery[client.TranscriptionProfile](r, false)
+	if err != nil {
+		return nil, err
+	}
+	backend, err := dashboardBackend(state)
+	if err != nil {
+		return nil, err
+	}
+	status, err := backend.TerminalTranscriptionStatus(ctx, profile.PreferredProfile)
+	if err != nil {
+		return nil, err
+	}
+	return JSONResponse(http.StatusOK, status), nil
 }
 
 // transcribeAudio: Query<client.TranscriptionProfile> and the raw audio body.

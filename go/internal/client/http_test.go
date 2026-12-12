@@ -1054,7 +1054,7 @@ func TestWikiEpisodeAndStreamRequestsExposeHandoffWithoutReconnect(t *testing.T)
 	defer cancel()
 	_, syncErr := client.WikiSyncRequest(ctx)
 	_, watchErr := client.WikiSyncWatch(ctx, "original", 17)
-	_, searchErr := client.WikiSearch(ctx, "words", 2)
+	_, searchErr := client.WikiSearch(ctx, "words", 2, false)
 	_, streamErr := client.GetStream(ctx, "/api/v1/events")
 	for _, err := range []error{syncErr, watchErr, searchErr, streamErr} {
 		var failure *HttpApiError
@@ -1223,5 +1223,36 @@ func TestUploadFileAttachmentEncodesFilenameAndDecodesReference(t *testing.T) {
 	}
 	if uploaded != expected {
 		t.Fatalf("uploaded %+v, want %+v", uploaded, expected)
+	}
+}
+
+func TestCreateSessionProviderJSONCompatibility(t *testing.T) {
+	profile := "source"
+	for _, field := range []*string{nil, &profile} {
+		data, err := json.Marshal(CreateSessionRequest{ProviderOfProfile: field})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var decoded CreateSessionRequest
+		if err := json.Unmarshal(data, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(decoded.ProviderOfProfile, field) {
+			t.Fatalf("round trip: %v", decoded.ProviderOfProfile)
+		}
+		var object map[string]json.RawMessage
+		if err := json.Unmarshal(data, &object); err != nil {
+			t.Fatal(err)
+		}
+		delete(object, "provider_of_profile")
+		old, _ := json.Marshal(object)
+		if err := json.Unmarshal(old, &decoded); err != nil || decoded.ProviderOfProfile != nil {
+			t.Fatalf("old request: %v", err)
+		}
+		object["unrelated"] = json.RawMessage("true")
+		unknown, _ := json.Marshal(object)
+		if err := json.Unmarshal(unknown, &decoded); err == nil {
+			t.Fatal("unknown field accepted")
+		}
 	}
 }

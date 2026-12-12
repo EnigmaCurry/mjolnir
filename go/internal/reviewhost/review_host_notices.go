@@ -13,13 +13,14 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
 // RecordNotice puts one controller-authored line into the session's
 // conversation, so a resolution is visible on every surface rather than in
 // one UI's notice bar.
-func (s *HostState) RecordNotice(sessionID string, text string) {
+func (s *HostState) RecordNotice(sessionID string, words l10n.Message) {
 	control := s.Control
 	ctx := s.taskContext()
 	spawnTask("record review notice", func() {
@@ -32,7 +33,7 @@ func (s *HostState) RecordNotice(sessionID string, text string) {
 			if err != nil {
 				return err
 			}
-			_, err = handle.Submit(ctx, commandID, core.RelayCommandRecordNotice{Text: text})
+			_, err = handle.Submit(ctx, commandID, core.RecordNoticeOf(words))
 			return err
 		}()
 		// The conversation line is a courtesy; a relay that refuses it has
@@ -122,8 +123,20 @@ func (s *HostState) Publish(sessionID string) {
 		}
 	}
 	changed := s.Shared.updateViews(sessionID, next)
-	if changed && s.Shared.Changed != nil {
+	if changed {
+		s.notifyChanged()
+	}
+}
+
+func (s *HostState) notifyChanged() {
+	if s != nil && s.Shared != nil && s.Shared.Changed != nil {
 		s.Shared.Changed()
+	}
+}
+
+func (s *HostState) notifySettled() {
+	if s != nil && s.Shared != nil && s.Shared.Settled != nil {
+		s.Shared.Settled()
 	}
 }
 

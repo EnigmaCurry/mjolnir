@@ -6,6 +6,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -96,11 +97,24 @@ var NonInteractiveGitEnv = [2][2]string{
 }
 
 // SystemGit runs the host's `git` executable.
-type SystemGit struct{}
+//
+// With a Context, each command runs in its own process group, and ending the
+// Context kills that group (Git and any helper it started) and reaps it
+// before the call returns with the Context's error. A zero SystemGit is not
+// cancellable and leaves Git in the caller's process group.
+type SystemGit struct {
+	Context context.Context
+}
 
-func (SystemGit) Run(repository string, command *GitCommand) (GitOutput, error) {
+func (g SystemGit) Run(repository string, command *GitCommand) (GitOutput, error) {
 	process := prepareGitCommand(repository, command)
-	output, err := core.RunWithInput(process, command.Stdin)
+	var output core.ProcessOutput
+	var err error
+	if g.Context != nil {
+		output, err = core.CaptureWithInput(g.Context, process, command.Stdin)
+	} else {
+		output, err = core.RunWithInput(process, command.Stdin)
+	}
 	if err != nil {
 		return GitOutput{}, fmt.Errorf("run git in %s: %w", repository, err)
 	}
@@ -109,20 +123,56 @@ func (SystemGit) Run(repository string, command *GitCommand) (GitOutput, error) 
 
 // RunToFile runs Git with its stdout written directly to output. The caller
 // keeps owning output.
-func (SystemGit) RunToFile(repository string, command *GitCommand, output *os.File) (GitOutput, error) {
+func (g SystemGit) RunToFile(repository string, command *GitCommand, output *os.File) (GitOutput, error) {
 	process := prepareGitCommand(repository, command)
-	result, err := core.RunWithInputToFile(process, command.Stdin, output)
+	var result core.ProcessOutput
+	var err error
+	if g.Context != nil {
+		result, err = core.CaptureWithInputToFile(g.Context, process, command.Stdin, output)
+	} else {
+		result, err = core.RunWithInputToFile(process, command.Stdin, output)
+	}
 	if err != nil {
 		return GitOutput{}, fmt.Errorf("run git in %s: %w", repository, err)
 	}
 	return GitOutput{Status: result.Status.ExitCode(), Stdout: result.Stdout, Stderr: result.Stderr}, nil
 }
 
+// hostGitArguments is arguments with the configuration every Git started on
+// this host needs. Git for Windows refuses a path longer than Windows'
+// MAX_PATH of 260 characters unless core.longpaths is set, which its
+// installer leaves unset, and a checkout under a user's profile reaches it:
+// a session-start ref is 156 characters below .git, and `git stash apply`
+// first tries a revision range of two object names as a file name. Git
+// passes -c settings on to the Git commands it starts itself.
+func hostGitArguments(arguments []string) []string {
+	if runtime.GOOS != "windows" {
+		return arguments
+	}
+	return append([]string{"-c", "core.longpaths=true"}, arguments...)
+}
+
+// hostGitEnvironment is the process environment with what every Git started
+// on this host needs. Git for Windows runs its shell scripts, such as
+// `git submodule`, and hooks through MSYS sh, and quotes an argument for it
+// only around whitespace and \ " { ' ? * ~ (compat/mingw.c,
+// quote_arg_msys2). The MSYS2 runtime expands an unquoted argument started
+// by a native program as a glob, so `[` in a path made a pattern:
+// `git submodule update -- 'sub[0]'` initialized the module at sub0. Its
+// noglob option turns the expansion off.
+func hostGitEnvironment() []string {
+	environment := os.Environ()
+	if runtime.GOOS != "windows" {
+		return environment
+	}
+	return append(environment, "MSYS="+strings.TrimSpace(os.Getenv("MSYS")+" noglob"))
+}
+
 func prepareGitCommand(repository string, command *GitCommand) *exec.Cmd {
-	process := exec.Command("git", command.Arguments...)
+	process := exec.Command("git", hostGitArguments(command.Arguments)...)
 	process.Dir = repository
 	// Later entries win in os/exec, as later `Command::env` calls do in Rust.
-	process.Env = os.Environ()
+	process.Env = hostGitEnvironment()
 	for _, pair := range NonInteractiveGitEnv {
 		process.Env = append(process.Env, pair[0]+"="+pair[1])
 	}
@@ -272,8 +322,11 @@ func (directory filePayloads) git(runner GitCommandRunner, repository string, co
 			}
 			return output, nil
 		}
-		defer file.Close()
-		return runToFile(runner, repository, &command, file)
+		output, err := runToFile(runner, repository, &command, file)
+		if closeErr := file.Close(); err == nil && closeErr != nil {
+			err = fmt.Errorf("close staged Git payload %s: %w", path, closeErr)
+		}
+		return output, err
 	}()
 	if err == nil && output.Status != 0 {
 		err = gitFailure(action, &output)
@@ -888,20 +941,20 @@ func absoluteGitPath(repository string, output []byte) (string, error) {
 // repository's common one, which are the same directory in the main
 // worktree.
 func gitDirectories(runner GitCommandRunner, repository string) (gitDir string, commonDir string, err error) {
-	gitDirOutput, err := gitBytes(runner, repository, []string{"rev-parse", "--absolute-git-dir"}, nil,
-		"locate Git directory")
+	// One Git process prints a line for each.
+	output, err := gitBytes(runner, repository, []string{"rev-parse", "--absolute-git-dir", "--git-common-dir"}, nil,
+		"locate the Git directories")
 	if err != nil {
 		return "", "", err
 	}
-	commonOutput, err := gitBytes(runner, repository, []string{"rev-parse", "--git-common-dir"}, nil,
-		"locate common Git directory")
-	if err != nil {
+	lines := bytes.Split(bytes.TrimSuffix(output, []byte("\n")), []byte("\n"))
+	if len(lines) != 2 {
+		return "", "", fmt.Errorf("git rev-parse printed %d lines for 2 Git directories; a path holds a line break", len(lines))
+	}
+	if gitDir, err = absoluteGitPath(repository, lines[0]); err != nil {
 		return "", "", err
 	}
-	if gitDir, err = absoluteGitPath(repository, gitDirOutput); err != nil {
-		return "", "", err
-	}
-	if commonDir, err = absoluteGitPath(repository, commonOutput); err != nil {
+	if commonDir, err = absoluteGitPath(repository, lines[1]); err != nil {
 		return "", "", err
 	}
 	return gitDir, commonDir, nil
@@ -943,14 +996,15 @@ func scratchIndexCreate(runner GitCommandRunner, repository string) (*scratchInd
 	// as a corrupt index.
 	path := index.Name()
 	_ = index.Close()
-	_ = os.Remove(path)
+	removeTemporaryGitIndex(path)
 	return &scratchIndex{path: path}, nil
 }
 
-// close removes the scratch index file, if Git wrote one. A failure is
-// ignored, as Rust's TempPath drop ignores it.
+// close removes the scratch index and its sidecars, if Git wrote any. Owners
+// defer it after Git calls return, so a killed process group is already
+// reaped. A failure is ignored, as Rust's TempPath drop ignores it.
 func (s *scratchIndex) close() {
-	_ = os.Remove(s.path)
+	removeTemporaryGitIndex(s.path)
 }
 
 func (s *scratchIndex) env() [][2]string {
@@ -1683,9 +1737,85 @@ func collectStagedPatch[B repositoryPayloadBody](runner GitCommandRunner, reposi
 	return payloads.git(runner, repository, command, "collect staged Git patch")
 }
 
+// collectUnstagedPatch is the patch from the index to the working tree, which
+// carries each changed file as its bytes on disk (raw_worktree.go).
 func collectUnstagedPatch[B repositoryPayloadBody](runner GitCommandRunner, repository string, unmergedPaths []string, payloads capturePayloads[B]) (B, error) {
-	command := patchCommand([]string{"diff", "--binary", "--no-ext-diff"}, unmergedPaths)
+	var empty B
+	objects, err := objectQuarantineCreate(runner, repository)
+	if err != nil {
+		return empty, err
+	}
+	defer objects.close()
+	index, work, err := unstagedTrees(runner, repository, unmergedPaths, objects.env)
+	if err != nil {
+		return empty, err
+	}
+	command := GitCommand{Arguments: []string{"diff-tree", "-p", "--binary", "--no-renames", index, work}, Env: objects.env}
 	return payloads.git(runner, repository, command, "collect unstaged Git patch")
+}
+
+// unstagedTrees writes the index and the working tree of repository as
+// trees, leaving the unmerged paths out of both. The working tree is the
+// index with every path Git reports changed, staged or not, recorded as
+// `git stash create` records it, and then each changed file's blob replaced
+// by its bytes on disk (rawWorktreeTree). The new objects go where env
+// says.
+func unstagedTrees(runner GitCommandRunner, repository string, unmergedPaths []string, env [][2]string) (index string, work string, err error) {
+	temporary, err := privateIndex(runner, repository)
+	if err != nil {
+		return "", "", err
+	}
+	defer temporary.remove()
+	private := func(arguments []string, stdin []byte, action string) ([]byte, error) {
+		return gitSuccess(runner, repository, &GitCommand{
+			Arguments: arguments, Stdin: stdin, Env: append([][2]string{{"GIT_INDEX_FILE", temporary.path}}, env...),
+		}, action)
+	}
+	if len(unmergedPaths) > 0 {
+		var paths []byte
+		for _, path := range unmergedPaths {
+			paths = append(paths, path...)
+			paths = append(paths, 0)
+		}
+		if _, err := private([]string{"update-index", "--force-remove", "-z", "--stdin"}, paths,
+			"leave the unmerged paths out of the index tree"); err != nil {
+			return "", "", err
+		}
+	}
+	output, err := private([]string{"write-tree"}, nil, "write the index tree")
+	if err != nil {
+		return "", "", err
+	}
+	if index, err = trimOutput(output, "decode the index tree id"); err != nil {
+		return "", "", err
+	}
+	var changed []byte
+	for _, arguments := range [][]string{
+		{"diff", "--name-only", "-z", "--no-renames"},
+		{"diff", "--cached", "--name-only", "-z", "--no-renames"},
+	} {
+		command := patchCommand(arguments, unmergedPaths)
+		listed, err := gitSuccess(runner, repository, &command, "list the changed tracked files")
+		if err != nil {
+			return "", "", err
+		}
+		changed = append(changed, listed...)
+	}
+	if len(changed) == 0 {
+		return index, index, nil
+	}
+	if _, err := private([]string{"update-index", "-z", "--add", "--remove", "--stdin"}, changed,
+		"record the changed tracked files"); err != nil {
+		return "", "", err
+	}
+	if output, err = private([]string{"write-tree"}, nil, "write the working tree"); err != nil {
+		return "", "", err
+	}
+	if work, err = trimOutput(output, "decode the working tree id"); err != nil {
+		return "", "", err
+	}
+	work, err = rawWorktreeTree(runner, repository, env, "HEAD", index, work)
+	return index, work, err
 }
 
 func collectUntrackedTar[B repositoryPayloadBody](
@@ -2685,17 +2815,8 @@ func restoreGitSnapshotForSessionWithOptions(
 	if err := restoreRemoteWorkspaceConfiguration(runner, repository, metadata); err != nil {
 		return nil, err
 	}
-	if len(snapshot.StagedPatch) > 0 {
-		if _, err := gitBytes(runner, repository, []string{"apply", "--binary", "--index", "-"}, snapshot.StagedPatch,
-			"restore staged Git patch"); err != nil {
-			return nil, err
-		}
-	}
-	if len(snapshot.UnstagedPatch) > 0 {
-		if _, err := gitBytes(runner, repository, []string{"apply", "--binary", "-"}, snapshot.UnstagedPatch,
-			"restore unstaged Git patch"); err != nil {
-			return nil, err
-		}
+	if err := restorePatches(runner, repository, snapshot.StagedPatch, snapshot.UnstagedPatch, ""); err != nil {
+		return nil, err
 	}
 	if err := restoreUntrackedTar(repository, snapshot.UntrackedTar); err != nil {
 		return nil, err
@@ -2725,7 +2846,7 @@ func importCommittedBundle(runner GitCommandRunner, repository string, data []by
 		return fmt.Errorf("create temporary Git bundle in %s: %w", repository, err)
 	}
 	path := bundle.Name()
-	defer os.Remove(path)
+	defer core.RemoveLeftover(path, core.LeftoverScratch)
 	if _, err := bundle.Write(data); err != nil {
 		_ = bundle.Close()
 		return fmt.Errorf("write temporary Git bundle: %w", err)
@@ -2931,6 +3052,66 @@ func restoreLinkedWorktree(runner GitCommandRunner, repository string, worktree 
 	return notices, nil
 }
 
+// restorePatches applies a checkout's staged and unstaged patches onto its
+// checked-out HEAD, then writes each changed file's bytes on disk, which the
+// patches carry (raw_worktree.go), over the files Git converted. owner
+// prefixes the failure messages.
+func restorePatches(runner GitCommandRunner, directory string, staged []byte, unstaged []byte, owner string) error {
+	if len(staged) == 0 && len(unstaged) == 0 {
+		return nil
+	}
+	// The restore reproduces the files: apply.whitespace=fix or error in the
+	// user's configuration must not edit them or refuse them.
+	if len(staged) > 0 {
+		if _, err := gitBytes(runner, directory, []string{"apply", "--binary", "--index", "--whitespace=nowarn", "-"}, staged,
+			"restore "+owner+"staged Git patch"); err != nil {
+			return err
+		}
+	}
+	if len(unstaged) > 0 {
+		if _, err := gitBytes(runner, directory, []string{"apply", "--binary", "--whitespace=nowarn", "-"}, unstaged,
+			"restore "+owner+"unstaged Git patch"); err != nil {
+			return err
+		}
+	}
+	// The trees the capture compared: the restored index, and the same index
+	// with the unstaged patch applied, which stores its files as blobs.
+	temporary, err := privateIndex(runner, directory)
+	if err != nil {
+		return err
+	}
+	defer temporary.remove()
+	objects, err := objectQuarantineCreate(runner, directory)
+	if err != nil {
+		return err
+	}
+	defer objects.close()
+	private := func(arguments []string, stdin []byte, action string) (string, error) {
+		output, err := gitSuccess(runner, directory, &GitCommand{
+			Arguments: arguments, Stdin: stdin, Env: append([][2]string{{"GIT_INDEX_FILE", temporary.path}}, objects.env...),
+		}, action)
+		if err != nil {
+			return "", err
+		}
+		return trimOutput(output, action)
+	}
+	index, err := private([]string{"write-tree"}, nil, "write the restored index tree")
+	if err != nil {
+		return err
+	}
+	work := index
+	if len(unstaged) > 0 {
+		if _, err := private([]string{"apply", "--cached", "--binary", "--whitespace=nowarn", "-"}, unstaged,
+			"store "+owner+"unstaged files"); err != nil {
+			return err
+		}
+		if work, err = private([]string{"write-tree"}, nil, "write the restored working tree"); err != nil {
+			return err
+		}
+	}
+	return writeRawWorktreeFiles(runner, directory, objects.env, "HEAD", index, work)
+}
+
 // restoreLinkedWorktreeState applies a linked worktree's dirty state,
 // operation and lock to its fresh checkout of the recorded commit.
 func restoreLinkedWorktreeState(
@@ -2941,17 +3122,8 @@ func restoreLinkedWorktreeState(
 ) ([]string, error) {
 	notices := []string{}
 	metadata := &worktree.Metadata
-	if len(worktree.StagedPatch) > 0 {
-		if _, err := gitBytes(runner, directory, []string{"apply", "--binary", "--index", "-"}, worktree.StagedPatch,
-			"restore the linked worktree's staged Git patch"); err != nil {
-			return nil, err
-		}
-	}
-	if len(worktree.UnstagedPatch) > 0 {
-		if _, err := gitBytes(runner, directory, []string{"apply", "--binary", "-"}, worktree.UnstagedPatch,
-			"restore the linked worktree's unstaged Git patch"); err != nil {
-			return nil, err
-		}
+	if err := restorePatches(runner, directory, worktree.StagedPatch, worktree.UnstagedPatch, "the linked worktree's "); err != nil {
+		return nil, err
 	}
 	if err := restoreUntrackedTar(directory, worktree.UntrackedTar); err != nil {
 		return nil, err
@@ -3555,7 +3727,7 @@ func buildConflictedWorktreeTar(repository string, paths []string, output io.Wri
 }
 
 func isNestedRepository(source string, metadata fs.FileInfo) (bool, error) {
-	if !metadata.IsDir() || metadata.Mode()&fs.ModeSymlink != 0 {
+	if !metadata.IsDir() || core.ModeIsLink(metadata.Mode()) {
 		return false, nil
 	}
 	// Rust's `try_exists` follows links and is false only for a missing
@@ -3572,7 +3744,9 @@ func isNestedRepository(source string, metadata fs.FileInfo) (bool, error) {
 }
 
 func appendWorktreeEntry(builder *tar.Writer, repository string, relative string, metadata fs.FileInfo, kind worktreeTar) error {
-	source := gitJoin(repository, relative)
+	// Git spells the top level and the relative path with /; in the host's
+	// own separator the path the messages name has one kind on Windows.
+	source := filepath.FromSlash(gitJoin(repository, relative))
 	mode := metadata.Mode()
 	switch {
 	case mode&fs.ModeSymlink != 0:
@@ -3607,7 +3781,7 @@ func appendWorktreeEntry(builder *tar.Writer, repository string, relative string
 		if err != nil {
 			return fmt.Errorf("open %s file %s: %w", kind.label(), source, err)
 		}
-		defer file.Close()
+		defer file.Close() //nolint:errcheck // read-only handle
 		if err := builder.WriteHeader(header); err != nil {
 			return err
 		}

@@ -1,56 +1,56 @@
 === decision card above existing notifications (120x60) ===
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Priority (6) ────────────────────────────────── Activity (6)   Decisions (3) ╮
-│ default ×1                         ≡ ││┃  DECISION  default · Migrate the cache · 5m ago                   • working │
-╰──────────────────────────────────────╯│┃ Which storage backend should the cache use?                                 │
-╭ Sessions ───────────────── ▁   ▄   □ ╮│┃ Both pass the load test; they differ in what they cost to run.              │
-│ Create   Open   Filter: _____________││┃ Recommendation: Postgres, because it is one fewer service to operate.       │
-│› ? Priority                3 sessions││┃                                                                             │
-│  5m ago  Migrate the cache  1 open   ││┃ Load test                                                                   │
-│                                      ││┃ Backend   p50   p99                                                         │
-│hel ──────────────────────────────────││┃ ────────  ────  ─────                                                       │
-│  ? Migrate the cache               ⋯ ││┃ Postgres  2 ms  14 ms                                                       │
-│  ? Question  podman [1]  codex-1     ││┃ Redis     1 ms  10 ms                                                       │
-│  │ No messages yet                   ││┃ 1M keys, 8 clients.                                                         │
-│  │                                   ││┃                                                                             │
-│                                      ││┃ Notes                                                                       │
-│  ? Refactor billing                ⋯ ││┃ Risk                                                                        │
-│  Question  podman [2]  codex-1       ││┃ Redis needs a **new** on-call runbook.                                      │
-│  │ No messages yet                   ││┃                                                                             │
-│  │                                   ││┃   1  Use Postgres  recommended                                              │
-│                                      ││┃      No new service; p99 is 4 ms slower.                                    │
-│  × Broken build                    ⋯ ││┃   2  Use Redis                                                              │
-│  Idle  podman [3]  codex-1           ││┃      Faster, but adds a service to run.                                     │
-│  │ No messages yet                   ││┃   3  Decide later                                                           │
-│  │                                   ││┃      Blocks the migration.                                                  │
-│                                      ││┃                                                                             │
-│  ! Important update                ⋯ ││┃ Context                                                                     │
-│  Idle  podman [4]  codex-1           ││┃ ▾ ?1 What does Redis cost per month?                                        │
-│  │ No messages yet                   ││┃ ▾ ?2 Can we roll back?                                                      │
-│  │                                   ││┃ Alt+1-9 choose option, Enter confirms · Alt+q 1-9 context                   │
-│                                      ││┃ Quick reply:                                                          Send  │
-│  ? Newest question                 ⋯ ││┃  Go to Session   Dismiss                                                    │
-│  Question  podman [5]  codex-1       ││                                                                              │
-│  │ No messages yet                   │││  DECISION  default · Refactor billing · 5m ago Suspended — resume to answer │
-│  │                                   │││ Which storage backend should the cache use?                                 │
-│                                      │││ Both pass the load test; they differ in what they cost to run.              │
-│  ? Older question                  ⋯ │││ Recommendation: Postgres, because it is one fewer service to operate.       │
-│  Question  podman [6]  codex-1       │││                                                                             │
-│  │ No messages yet                   │││ Load test                                                                   │
-│  │                                   │││ Backend   p50   p99                                                         │
-│                                      │││ ────────  ────  ─────                                                       │
-│                                      │││ Postgres  2 ms  14 ms                                                       │
-│                                      │││ Redis     1 ms  10 ms                                                       │
-│                                      │││ 1M keys, 8 clients.                                                         │
-│                                      │││                                                                             │
-│                                      │││ Notes                                                                       │
-│                                      │││ Risk                                                                        │
-│                                      │││ Redis needs a **new** on-call runbook.                                      │
-│                                      │││                                                                             │
-│                                      │││   1  Use Postgres  recommended                                              │
-│                                      │││      No new service; p99 is 4 ms slower.                                    ▼
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Priority ────────────────────────────────────────────────────────────────────╮
+│ default ×1                         ≡ ││ Activity (6)   Decisions (4)                                                 │
+╰──────────────────────────────────────╯│                                                                              │
+╭ Sessions ───────────────── ▁   ▄   □ ╮││ Risk                                                                        │
+│ Create   Open   Filter: _____________│││ Redis needs a **new** on-call runbook.                                      │
+│› ? Priority                4 sessions│││                                                                             │
+│  5m ago  Migrate the cache  1 open   │││   1  Use Postgres  recommended                                              │
+│                                      │││      No new service; p99 is 4 ms slower.                                    │
+│hel ──────────────────────────────────│││   2  Use Redis                                                              │
+│  ? Migrate the cache               ⋯ │││      Faster, but adds a service to run.                                     │
+│  ? Question  podman [1]  codex-1     │││   3  Decide later                                                           │
+│  │ No messages yet                   │││      Blocks the migration.                                                  │
+│  │                                   │││                                                                             │
+│                                      │││ Context                                                                     │
+│  ? Refactor billing                ⋯ │││ ▾ ?1 What does Redis cost per month?                                        │
+│  Question  podman [2]  codex-1       │││ ▾ ?2 Can we roll back?                                                      │
+│  │ No messages yet                   │││ Suspended — resume session to answer                                        │
+│  │                                   │││ Quick reply:                                                          Send  │
+│                                      │││  Resume   Go to Session   Dismiss                                           │
+│  × Broken build                    ⋯ ││                                                                              │
+│  Idle  podman [3]  codex-1           ││┃  DECISION  default · Migrate the cache · 5m ago                   • working │
+│  │ No messages yet                   ││┃ Which storage backend should the cache use?                                 │
+│  │                                   ││┃ Both pass the load test; they differ in what they cost to run.              │
+│                                      ││┃ Recommendation: Postgres, because it is one fewer service to operate.       │
+│  ! Important update                ⋯ ││┃                                                                             │
+│  Idle  podman [4]  codex-1           ││┃ Load test                                                                   │
+│  │ No messages yet                   ││┃ Backend   p50   p99                                                         │
+│  │                                   ││┃ ────────  ────  ─────                                                       │
+│                                      ││┃ Postgres  2 ms  14 ms                                                       │
+│  ? Newest question                 ⋯ ││┃ Redis     1 ms  10 ms                                                       ▐
+│  Question  podman [5]  codex-1       ││┃ 1M keys, 8 clients.                                                         ▐
+│  │ No messages yet                   ││┃                                                                             ▐
+│  │                                   ││┃ Notes                                                                       ▐
+│                                      ││┃ Risk                                                                        ▐
+│  ? Older question                  ⋯ ││┃ Redis needs a **new** on-call runbook.                                      ▐
+│  Question  podman [6]  codex-1       ││┃                                                                             ▐
+│  │ No messages yet                   ││┃   1  Use Postgres  recommended                                              ▐
+│  │                                   ││┃      No new service; p99 is 4 ms slower.                                    ▐
+│                                      ││┃   2  Use Redis                                                              ▐
+│                                      ││┃      Faster, but adds a service to run.                                     ▐
+│                                      ││┃   3  Decide later                                                           ▐
+│                                      ││┃      Blocks the migration.                                                  ▐
+│                                      ││┃                                                                             ▐
+│                                      ││┃ Context                                                                     ▐
+│                                      ││┃ ▾ ?1 What does Redis cost per month?                                        ▐
+│                                      ││┃ ▾ ?2 Can we roll back?                                                      ▐
+│                                      ││┃ Alt+1-9 choose option, Enter confirms · Alt+q 1-9 context                   ▐
+│                                      ││┃ Quick reply:                                                          Send  ▐
+│                                      ││┃  Go to Session   Dismiss                                                    ▐
 │                                      │╰──────────────────────────────────────────────────────────────────────────────╯
 │                                      │╭ Targets ▾ ──────────────────────────────────────────────────────────── ▁   ▄ ╮
-│                                      ││  Host / fleet  Targets  CPU  RAM                                             │
+│                                      ││  Host / fleet  Targets  CPU  RAM                                 Add machine │
 │                                      │╰──────────────────────────────────────────────────────────────────────────────╯
 │                                      │╭ Profiles ▾ (not refreshed)──────────────────────────────────────────── ▁   ▄ ╮
 │                                      ││ANTHROPIC                                                                     │
@@ -58,60 +58,60 @@
 │                                      ││OPENAI                                                                        │
 │                                      ││ + 2 refreshing…                                                              │
 ╰──────────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────╯
-Alt+g session · Ctrl+Enter send · Alt+n next · Alt+↑ scroll · Alt+a view │ ctrl+b then : / ? palette
+Alt+g session · Ctrl+Enter send · Alt+↑ scroll · Alt+a view · Enter send/session · Tab pane │ ctrl+b then : / ? palette
 === option 2 chosen, ?1 open, note typed (120x60) ===
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Priority (6) ────────────────────────────────── Activity (6)   Decisions (3) ╮
-│ default ×1                         ≡ ││┃  DECISION  default · Migrate the cache · 5m ago                   • working │
-╰──────────────────────────────────────╯│┃ Which storage backend should the cache use?                                 │
-╭ Sessions ───────────────── ▁   ▄   □ ╮│┃ Both pass the load test; they differ in what they cost to run.              │
-│ Create   Open   Filter: _____________││┃ Recommendation: Postgres, because it is one fewer service to operate.       │
-│› ? Priority                3 sessions││┃                                                                             │
-│  5m ago  Migrate the cache  1 open   ││┃ Load test                                                                   │
-│                                      ││┃ Backend   p50   p99                                                         │
-│hel ──────────────────────────────────││┃ ────────  ────  ─────                                                       │
-│  ? Migrate the cache               ⋯ ││┃ Postgres  2 ms  14 ms                                                       │
-│  ? Question  podman [1]  codex-1     ││┃ Redis     1 ms  10 ms                                                       │
-│  │ No messages yet                   ││┃ 1M keys, 8 clients.                                                         │
-│  │                                   ││┃                                                                             │
-│                                      ││┃ Notes                                                                       │
-│  ? Refactor billing                ⋯ ││┃ Risk                                                                        │
-│  Question  podman [2]  codex-1       ││┃ Redis needs a **new** on-call runbook.                                      │
-│  │ No messages yet                   ││┃                                                                             │
-│  │                                   ││┃   1  Use Postgres  recommended                                              │
-│                                      ││┃      No new service; p99 is 4 ms slower.                                    │
-│  × Broken build                    ⋯ ││┃ ›  2  Use Redis                                                             │
-│  Idle  podman [3]  codex-1           ││┃      Faster, but adds a service to run.                                     │
-│  │ No messages yet                   ││┃   3  Decide later                                                           │
-│  │                                   ││┃      Blocks the migration.                                                  │
-│                                      ││┃                                                                             │
-│  ! Important update                ⋯ ││┃ Context                                                                     │
-│  Idle  podman [4]  codex-1           ││┃ ▴ ?1 What does Redis cost per month?                                        │
-│  │ No messages yet                   ││┃     About $180 for the smallest HA pair.                                    │
-│  │                                   ││┃     — infra/pricing.md                                                      │
-│                                      ││┃ ▾ ?2 Can we roll back?                                                      │
-│  ? Newest question                 ⋯ ││┃ Option 2 chosen — Enter or Confirm sends it; Alt+2 clears.                  │
-│  Question  podman [5]  codex-1       ││┃ Quick reply: Prefer the cheaper one.                                  Send  │
-│  │ No messages yet                   ││┃  Confirm option 2   Go to Session   Dismiss                                 │
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Priority ────────────────────────────────────────────────────────────────────╮
+│ default ×1                         ≡ ││ Activity (6)   Decisions (4)                                                 │
+╰──────────────────────────────────────╯│                                                                              │
+╭ Sessions ───────────────── ▁   ▄   □ ╮││                                                                             │
+│ Create   Open   Filter: _____________│││   1  Use Postgres  recommended                                              │
+│› ? Priority                4 sessions│││      No new service; p99 is 4 ms slower.                                    │
+│  5m ago  Migrate the cache  1 open   │││   2  Use Redis                                                              │
+│                                      │││      Faster, but adds a service to run.                                     │
+│hel ──────────────────────────────────│││   3  Decide later                                                           │
+│  ? Migrate the cache               ⋯ │││      Blocks the migration.                                                  │
+│  ? Question  podman [1]  codex-1     │││                                                                             │
+│  │ No messages yet                   │││ Context                                                                     │
+│  │                                   │││ ▾ ?1 What does Redis cost per month?                                        │
+│                                      │││ ▾ ?2 Can we roll back?                                                      │
+│  ? Refactor billing                ⋯ │││ Suspended — resume session to answer                                        │
+│  Question  podman [2]  codex-1       │││ Quick reply:                                                          Send  │
+│  │ No messages yet                   │││  Resume   Go to Session   Dismiss                                           │
 │  │                                   ││                                                                              │
-│                                      │││  DECISION  default · Refactor billing · 5m ago Suspended — resume to answer │
-│  ? Older question                  ⋯ │││ Which storage backend should the cache use?                                 │
-│  Question  podman [6]  codex-1       │││ Both pass the load test; they differ in what they cost to run.              │
-│  │ No messages yet                   │││ Recommendation: Postgres, because it is one fewer service to operate.       │
-│  │                                   │││                                                                             │
-│                                      │││ Load test                                                                   │
-│                                      │││ Backend   p50   p99                                                         │
-│                                      │││ ────────  ────  ─────                                                       │
-│                                      │││ Postgres  2 ms  14 ms                                                       │
-│                                      │││ Redis     1 ms  10 ms                                                       │
-│                                      │││ 1M keys, 8 clients.                                                         │
-│                                      │││                                                                             │
-│                                      │││ Notes                                                                       │
-│                                      │││ Risk                                                                        │
-│                                      │││ Redis needs a **new** on-call runbook.                                      │
-│                                      │││                                                                             ▼
+│                                      ││┃  DECISION  default · Migrate the cache · 5m ago                   • working │
+│  × Broken build                    ⋯ ││┃ Which storage backend should the cache use?                                 │
+│  Idle  podman [3]  codex-1           ││┃ Both pass the load test; they differ in what they cost to run.              │
+│  │ No messages yet                   ││┃ Recommendation: Postgres, because it is one fewer service to operate.       │
+│  │                                   ││┃                                                                             │
+│                                      ││┃ Load test                                                                   │
+│  ! Important update                ⋯ ││┃ Backend   p50   p99                                                         │
+│  Idle  podman [4]  codex-1           ││┃ ────────  ────  ─────                                                       │
+│  │ No messages yet                   ││┃ Postgres  2 ms  14 ms                                                       │
+│  │                                   ││┃ Redis     1 ms  10 ms                                                       │
+│                                      ││┃ 1M keys, 8 clients.                                                         │
+│  ? Newest question                 ⋯ ││┃                                                                             │
+│  Question  podman [5]  codex-1       ││┃ Notes                                                                       ▐
+│  │ No messages yet                   ││┃ Risk                                                                        ▐
+│  │                                   ││┃ Redis needs a **new** on-call runbook.                                      ▐
+│                                      ││┃                                                                             ▐
+│  ? Older question                  ⋯ ││┃   1  Use Postgres  recommended                                              ▐
+│  Question  podman [6]  codex-1       ││┃      No new service; p99 is 4 ms slower.                                    ▐
+│  │ No messages yet                   ││┃ ›  2  Use Redis                                                             ▐
+│  │                                   ││┃      Faster, but adds a service to run.                                     ▐
+│                                      ││┃   3  Decide later                                                           ▐
+│                                      ││┃      Blocks the migration.                                                  ▐
+│                                      ││┃                                                                             ▐
+│                                      ││┃ Context                                                                     ▐
+│                                      ││┃ ▴ ?1 What does Redis cost per month?                                        ▐
+│                                      ││┃     About $180 for the smallest HA pair.                                    ▐
+│                                      ││┃     — infra/pricing.md                                                      ▐
+│                                      ││┃ ▾ ?2 Can we roll back?                                                      ▐
+│                                      ││┃ Option 2 chosen — Enter or Confirm sends it; Alt+2 clears.                  ▐
+│                                      ││┃ Quick reply: Prefer the cheaper one.                                  Send  ▐
+│                                      ││┃  Confirm option 2   Go to Session   Dismiss                                 ▐
 │                                      │╰──────────────────────────────────────────────────────────────────────────────╯
 │                                      │╭ Targets ▾ ──────────────────────────────────────────────────────────── ▁   ▄ ╮
-│                                      ││  Host / fleet  Targets  CPU  RAM                                             │
+│                                      ││  Host / fleet  Targets  CPU  RAM                                 Add machine │
 │                                      │╰──────────────────────────────────────────────────────────────────────────────╯
 │                                      │╭ Profiles ▾ (not refreshed)──────────────────────────────────────────── ▁   ▄ ╮
 │                                      ││ANTHROPIC                                                                     │
@@ -119,60 +119,60 @@ Alt+g session · Ctrl+Enter send · Alt+n next · Alt+↑ scroll · Alt+a view �
 │                                      ││OPENAI                                                                        │
 │                                      ││ + 2 refreshing…                                                              │
 ╰──────────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────╯
-Alt+g session · Ctrl+Enter send · Alt+n next · Alt+↑ scroll · Alt+a view │ ctrl+b then : / ? palette
+Alt+g session · Ctrl+Enter send · Alt+↑ scroll · Alt+a view · Enter send/session · Tab pane │ ctrl+b then : / ? palette
 === suspended card (120x60) ===
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Priority (6) ────────────────────────────────── Activity (6)   Decisions (3) ╮
-│ default ×1                         ≡ ││┃  DECISION  default · Migrate the cache · 5m ago                   • working │
-╰──────────────────────────────────────╯│┃ Which storage backend should the cache use?                                 │
-╭ Sessions ───────────────── ▁   ▄   □ ╮│┃ Both pass the load test; they differ in what they cost to run.              │
-│ Create   Open   Filter: _____________││┃ Recommendation: Postgres, because it is one fewer service to operate.       │
-│› ? Priority                3 sessions││┃                                                                             │
-│  5m ago  Migrate the cache  1 open   ││┃ Load test                                                                   │
-│                                      ││┃ Backend   p50   p99                                                         │
-│hel ──────────────────────────────────││┃ ────────  ────  ─────                                                       │
-│  ? Migrate the cache               ⋯ ││┃ Postgres  2 ms  14 ms                                                       │
-│  ? Question  podman [1]  codex-1     ││┃ Redis     1 ms  10 ms                                                       │
-│  │ No messages yet                   ││┃ 1M keys, 8 clients.                                                         │
-│  │                                   ││┃                                                                             │
-│                                      ││┃ Notes                                                                       │
-│  ? Refactor billing                ⋯ ││┃ Risk                                                                        │
-│  Question  podman [2]  codex-1       ││┃ Redis needs a **new** on-call runbook.                                      │
-│  │ No messages yet                   ││┃                                                                             │
-│  │                                   ││┃   1  Use Postgres  recommended                                              │
-│                                      ││┃      No new service; p99 is 4 ms slower.                                    │
-│  × Broken build                    ⋯ ││┃ ›  2  Use Redis                                                             │
-│  Idle  podman [3]  codex-1           ││┃      Faster, but adds a service to run.                                     │
-│  │ No messages yet                   ││┃   3  Decide later                                                           │
-│  │                                   ││┃      Blocks the migration.                                                  │
-│                                      ││┃                                                                             │
-│  ! Important update                ⋯ ││┃ Context                                                                     │
-│  Idle  podman [4]  codex-1           ││┃ ▴ ?1 What does Redis cost per month?                                        │
-│  │ No messages yet                   ││┃     About $180 for the smallest HA pair.                                    │
-│  │                                   ││┃     — infra/pricing.md                                                      │
-│                                      ││┃ ▾ ?2 Can we roll back?                                                      │
-│  ? Newest question                 ⋯ ││┃ Option 2 chosen — Enter or Confirm sends it; Alt+2 clears.                  │
-│  Question  podman [5]  codex-1       ││┃ Quick reply: Prefer the cheaper one.                                  Send  │
-│  │ No messages yet                   ││┃  Confirm option 2   Go to Session   Dismiss                                 │
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Priority ────────────────────────────────────────────────────────────────────╮
+│ default ×1                         ≡ ││ Activity (6)   Decisions (4)                                                 │
+╰──────────────────────────────────────╯│                                                                              │
+╭ Sessions ───────────────── ▁   ▄   □ ╮││                                                                             │
+│ Create   Open   Filter: _____________│││   1  Use Postgres  recommended                                              │
+│› ? Priority                4 sessions│││      No new service; p99 is 4 ms slower.                                    │
+│  5m ago  Migrate the cache  1 open   │││   2  Use Redis                                                              │
+│                                      │││      Faster, but adds a service to run.                                     │
+│hel ──────────────────────────────────│││   3  Decide later                                                           │
+│  ? Migrate the cache               ⋯ │││      Blocks the migration.                                                  │
+│  ? Question  podman [1]  codex-1     │││                                                                             │
+│  │ No messages yet                   │││ Context                                                                     │
+│  │                                   │││ ▾ ?1 What does Redis cost per month?                                        │
+│                                      │││ ▾ ?2 Can we roll back?                                                      │
+│  ? Refactor billing                ⋯ │││ Suspended — resume session to answer                                        │
+│  Question  podman [2]  codex-1       │││ Quick reply:                                                          Send  │
+│  │ No messages yet                   │││  Resume   Go to Session   Dismiss                                           │
 │  │                                   ││                                                                              │
-│                                      │││  DECISION  default · Refactor billing · 5m ago Suspended — resume to answer │
-│  ? Older question                  ⋯ │││ Which storage backend should the cache use?                                 │
-│  Question  podman [6]  codex-1       │││ Both pass the load test; they differ in what they cost to run.              │
-│  │ No messages yet                   │││ Recommendation: Postgres, because it is one fewer service to operate.       │
-│  │                                   │││                                                                             │
-│                                      │││ Load test                                                                   │
-│                                      │││ Backend   p50   p99                                                         │
-│                                      │││ ────────  ────  ─────                                                       │
-│                                      │││ Postgres  2 ms  14 ms                                                       │
-│                                      │││ Redis     1 ms  10 ms                                                       │
-│                                      │││ 1M keys, 8 clients.                                                         │
-│                                      │││                                                                             │
-│                                      │││ Notes                                                                       │
-│                                      │││ Risk                                                                        │
-│                                      │││ Redis needs a **new** on-call runbook.                                      │
-│                                      │││                                                                             ▼
+│                                      ││┃  DECISION  default · Migrate the cache · 5m ago                   • working │
+│  × Broken build                    ⋯ ││┃ Which storage backend should the cache use?                                 │
+│  Idle  podman [3]  codex-1           ││┃ Both pass the load test; they differ in what they cost to run.              │
+│  │ No messages yet                   ││┃ Recommendation: Postgres, because it is one fewer service to operate.       │
+│  │                                   ││┃                                                                             │
+│                                      ││┃ Load test                                                                   │
+│  ! Important update                ⋯ ││┃ Backend   p50   p99                                                         │
+│  Idle  podman [4]  codex-1           ││┃ ────────  ────  ─────                                                       │
+│  │ No messages yet                   ││┃ Postgres  2 ms  14 ms                                                       │
+│  │                                   ││┃ Redis     1 ms  10 ms                                                       │
+│                                      ││┃ 1M keys, 8 clients.                                                         │
+│  ? Newest question                 ⋯ ││┃                                                                             │
+│  Question  podman [5]  codex-1       ││┃ Notes                                                                       ▐
+│  │ No messages yet                   ││┃ Risk                                                                        ▐
+│  │                                   ││┃ Redis needs a **new** on-call runbook.                                      ▐
+│                                      ││┃                                                                             ▐
+│  ? Older question                  ⋯ ││┃   1  Use Postgres  recommended                                              ▐
+│  Question  podman [6]  codex-1       ││┃      No new service; p99 is 4 ms slower.                                    ▐
+│  │ No messages yet                   ││┃ ›  2  Use Redis                                                             ▐
+│  │                                   ││┃      Faster, but adds a service to run.                                     ▐
+│                                      ││┃   3  Decide later                                                           ▐
+│                                      ││┃      Blocks the migration.                                                  ▐
+│                                      ││┃                                                                             ▐
+│                                      ││┃ Context                                                                     ▐
+│                                      ││┃ ▴ ?1 What does Redis cost per month?                                        ▐
+│                                      ││┃     About $180 for the smallest HA pair.                                    ▐
+│                                      ││┃     — infra/pricing.md                                                      ▐
+│                                      ││┃ ▾ ?2 Can we roll back?                                                      ▐
+│                                      ││┃ Option 2 chosen — Enter or Confirm sends it; Alt+2 clears.                  ▐
+│                                      ││┃ Quick reply: Prefer the cheaper one.                                  Send  ▐
+│                                      ││┃  Confirm option 2   Go to Session   Dismiss                                 ▐
 │                                      │╰──────────────────────────────────────────────────────────────────────────────╯
 │                                      │╭ Targets ▾ ──────────────────────────────────────────────────────────── ▁   ▄ ╮
-│                                      ││  Host / fleet  Targets  CPU  RAM                                             │
+│                                      ││  Host / fleet  Targets  CPU  RAM                                 Add machine │
 │                                      │╰──────────────────────────────────────────────────────────────────────────────╯
 │                                      │╭ Profiles ▾ (not refreshed)──────────────────────────────────────────── ▁   ▄ ╮
 │                                      ││ANTHROPIC                                                                     │
@@ -180,60 +180,60 @@ Alt+g session · Ctrl+Enter send · Alt+n next · Alt+↑ scroll · Alt+a view �
 │                                      ││OPENAI                                                                        │
 │                                      ││ + 2 refreshing…                                                              │
 ╰──────────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────╯
-Alt+g session · Ctrl+Enter send · Alt+n next · Alt+↑ scroll · Alt+a view │ ctrl+b then : / ? palette
+Alt+g session · Ctrl+Enter send · Alt+↑ scroll · Alt+a view · Enter send/session · Tab pane │ ctrl+b then : / ? palette
 === failed session's card at a narrow width (80x60) ===
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Priority (6) ── Activity   Decisions ╮
-│ default ×1                         ≡ ││┃  DECISION  default · Mig… • working │
-╰──────────────────────────────────────╯│┃ Which storage backend should the    │
-╭ Sessions ───────────────────── ▁   ▄ ╮│┃ cache use?                          │
-│ Create   Open   Filter: _____________││┃ Both pass the load test; they       │
-│› ? Priority                3 sessions││┃ differ in what they cost to run.    │
-│  5m ago  Migrate the cache  1 open   ││┃ Recommendation: Postgres, because   │
-│                                      ││┃ it is one fewer service to operate. │
-│hel ──────────────────────────────────││┃                                     │
-│  ? Migrate the cache               ⋯ ││┃ Load test                           │
-│  ? Question  podman [1]  codex-1     ││┃ Backend   p50   p99                 │
-│  │ No messages yet                   ││┃ ────────  ────  ─────               │
-│  │                                   ││┃ Postgres  2 ms  14 ms               │
-│                                      ││┃ Redis     1 ms  10 ms               │
-│  ? Refactor billing                ⋯ ││┃ 1M keys, 8 clients.                 │
-│  Question  podman [2]  codex-1       ││┃                                     │
-│  │ No messages yet                   ││┃ Notes                               │
-│  │                                   ││┃ Risk                                │
-│                                      ││┃ Redis needs a **new** on-call       │
-│  × Broken build                    ⋯ ││┃   runbook.                          │
-│  Idle  podman [3]  codex-1           ││┃                                     │
-│  │ No messages yet                   ││┃   1  Use Postgres  recommended      │
-│  │                                   ││┃      No new service; p99 is 4 ms    │
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Priority ────────────────────────────╮
+│ default ×1                         ≡ ││ Activity (6)   Decisions (4)         │
+╰──────────────────────────────────────╯│                                      │
+╭ Sessions ───────────────────── ▁   ▄ ╮││ Notes                               │
+│ Create   Open   Filter: _____________│││ Risk                                │
+│› ? Priority                4 sessions│││ Redis needs a **new** on-call       │
+│  5m ago  Migrate the cache  1 open   │││   runbook.                          │
+│                                      │││                                     │
+│hel ──────────────────────────────────│││   1  Use Postgres  recommended      │
+│  ? Migrate the cache               ⋯ │││      No new service; p99 is 4 ms    │
+│  ? Question  podman [1]  codex-1     │││      slower.                        │
+│  │ No messages yet                   │││   2  Use Redis                      │
+│  │                                   │││      Faster, but adds a service to  │
+│                                      │││      run.                           │
+│  ? Refactor billing                ⋯ │││   3  Decide later                   │
+│  Question  podman [2]  codex-1       │││      Blocks the migration.          │
+│  │ No messages yet                   │││                                     │
+│  │                                   │││ Context                             │
+│                                      │││ ▾ ?1 What does Redis cost per       │
+│  × Broken build                    ⋯ │││      month?                         │
+│  Idle  podman [3]  codex-1           │││ ▾ ?2 Can we roll back?              │
+│  │ No messages yet                   │││ Suspended — resume session to answ… │
+│  │                                   │││ Quick reply:                  Send  │
+│                                      │││  Resume   Go to Session   Dismiss   │
+│  ! Important update                ⋯ ││                                      │
+│  Idle  podman [4]  codex-1           ││┃  DECISION  default · Mig… • working │
+│  │ No messages yet                   ││┃ Which storage backend should the    │
+│  │                                   ││┃ cache use?                          ▐
+│                                      ││┃ Both pass the load test; they       ▐
+│  ? Newest question                 ⋯ ││┃ differ in what they cost to run.    ▐
+│  Question  podman [5]  codex-1       ││┃ Recommendation: Postgres, because   ▐
+│  │ No messages yet                   ││┃ it is one fewer service to operate. ▐
+│  │                                   ││┃                                     ▐
+│                                      ││┃ Load test                           ▐
+│  ? Older question                  ⋯ ││┃ Backend   p50   p99                 ▐
+│  Question  podman [6]  codex-1       ││┃ ────────  ────  ─────               ▐
+│  │ No messages yet                   ││┃ Postgres  2 ms  14 ms               ▐
+│  │                                   ││┃ Redis     1 ms  10 ms               ▐
+│                                      ││┃ 1M keys, 8 clients.                 ▐
+│                                      ││┃                                     ▐
+│                                      ││┃ Notes                               ▐
+│                                      ││┃ Risk                                ▐
+│                                      ││┃ Redis needs a **new** on-call       ▐
+│                                      ││┃   runbook.                          │
+│                                      ││┃                                     │
+│                                      ││┃   1  Use Postgres  recommended      │
+│                                      ││┃      No new service; p99 is 4 ms    │
 │                                      ││┃      slower.                        │
-│  ! Important update                ⋯ ││┃ ›  2  Use Redis                     │
-│  Idle  podman [4]  codex-1           ││┃      Faster, but adds a service to  │
-│  │ No messages yet                   ││┃      run.                           │
-│  │                                   ││┃   3  Decide later                   │
-│                                      ││┃      Blocks the migration.          │
-│  ? Newest question                 ⋯ ││┃                                     │
-│  Question  podman [5]  codex-1       ││┃ Context                             │
-│  │ No messages yet                   ││┃ ▴ ?1 What does Redis cost per       │
-│  │                                   ││┃      month?                         │
-│                                      ││┃     About $180 for the smallest HA  │
-│  ? Older question                  ⋯ ││┃     pair.                           │
-│  Question  podman [6]  codex-1       ││┃     — infra/pricing.md              │
-│  │ No messages yet                   ││┃ ▾ ?2 Can we roll back?              │
-│  │                                   ││┃ Option 2 chosen — Enter or Confirm… │
-│                                      ││┃ Quick reply: e cheaper one.   Send  │
-│                                      ││┃  Confirm option 2   Go to Session   │
-│                                      ││                                      │
-│                                      │││  DECI… Suspended — resume to answer │
-│                                      │││ Which storage backend should the    │
-│                                      │││ cache use?                          │
-│                                      │││ Both pass the load test; they       │
-│                                      │││ differ in what they cost to run.    │
-│                                      │││ Recommendation: Postgres, because   │
-│                                      │││ it is one fewer service to operate. │
-│                                      │││                                     ▼
+│                                      ││┃ ›  2  Use Redis                     │
 ╰──────────────────────────────────────╯╰──────────────────────────────────────╯
 ╭ Targets ▾ ──────────────────────────────────────────────────────────── ▁   ▄ ╮
-│  Host / fleet  Targets  CPU  RAM                                             │
+│  Host / fleet  Targets  CPU  RAM                                 Add machine │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 ╭ Profiles ▾ (not refreshed)──────────────────────────────────────────── ▁   ▄ ╮
 │ANTHROPIC                                                                     │
@@ -241,44 +241,44 @@ Alt+g session · Ctrl+Enter send · Alt+n next · Alt+↑ scroll · Alt+a view �
 │OPENAI                                                                        │
 │ + 2 refreshing…                                                              │
 ╰──────────────────────────────────────────────────────────────────────────────╯
-Alt+g session · Ctrl+Enter send · Alt+n next │ ctrl+b then : / ? palette
+Alt+g session · Ctrl+Enter send · Alt+↑ scroll │ ctrl+b then : / ? palette
 === every card skipped: the notifications follow unchanged (120x44) ===
-╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Priority (6) ────────────────────────────────── Activity (6)   Decisions (3) ╮
-│ default ×1                         ≡ ││┃  DECISION  default · Migrate the cache · 5m ago                   • working │
-╰──────────────────────────────────────╯│┃ Which storage backend should the cache use?                                 │
-╭ Sessions ───────────────── ▁   ▄   □ ╮│┃ Both pass the load test; they differ in what they cost to run.              │
-│ Create   Open   Filter: _____________││┃ Recommendation: Postgres, because it is one fewer service to operate.       │
-│› ? Priority                3 sessions││┃                                                                             │
-│  5m ago  Migrate the cache  1 open   ││┃ Load test                                                                   │
-│                                      ││┃ Backend   p50   p99                                                         │
-│hel ──────────────────────────────────││┃ ────────  ────  ─────                                                       │
-│  ? Migrate the cache               ⋯ ││┃ Postgres  2 ms  14 ms                                                       │
-│  ? Question  podman [1]  codex-1     ││┃ Redis     1 ms  10 ms                                                       │
-│  │ No messages yet                   ││┃ 1M keys, 8 clients.                                                         │
-│  │                                   ││┃                                                                             │
-│                                      ││┃ Notes                                                                       │
-│  ? Refactor billing                ⋯ ││┃ Risk                                                                        │
-│  Question  podman [2]  codex-1       ││┃ Redis needs a **new** on-call runbook.                                      │
-│  │ No messages yet                   ││┃                                                                             │
-│  │                                   ││┃   1  Use Postgres  recommended                                              │
-│                                      ││┃      No new service; p99 is 4 ms slower.                                    │
-│  × Broken build                    ⋯ ││┃ ›  2  Use Redis                                                             │
-│  Idle  podman [3]  codex-1           ││┃      Faster, but adds a service to run.                                     │
-│  │ No messages yet                   ││┃   3  Decide later                                                           │
-│  │                                   ││┃      Blocks the migration.                                                  │
-│                                      ││┃                                                                             │
-│  ! Important update                ⋯ ││┃ Context                                                                     │
-│  Idle  podman [4]  codex-1           ││┃ ▴ ?1 What does Redis cost per month?                                        │
-│  │ No messages yet                   ││┃     About $180 for the smallest HA pair.                                    │
-│  │                                   ││┃     — infra/pricing.md                                                      │
-│                                      ││┃ ▾ ?2 Can we roll back?                                                      │
-│  ? Newest question                 ⋯ ││┃ Option 2 chosen — Enter or Confirm sends it; Alt+2 clears.                  │
-│  Question  podman [5]  codex-1       ││┃ Quick reply: Prefer the cheaper one.                                  Send  │
-│  │ No messages yet                   ││┃  Confirm option 2   Go to Session   Dismiss                                 │
-│  │                                   ││                                                                              ▼
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Priority ────────────────────────────────────────────────────────────────────╮
+│ default ×1                         ≡ ││ Activity (6)   Decisions (4)                                                 │
+╰──────────────────────────────────────╯│                                                                              │
+╭ Sessions ───────────────── ▁   ▄   □ ╮││                                                                             │
+│ Create   Open   Filter: _____________│││   1  Use Postgres  recommended                                              │
+│› ? Priority                4 sessions│││      No new service; p99 is 4 ms slower.                                    │
+│  5m ago  Migrate the cache  1 open   │││   2  Use Redis                                                              │
+│                                      │││      Faster, but adds a service to run.                                     │
+│hel ──────────────────────────────────│││   3  Decide later                                                           │
+│  ? Migrate the cache               ⋯ │││      Blocks the migration.                                                  │
+│  ? Question  podman [1]  codex-1     │││                                                                             │
+│  │ No messages yet                   │││ Context                                                                     │
+│  │                                   │││ ▾ ?1 What does Redis cost per month?                                        │
+│                                      │││ ▾ ?2 Can we roll back?                                                      │
+│  ? Refactor billing                ⋯ │││ Suspended — resume session to answer                                        │
+│  Question  podman [2]  codex-1       │││ Quick reply:                                                          Send  │
+│  │ No messages yet                   │││  Resume   Go to Session   Dismiss                                           │
+│  │                                   ││                                                                              │
+│                                      ││┃  DECISION  default · Migrate the cache · 5m ago                   • working │
+│  × Broken build                    ⋯ ││┃ Which storage backend should the cache use?                                 │
+│  Idle  podman [3]  codex-1           ││┃ Both pass the load test; they differ in what they cost to run.              ▐
+│  │ No messages yet                   ││┃ Recommendation: Postgres, because it is one fewer service to operate.       ▐
+│  │                                   ││┃                                                                             ▐
+│                                      ││┃ Load test                                                                   ▐
+│  ! Important update                ⋯ ││┃ Backend   p50   p99                                                         ▐
+│  Idle  podman [4]  codex-1           ││┃ ────────  ────  ─────                                                       ▐
+│  │ No messages yet                   ││┃ Postgres  2 ms  14 ms                                                       ▐
+│  │                                   ││┃ Redis     1 ms  10 ms                                                       ▐
+│                                      ││┃ 1M keys, 8 clients.                                                         │
+│  ? Newest question                 ⋯ ││┃                                                                             │
+│  Question  podman [5]  codex-1       ││┃ Notes                                                                       │
+│  │ No messages yet                   ││┃ Risk                                                                        │
+│  │                                   ││┃ Redis needs a **new** on-call runbook.                                      │
 │                                      │╰──────────────────────────────────────────────────────────────────────────────╯
 │  ? Older question                  ⋯ │╭ Targets ▾ ──────────────────────────────────────────────────────────── ▁   ▄ ╮
-│  Question  podman [6]  codex-1       ││  Host / fleet  Targets  CPU  RAM                                             │
+│  Question  podman [6]  codex-1       ││  Host / fleet  Targets  CPU  RAM                                 Add machine │
 │  │ No messages yet                   │╰──────────────────────────────────────────────────────────────────────────────╯
 │  │                                   │╭ Profiles ▾ (not refreshed)──────────────────────────────────────────── ▁   ▄ ╮
 │                                      ││ANTHROPIC                                                                     │
@@ -286,4 +286,4 @@ Alt+g session · Ctrl+Enter send · Alt+n next │ ctrl+b then : / ? palette
 │                                      ││OPENAI                                                                        │
 │                                      ││ + 2 refreshing…                                                              │
 ╰──────────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────╯
-Alt+g session · Ctrl+Enter send · Alt+n next · Alt+↑ scroll · Alt+a view │ ctrl+b then : / ? palette
+Alt+g session · Ctrl+Enter send · Alt+↑ scroll · Alt+a view · Enter send/session · Tab pane │ ctrl+b then : / ? palette

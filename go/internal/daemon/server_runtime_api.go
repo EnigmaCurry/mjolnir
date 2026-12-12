@@ -32,6 +32,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/controller"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/githubwatch"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/profilecatalog"
 	"github.com/BrokkAi/mjolnir/go/internal/reviewhost"
 	"github.com/BrokkAi/mjolnir/go/internal/server"
@@ -53,7 +54,6 @@ import (
 	"strings"
 
 	"github.com/BrokkAi/acp-go/jsonvalue"
-	"github.com/BrokkAi/mjolnir/go/internal/githubrelevance"
 	"github.com/BrokkAi/mjolnir/go/internal/mjimport"
 	"github.com/BrokkAi/mjolnir/go/internal/workerstaging"
 )
@@ -138,7 +138,10 @@ type ExportRuntime interface {
 	// (Rust provides a default body.)
 	CreateViewerBundle(ctx context.Context, source string, exactSources *[]string, discovered bool) (controller.QuickBundleCreation, error)
 	// (Rust provides a default body.)
-	PushNotice(sessionID string, message string)
+	PushNotice(sessionID string, message l10n.Message)
+	// PushNoticef is PushNotice for a notice each client's language words:
+	// format and args are what l10n.F takes.
+	PushNoticef(sessionID string, format l10n.Text, args ...any)
 	// (Rust provides a default body.)
 	WorkspaceAdmission(ctx context.Context, sessionID string, cancelled *atomic.Bool) (core.SessionAdmission, error)
 	// (Rust provides a default body.)
@@ -213,11 +216,15 @@ type ExportRuntime interface {
 	// Stop an idle child's worker and keep everything else, once its parent
 	// has been told its turn ended (#1161).
 	// (Rust provides a default body.)
-	ParkSubagent(ctx context.Context, sessionID string) (core.ParkOutcome, error)
+	ParkSubagent(ctx context.Context, sessionID string, completedOrdinal uint64) (core.ParkOutcome, error)
 	// Start a parked child's worker again. A child that is not parked needs
 	// nothing.
 	// (Rust provides a default body.)
 	UnparkSubagent(ctx context.Context, sessionID string) error
+	// Hold the child's park off while input for it is routed, from before
+	// any wake until the input is in its outbox or worker; call the result
+	// to release. A backend without a daemon parks nothing.
+	HoldChildInput(sessionID string) func()
 	// Refresh the daemon's shared workspace feed before a new workspace is
 	// returned to callers. Test backends without a daemon have no feed.
 	// (Rust provides a default body.)
@@ -239,11 +246,11 @@ type ExportRuntime interface {
 	// (Rust provides a default body.)
 	WikiSyncWatch(ctx context.Context, epoch string, after uint64) (client.WikiSyncStatus, error)
 	// (Rust provides a default body.)
-	WikiSearch(ctx context.Context, query string, limit int) (client.WikiSearchPage, error)
+	WikiSearch(ctx context.Context, query string, limit int, userOnly bool) (client.WikiSearchPage, error)
 	// (Rust provides a default body.)
 	WikiBrief(ctx context.Context, wikiID string, maxChars int) (string, bool, error)
 	// (Rust provides a default body.)
-	WikiHits(ctx context.Context, wikiID string, query string, contextMessages int, perMessageChars int) (client.WikiHitTranscript, bool, error)
+	WikiHits(ctx context.Context, wikiID string, query string, contextMessages int, perMessageChars int, userOnly bool) (client.WikiHitTranscript, bool, error)
 	// (Rust provides a default body.)
 	WikiSession(ctx context.Context, wikiID string) (client.WikiSessionInfo, bool, error)
 	// (Rust provides a default body.)
@@ -399,8 +406,13 @@ func (r *RuntimeState) CreateViewerBundle(ctx context.Context, source string, ex
 }
 
 // Rust: `ExportRuntime::push_notice`.
-func (r *RuntimeState) PushNotice(sessionID string, message string) {
-	r.pushNotice(sessionID, message)
+func (r *RuntimeState) PushNotice(sessionID string, message l10n.Message) {
+	r.pushNoticeMsg(sessionID, message)
+}
+
+// PushNoticef is PushNotice for a notice each client's language words.
+func (r *RuntimeState) PushNoticef(sessionID string, format l10n.Text, args ...any) {
+	r.pushNoticef(sessionID, format, args...)
 }
 
 // Rust: `ExportRuntime::workspace_admission`.
@@ -594,8 +606,8 @@ func (r *RuntimeState) CloseSubagent(ctx context.Context, sessionID string) erro
 }
 
 // Rust: `ExportRuntime::park_subagent`.
-func (r *RuntimeState) ParkSubagent2(ctx context.Context, sessionID string) (core.ParkOutcome, error) {
-	return r.ParkSubagent(ctx, sessionID)
+func (r *RuntimeState) ParkSubagent2(ctx context.Context, sessionID string, completedOrdinal uint64) (core.ParkOutcome, error) {
+	return r.ParkSubagent(ctx, sessionID, completedOrdinal)
 }
 
 // Rust: `ExportRuntime::unpark_subagent`.
@@ -696,8 +708,8 @@ func (r *RuntimeState) WikiSyncWatch(ctx context.Context, epoch string, after ui
 }
 
 // Rust: `ExportRuntime::wiki_search`.
-func (r *RuntimeState) WikiSearch2(ctx context.Context, query string, limit int) (client.WikiSearchPage, error) {
-	return r.WikiSearch(ctx, query, limit)
+func (r *RuntimeState) WikiSearch2(ctx context.Context, query string, limit int, userOnly bool) (client.WikiSearchPage, error) {
+	return r.WikiSearch(ctx, query, limit, userOnly)
 }
 
 // Rust: `ExportRuntime::wiki_brief`.
@@ -706,8 +718,8 @@ func (r *RuntimeState) WikiBrief2(ctx context.Context, wikiID string, maxChars i
 }
 
 // Rust: `ExportRuntime::wiki_hits`.
-func (r *RuntimeState) WikiHits2(ctx context.Context, wikiID string, query string, contextMessages int, perMessageChars int) (client.WikiHitTranscript, bool, error) {
-	return r.WikiHits(ctx, wikiID, query, contextMessages, perMessageChars)
+func (r *RuntimeState) WikiHits2(ctx context.Context, wikiID string, query string, contextMessages int, perMessageChars int, userOnly bool) (client.WikiHitTranscript, bool, error) {
+	return r.WikiHits(ctx, wikiID, query, contextMessages, perMessageChars, userOnly)
 }
 
 // Rust: `ExportRuntime::wiki_session`.
@@ -1019,7 +1031,10 @@ func (a *ApiBackend) discoverProfileCandidates(ctx context.Context, ids []struct
 				V1 string
 			}{entry[0], entry[1]})
 		}
-		return accounts.SubagentCandidates{}, fmt.Errorf("no %s profile is available: %s", candidateKind, formatUnavailableReasons(reasons))
+		return accounts.SubagentCandidates{}, &server.NoAvailableProfilesError{
+			Unavailable: candidates.Unavailable,
+			Message:     fmt.Sprintf("no %s profile is available: %s", candidateKind, formatUnavailableReasons(reasons)),
+		}
 	}
 	return candidates, nil
 }
@@ -1199,30 +1214,64 @@ func (a *ApiBackend) executeSubagentToolDurableWithPeer(ctx context.Context, par
 			return delegationResult{}, err
 		}
 	}
-	// A child's handback is final only once the review host can say
-	// whether the child's review is open. The state is read once, here,
-	// and the handback is decided from that one answer. While the host
-	// restores reviews or the daemon stops, the request stays unanswered:
-	// this error is a task failure, which the dispatcher retries with
-	// backoff, and no refusal is stored for a child that may never read it.
-	review, hasReview, err := a.handbackReview(ctx, parent, &prepared.Request)
-	if err != nil {
-		return delegationResult{}, err
+	// A report already kept by the worker is final even while review recovery
+	// is unavailable. Unsettled calls still pass through the review gate.
+	var result core.SubagentToolResult
+	var outcomeErr error
+	settled := false
+	if action, ok := prepared.Request.Action.(core.SubagentToolActionHandback); ok && prepared.TurnTarget != nil {
+		relation, err := apiBlocking(ctx, "load sub-agent record", func() (*core.SubagentRecord, error) {
+			return store.LoadSubagent(parent)
+		})
+		if err != nil {
+			return delegationResult{}, err
+		}
+		if relation != nil && relation.HandbackTool {
+			started := time.Now()
+			handback := core.SubagentHandback{CommandID: *prepared.TurnTarget, Message: action.Message, RecordedAtMs: prepared.Request.CreatedAtMs}
+			var delivered bool
+			settled, delivered, prepared.HandbackJournalChecked, err = a.handbackFromJournal(ctx, parent, false, &handback)
+			if err != nil {
+				return delegationResult{}, err
+			}
+			if settled {
+				outcome := handbackReply(delivered)
+				logSubagentToolCall(parent, &prepared.Request, started, outcome, nil)
+				result = subagentToolOutcomeResult(&prepared.Request, outcome, nil)
+			}
+		}
 	}
-	if hasReview && review == childReviewUnknown {
-		return delegationResult{}, errors.New("the review host cannot yet say whether this child's review is open; the handback will be retried")
+	if !settled {
+		// A new handback waits for the review host's answer. An unknown
+		// state stays unanswered so the dispatcher retries it.
+		review, hasReview, err := a.handbackReview(ctx, parent, &prepared.Request)
+		if err != nil {
+			return delegationResult{}, err
+		}
+		if hasReview && review == childReviewUnknown {
+			return delegationResult{}, errors.New("the review host cannot yet say whether this child's review is open; the handback will be retried")
+		}
+		requestID := prepared.Request.RequestID
+		resumed, err := apiBlocking(ctx, "mark delegation delivering", func() (bool, error) {
+			return store.DelegationDelivering(parent, requestID)
+		})
+		if err != nil {
+			return delegationResult{}, err
+		}
+		prepared.ExecutionResumed = resumed
+		var handbackReview *childReview
+		if hasReview {
+			handbackReview = &review
+		}
+		result, outcomeErr = a.executeSubagentToolPreparedOutcome(ctx, parent, prepared.Request, &prepared, handbackReview, peerAccepted, peerEventKey)
 	}
-	requestID := prepared.Request.RequestID
-	if _, err := apiBlocking(ctx, "mark delegation delivering", func() (struct{}, error) {
-		return struct{}{}, store.DelegationDelivering(parent, requestID)
-	}); err != nil {
-		return delegationResult{}, err
+	// The child's worker may have kept the report while its answer was
+	// lost; storing the error would fix a wrong answer for good. As with an
+	// unknown review, this is a task failure the dispatcher retries.
+	var unsettled *handbackWorkerUnavailable
+	if errors.As(outcomeErr, &unsettled) {
+		return delegationResult{}, outcomeErr
 	}
-	var handbackReview *childReview
-	if hasReview {
-		handbackReview = &review
-	}
-	result := a.executeSubagentToolPrepared(ctx, parent, prepared.Request, &prepared, handbackReview, peerAccepted, peerEventKey)
 	// Rust's task is dropped at the await a cancellation interrupts, so a
 	// cancelled caller records nothing and the next daemon replays the request
 	// from its durable effect. Here the cancellation came back as an error
@@ -1371,9 +1420,21 @@ func logSubagentToolCall(sessionID string, request *core.SubagentToolRequest, st
 }
 
 func (a *ApiBackend) executeSubagentToolPrepared(ctx context.Context, parentSessionID string, request core.SubagentToolRequest, prepared *store.PreparedDelegation, handbackReview *childReview, peerAccepted core.PeerEvidence, peerEventKey *string) core.SubagentToolResult {
+	result, _ := a.executeSubagentToolPreparedOutcome(ctx, parentSessionID, request, prepared, handbackReview, peerAccepted, peerEventKey)
+	return result
+}
+
+// executeSubagentToolPreparedOutcome is executeSubagentToolPrepared that also
+// returns the action's own error, so a durable caller can tell an answer
+// from an outcome that is not known yet.
+func (a *ApiBackend) executeSubagentToolPreparedOutcome(ctx context.Context, parentSessionID string, request core.SubagentToolRequest, prepared *store.PreparedDelegation, handbackReview *childReview, peerAccepted core.PeerEvidence, peerEventKey *string) (core.SubagentToolResult, error) {
 	started := time.Now()
 	outcome, outcomeErr := a.executeSubagentToolInner(ctx, parentSessionID, &request, prepared, handbackReview, peerAccepted, peerEventKey)
 	logSubagentToolCall(parentSessionID, &request, started, outcome, outcomeErr)
+	return subagentToolOutcomeResult(&request, outcome, outcomeErr), outcomeErr
+}
+
+func subagentToolOutcomeResult(request *core.SubagentToolRequest, outcome any, outcomeErr error) core.SubagentToolResult {
 	var childSessionID, kind string
 	switch action := request.Action.(type) {
 	case core.SubagentToolActionSendInput:
@@ -1612,10 +1673,7 @@ func (a *ApiBackend) executeSubagentToolInner(ctx context.Context, parentSession
 		if err != nil {
 			return nil, err
 		}
-		note := "Card is open in Notifications. Continue independent work while waiting for the mailbox reply."
-		if out.OperatorAway {
-			note = "The operator is currently away. The card remains open for their return. You may proceed with a safe reversible recommendation then call withdraw_decision, or continue independent work while waiting."
-		}
+		note := decisionProposalNote(out)
 		return jsonvalue.Object{{Key: "decision_id", Value: out.Card.DecisionID}, {Key: "status", Value: out.Card.Status}, {Key: "operator_away", Value: out.OperatorAway}, {Key: "note", Value: note}}, nil
 	case core.SubagentToolActionAppendDecisionContext:
 		card, err := a.exports.AppendDecisionContext(ctx, store.AppendDecisionContextInput{SessionID: parentSessionID, RequestID: request.RequestID, DecisionID: action.DecisionID, Append: action.Append})
@@ -1642,7 +1700,7 @@ func (a *ApiBackend) executeSubagentToolInner(ctx context.Context, parentSession
 	case core.SubagentToolActionHandback:
 		// The requester is the child itself: only a child's worker serves
 		// this action.
-		return a.executeHandback(ctx, parentSessionID, prepared, handbackReview, &action)
+		return a.executeHandback(ctx, parentSessionID, request, prepared, handbackReview, &action)
 	}
 	panic(fmt.Sprintf("unhandled sub-agent tool action %T", request.Action))
 }
@@ -2164,14 +2222,28 @@ func (a *ApiBackend) notificationChildren(ctx context.Context, parentID string, 
 	for _, relation := range relations {
 		reportable = append(reportable, relation.ChildSessionID)
 	}
-	inputs, err := a.subagentInputProgressAmong(ctx, parentID, reportable)
+	snapshot, found, err := a.subagentQueueSnapshot(ctx, parentID)
 	if err != nil {
 		return inputProgress{}, nil, err
 	}
-	observed, starts, err := a.childSnapshots(ctx, reportable)
+	inputs := inputProgress{}
+	if found {
+		inputs = inputProgressFromSnapshot(&snapshot)
+	}
+	observed, starts, deliveries, err := a.childSnapshotsWithDeliveries(ctx, reportable, nil)
 	if err != nil {
 		return inputProgress{}, nil, err
 	}
+	var messages []store.SubagentMailboxMessage
+	if deliveriesNeedTimestamps(deliveries) {
+		messages, err = apiBlocking(ctx, "read sub-agent mailbox messages", func() ([]store.SubagentMailboxMessage, error) {
+			return store.SubagentMailboxMessages(parentID)
+		})
+		if err != nil {
+			return inputProgress{}, nil, err
+		}
+	}
+	inputs.addMailboxMessages(messages, deliveries)
 	type observedChild struct {
 		summary  *core.MaterializedSessionSummary
 		progress childProgress
@@ -2264,29 +2336,42 @@ type activeChildSummary struct {
 	TaskName       string
 }
 
+// Offline callers have no runtime owner; use individual session reads.
 func orchestratorActiveChildrenSync(orchestratorID string) ([]activeChildSummary, error) {
 	children, err := store.ListSubagents(orchestratorID)
 	if err != nil {
 		return nil, err
 	}
-	pendingFinished, err := store.PendingSubagentFinishedChildren(orchestratorID)
-	if err != nil {
-		return nil, err
-	}
-	state, err := store.LoadState()
-	if err != nil {
-		return nil, err
-	}
-	var active []activeChildSummary
+	var active, stopped []activeChildSummary
 	for _, child := range children {
 		if child.Kind != core.SubagentKindWorker {
 			continue
 		}
-		session, found := state.Sessions.Get(child.ChildSessionID)
-		hasLiveWorker := found && session.State.HasLiveWorker()
-		_, hasPendingFinish := pendingFinished[child.ChildSessionID]
-		if hasLiveWorker || hasPendingFinish {
-			active = append(active, activeChildSummary{ChildSessionID: child.ChildSessionID, TaskName: child.TaskName})
+		state, found, err := store.LoadSessionState(child.ChildSessionID)
+		if err != nil {
+			return nil, err
+		}
+		summary := activeChildSummary{ChildSessionID: child.ChildSessionID, TaskName: child.TaskName}
+		if found && state.HasLiveWorker() {
+			active = append(active, summary)
+		} else {
+			stopped = append(stopped, summary)
+		}
+	}
+	return includePendingFinished(orchestratorID, active, stopped)
+}
+
+func includePendingFinished(orchestratorID string, active, stopped []activeChildSummary) ([]activeChildSummary, error) {
+	if len(stopped) == 0 {
+		return active, nil
+	}
+	pending, err := store.PendingSubagentFinishedChildren(orchestratorID)
+	if err != nil {
+		return nil, err
+	}
+	for _, child := range stopped {
+		if _, ok := pending[child.ChildSessionID]; ok {
+			active = append(active, child)
 		}
 	}
 	return active, nil
@@ -2294,12 +2379,42 @@ func orchestratorActiveChildrenSync(orchestratorID string) ([]activeChildSummary
 
 func (a *ApiBackend) orchestratorActiveChildren(ctx context.Context, orchestratorID string) ([]activeChildSummary, error) {
 	return apiBlocking(ctx, "load orchestrator active children", func() ([]activeChildSummary, error) {
-		return orchestratorActiveChildrenSync(orchestratorID)
+		exports, ok := a.exports.(delegationExports)
+		if !ok || exports.RuntimeState == nil || exports.ownerField == nil || exports.committed == nil {
+			return orchestratorActiveChildrenSync(orchestratorID)
+		}
+		if err := store.SettleCommittedPublication(); err != nil {
+			return nil, err
+		}
+		type children struct{ active, stopped []activeChildSummary }
+		found := withOwner(exports.RuntimeState, func(owner *runtimeStateOwner) children {
+			var result children
+			ids, ok := owner.indexes.children.Get(orchestratorID)
+			if !ok {
+				return result
+			}
+			state := &owner.controller().State
+			for id := range ids.Keys() {
+				relation := state.Subagents.GetShared(id)
+				if relation == nil || relation.Kind != core.SubagentKindWorker {
+					continue
+				}
+				summary := activeChildSummary{ChildSessionID: id, TaskName: relation.TaskName}
+				session := state.Sessions.GetShared(id)
+				if session != nil && session.State.HasLiveWorker() {
+					result.active = append(result.active, summary)
+				} else {
+					result.stopped = append(result.stopped, summary)
+				}
+			}
+			return result
+		})
+		return includePendingFinished(orchestratorID, found.active, found.stopped)
 	})
 }
 
 // The children of the parent that the parent's worker queue names, whether as
-// a message still waiting or as the outcome of one. The queue lives in the
+// a message still waiting or as a failed delivery. The queue lives in the
 // parent's worker, so a change to it moves no counter in the store.
 func (a *ApiBackend) queuedChildren(ctx context.Context, parentID string) ([]string, error) {
 	snapshot, found, err := a.subagentQueueSnapshot(ctx, parentID)
@@ -2312,7 +2427,10 @@ func (a *ApiBackend) queuedChildren(ctx context.Context, parentID string) ([]str
 		named[id] = struct{}{}
 	}
 	for id := range progress.deliveries {
-		named[id] = struct{}{}
+		for range progress.FailedDeliveries(id) {
+			named[id] = struct{}{}
+			break
+		}
 	}
 	return slices.Sorted(maps.Keys(named)), nil
 }
@@ -2329,15 +2447,26 @@ func (a *ApiBackend) queuedChildren(ctx context.Context, parentID string) ([]str
 // recorded at the counter value read, so a write that lands after the read
 // leaves the child unchecked and it is examined again.
 func (a *ApiBackend) reconcileChildren(ctx context.Context, parentID string, asked ...string) (reconciled, error) {
+	return a.reconcileChildrenScope(ctx, parentID, false, asked...)
+}
+
+func (a *ApiBackend) reconcileChildrenScope(ctx context.Context, parentID string, scoped bool, asked ...string) (reconciled, error) {
 	if a.exports.CloseIsRequested(parentID) {
 		return reconciled{children: map[string]childDisposition{}, parentClosing: true}, nil
 	}
-	queued, err := a.queuedChildren(ctx, parentID)
-	if err != nil {
-		return reconciled{}, err
+	var queued []string
+	var err error
+	if !scoped {
+		queued, err = a.queuedChildren(ctx, parentID)
+		if err != nil {
+			return reconciled{}, err
+		}
 	}
 	also := append(slices.Clone(asked), queued...)
 	marks, err := apiBlocking(ctx, "read the parent's changed children", func() ([]store.SubagentReportMark, error) {
+		if scoped {
+			return store.ReadSubagentReportMarksForChildren(parentID, also)
+		}
 		return store.ReadSubagentReportMarks(parentID, also)
 	})
 	if err != nil {
@@ -2408,11 +2537,23 @@ func (a *ApiBackend) reconcileExamined(ctx context.Context, parentID string, amo
 		switch child.progress.Report.(type) {
 		case core.ReportStatePending, core.ReportStateHeld:
 			reconciledChildren.memory[id] = struct{}{}
+			if child.progress.recheckAtMs > 0 {
+				if scheduler, ok := a.exports.(interface {
+					ScheduleMailboxRecheck(time.Time, string, string)
+				}); ok {
+					scheduler.ScheduleMailboxRecheck(time.UnixMilli(child.progress.recheckAtMs), parentID, id)
+				}
+			}
 		case core.ReportStateDelivered, core.ReportStateFallback:
 			// A delivered or fallen-back report is settled: it rests on
 			// the stored handback and last turn, which the counters cover.
 		}
-		if child.progress.memoryDependent {
+		// A pending worker-queue request holds an unchecked change until it
+		// leaves the queue; durable queued outbox rows already move report
+		// marks when they settle. An already checked child needs no
+		// invalidation: without a store write its settled inputs remain the
+		// same when the request clears.
+		if child.progress.memoryDependent || inputs.hasPendingQueueRequest(id) {
 			reconciledChildren.memory[id] = struct{}{}
 		}
 		switch {
@@ -2440,14 +2581,12 @@ func (a *ApiBackend) reconcileExamined(ctx context.Context, parentID string, amo
 					continue
 				}
 			}
-			if inputs.QueueKnown() {
-				for failed := range inputs.FailedDeliveries(id) {
-					notice, err := failedDeliveryNotice(&inputs, child, &failed)
-					if err != nil {
-						return reconciled{}, err
-					}
-					failures = append(failures, notice)
+			for failed := range inputs.FailedDeliveries(id) {
+				notice, err := failedDeliveryNotice(&inputs, child, &failed)
+				if err != nil {
+					return reconciled{}, err
 				}
+				failures = append(failures, notice)
 			}
 			// A queued handback holds only the finish, and only as "not
 			// finished yet": its report is still to come, so completion
@@ -2574,6 +2713,12 @@ func (a *ApiBackend) reconcileExamined(ctx context.Context, parentID string, amo
 	}
 	for _, notice := range failures {
 		reconciledChildren.memory[notice.Report.ChildSessionID] = struct{}{}
+	}
+	if !inputs.QueueKnown() {
+		// Failed deliveries are emitted only once the parent's worker queue is
+		// read; keeping children with untold projected failures in memory
+		// ensures they are revisited when that snapshot returns.
+		failures = nil
 	}
 	if len(ready) == 0 && len(failures) == 0 {
 		return reconciledChildren, nil
@@ -2746,7 +2891,7 @@ func (a *ApiBackend) resolveOwnedChild(ctx context.Context, parentID string, req
 			return "", err
 		}
 		if relation != nil && relation.Kind.IsHiddenFromAgents() {
-			return "", core.RefusalUnusable(fmt.Sprintf("target session %s does not exist or was destroyed", requestedID))
+			return "", core.RefusalUnusablef("target session %s does not exist or was destroyed", requestedID)
 		}
 		if owned, found := loaded.State.Subagents.Get(childID); !found || owned.ParentSessionID != parentID || owned.Kind != core.SubagentKindWorker {
 			return "", fmt.Errorf("session %s does not belong to parent %s", requestedID, parentID)
@@ -2960,8 +3105,8 @@ func (a *ApiBackend) ParkWaitsForParentTurn(ctx context.Context, parentSessionID
 
 // Return the worker's atomic idle reservation outcome. The coordinator
 // retains a busy park separately from the already delivered notice.
-func (a *ApiBackend) ParkSubagent(ctx context.Context, childSessionID string) (core.ParkOutcome, error) {
-	return a.exports.ParkSubagent(ctx, childSessionID)
+func (a *ApiBackend) ParkSubagent(ctx context.Context, childSessionID string, completedOrdinal uint64) (core.ParkOutcome, error) {
+	return a.exports.ParkSubagent(ctx, childSessionID, completedOrdinal)
 }
 
 // Refuse an export that needs the target when the session no longer has
@@ -3246,9 +3391,20 @@ func loadChildTurns(childID string) (*uint64, bool, error) {
 		return nil, false, err
 	}
 	if committed != nil {
-		if turn := committed.Turns.GetShared(childID); turn != nil {
-			held := turn.State
-			state = &held
+		session := committed.State.Sessions.GetShared(childID)
+		if session == nil {
+			return nil, false, nil
+		}
+		if store.SessionRuntimeStateRetained(session) {
+			if turn := committed.Turns.GetShared(childID); turn != nil {
+				held := turn.State
+				state = &held
+			}
+		} else {
+			state, err = store.LoadMaterializedTurnOutcome(childID)
+			if err != nil {
+				return nil, false, err
+			}
 		}
 	} else {
 		state, err = store.LoadMaterializedTurnOutcome(childID)
@@ -3349,7 +3505,8 @@ type childProgress struct {
 	// Stable terminal-failure generation even when the turn has no span.
 	LastCompletedOrdinal *uint64
 	// Where the child's report stands after its last finished turn.
-	Report core.ReportState
+	Report      core.ReportState
+	recheckAtMs int64
 	// The newest prompt the parent gave the child, by acceptance ordinal.
 	AwaitedOrdinal *uint64
 	// The outcome owning the child's answer.
@@ -3539,12 +3696,31 @@ func assembleChildProgress(facts childProgressFacts, liveness *core.Liveness) ch
 		held := *facts.last
 		answer = &held
 	}
+	evaluatedAtMs := core.EpochMillis()
+	report := core.ReportStateOf(facts.handbackTool, facts.report, facts.last, liveness, inFlight, evaluatedAtMs)
+	var recheckAtMs int64
+	switch state := report.(type) {
+	case core.ReportStatePending:
+		if !state.Remind && facts.report.Reminder != nil && !slices.Contains(inFlight, facts.report.Reminder.CommandID) {
+			if deadline := core.SaturatingAddInt64(facts.report.Reminder.SentAtMs, core.HandbackReminderGraceMs); deadline > evaluatedAtMs {
+				recheckAtMs = deadline
+			}
+		}
+	case core.ReportStateHeld:
+		if state.GiveUpAtMs > evaluatedAtMs {
+			recheckAtMs = state.GiveUpAtMs
+		}
+	case core.ReportStateDelivered, core.ReportStateFallback:
+		// A delivered or fallen-back report is settled: no clock decides it
+		// again, so there is nothing to recheck.
+	}
 	return childProgress{
+		recheckAtMs:          recheckAtMs,
 		reportView:           childReportSelectionUnloaded{},
 		unansweredEventKeys:  nil,
 		FinishedSpan:         finishedSpan,
 		LastCompletedOrdinal: lastCompleted,
-		Report:               core.ReportStateOf(facts.handbackTool, facts.report, facts.last, liveness, inFlight, core.EpochMillis()),
+		Report:               report,
 		AwaitedOrdinal:       facts.report.AwaitedOrdinal,
 		Answer:               answer,
 		state:                childStateNoFailure{},
@@ -4263,12 +4439,11 @@ func readLinesArguments(layout *controller.SessionExportLayout, path string, act
 // fetchTargetPath resolves a caller path to the export root it resolves
 // under and the target-side path the worker receives.
 func fetchTargetPath(layout *controller.SessionExportLayout, path string) (string, string, error) {
-	// The path is target-side POSIX text whatever host the daemon runs on, so
-	// classify it by its root component: on a Windows daemon a Linux target's
-	// `/tmp/x` has no prefix and `is_absolute` would misfire, treating it as
-	// relative and refusing it as a climb out of the boundary.
+	// The path belongs to the target, not the daemon. Keep the existing POSIX
+	// classification and recognize drive-rooted paths on a Windows target.
 	var root, targetPath string
-	if pathHasRoot(path) {
+	_, windows := targets.WindowsTargetOf(&layout.Backend)
+	if (windows && core.IsAbsoluteForSSH(core.SshHostOsWindows, path)) || (!windows && pathHasRoot(path)) {
 		exportRoot, _, err := exportRootAndPath(layout, ".")
 		if err != nil {
 			return "", "", err
@@ -4346,18 +4521,14 @@ func writeWorkspaceFile(ctx context.Context, exports ExportRuntime, sessionID st
 		bytes  uint64
 	}
 	transfer := core.SpawnBlockingIn(ctx, func() async.Result[transferred] {
-		workerRoot, err := core.WorkerRoot(&layout.Backend, sessionID)
-		if err != nil {
-			return async.Result[transferred]{Err: err}
-		}
-		argv := []string{workerRoot + "/hel", "worker", "write-file", "--root", root, "--path", relative}
+		arguments := []string{"write-file", "--root", root, "--path", relative}
 		if expectedLen != nil {
-			argv = append(argv, "--length", strconv.FormatUint(*expectedLen, 10))
+			arguments = append(arguments, "--length", strconv.FormatUint(*expectedLen, 10))
 		}
 		if overwrite {
-			argv = append(argv, "--overwrite")
+			arguments = append(arguments, "--overwrite")
 		}
-		command, err := core.CommandOnLocator(core.SshTrafficClassBulk, &layout.Backend, sessionID, argv, "session file write")
+		command, err := workerCommandSpec(layout, sessionID, arguments, "session file write")
 		if err != nil {
 			return async.Result[transferred]{Err: err}
 		}
@@ -4400,8 +4571,10 @@ func writeWorkspaceFile(ctx context.Context, exports ExportRuntime, sessionID st
 				switch {
 				case joinErr != nil:
 					slog.Warn("file transfer task failed", "error", joinErr)
+				case errors.Is(joined.Err, context.Canceled):
+					slog.Debug("cancelled file transfer", "error", joined.Err)
 				case joined.Err != nil:
-					slog.Warn("cancelled file transfer", "error", errorChainText(joined.Err))
+					slog.Warn("cancelled file transfer failed", "error", joined.Err)
 				}
 				lease.Drop()
 				return 0, server.ExportErrorFailed{Err: err}
@@ -4525,6 +4698,16 @@ func workerCommandSpecFor(layout *controller.SessionExportLayout, session string
 	if err != nil {
 		return core.CommandSpec{}, err
 	}
+	if windows, ok := targets.WindowsTargetOf(&layout.Backend); ok {
+		if binaryArg == "hel" {
+			return windows.WorkerCommand(core.SshTrafficClassBulk, root, arguments).WithPurpose(purpose), nil
+		}
+		binary := targets.WindowsWorkerFile(root, workerstaging.WorkerBinaryNameForTarget(&layout.Backend, binaryArg))
+		if windows.Local() {
+			return core.NewCommandSpec(binary, append([]string{"worker"}, arguments...)).WithPurpose(purpose), nil
+		}
+		return targets.WindowsWorkerSubcommand(core.SshTrafficClassBulk, windows.SSH, binary, arguments).WithPurpose(purpose), nil
+	}
 	argv := append([]string{root + "/" + binaryArg, "worker"}, arguments...)
 	return core.CommandOnLocator(core.SshTrafficClassBulk, &layout.Backend, session, argv, purpose)
 }
@@ -4584,7 +4767,7 @@ func (a *ApiBackend) preflightSlot(ctx context.Context) (*async.SemaphorePermit,
 }
 
 func viewerUnavailable() *server.ApiFailure {
-	return server.ApiFailureUnavailable("controller unavailable")
+	return server.ApiFailureUnavailablef("controller unavailable")
 }
 
 func viewerActivity(label string) (*core.UpgradeWork, error) {
@@ -4695,7 +4878,7 @@ func (a *ApiBackend) GuardianStats(ctx context.Context) (core.GuardianStatsRespo
 		if err != nil {
 			return core.GuardianStatsResponse{}, err
 		}
-		return core.GuardianStatsResponse{Stats: stats, AvailableGpus: githubrelevance.DiscoverGpuDevices()}, nil
+		return core.GuardianStatsResponse{Stats: stats}, nil
 	})
 }
 
@@ -5078,7 +5261,7 @@ func (a *ApiBackend) PromptHistory(ctx context.Context, sessionID string, query 
 		default:
 			historyScope = core.HistoryScopeProject
 		}
-		page, err := store.SearchPromptPage(sessionID, record.BundleID, historyScope, query, nil, server.MaxHistoryMatches)
+		page, err := store.SearchPromptPage(ctx, sessionID, record.BundleID, historyScope, query, nil, server.MaxHistoryMatches)
 		if err != nil {
 			return server.ViewerPromptHistory{}, err
 		}
@@ -5209,7 +5392,11 @@ func (a *ApiBackend) StopBackgroundTask(ctx context.Context, sessionID string, b
 }
 
 // Rust: `SubagentBackend::push_notice`.
-func (a *ApiBackend) PushNotice(sessionID string, message string) {
+func (a *ApiBackend) PushNoticef(sessionID string, format l10n.Text, args ...any) {
+	a.exports.PushNoticef(sessionID, format, args...)
+}
+
+func (a *ApiBackend) PushNotice(sessionID string, message l10n.Message) {
 	a.exports.PushNotice(sessionID, message)
 }
 
@@ -5345,23 +5532,21 @@ func (a *ApiBackend) SubagentReport(ctx context.Context, sessionID string) (*ser
 		if record == nil {
 			return nil, nil
 		}
-		var report core.SubagentReport
-		if recorded := committed.SubagentReports.GetShared(sessionID); recorded != nil {
-			report = *recorded
+		if store.SessionRuntimeStateRetained(committed.State.Sessions.GetShared(sessionID)) {
+			var report core.SubagentReport
+			if recorded := committed.SubagentReports.GetShared(sessionID); recorded != nil {
+				report = *recorded
+			}
+			return &server.SubagentReportRecord{HasHandback: record.HandbackTool, Report: report}, nil
 		}
-		return &server.SubagentReportRecord{HasHandback: record.HandbackTool, Report: report}, nil
 	}
 	return apiBlocking(ctx, "load sub-agent report", func() (*server.SubagentReportRecord, error) {
-		record, err := store.LoadSubagent(sessionID)
+		record, report, err := store.LoadSubagentWithReport(sessionID)
 		if err != nil {
 			return nil, err
 		}
 		if record == nil {
 			return nil, nil
-		}
-		report, err := store.LoadSubagentReport(sessionID)
-		if err != nil {
-			return nil, err
 		}
 		return &server.SubagentReportRecord{HasHandback: record.HandbackTool, Report: report}, nil
 	})
@@ -5734,8 +5919,8 @@ func (a *ApiBackend) WikiSyncWatch(ctx context.Context, epoch string, after uint
 }
 
 // Rust: `SubagentBackend::wiki_search`.
-func (a *ApiBackend) WikiSearch(ctx context.Context, query string, limit int) (client.WikiSearchPage, error) {
-	return a.exports.WikiSearch(ctx, query, limit)
+func (a *ApiBackend) WikiSearch(ctx context.Context, query string, limit int, userOnly bool) (client.WikiSearchPage, error) {
+	return a.exports.WikiSearch(ctx, query, limit, userOnly)
 }
 
 // Rust: `SubagentBackend::request_ui`.
@@ -5764,8 +5949,8 @@ func (a *ApiBackend) WikiBrief(ctx context.Context, wikiID string, maxChars int)
 
 // Rust: `SubagentBackend::wiki_hits`.
 // Rust: `SubagentBackend::wiki_hits`.
-func (a *ApiBackend) WikiHits(ctx context.Context, wikiID string, query string, contextMessages int, perMessageChars int) (*client.WikiHitTranscript, error) {
-	hits, found, err := a.exports.WikiHits(ctx, wikiID, query, contextMessages, perMessageChars)
+func (a *ApiBackend) WikiHits(ctx context.Context, wikiID string, query string, contextMessages int, perMessageChars int, userOnly bool) (*client.WikiHitTranscript, error) {
+	hits, found, err := a.exports.WikiHits(ctx, wikiID, query, contextMessages, perMessageChars, userOnly)
 	if err != nil || !found {
 		return nil, err
 	}
@@ -5921,17 +6106,23 @@ func (a *ApiBackend) TurnState(ctx context.Context, sessionID string) (*server.T
 		return nil, err
 	}
 	if committed != nil {
-		turn := committed.Turns.GetShared(sessionID)
-		if turn == nil {
+		session := committed.State.Sessions.GetShared(sessionID)
+		if session == nil {
 			return nil, nil
 		}
-		return &server.TurnState{
-			Execution:         turn.State.Execution,
-			ActiveTurn:        turn.State.ActiveTurn,
-			LastTurnOutcome:   turn.State.LastTurnOutcome,
-			QueuedCommandIDs:  slices.Clone(turn.QueuedCommandIDs),
-			LastCommandResult: turn.LastCommandResult,
-		}, nil
+		if store.SessionRuntimeStateRetained(session) {
+			turn := committed.Turns.GetShared(sessionID)
+			if turn == nil {
+				return nil, nil
+			}
+			return &server.TurnState{
+				Execution:         turn.State.Execution,
+				ActiveTurn:        turn.State.ActiveTurn,
+				LastTurnOutcome:   turn.State.LastTurnOutcome,
+				QueuedCommandIDs:  slices.Clone(turn.QueuedCommandIDs),
+				LastCommandResult: turn.LastCommandResult,
+			}, nil
+		}
 	}
 	loaded, err := apiBlocking(ctx, "load turn outcome", func() (*store.MaterializedTurnWithQueue, error) {
 		return store.LoadMaterializedTurnWithQueue(sessionID)
@@ -6088,7 +6279,7 @@ func (a *ApiBackend) WriteFile(ctx context.Context, sessionID string, path strin
 	task := core.Spawn(func() written {
 		bytes, err := writeWorkspaceFile(detached, a.exports, sessionID, path, body, expectedLen, overwrite, cancelled)
 		if err != nil {
-			slog.Warn("API file injection failed", "error", fmt.Sprintf("%#v", err))
+			slog.Warn("API file injection failed", "error", err)
 		}
 		return written{bytes, err}
 	})
@@ -6344,4 +6535,28 @@ func subagentMessageResult(ctx context.Context, delivery server.SessionMessageRe
 		}
 	}
 	return result, nil
+}
+
+func decisionProposalNote(out store.ProposeDecisionOutcome) string {
+	switch out.Card.Status {
+	case core.DecisionCardStatusAnswered:
+		return "This card has already been answered; check your mailbox for the user's response."
+	case core.DecisionCardStatusWithdrawn:
+		if out.Card.IsReviewCheckin() {
+			return "This review check-in card was already withdrawn; the review gate remains paused until a replacement card is proposed and answered."
+		}
+		return "This card was already withdrawn; propose a new card if a decision is still needed."
+	case core.DecisionCardStatusOpen:
+		// The card still waits: the note below says where.
+	}
+	if out.Card.IsReviewCheckin() {
+		if out.OperatorAway {
+			return "The operator is currently away. The review check-in card remains open for their return; reviews for the paused root stay blocked until they answer. Continue independent work while waiting."
+		}
+		return "Review check-in card is open in Priority (Decisions). Freeze edits to the paused root and continue independent work while waiting for the mailbox reply."
+	}
+	if out.OperatorAway {
+		return "The operator is currently away. The card remains open for their return. You may proceed with a safe reversible recommendation then call withdraw_decision, or continue independent work while waiting."
+	}
+	return "Card is open in Priority (Decisions). Continue independent work while waiting for the mailbox reply."
 }

@@ -597,9 +597,6 @@ func TestASkippedSkillFileIsReportedOnce(t *testing.T) {
 //
 // Hard-won: 17a0618f: Canonical sync omitted linked skills that launch staging copied into each session.
 func TestProfileCollectionFollowsLinksAsStagingDoes(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("unix only")
-	}
 	outside := t.TempDir()
 	writeSkill(t, outside, "viz/SKILL.md", []byte("linked viz"))
 	home := t.TempDir()
@@ -610,7 +607,7 @@ func TestProfileCollectionFollowsLinksAsStagingDoes(t *testing.T) {
 		// A link back to an ancestor is entered once, not forever.
 		"skills/own/loop": filepath.Join(home, "skills"),
 	} {
-		if err := os.Symlink(target, filepath.Join(home, link)); err != nil {
+		if err := InstallDirectoryLink(target, filepath.Join(home, link)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -934,12 +931,9 @@ func TestCollectionEnforcesTheFileCountCap(t *testing.T) {
 }
 
 func TestInstallRefusesASymlinkedDestination(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("unix only")
-	}
 	home := t.TempDir()
 	elsewhere := t.TempDir()
-	if err := os.Symlink(elsewhere, filepath.Join(home, "skills")); err != nil {
+	if err := InstallDirectoryLink(elsewhere, filepath.Join(home, "skills")); err != nil {
 		t.Fatal(err)
 	}
 	archive := skillsArchiveOf([]skillFile{{"skills/evil", []byte("payload")}})
@@ -968,5 +962,19 @@ func TestInstallRejectsEntriesOutsideTheWhitelist(t *testing.T) {
 	}
 	if skillsExists(filepath.Join(home, "plugins")) {
 		t.Fatal("plugins was written")
+	}
+}
+
+func TestStreamingSkillsFingerprint(t *testing.T) {
+	for _, files := range [][]skillFile{
+		nil,
+		{{path: "skills/a/SKILL.md", data: []byte("one")}},
+		{{path: "skills/a/SKILL.md", data: []byte("one")}, {path: "skills/b/SKILL.md", data: []byte("two")}},
+	} {
+		archive := skillsArchiveOf(files)
+		want := sha256.Sum256(archive.Encode(SkillsArchiveFormatPlain))
+		if got := archive.Fingerprint(); got != LowerHex(want[:]) {
+			t.Fatalf("fingerprint %s, want %s", got, LowerHex(want[:]))
+		}
 	}
 }

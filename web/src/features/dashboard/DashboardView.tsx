@@ -1,12 +1,15 @@
+import { useViewerSessionsPage } from '../useViewerSessionsPage';
 // Workspaces: the default all-workspaces dashboard, one workspace, or the
 // virtual workspace of a parent's sub-agents / reviewers.
 
 import { ArrowLeft, FolderKanban, Plus, RotateCw, TriangleAlert, X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import type { SessionRow, ViewerSession } from '../../api/types';
 import { selectedWorkspaceId } from '../../stores/selectors';
-import { useSessionStore } from '../../stores/useSessionStore';
+import { selectDetailLoading, selectDetailError, selectSessionRow, useRetainedSessionDetail, useSessionStore } from '../../stores/useSessionStore';
 import { useUiStore } from '../../stores/useUiStore';
+import { t, tf, tn } from '../../l10n';
 import { SessionCard } from './SessionCard';
 
 /** Props the shell passes. Keep this shape when replacing the placeholder. */
@@ -16,26 +19,17 @@ export type DashboardViewProps = {
   childKind?: 'reviewer';
 };
 
-const ATTENTION_RANK: Record<string, number> = {
-  needs_input: 0,
-  important: 1,
-  failed: 2,
-  unreachable: 2,
-  unread: 3,
-  working: 4,
-  idle: 5,
-  inactive: 6,
-  unknown: 7,
-};
+const FLAGGED_ATTENTION = new Set(['needs_input', 'important', 'failed', 'unreachable', 'unread']);
 
 function sessionTime(row: SessionRow): number {
-  return row.last_message_at_ms ?? row.last_activity_at_ms ?? Date.parse(row.updated_at) ?? 0;
+  const timestamp = row.last_agent_text_at_ms ?? Date.parse(row.created_at);
+  return Number.isFinite(timestamp) ? timestamp : 0;
 }
 
 function sortSessions(rows: SessionRow[]): SessionRow[] {
   return [...rows].sort(
     (left, right) =>
-      (ATTENTION_RANK[left.attention] ?? 7) - (ATTENTION_RANK[right.attention] ?? 7) ||
+      Number(FLAGGED_ATTENTION.has(right.attention)) - Number(FLAGGED_ATTENTION.has(left.attention)) ||
       sessionTime(right) - sessionTime(left) ||
       String(left.title || '').localeCompare(String(right.title || '')) ||
       left.id.localeCompare(right.id),
@@ -50,14 +44,14 @@ function childIds(parent: ViewerSession | SessionRow | undefined, reviewer: bool
 
 function workspaceChain(
   parentId: string,
-  rows: Record<string, SessionRow>,
+  rowById: (id: string) => SessionRow | undefined,
 ): { id: string; row?: SessionRow }[] {
   const chain: { id: string; row?: SessionRow }[] = [];
   const seen = new Set<string>();
   let current: string | undefined = parentId;
   while (current && !seen.has(current)) {
     seen.add(current);
-    const row: SessionRow | undefined = rows[current];
+    const row: SessionRow | undefined = rowById(current);
     chain.push({ id: current, row });
     current = row?.subagent_parent_id;
   }
@@ -65,31 +59,29 @@ function workspaceChain(
 }
 
 export default function DashboardView({ workspaceId, subagentParentId, childKind }: DashboardViewProps) {
-  const meta = useSessionStore(state => state.meta);
+  const workspacesValue = useSessionStore(state => state.meta?.workspaces);
+  const noticesValue = useSessionStore(state => state.meta?.notices);
+  const failuresValue = useSessionStore(state => state.meta?.launch_failures);
+  const page = useViewerSessionsPage(subagentParentId ? { scope: 'children', parent_id: subagentParentId, child_kind: childKind ?? 'subagent' } : null, { enabled: Boolean(subagentParentId) });
+  const children = useMemo(() => Object.fromEntries(page.rows.map(row => [row.id, row])), [page.rows]);
   const rows = useSessionStore(state => state.sessionsById);
   const navigate = useUiStore(state => state.navigate);
   const setSelectedWorkspaceId = useUiStore(state => state.setSelectedWorkspaceId);
   const [dismissedNotices, setDismissedNotices] = useState<ReadonlySet<number>>(() => new Set());
   const [dismissedFailures, setDismissedFailures] = useState<ReadonlySet<string>>(() => new Set());
 
-  const parent = subagentParentId ? rows[subagentParentId] : undefined;
+  const parent = useSessionStore(state => subagentParentId ? selectSessionRow(state, subagentParentId) : undefined);
   const reviewer = childKind === 'reviewer';
   const detailLoading = useSessionStore(state =>
-    subagentParentId ? state.detailLoadingIds[subagentParentId] === true : false,
+    subagentParentId ? selectDetailLoading(state, subagentParentId) : false,
   );
   const detailError = useSessionStore(state =>
-    subagentParentId ? state.detailErrors[subagentParentId] : undefined,
+    subagentParentId ? selectDetailError(state, subagentParentId) : undefined,
   );
 
-  useEffect(() => {
-    if (!subagentParentId) return;
-    const row = useSessionStore.getState().sessionsById[subagentParentId];
-    if (row?.detail === false) {
-      void useSessionStore.getState().ensureSessionDetail(subagentParentId).catch(() => {});
-    }
-  }, [subagentParentId]);
+  useRetainedSessionDetail(subagentParentId);
 
-  const workspaces = meta?.workspaces ?? [];
+  const workspaces = workspacesValue ?? [];
   const workspaceNames = useMemo(() => {
     const names: Record<string, string> = {};
     for (const workspace of workspaces) names[workspace.id] = workspace.name;
@@ -103,8 +95,8 @@ export default function DashboardView({ workspaceId, subagentParentId, childKind
   const visibleSessions = useMemo(() => {
     if (subagentParentId) {
       return sortSessions(
-        childIds(parent, reviewer)
-          .map(id => rows[id])
+        (parent ? childIds(parent, reviewer) : Object.keys(children))
+          .map(id => rows[id] ?? children[id])
           .filter((row): row is SessionRow => Boolean(row)),
       );
     }
@@ -114,28 +106,37 @@ export default function DashboardView({ workspaceId, subagentParentId, childKind
         return workspaceId ? row.workspace_id === workspaceId : true;
       }),
     );
-  }, [parent, reviewer, rows, subagentParentId, workspaceId]);
+  }, [parent, reviewer, rows, children, subagentParentId, workspaceId]);
 
-  const notices = (meta?.notices ?? []).filter(notice => !dismissedNotices.has(notice.id));
-  const launchFailures = (meta?.launch_failures ?? []).filter(
+  const parentPending = Boolean(subagentParentId && !parent && (detailLoading || (!detailError)));
+  const parentFailed = Boolean(subagentParentId && !parent && !detailLoading && detailError);
+  const notices = (noticesValue ?? []).filter(notice => !dismissedNotices.has(notice.id));
+  const launchFailures = (failuresValue ?? []).filter(
     failure => !dismissedFailures.has(failure.id),
   );
 
-  const chain = subagentParentId ? workspaceChain(subagentParentId, rows) : [];
-  const noun = reviewer ? 'reviewers' : 'sub-agents';
+  // Subscribed to the chain's rows only: each entry is the held row, or the id where none is held.
+  const chainEntries = useSessionStore(useShallow(state => subagentParentId
+    ? workspaceChain(subagentParentId, id => selectSessionRow(state, id)).map(segment => segment.row ?? segment.id)
+    : []));
+  const chain = chainEntries.map(entry => (typeof entry === 'string' ? { id: entry } : { id: entry.id, row: entry }));
+  const missingAncestor = chain.find(segment => !segment.row || segment.row.detail === false)?.id;
+  useEffect(() => {
+    if (missingAncestor) void useSessionStore.getState().ensureSessionDetail(missingAncestor).catch(() => {});
+  }, [missingAncestor]);
   const heading = subagentParentId
     ? reviewer
-      ? 'Reviewers'
-      : 'Sub-agents'
+      ? t('Reviewers')
+      : t('Sub-agents')
     : workspaceId
-      ? workspaceNames[workspaceId] || 'Workspace'
-      : 'Workspaces';
+      ? workspaceNames[workspaceId] || t('Workspace')
+      : t('Workspaces');
 
   return (
     <div className="mx-auto flex w-full max-w-6xl min-w-0 flex-col gap-4 p-4 pb-8">
       <header className="flex min-w-0 flex-col gap-3">
         {subagentParentId ? (
-          <nav aria-label="Breadcrumb" className="flex min-w-0 flex-wrap items-center gap-1 text-[13px]">
+          <nav aria-label={t('Breadcrumb')} className="flex min-w-0 flex-wrap items-center gap-1 text-[13px]">
             {chain.map((segment, index) => (
               <span key={segment.id} className="flex min-w-0 items-center gap-1">
                 {index > 0 && (
@@ -147,7 +148,7 @@ export default function DashboardView({ workspaceId, subagentParentId, childKind
                   type="button"
                   aria-label={
                     segment.id === subagentParentId
-                      ? `Back to ${segment.row?.title || segment.id}`
+                      ? tf('Back to %s', segment.row?.title || segment.id)
                       : undefined
                   }
                   onClick={() => navigate({ name: 'conversation', sessionId: segment.id })}
@@ -162,7 +163,7 @@ export default function DashboardView({ workspaceId, subagentParentId, childKind
               /
             </span>
             <span aria-current="page" className="break-words font-medium text-fg">
-              {reviewer ? 'Reviewers' : 'Sub-agents'}
+              {reviewer ? t('Reviewers') : t('Sub-agents')}
             </span>
           </nav>
         ) : (
@@ -171,7 +172,7 @@ export default function DashboardView({ workspaceId, subagentParentId, childKind
               <div className="min-w-0">
                 <h1 className="break-words text-xl font-semibold text-fg">{heading}</h1>
                 <p className="mt-0.5 text-sm text-muted">
-                  {visibleSessions.length} session{visibleSessions.length === 1 ? '' : 's'}
+                  {tn(visibleSessions.length, '%d session', '%d sessions', visibleSessions.length)}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -187,7 +188,7 @@ export default function DashboardView({ workspaceId, subagentParentId, childKind
                   }`}
                 >
                   <Plus className="size-4" aria-hidden />
-                  New session
+                  {t('New session')}
                 </a>
                 <a
                   href={actionWorkspace ? `#workspace/${actionWorkspace}/resume` : undefined}
@@ -201,11 +202,11 @@ export default function DashboardView({ workspaceId, subagentParentId, childKind
                   }`}
                 >
                   <RotateCw className="size-4" aria-hidden />
-                  Resume
+                  {t('Resume')}
                 </a>
               </div>
             </div>
-            <nav aria-label="Workspaces" className="flex min-w-0 flex-wrap items-center gap-2">
+            <nav aria-label={t('Workspaces')} className="flex min-w-0 flex-wrap items-center gap-2">
               <button
                 type="button"
                 aria-pressed={!workspaceId}
@@ -216,7 +217,7 @@ export default function DashboardView({ workspaceId, subagentParentId, childKind
                     : 'border-line bg-raised text-fg'
                 }`}
               >
-                All workspaces
+                {t('All workspaces')}
               </button>
               {workspaces.map(workspace => (
                 <button
@@ -239,7 +240,7 @@ export default function DashboardView({ workspaceId, subagentParentId, childKind
       </header>
 
       {notices.length > 0 && (
-        <section aria-label="Notices" className="flex min-w-0 flex-col gap-2">
+        <section aria-label={t('Notices')} className="flex min-w-0 flex-col gap-2">
           {notices.map(notice => (
             <div
               key={notice.id}
@@ -250,7 +251,7 @@ export default function DashboardView({ workspaceId, subagentParentId, childKind
               <p className="min-w-0 flex-1 break-words text-[13px] text-fg">{notice.text}</p>
               <button
                 type="button"
-                aria-label="Dismiss notice"
+                aria-label={t('Dismiss notice')}
                 onClick={() =>
                   setDismissedNotices(current => new Set([...current, notice.id]))
                 }
@@ -264,7 +265,7 @@ export default function DashboardView({ workspaceId, subagentParentId, childKind
       )}
 
       {launchFailures.length > 0 && (
-        <section aria-label="Launch failures" className="flex min-w-0 flex-col gap-2">
+        <section aria-label={t('Launch failures')} className="flex min-w-0 flex-col gap-2">
           {launchFailures.map(failure => (
             <div
               key={failure.id}
@@ -274,11 +275,11 @@ export default function DashboardView({ workspaceId, subagentParentId, childKind
               <TriangleAlert className="mt-0.5 size-4 shrink-0 text-danger" aria-hidden />
               <div className="min-w-0 flex-1">
                 <p className="break-words text-[13px] font-semibold text-fg">
-                  A session could not be started
+                  {t('A session could not be started')}
                 </p>
                 <p className="mt-0.5 break-words text-[13px] text-fg">
                   {failure.error ||
-                    'Check the project and target, then retry. Details are in the daemon logs.'}
+                    t('Check the project and target, then retry. Details are in the daemon logs.')}
                 </p>
               </div>
               {failure.session_id && rows[failure.session_id] && (
@@ -289,12 +290,12 @@ export default function DashboardView({ workspaceId, subagentParentId, childKind
                   }
                   className="min-h-11 shrink-0 rounded-lg border border-line bg-surface px-3 text-xs font-semibold text-fg"
                 >
-                  Open
+                  {t('Open')}
                 </button>
               )}
               <button
                 type="button"
-                aria-label="Dismiss launch failure"
+                aria-label={t('Dismiss launch failure')}
                 onClick={() =>
                   setDismissedFailures(current => new Set([...current, failure.id]))
                 }
@@ -307,29 +308,49 @@ export default function DashboardView({ workspaceId, subagentParentId, childKind
         </section>
       )}
 
-      {subagentParentId && !parent && (
-        <p role="alert" className="rounded-xl border border-danger/50 bg-danger/10 p-3 text-sm text-danger">
-          This parent session is no longer available.
-        </p>
-      )}
-      {subagentParentId && parent && (detailLoading || detailError) && visibleSessions.length === 0 && (
-        <p className="text-sm text-muted">
-          {detailError ? `Could not load the parent session: ${detailError}` : 'Loading sessions…'}
+      {parentFailed ? (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-danger/50 bg-danger/10 p-3 text-sm text-danger">
+          <p>{tf('Could not load the parent session: %s', detailError ?? '')}</p>
+          <button
+            type="button"
+            onClick={() => void useSessionStore.getState().ensureSessionDetail(subagentParentId!, { force: true }).catch(() => {})}
+            className="rounded-md border border-danger/40 px-2.5 py-1 text-xs font-medium text-danger hover:bg-danger/10"
+          >
+            {t('Retry')}
+          </button>
+        </div>
+      ) : subagentParentId && parent && detailError && !detailLoading && visibleSessions.length === 0 ? (
+        <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-danger">
+          <p>{tf('Could not load the parent session: %s', detailError)}</p>
+          <button
+            type="button"
+            onClick={() => void useSessionStore.getState().ensureSessionDetail(subagentParentId, { force: true }).catch(() => {})}
+            className="rounded-md border border-danger/40 px-2.5 py-1 text-xs font-medium text-danger hover:bg-danger/10"
+          >
+            {t('Retry')}
+          </button>
+        </div>
+      ) : (parentPending || (subagentParentId && visibleSessions.length === 0 && (detailLoading || page.loading))) && (
+        <p role="status" className="text-sm text-muted">
+          {t('Loading sessions…')}
         </p>
       )}
 
+      {page.error && <div role="alert">{page.error} <button type="button" disabled={page.loading} onClick={page.retry}>{t('Retry')}</button></div>}
       {visibleSessions.length === 0 ? (
-        <section className="flex flex-col items-center gap-3 rounded-2xl border border-line bg-surface px-6 py-10 text-center">
-          <FolderKanban className="size-9 text-muted" aria-hidden />
-          <h2 className="text-lg font-semibold text-fg">
-            {subagentParentId ? `No ${noun} yet` : 'No sessions here yet'}
-          </h2>
-          <p className="max-w-sm text-sm text-muted">
-            {subagentParentId
-              ? 'When this session delegates work, its children appear here.'
-              : 'Start a new session in this workspace to see it here.'}
-          </p>
-        </section>
+        !page.error && !page.loading && !parentPending && !parentFailed && (
+          <section className="flex flex-col items-center gap-3 rounded-2xl border border-line bg-surface px-6 py-10 text-center">
+            <FolderKanban className="size-9 text-muted" aria-hidden />
+            <h2 className="text-lg font-semibold text-fg">
+              {subagentParentId ? (reviewer ? t('No reviewers yet') : t('No sub-agents yet')) : t('No sessions here yet')}
+            </h2>
+            <p className="max-w-sm text-sm text-muted">
+              {subagentParentId
+                ? t('When this session delegates work, its children appear here.')
+                : t('Start a new session in this workspace to see it here.')}
+            </p>
+          </section>
+        )
       ) : (
         <div className="grid min-w-0 grid-cols-1 gap-3 lg:grid-cols-2 xl:grid-cols-3">
           {visibleSessions.map(session => (
@@ -343,6 +364,7 @@ export default function DashboardView({ workspaceId, subagentParentId, childKind
           ))}
         </div>
       )}
+      {page.hasMore && <button type="button" disabled={page.loading} onClick={page.loadMore}>{page.loading ? t('Loading…') : t('Load more')}</button>}
     </div>
   );
 }

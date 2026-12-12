@@ -32,6 +32,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/chat"
 	"github.com/BrokkAi/mjolnir/go/internal/checkpoint"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/server"
 )
 
@@ -161,6 +162,37 @@ func serveAPI(t *testing.T, versionHeader *string) (string, *seenRequests) {
 	return listening.URL, seen
 }
 
+// The daemon words its answers in the language the client states, so the
+// commands people run (and not the ones agents run, which are English) say
+// theirs on every request.
+func TestTheApiClientStatesTheLanguageOfThePersonItServes(t *testing.T) {
+	var sent atomic.Pointer[string]
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1/usage/report", func(w http.ResponseWriter, r *http.Request) {
+		language := r.Header.Get("Accept-Language")
+		sent.Store(&language)
+		body, err := core.SerdeJSON(core.SessionUsageReport{CostUsdTicks: core.KnownCost(0)})
+		if err != nil {
+			t.Errorf("encode report: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	})
+	listening := httptest.NewServer(withVersion(pointer("1"), mux))
+	t.Cleanup(listening.Close)
+	api, err := newAPIClient(listening.URL, "secret-token")
+	check(t, err)
+	t.Cleanup(func() { l10n.Configure("") })
+	for _, test := range []struct{ configured, want string }{{"fr", "fr"}, {"en", ""}} {
+		l10n.Configure(test.configured)
+		_, err := api.usageReport(t.Context(), &core.SessionUsageQuery{})
+		check(t, err)
+		if got := sent.Load(); got == nil || *got != test.want {
+			t.Errorf("with %q the request states %v, want %q", test.configured, got, test.want)
+		}
+	}
+}
+
 // The client serializer and the server's Axum extractor share this query:
 // the client writes what serde_urlencoded writes, and the query decodes back
 // to the same value.
@@ -183,16 +215,19 @@ func TestUsageReportQueryRoundTripsThroughHttpFormEncoding(t *testing.T) {
 	check(t, err)
 	empty := core.NewUsageHours()
 	pair := core.NewUsageHours(0, 7_200_001)
+	provider, profile := "Anthropic", "claude 2"
 	for _, hours := range []struct {
-		set  *core.UsageHours
-		wire string
+		set      *core.UsageHours
+		provider *string
+		profile  *string
+		wire     string
 	}{
-		{nil, "hour_start_ms=3600000&include_suspended=false"},
-		{&empty, "hour_start_ms=3600000&hour_starts_ms=&include_suspended=false"},
-		{&pair, "hour_start_ms=3600000&hour_starts_ms=0%2C7200001&include_suspended=false"},
+		{nil, nil, nil, "hour_start_ms=3600000&include_suspended=false"},
+		{&empty, nil, nil, "hour_start_ms=3600000&hour_starts_ms=&include_suspended=false"},
+		{&pair, &provider, &profile, "profile=claude+2&provider=Anthropic&hour_start_ms=3600000&hour_starts_ms=0%2C7200001&include_suspended=false"},
 	} {
 		hour := int64(3_600_000)
-		query := core.SessionUsageQuery{HourStartMs: &hour, HourStartsMs: hours.set}
+		query := core.SessionUsageQuery{Profile: hours.profile, Provider: hours.provider, HourStartMs: &hour, HourStartsMs: hours.set}
 		_, err := client.usageReport(t.Context(), &query)
 		check(t, err)
 		sent := raw.Load()
@@ -205,6 +240,10 @@ func TestUsageReportQueryRoundTripsThroughHttpFormEncoding(t *testing.T) {
 		if values.Has("profile") {
 			profile := values.Get("profile")
 			decoded.Profile = &profile
+		}
+		if values.Has("provider") {
+			provider := values.Get("provider")
+			decoded.Provider = &provider
 		}
 		if values.Has("hour_start_ms") {
 			start, err := strconv.ParseInt(values.Get("hour_start_ms"), 10, 64)

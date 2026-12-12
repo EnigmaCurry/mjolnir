@@ -7,19 +7,19 @@ package tui
 
 import (
 	"errors"
-	"fmt"
 	"reflect"
 	"slices"
 	"strings"
 
 	"github.com/BrokkAi/mjolnir/go/internal/chat"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 )
 
 func (d *DashboardState) validateNewProject(wizard *NewWizard) DashboardAction {
 	directory := strings.TrimSpace(wizard.projectDirectory.Value())
 	if directory == "" {
-		message := "Project directory cannot be empty."
+		message := l10n.T("Project directory cannot be empty.")
 		wizard.projectDirectoryError = &message
 	} else if err := core.ValidateAbsoluteInput(directory); err != nil {
 		message := err.Error()
@@ -47,7 +47,7 @@ func (d *DashboardState) advanceNewWizard(wizard *NewWizard) DashboardAction {
 		d.invalidateSessionPreflight()
 		generation := d.SessionPreflightGeneration()
 		wizard.profileSelectionRequest = &ProviderSelection{Generation: generation, Request: *request}
-		d.notices.Set("Selecting profile…")
+		d.notices.Set(l10n.T("Selecting profile…"))
 		d.mode = ModeNew{wizard}
 		return DashboardActionSelectProviderProfile{
 			Request:    *request,
@@ -86,7 +86,7 @@ func (d *DashboardState) advanceNewWizardStep(wizard *NewWizard) DashboardAction
 			panic("selected target index is present in config")
 		}
 		if targetIsSized(target) && wizard.resourceAllocation == nil {
-			notice := "Resource sizing is not ready."
+			notice := l10n.T("Resource sizing is not ready.")
 			if wizard.sizingError != nil {
 				notice = *wizard.sizingError
 			}
@@ -192,10 +192,10 @@ func (d *DashboardState) ApplyProviderProfileSelection(generation uint64, profil
 		return DashboardActionNone{}
 	}
 	if err == nil && !d.profileOffered(profileID) {
-		err = fmt.Errorf("Selected profile %s is no longer available. Choose a profile again.", profileID)
+		err = errors.New(l10n.F("Selected profile %s is no longer available. Choose a profile again.", profileID))
 	}
 	if err != nil {
-		d.notices.Set(fmt.Sprintf("Could not select profile: %s", err))
+		d.notices.Set(l10n.F("Could not select profile: %s", err))
 		d.mode = wizard
 		return DashboardActionNone{}
 	}
@@ -464,8 +464,7 @@ func (d *DashboardState) createSessionActionWithoutClosing(wizard *NewWizard) Da
 	return DashboardActionCreateSession{
 		RememberContainerSize: wizard.rememberContainerSize,
 		Subagents:             wizard.subagents.createSelection(),
-		Oracle:                wizard.subagents.createOracle(),
-		OracleChoice:          wizardClonedChoice(wizard.subagents.oracleChoice),
+		OracleChoice:          nil,
 		CreateManagedWorktree: &createManagedWorktree,
 		WorkspaceID:           wizard.workspaceID,
 		ProfileID:             profileID,
@@ -493,7 +492,7 @@ func (d *DashboardState) createSessionActionWithoutClosing(wizard *NewWizard) Da
 func (d *DashboardState) beginNewSessionLike(sourceID string) DashboardAction {
 	record := d.state.Get().Sessions.GetShared(sourceID)
 	if record == nil {
-		d.notices.Set("This session is no longer available.")
+		d.notices.Set(l10n.T("This session is no longer available."))
 		return DashboardActionNone{}
 	}
 	source := *record
@@ -508,7 +507,7 @@ func (d *DashboardState) beginNewSessionLike(sourceID string) DashboardAction {
 	reason := err.Error()
 	if held := d.gitIdentityGateAction(); held != nil {
 		if d.gitIdentityGate.Kind == GitIdentityGateChecking {
-			d.SetNotice(fmt.Sprintf(
+			d.SetNotice(l10n.F(
 				"%s Checking the Git identity on this host before choosing new settings…",
 				reason,
 			))
@@ -519,18 +518,20 @@ func (d *DashboardState) beginNewSessionLike(sourceID string) DashboardAction {
 	// With no profile or runtime to offer, the wizard has already said why
 	// in its own notice.
 	if _, ok := d.mode.(ModeNew); ok {
-		d.notices.Set(fmt.Sprintf("%s Choose the settings for the new session.", reason))
+		d.notices.Set(l10n.F("%s Choose the settings for the new session.", reason))
 	}
 	return action
 }
 
 // newSessionLikeRequest is the creation request for beginNewSessionLike, or
 // why the source's runtime or project cannot be used (the error's text).
+// The daemon owns profile placement and delegation fallback, reporting changes
+// as session notices.
 func (d *DashboardState) newSessionLikeRequest(source *core.SessionRecord) (DashboardAction, error) {
 	config := d.config.Get()
 	targetTemplateID := source.TargetTemplateID
 	if reason, ok := d.targetUnavailable(targetTemplateID); ok {
-		return nil, fmt.Errorf("Runtime %s cannot be used: %s", targetTemplateID, reason)
+		return nil, errors.New(l10n.F("Runtime %s cannot be used: %s", targetTemplateID, reason))
 	}
 	rawProject := core.IsBareProjectTarget(config.Targets[targetTemplateID])
 	// The checkout, not the record's path, names the project: a managed
@@ -538,7 +539,7 @@ func (d *DashboardState) newSessionLikeRequest(source *core.SessionRecord) (Dash
 	// owner's checkout.
 	checkout, err := d.state.Get().Checkout(source.ID)
 	if err != nil {
-		return nil, fmt.Errorf("The session's project is unknown: %s", err)
+		return nil, errors.New(l10n.F("The session's project is unknown: %s", err))
 	}
 	var directory *string
 	sourceHadWorktree := false
@@ -553,77 +554,25 @@ func (d *DashboardState) newSessionLikeRequest(source *core.SessionRecord) (Dash
 	case core.CheckoutManagedWorkspace, core.CheckoutBorrowed:
 	}
 	if (directory != nil) != rawProject {
-		return nil, fmt.Errorf("The session's project does not fit runtime %s.", targetTemplateID)
+		return nil, errors.New(l10n.F("The session's project does not fit runtime %s.", targetTemplateID))
 	}
 	var bundleID string
 	if directory != nil {
 		bundleID = core.RawProjectContextID(*directory)
 	} else {
 		if _, ok := config.Bundles[source.BundleID]; !ok {
-			return nil, fmt.Errorf("Project %s is no longer configured.", source.BundleID)
+			return nil, errors.New(l10n.F("Project %s is no longer configured.", source.BundleID))
 		}
 		bundleID = source.BundleID
 	}
 	var changes []string
-	// The daemon picks the profile inside the source's provider, exactly as a
-	// wizard "Auto (<provider>)" launch does, so a source profile that is
-	// exhausted, has lost its login or is switched off no longer forces a
-	// replacement: the daemon draws only from enabled profiles. A profile
-	// that is gone names no provider to launch in, a provider still being
-	// discovered (or whose discovery failed) is not one the daemon can
-	// resolve, and a provider with no offered profile cannot launch at all:
-	// these pin a profile, replacing the source's with a notice when needed.
-	providerOf := func(id string, profile *core.HarnessProfile) core.QuotaProvider {
-		return profileProvider(id, profile, &d.quotaProviders)
-	}
-	var provider core.QuotaProvider
-	if sourceProfile, ok := config.Profiles[source.LastProfile]; ok {
-		provider = launchProvider(source.LastProfile, &sourceProfile, &d.quotaProviders)
-	}
-	if provider != nil {
-		named := false
-		for id, profile := range d.offeredProfiles() {
-			if providerOf(id, &profile) == provider {
-				named = true
-				break
-			}
-		}
-		if !named {
-			provider = nil
-		}
-	}
-	var profileID string
-	if provider == nil {
-		profileID = source.LastProfile
-		if !d.profileOffered(source.LastProfile) {
-			var reason string
-			if _, enabled := config.EnabledProfile(source.LastProfile); !enabled {
-				reason = "it is disabled or no longer configured"
-			} else if missing, ok := d.profileMissing(source.LastProfile); ok {
-				reason = missing
-			} else {
-				reason = "it is not available"
-			}
-			replacement, ok := d.defaultOfferedProfileID()
-			if !ok {
-				return nil, errors.New("No profile is available here.")
-			}
-			changes = append(changes, fmt.Sprintf(
-				"Profile %s is not available (%s), so this session uses %s.",
-				source.LastProfile,
-				strings.TrimRight(reason, "."),
-				replacement,
-			))
-			profileID = replacement
-		}
-	}
 	workspaceID := source.WorkspaceID
 	if !slices.Contains(d.workspaceIDs(), source.WorkspaceID) {
 		active := ""
 		if current := d.activeWorkspaceID.Get(); *current != nil {
 			active = **current
 		}
-		changes = append(changes, fmt.Sprintf(
+		changes = append(changes, l10n.F(
 			"The session's workspace no longer exists, so this session starts in %s.",
 			d.workspaceDisplayName(active),
 		))
@@ -639,61 +588,8 @@ func (d *DashboardState) newSessionLikeRequest(source *core.SessionRecord) (Dash
 	if chooser.Subagents != nil {
 		policy = *chooser.Subagents
 	}
-	delegation := newSubagentDraft(policy).withOracle(chooser.Oracle, wizardClonedChoice(chooser.OracleChoice))
-	// The daemon picks the profile later and, for a Mjolnir policy, draws only
-	// from profiles that can delegate. So the policy is kept whenever some
-	// offered profile in the provider can run it (an empty profile checks
-	// configuration alone), and is judged against one of the provider's
-	// offered profiles, none of which can, otherwise.
-	availabilityProfile := profileID
-	var providerKey *string
-	if provider != nil {
-		type offeredProfile struct {
-			id      string
-			profile core.HarnessProfile
-		}
-		var offered []offeredProfile
-		for id, profile := range d.offeredProfiles() {
-			if providerOf(id, &profile) == provider {
-				offered = append(offered, offeredProfile{id, profile})
-			}
-		}
-		availabilityProfile = ""
-		if !slices.ContainsFunc(offered, func(entry offeredProfile) bool { return entry.profile.Kind.SupportsDelegationTools() }) &&
-			len(offered) > 0 {
-			availabilityProfile = offered[0].id
-		}
-		if key, ok := provider.LaunchPreferenceKey(); ok {
-			providerKey = &key
-		}
-	}
-	delegation.refreshCreate(availabilityProfile, providerKey, config, &policy, chooser.Oracle)
-	// The launch starts at once, so a choice the refresh could not keep is
-	// reported, like the profile and workspace above. Native shown as None
-	// for a harness without sub-agents of its own is not a change.
-	keptPolicy := delegation.shown(&policy)
-	if selected := delegation.selected(); !wizardSubagentPolicyEqual(selected, keptPolicy) {
-		reason := ""
-		if unavailable, ok := delegation.unavailableReason(); ok {
-			reason = fmt.Sprintf(" (%s)", strings.TrimRight(unavailable, "."))
-		}
-		changes = append(changes, fmt.Sprintf(
-			"Sub-agents: %s is not available%s, so this session uses %s.",
-			delegation.policyLabel(&policy),
-			reason,
-			delegation.policyLabel(&selected),
-		))
-	}
-	if chooser.Oracle && !delegation.oracleAvailable() {
-		changes = append(changes,
-			"Oracle is not available (no oracle model is configured), so this session "+
-				"starts without it.")
-	}
-	selected := delegation.selected()
-	var oracle *bool
-	if delegation.oracleAvailable() {
-		enabled := delegation.oracle
-		oracle = &enabled
+	if policy.Mode == "" {
+		policy.Mode = core.SubagentPolicyNative
 	}
 	var review *core.SessionReview
 	if chooser.Review != nil {
@@ -712,20 +608,14 @@ func (d *DashboardState) newSessionLikeRequest(source *core.SessionRecord) (Dash
 		joined := strings.Join(changes, " ")
 		note = &joined
 	}
-	var launchedProvider *core.QuotaProvider
-	if provider != nil {
-		launchedProvider = &provider
-	}
 	return DashboardActionCreateSession{
 		RememberContainerSize: false,
-		Subagents:             &selected,
-		Oracle:                oracle,
-		OracleChoice:          wizardClonedChoice(delegation.oracleChoice),
+		Subagents:             &policy,
+		OracleChoice:          wizardClonedChoice(chooser.OracleChoice),
 		Review:                review,
 		CreateManagedWorktree: &createManagedWorktree,
 		WorkspaceID:           workspaceID,
-		ProfileID:             profileID,
-		Provider:              launchedProvider,
+		ProviderOfProfile:     source.LastProfile,
 		BundleID:              bundleID,
 		ProjectDirectory:      directory,
 		TargetTemplateID:      targetTemplateID,
@@ -755,14 +645,14 @@ func (d *DashboardState) ApplyCreatedBundle(config core.Config, bundleID string)
 	wizard.bundleCreationInFlight = false
 	index := slices.Index(bundleIDsByRecentCreation(d.config.Get(), d.launchRecency), bundleID)
 	if index < 0 {
-		d.notices.Set(fmt.Sprintf("Selected project %q was not found.", bundleID))
+		d.notices.Set(l10n.F("Selected project %q was not found.", bundleID))
 		d.mode = ModeNew{wizard}
 		return DashboardActionNone{}
 	}
 	d.invalidateNewRemotePreflight(wizard)
 	wizard.bundle = index
 	wizard.step = WizardStepReview
-	d.notices.Set(fmt.Sprintf("Selected project %s.", bundleID))
+	d.notices.Set(l10n.F("Selected project %s.", bundleID))
 	d.mode = ModeNew{wizard}
 	return DashboardActionNone{}
 }
@@ -783,7 +673,7 @@ func (d *DashboardState) beginBundleRemoval(wizard *NewWizard) DashboardAction {
 		return d.keep(wizard)
 	}
 	wizard.bundleRemovalInFlight = true
-	d.notices.Set(fmt.Sprintf("Removing project %s…", bundleID))
+	d.notices.Set(l10n.F("Removing project %s…", bundleID))
 	d.mode = ModeNew{wizard}
 	return DashboardActionRemoveBundle{BundleID: bundleID}
 }
@@ -804,16 +694,16 @@ func (d *DashboardState) ApplyRemovedBundle(config core.Config, bundleID string)
 		}
 		d.mode = ModeNew{wizard}
 	}
-	d.notices.Set(fmt.Sprintf("Removed project %s.", bundleID))
+	d.notices.Set(l10n.F("Removed project %s.", bundleID))
 }
 
 func (d *DashboardState) FailBundleRemoval(reason string) {
 	if mode, ok := d.mode.(ModeNew); ok && mode.bundleRemovalInFlight {
 		mode.bundleRemovalInFlight = false
-		outcome := fmt.Sprintf("Could not remove project: %s", reason)
+		outcome := l10n.F("Could not remove project: %s", reason)
 		mode.bundleRemovalOutcome = &outcome
 	}
-	d.notices.Set(fmt.Sprintf("Could not remove project: %s", reason))
+	d.notices.Set(l10n.F("Could not remove project: %s", reason))
 }
 
 // FailBundleCreation reopens the new-bundle editor after its asynchronous
@@ -825,7 +715,7 @@ func (d *DashboardState) FailBundleCreation(reason string) {
 		message := reason
 		mode.projectPicker.creationError = &message
 	}
-	d.notices.Set(fmt.Sprintf("Could not use project: %s", reason))
+	d.notices.Set(l10n.F("Could not use project: %s", reason))
 }
 
 // wizardSubagentPolicyEqual is SubagentPolicy's derived PartialEq, where the

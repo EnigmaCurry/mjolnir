@@ -11,15 +11,16 @@ import (
 	"slices"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 )
 
 // archiveRestoreInFlight is the answer to a second restore of an archive
 // whose first has not reported back.
-const archiveRestoreInFlight = "Restore already started."
+const archiveRestoreInFlight l10n.Text = "Restore already started."
 
 // resumeInFlight is the answer to a second Resume press while the first
 // press's check is still running.
-const resumeInFlight = "Resume already started."
+const resumeInFlight l10n.Text = "Resume already started."
 
 func (d *DashboardState) advanceResumeWizard(wizard *ResumeWizard) DashboardAction {
 	profiles := d.resumeWizardProfiles(wizard)
@@ -32,7 +33,7 @@ func (d *DashboardState) advanceResumeWizard(wizard *ResumeWizard) DashboardActi
 				target = slices.Index(slices.Sorted(maps.Keys(targets)), session.TargetTemplateID)
 			}
 			if target < 0 {
-				d.notices.Set("The sub-agent's current target is no longer configured.")
+				d.notices.Set(l10n.T("The sub-agent's current target is no longer configured."))
 				d.mode = ModeResume{wizard}
 				return DashboardActionNone{}
 			}
@@ -61,7 +62,7 @@ func (d *DashboardState) advanceResumeWizard(wizard *ResumeWizard) DashboardActi
 			return DashboardActionNone{}
 		}
 		if targetIsSized(targets[targetID]) && wizard.resourceAllocation == nil {
-			notice := "Resource sizing is not ready."
+			notice := l10n.T("Resource sizing is not ready.")
 			if wizard.sizingError != nil {
 				notice = *wizard.sizingError
 			}
@@ -133,20 +134,12 @@ func (d *DashboardState) startMovePreparation(wizard *ResumeWizard, profileID st
 	wizard.preparing = true
 	wizard.preparationError = nil
 	subagents := wizard.subagentChange(d)
-	var oracle *bool
-	if wizard.subagentChoiceApplies(d) && wizard.subagents.oracleAvailable() {
-		if record := d.SessionRecord(wizard.sessionID); record != nil && record.Oracle != wizard.subagents.oracle {
-			enabled := wizard.subagents.oracle
-			oracle = &enabled
-		}
-	}
 	queue := core.ResumeQueueDispositionStart
 	if wizard.discardQueue {
 		queue = core.ResumeQueueDispositionDiscard
 	}
 	action := DashboardActionMoveSession{
 		Subagents:               subagents,
-		Oracle:                  oracle,
 		Consent:                 core.SuspendConsent{},
 		SessionID:               wizard.sessionID,
 		ProfileID:               profileID,
@@ -226,7 +219,6 @@ func (d *DashboardState) preflightResumeSessionAction(wizard *ResumeWizard, prof
 		}
 		action := DashboardActionMoveSession{
 			Subagents:               selection.Subagents,
-			Oracle:                  selection.Oracle,
 			OracleChoice:            selection.OracleChoice,
 			Consent:                 selection.Consent,
 			SkipKeepPaths:           slices.Clone(selection.SkipKeepPaths),
@@ -267,7 +259,7 @@ func (d *DashboardState) preflightResumeSessionAction(wizard *ResumeWizard, prof
 	// before the check reports back. A second check would race the first to
 	// open the same dialog or start the same launch.
 	if d.resumePreflightInFlight() {
-		d.notices.Set(resumeInFlight)
+		d.notices.Set(resumeInFlight.T())
 		d.mode = ModeResume{wizard}
 		return DashboardActionNone{}
 	}
@@ -306,7 +298,7 @@ func (d *DashboardState) claimArchiveRestore(wikiID string) bool {
 		d.archiveRestoresInFlight[wikiID] = struct{}{}
 		return true
 	}
-	d.notices.Set(archiveRestoreInFlight)
+	d.notices.Set(archiveRestoreInFlight.T())
 	return false
 }
 

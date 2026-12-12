@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -41,9 +40,7 @@ func subagentsInChild(t *testing.T, marker string, configure func(test *targets.
 
 // Hard-won: #1331: report cleanup must not escape into unrelated reports or symlink targets.
 func TestReportCleanupPreservesOtherChildrenAndRefusesPathAndSymlinkEscapes(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Rust: #[cfg(unix)]")
-	}
+	skipLocalBareOnWindows(t)
 	temp := t.TempDir()
 	root := filepath.Join(temp, ".mj/agents")
 	outside := filepath.Join(temp, "outside")
@@ -51,7 +48,7 @@ func TestReportCleanupPreservesOtherChildrenAndRefusesPathAndSymlinkEscapes(t *t
 	requireNoError(t, os.MkdirAll(filepath.Join(root, "bb"), 0o755))
 	requireNoError(t, os.MkdirAll(outside, 0o755))
 	requireNoError(t, os.WriteFile(filepath.Join(outside, "keep"), []byte("outside report"), 0o644))
-	requireNoError(t, os.Symlink(outside, filepath.Join(root, "cc")))
+	requireNoError(t, core.InstallDirectoryLink(outside, filepath.Join(root, "cc")))
 	cleanup := subagentReportCleanup{
 		backend: core.TargetsTargetLocator{
 			Kind:       core.TargetsTargetLocatorLocalBare,
@@ -91,7 +88,7 @@ func TestReportCleanupPreservesOtherChildrenAndRefusesPathAndSymlinkEscapes(t *t
 	requireNoError(t, os.MkdirAll(filepath.Join(elsewhere, "agents/bb"), 0o755))
 	linkedProject := filepath.Join(temp, "linked-project")
 	requireNoError(t, os.Mkdir(linkedProject, 0o755))
-	requireNoError(t, os.Symlink(elsewhere, filepath.Join(linkedProject, ".mj")))
+	requireNoError(t, core.InstallDirectoryLink(elsewhere, filepath.Join(linkedProject, ".mj")))
 	cleanup.root = filepath.Join(linkedProject, ".mj/agents")
 	if cleanup.execute(executor) == nil {
 		t.Fatal("a symlinked .mj was accepted")
@@ -99,7 +96,7 @@ func TestReportCleanupPreservesOtherChildrenAndRefusesPathAndSymlinkEscapes(t *t
 	requireDirectory(t, filepath.Join(elsewhere, "agents/bb"))
 	linkedRoot := filepath.Join(temp, "linked-root")
 	requireNoError(t, os.MkdirAll(linkedRoot, 0o755))
-	requireNoError(t, os.Symlink(filepath.Join(elsewhere, "agents"), filepath.Join(linkedRoot, ".mj-agents")))
+	requireNoError(t, core.InstallDirectoryLink(filepath.Join(elsewhere, "agents"), filepath.Join(linkedRoot, ".mj-agents")))
 	cleanup.root = filepath.Join(linkedRoot, ".mj-agents")
 	if cleanup.execute(executor) == nil {
 		t.Fatal("a symlinked report root was accepted")
@@ -108,7 +105,7 @@ func TestReportCleanupPreservesOtherChildrenAndRefusesPathAndSymlinkEscapes(t *t
 
 	// A symlinked ancestor above the root is ordinary and allowed.
 	alias := filepath.Join(temp, "alias")
-	requireNoError(t, os.Symlink(temp, alias))
+	requireNoError(t, core.InstallDirectoryLink(temp, alias))
 	requireNoError(t, os.Mkdir(filepath.Join(root, "dd"), 0o755))
 	cleanup.root = filepath.Join(alias, ".mj/agents")
 	cleanup.childIDs = []string{"dd"}
@@ -143,6 +140,13 @@ func requireDirectory(t *testing.T, path string) {
 func runPrepareScript(t *testing.T, directory string, excludeIn *string) string {
 	t.Helper()
 	argv := prepareReportDirArgv(directory, excludeIn)
+	// The script runs on the session's POSIX target; here a POSIX shell on
+	// this machine plays it.
+	if argv[0] == "sh" {
+		shell, err := core.POSIXShell()
+		requireNoError(t, err)
+		argv[0] = shell
+	}
 	command := exec.Command(argv[0], argv[1:]...)
 	var stdout, stderr bytes.Buffer
 	command.Stdout = &stdout
@@ -150,16 +154,15 @@ func runPrepareScript(t *testing.T, directory string, excludeIn *string) string 
 	if err := command.Run(); err != nil {
 		t.Fatalf("%v\n%s", err, stderr.String())
 	}
-	return strings.TrimRight(stdout.String(), " \t\n\r")
+	printed, err := core.POSIXShellPathOnHost(strings.TrimRight(stdout.String(), " \t\n\r"))
+	requireNoError(t, err)
+	return printed
 }
 
 // A bare project's report root is inside the project, so the script
 // lists it in the repository's `info/exclude` exactly once and the
 // project's `git status` stays clean.
 func TestTheReportDirectoryScriptCreatesTheDirectoryAndKeepsGitStatusClean(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("#1297: runs sh, du or touch on the controller")
-	}
 	temp := t.TempDir()
 	project := filepath.Join(temp, "project")
 	requireNoError(t, os.MkdirAll(project, 0o755))
@@ -170,7 +173,7 @@ func TestTheReportDirectoryScriptCreatesTheDirectoryAndKeepsGitStatusClean(t *te
 	requireNoError(t, os.WriteFile(filepath.Join(project, ".git/info/exclude"), []byte("*.tmp"), 0o644))
 	root := filepath.Join(project, core.ProjectReportRootDir)
 	printed := runPrepareScript(t, root, &project)
-	canonical, err := filepath.EvalSymlinks(root)
+	canonical, err := core.EvalSymlinks(root)
 	requireNoError(t, err)
 	if printed != canonical {
 		t.Fatalf("the script prints the absolute directory: %q != %q", printed, canonical)
@@ -427,9 +430,7 @@ func TestOwningOrchestratorUsesOneParentSlotAndHasItsOwnWorkerSlots(t *testing.T
 }
 
 func TestReviewerRegistrationPreloadsInitialInputAndPreservesLegacyGroups(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("#1291: local bare fixture; a Windows controller runs no local bare sessions")
-	}
+	skipLocalBareOnWindows(t)
 	root := t.TempDir()
 	if !subagentsInChild(t, "MJ_TEST_REVIEWER_INITIAL_INPUT", func(test *targets.IsolatedTest) {
 		test.Env("MJ_INSTANCE", "slice-b-reviewer-registration")
@@ -545,7 +546,7 @@ func TestRegisterSubagentEnforcesOrchestratorAndDepthTwoRules(t *testing.T) {
 		session.TargetTemplateID = "localhost"
 		session.Subagents = &core.SubagentPolicy{Mode: core.SubagentPolicyMjolnir, Orchestrators: orchestrators}
 		session.ProjectDirectory = &workdir
-		session.Target = core.TargetLocatorLocalBare{WorkerRoot: "/workers/" + id}
+		session.Target = core.TargetLocatorLocalBare{WorkerRoot: core.LocalPathFixture("/workers/" + id)}
 		requireNoError(t, store.SaveSession(&session))
 	}
 	makePrimary("primary-enabled", true)
@@ -612,9 +613,6 @@ func TestRegisterSubagentEnforcesOrchestratorAndDepthTwoRules(t *testing.T) {
 	}
 	if owns, known := controller.State.OwnsEnvironment(sup.ChildSessionID); !known || owns {
 		t.Fatalf("owns = %v, known = %v", owns, known)
-	}
-	if controller.State.Sessions.Index(sup.ChildSessionID).Oracle {
-		t.Fatal("the orchestrator may consult an oracle")
 	}
 	if controller.State.Sessions.Index(sup.ChildSessionID).OracleChoice != nil {
 		t.Fatal("the orchestrator has an oracle choice")

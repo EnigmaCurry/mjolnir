@@ -3,7 +3,10 @@
 package wiretypes
 
 import (
+	"slices"
+
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 )
 
 // StartupPromptOutcome is the durable terminal result for a caller-owned
@@ -98,6 +101,7 @@ func (v *RuntimeSessionView) UnmarshalJSON(data []byte) error {
 type RuntimeMaterializedSession struct {
 	Execution           core.MaterializedExecutionState
 	LastActivityAtMs    *int64
+	LastAgentTextAtMs   *int64
 	QueuedPrompts       []core.QueuedPrompt
 	PendingElicitations []core.ElicitationRequest
 }
@@ -111,7 +115,33 @@ type RuntimeMaterializedSession struct {
 type RuntimeNotice struct {
 	ID        uint64 `json:"id"`
 	SessionID string `json:"session_id"`
-	Text      string `json:"text"`
+	// Text is the notice in English, which an older client and the log read.
+	Text string `json:"text"`
+	// Words is Text in pieces, when the daemon made it in pieces: each
+	// delivery words it in the language of the client it goes to (In). It is
+	// not on the wire; a pointer, so notices stay comparable.
+	Words *l10n.Message `json:"-"`
+}
+
+// In is the notice with its text in l's language.
+func (n RuntimeNotice) In(l l10n.Localizer) RuntimeNotice {
+	if n.Words != nil {
+		n.Text = n.Words.In(l)
+	}
+	return n
+}
+
+// NoticesIn is notices worded in l's language; notices itself when none was
+// made in pieces.
+func NoticesIn(notices []RuntimeNotice, l l10n.Localizer) []RuntimeNotice {
+	if !slices.ContainsFunc(notices, func(n RuntimeNotice) bool { return n.Words != nil }) {
+		return notices
+	}
+	worded := make([]RuntimeNotice, len(notices))
+	for i, notice := range notices {
+		worded[i] = notice.In(l)
+	}
+	return worded
 }
 
 func (v RuntimeNotice) MarshalJSON() ([]byte, error) {
@@ -190,6 +220,10 @@ const (
 	ViewErrorKindUnreachable         ViewErrorKind = "unreachable"
 	ViewErrorKindTargetMissing       ViewErrorKind = "target_missing"
 	ViewErrorKindProjectionIntegrity ViewErrorKind = "projection_integrity"
+	// ViewErrorKindUnverifiedEvents: the worker answered, but events it
+	// sent failed the daemon's digest-chain verification. The worker is
+	// alive; its history is not verifiable here.
+	ViewErrorKindUnverifiedEvents ViewErrorKind = "unverified_events"
 )
 
 // ViewError is why a session view is not live. Rust's enum (Unreachable,
@@ -218,7 +252,7 @@ func (e *ViewError) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch kind := ViewErrorKind(name); kind {
-	case ViewErrorKindUnreachable, ViewErrorKindTargetMissing, ViewErrorKindProjectionIntegrity:
+	case ViewErrorKindUnreachable, ViewErrorKindTargetMissing, ViewErrorKindProjectionIntegrity, ViewErrorKindUnverifiedEvents:
 		var message string
 		if err := DaemonDecodeRequired(body, "detail", &message); err != nil {
 			return err
@@ -226,5 +260,5 @@ func (e *ViewError) UnmarshalJSON(data []byte) error {
 		*e = ViewError{Kind: kind, Message: message}
 		return nil
 	}
-	return DaemonUnknownVariant(name, []string{"unreachable", "target_missing", "projection_integrity"})
+	return DaemonUnknownVariant(name, []string{"unreachable", "target_missing", "projection_integrity", "unverified_events"})
 }

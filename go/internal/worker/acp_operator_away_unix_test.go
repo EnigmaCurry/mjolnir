@@ -1,6 +1,6 @@
 // Port of mj-worker/src/acp/operator_away.rs: its #[cfg(unix)] test.
 
-//go:build unix
+//go:build unix || windows
 
 package worker
 
@@ -13,7 +13,7 @@ import (
 
 // Hard-won: c1da39f: the last terminal closed before a dead bridge's form-resolution event.
 func TestRecoveryCutAsksResponderOwnerBeforeTerminalCloseReleasesIt(t *testing.T) {
-	durable, err := DurableRelayOpen(t.TempDir(), "question-cut", "test")
+	durable, err := openRelay(t, t.TempDir(), "question-cut", "test")
 	if err != nil {
 		t.Fatal(err)
 	}

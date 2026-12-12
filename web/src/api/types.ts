@@ -487,7 +487,6 @@ export interface NativeAgent {
 /** `go/internal/sessiontypes/viewer_move_recovery.go` `ViewerMoveRecovery`. */
 export interface ViewerMoveRecovery {
   failure_notice?: string;
-  oracle?: boolean;
   oracle_choice?: SubagentChoice;
   operation_id: string;
   source_profile_id: string;
@@ -600,7 +599,6 @@ export interface ViewerSession {
   notification_card: NotificationCard | null;
   form_holder?: string;
   notifications_ignored?: boolean;
-  oracle: boolean;
   oracle_choice?: SubagentChoice;
   review_trigger: ReviewTrigger;
   review_count: number;
@@ -667,6 +665,7 @@ export interface ViewerSession {
   latest_event_ordinal: number;
   last_activity_at_ms?: number;
   last_message_at_ms?: number;
+  last_agent_text_at_ms?: number;
   activity_details?: ViewerActivityDetails;
   operation?: ViewerOperation;
   move_recovery?: ViewerMoveRecovery;
@@ -691,6 +690,7 @@ export type SummaryField =
   | 'notification_dismissal'
   | 'notification_card'
   | 'form_holder'
+  | 'notifications_ignored'
   | 'unread_frontier'
   | 'id'
   | 'workspace_id'
@@ -719,6 +719,7 @@ export type SummaryField =
   | 'verdict'
   | 'last_activity_at_ms'
   | 'last_message_at_ms'
+  | 'last_agent_text_at_ms'
   | 'capacity_retry'
   | 'retry_assessment_pending'
   | 'question_message'
@@ -810,6 +811,8 @@ export interface ViewerProfile {
 export interface ViewerTarget {
   id: string;
   kind: string;
+  /** The machine the target runs on (`local` for this computer). */
+  machine?: string;
   permission_mode?: PermissionMode;
   yolo: boolean;
   subagents_configured: boolean;
@@ -944,10 +947,17 @@ export interface DecisionCard {
 export interface SnapshotMetadata {
   decision_cards?: DecisionCard[];
   operator_away: boolean;
+  /** Counts presence changes; absent from daemons older than this field. */
+  operator_away_revision?: number;
   auto_afk_minutes: number;
+  /**
+   * The configured interface language: `auto` or a language's tag
+   * (`config.toml`'s `language`). Absent from daemons older than this field,
+   * which the viewer treats as `auto`.
+   */
+  language?: string;
   profile_capabilities: ProfileCapabilitiesSnapshot;
   last_subagent_policies: Record<string, SubagentPolicy>;
-  last_oracle_choices: Record<string, boolean>;
   oracle_configured: boolean;
   orchestrators_configured: boolean;
   subagents_configured: boolean;
@@ -955,10 +965,14 @@ export interface SnapshotMetadata {
   generated_at: string;
   server_time_ms: number;
   server_version?: string;
+  /** Total sessions stored on the daemon, including stopped rows omitted from the live feed. */
+  total_sessions?: number;
   workspaces?: ViewerWorkspace[];
   profiles: ViewerProfile[];
   targets: ViewerTarget[];
   target_availability_notes?: AvailabilityNote[];
+  /** This computer has local container runtimes and none of their engines is installed. */
+  no_container_engine?: boolean;
   bundles: ViewerBundle[];
   review_config: ViewerReviewConfig;
   capacity?: ViewerTargetCapacity[];
@@ -997,6 +1011,8 @@ export type ViewerFrame =
   | {
       kind: 'delta';
       decision_cards_changed?: boolean;
+      suspended_sessions_changed?: boolean;
+      children_changed_parents?: string[];
       from: RuntimeCursor;
       cursor: RuntimeCursor;
       metadata: Partial<SnapshotMetadata> & { revision: number; server_time_ms: number; generated_at: string };
@@ -1421,7 +1437,6 @@ export interface MoveSelection {
   additional_mounts?: AdditionalMountWire[] | null;
   resource_allocation?: SessionResourceAllocation | null;
   subagents?: SubagentPolicy;
-  oracle?: boolean | null;
   oracle_choice?: SubagentChoice | null;
 }
 
@@ -1516,12 +1531,18 @@ export interface LaunchDefault {
   target_id: string;
 }
 
+export interface RecentBundle {
+  bundle_id: string;
+  last_activity_at_ms: number;
+}
+
 export interface LaunchOptions {
   revision: number;
   primary_configured?: boolean;
   profiles: LaunchProfile[];
   targets: LaunchTarget[];
   bundles: LaunchBundle[];
+  recent_bundles?: RecentBundle[];
   hosts?: LaunchHost[];
   default?: LaunchDefault;
 }
@@ -1838,6 +1859,7 @@ export interface SettingsPage {
 }
 
 export interface SettingsDocument {
+  warnings?: string[];
   original: JsonValue;
   draft: JsonValue;
   page: SettingsPage;
@@ -1902,7 +1924,6 @@ export interface NewSessionAction {
   base?: string;
   no_later_history?: boolean;
   subagents?: SubagentPolicy | null;
-  oracle?: boolean;
   oracle_choice?: SubagentChoice;
   review?: SessionReview | null;
   no_project_memory?: boolean;
@@ -2069,7 +2090,7 @@ export function resolveSessionInterned(
 }
 
 export type CostUsdTicks = { Ok: number } | { Err: null };
-export interface UsageReportQuery { profile?: string; hour_start_ms?: number; hour_starts_ms?: number[]; include_suspended?: boolean }
+export interface UsageReportQuery { provider?: string; profile?: string; hour_start_ms?: number; hour_starts_ms?: number[]; include_suspended?: boolean }
 export interface UsageCoverage { recorded_turns: number; full_turn_reports: number; last_request_reports: number; unspecified_reports: number; missing_reports: number; unfinished_turns?: number; provider_cost_turns?: number; estimated_cost_turns?: number; missing_cost_turns?: number }
 export interface ModelUsageEstimate { model: string | null; totals: Record<string, { tokens: number; reported_turns: number }>; unreported_turns?: number; cost_usd_ticks: CostUsdTicks }
 export interface ProfileRoleUsageEstimate { profile: string | null; role: string; models: ModelUsageEstimate[]; cost_usd_ticks: CostUsdTicks }
@@ -2086,4 +2107,63 @@ export interface SessionUsageReport {
   quota_usage?: { profile: string; consumed_basis_points: number | null; covered_seconds?: number; partial: boolean; monthly_price_usd: number | null }[];
   quota_projections?: { profile_id: string; window_label: string; is_short_window?: boolean; is_weekly_window?: boolean; remaining_percent: number; resets_at_epoch_seconds: number | null; observed_pct_per_hour: number | null; sustainable_pct_per_hour: number | null; pace_ratio: number | null; projected_exhaustion_epoch_seconds: number | null }[];
   cost_usd_ticks: CostUsdTicks;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Phone access and dictation (signed-in viewers only)                        */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * How another device reaches this daemon's Web UI (`client.WebViewerAccess`,
+ * externally tagged). `Ready.qr_login_url` signs a device in by itself and is
+ * present only when the Web UI is served over HTTPS; `viewer_code` is the
+ * six-digit code the sign-in page asks for.
+ */
+export type WebViewerAccess =
+  | 'Starting'
+  | {
+      Ready: {
+        viewer_url: string;
+        viewer_code: string;
+        qr_login_url: string | null;
+        /** Why the Web UI is not reachable from other devices, when it is not. */
+        fallback_reason: string | null;
+      };
+    }
+  | { Failed: { address: string; message: string; port_conflict: boolean } }
+  | { Unavailable: string };
+
+/**
+ * What the daemon would transcribe a recording with (`client.TranscriptionStatus`):
+ * a Codex profile's ChatGPT login, a Codex profile's OpenAI API key, or the
+ * speech engine it runs on its own machine, which it downloads the first time.
+ */
+export interface TranscriptionStatus {
+  backend: 'chatgpt' | 'openai_api_key' | 'local' | 'none';
+  /** For the local backend; empty otherwise. `missing` means the next transcription downloads it. */
+  local_engine: 'installed' | 'installing' | 'missing' | '';
+  /** Size of that download, while the local engine is not installed. */
+  download_bytes: number;
+  /** Why nothing can transcribe, for the backend `none`. */
+  reason: string;
+}
+
+export interface ViewerSessionsQuery {
+  scope: 'suspended' | 'stopped' | 'search' | 'children';
+  workspace_id?: string;
+  parent_id?: string;
+  child_kind?: 'subagent' | 'reviewer';
+  q?: string;
+  limit?: number;
+  cursor?: string;
+}
+export interface ViewerSessionsResponse {
+  sessions: WireSessionRow[];
+  interned?: InternedTable;
+  total: number;
+  has_more: boolean;
+  next_cursor?: string;
+}
+export interface ViewerSessionsPage extends Omit<ViewerSessionsResponse, 'sessions' | 'interned'> {
+  sessions: SessionRow[];
 }

@@ -483,7 +483,7 @@ func SilentForMs(facts *ActivityFacts, nowMs int64) (uint64, bool) {
 //
 // A bound shortened for a test trips in seconds, and reporting that as
 // "about 1 minute" makes the message read like a bug in itself.
-func DescribeDuration(millis uint64) string {
+func DescribeDuration(millis uint64) string { //l10n:ignore English for the worker's notices and the text the agent is told
 	seconds := millis / 1_000
 	if seconds < 90 {
 		return Counted(seconds, "second", "seconds")
@@ -788,7 +788,18 @@ const (
 	// WorkerReplacementOther is an explicit replacement or another operation
 	// that needs idle admission.
 	WorkerReplacementOther
+	// WorkerReplacementIdlePark is the parking of a sub-agent that has gone
+	// idle. It is decided as WorkerReplacementOther is, except that, like an
+	// automatic upgrade, nobody asked for it (see Unrequested).
+	WorkerReplacementIdlePark
 )
+
+// Unrequested reports whether nobody asked for the replacement: Mjolnir
+// decided on it by itself. Such a replacement waits for work a person holds
+// open that cannot be started again, a session terminal's shell.
+func (r WorkerReplacement) Unrequested() bool {
+	return r != WorkerReplacementOther
+}
 
 // IdleContext is what an idle verdict is asked for: which harness, which
 // replacement, and what the caller already knows or tolerates. Every question

@@ -28,7 +28,7 @@ type FinalSyncReceipt struct {
 }
 
 // String is Rust's Debug.
-func (r FinalSyncReceipt) String() string {
+func (r FinalSyncReceipt) String() string { //l10n:ignore debug form for logs and test failures
 	return fmt.Sprintf("FinalSyncReceipt { generation: %d, worker_fields_ordinal: %d, published_at_ms: %d, .. }",
 		r.Generation, r.WorkerFieldsOrdinal, r.PublishedAtMs)
 }
@@ -170,6 +170,16 @@ type ManagedSessionLease struct {
 	LeaseID    *uint64
 	Connection *StandaloneSession
 	Releases   *async.Unbounded[ReturnedConnection]
+	// Unverified marks a lease taken without syncing, for a worker whose
+	// events failed verification. Its connection holds a bare relay client
+	// (hello, Status, ReserveIdle) and no projection: it must never be
+	// synced or handed back to the actor, only replaced or dropped.
+	Unverified bool
+	// BarrierCommandID and BarrierReadyCursor name the ReserveIdle
+	// barrier an unverified lease holds, so the swap can revalidate it
+	// before stopping the worker. Zero for ordinary leases.
+	BarrierCommandID   string
+	BarrierReadyCursor core.RelayCursor
 }
 
 // ConnectionMut is the leased connection.
@@ -186,9 +196,15 @@ func (l *ManagedSessionLease) ConnectionMut() *StandaloneSession {
 func (l *ManagedSessionLease) ReplaceConnection(connection *StandaloneSession) {
 	discardRelay(l.Connection)
 	l.Connection = connection
+	// The replacement is a full synced connection, so the lease may hand
+	// it back to the actor like any other.
+	l.Unverified = false
+	l.BarrierCommandID = ""
+	l.BarrierReadyCursor = core.RelayCursor{}
 }
 
-// Release hands the connection back to its actor.
+// Release hands the connection back to its actor. An unverified lease's
+// connection has no projection to hand back, so releasing it drops it.
 func (l *ManagedSessionLease) Release() {
 	if l.LeaseID == nil {
 		panic("managed session lease has already been released")
@@ -197,6 +213,10 @@ func (l *ManagedSessionLease) Release() {
 	l.LeaseID = nil
 	connection := l.Connection
 	l.Connection = nil
+	if l.Unverified {
+		discardRelay(connection)
+		connection = nil
+	}
 	if err := l.Releases.Send(ReturnedConnection{LeaseID: leaseID, Connection: connection}); err != nil {
 		slog.Warn("session actor stopped before receiving released relay connection",
 			"session_id", l.SessionID, "operation", "lease_release", "error", err.Error())
@@ -449,6 +469,21 @@ func (h *ManagedSessionHandle) LeaseConnectionForIdleSuspend(ctx context.Context
 	return h.leaseConnectionFor(ctx, LeaseModeIdleSuspend{CommandID: commandID}, admission)
 }
 
+// LeaseIdleConnectionUnverified reserves an idle worker that the daemon
+// cannot verify, without syncing its events; nil when the worker is not
+// idle, does not support the reservation, or already runs this build.
+func (h *ManagedSessionHandle) LeaseIdleConnectionUnverified(ctx context.Context, harness core.HarnessKind, replacement core.WorkerReplacement, admission core.HoldsSession) (*ManagedSessionLease, error) {
+	lease, err := h.leaseConnectionFor(ctx, LeaseModeIdleReplacementUnverified{Harness: harness, Replacement: replacement}, admission)
+	if err != nil {
+		var notIdle SessionNotIdle
+		if errors.As(err, &notIdle) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return lease, nil
+}
+
 func (h *ManagedSessionHandle) leaseConnectionFor(ctx context.Context, mode LeaseMode, admission core.HoldsSession) (*ManagedSessionLease, error) {
 	held := admission.Admission()
 	defer held.Release()
@@ -467,6 +502,16 @@ func (h *ManagedSessionHandle) leaseConnectionFor(ctx context.Context, mode Leas
 	}
 	leased, err := response.Recv(ctx)
 	if err != nil {
+		// The requester is gone (its context ended). Drop the receiver so
+		// the actor's reply fails from here on, then take any value it
+		// already sent — the send can race our cancellation — and hand
+		// its lease straight back, so no actor stays leased to a departed
+		// requester. A value the actor sends after the Drop fails its
+		// Send instead, and its failure path restores the connection.
+		response.Drop()
+		if late, pending, lateErr := response.TryRecv(); lateErr == nil && !pending && late.Value != nil {
+			late.Value.Release()
+		}
 		return nil, fmt.Errorf("session manager stopped: %w", err)
 	}
 	return leased.Value, leased.Err
@@ -603,4 +648,48 @@ func (h *ManagedSessionHandle) receiveActorReply(ctx context.Context, result *as
 		return fmt.Errorf("session manager stopped: %w", err)
 	}
 	return answer
+}
+
+type listFinishedKeysJob struct {
+	after string
+	reply *async.OneshotSender[async.Result[core.RelayResponsePayloadPinnedFinishedKeys]]
+}
+
+func (j *listFinishedKeysJob) Run(ctx context.Context, relay *RelayClient) {
+	page, err := relay.ListPinnedFinishedKeys(ctx, j.after)
+	j.reply.Send(async.Result[core.RelayResponsePayloadPinnedFinishedKeys]{Value: page, Err: err})
+}
+func (j *listFinishedKeysJob) Refuse(err error) {
+	j.reply.Send(async.Result[core.RelayResponsePayloadPinnedFinishedKeys]{Err: err})
+}
+func (j *listFinishedKeysJob) WakeWhenUsable() bool { return false }
+func (h *ManagedSessionHandle) ListPinnedFinishedKeys(ctx context.Context, after string) (core.RelayResponsePayloadPinnedFinishedKeys, error) {
+	reply, response := async.NewOneshot[async.Result[core.RelayResponsePayloadPinnedFinishedKeys]]()
+	h.RunOnConnection(ctx, &listFinishedKeysJob{after: after, reply: reply})
+	result, err := response.Recv(ctx)
+	if err != nil {
+		return core.RelayResponsePayloadPinnedFinishedKeys{}, err
+	}
+	return result.Value, result.Err
+}
+
+type retireFinishedKeysJob struct {
+	pins  []core.FinishedKeyPin
+	reply *async.OneshotSender[error]
+}
+
+func (j *retireFinishedKeysJob) Run(ctx context.Context, relay *RelayClient) {
+	j.reply.Send(relay.RetireFinishedKeys(ctx, j.pins))
+}
+func (j *retireFinishedKeysJob) Refuse(err error)     { j.reply.Send(err) }
+func (j *retireFinishedKeysJob) WakeWhenUsable() bool { return false }
+
+func (h *ManagedSessionHandle) RetireFinishedKeys(ctx context.Context, pins []core.FinishedKeyPin) error {
+	reply, response := async.NewOneshot[error]()
+	h.RunOnConnection(ctx, &retireFinishedKeysJob{pins: pins, reply: reply})
+	result, err := response.Recv(ctx)
+	if err != nil {
+		return fmt.Errorf("session manager stopped: %w", err)
+	}
+	return result
 }

@@ -449,6 +449,8 @@ func isSubscriptionOwner(state *core.StateState, session *core.SessionRecord) bo
 // replacement daemon can resume from the same repo cursors and event keys.
 func Run(ctx context.Context, host GithubWatchHost) error {
 	failures := map[ownerRepo]feedFailure{}
+	scannedAboveCursor := map[string]*actorToolScanState{}
+	var pollFailures uint32
 	for {
 		delay := configRecheckInterval
 		if snapshot := host.GithubWatchSnapshot(); snapshot.Enabled {
@@ -456,8 +458,13 @@ func Run(ctx context.Context, host GithubWatchHost) error {
 			// where Rust's Duration::from_secs does not.
 			seconds := min(snapshot.Config.IntervalSeconds, uint64(maxInterval/time.Second))
 			delay = max(time.Duration(seconds)*time.Second, minInterval)
+			// A poll that keeps failing waits longer, up to the feeds' ceiling.
+			if pollFailures > 0 {
+				delay = max(delay, core.BackoffDelay(delay, feedFailureCeiling, pollFailures))
+			}
 		} else {
 			clear(failures)
+			clear(scannedAboveCursor)
 		}
 		timer := time.NewTimer(delay)
 		select {
@@ -472,15 +479,19 @@ func Run(ctx context.Context, host GithubWatchHost) error {
 		snapshot := host.GithubWatchSnapshot()
 		if !snapshot.Enabled {
 			clear(failures)
+			clear(scannedAboveCursor)
 			continue
 		}
-		err := pollCycleWithBackoff(ctx, host, snapshot, failures)
+		err := pollCycleWithBackoff(ctx, host, snapshot, failures, scannedAboveCursor)
 		// Ending ctx abandons the cycle, as dropping Rust's future does.
 		if ctx.Err() != nil {
 			return nil
 		}
-		if err != nil && !isGithubEventsDisabled(err) {
-			slog.Warn("GitHub poll failed; retrying", "error", err.Error())
+		if err == nil {
+			pollFailures = 0
+		} else if !isGithubEventsDisabled(err) {
+			pollFailures = saturatingAddUint32(pollFailures, 1)
+			slog.Warn("GitHub poll failed; retrying with backoff", "error", err.Error(), "failures", pollFailures)
 		}
 	}
 }
@@ -542,7 +553,12 @@ type feedFailure struct {
 // about 15x relative to the default polling interval.
 const feedFailureCeiling = 15 * time.Minute
 
-func pollCycleWithBackoff(ctx context.Context, host GithubWatchHost, snapshot GithubWatchSnapshot, failures map[ownerRepo]feedFailure) error {
+type actorToolScanState struct {
+	skip        store.GithubToolScanSkip
+	defaultRepo string
+}
+
+func pollCycleWithBackoff(ctx context.Context, host GithubWatchHost, snapshot GithubWatchSnapshot, failures map[ownerRepo]feedFailure, scannedAboveCursor map[string]*actorToolScanState) error {
 	config, state := snapshot.Config, &snapshot.State
 	repos := sessionsByGithubRepo(state)
 	activeWorkersByOwner := map[string][]string{}
@@ -632,22 +648,53 @@ func pollCycleWithBackoff(ctx context.Context, host GithubWatchHost, snapshot Gi
 				"error", result.err.Error(), "retry_seconds", uint64(delay/time.Second))
 		}
 	}
-	for actor := range state.Sessions.Values() {
-		if ctx.Err() != nil {
-			return nil
+	candidates, err := blockingDB(store.LoadGithubScanCandidateSessions)
+	if err != nil {
+		slog.Warn("GitHub tool scan failed", "error", err.Error())
+	} else {
+		var visitedActors map[string]struct{}
+		if scannedAboveCursor != nil {
+			visitedActors = make(map[string]struct{}, len(candidates))
 		}
-		if actor.State == core.SessionStateDestroyedWithDataLoss {
-			continue
-		}
-		owner, ok := resolveSubscriptionOwner(state, actor.ID)
-		if !ok {
-			continue
-		}
-		if err := scanActor(ctx, host, &config, control, actor, &owner); err != nil {
-			if isGithubEventsDisabled(err) {
-				return err
+		for _, id := range slices.Sorted(maps.Keys(candidates)) {
+			if ctx.Err() != nil {
+				return nil
 			}
-			slog.Warn("GitHub tool scan failed", "session", actor.ID, "error", err.Error())
+			actor, ok := state.Sessions.Get(id)
+			if !ok || actor.State == core.SessionStateDestroyedWithDataLoss {
+				continue
+			}
+			owner, ok := resolveSubscriptionOwner(state, actor.ID)
+			if !ok {
+				continue
+			}
+			var scanned *actorToolScanState
+			if scannedAboveCursor != nil {
+				visitedActors[actor.ID] = struct{}{}
+				scanned = scannedAboveCursor[actor.ID]
+				if scanned == nil {
+					scanned = &actorToolScanState{}
+				}
+			}
+			err := scanActor(ctx, host, &config, control, &actor, &owner, scanned)
+			if scannedAboveCursor != nil {
+				if len(scanned.skip.Seen) > 0 {
+					scannedAboveCursor[actor.ID] = scanned
+				} else {
+					delete(scannedAboveCursor, actor.ID)
+				}
+			}
+			if err != nil {
+				if isGithubEventsDisabled(err) {
+					return err
+				}
+				slog.Warn("GitHub tool scan failed", "session_id", actor.ID, "error", err.Error())
+			}
+		}
+		for id := range scannedAboveCursor {
+			if _, ok := visitedActors[id]; !ok {
+				delete(scannedAboveCursor, id)
+			}
 		}
 	}
 	watched, err := blockingDB(store.LoadGithubWatchedRepositories)
@@ -824,7 +871,7 @@ func deferTool(deferred *int64, tool *store.GithubSettledTool) *int64 {
 	return &before
 }
 
-func scanActor(ctx context.Context, host GithubWatchHost, config *core.GithubWatchConfig, control pollControl, actor *core.SessionRecord, owner *core.SessionRecord) error {
+func scanActor(ctx context.Context, host GithubWatchHost, config *core.GithubWatchConfig, control pollControl, actor *core.SessionRecord, owner *core.SessionRecord, scanned *actorToolScanState) error {
 	type clearState struct {
 		state store.SessionClearState
 		ok    bool
@@ -836,25 +883,67 @@ func scanActor(ctx context.Context, host GithubWatchHost, config *core.GithubWat
 	if err != nil || !clear.ok {
 		return err
 	}
+	actorRepos := sessionGithubRepositories(actor)
+	ownerRepos := sessionGithubRepositories(owner)
+	var defaultRepo *[2]string
+	defaultRepoKey := ""
+	if len(actorRepos) == 1 {
+		defaultRepo = &[2]string{actorRepos[0].Owner, actorRepos[0].Repo}
+	} else if len(ownerRepos) == 1 {
+		defaultRepo = &[2]string{ownerRepos[0].Owner, ownerRepos[0].Repo}
+	}
+	if defaultRepo != nil {
+		defaultRepoKey = defaultRepo[0] + "/" + defaultRepo[1]
+	}
+	var skip *store.GithubToolScanSkip
+	if scanned != nil {
+		if scanned.defaultRepo != defaultRepoKey {
+			scanned.defaultRepo = defaultRepoKey
+			scanned.skip.Seen = nil
+		}
+		skip = &scanned.skip
+	}
 	type toolBatch struct {
 		batch store.GithubToolScanBatch
 		ok    bool
 	}
 	loaded, err := blockingDB(func() (toolBatch, error) {
-		batch, ok, err := store.LoadGithubSessionToolBatch(actor.ID)
+		batch, ok, err := store.LoadGithubSessionToolBatchSkipping(actor.ID, skip)
 		return toolBatch{batch: batch, ok: ok}, err
 	})
 	if err != nil || !loaded.ok {
 		return err
 	}
 	batch := loaded.batch
-	actorRepos := sessionGithubRepositories(actor)
-	ownerRepos := sessionGithubRepositories(owner)
-	var defaultRepo *[2]string
-	if len(actorRepos) == 1 {
-		defaultRepo = &[2]string{actorRepos[0].Owner, actorRepos[0].Repo}
-	} else if len(ownerRepos) == 1 {
-		defaultRepo = &[2]string{ownerRepos[0].Owner, ownerRepos[0].Repo}
+	type scannedTool struct {
+		id  string
+		ord int64
+	}
+	var completed []scannedTool
+	var advancedCursor *int64
+	if skip != nil {
+		if skip.ClearOrdinal != batch.ClearOrdinal {
+			skip.ClearOrdinal = batch.ClearOrdinal
+			skip.Seen = nil
+		}
+		defer func() {
+			for _, entry := range completed {
+				if advancedCursor != nil && entry.ord <= *advancedCursor {
+					continue
+				}
+				if skip.Seen == nil {
+					skip.Seen = map[string]int64{}
+				}
+				skip.Seen[entry.id] = entry.ord
+			}
+			if advancedCursor != nil {
+				for id, ord := range skip.Seen {
+					if ord <= *advancedCursor {
+						delete(skip.Seen, id)
+					}
+				}
+			}
+		}()
 	}
 	apis := map[ownerRepo]*githubAPI{}
 	repoAPI := func(repoOwner, repo string) (*githubAPI, error) {
@@ -873,8 +962,10 @@ func scanActor(ctx context.Context, host GithubWatchHost, config *core.GithubWat
 	for i := range batch.Tools {
 		tool := &batch.Tools[i]
 		if actor.ID != owner.ID && clear.state.ClearBoundaryMs != nil && tool.CreatedAtMs < *clear.state.ClearBoundaryMs {
+			completed = append(completed, scannedTool{id: tool.StableID, ord: tool.UpdateOrdinal})
 			continue
 		}
+		toolDeferred := false
 		extracted := transcript.ExtractGithubToolActions(&tool.Call, tool.TerminalOutputs, defaultRepo)
 		for _, action := range extracted.Actions {
 			number := int64(action.Number)
@@ -898,6 +989,7 @@ func scanActor(ctx context.Context, host GithubWatchHost, config *core.GithubWat
 					}
 					slog.Warn("GitHub item hydration deferred", "error", err.Error())
 					deferred = deferTool(deferred, tool)
+					toolDeferred = true
 					break
 				}
 				item = &hydrated
@@ -921,8 +1013,12 @@ func scanActor(ctx context.Context, host GithubWatchHost, config *core.GithubWat
 			if err := control.checkEnabled(); err != nil {
 				return err
 			}
-			if _, err := blockingDB(func() (bool, error) { return store.CommitGithubWatchRegistration(reg) }); err != nil {
+			committed, err := blockingDB(func() (bool, error) { return store.CommitGithubWatchRegistration(reg) })
+			if err != nil {
 				return err
+			}
+			if !committed {
+				toolDeferred = true
 			}
 		}
 		for _, candidate := range extracted.OpaqueCandidates {
@@ -950,6 +1046,7 @@ func scanActor(ctx context.Context, host GithubWatchHost, config *core.GithubWat
 					}
 					slog.Warn("opaque GitHub item hydration deferred", "error", err.Error())
 					deferred = deferTool(deferred, tool)
+					toolDeferred = true
 					continue
 				}
 				item = hydrated
@@ -980,9 +1077,16 @@ func scanActor(ctx context.Context, host GithubWatchHost, config *core.GithubWat
 			if err := control.checkEnabled(); err != nil {
 				return err
 			}
-			if _, err := blockingDB(func() (bool, error) { return store.CommitGithubWatchRegistration(reg) }); err != nil {
+			committed, err := blockingDB(func() (bool, error) { return store.CommitGithubWatchRegistration(reg) })
+			if err != nil {
 				return err
 			}
+			if !committed {
+				toolDeferred = true
+			}
+		}
+		if !toolDeferred {
+			completed = append(completed, scannedTool{id: tool.StableID, ord: tool.UpdateOrdinal})
 		}
 	}
 	finalCursor := batch.NextCursorOrdinal
@@ -992,6 +1096,9 @@ func scanActor(ctx context.Context, host GithubWatchHost, config *core.GithubWat
 	_, err = blockingDB(func() (struct{}, error) {
 		return struct{}{}, store.AdvanceGithubToolCursor(actor.ID, finalCursor, batch.ClearOrdinal)
 	})
+	if err == nil {
+		advancedCursor = &finalCursor
+	}
 	return err
 }
 
@@ -1262,6 +1369,9 @@ func pollRepositoryTimelinesWithFallback(ctx context.Context, owner, repo string
 			continue
 		}
 		number := watch.Number
+		if timelineBackedOff(owner, repo, number) {
+			continue
+		}
 		polled := pollItemTimeline(ctx, watch, activeAPI, activeWorkersByOwner)
 		if polled != nil && isAccessDenied(polled) && fallback != nil {
 			retry := pollItemTimeline(ctx, watch, fallback, activeWorkersByOwner)
@@ -1279,10 +1389,56 @@ func pollRepositoryTimelinesWithFallback(ctx context.Context, owner, repo string
 			if ctx.Err() != nil {
 				break
 			}
-			slog.Warn("GitHub item timeline failed; will retry next poll", "owner", owner, "repo", repo, "number", number, "error", err.Error())
+			delay := timelineFailed(owner, repo, number)
+			slog.Warn("GitHub item timeline failed; retrying with backoff", "owner", owner, "repo", repo, "number", number, "error", err.Error(), "retry_seconds", uint64(delay/time.Second))
+		} else {
+			timelineWorked(owner, repo, number)
 		}
 	}
 	return nil
+}
+
+// timelineRetries is each watched item's run of failed timeline polls and when
+// it may be polled again. It is a retry delay only: the watches stay in the
+// database, so a restarted daemon polls every item once.
+var timelineRetries = struct {
+	mu    sync.Mutex
+	items map[string]timelineRetry
+}{items: map[string]timelineRetry{}}
+
+type timelineRetry struct {
+	failures uint32
+	retryAt  time.Time
+}
+
+func timelineKey(owner, repo string, number int64) string {
+	return fmt.Sprintf("%s/%s#%d", owner, repo, number)
+}
+
+func timelineBackedOff(owner, repo string, number int64) bool {
+	timelineRetries.mu.Lock()
+	defer timelineRetries.mu.Unlock()
+	return timelineRetries.items[timelineKey(owner, repo, number)].retryAt.After(time.Now())
+}
+
+// timelineFailed counts one more failed poll of the item and returns how long
+// it is left alone, on the same schedule and ceiling as a failing feed.
+func timelineFailed(owner, repo string, number int64) time.Duration {
+	timelineRetries.mu.Lock()
+	defer timelineRetries.mu.Unlock()
+	key := timelineKey(owner, repo, number)
+	retry := timelineRetries.items[key]
+	retry.failures = saturatingAddUint32(retry.failures, 1)
+	delay := core.BackoffDelay(minInterval, feedFailureCeiling, retry.failures)
+	retry.retryAt = time.Now().Add(delay)
+	timelineRetries.items[key] = retry
+	return delay
+}
+
+func timelineWorked(owner, repo string, number int64) {
+	timelineRetries.mu.Lock()
+	defer timelineRetries.mu.Unlock()
+	delete(timelineRetries.items, timelineKey(owner, repo, number))
 }
 
 // fetchedActivity is one item's activity as read from GitHub.

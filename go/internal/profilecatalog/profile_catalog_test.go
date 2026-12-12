@@ -96,10 +96,8 @@ func TestPendingModelEffortsShareOneAttemptAndUnchangedProfilesStayWarm(t *testi
 		if len(partial.Efforts) != 0 {
 			t.Fatalf("efforts %v", partial.Efforts)
 		}
-		if !slices.ContainsFunc(partial.Unavailable, func(reason string) bool {
-			return strings.Contains(reason, "effort discovery pending")
-		}) {
-			t.Fatalf("unavailable %v", partial.Unavailable)
+		if len(partial.Pending) == 0 {
+			t.Fatalf("pending %v (unavailable %v)", partial.Pending, partial.Unavailable)
 		}
 		// Adding a different profile must leave this model's pending owner
 		// intact.
@@ -204,10 +202,11 @@ func TestOnlySelectedModelsLaunchEffortProbes(t *testing.T) {
 	})
 }
 
-// Muse catalogues change server-side without a managed-pin bump, so a
-// retained answer hides models and efforts people expect. Every Muse read
-// probes live; other harnesses keep serving their warm entries.
-func TestMuseReadsProbeLiveWhileOtherHarnessesStayWarm(t *testing.T) {
+// Muse used to be read live on every request, which made each session
+// create wait for a fresh Muse probe even when it chose another profile.
+// Muse now keeps a warm entry like every other harness; the hourly refresh
+// picks up server-side catalogue changes.
+func TestMuseReadsServeTheWarmEntryLikeOtherHarnesses(t *testing.T) {
 	catalogTest(t, func(t *testing.T, shutdown context.Context) {
 		ctx := context.Background()
 		calls := newCalls()
@@ -223,40 +222,22 @@ func TestMuseReadsProbeLiveWhileOtherHarnessesStayWarm(t *testing.T) {
 		})
 		config := TestConfig([]ProfileCandidate{{ID: "muse", Kind: core.HarnessKindMuse}, {ID: "codex", Kind: core.HarnessKindCodex}})
 		catalog.SyncNow(ctx, &config)
+		expectCalls(t, calls, 2, "one startup probe per profile")
 
-		read, err := catalog.Capabilities(ctx, []string{"muse"})
-		if err != nil {
-			t.Fatal(err)
+		for _, id := range []string{"muse", "codex"} {
+			first, err := catalog.Capabilities(ctx, []string{id})
+			if err != nil {
+				t.Fatal(err)
+			}
+			second, err := catalog.Capabilities(ctx, []string{id})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if first[0].Models[0].Value != second[0].Models[0].Value {
+				t.Fatalf("%s: a second read probed again instead of serving the warm entry", id)
+			}
 		}
-		first := read[0].Models[0].Value
-		// Wait until the supervisor published this probe, so the next read
-		// cannot join the same in-flight attempt: it must start its own.
-		key := config.Profiles["muse"].CapabilitiesKey("muse")
-		waitUntil(t, "the supervisor publishes each live Muse probe", func() bool {
-			entry, ok := catalog.Snapshot().Get().Profiles[key]
-			return ok && entry.Choices.Kind == core.CapabilityStateReady &&
-				len(entry.Choices.Value.Models) > 0 && entry.Choices.Value.Models[0].Value == first
-		})
-
-		second, err := catalog.Capabilities(ctx, []string{"muse"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if second[0].Models[0].Value == first {
-			t.Fatal("a Muse read never serves the retained catalogue")
-		}
-
-		codexFirst, err := catalog.Capabilities(ctx, []string{"codex"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		codexSecond, err := catalog.Capabilities(ctx, []string{"codex"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if codexFirst[0].Models[0].Value != codexSecond[0].Models[0].Value {
-			t.Fatal("other harnesses keep serving their warm entries")
-		}
+		expectCalls(t, calls, 2, "reads after warm-up start no probe")
 	})
 }
 
@@ -745,10 +726,10 @@ func TestADisabledProfileRetriesAFailureOnlyWhenRequestedAgain(t *testing.T) {
 			}
 		}
 		for message, want := range map[string]int{
-			" message=profile discovery failed profile=": 2,
-			" message=profile discovery still failing":   3,
-			" message=profile capabilities stay unknown": 1,
-			" message=profile discovery recovered":       2,
+			" message=profile discovery failed profile_id=": 2,
+			" message=profile discovery still failing":      3,
+			" message=profile capabilities stay unknown":    1,
+			" message=profile discovery recovered":          2,
 		} {
 			if got := strings.Count(events, message); got != want {
 				t.Fatalf("%d events %q, want %d:\n%s", got, message, want, events)

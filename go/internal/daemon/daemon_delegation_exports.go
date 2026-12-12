@@ -39,8 +39,8 @@ func (e delegationExports) CloseSubagentRequest(ctx context.Context, sessionID s
 	return e.RuntimeState.CloseSubagentRequest2(ctx, sessionID, parent, request)
 }
 
-func (e delegationExports) ParkSubagent(ctx context.Context, sessionID string) (core.ParkOutcome, error) {
-	return e.RuntimeState.ParkSubagent2(ctx, sessionID)
+func (e delegationExports) ParkSubagent(ctx context.Context, sessionID string, completedOrdinal uint64) (core.ParkOutcome, error) {
+	return e.RuntimeState.ParkSubagent2(ctx, sessionID, completedOrdinal)
 }
 
 func (e delegationExports) UnparkSubagent(ctx context.Context, sessionID string) error {
@@ -55,16 +55,16 @@ func (e delegationExports) RemoveProject(ctx context.Context, id string) error {
 	return e.RuntimeState.RemoveProject2(ctx, id)
 }
 
-func (e delegationExports) WikiSearch(ctx context.Context, query string, limit int) (client.WikiSearchPage, error) {
-	return e.RuntimeState.WikiSearch2(ctx, query, limit)
+func (e delegationExports) WikiSearch(ctx context.Context, query string, limit int, userOnly bool) (client.WikiSearchPage, error) {
+	return e.RuntimeState.WikiSearch2(ctx, query, limit, userOnly)
 }
 
 func (e delegationExports) WikiBrief(ctx context.Context, wikiID string, maxChars int) (string, bool, error) {
 	return e.RuntimeState.WikiBrief2(ctx, wikiID, maxChars)
 }
 
-func (e delegationExports) WikiHits(ctx context.Context, wikiID string, query string, contextMessages int, perMessageChars int) (client.WikiHitTranscript, bool, error) {
-	return e.RuntimeState.WikiHits2(ctx, wikiID, query, contextMessages, perMessageChars)
+func (e delegationExports) WikiHits(ctx context.Context, wikiID string, query string, contextMessages int, perMessageChars int, userOnly bool) (client.WikiHitTranscript, bool, error) {
+	return e.RuntimeState.WikiHits2(ctx, wikiID, query, contextMessages, perMessageChars, userOnly)
 }
 
 func (e delegationExports) WikiSession(ctx context.Context, wikiID string) (client.WikiSessionInfo, bool, error) {

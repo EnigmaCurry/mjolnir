@@ -170,6 +170,11 @@ func TestRawImportsOfferWorktreeChoiceAndReportDirtySourceChanges(t *testing.T) 
 	if rerunInIsolatedChild(t, "MJ_TEST_IMPORT_WORKTREE_CHOICE") {
 		return
 	}
+	// This process runs this test alone. With the fixtures on, the store
+	// closes a connection it read through instead of keeping it idle, as in
+	// every package that tests against a store; Windows cannot remove a store
+	// that is still open with the test's directory.
+	core.EnableTestFixtures()
 	directory := t.TempDir()
 	root := filepath.Join(directory, "project")
 	if err := os.Mkdir(root, 0o755); err != nil {
@@ -219,6 +224,13 @@ func TestRawImportsOfferWorktreeChoiceAndReportDirtySourceChanges(t *testing.T) 
 	config := core.DefaultConfig()
 	config.Targets["local"] = core.TargetTemplateLocalBare{}
 	config.Profiles["codex"] = core.NewHarnessProfile(core.HarnessKindCodex, home)
+	// A Windows target runs in the selected checkout only (#1791): it offers
+	// no managed worktree, so the only choice an import can record is none.
+	offered := !config.Targets["local"].HostOS().IsWindows()
+	choices := []bool{false}
+	if offered {
+		choices = append(choices, true)
+	}
 	pending := func() *pendingDashboardImport {
 		return &pendingDashboardImport{profileID: "codex", nativeSessionID: nativeID, displayTitle: "Imported"}
 	}
@@ -246,17 +258,17 @@ func TestRawImportsOfferWorktreeChoiceAndReportDirtySourceChanges(t *testing.T) 
 	if len(prompt.dirtyGitRoots) != 0 {
 		t.Fatalf("dirty roots %v, want none", prompt.dirtyGitRoots)
 	}
-	if !prompt.managedWorktree.Available {
-		t.Fatal("a managed worktree is not offered")
+	if prompt.managedWorktree.Available != offered {
+		t.Fatalf("a managed worktree is offered = %v, want %v", prompt.managedWorktree.Available, offered)
 	}
-	if !prompt.managedWorktree.DefaultCreate {
-		t.Fatal("a managed worktree is not the default")
+	if prompt.managedWorktree.DefaultCreate != offered {
+		t.Fatalf("a managed worktree is the default = %v, want %v", prompt.managedWorktree.DefaultCreate, offered)
 	}
 	canonicalRoot, err := core.Canonicalize(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, choice := range []bool{false, true} {
+	for _, choice := range choices {
 		choice := choice
 		imported, ok := importWith(dashboardImportSafety{projectRoot: nil, accepted: true, createManagedWorktree: &choice}).(dashboardImportTaskResultImported)
 		if !ok {

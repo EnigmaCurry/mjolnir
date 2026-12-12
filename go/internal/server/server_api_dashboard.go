@@ -131,7 +131,7 @@ type DashboardBackend interface {
 	ResumeCandidates(ctx context.Context) (client.ResumeCandidates, error)
 	SessionRecordWithVerdict(ctx context.Context, sessionID string) (*client.SessionRecordWithVerdict, error)
 	GoStartupSession(ctx context.Context, workspaceID string, lastSessionID *string) (*core.SessionRecord, error)
-	SessionTextSearch(ctx context.Context, q string) (client.SessionTextSearchPage, error)
+	SessionTextSearch(ctx context.Context, q string, userOnly bool) (client.SessionTextSearchPage, error)
 	DismissNotification(ctx context.Context, sessionID string, target core.NotificationDismissal) (uint64, error)
 	RecordOperatorActivity(ctx context.Context) error
 	SetOperatorAway(ctx context.Context, away bool) error
@@ -289,7 +289,7 @@ func storedTranscriptItem(ctx context.Context, state *serverState, r *http.Reque
 		return nil, err
 	}
 	if item == nil {
-		return nil, ApiFailureNotFound("transcript item not found")
+		return nil, ApiFailureNotFoundf("transcript item not found")
 	}
 	return JSONResponse(http.StatusOK, item), nil
 }
@@ -319,7 +319,7 @@ func storedAgentMessageThrough(ctx context.Context, state *serverState, r *http.
 		return nil, err
 	}
 	if item == nil {
-		return nil, ApiFailureNotFound("transcript item not found")
+		return nil, ApiFailureNotFoundf("transcript item not found")
 	}
 	return JSONResponse(http.StatusOK, item), nil
 }
@@ -398,7 +398,7 @@ func sessionRecordWithVerdict(ctx context.Context, state *serverState, r *http.R
 		return nil, err
 	}
 	if record == nil {
-		return nil, ApiFailureNotFound("session record not found")
+		return nil, ApiFailureNotFoundf("session record not found")
 	}
 	return JSONResponse(http.StatusOK, record), nil
 }
@@ -431,7 +431,8 @@ func goStartupSession(ctx context.Context, state *serverState, r *http.Request) 
 
 // sessionTextSearchRequest is the query of the text search.
 type sessionTextSearchRequest struct {
-	Q string `json:"q"`
+	Q        string `json:"q"`
+	UserOnly *bool  `json:"user_only" serde:"default"`
 }
 
 // sessionTextSearch: HeaderMap, Query<SessionTextSearchRequest>.
@@ -447,7 +448,7 @@ func sessionTextSearch(ctx context.Context, state *serverState, r *http.Request)
 	if err != nil {
 		return nil, err
 	}
-	page, err := backend.SessionTextSearch(ctx, query.Q)
+	page, err := backend.SessionTextSearch(ctx, query.Q, query.UserOnly != nil && *query.UserOnly)
 	if err != nil {
 		return nil, err
 	}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -38,6 +39,11 @@ func sleepUnlessDone(ctx context.Context, d time.Duration) bool {
 type backgroundPolicyState struct {
 	quiet       bool
 	workerBuild *string
+	// unverified: the policy came from a disconnected unverified-events
+	// view, whose snapshot carries the worker's hello build and Status.
+	// Kept (not deleted) so the upgrade supervisor can replace the worker
+	// once it reports idle.
+	unverified bool
 	// Why the worker is not replaceable while the session is otherwise idle;
 	// empty otherwise. Kept to log a change once, not on every view.
 	idleReplacementBlockers []string
@@ -83,6 +89,7 @@ func (r *RuntimeState) observeBackgroundPolicy(session *core.SessionRecord, conf
 			Config:      *config,
 			WorkerBuild: policy.workerBuild,
 			Quiet:       true,
+			Unverified:  policy.unverified,
 		})
 	}
 }
@@ -151,6 +158,17 @@ func (r *RuntimeState) ReloadController(ctx context.Context) error {
 	}
 	r.publishRevision()
 	return nil
+}
+
+// gainsMachine is whether after has a machine before does not. A machine
+// that changed counts too: what it runs was learned of another host.
+func gainsMachine(before, after *core.Config) bool {
+	for id, machine := range after.Machines {
+		if previous, known := before.Machines[id]; !known || !reflect.DeepEqual(previous, machine) {
+			return true
+		}
+	}
+	return false
 }
 
 // Definitive missing-target evidence belongs to the daemon, including
@@ -289,7 +307,7 @@ func (r *RuntimeState) persistMissingTargetInner(ctx context.Context, sessionID 
 func (r *RuntimeState) reportMissingTargetRetry(sessionID string, errorArg error, reported *bool) {
 	slog.Warn("could not persist missing worker target; retrying", "session_id", sessionID, "error", errorArg)
 	if !*reported {
-		r.pushNotice(sessionID, fmt.Sprintf("Could not record missing session target: %s; retrying", strings.Join(core.ErrorChain(errorArg), ": ")))
+		r.pushNoticef(sessionID, "Could not record missing session target: %s; retrying", strings.Join(core.ErrorChain(errorArg), ": "))
 		*reported = true
 	}
 }
@@ -325,7 +343,7 @@ func (r *RuntimeState) failUnreadySession(ctx context.Context, sessionID string,
 	}
 	cause := failure.CauseText()
 	observedUpdatedAt := failure.ObservedUpdatedAt
-	slog.Warn(cause, "session_id", sessionID)
+	slog.Warn("runtime snapshot failed", "session_id", sessionID, "detail", cause)
 	applied, err := blocking(ctx, func() (*string, error) {
 		loaded, err := controller.ControllerLoad()
 		if err != nil {
@@ -441,6 +459,31 @@ func (r *RuntimeState) publishSession(ctx context.Context, sessionID string, vie
 			config := owner.configSnapshot
 			r.observeBackgroundPolicy(session, &config, &policy)
 			owner.backgroundPolicies[sessionID] = policy
+		} else if snapshot := view.Snapshot; !view.Connected && snapshot != nil && view.Error != nil &&
+			view.Error.Kind == wiretypes.ViewErrorKindUnverifiedEvents && session.State.HasLiveWorker() {
+			// The worker answered but its events failed verification. The
+			// view's snapshot carries the hello build and an operational
+			// state (the failed connect's Status, or an established
+			// connection's last synced state), so the supervisor can
+			// replace the worker once it is idle. The policy stays
+			// (never deleted for this kind) and each actor retry
+			// refreshes it. A view carrying no snapshot has unknown
+			// quiet: never send an observation for it.
+			operationalKnown := !snapshot.Operational.PtrEq(core.SharedSnapshot[core.RelayOperationalState]{})
+			quiet := false
+			if operationalKnown {
+				operational := snapshot.Operational.Get()
+				idleContext := core.NewIdleContext(session.HarnessKind, core.WorkerReplacementAutomaticUpgrade)
+				quiet = operational.IdleFor(&idleContext, core.EpochMillis()).IsIdle()
+			}
+			policy := backgroundPolicyState{
+				quiet:       quiet,
+				workerBuild: snapshot.WorkerBuild,
+				unverified:  true,
+			}
+			config := owner.configSnapshot
+			r.observeBackgroundPolicy(session, &config, &policy)
+			owner.backgroundPolicies[sessionID] = policy
 		} else {
 			delete(owner.backgroundPolicies, sessionID)
 		}
@@ -525,6 +568,7 @@ func (r *RuntimeState) persistOperatorAway(ctx context.Context, away bool) ([]st
 			owner.installController(loaded)
 			return struct{}{}
 		})
+		store.Wake()
 	}
 	r.publishRevision()
 	return withOwner(r, func(owner *runtimeStateOwner) []string {

@@ -161,7 +161,7 @@ func TestRequestMoveCancellationCoversAFencedFailedMove(t *testing.T) {
 		pending := moveTestOperation(&record)
 		pending.OperationID = "move-persisted-phase"
 		dtOK(t, SaveMoveOperation(&pending))
-		connection := dtOpenReader(t, DatabasePath())
+		connection := dtRaw(t, DatabasePath())
 		dtMust(connection.Exec("UPDATE session_moves SET operation_json=json_set(operation_json, '$.phase', json(?2), '$.cancellation_requested', json('false')) WHERE session_id=?1",
 			record.ID, entry.phase))
 		dtOK(t, RequestMoveCancellationForOperation(record.ID, pending.OperationID))
@@ -238,7 +238,7 @@ func TestMoveCancellationAndCloseIntentAreScopedToOneOperation(t *testing.T) {
 	dtOK(t, SaveMoveOperation(&first))
 	dtTrue(t, !dtMust(MoveHasCloseRequest(record.ID, "move-first")))
 
-	connection := dtOpenReader(t, DatabasePath())
+	connection := dtRaw(t, DatabasePath())
 	dtMust(connection.Exec(`UPDATE session_moves SET close_requested_operation_id='move-first'
                  WHERE session_id=?1`, record.ID))
 	dtTrue(t, dtMust(MoveHasCloseRequest(record.ID, "move-first")))
@@ -493,7 +493,7 @@ func TestBorrowedMoveAndContainerUpgradeAreTransactionallyExclusive(t *testing.T
 	dtOK(t, SaveSubagentSession(&child, &relation))
 	moving := moveTestOperation(&child)
 	moving.InPlace = true
-	dtOK(t, AcceptMoveOperation(&moving))
+	dtOK(t, AcceptMoveOperation(&moving, true))
 	dtMust(BeginContainerUpgrade(parent.ID, "upgrade", new(atomic.Bool), targets.ContainerUpgradeTestPlan(parent.ID), nil))
 	if dtMust(TryCommitContainerUpgrade(parent.ID, "upgrade")).IsCommitted() {
 		t.Fatal("the upgrade committed across an active borrowed Move")
@@ -504,7 +504,7 @@ func TestBorrowedMoveAndContainerUpgradeAreTransactionallyExclusive(t *testing.T
 		t.Fatal("the upgrade did not commit once the Move completed")
 	}
 	moving.Phase = core.MovePhaseCapturing
-	err := AcceptMoveOperation(&moving)
+	err := AcceptMoveOperation(&moving, true)
 	if err == nil || !strings.Contains(err.Error(), "being upgraded") {
 		t.Fatalf("accepting a Move during the upgrade: %v", err)
 	}
@@ -527,7 +527,7 @@ func TestMoveDestinationFencePurgesOnlySourceAndHistoricalClosedBorrowers(t *tes
 	parent.State = core.SessionStateRunning
 	place := func(parent *core.SessionRecord, generation string) {
 		t.Helper()
-		parent.Target = core.TargetLocatorLocalBare{WorkerRoot: fmt.Sprintf("/fixture/%s/parent", generation)}
+		parent.Target = core.TargetLocatorLocalBare{WorkerRoot: core.LocalPathFixture(fmt.Sprintf("/fixture/%s/parent", generation))}
 		dtOK(t, SaveSession(parent))
 	}
 	addChild := func(id, parentID string, state core.SessionState, own bool) {
@@ -657,7 +657,7 @@ func TestInPlaceMoveOutcomeDoesNotFailACloseOwnedRow(t *testing.T) {
 		}
 		return state.Sessions.Index(record.ID).State
 	}
-	failed, err := saveMoveOutcomeWith(connection, &intent, &failure, true)
+	failed, err := saveMoveOutcomeWith(connection, &intent, &failure, &core.KindedSessionFailure{Kind: core.SessionFailureMove, Text: failure}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -670,7 +670,7 @@ func TestInPlaceMoveOutcomeDoesNotFailACloseOwnedRow(t *testing.T) {
 	if _, err := connection.Exec("UPDATE session_moves SET close_requested_operation_id=NULL WHERE session_id=?1", record.ID); err != nil {
 		t.Fatal(err)
 	}
-	failed, err = saveMoveOutcomeWith(connection, &intent, &failure, true)
+	failed, err = saveMoveOutcomeWith(connection, &intent, &failure, &core.KindedSessionFailure{Kind: core.SessionFailureMove, Text: failure}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -731,7 +731,7 @@ func TestInPlaceMoveOutcomeRequiresDurableCloseAuthority(t *testing.T) {
 			}
 		}
 		failure := "failure"
-		failed, err := saveMoveOutcomeWith(connection, &intent, &failure, true)
+		failed, err := saveMoveOutcomeWith(connection, &intent, &failure, &core.KindedSessionFailure{Kind: core.SessionFailureMove, Text: failure}, true)
 		if err != nil {
 			t.Fatalf("%s: %v", label, err)
 		}
@@ -780,7 +780,7 @@ func TestMoveOutcomeCommitsTheMessageWithTheResultAndRollsBackBothOnFailure(t *t
 	intent.Phase = core.MovePhaseFailed
 	diagnostic, message := "private diagnostic", "public message"
 	intent.Error = &diagnostic
-	if _, err := saveMoveOutcomeWith(connection, &intent, &message, true); err == nil {
+	if _, err := saveMoveOutcomeWith(connection, &intent, &message, &core.KindedSessionFailure{Kind: core.SessionFailureMove, Text: message}, true); err == nil {
 		t.Fatal("the refused message must fail the outcome")
 	}
 	if loaded := moveTestLoad(t, connection, record.ID); loaded == nil || loaded.Phase != core.MovePhaseCapturing {
@@ -796,7 +796,7 @@ func TestMoveOutcomeCommitsTheMessageWithTheResultAndRollsBackBothOnFailure(t *t
 	if _, err := connection.Exec("DROP TRIGGER refuse_move_message"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := saveMoveOutcomeWith(connection, &intent, &message, true); err != nil {
+	if _, err := saveMoveOutcomeWith(connection, &intent, &message, &core.KindedSessionFailure{Kind: core.SessionFailureMove, Text: message}, true); err != nil {
 		t.Fatal(err)
 	}
 	var closeKind *string

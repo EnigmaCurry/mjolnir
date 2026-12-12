@@ -1,6 +1,6 @@
 // Port of mj-worker/src/worker_runtime/unix/dispatch/antigravity_tests.rs.
 
-//go:build unix
+//go:build unix || windows
 
 package worker
 
@@ -148,7 +148,7 @@ func antigravityDispatchTempDir(t *testing.T) string {
 
 func antigravityDispatchRelay(t *testing.T, root string) *RelayCell {
 	t.Helper()
-	relay, err := DurableRelayOpen(root, session, "test")
+	relay, err := openRelay(t, root, session, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1009,6 +1009,7 @@ func TestAntigravityHooklessRunningSummaryRefusesIdleReservation(t *testing.T) {
 }
 
 func TestAntigravityMissingNativeDatabasesFailClosedAfterActivation(t *testing.T) {
+	skipOnWindows(t, windowsLacksNativeAntigravity)
 	temp := antigravityDispatchTempDir(t)
 	relay := antigravityDispatchRelay(t, filepath.Join(temp, "relay"))
 	monitor := antigravityDispatchAttachMonitor(t, temp, relay)
@@ -1170,6 +1171,7 @@ func isRelayAccepted(payload core.RelayResponsePayload) bool {
 }
 
 func TestAntigravityBrokenDatabaseRefusesIdleReservationUntilRecovery(t *testing.T) {
+	skipOnWindows(t, windowsLacksNativeAntigravity)
 	temp := antigravityDispatchTempDir(t)
 	root := filepath.Join(temp, "antigravity-cli")
 	if err := os.Mkdir(root, 0o755); err != nil {
@@ -1231,7 +1233,7 @@ type antigravityReloadFixture struct {
 func startAntigravityReloadFixture(t *testing.T, root string, harness core.HarnessKind, home string) *antigravityReloadFixture {
 	t.Helper()
 	endpoint := antigravityDispatchCredentialEndpoint(harness, home)
-	state, err := DurableRelayOpen(filepath.Join(root, "relay"), session, "test")
+	state, err := openRelay(t, filepath.Join(root, "relay"), session, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1916,7 +1918,7 @@ func TestAntigravityReserveSuspendSkipsRefreshWithoutLiveHarness(t *testing.T) {
 		var inner *DurableRelay
 		var err error
 		if checkpointOnly {
-			opened, openErr := DurableRelayOpen(root, session, "test")
+			opened, openErr := openRelay(t, root, session, "test")
 			if openErr != nil {
 				t.Fatal(openErr)
 			}
@@ -1924,9 +1926,9 @@ func TestAntigravityReserveSuspendSkipsRefreshWithoutLiveHarness(t *testing.T) {
 				t.Fatal(err)
 			}
 			opened.Shutdown()
-			inner, err = DurableRelayOpenForCheckpoint(root, session, "test")
+			inner, err = openRelayForCheckpoint(t, root, session, "test")
 		} else {
-			inner, err = DurableRelayOpen(root, session, "test")
+			inner, err = openRelay(t, root, session, "test")
 		}
 		if err != nil {
 			t.Fatal(err)

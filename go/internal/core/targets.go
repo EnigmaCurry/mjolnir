@@ -32,6 +32,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 )
 
 const SessionLabel = "dev.mj.session"
@@ -48,12 +50,6 @@ const InstanceTag = "dev.mj.instance"
 // session used before per-session workspaces existed. New sessions record a
 // path under it; see ContainerWorkspaceRoot.
 const ContainerWorkspace = "/workspace"
-
-// HostRunsWorkers reports whether this machine runs Mjolnir workers itself.
-// Windows is a controller only: its sessions run on Linux, in a container or
-// on an SSH host, so it has no local bare target and no local worker to probe
-// a profile with.
-const HostRunsWorkers = runtime.GOOS != "windows"
 
 // ProvisionStageKind names a ProvisionStage variant. The values are the Rust
 // variant names, which serde writes for this externally tagged enum.
@@ -211,53 +207,60 @@ func (s *ProvisionStage) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// Label is the stage's name in launch progress.
-func (s ProvisionStage) Label() string {
+// Label is the stage's name in launch progress, in English: the daemon logs
+// it and sends it to the web viewer and the API.
+func (s ProvisionStage) Label() string { return s.label(l10n.For(l10n.English)) }
+
+// DisplayLabel is Label in the interface's language, for the terminal's
+// launch progress.
+func (s ProvisionStage) DisplayLabel() string { return s.label(l10n.Current()) }
+
+func (s ProvisionStage) label(l l10n.Localizer) string {
 	switch s.Kind {
 	case ProvisionStagePullingImage:
-		return "Pull image"
+		return l.T("Pull image")
 	case ProvisionStageWaitingForImagePull:
-		return "Waiting for another image pull"
+		return l.T("Waiting for another image pull")
 	case ProvisionStageWaitingForContainerUpgrade:
-		return "Container upgrade pending; waiting for accepted work"
+		return l.T("Container upgrade pending; waiting for accepted work")
 	case ProvisionStageWaitingForWorkerStore:
-		return "Waiting for shared target content"
+		return l.T("Waiting for shared target content")
 	case ProvisionStageWaitingForSshConnection:
-		return "Waiting for an SSH connection to open"
+		return l.T("Waiting for an SSH connection to open")
 	case ProvisionStageWaitingForStartSlot:
-		return "Waiting for a start slot"
+		return l.T("Waiting for a start slot")
 	case ProvisionStageProvisioning:
-		return "Provision"
+		return l.Tc("launch stage", "Provision")
 	case ProvisionStageBooting:
-		return "Boot"
+		return l.Tc("launch stage", "Boot")
 	case ProvisionStageCloning:
-		return "Clone"
+		return l.Tc("launch stage", "Clone")
 	case ProvisionStageSyncing:
-		return "Sync"
+		return l.Tc("launch stage", "Sync")
 	case ProvisionStageRestoring:
-		return "Restore"
+		return l.Tc("launch stage", "Restore")
 	case ProvisionStageStarting:
-		return "Start"
+		return l.Tc("launch stage", "Start")
 	case ProvisionStageInstalling:
-		return "Installing " + s.Harness.DisplayName()
+		return l.F("Installing %s", s.Harness.DisplayName())
 	case ProvisionStagePreparingHarness:
-		return fmt.Sprintf("Preparing %s: %s", s.Harness.DisplayName(), s.Step)
+		return l.F("Preparing %s: %s", s.Harness.DisplayName(), s.Step)
 	case ProvisionStageCompacting:
-		return "Compact"
+		return l.Tc("launch stage", "Compact")
 	case ProvisionStageRecoveryCopy:
-		return "Recovery copy"
+		return l.T("Recovery copy")
 	case ProvisionStageVerifying:
-		return "Verify"
+		return l.Tc("launch stage", "Verify")
 	case ProvisionStageClosing:
-		return "Shut down agent"
+		return l.T("Shut down agent")
 	case ProvisionStageStoppingTarget:
-		return "Stop target"
+		return l.T("Stop target")
 	case ProvisionStageRemovingContainer:
-		return "Remove container"
+		return l.T("Remove container")
 	case ProvisionStageRemovingStorage:
-		return "Remove container storage"
+		return l.T("Remove container storage")
 	default:
-		return "Clean cache"
+		return l.T("Clean cache")
 	}
 }
 
@@ -294,7 +297,7 @@ type SensitiveCommandInput struct {
 }
 
 // String redacts the input.
-func (SensitiveCommandInput) String() string { return "<redacted>" }
+func (SensitiveCommandInput) String() string { return "<redacted>" } //l10n:ignore debug form for logs and test failures
 
 // StreamReplyObserver receives a streamed command's stdout replies, after SSH
 // framing has been removed. A nil chunk is the Rust None: end of an accepted
@@ -1745,7 +1748,7 @@ func withSSHRefusalRetry(
 			return CommandOutput{}, fmt.Errorf("%s failed: %w", command.Purpose, err)
 		}
 		if !SleepUnlessCancelled(delay, isCancelled) {
-			return CommandOutput{}, fmt.Errorf("operation cancelled while %s", command.Purpose)
+			return CommandOutput{}, fmt.Errorf("%w while %s", ErrOperationCancelled, command.Purpose)
 		}
 	}
 }
@@ -2012,16 +2015,15 @@ func streamCommandWithStdin(
 ) (CommandOutput, error) {
 	started := time.Now()
 	if isCancelled() {
-		return CommandOutput{}, errors.New("operation cancelled")
+		return CommandOutput{}, ErrOperationCancelled
 	}
-	child, stdin, stdout, stderr, err := spawnTargetChild(process, true)
+	ownTree := !command.Detaches
+	child, stdin, stdout, stderr, err := spawnTargetChild(process, true, ownTree)
 	if err != nil {
 		return CommandOutput{}, fmt.Errorf("run %s for %s: %w", command.Program, command.Purpose, err)
 	}
-	var group *ProcessGroupGuard
-	if !command.Detaches {
-		group = NewProcessGroupGuard(child.pid())
-		defer group.Close()
+	if ownTree {
+		defer child.releaseTree()
 	}
 	// Reader goroutines keep the child's output pipes drained; a child that
 	// fills one while nobody reads would block instead of exiting.
@@ -2078,7 +2080,7 @@ func streamCommandWithStdin(
 			// --spec -`, never exits while the write end is still open. It
 			// closes before the progress guard reports the end.
 			defer func() {
-				stdin.Close()
+				stdin.Close() //nolint:errcheck // pipe end: closing it cannot lose data
 				if progress != nil {
 					progress.end()
 				}
@@ -2092,7 +2094,7 @@ func streamCommandWithStdin(
 					// and the exit status says why.
 					return inputResult{}
 				default:
-					return inputResult{err: errors.New("operation cancelled")}
+					return inputResult{err: ErrOperationCancelled}
 				}
 			}
 			// The command stage owns SSH startup and post-EOF work. Start the
@@ -2118,7 +2120,7 @@ func streamCommandWithStdin(
 				// length-less child never sees EOF after a partial stream.
 				if isCancelled() {
 					<-childDone
-					return inputResult{err: errors.New("operation cancelled")}
+					return inputResult{err: ErrOperationCancelled}
 				}
 				count, err := input.Read(buffer)
 				if count > 0 {
@@ -2221,7 +2223,7 @@ func streamCommandWithStdin(
 				}
 				endReply()
 				joinWriter()
-				return nil, fmt.Errorf("operation cancelled while %s", command.Purpose)
+				return nil, fmt.Errorf("%w while %s", ErrOperationCancelled, command.Purpose)
 			}
 			if status == nil && inputFailed.Load() {
 				terminateCancellableChild(child, false)
@@ -2264,8 +2266,8 @@ func streamCommandWithStdin(
 				if drained && !writerFinished() && !groupKilled {
 					endReply()
 					groupKilled = true
-					if group != nil {
-						group.Kill()
+					if ownTree {
+						child.killTree()
 					}
 					// Unblock an input reader once stdin streaming has
 					// actually started; a refused SSH attempt before the
@@ -2548,17 +2550,26 @@ func targetsSeconds(duration time.Duration) string {
 	return strconv.FormatFloat(duration.Seconds(), 'f', -1, 64)
 }
 
+// ErrOperationCancelled identifies an operation stopped by cancellation.
+var ErrOperationCancelled = errors.New("operation cancelled")
+
+// OperationCancelled retains an existing cancellation message and its identity.
+func OperationCancelled(message string) error {
+	return &cancelledOperationError{message: message}
+}
+
 type cancelledOperationError struct {
 	message string
 	cause   error
 }
 
-func (e *cancelledOperationError) Error() string { return e.message }
-func (e *cancelledOperationError) Unwrap() error { return e.cause }
+func (e *cancelledOperationError) Error() string        { return e.message }
+func (e *cancelledOperationError) Unwrap() error        { return e.cause }
+func (e *cancelledOperationError) Is(target error) bool { return target == ErrOperationCancelled }
 
 func (e CancellableProcessExecutor) cancellationError(purpose string) error {
 	if e.cancelled.Load() || e.shutdownRequested() {
-		return errors.New("operation cancelled while " + purpose)
+		return fmt.Errorf("%w while %s", ErrOperationCancelled, purpose)
 	}
 	if e.token != nil {
 		if cause := e.token.Err(); cause != nil {
@@ -2577,7 +2588,7 @@ func (e CancellableProcessExecutor) cancellationError(purpose string) error {
 			return fmt.Errorf("timed out after %s s while %s", targetsSeconds(timeout), purpose)
 		}
 	}
-	return errors.New("operation cancelled while " + purpose)
+	return fmt.Errorf("%w while %s", ErrOperationCancelled, purpose)
 }
 
 func (e CancellableProcessExecutor) checkCancelled(purpose string) error {
@@ -2593,10 +2604,8 @@ func (e CancellableProcessExecutor) describeCancellation(command *CommandSpec, e
 	if err == nil || !e.IsCancelled() {
 		return err
 	}
-	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
-		if strings.HasPrefix(cause.Error(), "operation cancelled") {
-			return e.cancellationError(command.Purpose)
-		}
+	if errors.Is(err, ErrOperationCancelled) {
+		return e.cancellationError(command.Purpose)
 	}
 	return err
 }
@@ -2707,9 +2716,12 @@ func cancellableCommand(command *CommandSpec) *exec.Cmd {
 	return process
 }
 
-// targetChild is a spawned command and the goroutine that reaps it.
+// targetChild is a spawned command and the goroutine that reaps it. tree
+// holds what the command starts when the caller owns it: on Unix the
+// command's process group, on Windows the job object it was started in.
 type targetChild struct {
 	process *exec.Cmd
+	tree    targetTree
 	exited  chan struct{}
 	state   *os.ProcessState
 	err     error
@@ -2717,16 +2729,17 @@ type targetChild struct {
 
 // spawnTargetChild starts process with piped stdout and stderr, and piped
 // stdin when stdin is true (otherwise the null device). It returns the
-// parent's ends of the pipes.
-func spawnTargetChild(process *exec.Cmd, stdin bool) (child *targetChild, input, stdout, stderr *os.File, err error) {
+// parent's ends of the pipes. With ownTree the caller stops whatever the
+// command starts, through child.killTree and child.releaseTree.
+func spawnTargetChild(process *exec.Cmd, stdin bool, ownTree bool) (child *targetChild, input, stdout, stderr *os.File, err error) {
 	var parentEnds, childEnds []*os.File
 	closeAll := func(files []*os.File) {
 		for _, file := range files {
-			file.Close()
+			file.Close() //nolint:errcheck // pipe end: closing it cannot lose data
 		}
 	}
-	pipe := func() (read, write *os.File, err error) {
-		read, write, err = os.Pipe()
+	pipe := func(open func() (*os.File, *os.File, error)) (read, write *os.File, err error) {
+		read, write, err = open()
 		if err == nil {
 			parentEnds = append(parentEnds, read, write)
 		}
@@ -2738,7 +2751,7 @@ func spawnTargetChild(process *exec.Cmd, stdin bool) (child *targetChild, input,
 	}
 	process.Stdin = nil
 	if stdin {
-		read, write, err := pipe()
+		read, write, err := pipe(os.Pipe)
 		if err != nil {
 			return fail(err)
 		}
@@ -2746,24 +2759,25 @@ func spawnTargetChild(process *exec.Cmd, stdin bool) (child *targetChild, input,
 		input = write
 		childEnds = append(childEnds, read)
 	}
-	stdoutRead, stdoutWrite, err := pipe()
+	stdoutRead, stdoutWrite, err := pipe(outputPipe)
 	if err != nil {
 		return fail(err)
 	}
-	stderrRead, stderrWrite, err := pipe()
+	stderrRead, stderrWrite, err := pipe(outputPipe)
 	if err != nil {
 		return fail(err)
 	}
 	process.Stdout = stdoutWrite
 	process.Stderr = stderrWrite
 	childEnds = append(childEnds, stdoutWrite, stderrWrite)
-	if err := SpawnChild(process); err != nil {
+	tree, err := startTargetProcess(process, ownTree)
+	if err != nil {
 		return fail(err)
 	}
 	// The child holds its own copies now; the parent's would keep the pipes
 	// open past the child's exit.
 	closeAll(childEnds)
-	child = &targetChild{process: process, exited: make(chan struct{})}
+	child = &targetChild{process: process, tree: tree, exited: make(chan struct{})}
 	go func() {
 		err := process.Wait()
 		child.state = process.ProcessState
@@ -2854,7 +2868,7 @@ func pipeCollectorSpawnObserved(pipe *os.File, gate *StartGate, output *os.File,
 	go func() {
 		defer close(collector.task.done)
 		// Stopping drops this end of the pipe.
-		defer pipe.Close()
+		defer pipe.Close() //nolint:errcheck // pipe end: closing it cannot lose data
 		var scan *StartScan
 		if gate != nil {
 			scan = NewStartScan()
@@ -3010,7 +3024,7 @@ func (e CancellableProcessExecutor) ExecuteToFile(command *CommandSpec, output *
 		if err != nil {
 			return CommandOutput{}, fmt.Errorf("create compressed SSH output: %w", err)
 		}
-		defer compressed.Close()
+		defer compressed.Close() //nolint:errcheck // unnamed scratch file, already read back
 		result, err := e.runOnceOutput(command, gate, compressed)
 		if err != nil {
 			return CommandOutput{}, err
@@ -3086,13 +3100,13 @@ func (e CancellableProcessExecutor) captureProcess(process *exec.Cmd, command *C
 	if err := e.checkCancelled(command.Purpose); err != nil {
 		return CommandOutput{}, err
 	}
-	child, _, stdout, stderr, err := spawnTargetChild(process, false)
+	ownTree := !command.Detaches && !command.preserveChildrenOnCancel
+	child, _, stdout, stderr, err := spawnTargetChild(process, false, ownTree)
 	if err != nil {
 		return CommandOutput{}, fmt.Errorf("run %s for %s: %w", command.Program, command.Purpose, err)
 	}
-	if !command.Detaches && !command.preserveChildrenOnCancel {
-		group := NewProcessGroupGuard(child.pid())
-		defer group.Close()
+	if ownTree {
+		defer child.releaseTree()
 	}
 	stdoutReader := pipeCollectorSpawnOutput(stdout, gate, output)
 	defer stdoutReader.close()
@@ -3990,25 +4004,28 @@ func (p ImagePullPolicy) AtLaunch(image string) ImagePullPolicy {
 	return p.Resolve(image)
 }
 
-// Describe is what this policy does to image, in the words a settings screen
+// Describe is DescribeIn in this process's language.
+func (p ImagePullPolicy) Describe(image string) string { return p.DescribeIn(l10n.Current(), image) }
+
+// DescribeIn is what this policy does to image, in the words a settings screen
 // can show. Auto is derived rather than an alias, so it names the launch
 // behavior and the background refresh it implies, from the same image
-// reading Resolve uses.
-func (p ImagePullPolicy) Describe(image string) string {
+// reading Resolve uses. It is in l's language; only settings show it.
+func (p ImagePullPolicy) DescribeIn(l l10n.Localizer, image string) string {
 	switch p {
 	case ImagePullPolicyAlways:
-		return "Pull every launch"
+		return l.T("Pull every launch")
 	case ImagePullPolicyNewer:
-		return "Pull when the registry is newer"
+		return l.T("Pull when the registry is newer")
 	case ImagePullPolicyMissing:
-		return "Pull only if missing"
+		return l.T("Pull only if missing")
 	case ImagePullPolicyNever:
-		return "Never pull"
+		return l.T("Never pull")
 	case ImagePullPolicyAuto, "": // the zero value is Rust's default, Auto
 		if p.Resolve(image) == ImagePullPolicyNewer {
-			return "Pull if missing at launch; refresh :latest in background"
+			return l.T("Pull if missing at launch; refresh :latest in background")
 		}
-		return "Pull if missing"
+		return l.T("Pull if missing")
 	}
 	panic(fmt.Sprintf("unclassified image pull policy %v", p))
 }
@@ -4149,7 +4166,7 @@ func (h *ImageHost) Engine() string {
 }
 
 // Label is how this host is named in a log line.
-func (h *ImageHost) Label() string {
+func (h *ImageHost) Label() string { //l10n:ignore names a container engine in logs, errors and cache keys
 	switch h.Kind {
 	case ImageHostLocalPodman:
 		return "local podman"
@@ -4893,18 +4910,22 @@ func CommandOverSSH(class SshTrafficClass, command CommandSpec, ssh *SshTarget) 
 	return command
 }
 
-// ContainerEndpoint is the container this locator names and where its
-// engine runs; false for a target without one.
-// HostOS is the operating system of the host this locator's commands run on.
-// Only a bare SSH runtime can name `Windows` (see
-// TargetConversionErrorWindowsHostNeedsBareRuntime).
+// HostOS is the operating system of the host this locator's worker runs on
+// (sessionHostOS): this machine's for a local bare session, the configured
+// one for a bare SSH session.
 func (l *TargetsTargetLocator) HostOS() SshHostOs {
-	if l.Kind == TargetsTargetLocatorSshBare {
-		return l.SSH.hostOS()
+	switch l.Kind {
+	case TargetsTargetLocatorLocalBare:
+		return sessionHostOS(sessionHostThisMachine, SshHostOsPosix)
+	case TargetsTargetLocatorSshBare:
+		return sessionHostOS(sessionHostSSHMachine, l.SSH.hostOS())
+	default:
+		return sessionHostOS(sessionHostPOSIX, SshHostOsPosix)
 	}
-	return SshHostOsPosix
 }
 
+// ContainerEndpoint is the container this locator names and where its
+// engine runs; false for a target without one.
 func (l *TargetsTargetLocator) ContainerEndpoint() (ContainerEndpoint, bool) {
 	var ssh *SshTarget
 	switch l.Kind {
@@ -5165,6 +5186,9 @@ func LocatorCommand(class SshTrafficClass, locator *TargetsTargetLocator, args [
 	}
 }
 
+// WindowsWorkerDataRoot is the home-relative root for Windows SSH workers.
+func WindowsWorkerDataRoot() string { return `.local\share\hel` }
+
 // WorkerRoot is the worker root of a session on its target.
 func WorkerRoot(locator *TargetsTargetLocator, sessionID string) (string, error) {
 	if err := VerifyLocator(locator, sessionID); err != nil {
@@ -5186,7 +5210,7 @@ func WorkerRoot(locator *TargetsTargetLocator, sessionID string) (string, error)
 		case SshHostOsPosix:
 			return ".local/share/hel/workers/" + worker, nil
 		case SshHostOsWindows:
-			return `.local\share\hel\workers\` + worker, nil
+			return JoinForSSH(SshHostOsWindows, WindowsWorkerDataRoot(), `workers\`+worker), nil
 		}
 		panic("unclassified SSH host os " + string(locator.SSH.hostOS()))
 	default:

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 )
 
 // firstViewerSession is `snapshot.sessions[0]`.
@@ -215,7 +216,7 @@ func TestAParentListsItsReviewersApartFromItsOtherChildren(t *testing.T) {
 	stopped.Sessions = state.Sessions
 	stopped.Sessions.Insert("session-1", stoppedParent)
 	snapshot = ViewerSnapshotFromConfigState(&config, &stopped, 1)
-	wire, err := WireRowOf(row(&snapshot, "session-1"))
+	wire, err := WireRowOf(row(&snapshot, "session-1"), l10n.Localizer{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,6 +230,28 @@ func TestAParentListsItsReviewersApartFromItsOtherChildren(t *testing.T) {
 	}
 	if string(encoded) != `["reviewer"]` {
 		t.Fatalf("reviewer_session_ids = %s, want [\"reviewer\"]", encoded)
+	}
+
+	// Summary rows carry `notifications_ignored` so muted suspended sessions
+	// reconcile cleanly across clients without fetching detail rows.
+	muted := stopped
+	mutedParent := *stopped.Sessions.GetShared("session-1")
+	mutedParent.NotificationsIgnored = true
+	muted.Sessions = stopped.Sessions
+	muted.Sessions.Insert("session-1", mutedParent)
+	mutedSnapshot := ViewerSnapshotFromConfigState(&config, &muted, 2)
+	mutedWire, err := WireRowOf(row(&mutedSnapshot, "session-1"), l10n.Localizer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail, _ := mutedWire.Row.Get("detail"); detail != false {
+		t.Fatalf("muted detail = %v, want false", detail)
+	}
+	if ignored, _ := mutedWire.Row.Get("notifications_ignored"); ignored != true {
+		t.Fatalf("muted summary notifications_ignored = %v, want true", ignored)
+	}
+	if _, present := wire.Row.Get("notifications_ignored"); present {
+		t.Fatal("unmuted summary should omit notifications_ignored")
 	}
 }
 
@@ -414,5 +437,37 @@ func TestViewerSessionAppliesAResolvedSourceWithoutPublishingIt(t *testing.T) {
 	text := marshalToString(t, viewer)
 	if strings.Contains(text, "BrokkAi") || strings.Contains(text, "github.com") {
 		t.Fatalf("the session publishes its source: %s", text)
+	}
+}
+
+func TestViewerSuspendableChildrenMatchState(t *testing.T) {
+	config, state := sampleConfigState()
+	parent := *state.Sessions.GetShared("session-1")
+	for _, child := range []struct {
+		id                 string
+		state              core.SessionState
+		borrowed, archived bool
+	}{
+		{"owned-running", core.SessionStateRunning, false, false},
+		{"owned-parked", core.SessionStateParked, false, false},
+		{"owned-stopped", core.SessionStateStopped, false, false},
+		{"owned-archived", core.SessionStateRunning, false, true},
+		{"borrowed", core.SessionStateRunning, true, false},
+	} {
+		record := parent
+		record.ID, record.State, record.Archived = child.id, child.state, child.archived
+		state.Sessions.Insert(child.id, record)
+		owner := child.id
+		if child.borrowed {
+			owner = parent.ID
+		}
+		state.EnvironmentOwners.Insert(child.id, owner)
+		state.Subagents.Insert(child.id, core.SubagentMetadata{ChildSessionID: child.id, ParentSessionID: parent.ID, Kind: core.SubagentKindWorker})
+	}
+	snapshot := ViewerSnapshotFromConfigState(&config, &state, 1)
+	for session := range snapshot.Sessions.Iter() {
+		if want := len(state.SuspendableOwnedChildIDs(session.ID)); session.owningChildrenToSuspend != want {
+			t.Fatalf("%s: got %d suspendable children, want %d", session.ID, session.owningChildrenToSuspend, want)
+		}
 	}
 }

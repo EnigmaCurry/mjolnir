@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 	"weak"
 
@@ -232,7 +233,8 @@ func NewReviewerMcpServer(server core.ReviewMcpServer) ReviewerMcpServer {
 // LaunchSpec is everything one ACP runtime needs to start and restart its
 // bridge.
 type LaunchSpec struct {
-	LoginIdentity *ClaudeLoginIdentity
+	guardianReviewTimeout time.Duration
+	LoginIdentity         *ClaudeLoginIdentity
 	// OperatorAway is live availability shared with the worker control
 	// connection.
 	OperatorAway        *OperatorAway
@@ -246,6 +248,7 @@ type LaunchSpec struct {
 	Environment           map[string]string
 	Cwd                   string
 	AdditionalDirectories []string
+	ToolCacheDirectories  []string
 	ProjectMemory         *core.ProjectMemoryLaunchConfig
 
 	// ExtraMCPServers are extra stdio MCP servers this session gets beyond
@@ -338,6 +341,7 @@ func (s *LaunchSpec) Clone() LaunchSpec {
 	clone.Args = slices.Clone(s.Args)
 	clone.Environment = maps.Clone(s.Environment)
 	clone.AdditionalDirectories = slices.Clone(s.AdditionalDirectories)
+	clone.ToolCacheDirectories = slices.Clone(s.ToolCacheDirectories)
 	clone.ExtraMCPServers = slices.Clone(s.ExtraMCPServers)
 	return clone
 }
@@ -385,9 +389,6 @@ func stdioMCPServer(server schema.McpServerStdio) schema.McpServer {
 }
 
 func projectHistoryMCP(spec *LaunchSpec) []schema.McpServer {
-	if !supportsWorkerIntegrations() {
-		return nil
-	}
 	memory := spec.ProjectMemory
 	if memory == nil || memory.MCPDelivery == core.ProjectMemoryMcpDeliveryHarnessProfile {
 		return nil
@@ -709,7 +710,7 @@ func stageAntigravityGrants(spec *LaunchSpec) error {
 	if spec.Harness != core.HarnessKindAntigravity || spec.ExecutionPolicy != core.ExecutionPolicyConfiguredApprovals {
 		return nil
 	}
-	homeValue, ok := spec.Environment[spec.Harness.HomeEnv()]
+	homeValue, ok := core.LookupEnvironment(spec.Environment, spec.Harness.HomeEnv())
 	if !ok {
 		return fmt.Errorf("the Antigravity launch has no %s, so its permission grants cannot be staged", spec.Harness.HomeEnv())
 	}
@@ -721,7 +722,7 @@ func stageAntigravityGrants(spec *LaunchSpec) error {
 	if runtime.GOOS == "windows" {
 		homeVariable = "USERPROFILE"
 	}
-	userHome, ok := spec.Environment[homeVariable]
+	userHome, ok := core.LookupEnvironment(spec.Environment, homeVariable)
 	if !ok {
 		return fmt.Errorf("the Antigravity launch has no %s, so its home read grant cannot be staged", homeVariable)
 	}
@@ -893,7 +894,8 @@ func writeStagedRules(path string, rules []string) error {
 // relative directory or the filesystem root fails visibly instead of
 // granting writes elsewhere.
 func directoryWriteRule(directory string) (string, error) {
-	if _, hasParent := workerRuntimePathParent(directory); !filepath.IsAbs(directory) || !hasParent {
+	// A root is its own parent on every platform (`/`, `C:\`).
+	if clean := filepath.Clean(directory); !filepath.IsAbs(directory) || filepath.Dir(clean) == clean {
 		return "", fmt.Errorf("an Antigravity additional directory must be an absolute path below the filesystem root: %s", directory)
 	}
 	joined := directory
@@ -1040,11 +1042,13 @@ func sessionDirectoriesNegotiate(spec *LaunchSpec, capabilities *schema.SessionC
 	if (capabilities != nil && capabilities.AdditionalDirectories != nil) || len(spec.AdditionalDirectories) == 0 {
 		return SessionDirectories{Accepted: slices.Clone(spec.AdditionalDirectories)}
 	}
-	var toolCache []string
-	for _, name := range toolCacheDirectoryVariables {
-		if value, ok := spec.Environment[name]; ok {
-			toolCache = append(toolCache, value)
+	toolCache := spec.ToolCacheDirectories
+	if toolCache == nil {
+		var existingWritable []string
+		if spec.Cwd != "" {
+			existingWritable = []string{spec.Cwd}
 		}
+		toolCache = toolCacheWritableDirectories(spec.Environment, existingWritable, false)
 	}
 	described := make([]string, 0, len(spec.AdditionalDirectories))
 	for _, directory := range spec.AdditionalDirectories {
@@ -1167,4 +1171,11 @@ type ContextReset struct {
 	RequestID string
 	Selectors [][2]string
 	Mode      *string
+}
+
+func durationOr(value, fallback time.Duration) time.Duration {
+	if value == 0 {
+		return fallback
+	}
+	return value
 }

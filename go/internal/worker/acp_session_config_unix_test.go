@@ -1,7 +1,7 @@
 // Port of mj-worker/src/acp/session_config_tests.rs: its #[cfg(unix)]
 // tests.
 
-//go:build unix
+//go:build unix || windows
 
 package worker
 
@@ -32,7 +32,7 @@ func TestACodexBridgeRestartStartsOnAModelAcceptedAfterTheWorkerDid(t *testing.T
 import json, os, sys
 spec = json.load(open(sys.argv[1]))
 pinned = spec['environment'].get('CODEX_CONFIG')
-with open(sys.argv[2], 'a') as log:
+with open(sys.argv[2], 'a', newline='\n') as log:
     log.write((json.loads(pinned)['model'] if pinned else 'unpinned') + '\n')
 model = 'default'
 def options():
@@ -106,7 +106,7 @@ for line in sys.stdin:
 func TestWorkerOwnedModelRecoverySurvivesAdoptionUntilAnswerOrBridgeExit(t *testing.T) {
 	for _, answer := range []bool{true, false} {
 		root := t.TempDir()
-		relay, err := DurableRelayOpen(filepath.Join(root, "relay"), "model-recovery-cut", "test")
+		relay, err := openRelay(t, filepath.Join(root, "relay"), "model-recovery-cut", "test")
 		if err != nil {
 			t.Fatal(err)
 		}

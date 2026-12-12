@@ -490,7 +490,7 @@ func (s *sharedSubagents) ensureEndpoint(runtime *core.Runtime, root string, rel
 			s.endpoint = opened
 			endpoint = opened
 		}
-		if serveSocket && supportsWorkerIntegrations() && s.guard == nil {
+		if serveSocket && s.guard == nil {
 			guard, err := subagentsServe(runtime, root, endpoint)
 			if err != nil {
 				return nil, err
@@ -676,14 +676,18 @@ type preparationStepBudget struct {
 	timeout   time.Duration
 }
 
-// newPreparationStepBudget starts a step. Under a preparation writer (ctx
-// from preparationWriterTrack) it is also the step the gate names.
+// newPreparationStepBudget starts a step; zero timeout leaves it unbounded.
+// Under a preparation writer it is also the step the gate names.
 func newPreparationStepBudget(ctx context.Context, step string, timeout time.Duration) preparationStepBudget {
 	startedAt := time.Now()
 	if gate, ok := ctx.Value(activePreparationKey{}).(*preparationGate); ok {
 		gate.setStep(step, startedAt)
 	}
-	return preparationStepBudget{step: step, startedAt: startedAt, deadline: startedAt.Add(timeout), timeout: timeout}
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = startedAt.Add(timeout)
+	}
+	return preparationStepBudget{step: step, startedAt: startedAt, deadline: deadline, timeout: timeout}
 }
 
 func (b *preparationStepBudget) remaining() time.Duration {
@@ -732,6 +736,7 @@ type acpPreparationSetup struct {
 	root               string
 	config             core.WorkerLaunchConfig
 	sessionEnvironment map[string]string
+	sessionDirectories resolvedSessionDirectories
 	supervisorSpec     AcpSupervisorSpec
 	// gitSetup is the launch's Git setup generation; building the setup
 	// publishes it, or removes it when building fails first.
@@ -862,7 +867,7 @@ func buildACPSetup(setup acpPreparationSetup) (*preparedAcpSetup, error) {
 		return nil, err
 	}
 	unpublished = nil
-	if supportsWorkerIntegrations() {
+	if runtime.GOOS != "windows" {
 		if err := publishGitSetup(root, setup.gitSetup); err != nil {
 			return nil, err
 		}
@@ -890,7 +895,7 @@ func buildACPSetup(setup acpPreparationSetup) (*preparedAcpSetup, error) {
 		}
 	}()
 	var subagents *SubagentEndpoint
-	if supportsWorkerIntegrations() && (setup.subagentRole != nil || config.GithubSubscribe) {
+	if setup.subagentRole != nil || config.GithubSubscribe {
 		subagents, err = setup.sharedSubagents.ensureEndpoint(setup.runtime, root, relay, config.SubagentKind, config.HandbackTool, setup.subagentRole != nil, nil)
 		if err != nil {
 			return nil, err
@@ -898,12 +903,9 @@ func buildACPSetup(setup acpPreparationSetup) (*preparedAcpSetup, error) {
 	} else if err := setup.sharedSubagents.closeSocket(root); err != nil {
 		return nil, err
 	}
-	utilMCPActive := false
-	if supportsWorkerIntegrations() {
-		utilMCPActive, err = controller.reconcile(config.Harness, setup.sessionEnvironment, config.GithubSubscribe, subagents)
-		if err != nil {
-			return nil, err
-		}
+	utilMCPActive, err := controller.reconcile(config.Harness, setup.sessionEnvironment, config.GithubSubscribe, subagents)
+	if err != nil {
+		return nil, err
 	}
 
 	var acpActivity core.AcpActivityClock
@@ -967,7 +969,6 @@ func buildACPSetup(setup acpPreparationSetup) (*preparedAcpSetup, error) {
 		Request: config.GoalResumeRequest,
 		Journal: goalJournal(relay),
 	})
-	additionalDirectories := acpSessionDirectories(&config, setup.sessionEnvironment)
 	terminalOwner := weak.Make(relay)
 	var claudeSocket *UtilMcpSocket
 	if utilMCPActive {
@@ -988,7 +989,8 @@ func buildACPSetup(setup acpPreparationSetup) (*preparedAcpSetup, error) {
 		Environment:           setup.sessionEnvironment,
 		BridgeSpecPath:        &supervisorPath,
 		Cwd:                   config.Cwd,
-		AdditionalDirectories: additionalDirectories,
+		AdditionalDirectories: slices.Clone(setup.sessionDirectories.additional),
+		ToolCacheDirectories:  slices.Clone(setup.sessionDirectories.toolCache),
 		ExtraMCPServers:       launchExtraMcpServers(&config),
 		SubagentPolicy:        launchSubagentPolicy(&config),
 		ManagedSubagent:       setup.managedSubagent,
@@ -1667,8 +1669,11 @@ func finishAcceptedSuspendOf(relay *RelayCell, abortClients context.CancelFunc, 
 	// its blocking threads only when the runtime drops afterwards, so
 	// there a cancelled writer may still be writing the checkout when
 	// the receipt claims it is quiet. Joining first makes that claim
-	// true.
+	// true. The session terminal's shells write there too.
 	<-relay.preparationWriter.close()
+	if relay.terminals != nil {
+		relay.terminals.Close()
+	}
 	return finishSuspend(context.Background(), root, sessionID, request, flushError)
 }
 
@@ -1813,14 +1818,9 @@ func runDaemonBody(ctx context.Context, owner *WorkerRootOwner, config core.Work
 	// The daemon owns its launch config, as Rust's takes it by value; the
 	// caller's maps stay untouched.
 	config.TargetEnvironment = maps.Clone(config.TargetEnvironment)
-	if !supportsWorkerIntegrations() && config.ProjectMemory != nil {
-		memory := *config.ProjectMemory
-		memory.HistorySocket = nil
-		config.ProjectMemory = &memory
-	}
-	delete(config.TargetEnvironment, core.SessionNitroMbxEnv)
-	if key, ok := config.TargetEnvironment[core.FastinoKeyEnvironment]; ok {
-		delete(config.TargetEnvironment, core.FastinoKeyEnvironment)
+	removeEnvKey(config.TargetEnvironment, core.SessionNitroMbxEnv)
+	if key, ok := core.LookupEnvironment(config.TargetEnvironment, core.FastinoKeyEnvironment); ok {
+		removeEnvKey(config.TargetEnvironment, core.FastinoKeyEnvironment)
 		if !fastinoKey.Set(key) {
 			return errors.New("the worker's Fastino key was already initialized")
 		}
@@ -1853,15 +1853,11 @@ func runDaemonBody(ctx context.Context, owner *WorkerRootOwner, config core.Work
 	exists := statErr == nil
 	if exists {
 		core.LogSocketOperation(socket, "startup: exists", nil)
-		// Rust probes the socket only on Unix; the lock on the root already
-		// excludes a second worker.
-		if runtime.GOOS != "windows" {
-			connection, connectErr := core.ConnectUnixStream(socket)
-			core.LogSocketOperation(socket, "startup: connect", connectErr)
-			if connectErr == nil {
-				_ = connection.Close()
-				return fmt.Errorf("a worker is already running at %s", socket)
-			}
+		connection, connectErr := core.ConnectLocalStream(socket)
+		core.LogSocketOperation(socket, "startup: connect", connectErr)
+		if connectErr == nil {
+			_ = connection.Close()
+			return fmt.Errorf("a worker is already running at %s", socket)
 		}
 	} else {
 		core.LogSocketOperation(socket, "startup: absent", nil)
@@ -1956,7 +1952,7 @@ func runDaemonBody(ctx context.Context, owner *WorkerRootOwner, config core.Work
 	// Only Claude Code's adapter marks the end of a turn it started on its
 	// own, so only it can model those turns without leaving a session stuck
 	// Running. See `.agents/docs/claude-autonomous-turns.md`.
-	if config.Environment[core.DisabledEnvironment] == "1" {
+	if disabled, _ := core.LookupEnvironment(config.Environment, core.DisabledEnvironment); disabled == "1" {
 		durableRelay.jevDisabled = true
 	}
 	durableRelay.recoversChildQuota = config.SubagentKind != nil && *config.SubagentKind == core.SubagentKindWorker &&
@@ -2167,6 +2163,15 @@ func runDaemonBody(ctx context.Context, owner *WorkerRootOwner, config core.Work
 	// has exited. Its caller may remove the worker root and the checkout as
 	// soon as it returns.
 	defer func() { <-relay.preparationWriter.close() }()
+	// The session terminal outlives harness restarts, so it belongs to this
+	// body and not to a harness. Every return ends its shells and waits for
+	// them, for the same caller that may remove the checkout next.
+	relay.terminals = NewSessionTerminals(config.Cwd, sessionTerminalAdmission(relay))
+	defer relay.terminals.Close()
+	RelayWriteValue(relay, func(owner *DurableRelay) struct{} {
+		owner.sessionTerminalJobs = relay.terminals.ForegroundJobs
+		return struct{}{}
+	})
 	preparationContext, preparationCancel := context.WithCancel(context.Background())
 	defer cancelPreparationOnDrop(preparationCancel).Close()
 	dispatchWake := newDispatchWakeChannel()
@@ -2531,7 +2536,7 @@ func runDaemonBody(ctx context.Context, owner *WorkerRootOwner, config core.Work
 func acceptControlConnections(ctx context.Context, listener *core.LocalListener, accepted func(net.Conn)) error {
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
-	defer listener.Close()
+	defer listener.Close() //nolint:errcheck // listener: closing it cannot lose data
 	// A peer is authenticated off the accept loop, so one that stalls its
 	// handshake cannot hold up the others (Rust finishes each in its own task).
 	var finishing sync.WaitGroup
@@ -2618,9 +2623,19 @@ func boundedPreparationStep[T any](ctx context.Context, budget *preparationStepB
 		value, err := operation(stepCtx)
 		return result{value, err}
 	})
-	timer := time.NewTimer(budget.remaining())
-	defer timer.Stop()
+	var timeout <-chan time.Time
+	var cancelled <-chan struct{}
+	if budget.deadline.IsZero() {
+		cancelled = ctx.Done()
+	} else {
+		timer := time.NewTimer(budget.remaining())
+		defer timer.Stop()
+		timeout = timer.C
+	}
 	select {
+	case <-cancelled:
+		var zero T
+		return zero, fmt.Errorf("worker preparation step %s cancelled", budget.step)
 	case <-task.Done():
 		outcome, err := task.Join(context.Background())
 		if err != nil {
@@ -2628,7 +2643,7 @@ func boundedPreparationStep[T any](ctx context.Context, budget *preparationStepB
 			return zero, err
 		}
 		return outcome.value, outcome.err
-	case <-timer.C:
+	case <-timeout:
 		var zero T
 		return zero, budget.deadlineError()
 	}
@@ -2663,8 +2678,12 @@ func boundedBlockingPreparationStep[T any](ctx context.Context, budget *preparat
 	if ctx.Err() != nil {
 		return cancelled()
 	}
-	timer := time.NewTimer(time.Until(budget.deadline))
-	defer timer.Stop()
+	var timeout <-chan time.Time
+	if !budget.deadline.IsZero() {
+		timer := time.NewTimer(time.Until(budget.deadline))
+		defer timer.Stop()
+		timeout = timer.C
+	}
 	select {
 	case <-ctx.Done():
 		return cancelled()
@@ -2675,7 +2694,7 @@ func boundedBlockingPreparationStep[T any](ctx context.Context, budget *preparat
 			return zero, fmt.Errorf("worker preparation step %s stopped: %w", budget.step, joinErr)
 		}
 		return outcome.value, outcome.err
-	case <-timer.C:
+	case <-timeout:
 		stepCancel()
 		return zero, budget.deadlineError()
 	}
@@ -2910,11 +2929,11 @@ func panicPayloadMessage(payload any) string {
 // are persisted, never shell exports.
 func retainChangedEnvironment(environment, explicit, base map[string]string) {
 	for name, value := range environment {
-		if _, ok := explicit[name]; ok {
+		if _, ok := core.LookupEnvironment(explicit, name); ok {
 			continue
 		}
-		if baseValue, ok := base[name]; ok && baseValue == value {
-			delete(environment, name)
+		if baseValue, ok := core.LookupEnvironment(base, name); ok && baseValue == value {
+			removeEnvKey(environment, name)
 		}
 	}
 }
@@ -2925,14 +2944,13 @@ func retainChangedEnvironment(environment, explicit, base map[string]string) {
 // none. Startup and an in-place restart share it.
 func initializeLaunchEnvironment(config *core.WorkerLaunchConfig, startupDirectory string) {
 	// The config owns its maps, as Rust's does; the caller's stay untouched.
-	config.TargetEnvironment = maps.Clone(config.TargetEnvironment)
-	environment := maps.Clone(config.TargetEnvironment)
-	if environment == nil {
-		environment = map[string]string{}
-	}
-	maps.Copy(environment, config.Environment)
+	targetEnvironment := make(map[string]string, len(config.TargetEnvironment))
+	applyEnvOverrides(targetEnvironment, config.TargetEnvironment)
+	config.TargetEnvironment = targetEnvironment
+	environment := maps.Clone(targetEnvironment)
+	applyEnvOverrides(environment, config.Environment)
 	for _, directive := range []string{core.SessionNitroMbxEnv, core.SessionGitConfigIncludePath, core.FastinoKeyEnvironment} {
-		delete(environment, directive)
+		removeEnvKey(environment, directive)
 	}
 	config.Environment = environment
 	resolveRelativeHarnessHome(config, startupDirectory)
@@ -2950,10 +2968,14 @@ func initializeLaunchEnvironment(config *core.WorkerLaunchConfig, startupDirecto
 // caches come from exactly the variables the ACP launch sees, with
 // ExcludedEnvironment already removed.
 func harnessSandbox(config *core.WorkerLaunchConfig, launchEnvironment map[string]string) gitHarnessSandbox {
+	return harnessSandboxWithDirectories(config, acpSessionDirectories(config, launchEnvironment))
+}
+
+func harnessSandboxWithDirectories(config *core.WorkerLaunchConfig, directories []string) gitHarnessSandbox {
 	gitRoots := append([]string{config.Cwd}, config.AdditionalDirectories...)
 	approvedRoots := append(slices.Clone(gitRoots), config.WritableDirectories...)
 	return gitHarnessSandbox{
-		directories:   acpSessionDirectories(config, launchEnvironment),
+		directories:   slices.Clone(directories),
 		gitRoots:      gitRoots,
 		approvedRoots: approvedRoots,
 	}
@@ -2961,18 +2983,17 @@ func harnessSandbox(config *core.WorkerLaunchConfig, launchEnvironment map[strin
 
 // acpSessionDirectories is acpAdditionalDirectories plus the tool-cache
 // directories the session environment names. The ACP launch and the
-// harness's own sandbox profile both start from this one list, so they
-// cannot disagree.
+// harness's own sandbox profile both consume a single captured snapshot from
+// resolveSessionDirectories so they cannot disagree.
 func acpSessionDirectories(config *core.WorkerLaunchConfig, environment map[string]string) []string {
-	directories := acpAdditionalDirectories(config)
-	extendWritableDirectories(config.Harness, environment, &directories)
-	return directories
+	return resolveSessionDirectories(config, environment).additional
 }
 
 // preparedHarnessEnvironment is what prepareHarnessEnvironment hands the
 // launch.
 type preparedHarnessEnvironment struct {
-	launch *PreparedHarnessLaunch
+	launch             *PreparedHarnessLaunch
+	sessionDirectories resolvedSessionDirectories
 	// gitSetup is the launch's Git setup generation, which the holder
 	// publishes once the launch is accepted or removes.
 	gitSetup                     *gitSetup
@@ -2992,6 +3013,14 @@ type profileCapabilities struct {
 	reviewTools     bool
 }
 
+// Codex's Windows bridge has no direct hook yet, so wake at turn boundaries.
+func codexMailboxDeliveryMode(provider *core.CodexProvider) core.MailboxDeliveryMode {
+	if runtime.GOOS == "windows" {
+		return core.MailboxDeliveryModeTurnBoundary
+	}
+	return core.MailboxDeliveryModeForCodexProvider(provider)
+}
+
 // applyProfileConfiguration runs the profile configurators that write the
 // live harness home (Phase B of a staged reload, after the old bridge is
 // retired), then links the build cache configuration. baseEnvironment is
@@ -3004,9 +3033,11 @@ func applyProfileConfiguration(
 	config *core.WorkerLaunchConfig,
 	capabilities profileCapabilities,
 	baseEnvironment map[string]string,
+	additionalDirectories []string,
 	status *async.WatchCell[preparationSnapshot],
 ) (profileRegistration bool, boundaryMailboxHookAvailable bool, mailboxDeliveryMode *core.MailboxDeliveryMode, err error) {
 	credentialsEndpoint, credentialsErr := credentialEndpoint(config)
+
 	credentialHome := func() (string, error) {
 		if credentialsErr != nil {
 			return "", errors.New(credentialsErr.Error())
@@ -3038,7 +3069,7 @@ func applyProfileConfiguration(
 		if environment == nil {
 			environment = map[string]string{}
 		}
-		maps.Copy(environment, nativeExplicitEnvironment)
+		applyEnvOverrides(environment, nativeExplicitEnvironment)
 		config.Environment, err = boundedBlockingPreparationStep(ctx, &budget, func(stepCtx context.Context) (map[string]string, error) {
 			if stepCtx.Err() != nil {
 				return nil, errors.New("preparation cancelled before configuring command permissions")
@@ -3052,6 +3083,15 @@ func applyProfileConfiguration(
 		if err != nil {
 			return false, false, nil, err
 		}
+	}
+
+	linkCache := func() error {
+		cacheEnvironment := maps.Clone(baseEnvironment)
+		if cacheEnvironment == nil {
+			cacheEnvironment = map[string]string{}
+		}
+		applyEnvOverrides(cacheEnvironment, config.Environment)
+		return linkBuildCacheConfiguration(ctx, cacheEnvironment)
 	}
 
 	switch {
@@ -3068,7 +3108,11 @@ func applyProfileConfiguration(
 		environment := maps.Clone(config.Environment)
 		policy := config.ExecutionPolicy
 		subtleSubagents := config.SubtleSubagents
-		sandbox := harnessSandbox(config, baseEnvironment)
+		sandbox := harnessSandboxWithDirectories(config, additionalDirectories)
+		var codexSandbox *gitHarnessSandbox
+		if runtime.GOOS != "windows" {
+			codexSandbox = &sandbox
+		}
 		githubSubscribe := config.GithubSubscribe
 		type codexProfile struct {
 			registered  bool
@@ -3079,7 +3123,7 @@ func applyProfileConfiguration(
 			if stepCtx.Err() != nil {
 				return codexProfile{}, errors.New("preparation cancelled before configuring the Codex profile")
 			}
-			registered, err := configureCodexProfile(root, sessionID, home, environment, subagentRole, policy, subtleSubagents, reviewTools, managedSubagent, &sandbox, githubSubscribe)
+			registered, err := configureCodexProfile(root, sessionID, home, environment, subagentRole, policy, subtleSubagents, reviewTools, managedSubagent, codexSandbox, githubSubscribe)
 			if err != nil {
 				return codexProfile{}, err
 			}
@@ -3090,7 +3134,7 @@ func applyProfileConfiguration(
 			if err != nil {
 				return codexProfile{}, fmt.Errorf("resolve the Codex provider for mailbox delivery: %w", err)
 			}
-			return codexProfile{registered, environment, core.MailboxDeliveryModeForCodexProvider(provider)}, nil
+			return codexProfile{registered, environment, codexMailboxDeliveryMode(provider)}, nil
 		})
 		if err != nil {
 			return false, false, nil, err
@@ -3112,31 +3156,34 @@ func applyProfileConfiguration(
 		subtleSubagents := config.SubtleSubagents
 		extraMCPServers := slices.Clone(config.McpServers)
 		policy := config.ExecutionPolicy
-		sandbox := harnessSandbox(config, baseEnvironment)
+		sandbox := harnessSandboxWithDirectories(config, additionalDirectories)
 		if managedSubagent {
 			// Marketplace refreshes on every child start fetch from Git or
 			// HTTP sources; the child's staged plugins are copied from the
 			// person's profile, which keeps refreshing them. The same switch
 			// stops Claude Code's own updater, which the pinned managed
 			// install does not use.
-			if _, ok := config.Environment["DISABLE_AUTOUPDATER"]; !ok {
-				config.Environment["DISABLE_AUTOUPDATER"] = "1"
+			if _, ok := core.LookupEnvironment(config.Environment, "DISABLE_AUTOUPDATER"); !ok {
+				applyEnvOverrides(config.Environment, map[string]string{"DISABLE_AUTOUPDATER": "1"})
 			}
 			// Claude Code otherwise reminds a child that has gone several
 			// steps without text that "the user hasn't heard from you",
 			// prompting status messages nobody reads; the parent sees only
 			// the child's report.
-			if _, ok := config.Environment["CLAUDE_CODE_SILENT_TURN_REMINDER"]; !ok {
-				config.Environment["CLAUDE_CODE_SILENT_TURN_REMINDER"] = "false"
+			if _, ok := core.LookupEnvironment(config.Environment, "CLAUDE_CODE_SILENT_TURN_REMINDER"); !ok {
+				applyEnvOverrides(config.Environment, map[string]string{"CLAUDE_CODE_SILENT_TURN_REMINDER": "false"})
 			}
 		}
-		// config.Environment keeps only overrides; the login shell's HOME,
-		// which the harness inherits, is in the base environment.
+		// Use the same account-home choice as the rest of the worker. Windows
+		// Claude reads USERPROFILE even when HOME names another directory.
+		mergedEnvironment := maps.Clone(baseEnvironment)
+		if mergedEnvironment == nil {
+			mergedEnvironment = map[string]string{}
+		}
+		applyEnvOverrides(mergedEnvironment, config.Environment)
 		var userHome *string
-		if home, ok := config.Environment["HOME"]; ok {
-			userHome = &home
-		} else if home, ok := baseEnvironment["HOME"]; ok {
-			userHome = &home
+		if resolved, ok := homeFromEnvironment(mergedEnvironment); ok {
+			userHome = &resolved
 		}
 		githubSubscribe := config.GithubSubscribe
 		type claudeProfile struct {
@@ -3166,8 +3213,10 @@ func applyProfileConfiguration(
 					return claudeProfile{}, err
 				}
 			}
-			if err := configureClaudeGitSandbox(root, sessionID, home, policy, &sandbox); err != nil {
-				return claudeProfile{}, err
+			if runtime.GOOS != "windows" {
+				if err := configureClaudeGitSandbox(root, sessionID, home, policy, &sandbox); err != nil {
+					return claudeProfile{}, err
+				}
 			}
 			return claudeProfile{registered, mailboxHookAvailable}, nil
 		})
@@ -3303,13 +3352,10 @@ func applyProfileConfiguration(
 		}
 		profileRegistration = false
 	}
-	cacheEnvironment := maps.Clone(baseEnvironment)
-	if cacheEnvironment == nil {
-		cacheEnvironment = map[string]string{}
-	}
-	maps.Copy(cacheEnvironment, config.Environment)
-	if err := linkBuildCacheConfiguration(ctx, cacheEnvironment); err != nil {
-		return false, false, nil, err
+	if supportsToolCache() {
+		if err := linkCache(); err != nil {
+			return false, false, nil, err
+		}
 	}
 	return profileRegistration, boundaryMailboxHookAvailable, mailboxDeliveryMode, nil
 }
@@ -3323,20 +3369,20 @@ func applyProfileEnvironmentDelta(config *core.WorkerLaunchConfig, before map[st
 		spec.Environment = map[string]string{}
 	}
 	for name := range before {
-		if _, ok := config.Environment[name]; !ok {
-			delete(environment, name)
-			delete(spec.Environment, name)
+		if _, ok := core.LookupEnvironment(config.Environment, name); !ok {
+			removeEnvKey(environment, name)
+			removeEnvKey(spec.Environment, name)
 		}
 	}
 	for name, value := range config.Environment {
-		if previous, ok := before[name]; !ok || previous != value {
-			environment[name] = value
-			spec.Environment[name] = value
+		if previous, ok := core.LookupEnvironment(before, name); !ok || previous != value {
+			applyEnvOverrides(environment, map[string]string{name: value})
+			applyEnvOverrides(spec.Environment, map[string]string{name: value})
 		}
 	}
 	for _, name := range append(slices.Clone(config.ExcludedEnvironment), core.FastinoKeyEnvironment) {
-		delete(environment, name)
-		delete(spec.Environment, name)
+		removeEnvKey(environment, name)
+		removeEnvKey(spec.Environment, name)
 	}
 }
 
@@ -3362,7 +3408,7 @@ func prepareHarnessEnvironment(
 		managedSubagent: prepared.managedSubagent,
 		subagentRole:    prepared.subagentRole,
 		reviewTools:     config.ReviewTools(),
-	}, prepared.launch.environment, status)
+	}, prepared.launch.environment, prepared.sessionDirectories.additional, status)
 	if err != nil {
 		// Rust drops the prepared launch: its leases and Git setup go.
 		prepared.launch.Release()
@@ -3391,6 +3437,18 @@ func prepareHarnessPrivate(
 	relay *RelayCell,
 	status *async.WatchCell[preparationSnapshot],
 	recordLaunchBaseline bool,
+) (*preparedHarnessEnvironment, error) {
+	return prepareHarnessPrivateWithLoginTimeout(ctx, root, config, relay, status, recordLaunchBaseline, localPreparationStepTimeout)
+}
+
+func prepareHarnessPrivateWithLoginTimeout(
+	ctx context.Context,
+	root string,
+	config *core.WorkerLaunchConfig,
+	relay *RelayCell,
+	status *async.WatchCell[preparationSnapshot],
+	recordLaunchBaseline bool,
+	loginTimeout time.Duration,
 ) (_ *preparedHarnessEnvironment, err error) {
 	// setup is the launch's Git setup generation while this function holds
 	// it. Every exit but the successful return, which hands it to the
@@ -3416,7 +3474,7 @@ func prepareHarnessPrivate(
 	if role, ok := config.SubagentMCPRole(); ok {
 		subagentRole = &role
 	}
-	loginBudget, err := preparationStep(ctx, root, status, "login-resolve", localPreparationStepTimeout)
+	loginBudget, err := preparationStep(ctx, root, status, "login-resolve", loginTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -3424,7 +3482,7 @@ func prepareHarnessPrivate(
 	// Podman supplies its provisioned config path separately because root
 	// worker processes can have HOME=/root.
 	var workerHome *string
-	if home, ok := os.LookupEnv("HOME"); ok {
+	if home, ok := homeFromProcess(); ok {
 		workerHome = &home
 	}
 	baseEnvironment, err := boundedPreparationStep(ctx, &loginBudget, func(ctx context.Context) (map[string]string, error) {
@@ -3451,32 +3509,43 @@ func prepareHarnessPrivate(
 	if sessionEnvironment == nil {
 		sessionEnvironment = map[string]string{}
 	}
-	recordRawLaunch := config.Environment[core.SessionRawLaunchRecordEnv] == "1"
-	maps.Copy(sessionEnvironment, config.Environment)
+	rawLaunch, _ := core.LookupEnvironment(config.Environment, core.SessionRawLaunchRecordEnv)
+	recordRawLaunch := rawLaunch == "1"
+	applyEnvOverrides(sessionEnvironment, config.Environment)
 	for _, name := range []string{core.SessionGitConfigIncludePath, core.SessionManagedSubagentEnv, core.SessionRawLaunchRecordEnv, core.SessionMessageMCPEnv, core.SessionProjectToolsRoots} {
-		delete(sessionEnvironment, name)
+		removeEnvKey(sessionEnvironment, name)
 	}
-	if err := restoreMbxLauncher(root, workerHome, sessionEnvironment); err != nil {
-		return nil, err
+	if supportsToolCache() {
+		if err := restoreMbxLauncher(root, workerHome, sessionEnvironment); err != nil {
+			return nil, err
+		}
 	}
 	noGithubCredentials := config.NoGithubCredentials
+	if noGithubCredentials {
+		config.ExcludedEnvironment = credentialFreeExclusions(config.ExcludedEnvironment, sessionEnvironment)
+	}
 	var gitConfigInclude *string
-	if include, ok := config.TargetEnvironment[core.SessionGitConfigIncludePath]; ok {
+	if include, ok := core.LookupEnvironment(config.TargetEnvironment, core.SessionGitConfigIncludePath); ok {
 		gitConfigInclude = &include
 	}
 	explicitEnvironment := maps.Clone(config.Environment)
-	delete(explicitEnvironment, core.SessionManagedSubagentEnv)
-	delete(explicitEnvironment, core.SessionRawLaunchRecordEnv)
-	delete(explicitEnvironment, core.SessionMessageMCPEnv)
+	removeEnvKey(explicitEnvironment, core.SessionManagedSubagentEnv)
+	removeEnvKey(explicitEnvironment, core.SessionRawLaunchRecordEnv)
+	removeEnvKey(explicitEnvironment, core.SessionMessageMCPEnv)
 	// Credential sync installs the session's slopcop login in its harness
 	// home.
 	slopcopEndpoint, slopcopErr := credentialsEndpoint, credentialsErr
 	restoreConfigHome := config.Harness.HomeEnv() == "XDG_CONFIG_HOME"
 	var personConfigHome *string
-	if value, ok := baseEnvironment["XDG_CONFIG_HOME"]; ok {
+	if value, ok := core.LookupEnvironment(baseEnvironment, "XDG_CONFIG_HOME"); ok {
 		personConfigHome = &value
 	}
 	initialLaunch := status != nil
+	type launcherRequest struct {
+		bin   string
+		names []string
+	}
+	var launchers []launcherRequest
 	gitSetupHandoff := newStepHandoff((*gitSetup).remove)
 	// The step owns the environment it edits (Rust moves it into the
 	// closure): a cancelled preparation assigns sessionEnvironment while the
@@ -3499,8 +3568,15 @@ func prepareHarnessPrivate(
 				gitSetupHandoff.deliver(setup)
 			}
 		}()
+		install := launcherInstaller(installLaunchers)
+		if sessionLaunchersArePrograms {
+			install = func(bin string, names ...string) error {
+				launchers = append(launchers, launcherRequest{bin: bin, names: slices.Clone(names)})
+				return nil
+			}
+		}
 		tokenPath := filepath.Join(root, "github-token")
-		if err := configureGitSetup(setup.path, tokenPath, gitEnvironment, workerHome, gitConfigInclude, noGithubCredentials); err != nil {
+		if err := configureGitSetupWithInstaller(stepCtx, setup.path, tokenPath, gitEnvironment, workerHome, gitConfigInclude, noGithubCredentials, install); err != nil {
 			return nil, err
 		}
 		if initialLaunch && noGithubCredentials {
@@ -3511,8 +3587,8 @@ func prepareHarnessPrivate(
 			}
 		}
 		if slopcopErr != nil {
-			slog.Warn("slopcop wrapper not installed: " + slopcopErr.Error())
-		} else if err := ConfigureSlopcopCLI(setup.path, filepath.Join(slopcopEndpoint.Home, core.LoginFile), restoreConfigHome, personConfigHome); err != nil {
+			slog.Warn("slopcop wrapper not installed", "error", slopcopErr)
+		} else if err := configureSlopcopCLI(setup.path, filepath.Join(slopcopEndpoint.Home, core.LoginFile), restoreConfigHome, personConfigHome, install); err != nil {
 			return nil, err
 		}
 		retainChangedEnvironment(gitEnvironment, explicitEnvironment, baseEnvironment)
@@ -3523,6 +3599,45 @@ func prepareHarnessPrivate(
 		return nil, err
 	}
 	setup, _ = gitSetupHandoff.take()
+	if sessionLaunchersArePrograms {
+		// Only store work waits without a deadline. The setup remains owned by
+		// its writer until installation finishes or cancellation releases it.
+		launcherBudget, err := preparationStep(ctx, root, status, "launcher-preparation", 0)
+		if err != nil {
+			return nil, err
+		}
+		launcherHandoff := newStepHandoff((*gitSetup).remove)
+		storePath := config.WindowsWorkerStore
+		ownedSetup := setup
+		setup = nil
+		_, err = boundedBlockingPreparationStep(ctx, &launcherBudget, func(stepCtx context.Context) (_ struct{}, err error) {
+			defer func() {
+				if err != nil {
+					ownedSetup.remove()
+				} else {
+					launcherHandoff.deliver(ownedSetup)
+				}
+			}()
+			if err := stepCtx.Err(); err != nil {
+				return struct{}{}, err
+			}
+			install, err := sessionLauncherInstaller(stepCtx, root, storePath, ownedSetup)
+			if err != nil {
+				return struct{}{}, err
+			}
+			for _, request := range launchers {
+				if err := install(request.bin, request.names...); err != nil {
+					return struct{}{}, err
+				}
+			}
+			return struct{}{}, nil
+		})
+		if err != nil {
+			launcherHandoff.abandon()
+			return nil, err
+		}
+		setup, _ = launcherHandoff.take()
+	}
 	// Persist only explicit and Mjolnir-generated overrides, never shell
 	// exports.
 	config.Environment = maps.Clone(sessionEnvironment)
@@ -3654,12 +3769,40 @@ func prepareHarnessPrivate(
 		if preparedHarness.Spec.Environment == nil {
 			preparedHarness.Spec.Environment = map[string]string{}
 		}
-		maps.Copy(preparedHarness.Spec.Environment, preparedHarness.environment)
+		applyEnvOverrides(preparedHarness.Spec.Environment, preparedHarness.environment)
+	}
+	dirBudget, err := preparationStep(ctx, root, status, "session-directories", localPreparationStepTimeout)
+	if err != nil {
+		preparedHarness.Release()
+		return nil, err
+	}
+	dirConfig := *config
+	dirConfig.AdditionalDirectories = slices.Clone(config.AdditionalDirectories)
+	dirConfig.WritableDirectories = slices.Clone(config.WritableDirectories)
+	if config.ProjectMemory != nil {
+		memory := *config.ProjectMemory
+		dirConfig.ProjectMemory = &memory
+	}
+	dirEnvironment := maps.Clone(preparedHarness.environment)
+	sessionDirectories, err := boundedBlockingPreparationStep(ctx, &dirBudget, func(stepCtx context.Context) (resolvedSessionDirectories, error) {
+		if stepCtx.Err() != nil {
+			return resolvedSessionDirectories{}, errors.New("preparation cancelled before resolving session directories")
+		}
+		return resolveSessionDirectories(&dirConfig, dirEnvironment), nil
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			preparedHarness.Release()
+			return nil, err
+		}
+		slog.Warn("could not resolve host mbx storage directories in time; continuing without extra mbx sandbox roots", "error", err)
+		sessionDirectories = resolveSessionDirectoriesWithHostMbx(config, preparedHarness.environment, false)
 	}
 	accepted := setup
 	setup = nil
 	return &preparedHarnessEnvironment{
 		launch:              preparedHarness,
+		sessionDirectories:  sessionDirectories,
 		gitSetup:            accepted,
 		managedSubagent:     managedSubagent,
 		subagentRole:        subagentRole,
@@ -3786,6 +3929,7 @@ func prepareAndStartHarness(ctx context.Context, cancel context.CancelFunc, setu
 		root:                 root,
 		config:               config,
 		sessionEnvironment:   preparedHarness.environment,
+		sessionDirectories:   environment.sessionDirectories,
 		supervisorSpec:       preparedHarness.Spec,
 		gitSetup:             heldGitSetup,
 		relay:                relay,
@@ -4235,8 +4379,22 @@ func serveClientWithSharedCredentials(ctx context.Context, stream net.Conn, rela
 			switch envelope.Request.(type) {
 			case core.RelayRequestPrepareSync, core.RelayRequestReadSyncRange, core.RelayRequestReleaseSync:
 				operation := core.RelayRequestMethodName(envelope.Request)
-				response := liveSyncResponse(relay, envelope, &liveSync)
+				response, interrupted := liveSyncResponse(ctx, relay, envelope, &liveSync, frames)
 				releaseMutation()
+				// Aborted: Rust drops the preparation at its await.
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if interrupted != nil {
+					ended, err := interrupted.disconnected()
+					if err != nil {
+						return err
+					}
+					if ended {
+						return nil
+					}
+					return errors.New("protocol error: received a request before the prepare_sync response")
+				}
 				if err := writeLoggedResponse(writer, &response, sessionID, operation); err != nil {
 					return err
 				}
@@ -4327,6 +4485,48 @@ func serveClientWithSharedCredentials(ctx context.Context, stream net.Conn, rela
 					body = compactionError(core.RelayErrorCodeInternal, "wait for a relay change: "+err.Error())
 				}
 				if err := respond(body, "wait_for_change"); err != nil {
+					return err
+				}
+				continue
+			case core.RelayRequestSessionTerminal:
+				// A read waits for output and so holds the connection, as a
+				// wait for a change does: the peer closing ends it at once.
+				type served struct {
+					payload core.RelayResponsePayloadSessionTerminal
+					err     error
+				}
+				serveCtx, stopServing := context.WithCancel(ctx)
+				answered := make(chan served, 1)
+				go func() {
+					if relay.terminals == nil {
+						answered <- served{err: errors.New("this worker hosts no session terminal")}
+						return
+					}
+					payload, err := relay.terminals.Serve(serveCtx, request)
+					answered <- served{payload: payload, err: err}
+				}()
+				var outcome served
+				select {
+				case outcome = <-answered:
+					stopServing()
+				case frame := <-frames:
+					// Nothing waits for the answer: a write into a shell
+					// that is not reading ends when the shell does.
+					stopServing()
+					ended, err := frame.disconnected()
+					if err != nil {
+						return err
+					}
+					if ended {
+						return nil
+					}
+					return errors.New("protocol error: received a request before the session_terminal response")
+				}
+				var body core.RelayResponseBody = core.RelayResponseBodyOk{Payload: outcome.payload}
+				if outcome.err != nil {
+					body = compactionError(core.RelayErrorCodeInvalidState, outcome.err.Error())
+				}
+				if err := respond(body, "session_terminal"); err != nil {
 					return err
 				}
 				continue
@@ -4459,7 +4659,7 @@ func serveClientWithSharedCredentials(ctx context.Context, stream net.Conn, rela
 							return answered{err: err}
 						}
 						return answered{payload: core.RelayResponsePayloadAttachmentData{Data: base64.StdEncoding.EncodeToString(data)}}
-					case core.RelayRequestAbortLiveBaseline, core.RelayRequestAckMailbox, core.RelayRequestAckRetiredLogin, core.RelayRequestAcknowledge, core.RelayRequestAntigravityStop, core.RelayRequestAttach, core.RelayRequestAwsCredentialsScope, core.RelayRequestAwsCredentialsState, core.RelayRequestBeginLiveBaseline, core.RelayRequestClaimSubagentRequests, core.RelayRequestCommandRetentionStatus, core.RelayRequestCompleteGuardianRequest, core.RelayRequestCompleteHistoryRequest, core.RelayRequestCompleteSubagentRequest, core.RelayRequestCpuUsage, core.RelayRequestCredentialState, core.RelayRequestDiscardHeldMoveCommands, core.RelayRequestDrainMailbox, core.RelayRequestGithubTokenState, core.RelayRequestGuardianRequests, core.RelayRequestHello, core.RelayRequestHistoryQuery, core.RelayRequestHistoryRequests, core.RelayRequestHoldInPlaceMoveDispatch, core.RelayRequestInstallAwsCredentials, core.RelayRequestInstallCredentials, core.RelayRequestInstallGithubToken, core.RelayRequestInstallProjectMemorySnapshot, core.RelayRequestInstallPromptContext, core.RelayRequestInstallSkills, core.RelayRequestInstallSlopcopLogin, core.RelayRequestPollSubagentQueue, core.RelayRequestPrepareSync, core.RelayRequestProjectMemorySnapshot, core.RelayRequestProjectMemoryTransfer, core.RelayRequestReadCheckpointMailbox, core.RelayRequestReadCheckpointMailboxPage, core.RelayRequestReadCheckpointNativeUse, core.RelayRequestReadCheckpointQuotaInput, core.RelayRequestReadCredentials, core.RelayRequestReadLiveBaselinePage, core.RelayRequestReadPendingElicitation, core.RelayRequestReadQueuedCommand, core.RelayRequestReadRetiredLogins, core.RelayRequestReadSyncRange, core.RelayRequestReleaseInPlaceMoveDispatch, core.RelayRequestReleaseSync, core.RelayRequestRemoveAwsCredentials, core.RelayRequestRemoveGithubToken, core.RelayRequestRemoveSlopcopLogin, core.RelayRequestReplaceProjectMemoryTree, core.RelayRequestRequestQuiesce, core.RelayRequestReserveIdle, core.RelayRequestReserveSuspendIdle, core.RelayRequestRespondElicitation, core.RelayRequestRestartHarnessInPlace, core.RelayRequestReviewer, core.RelayRequestSetOperatorAway, core.RelayRequestSetSubagentAdmission, core.RelayRequestSkillsState, core.RelayRequestSlopcopLoginState, core.RelayRequestStatus, core.RelayRequestStopBackgroundTask, core.RelayRequestSubagentRequests, core.RelayRequestSubmit, core.RelayRequestSubmitFront, core.RelayRequestSubmitPeerMailbox, core.RelayRequestUpdateCommandRetention, core.RelayRequestWaitForChange:
+					case core.RelayRequestAbortLiveBaseline, core.RelayRequestRetireFinishedKeys, core.RelayRequestListPinnedFinishedKeys, core.RelayRequestAckMailbox, core.RelayRequestAckRetiredLogin, core.RelayRequestAcknowledge, core.RelayRequestAntigravityStop, core.RelayRequestAttach, core.RelayRequestAwsCredentialsScope, core.RelayRequestAwsCredentialsState, core.RelayRequestBeginLiveBaseline, core.RelayRequestClaimSubagentRequests, core.RelayRequestCommandRetentionStatus, core.RelayRequestCompleteGuardianRequest, core.RelayRequestCompleteHistoryRequest, core.RelayRequestCompleteSubagentRequest, core.RelayRequestCpuUsage, core.RelayRequestCredentialState, core.RelayRequestDiscardHeldMoveCommands, core.RelayRequestDrainMailbox, core.RelayRequestGithubTokenState, core.RelayRequestGuardianRequests, core.RelayRequestHello, core.RelayRequestHistoryQuery, core.RelayRequestHistoryRequests, core.RelayRequestHoldInPlaceMoveDispatch, core.RelayRequestInstallAwsCredentials, core.RelayRequestInstallCredentials, core.RelayRequestInstallGithubToken, core.RelayRequestInstallProjectMemorySnapshot, core.RelayRequestInstallPromptContext, core.RelayRequestInstallSkills, core.RelayRequestInstallSlopcopLogin, core.RelayRequestPollSubagentQueue, core.RelayRequestPrepareSync, core.RelayRequestProjectMemorySnapshot, core.RelayRequestProjectMemoryTransfer, core.RelayRequestReadCheckpointMailbox, core.RelayRequestReadCheckpointMailboxPage, core.RelayRequestReadCheckpointNativeUse, core.RelayRequestReadCheckpointQuotaInput, core.RelayRequestReadCredentials, core.RelayRequestReadLiveBaselinePage, core.RelayRequestReadPendingElicitation, core.RelayRequestReadQueuedCommand, core.RelayRequestReadRetiredLogins, core.RelayRequestReadSyncRange, core.RelayRequestReleaseInPlaceMoveDispatch, core.RelayRequestReleaseSync, core.RelayRequestRemoveAwsCredentials, core.RelayRequestRemoveGithubToken, core.RelayRequestRemoveSlopcopLogin, core.RelayRequestReplaceProjectMemoryTree, core.RelayRequestRequestQuiesce, core.RelayRequestReserveIdle, core.RelayRequestReserveSuspendIdle, core.RelayRequestRespondElicitation, core.RelayRequestRestartHarnessInPlace, core.RelayRequestReviewer, core.RelayRequestSessionTerminal, core.RelayRequestSetOperatorAway, core.RelayRequestSetSubagentAdmission, core.RelayRequestSkillsState, core.RelayRequestSlopcopLoginState, core.RelayRequestStatus, core.RelayRequestStopBackgroundTask, core.RelayRequestSubagentRequests, core.RelayRequestSubmit, core.RelayRequestSubmitFront, core.RelayRequestSubmitPeerMailbox, core.RelayRequestUpdateCommandRetention, core.RelayRequestWaitForChange:
 						panic("unreachable")
 					}
 					panic("unreachable")
@@ -4541,7 +4741,7 @@ func serveClientWithSharedCredentials(ctx context.Context, stream net.Conn, rela
 							return answered{err: err}
 						}
 						return answered{payload: core.RelayResponsePayloadRetiredLoginAcknowledged{}}
-					case core.RelayRequestAbortLiveBaseline, core.RelayRequestAckMailbox, core.RelayRequestAcknowledge, core.RelayRequestAntigravityStop, core.RelayRequestAttach, core.RelayRequestAttachmentPresent, core.RelayRequestAwsCredentialsScope, core.RelayRequestAwsCredentialsState, core.RelayRequestBeginLiveBaseline, core.RelayRequestClaimSubagentRequests, core.RelayRequestCommandRetentionStatus, core.RelayRequestCompleteGuardianRequest, core.RelayRequestCompleteHistoryRequest, core.RelayRequestCompleteSubagentRequest, core.RelayRequestCpuUsage, core.RelayRequestCredentialState, core.RelayRequestDiscardHeldMoveCommands, core.RelayRequestDrainMailbox, core.RelayRequestFileAttachmentPresent, core.RelayRequestGithubTokenState, core.RelayRequestGuardianRequests, core.RelayRequestHello, core.RelayRequestHistoryQuery, core.RelayRequestHistoryRequests, core.RelayRequestHoldInPlaceMoveDispatch, core.RelayRequestInstallAttachment, core.RelayRequestInstallAwsCredentials, core.RelayRequestInstallCredentials, core.RelayRequestInstallFileAttachment, core.RelayRequestInstallGithubToken, core.RelayRequestInstallProjectMemorySnapshot, core.RelayRequestInstallPromptContext, core.RelayRequestInstallSkills, core.RelayRequestInstallSlopcopLogin, core.RelayRequestPollSubagentQueue, core.RelayRequestPrepareSync, core.RelayRequestProjectMemorySnapshot, core.RelayRequestProjectMemoryTransfer, core.RelayRequestReadAttachment, core.RelayRequestReadCheckpointMailbox, core.RelayRequestReadCheckpointMailboxPage, core.RelayRequestReadCheckpointNativeUse, core.RelayRequestReadCheckpointQuotaInput, core.RelayRequestReadCredentials, core.RelayRequestReadFileAttachment, core.RelayRequestReadLiveBaselinePage, core.RelayRequestReadPendingElicitation, core.RelayRequestReadQueuedCommand, core.RelayRequestReadSyncRange, core.RelayRequestReleaseInPlaceMoveDispatch, core.RelayRequestReleaseSync, core.RelayRequestRemoveAwsCredentials, core.RelayRequestRemoveGithubToken, core.RelayRequestRemoveSlopcopLogin, core.RelayRequestReplaceProjectMemoryTree, core.RelayRequestRequestQuiesce, core.RelayRequestReserveIdle, core.RelayRequestReserveSuspendIdle, core.RelayRequestRespondElicitation, core.RelayRequestRestartHarnessInPlace, core.RelayRequestReviewer, core.RelayRequestSetOperatorAway, core.RelayRequestSetSubagentAdmission, core.RelayRequestSkillsState, core.RelayRequestSlopcopLoginState, core.RelayRequestStatus, core.RelayRequestStopBackgroundTask, core.RelayRequestSubagentRequests, core.RelayRequestSubmit, core.RelayRequestSubmitFront, core.RelayRequestSubmitPeerMailbox, core.RelayRequestUpdateCommandRetention, core.RelayRequestWaitForChange:
+					case core.RelayRequestAbortLiveBaseline, core.RelayRequestRetireFinishedKeys, core.RelayRequestListPinnedFinishedKeys, core.RelayRequestAckMailbox, core.RelayRequestAcknowledge, core.RelayRequestAntigravityStop, core.RelayRequestAttach, core.RelayRequestAttachmentPresent, core.RelayRequestAwsCredentialsScope, core.RelayRequestAwsCredentialsState, core.RelayRequestBeginLiveBaseline, core.RelayRequestClaimSubagentRequests, core.RelayRequestCommandRetentionStatus, core.RelayRequestCompleteGuardianRequest, core.RelayRequestCompleteHistoryRequest, core.RelayRequestCompleteSubagentRequest, core.RelayRequestCpuUsage, core.RelayRequestCredentialState, core.RelayRequestDiscardHeldMoveCommands, core.RelayRequestDrainMailbox, core.RelayRequestFileAttachmentPresent, core.RelayRequestGithubTokenState, core.RelayRequestGuardianRequests, core.RelayRequestHello, core.RelayRequestHistoryQuery, core.RelayRequestHistoryRequests, core.RelayRequestHoldInPlaceMoveDispatch, core.RelayRequestInstallAttachment, core.RelayRequestInstallAwsCredentials, core.RelayRequestInstallCredentials, core.RelayRequestInstallFileAttachment, core.RelayRequestInstallGithubToken, core.RelayRequestInstallProjectMemorySnapshot, core.RelayRequestInstallPromptContext, core.RelayRequestInstallSkills, core.RelayRequestInstallSlopcopLogin, core.RelayRequestPollSubagentQueue, core.RelayRequestPrepareSync, core.RelayRequestProjectMemorySnapshot, core.RelayRequestProjectMemoryTransfer, core.RelayRequestReadAttachment, core.RelayRequestReadCheckpointMailbox, core.RelayRequestReadCheckpointMailboxPage, core.RelayRequestReadCheckpointNativeUse, core.RelayRequestReadCheckpointQuotaInput, core.RelayRequestReadCredentials, core.RelayRequestReadFileAttachment, core.RelayRequestReadLiveBaselinePage, core.RelayRequestReadPendingElicitation, core.RelayRequestReadQueuedCommand, core.RelayRequestReadSyncRange, core.RelayRequestReleaseInPlaceMoveDispatch, core.RelayRequestReleaseSync, core.RelayRequestRemoveAwsCredentials, core.RelayRequestRemoveGithubToken, core.RelayRequestRemoveSlopcopLogin, core.RelayRequestReplaceProjectMemoryTree, core.RelayRequestRequestQuiesce, core.RelayRequestReserveIdle, core.RelayRequestReserveSuspendIdle, core.RelayRequestRespondElicitation, core.RelayRequestRestartHarnessInPlace, core.RelayRequestReviewer, core.RelayRequestSessionTerminal, core.RelayRequestSetOperatorAway, core.RelayRequestSetSubagentAdmission, core.RelayRequestSkillsState, core.RelayRequestSlopcopLoginState, core.RelayRequestStatus, core.RelayRequestStopBackgroundTask, core.RelayRequestSubagentRequests, core.RelayRequestSubmit, core.RelayRequestSubmitFront, core.RelayRequestSubmitPeerMailbox, core.RelayRequestUpdateCommandRetention, core.RelayRequestWaitForChange:
 						panic("unreachable")
 					}
 					panic("unreachable")
@@ -4761,7 +4961,7 @@ func serveClientWithSharedCredentials(ctx context.Context, stream net.Conn, rela
 						}
 						return nil
 					}
-				case core.RelayRequestAbortLiveBaseline, core.RelayRequestAckMailbox, core.RelayRequestAckRetiredLogin, core.RelayRequestAcknowledge, core.RelayRequestAntigravityStop, core.RelayRequestAttach, core.RelayRequestAttachmentPresent, core.RelayRequestAwsCredentialsScope, core.RelayRequestAwsCredentialsState, core.RelayRequestBeginLiveBaseline, core.RelayRequestClaimSubagentRequests, core.RelayRequestCommandRetentionStatus, core.RelayRequestCompleteGuardianRequest, core.RelayRequestCompleteHistoryRequest, core.RelayRequestCompleteSubagentRequest, core.RelayRequestCpuUsage, core.RelayRequestCredentialState, core.RelayRequestDiscardHeldMoveCommands, core.RelayRequestDrainMailbox, core.RelayRequestFileAttachmentPresent, core.RelayRequestGithubTokenState, core.RelayRequestGuardianRequests, core.RelayRequestHello, core.RelayRequestHoldInPlaceMoveDispatch, core.RelayRequestInstallAttachment, core.RelayRequestInstallAwsCredentials, core.RelayRequestInstallCredentials, core.RelayRequestInstallFileAttachment, core.RelayRequestInstallGithubToken, core.RelayRequestInstallProjectMemorySnapshot, core.RelayRequestInstallPromptContext, core.RelayRequestInstallSkills, core.RelayRequestInstallSlopcopLogin, core.RelayRequestPollSubagentQueue, core.RelayRequestPrepareSync, core.RelayRequestProjectMemorySnapshot, core.RelayRequestProjectMemoryTransfer, core.RelayRequestReadAttachment, core.RelayRequestReadCheckpointMailbox, core.RelayRequestReadCheckpointMailboxPage, core.RelayRequestReadCheckpointNativeUse, core.RelayRequestReadCheckpointQuotaInput, core.RelayRequestReadCredentials, core.RelayRequestReadFileAttachment, core.RelayRequestReadLiveBaselinePage, core.RelayRequestReadPendingElicitation, core.RelayRequestReadQueuedCommand, core.RelayRequestReadRetiredLogins, core.RelayRequestReadSyncRange, core.RelayRequestReleaseInPlaceMoveDispatch, core.RelayRequestReleaseSync, core.RelayRequestRemoveAwsCredentials, core.RelayRequestRemoveGithubToken, core.RelayRequestRemoveSlopcopLogin, core.RelayRequestReplaceProjectMemoryTree, core.RelayRequestRequestQuiesce, core.RelayRequestReserveIdle, core.RelayRequestReserveSuspendIdle, core.RelayRequestRespondElicitation, core.RelayRequestRestartHarnessInPlace, core.RelayRequestReviewer, core.RelayRequestSetOperatorAway, core.RelayRequestSetSubagentAdmission, core.RelayRequestSkillsState, core.RelayRequestSlopcopLoginState, core.RelayRequestStatus, core.RelayRequestStopBackgroundTask, core.RelayRequestSubagentRequests, core.RelayRequestSubmit, core.RelayRequestSubmitFront, core.RelayRequestSubmitPeerMailbox, core.RelayRequestUpdateCommandRetention, core.RelayRequestWaitForChange:
+				case core.RelayRequestAbortLiveBaseline, core.RelayRequestRetireFinishedKeys, core.RelayRequestListPinnedFinishedKeys, core.RelayRequestAckMailbox, core.RelayRequestAckRetiredLogin, core.RelayRequestAcknowledge, core.RelayRequestAntigravityStop, core.RelayRequestAttach, core.RelayRequestAttachmentPresent, core.RelayRequestAwsCredentialsScope, core.RelayRequestAwsCredentialsState, core.RelayRequestBeginLiveBaseline, core.RelayRequestClaimSubagentRequests, core.RelayRequestCommandRetentionStatus, core.RelayRequestCompleteGuardianRequest, core.RelayRequestCompleteHistoryRequest, core.RelayRequestCompleteSubagentRequest, core.RelayRequestCpuUsage, core.RelayRequestCredentialState, core.RelayRequestDiscardHeldMoveCommands, core.RelayRequestDrainMailbox, core.RelayRequestFileAttachmentPresent, core.RelayRequestGithubTokenState, core.RelayRequestGuardianRequests, core.RelayRequestHello, core.RelayRequestHoldInPlaceMoveDispatch, core.RelayRequestInstallAttachment, core.RelayRequestInstallAwsCredentials, core.RelayRequestInstallCredentials, core.RelayRequestInstallFileAttachment, core.RelayRequestInstallGithubToken, core.RelayRequestInstallProjectMemorySnapshot, core.RelayRequestInstallPromptContext, core.RelayRequestInstallSkills, core.RelayRequestInstallSlopcopLogin, core.RelayRequestPollSubagentQueue, core.RelayRequestPrepareSync, core.RelayRequestProjectMemorySnapshot, core.RelayRequestProjectMemoryTransfer, core.RelayRequestReadAttachment, core.RelayRequestReadCheckpointMailbox, core.RelayRequestReadCheckpointMailboxPage, core.RelayRequestReadCheckpointNativeUse, core.RelayRequestReadCheckpointQuotaInput, core.RelayRequestReadCredentials, core.RelayRequestReadFileAttachment, core.RelayRequestReadLiveBaselinePage, core.RelayRequestReadPendingElicitation, core.RelayRequestReadQueuedCommand, core.RelayRequestReadRetiredLogins, core.RelayRequestReadSyncRange, core.RelayRequestReleaseInPlaceMoveDispatch, core.RelayRequestReleaseSync, core.RelayRequestRemoveAwsCredentials, core.RelayRequestRemoveGithubToken, core.RelayRequestRemoveSlopcopLogin, core.RelayRequestReplaceProjectMemoryTree, core.RelayRequestRequestQuiesce, core.RelayRequestReserveIdle, core.RelayRequestReserveSuspendIdle, core.RelayRequestRespondElicitation, core.RelayRequestRestartHarnessInPlace, core.RelayRequestReviewer, core.RelayRequestSessionTerminal, core.RelayRequestSetOperatorAway, core.RelayRequestSetSubagentAdmission, core.RelayRequestSkillsState, core.RelayRequestSlopcopLoginState, core.RelayRequestStatus, core.RelayRequestStopBackgroundTask, core.RelayRequestSubagentRequests, core.RelayRequestSubmit, core.RelayRequestSubmitFront, core.RelayRequestSubmitPeerMailbox, core.RelayRequestUpdateCommandRetention, core.RelayRequestWaitForChange:
 					panic("unreachable")
 				}
 				var body core.RelayResponseBody = core.RelayResponseBodyOk{Payload: payload}
@@ -4895,7 +5095,7 @@ func serveClientWithSharedCredentials(ctx context.Context, stream net.Conn, rela
 						default:
 							body = core.RelayResponseBodyOk{Payload: core.RelayResponsePayloadSubagentAdmissionChanged{Open: request.Open}}
 						}
-					case core.RelayRequestAbortLiveBaseline, core.RelayRequestAckMailbox, core.RelayRequestAckRetiredLogin, core.RelayRequestAcknowledge, core.RelayRequestAntigravityStop, core.RelayRequestAttach, core.RelayRequestAttachmentPresent, core.RelayRequestAwsCredentialsScope, core.RelayRequestAwsCredentialsState, core.RelayRequestBeginLiveBaseline, core.RelayRequestCommandRetentionStatus, core.RelayRequestCompleteGuardianRequest, core.RelayRequestCompleteHistoryRequest, core.RelayRequestCpuUsage, core.RelayRequestCredentialState, core.RelayRequestDiscardHeldMoveCommands, core.RelayRequestDrainMailbox, core.RelayRequestFileAttachmentPresent, core.RelayRequestGithubTokenState, core.RelayRequestGuardianRequests, core.RelayRequestHello, core.RelayRequestHistoryQuery, core.RelayRequestHistoryRequests, core.RelayRequestHoldInPlaceMoveDispatch, core.RelayRequestInstallAttachment, core.RelayRequestInstallAwsCredentials, core.RelayRequestInstallCredentials, core.RelayRequestInstallFileAttachment, core.RelayRequestInstallGithubToken, core.RelayRequestInstallProjectMemorySnapshot, core.RelayRequestInstallPromptContext, core.RelayRequestInstallSkills, core.RelayRequestInstallSlopcopLogin, core.RelayRequestPrepareSync, core.RelayRequestProjectMemorySnapshot, core.RelayRequestProjectMemoryTransfer, core.RelayRequestReadAttachment, core.RelayRequestReadCheckpointMailbox, core.RelayRequestReadCheckpointMailboxPage, core.RelayRequestReadCheckpointNativeUse, core.RelayRequestReadCheckpointQuotaInput, core.RelayRequestReadCredentials, core.RelayRequestReadFileAttachment, core.RelayRequestReadLiveBaselinePage, core.RelayRequestReadPendingElicitation, core.RelayRequestReadQueuedCommand, core.RelayRequestReadRetiredLogins, core.RelayRequestReadSyncRange, core.RelayRequestReleaseInPlaceMoveDispatch, core.RelayRequestReleaseSync, core.RelayRequestRemoveAwsCredentials, core.RelayRequestRemoveGithubToken, core.RelayRequestRemoveSlopcopLogin, core.RelayRequestReplaceProjectMemoryTree, core.RelayRequestRequestQuiesce, core.RelayRequestReserveIdle, core.RelayRequestReserveSuspendIdle, core.RelayRequestRespondElicitation, core.RelayRequestRestartHarnessInPlace, core.RelayRequestReviewer, core.RelayRequestSetOperatorAway, core.RelayRequestSkillsState, core.RelayRequestSlopcopLoginState, core.RelayRequestStatus, core.RelayRequestStopBackgroundTask, core.RelayRequestSubmit, core.RelayRequestSubmitFront, core.RelayRequestSubmitPeerMailbox, core.RelayRequestUpdateCommandRetention, core.RelayRequestWaitForChange:
+					case core.RelayRequestAbortLiveBaseline, core.RelayRequestRetireFinishedKeys, core.RelayRequestListPinnedFinishedKeys, core.RelayRequestAckMailbox, core.RelayRequestAckRetiredLogin, core.RelayRequestAcknowledge, core.RelayRequestAntigravityStop, core.RelayRequestAttach, core.RelayRequestAttachmentPresent, core.RelayRequestAwsCredentialsScope, core.RelayRequestAwsCredentialsState, core.RelayRequestBeginLiveBaseline, core.RelayRequestCommandRetentionStatus, core.RelayRequestCompleteGuardianRequest, core.RelayRequestCompleteHistoryRequest, core.RelayRequestCpuUsage, core.RelayRequestCredentialState, core.RelayRequestDiscardHeldMoveCommands, core.RelayRequestDrainMailbox, core.RelayRequestFileAttachmentPresent, core.RelayRequestGithubTokenState, core.RelayRequestGuardianRequests, core.RelayRequestHello, core.RelayRequestHistoryQuery, core.RelayRequestHistoryRequests, core.RelayRequestHoldInPlaceMoveDispatch, core.RelayRequestInstallAttachment, core.RelayRequestInstallAwsCredentials, core.RelayRequestInstallCredentials, core.RelayRequestInstallFileAttachment, core.RelayRequestInstallGithubToken, core.RelayRequestInstallProjectMemorySnapshot, core.RelayRequestInstallPromptContext, core.RelayRequestInstallSkills, core.RelayRequestInstallSlopcopLogin, core.RelayRequestPrepareSync, core.RelayRequestProjectMemorySnapshot, core.RelayRequestProjectMemoryTransfer, core.RelayRequestReadAttachment, core.RelayRequestReadCheckpointMailbox, core.RelayRequestReadCheckpointMailboxPage, core.RelayRequestReadCheckpointNativeUse, core.RelayRequestReadCheckpointQuotaInput, core.RelayRequestReadCredentials, core.RelayRequestReadFileAttachment, core.RelayRequestReadLiveBaselinePage, core.RelayRequestReadPendingElicitation, core.RelayRequestReadQueuedCommand, core.RelayRequestReadRetiredLogins, core.RelayRequestReadSyncRange, core.RelayRequestReleaseInPlaceMoveDispatch, core.RelayRequestReleaseSync, core.RelayRequestRemoveAwsCredentials, core.RelayRequestRemoveGithubToken, core.RelayRequestRemoveSlopcopLogin, core.RelayRequestReplaceProjectMemoryTree, core.RelayRequestRequestQuiesce, core.RelayRequestReserveIdle, core.RelayRequestReserveSuspendIdle, core.RelayRequestRespondElicitation, core.RelayRequestRestartHarnessInPlace, core.RelayRequestReviewer, core.RelayRequestSessionTerminal, core.RelayRequestSetOperatorAway, core.RelayRequestSkillsState, core.RelayRequestSlopcopLoginState, core.RelayRequestStatus, core.RelayRequestStopBackgroundTask, core.RelayRequestSubmit, core.RelayRequestSubmitFront, core.RelayRequestSubmitPeerMailbox, core.RelayRequestUpdateCommandRetention, core.RelayRequestWaitForChange:
 						panic("unreachable")
 					}
 				}
@@ -5049,7 +5249,7 @@ func serveClientWithSharedCredentials(ctx context.Context, stream net.Conn, rela
 				return ctx.Err()
 			}
 			if err != nil {
-				slog.Error("relay request handling failed: "+err.Error(), "session_id", sessionID, "operation", operation)
+				slog.Error("relay request handling failed", "error", err, "session_id", sessionID, "operation", operation)
 				return err
 			}
 			if ok, isOk := response.Body.(core.RelayResponseBodyOk); isOk {
@@ -5530,14 +5730,15 @@ func (g *inPlaceHarnessRestartGuard) Close() {
 // acknowledgement (reloadAck) discards one nobody claimed wherever the
 // reload is dropped.
 type committedReloadAction struct {
-	sharedSubagents *sharedSubagents
-	root            string
-	capabilities    profileCapabilities
-	pending         core.PendingInPlaceReload
-	launchConfig    core.WorkerLaunchConfig
-	diskLaunch      core.WorkerLaunchConfig
-	environment     map[string]string
-	supervisorSpec  AcpSupervisorSpec
+	sharedSubagents       *sharedSubagents
+	root                  string
+	capabilities          profileCapabilities
+	pending               core.PendingInPlaceReload
+	launchConfig          core.WorkerLaunchConfig
+	diskLaunch            core.WorkerLaunchConfig
+	environment           map[string]string
+	additionalDirectories []string
+	supervisorSpec        AcpSupervisorSpec
 
 	mu       sync.Mutex
 	gitSetup *gitSetup
@@ -5764,7 +5965,7 @@ func restartHarnessInPlaceResponse(ctx context.Context, envelope core.RelayReque
 	candidatesHanded := false
 	defer func() {
 		if candidatesDir != nil && !candidatesHanded {
-			candidatesDir.Close()
+			candidatesDir.Close() //nolint:errcheck // directory handle: nothing is written through it
 		}
 	}()
 	// sweepRetired: a committed reload renames the candidate before the
@@ -5780,7 +5981,7 @@ func restartHarnessInPlaceResponse(ctx context.Context, envelope core.RelayReque
 		candidatesHanded = true
 		candidates, candidateID := candidatesDir, *request.CandidateID
 		go func() {
-			defer candidates.Close()
+			defer candidates.Close() //nolint:errcheck // directory handle: nothing is written through it
 			sweepRetiredCandidateIn(candidates, candidateID)
 		}()
 	}
@@ -5835,7 +6036,7 @@ func restartHarnessInPlaceResponse(ctx context.Context, envelope core.RelayReque
 		}
 	}
 	supervisorPath := filepath.Join(relayRoot, "acp-supervisor.json")
-	additionalDirectories := acpSessionDirectories(&launchConfig, prepared.environment)
+	sessionDirectories := environment.sessionDirectories
 	updatedEndpoint, updatedEndpointErr := credentialEndpoint(&launchConfig)
 	updatedCredentials := credentialEndpointResult{endpoint: updatedEndpoint, err: updatedEndpointErr}
 	updatedHarness := launchConfig.Harness
@@ -5856,11 +6057,12 @@ func restartHarnessInPlaceResponse(ctx context.Context, envelope core.RelayReque
 			ExpectedStoreID: restartGuard.expectedStoreID,
 			CandidateID:     candidateID,
 		},
-		gitSetup:       environment.gitSetup,
-		launchConfig:   launchConfig,
-		diskLaunch:     diskLaunch,
-		environment:    maps.Clone(prepared.environment),
-		supervisorSpec: prepared.Spec,
+		gitSetup:              environment.gitSetup,
+		launchConfig:          launchConfig,
+		diskLaunch:            diskLaunch,
+		environment:           maps.Clone(prepared.environment),
+		additionalDirectories: slices.Clone(sessionDirectories.additional),
+		supervisorSpec:        prepared.Spec,
 	}
 	// The coordinator edits its own copy of the spec's environment (Rust
 	// clones the spec); the reload below carries the prepared one.
@@ -5889,7 +6091,8 @@ func restartHarnessInPlaceResponse(ctx context.Context, envelope core.RelayReque
 		ManagedSubagent:       environment.managedSubagent,
 		LaunchConfig:          &launchConfig,
 		Environment:           prepared.environment,
-		AdditionalDirectories: additionalDirectories,
+		AdditionalDirectories: slices.Clone(sessionDirectories.additional),
+		ToolCacheDirectories:  slices.Clone(sessionDirectories.toolCache),
 		SupervisorSpec:        &ReloadSupervisorSpec{Path: supervisorPath, Spec: prepared.Spec},
 		Leases:                prepared,
 		OnRestart:             transition,

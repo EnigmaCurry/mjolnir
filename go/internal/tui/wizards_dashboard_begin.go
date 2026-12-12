@@ -5,13 +5,13 @@
 package tui
 
 import (
-	"fmt"
 	"maps"
 	"slices"
 	"strings"
 
 	"github.com/BrokkAi/mjolnir/go/internal/chat"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
@@ -92,16 +92,6 @@ func (d *DashboardState) recentOfferedProfileID() (string, bool) {
 	return session.LastProfile, true
 }
 
-// defaultOfferedProfileID is the profile a launch that cannot use its own
-// starts from: the most recent launch's profile if still offered, else the
-// first offered one.
-func (d *DashboardState) defaultOfferedProfileID() (string, bool) {
-	if id, ok := d.recentOfferedProfileID(); ok {
-		return id, true
-	}
-	return d.nthOfferedProfile(0)
-}
-
 // defaultNewProfileChoice is the choice the wizard opens on: the most recent
 // launch's profile, else the first row (Auto when a primary list is
 // configured).
@@ -152,7 +142,7 @@ func (d *DashboardState) beginNewWizard() DashboardAction {
 			missing = append(missing, line.Full)
 		}
 		if len(missing) > 0 {
-			d.notices.Set(fmt.Sprintf("No runtime is available here. %s", strings.Join(missing, " ")))
+			d.notices.Set(l10n.F("No runtime is available here. %s", strings.Join(missing, " ")))
 		}
 		return DashboardActionNone{}
 	}
@@ -222,13 +212,13 @@ func (d *DashboardState) beginResumeInWorkspace(sessionID string, workspaceID st
 		var message string
 		switch offer {
 		case wiretypes.SessionOfferActive:
-			message = "This session is active; press Enter to open it."
+			message = l10n.T("This session is active; press Enter to open it.")
 		case wiretypes.SessionOfferMoveQueueHeld, wiretypes.SessionOfferMoveEnvironmentRetained:
-			message = "Retry Move to recover this session."
+			message = l10n.T("Retry Move to recover this session.")
 		case wiretypes.SessionOfferTransitioning, wiretypes.SessionOfferOperationInProgress:
-			message = "This session already has an operation in progress."
+			message = l10n.T("This session already has an operation in progress.")
 		default:
-			message = "This session has no verified recovery copy to resume."
+			message = l10n.T("This session has no verified recovery copy to resume.")
 		}
 		d.notices.Set(message)
 		return DashboardActionNone{}
@@ -249,7 +239,7 @@ func (d *DashboardState) beginResumeInWorkspace(sessionID string, workspaceID st
 	if len(compatible) == 0 || len(d.offeredTargetIndices()) == 0 {
 		notice, ok := d.missingProfilesNotice()
 		if !ok {
-			notice = "Resume needs a profile and a target template."
+			notice = l10n.T("Resume needs a profile and a target template.")
 		}
 		d.notices.Set(notice)
 		return DashboardActionNone{}
@@ -262,7 +252,7 @@ func (d *DashboardState) beginResumeInWorkspace(sessionID string, workspaceID st
 	if session.Subagents != nil {
 		policy = *session.Subagents
 	}
-	delegation := newSubagentDraft(policy).withOracle(session.Oracle, wizardClonedChoice(session.OracleChoice))
+	delegation := newSubagentDraft(policy)
 	d.mode = ModeResume{&ResumeWizard{
 		subagents:   &delegation,
 		sessionID:   session.ID,
@@ -296,14 +286,14 @@ func (d *DashboardState) beginArchiveRestore(wikiID string, title string, profil
 	if !anyProfile || len(d.offeredTargetIndices()) == 0 {
 		notice, ok := d.missingProfilesNotice()
 		if !ok {
-			notice = "Restoring needs a profile and a target template."
+			notice = l10n.T("Restoring needs a profile and a target template.")
 		}
 		d.notices.Set(notice)
 		return DashboardActionNone{}
 	}
 	// A wizard opened now could only end in a refused Restore.
 	if d.archiveRestoreInFlight(wikiID) {
-		d.notices.Set(archiveRestoreInFlight)
+		d.notices.Set(archiveRestoreInFlight.T())
 		return DashboardActionNone{}
 	}
 	// The same lists the wizard indexes into: resumeWizardProfiles for an
@@ -353,7 +343,11 @@ func (d *DashboardState) beginMove() DashboardAction {
 	if selected == nil {
 		return DashboardActionNone{}
 	}
-	session := *selected
+	return d.beginMoveOf(*selected)
+}
+
+// beginMoveOf opens the Move wizard for session.
+func (d *DashboardState) beginMoveOf(session core.SessionRecord) DashboardAction {
 	d.wantAvailabilityCheck()
 	isSubagent := d.state.Get().Subagents.ContainsKey(session.ID)
 	lockedTarget := slices.Index(slices.Sorted(maps.Keys(d.config.Get().Targets)), session.TargetTemplateID)
@@ -365,7 +359,7 @@ func (d *DashboardState) beginMove() DashboardAction {
 	if len(compatible) == 0 || noTarget {
 		notice, ok := d.missingProfilesNotice()
 		if !ok {
-			notice = "Move needs a profile and a target template."
+			notice = l10n.T("Move needs a profile and a target template.")
 		}
 		d.notices.Set(notice)
 		return DashboardActionNone{}
@@ -383,7 +377,7 @@ func (d *DashboardState) beginMove() DashboardAction {
 	if session.Subagents != nil {
 		policy = *session.Subagents
 	}
-	delegation := newSubagentDraft(policy).withOracle(session.Oracle, wizardClonedChoice(session.OracleChoice))
+	delegation := newSubagentDraft(policy)
 	workspaceID := ""
 	if active := d.activeWorkspaceID.Get(); *active != nil {
 		workspaceID = **active
@@ -415,23 +409,23 @@ func (d *DashboardState) beginMove() DashboardAction {
 func (d *DashboardState) BeginMoveRecovery(operation core.MoveOperation) {
 	record := d.state.Get().Sessions.GetShared(operation.Selection.SessionID)
 	if record == nil {
-		d.SetFailureNotice("Move recovery session is no longer available.")
+		d.SetFailureNotice(l10n.T("Move recovery session is no longer available."))
 		return
 	}
 	session := *record
 	if !session.State.IsActive() {
 		d.SetFailureNotice(
-			"Move source is stopped; use Resume with previous settings or retry the retained destination.",
+			l10n.T("Move source is stopped; use Resume with previous settings or retry the retained destination."),
 		)
 		return
 	}
 	if operation.Selection.ProfileID == nil {
-		d.SetFailureNotice("Move recovery has no retained destination profile.")
+		d.SetFailureNotice(l10n.T("Move recovery has no retained destination profile."))
 		return
 	}
 	profileID := *operation.Selection.ProfileID
 	if operation.Selection.TargetTemplateID == nil {
-		d.SetFailureNotice("Move recovery has no retained destination target.")
+		d.SetFailureNotice(l10n.T("Move recovery has no retained destination target."))
 		return
 	}
 	targetID := *operation.Selection.TargetTemplateID
@@ -439,12 +433,12 @@ func (d *DashboardState) BeginMoveRecovery(operation core.MoveOperation) {
 		return candidate.ID == profileID
 	})
 	if profile < 0 {
-		d.SetFailureNotice(fmt.Sprintf("Move profile %s is no longer configured.", profileID))
+		d.SetFailureNotice(l10n.F("Move profile %s is no longer configured.", profileID))
 		return
 	}
 	target := slices.Index(slices.Sorted(maps.Keys(d.config.Get().Targets)), targetID)
 	if target < 0 {
-		d.SetFailureNotice(fmt.Sprintf("Move target %s is no longer configured.", targetID))
+		d.SetFailureNotice(l10n.F("Move target %s is no longer configured.", targetID))
 		return
 	}
 	isSubagent := d.state.Get().Subagents.ContainsKey(session.ID)

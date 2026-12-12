@@ -149,7 +149,7 @@ func (g *Guardian) lockHost(ctx context.Context) (*HostSlot, error) {
 
 // review reviews one permission request. A nil input is no input.
 func (g *Guardian) review(ctx context.Context, request *schema.RequestPermissionRequest, input any, nativeChild bool, bridgeID string) GuardianDecision {
-	deadline := time.Now().Add(core.GuardianReviewTimeout)
+	deadline := time.Now().Add(durationOr(g.spec.guardianReviewTimeout, core.GuardianReviewTimeout))
 	toolCallID := string(request.ToolCall.ToolCallID)
 	if g.spec.TurnContext.GuardianTripped() {
 		slog.Info("several flagged actions were declined this turn; asking the person",
@@ -601,7 +601,11 @@ func reviewerEnvironment(harness core.HarnessKind, environment map[string]string
 		return opencodeReviewerEnvironment(environment)
 	case core.HarnessKindCodex:
 		config := jsonvalue.Object{}
-		if text, ok := environment["CODEX_CONFIG"]; ok {
+		key, text, ok := core.LookupEnvironmentKey(environment, "CODEX_CONFIG")
+		if !ok {
+			key = "CODEX_CONFIG"
+		}
+		if ok {
 			value, err := jsonvalue.Parse([]byte(text))
 			object, isObject := value.(jsonvalue.Object)
 			if err != nil || !isObject {
@@ -639,7 +643,7 @@ func reviewerEnvironment(harness core.HarnessKind, environment map[string]string
 		if err != nil {
 			return nil, err
 		}
-		environment["CODEX_CONFIG"] = string(encoded)
+		applyEnvOverrides(environment, map[string]string{key: string(encoded)})
 		return environment, nil
 	default:
 	}
@@ -763,17 +767,17 @@ func reviewerHostStart(ctx context.Context, spec *LaunchSpec) (*ReviewerHost, er
 	}
 	stdoutRead, stdoutWrite, err := os.Pipe()
 	if err != nil {
-		stdinRead.Close()
-		stdinWrite.Close()
+		stdinRead.Close()  //nolint:errcheck // pipe end: closing it cannot lose data
+		stdinWrite.Close() //nolint:errcheck // pipe end: closing it cannot lose data
 		reviewerRemoveProfile(launch.profile)
 		return nil, err
 	}
 	stderrRead, stderrWrite, err := os.Pipe()
 	if err != nil {
-		stdinRead.Close()
-		stdinWrite.Close()
-		stdoutRead.Close()
-		stdoutWrite.Close()
+		stdinRead.Close()   //nolint:errcheck // pipe end: closing it cannot lose data
+		stdinWrite.Close()  //nolint:errcheck // pipe end: closing it cannot lose data
+		stdoutRead.Close()  //nolint:errcheck // pipe end: closing it cannot lose data
+		stdoutWrite.Close() //nolint:errcheck // pipe end: closing it cannot lose data
 		reviewerRemoveProfile(launch.profile)
 		return nil, err
 	}
@@ -781,13 +785,13 @@ func reviewerHostStart(ctx context.Context, spec *LaunchSpec) (*ReviewerHost, er
 	// Register the bridge with the worker's orphan reaper as it spawns, so
 	// the reaper never takes the exit status its owner awaits.
 	err = core.SpawnChild(command)
-	stdinRead.Close()
-	stdoutWrite.Close()
-	stderrWrite.Close()
+	stdinRead.Close()   //nolint:errcheck // pipe end: closing it cannot lose data
+	stdoutWrite.Close() //nolint:errcheck // pipe end: closing it cannot lose data
+	stderrWrite.Close() //nolint:errcheck // pipe end: closing it cannot lose data
 	if err != nil {
-		stdinWrite.Close()
-		stdoutRead.Close()
-		stderrRead.Close()
+		stdinWrite.Close() //nolint:errcheck // pipe end: closing it cannot lose data
+		stdoutRead.Close() //nolint:errcheck // pipe end: closing it cannot lose data
+		stderrRead.Close() //nolint:errcheck // pipe end: closing it cannot lose data
 		reviewerRemoveProfile(launch.profile)
 		return nil, fmt.Errorf("start the reviewer's %s bridge %s: %w", spec.Harness.DisplayName(), launch.command, err)
 	}
@@ -839,7 +843,7 @@ func reviewerHostStart(ctx context.Context, spec *LaunchSpec) (*ReviewerHost, er
 		stderrTail := make(chan string, 1)
 		go func() {
 			tail, err := readStderrTail(stderrRead)
-			stderrRead.Close()
+			stderrRead.Close() //nolint:errcheck // pipe end: closing it cannot lose data
 			if err != nil {
 				tail = fmt.Sprintf("(stderr unreadable: %s)", err)
 			}

@@ -3,6 +3,8 @@
 package core
 
 import (
+	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 )
@@ -34,9 +36,6 @@ func TestTargetPathsKeepPosixSeparatorsOnAWindowsController(t *testing.T) {
 
 // Rust: the `normalize_tests` module, cfg(unix).
 func TestDotDotCannotMakeAnOutsidePathLookInside(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Unix only, as in Rust")
-	}
 	for _, row := range [][2]string{
 		{"/cache/./a/../targets", "/cache/targets"},
 		{"/cache/../../x", "/x"},
@@ -59,11 +58,13 @@ func TestDotDotCannotMakeAnOutsidePathLookInside(t *testing.T) {
 
 func TestWindowsTargetPathsAreReadTheSameOnEveryController(t *testing.T) {
 	for path, want := range map[string]bool{
-		`C:\Users\dev`:   true,
-		"d:/work":        true,
-		"/work":          false,
-		`C:work`:         false,
-		`\\server\share`: false,
+		`C:\Users\dev`:        true,
+		"d:/work":             true,
+		"/work":               false,
+		`C:work`:              false,
+		`\\server\share`:      false,
+		`//server/share/repo`: false,
+		`\\?\C:\repo`:         false,
 	} {
 		if got := IsWindowsAbsolute(path); got != want {
 			t.Errorf("IsWindowsAbsolute(%q) = %v, want %v", path, got, want)
@@ -90,24 +91,26 @@ func TestWindowsTargetPathsAreReadTheSameOnEveryController(t *testing.T) {
 	if got := JoinForSSH(SshHostOsWindows, `C:\repo`, `D:\other`); got != `D:\other` {
 		t.Errorf("join = %q", got)
 	}
+
 	if got := TextForSSH(SshHostOsWindows, "a/b"); got != `a\b` {
 		t.Errorf("text = %q", got)
 	}
 	if got := TextForSSH(SshHostOsPosix, "a/b"); got != "a/b" {
 		t.Errorf("text = %q", got)
 	}
+	if got := TextForSSH(SshHostOsPosix, `a\b`); got != `a\b` {
+		t.Errorf("POSIX target backslash: %q", got)
+	}
 }
 
-// Rust: the `posix_controller_tests` module, cfg(unix). A POSIX container
-// mount source or cache directory stays a POSIX path on a Linux controller;
-// only a project path may be a Windows drive path.
+// A POSIX container mount source or cache directory stays a POSIX path on a
+// Linux controller; only a project path may be a Windows drive path. On a
+// Windows controller a drive path is this controller's own, so it is absolute
+// on the host there.
 func TestADrivePathIsAbsoluteOnlyForAProject(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Unix only, as in Rust")
-	}
 	for _, path := range []string{"C:/work", `C:\work`, `C:\`} {
-		if IsAbsoluteOnHostOrTarget(path) {
-			t.Errorf("%q is absolute on the host or target", path)
+		if got, want := IsAbsoluteOnHostOrTarget(path), runtime.GOOS == "windows"; got != want {
+			t.Errorf("%q absolute on the host or target = %v, want %v", path, got, want)
 		}
 		if !IsProjectAbsolute(path) {
 			t.Errorf("%q is not project-absolute", path)
@@ -125,9 +128,11 @@ func TestADrivePathIsAbsoluteOnlyForAProject(t *testing.T) {
 	if err := ValidateAdditionalMounts(mount("/work")); err != nil {
 		t.Fatal(err)
 	}
+	// A drive path is a mount source only on the controller it belongs to: a
+	// Windows controller's local engine mounts it, a POSIX one has none.
 	for _, source := range []string{"C:/work", `C:\work`} {
-		if ValidateAdditionalMounts(mount(source)) == nil {
-			t.Errorf("%s: want an error", source)
+		if accepted, want := ValidateAdditionalMounts(mount(source)) == nil, runtime.GOOS == "windows"; accepted != want {
+			t.Errorf("%s: mount source accepted = %v, want %v", source, accepted, want)
 		}
 	}
 }
@@ -151,6 +156,7 @@ func TestADrivePathKeepsItsRootAndReadsBothSeparators(t *testing.T) {
 		{"D:/repo", "D:/", true, "repo", true},
 		{"D:/", "", false, "", false},
 		{`D:\`, "", false, "", false},
+		{`D:\x`, `D:\`, true, "x", true},
 		{"D://", "", false, "", false},
 		{"/srv/repo/.git", "/srv/repo", true, ".git", true},
 	} {
@@ -226,5 +232,130 @@ func TestWindowsPathSpellingsCompareTheSameEverywhere(t *testing.T) {
 		if HostPathEqual(pair[0], pair[1]) {
 			t.Errorf("%q and %q are equal", pair[0], pair[1])
 		}
+	}
+}
+
+func TestHostPathKeyEquivalence(t *testing.T) {
+	paths := []string{"", "/", "//", "/a", "/a/.", "/a//b", "/a/b/", "a", "a/../b", "a/b", "a\x00b", "a/b\x00c", `C:\a`, `c:/a`, `\\server\share`, `\\?\C:\a`, ".", ".."}
+	for _, a := range paths {
+		for _, b := range paths {
+			if got, want := HostPathKey(a) == HostPathKey(b), HostPathEqual(a, b); got != want {
+				t.Errorf("key equality for %q and %q = %v, want %v", a, b, got, want)
+			}
+		}
+	}
+}
+
+func TestParentForSSHUsesTargetSeparators(t *testing.T) {
+	for _, tc := range []struct {
+		os         SshHostOs
+		path, want string
+	}{
+		{SshHostOsWindows, `.local\profiles\id\muse`, `.local\profiles\id`},
+		{SshHostOsWindows, `C:\profile\muse`, `C:\profile`},
+		{SshHostOsWindows, `C:\muse`, `C:\`},
+		{SshHostOsWindows, `C:/profile/muse`, `C:\profile`},
+		{SshHostOsPosix, `/profile\\name/muse`, `/profile\\name`},
+		{SshHostOsPosix, `/work/link/../muse/`, `/work/link/..`},
+		{SshHostOsPosix, `/work/./muse`, `/work/.`},
+		{SshHostOsPosix, `/`, `/`},
+		{SshHostOsWindows, `C:\work\link\..\muse\`, `C:\work\link\..`},
+		{SshHostOsWindows, `C:\work\.\muse`, `C:\work\.`},
+		{SshHostOsWindows, `C:\`, `C:\`},
+		{SshHostOsWindows, `\\server\share\`, `\\server\share\`},
+		{SshHostOsWindows, `\\server\share\repo`, `\\server\share\`},
+		{SshHostOsWindows, `//server/share/repo`, `\\server\share\`},
+		{SshHostOsWindows, `\\?\C:\`, `\\?\C:\`},
+		{SshHostOsWindows, `\\?\Volume{abc}\muse`, `\\?\Volume{abc}\`},
+		{SshHostOsWindows, `\\?\UNC\server\share\folder\muse`, `\\?\UNC\server\share\folder`},
+	} {
+		if got := ParentForSSH(tc.os, tc.path); got != tc.want {
+			t.Errorf("ParentForSSH(%s, %q) = %q, want %q", tc.os, tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestJoinAndStripForSSHPreserveComponents(t *testing.T) {
+	for _, tc := range []struct {
+		os                             SshHostOs
+		base, relative, joined, suffix string
+	}{
+		{SshHostOsPosix, `/work/link/..`, `./muse/.data`, `/work/link/.././muse/.data`, `./muse/.data`},
+		{SshHostOsWindows, `C:\work\link\..`, `.\muse\.data`, `C:\work\link\..\.\muse\.data`, `./muse/.data`},
+		{SshHostOsWindows, `\\server\share`, `repo`, `\\server\share\repo`, `repo`},
+		{SshHostOsWindows, `\\?\C:\work`, `repo`, `\\?\C:\work\repo`, `repo`},
+		{SshHostOsWindows, `\\?\UNC\server\share`, `repo`, `\\?\UNC\server\share\repo`, `repo`},
+	} {
+		if got := JoinForSSH(tc.os, tc.base, tc.relative); got != tc.joined {
+			t.Errorf("JoinForSSH(%q, %q) = %q, want %q", tc.base, tc.relative, got, tc.joined)
+		}
+		if got, ok := StripPrefixForSSH(tc.os, tc.joined, tc.base); !ok || got != tc.suffix {
+			t.Errorf("StripPrefixForSSH(%q, %q) = %q, %v", tc.joined, tc.base, got, ok)
+		}
+	}
+}
+
+// These outcomes are also compared with a Windows build's Join below.
+func TestWindowsTargetJoinMatchesWindowsComponentOutcomes(t *testing.T) {
+	for _, tc := range []struct{ base, relative, want string }{
+		{`C:\repo`, `x`, `C:\repo\x`},
+		{`C:\repo`, `\other`, `C:\other`},
+		{`C:\repo`, `C:child`, `C:\child`},
+		{`C:\repo`, `D:\other`, `D:\other`},
+		{`C:\repo`, `\\server\share\x`, `\\server\share\x`},
+		{`C:\repo`, `//server/share/x`, `\\server\share/x`},
+		{`C:\parent`, `//server/share/repo`, `\\server\share/repo`},
+		{`C:\repo`, `\\?\C:\x`, `\\?\C:\x`},
+		{`C:\repo`, `.\child`, `C:\repo\.\child`},
+		{`C:\repo`, `link\..\x`, `C:\repo\link\..\x`},
+	} {
+		if got := ResolveChildDirectoryForSSH(SshHostOsWindows, tc.base, tc.relative); got != tc.want {
+			t.Errorf("join %q + %q = %q, want %q", tc.base, tc.relative, got, tc.want)
+		}
+	}
+}
+
+func TestNestedHomeForSSHPreservesTextualParents(t *testing.T) {
+	for _, tc := range []struct {
+		os                 SshHostOs
+		home, config, data string
+	}{
+		{SshHostOsPosix, `/work/link/../muse`, `/work/link/..`, `/work/link/../muse/.data`},
+		{SshHostOsWindows, `C:\work\link\..\muse`, `C:\work\link\..`, `C:\work\link\..\muse\.data`},
+	} {
+		environment := map[string]string{}
+		HarnessKindMuseNative.ConfigureHomeEnvironmentForTarget(tc.home, tc.os, environment)
+		if environment["XDG_CONFIG_HOME"] != tc.config || environment["XDG_DATA_HOME"] != tc.data {
+			t.Errorf("%s home %q: config=%q data=%q", tc.os, tc.home, environment["XDG_CONFIG_HOME"], environment["XDG_DATA_HOME"])
+		}
+	}
+}
+
+func TestNestedHomeForSSHFollowsSymlinkBeforeParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture exercises POSIX symlink resolution")
+	}
+	root := t.TempDir()
+	work, child := filepath.Join(root, "work"), filepath.Join(root, "data", "child")
+	for _, dir := range []string{work, child} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(child, filepath.Join(work, "link")); err != nil {
+		t.Fatal(err)
+	}
+	home := work + "/link/../muse"
+	environment := map[string]string{}
+	HarnessKindMuseNative.ConfigureHomeEnvironmentForTarget(home, SshHostOsPosix, environment)
+	// The temporary directory can itself lie behind a link, as /var does on
+	// macOS, so the expected parent is resolved the same way.
+	want, err := filepath.EvalSymlinks(filepath.Join(root, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := filepath.EvalSymlinks(environment["XDG_CONFIG_HOME"])
+	if err != nil || resolved != want {
+		t.Fatalf("config parent %q resolved to %q, want %q: %v", environment["XDG_CONFIG_HOME"], resolved, want, err)
 	}
 }

@@ -30,7 +30,7 @@
 │                     │                                                                                              │                     │
 │                     │                                                                                              │  ───────────────────╯
 │                     │                                                                                              │  ──────────── ▁   ▄ ╮
-│                     │                                                                                              │                     │
+│                     │                                                                                              │         Add machine │
 │                     │                                                                                              │  ───────────────────╯
 │                     │                                                                                              │  ──────────── ▁   ▄ ╮
 │                     │   Back     Save and Close                                                                    │                     │
@@ -72,7 +72,7 @@ Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b th
 │                     │                                                                                              │                     │
 │                     │                                                                                              │  ───────────────────╯
 │                     │                                                                                              │  ──────────── ▁   ▄ ╮
-│                     │                                                                                              │                     │
+│                     │                                                                                              │         Add machine │
 │                     │                                                                                              │  ───────────────────╯
 │                     │ Choose a model for Straightforward entry 1, or remove it.                                    │  ──────────── ▁   ▄ ╮
 │                     │   Back     Save and Close                                                                    │                     │
@@ -114,7 +114,7 @@ Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b th
 │                     │                                                                                              │                     │
 │                     │                                                                                              │  ───────────────────╯
 │                     │                                                                                              │  ──────────── ▁   ▄ ╮
-│                     │                                                                                              │                     │
+│                     │                                                                                              │         Add machine │
 │                     │                                                                                              │  ───────────────────╯
 │                     │                                                                                              │  ──────────── ▁   ▄ ╮
 │                     │   Back     Save and Close                                                                    │                     │
@@ -156,7 +156,7 @@ Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b th
 │                     │                                                                                              │                     │
 │                     │                                                                                              │  ───────────────────╯
 │                     │                                                                                              │  ──────────── ▁   ▄ ╮
-│                     │                                                                                              │                     │
+│                     │                                                                                              │         Add machine │
 │                     │                                                                                              │  ───────────────────╯
 │                     │                                                                                              │  ──────────── ▁   ▄ ╮
 │                     │   Back     Save and Close                                                                    │                     │
@@ -172,8 +172,8 @@ Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b th
 ╰───────────────────                                                                                                                       │
 ╭ Sessions ─────────  ╭ × Settings ──────────────────────────────────────────────────────────────────────────────────╮                     │
 │ Create   Open   Fi  │ Settings › Sub-agents › Oracle                                                               │                     │
-│○ Priority           │ For read-only tricky questions that the primary agent isn't sure about.                      │                     │
-│                     │                                                                                              │                     │
+│○ Priority           │ Optional. Read-only advisor for hard questions, and consulted for a second opinion when      │                     │
+│                     │ before-push review pauses at a check-in.                                                     │                     │
 │hel ───────────────  │                                                                                              │                     │
 │› ■ ACP pretty name  │     Model                                   Effort                                     Add   │                     │
 │  Stopped  podman    │   1 smarter ▾                               high ▾                         Remove            │                     │
@@ -198,7 +198,7 @@ Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b th
 │                     │                                                                                              │                     │
 │                     │                                                                                              │  ───────────────────╯
 │                     │                                                                                              │  ──────────── ▁   ▄ ╮
-│                     │                                                                                              │                     │
+│                     │                                                                                              │         Add machine │
 │                     │                                                                                              │  ───────────────────╯
 │                     │                                                                                              │  ──────────── ▁   ▄ ╮
 │                     │   Back     Save and Close                                                                    │                     │
@@ -240,7 +240,7 @@ Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b th
 │                     │                                                                                              │                     │
 │                     │                                                                                              │  ───────────────────╯
 │                     │                                                                                              │  ──────────── ▁   ▄ ╮
-│                     │                                                                                              │                     │
+│                     │                                                                                              │         Add machine │
 │                     │                                                                                              │  ───────────────────╯
 │                     │ Saving settings…                                                                             │  ──────────── ▁   ▄ ╮
 │                     │   Back     Save and Close                                                                    │                     │
@@ -282,7 +282,7 @@ Enter open · / search (filter a/b/w/i/d) · Tab pane · . actions │ ctrl+b th
 │                     │                                                                                              │                     │
 │                     │                                                                                              │  ───────────────────╯
 │                     │                                                                                              │  ──────────── ▁   ▄ ╮
-│                     │                                                                                              │                     │
+│                     │                                                                                              │         Add machine │
 │                     │ Could not save: [subagents.subtle] requires [subagents.straightforward]; configure           │  ───────────────────╯
 │                     │ straightforward alone or both                                                                │  ──────────── ▁   ▄ ╮
 │                     │   Back     Save and Close                                                                    │                     │

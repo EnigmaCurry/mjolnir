@@ -229,23 +229,22 @@ func (GithubFeedProgressReconciled) isGithubFeedProgress() {}
 // The page's items, its cursor, and every query report it causes are one
 // transaction.
 func RecordGithubPage(owner string, repo string, items []GithubSeenItem, progress GithubFeedProgress, matcher GithubQueryMatcher) error {
-	enqueued, err := submitDatabaseWrite("record_github_page", func(connection *Connection) (bool, error) {
+	_, err := submitDatabaseWrite("record_github_page", func(connection *Connection) (struct{}, error) {
 		tx, err := connection.Begin()
 		if err != nil {
-			return false, err
+			return struct{}{}, err
 		}
 		defer tx.Rollback()
+		committed := false
+		defer trackTxMailboxTargets(tx)(&committed)
 		subscriptions, err := querySubscriptionsForRepository(tx, owner, repo)
 		if err != nil {
-			return false, err
+			return struct{}{}, err
 		}
-		enqueued := false
 		for index := range items {
-			stored, err := writeSeenItem(tx, owner, repo, &items[index], subscriptions, matcher)
-			if err != nil {
-				return false, err
+			if _, err := writeSeenItem(tx, owner, repo, &items[index], subscriptions, matcher); err != nil {
+				return struct{}{}, err
 			}
-			enqueued = stored || enqueued
 		}
 		var query, through string
 		switch progress := progress.(type) {
@@ -258,20 +257,18 @@ func RecordGithubPage(owner string, repo string, items []GithubSeenItem, progres
                  AND julianday(reconciled_through) <= julianday(?3)`
 			through = progress.Through
 		default:
-			return false, fmt.Errorf("unknown GitHub feed progress %T", progress)
+			return struct{}{}, fmt.Errorf("unknown GitHub feed progress %T", progress)
 		}
 		if _, err := tx.Exec(query, owner, repo, through); err != nil {
-			return false, err
+			return struct{}{}, err
 		}
-		return enqueued, tx.Commit()
+		if err := tx.Commit(); err != nil {
+			return struct{}{}, err
+		}
+		committed = true
+		return struct{}{}, nil
 	})
-	if err != nil {
-		return err
-	}
-	if enqueued {
-		NotifyMailboxOutboxChanged()
-	}
-	return nil
+	return err
 }
 
 func querySubscriptionsForRepository(tx Queryer, owner, repo string) ([]GithubQuerySubscription, error) {
@@ -353,13 +350,14 @@ func deliverQueryMatch(tx Queryer, subscription *GithubQuerySubscription, item *
 	if err != nil {
 		return false, err
 	}
-	enqueued, err := enqueueGithubEvent(tx, key, subscription.SessionID, event, true)
+	enqueued, inserted, err := enqueueGithubEventWithDedup(tx, key, subscription.SessionID, event, true)
 	if err != nil {
 		return false, err
 	}
-	// Only the first report registers: registering again on a re-read would
-	// rewind the item's timeline cursors to the item's `updated_at`.
-	if enqueued && subscription.Follow {
+	// Only the first report registers (including when cleared immediately for
+	// an archived primary): registering again on a re-read would rewind the
+	// item's timeline cursors to the item's `updated_at`.
+	if inserted && subscription.Follow {
 		// From the state that matched, so a comment after it is not missed.
 		if err := registerGithubWatch(tx, &GithubWatchRegistration{
 			Owner:        subscription.Owner,
@@ -613,17 +611,48 @@ func LoadGithubSeenItems(owner string, repo string) ([]GithubSeenItem, error) {
 	return items, rows.Err()
 }
 
-// enqueueGithubEvent is whether a row was stored. A key already present, and
-// a target that is gone, store nothing.
-func enqueueGithubEvent(tx Queryer, key string, target string, json string, wake bool) (bool, error) {
-	result, err := tx.Exec(`INSERT INTO mailbox_outbox(event_key, target_session_id, event_json, wake, unpark, created_at)
-         VALUES (?1, ?2, ?3, ?4, 0, ?5) ON CONFLICT(event_key) DO NOTHING`,
-		key, target, json, wake, core.FormatChronoRFC3339(time.Now()))
+// enqueueGithubEvent reports whether a pending row was stored for delivery.
+func enqueueGithubEvent(tx Queryer, key string, target string, eventJSON string, wake bool) (bool, error) {
+	enqueued, _, err := enqueueGithubEventWithDedup(tx, key, target, eventJSON, wake)
+	return enqueued, err
+}
+
+// enqueueGithubEventWithDedup records a newly seen GitHub event key; archived
+// primary targets receive an immediately cleared tombstone (enqueued=false,
+// inserted=true on first sighting) so pending queues stay empty while event_key
+// deduplication and query auto-follow stay intact across unarchive.
+func enqueueGithubEventWithDedup(tx Queryer, key string, target string, eventJSON string, wake bool) (bool, bool, error) {
+	var archivedPrimary bool
+	if err := tx.QueryRow(`SELECT EXISTS (
+         SELECT 1 FROM sessions s
+         WHERE s.session_id = ?1 AND s.archived = 1
+           AND NOT EXISTS (SELECT 1 FROM subagent_sessions a WHERE a.child_session_id = s.session_id)
+     )`, target).Scan(&archivedPrimary); err != nil {
+		return false, false, err
+	}
+	now := core.FormatChronoRFC3339(time.Now())
+	var acceptedAt, failure *string
+	if archivedPrimary {
+		cleared := MailboxClearedReason
+		acceptedAt = &now
+		failure = &cleared
+	}
+	result, err := tx.Exec(`INSERT INTO mailbox_outbox(event_key, target_session_id, event_json, wake, unpark, created_at, accepted_at, failure)
+         VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7)
+         ON CONFLICT(event_key) DO NOTHING`,
+		key, target, eventJSON, wake, now, acceptedAt, failure)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	changed, err := result.RowsAffected()
-	return changed > 0, err
+	if err != nil || changed == 0 {
+		return false, false, err
+	}
+	if archivedPrimary {
+		return false, true, nil
+	}
+	recordTxMailboxTarget(tx, target)
+	return true, true, nil
 }
 
 func githubMailboxEventJSON(key string, body core.MailboxEventBody, wake bool, timestamp string) (string, error) {
@@ -1229,9 +1258,6 @@ func CommitGithubTimeline(watch GithubItemWatch, progress GithubItemProgress, ev
 	if err != nil {
 		return false, err
 	}
-	if result.enqueued {
-		NotifyMailboxOutboxChanged()
-	}
 	return result.committed, nil
 }
 
@@ -1246,6 +1272,8 @@ func commitGithubTimelineWith(c *Connection, watch GithubItemWatch, progress Git
 		return outcome{}, err
 	}
 	defer tx.Rollback()
+	committed := false
+	defer trackTxMailboxTargets(tx)(&committed)
 	type subscriber struct{ session, role, subscribedAt string }
 	subscribers, err := valuesQueryMap(tx, "SELECT session_id,role,subscribed_at FROM github_watch_subscriptions WHERE owner=?1 AND repo=?2 AND number=?3 ORDER BY session_id",
 		[]any{watch.Owner, watch.Repo, watch.Number}, func(r *sql.Rows) (subscriber, error) {
@@ -1374,6 +1402,7 @@ func commitGithubTimelineWith(c *Connection, watch GithubItemWatch, progress Git
 	if err := tx.Commit(); err != nil {
 		return outcome{}, err
 	}
+	committed = true
 	return outcome{committed: true, enqueued: enqueued}, nil
 }
 
@@ -1495,7 +1524,7 @@ func githubSettledTools(tx Queryer, path, sessionID string, rows []githubToolRow
 			return nil, err
 		}
 		if reason != nil {
-			slog.Warn(hydrateWarning, "stable_id", row.stableID, "reason", *reason)
+			slog.Warn("could not hydrate GitHub tool output", "detail", hydrateWarning, "stable_id", row.stableID, "reason", *reason)
 		}
 		tool, ok := body.(core.TranscriptBodyTool)
 		if !ok {
@@ -1519,10 +1548,91 @@ func githubSettledTools(tx Queryer, path, sessionID string, rows []githubToolRow
 	return tools, nil
 }
 
+// GithubToolScanSkip identifies settled tool revisions above the durable cursor
+// that the caller already scanned under ClearOrdinal.
+type GithubToolScanSkip struct {
+	ClearOrdinal uint64
+	Seen         map[string]int64
+}
+
+type githubScanEligibility struct {
+	sessionID    string
+	scanned      int64
+	clearOrdinal uint64
+	latest       int64
+}
+
+// queryGithubScanEligibility is the single definition of whether a session's
+// projection is caught up past its reset frontier and has materialized items
+// beyond its durable GitHub tool scan cursor. Pass an empty sessionID to list
+// every eligible session.
+func queryGithubScanEligibility(q Queryer, sessionID string) ([]githubScanEligibility, error) {
+	const prefix = `SELECT session_id, scanned, clear_ordinal, latest FROM (
+		SELECT m.session_id AS session_id,
+			COALESCE(c.scanned_update_ordinal, -1) AS scanned,
+			COALESCE(r.through_ordinal, 0) AS clear_ordinal,
+			(SELECT i.update_ordinal FROM materialized_transcript_items i
+			 WHERE i.session_id = m.session_id
+			 ORDER BY i.update_ordinal DESC LIMIT 1) AS latest
+		FROM materialized_sessions m
+		LEFT JOIN github_watch_tool_cursors c ON c.session_id = m.session_id
+		LEFT JOIN mailbox_reset_frontiers r ON r.session_id = m.session_id
+		WHERE m.applied_event_ordinal >= COALESCE(r.through_ordinal, 0)`
+	const suffix = `) WHERE latest IS NOT NULL AND latest > scanned`
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if sessionID == "" {
+		rows, err = q.Query(prefix + suffix)
+	} else {
+		rows, err = q.Query(prefix+" AND m.session_id = ?1"+suffix, sessionID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var results []githubScanEligibility
+	for rows.Next() {
+		var row githubScanEligibility
+		if err := rows.Scan(&row.sessionID, &row.scanned, &row.clearOrdinal, &row.latest); err != nil {
+			return nil, err
+		}
+		results = append(results, row)
+	}
+	return results, rows.Err()
+}
+
+// LoadGithubScanCandidateSessions returns the session IDs eligible for
+// LoadGithubSessionToolBatchSkipping.
+func LoadGithubScanCandidateSessions() (map[string]struct{}, error) {
+	c, err := openReader(DatabasePath())
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	rows, err := queryGithubScanEligibility(c, "")
+	if err != nil {
+		return nil, err
+	}
+	candidates := make(map[string]struct{}, len(rows))
+	for _, row := range rows {
+		candidates[row.sessionID] = struct{}{}
+	}
+	return candidates, nil
+}
+
 // LoadGithubSessionToolBatch is the session's newly settled tools past its
 // scan cursor, and where the cursor may move; false when there is nothing
 // new or the projection is rebuilding.
 func LoadGithubSessionToolBatch(sessionID string) (GithubToolScanBatch, bool, error) {
+	return LoadGithubSessionToolBatchSkipping(sessionID, nil)
+}
+
+// LoadGithubSessionToolBatchSkipping omits settled rows whose (stable_id,
+// update_ordinal) match skip under the current clear frontier while keeping
+// cursor advancement aligned with all settled rows past the durable cursor.
+func LoadGithubSessionToolBatchSkipping(sessionID string, skip *GithubToolScanSkip) (GithubToolScanBatch, bool, error) {
 	path := DatabasePath()
 	c, err := openReader(path)
 	if err != nil {
@@ -1534,52 +1644,93 @@ func LoadGithubSessionToolBatch(sessionID string) (GithubToolScanBatch, bool, er
 		return GithubToolScanBatch{}, false, err
 	}
 	defer tx.Rollback()
-	scanned := int64(-1)
-	var cursorClear uint64
-	err = tx.QueryRow("SELECT scanned_update_ordinal,clear_ordinal FROM github_watch_tool_cursors WHERE session_id=?1", sessionID).Scan(&scanned, &cursorClear)
-	if errors.Is(err, sql.ErrNoRows) {
-		scanned = -1
-	} else if err != nil {
+	eligible, err := queryGithubScanEligibility(tx, sessionID)
+	if err != nil || len(eligible) == 0 {
 		return GithubToolScanBatch{}, false, err
 	}
-	clearOrdinal, err := githubClearFrontierWith(tx, sessionID)
-	if err != nil || clearOrdinal == nil {
-		return GithubToolScanBatch{}, false, err
-	}
-	var latest int64
-	err = tx.QueryRow("SELECT update_ordinal FROM materialized_transcript_items WHERE session_id=?1 ORDER BY update_ordinal DESC LIMIT 1", sessionID).Scan(&latest)
-	if errors.Is(err, sql.ErrNoRows) {
-		return GithubToolScanBatch{}, false, nil
-	}
-	if err != nil {
-		return GithubToolScanBatch{}, false, err
-	}
-	if latest <= scanned {
-		return GithubToolScanBatch{}, false, nil
-	}
+	scanned := eligible[0].scanned
+	clearVal := eligible[0].clearOrdinal
+	clearOrdinal := &clearVal
+	latest := eligible[0].latest
 	after, err := lastMaterializedContextBoundary(tx, sessionID)
 	if err != nil {
 		return GithubToolScanBatch{}, false, err
 	}
 	var unsettled *int64
-	if err := tx.QueryRow("SELECT MIN(update_ordinal) FROM materialized_transcript_items WHERE session_id=?1 AND item_kind='tool' AND settled=0 AND (?2 IS NULL OR position>?2)",
-		sessionID, after).Scan(&unsettled); err != nil {
+	if err := tx.QueryRow("SELECT MIN(update_ordinal) FROM materialized_transcript_items WHERE session_id=?1 AND update_ordinal>?2 AND item_kind='tool' AND settled=0 AND (?3 IS NULL OR position>?3)",
+		sessionID, scanned, after).Scan(&unsettled); err != nil {
 		return GithubToolScanBatch{}, false, err
 	}
-	rows, err := valuesQueryMap(tx, "SELECT stable_id,position,update_ordinal,created_at_ms,last_changed_at_ms,body_json,detail_offset,detail_len FROM materialized_transcript_items WHERE session_id=?1 AND item_kind='tool' AND settled=1 AND update_ordinal>?2 AND (?3 IS NULL OR position>?3) ORDER BY update_ordinal,position,stable_id",
-		[]any{sessionID, scanned, after}, scanGithubToolRow)
-	if err != nil {
-		return GithubToolScanBatch{}, false, err
+	var activeSkip map[string]int64
+	if skip != nil && skip.ClearOrdinal == *clearOrdinal && len(skip.Seen) > 0 {
+		activeSkip = skip.Seen
 	}
-	tools, err := githubSettledTools(tx, path, sessionID, rows, "cannot hydrate full GitHub terminal output")
-	if err != nil {
-		return GithubToolScanBatch{}, false, err
+	var rows []githubToolRow
+	hasSkipped := false
+	var maxSkipped int64
+	if activeSkip == nil {
+		rows, err = valuesQueryMap(tx, "SELECT stable_id,position,update_ordinal,created_at_ms,last_changed_at_ms,body_json,detail_offset,detail_len FROM materialized_transcript_items WHERE session_id=?1 AND item_kind='tool' AND settled=1 AND update_ordinal>?2 AND (?3 IS NULL OR position>?3) ORDER BY update_ordinal,position,stable_id",
+			[]any{sessionID, scanned, after}, scanGithubToolRow)
+		if err != nil {
+			return GithubToolScanBatch{}, false, err
+		}
+	} else {
+		metaRows, err := tx.Query("SELECT stable_id,update_ordinal FROM materialized_transcript_items WHERE session_id=?1 AND item_kind='tool' AND settled=1 AND update_ordinal>?2 AND (?3 IS NULL OR position>?3) ORDER BY update_ordinal,position,stable_id",
+			sessionID, scanned, after)
+		if err != nil {
+			return GithubToolScanBatch{}, false, err
+		}
+		var unskippedIDs []string
+		for metaRows.Next() {
+			var stableID string
+			var updateOrdinal int64
+			if err := metaRows.Scan(&stableID, &updateOrdinal); err != nil {
+				metaRows.Close()
+				return GithubToolScanBatch{}, false, err
+			}
+			if seenOrdinal, ok := activeSkip[stableID]; ok && seenOrdinal == updateOrdinal {
+				if !hasSkipped || updateOrdinal > maxSkipped {
+					maxSkipped = updateOrdinal
+					hasSkipped = true
+				}
+				continue
+			}
+			unskippedIDs = append(unskippedIDs, stableID)
+		}
+		if err := metaRows.Err(); err != nil {
+			metaRows.Close()
+			return GithubToolScanBatch{}, false, err
+		}
+		metaRows.Close()
+		if len(unskippedIDs) > 0 {
+			encodedIDs, err := json.Marshal(unskippedIDs)
+			if err != nil {
+				return GithubToolScanBatch{}, false, err
+			}
+			rows, err = valuesQueryMap(tx, "SELECT stable_id,position,update_ordinal,created_at_ms,last_changed_at_ms,body_json,detail_offset,detail_len FROM materialized_transcript_items WHERE session_id=?1 AND item_kind='tool' AND settled=1 AND update_ordinal>?2 AND (?3 IS NULL OR position>?3) AND stable_id IN (SELECT value FROM json_each(?4)) ORDER BY update_ordinal,position,stable_id",
+				[]any{sessionID, scanned, after, string(encodedIDs)}, scanGithubToolRow)
+			if err != nil {
+				return GithubToolScanBatch{}, false, err
+			}
+		}
+	}
+	var tools []GithubSettledTool
+	if len(rows) > 0 {
+		tools, err = githubSettledTools(tx, path, sessionID, rows, "cannot hydrate full GitHub terminal output")
+		if err != nil {
+			return GithubToolScanBatch{}, false, err
+		}
 	}
 	candidate := latest
-	if len(tools) > 0 {
-		candidate = tools[0].UpdateOrdinal
-		for _, tool := range tools {
-			candidate = max(candidate, tool.UpdateOrdinal)
+	hasCandidate := false
+	if hasSkipped {
+		candidate = maxSkipped
+		hasCandidate = true
+	}
+	for _, tool := range tools {
+		if !hasCandidate || tool.UpdateOrdinal > candidate {
+			candidate = tool.UpdateOrdinal
+			hasCandidate = true
 		}
 	}
 	next := candidate

@@ -9,12 +9,9 @@
 package worker
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"io/fs"
 	"log/slog"
 	"maps"
 	"os"
@@ -64,7 +61,7 @@ func finalizeSessionBridge(launch *LaunchSpec) error {
 	}
 	directory := ""
 	for _, name := range names {
-		if value := environment[name]; value != "" {
+		if value, _ := core.LookupEnvironment(environment, name); value != "" {
 			directory = value
 			break
 		}
@@ -108,11 +105,12 @@ func defaultTempDirectory() string {
 // PreparedHarnessLaunch keeps this preparation alive until the supervisor
 // holds its installation lease. Release is Rust's Drop of the leases.
 type PreparedHarnessLaunch struct {
-	Spec        AcpSupervisorSpec
-	harness     core.HarnessKind
-	environment map[string]string
-	managed     *harnessinstall.ManagedHarness
-	managedNode *harnessinstall.ManagedNodeRuntime
+	Spec                AcpSupervisorSpec
+	harness             core.HarnessKind
+	environment         map[string]string
+	managed             *harnessinstall.ManagedHarness
+	managedNode         *harnessinstall.ManagedNodeRuntime
+	usesBridgeProviders bool
 }
 
 // harnessLaunch is the directory this launch's harness executables were
@@ -154,9 +152,6 @@ func prepareHarnessPrivateLaunch(ctx context.Context, harness core.HarnessKind, 
 }
 
 func prepareHarnessLaunchInner(ctx context.Context, harness core.HarnessKind, policy core.HarnessRuntimePolicy, executionPolicy core.ExecutionPolicy, spec AcpSupervisorSpec, linkCache bool) (*PreparedHarnessLaunch, error) {
-	if runtime.GOOS == "windows" && policy == core.HarnessRuntimePolicyManaged {
-		return nil, errors.New("managed harness installation is not yet supported on Windows workers; install the harness on PATH and run with Ambient policy")
-	}
 	if spec.Environment == nil {
 		spec.Environment = map[string]string{}
 	}
@@ -175,10 +170,7 @@ func prepareHarnessLaunchInner(ctx context.Context, harness core.HarnessKind, po
 		removeEnvKey(environment, name)
 	}
 	// Resolve relative PATH entries against the same directory the bridge uses.
-	for name, path := range environment {
-		if !envKeyMatches(name, "PATH") {
-			continue
-		}
+	if name, path, ok := core.LookupEnvironmentKey(environment, "PATH"); ok {
 		cwd, err := filepath.Abs(spec.Cwd)
 		if err != nil {
 			return nil, err
@@ -187,66 +179,67 @@ func prepareHarnessLaunchInner(ctx context.Context, harness core.HarnessKind, po
 		if err != nil {
 			return nil, err
 		}
-		removeEnvKey(environment, name)
-		environment[name] = path
-		removeEnvKey(spec.Environment, name)
-		spec.Environment[name] = path
-		break
+		applyEnvOverrides(environment, map[string]string{name: path})
+		applyEnvOverrides(spec.Environment, map[string]string{name: path})
 	}
-	if runtime.GOOS == "windows" {
-		return prepareWindowsLaunch(spec, environment)
-	}
-	if linkCache {
+	if linkCache && supportsToolCache() {
 		if err := linkBuildCacheConfiguration(ctx, environment); err != nil {
 			return nil, err
 		}
 	}
-	launch := &PreparedHarnessLaunch{harness: harness}
-	// The image's harnesses bring their own Node.js; only a source that may
-	// install prepares Mjolnir's.
+	launch := &PreparedHarnessLaunch{harness: harness, usesBridgeProviders: harnessinstall.IsBuiltInHarnessLaunch(harness, executionPolicy, spec.Command, spec.Args)}
+	// Image launches select only their image's toolchain; other sources may install.
 	if policy.MayInstall() {
 		needed, err := needsNodeRuntime(ctx, harness, environment)
 		if err != nil {
 			return nil, err
 		}
 		if needed {
-			node, err := harnessinstall.EnsureNodeRuntimeFor(ctx, harness, environment)
+			nodeEnvironment := maps.Clone(environment)
+			node, err := harnessinstall.SelectNodeRuntimeFor(ctx, harness, nodeEnvironment, policy, harnessinstall.NodeToolchain, true)
 			if err != nil {
 				return nil, fmt.Errorf("prepare Node.js for %s: %w", harness.DisplayName(), err)
 			}
 			if node != nil {
 				launch.managedNode = node
 				spec.NodeLease = node.LeasePath()
-				path, ok := environment["PATH"]
-				if !ok {
-					launch.Release()
-					return nil, errors.New("managed Node.js runtime did not produce PATH")
-				}
-				spec.Environment["PATH"] = path
 			}
 		}
 	}
-	before := maps.Clone(environment)
-	if err := toolCachePrepare(spec.Cwd, environment); err != nil {
-		launch.Release()
-		return nil, err
-	}
-	for name, value := range environment {
-		if previous, ok := before[name]; !ok || previous != value {
-			spec.Environment[name] = value
+	if supportsToolCache() {
+		before := maps.Clone(environment)
+		if err := toolCachePrepare(spec.Cwd, environment); err != nil {
+			launch.Release()
+			return nil, err
+		}
+		for name, value := range environment {
+			if previous, ok := before[name]; !ok || previous != value {
+				applyEnvOverrides(spec.Environment, map[string]string{name: value})
+			}
 		}
 	}
-	located, err := harnessinstall.Locate(ctx, policy, harness, executionPolicy, spec.Command, spec.Args, environment)
+	if launch.managedNode != nil {
+		if err := applyHarnessNodePath(environment, &spec, launch.managedNode); err != nil {
+			launch.Release()
+			return nil, err
+		}
+	}
+	located, err := harnessinstall.LocateWithNode(ctx, policy, harness, executionPolicy, spec.Command, spec.Args, environment, launch.managedNode)
 	if err != nil {
 		launch.Release()
 		return nil, fmt.Errorf("prepare %s: %w", harness.DisplayName(), err)
 	}
+	if located.Node != nil {
+		launch.managedNode = located.Node
+		spec.NodeLease = located.Node.LeasePath()
+	}
 	spec.Command = located.Command
 	spec.Args = located.Args
-	maps.Copy(spec.Environment, located.Environment)
-	maps.Copy(environment, located.Environment)
+	applyEnvOverrides(spec.Environment, located.Environment)
+	applyEnvOverrides(environment, located.Environment)
 	launch.managed = located.Managed
 	if located.Managed != nil {
+		launch.usesBridgeProviders = true
 		spec.HarnessLease = located.Managed.LeasePath
 	}
 	command := spec.Command
@@ -260,7 +253,7 @@ func prepareHarnessLaunchInner(ctx context.Context, harness core.HarnessKind, po
 	}
 	spec.Command = resolved
 	// Freeze the explicit provider selection as well as the bridge.
-	if provider, ok := environment["CODEX_PATH"]; harness == core.HarnessKindCodex && ok && provider != "" {
+	if provider, ok := core.LookupEnvironment(environment, "CODEX_PATH"); launch.usesBridgeProviders && harness == core.HarnessKindCodex && ok && provider != "" {
 		if !filepath.IsAbs(provider) && len(workerRuntimePathComponents(provider)) > 1 {
 			provider = core.Join(spec.Cwd, provider)
 		}
@@ -270,68 +263,105 @@ func prepareHarnessLaunchInner(ctx context.Context, harness core.HarnessKind, po
 			return nil, err
 		}
 		if ok {
-			spec.Environment["CODEX_PATH"] = found
-			environment["CODEX_PATH"] = found
+			applyEnvOverrides(spec.Environment, map[string]string{"CODEX_PATH": found})
+			applyEnvOverrides(environment, map[string]string{"CODEX_PATH": found})
 		}
 	}
 	launch.Spec = spec
 	launch.environment = environment
+	if err := prepareNodeEntrypoints(ctx, launch, policy); err != nil {
+		launch.Release()
+		return nil, err
+	}
 	return launch, nil
 }
 
+func applyHarnessNodePath(environment map[string]string, spec *AcpSupervisorSpec, node *harnessinstall.ManagedNodeRuntime) error {
+	if err := harnessinstall.PrependNodePath(environment, node); err != nil {
+		return err
+	}
+	key, path, ok := core.LookupEnvironmentKey(environment, "PATH")
+	if !ok {
+		return errors.New("selected Node.js runtime did not produce PATH")
+	}
+	applyEnvOverrides(spec.Environment, map[string]string{key: path})
+	spec.NodeLease = node.LeasePath()
+	return nil
+}
+
+// harnessProviderVariables are the explicit provider executables each bridge reads.
+func harnessProviderVariables(launch *PreparedHarnessLaunch) []string {
+	if !launch.usesBridgeProviders {
+		return nil
+	}
+	switch launch.harness {
+	case core.HarnessKindCodex:
+		return []string{"CODEX_PATH"}
+	case core.HarnessKindClaude:
+		return []string{"CLAUDE_CODE_EXECUTABLE"}
+	case core.HarnessKindMuse:
+		return []string{"MUSE_CLI"}
+	default:
+		return nil
+	}
+}
+
+// prepareNodeEntrypoints acquires a runtime before any launch spec is written.
+func prepareNodeEntrypoints(ctx context.Context, launch *PreparedHarnessLaunch, policy core.HarnessRuntimePolicy) error {
+	paths := []string{launch.Spec.Command}
+	for _, name := range harnessProviderVariables(launch) {
+		path, ok := core.LookupEnvironment(launch.environment, name)
+		if !ok || path == "" {
+			continue
+		}
+		if !filepath.IsAbs(path) && len(workerRuntimePathComponents(path)) > 1 {
+			path = filepath.Join(launch.Spec.Cwd, path)
+		}
+		resolved, found, err := harnessinstall.FindCommand(path, launch.environment)
+		if err != nil {
+			return err
+		}
+		if found {
+			applyEnvOverrides(launch.environment, map[string]string{name: resolved})
+			applyEnvOverrides(launch.Spec.Environment, map[string]string{name: resolved})
+			paths = append(paths, resolved)
+		}
+	}
+	if launch.managedNode != nil {
+		return nil
+	}
+	for _, path := range paths {
+		entrypoint, err := harnessinstall.ReadNodeEntrypoint(path)
+		if err != nil {
+			return err
+		}
+		if !entrypoint.Uses {
+			continue
+		}
+		node, err := harnessinstall.SelectNodeRuntimeFor(ctx, launch.harness, launch.environment, policy, harnessinstall.NodeInterpreter, false)
+		if err != nil {
+			return fmt.Errorf("prepare Node.js interpreter for %s: %w", launch.harness.DisplayName(), err)
+		}
+		launch.managedNode = node
+		return applyHarnessNodePath(launch.environment, &launch.Spec, node)
+	}
+	return nil
+}
+
 // launchEnvironment is the environment a launch starts from: the login
-// environment with the overrides on Unix, and the worker's own on Windows,
-// which has no login shell.
+// environment with the overrides on Unix, and the account's environment on
+// Windows, which has no login shell. The caller applies overrides on Windows.
 func launchEnvironment(ctx context.Context, overrides map[string]string) (map[string]string, error) {
 	if runtime.GOOS != "windows" {
 		return loginEnvironmentWith(ctx, overrides)
 	}
+	account, err := resolveLoginEnvironment(ctx)
+	if err != nil {
+		return nil, err
+	}
 	environment := map[string]string{}
-	for _, entry := range os.Environ() {
-		if name, value, found := strings.Cut(entry, "="); found && name != "" {
-			environment[name] = value
-		}
-	}
+	applyEnvOverrides(environment, account)
 	return environment, nil
-}
-
-// prepareWindowsLaunch is prepare_platform_launch on Windows: no managed
-// runtime and no build cache links; the harness command must already be on
-// the PATH.
-func prepareWindowsLaunch(spec AcpSupervisorSpec, environment map[string]string) (*PreparedHarnessLaunch, error) {
-	if supportsWorkerIntegrations() {
-		if err := toolCachePrepare(spec.Cwd, environment); err != nil {
-			return nil, err
-		}
-	}
-	requested := spec.Command
-	if !filepath.IsAbs(requested) && len(workerRuntimePathComponents(requested)) > 1 {
-		requested = core.Join(spec.Cwd, requested)
-	}
-	found, ok := findWindowsCommand(requested, environment)
-	if !ok {
-		return nil, fmt.Errorf("harness command %s not found", requested)
-	}
-	spec.Command = found
-	return &PreparedHarnessLaunch{Spec: spec, environment: environment}, nil
-}
-
-// findWindowsCommand is mj-harness-install's Windows find_command: a command
-// with a directory part must itself be executable, a bare name is searched
-// on the environment's PATH (named in any case).
-func findWindowsCommand(command string, environment map[string]string) (string, bool) {
-	if filepath.IsAbs(command) || len(workerRuntimePathComponents(command)) > 1 {
-		return command, harnessinstall.IsExecutableFile(command)
-	}
-	var path string
-	pathOK := false
-	for name, value := range environment {
-		if strings.EqualFold(name, "PATH") {
-			path, pathOK = value, true
-			break
-		}
-	}
-	return harnessinstall.FindExecutableOnPath(command, path, pathOK)
 }
 
 // resolveRelativePathEntries joins every relative PATH entry onto cwd, as
@@ -361,51 +391,41 @@ func freezeNodeEntrypoints(ctx context.Context, setup string, launch *PreparedHa
 	if runtime.GOOS == "windows" {
 		return nil
 	}
-	bridgeUsesNode, err := usesEnvNode(ctx, launch.Spec.Command)
+	bridgeEntrypoint, err := harnessinstall.ReadNodeEntrypoint(launch.Spec.Command)
 	if err != nil {
 		return err
 	}
 	type provider struct {
 		name       string
 		entrypoint string
+		node       harnessinstall.NodeEntrypoint
 	}
 	var providers []provider
-	for _, name := range []string{"CODEX_PATH", "CLAUDE_CODE_EXECUTABLE", "MUSE_CLI"} {
-		path, ok := launch.environment[name]
+	for _, name := range harnessProviderVariables(launch) {
+		path, ok := core.LookupEnvironment(launch.environment, name)
 		if !ok {
 			continue
 		}
-		uses, err := usesEnvNode(ctx, path)
+		entrypoint, err := harnessinstall.ReadNodeEntrypoint(path)
 		if err != nil {
 			return err
 		}
-		if uses {
-			providers = append(providers, provider{name: name, entrypoint: path})
+		if entrypoint.Uses {
+			providers = append(providers, provider{name: name, entrypoint: path, node: entrypoint})
 		}
 	}
-	if !bridgeUsesNode && len(providers) == 0 {
+	if !bridgeEntrypoint.Uses && len(providers) == 0 {
 		return nil
 	}
-	// Rust's Command finds node on the launch's PATH, not the worker's.
-	probe := childCommand("node", []string{"-p", "process.execPath"}, launch.environment)
-	probe.Dir = "/"
-	output, err := core.Capture(ctx, probe)
-	if err != nil {
-		return fmt.Errorf("resolve bridge Node executable: %w", err)
+	if launch.managedNode == nil {
+		return errors.New("bridge needs a selected Node toolchain")
 	}
-	if !output.Status.Success() {
-		return fmt.Errorf("resolve bridge Node executable: %s", fromUTF8Lossy(output.Stderr))
-	}
-	if !utf8.Valid(output.Stdout) {
-		return errors.New("bridge Node executable path is not UTF-8")
-	}
-	// process.execPath resolves version-manager shims to the actual interpreter.
-	node := strings.TrimSpace(string(output.Stdout))
+	node := launch.managedNode.Node
 	if !filepath.IsAbs(node) {
 		return errors.New("bridge Node executable is not absolute")
 	}
-	if bridgeUsesNode {
-		launch.Spec.Args = slices.Insert(launch.Spec.Args, 0, launch.Spec.Command)
+	if bridgeEntrypoint.Uses {
+		launch.Spec.Args = slices.Insert(launch.Spec.Args, 0, bridgeEntrypoint.Argv(launch.Spec.Command)...)
 		launch.Spec.Command = node
 	}
 	root := filepath.Join(setup, "node-entrypoints")
@@ -423,7 +443,11 @@ func freezeNodeEntrypoints(ctx context.Context, setup string, launch *PreparedHa
 	}
 	for _, provider := range providers {
 		path := filepath.Join(root, provider.name)
-		script := fmt.Sprintf("#!/bin/sh\nexec %s %s \"$@\"\n", core.PosixQuote(node), core.PosixQuote(provider.entrypoint))
+		var words []string
+		for _, word := range provider.node.Argv(provider.entrypoint) {
+			words = append(words, core.PosixQuote(word))
+		}
+		script := fmt.Sprintf("#!/bin/sh\nexec %s %s \"$@\"\n", core.PosixQuote(node), strings.Join(words, " "))
 		// The shared writer never holds a writable descriptor in this
 		// multithreaded process, so a concurrent fork cannot make the
 		// published launcher fail with ETXTBSY.
@@ -439,8 +463,8 @@ func freezeNodeEntrypoints(ctx context.Context, setup string, launch *PreparedHa
 		launch.environment = map[string]string{}
 	}
 	for _, launcher := range launchers {
-		launch.environment[launcher.name] = launcher.path
-		launch.Spec.Environment[launcher.name] = launcher.path
+		applyEnvOverrides(launch.environment, map[string]string{launcher.name: launcher.path})
+		applyEnvOverrides(launch.Spec.Environment, map[string]string{launcher.name: launcher.path})
 	}
 	return nil
 }
@@ -455,24 +479,6 @@ func workerRuntimeEnvironmentList(environment map[string]string) []string {
 	return list
 }
 
-func usesEnvNode(ctx context.Context, path string) (bool, error) {
-	file, err := os.Open(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("read runtime entrypoint %s: %w", path, err)
-	}
-	defer file.Close()
-	// Read just the interpreter prefix, not the JavaScript bundle or ELF body.
-	prefix, err := io.ReadAll(io.LimitReader(file, int64(len("#!/usr/bin/env node\r\n"))))
-	if err != nil {
-		return false, err
-	}
-	return bytes.HasPrefix(prefix, []byte("#!/usr/bin/env node\n")) ||
-		bytes.HasPrefix(prefix, []byte("#!/usr/bin/env node\r\n")), nil
-}
-
 // needsNodeRuntime: every Node-using harness needs the runtime even when
 // its adapter is already installed. dsh-acp 0.8 always drives the
 // JavaScript DSH runtime.
@@ -484,14 +490,14 @@ func needsNodeRuntime(_ context.Context, harness core.HarnessKind, _ map[string]
 // provisioning. Link their mbx lookup to machine policy too, without
 // changing XDG_CONFIG_HOME for any other program.
 func linkBuildCacheConfiguration(ctx context.Context, environment map[string]string) error {
-	sourceDirectory, ok := environment["MJ_MBX_CONFIG_DIR"]
+	sourceDirectory, ok := core.LookupEnvironment(environment, "MJ_MBX_CONFIG_DIR")
 	if !ok {
 		return nil
 	}
 	source := filepath.Join(sourceDirectory, "config.toml")
-	root := environment["XDG_CONFIG_HOME"]
+	root, _ := core.LookupEnvironment(environment, "XDG_CONFIG_HOME")
 	if root == "" {
-		home, ok := environment["HOME"]
+		home, ok := core.LookupEnvironment(environment, "HOME")
 		if !ok {
 			return errors.New("mbx configuration needs HOME")
 		}
@@ -526,7 +532,7 @@ func linkBuildCacheConfiguration(ctx context.Context, environment map[string]str
 	if err != nil {
 		return fmt.Errorf("stage mbx configuration link: %w", err)
 	}
-	defer os.RemoveAll(staging)
+	defer core.RemoveAllLeftover(staging, core.LeftoverScratch)
 	link := filepath.Join(staging, "config.toml")
 	if err := os.Symlink(source, link); err != nil {
 		return fmt.Errorf("link shared mbx configuration: %w", err)
@@ -555,7 +561,7 @@ func resolveCommand(command string, environment map[string]string) (string, erro
 		return "", err
 	}
 	if !ok {
-		return "", errors.New("runtime command is not executable on the selected PATH")
+		return "", fmt.Errorf("runtime command %s is not executable on the selected PATH", command)
 	}
 	return found, nil
 }
@@ -564,11 +570,11 @@ func resolveCommand(command string, environment map[string]string) (string, erro
 // repository's review gate.
 func primarySupervisorSpec(config *core.WorkerLaunchConfig) AcpSupervisorSpec {
 	spec := AcpSupervisorSpecFrom(config)
-	delete(spec.Environment, "MJ_REVIEW_GATE")
+	removeEnvKey(spec.Environment, "MJ_REVIEW_GATE")
 	if config.ReviewGate() {
-		spec.ExcludedEnvironment = slices.DeleteFunc(spec.ExcludedEnvironment, func(name string) bool { return name == "MJ_REVIEW_GATE" })
-		spec.Environment["MJ_REVIEW_GATE"] = "1"
-	} else if !slices.Contains(spec.ExcludedEnvironment, "MJ_REVIEW_GATE") {
+		spec.ExcludedEnvironment = slices.DeleteFunc(spec.ExcludedEnvironment, func(name string) bool { return envKeyMatches(name, "MJ_REVIEW_GATE") })
+		applyEnvOverrides(spec.Environment, map[string]string{"MJ_REVIEW_GATE": "1"})
+	} else if !slices.ContainsFunc(spec.ExcludedEnvironment, func(name string) bool { return envKeyMatches(name, "MJ_REVIEW_GATE") }) {
 		spec.ExcludedEnvironment = append(spec.ExcludedEnvironment, "MJ_REVIEW_GATE")
 	}
 	return spec

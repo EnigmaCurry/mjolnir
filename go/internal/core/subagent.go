@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/BrokkAi/acp-go/jsonvalue"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 )
 
 // SubagentPolicyMode is the "mode" tag of a SubagentPolicy.
@@ -357,9 +358,17 @@ const eligibilityNote = "Mjolnir does not substitute another model, effort, or l
 // SubagentOptions are choices before a parent session exists, using the
 // same eligibility as spawn.
 type SubagentOptions struct {
-	Models      []SessionConfigChoice `json:"models"`
-	Efforts     []SessionConfigChoice `json:"efforts"`
-	Unavailable []string              `json:"unavailable"`
+	Models  []SessionConfigChoice `json:"models"`
+	Efforts []SessionConfigChoice `json:"efforts"`
+	// Unavailable is one English sentence for each profile that could not
+	// contribute. Pending and Failed say which kind each is, so no reader
+	// looks for words in the sentences: Pending names the profiles whose
+	// discovery has not finished, Failed holds the sentences of those whose
+	// discovery failed. Both are absent from the wire when empty, so readers
+	// that predate them still decode the value.
+	Unavailable []string `json:"unavailable"`
+	Pending     []string `json:"pending,omitempty"`
+	Failed      []string `json:"failed,omitempty"`
 }
 
 func (o *SubagentOptions) UnmarshalJSON(data []byte) error {
@@ -1875,7 +1884,7 @@ const SubagentHandbackReminderText = "[handback reminder] Your turn ended withou
 // instructions and the handback tool description, so the three cannot
 // drift apart.
 var HandbackReportRules = fmt.Sprintf(
-	"Your parent reads your report, at most %d characters for workers or %d for oracles and reviewers: outcome, changed files, evidence paths, mechanical fixes, what needs a decision, and failures. For each failing test give its name, a one-line reason and the path of its log. Put longer logs, tables and findings in your report directory; list their paths instead of copying them into the report. Keep text evidence here, not build outputs, binaries or downloads. Handback is refused above the directory's byte limit. Fix compile, lint and format errors and tests your changes break; list each fix in one report line. Complete the assigned outcome within the parent's agreed design and constraints. Resolve routine implementation details and perform necessary supporting work, including edits and tests in files or artifacts not named explicitly. Named files are starting pointers unless explicitly declared an ownership boundary. Respect read-only assignments, explicit exclusions, and other agents' ownership; do not overwrite concurrent changes. Ask the parent before changing agreed behavior or design, introducing an unapproved public or persisted contract change, crossing an ownership boundary, or taking an action outside delegated authority. Changes already required by the assignment, including contract or epoch changes, need no duplicate approval. Report unrelated baseline failures and continue independent assigned work. When blocked on a parent decision, hand back the question and decisive evidence. The parent owns consequential design decisions and final acceptance. A question you ask is sent to your parent and closed right away; its answer arrives as a message.",
+	"Your parent reads your report, at most %d characters for workers or %d for oracles and reviewers: outcome, changed files, evidence paths, mechanical fixes, what needs a decision, and failures. For each failing test give its name, a one-line reason and the path of its log. Put longer logs, tables and findings in your report directory; list their paths instead. Keep text evidence here, not build outputs, binaries or downloads. Handback is refused above the directory's byte limit. Fix compile, lint and format errors and tests your changes break; list each fix in one report line. Complete the assigned outcome within the parent's agreed design and constraints. Resolve routine implementation details and perform necessary supporting work, including edits and tests in files not named. Named files are starting pointers unless explicitly declared an ownership boundary. Respect read-only assignments, explicit exclusions, and other agents' ownership; do not overwrite concurrent changes. Ask the parent before changing agreed behavior or design, introducing an unapproved public or persisted contract change, crossing an ownership boundary, or taking an action outside delegated authority. Changes already required by the assignment, including contract or epoch changes, need no duplicate approval. Report unrelated baseline failures and continue independent assigned work. Send your parent no progress updates; each costs it a turn. When blocked on a parent decision, hand back the question and decisive evidence. The parent owns consequential design decisions and final acceptance. A question you ask is sent to your parent and closed right away; its answer arrives as a message.",
 	SubagentKindWorker.MaxHandbackChars(),
 	SubagentKindOracle.MaxHandbackChars(),
 )
@@ -2512,16 +2521,14 @@ func InPlaceSubagentsPromptContext(children []InPlaceSubagent) (string, bool) {
 
 // InPlaceSubagentsNotice is the conversation line that tells the person the
 // same children are still live.
-func InPlaceSubagentsNotice(children []InPlaceSubagent) (string, bool) {
+func InPlaceSubagentsNotice(children []InPlaceSubagent) (l10n.Message, bool) {
 	if len(children) == 0 {
-		return "", false
+		return l10n.Message{}, false
 	}
-	noun := "sub-agents"
-	if len(children) == 1 {
-		noun = "sub-agent"
-	}
-	return fmt.Sprintf("In-place harness swap kept %d %s attached. Any wait in progress was interrupted; reissue wait without arguments to collect reports. Check list_agents for pending_messages before resending a message.",
-		len(children), noun), true
+	return l10n.CountMsg(len(children),
+		"In-place harness swap kept %d sub-agent attached. Any wait in progress was interrupted; reissue wait without arguments to collect reports. Check list_agents for pending_messages before resending a message.",
+		"In-place harness swap kept %d sub-agents attached. Any wait in progress was interrupted; reissue wait without arguments to collect reports. Check list_agents for pending_messages before resending a message.",
+		len(children)), true
 }
 
 // StoppedTaskChars is the longest task line a StoppedSubagent keeps, in
@@ -2664,24 +2671,27 @@ func subagentSplitOracle(stopped []StoppedSubagent) (bool, []StoppedSubagent) {
 // parent whose suspend stopped sub-agents resumes. It names only the
 // children that had not handed back, since those lost work; the idle ones
 // that had are counted. False when nothing was stopped.
-func StoppedSubagentsNotice(stopped []StoppedSubagent) (string, bool) {
+func StoppedSubagentsNotice(stopped []StoppedSubagent) (l10n.Message, bool) {
 	if len(stopped) == 0 {
-		return "", false
+		return l10n.Message{}, false
 	}
 	oracleStopped, children := subagentSplitOracle(stopped)
 	notice, ok := stoppedChildrenNotice(children)
 	if !oracleStopped {
 		return notice, ok
 	}
+	// The person reads the oracle's line in their language; the agent is
+	// told StoppedOracleLine, which stays English.
+	oracle := l10n.Msg("The oracle was stopped. If you were waiting for its answer, ask again; a fresh oracle will answer.")
 	if ok {
-		return notice + " " + StoppedOracleLine, true
+		return l10n.Msg("%s %s", notice, oracle), true
 	}
-	return StoppedOracleLine, true
+	return oracle, true
 }
 
-func stoppedChildrenNotice(stopped []StoppedSubagent) (string, bool) {
+func stoppedChildrenNotice(stopped []StoppedSubagent) (l10n.Message, bool) {
 	if len(stopped) == 0 {
-		return "", false
+		return l10n.Message{}, false
 	}
 	var working []string
 	for _, child := range stopped {
@@ -2690,15 +2700,17 @@ func stoppedChildrenNotice(stopped []StoppedSubagent) (string, bool) {
 		}
 	}
 	idle := len(stopped) - len(working)
-	if len(working) == 0 {
-		return fmt.Sprintf("Suspend stopped %s.", Counted(idle, "idle sub-agent", "idle sub-agents")), true
+	names := strings.Join(working, ", ")
+	switch {
+	case len(working) == 0:
+		return l10n.CountMsg(idle, "Suspend stopped %d idle sub-agent.", "Suspend stopped %d idle sub-agents.", idle), true
+	case idle == 0:
+		return l10n.CountMsg(len(working), "Suspend stopped %d working sub-agent: %s.", "Suspend stopped %d working sub-agents: %s.",
+			len(working), names), true
 	}
-	notice := fmt.Sprintf("Suspend stopped %s: %s",
-		Counted(len(working), "working sub-agent", "working sub-agents"), strings.Join(working, ", "))
-	if idle > 0 {
-		notice += fmt.Sprintf("; %s stopped too", Counted(idle, "idle sub-agent was", "idle sub-agents were"))
-	}
-	return notice + ".", true
+	return l10n.CountMsg(len(working), "Suspend stopped %d working sub-agent: %s; %s.", "Suspend stopped %d working sub-agents: %s; %s.",
+		len(working), names,
+		l10n.CountMsg(idle, "%d idle sub-agent was stopped too", "%d idle sub-agents were stopped too", idle)), true
 }
 
 // SuspendWarning is what a person is told before a suspend stops
@@ -2717,20 +2729,19 @@ func SuspendWarning(notHandedBack int) (string, bool) {
 
 // SuspendWarningNaming is the same warning naming the children by their
 // listed titles, for a person choosing whether to suspend: up to three by
-// name, then how many more. The API keeps SuspendWarning's count.
+// name, then how many more. The API keeps SuspendWarning's count; only the
+// terminal shows this one, in the interface's language.
 func SuspendWarningNaming(titles []string) (string, bool) {
-	switch len(titles) {
-	case 0:
+	if len(titles) == 0 {
 		return "", false
-	case 1:
-		return "Sub-agent " + QuotedTitles(titles) + " has not handed back; suspending stops it", true
 	}
-	return "Sub-agents " + QuotedTitles(titles) + " have not handed back; suspending stops them", true
+	return l10n.Count(len(titles), "Sub-agent %s has not handed back; suspending stops it",
+		"Sub-agents %s have not handed back; suspending stops them", QuotedTitles(titles)), true
 }
 
 // QuotedTitles puts titles in quotes, in a sentence: "a", "a" and "b",
 // "a", "b" and "c". Past three, the rest are counted: "a", "b", "c" and 2
-// more.
+// more. Only the terminal shows it, in the interface's language.
 func QuotedTitles(titles []string) string {
 	const named = 3
 	var quoted []string
@@ -2738,11 +2749,11 @@ func QuotedTitles(titles []string) string {
 		if i == named {
 			break
 		}
-		quoted = append(quoted, "\""+title+"\"")
+		quoted = append(quoted, l10n.Fc("quoted title", "\"%s\"", title))
 	}
 	var last string
 	if len(titles) > named {
-		last = fmt.Sprintf("%d more", len(titles)-named)
+		last = l10n.F("%d more", len(titles)-named)
 	} else {
 		if len(quoted) == 0 {
 			return ""
@@ -2753,7 +2764,7 @@ func QuotedTitles(titles []string) string {
 	if len(quoted) == 0 {
 		return last
 	}
-	return strings.Join(quoted, ", ") + " and " + last
+	return l10n.F("%s and %s", strings.Join(quoted, ", "), last)
 }
 
 // HasHandedBack reports whether a child had handed back its report for the
@@ -2809,7 +2820,19 @@ func SubagentReportKey(parent, child string, identity *SubagentFinishIdentity) s
 		panic(fmt.Sprintf("finish identity serializes: %v", err))
 	}
 	digest := sha256.Sum256(encoded)
-	return "subagent-finished-" + LowerHex(digest[:])
+	return SubagentFinishedKeyPrefix + LowerHex(digest[:])
+}
+
+// SubagentFinishedKeyPrefix begins every child finish report key: the plain
+// SubagentReportKey and the SubagentUnansweredCorrectionKey.
+const SubagentFinishedKeyPrefix = "subagent-finished-"
+
+// IsSubagentFinishedKey reports whether a mailbox event key names a child's
+// finish report or its correction. A parent worker pins these delivered keys
+// until the daemon retires them, because the daemon may enqueue the same
+// report again long after a peer delivery whose acknowledgement was lost.
+func IsSubagentFinishedKey(key string) bool {
+	return strings.HasPrefix(key, SubagentFinishedKeyPrefix)
 }
 
 // SubagentUnansweredCorrectionKey is the stable outbox identity for the
@@ -2827,7 +2850,7 @@ func SubagentUnansweredCorrectionKey(parent, child string, identity *SubagentFin
 		panic(fmt.Sprintf("finish identity serializes: %v", err))
 	}
 	digest := sha256.Sum256(encoded)
-	return "subagent-finished-unanswered-" + LowerHex(digest[:])
+	return SubagentFinishedKeyPrefix + "unanswered-" + LowerHex(digest[:])
 }
 
 // ValidateHandbackMessage refuses an empty report and one longer than kind

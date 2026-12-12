@@ -18,6 +18,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/controller"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/profilecatalog"
 	"github.com/BrokkAi/mjolnir/go/internal/server"
 	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
@@ -162,7 +163,11 @@ func startAPI(ctx context.Context, listener net.Listener, loopbackToken string, 
 		daemonRuntime.browserConversations(),
 		server.ServerRequests{ActionTx: actionTx},
 		server.BrowserSource{
-			Revisions: daemonRuntime.revisions.subscribe(),
+			Revisions:          daemonRuntime.revisions.subscribe(),
+			WatchConversations: func() func() { _, release := daemonRuntime.acquireBrowserConversations(); return release },
+			ProjectConversation: func(reqCtx context.Context, id string) (*client.WebBrowserTranscript, error) {
+				return daemonRuntime.projectBrowserConversation(reqCtx, terminationCtx, id)
+			},
 			Views: func(cursor *wiretypes.RuntimeCursor) (server.BrowserViews, error) {
 				return daemonRuntime.browserViews(cursor)
 			},
@@ -256,18 +261,37 @@ func startAPI(ctx context.Context, listener net.Listener, loopbackToken string, 
 		actionReplies := pendingActionReplies{}
 		launchWorkspaces := map[uint64]string{}
 		conversationProjectionTx, conversationProjectionRx := async.NewMpsc[conversationProjectionResult](conversationProjectionChannelCapacity)
-		conversationProjections := newConversationProjectionDispatcher(conversationProjectionTx, projectionShutdown)
+		conversationProjections := newConversationProjectionDispatcherWithGate(conversationProjectionTx, projectionShutdown, daemonRuntime.browserProjectionPermits())
 		defer func() {
 			// The loop owns the probes: every one still running stops.
 			projectSources.Drop()
 			projectSources.jobs.AbortAll()
 		}()
 		transcripts := initial.Transcripts
-		for id, tail := range transcripts.All() {
-			if record := controllerArg.State.Sessions.GetShared(id); record != nil && record.State.IsActive() {
-				conversationProjections.enqueue(tail.Materialized())
+		browserDemandRx := daemonRuntime.browserConversationDemandWatch()
+		defer browserDemandRx.Close()
+		defer conversationProjections.clear(0)
+		var activeDemandGen uint64
+		syncDemand := func(demand browserConversationDemand) {
+			if !demand.active {
+				if activeDemandGen != 0 {
+					conversationProjections.clear(0)
+					activeDemandGen = 0
+				}
+				return
+			}
+			if demand.generation == activeDemandGen {
+				return
+			}
+			conversationProjections.clear(demand.generation)
+			activeDemandGen = demand.generation
+			for id, tail := range transcripts.All() {
+				if record := controllerArg.State.Sessions.GetShared(id); record != nil && record.State.IsActive() {
+					conversationProjections.enqueue(tail)
+				}
 			}
 		}
+		syncDemand(browserDemandRx.BorrowAndUpdate())
 	loop:
 		for {
 			projectSources.synchronize(&controllerArg)
@@ -302,6 +326,12 @@ func startAPI(ctx context.Context, listener net.Listener, loopbackToken string, 
 				if id, source, found := projectSources.complete(resolved.Value); found {
 					daemonRuntime.installBrowserProjectSource(id, source)
 				}
+			case <-browserDemandRx.ChangedReady():
+				if err := browserDemandRx.Changed(termination); err != nil {
+					failure = feedStopped(termination.Err() != nil, "the browser demand feed stopped")
+					break loop
+				}
+				syncDemand(browserDemandRx.BorrowAndUpdate())
 			case <-daemonRevisions.ChangedReady():
 				if err := daemonRevisions.Changed(termination); err != nil {
 					failure = feedStopped(
@@ -316,20 +346,22 @@ func startAPI(ctx context.Context, listener net.Listener, loopbackToken string, 
 					failure = err
 					break loop
 				}
-				for id, record := range controllerArg.State.Sessions.Changes(published.Records, deepEqualValues[core.SessionRecord]) {
-					if record == nil || !record.State.IsActive() {
-						conversationProjections.forget(id)
-					} else if before := controllerArg.State.Sessions.GetShared(id); before == nil || !before.State.IsActive() {
-						if tail := published.Transcripts.GetShared(id); tail != nil {
-							conversationProjections.enqueue(tail.Materialized())
+				if activeDemandGen != 0 {
+					for id, record := range controllerArg.State.Sessions.Changes(published.Records, deepEqualValues[core.SessionRecord]) {
+						if record == nil || !record.State.IsActive() {
+							conversationProjections.forget(id)
+						} else if before := controllerArg.State.Sessions.GetShared(id); before == nil || !before.State.IsActive() {
+							if tail := published.Transcripts.GetShared(id); tail != nil {
+								conversationProjections.enqueue(tail)
+							}
 						}
 					}
-				}
-				for id, tail := range transcripts.Changes(published.Transcripts, wiretypes.SessionTailEqual) {
-					if record := published.Records.GetShared(id); tail != nil && record != nil && record.State.IsActive() {
-						conversationProjections.enqueue(tail.Materialized())
-					} else {
-						conversationProjections.forget(id)
+					for id, tail := range transcripts.Changes(published.Transcripts, wiretypes.SessionTailEqual) {
+						if record := published.Records.GetShared(id); tail != nil && record != nil && record.State.IsActive() {
+							conversationProjections.enqueue(tail)
+						} else {
+							conversationProjections.forget(id)
+						}
 					}
 				}
 				transcripts = published.Transcripts
@@ -353,11 +385,13 @@ func startAPI(ctx context.Context, listener net.Listener, loopbackToken string, 
 				if state, found := daemonRuntime.SessionState(projected.sessionID); found {
 					sessionActive = state.IsActive()
 				}
-				if !sessionActive {
+				if !sessionActive && projected.demandGeneration == activeDemandGen && activeDemandGen != 0 {
 					conversationProjections.forget(projected.sessionID)
 				}
-				if sessionID, key, transcript, finished := conversationProjections.finish(projected, sessionActive); finished {
-					daemonRuntime.installBrowserConversation(sessionID, key, transcript)
+				if sessionID, key, transcript, finished := conversationProjections.finish(projected, sessionActive && activeDemandGen != 0 && projected.demandGeneration == activeDemandGen); finished {
+					if retryTail := daemonRuntime.installBrowserConversation(sessionID, key, transcript, projected.demandGeneration); retryTail != nil {
+						conversationProjections.retryAfterRejection(sessionID, key, retryTail)
+					}
 				}
 				// SessionManagerUpdates has a synchronous pending fast
 				// path. Yield after each completion so a hot stream of
@@ -493,7 +527,7 @@ func startAPI(ctx context.Context, listener net.Listener, loopbackToken string, 
 					case accepted:
 						outcome = server.AcceptedOutcome()
 					case !known:
-						outcome = server.ActionOutcomeRefused{Refusal: core.RefusalUnusable(fmt.Sprintf("no target named %s is configured", targetID))}
+						outcome = server.ActionOutcomeRefused{Refusal: core.RefusalUnusablef("no target named %s is configured", targetID)}
 					default:
 						outcome = server.ActionOutcomeFailed{Reference: "capacity-poller"}
 					}
@@ -512,7 +546,7 @@ func startAPI(ctx context.Context, listener net.Listener, loopbackToken string, 
 					if known {
 						outcome = server.AcceptedOutcome()
 					} else {
-						outcome = server.ActionOutcomeRefused{Refusal: core.RefusalUnusable(fmt.Sprintf("no enabled profile named %s is configured", profileID))}
+						outcome = server.ActionOutcomeRefused{Refusal: core.RefusalUnusablef("no enabled profile named %s is configured", profileID)}
 					}
 					if !request.Reply.Send(outcome) {
 						slog.Debug("phone quota refresh reply dropped after client disconnect", "profile_id", profileID)
@@ -619,39 +653,39 @@ func startAPI(ctx context.Context, listener net.Listener, loopbackToken string, 
 				default:
 					actionReplies.accept(actionID, action, reply)
 				}
-				noticeAction := ""
+				noticeAction := phoneNoticeNone
 				switch action.(type) {
 				case server.ControllerActionSetConfig:
-					noticeAction = "Configuration change"
+					noticeAction = phoneNoticeConfigurationChange
 				case server.ControllerActionInterruptTurn, server.ControllerActionInterruptAll:
-					noticeAction = "Cancellation"
+					noticeAction = phoneNoticeCancellation
 				case server.ControllerActionCancelShell:
-					noticeAction = "Shell cancellation"
+					noticeAction = phoneNoticeShellCancellation
 				case server.ControllerActionRemoveQueuedPrompt:
-					noticeAction = "Queued prompt removal"
+					noticeAction = phoneNoticeQueuedPromptRemoval
 				case server.ControllerActionRespondElicitation:
-					noticeAction = "Answer"
+					noticeAction = phoneNoticeAnswer
 				default:
 				}
-				lifecycleFailurePrefix := ""
+				var lifecycleFailureKind core.SessionFailureKind
 				// Admitted Suspend failures belong to the lifecycle
 				// supervisor; an unaccepted phone request owns no close.
 				if _, destroy := action.(server.ControllerActionDestroy); destroy {
-					lifecycleFailurePrefix = core.DestructionFailurePrefix
+					lifecycleFailureKind = core.SessionFailureDestruction
 				}
 				spawnPhoneAction(ctx, phoneActionSpawn{
-					action:                 action,
-					actionID:               actionID,
-					control:                actionControl,
-					sessionID:              heldSession,
-					upgradeWork:            upgradeWork,
-					admissionReply:         admissionReply,
-					noticeAction:           noticeAction,
-					lifecycleFailurePrefix: lifecycleFailurePrefix,
-					sessions:               workerCommandsTx,
-					daemonRuntime:          daemonRuntime,
-					started:                actionStarted,
-					done:                   actionDone,
+					action:               action,
+					actionID:             actionID,
+					control:              actionControl,
+					sessionID:            heldSession,
+					upgradeWork:          upgradeWork,
+					admissionReply:       admissionReply,
+					noticeAction:         noticeAction,
+					lifecycleFailureKind: lifecycleFailureKind,
+					sessions:             workerCommandsTx,
+					daemonRuntime:        daemonRuntime,
+					started:              actionStarted,
+					done:                 actionDone,
 				})
 			case <-actionStarted.Ready():
 				startedAction, received, _ := actionStarted.TryRecv()
@@ -659,51 +693,7 @@ func startAPI(ctx context.Context, listener net.Listener, loopbackToken string, 
 					runtime.Gosched()
 					continue
 				}
-				startedSessionID := startedAction.sessionID
-				// Registration turned review off for a session it cannot
-				// review; tell whoever asked for it.
-				var startedNotices []string
-				if startedAction.reviewNotice != nil {
-					startedNotices = append(startedNotices, *startedAction.reviewNotice)
-				}
-				if startedAction.capacityWarning != nil {
-					startedNotices = append(startedNotices, *startedAction.capacityWarning)
-				}
-				var startedNotice *string
-				if len(startedNotices) != 0 {
-					joined := strings.Join(startedNotices, "\n")
-					startedNotice = &joined
-				}
-				var publication error
-				if _, known := actionCancellations[startedAction.actionID]; !known {
-					publication = errors.New("phone action completed before its provisional session was published")
-				} else {
-					publication = trackStartedPhoneSession(activeActions, actionSessions, startedAction.actionID, startedSessionID)
-				}
-				if publication == nil {
-					requestDaemonControllerReload(daemonRuntime, "new session publication")
-				}
-				if publication != nil {
-					if actionControl, found := actionCancellations[startedAction.actionID]; found {
-						actionControl.requestCancel("phone action publication failed")
-					}
-				}
-				// The phone asked for a session, and now there is one to
-				// point at: that is what its request was waiting for.
-				var outcome server.ActionOutcome
-				if publication == nil {
-					outcome = server.ActionOutcomeAccepted{ID: &startedSessionID, Notice: startedNotice}
-				} else {
-					// Publication fails only for reasons this loop
-					// words itself -- a race for the new session, or
-					// an action that ended first -- so the text is
-					// already safe and specific enough to send.
-					outcome = server.ActionOutcomeRefused{Refusal: core.RefusalPrecondition(publication.Error())}
-				}
-				actionReplies.resolve(startedAction.actionID, outcome)
-				if !startedAction.published.Send(async.Result[struct{}]{Err: publication}) {
-					slog.Debug("phone new-session publication reply dropped after client disconnect", "action_id", startedAction.actionID)
-				}
+				publishPhoneActionStart(startedAction, activeActions, actionSessions, actionCancellations, &actionReplies, daemonRuntime)
 			case <-actionDone.Ready():
 				completed, received, closed := actionDone.TryRecv()
 				if !received {
@@ -870,18 +860,67 @@ type phoneActionSpawn struct {
 	upgradeWork    *core.UpgradeWork
 	admissionReply *async.OneshotSender[server.ActionOutcome]
 	// noticeAction names the action in the conversation notice of its
-	// failure; empty for an action that records none.
-	noticeAction string
-	// lifecycleFailurePrefix is the prefix a failed close records, or empty.
-	lifecycleFailurePrefix string
-	sessions               sessionruntime.SessionManagerControl
-	daemonRuntime          *RuntimeState
-	started                *async.Unbounded[phoneActionStarted]
-	done                   *async.Unbounded[phoneActionDone]
+	// failure; phoneNoticeNone for an action that records none.
+	noticeAction phoneNoticeAction
+	// lifecycleFailureKind is the kind of failure a failed close records,
+	// or empty.
+	lifecycleFailureKind core.SessionFailureKind
+	sessions             sessionruntime.SessionManagerControl
+	daemonRuntime        *RuntimeState
+	started              *async.Unbounded[phoneActionStarted]
+	done                 *async.Unbounded[phoneActionDone]
 }
 
-// spawnPhoneAction runs one admitted phone action on a task of its own, as
-// Rust's `mj_core::runtime::spawn` does: the control loop never waits for it.
+// publishPhoneActionStart handles the publication event on the phone control loop.
+func publishPhoneActionStart(startedAction phoneActionStarted, activeActions map[string]struct{}, actionSessions map[uint64]string, actionCancellations map[uint64]phoneActionControl, actionReplies *pendingActionReplies, daemonRuntime *RuntimeState) {
+	startedSessionID := startedAction.sessionID
+	// Registration turned review off for a session it cannot
+	// review; tell whoever asked for it.
+	var startedNotices []string
+	if startedAction.reviewNotice != nil {
+		startedNotices = append(startedNotices, *startedAction.reviewNotice)
+	}
+	if startedAction.capacityWarning != nil {
+		startedNotices = append(startedNotices, *startedAction.capacityWarning)
+	}
+	var startedNotice *string
+	if len(startedNotices) != 0 {
+		joined := strings.Join(startedNotices, "\n")
+		startedNotice = &joined
+	}
+	var publication error
+	if _, known := actionCancellations[startedAction.actionID]; !known {
+		publication = errors.New("phone action completed before its provisional session was published")
+	} else {
+		publication = trackStartedPhoneSession(activeActions, actionSessions, startedAction.actionID, startedSessionID)
+	}
+	if publication == nil {
+		requestDaemonControllerReload(daemonRuntime, "new session publication")
+	}
+	if publication != nil {
+		if actionControl, found := actionCancellations[startedAction.actionID]; found {
+			actionControl.requestCancelForFailure(publication.Error())
+		}
+	}
+	// The phone asked for a session, and now there is one to
+	// point at: that is what its request was waiting for.
+	var outcome server.ActionOutcome
+	if publication == nil {
+		outcome = server.ActionOutcomeAccepted{ID: &startedSessionID, Notice: startedNotice}
+	} else {
+		// Publication fails only for reasons this loop
+		// words itself -- a race for the new session, or
+		// an action that ended first -- so the text is
+		// already safe and specific enough to send.
+		outcome = server.ActionOutcomeRefused{Refusal: core.RefusalPrecondition(publication.Error())}
+	}
+	actionReplies.resolve(startedAction.actionID, outcome)
+	if !startedAction.published.Send(async.Result[struct{}]{Err: publication}) {
+		slog.Debug("phone new-session publication reply dropped after client disconnect", "action_id", startedAction.actionID)
+	}
+}
+
+// spawnPhoneAction runs an admitted phone action without blocking the control loop.
 func spawnPhoneAction(ctx context.Context, spawn phoneActionSpawn) {
 	// The action outlives the control loop's turn, and a daemon shutdown
 	// stops it through its control, not through this context.
@@ -916,19 +955,20 @@ func spawnPhoneAction(ctx context.Context, spawn phoneActionSpawn) {
 			internal := phoneActionFailureInternal(fmt.Sprintf("phone action task failed: %v", joinErr))
 			failure = &internal
 		}
-		if failure != nil && spawn.lifecycleFailurePrefix != "" && spawn.sessionID != nil {
+		if failure != nil && spawn.lifecycleFailureKind != "" && spawn.sessionID != nil {
 			spawn.daemonRuntime.recordLifecycleFailure(actionCtx, *spawn.sessionID, actionReference(spawn.actionID), &lifecycleFailure{
 				detail:  failure.detail,
 				refusal: failure.refusal,
 				reason:  failure.reason,
-			}, spawn.lifecycleFailurePrefix)
+			}, spawn.lifecycleFailureKind)
 		}
-		var noticeSession, noticeText string
+		var noticeSession string
+		var noticeWords l10n.Message
 		// fork: suppress conversation failure notice on already-resolved elicitation race.
-		notices := failure != nil && !failure.isElicitationAlreadyResolved() && spawn.noticeAction != "" && spawn.sessionID != nil
+		notices := failure != nil && !failure.isElicitationAlreadyResolved() && spawn.noticeAction != phoneNoticeNone && spawn.sessionID != nil
 		if notices {
 			noticeSession = *spawn.sessionID
-			noticeText = failure.conversationNotice(spawn.noticeAction, spawn.actionID)
+			noticeWords = failure.conversationNotice(spawn.noticeAction, spawn.actionID)
 		}
 		// Commit the notice's identity before the action result
 		// becomes visible, so a following action cannot leave
@@ -936,7 +976,7 @@ func spawnPhoneAction(ctx context.Context, spawn phoneActionSpawn) {
 		pendingNotice := false
 		if notices {
 			persisted, joinErr := core.SpawnBlocking(func() error {
-				_, err := store.EnqueueSessionNotice(noticeSession, noticeText)
+				_, err := store.EnqueueSessionNoticeOf(noticeSession, noticeWords)
 				return err
 			}).Join(context.Background())
 			switch {
@@ -964,7 +1004,7 @@ func spawnPhoneAction(ctx context.Context, spawn phoneActionSpawn) {
 					if err != nil {
 						return err
 					}
-					_, err = session.Submit(actionCtx, commandID, core.RelayCommandRecordNotice{Text: noticeText})
+					_, err = session.Submit(actionCtx, commandID, core.RecordNoticeOf(noticeWords))
 					return err
 				}()
 				if recorded != nil {
@@ -981,15 +1021,22 @@ func spawnPhoneAction(ctx context.Context, spawn phoneActionSpawn) {
 // once the daemon accepted it, so `admissionReply` is cleared there.
 func runPhoneAction(ctx context.Context, spawn *phoneActionSpawn, admissionReply **async.OneshotSender[server.ActionOutcome]) error {
 	control := &spawn.control
+	if control.cancelled.Load() {
+		return errors.New("phone action cancelled")
+	}
 	// Move admission can probe an uncached host and load the
 	// store. Keep that preparation off the control loop,
 	// but refuse it before acknowledging the request.
 	var lifecycle *startedLifecycle
 	switch action := spawn.action.(type) {
-	case server.ControllerActionMove:
-		if control.cancelled.Load() {
-			return errors.New("phone action cancelled")
+	case server.ControllerActionDestroy:
+		started, err := spawn.daemonRuntime.startDestroySessionWithPreparation(ctx, action.SessionID, controller.BranchDispositionKeep, lifecycleKindForceDestroy, true, destroyRequestAccepted, false)
+		if err != nil {
+			return err
 		}
+		_, err = waitStartedLifecycle(ctx, started)
+		return err
+	case server.ControllerActionMove:
 		if control.lifecycle == nil {
 			panic("Move has a lifecycle control")
 		}
@@ -1052,9 +1099,6 @@ func runPhoneAction(ctx context.Context, spawn *phoneActionSpawn, admissionReply
 			return err
 		}
 		return finishPhoneLifecycle(outcome)
-	}
-	if control.cancelled.Load() {
-		return errors.New("phone action cancelled")
 	}
 	operationController, err := controller.ControllerLoad()
 	if err != nil {

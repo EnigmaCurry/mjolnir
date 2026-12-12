@@ -72,7 +72,7 @@ func (ProjectMemoryTurnManifestInSync) isProjectMemoryTurnManifestResult() {}
 func (ProjectMemoryTurnManifestTaken) isProjectMemoryTurnManifestResult()  {}
 
 // errMemoryCancelled is what a cancelled project-memory transfer reports.
-var errMemoryCancelled = errors.New("project-memory synchronization cancelled")
+var errMemoryCancelled = core.OperationCancelled("project-memory synchronization cancelled")
 
 // relayBlocking runs work as Rust runs `spawn_blocking`: off the caller's
 // goroutine, the caller waiting for it or for ctx. A panic in work is the
@@ -370,13 +370,19 @@ func (c *RelayClient) decodeAttachment(request core.RelayRequest, response core.
 	for index := range events {
 		event := &events[index]
 		if err := core.ValidateRelayEvent(cursor.Ordinal, cursor.Digest, event); err != nil {
-			return client.RelayAttachment{}, fmt.Errorf("verify relay attachment event chain: %w", err)
+			return client.RelayAttachment{}, &RelayEventVerificationError{
+				Ordinal: event.Ordinal,
+				Err:     fmt.Errorf("verify relay attachment event chain: %w", err),
+			}
 		}
 		cursor.Ordinal = event.Ordinal
 		cursor.Digest = event.Digest
 	}
 	if cursor.Ordinal != throughOrdinal || cursor.Digest != throughDigest {
-		return client.RelayAttachment{}, errors.New("relay attachment frontier does not match its event chain")
+		return client.RelayAttachment{}, &RelayEventVerificationError{
+			Ordinal: throughOrdinal,
+			Err:     errors.New("relay attachment frontier does not match its event chain"),
+		}
 	}
 	c.latestOrdinal = state.Get().LatestOrdinal
 	c.latestDigest = state.Get().LatestDigest
@@ -412,7 +418,7 @@ func catchUpFromAttachment(afterOrdinal uint64, afterDigest string, first client
 		ThroughDigest:  first.ThroughDigest,
 	}, &previous, &frontier)
 	if err != nil {
-		return RelayCatchUp{}, err
+		return RelayCatchUp{}, &RelayEventVerificationError{Ordinal: frontier.Ordinal, Err: err}
 	}
 	return RelayCatchUp{State: first.State, Frontier: frontier, FirstPage: firstPage}, nil
 }
@@ -429,11 +435,15 @@ func (c *RelayClient) NextCatchUpPage(ctx context.Context, previous *core.RelayC
 	if err != nil {
 		return RelayEventPage{}, err
 	}
-	return ClipCatchUpPage(RelayEventPage{
+	page, err := ClipCatchUpPage(RelayEventPage{
 		Events:         attachment.Events,
 		ThroughOrdinal: attachment.ThroughOrdinal,
 		ThroughDigest:  attachment.ThroughDigest,
 	}, previous, frontier)
+	if err != nil {
+		return RelayEventPage{}, &RelayEventVerificationError{Ordinal: frontier.Ordinal, Err: err}
+	}
+	return page, nil
 }
 
 func (c *RelayClient) Acknowledge(ctx context.Context, throughOrdinal uint64, throughDigest string) (core.RelayCursor, error) {
@@ -1009,7 +1019,7 @@ func (c *RelayClient) downloadMemoryPages(ctx context.Context, started core.Proj
 		return nil, err
 	}
 	transfer.complete()
-	slog.Info("project-memory transfer finished",
+	slog.Debug("project-memory transfer finished",
 		"session_id", sessionID,
 		"direction", "download",
 		"bytes", len(bytes),
@@ -1121,7 +1131,7 @@ func (c *RelayClient) uploadProjectMemoryBytes(ctx context.Context, kind core.Pr
 		return nil, transfer.abort(ctx, err)
 	}
 	transfer.complete()
-	slog.Info("project-memory transfer finished",
+	slog.Debug("project-memory transfer finished",
 		"session_id", sessionID,
 		"direction", "upload",
 		"bytes", totalBytes,
@@ -1520,7 +1530,7 @@ func (c *RelayClient) CacheAttachments(ctx context.Context, images []core.Attach
 
 func (c *RelayClient) requireFileAttachmentProtocol() error {
 	if c.protocolVersion < core.RelayFileAttachmentProtocol {
-		return core.RefusalPrecondition("this session's worker predates file attachments; restart the session to attach files")
+		return core.RefusalPreconditionf("this session's worker predates file attachments; restart the session to attach files")
 	}
 	return nil
 }
@@ -1559,6 +1569,12 @@ func (c *RelayClient) AttachmentPresence(ctx context.Context, images []core.Atta
 }
 
 func (c *RelayClient) Submit(ctx context.Context, commandID string, command core.RelayCommand) (uint64, error) {
+	// A worker older than RelayNoticeWordsProtocol refuses a recorded notice
+	// with a field it does not know: it is sent the English text alone.
+	if notice, ok := command.(core.RelayCommandRecordNotice); ok && notice.Words != nil && c.protocolVersion < core.RelayNoticeWordsProtocol {
+		notice.Words = nil
+		command = notice
+	}
 	if prompt, ok := command.(core.RelayCommandPrompt); ok {
 		// The attachment module reads the unstable ACP schema; the two share
 		// the wire form, so the prompt crosses by its JSON.
@@ -1958,8 +1974,23 @@ func (c *RelayClient) ReserveSuspendIdle(ctx context.Context, commandID string) 
 	return 0, nil, errors.New("relay returned an unexpected suspend reservation response")
 }
 
-func (c *RelayClient) ReserveIdle(ctx context.Context, commandID string) (bool, error) {
-	payload, err := c.Call(ctx, core.RelayRequestReserveIdle{CommandID: commandID})
+// CheckpointBarrierReadyOn is whether an operational state publishes a
+// ready checkpoint barrier for commandID: the barrier is held and its
+// ready cursor is published, so work admitted behind it cannot start. An
+// accepted ReserveIdle alone does not prove this; the worker publishes
+// readiness once the barrier actually holds.
+func CheckpointBarrierReadyOn(operational *core.RelayOperationalState, commandID string) bool {
+	return operational.CheckpointBarrier != nil && *operational.CheckpointBarrier == commandID &&
+		operational.CheckpointReady != nil
+}
+
+func (c *RelayClient) ReserveIdle(ctx context.Context, commandID string, unrequested bool) (bool, error) {
+	payload, err := c.Call(ctx, core.RelayRequestReserveIdle{
+		CommandID: commandID,
+		// An older worker refuses a field it does not know, and hosts no
+		// session terminal for the field to protect.
+		Unrequested: unrequested && c.protocolVersion >= core.RelaySessionTerminalProtocol,
+	})
 	if err != nil {
 		return false, err
 	}
@@ -1967,4 +1998,57 @@ func (c *RelayClient) ReserveIdle(ctx context.Context, commandID string) (bool, 
 		return reservation.Ordinal != nil, nil
 	}
 	return false, errors.New("relay returned an unexpected idle reservation response")
+}
+
+// SessionTerminal runs one operation on the session terminal the worker
+// hosts. A read waits for output up to core.RelayChangeWaitBound, so it is
+// given that long on top of an ordinary request's time.
+func (c *RelayClient) SessionTerminal(ctx context.Context, request core.RelayRequestSessionTerminal) (core.RelayResponsePayloadSessionTerminal, error) {
+	if !core.RelayRequestSupportedAt(request, c.protocolVersion) {
+		return core.RelayResponsePayloadSessionTerminal{}, ErrSessionTerminalUnsupported
+	}
+	timeout := c.requestTimeout
+	if request.Operation == core.RelaySessionTerminalRead {
+		timeout += core.RelayChangeWaitBound
+	}
+	payload, err := c.CallWithTimeout(ctx, request, timeout)
+	if err != nil {
+		return core.RelayResponsePayloadSessionTerminal{}, err
+	}
+	if terminal, ok := payload.(core.RelayResponsePayloadSessionTerminal); ok {
+		return terminal, nil
+	}
+	return core.RelayResponsePayloadSessionTerminal{}, errors.New("relay returned an unexpected session terminal response")
+}
+
+// ErrSessionTerminalUnsupported: the session's worker was started by a build
+// that does not host a terminal.
+var ErrSessionTerminalUnsupported = errors.New("the session's worker predates the session terminal")
+
+func (c *RelayClient) ListPinnedFinishedKeys(ctx context.Context, after string) (core.RelayResponsePayloadPinnedFinishedKeys, error) {
+	payload, err := c.Call(ctx, core.RelayRequestListPinnedFinishedKeys{AfterKey: after})
+	if err != nil {
+		return core.RelayResponsePayloadPinnedFinishedKeys{}, err
+	}
+	page, ok := payload.(core.RelayResponsePayloadPinnedFinishedKeys)
+	if !ok {
+		return page, errors.New("relay returned an unexpected finished pin page")
+	}
+	return page, nil
+}
+
+// RetireFinishedKeys releases finish-key pins after durable settlement.
+func (c *RelayClient) RetireFinishedKeys(ctx context.Context, pins []core.FinishedKeyPin) error {
+	request := core.RelayRequestRetireFinishedKeys{Pins: pins}
+	if !core.RelayRequestSupportedAt(request, c.protocolVersion) {
+		return nil
+	}
+	payload, err := c.Call(ctx, request)
+	if err != nil {
+		return err
+	}
+	if _, ok := payload.(core.RelayResponsePayloadFinishedKeysRetired); !ok {
+		return errors.New("relay returned an unexpected finished keys retirement response")
+	}
+	return nil
 }

@@ -22,7 +22,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -30,6 +29,8 @@ import (
 	"time"
 
 	"github.com/BrokkAi/mjolnir/go/internal/store"
+
+	"github.com/BrokkAi/mjolnir/go/internal/core"
 )
 
 const nativeAgeCutoff int64 = 1_800_000_000
@@ -236,9 +237,6 @@ func TestNativeStoresBoundInitialSyncByDateAndReportRealTimeSpans(t *testing.T) 
 // even when it was a symlink. New readers must update those same rows and
 // reconcile deletions under that spelling rather than create canonical twins.
 func TestAliasedProfileKeyPoliciesReuseExistingRowsAndReconcileDeletions(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Rust compiles this test under cfg(unix) only")
-	}
 	directory := t.TempDir()
 	for _, run := range []struct {
 		tool       string
@@ -248,7 +246,7 @@ func TestAliasedProfileKeyPoliciesReuseExistingRowsAndReconcileDeletions(t *test
 		home := filepath.Join(directory, fmt.Sprintf("%s-%t", tool, configured))
 		nativeAgeFixtures(t, home, tool)
 		alias := filepath.Join(directory, fmt.Sprintf("%s-%t-alias", tool, configured))
-		if err := os.Symlink(home, alias); err != nil {
+		if err := core.InstallDirectoryLink(home, alias); err != nil {
 			t.Fatal(err)
 		}
 		root := filepath.Join(alias, "sessions")
@@ -365,9 +363,6 @@ func nativeAgeRows(t *testing.T, conn store.Queryer) [][2]string {
 }
 
 func TestStandaloneAndEmbeddedWritersShareAliasIdentityWithoutChurnOrLostNotes(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Rust compiles this test under cfg(unix) only")
-	}
 	for _, tool := range []string{"grok-build", "muse"} {
 		for _, firstConfigured := range []bool{false, true} {
 			directory := t.TempDir()
@@ -380,7 +375,7 @@ func TestStandaloneAndEmbeddedWritersShareAliasIdentityWithoutChurnOrLostNotes(t
 				t.Fatal(err)
 			}
 			alias := filepath.Join(directory, "alias")
-			if err := os.Symlink(home, alias); err != nil {
+			if err := core.InstallDirectoryLink(home, alias); err != nil {
 				t.Fatal(err)
 			}
 			conn := nativeAgeMemory(t)
@@ -516,9 +511,6 @@ func TestStandaloneAndEmbeddedWritersShareAliasIdentityWithoutChurnOrLostNotes(t
 }
 
 func TestAliasesDoNotReconcileADifferentStoreNestedUnderTheSameDirectory(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Rust compiles this test under cfg(unix) only")
-	}
 	for _, tool := range []string{"grok-build", "muse"} {
 		directory := t.TempDir()
 		outer := filepath.Join(directory, "outer")
@@ -526,7 +518,7 @@ func TestAliasesDoNotReconcileADifferentStoreNestedUnderTheSameDirectory(t *test
 		nativeAgeFixtures(t, outer, tool)
 		nativeAgeFixtures(t, nested, tool)
 		alias := filepath.Join(directory, "nested-alias")
-		if err := os.Symlink(nested, alias); err != nil {
+		if err := core.InstallDirectoryLink(nested, alias); err != nil {
 			t.Fatal(err)
 		}
 		conn := nativeAgeMemory(t)
@@ -549,14 +541,11 @@ func TestAliasesDoNotReconcileADifferentStoreNestedUnderTheSameDirectory(t *test
 }
 
 func TestExistingDuplicateAliasOwnerDoesNotChangeWhenFilesRowsAreReplaced(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Rust compiles this test under cfg(unix) only")
-	}
 	directory := t.TempDir()
 	home := filepath.Join(directory, "home")
 	nativeAgeFixtures(t, home, "grok-build")
 	alias := filepath.Join(directory, "alias")
-	if err := os.Symlink(home, alias); err != nil {
+	if err := core.InstallDirectoryLink(home, alias); err != nil {
 		t.Fatal(err)
 	}
 	canonical := kgCanonical(t, filepath.Join(home, "sessions/%2Fwork/recent"))
@@ -664,15 +653,12 @@ func (u *nativeAgeUnlockedStore) Store() *Store {
 }
 
 func TestConcurrentAliasWritersChooseOneIdentityWithoutLockingFilesystemReads(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Rust compiles this test under cfg(unix) only")
-	}
 	for _, tool := range []string{"grok-build", "muse"} {
 		directory := t.TempDir()
 		home := filepath.Join(directory, "home")
 		nativeAgeFixtures(t, home, tool)
 		alias := filepath.Join(directory, "alias")
-		if err := os.Symlink(home, alias); err != nil {
+		if err := core.InstallDirectoryLink(home, alias); err != nil {
 			t.Fatal(err)
 		}
 		database := filepath.Join(directory, "index.db")
@@ -738,14 +724,11 @@ func TestConcurrentAliasWritersChooseOneIdentityWithoutLockingFilesystemReads(t 
 }
 
 func TestStaleAliasInventoryPreservesConcurrentInsertsAndUpdates(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Rust compiles this test under cfg(unix) only")
-	}
 	directory := t.TempDir()
 	home := filepath.Join(directory, "home")
 	nativeAgeFixtures(t, home, "grok-build")
 	alias := filepath.Join(directory, "alias")
-	if err := os.Symlink(home, alias); err != nil {
+	if err := core.InstallDirectoryLink(home, alias); err != nil {
 		t.Fatal(err)
 	}
 	conn := nativeAgeMemory(t)
@@ -771,8 +754,9 @@ func TestStaleAliasInventoryPreservesConcurrentInsertsAndUpdates(t *testing.T) {
 		t.Fatalf("no key ending in %q", suffix)
 		return ""
 	}
-	old := keyEnding("/old")
-	recent := keyEnding("/recent")
+	// A key is a directory on this machine, spelled with its separator.
+	old := keyEnding(string(filepath.Separator) + "old")
+	recent := keyEnding(string(filepath.Separator) + "recent")
 	deletion.observe(recent)
 	parsing.observe(old)
 	source := filepath.Join(home, "sessions/%2Fwork/old/chat_history.jsonl")

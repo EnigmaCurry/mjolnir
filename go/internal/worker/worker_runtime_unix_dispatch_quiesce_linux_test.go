@@ -1,7 +1,8 @@
 // Port of the Linux quiescence tests of mj-worker/src/worker_runtime/unix/dispatch.rs
 // startup_tests. Each runs in child processes of the test binary, as the Rust
 // tests run current_exe: they make the process a subreaper and accept
-// suspend requests.
+// suspend requests. Linux only: a subreaper is Linux's, and a Windows worker
+// does not suspend (#1795).
 
 //go:build linux
 
@@ -73,7 +74,7 @@ func TestQuiescenceReturnsTheRequestWhenACPExitsFirst(t *testing.T) {
 		defer func() { suspendPublicationAfterWrite = previous }()
 	}
 	signal := quiesceLinuxWorker(t, temp)
-	durable, err := DurableRelayOpen(temp, "quiesce-test", "1.0.0")
+	durable, err := openRelay(t, temp, "quiesce-test", "1.0.0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +173,7 @@ func TestQuiescenceCompletesUnderContinuousPassiveOutputAndResumesSendersOnRefus
 	}
 	temp := t.TempDir()
 	quiesceLinuxWorker(t, temp)
-	durable, err := DurableRelayOpen(temp, "quiesce-test", "1.0.0")
+	durable, err := openRelay(t, temp, "quiesce-test", "1.0.0")
 	if err != nil {
 		t.Fatal(err)
 	}

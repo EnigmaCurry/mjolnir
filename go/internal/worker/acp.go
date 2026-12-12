@@ -38,6 +38,7 @@ import (
 
 	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/harnessinstall"
 	"github.com/BrokkAi/mjolnir/go/internal/transcript"
 )
 
@@ -667,6 +668,7 @@ type CommandRequestReloadLaunchConfig struct {
 	Command               *string
 	Args                  *[]string
 	AdditionalDirectories []string
+	ToolCacheDirectories  []string
 	SupervisorSpec        *ReloadSupervisorSpec
 	Leases                ReloadLeases
 	// OnRestart is the harness state the coordinator installs at this
@@ -961,6 +963,7 @@ type SessionRestartReloadLaunchConfig struct {
 	Command               *string
 	Args                  *[]string
 	AdditionalDirectories []string
+	ToolCacheDirectories  []string
 	SupervisorSpec        *ReloadSupervisorSpec
 	Leases                ReloadLeases
 	OnRestart             *HarnessReloadTransition
@@ -1008,6 +1011,7 @@ type launchConfigReload struct {
 	command               *string
 	args                  *[]string
 	additionalDirectories []string
+	toolCacheDirectories  []string
 	supervisorSpec        *ReloadSupervisorSpec
 	leases                ReloadLeases
 	onRestart             *HarnessReloadTransition
@@ -1302,6 +1306,7 @@ func runInner(ctx context.Context, spec LaunchSpec, requests *async.MpscReceiver
 			}
 			spec.Cwd = launchConfig.Cwd
 			spec.AdditionalDirectories = reload.additionalDirectories
+			spec.ToolCacheDirectories = reload.toolCacheDirectories
 			spec.Harness = launchConfig.Harness
 			spec.InitialModel = launchConfig.InitialModel
 			spec.ExecutionPolicy = launchConfig.ExecutionPolicy
@@ -1382,18 +1387,14 @@ func bridgeExecutable(command string, environment map[string]string) (string, er
 	if strings.ContainsRune(command, filepath.Separator) || strings.ContainsRune(command, '/') {
 		return command, nil
 	}
-	path, ok := environment["PATH"]
+	path, ok := core.LookupEnvironment(environment, "PATH")
 	if !ok {
 		return exec.LookPath(command)
 	}
-	for _, directory := range filepath.SplitList(path) {
-		if directory == "" {
-			directory = "."
-		}
-		candidate := filepath.Join(directory, command)
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
-			return candidate, nil
-		}
+	// The platform's own search: on Windows a bare name is found by its
+	// executable extension, and no file there carries an execute bit.
+	if program, found := harnessinstall.FindExecutableOnPath(command, path, true); found {
+		return program, nil
 	}
 	return "", &exec.Error{Name: command, Err: exec.ErrNotFound}
 }
@@ -1422,36 +1423,33 @@ func startBridgeProcess(spec *LaunchSpec, extraArgs ...string) (*bridgeChild, io
 	}
 	stdoutRead, stdoutWrite, err := os.Pipe()
 	if err != nil {
-		stdinRead.Close()
-		stdinWrite.Close()
+		stdinRead.Close()  //nolint:errcheck // pipe end: closing it cannot lose data
+		stdinWrite.Close() //nolint:errcheck // pipe end: closing it cannot lose data
 		return nil, nil, nil, nil, launchError(err)
 	}
 	stderrRead, stderrWrite, err := os.Pipe()
 	if err != nil {
 		for _, file := range []*os.File{stdinRead, stdinWrite, stdoutRead, stdoutWrite} {
-			file.Close()
+			file.Close() //nolint:errcheck // pipe end: closing it cannot lose data
 		}
 		return nil, nil, nil, nil, launchError(err)
 	}
 	command := exec.Command(program, append(slices.Clone(spec.Args), extraArgs...)...)
 	command.Args[0] = spec.Command
-	command.Env = make([]string, 0, len(spec.Environment))
-	for name, value := range spec.Environment {
-		command.Env = append(command.Env, name+"="+value)
-	}
+	command.Env = workerRuntimeEnvironmentList(spec.Environment)
 	command.Dir = spec.Cwd
 	command.Stdin = stdinRead
 	command.Stdout = stdoutWrite
 	command.Stderr = stderrWrite
 	startErr := core.SpawnChild(command)
 	// The child holds its own ends now; this side keeps only its ends.
-	stdinRead.Close()
-	stdoutWrite.Close()
-	stderrWrite.Close()
+	stdinRead.Close()   //nolint:errcheck // pipe end: closing it cannot lose data
+	stdoutWrite.Close() //nolint:errcheck // pipe end: closing it cannot lose data
+	stderrWrite.Close() //nolint:errcheck // pipe end: closing it cannot lose data
 	if startErr != nil {
-		stdinWrite.Close()
-		stdoutRead.Close()
-		stderrRead.Close()
+		stdinWrite.Close() //nolint:errcheck // pipe end: closing it cannot lose data
+		stdoutRead.Close() //nolint:errcheck // pipe end: closing it cannot lose data
+		stderrRead.Close() //nolint:errcheck // pipe end: closing it cannot lose data
 		return nil, nil, nil, nil, launchError(startErr)
 	}
 	child := &bridgeChild{command: command, exited: make(chan struct{})}
@@ -1489,7 +1487,7 @@ func runBridge(ctx context.Context, spec *LaunchSpec, requests *async.MpscReceiv
 		if err != nil {
 			return nil, err
 		}
-		if home, ok := launch.Environment[launch.Harness.HomeEnv()]; ok {
+		if home, ok := core.LookupEnvironment(launch.Environment, launch.Harness.HomeEnv()); ok {
 			staged, err := os.ReadFile(core.Join(home, "AGENTS.md"))
 			switch {
 			case err == nil && !utf8.Valid(staged):
@@ -1514,9 +1512,9 @@ func runBridge(ctx context.Context, spec *LaunchSpec, requests *async.MpscReceiv
 			}
 			instructionFile = file.Name()
 			// The instruction file lives as long as this bridge.
-			defer os.Remove(instructionFile)
+			defer core.RemoveLeftover(instructionFile, core.LeftoverScratch)
 			if _, err := file.WriteString(text); err != nil {
-				file.Close()
+				file.Close() //nolint:errcheck // already failing; the earlier error is reported
 				return nil, err
 			}
 			if err := file.Close(); err != nil {
@@ -1577,7 +1575,7 @@ func runBridge(ctx context.Context, spec *LaunchSpec, requests *async.MpscReceiv
 
 	terminals, err := NewTerminalRegistry()
 	if err != nil {
-		stdin.Close()
+		stdin.Close() //nolint:errcheck // pipe end: closing it cannot lose data
 		return nil, err
 	}
 	// Like the terminals, the guardian's reviewer outlives the protocol
@@ -1650,7 +1648,7 @@ func runBridge(ctx context.Context, spec *LaunchSpec, requests *async.MpscReceiv
 	// supervisor itself as a last resort. Planned reloads require its
 	// successful retirement acknowledgement; killing that owner cannot prove
 	// its writers are gone and must never authorize destructive promotion.
-	stdin.Close()
+	stdin.Close() //nolint:errcheck // pipe end: closing it cannot lose data
 	if !childReaped {
 		if restarting {
 			exited := child.wait(supervisorShutdownWait)
@@ -1813,6 +1811,7 @@ func runBridge(ctx context.Context, spec *LaunchSpec, requests *async.MpscReceiv
 				command:               restart.Command,
 				args:                  restart.Args,
 				additionalDirectories: restart.AdditionalDirectories,
+				toolCacheDirectories:  restart.ToolCacheDirectories,
 				supervisorSpec:        restart.SupervisorSpec,
 				leases:                restart.Leases,
 				onRestart:             restart.OnRestart,
@@ -2045,7 +2044,7 @@ func (r preambleReader) Close() error {
 func skipStdoutPreamble(stdout io.Reader) io.ReadCloser {
 	reader, writer := io.Pipe()
 	go func() {
-		defer writer.Close()
+		defer writer.Close() //nolint:errcheck // in-memory io.Pipe writer: Close always returns nil
 		lines := bufio.NewReaderSize(stdout, 64*1024)
 		for {
 			line, err := lines.ReadBytes('\n')

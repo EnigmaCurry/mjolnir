@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/harnessinstall"
 )
 
 // RunACPSupervisor owns the ACP bridge's job. The daemon communicates only
@@ -29,6 +30,28 @@ func RunACPSupervisor(ctx context.Context, spec AcpSupervisorSpec) error {
 // startSupervisedBridge launches the bridge inside a kill-on-close job, in
 // this process's own environment.
 func startSupervisedBridge(_ context.Context, spec *AcpSupervisorSpec) (*supervisedBridge, error) {
+	var leases []*core.FileLock
+	release := func() {
+		for _, lease := range leases {
+			lease.Drop()
+		}
+	}
+	kept := false
+	defer func() {
+		if !kept {
+			release()
+		}
+	}()
+	for _, path := range []*string{spec.HarnessLease, spec.NodeLease} {
+		if path == nil {
+			continue
+		}
+		lease, err := harnessinstall.AcquireSupervisorLease(*path)
+		if err != nil {
+			return nil, err
+		}
+		leases = append(leases, lease)
+	}
 	inherited := map[string]string{}
 	for _, entry := range os.Environ() {
 		name, value, found := strings.Cut(entry, "=")
@@ -41,10 +64,7 @@ func startSupervisedBridge(_ context.Context, spec *AcpSupervisorSpec) (*supervi
 		removeEnvKey(environment, name)
 	}
 	command := exec.Command(spec.Command, spec.Args...)
-	command.Env = make([]string, 0, len(environment))
-	for name, value := range environment {
-		command.Env = append(command.Env, name+"="+value)
-	}
+	command.Env = workerRuntimeEnvironmentList(environment)
 	command.Dir = spec.Cwd
 	command.Stderr = os.Stderr
 	stdinRead, childStdin, err := os.Pipe()
@@ -66,6 +86,7 @@ func startSupervisedBridge(_ context.Context, spec *AcpSupervisorSpec) (*supervi
 		_ = childStdout.Close()
 		return nil, fmt.Errorf("launch supervised ACP bridge %s: %w", spec.Command, err)
 	}
+	kept = true
 	return &supervisedBridge{
 		command: command,
 		stdin:   childStdin,
@@ -78,7 +99,7 @@ func startSupervisedBridge(_ context.Context, spec *AcpSupervisorSpec) (*supervi
 			return job.TerminateAndWait(1, bridgeCleanupWait)
 		},
 		reapsAfterForce: false,
-		release:         job.Close,
+		release:         func() { job.Close(); release() },
 	}, nil
 }
 

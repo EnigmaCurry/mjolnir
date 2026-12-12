@@ -171,7 +171,9 @@ func TestMuseNativeSearchAndImportAgreeOnTheXdgRoot(t *testing.T) {
 		if resolved, err := brokksessionwiki.CanonicalizeAsRecorded(path); err == nil {
 			return resolved
 		}
-		return path
+		// A root that does not exist yet is compared as a path, whichever
+		// separators joined it.
+		return filepath.Clean(path)
 	}
 	if canonical(indexRoot) != canonical(importRoot) {
 		t.Errorf("native search and import must agree on Muse's XDG data directory on every OS: %q and %q", indexRoot, importRoot)
@@ -267,7 +269,7 @@ func TestNativeProfilesSearchAndReconcileOnlyTheirOwnHome(t *testing.T) {
 			// Kimi retains canonical directory keys, including Windows'
 			// extended prefix. Grok/Muse retain the configured home spelling.
 			if kind == core.HarnessKindKimi {
-				canonical, err := filepath.EvalSymlinks(path)
+				canonical, err := core.EvalSymlinks(path)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -345,11 +347,11 @@ func TestNativeProfilesSearchAndReconcileOnlyTheirOwnHome(t *testing.T) {
 			if err != nil {
 				t.Fatalf("the native import reader must locate the indexed %s session: %v", tool, err)
 			}
-			locatedPath, err := filepath.EvalSymlinks(located.SourcePath)
+			locatedPath, err := core.EvalSymlinks(located.SourcePath)
 			if err != nil {
 				t.Fatal(err)
 			}
-			indexedPath, err := filepath.EvalSymlinks(path)
+			indexedPath, err := core.EvalSymlinks(path)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -358,7 +360,7 @@ func TestNativeProfilesSearchAndReconcileOnlyTheirOwnHome(t *testing.T) {
 			}
 		}
 
-		rows, err := queryRowsFrom(connection, "remember", 100, map[string]struct{}{}, false,
+		rows, err := queryRowsFrom(connection, "remember", 100, map[string]struct{}{}, false, false,
 			newQueryVisibility(&topLevelSnapshot{}, mjimport.NewNativeScanCache()))
 		if err != nil {
 			t.Fatalf("query the rows: %v", err)

@@ -348,7 +348,7 @@ func surfaceControlsFilterCells(dashboard *DashboardState) (string, []int) {
 	at := point(lines, "Filter:")
 	caret := chat.FocusControl()
 	reversed := []int{}
-	for column := at.X; column < at.X+len(filterLabel)+filterFieldMax; column++ {
+	for column := at.X; column < at.X+filterLabelWidth()+filterFieldMax; column++ {
 		cell := buffer.CellAt(column, at.Y)
 		var marked bool
 		if chat.ReverseVideo() {
@@ -372,7 +372,7 @@ func TestTheFilterCaretFollowsTheCursorAndTheFieldScrolls(t *testing.T) {
 	for _, character := range "abcdef" {
 		dashboard.HandleKey(key(character))
 	}
-	label := len(filterLabel)
+	label := filterLabelWidth()
 	// At the end the caret sits on the cell after the text.
 	row, reversed := surfaceControlsFilterCells(dashboard)
 	if !strings.Contains(row, "Filter: abcdef") {
@@ -887,7 +887,7 @@ func TestGoldenSessionsFilter(t *testing.T) {
 	}
 	cross.ShowResumeDialog(1, nil)
 	cross.SetResumeFilter(filtered.Query, filtered.State)
-	wikiRequest, wikiQuery, ok := cross.NextWikiSearch()
+	wikiRequest, wikiQuery, _, ok := cross.NextWikiSearch()
 	if !ok {
 		t.Fatal("a wiki search")
 	}

@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	acpschema "github.com/BrokkAi/acp-go/schema"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/tailscale/hujson"
 	"go.yaml.in/yaml/v4"
 )
@@ -97,7 +98,7 @@ var AntigravityQuotaPoolAll = [3]AntigravityQuotaPool{
 	AntigravityQuotaPoolGemini, AntigravityQuotaPoolClaude, AntigravityQuotaPoolArgon,
 }
 
-func (p AntigravityQuotaPool) Label() string {
+func (p AntigravityQuotaPool) Label() string { //l10n:ignore a model family's name, the same in every language
 	switch p {
 	case AntigravityQuotaPoolGemini:
 		return "Ge"
@@ -714,21 +715,28 @@ func HarnessAuthenticationMarker(kind HarnessKind, home string) string {
 // for it, on every target and every operating system, so this always sets the
 // variable.
 func (k HarnessKind) ConfigureHomeEnvironment(home string, environment map[string]string) {
+	targetOS := SshHostOsPosix
+	if runtime.GOOS == "windows" {
+		targetOS = SshHostOsWindows
+	}
+	k.ConfigureHomeEnvironmentForTarget(home, targetOS, environment)
+}
+
+// ConfigureHomeEnvironmentForTarget interprets home using the target's OS.
+func (k HarnessKind) ConfigureHomeEnvironmentForTarget(home string, targetOS SshHostOs, environment map[string]string) {
 	configRoot := home
 	if k.NestedHome() {
-		environment["XDG_DATA_HOME"] = Text(Join(home, ".data"))
-		if parent, ok := pathParent(home); ok {
-			configRoot = parent
-		}
+		SetEnvironmentForTarget(environment, "XDG_DATA_HOME", TextForSSH(targetOS, JoinForSSH(targetOS, home, ".data")), targetOS)
+		configRoot = ParentForSSH(targetOS, home)
 	}
-	environment[k.HomeEnv()] = Text(configRoot)
+	SetEnvironmentForTarget(environment, k.HomeEnv(), TextForSSH(targetOS, configRoot), targetOS)
 	if k == HarnessKindDsh {
-		environment["DSH_ACP_DSH_HOME"] = Text(Join(home, DshHomeDirectory))
-		environment["DSH_ACP_SYSTEM_PROMPT"] = ""
+		SetEnvironmentForTarget(environment, "DSH_ACP_DSH_HOME", TextForSSH(targetOS, JoinForSSH(targetOS, home, DshHomeDirectory)), targetOS)
+		SetEnvironmentForTarget(environment, "DSH_ACP_SYSTEM_PROMPT", "", targetOS)
 	}
 	if k == HarnessKindAntigravity {
 		// The managed pin owns updates, including during login/discovery.
-		environment["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+		SetEnvironmentForTarget(environment, "AGY_CLI_DISABLE_AUTO_UPDATE", "true", targetOS)
 	}
 	if k == HarnessKindKimi {
 		// Kimi treats a session lock recorded under another hostname, or
@@ -737,18 +745,27 @@ func (k HarnessKind) ConfigureHomeEnvironment(home string, environment map[strin
 		// leaves its lock behind, so the lock would refuse every later
 		// prompt. One harness owns each staged home, so the lock has no
 		// second writer to guard against.
-		environment["KIMI_CODE_SESSION_LOCK"] = "0"
+		SetEnvironmentForTarget(environment, "KIMI_CODE_SESSION_LOCK", "0", targetOS)
 	}
 }
 
 // ConfigureStagedHomeEnvironment pins global instructions to a session-owned
 // staged copy.
 func (k HarnessKind) ConfigureStagedHomeEnvironment(home string, environment map[string]string) {
-	k.ConfigureHomeEnvironment(home, environment)
+	targetOS := SshHostOsPosix
+	if runtime.GOOS == "windows" {
+		targetOS = SshHostOsWindows
+	}
+	k.ConfigureStagedHomeEnvironmentForTarget(home, targetOS, environment)
+}
+
+// ConfigureStagedHomeEnvironmentForTarget uses the worker target's path rules.
+func (k HarnessKind) ConfigureStagedHomeEnvironmentForTarget(home string, targetOS SshHostOs, environment map[string]string) {
+	k.ConfigureHomeEnvironmentForTarget(home, targetOS, environment)
 	if k == HarnessKindOpenCode {
 		// OpenCode replaces its XDG global config root with this override.
 		// Both variables must name the session-owned staged profile.
-		environment["OPENCODE_CONFIG_DIR"] = Text(home)
+		SetEnvironmentForTarget(environment, "OPENCODE_CONFIG_DIR", TextForSSH(targetOS, home), targetOS)
 	}
 }
 
@@ -911,7 +928,7 @@ func (k HarnessKind) HomeCLIArgs(home string) []string {
 // missing its home variable.
 func (k HarnessKind) HomeCLIArgsFromEnvironment(environment map[string]string) ([]string, error) {
 	args := []string{}
-	if value, ok := environment[k.HomeEnv()]; ok {
+	if value, ok := LookupEnvironment(environment, k.HomeEnv()); ok {
 		args = k.HomeCLIArgs(k.HomeFromEnvironment(value))
 	}
 	if k == HarnessKindAntigravity && len(args) == 0 {
@@ -1234,7 +1251,7 @@ func (k HarnessKind) ID() string {
 }
 
 // DisplayName is the product name shown to people.
-func (k HarnessKind) DisplayName() string {
+func (k HarnessKind) DisplayName() string { //l10n:ignore a product or provider name, the same in every language
 	switch k {
 	case HarnessKindCodex:
 		return "Codex"
@@ -1284,7 +1301,15 @@ func (k HarnessKind) InstallAdvice() string {
 // Messages that say no agent was found use it, so each one names every agent
 // Mjolnir looks for. The explicitly configured native Muse adapter is left
 // out.
+//
+// It is in English: the daemon's setup checks use it.
 func HarnessKindEveryDisplayNameOr() string {
+	return HarnessKindEveryDisplayNameOrIn(l10n.For(l10n.English))
+}
+
+// HarnessKindEveryDisplayNameOrIn is HarnessKindEveryDisplayNameOr joined in
+// l's language, for a sentence drawn in that language.
+func HarnessKindEveryDisplayNameOrIn(l l10n.Localizer) string {
 	names := make([]string, 0, len(HarnessKindAll))
 	for _, kind := range HarnessKindAll {
 		if kind.DiscoveredBySetup() {
@@ -1294,7 +1319,7 @@ func HarnessKindEveryDisplayNameOr() string {
 	if len(names) == 0 {
 		panic("a detected harness exists")
 	}
-	return strings.Join(names[:len(names)-1], ", ") + ", or " + names[len(names)-1]
+	return l.F("%s, or %s", strings.Join(names[:len(names)-1], ", "), names[len(names)-1])
 }
 
 // ExecutionEnforcement is how this harness realizes a target-level execution
@@ -1463,11 +1488,19 @@ func (k HarnessKind) ResolveExecutionEnforcement(policy ExecutionPolicy, choices
 // worker repeats it so persisted configs from older Hel versions acquire the
 // same enforcement after an upgrade.
 func (k HarnessKind) ConfigureExecutionEnvironment(policy ExecutionPolicy, environment map[string]string) error {
+	target := SshHostOsPosix
+	if runtime.GOOS == "windows" {
+		target = SshHostOsWindows
+	}
+	return k.ConfigureExecutionEnvironmentForTarget(policy, environment, target)
+}
+
+func (k HarnessKind) ConfigureExecutionEnvironmentForTarget(policy ExecutionPolicy, environment map[string]string, target SshHostOs) error {
 	enforcement, ok := k.ExecutionEnforcement(policy)
 	if !ok {
 		return nil
 	}
-	applyExecutionEnforcementEnvironment(enforcement, environment)
+	applyExecutionEnforcementEnvironment(enforcement, environment, target)
 	return nil
 }
 
@@ -1475,9 +1508,9 @@ func (k HarnessKind) ConfigureExecutionEnvironment(policy ExecutionPolicy, envir
 // HarnessKind.ConfigureExecutionEnvironment and
 // HarnessProfile.ConfigureExecutionEnvironment: the launch argument, then the
 // launch environment.
-func applyExecutionEnforcementEnvironment(enforcement ExecutionEnforcement, environment map[string]string) {
+func applyExecutionEnforcementEnvironment(enforcement ExecutionEnforcement, environment map[string]string, target SshHostOs) {
 	if argument, ok := enforcement.LaunchArgument(); ok {
-		args := environment[argument.Variable]
+		_, args, _ := LookupEnvironmentKeyForTarget(environment, argument.Variable, target)
 		words := strings.Fields(args)
 		hasWord := false
 		for _, word := range words {
@@ -1490,7 +1523,7 @@ func applyExecutionEnforcementEnvironment(enforcement ExecutionEnforcement, envi
 			if args != "" {
 				args += " "
 			}
-			environment[argument.Variable] = args + argument.Word
+			SetEnvironmentForTarget(environment, argument.Variable, args+argument.Word, target)
 		} else if !argument.Present && hasWord {
 			// The harness splits this variable on whitespace without quoting,
 			// so rejoining the other words keeps their meaning.
@@ -1501,14 +1534,14 @@ func applyExecutionEnforcementEnvironment(enforcement ExecutionEnforcement, envi
 				}
 			}
 			if len(rest) == 0 {
-				delete(environment, argument.Variable)
+				RemoveEnvironmentForTarget(environment, argument.Variable, target)
 			} else {
-				environment[argument.Variable] = strings.Join(rest, " ")
+				SetEnvironmentForTarget(environment, argument.Variable, strings.Join(rest, " "), target)
 			}
 		}
 	}
 	if key, value, ok := enforcement.LaunchEnvironment(); ok {
-		environment[key] = value
+		SetEnvironmentForTarget(environment, key, value, target)
 	}
 }
 
@@ -1683,7 +1716,39 @@ type QuotaProviderMoonshot struct{}
 type QuotaProviderDeepSeek struct{}
 type QuotaProviderZai struct{}
 type QuotaProviderMeta struct{}
-type QuotaProviderOther struct{ Value string }
+
+// QuotaProviderOther is a provider that is not one of the named companies: a
+// custom endpoint, or a placeholder for a profile whose provider cannot be
+// named yet.
+type QuotaProviderOther struct {
+	// Value is the provider's name (a host or an id); for a placeholder, the
+	// name of the harness whose provider is unknown.
+	Value string
+	// Placeholder says why Value is not a provider's name yet. It is part of
+	// the provider's identity, which is why it is not folded into Value's
+	// text: the words shown for it are chosen where it is drawn.
+	Placeholder QuotaProviderPlaceholder
+}
+
+// QuotaProviderPlaceholder is what a QuotaProviderOther stands in for.
+type QuotaProviderPlaceholder uint8
+
+const (
+	// QuotaProviderNamed is an ordinary provider named by Value.
+	QuotaProviderNamed QuotaProviderPlaceholder = iota
+	// QuotaProviderResolving is a profile whose provider is still being read.
+	QuotaProviderResolving
+	// QuotaProviderUnavailable is a profile whose provider could not be read.
+	QuotaProviderUnavailable
+)
+
+// The wire form of a placeholder is the English sentence older builds wrote
+// as an ordinary provider's name; UnmarshalQuotaProviderJSON is the one place
+// that reads it back.
+const (
+	quotaProviderResolvingSuffix   = " (resolving)"
+	quotaProviderUnavailableSuffix = " (provider unavailable)"
+)
 
 func (QuotaProviderAnthropic) isQuotaProvider() {}
 func (QuotaProviderOpenAI) isQuotaProvider()    {}
@@ -1724,8 +1789,7 @@ func (p QuotaProviderOther) LaunchPreferenceKey() (string, bool) {
 }
 
 func quotaProviderLaunchPreferenceKey(provider QuotaProvider) (string, bool) {
-	if other, ok := provider.(QuotaProviderOther); ok &&
-		(strings.HasSuffix(other.Value, " (resolving)") || strings.HasSuffix(other.Value, " (provider unavailable)")) {
+	if other, ok := provider.(QuotaProviderOther); ok && other.Placeholder != QuotaProviderNamed {
 		return "", false
 	}
 	encoded, err := SerdeJSON(provider)
@@ -1735,15 +1799,24 @@ func quotaProviderLaunchPreferenceKey(provider QuotaProvider) (string, bool) {
 	return "provider:" + string(encoded), true
 }
 
-func (QuotaProviderAnthropic) DisplayName() string { return "Anthropic" }
-func (QuotaProviderOpenAI) DisplayName() string    { return "OpenAI" }
-func (QuotaProviderGoogle) DisplayName() string    { return "Google" }
-func (QuotaProviderXAI) DisplayName() string       { return "xAI" }
-func (QuotaProviderMoonshot) DisplayName() string  { return "Moonshot" }
-func (QuotaProviderDeepSeek) DisplayName() string  { return "DeepSeek" }
-func (QuotaProviderZai) DisplayName() string       { return "Z.ai" }
-func (QuotaProviderMeta) DisplayName() string      { return "Meta" }
-func (p QuotaProviderOther) DisplayName() string   { return p.Value }
+func (QuotaProviderAnthropic) DisplayName() string { return "Anthropic" } //l10n:ignore a product or provider name, the same in every language
+func (QuotaProviderOpenAI) DisplayName() string    { return "OpenAI" }    //l10n:ignore a product or provider name, the same in every language
+func (QuotaProviderGoogle) DisplayName() string    { return "Google" }    //l10n:ignore a product or provider name, the same in every language
+func (QuotaProviderXAI) DisplayName() string       { return "xAI" }       //l10n:ignore a product or provider name, the same in every language
+func (QuotaProviderMoonshot) DisplayName() string  { return "Moonshot" }  //l10n:ignore a product or provider name, the same in every language
+func (QuotaProviderDeepSeek) DisplayName() string  { return "DeepSeek" }  //l10n:ignore a product or provider name, the same in every language
+func (QuotaProviderZai) DisplayName() string       { return "Z.ai" }      //l10n:ignore a product or provider name, the same in every language
+func (QuotaProviderMeta) DisplayName() string      { return "Meta" }      //l10n:ignore a product or provider name, the same in every language
+func (p QuotaProviderOther) DisplayName() string {
+	switch p.Placeholder {
+	case QuotaProviderResolving:
+		return l10n.F("%s (resolving)", p.Value)
+	case QuotaProviderUnavailable:
+		return l10n.F("%s (provider unavailable)", p.Value)
+	case QuotaProviderNamed:
+	}
+	return p.Value
+}
 
 // QuotaProvider serializes as serde's externally tagged enum: a unit variant
 // is its name and Other is `{"Other": name}`.
@@ -1756,7 +1829,15 @@ func (QuotaProviderDeepSeek) MarshalJSON() ([]byte, error)  { return []byte(`"De
 func (QuotaProviderZai) MarshalJSON() ([]byte, error)       { return []byte(`"Zai"`), nil }
 func (QuotaProviderMeta) MarshalJSON() ([]byte, error)      { return []byte(`"Meta"`), nil }
 func (p QuotaProviderOther) MarshalJSON() ([]byte, error) {
-	return json.Marshal(map[string]string{"Other": p.Value})
+	name := p.Value
+	switch p.Placeholder {
+	case QuotaProviderResolving:
+		name += quotaProviderResolvingSuffix
+	case QuotaProviderUnavailable:
+		name += quotaProviderUnavailableSuffix
+	case QuotaProviderNamed:
+	}
+	return json.Marshal(map[string]string{"Other": name})
 }
 
 // UnmarshalQuotaProviderJSON reads serde's externally tagged QuotaProvider.
@@ -1797,6 +1878,12 @@ func UnmarshalQuotaProviderJSON(data []byte) (QuotaProvider, error) {
 		var value string
 		if err := json.Unmarshal(content, &value); err != nil {
 			return nil, err
+		}
+		if name, ok := strings.CutSuffix(value, quotaProviderResolvingSuffix); ok {
+			return QuotaProviderOther{Value: name, Placeholder: QuotaProviderResolving}, nil
+		}
+		if name, ok := strings.CutSuffix(value, quotaProviderUnavailableSuffix); ok {
+			return QuotaProviderOther{Value: name, Placeholder: QuotaProviderUnavailable}, nil
 		}
 		return QuotaProviderOther{Value: value}, nil
 	}
@@ -1933,7 +2020,7 @@ func codexQuotaSourceResolve(profile HarnessProfile) (CodexQuotaSource, QuotaPro
 	provider, err := profile.CodexProvider()
 	if err != nil {
 		slog.Warn("read quota provider", "home", profile.Home, "error", err.Error())
-		return CodexQuotaSourceUnreadable{Value: err.Error()}, QuotaProviderOther{Value: "Codex (provider unavailable)"}
+		return CodexQuotaSourceUnreadable{Value: err.Error()}, QuotaProviderOther{Value: "Codex", Placeholder: QuotaProviderUnavailable}
 	}
 	if provider == nil {
 		return CodexQuotaSourceChatGptLogin{}, QuotaProviderOpenAI{}
@@ -2226,19 +2313,29 @@ func (h HarnessProfile) QuotaProvider() QuotaProvider {
 // provider in its own configuration.
 func (h HarnessProfile) openCodeQuotaProvider() QuotaProvider {
 	configuration := map[string]any{}
+	unavailable := func(err error) QuotaProvider {
+		slog.Warn("read quota provider", "home", h.Home, "error", err.Error())
+		return QuotaProviderOther{Value: "OpenCode", Placeholder: QuotaProviderUnavailable}
+	}
 	for _, name := range []string{"opencode.json", "opencode.jsonc"} {
-		text, err := os.ReadFile(filepath.Join(h.Home, name))
-		if err != nil {
+		path := filepath.Join(h.Home, name)
+		text, err := os.ReadFile(path)
+		if errors.Is(err, fs.ErrNotExist) {
 			continue
+		}
+		if err != nil {
+			return unavailable(fmt.Errorf("read %s: %w", path, err))
 		}
 		value, ok := opencodeConfiguration(string(text))
 		if !ok {
-			continue
+			return unavailable(fmt.Errorf("parse OpenCode configuration %s", path))
 		}
-		if object, ok := value.(map[string]any); ok {
-			for key, member := range object {
-				configuration[key] = member
-			}
+		object, ok := value.(map[string]any)
+		if !ok {
+			return unavailable(fmt.Errorf("OpenCode configuration %s is not an object", path))
+		}
+		for key, member := range object {
+			configuration[key] = member
 		}
 	}
 	model, _ := configuration["model"].(string)
@@ -2325,21 +2422,33 @@ func (h HarnessProfile) ApprovalChoices() ApprovalChoices {
 // it so persisted configs from older releases acquire the same enforcement
 // after an upgrade.
 func (h HarnessProfile) ConfigureExecutionEnvironment(policy ExecutionPolicy, environment map[string]string) error {
+	target := SshHostOsPosix
+	if runtime.GOOS == "windows" {
+		target = SshHostOsWindows
+	}
+	return h.ConfigureExecutionEnvironmentForTarget(policy, environment, target)
+}
+
+func (h HarnessProfile) ConfigureExecutionEnvironmentForTarget(policy ExecutionPolicy, environment map[string]string, target SshHostOs) error {
 	enforcement, ok := h.ExecutionEnforcement(policy)
 	if !ok {
 		return nil
 	}
-	applyExecutionEnforcementEnvironment(enforcement, environment)
+	applyExecutionEnforcementEnvironment(enforcement, environment, target)
 	return nil
 }
 
 // CodexProvider is the provider named in this profile's Codex configuration,
 // if any. Always nil for another harness, or when Codex uses its default.
 func (h HarnessProfile) CodexProvider() (*CodexProvider, error) {
+	return h.CodexProviderWithResolver(nil)
+}
+
+func (h HarnessProfile) CodexProviderWithResolver(resolver *CodexProviderResolver) (*CodexProvider, error) {
 	if h.Kind != HarnessKindCodex {
 		return nil, nil
 	}
-	return ReadCodexProvider(h.Home, h.CodexProfile)
+	return resolver.Resolve(h.Home, h.CodexProfile)
 }
 
 // ModelService is the service this profile's harness sends model requests
@@ -2388,7 +2497,9 @@ func (h HarnessProfile) DescribeCodexConfig() string {
 // provider that writes its key into its own `config.toml`; that file is
 // copied into the staged home, so the profile is just as set up as an
 // `env_key` one and needs no interactive login.
-func (h HarnessProfile) AuthScheme() AuthScheme {
+func (h HarnessProfile) AuthScheme() AuthScheme { return h.AuthSchemeWithResolver(nil) }
+
+func (h HarnessProfile) AuthSchemeWithResolver(resolver *CodexProviderResolver) AuthScheme {
 	if h.Kind.KeepsLoginsInDatabase() {
 		return AuthSchemeNativeLoginStore{}
 	}
@@ -2400,7 +2511,7 @@ func (h HarnessProfile) AuthScheme() AuthScheme {
 			return AuthSchemeAwsCredentialChain{}
 		}
 	}
-	provider, err := h.CodexProvider()
+	provider, err := h.CodexProviderWithResolver(resolver)
 	// An unreadable or malformed home is reported where it is read
 	// (EnsureReady, staging, doctor), not silently here.
 	if err != nil || provider == nil {
@@ -2465,8 +2576,10 @@ func (h HarnessProfile) codexProviderAPIKeyFrom(provider CodexProvider) (string,
 // whether the key lives in the profile environment or inline in that file. A
 // login kept in the harness's database (AuthSchemeNativeLoginStore) has no
 // such file in the profile home; this names where a staged home carries it.
-func (h HarnessProfile) AuthenticationMarker() string {
-	switch h.AuthScheme().(type) {
+func (h HarnessProfile) AuthenticationMarker() string { return h.AuthenticationMarkerWithResolver(nil) }
+
+func (h HarnessProfile) AuthenticationMarkerWithResolver(resolver *CodexProviderResolver) string {
+	switch h.AuthSchemeWithResolver(resolver).(type) {
 	case AuthSchemeApiKey:
 		// A harness that reads its key from its environment keeps no file
 		// that proves it; its kind's marker names where one would be.
@@ -2479,7 +2592,7 @@ func (h HarnessProfile) AuthenticationMarker() string {
 	case AuthSchemeNativeLogin, AuthSchemeNativeLoginStore:
 		return HarnessAuthenticationMarker(h.Kind, h.Home)
 	}
-	panic(fmt.Sprintf("unclassified auth scheme %T", h.AuthScheme()))
+	panic(fmt.Sprintf("unclassified auth scheme %T", h.AuthSchemeWithResolver(resolver)))
 }
 
 // CredentialFreshness: see CredentialFreshness. An API key does not expire or
@@ -2682,7 +2795,7 @@ func (h *HarnessProfile) resolveDshKey() {
 		key = usable(dshDotenv(home, envKey))
 	}
 	if len(problems) > 0 {
-		slog.Warn("DSH credentials: "+strings.Join(problems, "; "), "home", home)
+		slog.Warn("DSH credentials have problems", "problems", strings.Join(problems, "; "), "home", home)
 	}
 	if key != nil {
 		h.Environment.supply(envKey, *key)
@@ -2892,7 +3005,7 @@ func (h HarnessProfile) ensureInstructionsDeliverable(staged *string) error {
 // profileRefusal is a profile that cannot start, as the reason its client is
 // given.
 func profileRefusal(id string, err error) error {
-	return RefusalPrecondition(fmt.Sprintf("profile %s: %s", debugString(id), err.Error()))
+	return RefusalPreconditionf("profile %s: %s", debugString(id), err.Error())
 }
 
 // ModelService is the service a profile's harness sends model requests to,
@@ -3184,8 +3297,20 @@ func (h HarnessProfile) CodexLogin() (CodexLogin, bool) {
 // the worker adds the target's own login environment later and has to remove
 // them from that too.
 func (h HarnessProfile) ExcludeHarnessEnvironment(environment map[string]string) []string {
+	return h.ExcludeHarnessEnvironmentWithResolver(environment, nil)
+}
+
+func (h HarnessProfile) ExcludeHarnessEnvironmentWithResolver(environment map[string]string, resolver *CodexProviderResolver) []string {
+	target := SshHostOsPosix
+	if runtime.GOOS == "windows" {
+		target = SshHostOsWindows
+	}
+	return h.ExcludeHarnessEnvironmentForTarget(environment, resolver, target)
+}
+
+func (h HarnessProfile) ExcludeHarnessEnvironmentForTarget(environment map[string]string, resolver *CodexProviderResolver, target SshHostOs) []string {
 	builtInWithoutOpenAIAuth := false
-	if provider, err := h.CodexProvider(); err == nil && provider != nil {
+	if provider, err := h.CodexProviderWithResolver(resolver); err == nil && provider != nil {
 		if builtIn, ok := provider.BuiltIn(); ok && !builtIn.UsesCodexLogin() {
 			builtInWithoutOpenAIAuth = true
 		}
@@ -3196,7 +3321,7 @@ func (h HarnessProfile) ExcludeHarnessEnvironment(environment map[string]string)
 	}
 	names := make([]string, 0, len(CodexCredentialEnvironment))
 	for _, name := range CodexCredentialEnvironment {
-		delete(environment, name)
+		RemoveEnvironmentForTarget(environment, name, target)
 		names = append(names, name)
 	}
 	return names

@@ -41,6 +41,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/chat"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
@@ -65,6 +66,10 @@ const (
 	ResumeFocusDestroy
 	ResumeFocusCopyID
 	ResumeFocusOpen
+	// ResumeFocusUserOnly is the "User messages only" checkbox under the
+	// search box. It is declared right after the search box, so Tab reaches
+	// it there whatever its value here.
+	ResumeFocusUserOnly
 )
 
 // ResumeTab is one tab of the resume dialog's strip.
@@ -244,9 +249,9 @@ func (s ResumeRowStatus) warning() (string, bool) {
 	var what string
 	switch s {
 	case ResumeRowStatusLost:
-		what = "lost"
+		what = l10n.T("lost")
 	case ResumeRowStatusDataLoss:
-		what = "data lost"
+		what = l10n.T("data lost")
 	default:
 		return "", false
 	}
@@ -258,9 +263,9 @@ func (s ResumeRowStatus) warning() (string, bool) {
 func (s ResumeRowStatus) explanation() (string, bool) {
 	switch s {
 	case ResumeRowStatusLost:
-		return "lost without a verified checkpoint", true
+		return l10n.T("lost without a verified checkpoint"), true
 	case ResumeRowStatusDataLoss:
-		return "force-destroyed; nothing is left to restore", true
+		return l10n.T("force-destroyed; nothing is left to restore"), true
 	case ResumeRowStatusRunning, ResumeRowStatusResumable, ResumeRowStatusImportable, ResumeRowStatusRestorable:
 		return "", false
 	}
@@ -288,6 +293,9 @@ type ResumeRow struct {
 	// provider write.
 	nativelyArchived  bool
 	unavailableReason *string
+	// missingGitRepo is unavailableReason's cause when the session's directory
+	// is in no Git repository.
+	missingGitRepo bool
 	// moveRecovery is a retained failed/cancelled Move for this record, when
 	// recovery is possible. The dialog turns Enter into an explicit recovery
 	// choice.
@@ -349,8 +357,11 @@ type ResumeDialog struct {
 	selected  *ResumeRowKey
 	rowIndex  int
 	search    chat.TextInput
-	form      chat.Dialog[ResumeFocus]
-	openedAt  time.Time
+	// userOnly restricts every search this dialog runs to messages whose
+	// role is user. It lives and dies with the dialog.
+	userOnly bool
+	form     chat.Dialog[ResumeFocus]
+	openedAt time.Time
 	// rowsQuery is the inputs the displayed rows answer. Row actions act
 	// only when it matches the dialog's current inputs, so Enter right
 	// after typing cannot open a match of the previous query. nil until a
@@ -557,10 +568,13 @@ func resumeDialogMut(mode *Mode) *ResumeDialog {
 
 // PreviewKey is what the preview pane is showing: a history index session, and
 // the query whose passages are shown in it (Rust's `(String, String)`). The
-// query is empty when the pane is showing the briefing instead.
+// query is empty when the pane is showing the briefing instead. UserOnly is
+// part of the identity: the same query with the filter toggled anchors its
+// passages differently, so a cached answer must never serve both.
 type PreviewKey struct {
-	WikiID string
-	Query  string
+	WikiID   string
+	Query    string
+	UserOnly bool
 }
 
 func (d *ResumeDialog) focused() ResumeFocus {
@@ -579,6 +593,7 @@ func (d *ResumeDialog) countsCurrent() bool {
 	}
 	answered := d.rowsQuery
 	return answered.openedAt.Equal(d.openedAt) && answered.search == d.search.String() &&
+		answered.userOnly == d.userOnly &&
 		(answered.liveState == nil) == (d.liveState == nil) &&
 		(answered.liveState == nil || *answered.liveState == *d.liveState)
 }
@@ -592,6 +607,7 @@ func (d *ResumeDialog) prepare(rows []ResumeRow, identity string) {
 		true,
 	)
 	form.DeclareWithEnabled(ResumeFocusSearch, chat.ControlKindTextField{}, d.searchEnabled())
+	form.DeclareWithEnabled(ResumeFocusUserOnly, chat.ControlKindCheckbox{}, d.searchEnabled())
 	form.DeclareWithEnabled(
 		ResumeFocusSessions,
 		chat.ControlKindChoiceList{Len: len(rows), Selected: d.rowIndex},
@@ -651,7 +667,7 @@ func (d *ResumeDialog) searchPlaceholder() (string, bool) {
 	}
 	status, ok := wikiSearchStateStatus(d.wikiSearch)
 	if ok && status.State == client.WikiIndexStateVersionMismatch {
-		return "History index is from a newer version", true
+		return l10n.T("History index is from a newer version"), true
 	}
 	return "", false
 }
@@ -748,7 +764,7 @@ func (d *ResumeDialog) previewBody(rows []ResumeRow) (lines []chat.Line, hitLine
 	if !ok {
 		brief, ok := d.previews[wikiID]
 		if !ok {
-			return []chat.Line{chat.StyledLine("Loading the archived transcript…", muted)}, nil, true
+			return []chat.Line{chat.StyledLine(l10n.T("Loading the archived transcript…"), muted)}, nil, true
 		}
 		// The briefing's first line is the SessionWiki crate's own
 		// `# Previous session: <title>` heading, which repeats the title of
@@ -762,9 +778,9 @@ func (d *ResumeDialog) previewBody(rows []ResumeRow) (lines []chat.Line, hitLine
 		}
 		return lines, nil, true
 	}
-	transcript, ok := d.hits[PreviewKey{WikiID: wikiID, Query: query}]
+	transcript, ok := d.hits[PreviewKey{WikiID: wikiID, Query: query, UserOnly: d.userOnly}]
 	if !ok {
-		return []chat.Line{chat.StyledLine("Loading the matching passages…", muted)}, nil, true
+		return []chat.Line{chat.StyledLine(l10n.T("Loading the matching passages…"), muted)}, nil, true
 	}
 	lines, hitLines = hitTranscriptLines(&transcript)
 	return lines, hitLines, true
@@ -847,16 +863,16 @@ func helRow(candidate client.ResumeCandidate) ResumeRow {
 	if reason, ok := status.explanation(); ok {
 		details = fmt.Sprintf("%s · %s", reason, candidate.Project)
 	} else if !candidate.HasCheckpoint {
-		details = fmt.Sprintf("no checkpoint · %s", candidate.Project)
+		details = l10n.F("no checkpoint · %s", candidate.Project)
 	} else {
 		details = candidate.Project
 	}
 	if candidate.Publication != nil {
 		switch *candidate.Publication {
 		case core.PublicationStateUnpublished:
-			details += " · Unpublished work in recovery copy"
+			details += " · " + l10n.T("Unpublished work in recovery copy")
 		case core.PublicationStateUnknown:
-			details += " · Publication status unknown"
+			details += " · " + l10n.T("Publication status unknown")
 		default:
 		}
 	}
@@ -894,7 +910,7 @@ func unresumableReason(state core.SessionState) (string, bool) {
 }
 
 func unresumableNotice(reason string) string {
-	return fmt.Sprintf("This session was %s. Use Destroy to remove its record.", reason)
+	return l10n.F("This session was %s. Use Destroy to remove its record.", reason)
 }
 
 // displayZone is the zone resume times display in: local time, except UTC
@@ -917,12 +933,12 @@ const sevenDaysMs int64 = 7 * 24 * 60 * 60 * 1_000
 
 func formatLastActive(now time.Time, thenMs int64) string {
 	if thenMs <= 0 {
-		return "unknown"
+		return l10n.Tc("last active time", "unknown")
 	}
 	// chrono's from_timestamp_millis covers years -262143 to 262142; past
 	// that the instant is unknown, as it is in Rust.
 	if thenMs > maxChronoTimestampMs {
-		return "unknown"
+		return l10n.Tc("last active time", "unknown")
 	}
 	then := time.UnixMilli(thenMs)
 	nowMs := now.UnixMilli()
@@ -931,24 +947,50 @@ func formatLastActive(now time.Time, thenMs int64) string {
 		elapsedMs = nowMs - thenMs
 	}
 	if elapsedMs > sevenDaysMs {
-		return then.In(now.Location()).Format("Jan 2, 2006")
+		return core.FormatDisplayTime(then.In(now.Location()), "Jan 2, 2006")
 	}
 
 	seconds := elapsedMs / 1_000
 	switch {
 	case seconds < 60:
-		return "just now"
+		return l10n.T("just now")
 	case seconds < 3_600:
-		return relativeTime(seconds/60, "minute")
+		return minutesAgo(seconds / 60)
 	case seconds < 86_400:
-		return relativeTime(seconds/3_600, "hour")
+		return hoursAgo(seconds / 3_600)
 	default:
-		return relativeTime(seconds/86_400, "day")
+		return daysAgo(seconds / 86_400)
 	}
 }
 
-func relativeTime(value int64, unit string) string {
-	return fmt.Sprintf("%s ago", counted(value, unit, unit+"s"))
+func minutesAgo(minutes int64) string {
+	return l10n.Count(minutes, "%d minute ago", "%d minutes ago", minutes)
+}
+
+func hoursAgo(hours int64) string {
+	return l10n.Count(hours, "%d hour ago", "%d hours ago", hours)
+}
+
+func daysAgo(days int64) string {
+	return l10n.Count(days, "%d day ago", "%d days ago", days)
+}
+
+// lastActiveCells is the width the last-active column wants: its heading or
+// the widest time formatLastActive writes, in the language on screen. A date
+// past a week ("Sep 30, 2026") is never the widest.
+func lastActiveCells() int {
+	widest := 0
+	for _, text := range []string{
+		l10n.T("LAST ACTIVE"),
+		l10n.Tc("last active time", "unknown"),
+		l10n.T("just now"),
+		minutesAgo(59),
+		hoursAgo(23),
+		daysAgo(sevenDaysMs / 86_400_000),
+	} {
+		widest = max(widest, chat.RawLine(text).Width())
+	}
+	return widest
 }
 
 // harnessOfHit is the harness an indexed row ran, from the SessionWiki tool
@@ -1074,6 +1116,7 @@ func mergedResumeRows(config *core.Config, state *core.StateState, history Histo
 				status:            ResumeRowStatusImportable,
 				nativelyArchived:  native.NativelyArchived,
 				unavailableReason: native.UnavailableReason,
+				missingGitRepo:    native.MissingGitRepo,
 			})
 		}
 	}
@@ -1232,7 +1275,9 @@ func archiveOrigin(project string) string {
 }
 
 func archiveDetails(hit *client.WikiRow) string {
-	details := fmt.Sprintf("archived · %d messages", hit.Msgs)
+	// The English says "messages" whatever the count; a translation agrees
+	// with it.
+	details := l10n.Count(hit.Msgs, "archived · %d message", "archived · %d messages", hit.Msgs)
 	if snippet, ok := snippetText(hit); ok {
 		details += " · " + snippet
 	} else if hit.Preview != nil && strings.TrimSpace(*hit.Preview) != "" {
@@ -1286,7 +1331,7 @@ func buildResumeRows(config *core.Config, state *core.StateState, dialog *resume
 		}
 		if id, ok := row.sessionID(); ok {
 			if record := state.Sessions.GetShared(id); record != nil && record.LastError != nil {
-				row.details += fmt.Sprintf(" · %s · d: dismiss notification", *record.LastError)
+				row.details += " · " + *record.LastError + " · " + l10n.T("d: dismiss notification")
 			}
 		}
 		rows = append(rows, row)
@@ -1309,6 +1354,7 @@ func buildResumeRows(config *core.Config, state *core.StateState, dialog *resume
 type resumeRowsInputs struct {
 	openedAt  time.Time
 	search    string
+	userOnly  bool
 	tab       ResumeTab
 	liveState *SessionStateFilter
 }
@@ -1317,13 +1363,14 @@ func newResumeRowsInputs(dialog *ResumeDialog) resumeRowsInputs {
 	return resumeRowsInputs{
 		openedAt:  dialog.openedAt,
 		search:    dialog.search.String(),
+		userOnly:  dialog.userOnly,
 		tab:       dialog.tab,
 		liveState: dialog.liveState,
 	}
 }
 
 func (a resumeRowsInputs) equal(b resumeRowsInputs) bool {
-	return a.openedAt.Equal(b.openedAt) && a.search == b.search && a.tab == b.tab &&
+	return a.openedAt.Equal(b.openedAt) && a.search == b.search && a.userOnly == b.userOnly && a.tab == b.tab &&
 		(a.liveState == nil) == (b.liveState == nil) &&
 		(a.liveState == nil || *a.liveState == *b.liveState)
 }
@@ -1424,9 +1471,12 @@ func (b *ResumeRowsBuild) liveRows() []ResumeRow {
 			if !named {
 				workspace = session.WorkspaceID
 			}
-			if !matchesSessionMetadata(session, source, branch, query) &&
-				!strings.Contains(strings.ToLower(workspace), query) &&
-				!liveSearchStateMatches(dialog.liveSearch, session.ID) {
+			// "User messages only" admits a session only for what its user
+			// said, so its title, project, branch and workspace do not count.
+			metadata := !dialog.inputs.userOnly &&
+				(matchesSessionMetadata(session, source, branch, query) ||
+					strings.Contains(strings.ToLower(workspace), query))
+			if !metadata && !liveSearchStateMatches(dialog.liveSearch, session.ID) {
 				continue
 			}
 		}
@@ -1437,7 +1487,7 @@ func (b *ResumeRowsBuild) liveRows() []ResumeRow {
 		details := session.ProjectName(&b.config)
 		publication, published := session.PublicationState()
 		if published {
-			details += " · Publication status unknown"
+			details += " · " + l10n.T("Publication status unknown")
 		}
 		// The session record's `updated_at` changes only with the record, so
 		// for a running session it is often the creation time. The
@@ -1492,7 +1542,8 @@ func (b *ResumeRowsBuild) Build() ResumeRowsAnswer {
 	}
 	if dialog.search != "" {
 		// The Live count is the Live list's own length: metadata and
-		// conversation matches.
+		// conversation matches, or conversation matches alone with
+		// "User messages only".
 		hits[ResumeTabLive.index()] = len(live)
 	}
 	rows := historyRows
@@ -1616,7 +1667,7 @@ func (d *DashboardState) ApplyResumeRowsBuild(generation uint64, answer ResumeRo
 	d.resumeBuildInFlight = nil
 	switch {
 	case err != nil:
-		d.SetFailureNotice(fmt.Sprintf("Could not build session search: %s", err))
+		d.SetFailureNotice(l10n.F("Could not build session search: %s", err))
 	case resumeDialog(d.mode) != nil && answer.inputs.equal(newResumeRowsInputs(resumeDialog(d.mode))):
 		wasEmpty := len(d.resumeRowsField) == 0
 		listHadFocus := false
@@ -1865,10 +1916,10 @@ func (d *DashboardState) ApplyResumeRecord(sessionID string, record *client.Sess
 	dialog.opening = nil
 	switch {
 	case err != nil:
-		d.notices.Set(fmt.Sprintf("Could not load the session to resume: %s", err))
+		d.notices.Set(l10n.F("Could not load the session to resume: %s", err))
 		return DashboardActionNone{}
 	case record == nil:
-		d.notices.Set("That session no longer exists.")
+		d.notices.Set(l10n.T("That session no longer exists."))
 		return DashboardActionNone{}
 	}
 	d.RememberStoppedRecord(*record)
@@ -2032,12 +2083,12 @@ func (d *DashboardState) NextWikiPreview() DashboardAction {
 		dialog.previewPending = &pending
 		return DashboardActionLoadArchivedBrief{WikiID: wikiID}
 	}
-	key := PreviewKey{WikiID: wikiID, Query: query}
+	key := PreviewKey{WikiID: wikiID, Query: query, UserOnly: dialog.userOnly}
 	if _, cached := dialog.hits[key]; cached || (dialog.hitsPending != nil && *dialog.hitsPending == key) {
 		return DashboardActionNone{}
 	}
 	dialog.hitsPending = &key
-	return DashboardActionLoadArchivedHits{WikiID: wikiID, Query: query}
+	return DashboardActionLoadArchivedHits{WikiID: wikiID, Query: query, UserOnly: dialog.userOnly}
 }
 
 // ApplyWikiBrief folds one fetched briefing into the open dialog's preview
@@ -2061,12 +2112,12 @@ func (d *DashboardState) ApplyWikiBrief(wikiID string, markdown string) {
 // ApplyWikiHits folds one query's matching passages into the open dialog's
 // cache. A nil transcript means the index no longer holds that session,
 // which the pane shows the same way as a session with no match.
-func (d *DashboardState) ApplyWikiHits(wikiID string, query string, transcript *client.WikiHitTranscript) {
+func (d *DashboardState) ApplyWikiHits(wikiID string, query string, userOnly bool, transcript *client.WikiHitTranscript) {
 	dialog := resumeDialogMut(&d.mode)
 	if dialog == nil {
 		return
 	}
-	key := PreviewKey{WikiID: wikiID, Query: query}
+	key := PreviewKey{WikiID: wikiID, Query: query, UserOnly: userOnly}
 	if dialog.hitsPending != nil && *dialog.hitsPending == key {
 		dialog.hitsPending = nil
 	}
@@ -2144,19 +2195,19 @@ func (d *DashboardState) stepPreviewHit(step int) bool {
 // debounce and the dropping of stale answers live with the request id, not
 // with a timer here.
 func (d *DashboardState) wikiSearchAction() DashboardAction {
-	requestID, query, ok := d.NextWikiSearch()
+	requestID, query, userOnly, ok := d.NextWikiSearch()
 	if !ok {
 		return DashboardActionNone{}
 	}
-	return DashboardActionSearchArchivedSessions{RequestID: requestID, Query: query}
+	return DashboardActionSearchArchivedSessions{RequestID: requestID, Query: query, UserOnly: userOnly}
 }
 
 // NextWikiSearch claims the next search request id for the open dialog, with
 // the query it should run. ok is false when no dialog is open.
-func (d *DashboardState) NextWikiSearch() (requestID uint64, query string, ok bool) {
+func (d *DashboardState) NextWikiSearch() (requestID uint64, query string, userOnly bool, ok bool) {
 	dialog := resumeDialogMut(&d.mode)
 	if dialog == nil {
-		return 0, "", false
+		return 0, "", false, false
 	}
 	d.wikiSearchGeneration++
 	dialog.wikiRequestID = d.wikiSearchGeneration
@@ -2167,17 +2218,17 @@ func (d *DashboardState) NextWikiSearch() (requestID uint64, query string, ok bo
 		dialog.liveSearch = LiveSearchStatePending{}
 	}
 	dialog.wiki = nil
-	requestID, query = dialog.wikiRequestID, dialog.search.String()
+	requestID, query, userOnly = dialog.wikiRequestID, dialog.search.String(), dialog.userOnly
 	d.RebuildResumeRows()
-	return requestID, query, true
+	return requestID, query, userOnly, true
 }
 
 // RefreshWikiSearch refreshes the same query without removing the results
 // under the selection.
-func (d *DashboardState) RefreshWikiSearch() (requestID uint64, query string, ok bool) {
+func (d *DashboardState) RefreshWikiSearch() (requestID uint64, query string, userOnly bool, ok bool) {
 	dialog := resumeDialogMut(&d.mode)
 	if dialog == nil {
-		return 0, "", false
+		return 0, "", false, false
 	}
 	d.wikiSearchGeneration++
 	dialog.wikiRequestID = d.wikiSearchGeneration
@@ -2191,7 +2242,7 @@ func (d *DashboardState) RefreshWikiSearch() (requestID uint64, query string, ok
 	default:
 		dialog.liveSearch = LiveSearchStateRefreshing{Value: map[string]struct{}{}}
 	}
-	return dialog.wikiRequestID, dialog.search.String(), true
+	return dialog.wikiRequestID, dialog.search.String(), dialog.userOnly, true
 }
 
 // resyncResumeSelection keeps rowIndex pointed at the selected row after the
@@ -2231,7 +2282,7 @@ func (d *DashboardState) syncResumePreviewKey() {
 	var key *PreviewKey
 	if wikiID, ok := dialog.previewWikiID(d.resumeRowsField); ok {
 		query, _ := dialog.activeQuery()
-		key = &PreviewKey{WikiID: wikiID, Query: query}
+		key = &PreviewKey{WikiID: wikiID, Query: query, UserOnly: dialog.userOnly}
 	}
 	if (dialog.previewKey == nil) == (key == nil) && (key == nil || *dialog.previewKey == *key) {
 		return
@@ -2525,7 +2576,13 @@ func (d *DashboardState) handleResumeDialogEvent(event tea.Msg) DashboardAction 
 		}
 		if focused == ResumeFocusSearch {
 			if code == tea.KeyDown {
-				dialog.form.Focus(ResumeFocusSessions)
+				// The checkbox sits directly under the box, so Down lands
+				// there when it can take the focus.
+				target := ResumeFocusSessions
+				if dialog.searchEnabled() {
+					target = ResumeFocusUserOnly
+				}
+				dialog.form.Focus(target)
 				return DashboardActionNone{}
 			}
 			// Readline first: the arrows walk the caret through the query,
@@ -2572,6 +2629,16 @@ func (d *DashboardState) handleResumeDialogEvent(event tea.Msg) DashboardAction 
 	case chat.InteractionEdit[ResumeFocus]:
 		if interaction.ID == ResumeFocusSearch {
 			chat.TextFieldApply(&dialog.search, interaction.Edit)
+			action := d.wikiSearchAction()
+			d.selectResumeRow(0)
+			return action
+		}
+	case chat.InteractionToggle[ResumeFocus]:
+		if interaction.ID == ResumeFocusUserOnly {
+			// Toggling reruns the search exactly like an edit to the
+			// query: a new request id drops stale answers, and the
+			// rows rebuild only once they answer the new filter.
+			dialog.userOnly = !dialog.userOnly
 			action := d.wikiSearchAction()
 			d.selectResumeRow(0)
 			return action
@@ -2623,6 +2690,8 @@ func (d *DashboardState) handleResumeDialogEvent(event tea.Msg) DashboardAction 
 				row.unavailableReason != nil && row.key.Kind == ResumeRowKeyKindNative {
 				return DashboardActionCopyNativeSessionId{NativeSessionID: row.key.ID}
 			}
+		case ResumeFocusUserOnly:
+			// A checkbox reports InteractionToggle, handled above.
 		}
 	}
 	return DashboardActionNone{}
@@ -2639,12 +2708,12 @@ func (d *DashboardState) destroySelectedResumeRow() DashboardAction {
 	// running has its own confirmations, and they belong to the pane that
 	// owns the session.
 	if row.key.Kind == ResumeRowKeyKindLive {
-		d.notices.Set("Stop or delete a running session from the Sessions pane.")
+		d.notices.Set(l10n.T("Stop or delete a running session from the Sessions pane."))
 		return DashboardActionNone{}
 	}
 	sessionID, ok := row.sessionID()
 	if !ok {
-		d.notices.Set("Mjolnir never destroys a harness's own session.")
+		d.notices.Set(l10n.T("Mjolnir never destroys a harness's own session."))
 		return DashboardActionNone{}
 	}
 	d.CancelComponentPointer()
@@ -2672,11 +2741,11 @@ func (d *DashboardState) activateSelectedResumeRow(row *ResumeRow) DashboardActi
 		return DashboardActionNone{}
 	}
 	if row.unavailableReason != nil {
-		action := "resume"
 		if row.key.Kind == ResumeRowKeyKindNative {
-			action = "import"
+			d.notices.Set(l10n.F("Cannot import: %s", *row.unavailableReason))
+		} else {
+			d.notices.Set(l10n.F("Cannot resume: %s", *row.unavailableReason))
 		}
-		d.notices.Set(fmt.Sprintf("Cannot %s: %s", action, *row.unavailableReason))
 		return DashboardActionNone{}
 	}
 	if row.moveRecovery != nil {
@@ -2689,7 +2758,7 @@ func (d *DashboardState) activateSelectedResumeRow(row *ResumeRow) DashboardActi
 		sessionID := row.key.ID
 		session := d.state.Get().Sessions.GetShared(sessionID)
 		if session == nil {
-			d.notices.Set("That session is no longer running.")
+			d.notices.Set(l10n.T("That session is no longer running."))
 			return DashboardActionNone{}
 		}
 		workspaceID, active := session.WorkspaceID, session.State.IsActive()
@@ -2734,8 +2803,16 @@ type RowLayout struct {
 }
 
 // minTitleCells is room for a short title and the longest status mark,
-// `  [unavailable]`.
-const minTitleCells = 20
+// `  [unavailable]`, in the language on screen.
+func minTitleCells() int {
+	return 5 + chat.RawLine(unavailableMark()).Width()
+}
+
+// unavailableMark is the mark a row the dialog cannot open carries after its
+// title.
+func unavailableMark() string {
+	return "  [" + l10n.T("unavailable") + "]"
+}
 
 func rowLayout(width int, tab ResumeTab) RowLayout {
 	// The Live tab has no profile column, so the title also gets back the
@@ -2745,7 +2822,7 @@ func rowLayout(width int, tab ResumeTab) RowLayout {
 		profile = max(min(14, width/5), 6)
 	}
 	origin := max(min(24, width/3), 8)
-	activity := max(min(14, width/4), 8)
+	activity := max(min(lastActiveCells(), width/4), 8)
 	gaps := 8
 	if profile == 0 {
 		gaps = 6
@@ -2753,7 +2830,7 @@ func rowLayout(width int, tab ResumeTab) RowLayout {
 	// The title keeps room for a status mark such as "[unavailable]". On a
 	// narrow list the other columns give up cells for it, down to their
 	// minimums, instead of pushing the mark past the list's edge.
-	short := max(profile+origin+activity+gaps+minTitleCells-width, 0)
+	short := max(profile+origin+activity+gaps+minTitleCells()-width, 0)
 	for _, column := range []struct {
 		cells   *int
 		minimum int
@@ -2838,17 +2915,17 @@ const (
 	// terminal is tall enough.
 	listMinimumRows = 5
 	// resumeFixedRows is the rows every band but the list and the preview
-	// takes: tabs, search, footer and the four gaps between them and the
-	// preview.
-	resumeFixedRows = 10
+	// takes: tabs, search, the user-only checkbox, footer and the five gaps
+	// between them and the preview.
+	resumeFixedRows = 12
 	// resumeDialogHeight is the dialog's requested height: the full list, the
 	// preview's minimum and the fixed bands, plus the dialog border and
 	// padding.
-	resumeDialogHeight = 28
+	resumeDialogHeight = 30
 )
 
-// resumeBands is the dialog body split into its bands: tabs, search, list,
-// preview, footer. The preview band is present only when the dialog has
+// resumeBands is the dialog body split into its bands: tabs, search, the
+// user-only checkbox, list, preview, footer. The preview band is present only when the dialog has
 // something to show in it, so the list keeps the whole height when it does
 // not.
 func resumeBands(inner uv.Rectangle, preview bool) []uv.Rectangle {
@@ -2856,6 +2933,7 @@ func resumeBands(inner uv.Rectangle, preview bool) []uv.Rectangle {
 	constraints := []chat.Constraint{
 		chat.ConstraintLength(1), chat.ConstraintLength(1), // tabs, gap
 		chat.ConstraintLength(1), chat.ConstraintLength(1), // search, gap
+		chat.ConstraintLength(1), chat.ConstraintLength(1), // user-only checkbox, gap
 		chat.ConstraintMin(listPanelFloor), chat.ConstraintLength(1), // list, gap
 	}
 	if preview {
@@ -2872,7 +2950,7 @@ func resumeBands(inner uv.Rectangle, preview bool) []uv.Rectangle {
 
 func resumeSessionsPane(area uv.Rectangle, preview bool) uv.Rectangle {
 	popup := centeredRect(84, resumeDialogHeight, area)
-	return resumeBands(chat.DialogShellPaddedInner(popup), preview)[2]
+	return resumeBands(chat.DialogShellPaddedInner(popup), preview)[3]
 }
 
 func renderResumeDialog(frame *chat.Frame, area uv.Rectangle, dashboard *DashboardState, dialog *ResumeDialog, surfaces *chat.FrameSurfaces) {
@@ -2886,15 +2964,16 @@ func renderResumeDialog(frame *chat.Frame, area uv.Rectangle, dashboard *Dashboa
 
 	form := &dialog.form
 	form.BeginFrame()
-	titleLine := dismissibleModalTitle(&form.Form, popup, "Sessions", chat.Title(true), true)
+	titleLine := dismissibleModalTitle(&form.Form, popup, l10n.T("Sessions"), chat.Title(true), true)
 	frame.RenderWidget(chat.Modal().WithTitle(titleLine), popup)
 	tabLabels := resumeTabLabels(dashboard, dialog)
 	chat.TabStripRender(frame, rows[0], tabLabels, dialog.tab.index(), &form.Form, ResumeFocusTabs)
 	searchFocused := form.IsFocused(ResumeFocusSearch)
 	searchArea := uv.Rect(rows[1].Min.X, rows[1].Min.Y, rows[1].Dx(), min(rows[1].Dy(), 1))
-	labelWidth := min(8, searchArea.Dx())
+	searchLabel := l10n.T("Search: ")
+	labelWidth := min(chat.RawLine(searchLabel).Width(), searchArea.Dx())
 	frame.RenderWidget(
-		chat.RawLine("Search: "),
+		chat.RawLine(searchLabel),
 		uv.Rect(searchArea.Min.X, searchArea.Min.Y, labelWidth, searchArea.Dy()),
 	)
 	fieldArea := uv.Rect(
@@ -2916,19 +2995,20 @@ func renderResumeDialog(frame *chat.Frame, area uv.Rectangle, dashboard *Dashboa
 	} else {
 		chat.TextFieldRender(frame, fieldArea, &dialog.search, &form.Form, ResumeFocusSearch)
 	}
+	chat.CheckboxRender(frame, rows[2], l10n.T("User messages only"), dialog.userOnly, dialog.searchEnabled(), &form.Form, ResumeFocusUserOnly)
 	listRows := dashboard.resumeRows()
 	sessionsFocused := form.IsFocused(ResumeFocusSessions)
 	block := chat.Panel(sessionsFocused || searchFocused).WithTitle(resumeListTitle(
 		dashboard,
 		dialog,
 		len(listRows),
-		rows[2].Dx(),
+		rows[3].Dx(),
 	))
-	listArea := block.Inner(rows[2])
+	listArea := block.Inner(rows[3])
 	// Registered after the dialog body so a drag over the rows selects the
 	// list rather than the popup around it.
 	surfaces.Push(chat.SurfaceFrameFixed(chat.SurfaceIdResumeList{}, listArea))
-	frame.RenderWidget(block, rows[2])
+	frame.RenderWidget(block, rows[3])
 	tableRows := chat.VerticalLayout(chat.ConstraintLength(1), chat.ConstraintMin(1)).Split(listArea)
 	headerArea := uv.Rect(
 		tableRows[0].Min.X+2,
@@ -2945,20 +3025,20 @@ func renderResumeDialog(frame *chat.Frame, area uv.Rectangle, dashboard *Dashboa
 		searchEmpty := dialog.search.IsEmpty()
 		switch {
 		case dialog.tab == ResumeTabImport && dialog.isScanning():
-			message = "Scanning native sessions…"
+			message = l10n.T("Scanning native sessions…")
 		// Under a state filter the filter emptied the list, so say which.
 		case dialog.tab == ResumeTabLive && searchEmpty:
 			if dialog.liveState != nil {
-				message = fmt.Sprintf("No %s sessions", dialog.liveState.label())
+				message = l10n.F("No %s sessions", dialog.liveState.label())
 			} else {
-				message = "No live sessions"
+				message = l10n.T("No live sessions")
 			}
 		case dialog.tab == ResumeTabHel && searchEmpty:
-			message = "No suspended sessions"
+			message = l10n.T("No suspended sessions")
 		case dialog.tab == ResumeTabImport && searchEmpty:
-			message = "No importable sessions"
+			message = l10n.T("No importable sessions")
 		case dialog.tab == ResumeTabArchive && searchEmpty:
-			message = "No archived sessions"
+			message = l10n.T("No archived sessions")
 		default:
 			message = emptySearchMessage(dashboard, dialog)
 		}
@@ -2971,23 +3051,23 @@ func renderResumeDialog(frame *chat.Frame, area uv.Rectangle, dashboard *Dashboa
 	}
 	renderSessionScrollbar(
 		frame,
-		rows[2],
+		rows[3],
 		len(listRows),
 		form.ListOffset(ResumeFocusSessions),
 		max(listArea.Dy(), 1),
 	)
 
 	if hasPreview {
-		previewBand := rows[3]
+		previewBand := rows[4]
 		_, active := dialog.activeQuery()
 		var title string
 		switch hits := len(hitLines); {
 		case !active:
-			title = " Archived transcript "
+			title = " " + l10n.T("Archived transcript") + " "
 		case hits == 0:
-			title = " Transcript · no hits "
+			title = " " + l10n.T("Transcript · no hits") + " "
 		default:
-			title = fmt.Sprintf(" Transcript · hit %d/%d ", min(dialog.previewHit, hits-1)+1, hits)
+			title = " " + l10n.F("Transcript · hit %d/%d", min(dialog.previewHit, hits-1)+1, hits) + " "
 		}
 		previewBlock := chat.Panel(false).WithTitle(chat.RawLine(title))
 		body := previewBlock.Inner(previewBand)
@@ -3054,7 +3134,7 @@ func renderResumeDialog(frame *chat.Frame, area uv.Rectangle, dashboard *Dashboa
 		text := selected.details
 		if id, ok := selected.sessionID(); ok {
 			if _, dismissible := dashboard.notificationDismissalTarget(id); dismissible {
-				text = fmt.Sprintf("d: dismiss notification · %s", selected.details)
+				text = l10n.T("d: dismiss notification") + " · " + selected.details
 			}
 		}
 		footer = append(footer, chat.StyledLine(
@@ -3064,43 +3144,46 @@ func renderResumeDialog(frame *chat.Frame, area uv.Rectangle, dashboard *Dashboa
 	}
 	if errors := dialog.errors(); dialog.tab == ResumeTabImport && len(errors) > 0 {
 		footer = append(footer, chat.StyledLine(
-			truncateToCells(fmt.Sprintf("Scan failed for %s", errors[0]), footerBand.Dx(), TruncateSummary),
+			truncateToCells(l10n.F("Scan failed for %s", errors[0]), footerBand.Dx(), TruncateSummary),
 			chat.Style{}.Foreground(chat.ThemePalette().Warning),
 		))
 	}
-	buttons := []chat.ButtonSpec[ResumeFocus]{{ID: ResumeFocusCancel, Label: "Cancel", Enabled: true}}
+	buttons := []chat.ButtonSpec[ResumeFocus]{{ID: ResumeFocusCancel, Label: l10n.T("Cancel"), Enabled: true}}
 	var unavailableImport *string
+	missingGitRepo := false
 	if selected != nil && selected.key.Kind == ResumeRowKeyKindNative {
 		unavailableImport = selected.unavailableReason
+		missingGitRepo = selected.missingGitRepo
 	}
 	if unavailableImport != nil {
-		buttons = append(buttons, chat.ButtonSpec[ResumeFocus]{ID: ResumeFocusCopyID, Label: "Copy session ID", Enabled: true})
+		buttons = append(buttons, chat.ButtonSpec[ResumeFocus]{ID: ResumeFocusCopyID, Label: l10n.T("Copy session ID"), Enabled: true})
 	}
-	importLabel := "Import"
+	importLabel := l10n.T("Import")
+	missingRepository := l10n.T("Cannot import: missing Git repo")
 	if unavailableImport != nil {
-		if *unavailableImport == "missing Git repo" {
-			importLabel = "Cannot import: missing Git repo"
+		if missingGitRepo {
+			importLabel = missingRepository
 		} else {
-			importLabel = "Cannot import"
+			importLabel = l10n.T("Cannot import")
 		}
 	}
 	if dialog.tab == ResumeTabHel {
 		buttons = append(buttons, chat.ButtonSpec[ResumeFocus]{
 			ID:      ResumeFocusDestroy,
-			Label:   "Destroy",
+			Label:   l10n.T("Destroy"),
 			Enabled: dialog.canDestroy(listRows),
 		})
 	}
 	var openLabel string
 	switch dialog.tab {
 	case ResumeTabLive:
-		openLabel = "Open"
+		openLabel = l10n.T("Open")
 	case ResumeTabHel:
-		openLabel = "Resume"
+		openLabel = l10n.T("Resume")
 	case ResumeTabImport:
 		openLabel = importLabel
 	default:
-		openLabel = "Restore"
+		openLabel = l10n.T("Restore")
 	}
 	buttons = append(buttons, chat.ButtonSpec[ResumeFocus]{
 		ID:      ResumeFocusOpen,
@@ -3108,8 +3191,13 @@ func renderResumeDialog(frame *chat.Frame, area uv.Rectangle, dashboard *Dashboa
 		Enabled: dialog.canOpen(listRows),
 	})
 	// Keep the unavailable explanation visible when the action row would
-	// overflow.
-	splitActions := unavailableImport != nil && footerBand.Dx() < 68
+	// overflow: the row of Cancel, Copy session ID and the longest import
+	// label, one cell between buttons, with two cells to spare.
+	rowCells := 2 + 2
+	for _, label := range []string{l10n.T("Cancel"), l10n.T("Copy session ID"), missingRepository} {
+		rowCells += chat.ButtonColumnWidth([]chat.ButtonSpec[ResumeFocus]{{Label: label}})
+	}
+	splitActions := unavailableImport != nil && footerBand.Dx() < rowCells
 	actionHeight := 1
 	if splitActions {
 		actionHeight = 2
@@ -3160,10 +3248,10 @@ func resumeTabLabels(dashboard *DashboardState, dialog *ResumeDialog) []string {
 		tab  ResumeTab
 		name string
 	}{
-		{ResumeTabLive, "Live"},
-		{ResumeTabHel, "Suspended"},
-		{ResumeTabImport, "Import"},
-		{ResumeTabArchive, "Archived"},
+		{ResumeTabLive, l10n.Tc("resume dialog tab", "Live")},
+		{ResumeTabHel, l10n.Tc("resume dialog tab", "Suspended")},
+		{ResumeTabImport, l10n.Tc("resume dialog tab", "Import")},
+		{ResumeTabArchive, l10n.Tc("resume dialog tab", "Archived")},
 	} {
 		label := " " + tab.name
 		if tab.tab == ResumeTabLive && dialog.liveState != nil {
@@ -3207,10 +3295,10 @@ func resumeListTitle(dashboard *DashboardState, dialog *ResumeDialog, rows int, 
 		case HistoryLoadLoading:
 			historyNotice = []chat.Span{
 				chat.CompactSpan(spinner, elapsed),
-				chat.RawSpan(" Loading suspended sessions…"),
+				chat.RawSpan(" " + l10n.T("Loading suspended sessions…")),
 			}
 		case HistoryLoadFailed:
-			historyNotice = []chat.Span{chat.RawSpan(fmt.Sprintf("Could not list suspended sessions: %s", history.Value))}
+			historyNotice = []chat.Span{chat.RawSpan(l10n.F("Could not list suspended sessions: %s", history.Value))}
 		case HistoryLoadLoaded:
 		}
 	}
@@ -3226,32 +3314,32 @@ func resumeListTitle(dashboard *DashboardState, dialog *ResumeDialog, rows int, 
 		switch dialog.tab {
 		case ResumeTabLive:
 			if dialog.liveState != nil {
-				spans = append(spans, chat.RawSpan(fmt.Sprintf("Live sessions · %s · newest first", dialog.liveState.label())))
+				spans = append(spans, chat.RawSpan(l10n.F("Live sessions · %s · newest first", dialog.liveState.label())))
 			} else {
-				spans = append(spans, chat.RawSpan("Live sessions · every workspace · newest first"))
+				spans = append(spans, chat.RawSpan(l10n.T("Live sessions · every workspace · newest first")))
 			}
 		case ResumeTabHel:
-			spans = append(spans, chat.RawSpan("Suspended sessions · newest first"))
+			spans = append(spans, chat.RawSpan(l10n.T("Suspended sessions · newest first")))
 		case ResumeTabImport:
-			spans = append(spans, chat.RawSpan("Importable sessions · newest first"))
+			spans = append(spans, chat.RawSpan(l10n.T("Importable sessions · newest first")))
 		case ResumeTabArchive:
-			spans = append(spans, chat.RawSpan("Archived sessions · newest first"))
+			spans = append(spans, chat.RawSpan(l10n.T("Archived sessions · newest first")))
 		}
 	case dialog.tab == ResumeTabLive:
 		spans = append(spans, chat.RawSpan(resumeMatchCountOrUpdating(dialog, rows)))
 		switch live := dialog.liveSearch.(type) {
 		case LiveSearchStatePending, LiveSearchStateRefreshing:
-			spans = append(spans, chat.CompactSpan(spinner, elapsed), chat.RawSpan(" Searching conversations…"))
+			spans = append(spans, chat.CompactSpan(spinner, elapsed), chat.RawSpan(" "+l10n.T("Searching conversations…")))
 		case LiveSearchStateFailed:
-			spans = append(spans, chat.RawSpan(fmt.Sprintf(" · Conversation search failed: %s", live.Value)))
+			spans = append(spans, chat.RawSpan(" · "+l10n.F("Conversation search failed: %s", live.Value)))
 		case LiveSearchStateAnswered:
 		}
 	default:
 		switch wiki := dialog.wikiSearch.(type) {
 		case WikiSearchStatePending, WikiSearchStateRefreshing:
-			spans = append(spans, chat.CompactSpan(spinner, elapsed), chat.RawSpan(" Searching…"))
+			spans = append(spans, chat.CompactSpan(spinner, elapsed), chat.RawSpan(" "+l10n.T("Searching…")))
 		case WikiSearchStateFailed:
-			spans = append(spans, chat.RawSpan(fmt.Sprintf("Search failed: %s", wiki.Value)))
+			spans = append(spans, chat.RawSpan(l10n.F("Search failed: %s", wiki.Value)))
 		case WikiSearchStateAnswered:
 			spans = append(spans, chat.RawSpan(resumeMatchCountOrUpdating(dialog, rows)))
 		}
@@ -3260,19 +3348,19 @@ func resumeListTitle(dashboard *DashboardState, dialog *ResumeDialog, rows int, 
 	switch wiki := dialog.wikiSearch.(type) {
 	case WikiSearchStateFailed:
 		if dialog.search.IsEmpty() {
-			spans = append(spans, chat.RawSpan(fmt.Sprintf(" · Search failed: %s", wiki.Value)))
+			spans = append(spans, chat.RawSpan(" · "+l10n.F("Search failed: %s", wiki.Value)))
 		}
 	case WikiSearchStateAnswered:
 		if wiki.Value.State == client.WikiIndexStateVersionMismatch {
 			indexMismatch = true
-			spans = append(spans, chat.RawSpan(" · history index from a newer version"))
+			spans = append(spans, chat.RawSpan(" · "+l10n.T("history index from a newer version")))
 		}
 	default:
 	}
 	var progress chat.Line
 	haveProgress := true
 	if refreshing {
-		progress = chat.LineFrom(chat.RawSpan("Searching…"))
+		progress = chat.LineFrom(chat.RawSpan(l10n.T("Searching…")))
 	} else {
 		progress, haveProgress = dialog.sync.Line(spinner)
 	}
@@ -3282,12 +3370,12 @@ func resumeListTitle(dashboard *DashboardState, dialog *ResumeDialog, rows int, 
 			_, historyFailed := dialog.history.(HistoryLoadFailed)
 			_, historyLoading := dialog.history.(HistoryLoadLoading)
 			if historyTab && historyFailed {
-				prefix += "History failed · Sync: "
+				prefix += l10n.T("History failed · Sync:") + " "
 			} else if historyTab && historyLoading {
-				prefix += "Loading history · "
+				prefix += l10n.T("Loading history") + " · "
 			}
 			if indexMismatch {
-				prefix += "Index mismatch · "
+				prefix += l10n.T("Index mismatch") + " · "
 			}
 			room := max(width-(chat.RawSpan(prefix).Width()+3), 0)
 			var fitted chat.Line
@@ -3311,9 +3399,9 @@ func resumeListTitle(dashboard *DashboardState, dialog *ResumeDialog, rows int, 
 		scanned, total := dialog.scanProgress()
 		// Counts only while they show work left. Before a profile or its
 		// next native home reports a total, n/n would look finished.
-		scanning := " scanning…"
+		scanning := " " + l10n.T("scanning…")
 		if scanned < total {
-			scanning = fmt.Sprintf(" scanning %d/%d", scanned, total)
+			scanning = " " + l10n.F("scanning %d/%d", scanned, total)
 		}
 		spans = append(spans,
 			chat.RawSpan(" · "),
@@ -3322,7 +3410,7 @@ func resumeListTitle(dashboard *DashboardState, dialog *ResumeDialog, rows int, 
 		)
 	}
 	if dashboard.resumeBuildInFlight != nil || dashboard.resumeBuildDirty {
-		spans = append(spans, chat.RawSpan(" · Updating…"))
+		spans = append(spans, chat.RawSpan(" · "+l10n.T("Updating…")))
 	}
 	spans = append(spans, chat.RawSpan(" "))
 	return chat.LineFrom(spans...)
@@ -3334,13 +3422,13 @@ func resumeMatchCountOrUpdating(dialog *ResumeDialog, rows int) string {
 	if dialog.rowsAnswerCurrent() {
 		return matchCount(rows)
 	}
-	return "Updating…"
+	return l10n.T("Updating…")
 }
 
 // matchCount is how many rows the query matched, counted in the reader's own
 // grammar.
 func matchCount(rows int) string {
-	return counted(rows, "match", "matches")
+	return l10n.Count(rows, "%d match", "%d matches", rows)
 }
 
 // emptySearchMessage is what an empty list says while a query is running:
@@ -3352,21 +3440,21 @@ func emptySearchMessage(dashboard *DashboardState, dialog *ResumeDialog) string 
 		tab  ResumeTab
 		name string
 	}{
-		{ResumeTabHel, "Suspended"},
-		{ResumeTabImport, "Import"},
-		{ResumeTabArchive, "Archived"},
+		{ResumeTabHel, l10n.Tc("resume dialog tab", "Suspended")},
+		{ResumeTabImport, l10n.Tc("resume dialog tab", "Import")},
+		{ResumeTabArchive, l10n.Tc("resume dialog tab", "Archived")},
 	} {
 		if hits := dashboard.resumeHitCount(tab.tab); tab.tab != dialog.tab && hits > 0 {
-			elsewhere = append(elsewhere, fmt.Sprintf("%d on %s", hits, tab.name))
+			elsewhere = append(elsewhere, l10n.F("%d on %s", hits, tab.name))
 		}
 	}
 	if len(elsewhere) == 0 {
 		if dialog.tab == ResumeTabLive {
-			return "No matching live sessions"
+			return l10n.T("No matching live sessions")
 		}
-		return "No matching sessions"
+		return l10n.T("No matching sessions")
 	}
-	return fmt.Sprintf("No matches here · %s", strings.Join(elsewhere, ", "))
+	return l10n.F("No matches here · %s", strings.Join(elsewhere, ", "))
 }
 
 // hitRoleLabel is the label and colour a matching message carries, in the
@@ -3377,15 +3465,15 @@ func emptySearchMessage(dashboard *DashboardState, dialog *ResumeDialog) string 
 func hitRoleLabel(role string) (string, chat.Color, bool) {
 	switch role {
 	case "user":
-		return "User: ", chat.ThemePalette().Accent, true
+		return l10n.T("User: "), chat.ThemePalette().Accent, true
 	case "assistant":
-		return "Assistant: ", chat.ThemePalette().Secondary, true
+		return l10n.T("Assistant: "), chat.ThemePalette().Secondary, true
 	}
 	return "", 0, false
 }
 
 func omittedMarker(messages int) string {
-	return fmt.Sprintf("*[… %s omitted …]*", counted(messages, "message", "messages"))
+	return l10n.Count(messages, "*[… %d message omitted …]*", "*[… %d messages omitted …]*", messages)
 }
 
 // hitBlockLines appends one matching message as lines of spans, with the
@@ -3436,7 +3524,7 @@ func hitBlockLines(block *client.WikiHitBlock, lines *[]chat.Line, hitLines *[]i
 	}
 	if block.Truncated {
 		*lines = append(*lines, chat.StyledLine(
-			"[… truncated …]",
+			l10n.T("[… truncated …]"),
 			chat.Style{}.Foreground(chat.ThemePalette().Muted),
 		))
 	}
@@ -3448,14 +3536,14 @@ const toolRole = "tool"
 // toolRunLabel is what a run of consecutive tool messages is shown as. The
 // preview is there to remind the reader what the session was about, and
 // tool output is the part they did not write and would scroll past.
-const toolRunLabel = "[tool calls]"
+const toolRunLabel l10n.Text = "[tool calls]"
 
 // hitTranscriptLines is the matching passages as logical lines of spans,
 // with the logical line each hit starts on.
 func hitTranscriptLines(transcript *client.WikiHitTranscript) ([]chat.Line, []int) {
 	muted := chat.Style{}.Foreground(chat.ThemePalette().Muted)
 	if len(transcript.Blocks) == 0 {
-		return []chat.Line{chat.StyledLine("No matching passages", muted)}, nil
+		return []chat.Line{chat.StyledLine(l10n.T("No matching passages"), muted)}, nil
 	}
 	var lines []chat.Line
 	var hitLines []int
@@ -3476,7 +3564,7 @@ func hitTranscriptLines(transcript *client.WikiHitTranscript) ([]chat.Line, []in
 			lines = append(lines, chat.StyledLine(omittedMarker(block.OmittedBefore), muted))
 		}
 		if isTool {
-			lines = append(lines, chat.StyledLine(toolRunLabel, muted))
+			lines = append(lines, chat.StyledLine(toolRunLabel.T(), muted))
 		} else {
 			hitBlockLines(block, &lines, &hitLines)
 		}
@@ -3501,29 +3589,30 @@ func wrapPreviewLines(lines []chat.Line, width int) []chat.Line {
 
 func resumeHeaderLine(layout *RowLayout, tab ResumeTab) chat.Line {
 	style := chat.Style{}.Foreground(chat.ThemePalette().Muted).Bold()
-	originLabel := "TARGET"
+	originLabel := l10n.T("TARGET")
 	if tab == ResumeTabLive {
-		originLabel = "WORKSPACE"
+		originLabel = l10n.T("WORKSPACE")
 	}
 	var spans []chat.Span
 	// A zero-width profile column means the tab has none; drop its cell and
 	// separator together so no stray gap opens at the left of every row.
 	if layout.profile > 0 {
-		spans = append(spans, chat.StyledSpan(paddedCell("PROFILE", layout.profile), style), chat.RawSpan("  "))
+		spans = append(spans, chat.StyledSpan(paddedCell(l10n.T("PROFILE"), layout.profile), style), chat.RawSpan("  "))
 	}
 	spans = append(spans,
 		chat.StyledSpan(paddedCell(originLabel, layout.origin), style),
 		chat.RawSpan("  "),
-		chat.StyledSpan(paddedCell("LAST ACTIVE", layout.activity), style),
+		chat.StyledSpan(paddedCell(l10n.T("LAST ACTIVE"), layout.activity), style),
 		chat.RawSpan("  "),
-		chat.StyledSpan(truncateToCells("SESSION", layout.title, TruncateSummary), style),
+		chat.StyledSpan(truncateToCells(l10n.T("SESSION"), layout.title, TruncateSummary), style),
 	)
 	return chat.LineFrom(spans...)
 }
 
+// paddedCell is text cut and padded to width terminal cells.
 func paddedCell(text string, width int) string {
-	// Go's %-*s pads by code points, as Rust's `{:<width$}` does.
-	return fmt.Sprintf("%-*s", width, truncateToCells(text, width, TruncateSummary))
+	cut := truncateToCells(text, width, TruncateSummary)
+	return cut + strings.Repeat(" ", max(width-chat.RawLine(cut).Width(), 0))
 }
 
 func resumeRowLine(row *ResumeRow, layout *RowLayout, now time.Time) chat.Line {
@@ -3535,24 +3624,24 @@ func resumeRowLine(row *ResumeRow, layout *RowLayout, now time.Time) chat.Line {
 	var origin chat.Span
 	if warning, ok := row.status.warning(); ok {
 		origin = chat.StyledSpan(
-			fmt.Sprintf("%-*s", layout.origin, warning),
+			warning+strings.Repeat(" ", max(layout.origin-chat.RawLine(warning).Width(), 0)),
 			chat.Style{}.Foreground(palette.Warning),
 		)
 	} else {
 		origin = chat.StyledSpan(
-			fmt.Sprintf("%-*s", layout.origin, truncateToCells(row.origin, layout.origin, TruncateSummary)),
+			paddedCell(row.origin, layout.origin),
 			chat.Style{}.Foreground(palette.Accent),
 		)
 	}
 	marks := ""
 	if row.unavailableReason != nil {
-		marks += "  [unavailable]"
+		marks += unavailableMark()
 	}
 	if operation := row.moveRecovery; operation != nil {
 		if operation.QueueAdmissionStarted && !operation.QueueAdmissionFinished {
-			marks += "  [move queue needs retry]"
+			marks += "  [" + l10n.T("move queue needs retry") + "]"
 		} else {
-			marks += "  [move needs recovery]"
+			marks += "  [" + l10n.T("move needs recovery") + "]"
 		}
 	}
 	var spans []chat.Span
@@ -3587,12 +3676,11 @@ func resumeRowLine(row *ResumeRow, layout *RowLayout, now time.Time) chat.Line {
 		spans = append(spans, chat.StyledSpan(marker, chat.Style{}.Foreground(palette.Warning)))
 	}
 	spans = append(spans,
-		// The marks are ASCII. The title gives up their cells so they always
-		// show in full.
+		// The title gives up the marks' cells so they always show in full.
 		chat.StyledSpan(
 			truncateToCells(
 				row.title,
-				max(layout.title-(len(marks)+utf8.RuneCountInString(marker)), 0),
+				max(layout.title-(chat.RawLine(marks).Width()+utf8.RuneCountInString(marker)), 0),
 				TruncateSummary,
 			),
 			titleStyle,

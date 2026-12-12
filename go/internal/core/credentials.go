@@ -47,6 +47,7 @@ import (
 	acpschema "github.com/BrokkAi/acp-go/schema"
 
 	"github.com/BrokkAi/mjolnir/go/internal/async"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 )
 
 // MaxCredentialBytes bounds a credential file. Credential files are small
@@ -90,7 +91,7 @@ type ClaudeEnvironmentAuth struct {
 // ClaudeEnvironmentFlag is whether a Claude Code boolean setting is on.
 // Claude Code interprets the trimmed value case-insensitively.
 func ClaudeEnvironmentFlag(environment map[string]string, name string) bool {
-	value, ok := environment[name]
+	value, ok := LookupEnvironment(environment, name)
 	if !ok {
 		return false
 	}
@@ -103,7 +104,25 @@ func ClaudeEnvironmentFlag(environment map[string]string, name string) bool {
 
 // ClaudeEnvironmentAuthFrom is Rust's claude_environment_auth.
 func ClaudeEnvironmentAuthFrom(environment map[string]string) (ClaudeEnvironmentAuth, bool) {
-	enabled := func(name string) bool { return ClaudeEnvironmentFlag(environment, name) }
+	target := SshHostOsPosix
+	if runtime.GOOS == "windows" {
+		target = SshHostOsWindows
+	}
+	return ClaudeEnvironmentAuthFromForTarget(environment, target)
+}
+
+func ClaudeEnvironmentAuthFromForTarget(environment map[string]string, target SshHostOs) (ClaudeEnvironmentAuth, bool) {
+	enabled := func(name string) bool {
+		value, ok := LookupEnvironmentForTarget(environment, name, target)
+		if !ok {
+			return false
+		}
+		switch ASCIILowercase(strings.TrimSpace(value)) {
+		case "1", "true", "yes", "on":
+			return true
+		}
+		return false
+	}
 	if enabled("CLAUDE_CODE_USE_BEDROCK") {
 		return ClaudeEnvironmentAuth{Kind: ClaudeEnvironmentAuthBedrock}, true
 	}
@@ -111,7 +130,7 @@ func ClaudeEnvironmentAuthFrom(environment map[string]string) (ClaudeEnvironment
 		return ClaudeEnvironmentAuth{Kind: ClaudeEnvironmentAuthExternalProvider}, true
 	}
 	for _, name := range []string{ClaudeOauthTokenEnv, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"} {
-		if value, ok := environment[name]; ok && strings.TrimSpace(value) != "" {
+		if value, ok := LookupEnvironmentForTarget(environment, name, target); ok && strings.TrimSpace(value) != "" {
 			return ClaudeEnvironmentAuth{Kind: ClaudeEnvironmentAuthToken, Token: name}, true
 		}
 	}
@@ -124,7 +143,7 @@ func ClaudeOauthLoginPath(environment map[string]string) (string, bool) {
 	if _, ok := ClaudeEnvironmentAuthFrom(environment); ok {
 		return "", false
 	}
-	home, ok := environment[HarnessKindClaude.HomeEnv()]
+	home, ok := LookupEnvironment(environment, HarnessKindClaude.HomeEnv())
 	if !ok {
 		return "", false
 	}
@@ -183,7 +202,7 @@ func validateOpaqueToken(label string, limit int, bytes []byte) (string, error) 
 // Following one would let whatever created it choose where the secret is
 // read from or written to.
 func refuseSymlinkedToken(label, path string) error {
-	if info, err := os.Lstat(path); err == nil && info.Mode()&fs.ModeSymlink != 0 {
+	if info, err := os.Lstat(path); err == nil && ModeIsLink(info.Mode()) {
 		return fmt.Errorf("%s destination %s is a symbolic link", label, path)
 	}
 	return nil
@@ -631,9 +650,9 @@ func (LoginStatusSignedOut) isLoginStatus()   {}
 func (LoginStatusNotRequired) isLoginStatus() {}
 func (LoginStatusUnknown) isLoginStatus()     {}
 
-func (LoginStatusSignedIn) Label() string      { return "signed in" }
-func (LoginStatusExpired) Label() string       { return "credential expired" }
-func (LoginStatusSignedOut) Label() string     { return "signed out" }
+func (LoginStatusSignedIn) Label() string      { return l10n.T("signed in") }
+func (LoginStatusExpired) Label() string       { return l10n.T("credential expired") }
+func (LoginStatusSignedOut) Label() string     { return l10n.T("signed out") }
 func (s LoginStatusNotRequired) Label() string { return s.Detail }
 func (s LoginStatusUnknown) Label() string     { return s.Detail }
 
@@ -1440,6 +1459,19 @@ type RejectedLogins struct {
 	// last: what every pass takes its targets from and what every entry
 	// change is judged against. Nil before the first.
 	published *TargetPublication
+	// OnChange fires (while the holder's lock may be held) whenever stored
+	// login-refusal, delivery, or verdict-relevant worker state changes.
+	OnChange func()
+}
+
+func (r *RejectedLogins) notifyChanged() {
+	if r.OnChange != nil {
+		r.OnChange()
+	}
+}
+
+func rejectedLoginStringPtrEqual(a, b *string) bool {
+	return (a == nil) == (b == nil) && (a == nil || *a == *b)
 }
 
 // TargetPublication is one consumed publication of the credential targets,
@@ -1866,11 +1898,15 @@ func (r *RejectedLogins) putDelivery(pass PassTarget, fingerprint string, state 
 	if r.deliveries == nil {
 		r.deliveries = map[string]*loginDelivery{}
 	}
+	prev, hadPrev := r.deliveries[pass.Target.SessionID]
 	r.deliveries[pass.Target.SessionID] = &loginDelivery{
 		target:      *pass.Target,
 		generation:  pass.Generation,
 		fingerprint: fingerprint,
 		state:       state,
+	}
+	if !hadPrev || prev.target.ProfileID != pass.Target.ProfileID || prev.fingerprint != fingerprint || prev.state != state {
+		r.notifyChanged()
 	}
 }
 
@@ -1908,46 +1944,71 @@ func (r *RejectedLogins) DeliveryMismatch(target *CredentialSyncTarget, fingerpr
 func (r *RejectedLogins) ObserveWorker(profileID, sessionID string, publication *WorkerPublication) {
 	// No publication: the worker disconnected or the actor retired.
 	if publication == nil {
-		delete(r.heldLogins, sessionID)
+		if _, existed := r.heldLogins[sessionID]; existed {
+			delete(r.heldLogins, sessionID)
+			r.notifyChanged()
+		}
 		return
 	}
 	if r.heldLogins == nil {
 		r.heldLogins = map[string]workerView{}
 	}
-	r.heldLogins[sessionID] = workerView{
+	prev, hadPrev := r.heldLogins[sessionID]
+	next := workerView{
 		profileID:       profileID,
 		held:            credentialsCloneString(publication.Held),
 		retryIntent:     credentialsCloneString(publication.RetryIntent),
 		observedThrough: publication.ObservedThrough,
 	}
-	if publication.Held == nil {
-		return
+	r.heldLogins[sessionID] = next
+	// Only treat observedThrough advancement as a verdict change when the
+	// session has an active authentication failure waiting on it, so steady
+	// transcript streaming does not trigger report wakes.
+	changed := !hadPrev || prev.profileID != next.profileID ||
+		!rejectedLoginStringPtrEqual(prev.held, next.held) ||
+		!rejectedLoginStringPtrEqual(prev.retryIntent, next.retryIntent) ||
+		(prev.observedThrough != next.observedThrough && len(r.failures[sessionID]) > 0)
+	if publication.Held != nil {
+		if delivery, ok := r.deliveries[sessionID]; ok &&
+			delivery.target.ProfileID == profileID && delivery.fingerprint == *publication.Held &&
+			delivery.state == LoginDeliveryState(LoginDeliveryStatePending{}) {
+			delivery.state = loginDeliveryStateWorkerHoldsCurrentLogin()
+			changed = true
+		}
 	}
-	if delivery, ok := r.deliveries[sessionID]; ok &&
-		delivery.target.ProfileID == profileID && delivery.fingerprint == *publication.Held &&
-		delivery.state == LoginDeliveryState(LoginDeliveryStatePending{}) {
-		delivery.state = loginDeliveryStateWorkerHoldsCurrentLogin()
+	if changed {
+		r.notifyChanged()
 	}
 }
 
 func (r *RejectedLogins) RetainHeldLogins(keep func(string) bool) {
+	removed := false
 	for id := range r.heldLogins {
 		if !keep(id) {
 			delete(r.heldLogins, id)
+			removed = true
 		}
+	}
+	if removed {
+		r.notifyChanged()
 	}
 }
 
 func (r *RejectedLogins) RetainDeliveries(exists func(string) bool) {
+	removed := false
 	for id := range r.deliveries {
 		if !exists(id) {
 			delete(r.deliveries, id)
+			removed = true
 		}
 	}
 	for id := range r.rejections {
 		if !exists(id) {
 			delete(r.rejections, id)
 		}
+	}
+	if removed {
+		r.notifyChanged()
 	}
 	r.RetainHeldLogins(exists)
 }
@@ -1961,7 +2022,11 @@ func (r *RejectedLogins) RetainDeliveries(exists func(string) bool) {
 func (r *RejectedLogins) UnreadableDelivery(pass PassTarget, reason string) {
 	if r.mayChange(DeliveryChangeConclude, pass) {
 		if delivery, ok := r.deliveries[pass.Target.SessionID]; ok {
-			delivery.state = LoginDeliveryStateConcluded{Reason: reason}
+			next := LoginDeliveryStateConcluded{Reason: reason}
+			if delivery.state != next {
+				delivery.state = next
+				r.notifyChanged()
+			}
 		}
 	} else if r.mayChange(DeliveryChangeRegister, pass) {
 		r.putDelivery(pass, "", LoginDeliveryStateConcluded{Reason: reason})
@@ -1977,7 +2042,11 @@ func (r *RejectedLogins) EndDelivery(pass PassTarget, fingerprint *string, reaso
 	}
 	delivery, ok := r.deliveries[pass.Target.SessionID]
 	if ok && (fingerprint == nil || delivery.fingerprint == *fingerprint) {
-		delivery.state = LoginDeliveryStateConcluded{Reason: reason}
+		next := LoginDeliveryStateConcluded{Reason: reason}
+		if delivery.state != next {
+			delivery.state = next
+			r.notifyChanged()
+		}
 	}
 }
 
@@ -2001,6 +2070,7 @@ func (r *RejectedLogins) Accept(profileID string, cause *CredentialSyncCause) {
 			profileID:   profileID,
 			fingerprint: credentialsCloneString(cause.LoginFingerprint),
 		}
+		r.notifyChanged()
 	}
 }
 
@@ -2019,23 +2089,33 @@ func (r *RejectedLogins) Supersede(sessionID string, ordinal uint64) {
 	if !ok {
 		return
 	}
+	removed := false
 	for previous := range session {
 		if previous < ordinal {
 			delete(session, previous)
+			removed = true
 		}
 	}
 	if len(session) == 0 {
 		delete(r.failures, sessionID)
+	}
+	if removed {
+		r.notifyChanged()
 	}
 }
 
 // RetainFailures: a sync finishing after removal cannot revive a retired
 // decision.
 func (r *RejectedLogins) RetainFailures(keep func(string) bool) {
+	removed := false
 	for id := range r.failures {
 		if !keep(id) {
 			delete(r.failures, id)
+			removed = true
 		}
+	}
+	if removed {
+		r.notifyChanged()
 	}
 	r.RetainDeliveries(keep)
 }
@@ -2054,6 +2134,12 @@ func (r *RejectedLogins) Conclude(result *CredentialSyncResult, profile *Harness
 	if cause == nil || cause.Reason != CredentialSyncReasonAuthenticationFailure {
 		return nil
 	}
+	changed := false
+	defer func() {
+		if changed {
+			r.notifyChanged()
+		}
+	}()
 	conclusion := r.syncConclusion(result, cause, profile)
 	if refused, ok := conclusion.(loginConclusionRefused); ok && profile != nil {
 		entry := rejectedLoginProfile{
@@ -2068,6 +2154,7 @@ func (r *RejectedLogins) Conclude(result *CredentialSyncResult, profile *Harness
 				r.profiles = map[string]rejectedLoginProfile{}
 			}
 			r.profiles[result.ProfileID] = entry
+			changed = true
 		}
 	}
 	failure, ok := r.failures[cause.SessionID][cause.Ordinal]
@@ -2076,6 +2163,7 @@ func (r *RejectedLogins) Conclude(result *CredentialSyncResult, profile *Harness
 	}
 	verdict := conclusion.verdict()
 	failure.conclusion = conclusion
+	changed = true
 	return verdict
 }
 
@@ -2250,14 +2338,16 @@ var GithubAuthenticationEnvironment = [4]string{
 // RemoveGithubAuthenticationEnvironment removes them: a credential-free
 // launch does so after environment composition.
 func RemoveGithubAuthenticationEnvironment(environment map[string]string) {
-	for key := range environment {
-		for _, name := range GithubAuthenticationEnvironment {
-			// Windows environment names are case-insensitive.
-			if key == name || (runtime.GOOS == "windows" && strings.EqualFold(key, name)) {
-				delete(environment, key)
-				break
-			}
-		}
+	target := SshHostOsPosix
+	if runtime.GOOS == "windows" {
+		target = SshHostOsWindows
+	}
+	RemoveGithubAuthenticationEnvironmentForTarget(environment, target)
+}
+
+func RemoveGithubAuthenticationEnvironmentForTarget(environment map[string]string, target SshHostOs) {
+	for _, name := range GithubAuthenticationEnvironment {
+		RemoveEnvironmentForTarget(environment, name, target)
 	}
 }
 
@@ -2455,7 +2545,7 @@ func ReadCopiedLogin(kind HarnessKind, home string) ([]byte, error) {
 		last := index == len(components)-1
 		metadata, err := os.Lstat(path)
 		switch {
-		case err == nil && metadata.Mode()&fs.ModeSymlink != 0:
+		case err == nil && ModeIsLink(metadata.Mode()):
 			return nil, nil
 		case err == nil && !last && !metadata.IsDir():
 			return nil, nil
@@ -2597,7 +2687,7 @@ func serdeStructMember(members map[string]json.RawMessage, name string, into any
 }
 
 // String is Rust's Debug, which leaves the login out.
-func (s RetiredLoginSnapshot) String() string {
+func (s RetiredLoginSnapshot) String() string { //l10n:ignore debug form for logs and test failures
 	return fmt.Sprintf("RetiredLoginSnapshot { id: %s, profile_id: %s, harness: %s, .. }",
 		RustDebugString(s.ID), RustDebugString(s.ProfileID), HarnessKindDebug(s.Harness))
 }

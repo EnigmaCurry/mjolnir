@@ -11,6 +11,7 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -34,7 +35,9 @@ import (
 // (Rust: tempfile::tempdir().unwrap().path().join(name)).
 func dtDatabase(t testing.TB, name string) string {
 	t.Helper()
-	return filepath.Join(t.TempDir(), name)
+	path := filepath.Join(t.TempDir(), name)
+	t.Cleanup(func() { discardIdleReaders(path) })
+	return path
 }
 
 // dtMust is Rust's unwrap() on a Result: it panics on an error, which fails
@@ -156,7 +159,11 @@ func dtNumber(v reflect.Value) float64 {
 	}
 }
 
-// dtEqualMethod compares with the type's Equal(T) bool, when it has one.
+// dtEqualMethod compares with the type's Equal(T) bool, when it has one, or
+// with a container's Equal(T, func(a, b E) bool) bool, whose elements are
+// compared as dtLooseEqual does. A container such as core.SnapshotMap holds
+// its entries in a tree whose shape follows its history, so two maps with the
+// same entries are not alike field by field.
 func dtEqualMethod(left, right reflect.Value) (bool, bool) {
 	if !left.CanInterface() || !right.CanInterface() {
 		return false, false
@@ -169,7 +176,7 @@ func dtEqualMethod(left, right reflect.Value) (bool, bool) {
 		return false, false
 	}
 	signature := method.Type()
-	if signature.NumIn() != 1 || signature.NumOut() != 1 || signature.Out(0).Kind() != reflect.Bool {
+	if signature.NumIn() < 1 || signature.NumIn() > 2 || signature.NumOut() != 1 || signature.Out(0).Kind() != reflect.Bool {
 		return false, false
 	}
 	argument := right
@@ -180,7 +187,17 @@ func dtEqualMethod(left, right reflect.Value) (bool, bool) {
 	default:
 		return false, false
 	}
-	return method.Call([]reflect.Value{argument})[0].Bool(), true
+	arguments := []reflect.Value{argument}
+	if signature.NumIn() == 2 {
+		element := signature.In(1)
+		if element.Kind() != reflect.Func || element.NumIn() != 2 || element.NumOut() != 1 || element.Out(0).Kind() != reflect.Bool {
+			return false, false
+		}
+		arguments = append(arguments, reflect.MakeFunc(element, func(pair []reflect.Value) []reflect.Value {
+			return []reflect.Value{reflect.ValueOf(dtLooseEqual(pair[0], pair[1]))}
+		}))
+	}
+	return method.Call(arguments)[0].Bool(), true
 }
 
 func dtJSONEqual(left, right []byte) bool {
@@ -455,11 +472,11 @@ func TestABoundedPromptSearchReportsThatItStoppedEarly(t *testing.T) {
 		dtOK(t, recordPromptTo(database, "session-1", "bundle-1", index, dtPtr("2026-01-01T00:00:00Z"), fmt.Sprintf("ship it %d", index)))
 	}
 
-	found := dtMust(searchPromptPageFrom(database, "session-1", "bundle-1", core.HistoryScopeSession, "ship", nil, 10))
+	found := dtMust(searchPromptPageFrom(context.Background(), database, "session-1", "bundle-1", core.HistoryScopeSession, "ship", nil, 10))
 	dtEqual(t, len(found.Entries), 10)
 	dtTrue(t, found.Next != nil, "a search that stopped early reported a complete answer")
 
-	all := dtMust(searchPromptPageFrom(database, "session-1", "bundle-1", core.HistoryScopeSession, "ship", nil, 100))
+	all := dtMust(searchPromptPageFrom(context.Background(), database, "session-1", "bundle-1", core.HistoryScopeSession, "ship", nil, 100))
 	dtEqual(t, len(all.Entries), 50)
 	dtTrue(t, all.Next == nil, "a complete answer reported itself partial")
 
@@ -470,7 +487,7 @@ func TestABoundedPromptSearchReportsThatItStoppedEarly(t *testing.T) {
 		}
 	}
 	// Hard-won: a58ad7eb8: a full page followed only by repeats claimed more matches existed
-	repeats := dtMust(searchPromptPageFrom(database, "session-1", "bundle-1", core.HistoryScopeSession, "repeat", nil, 10))
+	repeats := dtMust(searchPromptPageFrom(context.Background(), database, "session-1", "bundle-1", core.HistoryScopeSession, "repeat", nil, 10))
 	dtEqual(t, len(repeats.Entries), 10)
 	dtTrue(t, repeats.Next == nil, "repeated text is not another match")
 
@@ -480,7 +497,7 @@ func TestABoundedPromptSearchReportsThatItStoppedEarly(t *testing.T) {
 			dtOK(t, recordPromptTo(database, "session-1", "bundle-1", 100+round*10+index, dtPtr("2026-01-01T00:00:00Z"), fmt.Sprintf("repeat %d", index)))
 		}
 	}
-	repeated := dtMust(searchPromptPageFrom(database, "session-1", "bundle-1", core.HistoryScopeSession, "repeat", nil, 10))
+	repeated := dtMust(searchPromptPageFrom(context.Background(), database, "session-1", "bundle-1", core.HistoryScopeSession, "repeat", nil, 10))
 	dtEqual(t, len(repeated.Entries), 10)
 	dtTrue(t, repeated.Next == nil)
 }
@@ -894,7 +911,7 @@ func TestNormalizedStateRoundTripPreservesChildrenAndOrder(t *testing.T) {
 		Commit:       strings.Repeat("a", 40),
 		Branch:       dtPtr("town/run-123"),
 	}
-	record.Target = core.TargetLocatorLocalBare{WorkerRoot: "/var/lib/hel/workers/session-1"}
+	record.Target = core.TargetLocatorLocalBare{WorkerRoot: core.LocalPathFixture("/var/lib/hel/workers/session-1")}
 	state.EnvironmentOwners.Insert(record.ID, record.ID)
 	state.Sessions.Insert(record.ID, record)
 	state.MountHistory.Insert("local", []string{"/recent", "/older"})

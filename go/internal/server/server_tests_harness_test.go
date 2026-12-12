@@ -89,7 +89,7 @@ func sampleConfigState() (core.Config, core.StateState) {
 	state.EnvironmentOwners.Insert("session-1", "session-1")
 	state.Sessions = core.NewSnapshotMap[string, core.SessionRecord]()
 	state.Sessions.Insert("session-1", core.SessionRecord{
-		Oracle:           true,
+
 		WorkspaceID:      core.DefaultWorkspaceID,
 		ID:               "session-1",
 		Title:            "Build Hel",
@@ -270,7 +270,6 @@ func jsonBody(t *testing.T, response *httptest.ResponseRecorder) map[string]any 
 type viewerTestBackend struct {
 	SubagentBackendDefaults
 	settingsReview bool
-	guardianGPUs   []core.GuardianGpuDevice
 	// The API tests' `FakeBackend`: the login failures it reports, and
 	// whether it discovers the fixed profile choices.
 	loginErrors        map[string]string
@@ -346,7 +345,7 @@ func (*viewerTestBackend) ReviewerReadyCandidates(context.Context, string) (acco
 }
 
 func (b *viewerTestBackend) GuardianStats(context.Context) (core.GuardianStatsResponse, error) {
-	return core.GuardianStatsResponse{AvailableGpus: b.guardianGPUs}, nil
+	return core.GuardianStatsResponse{}, nil
 }
 
 func (b *viewerTestBackend) ProfileConfig(_ context.Context, _ string, model *string, _ bool) (core.ProfileConfig, error) {

@@ -1,7 +1,7 @@
 // Port of mj-worker/src/acp/goal.rs: its tests module (cfg(all(test,
 // unix))).
 
-//go:build unix
+//go:build unix || windows
 
 package worker
 
@@ -288,7 +288,7 @@ func TestStoredGoalsPauseOnReopenAndOnlyResumeOnExplicitIntent(t *testing.T) {
 		}
 		context := NewShared(recovery)
 		trackCut := answer != nil && *answer
-		durable, err := DurableRelayOpen(filepath.Join(root, "relay"), session, "test")
+		durable, err := openRelay(t, filepath.Join(root, "relay"), session, "test")
 		if err != nil {
 			t.Fatal(err)
 		}

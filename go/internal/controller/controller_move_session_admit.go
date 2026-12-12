@@ -17,6 +17,7 @@ import (
 
 	"github.com/BrokkAi/mjolnir/go/internal/checkpoint"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
 	"github.com/BrokkAi/mjolnir/go/internal/targets"
@@ -72,7 +73,7 @@ func (c *Controller) retireMoveSourceIfNeeded(ctx context.Context, operation *co
 //   - `MoveOwnership::Destination`: retire any remaining source environment,
 //     complete pending queue admission when `!queue_admission_finished`, and
 //     return a finish-forward notice.
-func (c *Controller) RecoverLegacyMoveOperation(ctx context.Context, sessionID string, legacy *core.LegacyMoveOperation, executor core.CommandExecutor) (string, error) {
+func (c *Controller) RecoverLegacyMoveOperation(ctx context.Context, sessionID string, legacy *core.LegacyMoveOperation, executor core.CommandExecutor) (l10n.Message, error) {
 	var session *core.SessionRecord
 	if found, ok := c.State.Sessions.Get(sessionID); ok {
 		session = &found
@@ -82,7 +83,7 @@ func (c *Controller) RecoverLegacyMoveOperation(ctx context.Context, sessionID s
 		if legacy.PreparedDestination != nil && legacy.PreparedDestination.OwnsResource() {
 			shim := legacyShimMoveOperation(sessionID, legacy, session)
 			if err := c.CleanupPreparedMoveDestination(ctx, &shim, executor); err != nil {
-				return "", err
+				return l10n.Message{}, err
 			}
 		}
 		if record, ok := c.State.Sessions.Get(sessionID); ok &&
@@ -100,7 +101,7 @@ func (c *Controller) RecoverLegacyMoveOperation(ctx context.Context, sessionID s
 					}
 				}
 			}
-			notice := LegacySourceRollbackNotice(legacy.OperationID)
+			notice := LegacySourceRollbackNotice(legacy.OperationID).English()
 			updated := record
 			switch {
 			case workerAlive:
@@ -118,7 +119,7 @@ func (c *Controller) RecoverLegacyMoveOperation(ctx context.Context, sessionID s
 			}
 			updated.UpdatedAt = now()
 			if err := store.SaveResumedSession(&updated, nil); err != nil {
-				return "", err
+				return l10n.Message{}, err
 			}
 			c.State.Sessions.Insert(sessionID, updated)
 		}
@@ -126,11 +127,11 @@ func (c *Controller) RecoverLegacyMoveOperation(ctx context.Context, sessionID s
 	default:
 		sourceEnvironment, err := store.MoveSourceEnvironment(legacy.OperationID)
 		if err != nil {
-			return "", err
+			return l10n.Message{}, err
 		}
 		if sourceEnvironment != nil {
 			if _, _, err := retireOwnedEnvironment(ctx, *sourceEnvironment, &c.Config, executor, BranchDispositionKeep, CheckoutDispositionRemove); err != nil {
-				return "", err
+				return l10n.Message{}, err
 			}
 		}
 		if record := c.State.Sessions.GetShared(sessionID); !legacy.QueueAdmissionFinished &&
@@ -149,11 +150,11 @@ func (c *Controller) RecoverLegacyMoveOperation(ctx context.Context, sessionID s
 			}
 			if forward.Checkpoint != nil || forward.Queue == core.ResumeQueueDispositionDiscard {
 				if err := c.admitMoveQueue(ctx, &forward, executor); err != nil {
-					return "", err
+					return l10n.Message{}, err
 				}
 			}
 		}
-		return fmt.Sprintf("Finished forward recovery for upgraded Move %s on destination.", legacy.OperationID), nil
+		return l10n.Msg("Finished forward recovery for upgraded Move %s on destination.", legacy.OperationID), nil
 	}
 }
 
@@ -299,7 +300,7 @@ func (c *Controller) admitMoveQueue(ctx context.Context, operation *core.MoveOpe
 			}
 			if operation.QuotaStopReason != nil && !operation.QueueAdmissionFinished {
 				if executor.CancellationRequested() {
-					return errors.New("move cancelled during queue admission; destination retained")
+					return core.OperationCancelled("move cancelled during queue admission; destination retained")
 				}
 				commandID, command, err := quotaMoveContinuationCommand(operation)
 				if err != nil {
@@ -326,7 +327,7 @@ func (c *Controller) admitMoveQueue(ctx context.Context, operation *core.MoveOpe
 					continue
 				}
 				if executor.CancellationRequested() {
-					return errors.New("move cancelled during queue admission; destination retained")
+					return core.OperationCancelled("move cancelled during queue admission; destination retained")
 				}
 				var command core.RelayCommand
 				switch queued.Kind.Kind {
@@ -357,7 +358,7 @@ func (c *Controller) admitMoveQueue(ctx context.Context, operation *core.MoveOpe
 	if captured != nil {
 		for _, mail := range deferredMailCommandsFromMailbox(captured.mailbox) {
 			if executor.CancellationRequested() {
-				return errors.New("move cancelled during queue admission; destination retained")
+				return core.OperationCancelled("move cancelled during queue admission; destination retained")
 			}
 			if _, err := relay.SubmitAccepted(ctx, mail.V0, mail.V1); err != nil {
 				return err
@@ -369,29 +370,36 @@ func (c *Controller) admitMoveQueue(ctx context.Context, operation *core.MoveOpe
 		return err
 	}
 	RestoreMoveQueueHold(operation)
-	queueSentence := "Queued work was accepted."
-	if operation.Queue == core.ResumeQueueDispositionDiscard {
-		queueSentence = "Queued work was discarded; ready and idle."
-	}
+	discarded := operation.Queue == core.ResumeQueueDispositionDiscard
 	sourceProfile := operation.SourceProfileID
 	sourceTarget := operation.SourceTargetTemplateID
 	destinationProfile := *operation.Selection.ProfileID
 	destinationTarget := *operation.Selection.TargetTemplateID
 	// The two moves are different events for the person reading the
-	// conversation: one rebuilt the environment, the other kept it.
-	var text string
+	// conversation: one rebuilt the environment, the other kept it. Each
+	// combination is a whole sentence, so a translation can reorder it.
+	var words l10n.Message
 	switch {
+	case operation.QuotaStopReason != nil && discarded:
+		words = l10n.Msg("Switched from %s to %s in place because %s; the workspace and environment were kept. Continuing the interrupted work. Queued work was discarded; ready and idle.",
+			sourceProfile, destinationProfile, *operation.QuotaStopReason)
 	case operation.QuotaStopReason != nil:
-		text = fmt.Sprintf("Switched from %s to %s in place because %s; the workspace and environment were kept. Continuing the interrupted work. %s",
-			sourceProfile, destinationProfile, *operation.QuotaStopReason, queueSentence)
+		words = l10n.Msg("Switched from %s to %s in place because %s; the workspace and environment were kept. Continuing the interrupted work. Queued work was accepted.",
+			sourceProfile, destinationProfile, *operation.QuotaStopReason)
+	case operation.InPlace && discarded:
+		words = l10n.Msg("Switched from %s / %s to %s / %s in place; the workspace and environment were kept. Queued work was discarded; ready and idle. The interrupted prompt was not replayed.",
+			sourceProfile, sourceTarget, destinationProfile, destinationTarget)
 	case operation.InPlace:
-		text = fmt.Sprintf("Switched from %s / %s to %s / %s in place; the workspace and environment were kept. %s The interrupted prompt was not replayed.",
-			sourceProfile, sourceTarget, destinationProfile, destinationTarget, queueSentence)
+		words = l10n.Msg("Switched from %s / %s to %s / %s in place; the workspace and environment were kept. Queued work was accepted. The interrupted prompt was not replayed.",
+			sourceProfile, sourceTarget, destinationProfile, destinationTarget)
+	case discarded:
+		words = l10n.Msg("Moved from %s / %s to %s / %s in a fresh environment. Queued work was discarded; ready and idle. The interrupted prompt was not replayed.",
+			sourceProfile, sourceTarget, destinationProfile, destinationTarget)
 	default:
-		text = fmt.Sprintf("Moved from %s / %s to %s / %s in a fresh environment. %s The interrupted prompt was not replayed.",
-			sourceProfile, sourceTarget, destinationProfile, destinationTarget, queueSentence)
+		words = l10n.Msg("Moved from %s / %s to %s / %s in a fresh environment. Queued work was accepted. The interrupted prompt was not replayed.",
+			sourceProfile, sourceTarget, destinationProfile, destinationTarget)
 	}
-	if _, err := relay.Submit(ctx, fmt.Sprintf("%s-notice", operation.OperationID), core.RelayCommandRecordNotice{Text: text}); err != nil {
+	if _, err := relay.Submit(ctx, fmt.Sprintf("%s-notice", operation.OperationID), core.RecordNoticeOf(words)); err != nil {
 		return err
 	}
 	// Queue completion is already durable. Pin release is cleanup, retried
@@ -478,9 +486,9 @@ func (c *Controller) validateMoveBundleSources(operation *core.MoveOperation, ma
 			}
 		}
 	}
-	return core.RefusalPrecondition(fmt.Sprintf(
+	return core.RefusalPreconditionf(
 		"Git source %s is reachable only from %s, and Move clones from the source. Keep the existing environment on %s for an in-place Move, or set the checkout's origin to a URL the destination can reach and retry.",
-		core.DisplayURL(origin), host, host))
+		core.DisplayURL(origin), host, host)
 }
 
 func (c *Controller) validateMoveGeneration(ctx context.Context, operation *core.MoveOperation, preparation *core.MovePreparation, manager *sessionruntime.SessionManagerControl, executor core.CommandExecutor) error {

@@ -1,6 +1,6 @@
 // Port of mj-worker/src/worker_runtime/subagents/handback_tests.rs.
 
-//go:build unix
+//go:build unix || windows
 
 package worker
 
@@ -79,7 +79,7 @@ func handbackReadRequest(reader *bufio.Reader) ([]byte, error) {
 // handback classifier at listener.
 func handbackRelay(t *testing.T, root string, listener net.Listener, log *core.DecisionLog) *RelayCell {
 	t.Helper()
-	owner, err := DurableRelayOpen(root, session, "test")
+	owner, err := openRelay(t, root, session, "test")
 	subagentsMust(t, err)
 	setVerdictHarness(t, owner, core.HarnessKindCodex)
 	_, err = owner.RecordObservation(core.RelayObservationSessionConfigured{ConfigOptions: nil})

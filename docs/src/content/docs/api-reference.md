@@ -95,7 +95,7 @@ Messages are written for you, the owner of the daemon, and they name real
 profiles, targets, and git errors. Treat them as diagnostics, not as strings to
 match on.
 
-Web UI Settings routes require an authenticated viewer session cookie; the agent bearer token does not grant Settings access. Terminal and dashboard routes are private internal client surfaces. Some bearer-router draft and receipt routes additionally require terminal authentication, as noted below.
+Web UI Settings routes and the `/viewer` routes (phone sign-in details, dictation, and the desktop app's terminal) require an authenticated viewer session cookie; the agent bearer token does not grant access to them. Terminal and dashboard routes are private internal client surfaces. Some bearer-router draft and receipt routes additionally require terminal authentication, as noted below.
 
 ## Routes
 
@@ -510,13 +510,10 @@ code `subagent_choice_unavailable`.
 Move can explicitly change the policy; omission retains it. Legacy `none`
 policies and child sessions remain readable. Per-profile defaults are ignored.
 
-`oracle` (boolean) and `oracle_choice` (`{"model": "...", "effort": "..."}`) set
-the session's read-only oracle on Create and Move, independently of `subagents`.
-On Create an omitted `oracle` uses the choice last made for the profile, and an
-`oracle_choice` implies `true`. On Move, omission retains the session's values,
-and `oracle: false` keeps the override. An explicit request with no oracle model
-configured or given creates or moves the session with the oracle off and a
-notice.
+`oracle_choice` (`{"model": "...", "effort": "..."}`) optionally overrides
+the session's read-only oracle model on Create and Move. When `[subagents].oracle`
+is configured, every workspace-owning session gets the oracle automatically.
+On Move, omission retains the session's model override.
 
 `POST /api/v1/sessions/{session_id}/subagents` starts a child with `task_name`
 and `instructions`. Optional `task_type` is `straightforward` or `subtle`;
@@ -1222,12 +1219,13 @@ that the dashboard and the viewer do not list. The CLI's `mj new` always names
 its workspace. `GET /api/v1/workspaces` and `POST /api/v1/workspaces`
 are the routes for choosing deliberately.
 
-`close` is accepted while provisioning or another lifecycle operation is in
-flight. It cancels cancellable work, prevents the initial prompt, waits for the
-old operation to release ownership, and then cleans up. Repeated closes join the
-same operation. A suspending session's `wait` returns `stopped`, including when an
+Suspend (`POST /api/v1/sessions/{session_id}/suspend`) is accepted while
+provisioning or another lifecycle operation is in flight. It cancels
+cancellable work, prevents the initial prompt, waits for the old operation to
+release ownership, and then cleans up. Repeated suspends join the same
+operation. A suspending session's `wait` returns `stopped`, including when an
 earlier initialization failed. Cleanup errors remain visible in session state. A
-close whose worker restart fails leaves the session in `error` with the failure
+suspend whose worker restart fails leaves the session in `error` with the failure
 recorded in its state. Retry suspension after resolving the error. Use `mj destroy` only when you intend to discard the environment and recovery copy.
 
 The CLI and `mj api-info` probe API support and obtain credentials over authenticated control. A

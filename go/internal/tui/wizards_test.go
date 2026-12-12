@@ -291,9 +291,9 @@ func wzDebug(action DashboardAction) string {
 			wzDebugString(action.TargetTemplateID), wzDebugMounts(action.AdditionalMounts),
 			wzDebugAllocation(action.ResourceAllocation), action.DiscardQueue)
 	case DashboardActionCreateSession:
-		return fmt.Sprintf("CreateSession { remember_container_size: %t, create_managed_worktree: %s, subagents: %s, oracle: %s, oracle_choice: %s, review: %s, workspace_id: %s, profile_id: %s, provider: %s, bundle_id: %s, project_directory: %s, target_template_id: %s, additional_mounts: %s, resource_allocation: %s, carried: CarriedLaunchSettings { no_project_memory: %t, no_github_events: %t, no_github_credentials: %t, note: %s } }",
+		return fmt.Sprintf("CreateSession { remember_container_size: %t, create_managed_worktree: %s, subagents: %s, oracle_choice: %s, review: %s, workspace_id: %s, profile_id: %s, provider: %s, bundle_id: %s, project_directory: %s, target_template_id: %s, additional_mounts: %s, resource_allocation: %s, carried: CarriedLaunchSettings { no_project_memory: %t, no_github_events: %t, no_github_credentials: %t, note: %s } }",
 			action.RememberContainerSize, wzDebugOptionBool(action.CreateManagedWorktree),
-			wzDebugOption(action.Subagents, wzDebugPolicy), wzDebugOptionBool(action.Oracle),
+			wzDebugOption(action.Subagents, wzDebugPolicy),
 			wzDebugOption(action.OracleChoice, wzDebugChoice),
 			wzDebugOption(action.Review, func(review core.SessionReview) string { return fmt.Sprintf("%+v", review) }),
 			wzDebugString(action.WorkspaceID), wzDebugString(action.ProfileID),
@@ -304,8 +304,8 @@ func wzDebug(action DashboardAction) string {
 			action.Carried.NoGithubEvents, action.Carried.NoGithubCredentials,
 			wzDebugOption(action.Carried.Note, wzDebugString))
 	case DashboardActionMoveSession:
-		return fmt.Sprintf("MoveSession { subagents: %s, oracle: %s, oracle_choice: %s, consent: %s, skip_keep_paths: %s, session_id: %s, profile_id: %s, target_template_id: %s, additional_mounts: %s, resource_allocation: %s, clear_resource_allocation: %t, preparation_request_id: %s, queue: %s }",
-			wzDebugOption(action.Subagents, wzDebugPolicy), wzDebugOptionBool(action.Oracle),
+		return fmt.Sprintf("MoveSession { subagents: %s, oracle_choice: %s, consent: %s, skip_keep_paths: %s, session_id: %s, profile_id: %s, target_template_id: %s, additional_mounts: %s, resource_allocation: %s, clear_resource_allocation: %t, preparation_request_id: %s, queue: %s }",
+			wzDebugOption(action.Subagents, wzDebugPolicy),
 			wzDebugOption(action.OracleChoice, wzDebugChoice),
 			wzDebugConsent(action.Consent), wzDebugStrings(action.SkipKeepPaths),
 			wzDebugString(action.SessionID), wzDebugString(action.ProfileID),
@@ -1748,10 +1748,6 @@ func TestNewSessionProfileStepGroupsByProviderWithPredictedProfiles(t *testing.T
 		state.LastSubagentPolicies = map[string]core.SubagentPolicy{}
 	}
 	openAIKey, _ := core.QuotaProviderOpenAI{}.LaunchPreferenceKey()
-	if state.LastOracleChoices == nil {
-		state.LastOracleChoices = map[string]bool{}
-	}
-	state.LastOracleChoices[openAIKey] = false
 	state.LastSubagentPolicies[openAIKey] = remembered
 	state.LastSubagentPolicies["claude-1"] = core.SubagentPolicy{Mode: core.SubagentPolicyNone}
 	state.LastSubagentPolicies[""] = core.SubagentPolicy{Mode: core.SubagentPolicyNone}
@@ -1779,7 +1775,7 @@ func TestNewSessionProfileStepGroupsByProviderWithPredictedProfiles(t *testing.T
 	dashboard.quotaProviders.settle()
 	readyOpenNewWizard(dashboard)
 	if create, ok := dashboard.createSessionActionWithoutClosing(newWizard(dashboard)).(DashboardActionCreateSession); !ok ||
-		create.ProfileID != "" || create.Subagents != nil || create.Oracle != nil {
+		create.ProfileID != "" || create.Subagents != nil {
 		t.Fatalf("Auto Primary submits its own defaults: %#v", create)
 	}
 
@@ -1911,14 +1907,11 @@ func TestNewSessionProfileStepGroupsByProviderWithPredictedProfiles(t *testing.T
 	if selected := newWizard(dashboard).subagents.selected(); !wzEqual(selected, remembered) {
 		t.Fatalf("delegation %s, want the remembered one", wzDebugPolicy(selected))
 	}
-	if newWizard(dashboard).subagents.oracle {
-		t.Fatal("Oracle is on, want the provider's remembered off")
-	}
 	action := dashboard.createSessionActionWithoutClosing(newWizard(dashboard))
 	create, ok := action.(DashboardActionCreateSession)
 	if !ok || create.ProfileID != "codex-1" || create.Provider == nil ||
 		!wzEqual(*create.Provider, core.QuotaProvider(core.QuotaProviderOpenAI{})) ||
-		create.Subagents != nil || create.Oracle != nil {
+		create.Subagents != nil {
 		t.Fatalf("action %s, want codex-1 leaving its provider's defaults to admission", wzDebug(action))
 	}
 }
@@ -2356,7 +2349,7 @@ func TestNewSessionProfileStepReconcilesWhenProviderDiscoveryCompletes(t *testin
 	// Simulate having opened while Codex provider discovery was still
 	// resolving: only the temporary "(resolving)" group is in
 	// expandedProviders, while discovery has now settled to OpenAI.
-	resolving := core.QuotaProviderOther{Value: "Codex (resolving)"}
+	resolving := core.QuotaProviderOther{Value: "Codex", Placeholder: core.QuotaProviderResolving}
 	if mode, ok := dashboard.mode.(ModeNew); ok {
 		mode.expandedProviders = map[core.QuotaProvider]struct{}{resolving: {}}
 		mode.focusedProvider = nil
@@ -4404,6 +4397,335 @@ func aMachineWithoutARuntimeKeepsTheTargetStepAndSaysWhy(t *testing.T) {
 	}
 }
 
+// wzPressAddMachine presses the open wizard's Add machine… from the
+// keyboard, as a person who tabbed to it would.
+func wzPressAddMachine(t testing.TB, dashboard *DashboardState) DashboardAction {
+	t.Helper()
+	switch mode := dashboard.mode.(type) {
+	case ModeNew:
+		mode.form.Focus(WizardControlAddMachine)
+	case ModeResume:
+		mode.form.Focus(WizardControlAddMachine)
+	default:
+		t.Fatalf("expected a wizard, got %T", mode)
+	}
+	return dashboard.HandleKey(key(tea.KeyEnter))
+}
+
+// wzNoWizardReturn fails t when the dashboard would open a wizard again now.
+func wzNoWizardReturn(t testing.TB, dashboard *DashboardState, context string) {
+	t.Helper()
+	if action, ok := dashboard.TakeWizardReturn(); ok {
+		t.Fatalf("%s: the wizard came back (%s) over %T", context, wzDebug(action), dashboard.mode)
+	}
+}
+
+// addMachineLeavesTheTargetStepForSettingsAndReturnsToIt: the target step
+// lists only where a session can run today, so it carries the way to add
+// somewhere else. Add machine… opens Settings on the prompt for the
+// machine's SSH destination; the destination names the machine and fills in
+// its host and user; and once Settings is saved the same wizard opens on its
+// target step again, with the check for what the machine runs asked for.
+func addMachineLeavesTheTargetStepForSettingsAndReturnsToIt(t *testing.T) {
+	dashboard := wzNewDashboard(standardLocalTargetsConfig(), core.NewStateState())
+	openNewSessionWizard(dashboard)
+	answerTargetChecks(dashboard, nil)
+	dashboard.HandleKey(key(tea.KeyEnter))
+	target := strings.Join(capturedDrawn(dashboard, 140, 40), "\n")
+	wzContains(t, target, "Add machine…     Next")
+
+	wzAction(t, wzPressAddMachine(t, dashboard), DashboardActionNone{})
+	prompt := strings.Join(capturedDrawn(dashboard, 140, 40), "\n")
+	wzContains(t, prompt, "SSH destination: user@host, or a Host from your SSH config")
+	wzNoWizardReturn(t, dashboard, "Settings is open")
+
+	dashboard.HandlePaste("dev@builder.example.test")
+	dashboard.HandleKey(key(tea.KeyEnter))
+	capturedDrawn(dashboard, 140, 40)
+	dialog := setupDialog(t, dashboard)
+	machine := setupValuePath(dialog.draft, "machines", "builder")
+	if !setupValueEqual(setupValueGet(machine, "host"), "builder.example.test") || !setupValueEqual(setupValueGet(machine, "user"), "dev") {
+		t.Fatalf("builder = %s", setupValueDisplay(machine))
+	}
+
+	save, ok := dashboard.HandleKey(setupCtrl('s')).(DashboardActionSaveSetup)
+	if !ok {
+		t.Fatal("Ctrl-S saves the draft")
+	}
+	wzNoWizardReturn(t, dashboard, "the save is in flight")
+	// The acknowledgement carries the controller's configuration, which the
+	// runtime feed has not brought up to the save yet.
+	dashboard.SetupSaved(save.Generation, *dashboard.config.Get(), false, nil)
+	wzNotice(t, dashboard, "Saved. Checking what builder can run…")
+	reopened, ok := dashboard.TakeWizardReturn()
+	if !ok {
+		t.Fatal("the wizard opens again once Settings has closed")
+	}
+	captureAction(reopened)
+	dashboard.HandleKey(key(tea.KeyEnter))
+	if step := newWizard(dashboard).step; step != WizardStepTarget {
+		t.Fatalf("step %v, want Target", step)
+	}
+	capturedDrawn(dashboard, 140, 40)
+	wzNoWizardReturn(t, dashboard, "the wizard has come back once")
+}
+
+// aSkippedTargetStepStillOffersAddMachineAndComesBackToTheStep: with one
+// runtime and nothing to size, the wizard skips its target step, which is
+// the only place it lists runtimes. The step it lands on then says where
+// the session runs and carries Add machine… itself.
+//
+// The save is acknowledged before the runtime feed delivers what it wrote,
+// so the wizard opens again against the configuration from before the
+// save, which still has one runtime. It must not skip the target step a
+// second time on that stale answer: the step is shown, and gains the
+// machine's runtimes when the configuration arrives.
+func aSkippedTargetStepStillOffersAddMachineAndComesBackToTheStep(t *testing.T) {
+	dashboard := wzNewDashboard(singleRawConfig(), core.NewStateState())
+	dashboard.beginNew()
+	if step := newWizard(dashboard).step; step != WizardStepProjectDirectory {
+		t.Fatalf("step %v, want ProjectDirectory", step)
+	}
+	project := strings.Join(capturedDrawn(dashboard, 100, 30), "\n")
+	wzContains(t, project, "the only runtime available")
+	wzContains(t, project, "Add machine…     Create")
+
+	wzAction(t, wzPressAddMachine(t, dashboard), DashboardActionNone{})
+	dashboard.HandlePaste("dev@builder.example.test")
+	check, ok := dashboard.HandleKey(key(tea.KeyEnter)).(DashboardActionDiscoverSetup)
+	if !ok || len(check.Machines) != 1 {
+		t.Fatalf("adding a machine asks it what it runs, got %#v", check)
+	}
+	builder, ok := check.Machines[0].Second.(core.MachineSsh)
+	if !ok {
+		t.Fatal("builder is an SSH machine")
+	}
+	runtime := core.TargetTemplateSshBare{
+		SSH:             builder.SSH,
+		Permissions:     core.PermissionModeGuardian,
+		WorkspacePrefix: core.DefaultWorkspacePrefix,
+	}
+	dashboard.SetupDiscovered(check.Generation, SetupDetection{
+		ProfileReadiness: map[string]*string{},
+		Scope:            DetectScopeRuntimes,
+		Config:           core.DefaultConfig(),
+		Machines: []wiretypes.MachineRuntimeProbe{{
+			MachineID: "builder",
+			Machine:   builder,
+			Finding: wiretypes.MachineFindingAnswered{
+				Runtimes: []wiretypes.DaemonPair[string, core.TargetTemplate]{{First: "builder", Second: runtime}},
+			},
+		}},
+	}, nil)
+	capturedDrawn(dashboard, 100, 30)
+
+	save, ok := dashboard.HandleKey(setupCtrl('s')).(DashboardActionSaveSetup)
+	if !ok {
+		t.Fatal("Ctrl-S saves the draft")
+	}
+	// Acknowledged with the controller's configuration, from before the save.
+	dashboard.SetupSaved(save.Generation, *dashboard.config.Get(), false, nil)
+	wzNotice(t, dashboard, "Saved. builder runs builder.")
+	reopened, ok := dashboard.TakeWizardReturn()
+	if !ok {
+		t.Fatal("the wizard opens again once Settings has closed")
+	}
+	captureAction(reopened)
+	wizard := newWizard(dashboard)
+	if wizard.step != WizardStepTarget || wizard.targetStepSkipped {
+		t.Fatalf("came back to step %v (target step skipped %t); the saved machine is on its way, so the target step is shown", wizard.step, wizard.targetStepSkipped)
+	}
+	capturedDrawn(dashboard, 100, 30)
+
+	// The runtime feed delivers what the save wrote.
+	configuration := singleRawConfig()
+	wzAddMachine(&configuration, "builder", builder)
+	configuration.Targets["builder"] = runtime
+	answer := availabilityAnswer(wzNewDashboard(configuration, core.NewStateState()), nil, nil)
+	dashboard.SetRuntimeConfig(configuration, core.NewSharedSnapshot(answer))
+	target := strings.Join(capturedDrawn(dashboard, 100, 30), "\n")
+	wzContains(t, target, "builder")
+	if len(dashboard.awaitedMachines) != 0 {
+		t.Fatalf("the machine has arrived and is still awaited: %v", dashboard.awaitedMachines)
+	}
+}
+
+// Add machine… leaves the wizard for Settings, and Settings can close three
+// ways: saved, cancelled clean, or discarded through its own confirmation.
+// The wizard that was left opens again after each of them, and never while
+// Settings or that confirmation is still up. A Move comes back as a Move of
+// the same session, and a Resume as a Resume of it.
+func TestAddMachineReturnsToTheWizardHoweverSettingsCloses(t *testing.T) {
+	session := runningSession()
+	session.TargetTemplateID = "localhost"
+	session.ProjectDirectory = wzPtr("/work/project")
+	dashboard := dashboardWithSession(session)
+	dashboard.config.Set(standardLocalTargetsConfig())
+	dashboard.FocusSessions()
+	wzAction(t, dashboard.beginMove(), DashboardActionNone{})
+	answerTargetChecks(dashboard, []string{"docker"})
+	dashboard.HandleKey(key(tea.KeyEnter))
+	if wizard := resumeWizard(dashboard); wizard.step != WizardStepTarget || !wizard.moving {
+		t.Fatalf("step %v (moving %t), want Move's target step", wizard.step, wizard.moving)
+	}
+
+	// Cancelled clean: Esc closes the prompt, then the page, then Settings.
+	wzPressAddMachine(t, dashboard)
+	for range 3 {
+		wzNoWizardReturn(t, dashboard, "Settings is open")
+		dashboard.HandleKey(key(tea.KeyEscape))
+	}
+	if _, ok := dashboard.TakeWizardReturn(); !ok {
+		t.Fatalf("the wizard does not come back from a cancelled Settings; the dashboard shows %T", dashboard.mode)
+	}
+	dashboard.HandleKey(key(tea.KeyEnter))
+	wizard := resumeWizard(dashboard)
+	if wizard.step != WizardStepTarget || !wizard.moving || wizard.sessionID != session.ID {
+		t.Fatalf("came back to step %v (moving %t) of %s, want Move's target step of %s", wizard.step, wizard.moving, wizard.sessionID, session.ID)
+	}
+
+	// Discarded: the draft holds a machine, so leaving asks first, and the
+	// wizard waits behind that question too.
+	wzPressAddMachine(t, dashboard)
+	dashboard.HandlePaste("builder")
+	dashboard.HandleKey(key(tea.KeyEnter))
+	// Esc leaves the machine's page, then Machines, then Settings.
+	for range 3 {
+		dashboard.HandleKey(key(tea.KeyEscape))
+	}
+	confirm, ok := dashboard.mode.(ModeConfirm)
+	if !ok {
+		t.Fatalf("leaving a changed draft asks first; the dashboard shows %T", dashboard.mode)
+	}
+	wzNoWizardReturn(t, dashboard, "the discard question is open")
+	dashboard.activateConfirmationButton(confirm.confirmation, 1)
+	if _, ok := dashboard.TakeWizardReturn(); !ok {
+		t.Fatalf("the wizard does not come back from a discarded Settings; the dashboard shows %T", dashboard.mode)
+	}
+	if wizard := resumeWizard(dashboard); !wizard.moving || wizard.sessionID != session.ID {
+		t.Fatalf("came back to moving %t of %s, want a Move of %s", wizard.moving, wizard.sessionID, session.ID)
+	}
+	if _, known := dashboard.config.Get().Machines["builder"]; known {
+		t.Fatal("a discarded draft added its machine")
+	}
+
+	// The session starts another operation while Settings is open: the
+	// daemon no longer offers Move, so the Move does not come back to be
+	// refused at Submit, and the person is told why.
+	dashboard.HandleKey(key(tea.KeyEnter))
+	if wizard := resumeWizard(dashboard); wizard.step != WizardStepTarget {
+		t.Fatalf("step %v, want Move's target step", wizard.step)
+	}
+	wzPressAddMachine(t, dashboard)
+	verdict := dashboard.verdict(session.ID)
+	verdict.MoveSession = wiretypes.SessionOfferOperationInProgress
+	dashboard.setSessionVerdict(session.ID, verdict)
+	for range 3 {
+		dashboard.HandleKey(key(tea.KeyEscape))
+	}
+	if _, ok := dashboard.TakeWizardReturn(); !ok {
+		t.Fatal("the return was not decided once Settings closed")
+	}
+	wzInDashboard(t, dashboard)
+	wzNotice(t, dashboard, "Move is unavailable now: an operation is in progress.")
+}
+
+// A machine saved from Settings is only useful through its runtimes, which
+// the next check adds, so the dashboard waits for that check's answer and
+// says why a machine that answered with none runs nothing. The save's
+// acknowledgement, the configuration and the check's answer reach the
+// dashboard on separate paths, so the reason must be reported whichever
+// arrives first, once, and not at all for a machine that gained a runtime.
+func TestASavedMachineReportsWhyItRunsNothingInEitherArrivalOrder(t *testing.T) {
+	builder := core.MachineSsh{
+		SSH:             core.SshConnection{Host: "builder.example.test", ExtraArgs: []string{}},
+		WorkspacePrefix: core.DefaultWorkspacePrefix,
+	}
+	// saveBuilder adds builder in Settings and saves, up to the save's
+	// acknowledgement, which the caller delivers.
+	saveBuilder := func(t *testing.T) (*DashboardState, uint64) {
+		dashboard := wzNewDashboard(standardLocalTargetsConfig(), core.NewStateState())
+		answerTargetChecks(dashboard, nil)
+		dashboard.TakeAvailabilityCheck()
+		dashboard.beginAddMachine()
+		dashboard.HandlePaste("builder.example.test")
+		dashboard.HandleKey(key(tea.KeyEnter))
+		save, ok := dashboard.HandleKey(setupCtrl('s')).(DashboardActionSaveSetup)
+		if !ok {
+			t.Fatal("Ctrl-S saves the draft")
+		}
+		return dashboard, save.Generation
+	}
+	// feed is one runtime feed frame: the configuration with builder and
+	// runtimes in it, and a check's answer in which builder did not answer
+	// when unreachable, and docker was never installed when withoutDocker.
+	feed := func(dashboard *DashboardState, unreachable, withoutDocker bool, runtimes map[string]core.TargetTemplate) {
+		configuration := standardLocalTargetsConfig()
+		wzAddMachine(&configuration, "builder", builder)
+		maps.Copy(configuration.Targets, runtimes)
+		var uninstalled, machines []string
+		if withoutDocker {
+			uninstalled = []string{"docker"}
+		}
+		if unreachable {
+			machines = []string{"builder"}
+		}
+		// The fixture answers for the configuration it is asked about.
+		answer := availabilityAnswer(wzNewDashboard(configuration, core.NewStateState()), uninstalled, machines)
+		dashboard.SetRuntimeConfig(configuration, core.NewSharedSnapshot(answer))
+	}
+	const reason = "Machine builder has no runtime: it did not answer."
+	const checking = "Saved. Checking what builder can run…"
+
+	t.Run("acknowledgement, then configuration, then answer", func(t *testing.T) {
+		dashboard, generation := saveBuilder(t)
+		dashboard.SetupSaved(generation, *dashboard.config.Get(), false, nil)
+		wzNotice(t, dashboard, checking)
+		feed(dashboard, false, false, nil)
+		wzNotice(t, dashboard, checking)
+		feed(dashboard, true, false, nil)
+		notice, _ := dashboard.Notice()
+		wzContains(t, notice, reason)
+		// Said once: a later frame that still has no runtime for it does
+		// not say it again.
+		feed(dashboard, true, true, nil)
+		said := 0
+		for _, record := range dashboard.notices.History() {
+			if strings.Contains(record.Text, reason) {
+				said++
+			}
+		}
+		if said != 1 {
+			t.Fatalf("the reason was reported %d times, want once", said)
+		}
+	})
+
+	t.Run("configuration and answer, then acknowledgement", func(t *testing.T) {
+		dashboard, generation := saveBuilder(t)
+		feed(dashboard, true, false, nil)
+		if notice, _ := dashboard.Notice(); strings.Contains(notice, "no runtime") {
+			t.Fatalf("the reason was reported before the save was acknowledged: %s", notice)
+		}
+		dashboard.SetupSaved(generation, *dashboard.config.Get(), false, nil)
+		notice, _ := dashboard.Notice()
+		wzContains(t, notice, reason)
+	})
+
+	t.Run("a machine that gained a runtime is not reported", func(t *testing.T) {
+		dashboard, generation := saveBuilder(t)
+		dashboard.SetupSaved(generation, *dashboard.config.Get(), false, nil)
+		feed(dashboard, false, false, map[string]core.TargetTemplate{"builder": core.TargetTemplateSshBare{
+			SSH:             builder.SSH,
+			Permissions:     core.PermissionModeGuardian,
+			WorkspacePrefix: builder.WorkspacePrefix,
+		}})
+		wzNotice(t, dashboard, checking)
+		if len(dashboard.awaitedMachines) != 0 {
+			t.Fatalf("still waiting for %v", dashboard.awaitedMachines)
+		}
+	})
+}
+
 // Hard-won: 2c467ecc9: shortened picker reasons dropped the recovery steps from blocking notices
 func TestUnreachableOnlyTargetBlockingNoticeKeepsRemediation(t *testing.T) {
 	configuration := config()
@@ -5926,6 +6248,7 @@ func TestGoldenWizardTargetStep(t *testing.T) {
 		{"new_session_prefers_interactive_choices_over_newer_unattended_sessions", newSessionPrefersInteractiveChoicesOverNewerUnattendedSessions},
 		{"new_session_skips_the_target_step_when_only_one_target_is_offered", newSessionSkipsTheTargetStepWhenOnlyOneTargetIsOffered},
 		{"a_machine_without_a_runtime_keeps_the_target_step_and_says_why", aMachineWithoutARuntimeKeepsTheTargetStepAndSaysWhy},
+		{"add_machine_leaves_the_target_step_for_settings_and_returns_to_it", addMachineLeavesTheTargetStepForSettingsAndReturnsToIt},
 		{"new_session_shows_the_target_step_when_a_second_target_may_be_chosen", newSessionShowsTheTargetStepWhenASecondTargetMayBeChosen},
 		{"a_lone_container_target_keeps_its_step_for_sizing", aLoneContainerTargetKeepsItsStepForSizing},
 		{"resume_raw_legacy_offers_daemon_decision", resumeRawLegacyOffersDaemonDecision},
@@ -5943,6 +6266,7 @@ func TestGoldenSingleChoiceFastPaths(t *testing.T) {
 		{"single_profile_and_raw_target_create_from_project_without_confirm", singleProfileAndRawTargetCreateFromProjectWithoutConfirm},
 		{"single_profile_keeps_container_sizing_and_confirm", singleProfileKeepsContainerSizingAndConfirm},
 		{"single_profile_raw_resume_starts_checks_without_confirm", singleProfileRawResumeStartsChecksWithoutConfirm},
+		{"a_skipped_target_step_still_offers_add_machine_and_comes_back_to_the_step", aSkippedTargetStepStillOffersAddMachineAndComesBackToTheStep},
 	})
 }
 
@@ -5962,49 +6286,6 @@ func wzPolicyIs(t testing.TB, policy, want core.SubagentPolicy) {
 	t.Helper()
 	if !wzEqual(policy, want) {
 		t.Fatalf("policy %s, want %s", wzDebugPolicy(policy), wzDebugPolicy(want))
-	}
-}
-
-func TestOracleChoiceStaysAvailableWhenDelegationIsNone(t *testing.T) {
-	configuration := config()
-	configuration.Subagents.Oracle = []core.SubagentChoice{{Model: "advisor"}}
-	draft := newSubagentDraft(wzPolicyNone)
-	profile := slices.Sorted(maps.Keys(configuration.Profiles))[0]
-	draft.updateChoices(profile, &configuration)
-	if !draft.oracleAvailable() {
-		t.Fatal("the oracle is available")
-	}
-	if changed, ok := draft.apply(wzCommit(WizardControlOracle, 1)); !ok || !changed {
-		t.Fatalf("the oracle commit applies: changed %t, handled %t", changed, ok)
-	}
-	if draft.oracle {
-		t.Fatal("the commit turns the oracle off")
-	}
-	wzPolicyIs(t, draft.policy, wzPolicyNone)
-	var overrideChoice *core.SubagentChoice
-	if n := len(configuration.Subagents.Oracle); n > 0 {
-		last := configuration.Subagents.Oracle[n-1]
-		overrideChoice = &last
-		configuration.Subagents.Oracle = configuration.Subagents.Oracle[:n-1]
-	}
-	overrideDraft := newSubagentDraft(wzPolicyNone).withOracle(true, overrideChoice)
-	overrideDraft.updateChoices(profile, &configuration)
-	if !overrideDraft.oracleAvailable() {
-		t.Fatal("the session's own oracle choice keeps it available")
-	}
-	configuration.Subagents.Oracle = nil
-	if overrideDraft.oracleChoice != nil {
-		configuration.Subagents.Oracle = []core.SubagentChoice{*overrideDraft.oracleChoice}
-	}
-	state := core.NewStateState()
-	if state.LastOracleChoices == nil {
-		state.LastOracleChoices = map[string]bool{}
-	}
-	state.LastOracleChoices[profile] = false
-	dashboard := wzNewDashboard(configuration, state)
-	dashboard.beginNewWizard()
-	if newWizard(dashboard).subagents.oracle {
-		t.Fatal("the remembered off choice is kept")
 	}
 }
 
@@ -6356,7 +6637,6 @@ func TestNewSessionLikeAChildInAManagedWorktreeIsTopLevelWithItsOwnWorktree(t *t
 	// Mjolnir delegation with no sub-agent model configured, and an oracle
 	// with no oracle model: the copy cannot keep either.
 	parent.Subagents = wzPtr(wzPolicyMjolnir)
-	parent.Oracle = true
 	parent.Review = wzPtr(core.SessionReview(core.SessionReviewOff{}))
 	parent.NoGithubCredentials = true
 	worktreeRoot := *parent.ProjectDirectory
@@ -6366,7 +6646,6 @@ func TestNewSessionLikeAChildInAManagedWorktreeIsTopLevelWithItsOwnWorktree(t *t
 	child.ProjectDirectory = parent.ProjectDirectory
 	child.ManagedWorktree = nil
 	child.Subagents = wzPtr(wzPolicyNone)
-	child.Oracle = false
 	child.Review = nil
 	child.NoGithubCredentials = true
 	// Size overrides are a container's; a bare runtime has none to carry.
@@ -6389,31 +6668,17 @@ func TestNewSessionLikeAChildInAManagedWorktreeIsTopLevelWithItsOwnWorktree(t *t
 	if create.CreateManagedWorktree == nil || !*create.CreateManagedWorktree {
 		t.Fatal("the copy asks for a worktree of its own")
 	}
-	if create.Subagents == nil || !wzEqual(*create.Subagents, wzPolicyNative) {
-		t.Fatalf("subagents %v, want Native", create.Subagents)
+	if create.Subagents == nil || !wzEqual(*create.Subagents, wzPolicyMjolnir) {
+		t.Fatalf("subagents %v, want Mjolnir", create.Subagents)
 	}
 	if create.Review == nil || !wzEqual(*create.Review, core.SessionReview(core.SessionReviewOff{})) {
 		t.Fatalf("review %v, want Off", create.Review)
 	}
-	// The profile the wizard itself would open on.
-	if profile, ok := dashboard.defaultOfferedProfileID(); !ok || profile != create.ProfileID {
-		t.Fatalf("profile %q, want the wizard's default %q (%t)", create.ProfileID, profile, ok)
+	if create.ProfileID != "" || create.Provider != nil || create.ProviderOfProfile != child.LastProfile {
+		t.Fatalf("copy placement: %+v", create)
 	}
 	if !create.Carried.NoGithubCredentials {
 		t.Fatal("the copy keeps no-GitHub-credentials")
-	}
-	if create.Carried.Note == nil {
-		t.Fatal("the replaced profile is reported")
-	}
-	note := *create.Carried.Note
-	if !strings.Contains(note, "retired-profile") || !strings.Contains(note, create.ProfileID) {
-		t.Fatalf("note %q", note)
-	}
-	if !strings.Contains(note, "Sub-agents: Mjolnir is not available") || !strings.Contains(note, "so this session uses Native.") {
-		t.Fatalf("note %q", note)
-	}
-	if !strings.Contains(note, "Oracle is not available") || !strings.Contains(note, "starts without it.") {
-		t.Fatalf("note %q", note)
 	}
 
 	// The parent's own profile is still configured, so the copy asks for its
@@ -6427,9 +6692,8 @@ func TestNewSessionLikeAChildInAManagedWorktreeIsTopLevelWithItsOwnWorktree(t *t
 		if create.ProfileID != "" {
 			t.Fatalf("profile %q", create.ProfileID)
 		}
-		parentProfile := dashboard.config.Get().Profiles[parent.LastProfile]
-		if create.Provider == nil || !wzEqual(*create.Provider, parentProfile.QuotaProvider()) {
-			t.Fatalf("provider %v, want %v", create.Provider, parentProfile.QuotaProvider())
+		if create.Provider != nil || create.ProviderOfProfile != parent.LastProfile {
+			t.Fatalf("copy placement: %+v", create)
 		}
 		note := ""
 		if create.Carried.Note != nil {
@@ -6575,13 +6839,41 @@ func TestBorrowedSubagentMoveKeepsTargetAndSkipsTargetEdits(t *testing.T) {
 			if move.Subagents != nil {
 				t.Fatalf("subagents %#v", *move.Subagents)
 			}
-			if move.Oracle != nil {
-				t.Fatalf("oracle %v", *move.Oracle)
-			}
 		}
 		pressBack(t, dashboard)
 		if step := resumeWizard(dashboard).step; step != WizardStepProfile {
 			t.Fatalf("step after back %v", step)
 		}
+	}
+}
+
+func TestNewSessionLikeIgnoresProviderDiscovery(t *testing.T) {
+	for _, state := range []string{"empty", "in flight", "stale", "failed", "disabled"} {
+		t.Run(state, func(t *testing.T) {
+			source := runningSession()
+			dashboard := dashboardWithSession(source)
+			profile := dashboard.config.Get().Profiles[source.LastProfile]
+			switch state {
+			case "empty":
+				dashboard.quotaProviders = ProviderDiscovery{}
+			case "in flight":
+				dashboard.quotaProviders = ProviderDiscovery{tasks: map[string]*ProviderTask{source.LastProfile: {profile: profile}}}
+			case "stale":
+				dashboard.quotaProviders = ProviderDiscovery{resolved: Providers{source.LastProfile: {Profile: profile, Provider: core.QuotaProviderOther{Value: "previous provider"}}}}
+			case "failed":
+				dashboard.quotaProviders = ProviderDiscovery{spawnFailures: []string{source.LastProfile}}
+			case "disabled":
+				profile.Enabled = false
+				dashboard.config.Mut().Profiles[source.LastProfile] = profile
+			}
+			action, err := dashboard.newSessionLikeRequest(&source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			create := action.(DashboardActionCreateSession)
+			if create.ProfileID != "" || create.Provider != nil || create.ProviderOfProfile != source.LastProfile {
+				t.Fatalf("placement: %+v", create)
+			}
+		})
 	}
 }

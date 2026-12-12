@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -75,23 +74,9 @@ func newSessionTitles(title *string, projectDirectory *string, bundleID string, 
 	return *typed, clonedPointer(typed)
 }
 
-// Record a prompt a person is sending through the web viewer or the HTTP
-// API, before it is submitted; see `mj_controller::database::record_user_prompt`.
-// A failure to record does not stop the prompt, so it is logged.
-func recordUserPrompt(ctx context.Context, sessionID string, commandID string, text string) {
-	recorded, joinErr := core.SpawnBlockingIn(ctx, func() error {
-		return store.RecordUserPrompt(sessionID, commandID, text)
-	}).Join(ctx)
-	var message string
-	switch {
-	case joinErr != nil:
-		message = fmt.Sprintf("the history task failed: %v", joinErr)
-	case recorded != nil:
-		message = errorChainText(recorded)
-	default:
-		return
-	}
-	slog.Warn("prompt history could not be stored", "error", message, "session_id", sessionID)
+// recordUserPrompt queues history before the prompt is submitted.
+func recordUserPrompt(_ context.Context, sessionID string, commandID string, text string) {
+	store.EnqueueUserPrompt(sessionID, commandID, text)
 }
 
 func preparePhonePrompt(text string, images []server.ViewerPromptImage, files []core.FileAttachmentRef) ([]schema.ContentBlock, string, error) {
@@ -119,7 +104,6 @@ func applyPhoneAction(ctx context.Context, controllerArg *controller.Controller,
 		}); err != nil {
 			return err
 		}
-		store.Wake()
 		return nil
 	case server.ControllerActionPushRenew:
 		if _, err := store.Blocking(ctx, func() (struct{}, error) {
@@ -127,7 +111,6 @@ func applyPhoneAction(ctx context.Context, controllerArg *controller.Controller,
 		}); err != nil {
 			return err
 		}
-		store.Wake()
 		return nil
 	case server.ControllerActionPushUnsubscribe:
 		if _, err := store.Blocking(ctx, func() (struct{}, error) {
@@ -135,7 +118,6 @@ func applyPhoneAction(ctx context.Context, controllerArg *controller.Controller,
 		}); err != nil {
 			return err
 		}
-		store.Wake()
 		return nil
 	case server.ControllerActionPushTest:
 		if _, err := store.Blocking(ctx, func() (struct{}, error) {
@@ -143,7 +125,6 @@ func applyPhoneAction(ctx context.Context, controllerArg *controller.Controller,
 		}); err != nil {
 			return err
 		}
-		store.Wake()
 		return nil
 	case server.ControllerActionRecordOperatorActivity:
 		services.daemonRuntime.RecordOperatorActivity(ctx)
@@ -163,9 +144,9 @@ func applyPhoneAction(ctx context.Context, controllerArg *controller.Controller,
 			// Both are preconditions the caller can fix, so each says
 			// so in its own words rather than becoming a generic 500.
 			case 0:
-				return core.RefusalPrecondition("this instance has no workspace yet; create one before starting a session")
+				return core.RefusalPreconditionf("this instance has no workspace yet; create one before starting a session")
 			default:
-				return core.RefusalPrecondition("this instance holds more than one workspace; name the one to start the session in")
+				return core.RefusalPreconditionf("this instance holds more than one workspace; name the one to start the session in")
 			}
 		}
 		title, sessionTitleOverride := newSessionTitles(action.Title, action.ProjectDirectory, action.BundleID, action.ProfileID)
@@ -182,7 +163,6 @@ func applyPhoneAction(ctx context.Context, controllerArg *controller.Controller,
 			Base:                  action.Base,
 			NoLaterHistory:        action.NoLaterHistory,
 			Subagents:             action.Subagents,
-			Oracle:                action.Oracle,
 			OracleChoice:          action.OracleChoice,
 			Review:                action.Review,
 			NoProjectMemory:       action.NoProjectMemory,
@@ -427,9 +407,9 @@ func applyPhoneAction(ctx context.Context, controllerArg *controller.Controller,
 		// Report the number without exposing worker diagnostics. The
 		// successfully interrupted members are already settling.
 		if failed != 0 {
-			return core.RefusalPrecondition(fmt.Sprintf(
+			return core.RefusalPreconditionf(
 				"Could not interrupt %d of the tree's sessions. Open the remaining sessions to use their turn or goal controls, answer their questions, or stop them.",
-				failed))
+				failed)
 		}
 		return nil
 	// Refreshes are handled by the phone control loop, which owns the

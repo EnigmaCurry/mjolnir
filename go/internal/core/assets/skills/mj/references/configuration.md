@@ -4,17 +4,21 @@ Mjolnir keeps per-user configuration in `config.toml`. Workspaces, sessions,
 prompt history, per-session resource choices, drafts, and read markers live in
 Mjolnir's state database instead; they are not fields in this file.
 
-Open **Settings** with **prefix+s** to add or edit agent profiles, SSH and EC2
-connections, projects, runtime overrides, and interface options. The command
-palette (**prefix+:**) also provides **Manage agent profiles**, **Manage
-machines**, and **Manage runtimes**. No setup command or file editing is
-required. **Detect profiles** on the **Agent Profiles** page can import existing
-agent accounts for review.
+Open **Settings** with **prefix+s** to add or edit agent profiles, SSH
+machines, projects, runtime overrides, and interface options. The command
+palette (**prefix+:**) also provides **Manage agent profiles**, **Add
+machine**, **Manage machines**, and **Manage runtimes**. **Add machine** asks
+for the SSH destination of another computer (`user@host`, or a `Host` from the
+SSH configuration), names the machine after the host, asks it what it can run,
+and adds the runtimes found there; its page shows why when it does not answer,
+and **Test** asks again. No setup command or file editing is required. **Detect
+profiles** on the **Agent Profiles** page can import existing agent accounts
+for review.
 
 Standard local targets are supplied automatically: localhost, Podman, Docker,
 and Apple container on macOS. Saved entries override their defaults. The new,
 resume, and move target pickers check every target in the background, including
-SSH connectivity and AWS credentials and launch templates. Pending or failed
+SSH connectivity. Pending or failed
 checks block Next and show the reason; press **prefix+shift+r** to recheck after fixing it.
 Checks do not start stopped services, and launch performs a final preflight.
 
@@ -75,6 +79,7 @@ also accepted when reading and is saved under `[github.watch] enabled`.
 | --- | --- | --- | --- | --- |
 | `version` | integer | yes | none | Configuration schema version; use `25`. |
 | `sidebar_size` | string enum | no | `"standard"` | Shared Sessions sidebar size: `minimized`, `standard`, or `maximized`. |
+| `language` | string enum | no | `"auto"` | Language of the interface (terminal, web viewer and desktop app): `auto`, `en`, `fr`, `es`, or `pt-BR`. `auto` follows the locale of the computer or browser (`LC_ALL`, `LC_MESSAGES`, `LANG` or `LANGUAGE`, or the system's own language setting on Windows and macOS) when Mjolnir is translated into it, and shows English otherwise. |
 | `sessions_side` | string enum | no | `"left"` | Place the Sessions sidebar on the `left` or `right`. |
 | `show_stopped_sessions` | boolean | no | ignored | Retired. It is accepted when reading configuration files but has no effect and is omitted on the next save. Suspended sessions are listed in the resume dialog. A stopped session whose failure needs you also stays in Sessions until dismissed, resumed, or destroyed. |
 | `spinner` | string enum | no | `"scan"` | Activity animation: `scan`, `pulse`, `wave`, `bars`, `shimmer`, or `globe`. |
@@ -98,10 +103,10 @@ also accepted when reading and is saved under `[github.watch] enabled`.
 | `subagents` | table | no | default `[subagents]` values | Global task choices and limits for Mjolnir-owned child agents. |
 | `build_cache` | table | no | none | Legacy compatibility input. A global opt-out is migrated to the existing machines and omitted on save. |
 
-The terminal Settings screen groups the prefix key, `sessions_side`, `spinner`,
-and `theme` under **Interface**. This is a presentation grouping: the prefix
-remains at `keys.prefix`, while the other three fields remain at the top level
-in `config.toml`.
+The terminal Settings screen groups the prefix key, `language`,
+`sessions_side`, `spinner`, and `theme` under **Interface**. This is a
+presentation grouping: the prefix remains at `keys.prefix`, while the other
+four fields remain at the top level in `config.toml`.
 
 A missing or empty file is treated as the default configuration at version 25. Older
 versions acquire defaults in memory and upgrade on the next ordinary save. Unknown
@@ -211,20 +216,6 @@ The default bindings:
 | `open_subagents` | `prefix+shift+a` | Show the selected session's sub-agents |
 | `session_actions` | `prefix+.` | Open the selected session's actions menu (also `.` on the Sessions pane) |
 | `interrupt_turn` | `prefix+i` | Interrupt the selected session's running turn (Esc in the composer does the same) |
-| `split_vertical` | `prefix+v` | Open the selected session in a pane beside this one |
-| `split_horizontal` | `prefix+-` | Open the selected session in a pane below this one |
-| `close_pane` | `prefix+x` | Close the conversation pane you are in |
-| `focus_pane_left` | `prefix+h` | Move the keyboard to the pane on the left |
-| `focus_pane_down` | `prefix+j` | Move the keyboard to the pane below |
-| `focus_pane_up` | `prefix+k` | Move the keyboard to the pane above |
-| `focus_pane_right` | `prefix+l` | Move the keyboard to the pane on the right |
-| `zoom` | `prefix+z` | Fill the conversation area with the pane you are in, or put the others back |
-| `last_pane` | `prefix+;` | Move the keyboard back to the pane it was in before |
-| `resize_mode` | `prefix+r` | Enter resize mode: arrow keys or `h`/`j`/`k`/`l` move the pane border until Esc |
-| `swap_pane_left` | `prefix+shift+h` | Swap the pane you are in with the pane on the left |
-| `swap_pane_down` | `prefix+shift+j` | Swap the pane you are in with the pane below |
-| `swap_pane_up` | `prefix+shift+k` | Swap the pane you are in with the pane above |
-| `swap_pane_right` | `prefix+shift+l` | Swap the pane you are in with the pane on the right |
 | `rename_workspace` | `prefix+shift+w` | Rename the current workspace in the workspace dialog |
 | `close_workspace` | `prefix+shift+d` | Close the current workspace from the workspace dialog |
 | `suspend_session` | `prefix+shift+x` | Suspend the selected session (asks first) |
@@ -239,20 +230,21 @@ The default bindings:
 | `notice_log` | unbound | Show the last notices the footer reported |
 | `change_go_setup` | unbound | Change the `mj go` fast-start setup |
 | `cycle_spinner` | unbound | Cycle the activity spinner style |
-| `resize_pane_left` | unbound | Move the conversation pane's border left |
-| `resize_pane_down` | unbound | Move the conversation pane's border down |
-| `resize_pane_up` | unbound | Move the conversation pane's border up |
-| `resize_pane_right` | unbound | Move the conversation pane's border right |
 
 The actions listed as unbound have no default key because they are
-destructive, infrequent, or fine adjustments that a mis-hit key should not run;
-use the command palette (`prefix+:`) instead, or bind them here.
+destructive or infrequent, so a mis-hit key should not run them; use the
+command palette (`prefix+:`) instead, or bind them here.
 
-The conversation-pane keys follow herdr and tmux; see [Conversation
-panes](/terminal-surface/#conversation-panes). `prefix+-` can also be written
-`prefix+minus`.
+The main area shows one view at a time (see [Priority and the session
+viewport](/terminal-surface/#priority-and-the-session-viewport)), so the
+conversation-pane commands of the former split grid are retired. Their fields
+(`split_vertical`, `split_horizontal`, `close_pane`, `focus_pane_left`,
+`focus_pane_down`, `focus_pane_up`, `focus_pane_right`, `zoom`, `last_pane`,
+`resize_mode`, the four `swap_pane_*` and the four `resize_pane_*` fields) are
+still accepted so existing files load; their keys only show a notice that the
+command is retired.
 
-`Config::validate` rejects an invalid `[keys]` table fatally, the same as any
+Loading the configuration rejects an invalid `[keys]` table, the same as any
 other configuration error, with one exception: a binding you write silently
 displaces a default binding on the same key, because rebinding a command onto
 a key another command defaults to is the normal way to move a key.
@@ -270,7 +262,7 @@ a key another command defaults to is the normal way to move a key.
 - A prefix binding whose key equals the prefix itself is rejected, because
   that combination is reserved for sending the literal prefix key through
   (see [Terminal surface](/terminal-surface/#prefix-key)).
-- Two user-written bindings on the same key is rejected with an error naming
+- Two user-written bindings on the same key are rejected with an error naming
   both fields, for example `keys.pane_preset = "prefix+space": already bound
   by keys.help`.
 
@@ -355,8 +347,12 @@ use_gpu = true
 | `enabled` | boolean | no | `true` | Globally enables or disables Mjolnir's permission guardian across all profiles. `false` sends pending requests to you immediately for daemon reviews and new sessions, overriding per-profile `mjolnir_guardian = true`. |
 | `local_classifier` | boolean | no | `true` | Runs the local zero-shot Wolf Defender Jev ONNX approve-only first stage before escalating to utility or ACP review. `false` skips Stage 1 immediately without loading the local model. |
 | `use_gpu` | boolean | no | `true` | Allows the local Wolf classifier to use a GPU execution provider when available (`false` keeps Stage-1 inference on CPU). Takes effect when the background server next starts. |
-| `gpu_device` | integer | no | default device | GPU device index for the local classifier. Takes effect on daemon restart. |
+| `gpu_device` | integer | no | default device | Legacy GPU device index for the local classifier. Clear it to allow automatic WebGPU selection; DirectML uses the default adapter. Takes effect on daemon restart. |
 | `container_permissions` | string | no | `yolo` | Approval policy for newly created containers: `yolo` or `guardian`. |
+
+On Linux, `use_gpu` uses WebGPU without a CUDA install. If the graphics driver
+rejects all hardware adapters but offers software Vulkan, WebGPU may use
+software emulation, which is correct but can be slower than CPU inference.
 
 ## Automatic review `[review]`
 
@@ -564,7 +560,8 @@ or `--model`) automatically load-balances across the configured primary choices.
 `[[subagents.oracle]]` is optional and independent of the other categories: it
 can be set without straightforward. It names the read-only advisor behind the
 `ask_oracle` tool, which every top-level session is offered whatever its
-delegation choice. Legacy singular `[subagents.<category>]` tables still load
+delegation choice. It is also consulted for a second opinion when before-push
+review pauses at a check-in. Legacy singular `[subagents.<category>]` tables still load
 as 1-element lists, and removed `[subagents.yolo.*]` / `use_same_on_all_targets`
 keys are ignored on load and omitted on save.
 
@@ -601,14 +598,10 @@ its matching model flag; `adaptive` and combining an override with `native` or
 four per-type flags. `none` (CLI only) gives a session no
 delegation tools, whatever its harness.
 
-`mj new` and `mj move` take `--oracle enabled|disabled` and `--subagent-oracle M`
-(with optional `--subagent-oracle-effort E`, which requires the model and rejects
-`adaptive`). The model flag implies `enabled` and is refused with
-`--oracle disabled`; none of them needs `--subagents mjolnir`. `mj new` without
-`--oracle` uses the choice last made for the profile, starting enabled; `mj move`
-without it retains the session's choice, and turning the oracle off keeps its
-model override. Asking for the oracle when no model is configured or given starts
-or moves the session with the oracle off and a notice.
+When `[subagents].oracle` is configured, every workspace-owning session gets
+the read-only oracle automatically, independently of delegation policy.
+`--subagent-oracle M` overrides the oracle model for this session; the optional
+`--subagent-oracle-effort E` requires the model and rejects `adaptive`.
 
 | Field | TOML type | Required | Default | Validation and behavior |
 | --- | --- | --- | --- | --- |
@@ -697,7 +690,7 @@ dsh-acp settings may go in
 
 Profiles do not select target-side executables. All bare workers, including
 localhost, SSH, and EC2, resolve an exact pinned runtime from their managed
-cache. Mjolnir manages `@brokkai/dsh-acp@0.8.2` there and bakes it into session
+cache. Mjolnir manages `@brokkai/dsh-acp@0.8.4` there and bakes it into session
 images; a compatible target `dsh-acp` on `PATH` may be reused. DSH needs Node.js
 24.9 or newer, and Mjolnir supplies managed Node.js 24.22.1 when needed.
 Containers use their image-provided runtime or the documented installer
@@ -944,8 +937,8 @@ clones, and project memory.
 
 ## Machines `[machines.<id>]`
 
-A machine is a host sessions run on: this computer, an SSH host, or an EC2
-launch template. It owns the connection details, the remote workspace
+A machine is a host sessions run on: this computer or an SSH host, including
+an EC2 host made with `mj ec2 create`. It owns the connection details, the remote workspace
 directory bare runtimes use, and the mbx build cache every runtime on it
 shares.
 
@@ -1167,7 +1160,7 @@ permissions = "guardian"
 
 | Field | TOML type | Required | Default | Validation and behavior |
 | --- | --- | --- | --- | --- |
-| `permissions` | string enum | only on an SSH machine | `"guardian"` | `guardian` preserves harness approvals; `yolo` disables sandbox checks and approval checks. Muse runs without permission checks under `yolo` too. It has no meaning on `local`, where the harness keeps its configured approvals, on other machines. |
+| `permissions` | string enum | no; accepted only on an SSH machine | `"guardian"` | `guardian` preserves harness approvals; `yolo` disables sandbox checks and approval checks. Muse runs without permission checks under `yolo` too. Setting it on `local`, where the harness keeps its configured approvals, is an error. |
 
 The new-session wizard asks for an existing absolute project directory on the
 runtime's machine. A local bare directory may be a plain folder and does not
@@ -1199,7 +1192,7 @@ work when Git is older.
 | `memory` | string | no | unset (no template override) | Runtime memory value, for example `"32g"`. Per-session selection can override it. See the size precedence below. |
 | `memory_hard_limit` | boolean | no | false on Docker and Podman, true on Apple containers and Nitro | Require a known budget with sufficient RAM to start a container. Nitro uses a fixed memory pool and requires this setting to stay enabled. |
 | `environment` | table of strings or references | no | empty | Environment placed inside the target container. Values take the same forms as a profile's; see [Secrets](#secrets-secretstoml). Keys cannot be blank or contain `=`. |
-| `workspace_storage` | table | no | `{ kind = "podman-volume" }` | Podman accepts all variants. Docker and Apple Container reject non-default variants. |
+| `workspace_storage` | table | no | `{ kind = "podman-volume" }` | Podman accepts all variants. Docker and Apple container reject non-default variants. |
 
 A session's container size comes from the first of these that applies: a size
 given for that session (a flag or the size picker), the bundle's `cpus` and
@@ -1217,9 +1210,9 @@ target values become container environment variables.
 Pull-policy behavior:
 
 - `auto` starts from an existing image and pulls only when absent. The daemon
-  refreshes eligible moving tags for Podman, Docker, and Apple Container in the background.
+  refreshes eligible moving tags for Podman, Docker, and Apple container in the background.
   Versioned tags, digest references, and local images remain pinned or cached.
-  Apple Container resolves `auto` during provisioning.
+  Apple container resolves `auto` during provisioning.
 - `always` and `newer` request a launch-time refresh; Docker treats `newer` like
   `always` because it has no distinct newer-only mode.
 - `missing` pulls only when no local copy exists.

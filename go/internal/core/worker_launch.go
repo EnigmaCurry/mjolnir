@@ -291,6 +291,10 @@ func (i *WorkerPeerInfo) UnmarshalJSON(data []byte) error {
 // WorkerLaunchConfig is serialized with deny_unknown_fields; see its
 // MarshalJSON and UnmarshalJSON for the defaults, aliases and omissions.
 type WorkerLaunchConfig struct {
+	// WindowsWorkerStore is staging's target store; SSH paths may be home-relative.
+	// Omitted on POSIX so released workers see no new field. No Windows
+	// worker has shipped yet (#1799).
+	WindowsWorkerStore        string
 	ParkedMove                *ParkedMoveLaunch
 	AcceptedReloadOperationID *string
 	// CPUAccounting is chosen from the target locator, never from ambient
@@ -432,6 +436,7 @@ type WorkerLaunchConfig struct {
 }
 
 type workerLaunchConfigWireOut struct {
+	WindowsWorkerStore        string                     `json:"windows_worker_store,omitempty"`
 	ParkedMove                *ParkedMoveLaunch          `json:"parked_move,omitempty"`
 	AcceptedReloadOperationID *string                    `json:"accepted_reload_operation_id,omitempty"`
 	CPUAccounting             *CpuAccountingMode         `json:"cpu_accounting,omitempty"`
@@ -476,6 +481,7 @@ type workerLaunchConfigWireOut struct {
 
 func (c WorkerLaunchConfig) MarshalJSON() ([]byte, error) {
 	out := workerLaunchConfigWireOut{
+		WindowsWorkerStore:        c.WindowsWorkerStore,
 		ParkedMove:                c.ParkedMove,
 		AcceptedReloadOperationID: c.AcceptedReloadOperationID,
 		NoGithubCredentials:       c.NoGithubCredentials,
@@ -533,6 +539,7 @@ func (c WorkerLaunchConfig) MarshalJSON() ([]byte, error) {
 }
 
 type workerLaunchConfigWireIn struct {
+	WindowsWorkerStore        string                     `json:"windows_worker_store"`
 	ParkedMove                *ParkedMoveLaunch          `json:"parked_move"`
 	AcceptedReloadOperationID *string                    `json:"accepted_reload_operation_id"`
 	CPUAccounting             *CpuAccountingMode         `json:"cpu_accounting"`
@@ -663,6 +670,7 @@ func (c *WorkerLaunchConfig) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	out := WorkerLaunchConfig{
+		WindowsWorkerStore:        in.WindowsWorkerStore,
 		ParkedMove:                in.ParkedMove,
 		AcceptedReloadOperationID: in.AcceptedReloadOperationID,
 		CPUAccounting:             CpuAccountingModeProcessTree,
@@ -839,7 +847,16 @@ func (c *ProjectMemoryLaunchConfig) UnmarshalJSON(data []byte) error {
 // ProjectMemorySeedRoot is the session's seed: a sibling of its baseline and
 // never part of a profile overlay.
 func ProjectMemorySeedRoot(baselineRoot string) string {
-	return filepath.Join(filepath.Dir(baselineRoot), ".hel-memory-seed")
+	targetOS := SshHostOsPosix
+	if runtime.GOOS == "windows" {
+		targetOS = SshHostOsWindows
+	}
+	return ProjectMemorySeedRootForTarget(baselineRoot, targetOS)
+}
+
+// ProjectMemorySeedRootForTarget computes a worker path on any controller.
+func ProjectMemorySeedRootForTarget(baselineRoot string, targetOS SshHostOs) string {
+	return JoinForSSH(targetOS, ParentForSSH(targetOS, baselineRoot), ".hel-memory-seed")
 }
 
 type ProjectMemoryMcpDelivery int
@@ -1090,19 +1107,21 @@ func (c *WorkerLaunchConfig) ReviewGate() bool {
 // IsManagedSubagent: managed ownership is independent of the MCP role and
 // historical handback tools.
 func (c *WorkerLaunchConfig) IsManagedSubagent() bool {
-	return c.Environment[SessionManagedSubagentEnv] == "1"
+	value, _ := LookupEnvironment(c.Environment, SessionManagedSubagentEnv)
+	return value == "1"
 }
 
 // SubagentMCPRole: the `mj-agents` role is derived once from the launch's
 // ownership and policy so Codex and Claude expose the same tools.
 func (c *WorkerLaunchConfig) SubagentMCPRole() (SubagentMcpRole, bool) {
+	messageGrant, _ := LookupEnvironment(c.Environment, SessionMessageMCPEnv)
 	return ResolveSubagentMCPRole(
 		&c.Subagents,
 		c.IsManagedSubagent(),
 		c.Orchestrator,
 		c.HandbackTool,
 		c.AgentMailboxesEnabled,
-		c.Environment[SessionMessageMCPEnv] == "1" || c.ReviewGate(),
+		messageGrant == "1" || c.ReviewGate(),
 	)
 }
 
@@ -1161,7 +1180,7 @@ func WorkerLaunchConfigRead(path string) (WorkerLaunchConfig, error) {
 	// For the default instance that is a data-directory fingerprint, which
 	// every `mj` in the session then read as a named instance. Workers
 	// launched then keep that config across upgrades, so drop it on load.
-	delete(launch.TargetEnvironment, InstanceEnv)
+	RemoveEnvironmentForTarget(launch.TargetEnvironment, InstanceEnv, sessionHostOS(sessionHostThisMachine, SshHostOsPosix))
 	if _, ok := launch.TargetEnvironment[SessionNitroMbxEnv]; ok {
 		// Older launch files may contain remote options from the target or
 		// profile. The Nitro engine supplies them in the process env.
@@ -1201,11 +1220,11 @@ func (c *WorkerLaunchConfig) Write(path string) error {
 		}
 		created = true
 		if _, err := file.Write(body); err != nil {
-			file.Close()
+			file.Close() //nolint:errcheck // already failing; the earlier error is reported
 			return err
 		}
 		if err := file.Sync(); err != nil {
-			file.Close()
+			file.Close() //nolint:errcheck // already failing; the earlier error is reported
 			return err
 		}
 		if err := file.Close(); err != nil {

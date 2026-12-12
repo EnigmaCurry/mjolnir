@@ -27,7 +27,6 @@ import (
 // serving the handshake must ask for a worker restart, whatever its
 // failure happens to read like.
 func TestAProxyThatDiesBeforeHelloRequestsAWorkerRestart(t *testing.T) {
-	skipRecoveryOnWindows(t)
 	if !isolatedProjectionChild(t, "MJ_TEST_A_PROXY_THAT_DIES_BEFORE_HELLO_REQUESTS_A_WORKER_RESTART") {
 		return
 	}
@@ -53,7 +52,6 @@ func TestAProxyThatDiesBeforeHelloRequestsAWorkerRestart(t *testing.T) {
 // there would strip the cause and silently cost the checkpoint path its
 // restart decision, so prove the typed cause survives the handoff.
 func TestAFailedLeaseKeepsTheCauseThatDecidesAWorkerRestart(t *testing.T) {
-	skipRecoveryOnWindows(t)
 	if !isolatedProjectionChild(t, "MJ_TEST_A_FAILED_LEASE_KEEPS_THE_CAUSE_THAT_DECIDES_A_WORKER_RESTART") {
 		return
 	}
@@ -87,7 +85,6 @@ func TestAFailedLeaseKeepsTheCauseThatDecidesAWorkerRestart(t *testing.T) {
 
 // Hard-won: 58e37a647: A disconnected session with a marked exit kept polling.
 func TestRecoveryStopsAtAMarkedHarnessStartupFailure(t *testing.T) {
-	skipRecoveryOnWindows(t)
 	if !isolatedProjectionChild(t, "MJ_STARTUP_FAILURE_RECOVERY_CHILD") {
 		return
 	}
@@ -105,16 +102,13 @@ func TestRecoveryStopsAtAMarkedHarnessStartupFailure(t *testing.T) {
 	workerRoot := filepath.Join(directory, "worker root")
 	exitPath := filepath.Join(workerRoot, core.WorkerExitFile)
 	backend := &core.TargetsTargetLocator{Kind: core.TargetsTargetLocatorLocalBare, WorkerRoot: workerRoot}
-	exitRecord := workerstaging.WorkerExitRecordCommand(backend, workerRoot)
+	exitRecord := workerstaging.WorkerExitRecordReadOf(backend, workerRoot)
 	executor := core.ProcessExecutor{}
-	absent, err := executor.Execute(&exitRecord)
+	absent, err := exitRecord.Read(executor)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if absent.Status != 0 {
-		t.Fatalf("status = %d", absent.Status)
-	}
-	if absentRecord, err := workerstaging.ReadWorkerExitRecord(absent.Stdout); err != nil || absentRecord != nil {
+	if absentRecord, err := workerstaging.ReadWorkerExitRecord(absent); err != nil || absentRecord != nil {
 		t.Fatalf("an absent exit record read as %+v, %v", absentRecord, err)
 	}
 	if err := os.Mkdir(workerRoot, 0o755); err != nil {
@@ -267,7 +261,6 @@ func probeAndRestartPlan() sessiontypes.WorkerRecoveryPlan {
 }
 
 func TestStaleRecoveryChecksDurableStateUnderTargetOwnership(t *testing.T) {
-	skipRecoveryOnWindows(t)
 	if !isolatedProjectionChild(t, "MJ_STALE_RECOVERY_TEST_CHILD") {
 		return
 	}
@@ -323,7 +316,7 @@ func TestStaleRecoveryChecksDurableStateUnderTargetOwnership(t *testing.T) {
 	record.State = core.SessionStateRunning
 	for _, target := range []core.TargetLocator{
 		nil,
-		core.TargetLocatorLocalBare{WorkerRoot: filepath.Join("/replacement-worker", core.LeasedRelaySession)},
+		core.TargetLocatorLocalBare{WorkerRoot: core.LocalPathFixture(filepath.Join("/replacement-worker", core.LeasedRelaySession))},
 	} {
 		record.Target = target
 		save(&record)

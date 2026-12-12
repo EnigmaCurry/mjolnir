@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -21,9 +20,7 @@ import (
 // only test there that exercises this unit's `archive_space_preview` and
 // nothing of the HTTP server.
 func TestArchivePreviewExcludesUnchangedCleanupBlocker(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the Rust test is unix only")
-	}
+	skipLocalBareOnWindows(t)
 	const child = "MJ_TEST_PARKED_SUBAGENT_DAEMON_CHILD"
 	if _, isChild := os.LookupEnv(child); !isChild {
 		directory := t.TempDir()
@@ -51,7 +48,7 @@ func TestArchivePreviewExcludesUnchangedCleanupBlocker(t *testing.T) {
 	session.ProjectDirectory = &temporary
 	session.Target = core.TargetLocatorLocalBare{WorkerRoot: filepath.Join(temporary, id)}
 	blocker := fmt.Sprintf("deferred target cleanup failed: session %s retained a non-Podman target after stopping", id)
-	session.LastError = &blocker
+	session.SetLastFailure(core.SessionFailureDeferredCleanup, blocker)
 	if err := store.SaveSession(&session); err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +85,7 @@ func TestArchivePreviewExcludesUnchangedCleanupBlocker(t *testing.T) {
 		if blocked.ReclaimableSessions != 0 {
 			t.Fatalf("an unchanged cleanup blocker is reclaimable: %+v", blocked)
 		}
-		session.LastError = nil
+		session.LastError, session.LastFailure = nil, nil
 		if err := store.SaveLifecycleSession(&session); err != nil {
 			t.Fatal(err)
 		}

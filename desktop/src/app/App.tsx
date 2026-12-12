@@ -1,41 +1,43 @@
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { LoaderCircle } from 'lucide-react';
 import { SessionActionModal } from '@/features/lifecycle/SessionActionModal';
 import { ToastContainer } from '@/components/shell/ToastContainer';
 import { UpgradeBanner } from '@/components/shell/UpgradeBanner';
 import { useConversationRoute } from '@/components/shell/useConversationRoute';
-import { selectedWorkspaceId } from '@/stores/selectors';
-import { useSessionStore } from '@/stores/useSessionStore';
+import { selectSessionRow, useSessionStore } from '@/stores/useSessionStore';
 import { startTranscriptSync } from '@/stores/useTranscriptStore';
 import { installUiListeners, useUiStore } from '@/stores/useUiStore';
 import { LoginView } from '@/features/auth/LoginView';
+import { DICTATE_EVENT } from '@/features/conversation/dictation';
+import { operatorAwayShown, useOperatorActivity } from '@/features/notifications/operatorPresence';
+import { AUTO, configureLanguage, t, tf, useLanguage } from '@/l10n';
+import { AwayScreen, goAfk } from './Away';
 import { bridge, type ConnectionState } from './bridge';
-import { CommandPalette, StatusBar, TitleBar } from './Chrome';
+import { CommandPalette, SHORTCUTS, ShortcutsDialog, shortcutKeys, StatusBar, TitleBar } from './Chrome';
 import { Conversation, useSplitConversation } from './Conversation';
 import { rank } from './model';
+import { openNewSession } from './newSession';
 import { ConnectionsDialog, isPageRoute, Page } from './Pages';
+import { PhoneDialog } from './PhoneDialog';
+import { openSessionMenuFromHeader, SessionMenuHost } from './SessionMenu';
 import { Sidebar, visibleSessionIds } from './Sidebar';
 import { SidePanel } from './SidePanel';
 import { useDesktop, useFocusedSessionId } from './store';
-import { Button, Divider } from './ui';
-
-function workspaceForNewSession(): string | undefined {
-  const { meta, sessionsById } = useSessionStore.getState();
-  return selectedWorkspaceId(useUiStore.getState().route, meta?.workspaces ?? [], id => sessionsById[id]);
-}
+import { TerminalDrawer } from './TerminalDrawer';
+import { Button, Divider, withElements } from './ui';
 
 function runCommand(name: string): void {
+  // The AFK screen owns the window: menu items and their accelerators, which
+  // arrive here from the main process past its key handler, wait too.
+  if (operatorAwayShown()) return;
   const desktop = useDesktop.getState();
   const ui = useUiStore.getState();
   const mainId = ui.route.name === 'conversation' ? ui.route.sessionId : null;
   switch (name) {
     case 'new-session':
-    case 'resume-session': {
-      const workspaceId = workspaceForNewSession();
-      if (!workspaceId) ui.pushToast('error', 'Create a workspace first: run `mj workspaces create <name>`.');
-      else ui.navigate({ name: name === 'new-session' ? 'new' : 'resume', workspaceId });
+    case 'resume-session':
+      openNewSession(name === 'new-session' ? 'new' : 'resume');
       break;
-    }
     case 'toggle-split': {
       if (desktop.splitId) {
         desktop.closeSplit();
@@ -52,8 +54,50 @@ function runCommand(name: string): void {
       desktop.set({ panel: desktop.panel ? null : 'changes' });
       break;
     case 'palette':
-      desktop.set({ paletteOpen: !desktop.paletteOpen });
+      desktop.set({ paletteOpen: !desktop.paletteOpen, shortcutsOpen: false });
       break;
+    case 'toggle-terminal':
+      desktop.set({ terminalOpen: !desktop.terminalOpen });
+      break;
+    case 'phone':
+      desktop.set({ phoneOpen: true });
+      break;
+    case 'dictate': {
+      // The composer of the pane the person is working in.
+      const focusedId = desktop.focused === 'split' && desktop.splitId ? desktop.splitId : mainId;
+      if (focusedId) window.dispatchEvent(new CustomEvent(DICTATE_EVENT, { detail: focusedId }));
+      break;
+    }
+    case 'settings':
+      desktop.set({ paletteOpen: false, shortcutsOpen: false });
+      ui.navigate({ name: 'settings', path: [] });
+      break;
+    case 'shortcuts':
+      desktop.set({ paletteOpen: false, shortcutsOpen: !desktop.shortcutsOpen });
+      break;
+    case 'go-afk':
+      desktop.set({ paletteOpen: false, shortcutsOpen: false });
+      goAfk();
+      break;
+    case 'session-menu': {
+      // The menu of the session in the focused pane, as `.` opens it on the terminal dashboard.
+      const current = desktop.focused === 'split' && desktop.splitId ? desktop.splitId : mainId;
+      if (current) openSessionMenuFromHeader(current);
+      break;
+    }
+    case 'next-session':
+    case 'previous-session': {
+      // Walk the sidebar in the order it is shown.
+      const ids = visibleSessionIds();
+      const current = desktop.focused === 'split' && desktop.splitId ? desktop.splitId : mainId;
+      const at = current ? ids.indexOf(current) : -1;
+      const next = ids[Math.max(0, Math.min(ids.length - 1, at + (name === 'next-session' ? 1 : -1)))];
+      if (next) {
+        desktop.open(next);
+        document.querySelector(`[data-session="${next}"]`)?.scrollIntoView({ block: 'nearest' });
+      }
+      break;
+    }
   }
 }
 
@@ -68,40 +112,26 @@ function useShortcuts(): void {
     const onKey = (event: KeyboardEvent) => {
       const mod = event.metaKey || event.ctrlKey;
       const key = event.key.toLowerCase();
-      if (mod && !event.shiftKey && !event.altKey) {
-        const command = { k: 'palette', b: 'toggle-sidebar', d: 'toggle-panel', '\\': 'toggle-split' }[key];
-        if (command) {
-          event.preventDefault();
-          runCommand(command);
-        }
+      const shortcut = SHORTCUTS.find(
+        item =>
+          (item.code ? event.code === item.code : item.key === key) &&
+          Boolean(item.shift) === event.shiftKey &&
+          (item.ctrl ? event.ctrlKey && !event.metaKey : Boolean(item.mod) === mod),
+      );
+      if (mod) {
+        if (!shortcut || event.altKey) return;
+        event.preventDefault();
+        runCommand(shortcut.command);
         return;
       }
-      if (mod || event.altKey || event.defaultPrevented || isTyping(event.target)) return;
+      if (!shortcut || event.altKey || event.defaultPrevented || isTyping(event.target)) return;
       const desktop = useDesktop.getState();
-      const ui = useUiStore.getState();
-      if (desktop.paletteOpen) return;
-      if (key === 'escape' && isPageRoute(ui.route)) {
-        event.preventDefault();
-        window.dispatchEvent(new CustomEvent('mj-command', { detail: 'page-back' }));
-        return;
-      }
-      if (key === 'n') {
-        event.preventDefault();
-        runCommand('new-session');
-        return;
-      }
-      if (key === 'j' || key === 'k') {
-        // Walk the sidebar in the order it is shown.
-        const ids = visibleSessionIds();
-        const current = desktop.focused === 'split' && desktop.splitId ? desktop.splitId : ui.route.name === 'conversation' ? ui.route.sessionId : null;
-        const at = current ? ids.indexOf(current) : -1;
-        const next = ids[Math.max(0, Math.min(ids.length - 1, at + (key === 'j' ? 1 : -1)))];
-        if (next) {
-          event.preventDefault();
-          desktop.open(next);
-          document.querySelector(`[data-session="${next}"]`)?.scrollIntoView({ block: 'nearest' });
-        }
-      }
+      if (desktop.paletteOpen || desktop.shortcutsOpen) return;
+      // Escape is left to whoever else wants it unless a page is showing.
+      if (shortcut.command === 'page-back' && !isPageRoute(useUiStore.getState().route)) return;
+      event.preventDefault();
+      // The page's Back handler listens for the event; `runCommand` hears it too.
+      window.dispatchEvent(new CustomEvent('mj-command', { detail: shortcut.command }));
     };
     const onCommand = (event: Event) => runCommand((event as CustomEvent<string>).detail);
     window.addEventListener('keydown', onKey);
@@ -128,7 +158,7 @@ function useSystemAttention(): void {
     if (seen.current) {
       for (const row of waiting) {
         if (seen.current.has(row.id) || document.hasFocus()) continue;
-        bridge.notify({ title: row.title || 'Mjolnir', body: row.question_message || (row.attention === 'failed' ? 'The session failed.' : 'The session needs you.'), sessionId: row.id });
+        bridge.notify({ title: row.title || 'Mjolnir', body: row.question_message || (row.attention === 'failed' ? t('The session failed.') : t('The session needs you.')), sessionId: row.id });
       }
     }
     seen.current = ids;
@@ -136,15 +166,26 @@ function useSystemAttention(): void {
   useEffect(() => bridge?.onOpenSession(id => useDesktop.getState().open(id)), []);
 }
 
-function Welcome() {
-  const count = useSessionStore(state => Object.keys(state.sessionsById).length);
+function Welcome({ onConnections }: { onConnections: () => void }) {
+  const count = useSessionStore(state => state.meta?.total_sessions ?? Object.keys(state.sessionsById).length);
+  const ui = () => useUiStore.getState();
   return (
     <div className="flex min-w-0 flex-1 flex-col items-center justify-center gap-3 text-center text-muted">
-      <p className="text-[15px] text-fg">{count === 0 ? 'No sessions yet' : 'Select a session'}</p>
+      <p className="text-[15px] text-fg">{count === 0 ? t('No sessions yet') : t('Select a session')}</p>
       <p className="max-w-sm">
-        {count === 0 ? 'Start an agent on a project. It keeps running when this window closes.' : 'Pick one from the sidebar, or press J and K to move through them.'}
+        {count === 0 ? t('Start an agent on a project. It keeps running when this window closes.') : t('Pick one from the sidebar, or press J and K to move through them.')}
       </p>
-      <Button primary onClick={() => runCommand('new-session')}>New session <kbd className="border-accent-fg/40 bg-transparent text-accent-fg">N</kbd></Button>
+      <Button primary onClick={() => runCommand('new-session')}>{t('New session')} <kbd className="border-accent-fg/40 bg-transparent text-accent-fg">{shortcutKeys('new-session')}</kbd></Button>
+      {/* Where sessions run is the first thing to settle, so its two ways out sit under New session. */}
+      {count === 0 && (
+        <div className="mt-3 flex max-w-md flex-col items-center gap-2 border-t border-line pt-4">
+          <p>{t('Sessions run on this computer. They can also run on any computer you can SSH to, or you can use Mjolnir that is already running on another computer.')}</p>
+          <div className="flex flex-wrap justify-center gap-2">
+            <Button onClick={() => ui().addMachine(ui().route)}>{t('Add machine…')}</Button>
+            {bridge && <Button onClick={onConnections}>{t('Switch to Mjolnir on another computer…')}</Button>}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -153,7 +194,7 @@ function Welcome() {
  * First run for someone who installed only this app: offer to install Mjolnir
  * with the project's own installer, and show what it prints while it runs.
  */
-function InstallMjolnir({ onConnections }: { onConnections: () => void }) {
+function InstallMjolnir({ onConnections, outdated }: { onConnections: () => void; outdated: boolean }) {
   const [running, setRunning] = useState(false);
   const [lines, setLines] = useState<string[]>([]);
   const [failure, setFailure] = useState<string | null>(null);
@@ -176,24 +217,113 @@ function InstallMjolnir({ onConnections }: { onConnections: () => void }) {
   return (
     <main className="drag-region grid h-full place-items-center bg-bg p-6">
       <div className="flex w-full max-w-lg flex-col items-center gap-3 text-center">
-        <p className="text-[17px] font-semibold">Install Mjolnir</p>
+        <p className="text-[17px] font-semibold">{outdated ? t('Update Mjolnir') : t('Install Mjolnir')}</p>
         <p className="text-muted">
-          This app is a window onto Mjolnir, which runs your agent sessions. Mjolnir is not installed on this computer yet.
-          Installing downloads the latest release from GitHub and places the <code className="rounded bg-raised px-1">mj</code> command in your user account. It does not need administrator rights.
+          {withElements(
+            outdated
+              ? t('Mjolnir on this computer is older than this app, so the app cannot sign in to it. Updating downloads the latest release from GitHub and replaces the %s command in your user account. It does not need administrator rights. Your sessions keep running.')
+              : t('This app is a window onto Mjolnir, which runs your agent sessions. Mjolnir is not installed on this computer yet. Installing downloads the latest release from GitHub and places the %s command in your user account. It does not need administrator rights.'),
+            <code className="rounded bg-raised px-1">mj</code>, // l10n-ignore: the command a person types
+          )}
         </p>
         <div className="no-drag flex gap-2">
           <Button primary disabled={running} onClick={() => void install()}>
             {running && <LoaderCircle size={13} className="animate-spin" aria-hidden />}
-            {running ? 'Installing…' : failure ? 'Try again' : 'Install Mjolnir'}
+            {running ? (outdated ? t('Updating…') : t('Installing…')) : failure ? t('Try again') : outdated ? t('Update Mjolnir') : t('Install Mjolnir')}
           </Button>
-          <Button disabled={running} onClick={() => void bridge?.retryLocal()}>I installed it myself</Button>
-          <Button disabled={running} onClick={onConnections}>Use another machine…</Button>
+          <Button disabled={running} onClick={() => void bridge?.retryLocal()}>{outdated ? t('I updated it myself') : t('I installed it myself')}</Button>
+          <Button disabled={running} onClick={onConnections}>{t('Use Mjolnir on another computer…')}</Button>
         </div>
         {failure && <p role="alert" className="select-text whitespace-pre-wrap text-left text-[12px] text-danger">{failure}</p>}
         {lines.length > 0 && (
-          <pre ref={log} aria-label="Installer output" className="no-drag max-h-48 w-full select-text overflow-y-auto whitespace-pre-wrap break-all rounded border border-line bg-surface p-2 text-left font-mono text-[11px] text-muted">
+          <pre ref={log} aria-label={t('Installer output')} className="no-drag max-h-48 w-full select-text overflow-y-auto whitespace-pre-wrap break-all rounded border border-line bg-surface p-2 text-left font-mono text-[11px] text-muted">
             {lines.join('\n')}
           </pre>
+        )}
+      </div>
+    </main>
+  );
+}
+
+/**
+ * The connection state, kept current: what is known at once, then every
+ * change the main process reports while it finds and signs in to the daemon.
+ */
+function useConnectionState(): ConnectionState | null {
+  const [state, setState] = useState<ConnectionState | null>(null);
+  useEffect(() => {
+    if (!bridge) return;
+    let live = true;
+    // A change reported while this was on its way is newer; keep it.
+    void bridge.stateNow().then(now => live && setState(current => current ?? now));
+    const off = bridge.onConnectionState(setState);
+    return () => {
+      live = false;
+      off();
+    };
+  }, []);
+  return state;
+}
+
+/** Seconds since `since`, counting while the screen shows. */
+function useElapsed(since: number | null): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (since === null) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [since]);
+  return since === null ? 0 : Math.max(0, Math.floor((now - since) / 1000));
+}
+
+/** Seconds after which the startup screen explains that waiting is normal. */
+const SLOW_START_SECONDS = 4;
+/** Seconds after which it also offers another daemon. */
+const OFFER_OTHERS_SECONDS = 15;
+
+/**
+ * What the window shows while it finds the daemon, signs in and loads the
+ * first snapshot: the step it is on, how long it has taken, and what `mj`
+ * last reported while it waited (a slow start, an upgrade it is waiting for).
+ */
+function Starting({ connection, onConnections }: { connection: ConnectionState | null; onConnections: () => void }) {
+  const progress = connection?.progress ?? null;
+  // The count runs from when this wait began: the first attempt's start, or
+  // this screen's when the main process has not said yet. It does not jump
+  // back when the attempt ends and the sessions load.
+  const origin = useRef<number | null>(null);
+  origin.current ??= progress?.since ?? Date.now();
+  const elapsed = useElapsed(origin.current);
+  const active = connection?.connections.find(item => item.id === connection.activeId);
+  let title: string;
+  let detail: string | null = null;
+  let hint: string | null = null;
+  if (!progress && active && !active.local) {
+    title = tf('Connecting to %s…', active.name);
+  } else if (!progress && connection) {
+    title = t('Loading your sessions…');
+  } else if (progress?.step === 'signing-in') {
+    title = t('Signing in…');
+  } else if (progress?.step === 'daemon') {
+    title = t('Starting Mjolnir…');
+    // What `mj` last reported, such as an upgrade it is waiting for.
+    detail = progress.detail;
+    if (elapsed >= SLOW_START_SECONDS) {
+      hint = t('The daemon that runs your sessions is starting. The first start, and the first after an update, can take a minute while it brings its data up to date.');
+    }
+  } else {
+    title = t('Looking for Mjolnir on this computer…');
+  }
+  return (
+    <main className="drag-region grid h-full place-items-center bg-bg p-6">
+      <div role="status" aria-live="polite" className="flex max-w-md flex-col items-center gap-3 text-center">
+        <LoaderCircle className="size-6 animate-spin text-muted" aria-hidden />
+        <p className="text-[15px] font-semibold">{title}</p>
+        {detail && <p className="select-text whitespace-pre-wrap text-[12px]">{detail}</p>}
+        {hint && <p className="text-[12px] text-muted">{hint}</p>}
+        {elapsed >= SLOW_START_SECONDS && <p className="text-[11px] tabular-nums text-muted">{elapsed} s</p>}
+        {bridge && elapsed >= OFFER_OTHERS_SECONDS && (
+          <div className="no-drag"><Button onClick={onConnections}>{t('Use Mjolnir on another computer…')}</Button></div>
         )}
       </div>
     </main>
@@ -208,47 +338,62 @@ function InstallMjolnir({ onConnections }: { onConnections: () => void }) {
 function Boot({ onConnections }: { onConnections: () => void }) {
   const auth = useSessionStore(state => state.auth);
   const error = useSessionStore(state => state.bootError);
-  const [connection, setConnection] = useState<ConnectionState | null>(null);
-  useEffect(() => {
-    void bridge?.state().then(setConnection);
-  }, []);
-  const noDaemon = connection?.error ?? null;
-  if (auth === 'signed_out' && !noDaemon) {
+  const connection = useConnectionState();
+  // An attempt in progress is what the screen shows, not the failure of the
+  // attempt before it.
+  const finding = connection?.progress != null;
+  const noDaemon = finding ? null : (connection?.error ?? null);
+  if (auth === 'signed_out' && !noDaemon && !finding) {
     return (
       <div className="relative h-full">
         <LoginView />
         {bridge && (
           <div className="absolute inset-x-0 bottom-6 flex flex-col items-center gap-2 text-[12px] text-muted">
-            <span>The code is printed by `mj daemon status` on the daemon's machine.</span>
-            <Button onClick={onConnections}>Connections…</Button>
+            <span>{t("The code is printed by `mj daemon status` on the daemon's machine.")}</span>
+            <Button onClick={onConnections}>{t('Connections…')}</Button>
           </div>
         )}
       </div>
     );
   }
-  if (bridge && connection?.notInstalled) return <InstallMjolnir onConnections={onConnections} />;
-  const message = noDaemon ?? (error ? `Could not reach the Mjolnir daemon: ${error}` : null);
+  if (bridge && !finding && (connection?.notInstalled || connection?.outdated)) {
+    return <InstallMjolnir onConnections={onConnections} outdated={connection.outdated} />;
+  }
+  const message = noDaemon ?? (error && !finding ? tf('Could not reach the Mjolnir daemon: %s', error) : null);
+  if (!message) return <Starting connection={connection} onConnections={onConnections} />;
   return (
     <main className="drag-region grid h-full place-items-center bg-bg p-6">
-      {message ? (
-        <div role="alert" className="flex max-w-md flex-col items-center gap-3 text-center">
-          <p className="text-[15px] font-semibold">Not connected</p>
-          <p className="select-text whitespace-pre-wrap text-muted">{message}</p>
-          <div className="flex gap-2">
-            <Button primary onClick={() => (bridge && noDaemon ? void bridge.retryLocal() : void useSessionStore.getState().boot())}>Try again</Button>
-            {bridge && <Button onClick={onConnections}>Connections…</Button>}
-          </div>
+      <div role="alert" className="flex max-w-md flex-col items-center gap-3 text-center">
+        <p className="text-[15px] font-semibold">{t('Not connected')}</p>
+        <p className="select-text whitespace-pre-wrap text-muted">{message}</p>
+        <div className="no-drag flex gap-2">
+          <Button primary onClick={() => (bridge && noDaemon ? void bridge.retryLocal() : void useSessionStore.getState().boot())}>{t('Try again')}</Button>
+          {bridge && <Button onClick={onConnections}>{t('Connections…')}</Button>}
         </div>
-      ) : (
-        <div role="status" className="flex items-center gap-3 text-muted">
-          <LoaderCircle className="size-5 animate-spin" aria-hidden /> Connecting to Mjolnir…
-        </div>
-      )}
+      </div>
     </main>
   );
 }
 
+/**
+ * Show the language the daemon's configuration chooses, once its snapshot
+ * has arrived; until then the language this window showed last stands.
+ */
+function useConfiguredLanguage(): void {
+  const configured = useSessionStore(state => (state.meta === null ? null : (state.meta.language ?? AUTO)));
+  useEffect(() => {
+    if (configured === null) return;
+    configureLanguage(configured).catch((error: unknown) => {
+      useUiStore.getState().pushToast('error', tf('Could not load the translation: %s', String(error)));
+    });
+  }, [configured]);
+}
+
 export function App() {
+  const language = useLanguage();
+  useConfiguredLanguage();
+  // The menus and what the main process says follow the window's language.
+  useEffect(() => bridge?.setLanguage(language), [language]);
   const auth = useSessionStore(state => state.auth);
   const loaded = useSessionStore(state => state.meta !== null);
   const route = useUiStore(state => state.route);
@@ -256,6 +401,8 @@ export function App() {
   const panel = useDesktop(state => state.panel);
   const splitId = useDesktop(state => state.splitId);
   const paletteOpen = useDesktop(state => state.paletteOpen);
+  const phoneOpen = useDesktop(state => state.phoneOpen);
+  const shortcutsOpen = useDesktop(state => state.shortcutsOpen);
   const set = useDesktop(state => state.set);
   const [connectionsOpen, setConnectionsOpen] = useState(false);
   const focusedId = useFocusedSessionId();
@@ -288,10 +435,12 @@ export function App() {
   }, [loaded, implicit, route.name]);
   useShortcuts();
   useSystemAttention();
+  // Input anywhere in the window counts as presence for auto-AFK.
+  useOperatorActivity();
 
   const back = () => {
     const ui = useUiStore.getState();
-    if (lastConversation.current && useSessionStore.getState().sessionsById[lastConversation.current]) {
+    if (lastConversation.current && selectSessionRow(useSessionStore.getState(), lastConversation.current)) {
       ui.navigate({ name: 'conversation', sessionId: lastConversation.current });
     } else {
       ui.navigate({ name: 'workspace' });
@@ -306,54 +455,67 @@ export function App() {
   }, []);
 
   const connections = connectionsOpen && <ConnectionsDialog onClose={() => setConnectionsOpen(false)} />;
+  // A change of language draws the whole tree again, so no string translated
+  // into the previous language survives in a component that did not re-render.
+  // The terminal frames reload with it and attach to their shells again.
   if (auth !== 'signed_in' || !loaded) {
     return (
-      <>
+      <Fragment key={language}>
         <Boot onConnections={() => setConnectionsOpen(true)} />
         {connections}
-      </>
+      </Fragment>
     );
   }
 
   const page = isPageRoute(route) ? route : null;
   return (
-    <div className="flex h-full flex-col">
+    <div key={language} className="flex h-full flex-col">
       <TitleBar />
       <UpgradeBanner />
       <div className="flex min-h-0 flex-1">
         {sidebarOpen && (
           <>
-            <Sidebar />
+            <Sidebar onConnections={() => setConnectionsOpen(true)} />
             <Divider onDrag={x => set({ sidebarWidth: Math.max(220, Math.min(520, x)) })} />
           </>
         )}
-        {page ? (
-          <Page route={page} onBack={back} />
-        ) : (
-          <>
-            <div className="flex min-w-0 flex-1">
-              {mainId ? <Conversation key={mainId} sessionId={mainId} pane="main" /> : <Welcome />}
-              {mainId && splitId && (
-                <>
-                  <div className="w-px shrink-0 bg-line" aria-hidden />
-                  <Conversation key={splitId} sessionId={splitId} pane="split" />
-                </>
-              )}
-            </div>
-            {panel && focusedId && (
+        {/* The terminal drawer keeps its place in the tree whatever is above
+            it, so opening a screen such as Settings does not end the shells. */}
+        <div className="flex min-w-0 flex-1 flex-col">
+          <div className="flex min-h-0 flex-1">
+            {page ? (
+              <Page route={page} onBack={back} />
+            ) : (
               <>
-                <Divider onDrag={x => set({ panelWidth: Math.max(320, Math.min(900, window.innerWidth - x)) })} />
-                <SidePanel sessionId={focusedId} />
+                {mainId ? <Conversation key={mainId} sessionId={mainId} pane="main" /> : <Welcome onConnections={() => setConnectionsOpen(true)} />}
+                {mainId && splitId && (
+                  <>
+                    <div className="w-px shrink-0 bg-line" aria-hidden />
+                    <Conversation key={splitId} sessionId={splitId} pane="split" />
+                  </>
+                )}
               </>
             )}
+          </div>
+          {/* Under a screen such as Settings, it still shows the shell of the conversation that screen was opened over. */}
+          <TerminalDrawer sessionId={focusedId ?? (page ? lastConversation.current : null)} />
+        </div>
+        {!page && panel && focusedId && (
+          <>
+            <Divider onDrag={x => set({ panelWidth: Math.max(320, Math.min(900, window.innerWidth - x)) })} />
+            <SidePanel sessionId={focusedId} />
           </>
         )}
       </div>
       <StatusBar onConnections={() => setConnectionsOpen(true)} />
+      <SessionMenuHost />
       <SessionActionModal />
       <ToastContainer />
       {paletteOpen && <CommandPalette onConnections={() => setConnectionsOpen(true)} />}
+      {phoneOpen && <PhoneDialog onClose={() => set({ phoneOpen: false })} />}
+      {shortcutsOpen && <ShortcutsDialog />}
       {connections}
+      <AwayScreen />
     </div>
   );
 }

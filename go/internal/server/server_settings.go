@@ -9,6 +9,12 @@
 // Literal environment values never reach the browser; see the client's
 // `hidden` settings helpers.
 //
+// Each request may name the browser's language (`language`, a tag such as
+// `fr` or `pt-BR`), and the page, its notices and the refusals come back in
+// it. The daemon's own language stays English: a page is drawn through a
+// client.SettingsText for that one request, so no request's language reaches
+// another's.
+//
 // A draft is a serde_json::Value. On the wire it is a json.RawMessage; inside
 // the handlers it is the jsonvalue value the client's settings model edits
 // (its object members keep their wire order, as serde_json's preserve_order
@@ -22,6 +28,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"sort"
@@ -33,6 +40,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/accounts"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/serdejson"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
 	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
@@ -48,6 +56,7 @@ type settingsDocument struct {
 	Original json.RawMessage     `json:"original"`
 	Draft    json.RawMessage     `json:"draft"`
 	Page     client.SettingsPage `json:"page"`
+	Warnings []string            `json:"warnings,omitempty"`
 }
 
 // settingsPageRequest is the body of the page render. Rust:
@@ -55,14 +64,21 @@ type settingsDocument struct {
 type settingsPageRequest struct {
 	Draft json.RawMessage `json:"draft"`
 	Path  []string        `json:"path"`
+	// Language is the language the browser shows, which the page is drawn
+	// in. A browser older than the member sends none, and a language
+	// without a catalog draws in English.
+	Language l10n.Language `json:"language,omitempty"`
 }
 
 func (r *settingsPageRequest) UnmarshalJSON(data []byte) error {
-	members, err := settingsRequestMembers(data, "settingsPageRequest", []string{"draft", "path"}, []string{"draft", "path"})
+	members, err := settingsRequestMembers(data, "settingsPageRequest", []string{"draft", "path", "language"}, []string{"draft", "path"})
 	if err != nil {
 		return err
 	}
 	r.Draft = members["draft"]
+	if r.Language, err = settingsLanguage(members["language"]); err != nil {
+		return err
+	}
 	r.Path, err = settingsPath(members["path"])
 	return err
 }
@@ -83,14 +99,19 @@ type settingsEditRequest struct {
 	// Page is the page the edit was made on.
 	Page []string            `json:"page"`
 	Edit client.SettingsEdit `json:"edit"`
+	// Language is the language the browser shows (settingsPageRequest).
+	Language l10n.Language `json:"language,omitempty"`
 }
 
 func (r *settingsEditRequest) UnmarshalJSON(data []byte) error {
-	members, err := settingsRequestMembers(data, "settingsEditRequest", []string{"draft", "page", "edit"}, []string{"draft", "page", "edit"})
+	members, err := settingsRequestMembers(data, "settingsEditRequest", []string{"draft", "page", "edit", "language"}, []string{"draft", "page", "edit"})
 	if err != nil {
 		return err
 	}
 	r.Draft = members["draft"]
+	if r.Language, err = settingsLanguage(members["language"]); err != nil {
+		return err
+	}
 	if r.Page, err = settingsPath(members["page"]); err != nil {
 		return err
 	}
@@ -114,15 +135,20 @@ type settingsSaveRequest struct {
 	Draft    json.RawMessage `json:"draft"`
 	// Page is the page to show once saved, when it still exists.
 	Page []string `json:"page" serde:"default"`
+	// Language is the language the browser shows (settingsPageRequest).
+	Language l10n.Language `json:"language,omitempty"`
 }
 
 func (r *settingsSaveRequest) UnmarshalJSON(data []byte) error {
-	members, err := settingsRequestMembers(data, "settingsSaveRequest", []string{"original", "draft", "page"}, []string{"original", "draft"})
+	members, err := settingsRequestMembers(data, "settingsSaveRequest", []string{"original", "draft", "page", "language"}, []string{"original", "draft"})
 	if err != nil {
 		return err
 	}
 	r.Original = members["original"]
 	r.Draft = members["draft"]
+	if r.Language, err = settingsLanguage(members["language"]); err != nil {
+		return err
+	}
 	r.Page = []string{}
 	if page, ok := members["page"]; ok {
 		r.Page, err = settingsPath(page)
@@ -208,6 +234,28 @@ func settingsPath(raw json.RawMessage) ([]string, error) {
 	return out, nil
 }
 
+// settingsLanguage reads the optional `language` member: a language's tag,
+// or English when the member is absent or null.
+func settingsLanguage(raw json.RawMessage) (l10n.Language, error) {
+	if raw == nil {
+		return l10n.English, nil
+	}
+	var tag *string
+	if err := json.Unmarshal(raw, &tag); err != nil {
+		return "", fmt.Errorf("language: %w", err)
+	}
+	if tag == nil {
+		return l10n.English, nil
+	}
+	return l10n.Language(*tag), nil
+}
+
+// settingsIn is the settings model's words in a browser's language. A
+// language without a catalog is English.
+func settingsIn(language l10n.Language) client.SettingsText {
+	return client.SettingsIn(l10n.For(language))
+}
+
 // settingsValue reads a draft's wire form as the jsonvalue the settings model
 // edits.
 func settingsValue(raw json.RawMessage) (any, error) {
@@ -257,15 +305,15 @@ func setValueMember(draft *any, key string, member any) {
 	}
 }
 
-func settingsDocumentOf(config *core.Config, page []string, capabilities *core.ProfileCapabilitiesSnapshot) (settingsDocument, error) {
+func settingsDocumentOf(settings client.SettingsText, config *core.Config, page []string, capabilities *core.ProfileCapabilitiesSnapshot) (settingsDocument, error) {
 	original, draft := client.DraftOpen(config)
 	client.Hide(&original)
 	client.Hide(&draft)
 	// A saved configuration's selections are already hydrating.
-	unreachable := discover(&draft, capabilities, nil)
-	rendered, err := renderSettingsDraft(draft, page, unreachable)
+	unreachable := discover(settings, &draft, capabilities, nil)
+	rendered, err := renderSettingsDraft(settings, draft, page, unreachable)
 	if err != nil {
-		rendered, err = renderSettingsDraft(draft, []string{}, nil)
+		rendered, err = renderSettingsDraft(settings, draft, []string{}, nil)
 	}
 	if err != nil {
 		return settingsDocument{}, fmt.Errorf("the first settings page always renders: %w", err)
@@ -281,8 +329,8 @@ func settingsDocumentOf(config *core.Config, page []string, capabilities *core.P
 	return settingsDocument{Original: originalRaw, Draft: draftRaw, Page: rendered}, nil
 }
 
-func unreadable(err error) *apiError {
-	return newApiError(http.StatusServiceUnavailable, fmt.Sprintf("Settings could not read the configuration: %v", err))
+func unreadable(language l10n.Language, err error) *apiError {
+	return newApiError(http.StatusServiceUnavailable, l10n.For(language).F("Settings could not read the configuration: %v", err))
 }
 
 // checkDraft: a draft is the stored shape of a configuration, an object.
@@ -290,7 +338,7 @@ func checkDraft(value any) error {
 	if _, ok := value.(jsonvalue.Object); ok {
 		return nil
 	}
-	return apiErrorBadRequest("a settings draft must be an object")
+	return apiErrorBadRequestf("a settings draft must be an object")
 }
 
 func settingsRenderError(err error) error {
@@ -301,16 +349,18 @@ func settingsRenderError(err error) error {
 	return apiErrorNotFound(err.Error())
 }
 
-// readSettings is `GET /api/v1/settings`.
+// readSettings is `GET /api/v1/settings`. The query may name the browser's
+// language (`?language=fr`), as the other settings requests' bodies do.
 func readSettings(ctx context.Context, state *serverState, r *http.Request) (*Response, error) {
+	language := l10n.Language(r.URL.Query().Get("language"))
 	capabilities := capabilities(state)
 	config, err := core.ConfigLoad()
 	if err != nil {
-		return nil, unreadable(err)
+		return nil, unreadable(language, err)
 	}
-	document, err := settingsDocumentOf(&config, []string{}, &capabilities)
+	document, err := settingsDocumentOf(settingsIn(language), &config, []string{}, &capabilities)
 	if err != nil {
-		return nil, unreadable(err)
+		return nil, unreadable(language, err)
 	}
 	return JSONResponse(http.StatusOK, document), nil
 }
@@ -322,11 +372,12 @@ func readSettings(ctx context.Context, state *serverState, r *http.Request) (*Re
 // no secrets, are copied over. A selected model's efforts are discovered once
 // it is selected, so warm is handed the draft. Returns what discovery could
 // not reach.
-func discover(draft *any, capabilities *core.ProfileCapabilitiesSnapshot, warm SubagentBackend) *string {
+func discover(settings client.SettingsText, draft *any, capabilities *core.ProfileCapabilitiesSnapshot, warm SubagentBackend) *string {
+	loc := settings.Localizer()
 	var (
 		options         any
 		reviewerOptions any
-		actionReason    any = "Reviewer discovery is unavailable."
+		actionReason    any = loc.T("Reviewer discovery is unavailable.")
 		unreachable     *string
 	)
 	discovered := func() bool {
@@ -351,7 +402,7 @@ func discover(draft *any, capabilities *core.ProfileCapabilitiesSnapshot, warm S
 				warm.WarmProfileCapabilities(&config)
 			}
 		}
-		reason := any("Checking reviewer models…")
+		reason := any(loc.T("Checking reviewer models…"))
 		if offered := current.Options(&config, nil); offered != nil {
 			_, configurable := core.Autoconfigure(core.MergedModelOffers(offered.Models), func(string) ([]core.SessionConfigChoice, bool) {
 				return nil, false
@@ -362,10 +413,10 @@ func discover(draft *any, capabilities *core.ProfileCapabilitiesSnapshot, warm S
 			case len(offered.Unavailable) != 0:
 				reason = strings.Join(offered.Unavailable, "; ")
 			default:
-				reason = "Autoconfigure unavailable: no supported models"
+				reason = loc.T("Autoconfigure unavailable: no supported models")
 			}
 		}
-		missed, err := client.FillSubagentOptions(&real, current)
+		missed, err := settings.FillSubagentOptions(&real, current)
 		if err != nil {
 			return false
 		}
@@ -379,7 +430,7 @@ func discover(draft *any, capabilities *core.ProfileCapabilitiesSnapshot, warm S
 		return true
 	}()
 	if !discovered {
-		options, reviewerOptions, actionReason, unreachable = nil, nil, "Reviewer discovery is unavailable.", nil
+		options, reviewerOptions, actionReason, unreachable = nil, nil, loc.T("Reviewer discovery is unavailable."), nil
 	}
 	setValueMember(draft, "_subagent_options", options)
 	setValueMember(draft, "_reviewer_options", reviewerOptions)
@@ -423,8 +474,8 @@ func restoredProfileChangeNotice(before, after any, capabilities *core.ProfileCa
 
 // renderSettingsDraft renders path of a discovered draft, naming on the
 // Sub-agents pages what discovery could not reach.
-func renderSettingsDraft(draft any, path []string, unreachable *string) (client.SettingsPage, error) {
-	page, err := client.RenderPage(draft, path)
+func renderSettingsDraft(settings client.SettingsText, draft any, path []string, unreachable *string) (client.SettingsPage, error) {
+	page, err := settings.RenderPage(draft, path)
 	if err != nil {
 		return client.SettingsPage{}, err
 	}
@@ -443,9 +494,9 @@ func renderSettingsDraft(draft any, path []string, unreachable *string) (client.
 		failures := map[string]struct{}{}
 		if options, ok := valueMember(draft, "_reviewer_options").(jsonvalue.Object); ok {
 			for _, member := range options {
-				unavailable, _ := valueMember(member.Value, "unavailable").([]any)
-				for _, reason := range unavailable {
-					if text, ok := reason.(string); ok && !strings.Contains(text, "discovery pending") {
+				failed, _ := valueMember(member.Value, "failed").([]any)
+				for _, reason := range failed {
+					if text, ok := reason.(string); ok {
 						failures[text] = struct{}{}
 					}
 				}
@@ -457,7 +508,7 @@ func renderSettingsDraft(draft any, path []string, unreachable *string) (client.
 				reasons = append(reasons, reason)
 			}
 			sort.Strings(reasons)
-			page.Notices = append(page.Notices, "Reviewer effort discovery failed: "+strings.Join(reasons, "; "))
+			page.Notices = append(page.Notices, settings.Localizer().F("Reviewer effort discovery failed: %s", strings.Join(reasons, "; ")))
 		}
 	}
 	return page, nil
@@ -466,17 +517,6 @@ func renderSettingsDraft(draft any, path []string, unreachable *string) (client.
 func capabilities(state *serverState) core.ProfileCapabilitiesSnapshot {
 	snapshot := state.snapshotRx.Borrow()
 	return *snapshot.ProfileCapabilities.Get()
-}
-
-func guardianGPUs(ctx context.Context, state *serverState, page []string) []core.GuardianGpuDevice {
-	if !slices.Equal(page, []string{"guardian"}) || state.subagent == nil {
-		return nil
-	}
-	stats, err := state.subagent.GuardianStats(ctx)
-	if err != nil {
-		return nil
-	}
-	return stats.AvailableGpus
 }
 
 // renderSettingsPage is `POST /api/v1/settings/page`. Extractors:
@@ -493,14 +533,10 @@ func renderSettingsPage(ctx context.Context, state *serverState, r *http.Request
 	if err := checkDraft(draft); err != nil {
 		return nil, err
 	}
-	gpus := guardianGPUs(ctx, state, request.Path)
+	settings := settingsIn(request.Language)
 	capabilities := capabilities(state)
-	// Discovery reads the configuration file.
-	if slices.Equal(request.Path, []string{"guardian"}) {
-		client.SetGuardianGpus(&draft, gpus)
-	}
-	unreachable := discover(&draft, &capabilities, state.subagent)
-	page, err := renderSettingsDraft(draft, request.Path, unreachable)
+	unreachable := discover(settings, &draft, &capabilities, state.subagent)
+	page, err := renderSettingsDraft(settings, draft, request.Path, unreachable)
 	if err != nil {
 		return nil, settingsRenderError(err)
 	}
@@ -529,13 +565,20 @@ func editSettings(ctx context.Context, state *serverState, r *http.Request) (*Re
 	if err := checkDraft(incoming); err != nil {
 		return nil, err
 	}
-	gpus := guardianGPUs(ctx, state, request.Page)
+	settings := settingsIn(request.Language)
 	capabilities := capabilities(state)
 	if action, ok := request.Edit.(client.SettingsEditAction); ok {
-		if action.ID != "review.autoconfigure" || !slices.Equal(request.Page, []string{"review"}) {
-			return nil, apiErrorBadRequest("This action is unavailable here.")
+		var response settingsEditResponse
+		switch {
+		case action.ID == "review.autoconfigure" && slices.Equal(request.Page, []string{"review"}):
+			response, err = autoconfigureSettings(ctx, state, settings, incoming)
+		case action.ID == client.MachineTestAction:
+			response, err = testMachineSettings(ctx, state, settings, incoming, request.Page, &capabilities)
+		case action.ID == client.DetectRuntimesAction && slices.Equal(request.Page, []string{"targets"}):
+			response, err = detectRuntimesSettings(ctx, state, settings, incoming, &capabilities)
+		default:
+			return nil, apiErrorBadRequest(settings.Localizer().T("This action is unavailable here."))
 		}
-		response, err := autoconfigureSettings(ctx, state, incoming)
 		if err != nil {
 			return nil, err
 		}
@@ -544,12 +587,9 @@ func editSettings(ctx context.Context, state *serverState, r *http.Request) (*Re
 	// Discovery reads the configuration file, and an edit may expand `~`
 	// against this user's home directory.
 	before := incoming
-	if slices.Equal(request.Page, []string{"guardian"}) {
-		client.SetGuardianGpus(&before, gpus)
-	}
-	unreachable := discover(&before, &capabilities, nil)
+	unreachable := discover(settings, &before, &capabilities, nil)
 	draft := cloneValue(before)
-	result, refusal := client.Apply(&draft, request.Page, request.Edit)
+	result, refusal := settings.Apply(&draft, request.Page, request.Edit)
 	if refusal == nil {
 		notice := result.Notice
 		if warning := restoredProfileChangeNotice(before, draft, &capabilities); warning != nil {
@@ -561,10 +601,10 @@ func editSettings(ctx context.Context, state *serverState, r *http.Request) (*Re
 			}
 		}
 		// A new model offers its own efforts.
-		unreachable := discover(&draft, &capabilities, state.subagent)
-		page, err := renderSettingsDraft(draft, result.Page, unreachable)
+		unreachable := discover(settings, &draft, &capabilities, state.subagent)
+		page, err := renderSettingsDraft(settings, draft, result.Page, unreachable)
 		if err != nil {
-			page, err = renderSettingsDraft(draft, request.Page, unreachable)
+			page, err = renderSettingsDraft(settings, draft, request.Page, unreachable)
 		}
 		if err != nil {
 			return nil, settingsRenderError(err)
@@ -575,7 +615,7 @@ func editSettings(ctx context.Context, state *serverState, r *http.Request) (*Re
 		}
 		return JSONResponse(http.StatusOK, settingsEditResponse{Draft: draftRaw, Page: page, Notice: notice}), nil
 	}
-	page, err := renderSettingsDraft(before, request.Page, unreachable)
+	page, err := renderSettingsDraft(settings, before, request.Page, unreachable)
 	if err != nil {
 		return nil, settingsRenderError(err)
 	}
@@ -587,13 +627,153 @@ func editSettings(ctx context.Context, state *serverState, r *http.Request) (*Re
 	return JSONResponse(http.StatusOK, settingsEditResponse{Draft: draftRaw, Page: page, Error: &text}), nil
 }
 
-func autoconfigureSettings(ctx context.Context, state *serverState, incomingDraft any) (settingsEditResponse, error) {
+// testMachineSettings asks the machine whose page is open what it can run,
+// as the terminal's Test does, and adds what it found to the draft. The
+// draft is the browser's, with its secrets hidden: only runtimes are added,
+// and they hold none. What the machine answered comes back as the notice,
+// or as the error when it did not answer or runs nothing, so the page shows
+// it beside the machine's settings.
+func testMachineSettings(ctx context.Context, state *serverState, settings client.SettingsText, incoming any, page []string, capabilities *core.ProfileCapabilitiesSnapshot) (settingsEditResponse, error) {
+	machineID, machine, ok := client.MachineOfPage(incoming, page)
+	if !ok {
+		return settingsEditResponse{}, apiErrorBadRequest(settings.Localizer().T("Enter the machine's SSH host before testing it."))
+	}
+	backend, err := dashboardBackend(state)
+	if err != nil {
+		return settingsEditResponse{}, err
+	}
+	detection, err := untilShutdown(ctx, state, shutdownFailure(state), func(ctx context.Context) (client.SetupDetection, error) {
+		return backend.MachineDiscoverSetup(ctx, client.DiscoverSetupRequest{
+			Scope:    client.DetectScopeRuntimes,
+			Machines: []wiretypes.DaemonPair[core.MachineID, core.Machine]{{First: machineID, Second: machine}},
+		})
+	})
+	if err != nil {
+		return settingsEditResponse{}, err
+	}
+	index := slices.IndexFunc(detection.Machines, func(probe wiretypes.MachineRuntimeProbe) bool {
+		return probe.MachineID == machineID
+	})
+	if index < 0 {
+		return settingsEditResponse{}, newApiError(http.StatusInternalServerError, "the machine check returned no answer for "+string(machineID))
+	}
+	probe := detection.Machines[index]
+	draft := cloneValue(incoming)
+	var added []string
+	if _, answered := probe.Finding.(wiretypes.MachineFindingAnswered); answered {
+		// The runtimes are decided against the whole configuration, whose
+		// hidden values the stored file supplies.
+		restored := cloneValue(incoming)
+		if stored, ok := storedConfigValue(); ok {
+			if _, err := settings.Restore(&restored, stored); err != nil {
+				return settingsEditResponse{}, apiErrorBadRequest(err.Error())
+			}
+		}
+		current, err := client.ConfigFromDraft(restored)
+		if err != nil {
+			return settingsEditResponse{}, apiErrorBadRequest(err.Error())
+		}
+		if added, err = client.AddProbedRuntimes(&draft, &current, &probe); err != nil {
+			return settingsEditResponse{}, apiErrorBadRequest(err.Error())
+		}
+	}
+	answer := settings.DescribeMachineAnswer(
+		settings.MachineLabel(string(machineID), machine),
+		probe.Finding,
+		client.MachineRuntimeIDs(draft, string(machineID)),
+		len(added) > 0,
+	)
+	unreachable := discover(settings, &draft, capabilities, nil)
+	rendered, err := renderSettingsDraft(settings, draft, page, unreachable)
+	if err != nil {
+		return settingsEditResponse{}, settingsRenderError(err)
+	}
+	draftRaw, err := settingsRaw(draft)
+	if err != nil {
+		return settingsEditResponse{}, newApiError(http.StatusInternalServerError, err.Error())
+	}
+	text := answer.Text()
+	response := settingsEditResponse{Draft: draftRaw, Page: rendered}
+	if answer.Warning {
+		response.Error = &text
+	} else {
+		response.Notice = &text
+	}
+	return response, nil
+}
+
+// detectRuntimesSettings is the Runtimes page's Detect runtimes, as the
+// terminal's: it asks this computer and every machine in the draft what they
+// can run and adds what it found to the draft. The draft is the browser's,
+// with its secrets hidden: only runtimes are added, and they hold none. The
+// notice names what was added, then gives each runtime or machine left out a
+// line with why and the fix, since the browser has no separate report.
+func detectRuntimesSettings(ctx context.Context, state *serverState, settings client.SettingsText, incoming any, capabilities *core.ProfileCapabilitiesSnapshot) (settingsEditResponse, error) {
+	// The machines and the runtimes already listed are read from the whole
+	// configuration, whose hidden values the stored file supplies.
+	restored := cloneValue(incoming)
+	if stored, ok := storedConfigValue(); ok {
+		if _, err := settings.Restore(&restored, stored); err != nil {
+			return settingsEditResponse{}, apiErrorBadRequest(err.Error())
+		}
+	}
+	current, err := client.ConfigFromDraft(restored)
+	if err != nil {
+		return settingsEditResponse{}, apiErrorBadRequest(settings.Localizer().F("Review the settings draft before detecting runtimes: %s", err))
+	}
+	machines := []wiretypes.DaemonPair[core.MachineID, core.Machine]{}
+	for _, id := range slices.Sorted(maps.Keys(current.Machines)) {
+		if _, local := current.Machines[id].(core.MachineLocal); !local {
+			machines = append(machines, wiretypes.DaemonPair[core.MachineID, core.Machine]{First: id, Second: current.Machines[id]})
+		}
+	}
+	backend, err := dashboardBackend(state)
+	if err != nil {
+		return settingsEditResponse{}, err
+	}
+	detection, err := untilShutdown(ctx, state, shutdownFailure(state), func(ctx context.Context) (client.SetupDetection, error) {
+		return backend.MachineDiscoverSetup(ctx, client.DiscoverSetupRequest{Scope: client.DetectScopeRuntimes, Machines: machines})
+	})
+	if err != nil {
+		return settingsEditResponse{}, err
+	}
+	draft := cloneValue(incoming)
+	merge, err := settings.MergeDetection(&draft, current, detection, nil)
+	if err != nil {
+		return settingsEditResponse{}, apiErrorBadRequest(err.Error())
+	}
+	text := settings.DetectionNotice(client.DetectScopeRuntimes, merge, nil, "")
+	if lines := settings.RejectedRuntimeLines(merge.Rejected); len(lines) > 0 {
+		text += settings.Localizer().F("\n\nLeft out:\n%s", strings.Join(lines, "\n"))
+	}
+	unreachable := discover(settings, &draft, capabilities, nil)
+	rendered, err := renderSettingsDraft(settings, draft, []string{"targets"}, unreachable)
+	if err != nil {
+		return settingsEditResponse{}, settingsRenderError(err)
+	}
+	draftRaw, err := settingsRaw(draft)
+	if err != nil {
+		return settingsEditResponse{}, newApiError(http.StatusInternalServerError, err.Error())
+	}
+	response := settingsEditResponse{Draft: draftRaw, Page: rendered}
+	// Nothing anywhere can run a session: that is the page's problem to
+	// show, not a confirmation.
+	if !merge.FoundAny {
+		response.Error = &text
+	} else {
+		response.Notice = &text
+	}
+	return response, nil
+}
+
+func autoconfigureSettings(ctx context.Context, state *serverState, settings client.SettingsText, incomingDraft any) (settingsEditResponse, error) {
+	loc := settings.Localizer()
 	if _, ok := valueMember(incomingDraft, "review").(jsonvalue.Object); !ok {
-		return settingsEditResponse{}, apiErrorBadRequest("a settings draft is incomplete")
+		return settingsEditResponse{}, apiErrorBadRequestf("a settings draft is incomplete")
 	}
 	backend := state.subagent
 	if backend == nil {
-		return settingsEditResponse{}, apiErrorBadRequest("Reviewer discovery is unavailable.")
+		return settingsEditResponse{}, apiErrorBadRequest(loc.T("Reviewer discovery is unavailable."))
 	}
 	draft := cloneValue(incomingDraft)
 	incoming := incomingDraft
@@ -603,9 +783,9 @@ func autoconfigureSettings(ctx context.Context, state *serverState, incomingDraf
 		if err == nil {
 			err = errors.New("the stored configuration does not serialize")
 		}
-		return settingsEditResponse{}, unreadable(err)
+		return settingsEditResponse{}, unreadable(loc.Language(), err)
 	}
-	if _, err := client.Restore(&draft, stored); err != nil {
+	if _, err := settings.Restore(&draft, stored); err != nil {
 		return settingsEditResponse{}, apiErrorBadRequest(err.Error())
 	}
 	config, err := client.ConfigFromDraft(draft)
@@ -690,7 +870,7 @@ func autoconfigureSettings(ctx context.Context, state *serverState, incomingDraf
 		})
 	reviewers := configured.Reviewers
 	if len(reviewers) == 0 {
-		return settingsEditResponse{}, apiErrorBadRequest("Autoconfigure unavailable: no supported models")
+		return settingsEditResponse{}, apiErrorBadRequest(loc.T("Autoconfigure unavailable: no supported models"))
 	}
 	var unknown []string
 	for model, isKnown := range known {
@@ -706,18 +886,18 @@ func autoconfigureSettings(ctx context.Context, state *serverState, incomingDraf
 	}
 	var notices []string
 	if len(unknown) != 0 {
-		notices = append(notices, fmt.Sprintf("Could not confirm reviewer efforts for %s (discovery failed or timed out); using defaults.", strings.Join(unknown, ", ")))
+		notices = append(notices, loc.F("Could not confirm reviewer efforts for %s (discovery failed or timed out); using defaults.", strings.Join(unknown, ", ")))
 	}
 	if len(configured.Adjusted) != 0 {
 		items := make([]string, len(configured.Adjusted))
 		for i, item := range configured.Adjusted {
-			used := "default"
+			used := loc.Tc("effort", "default")
 			if item.Used != nil {
 				used = *item.Used
 			}
-			items[i] = fmt.Sprintf("%s: %s → %s", item.Model, item.Requested, used)
+			items[i] = loc.F("%s: %s → %s", item.Model, item.Requested, used)
 		}
-		notices = append(notices, "Adjusted reviewer efforts: "+strings.Join(items, ", "))
+		notices = append(notices, loc.F("Adjusted reviewer efforts: %s", strings.Join(items, ", ")))
 	}
 	var notice *string
 	if len(notices) != 0 {
@@ -726,15 +906,15 @@ func autoconfigureSettings(ctx context.Context, state *serverState, incomingDraf
 	}
 	encoded, err := json.Marshal(reviewers)
 	if err != nil {
-		return settingsEditResponse{}, unreadable(err)
+		return settingsEditResponse{}, unreadable(loc.Language(), err)
 	}
 	reviewersValue, err := jsonvalue.Parse(encoded)
 	if err != nil {
-		return settingsEditResponse{}, unreadable(err)
+		return settingsEditResponse{}, unreadable(loc.Language(), err)
 	}
 	review, ok := valueMember(draft, "review").(jsonvalue.Object)
 	if !ok {
-		return settingsEditResponse{}, apiErrorBadRequest("a settings draft is incomplete")
+		return settingsEditResponse{}, apiErrorBadRequestf("a settings draft is incomplete")
 	}
 	review.Set("reviewers", reviewersValue)
 	for _, key := range []string{"count", "profile", "effort"} {
@@ -742,8 +922,8 @@ func autoconfigureSettings(ctx context.Context, state *serverState, incomingDraf
 	}
 	setValueMember(&draft, "review", review)
 	client.RehideRestored(&draft, incoming)
-	discover(&draft, ptr(capabilities(state)), backend)
-	page, err := renderSettingsDraft(draft, []string{"review"}, nil)
+	discover(settings, &draft, ptr(capabilities(state)), backend)
+	page, err := renderSettingsDraft(settings, draft, []string{"review"}, nil)
 	if err != nil {
 		return settingsEditResponse{}, settingsRenderError(err)
 	}
@@ -786,55 +966,40 @@ func saveSettings(ctx context.Context, state *serverState, r *http.Request) (*Re
 		return upgradePendingResponse(), nil
 	}
 	defer admission.Release()
-	gpus := guardianGPUs(ctx, state, request.Page)
-	document, err := saveDraftSettings(original, draft, request.Page, ptr(capabilities(state)))
+	settings := settingsIn(request.Language)
+	document, err := saveDraftSettings(settings, original, draft, request.Page, ptr(capabilities(state)))
 	if err != nil {
 		return nil, err
 	}
-	rendered := document
-	if slices.Equal(document.Page.Path, []string{"guardian"}) {
-		saved, err := settingsValue(document.Draft)
-		if err != nil {
-			return nil, newApiError(http.StatusInternalServerError, err.Error())
-		}
-		client.SetGuardianGpus(&saved, gpus)
-		if page, err := renderSettingsDraft(saved, []string{"guardian"}, nil); err == nil {
-			rendered.Page = page
-		}
-		raw, err := settingsRaw(saved)
-		if err != nil {
-			return nil, newApiError(http.StatusInternalServerError, err.Error())
-		}
-		rendered.Draft = raw
-	}
-	return JSONResponse(http.StatusOK, rendered), nil
+	return JSONResponse(http.StatusOK, document), nil
 }
 
-func saveDraftSettings(original, draft any, page []string, capabilities *core.ProfileCapabilitiesSnapshot) (settingsDocument, error) {
+func saveDraftSettings(settings client.SettingsText, original, draft any, page []string, capabilities *core.ProfileCapabilitiesSnapshot) (settingsDocument, error) {
+	loc := settings.Localizer()
 	current, err := core.ConfigLoad()
 	if err != nil {
-		return settingsDocument{}, unreadable(err)
+		return settingsDocument{}, unreadable(loc.Language(), err)
 	}
 	stored, err := configValue(current)
 	if err != nil {
-		return settingsDocument{}, unreadable(err)
+		return settingsDocument{}, unreadable(loc.Language(), err)
 	}
-	secrets, err := client.Restore(&original, stored)
+	secrets, err := settings.Restore(&original, stored)
 	if err != nil {
 		return settingsDocument{}, apiErrorBadRequest(err.Error())
 	}
-	draftSecrets, err := client.Restore(&draft, stored)
+	draftSecrets, err := settings.Restore(&draft, stored)
 	if err != nil {
 		return settingsDocument{}, apiErrorBadRequest(err.Error())
 	}
 	secrets = append(secrets, draftSecrets...)
 	refused := func(err error) *apiError {
-		status := http.StatusBadRequest
+		status, message := http.StatusBadRequest, err.Error()
 		var conflict *client.EditConflict
 		if errors.As(err, &conflict) {
-			status = http.StatusConflict
+			status, message = http.StatusConflict, settings.Conflict(conflict)
 		}
-		return newApiError(status, client.Scrub(err.Error(), secrets))
+		return newApiError(status, settings.Scrub(message, secrets))
 	}
 	updatedConfig, err := client.ConfigFromDraft(draft)
 	if err != nil {
@@ -846,7 +1011,7 @@ func saveDraftSettings(original, draft any, page []string, capabilities *core.Pr
 	}
 	sessions, err := store.LoadState()
 	if err != nil {
-		return settingsDocument{}, newApiError(http.StatusServiceUnavailable, fmt.Sprintf("Settings could not read session state: %v", err))
+		return settingsDocument{}, newApiError(http.StatusServiceUnavailable, loc.F("Settings could not read session state: %v", err))
 	}
 	originalBytes, err := jsonvalue.Marshal(original)
 	if err != nil {
@@ -857,9 +1022,12 @@ func saveDraftSettings(original, draft any, page []string, capabilities *core.Pr
 		return settingsDocument{}, refused(err)
 	}
 	local := saved.WithLocalTargets()
-	document, err := settingsDocumentOf(&local, page, capabilities)
+	document, err := settingsDocumentOf(settings, &local, page, capabilities)
 	if err != nil {
-		return settingsDocument{}, unreadable(err)
+		return settingsDocument{}, unreadable(loc.Language(), err)
+	}
+	if saved.ReviewWithoutOracle() {
+		document.Warnings = []string{loc.T(client.ReviewWithoutOracleWarning)}
 	}
 	return document, nil
 }
@@ -875,7 +1043,7 @@ func pushKey(ctx context.Context, state *serverState, r *http.Request) (*Respons
 		return vapid.Public(), nil
 	})
 	if err != nil {
-		return nil, unreadable(err)
+		return nil, unreadable(l10n.English, err)
 	}
 	return JSONResponse(http.StatusOK, struct {
 		PublicKey string `json:"public_key"`
@@ -898,7 +1066,7 @@ func pushDeviceStatus(ctx context.Context, state *serverState, r *http.Request) 
 		return store.PushDeviceStatus(query.Endpoint)
 	})
 	if err != nil {
-		return nil, unreadable(err)
+		return nil, unreadable(l10n.English, err)
 	}
 	return JSONResponse(http.StatusOK, status), nil
 }

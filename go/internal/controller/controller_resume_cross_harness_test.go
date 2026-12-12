@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -472,6 +471,9 @@ func TestCrossHarnessProvisionCancellationStopsTheNextCommand(t *testing.T) {
 	if !strings.Contains(err.Error(), "cancelled while provisioning") {
 		t.Fatalf("error = %q", err)
 	}
+	if !errors.Is(err, core.ErrOperationCancelled) {
+		t.Fatalf("cancellation lost its identity: %v", err)
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	if len(commands) != 1 || commands[0] != "provision target" {
@@ -480,9 +482,7 @@ func TestCrossHarnessProvisionCancellationStopsTheNextCommand(t *testing.T) {
 }
 
 func TestResolveMoveKeepDirMatchesWorkerStartupForSubdirsNestedReposAndPlainDirs(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("#1291: local bare fixture; a Windows controller runs no local bare sessions")
-	}
+	skipLocalBareOnWindows(t)
 	temp := t.TempDir()
 	repo := filepath.Join(temp, "repo")
 	sub := filepath.Join(repo, "packages/app")
@@ -519,7 +519,7 @@ func TestResolveMoveKeepDirMatchesWorkerStartupForSubdirsNestedReposAndPlainDirs
 		requireNoError(t, err)
 		moveKeep, err := resolveMoveKeepDir(core.ProcessExecutor{}, &backend, sessionID, fixture.cwd)
 		requireNoError(t, err)
-		canonical, err := filepath.EvalSymlinks(moveKeep)
+		canonical, err := core.EvalSymlinks(moveKeep)
 		requireNoError(t, err)
 		if canonical != startupKeep {
 			t.Fatalf("Move keep dir must match worker startup MJ_KEEP_DIR for %s: %q != %q", fixture.label, canonical, startupKeep)

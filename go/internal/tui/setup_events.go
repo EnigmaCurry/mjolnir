@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
@@ -15,6 +14,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/chat"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
@@ -47,6 +47,17 @@ func (d *DashboardState) beginSettingsSection(section string, entry *string) {
 	dialog.prepare()
 	d.mode = ModeSetup{dialog}
 	d.takeSetupSubagentChoices()
+}
+
+// beginAddMachine opens Settings on Machines with the prompt for a new
+// machine's SSH destination already up: the one step every Add machine
+// control leads to, wherever it sits.
+func (d *DashboardState) beginAddMachine() {
+	d.beginSettingsSection("machines", nil)
+	if dialog := setupDialogMut(d.mode); dialog != nil {
+		dialog.add()
+		dialog.prepare()
+	}
 }
 
 // beginStagedSettings opens Settings on the page of the first edit with
@@ -235,8 +246,6 @@ func (d *DashboardState) GuardianStatsFinished(generation uint64, response core.
 		dialog.guardianStats = GuardianStatsStateFailed{message: err.Error()}
 		return
 	}
-	dialog.availableGpus = response.AvailableGpus
-	client.SetGuardianGpus(&dialog.draft, dialog.availableGpus)
 	dialog.guardianStats = GuardianStatsStateLoaded{stats: response.Stats}
 	if slices.Equal(dialog.path, []string{"guardian"}) {
 		dialog.prepare()
@@ -345,7 +354,7 @@ func (d *DashboardState) ApplyProfileHydration(key string, err error) {
 			d.profileHydrationErrors = map[string]string{}
 		}
 		d.profileHydrationErrors[key] = err.Error()
-		d.SetNotice(fmt.Sprintf("Profile capability hydration failed: %s", err.Error()))
+		d.SetNotice(l10n.F("Profile capability hydration failed: %s", err.Error()))
 	}
 }
 
@@ -427,7 +436,7 @@ func (d *DashboardState) handleSetupEvent(event tea.Msg, dialog *SetupDialog) Da
 			setupKeyCode(press.Key()) == 's' && setupKeyMods(press.Key()).Contains(tea.ModCtrl)
 		if saveShortcut {
 			if !review.canSave() {
-				message := "Choose 1–3 reviewers for automatic review."
+				message := l10n.T("Choose 1–3 reviewers for automatic review.")
 				review.saveError = &message
 				dialog.reviewEditor = review
 				d.mode = ModeSetup{dialog}
@@ -790,7 +799,18 @@ func (d *DashboardState) applySetupInteraction(dialog *SetupDialog, interaction 
 			chat.TextFieldApply(editor.input.text(), edit.Edit)
 		}
 	case activates(SetupControlField, SetupControlApply):
-		dialog.notice = setupErrorNotice(dialog.applyEditor())
+		addingMachine := dialog.editor != nil && dialog.editor.adding && slices.Equal(dialog.editor.path, []string{"machines"})
+		err := dialog.applyEditor()
+		dialog.notice = setupErrorNotice(err)
+		// A machine just added is asked at once what it can run: that it
+		// answers is the first thing its page should say.
+		if machineID, ok := dialog.machinePage(); ok && addingMachine && err == nil {
+			action = dialog.beginMachineCheck(machineID)
+		}
+	case activates(SetupControlCheckMachine):
+		if machineID, ok := dialog.machinePage(); ok {
+			action = dialog.beginMachineCheck(machineID)
+		}
 	case activates(SetupControlManagedSetup):
 		dialog.beginManagedSetup()
 	case activates(SetupControlManagedContinue) && dialog.managedSetup != nil:
@@ -852,10 +872,10 @@ func (d *DashboardState) applySetupInteraction(dialog *SetupDialog, interaction 
 		action = dialog.save(&d.profileCapabilities)
 	case activates(SetupControlDetectProfiles, SetupControlDetectRuntimes) && !dialog.discovering:
 		scope := DetectScopeProfiles
-		notice := "Looking for installed agents…"
+		notice := l10n.T("Looking for installed agents…")
 		if *activated == SetupControlDetectRuntimes {
 			scope = DetectScopeRuntimes
-			notice = "Looking for usable runtimes on every machine…"
+			notice = l10n.T("Looking for usable runtimes on every machine…")
 		}
 		dialog.discovering = true
 		dialog.notice = &notice
@@ -884,7 +904,7 @@ func (d *DashboardState) applySetupInteraction(dialog *SetupDialog, interaction 
 			Key:            offer.key,
 			MachineID:      offer.machineID,
 			Machine:        offer.machine,
-			Host:           machineHostLabel(offer.machineID, offer.machine),
+			Host:           client.MachineLabel(offer.machineID, offer.machine),
 			Upgrading:      offer.upgrading,
 			ProfileFile:    offer.profileFile,
 			ProfileWarning: offer.profileWarning,
@@ -913,8 +933,9 @@ func syncSubagentDiscoveryNotice(dialog *SetupDialog, unreachable *string) {
 	if len(dialog.path) == 0 || dialog.path[0] != "subagents" {
 		return
 	}
-	noticeIsDiscovery := dialog.notice != nil && strings.HasPrefix(*dialog.notice, "Discovery: ")
+	noticeIsDiscovery := dialog.notice != nil && dialog.discoveryNotice != nil && *dialog.notice == *dialog.discoveryNotice
 	if dialog.notice == nil || noticeIsDiscovery {
 		dialog.notice = unreachable
+		dialog.discoveryNotice = unreachable
 	}
 }

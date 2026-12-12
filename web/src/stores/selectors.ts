@@ -8,15 +8,16 @@ import type { Route } from './useUiStore';
 export const isSubagentSession = (row: SessionRow): boolean => Boolean(row.subagent_parent_id);
 
 /**
- * Sessions that need the person: a published notification card, or a failed
- * or unreachable session that needs a person. Sessions the person muted are
- * excluded. This is what decides the default screen; the Priority view
- * owns the richer ordering and dismissal handling.
+ * Sessions that need the person: a published notification card (a live
+ * vanilla elicitation always publishes one), or a failed or unreachable
+ * session that needs a person. Sessions the person muted are excluded.
+ * This is what decides the default screen; the Priority view owns the
+ * richer ordering.
  */
 export function attentionSessions(rows: Iterable<SessionRow>): SessionRow[] {
   const result: SessionRow[] = [];
   for (const row of rows) {
-    if (row.detail !== false && row.notifications_ignored === true) continue;
+    if (row.notifications_ignored === true) continue;
     if (row.notification_card) {
       result.push(row);
       continue;
@@ -25,6 +26,11 @@ export function attentionSessions(rows: Iterable<SessionRow>): SessionRow[] {
     if (failed && row.verdict.needs_person) result.push(row);
   }
   return result;
+}
+
+/** Open decisions count when their session is present and not muted, except review check-ins. */
+export function countsDecisionCard(card: DecisionCard, row: SessionRow | undefined): row is SessionRow {
+  return card.status === 'open' && row !== undefined && (card.kind === 'review_checkin' || row.notifications_ignored !== true);
 }
 
 export function attentionCount(
@@ -37,7 +43,7 @@ export function attentionCount(
   const byId = new Map(all.map(row => [row.id, row]));
   for (const card of cards ?? []) {
     const row = byId.get(card.session_id);
-    if (card.status === 'open' && row && (card.kind === 'review_checkin' || row.detail === false || row.notifications_ignored !== true)) ids.add(row.id);
+    if (countsDecisionCard(card, row)) ids.add(row.id);
   }
   return ids.size + (launchFailures?.length ?? 0);
 }

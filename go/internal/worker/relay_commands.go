@@ -22,6 +22,7 @@ import (
 	acpunstable "github.com/BrokkAi/acp-go/schema/unstable"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 )
 
 // retireSelectorValues removes the accepted model and/or effort from durable
@@ -1710,9 +1711,10 @@ func (r *DurableRelay) finishRelayLocalCommand(commandID string) error {
 	// retry that repeats this append is harmless because the projection keys
 	// the transcript line on this command, not on the event ordinal.
 	var notice *string
+	var noticeWords *l10n.Message
 	switch command := command.(type) {
 	case core.RelayCommandRecordNotice:
-		notice = &command.Text
+		notice, noticeWords = &command.Text, command.Words
 	case core.RelayCommandSetQuotaRecovery:
 		if command.Recovery != nil {
 			notice = &command.Recovery.Notice
@@ -1720,7 +1722,7 @@ func (r *DurableRelay) finishRelayLocalCommand(commandID string) error {
 	default:
 	}
 	if notice != nil {
-		if _, err := r.appendRelayEvent(&commandID, core.RelayObservationNotice{Message: *notice}); err != nil {
+		if _, err := r.appendRelayEvent(&commandID, core.RelayObservationNotice{Message: *notice, Words: noticeWords}); err != nil {
 			return err
 		}
 	}
@@ -2649,32 +2651,33 @@ func (r *DurableRelay) RecordCommandCompleted(commandID string, outcome core.Rel
 		(prompt.StopReason == core.AwaitingInputStopReason || prompt.StopReason == core.InferredFinishedStopReason)
 	// Report confirmed changes in the conversation on every surface. The
 	// command identity makes retries of this append project only once.
-	var notice *string
+	var notice *l10n.Message
 	switch command := dispatch.Command.(type) {
 	case core.RelayCommandSetConfig:
 		if _, configured := outcome.(core.RelayCommandOutcomeConfigured); configured {
-			message := fmt.Sprintf("%s set to %s", command.Key, command.Value)
+			message := l10n.Msg("%s set to %s", command.Key, command.Value)
 			notice = &message
 		}
 	case core.RelayCommandRestoreExecutionMode:
 		if _, configured := outcome.(core.RelayCommandOutcomeConfigured); configured {
-			message := "Execution policy restored"
+			message := l10n.Msg("Execution policy restored")
 			notice = &message
 		}
 	case core.RelayCommandSetSessionMode:
 		if _, set := outcome.(core.RelayCommandOutcomeSessionModeSet); set {
-			message := "Session mode: " + command.ModeID
+			message := l10n.Msg("Session mode: %s", command.ModeID)
 			notice = &message
 		}
 	case core.RelayCommandGoalControl:
 		if _, controlled := outcome.(core.RelayCommandOutcomeGoalControlled); controlled {
-			message := "Goal: " + command.Action.AsStr()
+			message := l10n.Msg("Goal: %s", command.Action.AsStr())
 			notice = &message
 		}
 	default:
 	}
 	if notice != nil {
-		if _, err := r.appendRelayEvent(&commandID, core.RelayObservationNotice{Message: *notice}); err != nil {
+		// The line carries its words, so each reader sees it in their language.
+		if _, err := r.appendRelayEvent(&commandID, core.RelayObservationNotice{Message: notice.English(), Words: notice}); err != nil {
 			return 0, err
 		}
 	}

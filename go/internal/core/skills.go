@@ -87,7 +87,7 @@ func SkillSourcesLayered(sharedDir, harnessHome string) SkillSources {
 
 // Describe names the sources for a diagnostic, as Rust's `{:?}` of the two
 // options shows them.
-func (s SkillSources) Describe(kind HarnessKind) string {
+func (s SkillSources) Describe(kind HarnessKind) string { //l10n:ignore names skill directories in errors and logs
 	optional := func(path *string) string {
 		if path == nil {
 			return "None"
@@ -253,8 +253,12 @@ func (a *SkillsArchive) State() SkillsSyncState {
 // Collection sorts entries, so two homes holding the same tree fingerprint
 // identically.
 func (a *SkillsArchive) Fingerprint() string {
-	sum := sha256.Sum256(a.Encode(SkillsArchiveFormatPlain))
-	return LowerHex(sum[:])
+	h := sha256.New()
+	_, _ = io.WriteString(h, plainMagic)
+	if err := a.writeBody(h); err != nil {
+		panic("hashing cannot fail")
+	}
+	return LowerHex(h.Sum(nil))
 }
 
 func (a *SkillsArchive) Encode(format SkillsArchiveFormat) []byte {
@@ -302,6 +306,14 @@ func (a *SkillsArchive) ensureFits(format SkillsArchiveFormat, tree string) erro
 	case SkillsArchiveFormatGzip:
 		if uint64(plain) > MaxSkillsTreeBytes {
 			return fmt.Errorf("%s is %d bytes uncompressed, above the %d byte limit", tree, plain, MaxSkillsTreeBytes)
+		}
+		bodyLen := uint64(plain - len(plainMagic))
+		// RFC 1952 uses 18 header/trailer bytes; Go flate flushes at
+		// 16384 tokens with 5 stored-block header bytes per block, plus
+		// up to 5 bytes for the closing empty stored block (header,
+		// length, and complement).
+		if bodyLen+(bodyLen/16384+1)*5+23+uint64(len(gzipMagic)) <= MaxSkillsArchiveBytes {
+			return nil
 		}
 		compressed := uint64(len(gzipMagic)) + gzipLen(a.writeBody)
 		if compressed > MaxSkillsArchiveBytes {
@@ -636,7 +648,7 @@ func collectTree(root string, prefix string, entries *[]SkillsEntry, walk walk, 
 		if err != nil {
 			return err
 		}
-		if metadata.Mode()&fs.ModeSymlink != 0 {
+		if ModeIsLink(metadata.Mode()) {
 			if links == linksSkip {
 				continue
 			}
@@ -687,11 +699,10 @@ func collectTree(root string, prefix string, entries *[]SkillsEntry, walk walk, 
 // skipSkillFile leaves one skill file out of a collection, saying so the
 // first time.
 func skipSkillFile(path string, problem string) {
-	message := "skills file " + problem + "; leaving it out of skills sync"
 	if firstReportOfSkippedSkill(path) {
-		slog.Warn(message, "path", path)
+		slog.Warn("leaving skills file out of skills sync", "problem", problem, "path", path)
 	} else {
-		slog.Debug(message, "path", path)
+		slog.Debug("leaving skills file out of skills sync", "problem", problem, "path", path)
 	}
 }
 
@@ -764,7 +775,7 @@ func installTree(home string, dir string, entries []*SkillsEntry, kept []string)
 	destination := filepath.Join(home, dir)
 	incoming := filepath.Join(home, dir+".hel-incoming")
 	retired := filepath.Join(home, dir+".hel-retired")
-	if metadata, err := os.Lstat(destination); err == nil && metadata.Mode()&fs.ModeSymlink != 0 {
+	if metadata, err := os.Lstat(destination); err == nil && ModeIsLink(metadata.Mode()) {
 		return fmt.Errorf("skills destination %s is a symbolic link", destination)
 	}
 	for _, path := range []string{incoming, retired} {

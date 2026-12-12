@@ -23,9 +23,7 @@ func moveStreamSHA(data []byte) string {
 func moveStreamPath(path string) *string { return &path }
 
 func TestStreamsOver128KiBThroughRealPipeWithSkipAndSHA256(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("unix only")
-	}
+	t.Parallel()
 	dir := t.TempDir()
 	srcArchive := filepath.Join(dir, "src.hel.zip")
 	dstArchive := filepath.Join(dir, "dst.hel.zip")
@@ -138,6 +136,7 @@ func TestStreamsOver128KiBThroughRealPipeWithSkipAndSHA256(t *testing.T) {
 }
 
 func TestRejectsSHA256MismatchAndTruncatedStream(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	srcArchive := filepath.Join(dir, "src.hel.zip")
 	dstArchive := filepath.Join(dir, "dst.hel.zip")
@@ -176,6 +175,7 @@ func TestRejectsSHA256MismatchAndTruncatedStream(t *testing.T) {
 }
 
 func TestRejectsSymlinkEscapeInKeepTarExtraction(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	badTar := filepath.Join(dir, "escape.tar")
 	dstKeep := filepath.Join(dir, "dst_keep")
@@ -206,9 +206,7 @@ func TestRejectsSymlinkEscapeInKeepTarExtraction(t *testing.T) {
 }
 
 func TestRejectsDanglingSymlinkAtExtractionTarget(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("unix only")
-	}
+	t.Parallel()
 	dir := t.TempDir()
 	outsideDir := t.TempDir()
 	outsideTarget := filepath.Join(outsideDir, "pwned.txt")
@@ -239,23 +237,30 @@ func TestRejectsDanglingSymlinkAtExtractionTarget(t *testing.T) {
 	if err := os.MkdirAll(dstKeep, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outsideTarget, filepath.Join(dstKeep, "secret.txt")); err != nil {
+	// The link at the extraction target leads to a file that does not exist
+	// on Unix. An ordinary Windows user cannot plant that, but can plant a
+	// junction there, which leads into the outside directory.
+	planted := filepath.Join(dstKeep, "secret.txt")
+	if runtime.GOOS == "windows" {
+		err = core.InstallDirectoryLink(outsideDir, planted)
+	} else {
+		err = os.Symlink(outsideTarget, planted)
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 
 	err = ExtractKeepTarStrict(tarPath, dstKeep)
 	if err == nil || !strings.Contains(err.Error(), "refusing symlink") {
-		t.Fatalf("dangling symlink at extraction target must be rejected, got %v", err)
+		t.Fatalf("a link at the extraction target must be rejected, got %v", err)
 	}
-	if checkpointExists(outsideTarget) {
-		t.Fatal("outside target must not be created through dangling symlink")
+	if entries, err := os.ReadDir(outsideDir); err != nil || len(entries) != 0 {
+		t.Fatalf("extraction wrote through the link: %v, %v", entries, err)
 	}
 }
 
 func TestPreservesExecutableAndPrivatePermissionsOnRoundTrip(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("unix only")
-	}
+	t.Parallel()
 	dir := t.TempDir()
 	srcArchive := filepath.Join(dir, "src.hel.zip")
 	dstArchive := filepath.Join(dir, "dst.hel.zip")
@@ -272,16 +277,24 @@ func TestPreservesExecutableAndPrivatePermissionsOnRoundTrip(t *testing.T) {
 	}
 	script := filepath.Join(srcKeep, "run.sh")
 	secret := filepath.Join(srcKeep, "secret.key")
+	readOnly := filepath.Join(srcKeep, "read-only.txt")
 	if err := os.WriteFile(script, []byte("#!/bin/sh\necho ok\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(secret, []byte("top-secret"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(readOnly, []byte("do not edit"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Chmod(script, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(secret, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Windows' one mode bit, its read-only attribute.
+	if err := os.Chmod(readOnly, 0o444); err != nil {
 		t.Fatal(err)
 	}
 
@@ -301,6 +314,21 @@ func TestPreservesExecutableAndPrivatePermissionsOnRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	readOnlyInfo, err := os.Stat(filepath.Join(dstKeep, "read-only.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := readOnlyInfo.Mode().Perm(); mode != 0o444 {
+		t.Fatalf("read-only mode must be preserved, got %o", mode)
+	}
+	if mode := scriptInfo.Mode().Perm(); mode&0o200 == 0 {
+		t.Fatalf("a writable file must stay writable, got %o", mode)
+	}
+	// Windows has no executable bit (a file runs by its extension) and no
+	// group or other bits; an owner-only ACL there is #1788.
+	if runtime.GOOS == "windows" {
+		return
+	}
 	if mode := scriptInfo.Mode().Perm(); mode != 0o755 {
 		t.Fatalf("executable mode must be preserved, got %o", mode)
 	}
@@ -310,6 +338,7 @@ func TestPreservesExecutableAndPrivatePermissionsOnRoundTrip(t *testing.T) {
 }
 
 func TestFailedReceiveLeavesExistingKeepDestIntact(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	srcArchive := filepath.Join(dir, "src.hel.zip")
 	dstArchive := filepath.Join(dir, "dst.hel.zip")
@@ -360,6 +389,7 @@ func TestFailedReceiveLeavesExistingKeepDestIntact(t *testing.T) {
 }
 
 func TestFailedArchivePersistRollsBackKeepDest(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	srcArchive := filepath.Join(dir, "src.hel.zip")
 	// Make dst_archive an existing directory so persisting the archive
@@ -408,9 +438,7 @@ func TestFailedArchivePersistRollsBackKeepDest(t *testing.T) {
 }
 
 func TestRejectsSymlinkedKeepAncestorsOnExportAndReceive(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("unix only")
-	}
+	t.Parallel()
 	dir := t.TempDir()
 	outside := filepath.Join(dir, "outside")
 	if err := os.MkdirAll(outside, 0o755); err != nil {
@@ -431,7 +459,7 @@ func TestRejectsSymlinkedKeepAncestorsOnExportAndReceive(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(badSrcCheckout, ".mj"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outside, filepath.Join(badSrcCheckout, ".mj/keep")); err != nil {
+	if err := core.InstallDirectoryLink(outside, filepath.Join(badSrcCheckout, ".mj/keep")); err != nil {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
@@ -445,7 +473,7 @@ func TestRejectsSymlinkedKeepAncestorsOnExportAndReceive(t *testing.T) {
 	if err := os.MkdirAll(badMJCheckout, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outside, filepath.Join(badMJCheckout, ".mj")); err != nil {
+	if err := core.InstallDirectoryLink(outside, filepath.Join(badMJCheckout, ".mj")); err != nil {
 		t.Fatal(err)
 	}
 	_, err = WriteMoveStream(&bytes.Buffer{}, srcArchive, moveStreamPath(filepath.Join(badMJCheckout, ".mj/keep/sess-1")), nil)
@@ -472,7 +500,7 @@ func TestRejectsSymlinkedKeepAncestorsOnExportAndReceive(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(badDstCheckout, ".mj"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outside, filepath.Join(badDstCheckout, ".mj/keep")); err != nil {
+	if err := core.InstallDirectoryLink(outside, filepath.Join(badDstCheckout, ".mj/keep")); err != nil {
 		t.Fatal(err)
 	}
 	dstArchive := filepath.Join(dir, "dst.hel.zip")

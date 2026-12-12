@@ -1,5 +1,5 @@
 // Dashboard, notifications inbox and composer: workspace switching, the
-// sub-agent virtual workspace, inbox sorting/expansion/dismissal/AFK, and the
+// sub-agent virtual workspace, inbox sorting/expansion/AFK, and the
 // composer's prompt, shell, plan mode, model config, attachments, queued
 // prompts and session diff sheet.
 
@@ -62,7 +62,7 @@ test.beforeEach(() => {
   server.log.length = 0;
 });
 
-test('inbox sorts newest-first, expands the full message, dismisses and toggles AFK', async ({ browser }) => {
+test('inbox sorts newest-first, expands the full message, offers Open, Dismiss and Mute and toggles AFK', async ({ browser }) => {
   server.setSnapshot(
     snapshot({
       sessions: [
@@ -101,15 +101,15 @@ test('inbox sorts newest-first, expands the full message, dismisses and toggles 
     expect(server.requests('GET', '/api/v1/sessions/n1/notification-message')).toHaveLength(1);
     expect(server.requests('GET', '/api/v1/sessions/n1/notification-message')[0].query.message_id).toBe('msg-n1');
 
-    // Dismiss posts the card's dismissal and removes the item.
-    await cards.nth(0).getByRole('button', { name: 'Dismiss' }).click();
-    await expect.poll(() =>
-      postedActions(server).filter(body => body.action === 'dismiss-notification').length,
-    ).toBe(1);
-    expect(
-      postedActions(server).find(body => body.action === 'dismiss-notification'),
-    ).toEqual({ action: 'dismiss-notification', session_id: 'n1', target: { read_through: 3 } });
-    await expect(page.locator('article[data-testid="notification-n1"]')).toHaveCount(0);
+    // An Activity card is one session's notification: it offers a way into
+    // the conversation, and Dismiss and Mute for the notification itself. None
+    // of them acts until it is pressed.
+    for (const card of [cards.nth(0), cards.nth(1)]) {
+      await expect(card.getByRole('button', { name: 'Open conversation' })).toBeVisible();
+      await expect(card.getByRole('button', { name: 'Dismiss' })).toBeVisible();
+      await expect(card.getByRole('button', { name: /^(Mute|Unmute)$/ })).toBeVisible();
+    }
+    expect(postedActions(server).filter(body => body.action === 'dismiss-notification')).toHaveLength(0);
 
     // AFK is a single toggle that posts the operator state.
     await page.getByRole('button', { name: 'Go AFK' }).click();

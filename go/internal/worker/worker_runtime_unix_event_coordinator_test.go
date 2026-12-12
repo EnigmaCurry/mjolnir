@@ -2,7 +2,7 @@
 // runtime event channel, as Rust's coordinator owns (and drops) the receiver
 // (mj-worker/src/worker_runtime/unix.rs, start_bridge).
 
-//go:build unix
+//go:build unix || windows
 
 package worker
 
@@ -22,7 +22,7 @@ import (
 // recording the review.
 func TestAStoppedEventCoordinatorRefusesNewReservations(t *testing.T) {
 	temp := t.TempDir()
-	durable, err := DurableRelayOpen(temp, "stopped-coordinator", "test")
+	durable, err := openRelay(t, temp, "stopped-coordinator", "test")
 	if err != nil {
 		t.Fatal(err)
 	}

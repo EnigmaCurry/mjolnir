@@ -1,7 +1,6 @@
 package core
 
 import (
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -130,24 +129,22 @@ type DecisionCard struct {
 	ContextQA      []DecisionQA            `json:"context_qa,omitempty"`
 }
 
+func (p DecisionProposalInput) IsReviewCheckin() bool {
+	return p.ReviewCheckin || strings.TrimSpace(p.ReviewRoot) != ""
+}
+
 // IsReviewCheckin reports whether this card is owned by reviewhost for a
 // Round-3 design-fragility check-in gate.
 func (c DecisionCard) IsReviewCheckin() bool {
 	return c.Kind == DecisionCardKindReviewCheckin
 }
 
-func ReviewCheckinDecisionID(reviewID, root string) string {
-	sum := sha256.Sum256([]byte(reviewID + "\x00" + root))
-	return fmt.Sprintf("dec_review_%x", sum[:8])
-}
+// InvalidDecisionResponse is an answer to a decision card that the card does
+// not accept. The HTTP surface answers it as a bad request; it reads the
+// type, never the sentence.
+type InvalidDecisionResponse string
 
-func ReviewCheckinDefaultOptions() []DecisionOption {
-	return []DecisionOption{
-		{ID: "continue", Label: "Continue", Consequence: "Continue fixing findings on the current approach."},
-		{ID: "redesign", Label: "Redesign", Consequence: "Pause and simplify or redesign the approach."},
-		{ID: "subset", Label: "Push a clean subset", Consequence: "Push a clean subset first while tricky pieces iterate."},
-	}
-}
+func (e InvalidDecisionResponse) Error() string { return string(e) }
 
 func ValidateDecisionResponse(c DecisionCard, kind DecisionResponseKind, optionID, note string, resolvedAtMs int64) (MailboxEvent, error) {
 	switch kind {
@@ -160,21 +157,21 @@ func ValidateDecisionResponse(c DecisionCard, kind DecisionResponseKind, optionI
 			}
 		}
 		if !found {
-			return MailboxEvent{}, fmt.Errorf("invalid option")
+			return MailboxEvent{}, InvalidDecisionResponse("invalid option")
 		}
 	case DecisionResponseKindNote:
 		if optionID != "" || strings.TrimSpace(note) == "" {
-			return MailboxEvent{}, fmt.Errorf("invalid note")
+			return MailboxEvent{}, InvalidDecisionResponse("invalid note")
 		}
 	case DecisionResponseKindDismiss:
 		if c.IsReviewCheckin() {
-			return MailboxEvent{}, fmt.Errorf("invalid dismissal: review check-in cards cannot be dismissed")
+			return MailboxEvent{}, InvalidDecisionResponse("invalid dismissal: review check-in cards cannot be dismissed")
 		}
 		if optionID != "" || note != "" {
-			return MailboxEvent{}, fmt.Errorf("invalid dismissal")
+			return MailboxEvent{}, InvalidDecisionResponse("invalid dismissal")
 		}
 	default:
-		return MailboxEvent{}, fmt.Errorf("invalid response kind")
+		return MailboxEvent{}, InvalidDecisionResponse("invalid response kind")
 	}
 	event := DecisionResponseMailboxEvent(c, kind, optionID, note, resolvedAtMs)
 	if err := ValidateDecisionResponseBudget(event); err != nil {
@@ -255,6 +252,8 @@ type DecisionProposalInput struct {
 	Options        []DecisionOption        `json:"options"`
 	Evidence       []DecisionEvidenceBlock `json:"evidence,omitempty"`
 	ContextQA      []DecisionQA            `json:"context_qa,omitempty"`
+	ReviewCheckin  bool                    `json:"review_checkin,omitempty"`
+	ReviewRoot     string                  `json:"review_root,omitempty"`
 }
 type DecisionAppendInput struct {
 	Evidence  []DecisionEvidenceBlock `json:"evidence,omitempty"`

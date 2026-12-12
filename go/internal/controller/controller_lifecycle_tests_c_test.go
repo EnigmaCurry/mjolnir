@@ -40,22 +40,6 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/store"
 )
 
-// Rust: `#[cfg_attr(windows, ignore = reason)]`.
-func lifecycleCSkipOnWindows(t *testing.T, reason string) {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip(reason)
-	}
-}
-
-// Rust: `#[cfg(unix)]`.
-func lifecycleCRequireUnix(t *testing.T) {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("Rust: #[cfg(unix)]")
-	}
-}
-
 // Rust: `#[cfg(target_os = "linux")]`.
 func lifecycleCRequireLinux(t *testing.T) {
 	t.Helper()
@@ -63,9 +47,6 @@ func lifecycleCRequireLinux(t *testing.T) {
 		t.Skip(`Rust: #[cfg(target_os = "linux")]`)
 	}
 }
-
-// The windows `ignore` reason of the tests that run a local bare fixture.
-const lifecycleCLocalBareIgnored = "#1291: local bare fixture; a Windows controller runs no local bare sessions"
 
 // Rust `Result::unwrap_err` / `expect_err`: an `Ok` is the test's failure.
 func lifecycleCError(t *testing.T, err error, what string) error {
@@ -121,7 +102,7 @@ func lifecycleCGit(directory string, args ...string) string {
 }
 
 func TestSuspendWithoutCheckpointRunsBeforeCloseBeforeParentTeardown(t *testing.T) {
-	lifecycleCSkipOnWindows(t, lifecycleCLocalBareIgnored)
+	skipLocalBareOnWindows(t)
 	if !inIsolatedStore(t) {
 		return
 	}
@@ -224,7 +205,7 @@ func TestSuspendWithoutCheckpointRefusalDoesNotInvokeBeforeClose(t *testing.T) {
 	session := store.CheckpointTestSession(sessionID)
 	session.State = core.SessionStateRunning
 	session.TargetTemplateID = "local"
-	session.Target = core.TargetLocatorLocalBare{WorkerRoot: "/workers/" + sessionID}
+	session.Target = core.TargetLocatorLocalBare{WorkerRoot: core.LocalPathFixture("/workers/" + sessionID)}
 	session.Checkpoint = &core.CheckpointMetadata{
 		ArchivePath:   archivePath,
 		Sha256:        "0000000000000000000000000000000000000000000000000000000000000000",
@@ -264,7 +245,7 @@ func TestSuspendWithoutCheckpointRefusalDoesNotInvokeBeforeClose(t *testing.T) {
 }
 
 func TestSuspendPreflightAndCaptureAlignSessionKeepDirShownConsent(t *testing.T) {
-	lifecycleCSkipOnWindows(t, lifecycleCLocalBareIgnored)
+	skipLocalBareOnWindows(t)
 	if !inIsolatedStore(t) {
 		return
 	}
@@ -384,7 +365,7 @@ type moveKeepPreflightLegacyCaptureConsent struct {
 
 // Hard-won: #1660: Move asked for discard consent for files its keep stream carries.
 func TestMoveKeepPreflightAndCaptureShareSourceSelection(t *testing.T) {
-	lifecycleCRequireUnix(t)
+	skipLocalBareOnWindows(t)
 	name := "move_keep_preflight_and_capture_share_source_selection"
 	if !inIsolatedStore(t) {
 		return
@@ -396,7 +377,7 @@ func TestMoveKeepPreflightAndCaptureShareSourceSelection(t *testing.T) {
 	// directory (`/var` is `/private/var`): Git reports the resolved top
 	// level, and the keep stream must still match the recorded checkout.
 	requireNoError(t, os.Mkdir(filepath.Join(temp, "resolved"), 0o777))
-	requireNoError(t, os.Symlink(filepath.Join(temp, "resolved"), filepath.Join(temp, "linked")))
+	requireNoError(t, core.InstallDirectoryLink(filepath.Join(temp, "resolved"), filepath.Join(temp, "linked")))
 	directory := filepath.Join(temp, "linked")
 	origin, repo := initManagedCloneWithOrigin(t, directory, name)
 	sourceRoot, err := checkpoint.SessionKeepDir(repo, name)
@@ -547,14 +528,14 @@ func TestMoveKeepPreflightAndCaptureShareSourceSelection(t *testing.T) {
 }
 
 func TestSuspendRefusalIncludesPathsForGroupedExternalWorktrees(t *testing.T) {
-	lifecycleCRequireUnix(t)
+	skipLocalBareOnWindows(t)
 	name := "suspend_refusal_includes_paths_for_grouped_external_worktrees"
 	if !inIsolatedStore(t) {
 		return
 	}
 	installIsolatedWriter(t)
 	// Git reports canonical worktree paths, including macOS /private/var.
-	fixtureRoot, err := filepath.EvalSymlinks(t.TempDir())
+	fixtureRoot, err := core.EvalSymlinks(t.TempDir())
 	requireNoError(t, err)
 	origin, repo := initManagedCloneWithOrigin(t, fixtureRoot, name)
 	worktrees := []string{

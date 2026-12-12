@@ -1,7 +1,7 @@
 // Port of the staged_reload_tests and reload_boot_tests modules of
 // mj-worker/src/worker_runtime/unix/dispatch.rs.
 
-//go:build unix
+//go:build unix || windows
 
 package worker
 
@@ -29,7 +29,7 @@ func stagedReloadRequest(request core.RelayRequest) core.RelayRequestEnvelope {
 
 func stagedReloadSetup(t *testing.T, root string) (*RelayCell, core.WorkerLaunchConfig, string) {
 	t.Helper()
-	durable, err := DurableRelayOpen(root, "session-1", "1.0.0")
+	durable, err := openRelay(t, root, "session-1", "1.0.0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,6 +134,7 @@ func stagedReloadLiveBytes(t *testing.T, root string) [][]byte {
 }
 
 func TestReloadAndMemoryRequestsShareTheReplicaPermit(t *testing.T) {
+	skipOnWindows(t, windowsLacksInPlaceReload)
 	root := t.TempDir()
 	_, launch, store := stagedReloadSetup(t, root)
 	memory := core.ProjectMemoryLaunchConfig{
@@ -322,6 +323,7 @@ func TestReloadCommitRefusedBusyWrongStoreAndPrivatePreparationLeaveLiveFilesInt
 }
 
 func TestReloadCommitRetryReportsInProgressAfterCandidateWasConsumed(t *testing.T) {
+	skipOnWindows(t, windowsLacksInPlaceReload)
 	root := t.TempDir()
 	relay, launch, store := stagedReloadSetup(t, root)
 	stagedReloadHold(t, relay, store)
@@ -387,6 +389,7 @@ func TestReloadCommitRetryReportsInProgressAfterCandidateWasConsumed(t *testing.
 }
 
 func TestReloadCommitSessionFaultReturnsTypedFailureAndWorkerStartupExit(t *testing.T) {
+	skipOnWindows(t, windowsLacksInPlaceReload)
 	root := t.TempDir()
 	relay, launch, store := stagedReloadSetup(t, root)
 	stagedReloadHold(t, relay, store)
@@ -472,7 +475,7 @@ func TestReloadCommitSessionFaultReturnsTypedFailureAndWorkerStartupExit(t *test
 // Hard-won: in-place Move: boot configuration promoted a terminal reload failure.
 func TestFailedAfterCommitSurvivesBootAndLaterErrorResponse(t *testing.T) {
 	root := t.TempDir()
-	durable, err := DurableRelayOpen(root, "session-1", "1.0.0")
+	durable, err := openRelay(t, root, "session-1", "1.0.0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -486,7 +489,7 @@ func TestFailedAfterCommitSurvivesBootAndLaterErrorResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	durable.Shutdown()
-	reopened, err := DurableRelayOpen(root, "session-1", "1.0.0")
+	reopened, err := openRelay(t, root, "session-1", "1.0.0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -539,7 +542,7 @@ func TestFailedAfterCommitSurvivesBootAndLaterErrorResponse(t *testing.T) {
 
 func TestReloadCommitReadyAfterBootSettlesTheDurableHold(t *testing.T) {
 	root := t.TempDir()
-	durable, err := DurableRelayOpen(root, "session-1", "1.0.0")
+	durable, err := openRelay(t, root, "session-1", "1.0.0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -553,7 +556,7 @@ func TestReloadCommitReadyAfterBootSettlesTheDurableHold(t *testing.T) {
 		t.Fatal(err)
 	}
 	durable.Shutdown()
-	reopened, err := DurableRelayOpen(root, "session-1", "1.0.0")
+	reopened, err := openRelay(t, root, "session-1", "1.0.0")
 	if err != nil {
 		t.Fatal(err)
 	}

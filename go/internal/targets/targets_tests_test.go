@@ -103,11 +103,38 @@ func (e *testExecutor) NotifyNotice(notice string) {
 
 // skipOnWindows is Rust's `#[cfg_attr(windows, ignore = ...)]` and
 // `#[cfg(unix)]` on a test.
-func skipOnWindows(t *testing.T, reason string) {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip(reason)
+// targetsHelperKey names what TestTargetsHelperProcess does when this test
+// binary is started again as a command's child.
+const targetsHelperKey = "MJ_TARGETS_TEST_HELPER"
+
+// TestTargetsHelperProcess is not a test: helperCommand starts this binary
+// again to run it, a child every platform can start, where `sh -c` exists
+// only on Unix. It sleeps for 30 seconds without reading its input, or
+// prints `ready`.
+func TestTargetsHelperProcess(t *testing.T) {
+	switch os.Getenv(targetsHelperKey) {
+	case "":
+		return
+	case "sleep":
+		time.Sleep(30 * time.Second)
+	case "ready":
+		fmt.Print("ready")
 	}
+	os.Exit(0)
+}
+
+// helperCommand is a command that runs TestTargetsHelperProcess as action.
+func helperCommand(t *testing.T, action string) core.CommandSpec {
+	t.Helper()
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := core.NewCommandSpec(program, []string{"-test.run=^TestTargetsHelperProcess$"})
+	// A race-built binary sleeps atexit_sleep_ms (1000 by default) before it
+	// exits, so a child would not answer inside a one-second deadline.
+	command.Env = map[string]string{targetsHelperKey: action, "GORACE": "atexit_sleep_ms=0"}
+	return command
 }
 
 // skipUnlessLinux is Rust's `#[cfg(target_os = "linux")]` on a test.
@@ -115,6 +142,17 @@ func skipUnlessLinux(t *testing.T) {
 	t.Helper()
 	if runtime.GOOS != "linux" {
 		t.Skip("Linux only")
+	}
+}
+
+// skipLocalBareOnWindows skips a test whose subject is a local bare
+// session's worker root in its POSIX form. #1291: the test runs on Windows
+// once Milestone 5 of .agents/plans/windows-local-sessions.md gives it a
+// Windows fixture.
+func skipLocalBareOnWindows(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("#1291: records a local bare session in its POSIX form; its Windows fixture is Milestone 5 of .agents/plans/windows-local-sessions.md")
 	}
 }
 
@@ -174,17 +212,14 @@ func assertStreamsToEOF(t *testing.T, executor core.CommandExecutor) {
 }
 
 func TestProcessExecutorCompletesAStreamAgainstAChildThatReadsToEOF(t *testing.T) {
-	skipOnWindows(t, "#1297: runs sh, du or touch on the controller")
 	assertStreamsToEOF(t, core.ProcessExecutor{})
 }
 
 func TestCancellableExecutorCompletesAStreamAgainstAChildThatReadsToEOF(t *testing.T) {
-	skipOnWindows(t, "#1297: runs sh, du or touch on the controller")
 	assertStreamsToEOF(t, core.NewCancellableProcessExecutor(new(atomic.Bool)))
 }
 
 func TestCancellableExecutorDrainsLargeStdoutAndStderrConcurrently(t *testing.T) {
-	skipOnWindows(t, "Unix only")
 	command := core.NewCommandSpec("sh", []string{
 		"-c",
 		"head -c 131072 /dev/zero | tr '\\000' x; head -c 131072 /dev/zero | tr '\\000' y >&2",
@@ -1036,9 +1071,6 @@ func TestBatchedPreflightParserKeepsMultilineAndNoisyProbeOutput(t *testing.T) {
 }
 
 func TestTheSharedPreflightProbeHelperFramesLargeNoisyOutputFromARealShell(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Unix only")
-	}
 	// Both streams exceed a pipe buffer, so a helper that wrote all of one
 	// before reading the other would deadlock here.
 	script := ProbeHelperSh + "probe big sh -c 'i=0; while [ $i -lt 4000 ]; do echo \"line $i of stdout padding padding\"; echo \"line $i of stderr padding padding\" >&2; i=$((i+1)); done; exit 7'\nprobe after true\nexit 0\n"

@@ -33,7 +33,7 @@ func StoragePath(path []string) []string {
 // The Interface page's settings live at the root (`theme`) or under `keys`
 // (`keys.prefix`); every other setting's stored path is its page path.
 func PagePath(path []string) []string {
-	if len(path) == 1 && (path[0] == "theme" || path[0] == "spinner" || path[0] == "sessions_side") {
+	if len(path) == 1 && (path[0] == "theme" || path[0] == "spinner" || path[0] == "sessions_side" || path[0] == "language") {
 		return []string{"interface", path[0]}
 	}
 	if len(path) == 2 && path[0] == "keys" && path[1] == "prefix" {
@@ -90,7 +90,6 @@ func DraftOpen(config *core.Config) (original, draft any) {
 func ConfigFromDraft(draft any) (core.Config, error) {
 	draft = settingsClone(draft)
 	root := draft.(jsonvalue.Object)
-	root.SwapDelete("__guardian_gpus")
 	root.SwapDelete("_subagent_options")
 	root.SwapDelete("_reviewer_options")
 	root.SwapDelete("_review_action_reason")

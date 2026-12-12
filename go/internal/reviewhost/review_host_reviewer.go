@@ -16,6 +16,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/review"
 	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
 )
@@ -84,7 +85,7 @@ func (p *PreparationStages) enter(sessionID string, stage string) *preparationSt
 	p.mu.Lock()
 	p.current = &preparationStageEntry{stage: stage, started: started}
 	p.mu.Unlock()
-	slog.Info("review preparation stage started", "session_id", sessionID, "stage", stage)
+	slog.Debug("review preparation stage started", "session_id", sessionID, "stage", stage)
 	return &preparationStage{sessionID: sessionID, stage: stage, started: started}
 }
 
@@ -109,7 +110,7 @@ type preparationStage struct {
 
 // release is Rust's Drop: it logs that the stage ended.
 func (g *preparationStage) release() {
-	slog.Info("review preparation stage ended", "session_id", g.sessionID, "stage", g.stage, "elapsed_ms", time.Since(g.started).Milliseconds())
+	slog.Debug("review preparation stage ended", "session_id", g.sessionID, "stage", g.stage, "elapsed_ms", time.Since(g.started).Milliseconds())
 }
 
 // ReviewScope is which repositories a review covers, as its requester asked.
@@ -429,25 +430,25 @@ func StartRefusalNotice(reason string) string {
 
 // ResolutionNotice is the transcript line a resolution leaves behind, when it
 // adds information; false when it adds none.
-func ResolutionNotice(phase core.TurnReviewPhase, lastVerdict core.ReviewVerdict) (string, bool) {
+func ResolutionNotice(phase core.TurnReviewPhase, lastVerdict core.ReviewVerdict) (l10n.Message, bool) {
 	resolved, isResolved := phase.(core.TurnReviewPhaseResolved)
 	if !isResolved {
-		return "", false
+		return l10n.Message{}, false
 	}
 	switch resolved.Resolution {
 	case core.ResolutionCompleted:
 		if failed, isFailed := lastVerdict.(core.ReviewVerdictFailed); isFailed {
-			return fmt.Sprintf("Review failed: %s", failed.Reason), true
+			return l10n.Msg("Review failed: %s", failed.Reason), true
 		}
-		return "", false
+		return l10n.Message{}, false
 	default:
 		switch verdict := lastVerdict.(type) {
 		case core.ReviewVerdictClean:
-			return "Review cancelled: stopped waiting for approval recording. The worker may already have recorded approval; if it did, the push is allowed. Otherwise, request review again.", true
+			return l10n.Msg("Review cancelled: stopped waiting for approval recording. The worker may already have recorded approval; if it did, the push is allowed. Otherwise, request review again."), true
 		case core.ReviewVerdictFailed:
-			return fmt.Sprintf("Review failed: %s. The change stays unreviewed", shortFailureReason(verdict.Reason)), true
+			return l10n.Msg("Review failed: %s. The change stays unreviewed", shortFailureReason(verdict.Reason)), true
 		default:
-			return "Review cancelled", true
+			return l10n.Msg("Review cancelled"), true
 		}
 	}
 }
@@ -472,11 +473,12 @@ func shortFailureReason(reason string) string {
 
 // SeedFromSession is the review's task and user messages from the session
 // transcript: the latest user prompt is the task, and every user message since
-// the last context boundary is intent. Nothing the primary agent wrote is
-// included. The declined findings for the captured repositories are added when
-// the review starts.
+// the last context boundary is intent. Delivered decision responses quote the
+// agent-written card for reference; only the selection and note are user-authored.
+// Declined findings for captured repositories are added when the review starts.
 func SeedFromSession(session *core.MaterializedSession) core.TurnReviewSeed {
 	task := ""
+	latestDecision := ""
 	userMessages := []core.UserMessage{}
 	var contextStart uint64
 	for _, item := range session.Transcript {
@@ -487,6 +489,14 @@ func SeedFromSession(session *core.MaterializedSession) core.TurnReviewSeed {
 	for _, item := range session.Transcript {
 		if contextStart != 0 && item.Position <= contextStart {
 			continue
+		}
+		if msg, ok := item.Body.(core.TranscriptBodyMessage); ok && msg.Event != nil && msg.Event.IsDecisionResponse() {
+			if raw, ok := msg.Event.MessageText(); ok {
+				if text := strings.TrimSpace(raw); text != "" {
+					userMessages = append(userMessages, core.UserMessagePrompt(text))
+					latestDecision = text
+				}
+			}
 		}
 		user, isUser := item.Body.(core.TranscriptBodyUser)
 		if !isUser {
@@ -505,6 +515,9 @@ func SeedFromSession(session *core.MaterializedSession) core.TurnReviewSeed {
 		// current steering prompt from an earlier requirement. `task`
 		// separately identifies the latest outer prompt.
 		userMessages = append(userMessages, core.UserMessagePrompt(text))
+	}
+	if task == "" {
+		task = latestDecision
 	}
 	return core.TurnReviewSeed{
 		Task:         task,

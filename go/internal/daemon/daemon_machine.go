@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"runtime"
 	"time"
 
 	"github.com/BrokkAi/mjolnir/go/internal/accounts"
@@ -144,12 +143,11 @@ func (r *RuntimeState) MachineDiscoverSetup(ctx context.Context, request client.
 						Label:       runtimeProbe.Kind.Label(),
 						Detail:      runtimeProbe.Detail,
 						Remediation: runtimeProbe.Remediation,
+						Unsupported: runtimeProbe.Status == setup.CheckStatusUnsupported,
 					})
 				}
 			}
-			if runtime.GOOS != "windows" {
-				config.Targets["localhost"] = core.TargetTemplateLocalBare{}
-			}
+			config.Targets["localhost"] = core.TargetTemplateLocalBare{}
 		default:
 			panic(fmt.Sprintf("unknown detect scope %q", request.Scope))
 		}
@@ -286,6 +284,7 @@ func machineRuntimeProbe(probe setup.MachineProbe) wiretypes.MachineRuntimeProbe
 				Label:       runtimeProbe.Kind.Label(),
 				Detail:      runtimeProbe.Detail,
 				Remediation: runtimeProbe.Remediation,
+				Unsupported: runtimeProbe.Status == setup.CheckStatusUnsupported,
 			})
 		}
 		finding = wiretypes.MachineFindingAnswered{Runtimes: runtimes, Rejected: rejected}

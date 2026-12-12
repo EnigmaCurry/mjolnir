@@ -10,6 +10,7 @@ package chat
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -23,6 +24,7 @@ import (
 	uv "github.com/charmbracelet/ultraviolet"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/serdejson"
 )
 
@@ -682,6 +684,11 @@ func newElicitationDialog(request core.ElicitationRequest) *elicitationDialog {
 	values := make([]fieldValue, len(request.Fields))
 	for i := range request.Fields {
 		values[i] = defaultValue(&request.Fields[i])
+		// A permission is always picked on purpose, as on the web card.
+		// Workers before 6fefea316 sent every permission form a default.
+		if single, ok := values[i].(*fieldValueSingle); ok && request.ToolPermission != nil {
+			single.Selected = nil
+		}
 	}
 	optionCursors := make([]int, len(values))
 	for i, value := range values {
@@ -983,7 +990,6 @@ func (d *elicitationDialog) handleKeyInView(key tea.KeyMsg) *core.ElicitationRes
 			}
 			if focused, ok := d.view.form.Focused(); code == tea.KeyEnter && modifiers == 0 &&
 				ok && focused.kind == elicitationControlKindField {
-				d.pickCursorWhenEmpty()
 				return d.answerAndNext()
 			}
 		}
@@ -1033,7 +1039,6 @@ func (d *elicitationDialog) applyInteraction(interaction Interaction[elicitation
 		case elicitationControlKindCancel:
 			return cancel
 		case elicitationControlKindField:
-			d.pickCursorWhenEmpty()
 			return d.answerAndNext()
 		}
 	case InteractionCancel[elicitationControl]:
@@ -1093,11 +1098,13 @@ func (d *elicitationDialog) handleMouseInView(mouse tea.MouseMsg, now time.Time)
 	// The dialog alone decides double-clicks on pages that pick on purpose:
 	// a second click on the cell of the last option click, within the
 	// interval, is a double-click on the option drawn there then, whatever
-	// the first click has since reflowed onto that cell.
+	// the first click has since reflowed onto that cell. The second click
+	// must be one the form completed (pressed and released on one control);
+	// a release after a press elsewhere confirms nothing.
 	if click && d.view.lastOptionClick != nil {
 		first := *d.view.lastOptionClick
 		d.view.lastOptionClick = nil
-		if first.column == event.X && first.row == event.Y && now.Sub(first.at) <= DoubleClickInterval {
+		if result.Action != nil && first.column == event.X && first.row == event.Y && now.Sub(first.at) <= DoubleClickInterval {
 			return d.doubleClickOption(first.field, first.option)
 		}
 	}
@@ -1262,9 +1269,9 @@ type elicitationAction struct {
 
 func (d *elicitationDialog) actions() [3]elicitationAction {
 	return [3]elicitationAction{
-		{elicitationControlSubmit, "Answer & Next", true},
-		{elicitationControlPrevious, "Previous", d.confirmingUnanswered || d.currentQuestion > 0},
-		{elicitationControlCancel, "Cancel", true},
+		{elicitationControlSubmit, l10n.T("Answer & Next"), true},
+		{elicitationControlPrevious, l10n.T("Previous"), d.confirmingUnanswered || d.currentQuestion > 0},
+		{elicitationControlCancel, l10n.T("Cancel"), true},
 	}
 }
 
@@ -1334,7 +1341,8 @@ func (d *elicitationDialog) goBack() {
 func (d *elicitationDialog) promptText() string {
 	if d.confirmingUnanswered {
 		unanswered := d.unanswered()
-		text := fmt.Sprintf("Submit with %d unanswered questions?\n\n", len(unanswered))
+		// The English has always said "questions" for one as well.
+		text := l10n.Count(len(unanswered), "Submit with %d unanswered question?", "Submit with %d unanswered questions?", len(unanswered)) + "\n\n"
 		for _, index := range unanswered {
 			text += fmt.Sprintf("%d. %s\n", index+1, d.req.Fields[d.displayFields[index].field].Title)
 		}
@@ -1344,7 +1352,7 @@ func (d *elicitationDialog) promptText() string {
 		field := &d.req.Fields[d.displayFields[d.currentQuestion].field]
 		text := field.Title
 		if field.Required {
-			text += " (required)"
+			text = l10n.F("%s (required)", field.Title)
 		}
 		if field.Description != nil {
 			text += "\n" + *field.Description
@@ -1369,10 +1377,9 @@ func (d *elicitationDialog) selectOption(selected int) {
 		return
 	}
 	d.optionCursors[display.field] = selected
-	// Beside its own text field, a pick is a deliberate act (Space, a click,
-	// or Enter with nothing picked): moving the cursor, on the way to the
-	// text row or back, never picks an option the user did not choose.
-	if display.alongside {
+	// Where a pick is deliberate (Space or a click), moving the cursor with
+	// the arrows or the wheel never picks an option the user did not choose.
+	if d.picksOnPurpose(display) {
 		return
 	}
 	value, ok := d.values[display.field].(*fieldValueSingle)
@@ -1515,38 +1522,13 @@ func (d *elicitationDialog) doubleClickOption(index, option int) *core.Elicitati
 	return d.answerAndNext()
 }
 
-// picksOnPurpose reports whether display is a single-select beside its own
-// text field, where a pick is deliberate: ↑/↓ move only the cursor, Space or
-// a click toggles the option under it, and Enter answers with what is there.
+// picksOnPurpose reports whether display is a single-select where a pick is
+// deliberate: a tool permission, or a choice beside its own text field. ↑/↓
+// and the wheel move only the cursor, Space or a click picks the option under
+// it, and Enter answers with what is there.
 func (d *elicitationDialog) picksOnPurpose(display displayField) bool {
 	_, single := d.values[display.field].(*fieldValueSingle)
-	return display.alongside && single
-}
-
-// pickCursorWhenEmpty: Enter on a page that picks on purpose answers with
-// the pick and the text already there. Only when that answer would be
-// empty, with nothing picked and the text blank, does it take the option
-// under the cursor, as Enter does on any other list.
-func (d *elicitationDialog) pickCursorWhenEmpty() {
-	index := d.focusIndex()
-	if index >= len(d.displayFields) {
-		return
-	}
-	display := d.displayFields[index]
-	if !d.picksOnPurpose(display) {
-		return
-	}
-	cursor := d.optionCursors[display.field]
-	optionCount, _ := selectOptionCount(&d.req.Fields[display.field])
-	textBlank := true
-	if display.custom != nil {
-		value, ok := d.values[*display.custom].(*fieldValueText)
-		textBlank = ok && strings.TrimSpace(value.Input.Value()) == ""
-	}
-	if single, ok := d.values[display.field].(*fieldValueSingle); ok && cursor < optionCount && textBlank && single.Selected == nil {
-		single.Selected = &cursor
-		d.confirmed.remove(d.currentQuestion)
-	}
+	return single && (display.alongside || d.req.ToolPermission != nil)
 }
 
 func (d *elicitationDialog) toggleCurrent() {
@@ -1658,7 +1640,7 @@ func (d *elicitationDialog) questionContent(displayIndex int) (map[string]core.E
 		}
 	}
 	if owner := &d.req.Fields[display.field]; owner.Required && len(content) == 0 {
-		return nil, fmt.Errorf("%s is required", owner.Title)
+		return nil, errors.New(l10n.F("%s is required", owner.Title))
 	}
 	return content, nil
 }
@@ -1686,7 +1668,7 @@ func (d *elicitationDialog) answerAndNext() *core.ElicitationResponse {
 	for _, index := range unanswered {
 		if field := &d.req.Fields[d.displayFields[index].field]; field.Required {
 			d.focusControl(index)
-			message := fmt.Sprintf("%s is required", field.Title)
+			message := l10n.F("%s is required", field.Title)
 			d.error = &message
 			return nil
 		}
@@ -1892,9 +1874,6 @@ func defaultValue(field *core.ElicitationField) fieldValue {
 					break
 				}
 			}
-		} else if len(kind.Options) > 0 {
-			first := 0
-			value.Selected = &first
 		}
 		return value
 	case core.ElicitationFieldKindMultiSelect:
@@ -1942,7 +1921,7 @@ func rustFloatDisplay(value float64) string {
 // is left empty, or why it cannot be sent.
 func validatedValue(field *core.ElicitationField, value fieldValue) (core.ElicitationValue, error) {
 	missing := func() (core.ElicitationValue, error) {
-		return nil, fmt.Errorf("%s is required", field.Title)
+		return nil, errors.New(l10n.F("%s is required", field.Title))
 	}
 	empty := func() (core.ElicitationValue, error) {
 		if field.Required {
@@ -2007,7 +1986,7 @@ func validatedValue(field *core.ElicitationField, value fieldValue) (core.Elicit
 		}
 		parsed, err := parseRustI64(text.Input.String())
 		if err != nil {
-			return nil, fmt.Errorf("%s must be an integer", field.Title)
+			return nil, errors.New(l10n.F("%s must be an integer", field.Title))
 		}
 		answered = core.ElicitationValueInteger(parsed)
 	case core.ElicitationFieldKindNumber:
@@ -2020,12 +1999,12 @@ func validatedValue(field *core.ElicitationField, value fieldValue) (core.Elicit
 		}
 		parsed, err := parseRustF64(text.Input.String())
 		if err != nil {
-			return nil, fmt.Errorf("%s must be a number", field.Title)
+			return nil, errors.New(l10n.F("%s must be a number", field.Title))
 		}
 		answered = core.ElicitationValueNumber(parsed)
 	}
 	if answered == nil {
-		return nil, fmt.Errorf("%s has an incompatible value", field.Title)
+		return nil, errors.New(l10n.F("%s has an incompatible value", field.Title))
 	}
 	if err := core.ValidateFieldValue(field, answered); err != nil {
 		return nil, err
@@ -2083,14 +2062,14 @@ func renderElicitationAt(frame *Frame, dialog *elicitationDialog, surfaces *Fram
 	var title string
 	switch {
 	case dialog.confirmingUnanswered:
-		title = "Unanswered questions"
+		title = l10n.T("Unanswered questions")
 	case len(dialog.displayFields) == 0:
-		title = "Agent question"
+		title = l10n.T("Agent question")
 		if dialog.req.Title != nil {
 			title = *dialog.req.Title
 		}
 	default:
-		title = fmt.Sprintf("Question %d/%d · %d unanswered",
+		title = l10n.F("Question %d/%d · %d unanswered",
 			dialog.currentQuestion+1, len(dialog.displayFields), len(dialog.unanswered()))
 	}
 	focus := elicitationFocusContent(dialog)
@@ -2323,9 +2302,9 @@ func renderElicitationBody(frame *Frame, dialog *elicitationDialog, surfaces *Fr
 	// Where a pick is deliberate, the arrows only move and Space picks.
 	picksOnPurpose := !dialog.confirmingUnanswered && dialog.currentQuestion < len(dialog.displayFields) &&
 		dialog.picksOnPurpose(dialog.displayFields[dialog.currentQuestion])
-	spaceHelp := "Space toggle"
+	spaceHelp := l10n.T("Space toggle")
 	if picksOnPurpose {
-		spaceHelp = "Space pick"
+		spaceHelp = l10n.T("Space pick")
 	}
 	var footer string
 	switch {
@@ -2334,16 +2313,16 @@ func renderElicitationBody(frame *Frame, dialog *elicitationDialog, surfaces *Fr
 	case maximumScroll > 0:
 		start := messageScroll + 1
 		end := min(messageScroll+chunks[0].Dy(), totalLines)
-		footer = fmt.Sprintf("Text %d–%d/%d · PgUp/PgDn or wheel scroll · %s · Enter answer · Alt+←/→ questions",
+		footer = l10n.F("Text %d–%d/%d · PgUp/PgDn or wheel scroll · %s · Enter answer · Alt+←/→ questions",
 			start, end, totalLines, spaceHelp)
 	case dialog.confirmingUnanswered:
-		footer = "Enter confirm · Esc go back"
+		footer = l10n.T("Enter confirm · Esc go back")
 	case picksOnPurpose:
-		footer = "Tab controls · ↑/↓ move · Space pick · Enter answer · Alt+←/→ questions"
+		footer = l10n.T("Tab controls · ↑/↓ move · Space pick · Enter answer · Alt+←/→ questions")
 	default:
-		footer = "Tab controls · ↑/↓ choose · Space toggle · Enter answer · Alt+←/→ questions"
+		footer = l10n.T("Tab controls · ↑/↓ choose · Space toggle · Enter answer · Alt+←/→ questions")
 	}
-	shown := "Click to answer"
+	shown := l10n.T("Click to answer")
 	if focused || dialog.error != nil {
 		shown = footer
 	}
@@ -2413,21 +2392,21 @@ func (c focusContent) wrappedHeight(width int) int {
 func elicitationFocusContent(dialog *elicitationDialog) focusContent {
 	focus := dialog.currentQuestion
 	if dialog.confirmingUnanswered || focus >= len(dialog.displayFields) {
-		label := "Submit these answers"
+		label := l10n.T("Submit these answers")
 		if dialog.confirmingUnanswered {
-			label = "Answer & Next submits; Previous returns to unanswered questions"
+			label = l10n.T("Answer & Next submits; Previous returns to unanswered questions")
 		}
 		return focusContent{lines: []Line{RawLine(label)}, centered: true}
 	}
 	display := dialog.displayFields[focus]
 	field := &dialog.req.Fields[display.field]
-	required := ""
+	fieldTitle := field.Title
 	if field.Required {
-		required = " (required)"
+		fieldTitle = l10n.F("%s (required)", field.Title)
 	}
 	title := LineFrom(
 		StyledSpan(fmt.Sprintf("%d/%d  ", focus+1, len(dialog.displayFields)), Style{}.Foreground(ThemePalette().Muted)),
-		StyledSpan(field.Title+required, Style{}.Add(ModifierBold)),
+		StyledSpan(fieldTitle, Style{}.Add(ModifierBold)),
 	)
 	var lines []Line
 	if dialog.isPlanReview() && field.Description != nil {
@@ -2529,9 +2508,9 @@ func elicitationFocusContent(dialog *elicitationDialog) focusContent {
 		}
 		row := len(lines)
 		focusedRow = &row
-		answer := "No"
+		answer := l10n.T("No")
 		if value.Value {
-			answer = "Yes"
+			answer = l10n.T("Yes")
 		}
 		lines = append(lines, StyledLine(CheckboxMarker(value.Value)+" "+answer, Style{}.Foreground(ThemePalette().Accent)))
 	}

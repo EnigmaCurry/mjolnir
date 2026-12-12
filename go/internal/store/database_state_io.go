@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 )
 
 // sessionInterns is scoped to a load/publication: no cache retains deleted
@@ -294,7 +295,6 @@ func LoadConfigAndState() (core.Config, core.StateState, error) {
 func cloneState(state *core.StateState) core.StateState {
 	clone := *state
 	clone.LastSubagentPolicies = maps.Clone(state.LastSubagentPolicies)
-	clone.LastOracleChoices = maps.Clone(state.LastOracleChoices)
 	return clone
 }
 
@@ -372,25 +372,6 @@ func LoadStateWith(connection Queryer, sessionsRoot string) (core.StateState, er
 				return sqlConversionFailure(1, err)
 			}
 			state.LastSubagentPolicies[profileID] = policy
-		}
-		return rows.Err()
-	}()
-	if err != nil {
-		return core.StateState{}, err
-	}
-	err = func() error {
-		rows, err := connection.Query("SELECT profile_id, enabled FROM oracle_preference ORDER BY profile_id")
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var profileID string
-			var enabled bool
-			if err := rows.Scan(&profileID, &enabled); err != nil {
-				return err
-			}
-			state.LastOracleChoices[profileID] = enabled
 		}
 		return rows.Err()
 	}()
@@ -588,11 +569,21 @@ func readMountHistory(connection Queryer) (map[string][]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	seen := map[string]map[string]struct{}{}
 	for _, location := range catalog.Locations {
 		key := "project:" + location.Host
-		// PathBuf equality, as in Rust: `/p/` and `/p` are the same directory.
-		if !slices.ContainsFunc(history[key], func(existing string) bool { return core.HostPathEqual(existing, location.CheckoutRoot) }) {
+		paths, ok := seen[key]
+		if !ok {
+			paths = make(map[string]struct{}, len(history[key]))
+			for _, existing := range history[key] {
+				paths[core.HostPathKey(existing)] = struct{}{}
+			}
+			seen[key] = paths
+		}
+		pathKey := core.HostPathKey(location.CheckoutRoot)
+		if _, ok := paths[pathKey]; !ok {
 			history[key] = append(history[key], location.CheckoutRoot)
+			paths[pathKey] = struct{}{}
 		}
 	}
 	return history, nil
@@ -806,8 +797,8 @@ func writeMaterializedSession(tx *sql.Tx, materialized *core.MaterializedSession
              session_id, applied_event_ordinal, applied_event_digest, execution_state,
              running_started_at_ms, session_title, configuration_json, last_activity_at_ms,
              pending_elicitations_json, active_turn_json, last_turn_outcome_json, last_command_result_json,
-             input_required_event_frontier
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?13,?2)
+             input_required_event_frontier, last_agent_text_at_ms
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?13,?2,?14)
          ON CONFLICT(session_id) DO UPDATE SET
              projection_generation = materialized_sessions.projection_generation + ?12,
              input_required_event_frontier = max(materialized_sessions.input_required_event_frontier,
@@ -819,6 +810,7 @@ func writeMaterializedSession(tx *sql.Tx, materialized *core.MaterializedSession
              session_title = excluded.session_title,
              configuration_json = excluded.configuration_json,
              last_activity_at_ms = excluded.last_activity_at_ms,
+             last_agent_text_at_ms = CASE WHEN excluded.last_agent_text_at_ms IS NULL THEN materialized_sessions.last_agent_text_at_ms WHEN materialized_sessions.last_agent_text_at_ms IS NULL OR materialized_sessions.last_agent_text_at_ms < excluded.last_agent_text_at_ms THEN excluded.last_agent_text_at_ms ELSE materialized_sessions.last_agent_text_at_ms END,
              pending_elicitations_json = excluded.pending_elicitations_json,
              active_turn_json = excluded.active_turn_json,
              last_turn_outcome_json = excluded.last_turn_outcome_json,
@@ -836,6 +828,7 @@ func writeMaterializedSession(tx *sql.Tx, materialized *core.MaterializedSession
 		lastTurnOutcome,
 		advanceGeneration,
 		lastCommandResult,
+		materialized.LastAgentTextAtMs,
 	); err != nil {
 		return err
 	}
@@ -1168,9 +1161,9 @@ func insertSessionWithParent(tx *sql.Tx, session *core.SessionRecord, parent *st
              archived, draft_input, create_managed_worktree,
              subagents, container_workspace, build_cache_json, launch_base,
              target_runtime_json, launch_branch, publication_json, checkout_json, project_json,
-             review_json, no_project_memory, no_mailbox, oracle, oracle_choice, no_github_credentials,
+             review_json, no_project_memory, no_mailbox, oracle_choice, no_github_credentials,
              notifications_ignored, staged_aws_profile
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36)
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35)
          ON CONFLICT(session_id) DO UPDATE SET
              title = excluded.title,
              harness_kind = excluded.harness_kind,
@@ -1205,7 +1198,6 @@ func insertSessionWithParent(tx *sql.Tx, session *core.SessionRecord, parent *st
              review_json = excluded.review_json,
              no_project_memory = excluded.no_project_memory,
              no_mailbox = excluded.no_mailbox,
-             oracle = excluded.oracle,
              oracle_choice = excluded.oracle_choice,
              no_github_credentials = excluded.no_github_credentials,
              notifications_ignored = excluded.notifications_ignored,
@@ -1241,7 +1233,6 @@ func insertSessionWithParent(tx *sql.Tx, session *core.SessionRecord, parent *st
 		review,
 		session.NoProjectMemory,
 		session.NoGithubEvents,
-		session.Oracle,
 		oracleChoice,
 		session.NoGithubCredentials,
 		session.NotificationsIgnored,
@@ -1263,6 +1254,9 @@ func insertSessionWithParent(tx *sql.Tx, session *core.SessionRecord, parent *st
 		return err
 	}
 	if err := replaceCheckpoint(tx, session, sessionsRoot); err != nil {
+		return err
+	}
+	if err := saveFailureFact(tx, session); err != nil {
 		return err
 	}
 	if err := recordSessionFaultTransition(tx, session, previousError); err != nil {
@@ -1333,9 +1327,8 @@ func updateLifecycleFields(tx *sql.Tx, session *core.SessionRecord) error {
              target_runtime_json = ?14,
              subagents = ?15,
              project_json = coalesce(?16,project_json),
-             oracle = ?17,
-             oracle_choice = ?18,
-             staged_aws_profile = ?19,
+             oracle_choice = ?17,
+             staged_aws_profile = ?18,
              close_kind = CASE WHEN ?6 IN ('destroying', 'stopped') THEN close_kind ELSE NULL END,
              closing_consent = CASE WHEN ?6 = 'closing' THEN closing_consent ELSE NULL END
          WHERE session_id = ?1`,
@@ -1355,7 +1348,6 @@ func updateLifecycleFields(tx *sql.Tx, session *core.SessionRecord) error {
 		targetRuntime,
 		subagents,
 		project,
-		session.Oracle,
 		oracleChoice,
 		session.StagedAwsProfile,
 	)
@@ -1367,7 +1359,13 @@ func updateLifecycleFields(tx *sql.Tx, session *core.SessionRecord) error {
 	} else if changed != 1 {
 		return fmt.Errorf("unknown session %s", session.ID)
 	}
+	if err := pruneChildMailboxAfterStateWith(tx, session); err != nil {
+		return err
+	}
 	if _, err := tx.Exec("UPDATE session_contexts SET profile_id = ?2 WHERE session_id = ?1", session.ID, session.LastProfile); err != nil {
+		return err
+	}
+	if err := saveFailureFact(tx, session); err != nil {
 		return err
 	}
 	if err := recordSessionFaultTransition(tx, session, previousError); err != nil {
@@ -2321,14 +2319,35 @@ const sessionQuery = `SELECT s.session_id, s.title, s.harness_kind, s.last_profi
                 , c.workspace_id, s.create_managed_worktree, s.subagents,
                 s.container_workspace, s.build_cache_json, s.launch_base, s.target_runtime_json,
                 s.launch_branch, s.publication_json, s.checkout_json, s.project_json,
-                s.review_json, s.no_project_memory, s.no_mailbox, s.oracle, s.oracle_choice,
+                s.review_json, s.no_project_memory, s.no_mailbox, s.oracle_choice,
                 s.no_github_credentials, s.notifications_ignored, s.dismissed_failure_json, s.failure_generation,
                 s.staged_aws_profile, (SELECT m.published_at FROM session_mirrors m WHERE m.session_id=s.session_id) AS published_mirror_at,
-                EXISTS(SELECT 1 FROM session_suspend_generations g WHERE g.session_id=s.session_id AND g.generation>0) AS lifecycle_generation_pinned
+                EXISTS(SELECT 1 FROM session_suspend_generations g WHERE g.session_id=s.session_id AND g.generation>0) AS lifecycle_generation_pinned,
+                (SELECT f.kind FROM session_failure_facts f WHERE f.session_id=s.session_id AND f.text IS s.last_error) AS last_error_kind,
+                (SELECT f.words FROM session_failure_facts f WHERE f.session_id=s.session_id AND f.text IS s.last_error) AS last_error_words
          FROM sessions s JOIN session_contexts c USING(session_id)`
 
 // sessionQueryColumns is the number of columns sessionQuery selects.
-const sessionQueryColumns = 43
+const sessionQueryColumns = 44
+
+// saveFailureFact stores the kind of the record's failure beside the text it
+// belongs to. A record whose failure has no kind writes nothing: a fact
+// counts only while its text is the session's last_error (sessionQuery), so
+// an older fact stops counting when the text changes, whoever changed it.
+func saveFailureFact(connection Queryer, session *core.SessionRecord) error {
+	fact := session.LastFailureFact()
+	if fact == nil {
+		return nil
+	}
+	words, err := optionalJSONColumn(fact.Words)
+	if err != nil {
+		return err
+	}
+	_, err = connection.Exec(`INSERT INTO session_failure_facts(session_id, kind, text, words) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(session_id) DO UPDATE SET kind = excluded.kind, text = excluded.text, words = excluded.words`,
+		session.ID, string(fact.Kind), fact.Text, words)
+	return err
+}
 
 // decodeOptionalColumnJSON decodes an optional JSON column into a new T, or
 // nil for NULL; a malformed value is rusqlite's conversion failure.
@@ -2361,12 +2380,10 @@ func decodeSession(row []any, interns *sessionInterns) (*core.SessionRecord, err
 	}
 	var record core.SessionRecord
 	record.HarnessKind = harnessKind
-	if record.OracleChoice, err = decodeOptionalColumnJSON[core.SubagentChoice](row, 35); err != nil {
+	if record.OracleChoice, err = decodeOptionalColumnJSON[core.SubagentChoice](row, 34); err != nil {
 		return nil, err
 	}
-	if record.Oracle, err = sqlRowBool(row, 34); err != nil {
-		return nil, err
-	}
+
 	if record.Project, err = decodeShared(row, 30, &interns.projects); err != nil {
 		return nil, err
 	}
@@ -2429,7 +2446,7 @@ func decodeSession(row []any, interns *sessionInterns) (*core.SessionRecord, err
 	if record.LastProfile, err = sqlRowText(row, 3); err != nil {
 		return nil, err
 	}
-	if record.StagedAwsProfile, err = sqlRowOptText(row, 40); err != nil {
+	if record.StagedAwsProfile, err = sqlRowOptText(row, 39); err != nil {
 		return nil, err
 	}
 	if record.BundleID, err = sqlRowText(row, 4); err != nil {
@@ -2467,10 +2484,10 @@ func decodeSession(row []any, interns *sessionInterns) (*core.SessionRecord, err
 	if record.NoGithubEvents, err = sqlRowBool(row, 33); err != nil {
 		return nil, err
 	}
-	if record.NoGithubCredentials, err = sqlRowBool(row, 36); err != nil {
+	if record.NoGithubCredentials, err = sqlRowBool(row, 35); err != nil {
 		return nil, err
 	}
-	if record.NotificationsIgnored, err = sqlRowBool(row, 37); err != nil {
+	if record.NotificationsIgnored, err = sqlRowBool(row, 36); err != nil {
 		return nil, err
 	}
 	if record.TargetTemplateID, err = sqlRowText(row, 5); err != nil {
@@ -2520,19 +2537,29 @@ func decodeSession(row []any, interns *sessionInterns) (*core.SessionRecord, err
 	if record.LastError, err = sqlRowOptText(row, 13); err != nil {
 		return nil, err
 	}
-	if record.FailureGeneration, err = sqlRowUint64(row, 39); err != nil {
+	kind, err := sqlRowOptText(row, 42)
+	if err != nil {
 		return nil, err
 	}
-	if record.DismissedFailure, err = decodeOptionalColumnJSON[core.FailureIdentity](row, 38); err != nil {
+	if kind != nil && record.LastError != nil {
+		record.SetLastFailure(core.SessionFailureKind(*kind), *record.LastError)
+		if record.LastFailure.Words, err = decodeOptionalColumnJSON[l10n.Message](row, 43); err != nil {
+			return nil, err
+		}
+	}
+	if record.FailureGeneration, err = sqlRowUint64(row, 38); err != nil {
+		return nil, err
+	}
+	if record.DismissedFailure, err = decodeOptionalColumnJSON[core.FailureIdentity](row, 37); err != nil {
 		return nil, err
 	}
 	if record.LastCheckpointError, err = sqlRowOptText(row, 15); err != nil {
 		return nil, err
 	}
-	if record.LifecycleGenerationPinned, err = sqlRowBool(row, 42); err != nil {
+	if record.LifecycleGenerationPinned, err = sqlRowBool(row, 41); err != nil {
 		return nil, err
 	}
-	publishedMirrorAt, err := sqlRowOptText(row, 41)
+	publishedMirrorAt, err := sqlRowOptText(row, 40)
 	if err != nil {
 		return nil, err
 	}
@@ -2648,16 +2675,28 @@ func LoadOperatorPresence() (core.OperatorPresence, error) {
 // SetOperatorAway: the shared database writer owns transition and no-op
 // decisions.
 func SetOperatorAway(away bool, autoAfkWindow time.Duration) (bool, error) {
-	changed, err := submitDatabaseWrite("operator away setting", func(connection *Connection) (bool, error) {
-		return setWith(connection, away, autoAfkWindow)
-	})
-	if err != nil {
-		return false, err
+	type outcome struct {
+		changed bool
+		wake    bool
 	}
-	if changed {
+	result, err := submitDatabaseWrite("operator away setting", func(connection *Connection) (outcome, error) {
+		changed, err := setWith(connection, away, autoAfkWindow)
+		if err != nil || !changed {
+			return outcome{changed: changed}, err
+		}
+		active, err := pushHasActiveStateWith(connection)
+		if err != nil {
+			return outcome{changed: true, wake: true}, err
+		}
+		return outcome{changed: true, wake: active}, nil
+	})
+	if result.changed {
 		NotifyMailboxOutboxChanged()
 	}
-	return changed, nil
+	if result.wake {
+		Wake()
+	}
+	return result.changed, err
 }
 
 // RecordOperatorAwayWorkerProtocol persists the last negotiated worker

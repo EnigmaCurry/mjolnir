@@ -48,9 +48,6 @@ func publishedWorkspaceIDs(state *RuntimeState) []string {
 }
 
 func TestWorkspaceCloseRetainsHistoryDiscardsDraftsAndRefusesResumeRaces(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the Rust test is unix only")
-	}
 	if !workspaceCloseChild(t, "MJ_TEST_WORKSPACE_CLOSE_CHILD") {
 		return
 	}
@@ -172,9 +169,6 @@ func waitForGoroutineBlockedOnMutex(t *testing.T, function string) {
 }
 
 func TestWorkspaceFeedTracksNamesAndADelayedRefreshCannotRestoreADeletedTab(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the Rust test is unix only")
-	}
 	if !workspaceCloseChild(t, "MJ_TEST_WORKSPACE_FEED_CHILD") {
 		return
 	}
@@ -277,9 +271,6 @@ func (b *testBarrier) wait(ctx context.Context) error {
 }
 
 func TestWorkspaceCloseStopsIndependentSessionsConcurrentlyAndRetriesAfterANewCreate(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the Rust test is unix only")
-	}
 	if !workspaceCloseChild(t, "MJ_TEST_WORKSPACE_CLOSE_CONCURRENCY_CHILD") {
 		return
 	}
@@ -301,10 +292,12 @@ func TestWorkspaceCloseStopsIndependentSessionsConcurrentlyAndRetriesAfterANewCr
 	state := testRuntimeStateLoadingTheStore(t)
 	barrier := newTestBarrier(3)
 	finish := make(chan struct{}, 2)
+	started := make(chan struct{}, 2)
 	for _, id := range []string{"close-first", "close-second"} {
 		// A close supersedes automatic work; it waits for a person's own.
 		result, err := state.startAutomaticLifecycle(ctx, id, lifecycleKindCreate,
 			func(ctx context.Context, _ *RuntimeState, _ string, control LifecycleControl, _ core.SessionAdmission) (daemonLifecycleResult, error) {
+				started <- struct{}{}
 				for !control.Cancelled.Load() {
 					select {
 					case <-time.After(5 * time.Millisecond):
@@ -326,6 +319,16 @@ func TestWorkspaceCloseStopsIndependentSessionsConcurrentlyAndRetriesAfterANewCr
 			t.Fatal(err)
 		}
 		result.Close()
+	}
+	// A close that comes before an automatic create is admitted cancels it
+	// without running it, and then it never reaches the barrier: both must be
+	// running first.
+	for range 2 {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatalf("both automatic creates must start before the close: %v", ctx.Err())
+		}
 	}
 	closing := core.Spawn(func() error { return state.CloseWorkspace(ctx, workspace.ID) })
 	barrierCtx, cancelBarrier := context.WithTimeout(ctx, 5*time.Second)
@@ -410,9 +413,6 @@ func dropStartedLifecycle(started startedLifecycle) {
 // stops, and neither is reported as a failure to retry; the answer is the
 // cancellation, and the workspace and its drafts stay.
 func TestACancelledWorkspaceCloseLetsCommittedStopsFinishAndReportsTheCancel(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the Rust test is unix only")
-	}
 	if !workspaceCloseChild(t, "MJ_TEST_CANCELLED_WORKSPACE_CLOSE_CHILD") {
 		return
 	}

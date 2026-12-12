@@ -26,6 +26,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/checkpoint"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/profilecatalog"
 	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
 	"github.com/BrokkAi/mjolnir/go/internal/sessiontypes"
@@ -81,7 +82,9 @@ type SubagentBackend interface {
 	SuspendPreflight(ctx context.Context, sessionID string, dryRun, withoutCheckpoint, historyOnly bool) (InnerResult[core.SuspendPreflight, string], error)
 	PurgeUntracked(ctx context.Context, request PurgeUntrackedRequest) (InnerResult[PurgeUntrackedResponse, PurgeUntrackedFailure], error)
 	StopBackgroundTask(ctx context.Context, sessionID, backgroundTaskID string) (InnerResult[unit, BackgroundTaskStopFailure], error)
-	PushNotice(sessionID, message string)
+	PushNotice(sessionID string, message l10n.Message)
+	// PushNoticef is PushNotice for a notice each client's language words.
+	PushNoticef(sessionID string, format l10n.Text, args ...any)
 	// ProfileLoginErrors are the current login failures from the daemon's
 	// publication; memory only.
 	ProfileLoginErrors() (map[string]string, error)
@@ -257,7 +260,7 @@ type SubagentBackend interface {
 	Bundle(ctx context.Context, sessionID string) (BundleExport, error)
 	WikiSyncRequest() (client.WikiSyncStatus, error)
 	WikiSyncWatch(ctx context.Context, epoch string, after uint64) (client.WikiSyncStatus, error)
-	WikiSearch(ctx context.Context, query string, limit int) (client.WikiSearchPage, error)
+	WikiSearch(ctx context.Context, query string, limit int, userOnly bool) (client.WikiSearchPage, error)
 	// RequestUI publishes a dashboard request (`mj ui`) to the attached
 	// dashboards; the refusal is nil on success.
 	RequestUI(body wiretypes.UiRequestBody) (wiretypes.UiRequestReceipt, wiretypes.UiRequestRefusal)
@@ -265,7 +268,7 @@ type SubagentBackend interface {
 	WikiBrief(ctx context.Context, wikiID string, maxChars int) (*string, error)
 	// WikiHits are the passages of one indexed session that match a query; nil
 	// when the index holds no session with that id.
-	WikiHits(ctx context.Context, wikiID, query string, contextMessages, perMessageChars int) (*client.WikiHitTranscript, error)
+	WikiHits(ctx context.Context, wikiID, query string, contextMessages, perMessageChars int, userOnly bool) (*client.WikiHitTranscript, error)
 	// WikiSession is what one indexed session is, and what continuing it would
 	// mean; nil when the index holds no session with that id.
 	WikiSession(ctx context.Context, wikiID string) (*client.WikiSessionInfo, error)
@@ -374,14 +377,16 @@ func (SubagentBackendDefaults) SuspendPreflight(ctx context.Context, sessionID s
 }
 
 func (SubagentBackendDefaults) PurgeUntracked(ctx context.Context, request PurgeUntrackedRequest) (InnerResult[PurgeUntrackedResponse, PurgeUntrackedFailure], error) {
-	return InnerResult[PurgeUntrackedResponse, PurgeUntrackedFailure]{}, ApiFailureUnavailable("the controller is unavailable")
+	return InnerResult[PurgeUntrackedResponse, PurgeUntrackedFailure]{}, ApiFailureUnavailablef("the controller is unavailable")
 }
 
 func (SubagentBackendDefaults) StopBackgroundTask(ctx context.Context, sessionID, backgroundTaskID string) (InnerResult[unit, BackgroundTaskStopFailure], error) {
 	return InnerResult[unit, BackgroundTaskStopFailure]{}, controllerUnavailable()
 }
 
-func (SubagentBackendDefaults) PushNotice(sessionID, message string) {}
+func (SubagentBackendDefaults) PushNotice(sessionID string, message l10n.Message) {}
+
+func (SubagentBackendDefaults) PushNoticef(sessionID string, format l10n.Text, args ...any) {}
 
 func (SubagentBackendDefaults) ProfileLoginErrors() (map[string]string, error) {
 	return map[string]string{}, nil
@@ -505,11 +510,11 @@ func (SubagentBackendDefaults) CreateWorkspace(ctx context.Context, name string)
 func (SubagentBackendDefaults) RefreshWorkspaces(ctx context.Context) error { return nil }
 
 func (SubagentBackendDefaults) CloseWorkspace(ctx context.Context, id string, admission *core.UpgradeWork) error {
-	return ApiFailureUnavailable("workspace close is unavailable")
+	return ApiFailureUnavailablef("workspace close is unavailable")
 }
 
 func (SubagentBackendDefaults) CancelWorkspaceClose(id string) error {
-	return ApiFailureUnavailable("workspace close cancellation is unavailable")
+	return ApiFailureUnavailablef("workspace close cancellation is unavailable")
 }
 
 func (SubagentBackendDefaults) ListWorkspaceDrafts(ctx context.Context) ([]client.WorkspaceDrafts, error) {
@@ -569,7 +574,7 @@ func (SubagentBackendDefaults) WikiSyncWatch(ctx context.Context, epoch string, 
 	return client.WikiSyncStatus{}, errors.New("session history sync is unavailable")
 }
 
-func (SubagentBackendDefaults) WikiSearch(ctx context.Context, query string, limit int) (client.WikiSearchPage, error) {
+func (SubagentBackendDefaults) WikiSearch(ctx context.Context, query string, limit int, userOnly bool) (client.WikiSearchPage, error) {
 	return client.WikiSearchPage{}, errors.New("session history search is unavailable")
 }
 
@@ -581,7 +586,7 @@ func (SubagentBackendDefaults) WikiBrief(ctx context.Context, wikiID string, max
 	return nil, errors.New("session history briefings are unavailable")
 }
 
-func (SubagentBackendDefaults) WikiHits(ctx context.Context, wikiID, query string, contextMessages, perMessageChars int) (*client.WikiHitTranscript, error) {
+func (SubagentBackendDefaults) WikiHits(ctx context.Context, wikiID, query string, contextMessages, perMessageChars int, userOnly bool) (*client.WikiHitTranscript, error) {
 	return nil, errors.New("session history transcript hits are unavailable")
 }
 
@@ -641,7 +646,7 @@ func DefaultReadContextFile(ctx context.Context, backend SubagentBackend, sessio
 	if err != nil {
 		return nil, err
 	}
-	defer fetched.Close()
+	defer fetched.Close() //nolint:errcheck // anonymous fetch spool: discarded on close, nothing to keep
 	if fetched.Kind != checkpoint.FetchedKindFile {
 		return nil, ExportErrorRefused{Message: fmt.Sprintf("%s is a directory, not a file", fetched.Path)}
 	}
@@ -693,7 +698,7 @@ func DefaultPromptWithID(ctx context.Context, backend SubagentBackend, sessionID
 // has none.
 func backend(state *serverState) (SubagentBackend, error) {
 	if state.subagent == nil {
-		return nil, ApiFailureUnavailable("this server has no subagent backend installed")
+		return nil, ApiFailureUnavailablef("this server has no subagent backend installed")
 	}
 	return state.subagent, nil
 }

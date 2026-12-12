@@ -428,6 +428,7 @@ func viewerSnapshotSelected(controllerArg *controller.Controller, workspaces []c
 	)
 	availability := metadata.Availability.Get()
 	snapshot.TargetAvailabilityNotes = slices.Clone(availability.Browser.TargetNotes)
+	snapshot.NoContainerEngine = availability.NoContainerEngine
 	for i := range snapshot.Profiles {
 		profile := &snapshot.Profiles[i]
 		profile.Availability = browserAvailability(lookedUpVerdict(availability.Profiles, profile.ID), lookedUpString(availability.Browser.Profiles, profile.ID))
@@ -563,7 +564,7 @@ func viewerSnapshotSelected(controllerArg *controller.Controller, workspaces []c
 			panic("selected session")
 		}
 		if recovery, found := views.moveRecoveries[session.ID]; found {
-			recovery = recovery.WithPublicFailure(session.LaunchError)
+			recovery = recovery.WithPublicFailure(session.LaunchError, session.LaunchErrorKind)
 			session.MoveRecovery = &recovery
 		} else {
 			session.MoveRecovery = nil
@@ -587,9 +588,11 @@ func viewerSnapshotSelected(controllerArg *controller.Controller, workspaces []c
 		if view != nil && view.Materialized != nil {
 			materialized = view.Materialized.Get()
 		}
+		session.LastAgentTextAtMs = nil
 		session.LastActivityAtMs = nil
 		if materialized != nil {
 			session.LastActivityAtMs = clonedPointer(materialized.LastActivityAtMs)
+			session.LastAgentTextAtMs = clonedPointer(materialized.LastAgentTextAtMs)
 		}
 		session.QueuedPrompts = nil
 		if materialized != nil {

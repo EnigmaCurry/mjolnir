@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -17,6 +18,76 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/server"
 )
+
+func TestWindowsFetchSourceMapping(t *testing.T) {
+	win, posix := core.SshHostOsWindows, core.SshHostOsPosix
+	for _, tc := range []struct {
+		source   string
+		from, to core.SshHostOs
+		want     string
+	}{
+		{`C:\repo\file`, win, posix, "C:/repo/file"},
+		{`D:/repo\file`, win, posix, "D:/repo/file"},
+		{`\\?\C:\repo\file`, win, posix, "C:/repo/file"},
+		{`C:\repo\file`, win, win, `C:\repo\file`},
+		{`/repo/back\slash`, posix, posix, `/repo/back\slash`},
+		{`/repo/back\slash`, posix, win, `/repo/back\slash`},
+	} {
+		got, err := fetchSourceForStore(tc.source, tc.from, tc.to)
+		if err != nil || got != tc.want {
+			t.Fatalf("%q: got %q, %v; want %q", tc.source, got, err, tc.want)
+		}
+	}
+	if _, err := fetchSourceForStore(`\\server\share\file`, win, posix); err == nil {
+		t.Fatal("UNC source must be refused until #2046")
+	}
+}
+
+func TestWindowsFetchSourceToPosixWorker(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the destination fixture requires a POSIX filesystem")
+	}
+	component := strings.Repeat("a", 80)
+	original := `C:\` + strings.Join([]string{component, component, component, component, "file"}, `\`)
+	converted, err := fetchSourceForStore(original, core.SshHostOsWindows, core.SshHostOsPosix)
+	if err != nil || len(original) <= 255 {
+		t.Fatalf("fixture: %q, %v", converted, err)
+	}
+	fetched := fetchTransferFetched(t, checkpoint.FetchedKindFile)
+	command, err := storeCommand(fetchTransferSSHLayout("parent-session"), "parent-session", "child-session", fetched, converted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := strings.Join(command.Args, " ")
+	if !strings.Contains(args, "--source") || !strings.Contains(args, converted) || strings.Contains(args, "--source-os") {
+		t.Fatalf("old worker must receive the existing source argument: %q", args)
+	}
+	content := []byte("fetched content")
+	root := t.TempDir()
+	saved, err := checkpoint.FetchedPathStore(checkpoint.FetchedKindFile, converted, root, "child-session", uint64(len(content)), bytes.NewReader(content))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(saved.Path)
+	if err != nil || !bytes.Equal(data, content) {
+		t.Fatalf("saved payload: %v, %v", data, err)
+	}
+	want := filepath.Join(root, "mjolnir", "child-session", "C:", component, component, component, component, "file")
+	if saved.Path != want {
+		t.Fatalf("destination %q, want %q", saved.Path, want)
+	}
+	body, err := json.Marshal(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err = restoreFetchSource(body, original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(body, &saved); err != nil || saved.Source != original {
+		t.Fatalf("reported source %q, %v", saved.Source, err)
+	}
+}
 
 func fetchTransferSSHLayout(session string) controller.SessionExportLayout {
 	return controller.SessionExportLayout{
@@ -61,7 +132,7 @@ func TestRemoteFetchCompressesTheReadAndOnlyAFileStore(t *testing.T) {
 			},
 			DataRoot: "/old",
 		}
-		if got := remoteSSH(&hostBare); got == nil || got.Destination != "ubuntu@203.0.113.9" {
+		if got := sameHostPipelineSSH(&hostBare); got == nil || got.Destination != "ubuntu@203.0.113.9" {
 			t.Fatalf("remote_ssh = %v", got)
 		}
 		read, err := readCommand(fetchTransferSSHLayout("child-session"), "child-session", "hel", []string{"fetch"})
@@ -80,6 +151,7 @@ func TestRemoteFetchCompressesTheReadAndOnlyAFileStore(t *testing.T) {
 				"parent-session",
 				"child-session",
 				fetchTransferFetched(t, test.kind),
+				"/w/out",
 			)
 			if err != nil {
 				t.Fatal(err)
@@ -94,26 +166,38 @@ func TestRemoteFetchCompressesTheReadAndOnlyAFileStore(t *testing.T) {
 	})
 }
 
-// runSameHostScript runs the same-host script on this machine, with `TMPDIR`
-// pointing at `scratch` so the test can see what the script leaves behind.
+// runSameHostScript runs the same-host script on this machine, which plays the
+// SSH host, with `TMPDIR` pointing at `scratch` so the test can see what the
+// script leaves behind.
 func runSameHostScript(t *testing.T, source string, destination string, scratch string) core.ProcessOutput {
 	t.Helper()
 	return runSameHostScriptWithPath(t, source, destination, scratch, nil)
 }
 
-// runSameHostScriptWithPath is [`runSameHostScript`] with `PATH` replaced, to
-// model a host without perl.
+// runSameHostScriptWithPath is [`runSameHostScript`] with `PATH` replaced by
+// the directory path, to model a host without perl.
+//
+// The script runs where an SSH host runs it, in a POSIX shell
+// (core.POSIXShell), and paths on this machine reach it spelled
+// with `/`. The shell sets `PATH` itself: Git for Windows' `sh` puts its own
+// tools, perl among them, ahead of the `PATH` it inherits, and the shell
+// spells the directory as its `PATH` needs it.
 func runSameHostScriptWithPath(t *testing.T, source string, destination string, scratch string, path *string) core.ProcessOutput {
 	t.Helper()
-	shell := func(body string) []string { return []string{"sh", "-c", body, "w"} }
-	script := sameHostFetchScript(shell(source), shell(destination))
-	command := exec.Command("/bin/sh", "-c", script)
-	environment := os.Environ()
-	if path != nil {
-		environment = slices.DeleteFunc(environment, func(entry string) bool { return strings.HasPrefix(entry, "PATH=") })
-		environment = append(environment, "PATH="+*path)
+	shell, err := core.POSIXShell()
+	if err != nil {
+		t.Fatal(err)
 	}
-	command.Env = append(environment, "TMPDIR="+scratch, "MJ_TEST_SCRATCH="+scratch)
+	sh := func(body string) []string { return []string{"sh", "-c", body, "w"} }
+	script := sameHostFetchScript(sh(source), sh(destination))
+	arguments := []string{"-c", script, "mj-same-host-fetch"}
+	if path != nil {
+		arguments = []string{"-c", "PATH=$(cd -- \"$1\" && pwd) || exit 1\nexport PATH\n" + script,
+			"mj-same-host-fetch", filepath.ToSlash(*path)}
+	}
+	command := exec.Command(shell, arguments...)
+	scratch = filepath.ToSlash(scratch)
+	command.Env = append(os.Environ(), "TMPDIR="+scratch, "MJ_TEST_SCRATCH="+scratch)
 	output, err := core.RunWithInput(command, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -128,7 +212,7 @@ func sameHostSourceOf(kind string, length *uint64, payload string) string {
 	if length != nil {
 		lengthMember = fmt.Sprintf(`,"length":%d`, *length)
 	}
-	return fmt.Sprintf(`printf '%%s\n' '{"kind":"%s","path":"/w/it'\''s ünï.bin"%s}'; cat '%s'`, kind, lengthMember, payload)
+	return fmt.Sprintf(`printf '%%s\n' '{"kind":"%s","path":"/w/it'\''s ünï.bin"%s}'; cat '%s'`, kind, lengthMember, filepath.ToSlash(payload))
 }
 
 // sameHostStore is a destination that keeps its stdin and arguments where the
@@ -151,15 +235,7 @@ func sameHostLeftover(t *testing.T, scratch string) []string {
 	return names
 }
 
-func skipUnlessUnix(t *testing.T) {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("Rust: #[cfg(unix)]")
-	}
-}
-
 func TestSameHostFetchHandsThePayloadToTheStoreWithoutLeavingASpool(t *testing.T) {
-	skipUnlessUnix(t)
 	dir := t.TempDir()
 	// More than a pipe buffer, with bytes a text-mode copy would damage.
 	payload := make([]byte, 200_000)
@@ -215,7 +291,6 @@ func TestSameHostFetchHandsThePayloadToTheStoreWithoutLeavingASpool(t *testing.T
 }
 
 func TestSameHostFetchPassesARefusalThroughAndStopsOnAnyFailure(t *testing.T) {
-	skipUnlessUnix(t)
 	scratch := t.TempDir()
 	refused := runSameHostScript(t,
 		fmt.Sprintf("echo 'path is outside the export root'; exit %d", checkpoint.ExportRefusedExitCode),
@@ -247,7 +322,6 @@ func TestSameHostFetchPassesARefusalThroughAndStopsOnAnyFailure(t *testing.T) {
 }
 
 func TestSameHostFetchRejectsAShortOrMalformedSpoolBeforeStoring(t *testing.T) {
-	skipUnlessUnix(t)
 	dir := t.TempDir()
 	payload := filepath.Join(dir, "payload")
 	if err := os.WriteFile(payload, bytes.Repeat([]byte{7}, 100_000), 0o644); err != nil {
@@ -279,7 +353,6 @@ func TestSameHostFetchRejectsAShortOrMalformedSpoolBeforeStoring(t *testing.T) {
 }
 
 func TestHostWithoutPerlIsRefusedBeforeAnythingIsSpooledAndFallsBack(t *testing.T) {
-	skipUnlessUnix(t)
 	scratch := t.TempDir()
 	noTools := t.TempDir()
 	output := runSameHostScriptWithPath(t,

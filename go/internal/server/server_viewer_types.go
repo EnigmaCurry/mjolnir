@@ -16,6 +16,7 @@ import (
 
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
 	"github.com/BrokkAi/mjolnir/go/internal/sessiontypes"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
@@ -162,13 +163,17 @@ func takeViewerSessionScanVisits() int {
 // ViewerSnapshot is the public projection of controller state, redacted for
 // a browser. Rust: deny_unknown_fields.
 type ViewerSnapshot struct {
-	OperatorAway        bool                                                  `json:"operator_away" serde:"default"`
-	AutoAfkMinutes      uint32                                                `json:"auto_afk_minutes" serde:"default"`
-	ProfileCapabilities core.SharedSnapshot[core.ProfileCapabilitiesSnapshot] `json:"profile_capabilities" serde:"default"`
+	// OperatorAway is the daemon's operator presence. OperatorAwayRevision
+	// counts its changes, so a client that asked to leave an AFK period can
+	// tell a stale "away" from a new period.
+	OperatorAway         bool                                                  `json:"operator_away" serde:"default"`
+	OperatorAwayRevision uint64                                                `json:"operator_away_revision" serde:"default"`
+	AutoAfkMinutes       uint32                                                `json:"auto_afk_minutes" serde:"default"`
+	Language             core.LanguageChoice                                   `json:"language" serde:"default"`
+	ProfileCapabilities  core.SharedSnapshot[core.ProfileCapabilitiesSnapshot] `json:"profile_capabilities" serde:"default"`
 	// LastSubagentPolicies is read through `core.DeserializePolicyMap` and
 	// also accepts the older member name `last_subagent_policy`.
 	LastSubagentPolicies    map[string]core.SubagentPolicy `json:"last_subagent_policies" serde:"default"`
-	LastOracleChoices       map[string]bool                `json:"last_oracle_choices,omitempty" serde:"default"`
 	OracleConfigured        bool                           `json:"oracle_configured" serde:"default"`
 	OrchestratorsConfigured bool                           `json:"orchestrators_configured" serde:"default"`
 	PrimaryConfigured       bool                           `json:"primary_configured" serde:"default"`
@@ -195,7 +200,9 @@ type ViewerSnapshot struct {
 	DisabledProfileIDs      map[string]struct{}          `json:"-"`
 	Targets                 []ViewerTarget               `json:"targets"`
 	TargetAvailabilityNotes []wiretypes.AvailabilityNote `json:"target_availability_notes,omitempty" serde:"default"`
-	Bundles                 []ViewerBundle               `json:"bundles"`
+	// NoContainerEngine is the daemon's RuntimeAvailability.NoContainerEngine.
+	NoContainerEngine bool           `json:"no_container_engine,omitempty" serde:"default"`
+	Bundles           []ViewerBundle `json:"bundles"`
 	// ReviewConfig is the bounded part of `[review]` needed to report whether
 	// review is armed. Reviewer model and effort remain controller-private.
 	ReviewConfig ViewerReviewConfig `json:"review_config" serde:"default"`
@@ -367,6 +374,19 @@ func ViewerSnapshotFromConfigRecords(
 		targetLists[key] = ids
 		return ids
 	}
+	countSuspendable := func(parentID string) int {
+		direct := children.GetShared(parentID)
+		if direct == nil {
+			return 0
+		}
+		count := 0
+		for childID := range direct.Keys() {
+			if state.CanSuspendOwnedChild(childID) {
+				count++
+			}
+		}
+		return count
+	}
 	var sessions ViewerSessions
 	for session := range records {
 		if core.TestFixturesEnabled() {
@@ -454,6 +474,12 @@ func ViewerSnapshotFromConfigRecords(
 				launchError = &publicError
 			}
 		}
+		var launchErrorKind core.SessionFailureKind
+		var launchErrorWords *l10n.Message
+		if launchError != nil {
+			launchErrorKind = session.FailureKind()
+			launchErrorWords = session.LastErrorWords()
+		}
 		var reviewUnavailable *string
 		if reason, ok := session.ReviewUnavailable(); ok {
 			reviewUnavailable = &reason
@@ -470,7 +496,6 @@ func ViewerSnapshotFromConfigRecords(
 		row := ViewerSession{
 			Attention:                 core.SessionAttentionUnknown,
 			NotificationsIgnored:      session.NotificationsIgnored,
-			Oracle:                    session.Oracle,
 			OracleChoice:              cloneSubagentChoice(session.OracleChoice),
 			Subagents:                 subagents,
 			At:                        start.At,
@@ -479,7 +504,7 @@ func ViewerSnapshotFromConfigRecords(
 			NoLaterHistory:            start.NoLaterHistory,
 			ContainerUpgradeSupported: core.ContainerSettingsUpgradeSupported(session),
 			isSubagentSession:         state.IsSubagentSession(session.ID),
-			owningChildrenToSuspend:   len(state.SuspendableOwnedChildIDs(session.ID)),
+			owningChildrenToSuspend:   countSuspendable(session.ID),
 			ID:                        session.ID,
 			PublicationState:          publicationState,
 			ManagedCheckoutKind:       managedCheckoutKind,
@@ -517,6 +542,8 @@ func ViewerSnapshotFromConfigRecords(
 			// owes the person a reason, so the controller's safe sentence is
 			// published whatever state the session is in (#1081).
 			LaunchError:               launchError,
+			LaunchErrorKind:           launchErrorKind,
+			LaunchErrorWords:          launchErrorWords,
 			ReviewTrigger:             review.Trigger(),
 			ReviewCount:               len(review.Reviewers),
 			ReviewUnavailable:         reviewUnavailable,
@@ -574,6 +601,9 @@ func ViewerSnapshotFromConfigRecords(
 			OracleConfigured:       config.Subagents.OracleConfigured(),
 			ResourceAllocationKind: core.ResourceAllocationKindFrom(target),
 			DefaultCandidate:       config.IsDefaultTarget(id),
+		}
+		if machine, ok := config.TemplateMachineID(id); ok {
+			viewerTarget.Machine = string(machine)
 		}
 		if mode, ok := target.PermissionModeWith(config.Guardian.ContainerPermissions); ok {
 			viewerTarget.PermissionMode = &mode
@@ -634,14 +664,19 @@ func ViewerSnapshotFromConfigRecords(
 		}
 		bundles = append(bundles, viewerBundle)
 	}
+	language := config.Language
+	if language == "" {
+		language = core.DefaultLanguageChoice()
+	}
 	return ViewerSnapshot{
 		LastSubagentPolicies:    maps.Clone(state.LastSubagentPolicies),
-		LastOracleChoices:       maps.Clone(state.LastOracleChoices),
 		OracleConfigured:        config.Subagents.OracleConfigured(),
 		OrchestratorsConfigured: config.OrchestratorsConfigured(),
 		PrimaryConfigured:       config.Subagents.PrimaryConfigured(),
 		OperatorAway:            state.OperatorPresence.Away,
+		OperatorAwayRevision:    state.OperatorPresence.Revision,
 		AutoAfkMinutes:          config.Advanced.AutoAfkMinutes,
+		Language:                language,
 		SubagentsConfigured:     config.Subagents.IsConfigured(),
 		Revision:                revision,
 		GeneratedAt:             strconv.FormatUint(nowUnix(), 10),
@@ -705,7 +740,6 @@ type ViewerSession struct {
 	// attention still renders.
 	NotificationsIgnored bool `json:"notifications_ignored,omitempty" serde:"default"`
 	// Oracle defaults to true when absent (`oracle_default_enabled`).
-	Oracle        bool                 `json:"oracle" serde:"default"`
 	OracleChoice  *core.SubagentChoice `json:"oracle_choice,omitempty" serde:"default"`
 	ReviewTrigger core.ReviewTrigger   `json:"review_trigger" serde:"default"`
 	ReviewCount   int                  `json:"review_count" serde:"default"`
@@ -802,6 +836,13 @@ type ViewerSession struct {
 	// sessions`/`mj wait` can show the reason instead of a bare "failed to
 	// launch".
 	LaunchError *string `json:"launch_error,omitempty" serde:"default"`
+	// LaunchErrorKind is what kind of failure LaunchError is, when the
+	// controller recorded one: readers decide by it, never by the text.
+	LaunchErrorKind core.SessionFailureKind `json:"launch_error_kind,omitempty" serde:"default"`
+	// LaunchErrorWords is LaunchError in pieces, when the controller made it
+	// in pieces: each delivery words it in the language of the client it
+	// goes to (LaunchErrorIn). Not on the wire.
+	LaunchErrorWords *l10n.Message `json:"-"`
 	// StorageProblem is "disk full: precision-3260 has 0 B free on / ..."
 	// while the disk this session's target writes to is full. The daemon's
 	// storage owner decides; automatic recovery waits on the same fact.
@@ -871,7 +912,8 @@ type ViewerSession struct {
 	// the browser transcript was recorded, in epoch milliseconds. Tool calls
 	// and status lines do not move it. Absent when the transcript holds no
 	// such message with a recording time.
-	LastMessageAtMs *int64 `json:"last_message_at_ms,omitempty" serde:"default"`
+	LastMessageAtMs   *int64 `json:"last_message_at_ms,omitempty" serde:"default"`
+	LastAgentTextAtMs *int64 `json:"last_agent_text_at_ms,omitempty"`
 	// ActivityDetails is the structured live activity, absent when no
 	// operational relay snapshot is available for this session.
 	ActivityDetails *ViewerActivityDetails `json:"activity_details,omitempty" serde:"default"`
@@ -916,15 +958,12 @@ type ViewerSession struct {
 	Capabilities      ViewerSessionCapabilities `json:"capabilities"`
 }
 
-func oracleDefaultEnabled() bool { return true }
-
 // UnmarshalJSON reads a row as serde's derived Deserialize does
-// (deny_unknown_fields): an absent `oracle` is true, an absent `attention` is
+// (deny_unknown_fields): an absent `attention` is
 // unknown and an absent `chat_phase` is idle.
 func (s *ViewerSession) UnmarshalJSON(data []byte) error {
 	type plain ViewerSession
 	decoded := plain{
-		Oracle:    oracleDefaultEnabled(),
 		Attention: core.SessionAttentionUnknown,
 		ChatPhase: ViewerChatPhaseIdle,
 	}
@@ -1237,6 +1276,10 @@ func ViewerTargetStorageList(views []*core.TargetStorageView, fleet bool) []View
 type ViewerTarget struct {
 	ID   string `json:"id"`
 	Kind string `json:"kind"`
+	// Machine is the id of the machine the target runs on (`local` for this
+	// computer), so a surface can list runtimes by machine. Empty when the
+	// target names a machine the configuration no longer has.
+	Machine string `json:"machine,omitempty" serde:"default"`
 	// PermissionMode is the approval mode of a bare target; nil for an
 	// isolated runtime.
 	PermissionMode *core.PermissionMode `json:"permission_mode,omitempty" serde:"default"`
@@ -1417,4 +1460,12 @@ func clonePointer[T any](value *T) *T {
 	}
 	copied := *value
 	return &copied
+}
+
+// LaunchErrorIn is LaunchError in l's language, when it was made in pieces.
+func (s *ViewerSession) LaunchErrorIn(l l10n.Localizer) (string, bool) {
+	if s.LaunchError == nil || s.LaunchErrorWords == nil {
+		return "", false
+	}
+	return s.LaunchErrorWords.In(l), true
 }

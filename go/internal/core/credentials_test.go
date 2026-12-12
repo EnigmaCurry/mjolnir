@@ -299,20 +299,18 @@ func TestCanonicalWriteIsOwnerOnlyAndReplacesThePreviousFile(t *testing.T) {
 }
 
 func TestCanonicalWriteRefusesASymlinkedDestination(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Unix only")
-	}
 	home := t.TempDir()
 	elsewhere := filepath.Join(home, "elsewhere.json")
 	if err := os.WriteFile(elsewhere, []byte("{}"), 0o666); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(home, "auth.json")
-	if err := os.Symlink(elsewhere, path); err != nil {
+	refusable, err := InstallFileLink(elsewhere, path)
+	if err != nil {
 		t.Fatal(err)
 	}
-	err := WriteCredentialFile(HarnessKindCodex, path, codexCredentials(t, "2026-01-01T00:00:00Z"))
-	if err == nil || !strings.Contains(err.Error(), "symbolic link") {
+	err = WriteCredentialFile(HarnessKindCodex, path, codexCredentials(t, "2026-01-01T00:00:00Z"))
+	if refusable && (err == nil || !strings.Contains(err.Error(), "symbolic link")) {
 		t.Fatalf("error %v", err)
 	}
 	if body, _ := os.ReadFile(elsewhere); string(body) != "{}" {
@@ -383,7 +381,7 @@ func credentialsSyncReason(event RelayEvent) (CredentialSyncReason, bool) {
 func TestACodexRefreshFailureIsAnAuthFailure(t *testing.T) {
 	const sentence = "Your access token could not be refreshed. Please log out and sign in again."
 	failedTurn := func(data string) RelayEvent {
-		diagnostic := TurnDiagnosticFromACP(&acp.RPCError{Code: -32603, Message: "Internal error", Data: []byte(data)})
+		diagnostic := TurnDiagnosticFromACP(HarnessKindCodex, &acp.RPCError{Code: -32603, Message: "Internal error", Data: []byte(data)})
 		return credentialsRelayEvent(RelayObservationCommandCompleted{
 			CommandID: "prompt-1",
 			Outcome:   RelayCommandOutcomePrompt{StopReason: "error", Diagnostic: &diagnostic},
@@ -564,9 +562,6 @@ func credentialsMode(t *testing.T, path string) os.FileMode {
 }
 
 func TestGithubTokensAreValidatedFingerprintedAndRemovedSafely(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Unix only")
-	}
 	if _, err := ValidateGithubToken([]byte("")); err == nil {
 		t.Fatal("empty")
 	}
@@ -585,7 +580,8 @@ func TestGithubTokensAreValidatedFingerprintedAndRemovedSafely(t *testing.T) {
 	if installed != GithubTokenSnapshotOf("controller-token") {
 		t.Fatalf("installed %+v", installed)
 	}
-	if mode := credentialsMode(t, path); mode != 0o600 {
+	// Windows has no file modes; an owner-only ACL there is #1788.
+	if mode := credentialsMode(t, path); runtime.GOOS != "windows" && mode != 0o600 {
 		t.Fatalf("mode %o", mode)
 	}
 	state, token, err := ReadGithubToken(path)
@@ -608,9 +604,6 @@ func TestGithubTokensAreValidatedFingerprintedAndRemovedSafely(t *testing.T) {
 }
 
 func TestClaudeSetupTokensRoundTripThroughAnOwnerOnlyProfileDirectory(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Unix only")
-	}
 	if _, err := ValidateClaudeOauthToken([]byte("")); err == nil {
 		t.Fatal("empty")
 	}
@@ -633,10 +626,11 @@ func TestClaudeSetupTokensRoundTripThroughAnOwnerOnlyProfileDirectory(t *testing
 	if token, ok, err := ReadClaudeOauthToken(path); err != nil || !ok || token != "sk-ant-oat01-example" {
 		t.Fatalf("read %q %v %v", token, ok, err)
 	}
-	if mode := credentialsMode(t, path); mode != 0o600 {
+	// Windows has no file modes; an owner-only ACL there is #1788.
+	if mode := credentialsMode(t, path); runtime.GOOS != "windows" && mode != 0o600 {
 		t.Fatalf("file mode %o", mode)
 	}
-	if mode := credentialsMode(t, directory); mode != 0o700 {
+	if mode := credentialsMode(t, directory); runtime.GOOS != "windows" && mode != 0o700 {
 		t.Fatalf("directory mode %o", mode)
 	}
 
@@ -650,22 +644,20 @@ func TestClaudeSetupTokensRoundTripThroughAnOwnerOnlyProfileDirectory(t *testing
 }
 
 func TestClaudeSetupTokenReadsAndWritesRefuseSymlinkDestinations(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Unix only")
-	}
 	root := t.TempDir()
 	elsewhere := filepath.Join(root, "elsewhere")
 	if err := os.WriteFile(elsewhere, []byte("keep"), 0o666); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(root, "claude-oauth-token")
-	if err := os.Symlink(elsewhere, path); err != nil {
+	refusable, err := InstallFileLink(elsewhere, path)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if WriteClaudeOauthToken(path, []byte("sk-ant-oat01-example")) == nil {
+	if err := WriteClaudeOauthToken(path, []byte("sk-ant-oat01-example")); refusable && err == nil {
 		t.Fatal("write through a symlink")
 	}
-	if _, _, err := ReadClaudeOauthToken(path); err == nil {
+	if _, _, err := ReadClaudeOauthToken(path); refusable && err == nil {
 		t.Fatal("read through a symlink")
 	}
 	if body, _ := os.ReadFile(elsewhere); string(body) != "keep" {
@@ -684,22 +676,20 @@ func TestAProfileSetupTokenLivesBesideTheConfigurationNotInTheProfileHome(t *tes
 }
 
 func TestGithubTokenInstallAndRemoveRefuseSymlinkDestinations(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Unix only")
-	}
 	root := t.TempDir()
 	elsewhere := filepath.Join(root, "elsewhere")
 	if err := os.WriteFile(elsewhere, []byte("keep"), 0o666); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(root, "github-token")
-	if err := os.Symlink(elsewhere, path); err != nil {
+	refusable, err := InstallFileLink(elsewhere, path)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := WriteGithubToken(path, []byte("controller-token")); err == nil {
+	if _, err := WriteGithubToken(path, []byte("controller-token")); refusable && err == nil {
 		t.Fatal("write through a symlink")
 	}
-	if RemoveGithubToken(path) == nil {
+	if err := RemoveGithubToken(path); refusable && err == nil {
 		t.Fatal("remove through a symlink")
 	}
 	if body, _ := os.ReadFile(elsewhere); string(body) != "keep" {
@@ -1128,9 +1118,6 @@ func TestClaudeInstallsNeverDropTheHostsRefreshTokenAndConvergeCopies(t *testing
 
 // Hard-won: d633dfdbd: signing in a custom Antigravity home used the default account.
 func TestAntigravityLoginKeepsTheDefaultAccountUntouched(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Unix only")
-	}
 	root := t.TempDir()
 	defaultHome := filepath.Join(root, ".gemini")
 	selected := filepath.Join(root, "other Google account")
@@ -1143,18 +1130,15 @@ func TestAntigravityLoginKeepsTheDefaultAccountUntouched(t *testing.T) {
 	}
 	// A CLI-side fake uses agy's documented argument, and otherwise its
 	// default home; the Mjolnir-only environment variable cannot select it.
-	shim := filepath.Join(root, "agy")
-	if err := os.WriteFile(shim, []byte(`#!/bin/sh
-selected="$HOME/.gemini"
+	// Installed as a fake command, so Windows runs it too.
+	InstallFakeCommand(root, "agy", `selected="$HOME/.gemini"
 while [ "$#" -gt 0 ]; do
     case "$1" in --gemini-dir) shift; selected="$1" ;; esac
     shift
 done
 mkdir -p "$selected/antigravity-cli"
 printf signed-in > "$selected/antigravity-cli/antigravity-oauth-token"
-`), 0o755); err != nil {
-		t.Fatal(err)
-	}
+`)
 	profile := NewHarnessProfile(HarnessKindAntigravity, selected)
 	program, args, err := LoginCommand(&profile)
 	if err != nil {

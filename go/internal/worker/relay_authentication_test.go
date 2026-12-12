@@ -20,7 +20,7 @@ import (
 
 func authenticationOpen(t *testing.T, root string) *DurableRelay {
 	t.Helper()
-	relay, err := DurableRelayOpen(root, session, "test")
+	relay, err := openRelay(t, root, session, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +33,7 @@ func authenticationOpen(t *testing.T, root string) *DurableRelay {
 
 func authenticationFailure(t *testing.T, relay *DurableRelay, id, login string) {
 	t.Helper()
-	diagnostic := core.TurnDiagnosticFromACP(&acp.RPCError{Code: acp.ErrorCodeAuthRequired, Message: "Authentication required"})
+	diagnostic := core.TurnDiagnosticFromACP(core.HarnessKindClaude, &acp.RPCError{Code: acp.ErrorCodeAuthRequired, Message: "Authentication required"})
 	diagnostic.LoginFingerprint = &login
 	if _, err := relay.RecordCommandCompleted(id, core.RelayCommandOutcomePrompt{
 		StopReason: "error",
@@ -89,9 +89,11 @@ func TestAuthenticationRecoverySurvivesRestartAndNeverRetriesTheSameLogin(t *tes
 		authenticationClaim(t, relay)
 		authorization := relay.snapshot.Continuation.UserCommandID
 		authenticationFailure(t, relay, original, "old-access-hash")
-		for index := 0; index <= core.RelayRetryIDRetention; index++ {
-			submitRelay(relay, fmt.Sprintf("auth-notice-%d", index), core.RelayCommandRecordNotice{Text: "later notice"})
-		}
+		withoutRelayCommitVerify(relay.db, func() {
+			for index := 0; index <= core.RelayRetryIDRetention; index++ {
+				submitRelay(relay, fmt.Sprintf("auth-notice-%d", index), core.RelayCommandRecordNotice{Text: "later notice"})
+			}
+		})
 		through := relay.LatestOrdinal()
 		acknowledgeRelay(relay, "ack-auth-notices", through)
 		rtNoErr(relay.flushForCleanShutdown())

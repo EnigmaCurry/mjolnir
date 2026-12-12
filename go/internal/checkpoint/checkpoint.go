@@ -460,11 +460,11 @@ func (s *CheckpointExportSpec) Write(path string) error {
 		return err
 	}
 	if _, err := file.Write(body); err != nil {
-		file.Close()
+		file.Close() //nolint:errcheck // already failing; the earlier error is reported
 		return err
 	}
 	if err := file.Sync(); err != nil {
-		file.Close()
+		file.Close() //nolint:errcheck // already failing; the earlier error is reported
 		return err
 	}
 	if err := file.Close(); err != nil {
@@ -723,9 +723,11 @@ func ResolveTargetPath(path string) (string, error) {
 		return path, nil
 	}
 	if len(components) > 0 && components[0].text == "~" {
-		home, ok := os.LookupEnv("HOME")
+		// The platform's home: a Windows shell such as PowerShell sets
+		// USERPROFILE and no HOME.
+		home, ok := core.UserHome()
 		if !ok {
-			return "", errors.New("HOME is required to expand target path")
+			return "", errors.New("the home directory is required to expand target path")
 		}
 		return core.ExpandHome(path, &home)
 	}
@@ -783,7 +785,7 @@ func CheckpointSha256(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("open %s: %w", path, err)
 	}
-	defer file.Close()
+	defer file.Close() //nolint:errcheck // read-only handle
 	digest := sha256.New()
 	if _, err := io.CopyBuffer(digest, file, make([]byte, 1024*1024)); err != nil {
 		return "", fmt.Errorf("read %s: %w", path, err)
@@ -854,7 +856,9 @@ func checkpointIsSeparator(b byte) bool {
 // checkpointComponents is Rust's Path::components: repeated separators and
 // `.` after the first component are dropped, a leading `.` of a relative
 // path is kept as CurDir, and `..` is ParentDir. On Windows a drive or UNC
-// prefix comes first and both separators count.
+// prefix comes first and both separators count; the root reads as the host's
+// separator whichever one the path spelled it with, so `C:/a` and `C:\a` are
+// one path.
 func checkpointComponents(path string) []checkpointComponent {
 	var components []checkpointComponent
 	rest := path
@@ -865,7 +869,7 @@ func checkpointComponents(path string) []checkpointComponent {
 		}
 	}
 	if rest != "" && checkpointIsSeparator(rest[0]) {
-		components = append(components, checkpointComponent{checkpointComponentRootDir, rest[:1]})
+		components = append(components, checkpointComponent{checkpointComponentRootDir, string(filepath.Separator)})
 		rest = rest[1:]
 	}
 	parts := strings.FieldsFunc(rest, func(r rune) bool { return r < 0x80 && checkpointIsSeparator(byte(r)) })
@@ -1035,7 +1039,7 @@ func checkpointExists(path string) bool {
 
 // checkpointIsSymlink reports a symbolic link in Lstat information.
 func checkpointIsSymlink(info fs.FileInfo) bool {
-	return info.Mode()&fs.ModeSymlink != 0
+	return core.ModeIsLink(info.Mode())
 }
 
 // checkpointDebugString renders text as Rust's `{:?}` does for a str.

@@ -198,12 +198,16 @@ func AppendStagedInstructions(harness core.HarnessKind, destination string, text
 	if err != nil {
 		return fmt.Errorf("open staged harness instructions %s: %w", path, rustIOError(err))
 	}
-	defer file.Close()
 	if _, err := file.WriteString(separator); err != nil {
+		file.Close() //nolint:errcheck // already failing; the earlier error is reported
 		return rustIOError(err)
 	}
 	if _, err := file.WriteString(text); err != nil {
+		file.Close() //nolint:errcheck // already failing; the earlier error is reported
 		return rustIOError(err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("write staged harness instructions %s: %w", path, rustIOError(err))
 	}
 	return nil
 }
@@ -235,7 +239,7 @@ func SharedProfileLogin(profile *core.HarnessProfile, backend *core.TargetsTarge
 	}
 	if core.LoginCustody(
 		profile.Kind,
-		core.HostRunsWorkers,
+		core.StagedLoginMayLink,
 		target,
 		core.LoginSchemeOf(profile.AuthScheme()),
 		core.LinkObservationToBeStaged{},
@@ -293,7 +297,7 @@ func LinkSharedLogin(home string, login *SharedLogin) error {
 }
 
 func removeLink(path string) error {
-	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+	if info, err := os.Lstat(path); err == nil && core.ModeIsLink(info.Mode()) {
 		if err := installRemoveFile(path); err != nil {
 			return fmt.Errorf("remove the earlier link %s: %w", path, rustIOError(err))
 		}
@@ -317,7 +321,7 @@ func installCopyFile(source string, destination string) error {
 	if err != nil {
 		return err
 	}
-	defer input.Close()
+	defer input.Close() //nolint:errcheck // read-only handle
 	info, err := input.Stat()
 	if err != nil {
 		return err
@@ -331,11 +335,11 @@ func installCopyFile(source string, destination string) error {
 		return err
 	}
 	if _, err := io.Copy(output, input); err != nil {
-		output.Close()
+		output.Close() //nolint:errcheck // already failing; the earlier error is reported
 		return err
 	}
 	if err := output.Chmod(mode); err != nil {
-		output.Close()
+		output.Close() //nolint:errcheck // already failing; the earlier error is reported
 		return err
 	}
 	return output.Close()
@@ -396,7 +400,7 @@ func CopyProfileEntryWithin(source string, destination string, entered map[strin
 		return fmt.Errorf("resolve staged profile directory %s: %w", source, rustIOError(err))
 	}
 	if _, ok := entered[canonical]; ok {
-		slog.Warn("skipping staged profile directory that links back into itself", "source", source, "target", canonical)
+		slog.Warn("skipping staged profile directory that links back into itself", "source", source, "resolved_path", canonical)
 		return nil
 	}
 	branch := make(map[string]struct{}, len(entered)+1)
@@ -412,7 +416,7 @@ func CopyProfileEntryWithin(source string, destination string, entered map[strin
 		return fmt.Errorf("list staged profile directory %s: %w", source, rustIOError(err))
 	}
 	entries, err := directory.ReadDir(-1)
-	directory.Close()
+	directory.Close() //nolint:errcheck // read-only handle
 	if err != nil {
 		return fmt.Errorf("read staged profile directory entries in %s: %w", source, rustIOError(err))
 	}
@@ -807,7 +811,7 @@ func StageContainerMbx(executor core.CommandExecutor, locator *core.TargetsTarge
 			_, cleanupErr = targets.ExecuteChecked(executor, cleanup)
 		}
 		if cleanupErr != nil {
-			slog.Warn(fmt.Sprintf("could not remove the failed mbx staging file %s: %s", staged, cleanupErr.Error()))
+			slog.Warn("could not remove the failed mbx staging file", "path", staged, "error", cleanupErr)
 		}
 		return "", err
 	}
@@ -1094,6 +1098,13 @@ func InstallWorkerFiles(executor core.CommandExecutor, locator *core.TargetsTarg
 			return err
 		}
 	}
+	// Windows private files are written by the worker itself, so it must be
+	// published and linked before streaming their contents.
+	if WindowsHost(locator) != nil {
+		if err := InstallWorkerBinary(executor, locator, sessionID, worker, "hel"); err != nil {
+			return err
+		}
+	}
 	if err := InstallWorkerProfileFiles(executor, locator, sessionID, workerRoot, profileHome, StagedWorkerProfile{
 		Launch:      launchConfig,
 		Ownership:   ownership,
@@ -1102,6 +1113,9 @@ func InstallWorkerFiles(executor core.CommandExecutor, locator *core.TargetsTarg
 		SharedPaths: sharedPaths,
 	}); err != nil {
 		return err
+	}
+	if WindowsHost(locator) != nil {
+		return nil
 	}
 	return InstallWorkerBinary(executor, locator, sessionID, worker, "hel")
 }
@@ -1118,7 +1132,7 @@ func InstallWorkerProfileFiles(executor core.CommandExecutor, locator *core.Targ
 			// session an earlier release started there, is replaced by a
 			// directory of its own. Copying through it would write this
 			// stage over the person's own configuration.
-			if info, err := os.Lstat(profileHome); err == nil && info.Mode()&fs.ModeSymlink != 0 {
+			if info, err := os.Lstat(profileHome); err == nil && core.ModeIsLink(info.Mode()) {
 				if err := installRemoveFile(profileHome); err != nil {
 					return fmt.Errorf("unlink the earlier session's profile home link %s: %w", profileHome, rustIOError(err))
 				}
@@ -1129,6 +1143,9 @@ func InstallWorkerProfileFiles(executor core.CommandExecutor, locator *core.Targ
 			if err := InstallLocalProfileStage(profileStage, profileHome, staged.SharedLogin); err != nil {
 				return err
 			}
+		}
+		if localWindows(locator) {
+			return installLocalWindowsWorkerFiles(workerRoot, launchConfig, ownership, peer)
 		}
 		for _, command := range []core.CommandSpec{
 			core.NewCommandSpec("mkdir", []string{"-p", workerRoot}).
@@ -1152,7 +1169,11 @@ func InstallWorkerProfileFiles(executor core.CommandExecutor, locator *core.Targ
 		return InstallWorkerOverSSH(executor, locator.SSH, workerRoot, profileHome, launchConfig, ownership, profileStage, staged.SharedPaths)
 	case core.TargetsTargetLocatorAwsEc2, core.TargetsTargetLocatorSshBare:
 		if ssh := WindowsHost(locator); ssh != nil {
-			return installWorkerOverWindowsSSH(executor, ssh, workerRoot, profileHome, launchConfig, ownership, profileStage)
+			controlRoot, err := core.WorkerRoot(locator, sessionID)
+			if err != nil {
+				return err
+			}
+			return installWorkerOverWindowsSSH(executor, ssh, workerRoot, controlRoot, profileHome, launchConfig, ownership, profileStage)
 		}
 		return InstallWorkerOverSSH(executor, locator.SSH, workerRoot, profileHome, launchConfig, ownership, profileStage, staged.SharedPaths)
 	default:
@@ -1324,6 +1345,25 @@ func UnlinkHostBareProfileHome(executor core.CommandExecutor, locator *core.Targ
 // settings must not inherit the source's.
 func ClearProfileConfiguration(executor core.CommandExecutor, locator *core.TargetsTargetLocator, sessionID string, home string, harness core.HarnessKind) error {
 	paths, protectedPaths := ProfileClearSpec(harness)
+	if windows, ok := targets.WindowsTargetOf(locator); ok {
+		if windows.Local() {
+			return core.ClearWindowsProfile(home, paths, protectedPaths)
+		}
+		root, err := core.WorkerRoot(locator, sessionID)
+		if err != nil {
+			return err
+		}
+		args := []string{"clear-windows-profile", "--home", home}
+		for _, path := range paths {
+			args = append(args, "--clear", path)
+		}
+		for _, path := range protectedPaths {
+			args = append(args, "--protected", path)
+		}
+		command := windows.WorkerCommand(core.SshTrafficClassControl, root, args).WithPurpose("replace profile configuration while retaining native state")
+		_, err = targets.ExecuteChecked(executor, command)
+		return err
+	}
 	var script strings.Builder
 	script.WriteString("set -eu\n")
 	if locator.Kind == core.TargetsTargetLocatorSshHostBare {
@@ -1393,6 +1433,24 @@ func InstallReloadCandidate(executor core.CommandExecutor, locator *core.Targets
 	}); err != nil {
 		return err
 	}
+	if windows, ok := targets.WindowsTargetOf(locator); ok {
+		body, err := os.ReadFile(manifest)
+		if err != nil {
+			return rustIOError(err)
+		}
+		destination := core.JoinForSSH(core.SshHostOsWindows, root, "manifest.json")
+		if windows.Local() {
+			return core.AtomicWrite(destination, body)
+		}
+		args := []string{"write-private-file", "--path", destination, "--size", strconv.Itoa(len(body))}
+		command := windows.WorkerCommand(core.SshTrafficClassBulk, workerRoot, args).WithPurpose("upload reload candidate manifest").WithSensitiveStdin(body)
+		output, err := executor.ExecuteWithStdin(&command, bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		_, err = core.CheckedCommandOutput(&command, output)
+		return WindowsPrivateWriteError(err)
+	}
 	command, err := core.CommandOnLocator(core.SshTrafficClassBulk, locator, sessionID, []string{
 		"sh", "-c", "umask 077; exec cat > \"$1\"", "mj-reload-manifest", root + "/manifest.json",
 	}, "upload reload candidate manifest")
@@ -1403,7 +1461,7 @@ func InstallReloadCandidate(executor core.CommandExecutor, locator *core.Targets
 	if err != nil {
 		return rustIOError(err)
 	}
-	defer input.Close()
+	defer input.Close() //nolint:errcheck // read-only handle
 	output, err := executor.ExecuteWithStdin(&command, input)
 	if err != nil {
 		return err
@@ -1435,7 +1493,7 @@ func UploadWorkerFile(executor core.CommandExecutor, ssh *core.SshTarget, source
 	if err != nil {
 		return fmt.Errorf("open worker upload %s: %w", source, rustIOError(err))
 	}
-	defer input.Close()
+	defer input.Close() //nolint:errcheck // read-only handle
 	output, err := executor.ExecuteWithStdin(&command, input)
 	if err != nil {
 		return err
@@ -1921,7 +1979,7 @@ func buildProfileArchive(source string, entries []profileArchiveEntry, missing m
 	finished := false
 	defer func() {
 		if !finished {
-			file.Close()
+			file.Close() //nolint:errcheck // already failing; the earlier error is reported
 		}
 	}()
 	// flate2's Compression::fast is level 1.
@@ -2044,7 +2102,7 @@ func appendProfileArchivePath(archive *tar.Writer, absolute, name string) error 
 	if err != nil {
 		return rustIOError(err)
 	}
-	defer file.Close()
+	defer file.Close() //nolint:errcheck // read-only handle
 	if err := archive.WriteHeader(header); err != nil {
 		return rustIOError(err)
 	}
@@ -2156,7 +2214,7 @@ func uploadLegacyProfileArchive(executor core.CommandExecutor, ssh *core.SshTarg
 		if err != nil {
 			return core.CommandOutput{}, err
 		}
-		defer file.Close()
+		defer file.Close() //nolint:errcheck // unnamed scratch file, already read back
 		info, err := file.Stat()
 		if err != nil {
 			return core.CommandOutput{}, rustIOError(err)

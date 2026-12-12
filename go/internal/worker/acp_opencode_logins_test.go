@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -163,9 +162,6 @@ func TestLiveOpencodeReloadKeepsSessionRefreshesAndTheProfilesSelection(t *testi
 // database, its directory or the data directory above it, is refused, and
 // the other database keeps its logins.
 func TestASessionDatabaseReachedThroughALinkIsRefusedAndLeftAlone(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Unix only")
-	}
 	for _, link := range []string{".data/opencode/opencode.db", ".data/opencode", ".data"} {
 		root := t.TempDir()
 		other := filepath.Join(root, "other", ".data", "opencode", "opencode.db")
@@ -195,7 +191,13 @@ func TestASessionDatabaseReachedThroughALinkIsRefusedAndLeftAlone(t *testing.T) 
 		if err := os.MkdirAll(filepath.Dir(planted), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Symlink(filepath.Join(root, "other", link), planted); err != nil {
+		linked := filepath.Join(root, "other", link)
+		if link == ".data/opencode/opencode.db" {
+			_, err = core.InstallObstructingLink(linked, planted)
+		} else {
+			err = core.InstallDirectoryLink(linked, planted)
+		}
+		if err != nil {
 			t.Fatal(err)
 		}
 

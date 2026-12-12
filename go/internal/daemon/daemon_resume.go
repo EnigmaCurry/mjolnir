@@ -227,7 +227,7 @@ func endWithLifecycle(what string, sessionID string, result lifecycleWatch, end 
 // that arrives after the resume gave up is released at once.
 func acquireWorkspaceResumeGate(ctx context.Context, gate *async.RwLock[struct{}], control *LifecycleControl) error {
 	if control.Cancelled.Load() {
-		return errors.New("Resume cancelled before workspace admission")
+		return core.OperationCancelled("Resume cancelled before workspace admission")
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -250,7 +250,7 @@ func acquireWorkspaceResumeGate(ctx context.Context, gate *async.RwLock[struct{}
 		return nil
 	case <-cancelled:
 		giveUp()
-		return errors.New("Resume cancelled before workspace admission")
+		return core.OperationCancelled("Resume cancelled before workspace admission")
 	case <-ctx.Done():
 		giveUp()
 		return ctx.Err()
@@ -279,10 +279,50 @@ func (r *RuntimeState) borrowerResumeGuard(sessionID string) (*restartWorkspaceH
 }
 
 func (r *RuntimeState) startResumeSession(ctx context.Context, request client.ResumeSessionRequest, control LifecycleControl) (startedLifecycle, error) {
-	return r.startResumeSessionInner(ctx, request, control, false)
+	return r.startResumeSessionWithParent(ctx, request, control, false)
 }
 
-func (r *RuntimeState) startResumeSessionInner(ctx context.Context, request client.ResumeSessionRequest, control LifecycleControl, fromParent bool) (startedLifecycle, error) {
+func validateFailedLaunchRequest(request client.ResumeSessionRequest, record *core.SessionRecord) error {
+	if request.WorkspaceID != record.WorkspaceID ||
+		request.ProfileID != record.LastProfile ||
+		request.TargetTemplateID != record.TargetTemplateID ||
+		(request.AdditionalMounts != nil && !slices.Equal(*request.AdditionalMounts, record.AdditionalMounts)) ||
+		(request.ResourceAllocation != nil && !reflect.DeepEqual(request.ResourceAllocation, record.ResourceAllocation)) ||
+		request.RepositoryPreflight != nil || request.DiscardQueue {
+		return core.RefusalPreconditionf("Retry launch uses the session's stored launch request. Retry without changing its settings.")
+	}
+	return nil
+}
+
+func (r *RuntimeState) startResumeSessionWithParent(ctx context.Context, request client.ResumeSessionRequest, control LifecycleControl, fromParent bool) (startedLifecycle, error) {
+	for {
+		failed, err := blocking(ctx, func() (*core.SessionRecord, error) { return store.ReadFailedLaunchRecord(request.SessionID) })
+		if err != nil {
+			return startedLifecycle{}, err
+		}
+		var hosts *windowsCreateHostInventory
+		if failed != nil {
+			if err := validateFailedLaunchRequest(request, failed); err != nil {
+				return startedLifecycle{}, err
+			}
+			inventory, err := windowsCreateHosts(ctx, request.SessionID)
+			if err != nil {
+				return startedLifecycle{}, err
+			}
+			inventory, err = prepareRecoveringCreateHosts(ctx, failed, inventory, &control)
+			if err != nil {
+				return startedLifecycle{}, err
+			}
+			hosts = &inventory
+		}
+		started, err := r.startResumeSessionInner(ctx, request, control, fromParent, hosts)
+		if !errors.Is(err, errWindowsCreateDestinationChanged) {
+			return started, err
+		}
+	}
+}
+
+func (r *RuntimeState) startResumeSessionInner(ctx context.Context, request client.ResumeSessionRequest, control LifecycleControl, fromParent bool, hosts *windowsCreateHostInventory) (startedLifecycle, error) {
 	gate := r.workspaceResumeGate(request.WorkspaceID)
 	if err := acquireWorkspaceResumeGate(ctx, gate, &control); err != nil {
 		return startedLifecycle{}, err
@@ -319,20 +359,17 @@ func (r *RuntimeState) startResumeSessionInner(ctx context.Context, request clie
 	}
 	if retry != nil {
 		record := *retry
-		if request.WorkspaceID != record.WorkspaceID ||
-			request.ProfileID != record.LastProfile ||
-			request.TargetTemplateID != record.TargetTemplateID ||
-			(request.AdditionalMounts != nil && !slices.Equal(*request.AdditionalMounts, record.AdditionalMounts)) ||
-			(request.ResourceAllocation != nil && !reflect.DeepEqual(request.ResourceAllocation, record.ResourceAllocation)) ||
-			request.RepositoryPreflight != nil ||
-			request.DiscardQueue {
-			return startedLifecycle{}, core.RefusalPrecondition("Retry launch uses the session's stored launch request. Retry without changing its settings.")
+		if err := validateFailedLaunchRequest(request, &record); err != nil {
+			return startedLifecycle{}, err
+		}
+		if hosts == nil {
+			return startedLifecycle{}, errWindowsCreateDestinationChanged
 		}
 		encoded, err := core.SerdeJSON(request)
 		if err != nil {
 			return startedLifecycle{}, err
 		}
-		return r.startFailedLaunchRetry(ctx, record, string(encoded), control)
+		return r.startFailedLaunchRetry(ctx, record, string(encoded), control, *hosts)
 	}
 	// Refuse before any probe of the host: a Windows target has no
 	// checkpoint to resume from, and a probe would only mislead.
@@ -621,7 +658,7 @@ func (r *RuntimeState) resumeOwnedChildren(ctx context.Context, parentID string,
 	failures := pmapSessions(ctx, ids,
 		func(ctx context.Context, id string) error {
 			request := children[id]
-			started, err := r.startResumeSessionInner(ctx, request, NewLifecycleControl(), true)
+			started, err := r.startResumeSessionWithParent(ctx, request, NewLifecycleControl(), true)
 			if err != nil {
 				return err
 			}
@@ -637,7 +674,7 @@ func (r *RuntimeState) resumeOwnedChildren(ctx context.Context, parentID string,
 		return err
 	}
 	if len(failures) > 0 {
-		r.pushPublicNotice(parentID, fmt.Sprintf("Some child sessions could not resume. %s", strings.Join(failures, "; ")))
+		r.pushPublicNoticef(parentID, "Some child sessions could not resume. %s", strings.Join(failures, "; "))
 	}
 	return nil
 }
@@ -719,23 +756,23 @@ func (r *RuntimeState) discardLostSession(ctx context.Context, sessionID string)
 		return
 	}
 	if owned.found {
-		r.pushNotice(sessionID, fmt.Sprintf(
+		r.pushNoticef(sessionID,
 			"Session %s lost its target, but its owned clone remains at %s; keeping the record for inspection",
 			short, owned.path,
-		))
+		)
 		return
 	}
 	retained, kept, err := r.tearDownStoppedSession(ctx, sessionID, lifecycleKindDestroyStopped, controller.BranchDispositionKeep, controller.CheckoutDispositionKeepWhenDirty, nil)
 	if err != nil {
 		slog.Warn("could not discard the record of a lost session", "session_id", sessionID, "error", errorChainText(err))
-		r.pushNotice(sessionID, fmt.Sprintf("Session %s was lost, but its record could not be removed: %s", short, errorChainText(err)))
+		r.pushNoticef(sessionID, "Session %s was lost, but its record could not be removed: %s", short, errorChainText(err))
 		return
 	}
-	text := fmt.Sprintf("Session %s was lost because its managed target no longer exists; its record was removed.", short)
 	if kept {
-		text += fmt.Sprintf(" Its checkout has uncommitted changes, so it was kept at %s.", retained)
+		r.pushNoticef(sessionID, "Session %s was lost because its managed target no longer exists; its record was removed. Its checkout has uncommitted changes, so it was kept at %s.", short, retained)
+	} else {
+		r.pushNoticef(sessionID, "Session %s was lost because its managed target no longer exists; its record was removed.", short)
 	}
-	r.pushNotice(sessionID, text)
 }
 
 // Archive every stopped session older than `older_than_days` whose
@@ -1065,7 +1102,7 @@ func (r *RuntimeState) indexBeforeDestroy(ctx context.Context, sessionID string)
 	case sessionwiki.IndexedBeforeDestroyFailed:
 		slog.Warn("could not add a session to the history index before destroying it", "session_id", sessionID, "reason", outcome.Reason)
 	default:
-		slog.Debug("indexed a session in SessionWiki before destroying it", "session_id", sessionID, "outcome", fmt.Sprintf("%+v", outcome))
+		slog.Debug("indexed a session in SessionWiki before destroying it", "session_id", sessionID)
 	}
 }
 
@@ -1092,6 +1129,17 @@ func (r *RuntimeState) recoverDestruction(ctx context.Context, sessionID string)
 }
 
 func (r *RuntimeState) startDestroySession(ctx context.Context, sessionID string, branch controller.BranchDisposition, kind lifecycleKind, index bool, request destroyRequest) (startedLifecycle, error) {
+	return r.startDestroySessionWithPreparation(ctx, sessionID, branch, kind, index, request, true)
+}
+
+// The phone already accepted its destroy under a hold. It cannot wait for
+// preparation; a missing helper is reported and prepared after that hold ends.
+func (r *RuntimeState) startDestroySessionWithPreparation(ctx context.Context, sessionID string, branch controller.BranchDisposition, kind lifecycleKind, index bool, request destroyRequest, prepare bool) (startedLifecycle, error) {
+	if prepare {
+		if err := prepareWindowsCleanupTree(ctx, sessionID); err != nil {
+			return startedLifecycle{}, err
+		}
+	}
 	requestedSessionID := sessionID
 	return r.startDestroyIndexedTree(ctx, sessionID, branch, kind, requestedSessionID, struct {
 		V0 bool
@@ -1305,6 +1353,17 @@ func (r *RuntimeState) startDestroyIndexedTree(ctx context.Context, sessionID st
 					state.indexBeforeDestroy(ctx, sessionID)
 				}
 				if err := state.stopSubagentsWithLoss(ctx, children, kind, &requestedSessionID, loss); err != nil {
+					_, settleErr := blocking(ctx, func() (struct{}, error) {
+						loaded, loadErr := controller.ControllerLoad()
+						if loadErr != nil {
+							return struct{}{}, loadErr
+						}
+						loaded.SettleFailedDestroy(sessionID)
+						return struct{}{}, nil
+					})
+					if settleErr != nil {
+						slog.Warn("could not settle failed destroy after child cleanup", "session_id", sessionID, "error", settleErr)
+					}
 					return nil, err
 				}
 				if !retired {
@@ -1434,7 +1493,7 @@ func lifecyclePreemptionBegin(active *activeLifecycle, sessionID string) lifecyc
 func (l *lifecyclePreemption) wait(ctx context.Context, state *RuntimeState, sessionID string) error {
 	result := l.result
 	defer result.Close()
-	finished, err := waitForLifecycleResult(ctx, result)
+	finished, err := waitForLifecycleResult(ctx, result, state.forceDestroyPreemptTimeout)
 	if err != nil {
 		return err
 	}
@@ -1450,7 +1509,7 @@ func (l *lifecyclePreemption) wait(ctx context.Context, state *RuntimeState, ses
 		if !cancelled && result.Borrow() == nil {
 			return fmt.Errorf("session %s is still finishing its %s, which can no longer be cancelled; try again when it ends", sessionID, l.label)
 		}
-		finished, err = waitForLifecycleResult(ctx, result)
+		finished, err = waitForLifecycleResult(ctx, result, state.forceDestroyPreemptTimeout)
 		if err != nil {
 			return err
 		}
@@ -1487,8 +1546,11 @@ const (
 
 // Wait up to [`forceDestroyPreemptTimeout`] for a lifecycle to publish its
 // result. The error is the context's, when it ends first.
-func waitForLifecycleResult(ctx context.Context, result lifecycleWatch) (lifecycleResultWait, error) {
-	waitCtx, cancel := context.WithTimeout(ctx, forceDestroyPreemptTimeout)
+func waitForLifecycleResult(ctx context.Context, result lifecycleWatch, timeout time.Duration) (lifecycleResultWait, error) {
+	if timeout == 0 {
+		timeout = forceDestroyPreemptTimeout
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	_, err := result.WaitFor(waitCtx, func(published *lifecycleResult) bool { return published != nil })
 	switch {

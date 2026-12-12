@@ -310,7 +310,7 @@ func claudeNativeSummaryFor(path string) (claudeNativeSummary, error) {
 	if err != nil {
 		return claudeNativeSummary{}, importIOError(err)
 	}
-	defer file.Close()
+	defer file.Close() //nolint:errcheck // read-only handle
 	lines := newImportLineReader(file)
 	for {
 		line, ok, err := lines.next()
@@ -452,7 +452,7 @@ func claudeCandidates(home string) ([]fileScanCandidate, error) {
 	// Profiles used only by workers may never have created a local history.
 	entries, err := os.ReadDir(projects)
 	if err != nil {
-		if importIsNotFound(err) {
+		if importDirectoryAbsent(projects, err) {
 			return []fileScanCandidate{}, nil
 		}
 		return nil, fmt.Errorf("read Claude projects directory %s: %w", projects, importIOError(err))
@@ -464,7 +464,7 @@ func claudeCandidates(home string) ([]fileScanCandidate, error) {
 		if err != nil {
 			return nil, importIOError(err)
 		}
-		if projectMetadata.Mode()&fs.ModeSymlink != 0 || !projectMetadata.IsDir() {
+		if core.ModeIsLink(projectMetadata.Mode()) || !projectMetadata.IsDir() {
 			continue
 		}
 		sessions, err := os.ReadDir(projectPath)

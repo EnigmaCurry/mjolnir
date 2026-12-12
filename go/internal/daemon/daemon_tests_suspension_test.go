@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -28,13 +27,11 @@ import (
 // item of state.rs: it records why a suspension did not finish, as a close
 // lifecycle's failure is recorded.
 func (r *RuntimeState) recordFailedClose(ctx context.Context, sessionID string, reference string, failure *lifecycleFailure) {
-	r.recordLifecycleFailure(ctx, sessionID, reference, failure, core.CloseFailurePrefix)
+	r.recordLifecycleFailure(ctx, sessionID, reference, failure, core.SessionFailureClose)
 }
 
 func TestSuspensionIntentSurvivesRestartAndMissingWorkerReportsFailure(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the Rust test is unix only")
-	}
+	skipLocalBareOnWindows(t)
 	const child = "MJ_TEST_SUSPENSION_RESTART_CHILD"
 	if _, isChild := os.LookupEnv(child); !isChild {
 		runIsolatedChild(t, targets.NewIsolatedTest(targets.TestName(daemonTestsModule, t.Name())).

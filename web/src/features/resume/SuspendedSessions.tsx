@@ -1,3 +1,4 @@
+import { useViewerSessionsPage } from '../useViewerSessionsPage';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, LoaderCircle, RefreshCw } from 'lucide-react';
 import { preflightResume } from '../../api/client';
@@ -9,15 +10,15 @@ import {
   type LaunchAvailability,
   type PreflightResume,
   type ResumeQueueDisposition,
-  type SessionRow,
   type ViewerProfile,
   type ViewerTarget,
 } from '../../api/types';
-import { useSessionStore } from '../../stores/useSessionStore';
+import { selectDetailLoading, selectDetailError, selectSessionRowOr, useRetainedSessionDetail, useSessionStore } from '../../stores/useSessionStore';
 import { useUiStore } from '../../stores/useUiStore';
 import { MountsEditor } from '../new-session/MountsEditor';
 import { RawConversionPreview } from './RawConversionPreview';
 import { formatGiB, parseGiB } from '../gib';
+import { activeLocale, t, tc, tf, tn } from '../../l10n';
 
 export interface SuspendedSessionsProps {
   workspaceId: string;
@@ -59,6 +60,13 @@ function availabilityOfProfile(profile: ViewerProfile | undefined): {
   }
 }
 
+const BADGE_LABEL: Record<LaunchAvailability, () => string> = {
+  ready: () => tc('launch availability', 'ready'),
+  stale: () => tc('launch availability', 'stale'),
+  unavailable: () => tc('launch availability', 'unavailable'),
+  unknown: () => tc('launch availability', 'unknown'),
+};
+
 const BADGE: Record<LaunchAvailability, string> = {
   ready: 'border-ok/40 bg-ok/10 text-ok',
   stale: 'border-warn/40 bg-warn/10 text-warn',
@@ -70,7 +78,7 @@ function Badge({ status, reason }: { status: LaunchAvailability; reason?: string
   return (
     <span className="flex flex-col gap-0.5">
       <span className={`w-fit rounded-full border px-2 py-0.5 text-[11px] font-medium ${BADGE[status]}`}>
-        {status}
+        {BADGE_LABEL[status]()}
       </span>
       {reason && <span className="text-xs text-warn">{reason}</span>}
     </span>
@@ -78,10 +86,10 @@ function Badge({ status, reason }: { status: LaunchAvailability; reason?: string
 }
 
 function recency(iso: string | undefined): string {
-  if (!iso) return 'unknown time';
+  if (!iso) return t('unknown time');
   const timestamp = Date.parse(iso);
   if (!Number.isFinite(timestamp)) return iso;
-  return new Date(timestamp).toLocaleString([], {
+  return new Date(timestamp).toLocaleString(activeLocale(), {
     month: 'short',
     day: 'numeric',
     hour: 'numeric',
@@ -100,6 +108,7 @@ export function SuspendedSessions({ workspaceId, sessionId }: SuspendedSessionsP
 
   const [allWorkspaces, setAllWorkspaces] = useState(false);
   const [selectedId, setSelectedId] = useState(sessionId ?? '');
+  useRetainedSessionDetail(selectedId || null);
   const [profileId, setProfileId] = useState('');
   const [targetId, setTargetId] = useState('');
   const [queue, setQueue] = useState<ResumeQueueDisposition>('start');
@@ -132,27 +141,21 @@ export function SuspendedSessions({ workspaceId, sessionId }: SuspendedSessionsP
     setActionError('');
   }, [selectedId]);
 
-  const suspended = useMemo(() => {
-    return Object.values(sessionsById)
-      .filter(row => !row.subagent_parent_id)
-      .filter(row => row.lifecycle === 'suspended' || row.capabilities.resume === true)
-      .filter(row => allWorkspaces || !workspaceId || row.workspace_id === workspaceId)
-      .sort((left, right) => (right.updated_at || '').localeCompare(left.updated_at || ''));
-  }, [sessionsById, allWorkspaces, workspaceId]);
-
-  const selected: SessionRow | undefined = selectedId ? sessionsById[selectedId] : undefined;
+  const page = useViewerSessionsPage({ scope: 'suspended', workspace_id: allWorkspaces ? undefined : workspaceId });
+  const suspended = page.rows;
+  const visibleSuspended = suspended.flatMap(row => {
+    const live = sessionsById[row.id];
+    if (live && live.lifecycle !== 'suspended' && live.capabilities.resume !== true) return [];
+    return [live ?? row];
+  });
+  const visibleTotal = Math.max(0, page.total - (suspended.length - visibleSuspended.length));
+  const catalogRow = suspended.find(row => row.id === selectedId);
+  const selected = useSessionStore(state => (selectedId ? selectSessionRowOr(state, selectedId, catalogRow) : undefined));
   const detail = selected && !isSummaryRow(selected) ? selected : undefined;
   const detailLoading = useSessionStore(state =>
-    selectedId ? state.detailLoadingIds[selectedId] === true : false,
+    selectedId ? selectDetailLoading(state, selectedId) : false,
   );
-  const detailError = useSessionStore(state => (selectedId ? (state.detailErrors[selectedId] ?? '') : ''));
-
-  useEffect(() => {
-    if (!selectedId) return;
-    const row = useSessionStore.getState().sessionsById[selectedId];
-    if (!row || row.detail !== false) return;
-    void ensureSessionDetail(selectedId).catch(() => {});
-  }, [selectedId, ensureSessionDetail, selected?.detail]);
+  const detailError = useSessionStore(state => (selectedId ? (selectDetailError(state, selectedId) ?? '') : ''));
 
   useEffect(() => {
     if (!detail || initialized.current === detail.id) return;
@@ -236,12 +239,14 @@ export function SuspendedSessions({ workspaceId, sessionId }: SuspendedSessionsP
     if (target?.resource_allocation_kind !== 'container' || !overrideSize) return '';
     const cpus = Number(cpuText);
     const memory = parseGiB(memoryText);
-    if (!Number.isInteger(cpus) || cpus < 1) return 'CPU must be a whole number of at least 1.';
-    if (memory === null) return 'Memory must be a positive number of GiB.';
+    if (!Number.isInteger(cpus) || cpus < 1) return tf('CPU must be a whole number of at least %d.', 1);
+    if (memory === null) return t('Memory must be a positive number of GiB.');
     const limit = target.container_capacity?.total ?? target.container_host_limits;
-    if (limit && cpus > limit.cpus) return `CPU exceeds the ${limit.cpus} CPUs on this host.`;
+    if (limit && cpus > limit.cpus) {
+      return tn(limit.cpus, 'CPU exceeds the %d CPU on this host.', 'CPU exceeds the %d CPUs on this host.', limit.cpus);
+    }
     if (limit && memory > limit.memory_bytes) {
-      return `Memory exceeds the ${formatGiB(limit.memory_bytes)} GiB on this host.`;
+      return tf('Memory exceeds the %s GiB on this host.', formatGiB(limit.memory_bytes));
     }
     return '';
   }, [target, overrideSize, cpuText, memoryText]);
@@ -275,7 +280,8 @@ export function SuspendedSessions({ workspaceId, sessionId }: SuspendedSessionsP
         ...(overrideSize && allocation ? { resource_allocation: allocation } : {}),
         ...(overrideMounts ? { additional_mounts: mounts.map(serializeAdditionalMount) } : {}),
       });
-      pushToast('success', `Resuming ${detail.title || detail.id}.`);
+      page.refresh();
+      pushToast('success', tf('Resuming %s.', detail.title || detail.id));
       navigate({ name: 'conversation', sessionId: detail.id });
     } catch (error) {
       setActionError(describe(error));
@@ -296,6 +302,7 @@ export function SuspendedSessions({ workspaceId, sessionId }: SuspendedSessionsP
     mounts,
     pushToast,
     navigate,
+    page.refresh,
   ]);
 
   return (
@@ -307,15 +314,17 @@ export function SuspendedSessions({ workspaceId, sessionId }: SuspendedSessionsP
             checked={allWorkspaces}
             onChange={event => setAllWorkspaces(event.target.checked)}
           />
-          All workspaces
+          {t('All workspaces')}
         </label>
-        <span className="text-xs text-muted">
-          {suspended.length} suspended session{suspended.length === 1 ? '' : 's'}
-        </span>
+        {((!page.loading && !page.error) || visibleSuspended.length > 0) && (
+          <span className="text-xs text-muted">
+            {tn(visibleTotal, '%d suspended session', '%d suspended sessions', visibleTotal)}
+          </span>
+        )}
       </div>
 
-      <ul className="flex flex-col gap-1.5" aria-label="Suspended sessions">
-        {suspended.map(row => (
+      <ul className="flex flex-col gap-1.5" aria-label={t('Suspended sessions')}>
+        {visibleSuspended.map(row => (
           <li key={row.id}>
             <button
               type="button"
@@ -337,9 +346,16 @@ export function SuspendedSessions({ workspaceId, sessionId }: SuspendedSessionsP
           </li>
         ))}
       </ul>
-      {!suspended.length && (
+      {page.error && <div role="alert"><p>{page.error}</p><button type="button" onClick={page.retry}>{t('Retry')}</button></div>}
+      {page.hasMore && <button type="button" disabled={page.loading} onClick={page.loadMore}>{t('Load more')}</button>}
+      {!visibleSuspended.length && page.loading && (
+        <p className="rounded-lg border border-line bg-surface p-4 text-sm text-muted" role="status">
+          {t('Loading…')}
+        </p>
+      )}
+      {!visibleSuspended.length && !page.loading && !page.error && (
         <p className="rounded-lg border border-line bg-surface p-4 text-sm text-muted">
-          No suspended sessions{allWorkspaces ? '' : ' in this workspace'}.
+          {allWorkspaces ? t('No suspended sessions.') : t('No suspended sessions in this workspace.')}
         </p>
       )}
 
@@ -352,7 +368,7 @@ export function SuspendedSessions({ workspaceId, sessionId }: SuspendedSessionsP
               className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-line px-2.5 text-xs text-fg hover:bg-raised"
             >
               <ArrowLeft className="size-3.5" aria-hidden />
-              All suspended sessions
+              {t('All suspended sessions')}
             </button>
             {detail?.capabilities.open && (
               <button
@@ -360,31 +376,36 @@ export function SuspendedSessions({ workspaceId, sessionId }: SuspendedSessionsP
                 onClick={() => navigate({ name: 'conversation', sessionId: selectedId })}
                 className="inline-flex min-h-8 items-center rounded-md border border-line px-2.5 text-xs text-fg hover:bg-raised"
               >
-                Open conversation
+                {t('Open conversation')}
               </button>
             )}
           </div>
 
-          {!selected && <p className="text-sm text-muted">This session is no longer in the snapshot.</p>}
+          {!selected && !detailLoading && !detailError && (
+            <p className="flex items-center gap-2 text-sm text-muted" role="status">
+              <LoaderCircle className="size-4 animate-spin" aria-hidden />
+              {t('Loading session details…')}
+            </p>
+          )}
           {selected && isSummaryRow(selected) && !detailLoading && !detailError && (
-            <p className="text-sm text-muted">Loading session details…</p>
+            <p className="text-sm text-muted">{t('Loading session details…')}</p>
           )}
           {detailLoading && (
             <p className="flex items-center gap-2 text-sm text-muted" role="status">
               <LoaderCircle className="size-4 animate-spin" aria-hidden />
-              Loading session details…
+              {t('Loading session details…')}
             </p>
           )}
-          {detailError && (
+          {!detailLoading && detailError && (
             <div className="flex flex-col items-start gap-2" role="alert">
               <p className="text-sm text-danger">{detailError}</p>
               <button
                 type="button"
-                onClick={() => void ensureSessionDetail(selectedId).catch(() => {})}
+                onClick={() => void ensureSessionDetail(selectedId, { force: true }).catch(() => {})}
                 className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-line px-2.5 text-xs text-fg hover:bg-raised"
               >
                 <RefreshCw className="size-3.5" aria-hidden />
-                Retry
+                {t('Retry')}
               </button>
             </div>
           )}
@@ -404,20 +425,20 @@ export function SuspendedSessions({ workspaceId, sessionId }: SuspendedSessionsP
 
               {detail.capabilities.resume !== true && (
                 <p className="rounded-lg border border-warn/40 bg-warn/10 p-3 text-sm text-warn">
-                  This session cannot be resumed from the web viewer. Use the terminal to finish recovery.
+                  {t('This session cannot be resumed from the web viewer. Use the terminal to finish recovery.')}
                 </p>
               )}
 
               <div className="grid gap-3 sm:grid-cols-2">
                 <div className="flex flex-col gap-1">
                   <label className="flex flex-col gap-1 text-xs text-muted">
-                    <span>Profile</span>
+                    <span>{t('Profile')}</span>
                     <select
                       value={profileId}
                       onChange={event => setProfileId(event.target.value)}
                       className="rounded-md border border-line bg-bg px-2.5 py-2 text-sm text-fg"
                     >
-                      {!meta?.profiles.length && <option value="">No profiles configured</option>}
+                      {!meta?.profiles.length && <option value="">{t('No profiles configured')}</option>}
                       {meta?.profiles.map(item => (
                         <option key={item.id} value={item.id}>
                           {item.id} ({item.harness_kind})
@@ -429,7 +450,7 @@ export function SuspendedSessions({ workspaceId, sessionId }: SuspendedSessionsP
                 </div>
                 <div className="flex flex-col gap-1">
                   <label className="flex flex-col gap-1 text-xs text-muted">
-                    <span>Resume target</span>
+                    <span>{t('Resume target')}</span>
                     <select
                       value={targetId}
                       onChange={event => setTargetId(event.target.value)}
@@ -448,14 +469,14 @@ export function SuspendedSessions({ workspaceId, sessionId }: SuspendedSessionsP
               </div>
               {incompatible.length > 0 && (
                 <p className="text-xs text-muted">
-                  Not compatible with this session: {incompatible.join(', ')}.
+                  {tf('Not compatible with this session: %s.', incompatible.join(', '))}
                 </p>
               )}
 
               {queuedCount > 0 && (
                 <fieldset className="flex flex-col gap-1.5 rounded-lg border border-line bg-raised p-3">
                   <legend className="px-1 text-xs font-medium text-fg">
-                    {queuedCount} queued prompt{queuedCount === 1 ? '' : 's'}
+                    {tn(queuedCount, '%d queued prompt', '%d queued prompts', queuedCount)}
                   </legend>
                   <label className="flex items-center gap-2 text-sm text-fg">
                     <input
@@ -464,7 +485,7 @@ export function SuspendedSessions({ workspaceId, sessionId }: SuspendedSessionsP
                       checked={queue === 'start'}
                       onChange={() => setQueue('start')}
                     />
-                    Run them after resuming
+                    {t('Run them after resuming')}
                   </label>
                   <label className="flex items-center gap-2 text-sm text-fg">
                     <input
@@ -473,7 +494,7 @@ export function SuspendedSessions({ workspaceId, sessionId }: SuspendedSessionsP
                       checked={queue === 'discard'}
                       onChange={() => setQueue('discard')}
                     />
-                    Discard them
+                    {t('Discard them')}
                   </label>
                 </fieldset>
               )}
@@ -481,7 +502,7 @@ export function SuspendedSessions({ workspaceId, sessionId }: SuspendedSessionsP
               {preflightLoading && (
                 <p className="flex items-center gap-2 text-sm text-muted" role="status">
                   <LoaderCircle className="size-4 animate-spin" aria-hidden />
-                  Checking the destination…
+                  {t('Checking the destination…')}
                 </p>
               )}
               {preflightError && (
@@ -491,7 +512,7 @@ export function SuspendedSessions({ workspaceId, sessionId }: SuspendedSessionsP
               )}
               {preflight?.kind === 'unavailable' && (
                 <div className="rounded-lg border border-danger/40 bg-danger/10 p-3 text-sm text-danger" role="alert">
-                  <p className="font-medium">This session cannot resume on that target.</p>
+                  <p className="font-medium">{t('This session cannot resume on that target.')}</p>
                   <p>{preflight.detail}</p>
                 </div>
               )}
@@ -505,17 +526,17 @@ export function SuspendedSessions({ workspaceId, sessionId }: SuspendedSessionsP
                       onChange={event => setConversionAcknowledged(event.target.checked)}
                       className="mt-0.5"
                     />
-                    I understand this checkout will move into an isolated workspace.
+                    {t('I understand this checkout will move into an isolated workspace.')}
                   </label>
                 </div>
               )}
               {preflight?.kind === 'ready' && (
-                <p className="text-sm text-ok">This resume keeps the session's checkout where it is.</p>
+                <p className="text-sm text-ok">{t("This resume keeps the session's checkout where it is.")}</p>
               )}
 
               {target?.resource_allocation_kind === 'container' && (
                 <details className="rounded-lg border border-line bg-raised p-3">
-                  <summary className="cursor-pointer text-xs font-semibold text-fg">Resource overrides</summary>
+                  <summary className="cursor-pointer text-xs font-semibold text-fg">{t('Resource overrides')}</summary>
                   <div className="mt-2 flex flex-col gap-2">
                     <label className="flex items-center gap-2 text-sm text-fg">
                       <input
@@ -523,12 +544,12 @@ export function SuspendedSessions({ workspaceId, sessionId }: SuspendedSessionsP
                         checked={overrideSize}
                         onChange={event => setOverrideSize(event.target.checked)}
                       />
-                      Override container size
+                      {t('Override container size')}
                     </label>
                     {overrideSize && (
                       <div className="grid gap-2 sm:grid-cols-2">
                         <label className="flex flex-col gap-1 text-xs text-muted">
-                          <span>CPU cores</span>
+                          <span>{t('CPU cores')}</span>
                           <input
                             type="number"
                             min={1}
@@ -539,7 +560,7 @@ export function SuspendedSessions({ workspaceId, sessionId }: SuspendedSessionsP
                           />
                         </label>
                         <label className="flex flex-col gap-1 text-xs text-muted">
-                          <span>Memory (GiB)</span>
+                          <span>{t('Memory (GiB)')}</span>
                           <input
                             type="number"
                             min={1}
@@ -562,7 +583,7 @@ export function SuspendedSessions({ workspaceId, sessionId }: SuspendedSessionsP
                         checked={overrideMounts}
                         onChange={event => setOverrideMounts(event.target.checked)}
                       />
-                      Replace additional mounts
+                      {t('Replace additional mounts')}
                     </label>
                     {overrideMounts && <MountsEditor mounts={mounts} onChange={setMounts} />}
                   </div>
@@ -581,15 +602,15 @@ export function SuspendedSessions({ workspaceId, sessionId }: SuspendedSessionsP
                 className="inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-lg bg-accent px-4 text-sm font-semibold text-accent-fg disabled:opacity-50"
               >
                 {resuming && <LoaderCircle className="size-4 animate-spin" aria-hidden />}
-                Resume session
+                {t('Resume session')}
               </button>
               {!canResume && !resuming && preflight?.kind !== 'unavailable' && (
                 <p className="text-center text-xs text-muted">
                   {preflightLoading
-                    ? 'Waiting for the destination check.'
+                    ? t('Waiting for the destination check.')
                     : conversionBlocked
-                      ? 'Acknowledge the checkout conversion to resume.'
-                      : 'Choose a profile and a compatible target.'}
+                      ? t('Acknowledge the checkout conversion to resume.')
+                      : t('Choose a profile and a compatible target.')}
                 </p>
               )}
             </>

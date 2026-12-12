@@ -466,7 +466,6 @@ func stoppedSession() core.SessionRecord {
 	native := "native-1"
 	acpTitle := "ACP pretty name"
 	return core.SessionRecord{
-		Oracle:           true,
 		WorkspaceID:      core.DefaultWorkspaceID,
 		ID:               "session-1",
 		Title:            "Raise the dead",
@@ -494,7 +493,6 @@ func stoppedSession() core.SessionRecord {
 // session that is actually on the dashboard.
 func runningSession() core.SessionRecord {
 	session := stoppedSession()
-	session.Oracle = true
 	session.Project = nil
 	session.State = core.SessionStateRunning
 	return session
@@ -954,6 +952,18 @@ func availabilityAnswer(dashboard *DashboardState, uninstalled, unreachable []st
 	for _, id := range uninstalled {
 		missingKinds = append(missingKinds, core.RuntimeKindName(config.Targets[id]))
 	}
+	// As the daemon decides it: local container runtimes, and none whose
+	// engine is installed.
+	localContainers, localEngineInstalled := 0, false
+	for _, target := range config.Targets {
+		switch target.(type) {
+		case core.TargetTemplateLocalDocker, core.TargetTemplateLocalPodman, core.TargetTemplateAppleContainer:
+			localContainers++
+			localEngineInstalled = localEngineInstalled || !slices.Contains(missingKinds, core.RuntimeKindName(target))
+		default:
+		}
+	}
+	answer.NoContainerEngine = localContainers > 0 && !localEngineInstalled
 	for id, target := range config.EnabledTargets() {
 		kind := core.RuntimeKindName(target)
 		localEngine := false

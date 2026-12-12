@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -200,7 +201,7 @@ func untrackedFileIdentity(path string, metadata fs.FileInfo) (core.FileIdentity
 		if err != nil {
 			return "", fmt.Errorf("open untracked file %s: %w", path, err)
 		}
-		defer file.Close()
+		defer file.Close() //nolint:errcheck // read-only handle
 		hasher.Write([]byte("file\x00"))
 		opened, err := file.Stat()
 		if err != nil {
@@ -1004,9 +1005,40 @@ func (w *WorkspaceInventory) UnmarshalJSON(data []byte) error {
 // children.
 type captureGit struct {
 	inner GitCommandRunner
+	// sshCommands is each repository's configured SSH command, read once
+	// per capture rather than by a Git process before every command.
+	sshCommands *repositorySSHCommands
 }
 
-func newCaptureGit(inner GitCommandRunner) captureGit { return captureGit{inner: inner} }
+func newCaptureGit(inner GitCommandRunner) captureGit {
+	return captureGit{inner: inner, sshCommands: &repositorySSHCommands{byRepository: map[string]*repositorySSHCommand{}}}
+}
+
+// repositorySSHCommands owns the answer for each repository a capture runs
+// Git in. The capture's commands run concurrently; the first to ask for a
+// repository reads its configuration and the others wait for that answer.
+type repositorySSHCommands struct {
+	mutex        sync.Mutex
+	byRepository map[string]*repositorySSHCommand
+}
+
+type repositorySSHCommand struct {
+	once  sync.Once
+	value *string
+	err   error
+}
+
+func (c *repositorySSHCommands) lookup(runner GitCommandRunner, repository string, env [][2]string) (*string, error) {
+	c.mutex.Lock()
+	entry := c.byRepository[repository]
+	if entry == nil {
+		entry = &repositorySSHCommand{}
+		c.byRepository[repository] = entry
+	}
+	c.mutex.Unlock()
+	entry.once.Do(func() { entry.value, entry.err = configuredSSHCommand(runner, repository, env) })
+	return entry.value, entry.err
+}
 
 func (g captureGit) Run(repository string, command *GitCommand) (GitOutput, error) {
 	prepared, err := g.prepareCommand(repository, command)
@@ -1030,7 +1062,7 @@ func (g captureGit) prepareCommand(repository string, command *GitCommand) (GitC
 		Stdin:     command.Stdin,
 		Env:       slices.Clone(command.Env),
 	}
-	if err := honorRepositorySSH(g.inner, repository, &prepared); err != nil {
+	if err := honorSSHCommand(g.inner, repository, &prepared, g.sshCommands.lookup); err != nil {
 		return GitCommand{}, err
 	}
 	// Snapshot packs must hydrate promised objects they carry. The -c
@@ -1045,30 +1077,52 @@ func (g captureGit) prepareCommand(repository string, command *GitCommand) (GitC
 // runner supplies its default SSH command. The explicit process environment
 // still wins.
 func honorRepositorySSH(runner GitCommandRunner, repository string, command *GitCommand) error {
+	return honorSSHCommand(runner, repository, command, configuredSSHCommand)
+}
+
+// honorSSHCommand is honorRepositorySSH with the repository's configured
+// command read by lookup.
+func honorSSHCommand(
+	runner GitCommandRunner,
+	repository string,
+	command *GitCommand,
+	lookup func(GitCommandRunner, string, [][2]string) (*string, error),
+) error {
 	if _, set := os.LookupEnv("GIT_SSH_COMMAND"); set {
 		return nil
 	}
 	if slices.ContainsFunc(command.Env, func(pair [2]string) bool { return pair[0] == "GIT_SSH_COMMAND" }) {
 		return nil
 	}
-	configured, err := runner.Run(repository, &GitCommand{
-		Arguments: []string{"config", "--get", "core.sshCommand"},
-		Env:       slices.Clone(command.Env),
-	})
-	if err != nil {
+	value, err := lookup(runner, repository, command.Env)
+	if err != nil || value == nil {
 		return err
 	}
-	if configured.Status != 0 && configured.Status != 1 {
-		return gitFailure("read source SSH command", &configured)
-	}
-	if configured.Status == 0 {
-		value, err := core.FromGitBytes(bytes.TrimSuffix(configured.Stdout, []byte("\n")))
-		if err != nil {
-			return err
-		}
-		command.Env = append(command.Env, [2]string{"GIT_SSH_COMMAND", value})
-	}
+	command.Env = append(command.Env, [2]string{"GIT_SSH_COMMAND", *value})
 	return nil
+}
+
+// configuredSSHCommand is the core.sshCommand Git reads in repository, nil
+// when none is set.
+func configuredSSHCommand(runner GitCommandRunner, repository string, env [][2]string) (*string, error) {
+	configured, err := runner.Run(repository, &GitCommand{
+		Arguments: []string{"config", "--get", "core.sshCommand"},
+		Env:       slices.Clone(env),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if configured.Status != 0 && configured.Status != 1 {
+		return nil, gitFailure("read source SSH command", &configured)
+	}
+	if configured.Status == 1 {
+		return nil, nil
+	}
+	value, err := core.FromGitBytes(bytes.TrimSuffix(configured.Stdout, []byte("\n")))
+	if err != nil {
+		return nil, err
+	}
+	return &value, nil
 }
 
 func gitPath(runner GitCommandRunner, checkout string, name string) (string, error) {
@@ -1157,17 +1211,17 @@ func writeLaunchRecordTemp(parent string, record LaunchRecord) (string, error) {
 		return "", err
 	}
 	if _, err := file.Write(data); err != nil {
-		file.Close()
-		os.Remove(file.Name())
+		file.Close() //nolint:errcheck // already failing; the earlier error is reported
+		core.RemoveLeftover(file.Name(), core.LeftoverScratch)
 		return "", err
 	}
 	if err := file.Sync(); err != nil {
-		file.Close()
-		os.Remove(file.Name())
+		file.Close() //nolint:errcheck // already failing; the earlier error is reported
+		core.RemoveLeftover(file.Name(), core.LeftoverScratch)
 		return "", err
 	}
 	if err := file.Close(); err != nil {
-		os.Remove(file.Name())
+		core.RemoveLeftover(file.Name(), core.LeftoverScratch)
 		return "", err
 	}
 	return file.Name(), nil
@@ -1198,7 +1252,7 @@ func RecordLaunch(runner GitCommandRunner, checkout string, sessionID string) er
 		return err
 	}
 	if err := os.Rename(temporary, path); err != nil {
-		os.Remove(temporary)
+		core.RemoveLeftover(temporary, core.LeftoverScratch)
 		return fmt.Errorf("write %s: %w", path, err)
 	}
 	return nil
@@ -1231,7 +1285,7 @@ func RecordLaunchIfAbsent(runner GitCommandRunner, checkout string, sessionID st
 	if err != nil {
 		return err
 	}
-	defer os.Remove(temporary)
+	defer core.RemoveLeftover(temporary, core.LeftoverScratch)
 	// Persist without replacing a record a concurrent launch wrote first.
 	if err := os.Link(temporary, path); err != nil {
 		if errors.Is(err, fs.ErrExist) {
@@ -1497,7 +1551,7 @@ func readHead(runner GitCommandRunner, checkout string) (SnapshotHead, error) {
 
 // operation reports the Git operation in progress in checkout, if any.
 func operation(runner GitCommandRunner, checkout string) (GitOperationKind, bool, error) {
-	for _, candidate := range []struct {
+	candidates := []struct {
 		name string
 		kind GitOperationKind
 	}{
@@ -1509,11 +1563,18 @@ func operation(runner GitCommandRunner, checkout string) (GitOperationKind, bool
 		{"sequencer", core.GitOperationKindCherryPick},
 		{"BISECT_LOG", core.GitOperationKindBisect},
 		{"BISECT_START", core.GitOperationKindBisect},
-	} {
-		path, err := gitPath(runner, checkout, candidate.name)
-		if err != nil {
-			return "", false, err
-		}
+	}
+	names := make([]string, len(candidates))
+	for index, candidate := range candidates {
+		names[index] = candidate.name
+	}
+	// One Git process locates every candidate.
+	located, err := gitPaths(runner, checkout, names)
+	if err != nil {
+		return "", false, err
+	}
+	for index, candidate := range candidates {
+		path := located[index][1]
 		exists, err := checkpointTryExists(path)
 		if err != nil {
 			return "", false, err
@@ -1757,12 +1818,34 @@ func intentToAddPaths(runner GitCommandRunner, checkout string) ([]string, error
 	return paths, nil
 }
 
-// snapshotTempFile is a temporary file a guard removes.
+// snapshotTempFile is a private index a guard removes.
 type snapshotTempFile struct {
 	path string
 }
 
-func (t snapshotTempFile) remove() { os.Remove(t.path) }
+// remove removes the index and sidecars Git writes beside it. Git normally
+// removes them itself, but a cancelled capture can be killed while writing
+// one; the runner has reaped that process group before the guard runs, and no
+// other process uses this private index.
+func (t snapshotTempFile) remove() {
+	removeTemporaryGitIndex(t.path)
+}
+
+// removeTemporaryGitIndex removes an index and its Git-created sidecars.
+// Callers must first ensure that no Git process using the index is running.
+func removeTemporaryGitIndex(path string) {
+	_ = os.Remove(path)
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		return
+	}
+	prefix := filepath.Base(path) + "."
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), prefix) {
+			_ = os.Remove(filepath.Join(filepath.Dir(path), entry.Name()))
+		}
+	}
+}
 
 // privateIndex is a private index beside the real one, which preserves
 // split-index lookup while letting snapshot inspection remove gitlinks or
@@ -1781,7 +1864,7 @@ func privateIndex(runner GitCommandRunner, checkout string) (snapshotTempFile, e
 		return snapshotTempFile{}, err
 	}
 	temporary := snapshotTempFile{path: file.Name()}
-	file.Close()
+	file.Close() //nolint:errcheck // nothing is written through this handle
 	exists, err := checkpointTryExists(index)
 	if err != nil {
 		temporary.remove()
@@ -1802,8 +1885,8 @@ func privateIndex(runner GitCommandRunner, checkout string) (snapshotTempFile, e
 			temporary.remove()
 			return snapshotTempFile{}, err
 		}
-	} else if err := os.Remove(temporary.path); err != nil {
-		return snapshotTempFile{}, err
+	} else {
+		temporary.remove()
 	}
 	return temporary, nil
 }
@@ -1815,7 +1898,7 @@ func snapshotCopyModified(source, destination string) error {
 	if err != nil {
 		return err
 	}
-	file.Close()
+	file.Close() //nolint:errcheck // nothing is written through this handle
 	info, err := os.Stat(source)
 	if err != nil {
 		return err
@@ -1850,7 +1933,51 @@ func workingState(runner GitCommandRunner, checkout string, skipped bool) (*stri
 	if state == "" {
 		return nil, nil
 	}
+	// stash create stores each changed file converted; the state carries the
+	// file's bytes on disk instead (raw_worktree.go).
+	work := state + "^{tree}"
+	tree, err := rawWorktreeTree(runner, checkout, nil, state+"^1", state+"^2", work)
+	if err != nil {
+		return nil, err
+	}
+	if tree != work {
+		if state, err = stashWithTree(runner, checkout, state, tree); err != nil {
+			return nil, err
+		}
+	}
 	return &state, nil
+}
+
+// stashWithTree is the stash commit state with its tree replaced, keeping
+// its parents, identity, dates and message.
+func stashWithTree(runner GitCommandRunner, checkout string, state string, tree string) (string, error) {
+	commit, err := gitBytes(runner, checkout, []string{"cat-file", "commit", state}, nil, "read the working state commit")
+	if err != nil {
+		return "", err
+	}
+	header, rest, found := bytes.Cut(commit, []byte("\n"))
+	if !found || !bytes.HasPrefix(header, []byte("tree ")) {
+		return "", fmt.Errorf("working state commit %s does not begin with its tree", state)
+	}
+	replaced := append([]byte("tree "+tree+"\n"), rest...)
+	output, err := gitBytes(runner, checkout, []string{"hash-object", "-t", "commit", "-w", "--stdin"}, replaced,
+		"record the working state commit")
+	if err != nil {
+		return "", err
+	}
+	return trimOutput(output, "decode the working state commit id")
+}
+
+// applyWorkingState restores a working state onto the HEAD it was captured
+// at, then writes the bytes on disk it carries for each changed file over
+// the files Git converted (raw_worktree.go).
+func applyWorkingState(runner GitCommandRunner, checkout string, state string) error {
+	// stash apply hands the staged changes to git apply, whose
+	// apply.whitespace=fix or error must not edit or refuse them.
+	if _, err := gitText(runner, checkout, []string{"-c", "apply.whitespace=nowarn", "stash", "apply", "--index", state}); err != nil {
+		return err
+	}
+	return writeRawWorktreeFiles(runner, checkout, nil, state+"^1", state+"^2", state)
 }
 
 func relativeLocalRemote(remote string) bool {
@@ -2114,6 +2241,17 @@ func fileURLPath(origin string) (string, error) {
 		return "", errors.New("a local Git file URL must use file://")
 	}
 	rest := origin[7:]
+	if runtime.GOOS == "windows" {
+		// Git for Windows reads a drive path right after `file://`, the way
+		// `"file://" + path` spells one (`file://C:\repo`, `file://C:/repo`),
+		// as the whole path, not as a host (parse_connect_url in connect.c).
+		if whole := snapshotPercentDecode(rest); core.IsWindowsAbsolute(string(whole)) {
+			if !utf8.Valid(whole) {
+				return "", errors.New("a local Git file URL path is not UTF-8")
+			}
+			return string(whole), nil
+		}
+	}
 	slash := strings.IndexByte(rest, '/')
 	if slash < 0 {
 		return "", errors.New("a local Git file URL must contain an absolute path")
@@ -2952,9 +3090,9 @@ func writeSnapshotPack(runner GitCommandRunner, checkout string, tips []string, 
 	}
 	keep := false
 	defer func() {
-		published.Close()
+		published.Close() //nolint:errcheck // closed and checked on the success path
 		if !keep {
-			os.Remove(published.Name())
+			core.RemoveLeftover(published.Name(), core.LeftoverScratch)
 		}
 	}()
 	// A snapshot has one pack artifact; ignore repository-configured
@@ -2985,6 +3123,9 @@ func writeSnapshotPack(runner GitCommandRunner, checkout string, tips []string, 
 	}
 	if bytes.Equal(header[8:12], []byte{0, 0, 0, 0}) {
 		return "", nil
+	}
+	if err := published.Close(); err != nil {
+		return "", fmt.Errorf("close snapshot pack: %w", err)
 	}
 	keep = true
 	return published.Name(), nil
@@ -3095,13 +3236,13 @@ func estimateDeltaWithSource(inner GitCommandRunner, checkout string, ownership 
 	if err != nil {
 		return DeltaEstimate{}, fmt.Errorf("create Git delta estimate directory: %w", err)
 	}
-	defer os.RemoveAll(temp)
+	defer core.RemoveAllLeftover(temp, core.LeftoverScratch)
 	packBytes := func(tips []string, exclusions []string, name string) (uint64, error) {
 		pack, err := writeSnapshotPack(runner, checkout, tips, exclusions, gitJoin(temp, name))
 		if err != nil || pack == "" {
 			return 0, err
 		}
-		defer os.Remove(pack)
+		defer core.RemoveLeftover(pack, core.LeftoverScratch)
 		info, err := os.Stat(pack)
 		if err != nil {
 			return 0, err
@@ -3463,7 +3604,7 @@ func CaptureSessionSnapshot(inner GitCommandRunner, repositories []RepositoryInp
 	defer func() {
 		if !succeeded {
 			for _, pack := range pendingPacks {
-				os.Remove(pack)
+				core.RemoveLeftover(pack, core.LeftoverScratch)
 			}
 		}
 	}()
@@ -3790,7 +3931,7 @@ func CaptureLiveWorkspaceSnapshotWithCutoff(inner GitCommandRunner, checkout str
 		// completes.
 		defer func() {
 			if err != nil {
-				os.Remove(owned)
+				core.RemoveLeftover(owned, core.LeftoverScratch)
 			}
 		}()
 	}
@@ -4811,35 +4952,29 @@ func localOriginObjectProviders(runner GitCommandRunner, context string, origin 
 		}
 		return output.Stdout, nil
 	}
-	var shallow *string
-	isShallow, err := query("rev-parse", "--is-shallow-repository")
+	// One Git process prints a line for each, in this order.
+	located, err := query("rev-parse", "--is-shallow-repository", "--git-common-dir",
+		"--git-path", "objects", "--git-path", "shallow")
 	if err != nil {
 		return localOriginProviders{}, err
 	}
-	if string(isShallow) == "true\n" {
-		location, err := query("rev-parse", "--git-path", "shallow")
-		if err != nil {
-			return localOriginProviders{}, err
-		}
-		path, err := absoluteGitPath(context, location)
+	lines := bytes.Split(bytes.TrimSuffix(located, []byte("\n")), []byte("\n"))
+	if len(lines) != 4 {
+		return localOriginProviders{}, fmt.Errorf("git rev-parse printed %d lines for 4 local origin locations; a path holds a line break", len(lines))
+	}
+	var shallow *string
+	if string(lines[0]) == "true" {
+		path, err := absoluteGitPath(context, lines[3])
 		if err != nil {
 			return localOriginProviders{}, err
 		}
 		shallow = &path
 	}
-	commonOutput, err := query("rev-parse", "--git-common-dir")
+	common, err := absoluteGitPath(context, lines[1])
 	if err != nil {
 		return localOriginProviders{}, err
 	}
-	common, err := absoluteGitPath(context, commonOutput)
-	if err != nil {
-		return localOriginProviders{}, err
-	}
-	objectsOutput, err := query("rev-parse", "--git-path", "objects")
-	if err != nil {
-		return localOriginProviders{}, err
-	}
-	objects, err := absoluteGitPath(context, objectsOutput)
+	objects, err := absoluteGitPath(context, lines[2])
 	if err != nil {
 		return localOriginProviders{}, err
 	}
@@ -5695,7 +5830,7 @@ func RestoreWorkspaceSnapshotAt(runner GitCommandRunner, snapshot WorkspaceSnaps
 		return nil, err
 	}
 	if metadata.WorkingState != nil {
-		if _, err := gitText(runner, destination, []string{"stash", "apply", "--index", *metadata.WorkingState}); err != nil {
+		if err := applyWorkingState(runner, destination, *metadata.WorkingState); err != nil {
 			return nil, err
 		}
 	}
@@ -5731,7 +5866,7 @@ func RestoreWorkspaceSnapshotAt(runner GitCommandRunner, snapshot WorkspaceSnaps
 			return nil, err
 		}
 		if tree.WorkingState != nil {
-			if _, err := gitText(runner, path, []string{"stash", "apply", "--index", *tree.WorkingState}); err != nil {
+			if err := applyWorkingState(runner, path, *tree.WorkingState); err != nil {
 				return nil, err
 			}
 		}
@@ -5763,7 +5898,7 @@ func installSnapshotPack(runner GitCommandRunner, objectFormat string, pack stri
 	if err != nil {
 		return err
 	}
-	defer source.Close()
+	defer source.Close() //nolint:errcheck // read-only handle
 	hashBytes := int64(20)
 	if objectFormat == "sha256" {
 		hashBytes = 32
@@ -6008,7 +6143,7 @@ func snapshotCopyFile(source string, destination string) error {
 	if err != nil {
 		return err
 	}
-	defer input.Close()
+	defer input.Close() //nolint:errcheck // read-only handle
 	info, err := input.Stat()
 	if err != nil {
 		return err
@@ -6018,7 +6153,7 @@ func snapshotCopyFile(source string, destination string) error {
 		return err
 	}
 	if _, err := io.Copy(output, input); err != nil {
-		output.Close()
+		output.Close() //nolint:errcheck // already failing; the earlier error is reported
 		return err
 	}
 	if err := output.Close(); err != nil {

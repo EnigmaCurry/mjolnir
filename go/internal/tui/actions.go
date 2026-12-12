@@ -25,6 +25,7 @@ import (
 
 	"github.com/BrokkAi/mjolnir/go/internal/chat"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
@@ -95,6 +96,7 @@ const (
 	CommandIdRefresh
 	CommandIdOpenConfig
 	CommandIdManageProfiles
+	CommandIdAddMachine
 	CommandIdManageMachines
 	CommandIdManageTargets
 	CommandIdCycleFocus
@@ -192,6 +194,7 @@ var commandIdNames = [...]string{
 	"Refresh",
 	"OpenConfig",
 	"ManageProfiles",
+	"AddMachine",
 	"ManageMachines",
 	"ManageTargets",
 	"CycleFocus",
@@ -226,7 +229,7 @@ var commandIdNames = [...]string{
 }
 
 // String is the variant name, as Rust's derived Debug prints it.
-func (id CommandId) String() string {
+func (id CommandId) String() string { //l10n:ignore debug form for logs and test failures
 	if id < 0 || int(id) >= len(commandIdNames) {
 		return "CommandId(?)"
 	}
@@ -257,23 +260,23 @@ const (
 func (s Scope) heading() string {
 	switch s {
 	case ScopeNotifications:
-		return "Priority"
+		return l10n.T("Priority")
 	case ScopeGlobal:
-		return "Anywhere"
+		return l10n.T("Anywhere")
 	case ScopeSettings:
-		return "Settings"
+		return l10n.T("Settings")
 	case ScopePane:
-		return "Panes"
+		return l10n.T("Panes")
 	case ScopeSessions:
-		return "Sessions pane"
+		return l10n.T("Sessions pane")
 	case ScopeSession:
-		return "Selected session"
+		return l10n.T("Selected session")
 	case ScopeTargets:
-		return "Targets pane"
+		return l10n.T("Targets pane")
 	case ScopeQuota:
-		return "Profiles pane"
+		return l10n.T("Profiles pane")
 	case ScopeSetup:
-		return "First-run settings"
+		return l10n.T("First-run settings")
 	}
 	panic("unknown Scope")
 }
@@ -405,9 +408,11 @@ const (
 // CommandSpec is one command: what it is called, what runs it, and when it
 // applies.
 type CommandSpec struct {
-	id          CommandId
-	label       string
-	description string
+	id CommandId
+	// label and description are the English source; they are translated
+	// where they are drawn, because the registry is built once.
+	label       l10n.Text
+	description l10n.Text
 	scope       Scope
 	// paneKeys are keys a focused pane answers. Not configurable.
 	paneKeys []KeyHint
@@ -436,9 +441,9 @@ func noFooter(*DashboardState) (string, bool) {
 }
 
 // footerWord builds a footer function that always prints the same word.
-func footerWord(word string) func(*DashboardState) (string, bool) {
+func footerWord(word l10n.Text) func(*DashboardState) (string, bool) {
 	return func(*DashboardState) (string, bool) {
-		return word, true
+		return word.T(), true
 	}
 }
 
@@ -448,14 +453,14 @@ func alwaysReady(*DashboardState) Availability {
 
 func operatorAwayAvailable(dashboard *DashboardState) Availability {
 	if _, returning := dashboard.operatorPresence.(OperatorPresenceReturning); returning {
-		return AvailabilityBlocked{Reason: "Waiting for the daemon to confirm your return"}
+		return AvailabilityBlocked{Reason: l10n.T("Waiting for the daemon to confirm your return")}
 	}
 	return AvailabilityReady{}
 }
 
 func spinnerAvailable(dashboard *DashboardState) Availability {
 	if dashboard.spinnerSavePending {
-		return AvailabilityBlocked{Reason: "The spinner preference is being saved"}
+		return AvailabilityBlocked{Reason: l10n.T("The spinner preference is being saved")}
 	}
 	return AvailabilityReady{}
 }
@@ -464,7 +469,7 @@ func activeWorkspaceReady(dashboard *DashboardState) Availability {
 	if _, ok := dashboard.ActiveWorkspaceID(); ok {
 		return AvailabilityReady{}
 	}
-	return AvailabilityBlocked{Reason: "No active workspace"}
+	return AvailabilityBlocked{Reason: l10n.T("No active workspace")}
 }
 
 // retiredPaneCommand is the availability of the commands that split, pin,
@@ -513,10 +518,10 @@ func dismissNotificationAvailableFor(dashboard *DashboardState, sessionID string
 		return AvailabilityHidden{}
 	}
 	if dashboard.notificationDismissalPending(sessionID) {
-		return AvailabilityBlocked{Reason: "Dismissing notification"}
+		return AvailabilityBlocked{Reason: l10n.T("Dismissing notification")}
 	}
 	if _, ok := dashboard.notificationDismissalTarget(sessionID); !ok {
-		return AvailabilityBlocked{Reason: "No dismissible notification is active"}
+		return AvailabilityBlocked{Reason: l10n.T("No dismissible notification is active")}
 	}
 	return AvailabilityReady{}
 }
@@ -546,16 +551,16 @@ func sessionIdle(dashboard *DashboardState) Availability {
 		return AvailabilityHidden{}
 	}
 	if dashboard.verdict(session.ID).MoveQueueHeld {
-		return AvailabilityBlocked{Reason: "Move queue admission is incomplete; retry Move first"}
+		return AvailabilityBlocked{Reason: l10n.T("Move queue admission is incomplete; retry Move first")}
 	}
 	if dashboard.TransitionKind(session.ID) != nil {
-		return AvailabilityBlocked{Reason: "a session transition is in progress"}
+		return AvailabilityBlocked{Reason: l10n.T("a session transition is in progress")}
 	}
 	if dashboard.TransitionFailureKind(session.ID) != nil {
-		return AvailabilityBlocked{Reason: "recover the failed transition first"}
+		return AvailabilityBlocked{Reason: l10n.T("recover the failed transition first")}
 	}
 	if _, ok := dashboard.SessionOperationKind(session.ID); ok {
-		return AvailabilityBlocked{Reason: "an operation is in progress"}
+		return AvailabilityBlocked{Reason: l10n.T("an operation is in progress")}
 	}
 	return AvailabilityReady{}
 }
@@ -567,21 +572,21 @@ func offer(offer wiretypes.SessionOffer) Availability {
 	case wiretypes.SessionOfferReady:
 		return AvailabilityReady{}
 	case wiretypes.SessionOfferMoveQueueHeld:
-		return AvailabilityBlocked{Reason: "Move queue admission is incomplete; retry Move first"}
+		return AvailabilityBlocked{Reason: l10n.T("Move queue admission is incomplete; retry Move first")}
 	case wiretypes.SessionOfferTransitioning:
-		return AvailabilityBlocked{Reason: "a session transition is in progress"}
+		return AvailabilityBlocked{Reason: l10n.T("a session transition is in progress")}
 	case wiretypes.SessionOfferTransitionFailed:
-		return AvailabilityBlocked{Reason: "recover the failed transition first"}
+		return AvailabilityBlocked{Reason: l10n.T("recover the failed transition first")}
 	case wiretypes.SessionOfferOperationInProgress:
-		return AvailabilityBlocked{Reason: "an operation is in progress"}
+		return AvailabilityBlocked{Reason: l10n.T("an operation is in progress")}
 	case wiretypes.SessionOfferNoRecoveryCopy:
-		return AvailabilityBlocked{Reason: "this session has no recovery copy"}
+		return AvailabilityBlocked{Reason: l10n.T("this session has no recovery copy")}
 	case wiretypes.SessionOfferNoOtherWorkspace:
-		return AvailabilityBlocked{Reason: "there is no other workspace"}
+		return AvailabilityBlocked{Reason: l10n.T("there is no other workspace")}
 	case wiretypes.SessionOfferActive:
-		return AvailabilityBlocked{Reason: "this session is active"}
+		return AvailabilityBlocked{Reason: l10n.T("this session is active")}
 	case wiretypes.SessionOfferMoveEnvironmentRetained:
-		return AvailabilityBlocked{Reason: "retry Move to recover the retained environment"}
+		return AvailabilityBlocked{Reason: l10n.T("retry Move to recover the retained environment")}
 	}
 	panic("unknown SessionOffer")
 }
@@ -594,10 +599,20 @@ func lifecycleOffer(
 	if !ok {
 		return AvailabilityHidden{}
 	}
+	return lifecycleOfferFor(dashboard, id, published)
+}
+
+// lifecycleOfferFor is lifecycleOffer for the session id rather than the one
+// the commands act on.
+func lifecycleOfferFor(
+	dashboard *DashboardState,
+	id string,
+	published func(wiretypes.SessionVerdict) wiretypes.SessionOffer,
+) Availability {
 	availability := offer(published(dashboard.verdict(id)))
 	if availability == (AvailabilityReady{}) {
 		if _, pending := dashboard.pendingLocalSessionOperation(id); pending {
-			return AvailabilityBlocked{Reason: "an operation is in progress"}
+			return AvailabilityBlocked{Reason: l10n.T("an operation is in progress")}
 		}
 	}
 	return availability
@@ -616,9 +631,11 @@ func restartSessionAvailable(dashboard *DashboardState) Availability {
 }
 
 func moveSessionAvailable(dashboard *DashboardState) Availability {
-	return lifecycleOffer(dashboard, func(verdict wiretypes.SessionVerdict) wiretypes.SessionOffer {
-		return verdict.MoveSession
-	})
+	return lifecycleOffer(dashboard, moveSessionOffer)
+}
+
+func moveSessionOffer(verdict wiretypes.SessionVerdict) wiretypes.SessionOffer {
+	return verdict.MoveSession
 }
 
 // liveSession is a selected session whose target is running, which is what
@@ -631,7 +648,7 @@ func liveSession(dashboard *DashboardState) Availability {
 	if session.State.IsActive() && session.Target != nil {
 		return AvailabilityReady{}
 	}
-	return AvailabilityBlocked{Reason: "the session's target is not running"}
+	return AvailabilityBlocked{Reason: l10n.T("the session's target is not running")}
 }
 
 func changeWorkspaceAvailable(dashboard *DashboardState) Availability {
@@ -654,7 +671,7 @@ func containerSession(dashboard *DashboardState) Availability {
 
 func configPresent(dashboard *DashboardState) Availability {
 	if dashboard.configIsEmpty() {
-		return AvailabilityBlocked{Reason: "configure at least one profile and target first"}
+		return AvailabilityBlocked{Reason: l10n.T("configure at least one profile and target first")}
 	}
 	return AvailabilityReady{}
 }
@@ -680,7 +697,7 @@ func supportPaneFocused(dashboard *DashboardState) Availability {
 	if _, ok := dashboard.Focus().SupportPane(); ok {
 		return AvailabilityReady{}
 	}
-	return AvailabilityBlocked{Reason: "select Sessions, Targets, or Profiles first"}
+	return AvailabilityBlocked{Reason: l10n.T("select Sessions, Targets, or Profiles first")}
 }
 
 func cancelFooter(dashboard *DashboardState) (string, bool) {
@@ -692,7 +709,7 @@ func cancelFooter(dashboard *DashboardState) (string, bool) {
 	if operation == nil || !operation.cancellable {
 		return "", false
 	}
-	return "cancel " + strings.ToLower(operation.kind.Label()), true
+	return l10n.F("cancel %s", strings.ToLower(operation.kind.Label())), true
 }
 
 // attentionFooter names the next-attention key only while something is
@@ -703,7 +720,7 @@ func attentionFooter(dashboard *DashboardState) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	return fmt.Sprintf("next (%s%d)", attentionGlyph(level), count), true
+	return l10n.F("next (%s%d)", attentionGlyph(level), count), true
 }
 
 // subagentsAvailable: the selected session (or, from the composer, the
@@ -717,7 +734,7 @@ func subagentsAvailable(dashboard *DashboardState) Availability {
 	if dashboard.SubagentCountFor(session) > 0 {
 		return AvailabilityReady{}
 	}
-	return AvailabilityBlocked{Reason: "this session has no sub-agents"}
+	return AvailabilityBlocked{Reason: l10n.T("this session has no sub-agents")}
 }
 
 // interruptAvailable keeps the command listed when there is no turn or user
@@ -735,9 +752,9 @@ func interruptAvailable(dashboard *DashboardState) Availability {
 		if _, open := dashboard.PaneForSession(session); open {
 			return AvailabilityReady{}
 		}
-		return AvailabilityBlocked{Reason: "open the conversation to interrupt its shell"}
+		return AvailabilityBlocked{Reason: l10n.T("open the conversation to interrupt its shell")}
 	}
-	return AvailabilityBlocked{Reason: "no turn is running"}
+	return AvailabilityBlocked{Reason: l10n.T("no turn is running")}
 }
 
 // interruptAllAvailable: Interrupt all stays listed with its reason when
@@ -749,7 +766,7 @@ func interruptAllAvailable(dashboard *DashboardState) Availability {
 		return AvailabilityHidden{}
 	}
 	if !dashboard.verdict(session).InterruptAll {
-		return AvailabilityBlocked{Reason: "no turn is running here or in its sub-agents"}
+		return AvailabilityBlocked{Reason: l10n.T("no turn is running here or in its sub-agents")}
 	}
 	return AvailabilityReady{}
 }
@@ -758,7 +775,7 @@ func interruptAllAvailable(dashboard *DashboardState) Availability {
 // open.
 func subagentsFooter(dashboard *DashboardState) (string, bool) {
 	if subagentsAvailable(dashboard) == (AvailabilityReady{}) {
-		return "sub-agents", true
+		return l10n.T("sub-agents"), true
 	}
 	return "", false
 }
@@ -829,12 +846,15 @@ func commandTable() []CommandSpec {
 			available:   notificationReplyAvailable,
 		},
 		{
+			// Kept for the Decision Card's Dismiss button and for `[keys]`
+			// decoding of older configs; it has no key or footer hint, and
+			// ordinary Activity cards are a feed with nothing to clear.
 			id:          CommandIdNotificationClear,
-			label:       "Clear & Next",
-			description: "Clear & Next in the Priority view.",
+			label:       "Dismiss",
+			description: "Dismiss this Decision Card without selecting an option.",
 			scope:       ScopeNotifications,
-			paneKeys:    []KeyHint{keyHintAlt('n', "Alt+n")},
-			footer:      footerWord("next"),
+			paneKeys:    nil,
+			footer:      noFooter,
 			footerGroup: FooterGroupPane,
 			footerRank:  0,
 			available:   notificationClearAvailable,
@@ -851,15 +871,18 @@ func commandTable() []CommandSpec {
 			available:   notificationSkipAvailable,
 		},
 		{
+			// Retired from the Priority chrome: Activity is a feed, not an
+			// inbox to triage. The id stays so `[keys]` configs naming it
+			// still decode.
 			id:          CommandIdNotificationIgnoreSession,
 			label:       "Ignore Session",
-			description: "Skip this card and ignore all notifications from its session.",
+			description: "Retired: was to ignore all notifications from a session.",
 			scope:       ScopeNotifications,
 			paneKeys:    nil,
 			footer:      noFooter,
 			footerGroup: FooterGroupPane,
 			footerRank:  0,
-			available:   notificationAvailable,
+			available:   retiredPaneCommand,
 		},
 		{
 			id:          CommandIdNotificationPreviousMessage,
@@ -1614,9 +1637,20 @@ func commandTable() []CommandSpec {
 			available:   alwaysReady,
 		},
 		{
+			id:          CommandIdAddMachine,
+			label:       "Add machine",
+			description: "Connect another computer over SSH so sessions can run there, bare or in its Podman or Docker.",
+			scope:       ScopeSettings,
+			paneKeys:    nil,
+			footer:      noFooter,
+			footerGroup: FooterGroupPane,
+			footerRank:  0,
+			available:   alwaysReady,
+		},
+		{
 			id:          CommandIdManageMachines,
 			label:       "Manage machines",
-			description: "Add SSH hosts or EC2 launch templates and edit their shared settings.",
+			description: "Add SSH hosts and edit the shared settings of SSH and EC2 machines.",
 			scope:       ScopeSettings,
 			paneKeys:    nil,
 			// Unbound by default like its siblings; `[keys] manage_machines`
@@ -1982,7 +2016,7 @@ func focusCycleFooter(dashboard *DashboardState) (string, bool) {
 	if dashboard.NotificationFormOwnsKeyboard() {
 		return "", false
 	}
-	return "pane", true
+	return l10n.T("pane"), true
 }
 
 func notificationReplyAvailable(dashboard *DashboardState) Availability {
@@ -2018,30 +2052,25 @@ func notificationNavigationAvailable(dashboard *DashboardState, command CommandI
 	return AvailabilityHidden{}
 }
 
+// notificationClearAvailable is Dismiss: only a Decision Card can be
+// dismissed, as an explicit answer that selects no option. Ordinary
+// Activity cards are a feed and clear nothing.
 func notificationClearAvailable(dashboard *DashboardState) Availability {
 	entries := dashboard.notificationEntries()
-	switch {
-	case len(entries) == 0:
+	if len(entries) == 0 || entries[0].decision == nil {
 		return AvailabilityHidden{}
-	case entries[0].decision != nil:
-		// A review check-in has no dismissal.
-		if entries[0].decision.IsReviewCheckin() {
-			return AvailabilityHidden{}
-		}
-		// On a Decision Card, Clear dismisses it: the agent is told to go
-		// on by its own judgment.
-		if entries[0].decision.Suspended {
-			return AvailabilityBlocked{Reason: decisionSuspendedHint}
-		}
-		if dashboard.decisionBlocked(entries[0].decision) {
-			return AvailabilityHidden{}
-		}
-		return AvailabilityReady{}
-	case entries[0].target != nil:
-		return AvailabilityReady{}
-	default:
-		return AvailabilityBlocked{Reason: "Answer this request in the session."}
 	}
+	// A review check-in has no dismissal.
+	if entries[0].decision.IsReviewCheckin() {
+		return AvailabilityHidden{}
+	}
+	if entries[0].decision.Suspended {
+		return AvailabilityBlocked{Reason: l10n.T(decisionSuspendedHint)}
+	}
+	if dashboard.decisionBlocked(entries[0].decision) {
+		return AvailabilityHidden{}
+	}
+	return AvailabilityReady{}
 }
 
 // scopeApplies is whether a command in scope can be run while focus owns the
@@ -2206,7 +2235,7 @@ func (d *DashboardState) dispatchCommandInner(id CommandId) DashboardAction {
 		case CommandIdRestartSession, CommandIdRenameSession, CommandIdContainerSettings,
 			CommandIdChangedFiles, CommandIdDismissNotification, CommandIdMoveSession,
 			CommandIdChangeWorkspace, CommandIdSuspendSession, CommandIdDestroySession:
-			d.SetNotice("Native agents are owned by their parent session")
+			d.SetNotice(l10n.T("Native agents are owned by their parent session"))
 			return DashboardActionNone{}
 		default:
 		}
@@ -2236,7 +2265,7 @@ func (d *DashboardState) dispatchCommandInner(id CommandId) DashboardAction {
 		CommandIdFocusPaneRight, CommandIdFocusLastPane, CommandIdZoomPane, CommandIdResizeMode,
 		CommandIdSwapPaneLeft, CommandIdSwapPaneDown, CommandIdSwapPaneUp, CommandIdSwapPaneRight,
 		CommandIdResizePaneLeft, CommandIdResizePaneDown, CommandIdResizePaneUp, CommandIdResizePaneRight:
-		d.SetNotice(spec(id).label + " is retired: the main area shows one view at a time.")
+		d.SetNotice(l10n.F("%s is retired: the main area shows one view at a time.", spec(id).label.T()))
 		return DashboardActionNone{}
 	case CommandIdOpenSession:
 		return d.openSelectedSession()
@@ -2304,7 +2333,7 @@ func (d *DashboardState) dispatchCommandInner(id CommandId) DashboardAction {
 		}
 		style := d.config.Get().Spinner.Next()
 		d.spinnerSavePending = true
-		d.SetNotice(fmt.Sprintf("Saving %s spinner…", style))
+		d.SetNotice(l10n.F("Saving %s spinner…", style))
 		return DashboardActionSaveSpinnerStyle{Style: style}
 	case CommandIdRenameSession:
 		d.beginRename()
@@ -2459,7 +2488,7 @@ func (d *DashboardState) dispatchCommandInner(id CommandId) DashboardAction {
 			}
 		}
 		// A key that does nothing silently reads as broken.
-		d.SetNotice("Nothing to cancel")
+		d.SetNotice(l10n.T("Nothing to cancel"))
 		return DashboardActionNone{}
 	case CommandIdToggleProject:
 		d.toggleSelectedProject()
@@ -2497,6 +2526,9 @@ func (d *DashboardState) dispatchCommandInner(id CommandId) DashboardAction {
 		return DashboardActionRefreshAll{}
 	case CommandIdManageProfiles:
 		d.beginSettingsSection("profiles", nil)
+		return DashboardActionNone{}
+	case CommandIdAddMachine:
+		d.beginAddMachine()
 		return DashboardActionNone{}
 	case CommandIdManageMachines:
 		d.beginSettingsSection("machines", nil)

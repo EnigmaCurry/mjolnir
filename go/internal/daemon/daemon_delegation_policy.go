@@ -6,7 +6,6 @@ package daemon
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"maps"
 	"reflect"
@@ -17,6 +16,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/accounts"
 	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/profilecatalog"
 	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
@@ -286,8 +286,8 @@ func newPolicy(state *RuntimeState, manager *sessionruntime.SessionManagerContro
 		// ten-minute poll.
 		state.quotaReserveRefresh.NotifyOne()
 	})
-	catalog.SetNotice(func(message string) {
-		state.pushNotice("", message)
+	catalog.SetNotice(func(message l10n.Message) {
+		state.pushNoticeMsg("", message)
 	})
 	if !state.profileCatalog.Set(catalog) {
 		panic("daemon catalogue installed once")
@@ -686,7 +686,10 @@ func (p *policy) Quota(update QuotaUpdate) {
 			return notice
 		}()
 		if notice != nil {
-			p.state.pushNotice("", fmt.Sprintf("Profile %s: %s", request.ProfileID, *notice))
+			p.state.pushNoticef("", "Profile %s: %s", request.ProfileID, *notice)
+		}
+		if update.LoginChanged {
+			p.state.mailboxWake.wakeUnchecked()
 		}
 		if claudeGrantRequiresSync(update.Check, update.LoginChanged, len(update.RejectedLogins) > 0) {
 			p.credentials.Handle.SyncProfileNow(request.ProfileID, nil)
@@ -708,6 +711,7 @@ func (p *policy) Quota(update QuotaUpdate) {
 		// A login the check rotated is in the profile's home whether
 		// or not its reading still applies.
 		if outcome.CredentialsChanged {
+			p.state.mailboxWake.wakeUnchecked()
 			p.credentials.Handle.SyncProfileNow(profileID, nil)
 		}
 		accepted := func() bool {
@@ -826,11 +830,11 @@ func (p *policy) Tick() {
 		})
 		if noticed {
 			if notice.Routine {
-				slog.Info("credential synchronization notice", "notice", notice.Text)
+				slog.Info("credential synchronization notice", "notice", notice.Text())
 			} else {
-				slog.Warn("credential synchronization notice", "notice", notice.Text)
+				slog.Warn("credential synchronization notice", "notice", notice.Text())
 			}
-			p.state.pushNotice("", notice.Text)
+			p.state.pushNoticeMsg("", notice.Words)
 		}
 	}
 }

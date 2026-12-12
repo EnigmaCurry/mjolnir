@@ -84,7 +84,7 @@ installed web app.
     <a class="shot__zoom" href={notificationsShot.src} aria-label="Open the full-size mobile Priority screenshot">
       <Image src={notificationsShot} alt="Mobile Mjolnir Priority with a Decision Card, notification, filters, and the per-device Web Push enable banner" />
     </a>
-    <figcaption>The Priority combines requests and completed work, with a separate Push offer for this device.</figcaption>
+    <figcaption>Priority combines requests and completed work, with a separate Push offer for this device.</figcaption>
   </figure>
   <figure class="shot shot--phone">
     <a class="shot__zoom" href={newSessionShot.src} aria-label="Open the full-size mobile New Session screenshot">
@@ -97,7 +97,16 @@ installed web app.
 ### Targets, usage, and quota
 
 **Targets** shows configured execution targets and their availability and
-capacity. **Quota** shows profile limits and reset windows. **Usage Dashboard**
+capacity. Its **Add machine** opens Settings → Machines, where an SSH
+destination such as `user@host` adds another computer to run sessions on. The
+machine is asked at once what it can run, and **Test** on its page asks again.
+Its **Detect runtimes** opens Settings → Runtimes and asks this computer and
+every machine what they can run, adding what is new and saying, a line each,
+why anything was left out. New session has both links under its target list,
+and after you save, **Back to New session** returns to it. New session starts
+on your saved default target, or this computer, when that can run a session,
+and otherwise on the first target that can. **Quota** shows profile limits
+and reset windows. **Usage Dashboard**
 is available from the navigation drawer; it shows provider pace, expandable
 roles, estimated cost, and a selectable 24-hour usage timeline. See
 [Usage and quota](/usage-and-quota/) for provider coverage and quota scheduling.
@@ -125,6 +134,13 @@ where supported. Slash commands are limited to those the session supports.
 **Earlier messages** and **Load earlier page** browse stored history without
 losing the current draft. **History** restores a previous prompt into the
 composer.
+
+The microphone button dictates into the composer: press it, speak, and press it
+again to insert the text at the cursor. The browser asks for the microphone the
+first time, and offers the button only on a secure page (HTTPS, or the daemon's
+own computer). The daemon transcribes with a Codex profile's ChatGPT login or
+OpenAI API key, or with a speech engine it downloads once and runs on its own
+machine; see [What transcribes](/terminal-surface/#what-transcribes).
 
 The conversation header opens session information and the changed-file diff.
 Its sub-agent and reviewer sheet has **Sub-agents (n)** and **Reviewers (n)**
@@ -268,7 +284,8 @@ secrets. The repository and harness processes remain on their configured
 targets, but an authenticated Web UI can send prompts and lifecycle commands
 with your authority and change configuration through Settings. Settings is
 available only to the signed-in browser; the API token that agents use cannot
-reach it.
+reach it. The same is true of dictation, of the phone sign-in details the
+[desktop app](/desktop/#open-on-your-phone) shows, and of its terminal.
 
 See [Security boundaries](/security/) for the full trust model,
 [Configuration reference](/configuration/#web-viewer-phone) for every field,

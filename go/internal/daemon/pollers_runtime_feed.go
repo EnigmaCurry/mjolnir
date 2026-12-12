@@ -70,6 +70,8 @@ func viewErrorDebug(err *wiretypes.ViewError) string {
 		variant = "TargetMissing"
 	case wiretypes.ViewErrorKindProjectionIntegrity:
 		variant = "ProjectionIntegrity"
+	case wiretypes.ViewErrorKindUnverifiedEvents:
+		variant = "UnverifiedEvents"
 	default:
 		panic(fmt.Sprintf("unclassified view error kind %v", err.Kind))
 	}
@@ -224,7 +226,11 @@ func spawnRuntimeFeedWith(workspaceID string, poll func(context.Context, string,
 		defer updates.Close()
 		if err := runRuntimeFeed(ctx, workspaceID, poll, load, tx); err != nil {
 			message := "Runtime feed stopped: " + strings.Join(core.ErrorChain(err), ": ")
-			slog.Error(message)
+			if errors.Is(err, context.Canceled) {
+				slog.Debug("runtime feed stopped", "error", err)
+			} else {
+				slog.Error("runtime feed stopped", "error", err)
+			}
 			_ = tx.Send(ctx, RuntimeFeedUpdateError{Value: message})
 		}
 		return struct{}{}

@@ -88,6 +88,21 @@ func closePlanScoped(locator *core.TargetsTargetLocator, sessionID string, remov
 	var command ControlCommand
 	switch locator.Kind {
 	case core.TargetsTargetLocatorLocalBare:
+		if isLocalWindows(locator) {
+			// The same order in Go: the worker's job ends before its root
+			// and the nested profile root go.
+			cleanup := &localWindowsCleanup{
+				root:    sessionWorkerRoot,
+				stop:    localStopKill,
+				purpose: "stop the local Mjolnir worker and remove exact local Mjolnir worker state",
+				remove:  []string{sessionWorkerRoot, LocalNestedProfileRoot(sessionID)},
+			}
+			if stopped != nil {
+				cleanup.stop = localStopNone
+				cleanup.purpose = "remove exact stopped local Mjolnir worker state"
+			}
+			return localWindowsCleanupPlan(description, cleanup), nil
+		}
 		// The daemon dies before its root does: a survivor's next durable
 		// write would recreate the directory this command removes. The
 		// session's staged profile home, and with it the project-memory
@@ -146,16 +161,17 @@ func closePlanScoped(locator *core.TargetsTargetLocator, sessionID string, remov
 				WithPurpose("stop the remote worker and remove its exact host-bare state")
 		})
 	case core.TargetsTargetLocatorSshBare:
-		if locator.SSH.Os.IsWindows() {
-			// The private workspace, worker root and profile home only: the
-			// attached repository of a direct checkout is never named here.
-			command = ControlCommandFromCommandSpec(WindowsCleanupCommand(
-				locator.SSH,
-				sessionWorkerRoot,
-				[]string{locator.Workspace, sessionWorkerRoot, sessionProfileRoot(locator, sessionID)},
-				stopped == nil,
-			))
-			break
+		if _, windows := WindowsTargetOf(locator); windows {
+			args := []string{"windows-cleanup", "--root", sessionWorkerRoot}
+			if stopped == nil {
+				args = append(args, "--stop")
+			}
+			for _, path := range []string{locator.Workspace, sessionWorkerRoot, sessionProfileRoot(locator, sessionID)} {
+				if path != "" {
+					args = append(args, "--path", path)
+				}
+			}
+			return windowsStoreOperationPlan(description, locator, args), nil
 		}
 		// Same ordering constraint as the local bare target: stop the daemon
 		// before deleting the root it keeps writing to.
@@ -256,11 +272,24 @@ func borrowedWorkerCleanupPlanScoped(locator *core.TargetsTargetLocator, childSe
 	if err := core.VerifyLocator(locator, childSessionID); err != nil {
 		return WorkerControlPlan{}, err
 	}
-	if err := EnsureNotWindows(locator, "cleaning up a sub-agent worker"); err != nil {
-		return WorkerControlPlan{}, err
-	}
 	workerRoot, err := core.WorkerRoot(locator, childSessionID)
 	if err != nil {
+		return WorkerControlPlan{}, err
+	}
+	if isLocalWindows(locator) {
+		cleanup := &localWindowsCleanup{
+			root:    workerRoot,
+			stop:    localStopKill,
+			purpose: "stop a borrowed-target sub-agent and remove its private worker state",
+			remove:  []string{workerRoot, sessionProfileRoot(locator, childSessionID)},
+		}
+		if stopped != nil {
+			cleanup.stop = localStopNone
+			cleanup.purpose = "remove a stopped borrowed-target sub-agent's private worker state"
+		}
+		return localWindowsCleanupPlan("clean up sub-agent worker "+childSessionID, cleanup), nil
+	}
+	if err := EnsureNotWindows(locator, "cleaning up a sub-agent worker"); err != nil {
 		return WorkerControlPlan{}, err
 	}
 	script := KillWorkerDaemonScript(workerRoot)

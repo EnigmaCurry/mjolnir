@@ -17,6 +17,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/controller"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/profilecatalog"
 	"github.com/BrokkAi/mjolnir/go/internal/server"
 	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
@@ -30,7 +31,6 @@ type createDefaults int
 
 const (
 	createDefaultsInteractive createDefaults = iota
-	createDefaultsWeb
 	createDefaultsHarness
 )
 
@@ -48,10 +48,24 @@ type primarySelection struct {
 	backend  server.SubagentBackend
 }
 
+// copiedDrawPolicy prefers native-capable harnesses when no straightforward
+// choice is configured for Mjolnir, matching the baseline copy preflight
+// without invoking catalog discovery. Inner creation still validates the
+// requested policy (including pinned overrides) and reports any downgrade.
+func copiedDrawPolicy(config *core.Config, requested *core.SubagentPolicy) *core.SubagentPolicy {
+	if requested != nil && requested.UsesMjolnir() && len(config.Subagents.EffectiveChoices(*requested, core.SubagentTaskTypeStraightforward)) == 0 {
+		return &core.SubagentPolicy{Mode: core.SubagentPolicyNative}
+	}
+	return requested
+}
+
 func (r *RuntimeState) startCreateSessionWithDefaults(ctx context.Context, request client.CreateSessionRequest, defaults createDefaults) (client.RegisteredSession, error) {
 	var primary *primarySelection
 	var providerReservation server.ReservationSlot
-	var delegationNotice *string
+	var placementNotices []l10n.Message
+	if request.ProviderOfProfile != nil && (request.ProfileID != "" || request.Provider != nil) {
+		return client.RegisteredSession{}, core.RefusalUnusablef("provider_of_profile cannot be combined with profile_id or provider")
+	}
 	// A reservation not committed to a session on the way out goes back, as
 	// dropping the slot does in Rust.
 	defer func() {
@@ -60,7 +74,7 @@ func (r *RuntimeState) startCreateSessionWithDefaults(ctx context.Context, reque
 			primary.selected.Reservation.Release()
 		}
 	}()
-	if request.ProfileID == "" || request.Provider != nil {
+	if request.ProfileID == "" || request.Provider != nil || request.ProviderOfProfile != nil {
 		config := withOwner(r, func(owner *runtimeStateOwner) core.Config { return owner.controller().Config })
 		apiBackend := r.quotaReportBackend()
 		if apiBackend == nil {
@@ -71,13 +85,37 @@ func (r *RuntimeState) startCreateSessionWithDefaults(ctx context.Context, reque
 			return client.RegisteredSession{}, err
 		}
 		defaultEmptyTitle := core.DefaultSessionTitle(request.ProjectDirectory, request.BundleID, "")
+		// A drawn placement may land on a harness without native sub-agents,
+		// where a requested Native policy can only mean None.
+		normalizeNative := func(request *client.CreateSessionRequest) {
+			if request.Subagents != nil && request.Subagents.Mode == core.SubagentPolicyNative {
+				if profile, enabled := config.EnabledProfile(request.ProfileID); enabled && !profile.Kind.HasNativeSubagents() {
+					request.Subagents = &core.SubagentPolicy{Mode: core.SubagentPolicyNone}
+					placementNotices = append(placementNotices, l10n.Msg(
+						"Disabled native sub-agents for this session: selected profile %s (%s) does not support native sub-agents.",
+						request.ProfileID, profile.Kind.DisplayName()))
+				}
+			}
+		}
 		applyChosenProfile := func(request *client.CreateSessionRequest, profileID string) {
 			if strings.TrimSpace(request.Title) == "" || strings.HasSuffix(request.Title, " ()") || request.Title == defaultEmptyTitle {
 				request.Title = core.DefaultSessionTitle(request.ProjectDirectory, request.BundleID, profileID)
 			}
 			request.ProfileID = profileID
 		}
-		if request.Provider != nil {
+		if request.ProviderOfProfile != nil {
+			drawPolicy := copiedDrawPolicy(&config, request.Subagents)
+			selected, notice, err := server.ResolveCopiedSessionPlacement(ctx, backend, &config, *request.ProviderOfProfile, drawPolicy, request.TargetTemplateID)
+			if err != nil {
+				return client.RegisteredSession{}, err
+			}
+			providerReservation = selected.Reservation
+			if notice != nil {
+				placementNotices = append(placementNotices, *notice)
+			}
+			applyChosenProfile(&request, selected.ProfileID)
+			normalizeNative(&request)
+		} else if request.Provider != nil {
 			// The wizard resolves a provider before editing profile-specific
 			// settings. Admission validates and reserves that exact placement
 			// against the final target and current quota without reselecting it.
@@ -92,19 +130,11 @@ func (r *RuntimeState) startCreateSessionWithDefaults(ctx context.Context, reque
 			}
 			selected, err := server.ResolveProviderSessionSelection(ctx, backend, &config, request.Provider, request.Subagents)
 			if err != nil {
-				return client.RegisteredSession{}, errors.New(apiFailureMessage(err))
+				return client.RegisteredSession{}, err
 			}
 			providerReservation = selected.Reservation
 			applyChosenProfile(&request, selected.ProfileID)
-			if request.Subagents != nil && request.Subagents.Mode == core.SubagentPolicyNative {
-				if profile, enabled := config.EnabledProfile(selected.ProfileID); enabled && !profile.Kind.HasNativeSubagents() {
-					request.Subagents = &core.SubagentPolicy{Mode: core.SubagentPolicyNone}
-					notice := fmt.Sprintf(
-						"Disabled native sub-agents for this session: selected profile %s (%s) does not support native sub-agents.",
-						selected.ProfileID, profile.Kind.DisplayName())
-					delegationNotice = &notice
-				}
-			}
+			normalizeNative(&request)
 		} else {
 			if !config.Subagents.PrimaryConfigured() {
 				return client.RegisteredSession{}, errors.New("Auto (Primary) requires at least one entry in [[subagents.primary]]")
@@ -117,28 +147,32 @@ func (r *RuntimeState) startCreateSessionWithDefaults(ctx context.Context, reque
 			applyChosenProfile(&request, selected.ProfileID)
 		}
 	}
-	registered, _, warning, err := r.startCreateSessionInner(ctx, request, NewLifecycleControl(), nil, defaults)
+	registered, _, warning, err := r.startCreateSessionInner(ctx, request, NewLifecycleControl(), nil, defaults, request.ProviderOfProfile != nil)
 	if err != nil {
 		return client.RegisteredSession{}, err
 	}
 	sessionID := registered.Session.ID
 	providerReservation.CommitSession(&sessionID)
-	if delegationNotice != nil {
-		r.pushNotice(sessionID, *delegationNotice)
-	}
 	if primary != nil {
 		primary.selected.Reservation.CommitSession(&sessionID)
 		followup := store.StartFollowup{Model: &primary.selected.Model, Effort: primary.selected.Effort}
 		if err := primary.backend.StartFollowup(ctx, sessionID, followup); err != nil {
 			slog.Warn("failed to queue selected primary model/effort after creating session",
 				"session_id", sessionID, "model", primary.selected.Model, "effort", primary.selected.Effort, "error", err)
-			r.pushNotice(sessionID, fmt.Sprintf(
+			r.pushNoticef(sessionID,
 				"Session created on profile %s, but applying primary model %s failed (%s). Select the model manually in the session.",
-				registered.Session.LastProfile, primary.selected.Model, errorChainText(err)))
+				registered.Session.LastProfile, primary.selected.Model, errorChainText(err))
 		}
 	}
+	// What creation changed is one notice: the dashboard shows the latest
+	// notice in one slot, so separate ones would hide all but the last.
 	if warning != nil {
-		r.pushNotice(sessionID, *warning)
+		// The delegation and container-size warnings are still built as
+		// English sentences by the code that decides them.
+		placementNotices = append(placementNotices, l10n.Msg("%s", *warning))
+	}
+	if len(placementNotices) > 0 {
+		r.pushNoticeMsg(sessionID, joinNotices(placementNotices))
 	}
 	return registered, nil
 }
@@ -158,6 +192,17 @@ func (r *RuntimeState) startOrchestratorSession(ctx context.Context, parentID st
 	}
 	if existing != nil {
 		session, found := r.SessionRecord(existing.ChildSessionID)
+		if found && session.State == core.SessionStateProvisioning {
+			if _, err := blocking(ctx, func() (struct{}, error) {
+				loaded, err := controller.ControllerLoad()
+				if err != nil {
+					return struct{}{}, err
+				}
+				return struct{}{}, loaded.RequireChildReportSession(existing.ChildSessionID)
+			}); err != nil {
+				return core.SubagentRecord{}, err
+			}
+		}
 		if err := r.finishSubagentRegistration(ctx, existing, !found || session.State == core.SessionStateProvisioning, false); err != nil {
 			return core.SubagentRecord{}, err
 		}
@@ -196,6 +241,9 @@ func (r *RuntimeState) startOrchestratorSession(ctx context.Context, parentID st
 	config := WithConfigOf(r, func(config *core.Config) core.Config { return *config })
 	template, err := config.EnsureTargetEnabled(targetID)
 	if err != nil {
+		return core.SubagentRecord{}, err
+	}
+	if err := core.RequireChildReportTarget(template.HostOS()); err != nil {
 		return core.SubagentRecord{}, err
 	}
 	bare := core.IsBareProjectTarget(template)
@@ -447,6 +495,19 @@ func (r *RuntimeState) StartSubagentSession(ctx context.Context, request session
 		if existing != nil {
 			child := loaded.State.Sessions.GetShared(existing.ChildSessionID)
 			needsProvisioning := child != nil && child.State == core.SessionStateProvisioning
+			reportBearing := request.Kind != core.SubagentKindReviewer || request.ReportRoot != nil
+			if needsProvisioning && !reportBearing {
+				report, err := store.LoadSubagentReport(existing.ChildSessionID)
+				if err != nil {
+					return registration{}, err
+				}
+				reportBearing = report.ReportDir != nil
+			}
+			if needsProvisioning && reportBearing {
+				if err := loaded.RequireChildReportSession(existing.ChildSessionID); err != nil {
+					return registration{}, err
+				}
+			}
 			if needsProvisioning {
 				if err := controller.RecoverRegisteredSubagentStartup(existing, request.FastMode); err != nil {
 					return registration{}, err
@@ -457,6 +518,11 @@ func (r *RuntimeState) StartSubagentSession(ctx context.Context, request session
 		// The parent's report root is made before the child exists, so the
 		// child's first prompt can name its own directory under it. A
 		// request run again after a restart finds the same root.
+		if request.Kind == core.SubagentKindReviewer && request.ReportRoot != nil {
+			if err := loaded.RequireChildReportSession(request.ParentSessionID); err != nil {
+				return registration{}, err
+			}
+		}
 		executor := core.CancellableProcessExecutorWithTimeout(reportRootTimeout)
 		if request.Kind != core.SubagentKindReviewer {
 			root, err := loaded.PrepareSubagentReportRoot(request.ParentSessionID, &executor)
@@ -608,7 +674,7 @@ func (r *RuntimeState) startReviewerChild(ctx context.Context, child string) err
 }
 
 func (r *RuntimeState) StartCreateSessionControlled(ctx context.Context, request client.CreateSessionRequest, control LifecycleControl, publication *async.OneshotReceiver[async.Result[struct{}]]) (client.RegisteredSession, *string, *string, error) {
-	return r.startCreateSessionInner(ctx, request, control, publication, createDefaultsWeb)
+	return r.startCreateSessionInner(ctx, request, control, publication, createDefaultsInteractive, false)
 }
 
 // What the registration step read before the session exists: the
@@ -626,10 +692,9 @@ type createLaunchInputs struct {
 type createRegistration struct {
 	registered   client.RegisteredSession
 	reviewNotice *string
-	oracleNotice *string
 }
 
-func (r *RuntimeState) startCreateSessionInner(ctx context.Context, request client.CreateSessionRequest, control LifecycleControl, publication *async.OneshotReceiver[async.Result[struct{}]], defaults createDefaults) (client.RegisteredSession, *string, *string, error) {
+func (r *RuntimeState) startCreateSessionInner(ctx context.Context, request client.CreateSessionRequest, control LifecycleControl, publication *async.OneshotReceiver[async.Result[struct{}]], defaults createDefaults, downgradeDelegation bool) (client.RegisteredSession, *string, *string, error) {
 	// The registration step is the one the publication's owner waits on: an
 	// admission refused before a create owns the receiver drops it here, as
 	// Rust drops it with the failed future.
@@ -643,10 +708,10 @@ func (r *RuntimeState) startCreateSessionInner(ctx context.Context, request clie
 	var admissionTimingOnce sync.Once
 	endAdmissionTiming := func() { admissionTimingOnce.Do(admissionTiming.End) }
 	defer endAdmissionTiming()
-	slog.Info("session launch admission started", "profile_id", request.ProfileID, "target_id", request.TargetTemplateID)
+	slog.Debug("session launch admission started", "profile_id", request.ProfileID, "target_id", request.TargetTemplateID)
 	parent := request.ProfileID
 	useRememberedPolicy := request.RememberLaunchChoices && request.Subagents == nil
-	resolveProvider := request.RememberLaunchChoices || request.Oracle == nil
+	resolveProvider := request.RememberLaunchChoices
 	inputs, err := blocking(ctx, func() (createLaunchInputs, error) {
 		loaded, err := controller.ControllerLoad()
 		if err != nil {
@@ -698,7 +763,7 @@ func (r *RuntimeState) startCreateSessionInner(ctx context.Context, request clie
 	if validation != nil {
 		refusal, refused := core.RefusalOf(validation)
 		code, coded := refusal.Code()
-		if explicitPolicy || !policy.UsesMjolnir() || !refused || !coded || code != core.ChoiceUnavailableCode {
+		if (explicitPolicy && !downgradeDelegation) || !policy.UsesMjolnir() || !refused || !coded || code != core.ChoiceUnavailableCode {
 			return client.RegisteredSession{}, nil, nil, validation
 		}
 		policy = core.SubagentPolicyDefaultFor(kind)
@@ -706,7 +771,10 @@ func (r *RuntimeState) startCreateSessionInner(ctx context.Context, request clie
 		if policy.IsNative() {
 			mode = "native"
 		}
-		notice := fmt.Sprintf("Mjolnir delegation is unavailable. Using sub-agent mode %s for this session. %s", mode, refusal.Message())
+		notice := l10n.F("Mjolnir delegation is unavailable. Using sub-agent mode %s for this session. %s", mode, refusal.Message())
+		if !kind.SupportsDelegationTools() {
+			notice = l10n.F("Profile %s (%s) does not support Mjolnir delegation. Using sub-agent mode %s for this session.", request.ProfileID, kind.DisplayName(), mode)
+		}
 		delegationNotice = &notice
 	}
 	if request.ResourceAllocation != nil {
@@ -724,19 +792,51 @@ func (r *RuntimeState) startCreateSessionInner(ctx context.Context, request clie
 			return client.RegisteredSession{}, nil, nil, err
 		}
 	}
+	// A Windows destination is published before admission and its checked
+	// configuration is carried through registration and provisioning.
+	unpreparedWindows := errors.New("Windows destination requires preparation")
+prepareDestination:
+	var preparedTarget *preparedCreateTarget
+	for {
+		template, windows := config.Targets[request.TargetTemplateID].(core.TargetTemplateSshBare)
+		if !windows || !template.SSH.Os.IsWindows() {
+			break
+		}
+		ssh := core.SshTargetFromSshConnection(&template.SSH)
+		locator := core.TargetsTargetLocator{Kind: core.TargetsTargetLocatorSshBare, SSH: &ssh}
+		if err := prepareWindowsCreateHosts(ctx, windowsCreateHostInventory{prospective: &locator}, &control); err != nil {
+			return client.RegisteredSession{}, nil, nil, err
+		}
+		checked, err := blocking(ctx, controller.ControllerLoad)
+		if err != nil {
+			return client.RegisteredSession{}, nil, nil, err
+		}
+		if reflect.DeepEqual(config.Targets[request.TargetTemplateID], checked.Config.Targets[request.TargetTemplateID]) {
+			preparedTarget = &preparedCreateTarget{id: request.TargetTemplateID, template: checked.Config.Targets[request.TargetTemplateID]}
+			break
+		}
+		config = checked.Config
+	}
 	containerAdmission, err := r.admitContainerLaunch(ctx, request.TargetTemplateID, request.ResourceAllocation, nil, nil, nil)
 	if err != nil {
 		return client.RegisteredSession{}, nil, nil, err
 	}
-	defer containerAdmission.Drop()
+	if core.TestHooksEnabled() {
+		if err := core.ReachTestHook("fresh_create_after_capacity"); err != nil {
+			containerAdmission.Drop()
+			return client.RegisteredSession{}, nil, nil, err
+		}
+	}
 	// Discovery is restartable preparation, not admitted lifecycle work.
 	upgradeWork, err := core.UpgradeActivityUnlessDraining("session admission")
 	if err != nil {
+		containerAdmission.Drop()
 		return client.RegisteredSession{}, nil, nil, err
 	}
-	defer upgradeWork.Release()
 	var subagentPreference store.SubagentPreferenceWrite
 	switch {
+	// A copied launch carries its source's policy (possibly downgraded for
+	// the drawn profile), which is nobody's choice for this provider.
 	case delegationNotice != nil || (remembered != nil && !reflect.DeepEqual(*remembered, policy)):
 		subagentPreference = store.SubagentPreferenceWriteSkip
 	case explicitPolicy:
@@ -744,10 +844,17 @@ func (r *RuntimeState) startCreateSessionInner(ctx context.Context, request clie
 	default:
 		subagentPreference = store.SubagentPreferenceWriteIfAbsent
 	}
+	var retryConfig core.Config
 	registration, err := blocking(ctx, func() (createRegistration, error) {
 		loaded, err := controller.ControllerLoad()
 		if err != nil {
 			return createRegistration{}, err
+		}
+		if preparedTarget != nil {
+			preparedTarget.apply(&loaded.Config)
+		} else if template, ok := loaded.Config.Targets[request.TargetTemplateID].(core.TargetTemplateSshBare); ok && template.SSH.Os.IsWindows() {
+			retryConfig = loaded.Config
+			return createRegistration{}, unpreparedWindows
 		}
 		pathExecutor := control.executor().WithDeadline(30 * time.Second)
 		var projectDirectory *string
@@ -769,8 +876,6 @@ func (r *RuntimeState) startCreateSessionInner(ctx context.Context, request clie
 			Base:                  request.Base,
 			NoLaterHistory:        request.NoLaterHistory,
 			Subagents:             &policy,
-			Oracle:                request.Oracle,
-			OracleDefault:         defaults != createDefaultsWeb || !loaded.Config.Subagents.OracleConfigured(),
 			OracleChoice:          request.OracleChoice,
 			Review:                request.Review,
 			NoProjectMemory:       request.NoProjectMemory,
@@ -823,17 +928,24 @@ func (r *RuntimeState) startCreateSessionInner(ctx context.Context, request clie
 		return createRegistration{
 			registered:   client.RegisteredSession{Session: *created, RememberedContainerSize: rememberedSize},
 			reviewNotice: registration.ReviewNotice,
-			oracleNotice: registration.OracleNotice,
 		}, nil
 	})
 	if err != nil {
+		upgradeWork.Release()
+		containerAdmission.Drop()
+		if errors.Is(err, unpreparedWindows) {
+			config = retryConfig
+			goto prepareDestination
+		}
 		return client.RegisteredSession{}, nil, nil, err
 	}
+	defer containerAdmission.Drop()
+	defer upgradeWork.Release()
 	registered := registration.registered
 	admissionTiming.SetSessionID(registered.Session.ID)
 	endAdmissionTiming()
 	var notices []string
-	for _, notice := range []*string{delegationNotice, registration.oracleNotice, containerAdmission.warning} {
+	for _, notice := range []*string{delegationNotice, containerAdmission.warning} {
 		if notice != nil {
 			notices = append(notices, *notice)
 		}
@@ -848,6 +960,7 @@ func (r *RuntimeState) startCreateSessionInner(ctx context.Context, request clie
 	// accepts it.
 	owned = true
 	if err := r.startCreateLifecycle(ctx, sessionID, control, createInputs{
+		preparedTarget:        preparedTarget,
 		child:                 nil,
 		publication:           publication,
 		rememberLaunchChoices: request.RememberLaunchChoices,
@@ -875,6 +988,50 @@ func (r *RuntimeState) startCreateSessionInner(ctx context.Context, request clie
 // under its own request key, so a replayed spawn joins it instead of
 // starting a second one.
 func (r *RuntimeState) startCreateLifecycle(ctx context.Context, sessionID string, control LifecycleControl, inputs createInputs, recoveryOperation *string) error {
+	if recoveryOperation != nil {
+		var hosts windowsCreateHostInventory
+		if inputs.preparedWindowsHosts != nil {
+			hosts = *inputs.preparedWindowsHosts
+		} else {
+			var err error
+			hosts, err = windowsCreateHosts(ctx, sessionID)
+			if err != nil {
+				inputs.dropPublication()
+				return err
+			}
+		}
+		if !hosts.empty() {
+			if err := prepareWindowsCreateHosts(ctx, hosts, &control); err != nil {
+				inputs.dropPublication()
+				return err
+			}
+			if core.TestHooksEnabled() {
+				if err := core.ReachTestHook("windows_create_prepared"); err != nil {
+					return err
+				}
+			}
+		}
+		loaded, err := loadPreparedCreateController(ctx, sessionID, hosts)
+		if err != nil {
+			inputs.dropPublication()
+			return err
+		}
+		inputs.preparedWindowsHosts = &hosts
+		inputs.preparedTarget = preparedTargetForRecovery(loaded, sessionID, hosts)
+		if inputs.releasePreparation != nil {
+			if control.Cancelled.Load() {
+				return context.Canceled
+			}
+			inputs.releasePreparation()
+			inputs.releasePreparation = nil
+			control = NewLifecycleControl()
+		}
+	}
+	if recoveryOperation != nil && core.TestHooksEnabled() {
+		if err := core.ReachTestHook("windows_create_replay_before_admission"); err != nil {
+			return err
+		}
+	}
 	recovering := recoveryOperation != nil
 	scheduledAt := time.Now()
 	automatic := recovering || inputs.child != nil
@@ -894,6 +1051,28 @@ func (r *RuntimeState) startCreateLifecycle(ctx context.Context, sessionID strin
 	}
 	result, err := r.admitLifecycle(ctx, sessionID, lifecycleKindCreate, start,
 		func(ctx context.Context, state *RuntimeState, sessionID string, control LifecycleControl, _ core.SessionAdmission) (daemonLifecycleResult, error) {
+			if recovering {
+				matches, err := matchesCreateIntent(sessionID, *recoveryOperation)
+				if err != nil {
+					return nil, err
+				}
+				if !matches {
+					return daemonLifecycleResultDone{}, nil
+				}
+			}
+			if inputs.preparedTarget != nil {
+				if core.TestHooksEnabled() {
+					if err := core.ReachTestHook("fresh_create_before_controller_load"); err != nil {
+						return nil, err
+					}
+				}
+				loaded, err := blocking(ctx, controller.ControllerLoad)
+				if err != nil {
+					return nil, err
+				}
+				inputs.preparedTarget.apply(&loaded.Config)
+				inputs.preparedController = &loaded
+			}
 			return state.runAdmittedCreate(ctx, sessionID, control.Cancelled, control, inputs, recovering, scheduledAt)
 		})
 	if err != nil {
@@ -928,19 +1107,32 @@ func endAcceptanceWithLifecycle(what string, sessionID string, result lifecycleW
 	})
 }
 
-func (r *RuntimeState) startFailedLaunchRetry(ctx context.Context, record core.SessionRecord, requestKey string, control LifecycleControl) (startedLifecycle, error) {
+func (r *RuntimeState) startFailedLaunchRetry(ctx context.Context, record core.SessionRecord, requestKey string, control LifecycleControl, hosts windowsCreateHostInventory) (startedLifecycle, error) {
 	accepted, acceptance := async.NewWatch[*async.Result[struct{}]](nil)
 	scheduledAt := time.Now()
 	started, err := r.admitPreparedLifecycle(ctx, record.ID, lifecycleKindCreate,
 		lifecycleStartRequest(requestKey, nil, &control), acceptance,
 		func(ctx context.Context, state *RuntimeState, sessionID string, control LifecycleControl, _ core.SessionAdmission) (daemonLifecycleResult, error) {
 			defer accepted.Close()
+			prepared, err := loadPreparedCreateController(ctx, sessionID, hosts)
+			if errors.Is(err, errWindowsCreateDestinationChanged) {
+				accepted.SendReplace(&async.Result[struct{}]{Err: err})
+				return daemonLifecycleResultDone{}, nil
+			}
+			if err != nil {
+				return nil, err
+			}
 			cancelled := control.Cancelled
 			capacity, err := state.admitContainerLaunch(ctx, record.TargetTemplateID, record.ResourceAllocation, &sessionID, map[string]struct{}{sessionID: {}}, nil)
 			if err != nil {
 				return nil, err
 			}
 			defer capacity.Drop()
+			if core.TestHooksEnabled() {
+				if err := core.ReachTestHook("failed_create_retry_after_capacity"); err != nil {
+					return nil, err
+				}
+			}
 			if err := func() error {
 				handoff, err := core.UpgradeActivityUnlessDraining("failed launch retry admission")
 				if err != nil {
@@ -948,7 +1140,7 @@ func (r *RuntimeState) startFailedLaunchRetry(ctx context.Context, record core.S
 				}
 				defer handoff.Release()
 				if cancelled.Load() {
-					return errors.New("launch retry cancelled before admission")
+					return core.OperationCancelled("launch retry cancelled before admission")
 				}
 				type retryBegun struct {
 					operationID       *string
@@ -981,20 +1173,18 @@ func (r *RuntimeState) startFailedLaunchRetry(ctx context.Context, record core.S
 					return err
 				}
 				if begun.operationID == nil {
-					return core.RefusalPrecondition("This session changed while Retry launch was waiting. Check its current status.")
+					return core.RefusalPreconditionf("This session changed while Retry launch was waiting. Check its current status.")
 				}
 				slog.Info("accepted retry of failed session launch", "session_id", sessionID, "operation_id", *begun.operationID)
-				var notice string
 				if begun.firstPromptUnsent {
 					instance := ""
 					if name, ok := core.InstanceName(); ok {
 						instance = " --instance=" + name
 					}
-					notice = fmt.Sprintf("Relaunching the stored launch request. Your first prompt is still unsent. In the dashboard, type or paste it again. From the shell, resend your original prompt file with `mj%s message --session %s --prompt-file ORIGINAL_PROMPT_FILE` or pass your original prompt text as an argument to `mj%s message --session %s`.", instance, sessionID, instance, sessionID)
+					state.pushPublicNoticef(sessionID, "Relaunching the stored launch request. Your first prompt is still unsent. In the dashboard, type or paste it again. From the shell, resend your original prompt file with `mj%s message --session %s --prompt-file ORIGINAL_PROMPT_FILE` or pass your original prompt text as an argument to `mj%s message --session %s`.", instance, sessionID, instance, sessionID)
 				} else {
-					notice = "Relaunching the stored launch request. Prompts that failed with the previous launch are not resent."
+					state.pushPublicNoticef(sessionID, "Relaunching the stored launch request. Prompts that failed with the previous launch are not resent.")
 				}
-				state.pushPublicNotice(sessionID, notice)
 				accepted.SendReplace(&async.Result[struct{}]{})
 				return nil
 			}(); err != nil {
@@ -1003,14 +1193,29 @@ func (r *RuntimeState) startFailedLaunchRetry(ctx context.Context, record core.S
 			if err := state.ReloadController(ctx); err != nil {
 				return nil, err
 			}
+			loaded, err := blocking(ctx, controller.ControllerLoad)
+			if err != nil {
+				return nil, err
+			}
+			preparedTargetForRecovery(prepared, sessionID, hosts).apply(&loaded.Config)
 			capacity.Drop()
-			return state.runAdmittedCreate(ctx, sessionID, cancelled, control, createInputs{}, true, scheduledAt)
+			return state.runAdmittedCreate(ctx, sessionID, cancelled, control, createInputs{preparedController: &loaded}, true, scheduledAt)
 		})
 	if err != nil {
 		accepted.Close()
 		return startedLifecycle{}, err
 	}
 	endAcceptanceWithLifecycle("failed launch retry acceptance", record.ID, started.result, accepted)
+	_, checkErr := started.confirmAcceptance(ctx)
+	if errors.Is(checkErr, errWindowsCreateDestinationChanged) {
+		_, _ = runtimeStateWaitLifecycleResult(ctx, started.result)
+		started.result.Close()
+		started.acceptance.Close()
+		if ctx.Err() != nil {
+			return startedLifecycle{}, ctx.Err()
+		}
+		return startedLifecycle{}, checkErr
+	}
 	return started, nil
 }
 
@@ -1019,7 +1224,7 @@ func (r *RuntimeState) runAdmittedCreate(ctx context.Context, sessionID string, 
 	// Whatever the create does with the phone's publication, it is finished
 	// with it when this ends.
 	defer inputs.dropPublication()
-	slog.Info("session launch lifecycle scheduled", "session_id", sessionID, "elapsed_ms", time.Since(scheduledAt).Milliseconds())
+	slog.Debug("session launch lifecycle scheduled", "session_id", sessionID, "elapsed_ms", time.Since(scheduledAt).Milliseconds())
 	total := workerlaunch.NewLaunchPhaseTimer(sessionID, "create lifecycle")
 	defer total.End()
 	loading := workerlaunch.NewLaunchPhaseTimer(sessionID, "load controller")
@@ -1027,10 +1232,16 @@ func (r *RuntimeState) runAdmittedCreate(ctx context.Context, sessionID string, 
 		controller controller.Controller
 		err        error
 	}
-	loaded, err := core.SpawnBlocking(func() loadedController {
-		loaded, err := controller.ControllerLoad()
-		return loadedController{controller: loaded, err: err}
-	}).Join(ctx)
+	var loaded loadedController
+	var err error
+	if inputs.preparedController != nil {
+		loaded.controller = *inputs.preparedController
+	} else {
+		loaded, err = core.SpawnBlocking(func() loadedController {
+			loaded, err := controller.ControllerLoad()
+			return loadedController{controller: loaded, err: err}
+		}).Join(ctx)
+	}
 	loading.End()
 	if err != nil {
 		return nil, fmt.Errorf("load controller for daemon create task: %w", err)
@@ -1059,7 +1270,7 @@ func (r *RuntimeState) runAdmittedCreate(ctx context.Context, sessionID string, 
 	}
 	publicationTiming.End()
 	if publicationError != nil {
-		control.RequestCancel("session publication failed")
+		control.RequestCancelForFailure("session publication failed")
 	}
 	executor := newDaemonStageReportingExecutor(control.executor(), state, sessionID)
 	// The commit and the write that marks the session running
@@ -1076,7 +1287,7 @@ func (r *RuntimeState) runAdmittedCreate(ctx context.Context, sessionID string, 
 		}
 		if !control.GrantCommit() {
 			admission.Release()
-			return errors.New("session creation cancelled before commit")
+			return core.OperationCancelled("session creation cancelled before commit")
 		}
 		commitAdmission = admission
 		return nil
@@ -1089,10 +1300,14 @@ func (r *RuntimeState) runAdmittedCreate(ctx context.Context, sessionID string, 
 	provision := loadedState.RunCreate(ctx, sessionID, &executor, inputs.rememberLaunchChoices, recovering, commit, interrupted)
 	commitAdmission.Release()
 	if parent != nil && provision != nil {
+		// The provisioning failure stays the result whatever happens here:
+		// it is what the caller and the outcome log must see. The mailbox
+		// sweep reconciles the parent's reports later, and the operation's
+		// own reload after this work reports a reload problem that persists.
 		if err := state.ReloadController(ctx); err != nil {
-			return nil, err
-		}
-		if err := state.reconcileParentReports(ctx, *parent); err != nil {
+			slog.Warn("could not reload the controller to reconcile the parent's child reports",
+				"child_session_id", sessionID, "parent_session_id", *parent, "error", errorChainText(err))
+		} else if err := state.reconcileParentReports(ctx, *parent); err != nil {
 			slog.Warn("could not enqueue the parent's finished child reports after provisioning failure",
 				"child_session_id", sessionID, "parent_session_id", *parent, "error", errorChainText(err))
 		}
@@ -1123,7 +1338,7 @@ func awaitCreatePublication(ctx context.Context, receiver publication, control *
 		}
 		return published.Err
 	case <-cancelled:
-		return errors.New("session creation cancelled before publication")
+		return core.OperationCancelled("session creation cancelled before publication")
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -1139,7 +1354,114 @@ func awaitCreatePublication(ctx context.Context, receiver publication, control *
 // discarded. Capacity is not admitted again: the original create passed
 // that gate, and refusing here would strand a session the person already
 // has.
-func (r *RuntimeState) recoverCreates(ctx context.Context, intents []store.SessionCreateIntent) (map[string]struct{}, error) {
+func (r *RuntimeState) recoverCreates(ctx, shutdown context.Context, intents []store.SessionCreateIntent) (map[string]struct{}, error) {
+	return r.recoverCreatesUsing(ctx, shutdown, intents, r.startCreateLifecycle)
+}
+
+type recoveredCreateStarter func(context.Context, string, LifecycleControl, createInputs, *string) error
+
+// matchesCreateIntent checks ownership of the exact durable create attempt.
+func matchesCreateIntent(sessionID, operationID string) (bool, error) {
+	intents, err := store.LoadSessionCreateIntents()
+	if err != nil {
+		return false, err
+	}
+	for _, intent := range intents {
+		if intent.SessionID == sessionID && intent.OperationID == operationID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// Recover the bootstrap snapshot once, after startup admission is released.
+func (r *RuntimeState) recoverWindowsCreate(ctx, shutdown context.Context, id, operationID string, inputs createInputs, start recoveredCreateStarter) {
+	goLogged("recover Windows create", func() {
+		err := afterStartupWindowsCleanupRecovery(ctx, shutdown, func(recoveryCtx context.Context) error {
+			gate := r.sessionGate()
+			changed := gate.Subscribe()
+			var attempt *core.RecoveryAttempt
+			for attempt == nil {
+				if !gate.WaitForBackgroundRelease(recoveryCtx, id, core.BackgroundWorkWorkerPreparation, changed) {
+					return context.Canceled
+				}
+				attempt, _ = gate.TryStart(id, core.BackgroundWorkWorkerPreparation)
+				if recoveryCtx.Err() != nil {
+					attempt.Release()
+					return recoveryCtx.Err()
+				}
+			}
+			defer attempt.Release()
+			inputs.releasePreparation = attempt.Release
+			control := NewLifecycleControl()
+			control.Cancelled = attempt.Cancellation()
+			prepareErr := start(recoveryCtx, id, control, inputs, &operationID)
+			cancelled := attempt.Cancelled()
+			attempt.Release()
+			if recoveryCtx.Err() != nil {
+				return recoveryCtx.Err()
+			}
+			if prepareErr == nil && !cancelled {
+				return nil
+			}
+			if cancelled {
+				prepareErr = errors.New("interrupted create preparation was cancelled by another session action")
+				if !gate.WaitForBackgroundRelease(recoveryCtx, id, core.BackgroundWorkWorkerPreparation, changed) {
+					return context.Canceled
+				}
+				competitor := withOwner(r, func(owner *runtimeStateOwner) lifecycleWatch {
+					if active := owner.lifecycle[id]; active != nil && active.isRunning() {
+						return active.result.Clone()
+					}
+					return nil
+				})
+				if competitor != nil {
+					_, _ = runtimeStateWaitLifecycleResult(recoveryCtx, competitor)
+					competitor.Close()
+					if recoveryCtx.Err() != nil {
+						return recoveryCtx.Err()
+					}
+				}
+			}
+			if core.TestHooksEnabled() {
+				if err := core.ReachTestHook("windows_create_settle_before_admission"); err != nil {
+					return err
+				}
+			}
+			settlement := lifecycleStartRequest("", nil, nil).automatic()
+			settlement.queueAutomatic = true
+			started, err := r.admitLifecycleMode(recoveryCtx, id, lifecycleKindCreate, settlement, nil, admissionModeFreshRequest, false,
+				boxedLifecycleWork(func(ctx context.Context, _ *RuntimeState, sessionID string, _ LifecycleControl, _ core.SessionAdmission) (daemonLifecycleResult, error) {
+					found, err := matchesCreateIntent(sessionID, operationID)
+					if err != nil {
+						return nil, err
+					}
+					if !found {
+						return daemonLifecycleResultDone{}, nil
+					}
+					loaded, err := controller.ControllerLoad()
+					if err != nil {
+						return nil, err
+					}
+					if err := loaded.FailInterruptedCreate(ctx, sessionID, prepareErr); err != nil {
+						return nil, err
+					}
+					return daemonLifecycleResultDone{}, nil
+				}))
+			if err != nil {
+				return err
+			}
+			started.destroyAdmission.Release()
+			started.result.Close()
+			return nil
+		})
+		if err != nil && !errors.Is(err, context.Canceled) {
+			slog.Warn("could not settle interrupted create", "session_id", id, "error", err)
+		}
+	})
+}
+
+func (r *RuntimeState) recoverCreatesUsing(ctx, shutdown context.Context, intents []store.SessionCreateIntent, start recoveredCreateStarter) (map[string]struct{}, error) {
 	owned := map[string]struct{}{}
 	for _, intent := range intents {
 		creating := withOwner(r, func(owner *runtimeStateOwner) bool {
@@ -1182,10 +1504,27 @@ func (r *RuntimeState) recoverCreates(ctx context.Context, intents []store.Sessi
 			inputs.child = recovered
 		}
 		operationID := intent.OperationID
-		if err := r.startCreateLifecycle(ctx, intent.SessionID, NewLifecycleControl(), inputs, &operationID); err != nil {
+		id := intent.SessionID
+		hosts, err := windowsCreateHosts(ctx, id)
+		if err != nil {
 			return nil, err
 		}
-		owned[intent.SessionID] = struct{}{}
+		inputs.preparedWindowsHosts = &hosts
+		owned[id] = struct{}{}
+		if !hosts.empty() {
+			r.recoverWindowsCreate(ctx, shutdown, id, operationID, inputs, start)
+			continue
+		}
+		if err := start(ctx, id, NewLifecycleControl(), inputs, &operationID); err != nil {
+			if errors.Is(err, errWindowsCreateDestinationChanged) {
+				// This session's replay failed before admission; settle it
+				// after startup instead of failing the whole daemon bootstrap.
+				r.recoverWindowsCreate(ctx, shutdown, id, operationID, inputs,
+					func(context.Context, string, LifecycleControl, createInputs, *string) error { return err })
+				continue
+			}
+			return nil, err
+		}
 	}
 	return owned, nil
 }
@@ -1223,10 +1562,38 @@ func (r *RuntimeState) waitCreateOutcome(ctx context.Context, sessionID string) 
 	}
 }
 
+// preparedCreateTarget is the exact Windows template whose host was prepared.
+type preparedCreateTarget struct {
+	id       string
+	template core.TargetTemplate
+}
+
+// apply overlays only the destination whose Windows helper was prepared.
+func (p *preparedCreateTarget) apply(config *core.Config) {
+	if p != nil {
+		config.Targets[p.id] = p.template
+	}
+}
+
+func preparedTargetForRecovery(loaded *controller.Controller, sessionID string, hosts windowsCreateHostInventory) *preparedCreateTarget {
+	if hosts.prospective == nil {
+		return nil
+	}
+	session := loaded.State.Sessions.GetShared(sessionID)
+	if session == nil {
+		return nil
+	}
+	return &preparedCreateTarget{id: session.TargetTemplateID, template: loaded.Config.Targets[session.TargetTemplateID]}
+}
+
 type createInputs struct {
 	publication           publication
 	rememberLaunchChoices bool
 	child                 *core.SubagentRecord
+	preparedWindowsHosts  *windowsCreateHostInventory
+	preparedController    *controller.Controller
+	preparedTarget        *preparedCreateTarget
+	releasePreparation    func()
 }
 
 // Tells a create that its phone was told the session exists.

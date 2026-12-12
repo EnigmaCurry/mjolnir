@@ -61,6 +61,7 @@ const (
 	setupControlKindManagedContinue
 	setupControlKindSignIn
 	setupControlKindInstallMbx
+	setupControlKindCheckMachine
 	setupControlKindSave
 	setupControlKindCancel
 )
@@ -101,8 +102,10 @@ var (
 	SetupControlManagedContinue = SetupControl{kind: setupControlKindManagedContinue}
 	SetupControlSignIn          = SetupControl{kind: setupControlKindSignIn}
 	SetupControlInstallMbx      = SetupControl{kind: setupControlKindInstallMbx}
-	SetupControlSave            = SetupControl{kind: setupControlKindSave}
-	SetupControlCancel          = SetupControl{kind: setupControlKindCancel}
+	// SetupControlCheckMachine asks the open machine what it can run.
+	SetupControlCheckMachine = SetupControl{kind: setupControlKindCheckMachine}
+	SetupControlSave         = SetupControl{kind: setupControlKindSave}
+	SetupControlCancel       = SetupControl{kind: setupControlKindCancel}
 )
 
 // IsRow reports whether the control is a Row, and its id.
@@ -369,19 +372,17 @@ type SetupDialog struct {
 	guardianStats GuardianStatsState
 	// guardianRequest is the request generation guardianStats waits on.
 	guardianRequest uint64
-	// availableGpus are the host GPUs the daemon reported with the stats.
-	availableGpus []core.GuardianGpuDevice
-	generation    uint64
-	original      string
-	draft         any
-	path          []string
-	descriptors   []SettingControl
-	nextControl   uint64
-	fields        setupFields
-	combo         chat.ComboBoxState[SetupControl]
-	pendingSave   PendingSave
-	editor        *Editor
-	search        *SearchState
+	generation      uint64
+	original        string
+	draft           any
+	path            []string
+	descriptors     []SettingControl
+	nextControl     uint64
+	fields          setupFields
+	combo           chat.ComboBoxState[SetupControl]
+	pendingSave     PendingSave
+	editor          *Editor
+	search          *SearchState
 	// managedSetup is the highlighted harness of the managed chooser, when
 	// it is open.
 	managedSetup     *int
@@ -396,6 +397,14 @@ type SetupDialog struct {
 	// configuration. A profile added in this draft has no entry on disk for
 	// `mj login --profile` to find.
 	savedProfiles map[string]struct{}
+	// savedDraft is the draft the save in flight wrote, nil before one.
+	savedDraft any
+	// openedMachines are the machines the configuration had when this
+	// Settings opened, so a save can tell which ones it added. Unlike the
+	// saved profile shapes it is never refreshed: the runtime feed may
+	// install the saved configuration before the save is acknowledged, and
+	// the dashboard's own copy would then already hold the new machine.
+	openedMachines map[core.MachineID]struct{}
 	// savedProfileValues is the saved, expanded value of each profile. Sign
 	// in targets the file on disk, so it is only offered while the draft
 	// still matches that shape.
@@ -407,6 +416,10 @@ type SetupDialog struct {
 	// API-key profiles.
 	loginStatuses map[string]core.LoginStatus
 	notice        *string
+	// discoveryNotice is the last capability discovery report the subagent
+	// pages showed as the notice, so a newer report replaces it and leaves
+	// any other notice alone.
+	discoveryNotice *string
 	// noticeAnchor is where the notice was first shown. A status line
 	// belongs to the page or prompt that set it and goes when the dialog is
 	// no longer there.
@@ -424,6 +437,12 @@ type SetupDialog struct {
 	// archiveSpacePreview is what the Session History page's archive window
 	// would reclaim, keyed by the number of days it was measured for.
 	archiveSpacePreview *ArchiveSpacePreviewState
+	// machineChecks is what each machine answered when this Settings last
+	// asked it what it runs (setup_machine_check.go).
+	machineChecks map[string]machineCheck
+	// checkingMachine is the machine being asked, when the detection in
+	// flight is one machine's own check rather than Detect runtimes.
+	checkingMachine *string
 	// mbxInstall is the machine-wide mbx install in flight, if settings
 	// initiated one.
 	mbxInstall      *MbxInstallState
@@ -575,8 +594,13 @@ func newSetupDialog(config *core.Config) *SetupDialog {
 	for id := range config.Profiles {
 		savedProfiles[id] = struct{}{}
 	}
+	openedMachines := make(map[core.MachineID]struct{}, len(config.Machines))
+	for id := range config.Machines {
+		openedMachines[id] = struct{}{}
+	}
 	preferred := preferredSize(draft)
 	dialog := &SetupDialog{
+		openedMachines:        openedMachines,
 		guardianStats:         GuardianStatsStateIdle{},
 		generation:            setupNextGeneration.Add(1),
 		original:              setupValueDisplay(original),

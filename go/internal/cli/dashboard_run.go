@@ -26,6 +26,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/controller"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/daemonfeed"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/mjimport"
 	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
 	"github.com/BrokkAi/mjolnir/go/internal/tui"
@@ -159,7 +160,7 @@ func runDashboardForWorkspace(ctx context.Context, loaded loadedDashboard, scree
 	if goStart == nil {
 		launch, err := core.SpawnBlocking(launchRepositoryTopLevel).Join(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("find the repository mj was started in: %w", err)
+			return nil, l10n.Errorf("find the repository mj was started in: %w", err)
 		}
 		c.dashboard.SetLaunchProjectDirectory(launch)
 	}
@@ -173,7 +174,7 @@ func runDashboardForWorkspace(ctx context.Context, loaded loadedDashboard, scree
 			return savedModes{modes: modes, err: err}
 		}).Join(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("load project workspace settings task failed: %w", err)
+			return nil, l10n.Errorf("load project workspace settings task failed: %w", err)
 		}
 		if saved.err != nil {
 			return nil, saved.err
@@ -210,10 +211,10 @@ func runDashboardForWorkspace(ctx context.Context, loaded loadedDashboard, scree
 	hints := newPendingHints(seenHintsLoad())
 	prefix := c.dashboard.Keybinds().PrefixLabel()
 	if multiplexer, ok := multiplexerName(); ok && prefix == core.DefaultPrefix {
-		hints.queue(hintPrefixCollision, fmt.Sprintf(
+		hints.queue(hintPrefixCollision, l10n.F(
 			"%s is %s's prefix too: press it twice, or set [keys] prefix.", prefix, multiplexer))
 	}
-	hints.queue(hintPrefixKeys, fmt.Sprintf("Press %s ? for every key and %s : for every command.", prefix, prefix))
+	hints.queue(hintPrefixKeys, l10n.F("Press %s ? for every key and %s : for every command.", prefix, prefix))
 	// The first clock tick is a period away rather than immediate, and a
 	// tick that was gated off does not fire a burst to catch up when it
 	// comes back: a Ticker keeps at most one.
@@ -334,7 +335,7 @@ loop:
 				if ctx.Err() != nil {
 					return nil
 				}
-				return func() { armFailure = fmt.Errorf("pump the conversation terminals: %w", pumpErr) }
+				return func() { armFailure = l10n.Errorf("pump the conversation terminals: %w", pumpErr) }
 			}
 			return func() {
 				pacer.mark()
@@ -529,7 +530,7 @@ loop:
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			return nil, errors.New("a dashboard wait ended without a message while its context was live")
+			return nil, errors.New("a dashboard wait ended without a message while its context was live") //l10n:ignore internal invariant that never reaches a person
 		}
 		switch woke {
 		case wokeTermination:
@@ -539,7 +540,14 @@ loop:
 		case wokeInput:
 			c.loopStalls.woke("input")
 			input = true
-			pacer.markUrgent()
+			// Pure pointer motion earns an urgent frame only when it
+			// changes the screen (a drag, a hover transition, an armed
+			// control): deciding that needs the batch's outcome, below.
+			// Every other input is drawn at once, as before.
+			pureMotion := isPureMouseMotion(event.msg)
+			if !pureMotion {
+				pacer.markUrgent()
+			}
 			if !eventOK {
 				if err := settleArms(); err != nil {
 					return nil, err
@@ -567,8 +575,21 @@ loop:
 				}
 				continue loop
 			}
-			if err := c.handleInputBatch(event.msg, &action, &chatOutcome); err != nil {
+			needsFrame, err := c.handleInputBatch(event.msg, &action, &chatOutcome)
+			if err != nil {
 				return nil, err
+			}
+			if pureMotion {
+				_, actionNone := action.(tui.DashboardActionNone)
+				_, outcomeNone := chatOutcome.(chat.ChatEventOutcomeNone)
+				if needsFrame || !actionNone || !outcomeNone {
+					pacer.markUrgent()
+				} else {
+					// Nothing changed and nothing was consumed: the
+					// frame on screen is current, and queued feeds
+					// need not wait behind a redraw that never comes.
+					input = false
+				}
 			}
 		case wokeAutoscroll:
 			// A drag held past a scrollable surface's edge keeps scrolling
@@ -636,7 +657,7 @@ loop:
 			case DaemonPresenceAttached:
 				showDaemonReattached(c.dashboard)
 				c.daemonRunningAgainSince = nil
-				if notice, ok := c.dashboard.Notice(); ok && notice == daemonRunningAgainNotice {
+				if notice, ok := c.dashboard.Notice(); ok && readsAs(notice, daemonRunningAgainNotice) {
 					since := time.Now()
 					c.daemonRunningAgainSince = &since
 				}
@@ -644,7 +665,7 @@ loop:
 				// The reason is already in the log. The notice bar is one
 				// line, so it carries the action instead.
 				slog.Warn("the Mjolnir daemon is not running", "reason", presence.Reason)
-				c.dashboard.SetFailureNotice(daemonUnavailableNotice)
+				c.dashboard.SetFailureNotice(l10n.T(daemonUnavailableNotice))
 			}
 		case wokeAutoAfk:
 			c.loopStalls.woke("auto_afk")
@@ -768,8 +789,18 @@ func goStartupRecord(ctx context.Context, dashboard *tui.DashboardState, workspa
 	return &record, nil
 }
 
+// isPureMouseMotion is pointer motion holding no button: not a drag, so
+// an unconsumed one changes no hover, drag, selection or armed-control
+// state worth an urgent frame.
+func isPureMouseMotion(event tea.Msg) bool {
+	motion, ok := event.(tea.MouseMotionMsg)
+	return ok && motion.Button == tea.MouseNone
+}
+
 // handleInputBatch dispatches one input event and the ones already queued
-// behind it.
+// behind it. It reports whether any event in the batch was consumed or was
+// not a pure pointer motion, which is how the caller tells a motion that
+// changed the screen from one that did not.
 //
 // Key repeats and pastes arrive as several ready events, and they coalesce
 // into one frame; the first event that asks for work ends the batch so that
@@ -779,7 +810,7 @@ func goStartupRecord(ctx context.Context, dashboard *tui.DashboardState, workspa
 // opened by the previous key registers its controls on the frame after it
 // opens. An event that changed nothing leaves the frame current, so it
 // needs no rebuild.
-func (c *dashboardContext) handleInputBatch(event tea.Msg, action *tui.DashboardAction, chatOutcome *chat.ChatEventOutcome) error {
+func (c *dashboardContext) handleInputBatch(event tea.Msg, action *tui.DashboardAction, chatOutcome *chat.ChatEventOutcome) (bool, error) {
 	// The user acting is the strongest signal there is about which
 	// conversation they want, so it takes the choice away from the startup
 	// pick before that pick can override their input.
@@ -788,20 +819,21 @@ func (c *dashboardContext) handleInputBatch(event tea.Msg, action *tui.Dashboard
 		c.cancelStartupSession()
 	}
 	previousConsumed := false
+	needsFrame := false
 	for {
 		_, isMouse := event.(tea.MouseMsg)
 		if (previousConsumed && (isMouse || c.dashboard.ModalOpen())) || c.dashboard.NotificationInputNeedsFrame() {
 			c.loopStalls.phase(loopStallsPhaseDraw)
 			if err := c.draw(); err != nil {
-				return err
+				return false, err
 			}
 			c.loopStalls.phase(loopStallsPhaseArm)
 		}
 		if openingCancelEvent(event, c.focusedPaneIsOpening(), c.dashboard.ModalOpen(), c.dashboard.NotificationFormOwnsKeyboard()) {
 			c.cancelChatOpen()
 			c.dashboard.FocusSessions()
-			c.dashboard.SetNotice("Session opening cancelled. Press Enter in Sessions to retry.")
-			return nil
+			c.dashboard.SetNotice(l10n.T("Session opening cancelled. Press Enter in Sessions to retry."))
+			return true, nil
 		}
 		// The prefix router runs here and nowhere else: this loop forwards
 		// the literal doubled prefix into the panes and the composer, and a
@@ -842,7 +874,7 @@ func (c *dashboardContext) handleInputBatch(event tea.Msg, action *tui.Dashboard
 				consumed, batched = true, true
 			case selectionRoutingCopy:
 				if err := c.copySelection(selection.surface, selection.selectionRange); err != nil {
-					return err
+					return false, err
 				}
 				consumed, batched = true, true
 			case selectionRoutingForward:
@@ -850,24 +882,27 @@ func (c *dashboardContext) handleInputBatch(event tea.Msg, action *tui.Dashboard
 			}
 		}
 		previousConsumed = consumed
+		if consumed || !isPureMouseMotion(event) {
+			needsFrame = true
+		}
 		if !batched {
-			return nil
+			return needsFrame, nil
 		}
 		// A zero timeout: only events already queued join the batch.
 		select {
 		case next, ok := <-c.events:
 			if !ok {
-				return nil
+				return needsFrame, nil
 			}
 			if next.err != nil {
-				return next.err
+				return false, next.err
 			}
 			event = next.msg
 			if isOperatorInput(event) {
 				c.autoAfk.input()
 			}
 		default:
-			return nil
+			return needsFrame, nil
 		}
 	}
 }
@@ -883,6 +918,14 @@ func (c *dashboardContext) runActions(ctx context.Context, chatOutcome chat.Chat
 	// continue as though the user had just asked for it.
 	if followup := c.dashboard.TakeGitIdentityFollowup(); followup != nil {
 		if err := applyDashboardAction(ctx, c, followup); err != nil {
+			return err
+		}
+	}
+	// A session wizard that left for Settings through its own Add machine…
+	// opens again once Settings has closed. It is the person's own flow, so
+	// it goes before anything an agent asked for.
+	if reopen, ok := c.dashboard.TakeWizardReturn(); ok {
+		if err := applyDashboardAction(ctx, c, reopen); err != nil {
 			return err
 		}
 	}
@@ -988,7 +1031,7 @@ func (c *dashboardContext) finishDashboard(restartExecutable *UpgradeTarget, clo
 		fmt.Fprintln(os.Stderr, c.draftSaveFailures[id])
 	}
 	for _, id := range sortedKeys(c.readReceipts.failures) {
-		fmt.Fprintf(os.Stderr, "Could not save read status for %s: %s\n", sessionNoticeName(&c.controller.State, id), c.readReceipts.failures[id])
+		fmt.Fprintln(os.Stderr, l10n.F("Could not save read status for %s: %s", sessionNoticeName(&c.controller.State, id), c.readReceipts.failures[id]))
 	}
 	// All final persistence shares one budget; independent saves run
 	// together.
@@ -1014,15 +1057,15 @@ func (c *dashboardContext) finishDashboard(restartExecutable *UpgradeTarget, clo
 		var group sync.WaitGroup
 		for index, save := range []func() error{
 			func() error {
-				return finishShutdownSave("sidebar size", deadline, func(context.Context) error { return c.sidebarSizePersistence.finish() })
+				return finishShutdownSave(l10n.T("sidebar size"), deadline, func(context.Context) error { return c.sidebarSizePersistence.finish() })
 			},
 			func() error {
-				return finishShutdownSave("workspace pane sizes", deadline, func(context.Context) error { return c.paneSizePersistence.finish() })
+				return finishShutdownSave(l10n.T("workspace pane sizes"), deadline, func(context.Context) error { return c.paneSizePersistence.finish() })
 			},
 			func() error {
-				return finishShutdownSave("workspace layout", deadline, func(context.Context) error { return c.layoutPersistence.finish() })
+				return finishShutdownSave(l10n.T("workspace layout"), deadline, func(context.Context) error { return c.layoutPersistence.finish() })
 			},
-			func() error { return finishShutdownSave("last workspace", deadline, lastWorkspace) },
+			func() error { return finishShutdownSave(l10n.T("last workspace"), deadline, lastWorkspace) },
 		} {
 			group.Add(1)
 			go func() {
@@ -1040,7 +1083,7 @@ func (c *dashboardContext) finishDashboard(restartExecutable *UpgradeTarget, clo
 			return nil
 		}
 		if err := shutdown.Shutdown(context.Background()); err != nil {
-			return fmt.Errorf("shut down dashboard session manager: %w", err)
+			return l10n.Errorf("shut down dashboard session manager: %w", err)
 		}
 		return nil
 	}

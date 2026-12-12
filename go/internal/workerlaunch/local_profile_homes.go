@@ -41,7 +41,6 @@ package workerlaunch
 
 import (
 	"errors"
-	"fmt"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -83,7 +82,7 @@ func LinkProfileHomesOfEarlierSessions(state *core.StateState) []LinkedProfileHo
 		switch {
 		case err != nil:
 			slog.Warn(
-				fmt.Sprintf("could not link the staged home of a session an earlier release started: %v", err),
+				"could not link the staged home of a session an earlier release started", "error", err,
 				"session_id", session.ID,
 			)
 		case ok:
@@ -177,12 +176,16 @@ func SessionHasAStagedHomeOnTarget(session *core.SessionRecord, config *core.Con
 // ProbeStagedHomeOnTarget returns an ownership verdict only when the target
 // can prove one; known is false otherwise.
 func ProbeStagedHomeOnTarget(session *core.SessionRecord, config *core.Config, executor core.CommandExecutor) (ownership StagedProfileOwnership, known bool) {
+	return ProbeStagedHomeOnTargetWithResolver(session, config, executor, nil)
+}
+
+func ProbeStagedHomeOnTargetWithResolver(session *core.SessionRecord, config *core.Config, executor core.CommandExecutor, resolver *core.CodexProviderResolver) (ownership StagedProfileOwnership, known bool) {
 	locator, ok := session.Target.(core.TargetLocatorSshHostBare)
 	if !ok || session.HarnessKind.NestedHome() {
 		switch {
 		case !SessionHasAStagedHomeOfItsOwn(session):
 			return StagedProfileSharedHome, true
-		case SessionSharesProfileLogin(session, session.HarnessKind, owningProfileLoginFile(config, session)):
+		case SessionSharesProfileLogin(session, session.HarnessKind, owningProfileLoginFile(config, session, resolver)):
 			return StagedProfileOwnedSharedLogin, true
 		default:
 			return StagedProfileOwned, true
@@ -235,18 +238,22 @@ func ProbeStagedHomeOnTarget(session *core.SessionRecord, config *core.Config, e
 
 // owningProfileLoginFile is the login file of the session's last profile, or
 // "" when the configuration holds no such profile.
-func owningProfileLoginFile(config *core.Config, session *core.SessionRecord) string {
+func owningProfileLoginFile(config *core.Config, session *core.SessionRecord, resolver *core.CodexProviderResolver) string {
 	profile, ok := config.Profiles[session.LastProfile]
 	if !ok {
 		return ""
 	}
-	return ProfileLoginFile(&profile)
+	return ProfileLoginFileWithResolver(&profile, resolver)
 }
 
 // ProfileLoginFile is the profile's own login file as a link must name it:
 // absolute, as `shared_profile_login` makes it.
 func ProfileLoginFile(profile *core.HarnessProfile) string {
-	marker := profile.AuthenticationMarker()
+	return ProfileLoginFileWithResolver(profile, nil)
+}
+
+func ProfileLoginFileWithResolver(profile *core.HarnessProfile, resolver *core.CodexProviderResolver) string {
+	marker := profile.AuthenticationMarkerWithResolver(resolver)
 	if absolute, err := core.AbsolutePath(marker); err == nil {
 		return absolute
 	}
@@ -292,7 +299,7 @@ func SessionSharesProfileLogin(session *core.SessionRecord, harness core.Harness
 	// scheme given here only decides what a session without a link holds.
 	return core.LoginCustody(
 		harness,
-		core.HostRunsWorkers,
+		core.StagedLoginMayLink,
 		core.TargetKindLocalBare,
 		core.LoginSchemeNativeFile,
 		ObserveLocalStagedLogin(session, harness),

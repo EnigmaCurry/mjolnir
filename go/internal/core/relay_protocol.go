@@ -1090,6 +1090,8 @@ func RelayRequestMethodName(request RelayRequest) string {
 		return "read_file_attachment"
 	case RelayRequestCpuUsage:
 		return "cpu_usage"
+	case RelayRequestSessionTerminal:
+		return "session_terminal"
 	case RelayRequestCredentialState:
 		return "credential_state"
 	case RelayRequestReadCredentials:
@@ -1098,6 +1100,10 @@ func RelayRequestMethodName(request RelayRequest) string {
 		return "read_retired_logins"
 	case RelayRequestAckRetiredLogin:
 		return "ack_retired_login"
+	case RelayRequestRetireFinishedKeys:
+		return "retire_finished_keys"
+	case RelayRequestListPinnedFinishedKeys:
+		return "list_pinned_finished_keys"
 	case RelayRequestInstallCredentials:
 		return "install_credentials"
 	case RelayRequestSkillsState:
@@ -1167,6 +1173,8 @@ func RelayRequestMinimumProtocol(request RelayRequest) uint32 {
 		return RelayCutCheckedQuiesceProtocol
 	case RelayRequestReadRetiredLogins, RelayRequestAckRetiredLogin:
 		return RelayRetiredLoginAndContinuityProtocol
+	case RelayRequestRetireFinishedKeys, RelayRequestListPinnedFinishedKeys:
+		return RelayRetireFinishedKeysProtocol
 	case RelayRequestAntigravityStop:
 		return RelayAntigravityStopHookProtocol
 	case RelayRequestAwsCredentialsState, RelayRequestInstallAwsCredentials:
@@ -1177,6 +1185,8 @@ func RelayRequestMinimumProtocol(request RelayRequest) uint32 {
 		return RelaySlopcopLoginProtocol
 	case RelayRequestCpuUsage:
 		return RelayCpuUsageProtocol
+	case RelayRequestSessionTerminal:
+		return RelaySessionTerminalProtocol
 	case RelayRequestDrainMailbox, RelayRequestAckMailbox:
 		return 33
 	case RelayRequestReserveIdle:
@@ -2858,6 +2868,12 @@ func (v RelayRequestAckMailbox) MarshalJSON() ([]byte, error) {
 // Uses the existing barrier journal and connection-disconnect cleanup.
 type RelayRequestReserveIdle struct {
 	CommandID string `json:"command_id"`
+	// Unrequested: nobody asked for the replacement this reservation is for:
+	// an automatic upgrade, or the parking of an idle sub-agent. A worker
+	// refuses it while a session terminal's shell is live. Sent, and
+	// understood, from RelaySessionTerminalProtocol on; an older worker
+	// hosts no terminal.
+	Unrequested bool `json:"unrequested,omitempty"`
 }
 
 func (RelayRequestReserveIdle) isRelayRequest() {}
@@ -3095,6 +3111,55 @@ func (v RelayRequestCpuUsage) MarshalJSON() ([]byte, error) {
 	return relayAdjacentJSON("method", "params", "cpu_usage", nil)
 }
 
+// RelaySessionTerminalOperation is what a RelayRequestSessionTerminal asks
+// of the session's terminal.
+type RelaySessionTerminalOperation string
+
+const (
+	// RelaySessionTerminalEnsure answers the session's live shell, starting
+	// one of the given size when there is none. The worker decides, so two
+	// viewers cannot start two.
+	RelaySessionTerminalEnsure RelaySessionTerminalOperation = "ensure"
+	// RelaySessionTerminalRead answers output after an offset, waiting up to
+	// RelayChangeWaitBound for some.
+	RelaySessionTerminalRead RelaySessionTerminalOperation = "read"
+	// RelaySessionTerminalWrite types Data into the shell.
+	RelaySessionTerminalWrite RelaySessionTerminalOperation = "write"
+	// RelaySessionTerminalResize tells the shell the viewer's window size.
+	RelaySessionTerminalResize RelaySessionTerminalOperation = "resize"
+	// RelaySessionTerminalClose ends the shell and forgets it.
+	RelaySessionTerminalClose RelaySessionTerminalOperation = "close"
+)
+
+// RelayRequestSessionTerminal is one operation on the session terminal: the
+// shell a person holds open in the session's working directory. The worker
+// owns the shell and the tail of its output, so both outlive the daemon; a
+// daemon only relays between a viewer and this request. Connection-only and
+// never journaled: nothing a terminal carries belongs in the transcript.
+//
+// One request type carries every operation because they share one handler
+// and one admission class. Fields an operation does not use are zero.
+type RelayRequestSessionTerminal struct {
+	Operation RelaySessionTerminalOperation `json:"operation"`
+	// TerminalID names the shell; empty for ensure.
+	TerminalID string `json:"terminal_id"`
+	// Cols and Rows are the viewer's window, for ensure and resize.
+	Cols uint16 `json:"cols"`
+	Rows uint16 `json:"rows"`
+	// After is the offset of the first output byte the reader lacks.
+	After uint64 `json:"after"`
+	// Data is base64 of the bytes a write types.
+	Data string `json:"data"`
+}
+
+func (RelayRequestSessionTerminal) isRelayRequest() {}
+
+// MarshalJSON writes the serde-tagged form of RelayRequestSessionTerminal.
+func (v RelayRequestSessionTerminal) MarshalJSON() ([]byte, error) {
+	type plain RelayRequestSessionTerminal
+	return relayAdjacentJSON("method", "params", "session_terminal", plain(v))
+}
+
 // Report non-secret metadata for this session's harness credentials.
 // The runtime handles credential requests on the connection and never
 // passes them through the durable relay.
@@ -3159,6 +3224,60 @@ func (v *RelayRequestAckRetiredLogin) UnmarshalJSON(data []byte) error {
 func (v RelayRequestAckRetiredLogin) MarshalJSON() ([]byte, error) {
 	type plain RelayRequestAckRetiredLogin
 	return relayAdjacentJSON("method", "params", "ack_retired_login", plain(v))
+}
+
+// RelayRequestRetireFinishedKeys tells a parent worker that the daemon has
+// settled these child finish reports: it holds the parent's acceptance of
+// each exact key and will not deliver it again, so the worker can release
+// the pinned delivered keys into its rolling window. The worker releases only
+// keys it currently pins; a repeat
+// changes nothing.
+type RelayRequestListPinnedFinishedKeys struct {
+	AfterKey string `json:"after_key"`
+}
+
+func (RelayRequestListPinnedFinishedKeys) isRelayRequest() {}
+func (v *RelayRequestListPinnedFinishedKeys) UnmarshalJSON(data []byte) error {
+	members, err := serdeStructMembers(data, "ListPinnedFinishedKeys")
+	if err != nil {
+		return err
+	}
+	var request RelayRequestListPinnedFinishedKeys
+	if err := serdeStructMember(members, "after_key", &request.AfterKey, true); err != nil {
+		return err
+	}
+	*v = request
+	return nil
+}
+func (v RelayRequestListPinnedFinishedKeys) MarshalJSON() ([]byte, error) {
+	type plain RelayRequestListPinnedFinishedKeys
+	return relayAdjacentJSON("method", "params", "list_pinned_finished_keys", plain(v))
+}
+
+type RelayRequestRetireFinishedKeys struct {
+	Pins []FinishedKeyPin `json:"pins"`
+}
+
+func (RelayRequestRetireFinishedKeys) isRelayRequest() {}
+
+func (v *RelayRequestRetireFinishedKeys) UnmarshalJSON(data []byte) error {
+	members, err := serdeStructMembers(data, "RetireFinishedKeys")
+	if err != nil {
+		return err
+	}
+	var request RelayRequestRetireFinishedKeys
+	if err := serdeStructMember(members, "pins", &request.Pins, true); err != nil {
+		return err
+	}
+	*v = request
+	return nil
+}
+
+func (v RelayRequestRetireFinishedKeys) MarshalJSON() ([]byte, error) {
+	type plain RelayRequestRetireFinishedKeys
+	value := plain(v)
+	value.Pins = relayNonNil(value.Pins)
+	return relayAdjacentJSON("method", "params", "retire_finished_keys", value)
 }
 
 // Install a base64-encoded credential file into this session's harness
@@ -3588,10 +3707,13 @@ var relayRequestVariants = map[string]func(json.RawMessage) (RelayRequest, error
 	"replace_project_memory_tree":     relayRequiredVariant[RelayRequestReplaceProjectMemoryTree, RelayRequest](),
 	"project_memory_transfer":         relayRequiredVariant[RelayRequestProjectMemoryTransfer, RelayRequest](),
 	"cpu_usage":                       relayRequiredVariant[RelayRequestCpuUsage, RelayRequest](),
+	"session_terminal":                relayRequiredVariant[RelayRequestSessionTerminal, RelayRequest](),
 	"credential_state":                relayRequiredVariant[RelayRequestCredentialState, RelayRequest](),
 	"read_credentials":                relayRequiredVariant[RelayRequestReadCredentials, RelayRequest](),
 	"read_retired_logins":             relayRequiredVariant[RelayRequestReadRetiredLogins, RelayRequest](),
 	"ack_retired_login":               relayRequiredVariant[RelayRequestAckRetiredLogin, RelayRequest](),
+	"retire_finished_keys":            relayRequiredVariant[RelayRequestRetireFinishedKeys, RelayRequest](),
+	"list_pinned_finished_keys":       relayRequiredVariant[RelayRequestListPinnedFinishedKeys, RelayRequest](),
 	"install_credentials":             relayRequiredVariant[RelayRequestInstallCredentials, RelayRequest](),
 	"skills_state":                    relayRequiredVariant[RelayRequestSkillsState, RelayRequest](),
 	"install_skills":                  relayRequiredVariant[RelayRequestInstallSkills, RelayRequest](),
@@ -4607,6 +4729,38 @@ func (v *RelayResponsePayloadProjectMemoryTransfer) UnmarshalJSON(data []byte) e
 
 // Fingerprint and freshness of a session's harness credentials. Neither
 // value is secret.
+// RelayResponsePayloadSessionTerminal answers every session terminal
+// operation: which shell, and for a read, output from Offset on.
+type RelayResponsePayloadSessionTerminal struct {
+	TerminalID string `json:"terminal_id"`
+	// Offset is the position of the first byte of Data in everything the
+	// shell has printed, and where the next read continues when Data is
+	// empty.
+	Offset uint64 `json:"offset"`
+	// End is how much the shell had printed when this was answered. A
+	// viewer that attaches treats output before it as history: it shows it,
+	// and does not answer the terminal queries in it.
+	End uint64 `json:"end"`
+	// Data is base64 of the output.
+	Data string `json:"data"`
+	// Reset: output between the reader's offset and Offset was dropped from
+	// the retained tail, so what the reader holds is no longer continuous.
+	Reset bool `json:"reset"`
+	// Exited: the shell has ended and Data is the last of its output.
+	Exited   bool   `json:"exited"`
+	ExitCode uint32 `json:"exit_code"`
+	// Failure is why the terminal could not run, when it could not.
+	Failure *string `json:"failure"`
+}
+
+func (RelayResponsePayloadSessionTerminal) isRelayResponsePayload() {}
+
+// MarshalJSON writes the serde-tagged form of RelayResponsePayloadSessionTerminal.
+func (v RelayResponsePayloadSessionTerminal) MarshalJSON() ([]byte, error) {
+	type plain RelayResponsePayloadSessionTerminal
+	return relayAdjacentJSON("type", "data", "session_terminal", plain(v))
+}
+
 type RelayResponsePayloadCpuUsage struct {
 	Usage *SessionCpuUsage `json:"usage"`
 }
@@ -4713,6 +4867,27 @@ func (RelayResponsePayloadRetiredLoginAcknowledged) isRelayResponsePayload() {}
 // MarshalJSON writes the serde-tagged form of RelayResponsePayloadRetiredLoginAcknowledged.
 func (v RelayResponsePayloadRetiredLoginAcknowledged) MarshalJSON() ([]byte, error) {
 	return relayAdjacentJSON("type", "data", "retired_login_acknowledged", nil)
+}
+
+type RelayResponsePayloadPinnedFinishedKeys struct {
+	Pins      []FinishedKeyPin `json:"pins"`
+	NextAfter string           `json:"next_after"`
+}
+
+func (RelayResponsePayloadPinnedFinishedKeys) isRelayResponsePayload() {}
+func (v RelayResponsePayloadPinnedFinishedKeys) MarshalJSON() ([]byte, error) {
+	type plain RelayResponsePayloadPinnedFinishedKeys
+	v.Pins = relayNonNil(v.Pins)
+	return relayAdjacentJSON("type", "data", "pinned_finished_keys", plain(v))
+}
+
+type RelayResponsePayloadFinishedKeysRetired struct{}
+
+func (RelayResponsePayloadFinishedKeysRetired) isRelayResponsePayload() {}
+
+// MarshalJSON writes the serde-tagged form of RelayResponsePayloadFinishedKeysRetired.
+func (v RelayResponsePayloadFinishedKeysRetired) MarshalJSON() ([]byte, error) {
+	return relayAdjacentJSON("type", "data", "finished_keys_retired", nil)
 }
 
 // Fingerprint of a session's synced skills trees. Not secret.
@@ -5006,11 +5181,14 @@ var relayResponsePayloadVariants = map[string]func(json.RawMessage) (RelayRespon
 	"project_memory_tree_replaced":             relayVariant[RelayResponsePayloadProjectMemoryTreeReplaced, RelayResponsePayload](false),
 	"project_memory_transfer":                  relayVariant[RelayResponsePayloadProjectMemoryTransfer, RelayResponsePayload](false),
 	"cpu_usage":                                relayVariant[RelayResponsePayloadCpuUsage, RelayResponsePayload](false),
+	"session_terminal":                         relayVariant[RelayResponsePayloadSessionTerminal, RelayResponsePayload](false),
 	"credential_state":                         relayVariant[RelayResponsePayloadCredentialState, RelayResponsePayload](false),
 	"aws_credentials_scope":                    relayVariant[RelayResponsePayloadAwsCredentialsScope, RelayResponsePayload](false),
 	"credentials":                              relayVariant[RelayResponsePayloadCredentials, RelayResponsePayload](false),
 	"retired_logins":                           relayVariant[RelayResponsePayloadRetiredLogins, RelayResponsePayload](false),
 	"retired_login_acknowledged":               relayVariant[RelayResponsePayloadRetiredLoginAcknowledged, RelayResponsePayload](false),
+	"finished_keys_retired":                    relayVariant[RelayResponsePayloadFinishedKeysRetired, RelayResponsePayload](false),
+	"pinned_finished_keys":                     relayRequiredVariant[RelayResponsePayloadPinnedFinishedKeys, RelayResponsePayload](),
 	"skills_state":                             relayVariant[RelayResponsePayloadSkillsState, RelayResponsePayload](false),
 	"github_token_state":                       relayVariant[RelayResponsePayloadGithubTokenState, RelayResponsePayload](false),
 	"elicitation_resolved":                     relayVariant[RelayResponsePayloadElicitationResolved, RelayResponsePayload](false),
@@ -5113,6 +5291,15 @@ type RelayErrorDetailDesynchronized struct {
 	EarliestDigest    string `json:"earliest_digest"`
 	Latest            uint64 `json:"latest"`
 	LatestDigest      string `json:"latest_digest"`
+	// UnreadableHistory marks a refusal whose cause is journal damage the
+	// worker itself detected in one self-invalid event:
+	// EarliestAvailable/EarliestDigest name that event by its ordinal and
+	// stored row digest, so the daemon can tombstone exactly it and resume
+	// after it. Other damage, whose refusal names a recovery cursor past
+	// the unreadable run, leaves it false, as does ordinary
+	// desynchronization (cursor behind retention or unknown). Absent
+	// decodes as false, so older workers keep the ordinary meaning.
+	UnreadableHistory bool `json:"unreadable_history,omitempty"`
 }
 
 func (RelayErrorDetailDesynchronized) isRelayErrorDetail() {}
@@ -5138,12 +5325,36 @@ func (v RelayErrorDetailStoreMismatch) MarshalJSON() ([]byte, error) {
 	return relayInternalJSON("kind", "store_mismatch", plain(v))
 }
 
+// RelayErrorDetailElicitationNotPending: the answered elicitation had already
+// ended on the worker (answered elsewhere, withdrawn, or expired). A worker
+// from before this variant says so only in its message.
+type RelayErrorDetailElicitationNotPending struct {
+	ElicitationID string `json:"elicitation_id"`
+}
+
+func (RelayErrorDetailElicitationNotPending) isRelayErrorDetail() {}
+
+// MarshalJSON writes the serde-tagged form of RelayErrorDetailElicitationNotPending.
+func (v RelayErrorDetailElicitationNotPending) MarshalJSON() ([]byte, error) {
+	type plain RelayErrorDetailElicitationNotPending
+	return relayInternalJSON("kind", "elicitation_not_pending", plain(v))
+}
+
+// ElicitationNotPending is the worker's refusal of an answer to an
+// elicitation that had already ended. Readers decide by the type.
+type ElicitationNotPending struct{ ElicitationID string }
+
+func (e ElicitationNotPending) Error() string {
+	return fmt.Sprintf("elicitation %s is no longer pending", rustDebugString(e.ElicitationID))
+}
+
 // relayErrorDetailVariants decodes each RelayErrorDetail variant by its wire name.
 var relayErrorDetailVariants = map[string]func(json.RawMessage) (RelayErrorDetail, error){
 	"reload_in_progress":         relayInternalVariant[RelayErrorDetailReloadInProgress, RelayErrorDetail]("kind", false),
 	"reload_failed_after_commit": relayInternalVariant[RelayErrorDetailReloadFailedAfterCommit, RelayErrorDetail]("kind", false),
 	"desynchronized":             relayInternalVariant[RelayErrorDetailDesynchronized, RelayErrorDetail]("kind", false),
 	"store_mismatch":             relayInternalVariant[RelayErrorDetailStoreMismatch, RelayErrorDetail]("kind", false),
+	"elicitation_not_pending":    relayInternalVariant[RelayErrorDetailElicitationNotPending, RelayErrorDetail]("kind", false),
 }
 
 // UnmarshalRelayErrorDetailJSON decodes the serde-tagged form of RelayErrorDetail.
@@ -5303,7 +5514,7 @@ func UnmarshalSuspendBusyReasonJSON(data []byte) (SuspendBusyReason, error) {
 		"active_checkpoint_barrier")
 }
 
-func (v SuspendBusyReasonLiveMonitor) String() string {
+func (v SuspendBusyReasonLiveMonitor) String() string { //l10n:ignore the worker's English reason, carried by the relay
 	description := ""
 	if v.Description != nil {
 		description = ": " + *v.Description
@@ -5311,46 +5522,46 @@ func (v SuspendBusyReasonLiveMonitor) String() string {
 	return fmt.Sprintf("%d live monitor(s)%s", v.Count, description)
 }
 
-func (v SuspendBusyReasonBackgroundTask) String() string {
+func (v SuspendBusyReasonBackgroundTask) String() string { //l10n:ignore the worker's English reason, carried by the relay
 	return "background work: " + v.Detail
 }
 
-func (v SuspendBusyReasonUnknownBackgroundWork) String() string {
+func (v SuspendBusyReasonUnknownBackgroundWork) String() string { //l10n:ignore the worker's English reason, carried by the relay
 	if v.Detail != nil {
 		return *v.Detail
 	}
 	return "background work inventory is unknown"
 }
 
-func (v SuspendBusyReasonRunningOrStartingTurn) String() string {
+func (v SuspendBusyReasonRunningOrStartingTurn) String() string { //l10n:ignore the worker's English reason, carried by the relay
 	if v.Detail != nil {
 		return *v.Detail
 	}
 	return "a turn is running or starting"
 }
 
-func (v SuspendBusyReasonQueuedPrompts) String() string {
+func (v SuspendBusyReasonQueuedPrompts) String() string { //l10n:ignore the worker's English reason, carried by the relay
 	if v.Detail != nil {
 		return *v.Detail
 	}
 	return fmt.Sprintf("%d queued prompt(s)", v.Count)
 }
 
-func (v SuspendBusyReasonUndeliveredMailbox) String() string {
+func (v SuspendBusyReasonUndeliveredMailbox) String() string { //l10n:ignore the worker's English reason, carried by the relay
 	if v.Detail != nil {
 		return *v.Detail
 	}
 	return fmt.Sprintf("%d undelivered mailbox event(s)", v.Count)
 }
 
-func (v SuspendBusyReasonReviewInProgress) String() string {
+func (v SuspendBusyReasonReviewInProgress) String() string { //l10n:ignore the worker's English reason, carried by the relay
 	if v.Detail != nil {
 		return *v.Detail
 	}
 	return "a review is in progress"
 }
 
-func (v SuspendBusyReasonActiveCheckpointBarrier) String() string {
+func (v SuspendBusyReasonActiveCheckpointBarrier) String() string { //l10n:ignore the worker's English reason, carried by the relay
 	if v.Detail != nil {
 		return *v.Detail
 	}

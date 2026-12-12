@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
 	"github.com/BrokkAi/mjolnir/go/internal/sessiontypes"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
@@ -94,7 +95,7 @@ func lifecycleCRequireDurableState(t *testing.T, sessionID string, want core.Ses
 }
 
 func TestInterruptedParkedSuspendWithRawExportRestoresParkedOnCancel(t *testing.T) {
-	lifecycleCRequireUnix(t)
+	skipLocalBareOnWindows(t)
 	const sessionID = "interrupted-parked-raw-suspend"
 	if !inIsolatedStore(t) {
 		return
@@ -142,7 +143,8 @@ func TestInterruptedParkedSuspendWithRawExportRestoresParkedOnCancel(t *testing.
 	lifecycleCRequireReceiptError(t, lifecycleCReadReceipt(t, workerRoot, core.WorkerSuspendRestart), accepted, "operation cancelled before parked capture")
 	_, recordErr := controller.RecordFailedClose(
 		sessionID,
-		"Suspend was interrupted during capture startup.",
+		core.SessionFailureClose,
+		l10n.Msg("%s", "Suspend was interrupted during capture startup."),
 		lifecycleCReasonPointer(err),
 	)
 	requireNoError(t, recordErr)
@@ -172,7 +174,7 @@ func TestInterruptedParkedSuspendWithRawExportRestoresParkedOnCancel(t *testing.
 }
 
 func TestInterruptedStoppedRawAndPlainSuspendsRollBack(t *testing.T) {
-	lifecycleCRequireUnix(t)
+	skipLocalBareOnWindows(t)
 	const child = "MJ_STOPPED_RAW_PLAIN_SUSPEND"
 	kind, isChild := os.LookupEnv(child)
 	if !isChild {
@@ -378,7 +380,6 @@ func (p *cancelledContainerInterruptedProbe) PauseDeadline() *core.DeadlinePause
 }
 
 func TestCancelledContainerSuspendProbeRecordsRollbackForRecovery(t *testing.T) {
-	lifecycleCRequireUnix(t)
 	const fixture = "MJ_CANCELLED_CONTAINER_SUSPEND_FIXTURE"
 	const sessionID = "0123456789abcdef0123456789abcde5"
 
@@ -559,7 +560,7 @@ esac
 }
 
 func TestInterruptedSuspendHonorsDeadWorkersRefusalReceipt(t *testing.T) {
-	lifecycleCRequireUnix(t)
+	skipLocalBareOnWindows(t)
 	const sessionID = "refused-dead-suspend"
 	const refusal = "checkout was still held when the original worker stopped"
 	if !inIsolatedStore(t) {
@@ -604,7 +605,7 @@ func TestInterruptedSuspendHonorsDeadWorkersRefusalReceipt(t *testing.T) {
 	}
 	lifecycleCRequireReceiptError(t, lifecycleCReadReceipt(t, workerRoot, core.WorkerSuspendRestart), operation, "suspend was cancelled")
 	lifecycleCRequireAbsent(t, filepath.Join(workerRoot, core.WorkerSuspendRequest), "the suspend request")
-	_, err = controller.RecordFailedClose(sessionID, "cancelled suspend is pending", reason)
+	_, err = controller.RecordFailedClose(sessionID, core.SessionFailureClose, l10n.Msg("%s", "cancelled suspend is pending"), reason)
 	requireNoError(t, err)
 	lifecycleCRequireDurableState(t, sessionID, core.SessionStateClosing, "")
 	closingConsent, err := store.LoadClosingConsent(sessionID)

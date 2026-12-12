@@ -13,6 +13,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
@@ -223,7 +224,7 @@ func (c *ActiveChat) publishConversationNotices() {
 			slog.Warn("could not queue conversation notice", "error", "no available capacity")
 			continue
 		}
-		permit.send(chatRemoteOperationRecordNotice{ID: notice.ID, Text: notice.Text})
+		permit.send(chatRemoteOperationRecordNotice{ID: notice.ID, Text: notice.Text, Words: notice.Words})
 		notice.Submitted = true
 		notice.SentAt = appliedOrdinal
 	}
@@ -241,7 +242,7 @@ func (c *ActiveChat) ApplyReviewViews(views []wiretypes.RuntimeReviewView) {
 // requestTurnReview asks the daemon to review committed work.
 func (c *ActiveChat) requestTurnReview() {
 	sessionID := c.session.SessionID()
-	c.SetNotice("Starting a review…")
+	c.SetNotice(l10n.T("Starting a review…"))
 	c.sendDaemonRequest(ChatDaemonRequestStartTurnReview{SessionID: sessionID})
 }
 
@@ -281,6 +282,8 @@ func (c *ActiveChat) reportWorkerDeath(ctx context.Context) {
 	if !finished {
 		return
 	}
+	// The failure becomes a conversation notice and the status of every
+	// unconfirmed submission, which are stored, so it stays in English.
 	message := "Chat background worker stopped unexpectedly"
 	if err != nil {
 		message = fmt.Sprintf("Chat background worker failed: %v", err)
@@ -325,7 +328,7 @@ func (c *ActiveChat) dictationUnavailableNotice() string {
 	if c.voiceUnavailable != nil {
 		return *c.voiceUnavailable
 	}
-	return dictationNotChecked
+	return dictationNotChecked.T()
 }
 
 func (c *ActiveChat) refreshVoiceAvailability() {
@@ -382,8 +385,8 @@ func probeVoiceAvailability(ctx context.Context, preferred string) VoiceUpdateAv
 	if available {
 		return VoiceUpdateAvailability{}
 	}
-	needsProfile := dictationNeedsACodexProfile
-	return VoiceUpdateAvailability{Unavailable: &needsProfile}
+	noTranscriber := dictationHasNoTranscriber.T()
+	return VoiceUpdateAvailability{Unavailable: &noTranscriber}
 }
 
 func (c *ActiveChat) applyVoiceUpdate(update VoiceUpdate) {
@@ -393,7 +396,7 @@ func (c *ActiveChat) applyVoiceUpdate(update VoiceUpdate) {
 		switch {
 		case update.Err != nil:
 			c.setVoiceAvailable(false)
-			unavailable := fmt.Sprintf("Dictation is unavailable: %v", update.Err)
+			unavailable := l10n.F("Dictation is unavailable: %v", update.Err)
 			c.voiceUnavailable = &unavailable
 			c.SetNotice(update.Err.Error())
 		case update.Unavailable != nil:
@@ -490,7 +493,7 @@ func (c *ActiveChat) finishSessionReconnect(session client.SessionHandle, err er
 				"error", err, "session_id", c.session.SessionID())
 			return
 		}
-		c.setConnectionNotice(fmt.Sprintf("Could not reconnect to session relay: %v", err))
+		c.setConnectionNotice(l10n.F("Could not reconnect to session relay: %v", err))
 		if c.sessionFeedExpected {
 			c.beginSessionReconnect()
 		}
@@ -512,6 +515,9 @@ func (c *ActiveChat) finishSessionReconnect(session client.SessionHandle, err er
 // dictationNotChecked is shown until the first availability probe answers.
 // A conversation opened without its session's settings never probes, so this
 // also covers that.
-const dictationNotChecked = "Dictation is unavailable until Mjolnir has checked for the voice helper and a Codex sign-in. Try again in a moment."
+const dictationNotChecked l10n.Text = "Dictation is unavailable until Mjolnir has checked for the voice helper and for something to transcribe with. Try again in a moment."
 
-const dictationNeedsACodexProfile = "Dictation is unavailable. It transcribes through a Codex profile signed in with a ChatGPT account, and the daemon has no Codex profile signed in that way. Sign a daemon Codex profile in with ChatGPT."
+// dictationHasNoTranscriber: the daemon transcribes with a ChatGPT login, an
+// OpenAI API key or its own local speech engine, and here it has none of the
+// three (the engine has no build for its machine).
+const dictationHasNoTranscriber l10n.Text = "Dictation is unavailable. The daemon has no Codex profile signed in with ChatGPT or holding an OpenAI API key, and its machine cannot run the local speech engine. Sign a daemon Codex profile in with ChatGPT."

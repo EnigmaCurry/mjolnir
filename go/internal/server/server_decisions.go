@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"strings"
 
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
@@ -45,7 +44,7 @@ func decisionResponseError(ctx context.Context, err error) error {
 		return newApiError(http.StatusConflict, err.Error())
 	}
 	if errors.Is(err, sql.ErrNoRows) {
-		return newApiError(http.StatusNotFound, "decision not found")
+		return newApiErrorf(http.StatusNotFound, "decision not found")
 	}
 	var budget *core.RelayBudgetExceeded
 	if errors.As(err, &budget) {
@@ -55,9 +54,10 @@ func decisionResponseError(ctx context.Context, err error) error {
 		if code, ok := refusal.Code(); ok && code == DaemonHandoffCode {
 			return apiErrorFromFailure(ApiFailureHandoff())
 		}
-		return newApiError(http.StatusConflict, refusal.Message())
+		return apiErrorWording(http.StatusConflict, refusal)
 	}
-	if strings.HasPrefix(err.Error(), "invalid ") {
+	var invalid core.InvalidDecisionResponse
+	if errors.As(err, &invalid) {
 		return newApiError(http.StatusBadRequest, err.Error())
 	}
 	return apiErrorFromFailure(ApiFailureFromError(ctx, err))

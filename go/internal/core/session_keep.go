@@ -205,7 +205,7 @@ func InstallSessionKeepDir(cwd, sessionID string, environment map[string]string)
 	if !utf8.ValidString(path) {
 		return "", fmt.Errorf("session keep directory %s is not Unicode", path)
 	}
-	environment[SessionKeepDirEnv] = path
+	SetEnvironmentForTarget(environment, SessionKeepDirEnv, path, sessionHostOS(sessionHostThisMachine, SshHostOsPosix))
 	return path, nil
 }
 
@@ -296,12 +296,12 @@ func createKeepDirectory(checkout, sessionID string) (string, error) {
 	if root == nil {
 		return "", fmt.Errorf("checkout %s is missing", checkout)
 	}
-	defer root.Close()
+	defer root.Close() //nolint:errcheck // read-only handle
 	created, err := root.CreateDirAll(relative)
 	if err != nil {
 		return "", fmt.Errorf("create session keep directory %s: %w", checkout, err)
 	}
-	defer created.Close()
+	defer created.Close() //nolint:errcheck // read-only handle
 	resolved, err := Canonicalize(created.Path())
 	if err != nil {
 		return "", fmt.Errorf("resolve session keep directory %s: %w", created.Path(), err)
@@ -327,7 +327,7 @@ func refuseSymlinkedKeepPath(checkout, sessionID string) error {
 		current = rustPathPush(current, name)
 		info, err := os.Lstat(current)
 		switch {
-		case err == nil && info.Mode()&fs.ModeSymlink != 0:
+		case err == nil && ModeIsLink(info.Mode()):
 			return fmt.Errorf("refusing a symlinked session keep path %s", current)
 		case err == nil:
 		case errors.Is(err, fs.ErrNotExist):
@@ -390,14 +390,20 @@ func AppendGitInfoExclude(repository, line string) error {
 	if err != nil {
 		return fmt.Errorf("open %s: %w", exclude, err)
 	}
-	defer file.Close()
 	if existing != "" && !strings.HasSuffix(existing, "\n") {
 		if _, err := file.WriteString("\n"); err != nil {
+			file.Close() //nolint:errcheck // already failing; the earlier error is reported
 			return err
 		}
 	}
-	_, err = file.WriteString(line + "\n")
-	return err
+	if _, err := file.WriteString(line + "\n"); err != nil {
+		file.Close() //nolint:errcheck // already failing; the earlier error is reported
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("write %s: %w", exclude, err)
+	}
+	return nil
 }
 
 func sessionKeepGit(cwd string, args []string, purpose string) (ProcessOutput, error) {

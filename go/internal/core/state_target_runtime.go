@@ -75,16 +75,14 @@ func (s *TargetRuntimeSettings) UnmarshalJSON(data []byte) error {
 // applies at the next launch and a reference that no longer resolves fails
 // by name.
 func (s *TargetRuntimeSettings) LaunchEnvironment() (map[string]string, error) {
-	environment := maps.Clone(s.Environment)
-	if environment == nil {
-		environment = map[string]string{}
-	}
+	environment := make(map[string]string, len(s.Environment))
+	ApplyEnvironmentForTarget(environment, s.Environment, s.HostOS())
 	if len(s.EnvironmentReferences) > 0 {
 		references := EnvironmentFromSources(maps.Clone(s.EnvironmentReferences))
 		if err := references.EnsureResolved(); err != nil {
 			return nil, err
 		}
-		maps.Copy(environment, references.IntoResolved())
+		ApplyEnvironmentForTarget(environment, references.IntoResolved(), s.HostOS())
 	}
 	return environment, nil
 }
@@ -98,13 +96,23 @@ func (s *TargetRuntimeSettings) IsYolo() bool {
 	return s.ExecutionPolicy == ExecutionPolicyUnconstrained
 }
 
-// HostOS is the operating system of the SSH host these settings reach;
-// `SshHostOsPosix` for every other connection.
+// HostOS is the operating system of the host these settings' session runs on
+// (sessionHostOS): this machine's for a local bare session, the configured
+// one for an SSH connection.
 func (s *TargetRuntimeSettings) HostOS() SshHostOs {
-	if connection, ok := s.Connection.(TargetConnectionSsh); ok {
-		return connection.SSH.Os
+	if s.isLocalBare() {
+		return sessionHostOS(sessionHostThisMachine, SshHostOsPosix)
 	}
-	return SshHostOsPosix
+	if connection, ok := s.Connection.(TargetConnectionSsh); ok {
+		return sessionHostOS(sessionHostSSHMachine, connection.SSH.Os)
+	}
+	return sessionHostOS(sessionHostPOSIX, SshHostOsPosix)
+}
+
+// isLocalBare is whether these settings record a local bare session, whose
+// worker and project are on this machine.
+func (s *TargetRuntimeSettings) isLocalBare() bool {
+	return s.Kind == TargetTemplateLocalBare{}.KindName()
 }
 
 // ContainerSettings: desired settings and the applied creation snapshot
@@ -325,7 +333,7 @@ func (s *TargetRuntimeSettings) WithCurrentSSHOptions(current *TargetRuntimeSett
 		return nil
 	}
 	recorded, now := recordedConnection.SSH, nowConnection.SSH
-	if s.Kind != current.Kind || sshConnectionEqual(recorded, now) {
+	if s.Kind != current.Kind || SSHConnectionEqual(recorded, now) {
 		return nil
 	}
 	if !sameSSHPlace(recorded, now) {

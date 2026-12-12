@@ -41,6 +41,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/accounts"
 	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
@@ -60,8 +61,9 @@ type Probe func(profile string) ProbeRun
 // ModelProbe discovers a profile's choices with model selected.
 type ModelProbe func(profile string, model string) ProbeRun
 
-// NoticeCallback shows the person a message (Rust: `Arc<dyn Fn(String)>`).
-type NoticeCallback func(message string)
+// NoticeCallback shows the person a message, in pieces so that each reader's
+// language words it.
+type NoticeCallback func(message l10n.Message)
 
 // QuotaReports is the daemon's latest quota report per profile, shared with
 // the daemon (Rust: `Arc<Mutex<QuotaReportMap>>`). Hold the mutex while
@@ -463,7 +465,7 @@ func (in *inner) reportProbe(key cacheKey, failure *attemptError) {
 	if failure == nil {
 		if _, ongoing := in.reportedFailures[key]; ongoing {
 			delete(in.reportedFailures, key)
-			slog.Info("profile discovery recovered", "profile", profile, "harness", harness, "model", debugModel(key))
+			slog.Info("profile discovery recovered", "profile_id", profile, "harness", harness, "model", debugModel(key))
 		}
 		return
 	}
@@ -471,11 +473,11 @@ func (in *inner) reportProbe(key cacheKey, failure *attemptError) {
 	in.reportedFailures[key] = failure.retryable
 	switch {
 	case reported && previous == failure.retryable:
-		slog.Debug("profile discovery still failing", "profile", profile, "harness", harness, "model", debugModel(key), "error", failure.message, "diagnostics", failure.diagnostics)
+		slog.Debug("profile discovery still failing", "profile_id", profile, "harness", harness, "model", debugModel(key), "error", failure.message, "diagnostics", failure.diagnostics)
 	case failure.retryable:
-		slog.Warn("profile discovery failed", "profile", profile, "harness", harness, "model", debugModel(key), "error", failure.message, "diagnostics", failure.diagnostics)
+		slog.Warn("profile discovery failed", "profile_id", profile, "harness", harness, "model", debugModel(key), "error", failure.message, "diagnostics", failure.diagnostics)
 	default:
-		slog.Info("profile capabilities stay unknown", "profile", profile, "harness", harness, "model", debugModel(key), "error", failure.message, "diagnostics", failure.diagnostics)
+		slog.Info("profile capabilities stay unknown", "profile_id", profile, "harness", harness, "model", debugModel(key), "error", failure.message, "diagnostics", failure.diagnostics)
 	}
 }
 
@@ -861,10 +863,10 @@ func (c *ProfileCatalog) upgradeLegacyReview(ctx context.Context, attempt int) e
 		result := results[index]
 		switch {
 		case result.timedOut:
-			slog.Warn("profile discovery timed out during legacy review upgrade", "profile", id)
+			slog.Warn("profile discovery timed out during legacy review upgrade", "profile_id", id)
 			omitted = append(omitted, id)
 		case result.err != nil:
-			slog.Warn("profile discovery failed during legacy review upgrade", "profile", id, "error", result.err.Error())
+			slog.Warn("profile discovery failed during legacy review upgrade", "profile_id", id, "error", result.err.Error())
 			omitted = append(omitted, id)
 		default:
 			available = append(available, accounts.AvailableProfile{ID: id, Choices: result.choices})
@@ -917,28 +919,37 @@ func (c *ProfileCatalog) upgradeLegacyReview(ctx context.Context, attempt int) e
 		return errors.New("legacy review upgrade found no reviewers; waiting for matching models")
 	}
 	count := len(reviewers)
-	configuredNotice := ""
+	var configuredNotice l10n.Message
 	if len(reviewers) > 0 {
-		rows := make([]string, len(reviewers))
+		// Each list is one message folded from its items, so an item's own
+		// words ("default", "is not offered") are worded with the sentence.
+		var rows, changes l10n.Message
 		for index, choice := range reviewers {
+			row := l10n.MsgC("reviewer effort", "%s default", choice.Model)
 			if choice.Effort != nil {
-				rows[index] = fmt.Sprintf("%s %s", choice.Model, *choice.Effort)
+				row = l10n.Msg("%s %s", choice.Model, *choice.Effort)
+			}
+			if index == 0 {
+				rows = row
 			} else {
-				rows[index] = fmt.Sprintf("%s default", choice.Model)
+				rows = l10n.Msg("%s, %s", rows, row)
 			}
 		}
-		changes := make([]string, len(adjustments))
 		for index, adjustment := range adjustments {
-			used := "default"
+			change := l10n.Msg("%s uses the default (%s is not offered)", adjustment.Model, adjustment.Requested)
 			if adjustment.Used != nil {
-				used = *adjustment.Used
+				change = l10n.Msg("%s uses %s (%s is not offered)", adjustment.Model, *adjustment.Used, adjustment.Requested)
 			}
-			changes[index] = fmt.Sprintf("%s uses %s (%s is not offered)", adjustment.Model, used, adjustment.Requested)
+			if index == 0 {
+				changes = change
+			} else {
+				changes = l10n.Msg("%s; %s", changes, change)
+			}
 		}
-		if len(changes) == 0 {
-			configuredNotice = fmt.Sprintf("Code review reviewers were configured from your profiles: %s.", strings.Join(rows, ", "))
+		if len(adjustments) == 0 {
+			configuredNotice = l10n.Msg("Code review reviewers were configured from your profiles: %s.", rows)
 		} else {
-			configuredNotice = fmt.Sprintf("Code review reviewers were configured from your profiles: %s; %s.", strings.Join(rows, ", "), strings.Join(changes, "; "))
+			configuredNotice = l10n.Msg("Code review reviewers were configured from your profiles: %s; %s.", rows, changes)
 		}
 	}
 	if c.configPath == nil {
@@ -950,13 +961,13 @@ func (c *ProfileCatalog) upgradeLegacyReview(ctx context.Context, attempt int) e
 	}
 	if wrote {
 		if disableAuto {
-			message := "Automatic code review was turned off: none of your profiles offers a model Autoconfigure supports. Choose reviewers in Settings › Code Review."
-			slog.Warn(message)
+			message := l10n.Msg("Automatic code review was turned off: none of your profiles offers a model Autoconfigure supports. Choose reviewers in Settings › Code Review.")
+			slog.Warn("automatic code review was turned off; no profile offers a supported model")
 			if notice := c.currentNotice(); notice != nil {
 				notice(message)
 			}
 		}
-		if configuredNotice != "" {
+		if !configuredNotice.IsZero() {
 			if notice := c.currentNotice(); notice != nil {
 				notice(configuredNotice)
 			}
@@ -1000,10 +1011,10 @@ func persistLegacyReviewTo(path string, reviewers []core.SubagentChoice, disable
 // models config selects under one lock. A Settings draft uses this same
 // path without becoming the live configuration.
 func (c *ProfileCatalog) Ensure(config *core.Config) {
-	c.ensureProfiles(config, true, nil)
+	c.ensureProfiles(config, nil)
 }
 
-func (c *ProfileCatalog) ensureProfiles(config *core.Config, refreshLive bool, requested *string) {
+func (c *ProfileCatalog) ensureProfiles(config *core.Config, requested *string) {
 	ensured := cloneConfig(config)
 	shared := &ensured
 	var started []startedAttempt
@@ -1026,13 +1037,8 @@ func (c *ProfileCatalog) ensureProfiles(config *core.Config, refreshLive bool, r
 		for _, model := range shared.SelectedModels(id) {
 			wanted[model] = true
 		}
-		// Muse catalogues change server-side without a managed-pin bump, so
-		// a retained entry hides models and efforts people expect. Every
-		// warm pass re-probes a Muse profile instead of keeping its entries;
-		// reads below never serve them either.
-		live := profile.Kind.IsMuse()
 		if def, ok := in.definitions[identity]; ok {
-			if (!live || !refreshLive) && def.cancellation.Err() == nil {
+			if def.cancellation.Err() == nil {
 				// Keep successful entries and the in-flight attempt. A
 				// failed owner's next retry uses refreshed credentials.
 				modelsChanged := true
@@ -1050,27 +1056,13 @@ func (c *ProfileCatalog) ensureProfiles(config *core.Config, refreshLive bool, r
 				}
 				continue
 			}
-			if !live {
-				for key, e := range in.entries {
-					if key.identity == identity && e.kind != entryReady {
-						delete(in.entries, key)
-					}
-				}
-			}
-		}
-		in.publication = nil
-		if live {
-			// End the previous owner's supervisors so only the fresh attempt
-			// below can publish for this identity.
-			if def, ok := in.definitions[identity]; ok {
-				def.cancel()
-			}
-			for key := range in.entries {
-				if key.identity == identity {
+			for key, e := range in.entries {
+				if key.identity == identity && e.kind != entryReady {
 					delete(in.entries, key)
 				}
 			}
 		}
+		in.publication = nil
 		cancellation, cancel := context.WithCancel(c.cancellation)
 		def := definition{id: id, config: shared, cancellation: cancellation, cancel: cancel}
 		key := newCacheKey(identity, nil)
@@ -1854,37 +1846,21 @@ func (c *ProfileCatalog) fetchUnrestricted(ctx context.Context, config *core.Con
 	if err != nil {
 		return core.ProfileConfig{}, err
 	}
-	live := profile.Kind.IsMuse()
-	// A live read has its own fresh-probe admission in fetchLive.
-	// Re-ensuring an adopted definition would retire that owner and discard
-	// the default entry that model-specific reads depend on.
 	identity := profile.CapabilitiesKey(id)
 	// A retired owner (its profile changed, or was enabled or disabled) is
 	// no owner: claim a fresh one.
-	in, unlock := c.lock()
-	def, owned := in.definitions[identity]
-	owned = owned && def.cancellation.Err() == nil
-	unlock()
-	if !live || !owned {
-		c.ensureProfiles(config, true, &id)
-	}
+	c.ensureProfiles(config, &id)
 	key := newCacheKey(identity, model)
-	in, unlock = c.lock()
-	def, ok := in.definitions[key.identity]
+	in, unlock := c.lock()
+	_, ok := in.definitions[key.identity]
 	unlock()
 	if !ok {
 		return core.ProfileConfig{}, errors.New("profile definition retired")
 	}
-	revisions := c.subscribe()
-	defer revisions.close()
-	if live {
-		return c.fetchLive(ctx, key, key.modelOption(), def.cancellation, revisions)
-	}
 	return c.fetchSettled(ctx, config, id, key.modelOption())
 }
 
-// fetchSettled: admission checks configured choices against the warm owner,
-// including Muse.
+// fetchSettled: admission checks configured choices against the warm owner.
 func (c *ProfileCatalog) fetchSettled(ctx context.Context, config *core.Config, id string, model *string) (core.ProfileConfig, error) {
 	profile, err := config.NamedProfile(id)
 	if err != nil {
@@ -1892,8 +1868,8 @@ func (c *ProfileCatalog) fetchSettled(ctx context.Context, config *core.Config, 
 	}
 	identity := profile.CapabilitiesKey(id)
 	// Claim and reuse under the same lock, so concurrent first readers
-	// cannot replace each other's Muse owner. Only warm passes refresh it.
-	c.ensureProfiles(config, false, &id)
+	// cannot replace each other's owner. Only warm passes refresh it.
+	c.ensureProfiles(config, &id)
 	if !profile.Enabled {
 		// Background work never probes a disabled profile, so the request
 		// that names one retries its failures and re-probes its expired
@@ -1974,84 +1950,6 @@ func (c *ProfileCatalog) fetchSettled(ctx context.Context, config *core.Config, 
 	}
 }
 
-// fetchLive reads a Muse profile live instead of serving a retained entry.
-// New models and effort tiers appear server-side at any time, so a retained
-// answer is never served: every read probes the harness that actually
-// runs. An in-flight probe is still joined so concurrent readers share it,
-// and failures are served as-is so a broken harness keeps the supervisor's
-// backoff instead of being hammered on every read. The supervisor still
-// publishes each result, so the snapshot converges.
-func (c *ProfileCatalog) fetchLive(ctx context.Context, key cacheKey, model *string, cancellation context.Context, revisions *revisionReceiver) (core.ProfileConfig, error) {
-	stopped := func() error {
-		// Rust's biased select: shutdown is the owning cause when both
-		// tokens are ready.
-		if c.cancellation.Err() != nil {
-			return errors.New("profile discovery cancelled by daemon shutdown")
-		}
-		return errors.New("profile definition retired")
-	}
-	if model != nil {
-		// Efforts are discovered against the default catalogue; wait for it
-		// the way a shared reader would.
-		waited := false
-		for {
-			in, unlock := c.lock()
-			defaultEntry, ok := in.entries[newCacheKey(key.identity, nil)]
-			unlock()
-			if ok && defaultEntry.kind == entryReady {
-				break
-			}
-			if ok && defaultEntry.kind == entryFailed {
-				return core.ProfileConfig{}, failedEntryError(defaultEntry.err, defaultEntry.refusal, defaultEntry.retryAt, !waited)
-			}
-			waited = true
-			if c.cancellation.Err() != nil || cancellation.Err() != nil {
-				return core.ProfileConfig{}, stopped()
-			}
-			select {
-			case <-c.cancellation.Done():
-				return core.ProfileConfig{}, stopped()
-			case <-cancellation.Done():
-				return core.ProfileConfig{}, stopped()
-			case <-revisions.changed:
-				revisions.caughtUp()
-			case <-ctx.Done():
-				return core.ProfileConfig{}, ctx.Err()
-			}
-		}
-	}
-	in, unlock := c.lock()
-	var attempt *probeAttempt
-	started := false
-	existing, ok := in.entries[key]
-	switch {
-	case ok && existing.kind == entryPending:
-		attempt = existing.attempt
-	case ok && existing.kind == entryFailed:
-		unlock()
-		return core.ProfileConfig{}, failedEntryError(existing.err, existing.refusal, existing.retryAt, true)
-	default:
-		def := in.definitions[key.identity]
-		attempt = c.attempt(&def, key.modelOption())
-		in.publication = nil
-		in.entries[key] = entry{kind: entryPending, attempt: attempt}
-		started = true
-	}
-	unlock()
-	if started {
-		c.spawn(key, attempt)
-		c.publish()
-	}
-	outcome, failure, ok := attempt.wait(ctx)
-	if !ok {
-		return core.ProfileConfig{}, ctx.Err()
-	}
-	if failure != nil {
-		return core.ProfileConfig{}, failedEntryError(failure.message, failure.refusal, nil, false)
-	}
-	return cloneChoices(outcome.choices), nil
-}
-
 // failedEntryError is the error a reader returns for a failed entry. A
 // failure served from the cache says so and how to get past it: the person
 // fixes the profile, which the home watch picks up, or restarts the daemon,
@@ -2071,14 +1969,18 @@ func failedEntryError(message string, refusal *core.Refusal, retryAt *time.Time,
 	if refusal == nil {
 		return errors.New(text)
 	}
-	var kept core.Refusal
-	switch refusal.Kind() {
-	case core.RefusalKindPrecondition:
-		kept = core.RefusalPrecondition(text)
-	case core.RefusalKindUnusable:
-		kept = core.RefusalUnusable(text)
-	default:
-		panic(fmt.Sprintf("unclassified refusal kind %d", refusal.Kind()))
+	// A refusal nothing was added to keeps its words, so each client reads it in
+	// its own language; one with the cached-failure note is English.
+	kept := *refusal
+	if text != base {
+		switch refusal.Kind() {
+		case core.RefusalKindPrecondition:
+			kept = core.RefusalPrecondition(text)
+		case core.RefusalKindUnusable:
+			kept = core.RefusalUnusable(text)
+		default:
+			panic(fmt.Sprintf("unclassified refusal kind %d", refusal.Kind()))
+		}
 	}
 	if code, ok := refusal.Code(); ok {
 		kept = kept.WithCode(code)
@@ -2186,8 +2088,7 @@ func (c *ProfileCatalog) ModelOffer(id string) core.ModelOffer {
 // CachedModelEfforts is the efforts profile id offers for model when a
 // completed discovery of that model, or of the default model it is, already
 // holds them, including a confirmed empty list; false is unknown. Never
-// starts a probe. Muse is always unknown: its catalogue is read live because
-// the service changes it, so a retained answer can be stale.
+// starts a probe.
 func (c *ProfileCatalog) CachedModelEfforts(id string, model string) ([]core.SessionConfigChoice, bool) {
 	in, unlock := c.lock()
 	defer unlock()
@@ -2196,9 +2097,6 @@ func (c *ProfileCatalog) CachedModelEfforts(id string, model string) ([]core.Ses
 	}
 	profile, err := in.live.NamedProfile(id)
 	if err != nil {
-		return nil, false
-	}
-	if profile.Kind.IsMuse() {
 		return nil, false
 	}
 	identity := profile.CapabilitiesKey(id)

@@ -1,7 +1,7 @@
 // Port of the #[cfg(unix)] tests of mj-worker/src/relay/tests.rs. They drive
 // the Unix worker runtime's event recording.
 
-//go:build unix
+//go:build unix || windows
 
 package worker
 
@@ -76,7 +76,7 @@ func TestOldBridgeRetirementPreservesReplacementTerminalAdmission(t *testing.T) 
 		core.RuntimeEventStopped{},
 	} {
 		temp := t.TempDir()
-		cell := NewRelayCell(rtMust(DurableRelayOpen(temp, session, "test")))
+		cell := NewRelayCell(rtMust(openRelay(t, temp, session, "test")))
 		old := rtMust(NewTerminalRegistry())
 		replacement := rtMust(NewTerminalRegistry())
 		oldID := old.allocateID()

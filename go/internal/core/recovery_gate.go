@@ -127,7 +127,7 @@ const (
 )
 
 // Label is the operation named in admission wait notices.
-func (w BackgroundWork) Label() string {
+func (w BackgroundWork) Label() string { //l10n:ignore names daemon work in logs, errors and the holders the wire carries in English
 	switch w {
 	case BackgroundWorkWorkerReplacement:
 		return "worker upgrade"
@@ -652,7 +652,7 @@ func (g *RecoveryGate) enter(ctx context.Context, sessionID, label string, cance
 	for {
 		if cancelled.Load() || notices.CancellationRequested() {
 			admission.Release()
-			return nil, errors.New("operation cancelled while waiting for session admission")
+			return nil, fmt.Errorf("%w while waiting for session admission", ErrOperationCancelled)
 		}
 		if err := ctx.Err(); err != nil {
 			admission.Release()

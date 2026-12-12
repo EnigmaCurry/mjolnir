@@ -21,6 +21,7 @@ import (
 
 	"github.com/BrokkAi/mjolnir/go/internal/checkpoint"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
 	"github.com/BrokkAi/mjolnir/go/internal/targets"
@@ -37,7 +38,7 @@ func (c *Controller) restoreIntoTargetRun(ctx context.Context, sessionID string,
 	archive := restore.Archive
 	canonicalSession := archive.CanonicalSession
 	// The caller's notices stay its own; this call extends its copy.
-	resumeNotices := append([]string(nil), restore.ResumeNotices...)
+	resumeNotices := append([]l10n.Message(nil), restore.ResumeNotices...)
 	// The move transfer is passed by value in Rust: `already_transferred`
 	// changes here stay here, while the operation it points at is the
 	// caller's to see change.
@@ -467,7 +468,7 @@ type restoreFreshWorker struct {
 
 // Install the worker, restore the checkpoint into the target and install
 // attached resources. Returns the AWS profile staged for the worker.
-func (c *Controller) restoreCheckpointIntoFreshWorker(ctx context.Context, sessionID string, backend *core.TargetsTargetLocator, fresh restoreFreshWorker, resumeNotices *[]string, executor core.CommandExecutor) (*string, error) {
+func (c *Controller) restoreCheckpointIntoFreshWorker(ctx context.Context, sessionID string, backend *core.TargetsTargetLocator, fresh restoreFreshWorker, resumeNotices *[]l10n.Message, executor core.CommandExecutor) (*string, error) {
 	restore := fresh.restore
 	moveTransfer := fresh.moveTransfer
 	canonicalSession := restore.Archive.CanonicalSession
@@ -655,7 +656,7 @@ func transferMoveSnapshot(transfer *moveDirectTransfer, backend *core.TargetsTar
 }
 
 // The restore command on the target: the spec streams over its stdin.
-func (c *Controller) runRestoreCommand(sessionID string, backend *core.TargetsTargetLocator, fresh restoreFreshWorker, resumeNotices *[]string, executor core.CommandExecutor) error {
+func (c *Controller) runRestoreCommand(sessionID string, backend *core.TargetsTargetLocator, fresh restoreFreshWorker, resumeNotices *[]l10n.Message, executor core.CommandExecutor) error {
 	restoring := newStagedExecutor(executor, core.ProvisionStage{Kind: core.ProvisionStageRestoring})
 	defer restoring.End()
 	// The spec streams over stdin, so no upload of it
@@ -696,7 +697,7 @@ func (c *Controller) runRestoreCommand(sessionID string, backend *core.TargetsTa
 	if trimmed != "" {
 		var parsed restoreIntoTargetRestoreCommandOutput
 		if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
-			*resumeNotices = append(*resumeNotices, parsed.Notices...)
+			*resumeNotices = append(*resumeNotices, verbatimNotices(parsed.Notices)...)
 		}
 	}
 	return nil
@@ -765,10 +766,10 @@ func (c *Controller) startRestoredWorker(ctx context.Context, sessionID string, 
 }
 
 // `load_in_place_subagent_prompt_data` on a blocking thread, joined.
-func readInPlaceSubagentPromptData(ctx context.Context, sessionID string, joinContext string) (*string, *string, error) {
+func readInPlaceSubagentPromptData(ctx context.Context, sessionID string, joinContext string) (*string, *l10n.Message, error) {
 	type roster struct {
 		context *string
-		notice  *string
+		notice  *l10n.Message
 		err     error
 	}
 	joined, err := core.SpawnBlockingIn(ctx, func() roster {
@@ -822,11 +823,24 @@ func replayArchivedQueue(ctx context.Context, relay *sessionruntime.StandaloneSe
 	return nil
 }
 
-func recordResumeNotice(ctx context.Context, relay *sessionruntime.StandaloneSession, notice string) error {
+func recordResumeNotice(ctx context.Context, relay *sessionruntime.StandaloneSession, notice l10n.Message) error {
 	commandID, err := core.NewCommandID("resume-notice")
 	if err != nil {
 		return err
 	}
-	_, err = relay.Submit(ctx, commandID, core.RelayCommandRecordNotice{Text: notice})
+	_, err = relay.Submit(ctx, commandID, core.RecordNoticeOf(notice))
 	return err
+}
+
+// verbatimNotice is a sentence another package or a worker wrote in English,
+// recorded as it stands; the message that holds it has no words of its own to
+// translate.
+func verbatimNotice(text string) l10n.Message { return l10n.Msg("%s", text) }
+
+func verbatimNotices(texts []string) []l10n.Message {
+	notices := make([]l10n.Message, len(texts))
+	for index, text := range texts {
+		notices[index] = verbatimNotice(text)
+	}
+	return notices
 }

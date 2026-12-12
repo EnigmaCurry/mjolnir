@@ -138,7 +138,6 @@ describe('new session wizard', () => {
     useSessionStore.setState(state => ({
       meta: state.meta && {
         ...state.meta,
-        last_oracle_choices: { 'provider:"Anthropic"': false, 'provider:"OpenAI"': true, p2: true },
         last_subagent_policies: { 'provider:"Anthropic"': { mode: 'none' } },
       },
     }));
@@ -184,25 +183,63 @@ describe('new session wizard', () => {
     fireEvent.change(screen.getByLabelText('Target'), { target: { value: 't2' } });
     await waitFor(() => expect(calls).toHaveLength(2));
     await screen.findByRole('button', { name: 'Auto (Anthropic) → p2' });
-    expect(screen.getByRole('checkbox', { name: 'Enable the oracle tool' })).not.toBeChecked();
     releaseOld(jsonResponse('p1'));
     await waitFor(() => expect(screen.getByRole('button', { name: 'Auto (Anthropic) → p2' })).toBeInTheDocument());
     expect(calls[1]).toEqual({ provider: 'Anthropic', profile_id: null, target_template_id: 't2' });
     await waitFor(() => expect(preflights).toContainEqual(expect.objectContaining({ profile_id: 'p2', target_id: 't2' })));
     fireEvent.click(screen.getByRole('button', { name: 'p1 (claude)' }));
     expect(screen.getByRole('button', { name: 'p1 (claude)' })).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getByRole('checkbox', { name: 'Enable the oracle tool' })).not.toBeChecked();
     expect(screen.getByRole('option', { name: 'Use saved choice (none)' })).toHaveProperty('selected', true);
     fireEvent.click(screen.getByRole('button', { name: 'Expand OpenAI accounts' }));
     fireEvent.click(screen.getByRole('button', { name: 'p3 (codex)' }));
-    expect(screen.getByRole('checkbox', { name: 'Enable the oracle tool' })).toBeChecked();
+  });
+
+  it('ranks and badges recently used bundles from launch options even when only stopped sessions used them, reorders on newer live activity, and keeps it after the session leaves the feed', async () => {
+    const options = {
+      ...LAUNCH_OPTIONS,
+      bundles: [
+        LAUNCH_OPTIONS.bundles[0],
+        { id: 'z-stopped-recent', primary_repository: 'stopped', repositories: [{ id: 'repo', github: 'owner/stopped', destination: '/stopped' }] },
+      ],
+      recent_bundles: [{ bundle_id: 'z-stopped-recent', last_activity_at_ms: 5_000 }],
+    };
+    useSessionStore.setState({ sessionsById: {} });
+    mockFetch({
+      '/api/v1/options': () => jsonResponse(options),
+      '/api/v1/profiles/providers': () => jsonResponse({ providers: {} }),
+      '/api/v1/projects': () => jsonResponse(PROJECT_CATALOG),
+      '/api/v1/preflight/new': () => jsonResponse(preflight()),
+    });
+    render(<NewSessionView workspaceId="w1" />);
+    const list = await screen.findByRole('listbox', { name: 'Project bundles' });
+    const bundleOptions = within(list).getAllByRole('option');
+    expect(bundleOptions[0]).toHaveTextContent('z-stopped-recent');
+    expect(bundleOptions[0]).toHaveTextContent('Recent');
+
+    // Newer live activity in another bundle reorders the open form. Two rows
+    // of that bundle arrive in one update, newest first.
+    act(() => {
+      useSessionStore.setState({
+        sessionsById: {
+          live: { ...liveRow('live'), bundle_id: LAUNCH_OPTIONS.bundles[0].id, last_activity_at_ms: 9_000 },
+          older: { ...liveRow('older'), bundle_id: LAUNCH_OPTIONS.bundles[0].id, last_activity_at_ms: 1_000 },
+        },
+      });
+    });
+    await waitFor(() =>
+      expect(within(list).getAllByRole('option')[0]).toHaveTextContent(LAUNCH_OPTIONS.bundles[0].id));
+    expect(within(list).getAllByRole('option')[1]).toHaveTextContent('z-stopped-recent');
+
+    // Leaving the live feed (suspended elsewhere) keeps the activity it showed.
+    act(() => {
+      useSessionStore.setState({ sessionsById: {} });
+    });
+    expect(within(list).getAllByRole('option')[0]).toHaveTextContent(LAUNCH_OPTIONS.bundles[0].id);
+    expect(within(list).getAllByRole('option')[0]).toHaveTextContent('Recent');
   });
 
   it('reports a provider lookup failure, permits manual selection, and retries the lookup', async () => {
     let requests = 0;
-    useSessionStore.setState(state => ({
-      meta: state.meta && { ...state.meta, last_oracle_choices: { 'provider:"Anthropic"': true } },
-    }));
     mockFetch({
       '/api/v1/options': () => jsonResponse({ ...LAUNCH_OPTIONS, primary_configured: true, default: { target_id: 't1' } }),
       '/api/v1/projects': () => jsonResponse(PROJECT_CATALOG),
@@ -217,12 +254,34 @@ describe('new session wizard', () => {
     expect(screen.queryByRole('button', { name: /Auto \(Anthropic\)/ })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'p1 (claude)' }));
     expect(screen.getByRole('button', { name: 'p1 (claude)' })).toHaveAttribute('aria-pressed', 'true');
-    fireEvent.change(screen.getByRole('combobox', { name: 'Oracle preference' }), { target: { value: 'off' } });
     fireEvent.click(within(notice).getByRole('button', { name: 'Retry' }));
     await screen.findByRole('button', { name: 'Auto (Anthropic)' });
     expect(requests).toBe(2);
-    expect(screen.getByRole('checkbox', { name: 'Enable the oracle tool' })).not.toBeChecked();
     expect(await screen.findByRole('button', { name: 'p1 (claude)' })).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  // Hard-won: #2010: the one-time defaults replaced the account the user had
+  // already picked.
+  it('keeps the account picked before the defaults are applied', async () => {
+    let releaseProviders: () => void = () => {};
+    const providersReady = new Promise<void>(resolve => { releaseProviders = resolve; });
+    mockFetch({
+      '/api/v1/options': () => jsonResponse({ ...LAUNCH_OPTIONS, primary_configured: true }),
+      '/api/v1/projects': () => jsonResponse(PROJECT_CATALOG),
+      '/api/v1/profiles/providers': async () => {
+        await providersReady;
+        return jsonResponse({ providers: { p1: 'Anthropic' } });
+      },
+      '/api/v1/preflight/new': () => jsonResponse(preflight()),
+    });
+    render(<NewSessionView workspaceId="w1" />);
+    // Auto (Primary) is on screen while the provider lookup is pending, and the
+    // defaults (account p1) wait for that lookup.
+    fireEvent.click(await screen.findByRole('button', { name: 'Auto (Primary)' }));
+    releaseProviders();
+    // The defaults expand the preferred account's group once they are applied.
+    expect(await screen.findByRole('button', { name: 'p1 (claude)' })).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByRole('button', { name: 'Auto (Primary)' })).toHaveAttribute('aria-pressed', 'true');
   });
 
   it('keeps profiles missing from the provider map available for manual selection', async () => {
@@ -285,12 +344,13 @@ describe('new session wizard', () => {
     await waitFor(() => expect(launchButton()).toBeEnabled(), { timeout: 3000 });
     expect(screen.getByRole('button', { name: 'Auto (Primary)' })).toHaveAttribute('aria-pressed', 'true');
     expect(preflightBodies.at(-1)?.profile_id).toBe('');
-    expect(screen.getByRole('combobox', { name: 'Oracle preference' })).toHaveValue('inherit');
 
     fireEvent.click(launchButton());
     await waitFor(() => expect(actions).toHaveLength(1));
     expect(actions[0]).toMatchObject({ action: 'new', profile_id: '', target_id: 't1' });
+    expect(screen.queryByRole('checkbox', { name: 'Enable the oracle tool' })).not.toBeInTheDocument();
     expect(actions[0]).not.toHaveProperty('oracle');
+    expect(actions[0]).not.toHaveProperty('oracle_choice');
   });
 
   it('lazy-loads launch options and projects only when the view mounts', async () => {
@@ -311,6 +371,39 @@ describe('new session wizard', () => {
     expect(screen.getByRole('button', { name: 'p1 (claude)' })).toHaveAttribute('aria-pressed', 'true');
     expect((screen.getByLabelText('Target') as HTMLSelectElement).value).toBe('t1');
     expect(screen.getByText('App')).toBeInTheDocument();
+  });
+
+  // New session opens on a target that can run a session: a saved default
+  // that cannot falls back to this computer, and a runtime Mjolnir supplies by
+  // default whose engine this host lacks is not offered at all.
+  it('starts on a target that can run and leaves out a default runtime this host lacks', async () => {
+    const target = (id: string, kind: string, overrides: Partial<LaunchOptions['targets'][number]> = {}) =>
+      ({ id, kind, requires_project_directory: false, availability: 'ready' as const, ...overrides });
+    mockFetch({
+      '/api/v1/options': () => jsonResponse({
+        ...LAUNCH_OPTIONS,
+        targets: [
+          target('a-broken', 'ssh-bare', { availability: 'unavailable', unavailable_reason: 'builder did not answer' }),
+          target('docker', 'local-docker', { availability: 'unavailable', unavailable_reason: 'Docker is not installed on this host', runtime_missing: true, default_candidate: true }),
+          target('localhost', 'local-bare'),
+          target('podman', 'local-podman'),
+        ],
+        default: { profile_id: 'p1', target_id: 'a-broken' },
+      }),
+      '/api/v1/profiles/providers': () => jsonResponse({ providers: { p1: 'Anthropic' } }),
+      '/api/v1/projects': () => jsonResponse(PROJECT_CATALOG),
+      '/api/v1/preflight/new': () => jsonResponse(preflight()),
+    });
+
+    render(<NewSessionView workspaceId="w1" />);
+
+    const select = await screen.findByLabelText('Target') as HTMLSelectElement;
+    await waitFor(() => expect(select.value).toBe('localhost'));
+    expect([...select.options].map(option => [option.value, option.disabled])).toEqual([
+      ['a-broken', true],
+      ['localhost', false],
+      ['podman', false],
+    ]);
   });
 
   it('submits the exact AdditionalMount wire payload on the new action', async () => {

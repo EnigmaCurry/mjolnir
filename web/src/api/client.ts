@@ -1,3 +1,4 @@
+import { resolveSessionInterned, type ViewerSessionsQuery, type ViewerSessionsResponse, type ViewerSessionsPage } from './types';
 // HTTP transport for the Mjolnir viewer API.
 //
 // One entry point, `apiFetch`, owns the cross-cutting rules:
@@ -51,9 +52,11 @@ import type {
   SuspendPreflight,
   SuspendPreflightQuery,
   ToolCallDetailResponse,
+  TranscriptionStatus,
   UploadedAttachment,
   ViewerClientState,
   ViewerSnapshotWire,
+  WebViewerAccess,
   WikiBrief,
   WikiHitTranscript,
   WikiRestoreBody,
@@ -63,6 +66,7 @@ import type {
   WikiSyncStatus,
   JsonValue,
 } from './types';
+import { activeLanguage, t } from '../l10n';
 
 export class ApiError extends Error {
   readonly status: number;
@@ -77,13 +81,18 @@ export class ApiError extends Error {
 
 /** The auth owner and the upgrade banner register here; the transport stays store-free. */
 export interface ApiHooks {
+  /**
+   * The auth owner's current sign-in. A request belongs to the sign-in it
+   * started under and runs the hooks below only while that sign-in is current.
+   */
+  signIn: () => number;
   /** A request got `401`. */
   onUnauthorized: () => void;
   /** An upgrade handoff started (`true`) or ended (`false`). */
   onUpgrade: (pending: boolean) => void;
 }
 
-let hooks: ApiHooks = { onUnauthorized: () => {}, onUpgrade: () => {} };
+let hooks: ApiHooks = { signIn: () => 0, onUnauthorized: () => {}, onUpgrade: () => {} };
 
 export function configureApi(next: Partial<ApiHooks>): void {
   hooks = { ...hooks, ...next };
@@ -137,11 +146,14 @@ async function drain(response: Response): Promise<void> {
   await response.arrayBuffer().catch(() => {});
 }
 
-async function waitForUpgrade(signal?: AbortSignal): Promise<void> {
+/** Wait out an upgrade handoff; stops early once the request's sign-in ends. */
+async function waitForUpgrade(signal: AbortSignal | undefined, current: () => boolean): Promise<void> {
+  if (!current()) return;
   hooks.onUpgrade(true);
   try {
     for (;;) {
       await sleep(UPGRADE_POLL_MS, signal);
+      if (!current()) return;
       try {
         const probe = await fetch('/', { signal, cache: 'no-store' });
         await drain(probe);
@@ -151,14 +163,20 @@ async function waitForUpgrade(signal?: AbortSignal): Promise<void> {
       }
     }
   } finally {
-    hooks.onUpgrade(false);
+    if (current()) hooks.onUpgrade(false);
   }
 }
 
-/** Fetch with credentials and upgrade handling; the caller reads the body. */
-export async function rawFetch(path: string, request: ApiRequest = {}): Promise<Response> {
+/**
+ * One request with credentials, upgrade handling and sign-in ownership.
+ * `read` turns the response into the caller's result; a request whose
+ * sign-in ended before that finished fails instead of handing its result,
+ * or its error, to the next sign-in.
+ */
+async function send<T>(path: string, request: ApiRequest, read: (response: Response) => Promise<T>): Promise<T> {
   const url = withQuery(path, request.query);
-  const headers: Record<string, string> = { ...request.headers };
+  // The daemon words its refusals in the language this page is shown in.
+  const headers: Record<string, string> = { 'accept-language': activeLanguage(), ...request.headers };
   let body = request.body;
   if (request.json !== undefined) {
     headers['content-type'] = 'application/json';
@@ -171,20 +189,44 @@ export async function rawFetch(path: string, request: ApiRequest = {}): Promise<
     body,
     signal: request.signal,
   };
+  const signIn = hooks.signIn();
+  const current = () => hooks.signIn() === signIn;
   for (;;) {
     const response = await fetch(url, init);
+    // A request its owner cancelled while the body drained decides nothing,
+    // and one whose sign-in has ended speaks for no one: neither raises the
+    // upgrade banner or signs the viewer out.
     if (response.status === 503 && response.headers.get('x-mj-upgrade') === 'pending') {
       await drain(response);
-      await waitForUpgrade(request.signal);
+      request.signal?.throwIfAborted();
+      await waitForUpgrade(request.signal, current);
+      // Never resend under a later sign-in; fail as that sign-in's requests do.
+      if (!current()) throw new ApiError(t('unauthorized'), 401);
       continue;
     }
     if (response.status === 401) {
       await drain(response);
-      hooks.onUnauthorized();
-      throw new ApiError('unauthorized', 401);
+      request.signal?.throwIfAborted();
+      if (current()) hooks.onUnauthorized();
+      throw new ApiError(t('unauthorized'), 401);
     }
-    return response;
+    const settled = await read(response).then(
+      value => ({ ok: true as const, value }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
+    if (!current()) throw new ApiError(t('unauthorized'), 401);
+    if (!settled.ok) throw settled.error;
+    return settled.value;
   }
+}
+
+/**
+ * Fetch with credentials and upgrade handling; the caller reads the body, so
+ * only the response, not the body, is checked against the sign-in. For
+ * streams outside the signed-in viewer (the desktop terminal window).
+ */
+export function rawFetch(path: string, request: ApiRequest = {}): Promise<Response> {
+  return send(path, request, async response => response);
 }
 
 async function failure(response: Response): Promise<ApiError> {
@@ -204,20 +246,22 @@ async function failure(response: Response): Promise<ApiError> {
 }
 
 /** JSON request. Resolves `undefined` for `202`/`204` (empty body). */
-export async function apiFetch<T>(path: string, request: ApiRequest = {}): Promise<T> {
-  const response = await rawFetch(path, request);
-  if (!response.ok) throw await failure(response);
-  if (response.status === 202 || response.status === 204) {
-    await drain(response);
-    return undefined as T;
-  }
-  return (await response.json()) as T;
+export function apiFetch<T>(path: string, request: ApiRequest = {}): Promise<T> {
+  return send(path, request, async response => {
+    if (!response.ok) throw await failure(response);
+    if (response.status === 202 || response.status === 204) {
+      await drain(response);
+      return undefined as T;
+    }
+    return (await response.json()) as T;
+  });
 }
 
-export async function apiFetchText(path: string, request: ApiRequest = {}): Promise<string> {
-  const response = await rawFetch(path, request);
-  if (!response.ok) throw await failure(response);
-  return response.text();
+export function apiFetchText(path: string, request: ApiRequest = {}): Promise<string> {
+  return send(path, request, async response => {
+    if (!response.ok) throw await failure(response);
+    return response.text();
+  });
 }
 
 const seg = encodeURIComponent;
@@ -352,6 +396,27 @@ export function uploadAttachment(
   });
 }
 
+/** How a phone or another computer signs in to this daemon's Web UI. */
+export const getWebAccess = (signal?: AbortSignal) =>
+  apiFetch<WebViewerAccess>('/api/v1/viewer/web-access', { signal });
+
+/** What the daemon would transcribe speech with; `profile`'s own login is tried first. */
+export const getTranscriptionStatus = (profile: string, signal?: AbortSignal) =>
+  apiFetch<TranscriptionStatus>('/api/v1/viewer/audio/transcription-status', {
+    query: { preferred_profile: profile },
+    signal,
+  });
+
+/** Transcribe a WAV recording through the daemon. */
+export const transcribeAudio = (profile: string, wav: Blob, signal?: AbortSignal) =>
+  apiFetch<{ text: string }>('/api/v1/viewer/audio/transcribe', {
+    method: 'POST',
+    body: wav,
+    headers: { 'content-type': 'audio/wav' },
+    query: { preferred_profile: profile },
+    signal,
+  });
+
 export const getPromptHistory = (
   id: string,
   options: { q?: string; scope?: PromptHistoryScope } = {},
@@ -380,19 +445,20 @@ export const getNotificationMessage = (
  * `POST /api/v1/actions`. Accepted actions answer `202` with an empty body;
  * `set-container-settings` may answer a `ContainerUpgradePreview` instead.
  */
-export async function dispatchAction(action: ControllerAction): Promise<ActionResult> {
-  const response = await rawFetch('/api/v1/actions', { method: 'POST', json: action });
-  if (!response.ok) throw await failure(response);
-  if (response.status === 202 || response.status === 204) {
+export function dispatchAction(action: ControllerAction): Promise<ActionResult> {
+  return send('/api/v1/actions', { method: 'POST', json: action }, async (response): Promise<ActionResult> => {
+    if (!response.ok) throw await failure(response);
+    if (response.status === 202 || response.status === 204) {
+      await drain(response);
+      return { accepted: true };
+    }
+    if (action.action === 'set-container-settings') {
+      const preview = (await response.json()) as ContainerUpgradePreview;
+      return { accepted: true, preview };
+    }
     await drain(response);
     return { accepted: true };
-  }
-  if (action.action === 'set-container-settings') {
-    const preview = (await response.json()) as ContainerUpgradePreview;
-    return { accepted: true, preview };
-  }
-  await drain(response);
-  return { accepted: true };
+  });
 }
 
 /** `ControllerAction::Destroy` is `#[serde(skip)]`; destroy has its own route. */
@@ -502,23 +568,26 @@ export const getGuardianStats = (signal?: AbortSignal) =>
 export const getSettings = (signal?: AbortSignal) =>
   apiFetch<SettingsDocument>('/api/v1/settings', { signal });
 
+// The daemon draws the settings pages, so each request names the language
+// this page shows; the daemon's own is English.
+
 export const getSettingsPage = (draft: JsonValue, path: string[], signal?: AbortSignal) =>
   apiFetch<SettingsPageResponse>('/api/v1/settings/page', {
     method: 'POST',
-    json: { draft, path },
+    json: { draft, path, language: activeLanguage() },
     signal,
   });
 
 export const editSettings = (draft: JsonValue, page: string[], edit: SettingsEdit) =>
   apiFetch<SettingsEditResponse>('/api/v1/settings/edit', {
     method: 'POST',
-    json: { draft, page, edit },
+    json: { draft, page, edit, language: activeLanguage() },
   });
 
 export const saveSettings = (original: JsonValue, draft: JsonValue, page: string[] = []) =>
   apiFetch<SettingsDocument>('/api/v1/settings/save', {
     method: 'POST',
-    json: { original, draft, page },
+    json: { original, draft, page, language: activeLanguage() },
   });
 
 export const getGitIdentity = (signal?: AbortSignal) =>
@@ -534,10 +603,16 @@ export const getPushStatus = (endpoint: string, signal?: AbortSignal) =>
 
 export function getUsageReport(query: import('./types').UsageReportQuery = {}, signal?: AbortSignal): Promise<import('./types').SessionUsageReport> {
   const params = new URLSearchParams();
+  if (query.provider !== undefined) params.set('provider', query.provider);
   if (query.profile !== undefined) params.set('profile', query.profile);
   if (query.hour_start_ms !== undefined) params.set('hour_start_ms', String(query.hour_start_ms));
   if (query.hour_starts_ms !== undefined) params.set('hour_starts_ms', query.hour_starts_ms.join(','));
   if (query.include_suspended !== undefined) params.set('include_suspended', String(query.include_suspended));
   const suffix = params.toString();
   return apiFetch(`/api/v1/usage/report${suffix ? `?${suffix}` : ''}`, { signal });
+}
+
+export async function getViewerSessions(params: ViewerSessionsQuery, signal?: AbortSignal): Promise<ViewerSessionsPage> {
+  const response = await apiFetch<ViewerSessionsResponse>('/api/v1/viewer/sessions', { query: { ...params }, signal });
+  return { ...response, sessions: response.sessions.map(row => resolveSessionInterned(row, response.interned ?? {})) };
 }

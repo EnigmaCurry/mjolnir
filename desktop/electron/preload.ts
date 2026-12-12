@@ -14,6 +14,8 @@ contextBridge.exposeInMainWorld('mjDesktop', {
   platform: process.platform,
   appVersion: ipcRenderer.sendSync('mj:version') as string,
   state: () => ipcRenderer.invoke('mj:state'),
+  stateNow: () => ipcRenderer.invoke('mj:state-now'),
+  onConnectionState: (handler: (state: unknown) => void) => listen('mj:connection-state', handler),
   select: (id: string) => ipcRenderer.invoke('mj:select', id),
   add: (input: { name: string; url: string }) => ipcRenderer.invoke('mj:add', input),
   remove: (id: string) => ipcRenderer.invoke('mj:remove', id),
@@ -25,4 +27,6 @@ contextBridge.exposeInMainWorld('mjDesktop', {
   notify: (input: { title: string; body: string; sessionId: string }) => ipcRenderer.send('mj:notify', input),
   onOpenSession: (handler: (sessionId: string) => void) => listen('mj:open-session', handler),
   onCommand: (handler: (command: string) => void) => listen('mj:command', handler),
+  setTerminalFocus: (focused: boolean) => ipcRenderer.send('mj:terminal-focus', focused),
+  setLanguage: (language: string) => ipcRenderer.send('mj:language', language),
 });

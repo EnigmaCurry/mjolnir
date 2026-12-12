@@ -16,6 +16,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -92,14 +93,81 @@ func ManagedHarnessManifestForInstall(harness HarnessKind, installID string) Man
 	return ManagedHarnessManifest{schema: 1, harness: harness, installID: installID}
 }
 
+// LookupEnvironment returns the value a child process receives. On Windows,
+// duplicate case-insensitive names use the lexicographically last spelling,
+// matching the sorted environment passed to process creation.
+func LookupEnvironment(environment map[string]string, name string) (string, bool) {
+	_, value, found := LookupEnvironmentKey(environment, name)
+	return value, found
+}
+
+// LookupEnvironmentKey also reports the spelling selected from the map.
+func LookupEnvironmentKey(environment map[string]string, name string) (string, string, bool) {
+	target := SshHostOsPosix
+	if runtime.GOOS == "windows" {
+		target = SshHostOsWindows
+	}
+	return LookupEnvironmentKeyForTarget(environment, name, target)
+}
+
+// LookupEnvironmentForTarget looks up a key using the target OS.
+func LookupEnvironmentForTarget(environment map[string]string, name string, target SshHostOs) (string, bool) {
+	_, value, found := LookupEnvironmentKeyForTarget(environment, name, target)
+	return value, found
+}
+
+// LookupEnvironmentKeyForTarget applies the target OS's environment rules.
+func LookupEnvironmentKeyForTarget(environment map[string]string, name string, target SshHostOs) (string, string, bool) {
+	if !target.IsWindows() {
+		value, ok := environment[name]
+		return name, value, ok
+	}
+	var selected, value string
+	var found bool
+	for key, candidate := range environment {
+		if strings.EqualFold(key, name) && (!found || key > selected) {
+			selected, value, found = key, candidate, true
+		}
+	}
+	return selected, value, found
+}
+
+// SetEnvironmentForTarget replaces every matching key with the caller's spelling.
+func SetEnvironmentForTarget(environment map[string]string, name, value string, target SshHostOs) {
+	RemoveEnvironmentForTarget(environment, name, target)
+	environment[name] = value
+}
+
+// RemoveEnvironmentForTarget removes every matching key under target OS rules.
+func RemoveEnvironmentForTarget(environment map[string]string, name string, target SshHostOs) {
+	if !target.IsWindows() {
+		delete(environment, name)
+		return
+	}
+	for key := range environment {
+		if strings.EqualFold(key, name) {
+			delete(environment, key)
+		}
+	}
+}
+
+// ApplyEnvironmentForTarget applies each overriding layer's winning spelling.
+func ApplyEnvironmentForTarget(environment, overrides map[string]string, target SshHostOs) {
+	for name := range overrides {
+		winner, value, _ := LookupEnvironmentKeyForTarget(overrides, name, target)
+		if winner == name {
+			SetEnvironmentForTarget(environment, name, value, target)
+		}
+	}
+}
+
 // ManagedHarnessCacheRoot resolves the shared managed-harness cache root from
 // the target environment.
 //
-// A non-empty `XDG_CACHE_HOME` takes precedence over `HOME/.cache`; the
-// resulting base must be absolute on every target. An empty argument is the
-// same as an absent one.
-func ManagedHarnessCacheRoot(xdgCacheHome, home string) (string, error) {
-	base, err := managedCacheBase(xdgCacheHome, home)
+// On Windows the base is LocalAppData; elsewhere a non-empty XDG_CACHE_HOME
+// takes precedence over HOME/.cache. The base must be absolute.
+func ManagedHarnessCacheRoot(environment map[string]string) (string, error) {
+	base, err := managedCacheBase(environment)
 	if err != nil {
 		return "", err
 	}
@@ -108,16 +176,37 @@ func ManagedHarnessCacheRoot(xdgCacheHome, home string) (string, error) {
 
 // ManagedNodeCacheRoot resolves the cache directory that holds Mjolnir's
 // pinned Node.js releases.
-func ManagedNodeCacheRoot(xdgCacheHome, home string) (string, error) {
-	base, err := managedCacheBase(xdgCacheHome, home)
+func ManagedNodeCacheRoot(environment map[string]string) (string, error) {
+	base, err := managedCacheBase(environment)
 	if err != nil {
 		return "", err
 	}
 	return filepath.Join(base, managedNodeDir), nil
 }
 
-func managedCacheBase(xdgCacheHome, home string) (string, error) {
-	base := xdgCacheHome
+func managedCacheBase(environment map[string]string) (string, error) {
+	if runtime.GOOS == "windows" {
+		base, _ := LookupEnvironment(environment, "LocalAppData")
+		if !filepath.IsAbs(base) {
+			return "", fmt.Errorf("managed harness cache needs an absolute LocalAppData: %s", base)
+		}
+		return filepath.Join(base, managedRuntimesDir), nil
+	}
+	return legacyManagedCacheBase(environment)
+}
+
+// SpeechRuntimeCacheRoot keeps speech installations at their original cache location.
+func SpeechRuntimeCacheRoot(environment map[string]string) (string, error) {
+	base, err := legacyManagedCacheBase(environment)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, "speech"), nil
+}
+
+func legacyManagedCacheBase(environment map[string]string) (string, error) {
+	home, _ := LookupEnvironment(environment, "HOME")
+	base, _ := LookupEnvironment(environment, "XDG_CACHE_HOME")
 	if base == "" {
 		if home == "" {
 			return "", errors.New("managed harness installation needs HOME or XDG_CACHE_HOME")
@@ -216,7 +305,7 @@ const (
 	MuseACPVersion   = "0.28.0"
 	MuseVersion      = "1.4.28-R10562.1"
 	OpencodeVersion  = "2.2.7"
-	DshACPVersion    = "0.8.2"
+	DshACPVersion    = "0.8.4"
 	DshACPPackage    = "@brokkai/dsh-acp"
 	// Do not upgrade past 1.5.16 until https://github.com/google-antigravity/antigravity-cli/issues/1890 is fixed.
 	AntigravityVersion = "1.5.16"
@@ -602,43 +691,22 @@ func FallbackLaunch(harness HarnessKind, policy ExecutionPolicy) (string, []stri
 	panic(fmt.Sprintf("unknown harness kind %v", harness))
 }
 
-// WindowsAmbientLaunch is the command that starts harness's ACP server on a
-// Windows host, which has no `sh`: the harness's own executable, found on
-// `PATH` (`Ambient`), with the arguments it takes everywhere.
-//
-// Every harness is named, so a new one has to be decided here. A harness whose
-// POSIX launcher does more than start the server is refused: it would start
-// without that setup.
-func WindowsAmbientLaunch(harness HarnessKind, policy ExecutionPolicy) (string, []string, error) {
-	args := func() []string { return slices.Clone(harness.BridgeArgs(policy)) }
-	switch harness {
-	case HarnessKindCodex, HarnessKindClaude, HarnessKindMuse:
-		bridge, ok := NpmBridgeFor(harness)
-		if !ok {
-			panic("npm harness has a bridge")
-		}
-		return bridge.Command, []string{}, nil
-	case HarnessKindKimi:
-		return "kimi", args(), nil
-	case HarnessKindGrok:
-		return "grok", args(), nil
-	case HarnessKindMuseNative:
-		return "muse", args(), nil
-	case HarnessKindMcode:
-		return "mcode", args(), nil
-	case HarnessKindOpenCode:
-		// OpenCode 2 needs `opencode auth import --standalone` before
-		// `opencode acp`.
-		return "", nil, errors.New("OpenCode sessions are not yet supported on Windows targets: its launcher imports the login before it starts")
-	case HarnessKindAntigravity:
-		// agy takes `--gemini-dir` as an absolute path, which a staged home is
-		// not.
-		return "", nil, errors.New("Antigravity sessions are not yet supported on Windows targets: its launcher needs an absolute home directory")
-	case HarnessKindDsh:
-		// dsh-acp's launcher sets its home, system prompt and version check.
-		return "", nil, errors.New("DSH sessions are not yet supported on Windows targets: its launcher prepares its home and checks its version")
+// TargetLaunchRefusal is why a harness cannot launch on template's host.
+// Registration and automatic placement use the same decision as preflight.
+func TargetLaunchRefusal(harness HarnessKind, template TargetTemplate) (string, bool) {
+	if !template.HostOS().IsWindows() {
+		return "", false
 	}
-	panic(fmt.Sprintf("unknown harness kind %v", harness))
+	switch harness {
+	case HarnessKindOpenCode:
+		return "OpenCode sessions are not yet supported on Windows targets: its launcher imports the login before it starts", true
+	case HarnessKindAntigravity:
+		return "Antigravity sessions are not yet supported on Windows targets: its launcher needs an absolute home directory", true
+	case HarnessKindDsh:
+		return "DSH sessions are not yet supported on Windows targets: its launcher prepares its home and checks its version", true
+	default:
+		return "", false
+	}
 }
 
 // IsFallbackLaunch reports whether a persisted launch description is the one
@@ -860,7 +928,7 @@ func Pin(kind HarnessKind) HarnessPin {
 	case HarnessKindOpenCode:
 		return HarnessPin{InstallID: "opencode-2.2.7", DisplayVersion: "OpenCode 2.2.7", Entrypoint: "opencode", CLIEntrypoint: "opencode"}
 	case HarnessKindDsh:
-		return HarnessPin{InstallID: "dsh-acp-0.8.2_pkg2", DisplayVersion: "dsh-acp 0.8.2", Entrypoint: "node_modules/.bin/dsh-acp", CLIEntrypoint: "node_modules/.bin/dsh-acp"}
+		return HarnessPin{InstallID: "dsh-acp-0.8.4_pkg2", DisplayVersion: "dsh-acp 0.8.4", Entrypoint: "node_modules/.bin/dsh-acp", CLIEntrypoint: "node_modules/.bin/dsh-acp"}
 	}
 	panic(fmt.Sprintf("unknown harness kind %v", kind))
 }

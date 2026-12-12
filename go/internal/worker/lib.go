@@ -32,9 +32,9 @@ import (
 )
 
 // DefaultWorkerLogFilter is the default diagnostics filter: it includes the
-// local Jev and Mjolnir guardian decision trails. An explicit RUST_LOG
-// overrides it.
-const DefaultWorkerLogFilter = "warn,mj_jev=info,mj_guardian=info"
+// local Jev and Mjolnir guardian decision trails, and managed Windows launch
+// selection. An explicit RUST_LOG overrides it.
+const DefaultWorkerLogFilter = "warn,mj_jev=info,mj_guardian=info,mj_harness_install=info"
 
 // pathTryExists is Path::try_exists: false only for a path that is not
 // there (it follows symlinks, so a dangling one is not there), an error for
@@ -71,7 +71,7 @@ func childCommand(program string, args []string, environment map[string]string) 
 	for _, name := range slices.Sorted(maps.Keys(environment)) {
 		command.Env = append(command.Env, name+"="+environment[name])
 	}
-	if path, ok := environment["PATH"]; ok && !strings.ContainsAny(program, `/\`) {
+	if path, ok := core.LookupEnvironment(environment, "PATH"); ok && !strings.ContainsAny(program, `/\`) {
 		for _, directory := range filepath.SplitList(path) {
 			if directory == "" {
 				directory = "."
@@ -92,26 +92,32 @@ func childCommand(program string, args []string, environment map[string]string) 
 // reaped, as Rust's concurrent drain and wait require. Stdin stays the null
 // device.
 func startWithOutputPipes(command *exec.Cmd) (stdout, stderr *os.File, err error) {
+	return startWithOutputPipesUsing(command, core.SpawnChild)
+}
+
+// startWithOutputPipesUsing is startWithOutputPipes with the caller's way of
+// starting the child, for one that must be placed somewhere as it starts.
+func startWithOutputPipesUsing(command *exec.Cmd, spawn func(*exec.Cmd) error) (stdout, stderr *os.File, err error) {
 	stdoutRead, stdoutWrite, err := os.Pipe()
 	if err != nil {
 		return nil, nil, err
 	}
 	stderrRead, stderrWrite, err := os.Pipe()
 	if err != nil {
-		stdoutRead.Close()
-		stdoutWrite.Close()
+		stdoutRead.Close()  //nolint:errcheck // pipe end: closing it cannot lose data
+		stdoutWrite.Close() //nolint:errcheck // pipe end: closing it cannot lose data
 		return nil, nil, err
 	}
 	command.Stdout = stdoutWrite
 	command.Stderr = stderrWrite
-	err = core.SpawnChild(command)
+	err = spawn(command)
 	// The child holds its own copies of the write ends; ours would keep the
 	// pipes open after it and its descendants exit.
-	stdoutWrite.Close()
-	stderrWrite.Close()
+	stdoutWrite.Close() //nolint:errcheck // pipe end: closing it cannot lose data
+	stderrWrite.Close() //nolint:errcheck // pipe end: closing it cannot lose data
 	if err != nil {
-		stdoutRead.Close()
-		stderrRead.Close()
+		stdoutRead.Close() //nolint:errcheck // pipe end: closing it cannot lose data
+		stderrRead.Close() //nolint:errcheck // pipe end: closing it cannot lose data
 		return nil, nil, err
 	}
 	return stdoutRead, stderrRead, nil

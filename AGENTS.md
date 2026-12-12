@@ -471,6 +471,102 @@ linters and these checks over `go/` and `go/voice-worker`, and CI fails on any
 finding, so run `golangci-lint run ./...` from `go/` before pushing. Where a
 linter is wrong about a line, mark it `//nolint:<linter> // <why>`. Prefer clear package boundaries that match the existing runtime/UI split. Name Go files with `snake_case`. Keep comments short and useful, especially around async runtime behavior, terminal ownership, or protocol edge cases. Repository-facing text, code comments, and documentation should be written in English.
 
+## Logging
+
+Every process logs through `log/slog` into the handler in `go/internal/logfmt`.
+Choose the level by what a reader has to do:
+
+- ERROR: a failure that needs a person. A requested operation failed and
+  nothing will retry it, data was lost or not saved, or an invariant broke.
+  Every ERROR line should be worth a bug report.
+- WARN: something unexpected that was recovered from or will be retried; say
+  what happens next. A WARN that repeats for the same object with the same
+  error is a retry without a state change: fix the retry, don't lower the level.
+- INFO: one line per completed operation or state change, with elapsed time
+  and outcome. No "started" line when a "finished" line follows, no line per
+  stage, and no repeated report of a state that has not changed.
+- DEBUG: stages, per-event detail and polling.
+
+Expected conditions are never WARN or ERROR: cancellation caused by shutdown,
+handoff or session close, a wait that completes, data for a removed harness.
+Decide from the error value (`errors.Is`, for example with
+`core.ErrOperationCancelled`), not from its text.
+
+Messages are constant strings; values go in attributes. Keys are snake_case,
+with `session_id`, `profile_id`, `target_id`, `request_id` and `error` as the
+standard names. The `target` key is reserved for the log filter name (such as
+`mj_jev`); never put an ID, a path or a struct there. sloglint enforces the
+message and key rules.
+
+## Interface text
+
+Text a person reads in the terminal, the web viewer, the desktop app and the
+docs is translated (plan: `.agents/plans/interface-languages.md`; terms:
+`.agents/docs/translation-glossary.md`).
+
+In Go, write interface text as `l10n.T("…")`, `l10n.F("… %s …", value)`,
+`l10n.Count(n, "%d file", "%d files", n)`, or an `l10n.Text` field of a table
+translated where it is drawn (`label.T()`). When one English word needs two
+translations, give it a context: `l10n.Tc("file list", "None")`. Code that
+the daemon runs to draw for a client (the web settings page) takes an
+`l10n.Localizer` for that client's language instead of the package functions,
+which use this process's language.
+
+The web viewer and the desktop app use `t`, `tf`, `tn`, `tc` and `tfc` from
+`web/src/l10n` (`@/l10n`), with the same format strings and catalog format:
+`t('Settings')`, `tf('Could not load %s', name)`,
+`tn(count, '%d file', '%d files', count)`, `tc('theme', 'Dark')`. Pass every
+message as a string literal; a table holds `() => t('…')`, not the translated
+string. Format dates and numbers with `activeLocale()`. Notes for converting a
+screen: `.agents/docs/web-translation.md`.
+
+Translate new text into every catalog in the same commit: run
+`go -C go/scripts/l10ncheck run . -update ../..` for Go, or
+`npm --prefix web run l10n -- --update` for the web viewer and desktop app
+(`web/src/l10n/catalogs`), then fill in the empty entries of the catalogs
+following the glossary. CI fails while any entry is empty.
+Write a sentence as one format string, never as fragments joined in code,
+and measure a label's width instead of assuming the English one. Text for the
+agent (prompts, tool descriptions), logs, and anything a person types or a
+file stores stay English.
+
+The daemon serves several clients at once, each in its own language, so text
+it writes for a person is not worded when it is written. Make it an
+`l10n.Message` (`l10n.Msg`, `MsgC`, `CountMsg`) and let the request or the
+connection that delivers it word it: refusals (`core.RefusalPreconditionf`),
+API failures (`apiError…f`, `ApiFailure…f`) and broadcast notices
+(`pushNoticef`). A line stored for later readers (a conversation's system
+line, `session_notices`) keeps the message beside its English text
+(`core.RecordNoticeOf`), and each reader words it. Clients state their
+language with `Accept-Language`. Never match a message's words to decide
+anything: read the typed fact. Conventions and the stored forms:
+`.agents/plans/interface-languages.md`, "How the daemon's answers are worded".
+
+Both checkers also fail on text nobody marked: a plain string literal passed
+to a call that draws text (in Go, the calls in the table in
+`go/scripts/l10ncheck/drawing.go`; on the web, JSX text and the `aria-label`,
+`title`, `placeholder`, `alt` and `label` attributes). Wrap it in `l10n.T` or
+`t`, or, when it is a name, a command, a path or a key that stays as written,
+end its line with `//l10n:ignore <why>` (web: `// l10n-ignore: <why>`, or
+`{/* l10n-ignore: <why> */}` among JSX children). The Go check also reads
+text built far from where it is drawn: what a method or function named
+`String`, `Label`, `Describe…` or `Display…` returns, and a literal assigned
+to a struct field the table names. A `String` that only logs or stores opts
+out once, on the line of its declaration. The pseudo-language
+(`l10n.Pseudo`; `TestDashboardInPseudoLanguageGolden` and
+`web/src/__tests__/pseudo-language.test.tsx`) draws screens with every message
+marked: when their golden changes, read the diff for plain English outside the
+brackets that is not data a fixture supplies.
+
+A docs page is translated into `docs/src/content/docs/<locale>/` following
+`.agents/docs/docs-translation.md`. An English docs edit does not need its
+translations in the same commit; they show as stale until refreshed.
+
+Catalogs merge entry by entry once a clone defines the driver that
+`.gitattributes` names; define it before merging:
+
+    git config merge.l10n-catalog.driver "python3 go/scripts/l10ncheck/merge.py %O %A %B"
+
 ## Testing Guidelines
 
 Always test new code in a separate named instance using `--instance <test-name>`.

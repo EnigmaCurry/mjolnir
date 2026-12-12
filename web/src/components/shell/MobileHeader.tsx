@@ -1,5 +1,6 @@
 import { ArrowLeft, Menu } from 'lucide-react';
-import { useSessionStore, selectConnection } from '../../stores/useSessionStore';
+import { t, tn } from '../../l10n';
+import { useSessionStore, selectConnection, selectSessionRow, type ConnectionState } from '../../stores/useSessionStore';
 import { effectiveRoute } from '../../stores/selectors';
 import { isTopLevelRoute, useUiStore } from '../../stores/useUiStore';
 import { AttentionBadge } from './NavContent';
@@ -19,6 +20,26 @@ const DOT: Record<string, string> = {
   idle: 'bg-muted',
 };
 
+/** What the connection dot says to a screen reader. */
+function connectionLabel(connection: ConnectionState): string {
+  switch (connection) {
+    case 'live':
+      return t('Connection live');
+    case 'connecting':
+      return t('Connection connecting');
+    case 'reconnecting':
+      return t('Connection reconnecting');
+    case 'upgrading':
+      return t('Connection upgrading');
+    case 'paused':
+      return t('Connection paused');
+    case 'offline':
+      return t('Connection offline');
+    case 'idle':
+      return t('Connection idle');
+  }
+}
+
 /** 52px bar plus the top safe-area inset. Shown below 768px. */
 export function MobileHeader() {
   const route = useUiStore(state => state.route);
@@ -28,11 +49,13 @@ export function MobileHeader() {
   const validRemembered = workspaces?.some(workspace => workspace.id === remembered) ? remembered : null;
   const navigate = useUiStore(state => state.navigate);
   const setDrawerOpen = useUiStore(state => state.setDrawerOpen);
-  const rows = useSessionStore(state => state.sessionsById);
+  const activeId = route.name === 'conversation' ? route.sessionId : ('subagentParentId' in route ? route.subagentParentId : undefined);
+  const active = useSessionStore(state => activeId ? selectSessionRow(state, activeId) : undefined);
+  const parent = useSessionStore(state => active?.subagent_parent_id ? selectSessionRow(state, active.subagent_parent_id) : undefined);
   const connection = useSessionStore(selectConnection);
   const attention = useAttentionCount();
   const shown = effectiveRoute(route, implicit, attention > 0, validRemembered);
-  const rowById = (id: string) => rows[id];
+  const rowById = (id: string) => id === active?.id ? active : id === parent?.id ? parent : undefined;
   const top = isTopLevelRoute(shown);
 
   return (
@@ -41,7 +64,7 @@ export function MobileHeader() {
         {top ? (
           <button
             type="button"
-            aria-label="Open menu"
+            aria-label={t('Open menu')}
             onClick={() => setDrawerOpen(true)}
             className="grid size-11 place-items-center rounded-lg text-fg active:bg-raised"
           >
@@ -50,7 +73,7 @@ export function MobileHeader() {
         ) : (
           <button
             type="button"
-            aria-label="Back"
+            aria-label={t('Back')}
             onClick={() => navigate(parentRoute(shown, rowById))}
             className="grid size-11 place-items-center rounded-lg text-fg active:bg-raised"
           >
@@ -64,7 +87,7 @@ export function MobileHeader() {
         {shown.name !== 'priority' && attention > 0 && (
           <button
             type="button"
-            aria-label={`Priority, ${attention} need attention`}
+            aria-label={tn(attention, 'Priority, %d needs attention', 'Priority, %d need attention', attention)}
             onClick={() => navigate({ name: 'priority' })}
             className="flex h-11 items-center px-2"
           >
@@ -73,7 +96,7 @@ export function MobileHeader() {
         )}
         <span
           role="img"
-          aria-label={`Connection ${connection}`}
+          aria-label={connectionLabel(connection)}
           className={`mr-2 size-2 rounded-full ${DOT[connection] ?? 'bg-muted'}`}
         />
       </div>

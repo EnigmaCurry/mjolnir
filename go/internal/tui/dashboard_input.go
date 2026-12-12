@@ -11,7 +11,6 @@
 package tui
 
 import (
-	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -21,6 +20,7 @@ import (
 
 	"github.com/BrokkAi/mjolnir/go/internal/chat"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 )
 
 // ChatRegionContains is the conversation pane the pointer is over, if any.
@@ -327,6 +327,19 @@ func (d *DashboardState) handleMouseInner(mouse tea.MouseMsg) DashboardAction {
 		d.recordEventHandled()
 		return DashboardActionNone{}
 	case chat.ScrollbarPointerConsumed:
+		d.recordEventHandled()
+		return DashboardActionNone{}
+	case chat.ScrollbarPointerIgnored:
+	}
+	switch pointer := d.notifications.scrollbar.HandleMouse(mouse).(type) {
+	case chat.ScrollbarPointerScrollTo:
+		geometry, ok := d.notifications.scrollbar.Geometry()
+		toEnd := ok && geometry.MaxScroll > 0 && pointer.Offset >= geometry.MaxScroll
+		d.scrollPriorityTo(pointer.Offset, toEnd)
+		d.recordEventHandled()
+		return DashboardActionNone{}
+	case chat.ScrollbarPointerConsumed:
+		d.focus = FocusNotifications
 		d.recordEventHandled()
 		return DashboardActionNone{}
 	case chat.ScrollbarPointerIgnored:
@@ -656,9 +669,13 @@ func (d *DashboardState) handleDashboardKey(key tea.KeyMsg) DashboardAction {
 			d.recordEventHandled()
 			return DashboardActionNone{}
 		case code == tea.KeyHome && d.focus == FocusSessions:
-			// The first row of Sessions is Priority.
+			// The first row of Sessions is Priority, where it is shown.
 			d.setSessionActionFocus(nil)
-			d.ShowPriority()
+			if d.prioritySidebarVisible() {
+				d.ShowPriority()
+			} else {
+				d.setSelectionFor(FocusSessions, 0)
+			}
 			d.recordEventHandled()
 			return DashboardActionNone{}
 		case code == tea.KeyHome:
@@ -723,7 +740,11 @@ func (d *DashboardState) handleSessionActionKey(key tea.KeyMsg) DashboardAction 
 			return DashboardActionNone{}
 		case code == tea.KeyDown:
 			d.setSessionActionFocus(nil)
-			d.ShowPriority()
+			if d.prioritySidebarVisible() {
+				d.ShowPriority()
+			} else if sessionCount > 0 {
+				d.setSelectionFor(FocusSessions, 0)
+			}
 			return DashboardActionNone{}
 		case code == tea.KeyEnter:
 			d.setSessionActionFocus(nil)
@@ -741,7 +762,7 @@ func (d *DashboardState) handleSessionActionKey(key tea.KeyMsg) DashboardAction 
 	case code == tea.KeyUp && d.ViewingPriority():
 		d.sessionActionFocus = firstEnabled()
 		return DashboardActionNone{}
-	case code == tea.KeyUp && sessionCount == 0:
+	case code == tea.KeyUp && sessionCount == 0 && d.prioritySidebarVisible():
 		d.ShowPriority()
 		return DashboardActionNone{}
 	case (code == tea.KeyLeft || code == tea.KeyRight) && sessionCount == 0:
@@ -804,9 +825,9 @@ func (d *DashboardState) openSelectedSession() DashboardAction {
 	if operation := d.sessionOperations.Get().GetShared(session.ID); operation != nil {
 		label := operation.kind.Label()
 		if cancel, ok := d.FirstKeyLabel(CommandIdCancelOperation); ok {
-			d.notices.Set(fmt.Sprintf("%s is in progress; press %s to cancel it.", label, cancel))
+			d.notices.Set(l10n.F("%s is in progress; press %s to cancel it.", label, cancel))
 		} else {
-			d.notices.Set(fmt.Sprintf("%s is in progress.", label))
+			d.notices.Set(l10n.F("%s is in progress.", label))
 		}
 		return DashboardActionNone{}
 	}
@@ -824,7 +845,7 @@ func (d *DashboardState) openSelectedSession() DashboardAction {
 		return recoverFailed(true, true)
 	}
 	if transition := d.TransitionKind(session.ID); transition != nil {
-		d.notices.Set(fmt.Sprintf("%s is in progress; select another session while it completes.", transition.Label()))
+		d.notices.Set(l10n.F("%s is in progress; select another session while it completes.", transition.Label()))
 		return DashboardActionNone{}
 	}
 	if d.TransitionFailureKind(session.ID) != nil {

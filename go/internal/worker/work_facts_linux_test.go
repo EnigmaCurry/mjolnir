@@ -1,4 +1,7 @@
 // Port of the Linux-only tests in mj-worker/src/work_facts.rs.
+//
+// Linux only: they read the process table in /proc. A Windows worker's
+// process work facts are #1797.
 
 package worker
 
@@ -116,7 +119,7 @@ func TestTheWatcherCountsRealProcessesAndIgnoresAReusedPid(t *testing.T) {
 	}()
 	// The third identity names a live pid with a start it never had.
 	facts.Identities = append(facts.Identities, core.ProcessIdentity{Pid: pids[0], Start: "not-the-start-of-that-process"})
-	relay, err := DurableRelayOpen(t.TempDir(), session, "test")
+	relay, err := openRelay(t, t.TempDir(), session, "test")
 	if err != nil {
 		t.Fatal(err)
 	}

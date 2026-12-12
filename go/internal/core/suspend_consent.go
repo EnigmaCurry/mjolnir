@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 )
 
 // UnreadableIdentityPrefix marks fallback metadata identities for unreadable
@@ -17,8 +19,11 @@ import (
 const UnreadableIdentityPrefix = "unreadable:"
 
 // InterruptRefusalHint is the shared hint token for suspend refusals that
-// explicit interrupt consent bypasses.
-const InterruptRefusalHint = "pass --interrupt"
+// explicit interrupt consent bypasses: the flag the refusal names. The daemon
+// words a refusal in the language of the client that asked, and a flag stays
+// as it is in every language, which the words around it do not (see
+// TestEveryInterruptSuspendRefusalNamesTheFlagInEveryLanguage).
+const InterruptRefusalHint = "--interrupt"
 
 // IsInterruptSuspendRefusal reports whether a suspend refusal is one that
 // explicit interrupt consent bypasses.
@@ -292,7 +297,7 @@ func (k *GitOperationKind) UnmarshalJSON(data []byte) error {
 }
 
 // String is Rust's Display: the Git command's name.
-func (k GitOperationKind) String() string {
+func (k GitOperationKind) String() string { //l10n:ignore Git's own name for the operation
 	switch k {
 	case GitOperationKindMerge:
 		return "merge"
@@ -394,7 +399,7 @@ type SuspendConsent struct {
 // Validate refuses a history-only suspend that also skips the checkpoint.
 func (c *SuspendConsent) Validate() error {
 	if c.WithoutCheckpoint && c.HistoryOnly {
-		return RefusalPrecondition("history-only and without-checkpoint suspend are mutually exclusive")
+		return RefusalPreconditionf("history-only and without-checkpoint suspend are mutually exclusive")
 	}
 	return nil
 }
@@ -485,31 +490,37 @@ type SuspendBlocker struct {
 const SuspendBlockerUnsealedMoveSource = "unsealed_move_source"
 
 // Title is the blocker's human title; an unknown (or legacy Debug) kind is
-// shown as it is.
-func (b *SuspendBlocker) Title() string {
+// shown as it is. It is English: it goes into the prompt that asks the agent
+// to clear the blockers and into the daemon's refusal.
+func (b *SuspendBlocker) Title() string { return b.title(l10n.For(l10n.English)) }
+
+// DisplayTitle is Title in the interface's language, for the terminal.
+func (b *SuspendBlocker) DisplayTitle() string { return b.title(l10n.Current()) }
+
+func (b *SuspendBlocker) title(l l10n.Localizer) string {
 	switch kind := b.NormalizedKind(); kind {
 	case "untracked":
-		return "Untracked items"
+		return l.T("Untracked items")
 	case "operation_in_progress":
-		return "Git operation in progress"
+		return l.T("Git operation in progress")
 	case "dirty_submodule":
-		return "Dirty submodule"
+		return l.T("Dirty submodule")
 	case "missing_managed_origin":
-		return "Missing Git origin"
+		return l.T("Missing Git origin")
 	case "origin_removed_by_teardown":
-		return "Origin depends on clone"
+		return l.T("Origin depends on clone")
 	case "unrepresented_git_state":
-		return "External worktrees & Git state"
+		return l.T("External worktrees & Git state")
 	case "hidden_tracked_edits":
-		return "Hidden tracked edits"
+		return l.T("Hidden tracked edits")
 	case "intent_to_add":
-		return "Intent-to-add files"
+		return l.T("Intent-to-add files")
 	case "untracked_submodule_registration":
-		return "Untracked submodule registration"
+		return l.T("Untracked submodule registration")
 	case "tracked_keep_files":
-		return "Tracked .mj/keep files"
+		return l.T("Tracked .mj/keep files")
 	case SuspendBlockerUnsealedMoveSource:
-		return "Cancelled Move without a sealed checkpoint"
+		return l.T("Cancelled Move without a sealed checkpoint")
 	default:
 		return kind
 	}
@@ -788,14 +799,25 @@ func (p *SuspendPreflight) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// OwningChildrenSuspendWarning is in English: the API carries it.
 func OwningChildrenSuspendWarning(count uint64) (string, bool) {
+	return owningChildrenSuspendWarning(count, l10n.For(l10n.English))
+}
+
+// DisplayOwningChildrenSuspendWarning is OwningChildrenSuspendWarning in the
+// interface's language, for the terminal.
+func DisplayOwningChildrenSuspendWarning(count uint64) (string, bool) {
+	return owningChildrenSuspendWarning(count, l10n.Current())
+}
+
+func owningChildrenSuspendWarning(count uint64, l l10n.Localizer) (string, bool) {
 	switch count {
 	case 0:
 		return "", false
 	case 1:
-		return "Suspending also suspends one child with its own environment and drops that child's untracked files.", true
+		return l.T("Suspending also suspends one child with its own environment and drops that child's untracked files."), true
 	}
-	return fmt.Sprintf("Suspending also suspends %d children with their own environments and drops their untracked files.", count), true
+	return l.F("Suspending also suspends %d children with their own environments and drops their untracked files.", count), true
 }
 
 func (p *SuspendPreflight) HasBlockers() bool { return len(p.Blockers) > 0 }
@@ -921,7 +943,9 @@ func FormatDroppedUntracked(items []UntrackedItem) string {
 		case UntrackedItemPath, UntrackedItemNestedRepository:
 			sample = append(sample, debugString(item.Path))
 		case UntrackedItemKeepDirFile:
-			sample = append(sample, debugString(rustPathPush(".mj/keep", item.Path)))
+			// Join, so the path reads with Git's separators on every host, as
+			// the untracked paths beside it do.
+			sample = append(sample, debugString(Join(".mj/keep", item.Path)))
 		case UntrackedItemStash:
 			sample = append(sample, "stash "+suspendShortCommit(item.Commit))
 		}

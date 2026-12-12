@@ -3,12 +3,14 @@ import { Bot, Eye, FileDiff, Info, LoaderCircle, RotateCw, ShieldAlert, ShieldCh
 import { getSessionDiff } from '@/api/client';
 import type { NativeAgent, SessionDiff, SessionRow } from '@/api/types';
 import { describeError } from '@/features/conversation/format';
-import { useSessionStore } from '@/stores/useSessionStore';
+import { selectSessionRow, useSessionStore } from '@/stores/useSessionStore';
 import { useUiStore } from '@/stores/useUiStore';
+import { activeLocale, t, tc, tf, tn } from '@/l10n';
 import { DiffView } from './DiffView';
 import { snippet } from './model';
 import { useDesktop, type PanelMode } from './store';
-import { AttentionGlyph, Button, IconButton } from './ui';
+import { AttentionGlyph, Button, IconButton, withElements } from './ui';
+import { useViewerSessionsPage } from '@/features/useViewerSessionsPage';
 
 function Empty({ children }: { children: ReactNode }) {
   return <div className="px-4 py-8 text-center text-muted">{children}</div>;
@@ -30,8 +32,8 @@ function Changes({ session }: { session: SessionRow }) {
     return (
       <Empty>
         {session.lifecycle === 'suspended'
-          ? 'This session is suspended, so its working tree is not loaded. Resume it to see its changes.'
-          : 'Changes appear once the session is live.'}
+          ? t('This session is suspended, so its working tree is not loaded. Resume it to see its changes.')
+          : t('Changes appear once the session is live.')}
       </Empty>
     );
   }
@@ -110,25 +112,26 @@ function LiveChanges({ session }: { session: SessionRow }) {
       <div className="flex shrink-0 items-center gap-2 border-b border-line px-3 py-1.5 text-[12px] text-muted">
         {index ? (
           <span className="truncate">
-            {tracked.length} changed{untracked.length > 0 && `, ${index.untracked_total ?? untracked.length} untracked`} ·{' '}
+            {tn(tracked.length, '%d changed', '%d changed', tracked.length)}
+            {untracked.length > 0 && `, ${tn(index.untracked_total ?? untracked.length, '%d untracked', '%d untracked', index.untracked_total ?? untracked.length)}`} ·{' '}
             <span className="text-ok">+{totals.add}</span> <span className="text-danger">−{totals.del}</span>
-            {index.base && <> · since <span className="font-mono">{index.base.slice(0, 9)}</span></>}
+            {index.base && <> · {withElements(t('since %s'), <span className="font-mono">{index.base.slice(0, 9)}</span>)}</>}
           </span>
         ) : (
-          <span>Working tree changes</span>
+          <span>{t('Working tree changes')}</span>
         )}
         <span className="ml-auto">
-          <IconButton title="Refresh changes" disabled={loading} onClick={() => setReload(value => value + 1)}>
+          <IconButton title={t('Refresh changes')} disabled={loading} onClick={() => setReload(value => value + 1)}>
             <RotateCw size={13} className={loading ? 'animate-spin' : ''} />
           </IconButton>
         </span>
       </div>
       {error && <p role="alert" className="border-b border-danger/40 bg-danger/10 px-3 py-2 text-[12px] text-danger">{error}</p>}
       {loading && !index && <Empty><LoaderCircle className="mx-auto size-5 animate-spin" aria-hidden /></Empty>}
-      {empty && !error && <Empty>This session has not changed any files.</Empty>}
+      {empty && !error && <Empty>{t('This session has not changed any files.')}</Empty>}
       {index && !empty && (
         <>
-          <ul className="max-h-[32%] shrink-0 overflow-y-auto border-b border-line py-1 font-mono text-[12px]" aria-label="Changed files">
+          <ul className="max-h-[32%] shrink-0 overflow-y-auto border-b border-line py-1 font-mono text-[12px]" aria-label={t('Changed files')}>
             {tracked.map(file => (
               <li key={file.path}>
                 <button
@@ -138,7 +141,7 @@ function LiveChanges({ session }: { session: SessionRow }) {
                   className={`flex w-full items-center gap-2 px-3 py-0.5 text-left hover:bg-raised ${path === file.path ? 'bg-raised text-fg' : ''}`}
                 >
                   <span className="min-w-0 flex-1 truncate" title={file.path}>{file.path}</span>
-                  {file.binary ? <span className="text-muted">binary</span> : (
+                  {file.binary ? <span className="text-muted">{t('binary')}</span> : (
                     <span className="shrink-0"><span className="text-ok">+{file.insertions ?? 0}</span> <span className="text-danger">−{file.deletions ?? 0}</span></span>
                   )}
                 </button>
@@ -147,24 +150,28 @@ function LiveChanges({ session }: { session: SessionRow }) {
             {untracked.map(file => (
               <li key={file} className="flex items-center gap-2 px-3 py-0.5 text-muted">
                 <span className="min-w-0 flex-1 truncate" title={file}>{file}</span>
-                <span className="shrink-0 font-sans">untracked</span>
+                <span className="shrink-0 font-sans">{t('untracked')}</span>
               </li>
             ))}
           </ul>
           <div className="min-h-0 flex-1 overflow-auto">
             {path && (
               <button type="button" onClick={() => setPath(null)} className="block w-full border-b border-line px-3 py-1 text-left text-[12px] text-accent hover:bg-raised">
-                Showing {path}. Show all files
+                {tf('Showing %s. Show all files', path)}
               </button>
             )}
             {wanted.length === 0 ? (
-              <Empty>{tooMany ? `${tracked.length} files changed. Pick one above to read its diff.` : 'Only untracked or binary files changed; there is no diff to show.'}</Empty>
+              <Empty>
+                {tooMany
+                  ? tn(tracked.length, '%d file changed. Pick one above to read its diff.', '%d files changed. Pick one above to read its diff.', tracked.length)
+                  : t('Only untracked or binary files changed; there is no diff to show.')}
+              </Empty>
             ) : patch === null ? (
               !error && <Empty><LoaderCircle className="mx-auto size-5 animate-spin" aria-hidden /></Empty>
             ) : patch ? (
               <DiffView text={patch} />
             ) : (
-              <Empty>No differences in {path ?? 'the changed files'}.</Empty>
+              <Empty>{path ? tf('No differences in %s.', path) : t('No differences in the changed files.')}</Empty>
             )}
           </div>
         </>
@@ -193,15 +200,17 @@ function SessionLine({ row, label, active }: { row: SessionRow; label: string; a
 
 function Review({ session }: { session: SessionRow }) {
   const rows = useSessionStore(state => state.sessionsById);
+  const page = useViewerSessionsPage({ scope: 'children', parent_id: session.id, child_kind: 'reviewer' });
+  const children = { ...Object.fromEntries(page.rows.map(row => [row.id, row])), ...rows };
   const config = useSessionStore(state => state.meta?.review_config);
   const detail = session.detail === false ? undefined : session;
   const review = detail?.turn_review;
-  const reviewers = (session.reviewer_session_ids ?? []).map(id => rows[id]).filter((row): row is SessionRow => Boolean(row));
+  const reviewers = (session.reviewer_session_ids ?? []).map(id => children[id]).filter((row): row is SessionRow => Boolean(row));
   const start = () =>
     void useSessionStore
       .getState()
       .dispatchAction({ action: 'start-review', session_id: session.id })
-      .catch(error => useUiStore.getState().pushToast('error', `Could not start a review: ${describeError(error)}`));
+      .catch(error => useUiStore.getState().pushToast('error', tf('Could not start a review: %s', describeError(error))));
   const canStart = session.capabilities.open && !session.transitioning && !session.verdict.review_working;
   const trigger = detail?.review_trigger ?? config?.trigger;
   const bad = review?.verdict && !/clean|pass|approve|ok/i.test(review.verdict.kind);
@@ -216,7 +225,7 @@ function Review({ session }: { session: SessionRow }) {
           <div className={`rounded border bg-surface p-2.5 ${bad ? 'border-danger/50' : 'border-line'}`}>
             <div className="flex items-center gap-2 font-semibold">
               {session.verdict.review_working ? <LoaderCircle size={14} className="animate-spin text-accent" aria-hidden /> : bad ? <ShieldAlert size={14} className="text-danger" aria-hidden /> : <ShieldCheck size={14} className="text-ok" aria-hidden />}
-              <span>Review: {review.status}</span>
+              <span>{tf('Review: %s', review.status)}</span>
               {review.verdict && <span className={`rounded px-1.5 text-[11px] ${bad ? 'bg-danger text-accent-fg' : 'bg-raised text-muted'}`}>{review.verdict.kind}</span>}
             </div>
             {review.verdict?.text && <p className="mt-2 whitespace-pre-wrap text-[12px] leading-relaxed text-fg/90">{review.verdict.text}</p>}
@@ -229,24 +238,35 @@ function Review({ session }: { session: SessionRow }) {
         ) : (
           <p className="text-muted">
             {detail && detail.review_count > 0
-              ? `${detail.review_count} review${detail.review_count === 1 ? '' : 's'} have run on this session.`
-              : 'No review has run on this session.'}
+              ? tn(detail.review_count, '%d review has run on this session.', '%d reviews have run on this session.', detail.review_count)
+              : t('No review has run on this session.')}
           </p>
         )}
         <div className="flex items-center gap-2">
-          <Button primary={!review} onClick={start} disabled={!canStart}><Eye size={13} aria-hidden /> {review ? 'Review again' : 'Start review'}</Button>
-          {trigger && <span className="text-[11px] text-muted">Automatic review: {trigger === 'push' ? 'before every push' : 'off'}</span>}
+          <Button primary={!review} onClick={start} disabled={!canStart}><Eye size={13} aria-hidden /> {review ? t('Review again') : t('Start review')}</Button>
+          {trigger && <span className="text-[11px] text-muted">{trigger === 'push' ? t('Automatic review: before every push') : t('Automatic review: off')}</span>}
         </div>
       </div>
       {reviewers.length > 0 && (
         <>
-          <h3 className="border-y border-line bg-surface px-3 py-1 text-[11px] font-semibold uppercase tracking-wide text-muted">Reviewers</h3>
-          {reviewers.map(row => <SessionLine key={row.id} row={row} label="reviewer" active={false} />)}
+          <h3 className="border-y border-line bg-surface px-3 py-1 text-[11px] font-semibold uppercase tracking-wide text-muted">{t('Reviewers')}</h3>
+          {reviewers.map(row => <SessionLine key={row.id} row={row} label={t('reviewer')} active={false} />)}
         </>
       )}
+      {page.error && <button type="button" onClick={page.retry} role="alert" className="px-3 text-danger">{page.error}</button>}
+      {page.hasMore && <Button onClick={page.loadMore} disabled={page.loading}>{t('Load more')}</Button>}
     </div>
   );
 }
+
+/** A native sub-agent's state, which the agent's harness reports. */
+const NATIVE_STATE: Record<NativeAgent['state'], () => string> = {
+  running: () => tc('sub-agent state', 'running'),
+  completed: () => tc('sub-agent state', 'completed'),
+  failed: () => tc('sub-agent state', 'failed'),
+  cancelled: () => tc('sub-agent state', 'cancelled'),
+  disconnected: () => tc('sub-agent state', 'disconnected'),
+};
 
 const NATIVE_TONE: Record<NativeAgent['state'], string> = {
   running: 'text-ok',
@@ -258,28 +278,36 @@ const NATIVE_TONE: Record<NativeAgent['state'], string> = {
 
 function Agents({ session }: { session: SessionRow }) {
   const rows = useSessionStore(state => state.sessionsById);
-  const root = (session.subagent_parent_id && rows[session.subagent_parent_id]) || session;
+  const root = useSessionStore(state => (session.subagent_parent_id && selectSessionRow(state, session.subagent_parent_id)) || session);
+  const page = useViewerSessionsPage({ scope: 'children', parent_id: root.id });
   const children = useMemo(
-    () => Object.values(rows).filter(row => row.subagent_parent_id === root.id).sort((a, b) => a.created_at.localeCompare(b.created_at)),
-    [rows, root.id],
+    () => {
+      const ids = new Set(root.subagent_session_ids ?? []);
+      return Object.values({ ...Object.fromEntries(page.rows.map(row => [row.id, row])), ...rows })
+        .filter(row => row.subagent_parent_id === root.id && (Boolean(rows[row.id]) || ids.has(row.id)))
+        .sort((a, b) => a.created_at.localeCompare(b.created_at));
+    },
+    [rows, page.rows, root.id, root.subagent_session_ids],
   );
   const reviewerIds = new Set(root.reviewer_session_ids ?? []);
   const native = root.detail === false ? [] : root.native_subagents ?? [];
-  if (children.length === 0 && native.length === 0) return <Empty>This session has not started any sub-agents.</Empty>;
+  if (children.length === 0 && native.length === 0 && !page.loading && !page.error && !page.hasMore) return <Empty>{t('This session has not started any sub-agents.')}</Empty>;
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <SessionLine row={root} label="parent" active={root.id === session.id} />
+      <SessionLine row={root} label={t('parent')} active={root.id === session.id} />
       <div className="pl-4">
-        {children.map(row => <SessionLine key={row.id} row={row} label={reviewerIds.has(row.id) ? 'reviewer' : 'sub-agent'} active={row.id === session.id} />)}
+        {children.map(row => <SessionLine key={row.id} row={row} label={reviewerIds.has(row.id) ? t('reviewer') : t('sub-agent')} active={row.id === session.id} />)}
         {native.map(agent => (
           <div key={agent.stable_id ?? agent.session_id} className="flex items-center gap-2 border-b border-line px-3 py-2">
             <Bot size={14} className="shrink-0 text-muted" aria-hidden />
             <span className="min-w-0 flex-1 truncate">{agent.name}</span>
-            <span className={`shrink-0 text-[11px] ${NATIVE_TONE[agent.state]}`}>{agent.state}</span>
+            <span className={`shrink-0 text-[11px] ${NATIVE_TONE[agent.state]}`}>{NATIVE_STATE[agent.state]?.() ?? agent.state}</span>
           </div>
         ))}
       </div>
-      {children.length > 0 && <p className="px-3 py-2 text-[11px] text-muted">Click to open. Alt-click opens beside the current session.</p>}
+      {page.error && <button type="button" onClick={page.retry} role="alert" className="px-3 text-danger">{page.error}</button>}
+      {page.hasMore && <Button onClick={page.loadMore} disabled={page.loading}>{t('Load more')}</Button>}
+      {children.length > 0 && <p className="px-3 py-2 text-[11px] text-muted">{t('Click to open. Alt-click opens beside the current session.')}</p>}
     </div>
   );
 }
@@ -290,19 +318,19 @@ function InfoTab({ session }: { session: SessionRow }) {
   const workspace = meta?.workspaces?.find(item => item.id === session.workspace_id);
   const bundle = meta?.bundles.find(item => item.id === session.bundle_id);
   const facts: [string, ReactNode][] = [
-    ['Session', <span className="font-mono">{session.id}</span>],
-    ['State', `${session.lifecycle} · ${session.state}`],
-    ['Target', session.target_id],
-    ['Profile', session.profile_id],
-    ['Workspace', workspace?.name ?? session.workspace_id ?? '—'],
-    ['Repository', bundle?.primary_repository ?? session.bundle_id],
-    ['Location', session.display_location || '—'],
-    ['Branch', full?.branch ?? '—'],
-    ['Base', full?.base ? <span className="font-mono">{full.base}</span> : '—'],
-    ['Publication', full?.publication_state ?? '—'],
-    ['Checkpoint', full ? (full.has_checkpoint ? 'present' : 'none') : '—'],
-    ['Created', new Date(session.created_at).toLocaleString()],
-    ['Updated', new Date(session.updated_at).toLocaleString()],
+    [t('Session'), <span className="font-mono">{session.id}</span>],
+    [t('State'), `${session.lifecycle} · ${session.state}`],
+    [t('Target'), session.target_id],
+    [t('Profile'), session.profile_id],
+    [t('Workspace'), workspace?.name ?? session.workspace_id ?? '—'],
+    [t('Repository'), bundle?.primary_repository ?? session.bundle_id],
+    [t('Location'), session.display_location || '—'],
+    [t('Branch'), full?.branch ?? '—'],
+    [t('Base'), full?.base ? <span className="font-mono">{full.base}</span> : '—'],
+    [t('Publication'), full?.publication_state ?? '—'],
+    [t('Checkpoint'), full ? (full.has_checkpoint ? tc('checkpoint', 'present') : tc('checkpoint', 'none')) : '—'],
+    [t('Created'), new Date(session.created_at).toLocaleString(activeLocale())],
+    [t('Updated'), new Date(session.updated_at).toLocaleString(activeLocale())],
   ];
   return (
     <dl className="min-h-0 flex-1 overflow-y-auto p-3 text-[12px]">
@@ -317,19 +345,19 @@ function InfoTab({ session }: { session: SessionRow }) {
 }
 
 export function SidePanel({ sessionId }: { sessionId: string }) {
-  const session = useSessionStore(state => state.sessionsById[sessionId]);
+  const session = useSessionStore(state => selectSessionRow(state, sessionId));
   const mode = useDesktop(state => state.panel);
   const width = useDesktop(state => state.panelWidth);
   const set = useDesktop(state => state.set);
   if (!mode) return null;
   const tabs: { mode: PanelMode; label: string; icon: ReactNode }[] = [
-    { mode: 'changes', label: 'Changes', icon: <FileDiff size={12} aria-hidden /> },
-    { mode: 'review', label: 'Review', icon: <Eye size={12} aria-hidden /> },
-    { mode: 'agents', label: 'Agents', icon: <Bot size={12} aria-hidden /> },
-    { mode: 'info', label: 'Info', icon: <Info size={12} aria-hidden /> },
+    { mode: 'changes', label: t('Changes'), icon: <FileDiff size={12} aria-hidden /> },
+    { mode: 'review', label: t('Review'), icon: <Eye size={12} aria-hidden /> },
+    { mode: 'agents', label: t('Agents'), icon: <Bot size={12} aria-hidden /> },
+    { mode: 'info', label: t('Info'), icon: <Info size={12} aria-hidden /> },
   ];
   return (
-    <aside style={{ width }} className="flex shrink-0 flex-col bg-bg" aria-label="Session details">
+    <aside style={{ width }} className="flex shrink-0 flex-col bg-bg" aria-label={t('Session details')}>
       <div className="flex h-9 shrink-0 items-center gap-0.5 border-b border-line bg-surface px-1.5" role="tablist">
         {tabs.map(tab => (
           <button
@@ -344,10 +372,10 @@ export function SidePanel({ sessionId }: { sessionId: string }) {
             {tab.label}
           </button>
         ))}
-        <span className="ml-auto"><IconButton title="Close panel" onClick={() => set({ panel: null })}><X size={14} /></IconButton></span>
+        <span className="ml-auto"><IconButton title={t('Close panel')} onClick={() => set({ panel: null })}><X size={14} /></IconButton></span>
       </div>
       {!session ? (
-        <Empty>Select a session.</Empty>
+        <Empty>{t('Select a session.')}</Empty>
       ) : mode === 'changes' ? (
         <Changes session={session} />
       ) : mode === 'review' ? (

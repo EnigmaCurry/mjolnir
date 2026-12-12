@@ -15,6 +15,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
 )
 
@@ -241,6 +242,13 @@ func (s *HostState) Deliver(key ReviewKey, approval Approval) {
 			Synthesis:   findings.Synthesis,
 		})
 	}
+	loggedRounds := make(map[string]int, len(roots))
+	for _, root := range roots {
+		loggedRounds[root] = int(state.ReviewChains[root].Round)
+		if recorded {
+			loggedRounds[root]++
+		}
+	}
 	if recorded {
 		state.AdvanceReviewBases(roots)
 	}
@@ -254,15 +262,16 @@ func (s *HostState) Deliver(key ReviewKey, approval Approval) {
 			err = errors.New("review persistence stopped")
 		default:
 			commit := &DeliveryCommit{
-				SessionID:  key.SessionID,
-				Epoch:      epoch,
-				ReviewID:   key.ReviewID,
-				Events:     verdictEvents(key.SessionID, key.ReviewID, deltas, verdict, &state),
-				State:      state,
-				Verdict:    verdict,
-				Resolution: resolution,
-				Delivery:   delivery,
-				Admission:  admission,
+				SessionID:    key.SessionID,
+				Epoch:        epoch,
+				ReviewID:     key.ReviewID,
+				Events:       verdictEvents(key.SessionID, key.ReviewID, deltas, verdict, &state),
+				State:        state,
+				LoggedRounds: loggedRounds,
+				Verdict:      verdict,
+				Resolution:   resolution,
+				Delivery:     delivery,
+				Admission:    admission,
 			}
 			if sendErr := s.Persistence.Send(PersistenceRequestDeliver{Commit: commit}); sendErr != nil {
 				err = errors.New("review persistence stopped")
@@ -307,7 +316,7 @@ func (s *HostState) RetryPushDelivery(key ReviewKey, errorText string) {
 	epoch := slot.Epoch
 	slog.Warn("push review delivery will retry", "session_id", key.SessionID, "error", errorText, "retry_in_seconds", int64(delay/time.Second))
 	if delay == time.Second {
-		s.RecordNotice(key.SessionID, fmt.Sprintf("Before-push review verdict delivery failed: %s; retrying while the push stays blocked.", errorText))
+		s.RecordNotice(key.SessionID, l10n.Msg("Before-push review verdict delivery failed: %s; retrying while the push stays blocked.", errorText))
 	}
 	events := s.Events
 	ctx := s.taskContext()

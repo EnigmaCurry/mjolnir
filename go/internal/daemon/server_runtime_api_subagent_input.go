@@ -182,7 +182,7 @@ func (a *ApiBackend) deliverSessionMessageWithPeerEventKey(ctx context.Context, 
 		state := &loaded.State
 		sender, found := state.Sessions.Get(senderSessionID)
 		if !found {
-			return authorization{}, core.RefusalUnusable(fmt.Sprintf("sender session %s does not exist", senderSessionID))
+			return authorization{}, core.RefusalUnusablef("sender session %s does not exist", senderSessionID)
 		}
 		targetID, err := resolveSessionTarget(state, targetResolutionScopeAgentPeer{}, requestedTargetID)
 		if err != nil {
@@ -214,14 +214,14 @@ func (a *ApiBackend) deliverSessionMessageWithPeerEventKey(ctx context.Context, 
 			return authorization{}, err
 		}
 		if relation != nil && relation.Kind.IsHiddenFromAgents() {
-			return authorization{}, core.RefusalUnusable(fmt.Sprintf("target session %s does not exist or was destroyed", requestedTargetID))
+			return authorization{}, core.RefusalUnusablef("target session %s does not exist or was destroyed", requestedTargetID)
 		}
 		target, found := state.Sessions.Get(targetID)
 		if !found {
-			return authorization{}, core.RefusalUnusable(fmt.Sprintf("target session %s does not exist or was destroyed", requestedTargetID))
+			return authorization{}, core.RefusalUnusablef("target session %s does not exist or was destroyed", requestedTargetID)
 		}
 		if senderSessionID == targetID {
-			return authorization{}, core.RefusalUnusable("a session cannot send a message to itself")
+			return authorization{}, core.RefusalUnusablef("a session cannot send a message to itself")
 		}
 		ownChild := false
 		if state.IsSubagentSession(targetID) {
@@ -242,19 +242,19 @@ func (a *ApiBackend) deliverSessionMessageWithPeerEventKey(ctx context.Context, 
 			switch core.Admit(target.State, ownChild, managedChild, moving) {
 			case core.AdmissionAllowed:
 			case core.AdmissionDestroyed:
-				return authorization{}, core.RefusalPrecondition("target session was destroyed and cannot receive messages")
+				return authorization{}, core.RefusalPreconditionf("target session was destroyed and cannot receive messages")
 			case core.AdmissionStopped:
-				return authorization{}, core.RefusalPrecondition("target session is stopped (suspended); resume it before sending a message")
+				return authorization{}, core.RefusalPreconditionf("target session is stopped (suspended); resume it before sending a message")
 			case core.AdmissionUnavailable:
-				suffix := ""
+				stateName := sessionStateVariantName(target.State)
 				switch target.State {
 				case core.SessionStateError, core.SessionStateLost:
-					suffix = ". An error or lost session cannot be re-prompted; close a failed child and spawn a replacement if needed."
+					return authorization{}, core.RefusalPreconditionf("target session is %s and cannot receive messages. An error or lost session cannot be re-prompted; close a failed child and spawn a replacement if needed.", stateName)
 				case core.SessionStateStartupCleanup, core.SessionStateClosing:
-					suffix = ". Wait for cleanup to finish (check list_agents with child_session_id) before replacing it."
+					return authorization{}, core.RefusalPreconditionf("target session is %s and cannot receive messages. Wait for cleanup to finish (check list_agents with child_session_id) before replacing it.", stateName)
 				default:
+					return authorization{}, core.RefusalPreconditionf("target session is %s and cannot receive messages", stateName)
 				}
-				return authorization{}, core.RefusalPrecondition(fmt.Sprintf("target session is %s and cannot receive messages%s", sessionStateVariantName(target.State), suffix))
 			}
 		}
 		return authorization{target: &authorized{
@@ -293,6 +293,10 @@ func (a *ApiBackend) deliverSessionMessageWithPeerEventKey(ctx context.Context, 
 	}
 
 	if auth.managedChild && !peerBypass {
+		// The wake below must not be undone by a park before the message
+		// reaches the child's outbox or worker.
+		release := a.exports.HoldChildInput(targetSessionID)
+		defer release()
 		closeBlocksPeer := false
 		if closeKind, closing := a.exports.InProgressCloseKind(targetSessionID); closing {
 			switch closeKind {
@@ -769,6 +773,10 @@ func (a *ApiBackend) deliverSubagentInput(ctx context.Context, child string, mes
 		}
 		return subagentInputDeliveryMailbox{}, nil
 	}
+	// Until the input is in the child's outbox or worker, a park would stop
+	// the child this delivery may wake for it.
+	release := a.exports.HoldChildInput(child)
+	defer release()
 	record, found := a.exports.SessionRecord(child)
 	if !found {
 		return nil, errors.New("child session no longer exists")
@@ -874,7 +882,7 @@ func (a *ApiBackend) deliverSubagentInput(ctx context.Context, child string, mes
 			switch {
 			case err == nil:
 			case isUpgradeHandoffRefusal(err):
-				slog.Debug("child wake admission deferred; retaining queued input", "child", child, "error", err)
+				slog.Debug("child wake admission deferred; retaining queued input", "child_session_id", child, "error", err)
 				sleepUnlessDone(ctx, 250*time.Millisecond)
 			// The wake was accepted and the child is starting under
 			// its durable boot intent; slow readiness is not a failed
@@ -882,7 +890,7 @@ func (a *ApiBackend) deliverSubagentInput(ctx context.Context, child string, mes
 			// reattach can fail at once, so pause before asking again
 			// rather than restarting the worker in a tight loop.
 			case errors.As(err, &notReady):
-				slog.Debug("accepted child wake is not ready yet; retaining queued input", "child", child, "error", err)
+				slog.Debug("accepted child wake is not ready yet; retaining queued input", "child_session_id", child, "error", err)
 				sleepUnlessDone(ctx, inputPoll)
 			default:
 				return nil, err
@@ -909,7 +917,7 @@ func (a *ApiBackend) deliverSubagentInput(ctx context.Context, child string, mes
 			timedOut := waitCtx.Err() != nil
 			cancel()
 			if changeErr != nil && !timedOut {
-				slog.Debug("reacquiring child actor while input is queued", "child", child, "error", changeErr)
+				slog.Debug("reacquiring child actor while input is queued", "child_session_id", child, "error", changeErr)
 				sleepUnlessDone(ctx, 100*time.Millisecond)
 			}
 			continue
@@ -937,12 +945,13 @@ func (a *ApiBackend) submitChildInput(ctx context.Context, child string, message
 	// decide whether this request still needs a relay submission.
 	if err := handle.SyncNow(ctx); err != nil {
 		if failed := handle.View().Error; failed != nil &&
-			(failed.Kind == wiretypes.ViewErrorKindProjectionIntegrity || failed.Kind == wiretypes.ViewErrorKindTargetMissing) {
+			(failed.Kind == wiretypes.ViewErrorKindProjectionIntegrity || failed.Kind == wiretypes.ViewErrorKindTargetMissing ||
+				failed.Kind == wiretypes.ViewErrorKindUnverifiedEvents) {
 			return nil, false, err
 		}
 		// Sync has no delivery side effect. A park may reserve the
 		// actor after our view was read; wait for its new owner.
-		slog.Debug("child not available for queued input yet", "child", child, "error", err)
+		slog.Debug("child not available for queued input yet", "child_session_id", child, "error", err)
 		submission.Release()
 		sleepUnlessDone(ctx, 100*time.Millisecond)
 		return nil, false, nil
@@ -1119,16 +1128,16 @@ func resolveSessionTarget(state *core.StateState, scope targetResolutionScope, r
 	}
 	if state.Sessions.ContainsKey(requestedID) {
 		if !human && hiddenFromAgents(requestedID) {
-			return "", core.RefusalUnusable(fmt.Sprintf("target session %s does not exist or was destroyed", requestedID))
+			return "", core.RefusalUnusablef("target session %s does not exist or was destroyed", requestedID)
 		}
 		if ownScope && !isOwnWorkerChild(requestedID) {
-			return "", core.RefusalUnusable(fmt.Sprintf("target session %s does not exist or was destroyed", requestedID))
+			return "", core.RefusalUnusablef("target session %s does not exist or was destroyed", requestedID)
 		}
 		return requestedID, nil
 	}
 
 	if len(requestedID) < minSessionIDPrefixLength {
-		return "", core.RefusalUnusable(fmt.Sprintf("session id must be a full id or a prefix of at least %d hexadecimal characters", minSessionIDPrefixLength))
+		return "", core.RefusalUnusablef("session id must be a full id or a prefix of at least %d hexadecimal characters", minSessionIDPrefixLength)
 	}
 
 	isHex := func(text string) bool {
@@ -1184,20 +1193,20 @@ func resolveSessionTarget(state *core.StateState, scope targetResolutionScope, r
 	case len(permittedMatches) == 0 && len(refusedMatches) == 1:
 		switch refusedMatches[0] {
 		case refusedSelf:
-			return "", core.RefusalUnusable("a session cannot send a message to itself")
+			return "", core.RefusalUnusablef("a session cannot send a message to itself")
 		case refusedForeignSubagent:
-			return "", core.RefusalUnusable("a session cannot message another session's sub-agent")
+			return "", core.RefusalUnusablef("a session cannot message another session's sub-agent")
 		}
 		panic("all refused prefix matches have a refusal kind")
 	case len(permittedMatches) == 0:
-		return "", core.RefusalUnusable(fmt.Sprintf("target session %s does not exist or was destroyed", requestedID))
+		return "", core.RefusalUnusablef("target session %s does not exist or was destroyed", requestedID)
 	}
 	candidates := make([]string, 0, len(permittedMatches))
 	for _, match := range permittedMatches {
 		candidates = append(candidates, fmt.Sprintf("%s (%s)", match.id, core.RustDebugString(match.record.MessageName())))
 	}
-	return "", core.RefusalUnusable(fmt.Sprintf("session id prefix %s is ambiguous; matching sessions: %s",
-		core.RustDebugString(requestedID), strings.Join(candidates, ", ")))
+	return "", core.RefusalUnusablef("session id prefix %s is ambiguous; matching sessions: %s",
+		core.RustDebugString(requestedID), strings.Join(candidates, ", "))
 }
 
 // isASCIIHexDigit is `u8::is_ascii_hexdigit`.
@@ -1247,6 +1256,9 @@ func promptAcceptance(ctx context.Context, child string, command string) (uint64
 // Rust derives: Default
 type inputProgress struct {
 	pending map[string][]string
+	// Children with a pending request read from the parent worker's in-memory
+	// queue (as opposed to durable queued mailbox rows tracked by store marks).
+	queuePending map[string]struct{}
 	// Each delivery is the JSON object `list_agents` shows for one message
 	// (Rust holds `serde_json::Value`s, which are always objects here).
 	deliveries map[string][]jsonvalue.Object
@@ -1257,9 +1269,10 @@ type inputProgress struct {
 // Rust: `InputProgress::from_snapshot`.
 func inputProgressFromSnapshot(snapshot *core.ManagedSessionSnapshot) inputProgress {
 	progress := inputProgress{
-		pending:    map[string][]string{},
-		deliveries: map[string][]jsonvalue.Object{},
-		queueKnown: true,
+		pending:      map[string][]string{},
+		queuePending: map[string]struct{}{},
+		deliveries:   map[string][]jsonvalue.Object{},
+		queueKnown:   true,
 	}
 	requests := slices.Clone(*snapshot.SubagentRequests.Get())
 	slices.SortStableFunc(requests, func(left, right core.SubagentToolRequest) int {
@@ -1275,8 +1288,10 @@ func inputProgressFromSnapshot(snapshot *core.ManagedSessionSnapshot) inputProgr
 		switch action := request.Action.(type) {
 		case core.SubagentToolActionSendInput:
 			progress.pending[action.ChildSessionID] = append(progress.pending[action.ChildSessionID], request.RequestID)
+			progress.queuePending[action.ChildSessionID] = struct{}{}
 		case core.SubagentToolActionSendMessage:
 			progress.pending[action.ChildSessionID] = append(progress.pending[action.ChildSessionID], request.RequestID)
+			progress.queuePending[action.ChildSessionID] = struct{}{}
 		default:
 		}
 	}
@@ -1332,6 +1347,17 @@ func inputProgressFromSnapshot(snapshot *core.ManagedSessionSnapshot) inputProgr
 	return progress
 }
 
+func deliveriesNeedTimestamps(projected map[string][]store.ProjectedMailboxDelivery) bool {
+	for _, deliveries := range projected {
+		for _, delivery := range deliveries {
+			if (delivery.FromParent || delivery.SenderSessionID != nil) && delivery.CreatedAtMs == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (i *inputProgress) addMailboxMessages(messages []store.SubagentMailboxMessage, projected map[string][]store.ProjectedMailboxDelivery) {
 	if i.pending == nil {
 		i.pending = map[string][]string{}
@@ -1341,10 +1367,14 @@ func (i *inputProgress) addMailboxMessages(messages []store.SubagentMailboxMessa
 	}
 	type timestampKey struct{ target, event string }
 	timestamps := map[timestampKey]uint64{}
-	for _, row := range messages {
-		var event core.MailboxEvent
-		if err := json.Unmarshal([]byte(row.EventJSON), &event); err == nil {
-			timestamps[timestampKey{row.TargetSessionID, row.EventKey}] = event.CreatedAtMs
+	if deliveriesNeedTimestamps(projected) {
+		for _, row := range messages {
+			var event struct {
+				CreatedAtMs uint64 `json:"created_at_ms"`
+			}
+			if err := json.Unmarshal([]byte(row.EventJSON), &event); err == nil {
+				timestamps[timestampKey{row.TargetSessionID, row.EventKey}] = event.CreatedAtMs
+			}
 		}
 	}
 	for _, child := range slices.Sorted(maps.Keys(projected)) {
@@ -1475,6 +1505,11 @@ func (i *inputProgress) sortDeliveries() {
 			return strings.Compare(leftText, rightText)
 		})
 	}
+}
+
+func (i *inputProgress) hasPendingQueueRequest(child string) bool {
+	_, ok := i.queuePending[child]
+	return ok
 }
 
 // The child's state with queued messages taken into account. A message

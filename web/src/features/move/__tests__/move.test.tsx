@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   MovePreparation,
@@ -48,7 +48,7 @@ const SESSION = liveRow('s1', {
   resource_allocation: { kind: 'container', cpus: 2, memory_bytes: 8 * GIB },
   additional_mounts: [{ source: '/host/x', destination: '/work/x', read_only: true }],
   subagents: { mode: 'native' },
-  oracle: false,
+  oracle_choice: { model: 'cli-selected-model', effort: 'high' },
 });
 
 function baseSelection(): MoveSelection {
@@ -60,8 +60,6 @@ function baseSelection(): MoveSelection {
     additional_mounts: [{ source: '/host/x', destination: '/work/x', read_only: true }],
     resource_allocation: { kind: 'container', cpus: 2, memory_bytes: 8 * GIB },
     subagents: { mode: 'native' },
-    oracle: false,
-    oracle_choice: null,
     skip_keep_paths: [],
   };
 }
@@ -105,6 +103,7 @@ function preparation(skip: string[]): MovePreparation {
 }
 
 beforeEach(() => {
+  useSessionStore.setState({ auth: 'signed_in' });
   location.hash = '';
   useUiStore.setState({
     toasts: [],
@@ -152,6 +151,38 @@ describe('move session', () => {
     expect((screen.getByLabelText('Memory (GiB)') as HTMLInputElement).value).toBe('4.5');
   });
 
+  it('clears a failed detail load once a later refresh of the stopped session succeeds', async () => {
+    let calls = 0;
+    mockFetch({
+      '/api/v1/sessions/s2/row': () =>
+        ++calls === 1
+          ? new Response(JSON.stringify({ error: 'detail unavailable' }), { status: 503 })
+          : jsonResponse({ row: liveRow('s2', { ...SESSION, id: 's2' }) }),
+    });
+    render(<MoveView workspaceId="w1" sessionId="s2" />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('detail unavailable');
+
+    await act(async () => {
+      await useSessionStore.getState().ensureSessionDetail('s2', { force: true });
+    });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('retries a session whose detail answered 404 from its own Retry button', async () => {
+    let calls = 0;
+    mockFetch({
+      '/api/v1/sessions/s2/row': () =>
+        ++calls === 1
+          ? jsonResponse({ error: 'session not found' }, { status: 404 })
+          : jsonResponse({ row: liveRow('s2', { ...SESSION, id: 's2' }) }),
+    });
+    render(<MoveView workspaceId="w1" sessionId="s2" />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('This session no longer exists.');
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+    expect(calls).toBe(2);
+  });
+
   it('shows the recovery command without confirming a Move', async () => {
     mockFetch({
       '/api/v1/moves/prepare': () => jsonResponse({ ...preparation([]), source_recovery: { created_at: '2026-12-04T12:00:00Z', live_checkpoint: true }, recovery_hint: 'Source host is gone. Resume will restore from the live checkpoint taken at 2026-12-04T12:00:00Z; later work is not included. Run `mj resume --session s1 --target t2`.' }),
@@ -179,6 +210,7 @@ describe('move session', () => {
 
     render(<MoveView workspaceId="w1" sessionId="s1" />);
     expect(screen.getByText('Move me')).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: 'Enable the oracle tool' })).not.toBeInTheDocument();
     expect(screen.getByText(/2 CPUs · 8 GiB RAM/)).toBeInTheDocument();
 
     const prepare = screen.getByRole('button', { name: 'Prepare move' });
@@ -187,6 +219,8 @@ describe('move session', () => {
 
     expect(await screen.findByRole('heading', { name: 'Preparation' })).toBeInTheDocument();
     expect(prepareBodies).toHaveLength(1);
+    expect(prepareBodies[0]).not.toHaveProperty('oracle');
+    expect(prepareBodies[0]).not.toHaveProperty('oracle_choice');
     expect(prepareBodies[0]).toMatchObject({
       session_id: 's1',
       profile_id: 'p1',
@@ -239,6 +273,8 @@ describe('move session', () => {
     expect(body.request.queue).toBe('start');
     expect(body.request.preparation.fingerprint).toBe('fingerprint-1');
     expect(body.request.preparation.selection.skip_keep_paths).toEqual(['cache/big.bin']);
+    expect(body.request.preparation.selection).not.toHaveProperty('oracle');
+    expect(body.request.preparation.selection).not.toHaveProperty('oracle_choice');
     expect(useUiStore.getState().route).toEqual({ name: 'conversation', sessionId: 's1' });
   });
 });

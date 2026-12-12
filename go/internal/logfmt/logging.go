@@ -516,6 +516,7 @@ const mjolnirPackagePrefix = "github.com/BrokkAi/mjolnir/go/"
 var goPackageCrates = map[string]string{
 	"cmd/mj":                    "mj",
 	"cmd/mj-worker":             "mj_worker",
+	"cmd/guardian_eval":         "guardian_eval",
 	"cmd/jev_evidence_probe":    "jev_evidence_probe",
 	"cmd/summary_probe":         "summary_probe",
 	"internal/accounts":         "mj_accounts",
@@ -535,6 +536,7 @@ var goPackageCrates = map[string]string{
 	"internal/githubrelevance":  "mj_github_relevance",
 	"internal/githubwatch":      "mj_github_watch",
 	"internal/harnessinstall":   "mj_harness_install",
+	"internal/l10n":             "mj_core",
 	"internal/logfmt":           "mj_worker",
 	"internal/microvm":          "mj_microvm",
 	"internal/mjimport":         "mj_import",
@@ -558,6 +560,7 @@ var goPackageCrates = map[string]string{
 	"internal/workermcp":        "mj_worker_mcp",
 	"internal/workerreview":     "mj_worker_review",
 	"internal/workerstaging":    "mj_worker_staging",
+	"internal/workerstore":      "mj_worker_staging",
 }
 
 // goPackageCrate is the Rust crate a Go function's package ports, from the

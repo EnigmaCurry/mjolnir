@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"testing"
 	"time"
 
@@ -28,9 +27,6 @@ const wikiTestBound = 60 * time.Second
 
 // Hard-won: 48811463b: a completed sync flag could label pre-sync rows as final.
 func TestWikiSearchGenerationsCoverCommitsAndRunningRequestsCoalesce(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the Rust test is unix only")
-	}
 	core.EnableTestHooks()
 	const child = "MJ_TEST_WIKI_GENERATIONS"
 	if os.Getenv(child) == "" {
@@ -105,14 +101,14 @@ func TestWikiSearchGenerationsCoverCommitsAndRunningRequestsCoalesce(t *testing.
 		}
 	}
 	first := state.Wiki().State().Started
-	pending, err := state.WikiSearch(ctx, "swsyncquokka", 10)
+	pending, err := state.WikiSearch(ctx, "swsyncquokka", 10, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(pending.Rows) != 0 {
 		t.Fatalf("a search during the first pass found rows %+v", pending.Rows)
 	}
-	livePending, err := state.SessionTextSearch(ctx, "swsyncquokka")
+	livePending, err := state.SessionTextSearch(ctx, "swsyncquokka", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +159,7 @@ func TestWikiSearchGenerationsCoverCommitsAndRunningRequestsCoalesce(t *testing.
 	if synced.Successful != next {
 		t.Fatalf("successful = %d, want %d: %+v", synced.Successful, next, synced.Outcome)
 	}
-	page, err := state.WikiSearch(ctx, "swsyncquokka", 10)
+	page, err := state.WikiSearch(ctx, "swsyncquokka", 10, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +170,7 @@ func TestWikiSearchGenerationsCoverCommitsAndRunningRequestsCoalesce(t *testing.
 	if want := []string{id}; !reflect.DeepEqual(rowIDs, want) {
 		t.Fatalf("search rows = %v, want %v", rowIDs, want)
 	}
-	live, err := state.SessionTextSearch(ctx, "swsyncquokka")
+	live, err := state.SessionTextSearch(ctx, "swsyncquokka", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +188,6 @@ func TestWikiSearchGenerationsCoverCommitsAndRunningRequestsCoalesce(t *testing.
 // governs ahead of the target's configured size. An explicit allocation
 // in the request still wins unchanged.
 func TestWikiRestoreAllocationResolvesTheIdentifiedBundleDefault(t *testing.T) {
-	suspendSkipUnlessUnix(t)
 	if !inIsolatedParkedTest(t) {
 		return
 	}

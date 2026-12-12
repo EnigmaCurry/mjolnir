@@ -22,6 +22,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/controller"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/mjimport"
 	"github.com/BrokkAi/mjolnir/go/internal/profilecatalog"
 	"github.com/BrokkAi/mjolnir/go/internal/reviewhost"
@@ -69,7 +70,7 @@ func sessionMessageTerminalReason(state *core.SessionState) (string, bool) {
 // Rust: `RuntimeState::new`.
 func newRuntimeState(sessionManager sessionruntime.SessionManagerControl, controllerArg controller.Controller, sessionGate *core.RecoveryGate, workerUpgradeObserver *WorkerUpgradeObserver, workspaces []core.WorkspaceRecord) *RuntimeState {
 	state := runtimeStateNewWithControllerLoader(sessionManager, controllerArg, sessionGate, workerUpgradeObserver, workspaces, controller.ControllerLoad)
-	requests, task := spawnRoleSync(store.DatabasePath(), state.ownerField)
+	requests, task := spawnRoleSync(state.ownerField)
 	withOwner(state, func(owner *runtimeStateOwner) struct{} {
 		owner.setRoleSync(requests)
 		return struct{}{}
@@ -137,6 +138,11 @@ func runtimeStateNewWithControllerLoader(sessionManager sessionruntime.SessionMa
 	}
 	profileCatalog := new(async.OnceLock[*profilecatalog.ProfileCatalog])
 	reviewerRuntime := new(async.OnceLock[*RuntimeState])
+	wakeMailbox := func() {
+		if runtime, ok := reviewerRuntime.Get(); ok && runtime != nil {
+			runtime.mailboxWake.wakeUnchecked()
+		}
+	}
 	reviewHost := spawnNotifying(
 		sessionManager,
 		func(sessionID string) core.ReviewConfig {
@@ -153,7 +159,14 @@ func runtimeStateNewWithControllerLoader(sessionManager sessionruntime.SessionMa
 			}
 			return review
 		},
-		revisions.notifier(),
+		func() {
+			revisions.publish()
+			wakeMailbox()
+		},
+		// Startup recovery ending and the host stopping change what the host
+		// admits, which report reconciliation reads, and no projected state:
+		// they must not move the runtime feed's cursor.
+		wakeMailbox,
 		sessionGate,
 		reviewerRuntime,
 	)
@@ -163,8 +176,10 @@ func runtimeStateNewWithControllerLoader(sessionManager sessionruntime.SessionMa
 	})
 	runtimeOwner.sessionGate = sessionGate
 	owner := async.NewMutex(runtimeOwner)
-	var quotaReserveRefresh *async.Notify
-	owner.With(func(held *runtimeStateOwner) { quotaReserveRefresh = held.quotaReserveRefresh })
+	var quotaReserveRefresh, machineGained *async.Notify
+	owner.With(func(held *runtimeStateOwner) {
+		quotaReserveRefresh, machineGained = held.quotaReserveRefresh, held.machineGained
+	})
 	recentLaunch, recentLaunchReceiver := async.NewWatch[*core.RecentLaunch](nil)
 	recentLaunchReceiver.Close()
 	state := &RuntimeState{
@@ -191,7 +206,9 @@ func runtimeStateNewWithControllerLoader(sessionManager sessionruntime.SessionMa
 		powerRanking:          accounts.PowerRankingStoreOpen(core.CurrentDataLayout().Root(), core.EpochSeconds()),
 		quotaTelemetry:        accounts.NewQuotaTelemetryStore(),
 		quotaReserveRefresh:   quotaReserveRefresh,
+		machineGained:         machineGained,
 	}
+	state.rejectedLogins.Logins.OnChange = state.mailboxWake.wakeUnchecked
 	state.nextNoticeID.Store(1)
 	*state.configMutation.Lock() = clock
 	state.configMutation.Unlock()
@@ -203,6 +220,7 @@ func runtimeStateNewWithControllerLoader(sessionManager sessionruntime.SessionMa
 	initLocked(&state.sourceStopRecovery, map[string]sourceStopRecoveryState{})
 	initLocked(&state.workspaceCloses, map[string]*atomic.Bool{})
 	initLocked(&state.loginTerminals, map[string]loginInput{})
+	initLocked(&state.sessionTerminals, map[string]*sessionTerminalLink{})
 	initLocked(&state.workspaceResumeAdmission, map[string]*async.RwLock[struct{}]{})
 	initLocked(&state.startupPrompts, map[string]startupQueue{})
 	initLocked(&state.startupDeliveryGates, map[string]weak.Pointer[async.Mutex[struct{}]]{})
@@ -393,11 +411,11 @@ func (r *RuntimeState) Wiki() *sessionwiki.WikiIndexer {
 
 // Search the user's SessionWiki index, with this daemon's own live
 // sessions marked so a surface can resume them instead of restoring them.
-func (r *RuntimeState) WikiSearch(ctx context.Context, query string, limit int) (client.WikiSearchPage, error) {
+func (r *RuntimeState) WikiSearch(ctx context.Context, query string, limit int, userOnly bool) (client.WikiSearchPage, error) {
 	live := r.liveSessionIDs()
 	status := r.wiki.Status()
 	rows, err := blocking(ctx, func() ([]client.WikiRow, error) {
-		return sessionwiki.QueryRows(query, limit, live, false)
+		return sessionwiki.QueryRows(query, limit, live, false, userOnly)
 	})
 	if err != nil {
 		return client.WikiSearchPage{}, err
@@ -406,10 +424,10 @@ func (r *RuntimeState) WikiSearch(ctx context.Context, query string, limit int) 
 }
 
 // Search the live sessions from the index as it stands.
-func (r *RuntimeState) SessionTextSearch(ctx context.Context, query string) (client.SessionTextSearchPage, error) {
+func (r *RuntimeState) SessionTextSearch(ctx context.Context, query string, userOnly bool) (client.SessionTextSearchPage, error) {
 	live := r.liveSessionIDs()
 	matches, err := blocking(ctx, func() ([]client.SessionTextMatch, error) {
-		return sessionwiki.SessionTextMatches(query, live)
+		return sessionwiki.SessionTextMatches(query, live, userOnly)
 	})
 	if err != nil {
 		return client.SessionTextSearchPage{}, err
@@ -436,9 +454,9 @@ func (r *RuntimeState) WikiBrief(ctx context.Context, wikiID string, maxChars in
 
 // The passages of one indexed session that match a query, or `None` when
 // the index holds no session with that id.
-func (r *RuntimeState) WikiHits(ctx context.Context, wikiID string, query string, contextMessages int, perMessageChars int) (client.WikiHitTranscript, bool, error) {
+func (r *RuntimeState) WikiHits(ctx context.Context, wikiID string, query string, contextMessages int, perMessageChars int, userOnly bool) (client.WikiHitTranscript, bool, error) {
 	hits, err := blocking(ctx, func() (*client.WikiHitTranscript, error) {
-		return sessionwiki.TranscriptHits(wikiID, query, contextMessages, perMessageChars)
+		return sessionwiki.TranscriptHits(wikiID, query, contextMessages, perMessageChars, userOnly)
 	})
 	if err != nil || hits == nil {
 		return client.WikiHitTranscript{}, false, err
@@ -800,15 +818,15 @@ const waitForReadySessionPoll time.Duration = 250 * time.Millisecond
 // A session that has just reached `Stopped` is checkpointed and torn
 // down, so its transcript is complete and ready to index. This is the one
 // place the daemon sees every operation's reloaded durable state.
-// Apply a failed create or resume to a record the operation left in
-// `Provisioning`.
+// Apply a failed create or resume to an unfinished provisioning record.
 //
 // Both of those operations roll their own record back when they return an
 // error, but a task that panics, or one dropped with its runtime, never
 // reaches that rollback. The stored result is then the only evidence the
 // operation ended, and nothing else owns a `Provisioning` record, so the
 // session waits for a provision that will never resume. The operation's
-// owner applies the failure here instead.
+// owner applies the failure here instead. A Disconnected record is failed
+// only while its durable create intent still exists.
 func (r *RuntimeState) failUnfinishedProvisioning(ctx context.Context, sessionID string, errorArg string) {
 	cause := fmt.Sprintf("session provisioning ended without finishing: %s", errorArg)
 	applied, err := blocking(ctx, func() (bool, error) {
@@ -818,7 +836,11 @@ func (r *RuntimeState) failUnfinishedProvisioning(ctx context.Context, sessionID
 		}
 		// The store owns whether provisioning is unfinished. A stale
 		// publication must not skip settlement before the operation ran.
-		if state, ok := durableSessionState(&loaded, sessionID); !ok || state != core.SessionStateProvisioning {
+		state, ok := durableSessionState(&loaded, sessionID)
+		if !ok {
+			return false, nil
+		}
+		if state != core.SessionStateProvisioning && state != core.SessionStateDisconnected {
 			return false, nil
 		}
 		return loaded.FailInterruptedLifecycle(sessionID, cause)
@@ -833,15 +855,15 @@ func (r *RuntimeState) failUnfinishedProvisioning(ctx context.Context, sessionID
 	}
 }
 
-func (r *RuntimeState) recordLifecycleFailure(ctx context.Context, sessionID string, reference string, failure *lifecycleFailure, prefix string) {
-	cause := failure.publicMessage(prefix, reference)
+func (r *RuntimeState) recordLifecycleFailure(ctx context.Context, sessionID string, reference string, failure *lifecycleFailure, kind core.SessionFailureKind) {
+	cause := failure.publicWords(kind.PrefixWords(), reference)
 	reason := failure.reason
 	applied, err := blocking(ctx, func() (bool, error) {
 		loaded, err := controller.ControllerLoad()
 		if err != nil {
 			return false, err
 		}
-		return loaded.RecordFailedClose(sessionID, cause, reason)
+		return loaded.RecordFailedClose(sessionID, kind, cause, reason)
 	})
 	switch {
 	case err != nil:
@@ -1155,7 +1177,11 @@ func (r *RuntimeState) startPersistedStartupDelivery(delivery store.StartupDeliv
 	// One owned task: cancelling and joining it also settles the producer
 	// before a cancellation releases its durable command receipts.
 	task := core.Spawn(func() struct{} {
-		backoff := time.Second
+		initialBackoff := r.startupRetryBackoff
+		if initialBackoff == 0 {
+			initialBackoff = time.Second
+		}
+		backoff := initialBackoff
 		failedRounds := uint32(0)
 		for {
 			r.drainStartupQueueRecovering(work, sessionID, cancelCtx)
@@ -1171,7 +1197,7 @@ func (r *RuntimeState) startPersistedStartupDelivery(delivery store.StartupDeliv
 			if failedRounds >= startupStepAttempts {
 				r.abandonStartupStep(work, sessionID)
 				failedRounds = 0
-				backoff = time.Second
+				backoff = initialBackoff
 			}
 			select {
 			case <-cancelCtx.Done():
@@ -1579,12 +1605,7 @@ func (r *RuntimeState) deliverQueuedSessionMessage(ctx context.Context, sessionI
 
 func (r *RuntimeState) submitHumanPrompt(ctx context.Context, sessionID string, handle *client.SessionHandle, commandID string, prompt []schema.ContentBlock, historyText *string) (uint64, error) {
 	if historyText != nil {
-		text := *historyText
-		if _, err := blocking(ctx, func() (struct{}, error) {
-			return struct{}{}, store.RecordUserPrompt(sessionID, commandID, text)
-		}); err != nil {
-			slog.Warn("prompt history could not be stored", "session_id", sessionID, "error", errorChainText(err))
-		}
+		store.EnqueueUserPrompt(sessionID, commandID, *historyText)
 	}
 	var priorOrdinal uint64
 	if view := handle.View(); view.Snapshot != nil {
@@ -1603,13 +1624,7 @@ func (r *RuntimeState) submitHumanPrompt(ctx context.Context, sessionID string, 
 // Submit one queued prompt and give it the history and draft handling a
 // prompt submitted from a live composer gets.
 func (r *RuntimeState) submitStartupPrompt(ctx context.Context, sessionID string, handle *sessionruntime.ManagedSessionHandle, text string, prompt *[]schema.ContentBlock, inheritedDraft *string, commandID string) (uint64, error) {
-	// History is written before the session sees the prompt; see
-	// `record_user_prompt`.
-	if _, err := blocking(ctx, func() (struct{}, error) {
-		return struct{}{}, store.RecordUserPrompt(sessionID, commandID, text)
-	}); err != nil {
-		slog.Warn("the queued prompt's history could not be stored", "session_id", sessionID, "error", errorChainText(err))
-	}
+	store.EnqueueUserPrompt(sessionID, commandID, text)
 	blocks := []schema.ContentBlock{{Kind: schema.ContentBlockKindText, Text: &schema.TextContent{Text: text}}}
 	if prompt != nil {
 		blocks = slices.Clone(*prompt)
@@ -1669,7 +1684,10 @@ func (r *RuntimeState) abandonStartupStep(ctx context.Context, sessionID string)
 		lastError = *queue.lastError
 	}
 	r.startupPrompts.Unlock()
-	reason := fmt.Sprintf("startup delivery gave up after %d attempts: %s", startupStepAttempts, lastError)
+	// reason is the English the store and the worker keep; the notice at the
+	// end is the same sentence for each client to word.
+	reasonWords := l10n.Msg("startup delivery gave up after %d attempts: %s", startupStepAttempts, lastError)
+	reason := reasonWords.English()
 	decoded, decodeErr := store.UnmarshalStartupStep([]byte(step.StepJSON))
 	if decodeErr != nil {
 		decoded = nil
@@ -1727,7 +1745,7 @@ func (r *RuntimeState) abandonStartupStep(ctx context.Context, sessionID string)
 	}); err != nil {
 		slog.Error("could not mark an abandoned startup step failed", "session_id", sessionID, "error", err)
 	}
-	r.pushNotice(sessionID, reason)
+	r.pushNoticeMsg(sessionID, reasonWords)
 }
 
 func (r *RuntimeState) isReviewerChild(sessionID string) bool {
@@ -1770,7 +1788,7 @@ func (r *RuntimeState) rejectStartup(ctx context.Context, sessionID string, grou
 		}
 	}
 	slog.Warn("session startup failed", "session_id", sessionID, "reason", reason)
-	r.pushNotice(sessionID, fmt.Sprintf("Session startup failed: %s", reason))
+	r.pushNoticef(sessionID, "Session startup failed: %s", reason)
 	return true, nil
 }
 
@@ -1794,7 +1812,7 @@ func (r *RuntimeState) returnStartupPromptToDraft(ctx context.Context, sessionID
 		return err
 	}
 	r.publishRevision()
-	r.pushNotice(sessionID, fmt.Sprintf("A queued prompt was refused and returned to your draft: %s", reason))
+	r.pushNoticef(sessionID, "A queued prompt was refused and returned to your draft: %s", reason)
 	return nil
 }
 
@@ -1818,7 +1836,7 @@ func (r *RuntimeState) failStartupQueue(ctx context.Context, sessionID string, r
 	if !changed {
 		return
 	}
-	r.pushNotice(sessionID, fmt.Sprintf("Startup work remains saved for this session: %s. It has not been restored as an unsent draft because delivery may have been accepted.", reason))
+	r.pushNoticef(sessionID, "Startup work remains saved for this session: %s. It has not been restored as an unsent draft because delivery may have been accepted.", reason)
 	slog.Warn("durable startup delivery paused", "session_id", sessionID, "reason", reason)
 }
 
@@ -1881,7 +1899,7 @@ func (c childReview) holds() bool {
 	return c != childReviewClosed
 }
 
-func spawnRoleSync(path string, owner *async.Mutex[runtimeStateOwner]) (*async.Unbounded[roleSyncRequest], *core.JoinHandle[struct{}]) {
+func spawnRoleSync(owner *async.Mutex[runtimeStateOwner]) (*async.Unbounded[roleSyncRequest], *core.JoinHandle[struct{}]) {
 	requests := async.NewUnbounded[roleSyncRequest]()
 	task := core.Spawn(func() struct{} {
 		for {
@@ -1889,7 +1907,7 @@ func spawnRoleSync(path string, owner *async.Mutex[runtimeStateOwner]) (*async.U
 			if !ok {
 				return struct{}{}
 			}
-			runRoleSyncRequest(path, owner, request)
+			runRoleSyncRequest(owner, request)
 		}
 	})
 	return requests, task
@@ -2256,7 +2274,7 @@ func WithControllerOf[T any](r *RuntimeState, read func(*controller.Controller) 
 // answers its acknowledgement; the admission it holds ends after SQLite
 // answered. A panic ends the request like a dropped one: no acknowledgement,
 // no admission held.
-func runRoleSyncRequest(path string, owner *async.Mutex[runtimeStateOwner], request roleSyncRequest) {
+func runRoleSyncRequest(owner *async.Mutex[runtimeStateOwner], request roleSyncRequest) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			slog.Warn("role assignment sync task failed", "panic", recovered, "stack", string(debug.Stack()))
@@ -2269,7 +2287,7 @@ func runRoleSyncRequest(path string, owner *async.Mutex[runtimeStateOwner], requ
 	// Held until SQLite answers: released at the end of this function, after
 	// the write below has finished.
 	defer request.admission.Release()
-	_, writeErr := store.SyncRoleAssignmentSnapshotAt(path, &request.snapshot, request.observedAtMs)
+	_, writeErr := store.SyncRoleAssignmentSnapshot(&request.snapshot, request.observedAtMs)
 	if writeErr != nil {
 		slog.Warn("could not persist role assignments", "error", writeErr)
 		// A failed write must not swallow the transition: forget the snapshot

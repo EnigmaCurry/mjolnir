@@ -36,6 +36,7 @@ func runChecked(t testing.TB, command *exec.Cmd) string {
 }
 
 func TestCliImportUploadsClientHistoryToSeparateDaemonStore(t *testing.T) {
+	t.Parallel()
 	// The daemon storage below removes root after it stops the daemon that
 	// owns it; newTempRoot covers a test that fails before there is one.
 	root := newTempRoot(t, "mj-import-upload-")
@@ -49,7 +50,7 @@ func TestCliImportUploadsClientHistoryToSeparateDaemonStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Hard-won: 9913663aa: the import refused its own project as outside the recorded root behind a symlink.
-	if err := os.Symlink(physical, home); err != nil {
+	if err := core.InstallDirectoryLink(physical, home); err != nil {
 		t.Fatal(err)
 	}
 	clientData := filepath.Join(root, "client-data")

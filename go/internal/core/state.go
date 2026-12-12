@@ -13,6 +13,7 @@ import (
 	"maps"
 	"math"
 	"math/bits"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
@@ -23,6 +24,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/BrokkAi/acp-go/jsonvalue"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 )
 
 // DelegationQueueConnecting: the delegation queue has not yet been read; its
@@ -91,20 +93,22 @@ const (
 	SessionTransitionKindStopping SessionTransitionKind = "stopping"
 )
 
+// Label is the transition's name in the interface's language; only the
+// terminal shows it.
 func (k SessionTransitionKind) Label() string {
 	switch k {
 	case SessionTransitionKindStarting:
-		return "Starting"
+		return l10n.Tc("session operation", "Starting")
 	case SessionTransitionKindResuming:
-		return "Resuming"
+		return l10n.Tc("session operation", "Resuming")
 	case SessionTransitionKindMoving:
-		return "Moving"
+		return l10n.Tc("session operation", "Moving")
 	case SessionTransitionKindSuspending:
-		return "Suspending"
+		return l10n.Tc("session operation", "Suspending")
 	case SessionTransitionKindDestroying:
-		return "Destroying"
+		return l10n.Tc("session operation", "Destroying")
 	case SessionTransitionKindStopping:
-		return "Stopping"
+		return l10n.Tc("session operation", "Stopping")
 	}
 	return string(k)
 }
@@ -587,9 +591,10 @@ type MaterializedSession struct {
 	// LastActivityAtMs is a monotonic controller projection watermark
 	// derived from relay event receipt times. It is deliberately independent
 	// of retained rows.
-	LastActivityAtMs *int64                     `json:"last_activity_at_ms"`
-	Execution        MaterializedExecutionState `json:"execution"`
-	SessionTitle     *string                    `json:"session_title,omitempty"`
+	LastActivityAtMs  *int64                     `json:"last_activity_at_ms"`
+	LastAgentTextAtMs *int64                     `json:"last_agent_text_at_ms,omitempty"`
+	Execution         MaterializedExecutionState `json:"execution"`
+	SessionTitle      *string                    `json:"session_title,omitempty"`
 	// Configuration is omitted when empty.
 	Configuration SessionConfiguration `json:"configuration"`
 	// Transcript items are shared by pointer so cloning a snapshot copies
@@ -614,6 +619,7 @@ func (s MaterializedSession) MarshalJSON() ([]byte, error) {
 		AppliedEventOrdinal uint64                     `json:"applied_event_ordinal"`
 		AppliedEventDigest  string                     `json:"applied_event_digest"`
 		LastActivityAtMs    *int64                     `json:"last_activity_at_ms"`
+		LastAgentTextAtMs   *int64                     `json:"last_agent_text_at_ms,omitempty"`
 		Execution           MaterializedExecutionState `json:"execution"`
 		SessionTitle        *string                    `json:"session_title,omitempty"`
 		Configuration       *SessionConfiguration      `json:"configuration,omitempty"`
@@ -625,7 +631,7 @@ func (s MaterializedSession) MarshalJSON() ([]byte, error) {
 		LastCommandResult   *CommandResult             `json:"last_command_result,omitempty"`
 	}
 	out := mirror{
-		s.SessionID, s.AppliedEventOrdinal, s.AppliedEventDigest, s.LastActivityAtMs,
+		s.SessionID, s.AppliedEventOrdinal, s.AppliedEventDigest, s.LastActivityAtMs, s.LastAgentTextAtMs,
 		s.Execution, s.SessionTitle, nil, s.Transcript, s.QueuedPrompts,
 		s.PendingElicitations, s.ActiveTurn, s.LastTurnOutcome, s.LastCommandResult,
 	}
@@ -1161,6 +1167,39 @@ func (s SessionState) GoString() string {
 	return string(s)
 }
 
+// DisplayLabel is the state as the dashboard names it, in the interface's
+// language. Its English is GoString's, which the dashboard showed before it
+// was translated; GoString stays the debug form.
+func (s SessionState) DisplayLabel() string {
+	switch s {
+	case SessionStateProvisioning:
+		return l10n.T("Provisioning")
+	case SessionStateStartupCleanup:
+		return l10n.T("StartupCleanup")
+	case SessionStateRunning:
+		return l10n.T("Running")
+	case SessionStateDisconnected:
+		return l10n.T("Disconnected")
+	case SessionStateCheckpointing:
+		return l10n.T("Checkpointing")
+	case SessionStateClosing:
+		return l10n.T("Closing")
+	case SessionStateDestroying:
+		return l10n.T("Destroying")
+	case SessionStateStopped:
+		return l10n.T("Stopped")
+	case SessionStateParked:
+		return l10n.T("Parked")
+	case SessionStateLost:
+		return l10n.T("Lost")
+	case SessionStateError:
+		return l10n.T("Error")
+	case SessionStateDestroyedWithDataLoss:
+		return l10n.T("DestroyedWithDataLoss")
+	}
+	return string(s)
+}
+
 // SessionStateFromStored reads a stored spelling. Rows written before the
 // verb was renamed still say "archived".
 func SessionStateFromStored(value string) (SessionState, bool) {
@@ -1225,6 +1264,16 @@ func (s SessionState) CanReceiveChildWork() bool {
 // HasLiveWorker is true while the session may have a worker process tree on
 // its target, including one still being started or torn down: the states in
 // which a sub-agent counts against its parent's cap.
+// AdmitsWorkerUpgrade reports whether a session in this state may have its
+// worker replaced by the background upgrade. A running session may. A worker
+// whose events failed verification (unverified) may also be replaced under a
+// Disconnected record, because that failed attachment is what keeps the
+// session from reaching Running. The upgrade's scheduling and its durable
+// re-check both ask this, so they cannot disagree.
+func (s SessionState) AdmitsWorkerUpgrade(unverified bool) bool {
+	return s == SessionStateRunning || (unverified && s == SessionStateDisconnected)
+}
+
 func (s SessionState) HasLiveWorker() bool {
 	switch s {
 	case SessionStateProvisioning, SessionStateStartupCleanup, SessionStateRunning,
@@ -1628,7 +1677,8 @@ func targetLocatorValidate(l TargetLocator, sessionID string, hostOS SshHostOs) 
 	blank := func(text string) bool { return strings.TrimSpace(text) == "" }
 	switch v := l.(type) {
 	case TargetLocatorLocalBare:
-		if !IsAbsolute(v.WorkerRoot) || statePathHasParentDir(v.WorkerRoot) || !statePathEndsWith(v.WorkerRoot, sessionID) {
+		// The worker root is a path on this machine: `C:\...` on Windows.
+		if !filepath.IsAbs(v.WorkerRoot) || statePathHasParentDir(v.WorkerRoot) || !statePathEndsWith(v.WorkerRoot, sessionID) {
 			return errors.New("local bare worker root must be an absolute safe path ending in the session id")
 		}
 	case TargetLocatorLocalPodman:
@@ -2582,7 +2632,7 @@ func (BuildCacheOffTurnedOff) isBuildCacheOff()           {}
 func (BuildCacheOffUnavailable) isBuildCacheOff()         {}
 func (BuildCacheOffUnsupportedPlatform) isBuildCacheOff() {}
 
-func (BuildCacheOffTurnedOff) String() string             { return "turned off for this machine" }
+func (BuildCacheOffTurnedOff) String() string             { return "turned off for this machine" } //l10n:ignore debug form for logs and test failures
 func (v BuildCacheOffUnavailable) String() string         { return v.Value }
 func (v BuildCacheOffUnsupportedPlatform) String() string { return v.Value }
 
@@ -2783,9 +2833,6 @@ type SessionRecord struct {
 	// a choice use native delegation. Alias "mjolnir_subagents"; decoded with
 	// deserializeOptionalPolicy.
 	Subagents *SubagentPolicy `json:"subagents"`
-	// Oracle is whether this session may consult an oracle when one is
-	// configured. Records written before the choice existed allow it.
-	Oracle bool `json:"oracle"`
 	// OracleChoice is this session's own oracle model (--subagent-oracle),
 	// overriding [subagents.oracle].
 	OracleChoice *SubagentChoice `json:"oracle_choice,omitempty"`
@@ -2872,6 +2919,12 @@ type SessionRecord struct {
 	// only for a session that is stopped or failed. The one exception is a
 	// sentence the controller composed for the person; see CloseFailurePrefix.
 	LastError *string `json:"last_error,omitempty"`
+	// LastFailure says what kind of failure LastError is, when the writer
+	// knew. It belongs to one text: FailureKind reads it only while its Text
+	// is LastError, so a writer that replaces LastError alone cannot leave a
+	// kind that describes another failure. Database-owned; omitted from
+	// portable session formats.
+	LastFailure *KindedSessionFailure `json:"-"`
 	// FailureGeneration is the database-owned failure occurrence; omitted
 	// from portable session formats.
 	FailureGeneration uint64 `json:"-"`
@@ -2928,13 +2981,13 @@ func (r *SessionRecord) UnmarshalJSON(data []byte) error {
 	type plain SessionRecord
 	aux := struct {
 		*plain
+		LegacyOracle       *bool                                     `json:"oracle"`
 		Subagents          json.RawMessage                           `json:"subagents"`
 		ResourceAllocation stateUnionJSON[SessionResourceAllocation] `json:"resource_allocation"`
 		Target             stateUnionJSON[TargetLocator]             `json:"target"`
 		Review             stateUnionJSON[SessionReview]             `json:"review"`
 	}{plain: (*plain)(r)}
 	r.WorkspaceID = defaultSessionWorkspaceID()
-	r.Oracle = defaultOracleEnabled()
 	if err := stateDecodeStrict(data, &aux); err != nil {
 		return err
 	}
@@ -3147,14 +3200,20 @@ func (c *HostContainerCapacity) Refuses(allocation SessionResourceAllocation, me
 
 // RefusalMessage is why Refuses refused, for the person.
 func (c *HostContainerCapacity) RefusalMessage(allocation SessionResourceAllocation, reason string) string {
+	return c.RefusalWords(allocation, reason).English()
+}
+
+// RefusalWords is RefusalMessage in pieces, for each client's language to
+// word; reason stays the clause the target gave.
+func (c *HostContainerCapacity) RefusalWords(allocation SessionResourceAllocation, reason string) l10n.Message {
 	if !c.Complete {
-		return "a live container on this host has no recorded RAM size, so Mjolnir cannot work out the RAM left safely"
+		return l10n.Msg("a live container on this host has no recorded RAM size, so Mjolnir cannot work out the RAM left safely")
 	}
 	var requested uint64
 	if container, ok := allocation.(SessionResourceAllocationContainer); ok {
 		requested = container.MemoryBytes
 	}
-	return fmt.Sprintf("this session asks for %s GiB of RAM, but this host has %s GiB left after its reserve and live containers. Mjolnir enforces this host's RAM budget because %s. Suspend or stop a session on this host, or choose less RAM. Mjolnir does not stop sessions automatically",
+	return l10n.Msg("this session asks for %s GiB of RAM, but this host has %s GiB left after its reserve and live containers. Mjolnir enforces this host's RAM budget because %s. Suspend or stop a session on this host, or choose less RAM. Mjolnir does not stop sessions automatically",
 		FloorGibTenths(requested), FloorGibTenths(c.Remaining.MemoryBytes), reason)
 }
 
@@ -3162,17 +3221,32 @@ func (c *HostContainerCapacity) RefusalMessage(allocation SessionResourceAllocat
 // this allocation asks for more RAM than is left, or false when it fits. CPU
 // never warns: it is shared by design and always overcommits. An incomplete
 // budget has nothing left, so it warns that the RAM left is unknown; a
-// surface that already says so itself skips it.
+// surface that already says so itself skips it. It is in English: the daemon
+// logs it and returns it with an admission.
 func (c *HostContainerCapacity) OvercommitWarning(allocation SessionResourceAllocation) (string, bool) {
+	words, ok := c.OvercommitWords(allocation)
+	return words.English(), ok
+}
+
+// DisplayOvercommitWarning is OvercommitWarning in the interface's language,
+// for the terminal's launch wizard.
+func (c *HostContainerCapacity) DisplayOvercommitWarning(allocation SessionResourceAllocation) (string, bool) {
+	words, ok := c.OvercommitWords(allocation)
+	return words.In(l10n.Current()), ok
+}
+
+// OvercommitWords is OvercommitWarning in pieces, for each client's language
+// to word.
+func (c *HostContainerCapacity) OvercommitWords(allocation SessionResourceAllocation) (l10n.Message, bool) {
 	container, ok := allocation.(SessionResourceAllocationContainer)
 	if !ok || c.Remaining.MemoryBytes >= container.MemoryBytes {
-		return "", false
+		return l10n.Message{}, false
 	}
 	if c.Complete {
-		return fmt.Sprintf("Asks for more RAM than the %s GiB left on this host; it will still start.",
+		return l10n.Msg("Asks for more RAM than the %s GiB left on this host; it will still start.",
 			FloorGibTenths(c.Remaining.MemoryBytes)), true
 	}
-	return "A live container on this host has no recorded size, so the RAM left is unknown; it will still start.", true
+	return l10n.Msg("A live container on this host has no recorded size, so the RAM left is unknown; it will still start."), true
 }
 
 // ClampContainerSize clamps a container size to a host reading, preserving
@@ -3247,21 +3321,17 @@ func ResolveDefaultContainerSize(defaults ContainerSizeDefaults) ResolvedContain
 
 func defaultSessionWorkspaceID() string { return DefaultWorkspaceID }
 
-func defaultOracleEnabled() bool { return true }
-
-// OracleUnavailableNotice is what a session's creator is told when an
-// explicit request for the oracle could not be honored.
-const OracleUnavailableNotice = "Oracle is off for this session: no oracle model is configured; set [subagents.oracle] or pass --subagent-oracle."
-
 // DestructionFailurePrefix and its siblings are how a failed lifecycle
 // operation's reason begins in SessionRecord.LastError.
 //
 // A close that fails is non-destructive: the session goes back to the state
 // it was running in. Its reason therefore has to be published for a live
 // session, which the raw error chains in the same field never are. The
-// controller composes a sentence for the person and tags it with this
-// prefix, and the projection reads the tag to tell the two apart. Written
-// in one place and read in one place, so the tag cannot drift.
+// controller composes a sentence for the person and records its kind
+// (SessionFailureKind) beside it; the projection reads the kind to tell the
+// two apart. The prefix is only how the sentence begins. Nothing decides by
+// it, except the migration that gave a kind to rows written before kinds
+// were stored.
 const DestructionFailurePrefix = "the destruction did not finish"
 
 const CloseFailurePrefix = "the suspension did not finish"
@@ -3272,15 +3342,123 @@ const MoveFailurePrefix = "the move did not finish"
 
 const ContainerUpgradeFailurePrefix = "the container upgrade did not finish; its environment and recovery intent were retained"
 
-// IsPublicLifecycleError recognizes safe lifecycle outcomes, including
-// records saved before the rename.
-func IsPublicLifecycleError(text string) bool {
-	return strings.HasPrefix(text, CloseFailurePrefix) ||
-		strings.HasPrefix(text, RestartFailurePrefix) ||
-		strings.HasPrefix(text, MoveFailurePrefix) ||
-		strings.HasPrefix(text, ContainerUpgradeFailurePrefix) ||
-		strings.HasPrefix(text, DestructionFailurePrefix) ||
-		strings.HasPrefix(text, "the close did not finish")
+// SessionFailureKind is what kind of failure a session's LastError records,
+// for the failures the controller decides by. Empty is any other failure: a
+// raw error chain. Stored in session_failure_facts.kind, so the names stay.
+type SessionFailureKind string
+
+const (
+	SessionFailureClose            SessionFailureKind = "close"
+	SessionFailureRestart          SessionFailureKind = "restart"
+	SessionFailureMove             SessionFailureKind = "move"
+	SessionFailureContainerUpgrade SessionFailureKind = "container_upgrade"
+	SessionFailureDestruction      SessionFailureKind = "destruction"
+	// SessionFailureDeferredCleanup: a target cleanup that ran after the
+	// session quiesced failed. Not public: its text is a raw error.
+	SessionFailureDeferredCleanup SessionFailureKind = "deferred_cleanup"
+)
+
+// Public is whether the failure's text is a sentence the controller
+// composed for the person, safe to publish whatever state the session is in.
+func (k SessionFailureKind) Public() bool {
+	switch k {
+	case SessionFailureClose, SessionFailureRestart, SessionFailureMove,
+		SessionFailureContainerUpgrade, SessionFailureDestruction:
+		return true
+	case SessionFailureDeferredCleanup:
+		return false
+	}
+	return false
+}
+
+// PrefixWords is how the published sentence of a public failure begins.
+func (k SessionFailureKind) PrefixWords() l10n.Message {
+	switch k {
+	case SessionFailureClose:
+		return l10n.Msg(CloseFailurePrefix)
+	case SessionFailureRestart:
+		return l10n.Msg(RestartFailurePrefix)
+	case SessionFailureMove:
+		return l10n.Msg(MoveFailurePrefix)
+	case SessionFailureContainerUpgrade:
+		return l10n.Msg(ContainerUpgradeFailurePrefix)
+	case SessionFailureDestruction:
+		return l10n.Msg(DestructionFailurePrefix)
+	case SessionFailureDeferredCleanup:
+		// Not published: its text is a raw error, with no sentence to begin.
+		return l10n.Message{}
+	}
+	return l10n.Message{}
+}
+
+// KindedSessionFailure is the kind of one recorded failure text, and the
+// text in pieces when its writer made it in pieces: each reader words it in
+// their own language.
+type KindedSessionFailure struct {
+	Kind  SessionFailureKind
+	Text  string
+	Words *l10n.Message
+}
+
+// SetLastFailure records text as this session's failure of kind.
+func (r *SessionRecord) SetLastFailure(kind SessionFailureKind, text string) {
+	r.LastError = &text
+	r.LastFailure = nil
+	if kind != "" {
+		r.LastFailure = &KindedSessionFailure{Kind: kind, Text: text}
+	}
+}
+
+// SetLastFailureWords records a sentence made in pieces as this session's
+// failure of kind. The English it reads as is the recorded text.
+func (r *SessionRecord) SetLastFailureWords(kind SessionFailureKind, words l10n.Message) {
+	text := words.English()
+	r.LastError = &text
+	r.LastFailure = &KindedSessionFailure{Kind: kind, Text: text, Words: &words}
+}
+
+// CopyLastFailure makes this session's failure the one source records.
+func (r *SessionRecord) CopyLastFailure(source *SessionRecord) {
+	r.LastError, r.LastFailure = nil, nil
+	if source.LastError == nil {
+		return
+	}
+	text := *source.LastError
+	r.LastError = &text
+	if fact := source.lastFailure(); fact != nil {
+		copied := *fact
+		r.LastFailure = &copied
+	}
+}
+
+// lastFailure is the fact that belongs to LastError, or nil.
+func (r *SessionRecord) lastFailure() *KindedSessionFailure {
+	if r.LastError == nil || r.LastFailure == nil || r.LastFailure.Text != *r.LastError {
+		return nil
+	}
+	return r.LastFailure
+}
+
+// LastFailureFact is the fact recorded with LastError, for the store and for
+// a writer that carries the failure to another record; nil when there is
+// none.
+func (r *SessionRecord) LastFailureFact() *KindedSessionFailure { return r.lastFailure() }
+
+// LastErrorWords is LastError in pieces, when its writer made it in pieces.
+func (r *SessionRecord) LastErrorWords() *l10n.Message {
+	if fact := r.lastFailure(); fact != nil {
+		return fact.Words
+	}
+	return nil
+}
+
+// FailureKind is the kind of the failure LastError records, or empty when
+// there is none or its writer named no kind.
+func (r *SessionRecord) FailureKind() SessionFailureKind {
+	if fact := r.lastFailure(); fact != nil {
+		return fact.Kind
+	}
+	return ""
 }
 
 // TargetLabel is how a target is named beside a session, wherever a surface
@@ -3348,13 +3526,8 @@ func (r *SessionRecord) IsYoloTarget(config *Config) bool {
 	return err == nil && settings.IsYolo()
 }
 
-// EffectiveOracle is the oracle choices this session may consult: empty when
-// its Oracle choice is off, else its own override or the global oracle
-// choices.
+// EffectiveOracle returns the session override or the global oracle choices.
 func (r *SessionRecord) EffectiveOracle(subagents *SubagentConfig) []SubagentChoice {
-	if !r.Oracle {
-		return nil
-	}
 	if choice := r.OracleChoice; choice != nil && strings.TrimSpace(choice.Model) != "" {
 		return []SubagentChoice{*choice}
 	}
@@ -3471,7 +3644,7 @@ func (r *SessionRecord) TargetRuntimeSettings(config *Config) (*TargetRuntimeSet
 // state this session is in, because the controller wrote it for the person
 // rather than copying an error chain into it.
 func (r *SessionRecord) PublicError() (string, bool) {
-	if r.LastError != nil && IsPublicLifecycleError(*r.LastError) {
+	if r.FailureKind().Public() {
 		return *r.LastError, true
 	}
 	return "", false
@@ -3775,7 +3948,8 @@ func (r *SessionRecord) validate(mapID string) error {
 	if r.TargetRuntime != nil {
 		hostOS = r.TargetRuntime.HostOS()
 	}
-	if r.ProjectDirectory != nil && !projectDirectoryIsSafe(*r.ProjectDirectory, hostOS) {
+	localBare := r.TargetRuntime != nil && r.TargetRuntime.isLocalBare()
+	if r.ProjectDirectory != nil && !projectDirectoryIsSafe(*r.ProjectDirectory, localBare, hostOS) {
 		return fmt.Errorf("session %s has an unsafe project directory", debugString(r.ID))
 	}
 	if r.ManagedWorktree != nil {
@@ -3818,8 +3992,11 @@ func (r *SessionRecord) validate(mapID string) error {
 }
 
 // projectDirectoryIsSafe: a project path is absolute the way its host spells
-// it, and holds no `..`.
-func projectDirectoryIsSafe(directory string, hostOS SshHostOs) bool {
+// it, and holds no `..`. A local bare session's project is on this machine.
+func projectDirectoryIsSafe(directory string, localBare bool, hostOS SshHostOs) bool {
+	if localBare {
+		return localBareProjectPathIsSafe(directory)
+	}
 	var absolute bool
 	if hostOS.IsWindows() {
 		absolute = IsWindowsAbsolute(directory)
@@ -4002,9 +4179,6 @@ type LaunchPreferences struct {
 	// LastSubagentPolicies has alias "last_subagent_policy"; decoded with
 	// DeserializePolicyMap.
 	LastSubagentPolicies map[string]SubagentPolicy `json:"last_subagent_policies"`
-	// LastOracleChoices are the Oracle choices keyed by provider, with legacy
-	// profile keys.
-	LastOracleChoices map[string]bool `json:"last_oracle_choices,omitempty"`
 }
 
 // StateState is state.rs State (prefixed: activity/question_locator also
@@ -4013,13 +4187,10 @@ type StateState struct {
 	OperatorPresence OperatorPresence `json:"operator_presence"`
 	// LastSubagentPolicies has alias "last_subagent_policy"; decoded with
 	// deserializePolicyMap.
-	LastSubagentPolicies map[string]SubagentPolicy `json:"last_subagent_policies"`
-	// LastOracleChoices are the Oracle choices keyed by provider, with legacy
-	// profile keys.
-	LastOracleChoices map[string]bool                    `json:"last_oracle_choices,omitempty"`
-	Version           uint32                             `json:"version"`
-	Sessions          SnapshotMap[string, SessionRecord] `json:"sessions"`
-	CloseKinds        SnapshotMap[string, CloseKind]     `json:"close_kinds"`
+	LastSubagentPolicies map[string]SubagentPolicy          `json:"last_subagent_policies"`
+	Version              uint32                             `json:"version"`
+	Sessions             SnapshotMap[string, SessionRecord] `json:"sessions"`
+	CloseKinds           SnapshotMap[string, CloseKind]     `json:"close_kinds"`
 	// EnvironmentOwners is the physical workspace owners, projected from
 	// the environment ledger.
 	EnvironmentOwners SnapshotMap[string, string] `json:"environment_owners"`
@@ -4041,7 +4212,6 @@ func (s StateState) MarshalJSON() ([]byte, error) {
 	type mirror struct {
 		OperatorPresence     OperatorPresence                        `json:"operator_presence"`
 		LastSubagentPolicies map[string]SubagentPolicy               `json:"last_subagent_policies"`
-		LastOracleChoices    map[string]bool                         `json:"last_oracle_choices,omitempty"`
 		Version              uint32                                  `json:"version"`
 		Sessions             *SnapshotMap[string, SessionRecord]     `json:"sessions,omitempty"`
 		CloseKinds           *SnapshotMap[string, CloseKind]         `json:"close_kinds,omitempty"`
@@ -4053,7 +4223,6 @@ func (s StateState) MarshalJSON() ([]byte, error) {
 	out := mirror{
 		OperatorPresence:     s.OperatorPresence,
 		LastSubagentPolicies: s.LastSubagentPolicies,
-		LastOracleChoices:    s.LastOracleChoices,
 		Version:              s.Version,
 	}
 	if out.LastSubagentPolicies == nil {
@@ -4089,6 +4258,7 @@ func (s *StateState) UnmarshalJSON(data []byte) error {
 	aux := struct {
 		*plain
 		LastSubagentPolicies json.RawMessage `json:"last_subagent_policies"`
+		LegacyOracleChoices  json.RawMessage `json:"last_oracle_choices"`
 	}{plain: (*plain)(s)}
 	*s = NewStateState()
 	s.Version = 0
@@ -4110,7 +4280,6 @@ func NewStateState() StateState {
 	return StateState{
 		Version:              StateVersion,
 		LastSubagentPolicies: map[string]SubagentPolicy{},
-		LastOracleChoices:    map[string]bool{},
 		Sessions:             NewSnapshotMap[string, SessionRecord](),
 		CloseKinds:           NewSnapshotMap[string, CloseKind](),
 		EnvironmentOwners:    NewSnapshotMap[string, string](),
@@ -4125,7 +4294,6 @@ func NewStateState() StateState {
 func (s *StateState) LaunchPreferences() LaunchPreferences {
 	return LaunchPreferences{
 		LastSubagentPolicies: maps.Clone(s.LastSubagentPolicies),
-		LastOracleChoices:    maps.Clone(s.LastOracleChoices),
 	}
 }
 
@@ -4133,11 +4301,9 @@ func (s *StateState) LaunchPreferences() LaunchPreferences {
 // feed's. It reports whether anything changed.
 func (s *StateState) ApplyLaunchPreferences(preferences LaunchPreferences) bool {
 	changed := !maps.EqualFunc(s.LastSubagentPolicies, preferences.LastSubagentPolicies,
-		func(a, b SubagentPolicy) bool { return reflect.DeepEqual(a, b) }) ||
-		!maps.Equal(s.LastOracleChoices, preferences.LastOracleChoices)
+		func(a, b SubagentPolicy) bool { return reflect.DeepEqual(a, b) })
 	if changed {
 		s.LastSubagentPolicies = preferences.LastSubagentPolicies
-		s.LastOracleChoices = preferences.LastOracleChoices
 	}
 	return changed
 }
@@ -4165,18 +4331,6 @@ func (s *StateState) RememberedSubagentPolicyFor(profileID string, providerKey *
 	}
 	policy, ok := s.LastSubagentPolicies[""]
 	return policy, ok
-}
-
-// RememberedOracleChoiceFor is a saved provider Oracle choice, then a legacy
-// profile choice; false when neither is saved.
-func (s *StateState) RememberedOracleChoiceFor(profileID string, providerKey *string) (choice bool, ok bool) {
-	if providerKey != nil {
-		if choice, ok := s.LastOracleChoices[*providerKey]; ok {
-			return choice, true
-		}
-	}
-	choice, ok = s.LastOracleChoices[profileID]
-	return choice, ok
 }
 
 // reviewOwner: ordinary workers share the review choice of their
@@ -4653,7 +4807,11 @@ func (s *StateState) Validate() error {
 			return errors.New("mount history contains an empty host key")
 		}
 		for _, source := range *sources {
-			if !IsAbsoluteOnHostOrTarget(source) {
+			absolute := IsAbsoluteOnHostOrTarget(source)
+			if strings.HasPrefix(host, "project:") {
+				absolute = projectHistoryAbsolute(source)
+			}
+			if !absolute {
 				return fmt.Errorf("mount history for %s contains a non-absolute source path", debugString(host))
 			}
 		}
@@ -4670,6 +4828,21 @@ func (s *StateState) Validate() error {
 		}
 	}
 	return nil
+}
+
+// projectHistoryAbsolute accepts project paths from hosts whose OS is not stored.
+func projectHistoryAbsolute(path string) bool {
+	if IsProjectAbsolute(path) {
+		return true
+	}
+	separator := func(c byte) bool { return c == '/' || c == '\\' }
+	if len(path) < 2 || !separator(path[0]) || !separator(path[1]) {
+		return false
+	}
+	if len(path) >= 4 && (path[2] == '?' || path[2] == '.') && separator(path[3]) {
+		return true
+	}
+	return len(strings.FieldsFunc(path[2:], func(r rune) bool { return r == '/' || r == '\\' })) >= 2
 }
 
 // ValidateSubagent validates one relationship after an incremental
@@ -5259,16 +5432,16 @@ func TargetRuntimeSettingsFor(sessionID, targetTemplateID string, machineID *Mac
 	}
 	template, ok := config.Targets[targetTemplateID]
 	if !ok {
-		return nil, RefusalPrecondition(fmt.Sprintf(
+		return nil, RefusalPreconditionf(
 			"Session %s has no recorded target access settings. Restore target %s in config.toml once, then retry.",
-			debugString(sessionID), debugString(targetTemplateID)))
+			debugString(sessionID), debugString(targetTemplateID))
 	}
 	settings := TargetRuntimeSettingsFromTemplateWithGuardian(template, config.Guardian)
 	if target != nil {
 		if _, err := TargetsTargetLocatorFromRecordedTarget(RecordedTarget{Locator: target, Runtime: &settings, SessionID: sessionID}); err != nil {
-			return nil, RefusalPrecondition(fmt.Sprintf(
+			return nil, RefusalPreconditionf(
 				"Session %s cannot recover target %s: %s. Restore its original target settings, then retry.",
-				debugString(sessionID), debugString(targetTemplateID), err))
+				debugString(sessionID), debugString(targetTemplateID), err)
 		}
 	}
 	return &settings, nil

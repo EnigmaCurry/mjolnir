@@ -11,11 +11,13 @@
 // stream moved the row meanwhile (the row then stays stale and is read again
 // after a backoff). A later stream change (a new summary row or a `detail_changed`
 // notice) never takes a detail row away: the row stays in place, marked in
-// `staleDetailIds`, and the next detail fetch replaces it. A mounted
+// the stale flag, and the next detail fetch replaces it. A mounted
 // conversation therefore keeps its scroll, focus, attachments and open
 // elicitations while its detail refreshes.
 
+import { useEffect, useRef } from 'react';
 import { create } from 'zustand';
+import { attentionSessions, countsDecisionCard } from './selectors';
 import {
   ApiError,
   configureApi,
@@ -26,7 +28,9 @@ import {
   logout,
 } from '../api/client';
 import { ViewerEventStream, type StreamStatus } from '../api/events';
+import { t, tf } from '../l10n';
 import {
+  isSummaryRow,
   resolveSessionInterned,
   type ActionResult,
   type ControllerAction,
@@ -38,12 +42,17 @@ import {
   type SessionSummary,
   type SnapshotMetadata,
   type ViewerFrame,
+  type ViewerSession,
   type ViewerSnapshotWire,
 } from '../api/types';
-import { parseRoute, useUiStore } from './useUiStore';
+import { elicitationSubmissionKey, parseRoute, useUiStore } from './useUiStore';
 import { useTranscriptStore } from './useTranscriptStore';
 import { clearAllDraftState } from '../features/conversation/draftQueue';
-import { clearAllElicitationDrafts } from '../features/elicitation/elicitationDrafts';
+import {
+  clearAllElicitationDrafts,
+  hasElicitationDrafts,
+  pruneElicitationDrafts,
+} from '../features/elicitation/elicitationDrafts';
 
 export type AuthState = 'checking' | 'signed_out' | 'signed_in';
 /** `upgrading` overrides the stream status while the daemon hands off. */
@@ -51,6 +60,18 @@ export type ConnectionState = StreamStatus | 'upgrading';
 
 const sameCursor = (a: RuntimeCursor | null, b: RuntimeCursor | null): boolean =>
   Boolean(a && b && a.incarnation === b.incarnation && a.sequence === b.sequence);
+
+interface SessionDetail {
+  row?: ViewerSession;
+  pins?: number;
+  stale?: boolean;
+  epoch: number;
+  /** The one request allowed to publish; `abort` cancels its fetch once the record no longer carries it. */
+  request?: { promise: Promise<void>; abort: () => void };
+  /** A scheduled re-read after the stream moved the session mid-fetch. */
+  retry?: ReturnType<typeof setTimeout>;
+  error?: string;
+}
 
 interface SessionState {
   auth: AuthState;
@@ -61,12 +82,19 @@ interface SessionState {
   decisionCards: DecisionCard[];
   decisionCardsCursor: RuntimeCursor | null;
   sessionsById: Record<string, SessionRow>;
-  /** Sessions whose detail row is older than the stream; a fetch replaces it in place. */
-  staleDetailIds: Record<string, true>;
-  /** Bumped by every row change and `detail_changed`, so an in-flight detail fetch can tell it is stale. */
-  detailEpochs: Record<string, number>;
-  detailLoadingIds: Record<string, true>;
-  detailErrors: Record<string, string>;
+  details: Record<string, SessionDetail>;
+  missingSessions: Record<string, true>;
+  onDemandOrder: string[];
+  sessionRemovalEpoch: number;
+  suspendedCatalogEpoch: number;
+  childCatalogEpoch: number;
+  childCatalogEpochs: Record<string, number>;
+  catalogResetEpoch: number;
+  /** Moves whenever a session becomes confirmed missing or stops being so; every list refreshes on it. */
+  missingEpoch: number;
+  attentionRowIds: ReadonlySet<string>;
+  elicitationRowIds: ReadonlySet<string>;
+  attentionCount: number;
   interned: InternedTable;
   cursor: RuntimeCursor | null;
   /** Latest server transcript version per session, from stream frames and conversation fetches. */
@@ -80,8 +108,9 @@ interface SessionState {
   /** Apply a stream frame. Returns whether state changed. Throws when the frame cannot apply. */
   applyFrame: (frame: ViewerFrame) => boolean;
   /** Fetch detail for a summary row or a stale detail row; resolves with the fresh row. */
-  ensureSessionDetail: (id: string) => Promise<SessionRow | undefined>;
+  ensureSessionDetail: (id: string, options?: { force?: boolean }) => Promise<SessionRow | undefined>;
   dispatchAction: (action: ControllerAction) => Promise<ActionResult>;
+  noteDestroyRequested: (id: string) => void;
   /** Record a conversation version seen outside the stream; never lowers a known `latest_seq`. */
   noteConversationVersion: (id: string, version: ConversationVersion) => void;
   handleSignedOut: () => void;
@@ -105,36 +134,224 @@ function upsertSortedDecisionCard(cards: readonly DecisionCard[], card: Decision
 }
 
 let stream: ViewerEventStream | undefined;
-const detailRequests = new Map<string, Promise<void>>();
-/** Wait before reading a row again after the stream moved it mid-fetch; one timer per session. */
-export const DETAIL_RETRY_BACKOFF_MS = 1000;
-const detailRetries = new Map<string, ReturnType<typeof setTimeout>>();
+let lastDetailEpoch = 0;
 
-function cancelDetailRetry(id: string): void {
-  const timer = detailRetries.get(id);
-  if (timer === undefined) return;
-  clearTimeout(timer);
-  detailRetries.delete(id);
+/**
+ * Store `detail`, or drop it when nothing holds it (a live row, a cached row, a request,
+ * a scheduled retry or a pin). Dropping revokes request authority, and a retry timer the
+ * record no longer carries is cancelled.
+ */
+function putDetail(details: Record<string, SessionDetail>, id: string, detail: SessionDetail | undefined, live: boolean): void {
+  const timer = details[id]?.retry;
+  const request = details[id]?.request;
+  const keep = Boolean(detail && (live || detail.row || detail.request || detail.retry !== undefined || (detail.pins ?? 0) > 0));
+  if (timer !== undefined && (!keep || detail?.retry !== timer)) clearTimeout(timer);
+  // A request the record no longer carries has lost its authority; stop its fetch too.
+  if (request && (!keep || detail?.request !== request)) request.abort();
+  if (detail && keep) details[id] = detail;
+  else delete details[id];
 }
 
-function scheduleDetailRetry(id: string): void {
-  if (detailRetries.has(id)) return;
-  detailRetries.set(
-    id,
-    setTimeout(() => {
-      detailRetries.delete(id);
-      useSessionStore
-        .getState()
-        .ensureSessionDetail(id)
-        .catch(error => console.warn('Could not refresh session detail', error));
-    }, DETAIL_RETRY_BACKOFF_MS),
+/** Retain a view's detail until it unmounts. */
+export function retainSessionDetail(id: string): () => void {
+  useSessionStore.setState(state => ({ details: { ...state.details, [id]: {
+    ...state.details[id], epoch: state.details[id]?.epoch ?? ++lastDetailEpoch,
+    pins: (state.details[id]?.pins ?? 0) + 1,
+  } } }));
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    useSessionStore.setState(state => {
+      const existing = state.details[id];
+      if (!existing?.pins) return state;
+      const details = { ...state.details };
+      putDetail(details, id, { ...existing, pins: existing.pins - 1 }, Boolean(state.sessionsById[id]));
+      return { details };
+    });
+  };
+}
+
+const reportedRefreshFailures = new WeakSet<object>();
+
+/**
+ * An explicit Refresh or Retry of a session: reads its detail again even over a full row or a
+ * missing mark (only a successful read clears one), and reports a failure. A view without a row,
+ * or with only a summary, shows the recorded detail error itself, so the toast is for a full row.
+ */
+export function refreshSessionDetail(id: string): void {
+  useSessionStore.getState().ensureSessionDetail(id, { force: true }).catch(error => {
+    // Overlapping refreshes join one read and are rejected with its one error: report it once.
+    if (typeof error === 'object' && error !== null) {
+      if (reportedRefreshFailures.has(error)) return;
+      reportedRefreshFailures.add(error);
+    }
+    const row = selectSessionRow(useSessionStore.getState(), id);
+    if (row && !isSummaryRow(row)) useUiStore.getState().pushToast('error', tf('Could not refresh: %s', describe(error)));
+  });
+}
+
+/**
+ * Single owner for keeping an open session's detail row hydrated, pinned against
+ * on-demand LRU eviction, refreshed on live-to-stopped transitions, and refreshed
+ * whenever the stale flag or summary rows mark it outdated.
+ */
+export function useRetainedSessionDetail(
+  id: string | null | undefined,
+  onError?: (error: unknown) => void,
+): void {
+  const signedOut = useSessionStore(state => state.auth === 'signed_out');
+  const inLive = useSessionStore(state => Boolean(id && state.sessionsById[id]));
+  const needsDetail = useSessionStore(state =>
+    Boolean(id && !state.missingSessions[id] && (state.sessionsById[id]?.detail === false || state.details[id]?.stale === true || (!selectSessionRow(state, id) && !selectDetailError(state, id)))),
   );
+  const detailEpoch = useSessionStore(state => (id ? state.details[id]?.epoch ?? 0 : 0));
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+  const prior = useRef({ id, inLive });
+
+  useEffect(() => {
+    if (!id || signedOut) return;
+    let cancelled = false;
+    const release = retainSessionDetail(id);
+    const state = useSessionStore.getState();
+    const liveRow = state.sessionsById[id];
+    if ((!liveRow || liveRow.detail === false || state.details[id]?.stale)) {
+      void state.ensureSessionDetail(id).catch(error => {
+        if (!cancelled) onErrorRef.current?.(error);
+      });
+    }
+    return () => {
+      cancelled = true;
+      release();
+    };
+  }, [id, signedOut]);
+
+  useEffect(() => {
+    const removed = prior.current.id === id && prior.current.inLive && !inLive;
+    prior.current = { id, inLive };
+    // A session already confirmed missing has nothing to refresh when the stream drops it.
+    if (!removed || !id || signedOut || useSessionStore.getState().missingSessions[id]) return;
+    let cancelled = false;
+    void useSessionStore
+      .getState()
+      .ensureSessionDetail(id, { force: true })
+      .catch(error => {
+        if (!cancelled) onErrorRef.current?.(error);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [id, inLive, signedOut]);
+
+  useEffect(() => {
+    if (!id || signedOut || !needsDetail) return;
+    let cancelled = false;
+    void useSessionStore
+      .getState()
+      .ensureSessionDetail(id)
+      .catch(error => {
+        if (!cancelled) onErrorRef.current?.(error);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [id, needsDetail, detailEpoch, signedOut]);
+}
+/** Wait before reading a row again after the stream moved it mid-fetch; one timer per session. */
+export const DETAIL_RETRY_BACKOFF_MS = 1000;
+function setDetailRetry(id: string, retry: ReturnType<typeof setTimeout> | undefined): void {
+  useSessionStore.setState(state => {
+    const details = { ...state.details };
+    const detail: SessionDetail = { ...state.details[id], epoch: state.details[id]?.epoch ?? ++lastDetailEpoch, retry };
+    if (retry === undefined) delete detail.retry;
+    putDetail(details, id, detail, Boolean(state.sessionsById[id]));
+    return { details };
+  });
+}
+
+function cancelDetailRetry(id: string): void {
+  if (useSessionStore.getState().details[id]?.retry !== undefined) setDetailRetry(id, undefined);
+}
+
+// A confirmed-missing session is read again only on request (Retry), never by a timer; marking a
+// session missing also cancels its pending timer (`putDetail`).
+function scheduleDetailRetry(id: string): void {
+  const state = useSessionStore.getState();
+  if (state.missingSessions[id] || state.details[id]?.retry !== undefined) return;
+  const timer: ReturnType<typeof setTimeout> = setTimeout(() => {
+    if (useSessionStore.getState().details[id]?.retry !== timer) return;
+    setDetailRetry(id, undefined);
+    useSessionStore
+      .getState()
+      .ensureSessionDetail(id, { force: true })
+      .catch(error => console.warn('Could not refresh session detail', error));
+  }, DETAIL_RETRY_BACKOFF_MS);
+  setDetailRetry(id, timer);
 }
 let bootGeneration = 0;
 
 function stopStream(): void {
   stream?.stop();
   stream = undefined;
+}
+
+/**
+ * Retire non-submitting elicitation markers only once every cached session
+ * projection has dropped the request. Reviewer permissions appear on both
+ * the reviewed parent (`review.<child>.<inner>`) and the reviewer child
+ * (`<inner>`), whose detail updates can arrive independently.
+ */
+export function pruneElicitationSubmissionsForSessions(
+  sessionsById: Record<string, SessionRow>,
+  extraSession?: ViewerSession,
+): void {
+  const hasSubmissions = Object.keys(useUiStore.getState().elicitationSubmissions).length > 0;
+  const hasDrafts = hasElicitationDrafts();
+  if (!hasSubmissions && !hasDrafts) return;
+  const storeState = useSessionStore.getState();
+  const rows = sessionsById === storeState.sessionsById
+    ? [...storeState.elicitationRowIds]
+        .filter(id => id !== extraSession?.id)
+        .map(id => sessionsById[id])
+        .filter((row): row is SessionRow => Boolean(row))
+    : Object.values(sessionsById).filter(row => row.id !== extraSession?.id);
+  if (extraSession) rows.push(extraSession);
+  const liveKeys = new Set<string>();
+  const pendingSummaryIds = new Set<string>();
+  for (const row of rows) {
+    if (row.detail === false) {
+      for (const id of row.pending_elicitation_ids ?? []) {
+        liveKeys.add(elicitationSubmissionKey(row.id, id));
+      }
+      if ((row.pending_elicitation_ids?.length ?? 0) === 0 && row.pending_elicitation_count > 0) {
+        pendingSummaryIds.add(row.id);
+        for (const reviewerId of row.reviewer_session_ids ?? []) {
+          pendingSummaryIds.add(reviewerId);
+        }
+      }
+    } else {
+      for (const req of row.pending_elicitations ?? []) {
+        liveKeys.add(elicitationSubmissionKey(row.id, req.id));
+      }
+    }
+    const card = row.notification_card;
+    const form = card?.form;
+    if (form?.source === 'elicitation' && form.request_id) {
+      liveKeys.add(elicitationSubmissionKey(card?.holder || row.id, form.request_id));
+    }
+  }
+  const isLive = (key: string): boolean => {
+    if (liveKeys.has(key)) return true;
+    const sep = key.indexOf(':');
+    return sep > 0 && pendingSummaryIds.has(key.slice(0, sep));
+  };
+  if (hasSubmissions) {
+    useUiStore.getState().pruneElicitationSubmissions(isLive);
+  }
+  if (hasDrafts) {
+    pruneElicitationDrafts(isLive);
+  }
 }
 
 export const useSessionStore = create<SessionState>((set, get) => ({
@@ -146,10 +363,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   decisionCards: [],
   decisionCardsCursor: null,
   sessionsById: {},
-  staleDetailIds: {},
-  detailEpochs: {},
-  detailLoadingIds: {},
-  detailErrors: {},
+  details: {}, missingSessions: {}, onDemandOrder: [], sessionRemovalEpoch: 0, suspendedCatalogEpoch: 0, childCatalogEpoch: 0, childCatalogEpochs: {}, catalogResetEpoch: 0, missingEpoch: 0,
+  attentionRowIds: new Set(), elicitationRowIds: new Set(), attentionCount: 0,
   interned: {},
   cursor: null,
   conversationVersions: {},
@@ -157,14 +372,29 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   boot: async () => {
     const generation = ++bootGeneration;
     configureApi({
+      signIn: () => bootGeneration,
       onUnauthorized: () => get().handleSignedOut(),
       onUpgrade: pending => set({ upgrading: pending }),
     });
-    set({ auth: 'checking', bootError: null });
+    set(state => {
+      const details = { ...state.details };
+      for (const [id, detail] of Object.entries(details)) {
+        if (!detail.request) continue;
+        const next = { ...detail };
+        delete next.request;
+        putDetail(details, id, next, Boolean(state.sessionsById[id]));
+      }
+      return { auth: 'checking', bootError: null, details };
+    });
     // A conversation route starts its fetch now; the snapshot is not needed to ask for it.
     const route = parseRoute(location.hash);
     if (route.name === 'conversation') {
       void useTranscriptStore.getState().openConversation(route.sessionId);
+    }
+    // Panes that stayed mounted across a sign-out (the desktop split) watch
+    // the same conversations again.
+    for (const id of useTranscriptStore.getState().watchedIds) {
+      void useTranscriptStore.getState().watchConversation(id);
     }
     try {
       const snapshot = await getSnapshot();
@@ -176,7 +406,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       if (generation !== bootGeneration) return;
       if (error instanceof ApiError && error.status === 401) return; // `handleSignedOut` already ran
       set({ auth: 'checking', bootError: error instanceof Error ? error.message : String(error) });
-      useUiStore.getState().pushToast('error', `Could not load Mjolnir: ${describe(error)}`);
+      useUiStore.getState().pushToast('error', tf('Could not load Mjolnir: %s', describe(error)));
     }
   },
 
@@ -189,7 +419,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     try {
       await logout();
     } catch (error) {
-      useUiStore.getState().pushToast('error', `Could not sign out: ${describe(error)}`);
+      useUiStore.getState().pushToast('error', tf('Could not sign out: %s', describe(error)));
       return;
     }
     get().handleSignedOut();
@@ -198,13 +428,16 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   handleSignedOut: () => {
     bootGeneration += 1;
     stopStream();
-    detailRequests.clear();
-    for (const id of [...detailRetries.keys()]) cancelDetailRetry(id);
+    for (const detail of Object.values(get().details)) {
+      if (detail.retry !== undefined) clearTimeout(detail.retry);
+      detail.request?.abort();
+    }
     decisionCardBatch = null;
     // Nothing from the previous viewer survives a sign-out in this tab.
     useTranscriptStore.getState().clearAll();
     clearAllDraftState();
     clearAllElicitationDrafts();
+    useUiStore.getState().clearElicitationSubmissions();
     set({
       auth: 'signed_out',
       streamStatus: 'idle',
@@ -214,10 +447,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       decisionCards: [],
       decisionCardsCursor: null,
       sessionsById: {},
-      staleDetailIds: {},
-      detailEpochs: {},
-      detailLoadingIds: {},
-      detailErrors: {},
+  details: {}, missingSessions: {}, onDemandOrder: [], sessionRemovalEpoch: 0, suspendedCatalogEpoch: 0, childCatalogEpoch: 0, childCatalogEpochs: {}, catalogResetEpoch: 0, missingEpoch: 0,
+  attentionRowIds: new Set(), elicitationRowIds: new Set(), attentionCount: 0,
       interned: {},
       cursor: null,
       conversationVersions: {},
@@ -233,18 +464,37 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     }
     const { sessions: _sessions, cursor, interned: _interned, ...meta } = snapshot;
     decisionCardBatch = null;
-    set(state => ({
+    set(state => {
+      const membershipChanges = [
+        ...Object.values(state.sessionsById).filter(row => !rows[row.id]),
+        ...Object.values(rows).filter(row => !state.sessionsById[row.id]),
+      ];
+      const catalog = catalogEpochs(state, membershipChanges, false, []);
+      const details: Record<string, SessionDetail> = {};
+      for (const id of new Set([...Object.keys(state.details), ...Object.keys(rows)])) {
+        const old = state.details[id];
+        const detail: SessionDetail = { ...old, epoch: ++lastDetailEpoch };
+        if (rows[id]) { delete detail.row; delete detail.stale; }
+        else if (detail.row && state.meta !== null) detail.stale = true;
+        putDetail(details, id, detail, Boolean(rows[id]));
+      }
+      return {
+      ...catalog,
+      catalogResetEpoch: state.catalogResetEpoch + (state.meta !== null ? 1 : 0),
       meta: meta as SnapshotMetadata,
       decisionCards: snapshot.decision_cards !== undefined ? sortDecisionCards(snapshot.decision_cards) : state.decisionCards,
       decisionCardsCursor: snapshot.decision_cards !== undefined ? snapshot.cursor : null,
       sessionsById: rows,
-      staleDetailIds: {},
-      detailEpochs: Object.fromEntries(Object.keys(rows).map(id => [id, (state.detailEpochs[id] ?? 0) + 1])),
+      sessionRemovalEpoch: state.sessionRemovalEpoch + (Object.keys(state.sessionsById).some(id => !rows[id]) ? 1 : 0),
+      ...derived(state, rows, Object.keys(rows), snapshot.decision_cards ?? state.decisionCards, meta.launch_failures, true),
+      details,
+      onDemandOrder: state.onDemandOrder.filter(id => Boolean(details[id]?.row)),
       interned,
       cursor,
       // A snapshot frame lists every session; the REST snapshot lists none, so keep what is known.
       conversationVersions: versions ? { ...versions } : state.conversationVersions,
-    }));
+    }; });
+    pruneElicitationSubmissionsForSessions(get().sessionsById);
   },
 
   applyFrame: frame => {
@@ -295,7 +545,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       return true;
     }
     if (frame.kind === 'snapshot') {
-      get().applySnapshot(frame.snapshot, frame.conversation_versions ?? {});
+      get().applySnapshot({ ...frame.snapshot, cursor: frame.cursor }, frame.conversation_versions ?? {});
       set({ cursor: frame.cursor });
       return true;
     }
@@ -307,11 +557,19 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       const versions = Object.entries(frame.conversation_versions ?? {});
       if (versions.length === 0 || !sameCursor(state.cursor, frame.from)) return false;
       set(current => {
-        const conversationVersions = { ...current.conversationVersions };
+        let conversationVersions = current.conversationVersions;
+        let versionsCloned = false;
         for (const [id, version] of versions) {
-          if (current.sessionsById[id]) conversationVersions[id] = version;
+          const previous = conversationVersions[id];
+          if (current.sessionsById[id] && (previous?.latest_seq !== version.latest_seq || previous?.presentation_key !== version.presentation_key)) {
+            if (!versionsCloned) {
+              conversationVersions = { ...conversationVersions };
+              versionsCloned = true;
+            }
+            conversationVersions[id] = version;
+          }
         }
-        return { conversationVersions };
+        return versionsCloned ? { conversationVersions } : current;
       });
       return true;
     }
@@ -323,7 +581,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     ) {
       throw new Error('Invalid runtime cursor');
     }
-    const interned: InternedTable = { ...state.interned, ...(frame.interned ?? {}) };
+    const interned: InternedTable = Object.keys(frame.interned ?? {}).length ? { ...state.interned, ...frame.interned } : state.interned;
     // Resolve every row first: an unknown reference must leave state untouched.
     const changes = frame.sessions.map(([id, row]) => {
       if (row && row.id !== id) throw new Error('Invalid runtime session changes');
@@ -331,39 +589,92 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     });
     if (frame.metadata.decision_cards !== undefined) decisionCardBatch = null;
     set(current => {
-      const sessionsById = { ...current.sessionsById };
-      const staleDetailIds = { ...current.staleDetailIds };
-      const detailEpochs = { ...current.detailEpochs };
-      const conversationVersions = { ...current.conversationVersions };
-      for (const [id, row] of changes) {
-        detailEpochs[id] = (detailEpochs[id] ?? 0) + 1;
-        const held = sessionsById[id];
-        if (!row) {
-          delete sessionsById[id];
-          delete staleDetailIds[id];
+      const sessionsChanged = changes.length > 0;
+      const detailChangedIds = frame.detail_changed ?? [];
+      const sessionsById = sessionsChanged ? { ...current.sessionsById } : current.sessionsById;
+      let details = current.details;
+      const editDetail = (id: string, edit: (detail: SessionDetail) => void) => {
+        if (details === current.details) details = { ...details };
+        const detail = { ...details[id], epoch: ++lastDetailEpoch };
+        edit(detail);
+        putDetail(details, id, detail, Boolean(sessionsById[id]));
+      };
+      let conversationVersions = current.conversationVersions;
+      let versionsCloned = false;
+      let onDemandOrder = current.onDemandOrder;
+      let sessionRemovalEpoch = current.sessionRemovalEpoch;
+      const membershipChanges: SessionRow[] = [];
+      const cloneVersions = () => {
+        if (!versionsCloned) {
+          conversationVersions = { ...conversationVersions };
+          versionsCloned = true;
+        }
+      };
+      const removeVersion = (id: string) => {
+        if (id in conversationVersions) {
+          cloneVersions();
           delete conversationVersions[id];
+        }
+      };
+      for (const [id, row] of changes) {
+        const held = sessionsById[id];
+        if (
+          !held &&
+          row &&
+          (row.subagent_parent_id ||
+            row.lifecycle === 'suspended' ||
+            row.capabilities.resume === true ||
+            row.state === 'lost' ||
+            row.state === 'destroyed-with-data-loss')
+        ) {
+          membershipChanges.push(row);
+        }
+        if (held && !row) membershipChanges.push(held);
+        if (!row) {
+          if (held) sessionRemovalEpoch++;
+          delete sessionsById[id];
+          removeVersion(id);
         } else if (held && held.detail !== false && row.detail === false) {
           // Keep the mounted detail row; the summary's fields are newer, the rest refreshes.
           sessionsById[id] = overlaySummary(held, row);
-          staleDetailIds[id] = true;
         } else {
           sessionsById[id] = row;
-          delete staleDetailIds[id];
         }
       }
-      for (const id of frame.detail_changed ?? []) {
-        detailEpochs[id] = (detailEpochs[id] ?? 0) + 1;
+      for (const [id, row] of changes) {
+        const previous = current.sessionsById[id];
+        editDetail(id, detail => {
+          if (row) {
+            delete detail.row;
+            if (previous && previous.detail !== false && row.detail === false) detail.stale = true; else delete detail.stale;
+          } else delete detail.stale;
+        });
+      }
+      if (changes.length) onDemandOrder = onDemandOrder.filter(id => Boolean(details[id]?.row));
+      for (const id of detailChangedIds) {
+        if (!details[id]) continue;
         const held = sessionsById[id];
-        if (held && held.detail !== false) staleDetailIds[id] = true;
+        editDetail(id, detail => {
+          if ((held && held.detail !== false) || (!held && detail.row)) detail.stale = true;
+        });
       }
       for (const [id, version] of Object.entries(frame.conversation_versions ?? {})) {
-        if (sessionsById[id]) conversationVersions[id] = version;
+        if (sessionsById[id] && (conversationVersions[id]?.latest_seq !== version.latest_seq || conversationVersions[id]?.presentation_key !== version.presentation_key)) {
+          cloneVersions();
+          conversationVersions[id] = version;
+        }
       }
       const { sessions: _s, cursor: _c, interned: _i, ...metadata } = frame.metadata as Record<string, unknown>;
+      const needsDerived =
+        changes.length > 0 ||
+        frame.metadata.decision_cards !== undefined ||
+        frame.metadata.launch_failures !== undefined;
       return {
-        sessionsById,
-        staleDetailIds,
-        detailEpochs,
+        sessionsById, details, onDemandOrder, sessionRemovalEpoch,
+        ...catalogEpochs(current, membershipChanges, frame.suspended_sessions_changed === true, frame.children_changed_parents ?? []),
+        ...(needsDerived
+          ? derived(current, sessionsById, changes.map(([id]) => id), frame.metadata.decision_cards ?? current.decisionCards, frame.metadata.launch_failures ?? current.meta?.launch_failures)
+          : {}),
         conversationVersions,
         interned,
         meta: { ...(current.meta as SnapshotMetadata), ...(metadata as Partial<SnapshotMetadata>) },
@@ -373,72 +684,122 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         cursor: frame.cursor,
       };
     });
+    pruneElicitationSubmissionsForSessions(get().sessionsById);
     return true;
   },
 
-  ensureSessionDetail: async id => {
-    const current = get().sessionsById[id];
-    if (!current || (current.detail !== false && !get().staleDetailIds[id])) return current;
-    const active = detailRequests.get(id);
-    if (active) {
-      await active;
-      return get().sessionsById[id];
-    }
-    const epoch = get().detailEpochs[id] ?? 0;
-    const request = (async () => {
-      set(state => ({ detailLoadingIds: { ...state.detailLoadingIds, [id]: true } }));
+  ensureSessionDetail: async (id, options) => {
+    const state = get();
+    // A confirmed-missing session is asked about again only on request (Retry), never automatically.
+    if (!options?.force && state.missingSessions[id]) return undefined;
+    const current = state.sessionsById[id];
+    if (!options?.force && current && current.detail !== false && !state.details[id]?.stale) return current;
+    const active = state.details[id]?.request;
+    if (active) { await active.promise; return selectSessionRow(get(), id); }
+    const generation = bootGeneration;
+    const epoch = state.details[id]?.epoch ?? ++lastDetailEpoch;
+    let resolve!: () => void;
+    let reject!: (error: unknown) => void;
+    const fetching = new AbortController();
+    const token = { promise: new Promise<void>((ok, fail) => { resolve = ok; reject = fail; }), abort: () => fetching.abort() };
+    // This read replaces any queued retry: its own outcome decides whether to read again.
+    set(state => {
+      const details = { ...state.details };
+      putDetail(details, id, { ...state.details[id], epoch, request: token, error: undefined, retry: undefined }, Boolean(state.sessionsById[id]));
+      return { details };
+    });
+    const authoritative = () => generation === bootGeneration && get().details[id]?.request === token;
+    void (async () => {
       try {
-        const result = await getSessionRow(id);
-        if (!result?.row || result.row.id !== id) {
-          throw new Error('The server returned an invalid session detail row');
-        }
+        const result = await getSessionRow(id, fetching.signal);
+        if (!authoritative()) return;
+        if (!result?.row || result.row.id !== id) throw new Error(t('The server returned an invalid session detail row'));
         const row = result.row;
-        let changedMeanwhile = false;
+        let changed = false;
         set(state => {
+          if (!authoritative()) return state;
+          const detail = { ...state.details[id] };
+          changed = detail.epoch !== epoch;
+          detail.error = undefined;
           const held = state.sessionsById[id];
-          if (!held) return state;
-          changedMeanwhile = (state.detailEpochs[id] ?? 0) !== epoch;
-          const { [id]: _error, ...detailErrors } = state.detailErrors;
-          const { [id]: _stale, ...unstale } = state.staleDetailIds;
-          if (!changedMeanwhile) {
-            return { sessionsById: { ...state.sessionsById, [id]: row }, staleDetailIds: unstale, detailErrors };
+          const details = { ...state.details };
+          let onDemandOrder = state.onDemandOrder;
+          if (!held) {
+            detail.row = row;
+            if (changed) detail.stale = true; else delete detail.stale;
+            onDemandOrder = [...onDemandOrder.filter(key => key !== id), id];
+            while (onDemandOrder.length > 64) {
+              const index = onDemandOrder.findIndex(other => other !== id && !(details[other]?.pins));
+              if (index < 0) break;
+              const [evicted] = onDemandOrder.splice(index, 1);
+              const old = { ...details[evicted] };
+              delete old.row;
+              putDetail(details, evicted, old, Boolean(state.sessionsById[evicted]));
+            }
+            details[id] = detail;
+            return { details, onDemandOrder, ...withoutMissing(state, [id]) };
           }
-          // The stream moved while this answer was in flight. A detail row, even an older
-          // one, lets the conversation mount now; the newer summary fields lie over it and
-          // the row stays stale until a later fetch confirms it.
-          if (held.detail !== false) return { detailErrors };
-          return {
-            sessionsById: { ...state.sessionsById, [id]: overlaySummary(row, held) },
-            staleDetailIds: { ...state.staleDetailIds, [id]: true as const },
-            detailErrors,
-          };
+          if (!changed || held.detail === false) {
+            const rows = { ...state.sessionsById, [id]: changed ? overlaySummary(row, held as SessionSummary) : row };
+            if (changed) detail.stale = true; else delete detail.stale;
+            details[id] = detail;
+            return { sessionsById: rows, details, ...withoutMissing(state, [id]), ...derived(state, rows, [id], state.decisionCards, state.meta?.launch_failures) };
+          }
+          details[id] = detail;
+          return { details, ...withoutMissing(state, [id]) };
         });
-        if (changedMeanwhile) scheduleDetailRetry(id);
-        else cancelDetailRetry(id);
+        if (!authoritative()) return;
+        if (changed) scheduleDetailRetry(id); else cancelDetailRetry(id);
+        pruneElicitationSubmissionsForSessions(get().sessionsById);
       } catch (error) {
-        if ((get().detailEpochs[id] ?? 0) !== epoch) {
-          scheduleDetailRetry(id);
-          return;
+        if (!authoritative()) return;
+        // The caller always learns how its read failed. If the session changed meanwhile, the
+        // failure may describe the older state: a 404 then marks nothing missing (only a 404 for
+        // the current state may) and leaves any existing mark; any other failure is read again
+        // after a backoff, unless the session is missing (see `scheduleDetailRetry`).
+        const raced = get().details[id]?.epoch !== epoch;
+        const notFound = error instanceof ApiError && error.status === 404;
+        if (notFound && !raced) {
+          set(state => ({
+            ...dropSessionDetail(state, id),
+            missingSessions: { ...state.missingSessions, [id]: true },
+            missingEpoch: state.missingEpoch + (state.missingSessions[id] ? 0 : 1),
+          }));
+          throw error;
         }
-        set(state => ({ detailErrors: { ...state.detailErrors, [id]: describe(error) } }));
+        set(state => ({ details: { ...state.details, [id]: { ...state.details[id], error: describe(error) } } }));
+        if (raced && !notFound) scheduleDetailRetry(id);
         throw error;
       } finally {
-        set(state => {
-          const { [id]: _done, ...detailLoadingIds } = state.detailLoadingIds;
-          return { detailLoadingIds };
+        if (authoritative()) set(state => {
+          const details = { ...state.details };
+          const detail = { ...details[id] };
+          delete detail.request;
+          putDetail(details, id, detail, Boolean(state.sessionsById[id]));
+          return { details };
         });
       }
-    })();
-    detailRequests.set(id, request);
-    try {
-      await request;
-    } finally {
-      if (detailRequests.get(id) === request) detailRequests.delete(id);
-    }
-    return get().sessionsById[id];
+    })().then(resolve, reject);
+    await token.promise;
+    return selectSessionRow(get(), id);
   },
 
-  dispatchAction: action => postAction(action),
+  dispatchAction: async action => {
+    const result = await postAction(action);
+    if ('session_id' in action && get().details[action.session_id]?.row) {
+      void get().ensureSessionDetail(action.session_id, { force: true }).catch(error => console.warn('Could not refresh session detail', error));
+    }
+    return result;
+  },
+
+  noteDestroyRequested: id => {
+    // An accepted destroy changes what the catalogs list; a 404 refreshes lists through
+    // `missingEpoch` instead, so a repeated 404 for a session already missing refreshes nothing.
+    set(state => {
+      const row = selectSessionRow(state, id);
+      return { ...dropSessionDetail(state, id), sessionRemovalEpoch: state.sessionRemovalEpoch + 1, ...catalogEpochs(state, row ? [row] : [], !row, []) };
+    });
+  },
 
   noteConversationVersion: (id, version) =>
     set(state => {
@@ -460,7 +821,8 @@ function overlaySummary(held: SessionRow, summary: SessionSummary): SessionRow {
     pending_elicitation_ids: _ids,
     ...fields
   } = summary;
-  return { ...held, ...fields } as SessionRow;
+  // `notifications_ignored` is `omitempty` on the wire, so absence means false.
+  return { ...held, ...fields, notifications_ignored: summary.notifications_ignored === true } as SessionRow;
 }
 
 function describe(error: unknown): string {
@@ -483,4 +845,93 @@ function startStream(): void {
 /** The connection the shell shows: an upgrade handoff outranks the stream's own status. */
 export function selectConnection(state: Pick<SessionState, 'upgrading' | 'streamStatus'>): ConnectionState {
   return state.upgrading ? 'upgrading' : state.streamStatus;
+}
+
+export function selectSessionRow(state: Pick<SessionState, 'sessionsById' | 'details'>, id: string): SessionRow | undefined {
+  return state.sessionsById[id] ?? state.details[id]?.row;
+}
+export const selectDetailLoading = (state: SessionState, id: string): boolean => Boolean(state.details[id]?.request);
+// The latest lookup's own failure comes first (a Retry that hit a network error must say so);
+// otherwise a confirmed-missing session reads as an error, except while a lookup is asking again.
+export const selectDetailError = (state: SessionState, id: string): string | undefined =>
+  state.details[id]?.error ?? (state.missingSessions[id] && !state.details[id]?.request ? t('This session no longer exists.') : undefined);
+/**
+ * The row to show for `id`: the store's, else one the caller got elsewhere (a catalog
+ * page, the row a menu opened with), but never once the store knows the session is gone.
+ */
+export function selectSessionRowOr(state: SessionState, id: string, fallback: SessionRow | undefined): SessionRow | undefined {
+  return selectSessionRow(state, id) ?? (state.missingSessions[id] ? undefined : fallback);
+}
+export const selectDetailStale = (state: SessionState, id: string): boolean => state.details[id]?.stale === true;
+export const selectDetailEpoch = (state: SessionState, id: string): number => state.details[id]?.epoch ?? 0;
+
+function derived(state: SessionState, rows: Record<string, SessionRow>, ids: string[], cards: DecisionCard[], failures: SnapshotMetadata['launch_failures'] | undefined, reset = false) {
+  const attentionRowIds = new Set(reset ? [] : state.attentionRowIds);
+  const elicitationRowIds = new Set(reset ? [] : state.elicitationRowIds);
+  for (const id of ids) {
+    const row = rows[id];
+    if (row && attentionSessions([row]).length) attentionRowIds.add(id); else attentionRowIds.delete(id);
+    if (row && ((row.detail === false ? (row.pending_elicitation_count > 0 || (row.pending_elicitation_ids?.length ?? 0) > 0) : (row.pending_elicitations?.length ?? 0) > 0) || row.notification_card?.form?.source === 'elicitation')) elicitationRowIds.add(id); else elicitationRowIds.delete(id);
+  }
+  const counted = new Set(attentionRowIds);
+  for (const card of cards) {
+    const row = rows[card.session_id];
+    if (countsDecisionCard(card, row)) counted.add(row.id);
+  }
+  return { attentionRowIds, elicitationRowIds, attentionCount: counted.size + (failures?.length ?? 0) };
+}
+
+useSessionStore.subscribe((state, previous) => {
+  if (state.sessionsById !== previous.sessionsById && state.attentionRowIds === previous.attentionRowIds) {
+    useSessionStore.setState(derived(state, state.sessionsById, Object.keys(state.sessionsById), state.decisionCards, state.meta?.launch_failures, true));
+    return;
+  }
+  if (state.decisionCards !== previous.decisionCards || state.meta?.launch_failures !== previous.meta?.launch_failures) {
+    const next = derived(state, state.sessionsById, [], state.decisionCards, state.meta?.launch_failures);
+    if (next.attentionCount !== state.attentionCount) useSessionStore.setState({ attentionCount: next.attentionCount });
+  }
+});
+
+function catalogEpochs(state: SessionState, membershipChanges: SessionRow[], suspendedChanged: boolean, changedParents: readonly string[]) {
+  const parents = new Set(changedParents);
+  for (const row of membershipChanges) {
+    if (row.subagent_parent_id) parents.add(row.subagent_parent_id);
+    else suspendedChanged = true;
+  }
+  let childCatalogEpochs = state.childCatalogEpochs;
+  if (parents.size) {
+    childCatalogEpochs = { ...childCatalogEpochs };
+    for (const id of parents) childCatalogEpochs[id] = (childCatalogEpochs[id] ?? 0) + 1;
+  }
+  return {
+    suspendedCatalogEpoch: state.suspendedCatalogEpoch + (suspendedChanged ? 1 : 0),
+    childCatalogEpoch: state.childCatalogEpoch + (parents.size ? 1 : 0),
+    childCatalogEpochs,
+  };
+}
+
+/** `ids` no longer missing, moving `missingEpoch` when that changes anything so lists refresh. */
+function withoutMissing(state: SessionState, ids: string[]): Pick<SessionState, 'missingSessions' | 'missingEpoch'> {
+  const missingSessions = clearMissing(state.missingSessions, ids);
+  return { missingSessions, missingEpoch: state.missingEpoch + (missingSessions === state.missingSessions ? 0 : 1) };
+}
+
+function clearMissing(missing: Record<string, true>, ids: string[]): Record<string, true> {
+  if (!ids.some(id => missing[id])) return missing;
+  const next = { ...missing };
+  for (const id of ids) delete next[id];
+  return next;
+}
+
+/**
+ * Drop the session's cached row and revoke its request; lists are not this helper's business.
+ * A live row the stream still holds keeps its stale flag: failing to read newer detail does not
+ * make the detail it has current.
+ */
+function dropSessionDetail(state: SessionState, id: string) {
+  const details = { ...state.details };
+  const live = Boolean(state.sessionsById[id]);
+  const stale = live && details[id]?.stale ? { stale: true } : {};
+  putDetail(details, id, { epoch: ++lastDetailEpoch, pins: details[id]?.pins, ...stale }, live);
+  return { details, onDemandOrder: state.onDemandOrder.filter(key => key !== id) };
 }

@@ -51,6 +51,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/chat"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 )
 
@@ -184,15 +185,15 @@ func sessionStateFilterFromLetter(letter rune) (filter *SessionStateFilter, ok b
 func (f SessionStateFilter) label() string {
 	switch f {
 	case SessionStateFilterBlocked:
-		return "blocked"
+		return l10n.Tc("session filter", "blocked")
 	case SessionStateFilterWorking:
-		return "working"
+		return l10n.Tc("session filter", "working")
 	case SessionStateFilterIdle:
-		return "idle"
+		return l10n.Tc("session filter", "idle")
 	case SessionStateFilterDone:
-		return "done"
+		return l10n.Tc("session filter", "done")
 	default:
-		return "not idle"
+		return l10n.Tc("session filter", "not idle")
 	}
 }
 
@@ -250,6 +251,9 @@ func (c CarriedLaunchSettings) Annotate(notice string) string {
 // what a copied launch changed. Any other action leaves it as it is.
 func DashboardActionAnnotateLaunchNotice(action DashboardAction, notice string) string {
 	if create, ok := action.(DashboardActionCreateSession); ok {
+		if create.ProviderOfProfile != "" {
+			notice = l10n.F("%s Choosing a profile from %s's provider.", notice, create.ProviderOfProfile)
+		}
 		return create.Carried.Annotate(notice)
 	}
 	return notice
@@ -389,6 +393,8 @@ type DashboardActionCreateSession struct {
 	// its origin.
 	WorkspaceID string
 	ProfileID   string
+	// ProviderOfProfile asks the daemon to resolve placement from this profile.
+	ProviderOfProfile string
 	// Provider is the provider placement; a nonempty ProfileID pins its
 	// selected profile.
 	Provider         *core.QuotaProvider
@@ -738,6 +744,7 @@ type DashboardActionImportSession struct {
 type DashboardActionSearchArchivedSessions struct {
 	RequestID uint64
 	Query     string
+	UserOnly  bool
 }
 
 // DashboardActionLoadResumeRecord fetches the whole record of the Mjolnir row
@@ -757,8 +764,9 @@ type DashboardActionLoadArchivedBrief struct {
 // transcript that match the resume dialog's query, which the preview pane
 // shows in place of the briefing.
 type DashboardActionLoadArchivedHits struct {
-	WikiID string
-	Query  string
+	WikiID   string
+	Query    string
+	UserOnly bool
 }
 
 // DashboardActionRestoreArchivedSession starts a new session carrying a
@@ -1059,21 +1067,21 @@ const (
 func (k SessionOperationKind) Label() string {
 	switch k {
 	case SessionOperationKindLaunching:
-		return "Launch"
+		return l10n.Tc("session operation", "Launch")
 	case SessionOperationKindResuming:
-		return "Resuming"
+		return l10n.T("Resuming")
 	case SessionOperationKindMoving:
-		return "Moving"
+		return l10n.T("Moving")
 	case SessionOperationKindSuspending:
-		return "Suspending"
+		return l10n.T("Suspending")
 	case SessionOperationKindDestroying:
-		return "Destroying"
+		return l10n.T("Destroying")
 	case SessionOperationKindStopping:
-		return "Stopping"
+		return l10n.T("Stopping")
 	case SessionOperationKindConnecting:
-		return "Connecting"
+		return l10n.T("Connecting")
 	default:
-		return "Importing"
+		return l10n.T("Importing")
 	}
 }
 
@@ -1477,6 +1485,17 @@ type DashboardState struct {
 	// gitIdentityFollowup is the new-session action a settled Git identity
 	// check let through; nil when there is none.
 	gitIdentityFollowup DashboardAction
+	// awaitedMachines are machines Settings just added whose first check
+	// has not answered yet, each with whether the configuration has been
+	// seen to hold it (awaitAddedMachines, reportAwaitedMachines). They only
+	// decide a notice: nothing waits on them.
+	awaitedMachines map[string]bool
+	// reopeningWizard is true only while TakeWizardReturn opens the wizard
+	// again, so the wizard keeps the target step it was left from.
+	reopeningWizard bool
+	// wizardReturn is the session wizard to open again when Settings
+	// closes, set by the wizard's own Add machine… (TakeWizardReturn).
+	wizardReturn *wizardReturn
 	// heldUIRequests are dashboard requests (`mj ui`) waiting for the open
 	// dialog to close, oldest first.
 	heldUIRequests         []wiretypes.UiRequest
@@ -1525,6 +1544,10 @@ type DashboardState struct {
 	// and Quota.
 	paneSizes     PaneSizes
 	notifications NotificationsPane
+	// frameSnapshot shares one frame's Priority candidates, entries and
+	// counts between every reader that frame; nil outside a frame, where
+	// each reader computes its own. See prioritySnapshot.
+	frameSnapshot *prioritySnapshot
 	// navigation is the active pane and its assignment, the sole session
 	// selection.
 	navigation        ConversationNavigation

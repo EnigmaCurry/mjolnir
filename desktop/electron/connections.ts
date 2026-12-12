@@ -3,9 +3,11 @@
 // One owner decides "which daemon, at which address, with which session":
 // this class. The proxy asks it for every request, and reports back when the
 // daemon refuses the session or stops answering, so a restarted local daemon
-// (new port, new viewer code) is found again in one place.
+// (on a new port, perhaps refusing the old session) is found again in one
+// place.
 
-import { cookiesFrom, DaemonError, discoverLocal, NotInstalledError, signIn, type Fetch, type MjCommand } from './daemon.ts';
+import { cookiesFrom, DaemonError, discoverLocal, NotInstalledError, OutdatedError, signInLocal, type Fetch, type MjCommand } from './daemon.ts';
+import { t, tf } from './l10n.ts';
 
 export interface StoredConnection {
   id: string;
@@ -22,9 +24,20 @@ export interface Persisted {
 
 export interface ConnectionView {
   id: string;
+  /** The name the person gave a remote daemon. The window names the local one itself, in the language it shows. */
   name: string;
   origin: string;
   local: boolean;
+}
+
+/** Where finding the local daemon has got to, while it is under way. */
+export interface ConnectionProgress {
+  /** finding: looking for `mj`. daemon: `mj` is starting the daemon, or waiting for one to serve. signing-in: the daemon serves. */
+  step: 'finding' | 'daemon' | 'signing-in';
+  /** The last thing `mj` reported while it waited, if anything. */
+  detail: string | null;
+  /** When this attempt began, in milliseconds since the epoch. */
+  since: number;
 }
 
 export interface ConnectionState {
@@ -33,6 +46,10 @@ export interface ConnectionState {
   error: string | null;
   /** The error is that Mjolnir is not installed here, which the app offers to fix. */
   notInstalled: boolean;
+  /** The error is that Mjolnir here is older than this app, which installing fixes too. */
+  outdated: boolean;
+  /** Set while the local daemon is being found. */
+  progress: ConnectionProgress | null;
 }
 
 export interface Target {
@@ -49,6 +66,8 @@ export interface ConnectionsOptions {
   env: NodeJS.ProcessEnv;
   load: () => Promise<Persisted>;
   save: (state: Persisted) => Promise<void>;
+  /** Told whenever what state() answers may have changed. */
+  onChange?: () => void;
 }
 
 export class Connections {
@@ -58,6 +77,8 @@ export class Connections {
   private local: Target | null = null;
   private localError: string | null = null;
   private localMissing = false;
+  private localOutdated = false;
+  private progress: ConnectionProgress | null = null;
   /** The discovery in flight, shared by every caller that needs it. */
   private discovering: Promise<void> | null = null;
   private started: Promise<void> | null = null;
@@ -89,6 +110,9 @@ export class Connections {
     if (this.activeId !== LOCAL_ID && !this.remotes.some(remote => remote.id === this.activeId)) {
       this.activeId = LOCAL_ID;
     }
+    // A window that asked before the saved connections were read learns
+    // which daemon it is waiting for.
+    this.options.onChange?.();
     if (this.activeId === LOCAL_ID) await this.refreshLocal();
   }
 
@@ -101,7 +125,14 @@ export class Connections {
       activeId: this.activeId === LOCAL_ID && !this.local ? null : this.activeId,
       error: this.activeId === LOCAL_ID ? this.localError : null,
       notInstalled: this.activeId === LOCAL_ID && this.localMissing,
+      outdated: this.activeId === LOCAL_ID && this.localOutdated,
+      progress: this.activeId === LOCAL_ID ? this.progress : null,
     };
+  }
+
+  private report(progress: ConnectionProgress | null): void {
+    this.progress = progress;
+    this.options.onChange?.();
   }
 
   /** Where the next request goes, or null when no daemon is connected. */
@@ -122,19 +153,28 @@ export class Connections {
   refreshLocal(): Promise<void> {
     if (!this.discovering) {
       this.discovering = (async () => {
+        const since = Date.now();
+        this.report({ step: 'finding', detail: null, since });
         try {
           const command = await this.options.findLocal();
-          const daemon = await discoverLocal(command, this.options.env);
-          const cookie = await signIn(this.options.fetch, daemon.origin, daemon.viewerCode);
+          this.report({ step: 'daemon', detail: null, since });
+          const daemon = await discoverLocal(command, this.options.env, line => this.report({ step: 'daemon', detail: line, since }));
+          this.report({ step: 'signing-in', detail: null, since });
+          // The credential signs in once and is not kept: the session cookie
+          // is what every later request carries.
+          const cookie = await signInLocal(this.options.fetch, daemon);
           this.local = { origin: daemon.origin, cookie };
           this.localError = null;
           this.localMissing = false;
+          this.localOutdated = false;
         } catch (error) {
           this.local = null;
           this.localMissing = error instanceof NotInstalledError;
-          this.localError = error instanceof DaemonError ? error.message : `Could not reach the local daemon: ${String(error)}`;
+          this.localOutdated = error instanceof OutdatedError;
+          this.localError = error instanceof DaemonError ? error.message : tf('Could not reach the local daemon: %s', String(error));
         } finally {
           this.discovering = null;
+          this.report(null);
         }
       })();
     }
@@ -169,16 +209,16 @@ export class Connections {
       const url = new URL(/^https?:\/\//i.test(input.url) ? input.url : `https://${input.url}`);
       origin = url.origin;
     } catch {
-      return 'That is not a valid address. Use the form https://host:port.';
+      return t('That is not a valid address. Use the form https://host:port.');
     }
     try {
       const response = await this.options.fetch(`${origin}/auth/session`);
       const body = (await response.json().catch(() => null)) as { signed_in?: unknown } | null;
       if (!response.ok || typeof body?.signed_in !== 'boolean') {
-        return `${origin} answered, but not as a Mjolnir daemon (HTTP ${response.status}).`;
+        return tf('%s answered, but not as a Mjolnir daemon (HTTP %d).', origin, response.status);
       }
     } catch (error) {
-      return `Could not reach ${origin}: ${error instanceof Error ? error.message : String(error)}`;
+      return tf('Could not reach %s: %s', origin, error instanceof Error ? error.message : String(error));
     }
     const id = `remote-${Date.now().toString(36)}`;
     this.remotes.push({ id, name: input.name || new URL(origin).hostname, origin, cookie: null });

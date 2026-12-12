@@ -292,7 +292,7 @@ func validateMachines(machines map[MachineID]Machine) error {
 	}
 	for index, current := range ssh {
 		for _, other := range ssh[:index] {
-			if sshConnectionEqual(other.connection, current.connection) {
+			if SSHConnectionEqual(other.connection, current.connection) {
 				return fmt.Errorf("machines %s and %s describe the same host",
 					debugString(string(other.id)), debugString(string(current.id)))
 			}
@@ -637,7 +637,7 @@ func sshMachineID(machines map[MachineID]Machine, ssh SshConnection, workspacePr
 	if current, ok := machine.(MachineSsh); ok && workspacePrefix != nil &&
 		current.WorkspacePrefix != *workspacePrefix {
 		slog.Warn("keeping the workspace directory already set for this machine and ignoring the one on this runtime",
-			"machine", string(id), "target", targetID)
+			"machine_id", string(id), "target_id", targetID)
 	}
 	foldBuildCache(&machine, buildCache, string(id), targetID)
 	machines[id] = machine
@@ -657,7 +657,7 @@ func foldBuildCache(machine *Machine, buildCache *TargetBuildCache, machineID, t
 		machineSetBuildCache(machine, cloneTargetBuildCache(buildCache))
 	case !targetBuildCacheEqual(*existing, *buildCache):
 		slog.Warn("keeping the build cache settings already set for this machine and ignoring the ones on this runtime",
-			"machine", machineID, "target", targetID)
+			"machine_id", machineID, "target_id", targetID)
 	}
 }
 
@@ -739,7 +739,7 @@ func awsMachine(target TargetTemplate) (Machine, bool) {
 // machine may hold a given connection, so the connection alone identifies it.
 func findSSHMachine(machines map[MachineID]Machine, ssh SshConnection) (MachineID, bool) {
 	for _, id := range sortedKeys(machines) {
-		if machine, ok := machines[id].(MachineSsh); ok && sshConnectionEqual(machine.SSH, ssh) {
+		if machine, ok := machines[id].(MachineSsh); ok && SSHConnectionEqual(machine.SSH, ssh) {
 			return id, true
 		}
 	}
@@ -867,9 +867,9 @@ func (s StoredTargetNitro) MarshalJSON() ([]byte, error)  { return marshalStored
 // configBlank is Rust's `value.trim().is_empty()`.
 func configBlank(value string) bool { return strings.TrimSpace(value) == "" }
 
-// sshConnectionEqual is SshConnection's PartialEq: an absent list equals an
+// SSHConnectionEqual is SshConnection's PartialEq: an absent list equals an
 // empty one, as Rust's empty Vec does.
-func sshConnectionEqual(a, b SshConnection) bool {
+func SSHConnectionEqual(a, b SshConnection) bool {
 	return a.Host == b.Host && a.Os == b.Os && configOptionalEqual(a.User, b.User) && configOptionalEqual(a.IdentityFile, b.IdentityFile) &&
 		slices.Equal(a.ExtraArgs, b.ExtraArgs)
 }
@@ -913,7 +913,7 @@ func machineEqual(a, b Machine) bool {
 		return ok && optionalTargetBuildCacheEqual(a.TargetBuildCache, b.TargetBuildCache)
 	case MachineSsh:
 		b, ok := b.(MachineSsh)
-		return ok && sshConnectionEqual(a.SSH, b.SSH) && a.WorkspacePrefix == b.WorkspacePrefix &&
+		return ok && SSHConnectionEqual(a.SSH, b.SSH) && a.WorkspacePrefix == b.WorkspacePrefix &&
 			optionalTargetBuildCacheEqual(a.TargetBuildCache, b.TargetBuildCache)
 	case MachineAwsEc2:
 		b, ok := b.(MachineAwsEc2)

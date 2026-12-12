@@ -1138,7 +1138,7 @@ func answerArchitectureForm(t *testing.T, harness core.HarnessKind, finishBefore
 		t.Fatalf("reply %v, want %q", resolution.Reply, wantReply)
 	}
 
-	relay, err := DurableRelayOpen(t.TempDir(), "elicitation-echo", "1.0.0")
+	relay, err := openRelay(t, t.TempDir(), "elicitation-echo", "1.0.0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1740,7 +1740,12 @@ func silentAfterPromptBridgeWithLateReply(t *testing.T, stream io.ReadWriteClose
 		var response any
 		switch {
 		case method == "initialize":
-			response = acpTestsResult(id, map[string]any{"protocolVersion": 1})
+			// The tests here read the next warning as the stall's, so the
+			// bridge takes the standing instructions as the pinned adapters do.
+			response = acpTestsResult(id, map[string]any{
+				"protocolVersion":   1,
+				"agentCapabilities": map[string]any{"sessionCapabilities": map[string]any{"systemPrompt": map[string]any{}}},
+			})
 		case (method == "session/new" || method == "session/load") && childTraffic:
 			response = acpTestsResult(id, map[string]any{"sessionId": "scripted", "modes": map[string]any{
 				"currentModeId": "auto", "availableModes": []any{map[string]any{"id": "auto", "name": "Auto"}},
@@ -1841,12 +1846,15 @@ func waitForBridgePrompt(t *testing.T, observed <-chan string, methods *[]string
 // `session/prompt` at once, reporting each prompt's text so a test can tell
 // which prompts reached it.
 func promptEchoingBridge(t *testing.T, stream io.ReadWriteCloser, observed chan<- string) {
-	promptEchoingBridgeReporting(t, stream, observed, nil)
+	promptEchoingBridgeReporting(t, stream, observed, nil, nil)
 }
 
 // promptEchoingBridgeReporting is promptEchoingBridge that names itself
-// agentVersion in `initialize`; nil names no version.
-func promptEchoingBridgeReporting(t *testing.T, stream io.ReadWriteCloser, observed chan<- string, agentVersion *string) {
+// agentVersion in `initialize`; nil names no version. A non-nil readAt is
+// called with each request's method as the bridge reads it, before it
+// answers, for a test that times the worker by when the bridge saw it rather
+// than by when the test got round to the report.
+func promptEchoingBridgeReporting(t *testing.T, stream io.ReadWriteCloser, observed chan<- string, agentVersion *string, readAt func(string)) {
 	bridge := acpTestsBridge(stream)
 	for {
 		request, ok := bridge.next(t)
@@ -1857,22 +1865,28 @@ func promptEchoingBridgeReporting(t *testing.T, stream io.ReadWriteCloser, obser
 		if !ok {
 			continue
 		}
+		report := func(label string) {
+			if readAt != nil {
+				readAt(label)
+			}
+			observed <- label
+		}
 		id := request["id"]
 		var response any
 		switch method {
 		case "initialize":
-			observed <- method
+			report(method)
 			result := map[string]any{"protocolVersion": 1}
 			if agentVersion != nil {
 				result["agentInfo"] = map[string]any{"name": "opencode", "version": *agentVersion}
 			}
 			response = acpTestsResult(id, result)
 		case "session/new", "session/load":
-			observed <- method
+			report(method)
 			response = acpTestsResult(id, map[string]any{"sessionId": "scripted"})
 		case "session/prompt":
 			text, _ := acpTestsString(acpTestsGet(request, "params", "prompt", 0, "text"))
-			observed <- "session/prompt:" + text
+			report("session/prompt:" + text)
 			response = acpTestsResult(id, map[string]any{"stopReason": "end_turn"})
 		default:
 			continue
@@ -2091,8 +2105,7 @@ func exerciseImageSteering(t *testing.T, withImages bool, steeringOutcome string
 		t.Fatalf("steer idle behavior %v", acpTestsGet(steering, "params", "_meta"))
 	}
 	if steeringOutcome == "hold" {
-		// Rust advances a paused clock past the 30-second acknowledgement
-		// bound; Go waits for it in real time.
+		// Wait until the acknowledgement deadline has elapsed.
 		acpTestsWaitForEventWithin(t, events, 30*time.Second+ioTimeout, func(event core.RuntimeEvent) bool {
 			_, ok := event.(core.RuntimeEventSteeringUnconfirmed)
 			return ok

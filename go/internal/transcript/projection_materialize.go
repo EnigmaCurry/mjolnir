@@ -103,6 +103,7 @@ func MaterializedSessionFromEntries(
 		AppliedEventOrdinal: latestSeq,
 		AppliedEventDigest:  appliedEventDigest,
 		LastActivityAtMs:    lastActivityAtMs,
+		LastAgentTextAtMs:   latestAgentTextAtMs(transcript),
 		Execution:           execution,
 		Configuration:       configuration,
 		Transcript:          transcript,
@@ -111,6 +112,16 @@ func MaterializedSessionFromEntries(
 		// Imported transcripts have no relay command journal, so no turn
 		// identity can be reconstructed for them.
 	}
+}
+
+func latestAgentTextAtMs(items []*core.TranscriptItem) *int64 {
+	var latest *int64
+	for _, item := range items {
+		if item.HasAgentText() && (latest == nil || item.LastChangedAtMs > *latest) {
+			latest = &item.LastChangedAtMs
+		}
+	}
+	return latest
 }
 
 // entryBaseID is the stable identity an entry asks for before duplicates
@@ -472,7 +483,7 @@ func canonicalItemShared(item *core.TranscriptItem) core.CanonicalTranscriptItem
 	case core.TranscriptBodyPlanProposal:
 		body = core.CanonicalTranscriptBodyPlanProposal{ProposalID: source.ProposalID, Plan: source.Plan}
 	case core.TranscriptBodySystem:
-		body = core.CanonicalTranscriptBodySystem{Text: source.Text}
+		body = core.CanonicalTranscriptBodySystem{Text: source.Text, Words: source.Words}
 	}
 	return core.CanonicalTranscriptItem{
 		StableID:                  item.StableID,
@@ -506,6 +517,7 @@ func MaterializedSessionFromCanonical(sessionID string, canonical *core.Canonica
 		AppliedEventOrdinal: canonical.EventFrontier,
 		AppliedEventDigest:  canonical.EventFrontierDigest,
 		LastActivityAtMs:    canonical.Session.LastActivityAtMs,
+		LastAgentTextAtMs:   latestAgentTextAtMs(transcript),
 		Execution:           execution,
 		SessionTitle:        canonical.Session.SessionTitle,
 		Configuration:       cloneSessionConfiguration(canonical.Session.Configuration),
@@ -561,7 +573,7 @@ func MaterializedTranscriptItemFromCanonical(item *core.CanonicalTranscriptItem)
 	case core.CanonicalTranscriptBodyPlanProposal:
 		body = core.TranscriptBodyPlanProposal{ProposalID: source.ProposalID, Plan: source.Plan}
 	case core.CanonicalTranscriptBodySystem:
-		body = core.TranscriptBodySystem{Text: source.Text}
+		body = core.TranscriptBodySystem{Text: source.Text, Words: source.Words}
 	}
 	return core.TranscriptItem{
 		StableID:                  item.StableID,

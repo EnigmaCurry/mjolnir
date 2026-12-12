@@ -736,8 +736,7 @@ func (p PendingElicitations) resolve(id string, response core.ElicitationRespons
 		return entry.bridge == p.bridge.id && entry.question.ID == id && acp
 	})
 	if index < 0 {
-		// fork: share the exact suffix with core.IsElicitationAlreadyResolvedMessage.
-		return fmt.Errorf("elicitation %s"+core.ElicitationNoLongerPendingSuffix, sessionConfigDebugString(id))
+		return core.ElicitationNotPending{ElicitationID: id}
 	}
 	answer, err := state.pending[index].question.HarnessResponse(response)
 	if err != nil {

@@ -164,7 +164,7 @@ func TestGoldenSettingsRoot(t *testing.T) {
 	fmt.Fprintf(&output, "saved theme: %s\n", savedConfig.Theme.Label())
 	appendSetupState(&output, "active theme before save acknowledgement", themed, 100, 30)
 	fmt.Fprintf(&output, "%s\n", setupRenderedThemeColors(t, themed, core.UiThemeMidnight))
-	themed.SetupSaved(saved.Generation, savedConfig, nil)
+	themed.SetupSaved(saved.Generation, savedConfig, false, nil)
 	appendSetupState(&output, "Light theme after save acknowledgement", themed, 100, 30)
 	fmt.Fprintf(&output, "%s\n", setupRenderedThemeColors(t, themed, core.UiThemeLight))
 	themed.BeginSetup()
@@ -212,7 +212,7 @@ func TestGoldenSettingsRoot(t *testing.T) {
 		themed.HandleKey(key(tea.KeyTab))
 		saved, savedConfig := setupSave(t, themed, "Settings save")
 		fmt.Fprintf(&output, "saved theme: %s\n", savedConfig.Theme.Label())
-		themed.SetupSaved(saved.Generation, savedConfig, nil)
+		themed.SetupSaved(saved.Generation, savedConfig, false, nil)
 		fmt.Fprintf(&output, "%s after save acknowledgement: %s\n", target.Label(),
 			setupRenderedThemeColors(t, themed, chat.Resolve(target, false, chat.TerminalBackground()).Theme))
 		themed.BeginSetup()
@@ -278,7 +278,7 @@ func TestGoldenBuildCache(t *testing.T) {
 		t.Fatalf("machine settings: %v", err)
 	}
 	fmt.Fprintf(&output, "saved machine.local: %s\n", setupValueDisplay(machine))
-	savedSize.SetupSaved(save.Generation, saved, nil)
+	savedSize.SetupSaved(save.Generation, saved, false, nil)
 	savedSize.BeginSetup()
 	for _, name := range cachePath {
 		setupChooseByKeyboard(t, savedSize, name)
@@ -409,11 +409,39 @@ func TestGoldenMachinesWithoutRuntimes(t *testing.T) {
 	dashboard.BeginSetup()
 	setupChoose(t, dashboard, "machines")
 	dashboard.HandleKey(key('a'))
-	dashboard.HandlePaste("builder")
-	dashboard.HandleKey(key(tea.KeyEnter))
-	setupChoose(t, dashboard, "host")
-	dashboard.HandlePaste("builder.example.test")
-	dashboard.HandleKey(key(tea.KeyEnter))
+	appendSetupState(&output, "Add machine asks for the SSH destination", dashboard, 140, 34)
+	// The destination is all a machine needs: it names the machine after
+	// the host and fills in the host and the user. The machine is then
+	// asked what it can run, and only it.
+	dashboard.HandlePaste("dev@builder.example.test")
+	check, ok := dashboard.HandleKey(key(tea.KeyEnter)).(DashboardActionDiscoverSetup)
+	if !ok || len(check.Machines) != 1 || check.Machines[0].First != "builder" {
+		t.Fatalf("adding a machine asks that machine what it runs, got %#v", check)
+	}
+	appendSetupState(&output, "the destination names the machine, and the machine is asked what it can run", dashboard, 140, 34)
+	// A key press while it is being asked does not ask it about its build
+	// cache as well: that question waits for the answer.
+	if action := dashboard.HandleKey(key(tea.KeyDown)); !setupActionIsNone(action) {
+		t.Fatalf("a second question was put to a machine still answering the first: %#v", action)
+	}
+	dashboard.SetupDiscovered(check.Generation, SetupDetection{
+		ProfileReadiness: map[string]*string{},
+		Scope:            DetectScopeRuntimes,
+		Config:           core.DefaultConfig(),
+		Machines: []wiretypes.MachineRuntimeProbe{{
+			MachineID: "builder",
+			Machine:   check.Machines[0].Second,
+			Finding: wiretypes.MachineFindingUnreachable{
+				Detail:      "`ssh dev@builder.example.test true` failed: Permission denied (publickey)",
+				Remediation: "Install your public key on the host with `ssh-copy-id dev@builder.example.test`.",
+			},
+		}},
+	}, nil)
+	appendSetupState(&output, "a machine that refuses the connection says why and how to fix it", dashboard, 140, 34)
+	// It did not answer, so its build cache is not asked about either.
+	if action := dashboard.HandleKey(key(tea.KeyDown)); !setupActionIsNone(action) {
+		t.Fatalf("a machine that refused was asked again: %#v", action)
+	}
 	setupActivate(t, dashboard, SetupControlBack)
 	appendSetupState(&output, "machines without a runtime say why", dashboard, 140, 34)
 
@@ -506,6 +534,41 @@ func TestGoldenMachinesWithoutRuntimes(t *testing.T) {
 	dashboard.HandleKey(key(tea.KeyEscape))
 	setupChoose(t, dashboard, "machines")
 	appendSetupState(&output, "only the unreachable machine still lacks a runtime", dashboard, 140, 34)
+
+	// The machine's page says what it answered last, whichever run asked.
+	setupChoose(t, dashboard, "builder")
+	appendSetupState(&output, "the machine's page says what it answered and what was added", dashboard, 140, 34)
+	// Test asks it again; its runtimes are listed already, so
+	// the answer adds none.
+	dialog = setupDialog(t, dashboard)
+	dialog.form.Focus(SetupControlCheckMachine)
+	again, ok := dashboard.HandleKey(key(tea.KeyEnter)).(DashboardActionDiscoverSetup)
+	if !ok || len(again.Machines) != 1 || again.Machines[0].First != "builder" {
+		t.Fatalf("Test asks the open machine, got %#v", again)
+	}
+	dashboard.SetupDiscovered(again.Generation, SetupDetection{
+		ProfileReadiness: map[string]*string{},
+		Scope:            DetectScopeRuntimes,
+		Config:           core.DefaultConfig(),
+		Machines: []wiretypes.MachineRuntimeProbe{{
+			MachineID: "builder",
+			Machine:   again.Machines[0].Second,
+			Finding: wiretypes.MachineFindingAnswered{
+				Runtimes: []wiretypes.DaemonPair[string, core.TargetTemplate]{
+					{First: "builder", Second: core.TargetTemplateSshBare{
+						SSH:             builder.SSH,
+						Permissions:     core.PermissionModeGuardian,
+						WorkspacePrefix: core.DefaultWorkspacePrefix,
+					}},
+				},
+			},
+		}},
+	}, nil)
+	appendSetupState(&output, "Test asks again and adds nothing twice", dashboard, 140, 34)
+	dialog = setupDialog(t, dashboard)
+	if runtimes := client.MachineRuntimeIDs(dialog.draft, "builder"); !slices.Equal(runtimes, []string{"builder", "builder-docker"}) {
+		t.Fatalf("builder's runtimes = %v", runtimes)
+	}
 	core.AssertGolden(t, setupGoldenDirectory, "machines-without-runtimes", output.String())
 }
 
@@ -656,6 +719,12 @@ func TestGoldenGlobalSubagentDiscoveryAndSave(t *testing.T) {
 	if !saved.Subagents.IsConfigured() || saved.Subagents.Subtle[0].Model != "smarter" || saved.Subagents.Oracle[0].Model != "smarter" {
 		t.Fatalf("subagents = %#v", saved.Subagents)
 	}
+	// Exercise the warning without changing the golden's dialog flow.
+	warningDashboard := setupAt(t, "subagents")
+	warningDashboard.SetupSaved(setupDialog(t, warningDashboard).generation, saved, true, nil)
+	if notice, _ := warningDashboard.Notice(); !strings.HasPrefix(notice, "Saved — Before-push review is enabled by default") {
+		t.Fatalf("missing leading warning: %s", notice)
+	}
 	dialog.saving = false
 	dialog.path = []string{"subagents"}
 	setupValueInsert(&dialog.draft, []string{"subagents"}, "straightforward", []any{})
@@ -681,7 +750,7 @@ func TestGoldenGlobalSubagentDiscoveryAndSave(t *testing.T) {
 	if validation == nil {
 		t.Fatal("a cleared straightforward choice validates")
 	}
-	dashboard.SetupSaved(save.Generation, core.Config{}, errors.New(validation.Error()))
+	dashboard.SetupSaved(save.Generation, core.Config{}, false, errors.New(validation.Error()))
 	dialog = setupDialog(t, dashboard)
 	if !slices.Equal(dialog.path, []string{"subagents"}) {
 		t.Fatalf("path = %v", dialog.path)

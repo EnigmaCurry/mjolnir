@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 )
 
 // MailboxHookRequestTimeoutSecs is the per-request deadline for a hook's
@@ -128,23 +130,30 @@ func (e *MailboxEvent) MessageText() (string, bool) {
 }
 
 // MessageLabel is the human sender label; the event retains the complete
-// session identity.
-func (e *MailboxEvent) MessageLabel() string {
-	sender := "external source"
-	if _, ok := e.Body.(MailboxEventBodyParentMessage); ok {
-		sender = "your parent agent"
-	} else if body, ok := e.Body.(MailboxEventBodySessionMessage); ok {
-		if body.From.Type == SenderSession {
-			sender = body.From.Title
-			if strings.TrimSpace(body.From.Title) == "" {
-				sender = body.From.ID
-			}
-		} else {
-			sender = "the user"
+// session identity. It is in English: the API, the web viewer's history and
+// the session wiki carry it.
+func (e *MailboxEvent) MessageLabel() string { return e.messageLabel(l10n.For(l10n.English)) }
+
+// DisplayMessageLabel is MessageLabel in the interface's language, for the
+// terminal's conversation view.
+func (e *MailboxEvent) DisplayMessageLabel() string { return e.messageLabel(l10n.Current()) }
+
+func (e *MailboxEvent) messageLabel(l l10n.Localizer) string {
+	switch body := e.Body.(type) {
+	case MailboxEventBodyParentMessage:
+		return l.T("Message from your parent agent")
+	case MailboxEventBodySessionMessage:
+		if body.From.Type != SenderSession {
+			return l.T("Message from the user")
 		}
+		sender := body.From.Title
+		if strings.TrimSpace(body.From.Title) == "" {
+			sender = body.From.ID
+		}
+		return l.F("Message from %s", strings.Join(mailboxLines(SanitizeTerminalText(sender)), " "))
+	default:
+		return l.T("Message from external source")
 	}
-	sender = strings.Join(mailboxLines(SanitizeTerminalText(sender)), " ")
-	return "Message from " + sender
 }
 
 func (e *MailboxEvent) legacyRepresentation() legacyMailboxEvent {
@@ -428,7 +437,10 @@ func (b MailboxEventBodyOperatorBack) MinimumRelayProtocol() uint32 {
 	return RelayOperatorAwayProtocol
 }
 
-func (MailboxEventBodyReviewVerdict) MinimumRelayProtocol() uint32 {
+func (b MailboxEventBodyReviewVerdict) MinimumRelayProtocol() uint32 {
+	if findings, ok := b.Verdict.(ReviewVerdictFindings); ok && findings.Evidence.Checkin != nil && *findings.Evidence.Checkin == ReviewCheckinTargetCard {
+		return RelayReviewCheckinCardProtocol
+	}
 	return RelayPushReviewProtocol
 }
 
@@ -996,7 +1008,7 @@ func DescribeMailboxEvent(event *MailboxEvent) MailboxEventDescription {
 						n = *evidence.ChainRound
 					}
 					prefix := fmt.Sprintf("STOP — Round %d of this review chain without a clean verdict. Repeated rounds usually signal a fragile design, not just isolated bugs. Further `request_review` and `override_review` calls for %s are paused until", n, b.Repository)
-					options := "When you form options, look for: a structural change that removes the whole category of recurring findings by design, not one more patch per case; a simpler design that accepts a stated limitation in rare corner cases; paths that are almost the same and could become one shared path; and a clean subset that could be pushed first while the tricky pieces keep iterating."
+					options := "When you form options, look for: a structural change that removes the whole category of recurring findings by design, not one more patch per case; a simpler design that accepts a stated limitation in rare corner cases; paths that are almost the same and could become one shared path; and a clean subset that could be pushed first while the tricky pieces keep iterating. Say why your recommendation beats the strongest alternative after checking it against the code, and name what it gives up. If `ask_oracle` is available, consult it on your recommendation and the strongest alternative, and add its verdict to the check-in in one line (`Oracle: agree | conditional | flip — <reason>`)."
 					switch *evidence.Checkin {
 					case ReviewCheckinTargetUser:
 						if len(evidence.CheckinDecisionIDs) != 0 {
@@ -1013,6 +1025,8 @@ func DescribeMailboxEvent(event *MailboxEvent) MailboxEventDescription {
 							break
 						}
 						footer = fmt.Sprintf("%s the user replies. Do not patch further or start a redesign on your own. Review the recurring findings across rounds. %s Report the evidence and options to the user (even if you judge a design rethink is required), ask for approval on how to proceed, and end your turn with that report (an answer to a question tool does not resume reviews).", prefix, options)
+					case ReviewCheckinTargetCard:
+						footer = fmt.Sprintf("%s the user answers a review check-in card. Freeze edits to the paused root and review recurring findings across rounds. %s Call `propose_decision` with `review_checkin: true` (and `review_root` if multiple roots are paused), concrete situation-specific options and trade-offs, recurring findings, evidence, and your recommendation. Continue independent work on other worktrees, subagents, or disjoint tasks while waiting.", prefix, options)
 					case ReviewCheckinTargetParent:
 						footer = fmt.Sprintf("%s your parent replies. Do not patch further or start a redesign on your own. Wait for or close any running workers. %s Summarize the recurring findings, evidence, and recommendation (even if you judge a design rethink is required), and call `handback` to check in with your parent agent for approval.", prefix, options)
 					}

@@ -91,12 +91,12 @@ func TestStartupFinishesOnlyDestroysThatFailed(t *testing.T) {
 	failed := podmanController(core.SessionStateError)
 	id := "0123456789abcdef0123456789abcdef"
 	destruction := core.DestructionFailurePrefix + "; the daemon log records the reason"
-	failed.State.Sessions.GetMut(id).LastError = &destruction
+	failed.State.Sessions.GetMut(id).SetLastFailure(core.SessionFailureDestruction, destruction)
 	if got := len(InterruptedDestroySessionIDs(&failed)); got != 1 {
 		t.Fatalf("a failed destroy is finished at startup: %d", got)
 	}
 	closing := core.CloseFailurePrefix + "; the daemon log records the reason"
-	failed.State.Sessions.GetMut(id).LastError = &closing
+	failed.State.Sessions.GetMut(id).SetLastFailure(core.SessionFailureClose, closing)
 	if ids := InterruptedDestroySessionIDs(&failed); len(ids) != 0 {
 		t.Fatalf("a failed close is not destroyed on the person's behalf: %v", ids)
 	}
@@ -229,9 +229,6 @@ func TestStaleWorkerDiagnosisIsNotPublishedAfterATerminalPollError(t *testing.T)
 
 // Hard-won: #1432: removing a PAT override left its old copy in local workers.
 func TestCredentialSyncCoversEveryHarnessOnThisMachineAsInAContainer(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("#1300: fails on a Windows controller")
-	}
 	directory := t.TempDir()
 	for _, kind := range core.HarnessKindAll {
 		ctrl := podmanController(core.SessionStateRunning)
@@ -263,6 +260,11 @@ func TestCredentialSyncCoversEveryHarnessOnThisMachineAsInAContainer(t *testing.
 			t.Fatalf("%v: skills scope %v", kind, inContainer[0].SkillsScope)
 		}
 
+		if runtime.GOOS == "windows" {
+			// The local bare worker root below is a POSIX one; its Windows form
+			// is Milestone 5 of .agents/plans/windows-local-sessions.md.
+			continue
+		}
 		workerRoot := filepath.Join(directory, "workers", kind.ID(), sessionID)
 		requireNoError(t, os.MkdirAll(filepath.Join(workerRoot, "profile"), 0o777))
 		session = ctrl.State.Sessions.GetMut(sessionID)

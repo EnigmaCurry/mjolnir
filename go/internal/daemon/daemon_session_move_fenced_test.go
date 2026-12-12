@@ -1,10 +1,11 @@
 // Port of `RuntimeState::move_test_runtime` and the inline test module
 // `fenced_recovery_tests` of mj-daemon/src/daemon/session_move.rs.
 //
-// Almost every test here saves a fenced in-place Move through the controller's
-// `in_place_fixture`, `in_place_operation` and `source_recovery_operation`
-// (mj-controller's move_session/test_fixtures.rs), whose bodies are not ported
-// yet: such a test skips, naming the stub, until they are. A stub reached
+// Almost every test here saves a fenced in-place Move of the session
+// fencedRecordedSource records, through the controller's `in_place_operation`
+// and `source_recovery_operation` (mj-controller's
+// move_session/test_fixtures.rs). A test that reaches a stub of a unit not
+// ported yet skips, naming the stub, until it is. A stub reached
 // inside a lifecycle goroutine cannot be caught by `skipWhenUnported`; the
 // two tests that run the controller's own recovery watch the daemon's log for
 // that panic instead (`captureUnportedPanics`).
@@ -69,6 +70,23 @@ func fencedIsolated(t *testing.T) bool {
 	return false
 }
 
+// fencedIsolatedOnEachPlacement is fencedIsolated, once on each placement
+// this host runs.
+func fencedIsolatedOnEachPlacement(t *testing.T) bool {
+	t.Helper()
+	if _, isChild := os.LookupEnv(fencedRecoveryChild); isChild {
+		return true
+	}
+	for _, placement := range fencedPlacements() {
+		runIsolatedChild(t, targets.NewIsolatedTest(targets.TestName(fencedRecoveryModule, t.Name())).
+			Env(fencedRecoveryChild, "1").
+			Env(fencedPlacementKey, string(placement)).
+			Env("MJ_INSTANCE", "fenced-recovery-test").
+			IsolatedStore(t.TempDir()))
+	}
+	return false
+}
+
 // installFencedWriter is `install_isolated_test_writer`: the writer goes when
 // the test ends.
 func installFencedWriter(t *testing.T) {
@@ -110,19 +128,43 @@ func fencedFailingRuntime(t *testing.T) (*RuntimeState, *WorkerUpgradeCoordinato
 	return state, upgrades, channels
 }
 
+// fencedRecordedSource records the session an in-place Move moves, as
+// `in_place_fixture` does, for a test that reaches only the store and the
+// daemon's recovery bookkeeping: running on the Move's source profile, with
+// both of the Move's profiles configured. Rust uses `in_place_fixture` itself,
+// which also stages a local bare worker these tests never start. The session
+// is in a Docker container instead, a target a Windows controller runs too
+// (#1291); nothing here reaches it.
+func fencedRecordedSource(t *testing.T) controller.Controller {
+	t.Helper()
+	container, err := core.ResourceName(core.LatchRelaySession)
+	fencedMustNoError(t, "name the session's container", err)
+	session := store.CheckpointTestSession(core.LatchRelaySession)
+	session.HarnessKind = core.HarnessKindClaude
+	session.LastProfile = controller.InPlaceSourceProfile
+	session.TargetTemplateID = "docker"
+	session.Target = core.TargetLocatorLocalDocker{ContainerID: container}
+	session.State = core.SessionStateRunning
+	fencedSaveSession(t, &session)
+	config := core.DefaultConfig()
+	home := t.TempDir()
+	config.Profiles[controller.InPlaceSourceProfile] = core.NewHarnessProfile(core.HarnessKindClaude, filepath.Join(home, "source"))
+	config.Profiles[controller.InPlaceDestinationProfile] = core.NewHarnessProfile(core.HarnessKindClaude, filepath.Join(home, "destination"))
+	config.Targets["docker"] = core.TargetTemplateLocalDocker{ContainerTemplate: core.ContainerTemplate{
+		Image:            core.DefaultSessionImage,
+		PullPolicy:       core.ImagePullPolicyAuto,
+		WorkspaceStorage: core.PodmanWorkspaceStoragePodmanVolume{},
+	}}
+	state := core.NewStateState()
+	state.Sessions.Insert(core.LatchRelaySession, session)
+	return controller.Controller{Config: config, State: state}
+}
+
 // fencedSaveFencedMove is `save_fenced_move`.
 func fencedSaveFencedMove(t *testing.T, phase core.MovePhase, queueAdmissionStarted bool) core.MoveOperation {
 	t.Helper()
-	fixture := controller.TestFixturesInPlaceFixture(core.HarnessKindClaude, core.HarnessKindClaude)
-	source := fixture.Controller.State.Sessions.GetShared(core.LatchRelaySession)
-	if source == nil {
-		t.Fatalf("the fixture has no session %s", core.LatchRelaySession)
-	}
-	session := *source
-	if err := store.SaveSession(&session); err != nil {
-		t.Fatalf("save the session: %v", err)
-	}
-	operation := controller.InPlaceOperation(&fixture.Controller, controller.InPlaceDestinationProfile)
+	source := fencedRecordedSource(t)
+	operation := controller.InPlaceOperation(&source, controller.InPlaceDestinationProfile)
 	operation.Phase = phase
 	operation.QueueAdmissionStarted = queueAdmissionStarted
 	operation.InPlaceState.FenceDispatch("store-1")
@@ -373,8 +415,8 @@ func TestSourceStopRecoveryIgnoresHistoricalMovesAndRetainedSnapshots(t *testing
 	}
 	installFencedWriter(t)
 	skipWhenUnported(t, func() {
-		fixture := controller.TestFixturesInPlaceFixture(core.HarnessKindClaude, core.HarnessKindClaude)
-		session := *fixture.Controller.State.Sessions.GetShared(core.LatchRelaySession)
+		source := fencedRecordedSource(t)
+		session := *source.State.Sessions.GetShared(core.LatchRelaySession)
 		session.State = core.SessionStateClosing
 		fencedSaveSession(t, &session)
 		operation := controller.SourceRecoveryOperation(&session)
@@ -457,11 +499,11 @@ func TestSourceStopRecoveryStaleTimerPreservesNewMove(t *testing.T) {
 	}
 	installFencedWriter(t)
 	skipWhenUnported(t, func() {
-		fixture := controller.TestFixturesInPlaceFixture(core.HarnessKindClaude, core.HarnessKindClaude)
-		session := *fixture.Controller.State.Sessions.GetShared(core.LatchRelaySession)
+		source := fencedRecordedSource(t)
+		session := *source.State.Sessions.GetShared(core.LatchRelaySession)
 		session.State = core.SessionStateClosing
 		fencedSaveSession(t, &session)
-		operation := controller.InPlaceOperation(&fixture.Controller, controller.InPlaceDestinationProfile)
+		operation := controller.InPlaceOperation(&source, controller.InPlaceDestinationProfile)
 		operation.OperationID = "move-new"
 		operation.InPlace = false
 		operation.Phase = core.MovePhaseCapturing
@@ -495,11 +537,11 @@ func TestSourceStopRecoveryRetriesAndDormantCancelWakesIt(t *testing.T) {
 	}
 	installFencedWriter(t)
 	skipWhenUnported(t, func() {
-		fixture := controller.TestFixturesInPlaceFixture(core.HarnessKindClaude, core.HarnessKindClaude)
-		session := *fixture.Controller.State.Sessions.GetShared(core.LatchRelaySession)
+		source := fencedRecordedSource(t)
+		session := *source.State.Sessions.GetShared(core.LatchRelaySession)
 		session.State = core.SessionStateClosing
 		fencedSaveSession(t, &session)
-		operation := controller.InPlaceOperation(&fixture.Controller, controller.InPlaceDestinationProfile)
+		operation := controller.InPlaceOperation(&source, controller.InPlaceDestinationProfile)
 		operation.InPlace = false
 		operation.Phase = core.MovePhaseCapturing
 		operation.Error = fencedString("unreachable source")
@@ -547,37 +589,59 @@ func TestSourceStopRecoveryRestoresRunningWithoutDaemonRestart(t *testing.T) {
 	const modeKey = "MJ_SOURCE_STOP_RECOVERY_MODE"
 	mode, isChild := os.LookupEnv(modeKey)
 	if !isChild {
-		for _, mode := range []string{"automatic", "cancel"} {
-			runIsolatedChild(t, targets.NewIsolatedTest(targets.TestName(fencedRecoveryModule, t.Name())).
-				Env(modeKey, mode).
-				Env("MJ_INSTANCE", "source-stop-recovery-test").
-				Env("MJ_TEST_LATCH_RELAY_MAX_PROTOCOL", fmt.Sprint(core.RelayProtocolVersion)).
-				IsolatedStore(t.TempDir()))
+		for _, placement := range fencedPlacements() {
+			for _, mode := range []string{"automatic", "cancel"} {
+				runIsolatedChild(t, targets.NewIsolatedTest(targets.TestName(fencedRecoveryModule, t.Name())).
+					Env(modeKey, mode).
+					Env(fencedPlacementKey, string(placement)).
+					Env("MJ_INSTANCE", "source-stop-recovery-test").
+					Env("MJ_TEST_LATCH_RELAY_MAX_PROTOCOL", fmt.Sprint(core.RelayProtocolVersion)).
+					IsolatedStore(t.TempDir()))
+			}
 		}
 		return
 	}
 	installFencedWriter(t)
 	capture := captureUnportedPanics(t)
 	skipWhenUnported(t, func() {
-		loaded, channels, _ := controller.CloseCutControllerWith(t.Context(), core.SessionStateClosing, false)
+		// The close-cut stand-in is a local bare session; the container
+		// placement records it in the stand-in container instead, before
+		// it is first saved, as a Windows controller records no local bare
+		// session.
+		var root string
+		var place func(*core.SessionRecord, *core.Config)
+		if currentFencedPlacement(t) == fencedInContainer {
+			place = func(session *core.SessionRecord, config *core.Config) {
+				root = placeInStandInContainer(t, config, session)
+			}
+		}
+		loaded, channels, _ := controller.CloseCutControllerPlaced(t.Context(), core.SessionStateClosing, false, place)
 		t.Cleanup(channels.Shutdown.Close)
 		id := core.LatchRelaySession
-		root := filepath.Join(core.CurrentDataLayout().Root(), "workers", id)
-		checkout := filepath.Join(root, "origin", ".mj/clones", id)
-		fencedMustNoError(t, "create the checkout", os.MkdirAll(checkout, 0o777))
 		session := loaded.State.Sessions.GetMut(id)
 		if session == nil {
 			t.Fatalf("the fixture has no session %s", id)
 		}
-		session.ProjectDirectory = &checkout
-		session.ManagedWorktree = &core.ManagedWorktree{
-			SourceRepository:       filepath.Join(root, "origin"),
-			SourceProjectDirectory: filepath.Join(root, "origin"),
-			WorktreeRoot:           checkout,
-			Branch:                 "main",
-			BaseCommit:             nil,
-			Kind:                   core.ManagedCheckoutKindClone,
-			Target:                 core.ManagedWorktreeTargetLocal{},
+		switch currentFencedPlacement(t) {
+		case fencedOnLocalBare:
+			root = filepath.Join(core.CurrentDataLayout().Root(), "workers", id)
+			checkout := filepath.Join(root, "origin", ".mj/clones", id)
+			fencedMustNoError(t, "create the checkout", os.MkdirAll(checkout, 0o777))
+			session.ProjectDirectory = &checkout
+			session.ManagedWorktree = &core.ManagedWorktree{
+				SourceRepository:       filepath.Join(root, "origin"),
+				SourceProjectDirectory: filepath.Join(root, "origin"),
+				WorktreeRoot:           checkout,
+				Branch:                 "main",
+				BaseCommit:             nil,
+				Kind:                   core.ManagedCheckoutKindClone,
+				Target:                 core.ManagedWorktreeTargetLocal{},
+			}
+		case fencedInContainer:
+			// The session keeps the fixture's bundle, a managed workspace
+			// in the container. The accepted suspend answers the probe
+			// before any checkout is read, so none is created.
+			fencedMustNoError(t, "create the worker root", os.MkdirAll(root, 0o777))
 		}
 		fencedMustNoError(t, "save the lifecycle session", store.SaveLifecycleSession(session))
 		operation := controller.SourceRecoveryOperation(session)
@@ -1239,13 +1303,23 @@ func TestCancelMoveWithoutAnIdBindsToTheMoveItSaw(t *testing.T) {
 // cancelling it must record the request, run recovery, and settle the row as
 // `Cancelled` without a Move failure error.
 func TestDormantFencedFailedMoveCancelSettlesCancelled(t *testing.T) {
-	if !fencedIsolated(t) {
+	if !fencedIsolatedOnEachPlacement(t) {
 		return
 	}
 	installFencedWriter(t)
 	capture := captureUnportedPanics(t)
 	skipWhenUnported(t, func() {
-		fixture := controller.TestFixturesInPlaceFixture(core.HarnessKindClaude, core.HarnessKindClaude)
+		// The controller's `in_place_fixture`, which Rust compiles for Unix
+		// only: a local bare session whose worker is a shell script, or the
+		// same session in the stand-in container.
+		var fixture controller.InPlaceFixture
+		switch currentFencedPlacement(t) {
+		case fencedOnLocalBare:
+			fixture = controller.TestFixturesInPlaceFixture(core.HarnessKindClaude, core.HarnessKindClaude)
+		case fencedInContainer:
+			fixture = controller.TestFixturesInPlaceFixtureInContainer(
+				core.HarnessKindClaude, core.HarnessKindClaude, installStandInContainer(t))
+		}
 		relayRoot := worker.SeedSourceRelay(fixture.WorkerRoot)
 		relay, err := worker.DurableRelayOpen(relayRoot, core.LatchRelaySession, "1.0.0")
 		fencedMustNoError(t, "open the source relay", err)
@@ -1320,7 +1394,7 @@ func TestDormantFencedFailedMoveCancelSettlesCancelled(t *testing.T) {
 		}
 		// A successful cancellation may publish a cancellation notice, but it
 		// must not leave the Move's failure on the session.
-		if session.LastError != nil && strings.HasPrefix(*session.LastError, core.MoveFailurePrefix) {
+		if session.FailureKind() == core.SessionFailureMove {
 			t.Fatalf("the session carries the Move's failure: %q", *session.LastError)
 		}
 		fencedMustNoError(t, "shut the session manager down", channels.Shutdown.Shutdown(t.Context()))

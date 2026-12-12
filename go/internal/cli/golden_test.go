@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -118,7 +119,7 @@ func TestGoldenRepeatedArgumentsAreRefusedPerCommandLevel(t *testing.T) {
 
 // Hard-won: 9fd6c692b: an option given no value did not list the values it takes
 func TestGoldenMissingValueListsThePossibleValues(t *testing.T) {
-	assertParseErrorGolden(t, "missing-value-of-enumerated-option", "", []string{"--instance", "go-port-golden", "new", "--oracle"})
+	assertParseErrorGolden(t, "missing-value-of-enumerated-option", "", []string{"--instance", "go-port-golden", "move", "--queue"})
 }
 
 // The command line is read word by word as clap reads it, and a mistake
@@ -142,7 +143,7 @@ func TestGoldenUsageErrorsReadTheCommandLineAsClapDoes(t *testing.T) {
 		{"similar-argument", nil, []string{"sessions", "--jsonx", "--all"}},
 		{"similar-subcommands", nil, []string{"imag"}},
 		{"argument-of-a-later-subcommand", nil, []string{"--json", "sessions"}},
-		{"similar-value", nil, []string{"new", "--oracle", "enable"}},
+		{"similar-value", nil, []string{"move", "--queue", "star"}},
 		{"missing-subcommand", nil, []string{"daemon", "--no-splash"}},
 		{"help-of-unknown-subcommand", nil, []string{"help", "daemon", "zzz"}},
 		{"help-of-help-subcommand", nil, []string{"help", "help", "zzz"}},
@@ -209,13 +210,17 @@ func TestGoldenFailedCommandsReportTheirErrorsAsTheRustBuild(t *testing.T) {
 		t.Setenv(name, "")
 		check(t, os.Unsetenv(name))
 	}
+	// An OS error is worded and numbered by the system that raised it, so
+	// the two reports that end in one have a second capture, <name>-windows,
+	// taken from the Go mj on a Windows host.
 	for _, test := range []struct {
-		name string
-		args []string
+		name    string
+		args    []string
+		windows bool
 	}{
-		{"missing-prompt-file", []string{"prompt", "--session", "abc", "--prompt-file", "/nonexistent/prompt.txt"}},
-		{"response-file-is-a-directory", []string{"respond", "--session", "abc", "--elicitation", "e", "--response-file", "testdata/error-report"}},
-		{"prompt-file-not-utf8", []string{"prompt", "--session", "abc", "--prompt-file", "testdata/error-report/invalid-utf8-prompt"}},
+		{"missing-prompt-file", []string{"prompt", "--session", "abc", "--prompt-file", "/nonexistent/prompt.txt"}, true},
+		{"response-file-is-a-directory", []string{"respond", "--session", "abc", "--elicitation", "e", "--response-file", "testdata/error-report"}, true},
+		{"prompt-file-not-utf8", []string{"prompt", "--session", "abc", "--prompt-file", "testdata/error-report/invalid-utf8-prompt"}, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			parsed, err := parseCommandLine(test.args)
@@ -225,7 +230,11 @@ func TestGoldenFailedCommandsReportTheirErrorsAsTheRustBuild(t *testing.T) {
 			if code := reportError(&stderr, result); code != 1 {
 				t.Fatalf("exit %d: %s", code, stderr.String())
 			}
-			assertGolden(t, filepath.Join("error-report", test.name+".txt"), stderr.String())
+			golden := test.name
+			if runtime.GOOS == "windows" && test.windows {
+				golden += "-windows"
+			}
+			assertGolden(t, filepath.Join("error-report", golden+".txt"), stderr.String())
 		})
 	}
 }

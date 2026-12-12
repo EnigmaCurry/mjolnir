@@ -7,7 +7,8 @@
 // place and behaves the same however Mjolnir was installed.
 
 import { spawn } from 'node:child_process';
-import type { Fetch } from './daemon.ts';
+import { readLines, type Fetch } from './daemon.ts';
+import { t, tf } from './l10n.ts';
 
 const SCRIPTS = 'https://raw.githubusercontent.com/BrokkAi/mjolnir/master';
 
@@ -43,27 +44,15 @@ export async function installMjolnir(
   let script: string;
   try {
     const response = await fetchImpl(command.url);
-    if (!response.ok) return `Could not download the Mjolnir installer (HTTP ${response.status} from ${command.url}).`;
+    if (!response.ok) return tf('Could not download the Mjolnir installer (HTTP %d from %s).', response.status, command.url);
     script = await response.text();
   } catch (error) {
-    return `Could not download the Mjolnir installer: ${error instanceof Error ? error.message : String(error)}`;
+    return tf('Could not download the Mjolnir installer: %s', error instanceof Error ? error.message : String(error));
   }
 
   return new Promise(resolve => {
     const tail: string[] = [];
     const child = spawn(command.program, command.args, { env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
-    const collect = (stream: NodeJS.ReadableStream) => {
-      let pending = '';
-      stream.setEncoding('utf8');
-      stream.on('data', (chunk: string) => {
-        const lines = (pending + chunk).split(/\r?\n/);
-        pending = lines.pop() ?? '';
-        for (const line of lines) emit(line);
-      });
-      stream.on('end', () => {
-        if (pending) emit(pending);
-      });
-    };
     const emit = (line: string) => {
       tail.push(line);
       if (tail.length > 12) tail.shift();
@@ -71,12 +60,15 @@ export async function installMjolnir(
     };
     // Both pipes are read from the moment the process starts, so a script
     // that prints while it still reads its own text can never block.
-    collect(child.stdout);
-    collect(child.stderr);
-    child.on('error', error => resolve(`Could not run ${command.program}: ${error.message}`));
+    readLines(child.stdout, emit);
+    readLines(child.stderr, emit);
+    child.on('error', error => resolve(tf('Could not run %s: %s', command.program, error.message)));
     child.on('close', code => {
       if (code === 0) resolve(null);
-      else resolve(`The Mjolnir installer failed (exit ${code ?? 'by signal'}).\n${tail.join('\n')}`.trim());
+      else {
+        const failed = code === null ? t('The Mjolnir installer was stopped by a signal.') : tf('The Mjolnir installer failed (exit %d).', code);
+        resolve(`${failed}\n${tail.join('\n')}`.trim());
+      }
     });
     // A shell that exited early closes its input; that is reported by `close`.
     child.stdin.on('error', () => undefined);

@@ -10,7 +10,7 @@ import NotificationsView from '../NotificationsView';
 const card: DecisionCard = { decision_id: 'd1', session_id: 's1', status: 'open', created_at_ms: 1, updated_at_ms: 1, headline: 'Choose direction', options: [{ id: 'a', label: 'Alpha', recommended: true, consequence: 'Fast' }], evidence: [{ type: 'table', headers: ['Cost'], rows: [['Low']] }, { type: 'markdown', text: '**Evidence**' }], context_qa: [{ id: 'q', question: 'Why?', answer: 'Because', citation: 'Source' }] };
 const row = liveRow('s1', { title: 'Session one' });
 const originalDispatch = useSessionStore.getState().dispatchAction;
-beforeEach(() => { useSessionStore.getState().handleSignedOut(); useUiStore.setState({ route: { name: 'priority' }, layers: [], decisionDrafts: {} }); });
+beforeEach(() => { useSessionStore.getState().handleSignedOut(); useUiStore.setState({ route: { name: 'priority' }, layers: [], decisionDrafts: {}, elicitationSubmissions: {} }); });
 afterEach(() => { cleanup(); useSessionStore.setState({ dispatchAction: originalDispatch }); });
 
 it('accepts older snapshots and renders live delta cards interleaved with inbox entries by time', () => {
@@ -32,6 +32,7 @@ it('confirms choices, expands evidence and sends note or dismissal through decis
   useSessionStore.getState().applySnapshot({ ...snapshot([row], { sequence: 1 }), decision_cards: [card] });
   useSessionStore.setState({ dispatchAction: dispatch });
   render(<NotificationsView />);
+  expect(screen.getByRole('button', { name: /Alpha/ })).toHaveAccessibleDescription('Fast');
   expect(screen.getByRole('table')).toHaveTextContent('Low');
   expect(screen.getByText('Evidence')).toBeInTheDocument();
   fireEvent.click(screen.getByText(/\? 1 Why/));

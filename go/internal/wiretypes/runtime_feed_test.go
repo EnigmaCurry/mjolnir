@@ -5,7 +5,6 @@ package wiretypes
 import (
 	"encoding/json"
 	"fmt"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -144,9 +143,6 @@ func TestOwnershipOnlyDeltaReachesScopedReplicaAndIgnoresHiddenRows(t *testing.T
 }
 
 func TestNativeBrowserProjectPathsDoNotBreakControlFrames(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("unix only, as in Rust")
-	}
 	var before RuntimeProjection
 	after := before
 	directory := "/project-\xff"
@@ -453,13 +449,9 @@ func TestOnlyHeldTailsAreFollowedAndASnapshotDropsThem(t *testing.T) {
 	}
 }
 
-// Go-only part of mj-cli's remembered_oracle_choice_reaches_the_new_session_draft_from_startup_and_updates
-// (990b32bdd), whose dashboard half needs LoadedDashboard::from_daemon, still
-// unported: the feed's wire shape keeps one key per preference and the
-// flattened preferences round trip through RuntimeMetadata.
+// The feed keeps launch preferences flattened in RuntimeMetadata.
 func TestLaunchPreferencesStayFlattenedInTheFeedMetadata(t *testing.T) {
 	state := core.NewStateState()
-	state.LastOracleChoices["codex-1"] = false
 	encoded, err := json.Marshal(RuntimeMetadata{LaunchPreferences: state.LaunchPreferences()})
 	if err != nil {
 		t.Fatal(err)
@@ -468,7 +460,7 @@ func TestLaunchPreferencesStayFlattenedInTheFeedMetadata(t *testing.T) {
 	if err := json.Unmarshal(encoded, &wire); err != nil {
 		t.Fatal(err)
 	}
-	if string(wire["last_oracle_choices"]) != `{"codex-1":false}` || string(wire["last_subagent_policies"]) != `{}` {
+	if string(wire["last_subagent_policies"]) != `{}` {
 		t.Fatalf("flattened members: %s", encoded)
 	}
 	if _, nested := wire["launch_preferences"]; nested {
@@ -477,9 +469,6 @@ func TestLaunchPreferencesStayFlattenedInTheFeedMetadata(t *testing.T) {
 	var metadata RuntimeMetadata
 	if err := json.Unmarshal(encoded, &metadata); err != nil {
 		t.Fatal(err)
-	}
-	if choice, ok := metadata.LaunchPreferences.LastOracleChoices["codex-1"]; !ok || choice {
-		t.Fatalf("oracle choices %+v", metadata.LaunchPreferences.LastOracleChoices)
 	}
 }
 
@@ -766,5 +755,61 @@ func TestScopedProjectionFollowsSessionsWithOpenCardsByTheCardsThatChange(t *tes
 	scoped = scoped.Advance(&before, &after)
 	if scoped.Projection.Records.ContainsKey("ghost") {
 		t.Fatal("an unchanged deck was walked again")
+	}
+}
+
+func TestRuntimeMetadataContainerSizesOmittedWhenEmpty(t *testing.T) {
+	var metadata RuntimeMetadata
+	encoded, err := json.Marshal(metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fields["container_sizes"]; ok {
+		t.Fatal("empty container_sizes present")
+	}
+	metadata.ContainerSizes.Insert("host", core.HostContainerSize{})
+	encoded, err = json.Marshal(metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(encoded, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fields["container_sizes"]; !ok {
+		t.Fatal("nonempty container_sizes missing")
+	}
+}
+
+func TestTranscriptItemEqualRawJSON(t *testing.T) {
+	a := &core.TranscriptItem{Body: core.TranscriptBodyAgent{Chunks: []json.RawMessage{json.RawMessage(`{"text":"hello"}`)}}}
+	b := &core.TranscriptItem{Body: core.TranscriptBodyAgent{Chunks: []json.RawMessage{json.RawMessage(`{"text":"hello"}`)}}}
+	if !TranscriptItemEqual(a, b) {
+		t.Fatal("equal bodies")
+	}
+	b.Body = core.TranscriptBodyAgent{Chunks: []json.RawMessage{json.RawMessage(`{"text":"different"}`)}}
+	if TranscriptItemEqual(a, b) {
+		t.Fatal("different bodies")
+	}
+	a.Body = core.TranscriptBodyAgent{Chunks: []json.RawMessage{json.RawMessage(`{`)}}
+	b.Body = a.Body
+	if TranscriptItemEqual(a, b) {
+		t.Fatal("invalid JSON must not compare equal")
+	}
+	a.Body = core.TranscriptBodyAgent{}
+	b.Body = core.TranscriptBodyAgent{Chunks: []json.RawMessage{}}
+	left, err := json.Marshal(a.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	right, err := json.Marshal(b.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if TranscriptItemEqual(a, b) != slices.Equal(left, right) {
+		t.Fatalf("nil vs empty slice parity mismatch: got %v want %v", TranscriptItemEqual(a, b), slices.Equal(left, right))
 	}
 }

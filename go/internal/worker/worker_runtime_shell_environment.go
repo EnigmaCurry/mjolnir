@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 )
@@ -40,8 +41,8 @@ const (
 // shellEnvironmentConfigureIfNeeded leaves the environment alone when Git
 // setup already installed a shell hook, which restores both launcher paths.
 func shellEnvironmentConfigureIfNeeded(path string, environment map[string]string) error {
-	if environment["BASH_ENV"] == shellEnvironmentReference {
-		if owned, ok := environment[shellEnvironmentOwned]; ok {
+	if configured, _ := core.LookupEnvironment(environment, "BASH_ENV"); configured == shellEnvironmentReference {
+		if owned, ok := core.LookupEnvironment(environment, shellEnvironmentOwned); ok {
 			if info, err := os.Stat(owned); err == nil && info.Mode().IsRegular() {
 				return nil
 			}
@@ -57,7 +58,7 @@ func shellEnvironmentConfigure(path string, environment map[string]string) error
 	const original = "MJ_ORIGINAL_BASH_ENV"
 	const owned = shellEnvironmentOwned
 	const reference = shellEnvironmentReference
-	if metadata, err := os.Lstat(path); err == nil && metadata.Mode()&os.ModeSymlink != 0 {
+	if metadata, err := os.Lstat(path); err == nil && core.ModeIsLink(metadata.Mode()) {
 		return fmt.Errorf("session shell environment %s is a symbolic link", path)
 	}
 	if err := core.AtomicWriteExisting(path, []byte(shellEnvironmentScript+launcherPathShell())); err != nil {
@@ -70,26 +71,26 @@ func shellEnvironmentConfigure(path string, environment map[string]string) error
 	// Git preparation and cache preparation can both install this hook. Never
 	// chain one generated hook to another: a restart could make a cycle.
 	var chosen *string
-	if configured, ok := environment["BASH_ENV"]; ok {
-		ownedValue, hasOwned := environment[owned]
+	if configured, ok := core.LookupEnvironment(environment, "BASH_ENV"); ok {
+		ownedValue, hasOwned := core.LookupEnvironment(environment, owned)
 		if configured != reference && configured != text && (!hasOwned || ownedValue != configured) {
 			chosen = &configured
 		}
 	}
 	if chosen == nil {
-		if previous, ok := environment[original]; ok {
+		if previous, ok := core.LookupEnvironment(environment, original); ok {
 			chosen = &previous
 		}
 	}
 	if chosen != nil {
-		environment[original] = *chosen
+		applyEnvOverrides(environment, map[string]string{original: *chosen})
 	} else {
-		delete(environment, original)
+		removeEnvKey(environment, original)
 	}
-	environment[owned] = text
+	applyEnvOverrides(environment, map[string]string{owned: text})
 	// Bash expands BASH_ENV before opening it. Indirection prevents dollar
 	// signs or command substitutions in a directory name from being expanded.
-	environment["BASH_ENV"] = reference
+	applyEnvOverrides(environment, map[string]string{"BASH_ENV": reference})
 	return nil
 }
 
@@ -104,21 +105,31 @@ func writeExecutable(path string, contents string) error {
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(staging)
+	defer core.RemoveAllLeftover(staging, core.LeftoverSecret)
 	temporary := filepath.Join(staging, "launcher")
-	// Never open an executable for writing in this multithreaded process.
-	// An unrelated fork can inherit even a CLOEXEC writer until it execs,
-	// making the published launcher fail with ETXTBSY after our own close.
-	// This single-threaded shell uses only builtins, so it cannot pass the
-	// writer to another process. Reaping it ends every writable description
-	// before we publish the inode. Keep the body on stdin, without ARG_MAX.
-	script := fmt.Sprintf("umask 077\nprintf '%%s' %s > \"$1\"\n", core.PosixQuote(contents))
-	output, err := core.RunWithInput(exec.Command("/bin/sh", "-s", "--", temporary), []byte(script))
-	if err != nil {
-		return fmt.Errorf("write launcher %s: %w", path, err)
-	}
-	if !output.Status.Success() {
-		return fmt.Errorf("write launcher %s: %s", path, fromUTF8Lossy(output.Stderr))
+	if runtime.GOOS == "windows" {
+		// Windows has no fork: a child inherits only the handles its start
+		// names, so no other process can hold this writer, and a Windows
+		// host has no /bin/sh to write through.
+		if err := os.WriteFile(temporary, []byte(contents), 0o700); err != nil {
+			return fmt.Errorf("write launcher %s: %w", path, err)
+		}
+	} else {
+		// Never open an executable for writing in this multithreaded
+		// process. An unrelated fork can inherit even a CLOEXEC writer
+		// until it execs, making the published launcher fail with ETXTBSY
+		// after our own close. This single-threaded shell uses only
+		// builtins, so it cannot pass the writer to another process.
+		// Reaping it ends every writable description before we publish the
+		// inode. Keep the body on stdin, without ARG_MAX.
+		script := fmt.Sprintf("umask 077\nprintf '%%s' %s > \"$1\"\n", core.PosixQuote(contents))
+		output, err := core.RunWithInput(exec.Command("/bin/sh", "-s", "--", temporary), []byte(script))
+		if err != nil {
+			return fmt.Errorf("write launcher %s: %w", path, err)
+		}
+		if !output.Status.Success() {
+			return fmt.Errorf("write launcher %s: %s", path, fromUTF8Lossy(output.Stderr))
+		}
 	}
 	if err := os.Chmod(temporary, 0o700); err != nil {
 		return err

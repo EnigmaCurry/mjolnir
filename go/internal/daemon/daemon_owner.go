@@ -72,6 +72,7 @@ func runtimeMaterializedEqual(a, b *wiretypes.RuntimeMaterializedSession) bool {
 	return reflect.DeepEqual(a.Execution, b.Execution) &&
 		(a.LastActivityAtMs == nil) == (b.LastActivityAtMs == nil) &&
 		(a.LastActivityAtMs == nil || *a.LastActivityAtMs == *b.LastActivityAtMs) &&
+		wiretypes.QuotaOptionalEqual(a.LastAgentTextAtMs, b.LastAgentTextAtMs) &&
 		slices.EqualFunc(a.QueuedPrompts, b.QueuedPrompts, func(x, y core.QueuedPrompt) bool { return reflect.DeepEqual(x, y) }) &&
 		slices.EqualFunc(a.PendingElicitations, b.PendingElicitations, func(x, y core.ElicitationRequest) bool { return reflect.DeepEqual(x, y) })
 }
@@ -230,6 +231,7 @@ func (p *pollableWorkerInputs) controller() controller.Controller {
 }
 
 func (p *pollableWorkerInputs) prepare() []sessiontypes.RelaySessionTarget {
+	resolver := core.NewCodexProviderResolver()
 	ctrl := p.controller()
 	var targets []sessiontypes.RelaySessionTarget
 	for _, id := range p.ids {
@@ -239,7 +241,7 @@ func (p *pollableWorkerInputs) prepare() []sessiontypes.RelaySessionTarget {
 			copied := *operation
 			move = &copied
 		}
-		if target, ok := workerPollTarget(&ctrl, session, async.Result[*core.MoveOperation]{Value: move}); ok {
+		if target, ok := workerPollTargetWithResolver(&ctrl, session, async.Result[*core.MoveOperation]{Value: move}, resolver); ok {
 			targets = append(targets, target)
 		}
 	}
@@ -257,9 +259,12 @@ type runtimeStateOwner struct {
 	configSnapshot   core.SharedSnapshot[core.Config]
 	lifecycle        map[string]*activeLifecycle
 	lifecycleIntents map[string][]*arcIdentity
-	sessionGate      *core.RecoveryGate
-	indexes          recordIndexes
-	sessions         core.SnapshotMap[string, wiretypes.RuntimeSessionView]
+	// Children with input being routed to them, by count: a park refuses
+	// while one is held (HoldChildInput).
+	inputRouting map[string]int
+	sessionGate  *core.RecoveryGate
+	indexes      recordIndexes
+	sessions     core.SnapshotMap[string, wiretypes.RuntimeSessionView]
 	// The transcript tail of every view in `sessions` that has a projection.
 	// Only [`Self::publish_view`] and the removals beside `sessions` change
 	// it, so the two never disagree about which sessions are published.
@@ -285,6 +290,10 @@ type runtimeStateOwner struct {
 	// changes, so refresh-time role protection follows an edited config
 	// within seconds instead of the 10-minute poll.
 	quotaReserveRefresh *async.Notify
+	// machineGained is signalled when an installed configuration has a
+	// machine the one it replaced did not (installConfig); the availability
+	// runner then asks what it runs.
+	machineGained *async.Notify
 }
 
 type roleSyncRequest struct {
@@ -548,6 +557,7 @@ func (r *runtimeStateOwner) publishView(sessionID string, view client.ManagedSes
 		next := wiretypes.RuntimeMaterializedSession{
 			Execution:           session.Execution,
 			LastActivityAtMs:    session.LastActivityAtMs,
+			LastAgentTextAtMs:   session.LastAgentTextAtMs,
 			QueuedPrompts:       QueuedPromptProjection(session),
 			PendingElicitations: slices.Clone(session.PendingElicitations),
 		}
@@ -601,6 +611,15 @@ func (r *runtimeStateOwner) installConfig(config core.Config) *async.OneshotRece
 		}
 	}
 	if !reflect.DeepEqual(r.controllerField.Config, config) {
+		// Every configuration the daemon takes passes here: a save from a
+		// terminal or a browser, `mj`, an edit of the file. A machine is only
+		// useful through its runtimes, which the availability check adds, so
+		// one it has just gained is asked what it runs now rather than when
+		// a picker next opens. The check's own additions are runtimes, not
+		// machines, so they do not ask again.
+		if gainsMachine(&r.controllerField.Config, &config) {
+			r.machineGained.NotifyOne()
+		}
 		r.configSnapshot = core.NewSharedSnapshot(config)
 		r.controllerField.Config = config
 		// Role protection is classified from global config at refresh
@@ -682,6 +701,7 @@ func newRuntimeStateOwner(controllerArg controller.Controller, reviewerEnded rev
 		store:               storeStateBootstrap{},
 		reviewerEnded:       reviewerEnded,
 		quotaReserveRefresh: async.NewNotify(),
+		machineGained:       async.NewNotify(),
 	}
 }
 
@@ -1060,7 +1080,7 @@ func loadMaterializedSeed() (map[string]wiretypes.RuntimeMaterializedSession, er
 	}
 	seed := make(map[string]wiretypes.RuntimeMaterializedSession, len(activity))
 	for id, entry := range activity {
-		seed[id] = wiretypes.RuntimeMaterializedSession{LastActivityAtMs: entry.LastActivityAtMs, Execution: entry.Execution}
+		seed[id] = wiretypes.RuntimeMaterializedSession{LastActivityAtMs: entry.LastActivityAtMs, LastAgentTextAtMs: entry.LastAgentTextAtMs, Execution: entry.Execution}
 	}
 	queues, err := store.LoadMaterializedQueuedPromptsForStartup()
 	if err != nil {

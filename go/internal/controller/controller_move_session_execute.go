@@ -42,7 +42,7 @@ func (c *Controller) ExecuteMove(ctx context.Context, admission *core.SessionAdm
 func (c *Controller) executeParkedInPlaceMove(ctx context.Context, admission *core.SessionAdmission, operation *core.MoveOperation, executor core.CommandExecutor) error {
 	id := operation.Selection.SessionID
 	if operation.CancellationRequested {
-		return errors.New("Move cancelled")
+		return core.OperationCancelled("Move cancelled")
 	}
 	previous := *c.State.Sessions.Index(id)
 	nativeContinuity, err := c.moveNativeContinuity(operation)
@@ -141,7 +141,7 @@ func (c *Controller) executeMoveOwned(ctx context.Context, admission *core.Sessi
 	}
 	preparation = preparationCopy
 	if executor.CancellationRequested() {
-		return errors.New("move cancelled before source interruption")
+		return core.OperationCancelled("move cancelled before source interruption")
 	}
 	// `DispatchReleased` already admitted the destination queue, so it
 	// never enters the pre-admission block below. Retrying it must finish
@@ -232,7 +232,7 @@ func (c *Controller) executeMovePreAdmission(ctx context.Context, admission *cor
 				return false, err
 			}
 			switch c.State.Sessions.Index(id).State {
-			case core.SessionStateStopped, core.SessionStateClosing:
+			case core.SessionStateStopped, core.SessionStateClosing, core.SessionStateParked:
 			default:
 				return false, errors.New(alternateErrorText(failure))
 			}
@@ -620,7 +620,7 @@ func (c *Controller) executeInPlacePostHold(ctx context.Context, operation *core
 		}
 	}
 	if executor.CancellationRequested() {
-		return errors.New("in-place Move cancelled after holding dispatch")
+		return core.OperationCancelled("in-place Move cancelled after holding dispatch")
 	}
 	if executor.ShutdownInterrupted() {
 		return errors.New("in-place Move interrupted by daemon shutdown after holding dispatch")
@@ -839,7 +839,7 @@ func (c *Controller) executeInPlaceQuiesce(ctx context.Context, executor core.Co
 			return nil
 		}
 		if executor.CancellationRequested() {
-			return errors.New("in-place Move cancelled while waiting for active work to stop")
+			return core.OperationCancelled("in-place Move cancelled while waiting for active work to stop")
 		}
 		if executor.ShutdownInterrupted() {
 			return errors.New("in-place Move interrupted by daemon shutdown while waiting for active work to stop")
@@ -1013,7 +1013,16 @@ func (c *Controller) executeInPlaceReload(ctx context.Context, operation *core.M
 func (c *Controller) executeCrossTargetMove(ctx context.Context, admission *core.SessionAdmission, operation *core.MoveOperation, preparation *core.MovePreparation, executor core.CommandExecutor, manager *sessionruntime.SessionManagerControl, sourceRelay *MoveSourceRelay) error {
 	id := operation.Selection.SessionID
 	capturedNow := false
-	if sessionState := c.State.Sessions.Index(id).State; (sessionState == core.SessionStateRunning || sessionState == core.SessionStateDisconnected) &&
+	state := c.State.Sessions.Index(id).State
+	retained := false
+	if state == core.SessionStateParked && operation.RecoverySession != nil {
+		var err error
+		retained, err = moveCheckpointRetained(operation)
+		if err != nil {
+			return err
+		}
+	}
+	if core.CrossTargetMoveCapturesSource(state) && !retained &&
 		operation.DestinationTarget == nil {
 		// Cross-target Move stops child sessions before source capture.
 		if err := executor.BeginResumableWork(); err != nil {
@@ -1027,7 +1036,7 @@ func (c *Controller) executeCrossTargetMove(ctx context.Context, admission *core
 			return stoppedChildren
 		}
 		if executor.CancellationRequested() {
-			return errors.New("Move cancelled before source interruption")
+			return core.OperationCancelled("Move cancelled before source interruption")
 		}
 		executor.NotifyNotice("Stopping source")
 		err := func() error {
@@ -1086,7 +1095,7 @@ func (c *Controller) executeCrossTargetMove(ctx context.Context, admission *core
 		operation.RecoverySession = &recovery
 	}
 	if executor.CancellationRequested() {
-		return errors.New("move cancelled after source capture; snapshot and source environment retained")
+		return core.OperationCancelled("move cancelled after source capture; snapshot and source environment retained")
 	}
 	core.MoveMachineStep(operation, core.MoveMachineEvent{Kind: core.MoveMachineEventKindCapturePublished})
 	operation.UpdatedAt = now()
@@ -1114,14 +1123,11 @@ func (c *Controller) executeCrossTargetMove(ctx context.Context, admission *core
 	// The destination worker reads its delegation policy from the
 	// record at launch. `recovery_session` above keeps the old one
 	// for a rollback.
-	if operation.Selection.Subagents != nil || operation.Selection.Oracle != nil || operation.Selection.OracleChoice != nil {
+	if operation.Selection.Subagents != nil || operation.Selection.OracleChoice != nil {
 		session := c.State.Sessions.IndexMut(id)
 		if policy := operation.Selection.Subagents; policy != nil {
 			cloned := *policy
 			session.Subagents = &cloned
-		}
-		if oracle := operation.Selection.Oracle; oracle != nil {
-			session.Oracle = *oracle
 		}
 		if choice := operation.Selection.OracleChoice; choice != nil {
 			cloned := *choice

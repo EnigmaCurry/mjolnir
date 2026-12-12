@@ -116,6 +116,16 @@ func newOperationLab(t *testing.T) *operationLab {
 	return &operationLab{directory: directory, origin: origin, source: source, base: base}
 }
 
+// operationConflictedPaths are the paths both histories change, which every
+// stopped operation below leaves in conflict. operationApply writes no `link`
+// on Windows, so it does not conflict there.
+func operationConflictedPaths() []string {
+	if runtime.GOOS == "windows" {
+		return []string{"a.txt", "m.txt"}
+	}
+	return []string{"a.txt", "link", "m.txt"}
+}
+
 // operationApply writes each path, deleting it for nil. `link` is a symbolic
 // link to the named target where the platform has them.
 func operationApply(t testing.TB, repository string, changes []operationChange) {
@@ -440,6 +450,7 @@ func operationRoundTripDroppedOperation(t testing.TB, lab *operationLab, expecte
 // Hard-won: #1319: a clone mid-merge could not be checkpointed, so suspend failed forever
 // Hard-won: 5a3457a30: Git 2.25 echoed --path-format=absolute, so every clone checkpoint failed to locate its operation state.
 func TestACloneStoppedInAConflictedMergeDropsOperationAndPreservesConflictedFiles(t *testing.T) {
+	t.Parallel()
 	lab := newOperationLab(t)
 	diverged := operationDiverge(t, lab)
 	operationStepOK(t, lab.source, "switch", "-q", "main")
@@ -450,13 +461,14 @@ func TestACloneStoppedInAConflictedMergeDropsOperationAndPreservesConflictedFile
 	operationStepStops(t, lab.source, "merge", "--autostash", "side")
 	operationPartlyResolve(t, lab.source)
 
-	restored, _ := operationRoundTripDroppedOperation(t, lab, "merge", []string{"a.txt", "link", "m.txt"})
+	restored, _ := operationRoundTripDroppedOperation(t, lab, "merge", operationConflictedPaths())
 	if head := gitLine(restored, "rev-parse", "HEAD"); head != diverged.main {
 		t.Fatalf("HEAD %s, want %s", head, diverged.main)
 	}
 }
 
 func TestACloneStoppedInACherryPickSequenceDropsOperationAndPreservesConflictedFiles(t *testing.T) {
+	t.Parallel()
 	lab := newOperationLab(t)
 	diverged := operationDiverge(t, lab)
 	operationStepOK(t, lab.source, "switch", "-q", "main")
@@ -464,26 +476,28 @@ func TestACloneStoppedInACherryPickSequenceDropsOperationAndPreservesConflictedF
 	operationStepStops(t, lab.source, "cherry-pick", diverged.sideFirst, diverged.sideTip)
 	operationPartlyResolve(t, lab.source)
 
-	restored, _ := operationRoundTripDroppedOperation(t, lab, "cherry-pick", []string{"a.txt", "link", "m.txt"})
+	restored, _ := operationRoundTripDroppedOperation(t, lab, "cherry-pick", operationConflictedPaths())
 	if head := gitLine(restored, "rev-parse", "HEAD"); head != diverged.main {
 		t.Fatalf("HEAD %s, want %s", head, diverged.main)
 	}
 }
 
 func TestACloneStoppedInAConflictedRevertDropsOperationAndPreservesConflictedFiles(t *testing.T) {
+	t.Parallel()
 	lab := newOperationLab(t)
 	reverted := operationCommitChanges(t, lab.source, "main work", operationMainChanges())
 	later := operationCommitChanges(t, lab.source, "later work", operationSideChanges())
 	operationStepStops(t, lab.source, "revert", reverted)
 	operationPartlyResolve(t, lab.source)
 
-	restored, _ := operationRoundTripDroppedOperation(t, lab, "revert", []string{"a.txt", "link", "m.txt"})
+	restored, _ := operationRoundTripDroppedOperation(t, lab, "revert", operationConflictedPaths())
 	if head := gitLine(restored, "rev-parse", "HEAD"); head != later {
 		t.Fatalf("HEAD %s, want %s", head, later)
 	}
 }
 
 func TestACloneStoppedInARebaseDropsOperationAndPreservesConflictedFiles(t *testing.T) {
+	t.Parallel()
 	for _, backend := range []string{"--merge", "--apply"} {
 		lab := newOperationLab(t)
 		operationDiverge(t, lab)
@@ -491,11 +505,12 @@ func TestACloneStoppedInARebaseDropsOperationAndPreservesConflictedFiles(t *test
 		operationStepStops(t, lab.source, "rebase", backend, "--autostash", "main")
 		operationPartlyResolve(t, lab.source)
 
-		operationRoundTripDroppedOperation(t, lab, "rebase", []string{"a.txt", "link", "m.txt"})
+		operationRoundTripDroppedOperation(t, lab, "rebase", operationConflictedPaths())
 	}
 }
 
 func TestACloneInTheMiddleOfABisectDropsOperationWithNotice(t *testing.T) {
+	t.Parallel()
 	lab := newOperationLab(t)
 	for number := 1; number <= 6; number++ {
 		operationCommitChanges(t, lab.source, fmt.Sprintf("history %d", number),
@@ -514,6 +529,7 @@ func TestACloneInTheMiddleOfABisectDropsOperationWithNotice(t *testing.T) {
 }
 
 func TestACaptureThatFailsMidOperationLeavesNoTemporaryRefs(t *testing.T) {
+	t.Parallel()
 	lab := newOperationLab(t)
 	operationDiverge(t, lab)
 	operationStepOK(t, lab.source, "switch", "-q", "main")

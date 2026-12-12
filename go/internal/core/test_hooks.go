@@ -10,13 +10,16 @@
 package core
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -27,9 +30,17 @@ var (
 	fakeWorkerOnce sync.Once
 	fakeWorkerPath string
 
+	testHooksInitialWD string
+
 	testHooksEnabled    atomic.Bool
 	testFixturesEnabled atomic.Bool
 )
+
+func init() {
+	if wd, err := os.Getwd(); err == nil {
+		testHooksInitialWD = wd
+	}
+}
 
 // EnableTestHooks turns on the crash-boundary hooks for this process.
 func EnableTestHooks() { testHooksEnabled.Store(true) }
@@ -132,11 +143,7 @@ func ReachTestHook(name string) error {
 // FakeCommandDispatcher is the checked-in executable used by fake commands
 // and worker fixtures (testdata/test_hooks/fake-command.sh). Unix only.
 func FakeCommandDispatcher() string {
-	_, source, _, ok := runtime.Caller(0)
-	if !ok {
-		panic("the fake command dispatcher's source directory is unknown")
-	}
-	return filepath.Join(filepath.Dir(source), "testdata", "test_hooks", "fake-command.sh")
+	return testHookDispatcher("fake-command.sh")
 }
 
 // ScriptOnlyFakeDispatcher is a checked-in dispatcher that runs the
@@ -144,11 +151,31 @@ func FakeCommandDispatcher() string {
 // FakeCommandDispatcher (testdata/test_hooks/script-only-command.sh). Unix
 // only.
 func ScriptOnlyFakeDispatcher() string {
-	_, source, _, ok := runtime.Caller(0)
-	if !ok {
-		panic("the script-only dispatcher's source directory is unknown")
+	return testHookDispatcher("script-only-command.sh")
+}
+
+func testHookDispatcher(name string) string {
+	if _, source, _, ok := runtime.Caller(0); ok && filepath.IsAbs(source) {
+		return filepath.Join(filepath.Dir(source), "testdata", "test_hooks", name)
 	}
-	return filepath.Join(filepath.Dir(source), "testdata", "test_hooks", "script-only-command.sh")
+	// Under GOFLAGS=-trimpath (set by toolCachePrepare so checkouts share
+	// GOCACHE), runtime.Caller returns a module-relative path. Walk up from the
+	// startup working directory to find the Go module's checked-in fixture.
+	rel := filepath.Join("internal", "core", "testdata", "test_hooks", name)
+	for dir := testHooksInitialWD; dir != ""; {
+		if mod, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil && mod.Mode().IsRegular() {
+			candidate := filepath.Join(dir, rel)
+			if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
+				return candidate
+			}
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	panic(fmt.Sprintf("fake command dispatcher %s could not be located from %q", name, testHooksInitialWD))
 }
 
 // FakeWorkerDispatcher is a worker stand-in carrying the build identity a
@@ -203,7 +230,9 @@ func FakeWorkerDispatcher() string {
 // So the name on PATH is a symlink to a checked-in dispatcher, which this
 // process never opens for writing, and the behaviour goes in
 // <program>.script, which only /bin/sh ever reads. Nothing execs a written
-// file at any point.
+// file at any point. Windows starts only executables, and has no ETXTBSY:
+// there the name on PATH is <program>.exe, a launcher that runs the
+// dispatcher under POSIXShell (fake_command_windows.go).
 func InstallFakeCommand(directory, program, script string) {
 	installFakeWithDispatcher(FakeCommandDispatcher(), directory, program, script)
 }
@@ -236,14 +265,136 @@ func installFakeWithDispatcher(dispatcher, directory, program, script string) {
 	if err := os.WriteFile(filepath.Join(directory, program+".script"), []byte(script), 0o666); err != nil {
 		panic(fmt.Sprintf("write the %s stand-in: %v", program, err))
 	}
-	installed := filepath.Join(directory, program)
-	// A directory may host several fakes, and a test may replace one.
-	if err := os.Remove(installed); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	installFakeOnPath(dispatcher, directory, program)
+}
+
+// replaceFakeFile removes a stand-in a test installed before under path: a
+// directory may host several fakes, and a test may replace one.
+func replaceFakeFile(path, program string) {
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		panic(fmt.Sprintf("replace the %s stand-in: %v", program, err))
 	}
-	if err := os.Symlink(dispatcher, installed); err != nil {
-		panic(fmt.Sprintf("link the %s stand-in: %v", program, err))
+}
+
+// POSIXShellPath is a path on this machine as POSIXShell spells it, for a
+// script that plays a POSIX target here: the same on Unix; on Windows the
+// shell's own physical spelling of it.
+func POSIXShellPath(path string) (string, error) {
+	if runtime.GOOS != "windows" {
+		return path, nil
 	}
+	shell, err := POSIXShell()
+	if err != nil {
+		return "", err
+	}
+	// The physical spelling, as `cd -P` and `pwd -P` give it: the product
+	// resolves a host path that way (the mbx probes, a host's home), and
+	// cygpath alone follows Git's /tmp mount, so the two would name one
+	// directory differently. The deepest existing directory is resolved and
+	// a missing tail kept. The path travels in the environment, as Git's
+	// shell rewrites a Windows command line's backslashes.
+	command := exec.Command(shell, "-c", `p=$(cygpath -u -- "$MJ_SHELL_PATH") || exit 1
+d=$p rest=
+while [ ! -d "$d" ]; do
+    rest="/${d##*/}$rest"
+    d=${d%/*}
+    [ -n "$d" ] || d=/
+done
+resolved=$(cd -P -- "$d" && pwd -P) || exit 1
+printf '%s%s' "${resolved%/}" "$rest"`)
+	command.Env = append(os.Environ(), "MJ_SHELL_PATH="+path)
+	output, err := Capture(context.Background(), command)
+	if err != nil {
+		return "", err
+	}
+	if !output.Status.Success() {
+		return "", fmt.Errorf("spell %q for the POSIX shell: %s", path, output.Stderr)
+	}
+	spelled := string(output.Stdout)
+	if spelled == "" {
+		spelled = "/"
+	}
+	return spelled, nil
+}
+
+// POSIXShellKeepingPATH is a POSIX shell that runs with exactly the PATH it
+// is given, for a test of what a script does to PATH or without a tool. On
+// Unix that is POSIXShell. On Windows, Git's bin/sh.exe (POSIXShell) puts
+// Git's tools ahead of the PATH it is given; the shell it starts,
+// usr/bin/sh.exe, does not.
+func POSIXShellKeepingPATH() (string, error) {
+	shell, err := POSIXShell()
+	if err != nil || runtime.GOOS != "windows" {
+		return shell, err
+	}
+	keeping := filepath.Join(filepath.Dir(filepath.Dir(shell)), "usr", "bin", "sh.exe")
+	if _, err := os.Stat(keeping); err != nil {
+		return "", fmt.Errorf("Git for Windows has no usr/bin/sh.exe beside %s: %w", shell, err)
+	}
+	return keeping, nil
+}
+
+// LocalPathFixture is path, written with `/` from the root, as a path absolute
+// on this machine: path itself on Unix, and on Windows the same path on the
+// drive of the temporary directory (`C:\workers\<id>`). It is for a fixture
+// that records a local bare worker root or project directory nothing reads or
+// writes; the store takes only a path absolute on this machine there.
+func LocalPathFixture(path string) string {
+	if runtime.GOOS != "windows" {
+		return path
+	}
+	return filepath.VolumeName(os.TempDir()) + filepath.FromSlash(path)
+}
+
+// POSIXShellPathOnHost is where a path POSIXShell printed lies on this
+// machine. On Unix the shell sees this machine's paths. On Windows it is Git's
+// MSYS shell, which spells paths its own way (`/c/Users/...`, and `%TEMP%` as
+// `/tmp`), so the shell's own cygpath says.
+func POSIXShellPathOnHost(path string) (string, error) {
+	if runtime.GOOS != "windows" {
+		return path, nil
+	}
+	shell, err := POSIXShell()
+	if err != nil {
+		return "", err
+	}
+	output, err := Capture(context.Background(), exec.Command(shell, "-c", `cygpath -w -- "$1"`, "host-path", path))
+	if err != nil {
+		return "", err
+	}
+	if !output.Status.Success() {
+		return "", fmt.Errorf("cygpath %q: %s", path, output.Stderr)
+	}
+	return strings.TrimSpace(string(output.Stdout)), nil
+}
+
+// POSIXShell is a POSIX shell on this machine, for fixtures that run a
+// target's scripts, or a fake command's, here. On Windows that is the `sh`
+// of Git for Windows, found from git rather than PATH: `git --exec-path` is
+// `<git>/mingw64/libexec/git-core`, and `<git>/bin/sh.exe` starts the shell
+// with Git's own tools (cat, rm, touch, git) on its PATH.
+func POSIXShell() (string, error) {
+	if runtime.GOOS != "windows" {
+		return exec.LookPath("sh")
+	}
+	return POSIXShellFromGit(context.Background(), exec.Command("git", "--exec-path"))
+}
+
+// POSIXShellFromGit finds the shell belonging to a selected Git executable.
+func POSIXShellFromGit(ctx context.Context, git *exec.Cmd) (string, error) {
+	output, err := Capture(ctx, git)
+	if err != nil {
+		return "", fmt.Errorf("ask git where it is installed: %w", err)
+	}
+	if !output.Status.Success() {
+		return "", fmt.Errorf("git --exec-path failed: %s", output.Stderr)
+	}
+	execPath := filepath.FromSlash(strings.TrimSpace(string(output.Stdout)))
+	shell := filepath.Join(execPath, "..", "..", "..", "bin", "sh.exe")
+	if _, err := os.Stat(shell); err != nil {
+		return "", fmt.Errorf("Git for Windows has no sh beside %s: %w", execPath, err)
+	}
+	return shell, nil
 }
 
 // Environment shared by the controller and daemon tests that run a stand-in
