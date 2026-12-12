@@ -138,7 +138,7 @@ func (g GitConfig) ReadTokens() ([]TokenCredential, error) {
 			if err != nil {
 				return "", err
 			}
-			defer file.Close()
+			defer func() { _ = file.Close() }()
 			raw, err := io.ReadAll(io.LimitReader(file, MaxGithubTokenBytes+1))
 			if err != nil {
 				return "", err
