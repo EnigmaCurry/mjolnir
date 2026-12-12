@@ -33,7 +33,8 @@ func TestGitLauncherPrependsWithoutReplacingWindowsPath(t *testing.T) {
 func TestGitConfigEnvironmentUsesWindowsKeyCase(t *testing.T) {
 	environment := map[string]string{"Git_Config_Count": "1", "Git_Config_Key_0": "user.name", "Git_Config_Value_0": "Example"}
 	entries := takeEnvironmentGitConfig(environment)
-	if len(entries) != 1 || entries[0].key != "user.name" || entries[0].value != "Example" {
+	// fork: gitConfigEntry aliases core.GitConfigEntry (exported Key/Value).
+	if len(entries) != 1 || entries[0].Key != "user.name" || entries[0].Value != "Example" {
 		t.Fatalf("Git config entries = %+v", entries)
 	}
 	if len(environment) != 0 {
