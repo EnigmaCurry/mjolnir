@@ -796,6 +796,92 @@ test("nested depth-2 parked sub-agents hydrate on initial sync and transient 500
   assert.equal(store.sessions.get("leaf")?.state, "parked");
 });
 
+test("hung scope=children requests time out and unblock queued parents, unsafe next_cursor is rejected, and released scope-changed sessions recover cleanly", async () => {
+  const srv = new FakeV340Server();
+  for (let i = 1; i <= 5; i++) {
+    srv.put(makeRow(`p${i}`, { title: `Parent ${i}`, subagent_session_ids: [`c${i}`] }));
+    srv.put(makeRow(`c${i}`, { title: `Child ${i}`, state: "parked", subagent_parent_id: `p${i}` }));
+  }
+
+  const debugLines: string[] = [];
+  const store = new ScopedFeedStore<FakeRow>({
+    maxChildConcurrency: 4,
+    requestTimeoutMs: 40,
+    fetchPage: async (q, signal) => {
+      const pid = q.get("parent_id");
+      if (q.get("scope") === "children" && pid && pid !== "p5") {
+        // First 4 parents hang until aborted by per-request timeout.
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(new Error("timed out")), { once: true });
+        });
+      }
+      return srv.fetchViewerSessions(q, signal);
+    },
+    isNotFound: (e) => e instanceof FakeNotFoundError,
+    cleanRow,
+    debug: (m) => debugLines.push(m),
+  });
+
+  store.applySnapshot(srv.snapshotFrame());
+  await store.flush();
+  store.stop();
+
+  // After the 4 hung child requests time out, p5 ran in a freed slot and hydrated c5!
+  assert.equal(store.sessions.get("c5")?.state, "parked");
+  assert.equal(debugLines.filter((l) => l.includes("scope=children")).length, 4);
+
+  // Unsafe next_cursor with control chars / newline is rejected so pagination stops cleanly.
+  const pageWithBadCursor = parseViewerSessionsPage<FakeRow>(
+    {
+      sessions: [makeRow("s1", { state: "suspended", lifecycle: "suspended" })],
+      interned: {},
+      total: 2,
+      has_more: true,
+      next_cursor: "abc\x1b[2J\ndef",
+    },
+    cleanRow,
+  );
+  assert.equal(pageWithBadCursor.hasMore, false);
+  assert.equal(pageWithBadCursor.nextCursor, undefined);
+
+  // Pending removal released after age TTL reappears cleanly when /viewer/sessions recovers.
+  const srvRec = new FakeV340Server();
+  srvRec.put(makeRow("r-rec", { title: "Recoverable", state: "running", lifecycle: "live" }));
+  let failStopped = false;
+  const released: string[] = [];
+  const storeRec = new ScopedFeedStore<FakeRow>({
+    fetchPage: async (q, sig) => {
+      if (failStopped && q.get("scope") === "stopped") throw new Error("HTTP 503");
+      return srvRec.fetchViewerSessions(q, sig);
+    },
+    isNotFound: (e) => e instanceof FakeNotFoundError,
+    cleanRow,
+    maxPendingRemovalFailures: 10,
+    pendingRemovalMaxAgeMs: 60_000,
+    onChange: (ev) => {
+      for (const r of ev.confirmedRemoved) released.push(r.id);
+    },
+  });
+  const t0 = 5_000_000;
+  storeRec.applySnapshot(srvRec.snapshotFrame(), t0);
+  await storeRec.flush();
+  failStopped = true;
+  srvRec.put(makeRow("r-rec", { title: "Recoverable", state: "suspended", lifecycle: "suspended", capabilities: { resume: true } }));
+  storeRec.applyDelta(srvRec.deltaFrame([["r-rec", null]], { suspended_sessions_changed: true }), t0 + 1000);
+  await storeRec.flush();
+  assert.deepEqual(released, []);
+  // Periodic tick past pendingRemovalMaxAgeMs releases pending removal as removed.
+  assert.equal(storeRec.periodicTick(t0 + 1000 + 60_000), true);
+  await storeRec.flush();
+  assert.deepEqual(released, ["r-rec"]);
+  assert.equal(storeRec.sessions.has("r-rec"), false);
+  // Once /viewer/sessions recovers on the next tick, r-rec reappears as suspended!
+  failStopped = false;
+  assert.equal(storeRec.periodicTick(t0 + 1000 + 120_000), true);
+  await storeRec.flush();
+  assert.equal(storeRec.sessions.get("r-rec")?.lifecycle, "suspended");
+});
+
 test("mj.ts wires ScopedFeedStore, periodic refresh teardown, waitForInitialSync, and summary resume check", () => {
   const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "mj.ts"), "utf8");
   assert.match(src, /new ScopedFeedStore<Row>\(/);

@@ -7,6 +7,7 @@
 // every snapshot and on card changes.
 
 import { debuglog } from "node:util";
+import { cleanName } from "./display.ts";
 
 const defaultDebug = debuglog("pi-mj");
 
@@ -184,7 +185,7 @@ export function classifyFrame<R>(
       if (seen.has(kind)) return;
       seen.add(kind);
     }
-    debug(`viewer SSE: ignoring unknown frame kind "${kind}"`);
+    debug(`viewer SSE: ignoring unknown frame kind "${cleanName(kind)}"`);
   };
 
   if (!isPlainObject(frame) || typeof frame.kind !== "string" || frame.kind.length === 0) {
@@ -260,7 +261,7 @@ export class SseParser {
       if (event !== "runtime") {
         if (!this.seenUnknownEvents.has(event)) {
           this.seenUnknownEvents.add(event);
-          this.debug(`viewer SSE: ignoring non-runtime event "${event}"`);
+          this.debug(`viewer SSE: ignoring non-runtime event "${cleanName(event)}"`);
         }
         continue;
       }
@@ -431,9 +432,12 @@ export interface ViewerSessionsPage<R> {
   nextCursor?: string;
 }
 
+/** Reject control characters, whitespace, or bidi controls in an opaque pagination cursor. */
+const UNSAFE_CURSOR_RE = /[\x00-\x20\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
+
 /**
  * Parse and sanitize one page from `GET /api/v1/viewer/sessions?...`.
- * Resolves `response.interned` references and applies `cleanRow` to every row.
+ * Resolves `response.interned` references, validates `next_cursor`, and applies `cleanRow` to every row.
  */
 export function parseViewerSessionsPage<R extends { id: string; title: string }>(
   raw: unknown,
@@ -454,7 +458,10 @@ export function parseViewerSessionsPage<R extends { id: string; title: string }>
   }
   const hasMore = raw.has_more === true;
   const nextCursor =
-    hasMore && typeof raw.next_cursor === "string" && raw.next_cursor.length > 0
+    hasMore &&
+    typeof raw.next_cursor === "string" &&
+    raw.next_cursor.length > 0 &&
+    !UNSAFE_CURSOR_RE.test(raw.next_cursor)
       ? raw.next_cursor
       : undefined;
   const total = typeof raw.total === "number" && Number.isFinite(raw.total) ? raw.total : sessions.length;
@@ -502,17 +509,31 @@ export interface ScopedFeedStoreOptions<R extends ScopedSessionRow> {
   maxChildConcurrency?: number;
   /** Modest periodic fallback refresh interval in ms (default 60_000). */
   periodicIntervalMs?: number;
+  /** Per-request abort timeout in ms so hung HTTP calls never wedge hydration (default 10_000). */
+  requestTimeoutMs?: number;
+  /** Consecutive failed refreshes before a pending `[id, null]` removal is released (default 3). */
+  maxPendingRemovalFailures?: number;
+  /** Max age in ms before an unconfirmed pending `[id, null]` removal is released (default 120_000). */
+  pendingRemovalMaxAgeMs?: number;
   /** Optional debug logger. */
   debug?: (message: string) => void;
 }
 
 /** Default modest fallback refresh interval (60 s) when the daemon emits no catalog events. */
 export const SCOPED_REFRESH_INTERVAL_MS = 60_000;
+/** Default per-request timeout (10 s) for `/api/v1/viewer/sessions` fetches. */
+export const SCOPED_REQUEST_TIMEOUT_MS = 10_000;
+/** Default failed-fetch bound before a pending `[id, null]` removal is released as removed. */
+export const PENDING_REMOVAL_MAX_FAILURES = 3;
+/** Default age bound (120 s) before an unconfirmed pending `[id, null]` removal is released as removed. */
+export const PENDING_REMOVAL_MAX_AGE_MS = 120_000;
 
 interface PendingRemoval<R> {
   row: R;
   scope: "stopped" | "children";
   parentId?: string;
+  failures: number;
+  addedAtMs: number;
 }
 
 /**
@@ -550,7 +571,6 @@ export class ScopedFeedStore<R extends ScopedSessionRow> {
   private stoppedInFlight = false;
   private stoppedDirty = false;
   private stoppedPromise: Promise<void> | null = null;
-  private stoppedLoadedOnce = false;
 
   private readonly childrenInFlight = new Set<string>();
   private readonly childrenDirty = new Set<string>();
@@ -570,6 +590,9 @@ export class ScopedFeedStore<R extends ScopedSessionRow> {
   private readonly pageLimit: number;
   private readonly maxChildConcurrency: number;
   readonly periodicIntervalMs: number;
+  readonly requestTimeoutMs: number;
+  readonly maxPendingRemovalFailures: number;
+  readonly pendingRemovalMaxAgeMs: number;
   private readonly debug: (message: string) => void;
 
   constructor(options: ScopedFeedStoreOptions<R>) {
@@ -581,6 +604,9 @@ export class ScopedFeedStore<R extends ScopedSessionRow> {
     this.pageLimit = options.pageLimit ?? 200;
     this.maxChildConcurrency = Math.max(1, options.maxChildConcurrency ?? 4);
     this.periodicIntervalMs = options.periodicIntervalMs ?? SCOPED_REFRESH_INTERVAL_MS;
+    this.requestTimeoutMs = Math.max(1, options.requestTimeoutMs ?? SCOPED_REQUEST_TIMEOUT_MS);
+    this.maxPendingRemovalFailures = Math.max(1, options.maxPendingRemovalFailures ?? PENDING_REMOVAL_MAX_FAILURES);
+    this.pendingRemovalMaxAgeMs = Math.max(1, options.pendingRemovalMaxAgeMs ?? PENDING_REMOVAL_MAX_AGE_MS);
     this.debug = options.debug ?? ((msg: string) => defaultDebug("%s", msg));
   }
 
@@ -664,7 +690,7 @@ export class ScopedFeedStore<R extends ScopedSessionRow> {
   }
 
   /** Apply a validated SSE `delta` frame and schedule only the relevant scoped refreshes. */
-  applyDelta(frame: DeltaFrame<R>): void {
+  applyDelta(frame: DeltaFrame<R>, now = Date.now()): void {
     if (isPlainObject(frame.interned)) {
       Object.assign(this.streamInterned, frame.interned);
     }
@@ -701,10 +727,16 @@ export class ScopedFeedStore<R extends ScopedSessionRow> {
           immediateRemoved.push(prev);
         } else if (prev.subagent_parent_id) {
           dirtyParents.add(prev.subagent_parent_id);
-          this.pendingRemovals.set(id, { row: prev, scope: "children", parentId: prev.subagent_parent_id });
+          this.pendingRemovals.set(id, {
+            row: prev,
+            scope: "children",
+            parentId: prev.subagent_parent_id,
+            failures: 0,
+            addedAtMs: now,
+          });
         } else {
           needStopped = true;
-          this.pendingRemovals.set(id, { row: prev, scope: "stopped" });
+          this.pendingRemovals.set(id, { row: prev, scope: "stopped", failures: 0, addedAtMs: now });
         }
       }
     }
@@ -729,11 +761,11 @@ export class ScopedFeedStore<R extends ScopedSessionRow> {
     if (this.endpointSupported === false) return;
     const gen = this.generation;
     if (needStopped) {
-      void this.scheduleStoppedRefresh(gen, false);
+      void this.scheduleStoppedRefresh(gen, false, now);
     }
     for (const pid of dirtyParents) {
       if (this.parentExists(pid)) {
-        void this.scheduleChildrenRefresh(pid, gen, false);
+        void this.scheduleChildrenRefresh(pid, gen, false, undefined, now);
       } else {
         const orphaned = this.dropParentChildren(pid);
         if (orphaned.length) {
@@ -746,11 +778,12 @@ export class ScopedFeedStore<R extends ScopedSessionRow> {
 
   /**
    * Modest periodic fallback refresh when the daemon emits no catalog events.
-   * Returns true if a refresh was scheduled, false if skipped (unsupported, too recent, or idle).
+   * Keyed on `generation > 0` (snapshot observed), so an initial transient 500
+   * never permanently disables fallback recovery.
    */
   periodicTick(now = Date.now()): boolean {
     if (this.endpointSupported === false) return false;
-    if (!this.stoppedLoadedOnce) return false;
+    if (this.generation === 0) return false;
     if (now - this.lastFullSyncMs < this.periodicIntervalMs) return false;
     void this.refreshFullScoped(this.generation, now, false);
     return true;
@@ -907,9 +940,27 @@ export class ScopedFeedStore<R extends ScopedSessionRow> {
       const query = new URLSearchParams(baseParams);
       query.set("limit", String(this.pageLimit));
       if (cursor) query.set("cursor", cursor);
-      const raw = await this.fetchPage(query, this.abortController.signal);
+      const reqCtrl = new AbortController();
+      const onConnAbort = () => reqCtrl.abort(this.abortController.signal.reason);
+      this.abortController.signal.addEventListener("abort", onConnAbort, { once: true });
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        reqCtrl.abort(new Error("request timed out"));
+      }, this.requestTimeoutMs);
+      timer.unref?.();
+      let raw: unknown;
+      try {
+        raw = await this.fetchPage(query, reqCtrl.signal);
+      } finally {
+        clearTimeout(timer);
+        this.abortController.signal.removeEventListener("abort", onConnAbort);
+      }
       if (gen !== this.generation || this.abortController.signal.aborted) {
         throw new Error("aborted");
+      }
+      if (timedOut) {
+        throw new Error("request timed out");
       }
       const parsed = parseViewerSessionsPage<R>(raw, this.cleanRow);
       for (const row of parsed.sessions) {
@@ -927,7 +978,7 @@ export class ScopedFeedStore<R extends ScopedSessionRow> {
 
   private async refreshFullScoped(gen: number, now: number, initial: boolean): Promise<void> {
     try {
-      await this.scheduleStoppedRefresh(gen, initial);
+      await this.scheduleStoppedRefresh(gen, initial, now);
       if (gen !== this.generation || this.endpointSupported === false) return;
       const parents = new Set<string>();
       for (const row of this.liveSessions.values()) {
@@ -939,8 +990,13 @@ export class ScopedFeedStore<R extends ScopedSessionRow> {
       for (const pid of this.scopedChildren.keys()) {
         if (this.parentExists(pid)) parents.add(pid);
       }
+      for (const pending of this.pendingRemovals.values()) {
+        if (pending.scope === "children" && pending.parentId && this.parentExists(pending.parentId)) {
+          parents.add(pending.parentId);
+        }
+      }
       const visited = new Set<string>(parents);
-      const pendingBatch = [...parents].map((pid) => this.scheduleChildrenRefresh(pid, gen, initial, visited));
+      const pendingBatch = [...parents].map((pid) => this.scheduleChildrenRefresh(pid, gen, initial, visited, now));
       await Promise.allSettled(pendingBatch);
       while (gen === this.generation && this.childrenPromises.size > 0) {
         await Promise.allSettled([...this.childrenPromises.values()]);
@@ -955,7 +1011,40 @@ export class ScopedFeedStore<R extends ScopedSessionRow> {
     }
   }
 
-  private scheduleStoppedRefresh(gen: number, initial: boolean): Promise<void> {
+  /**
+   * Account for a failed scoped refresh and release any matching `pendingRemovals`
+   * that hit `maxPendingRemovalFailures` or `pendingRemovalMaxAgeMs`.
+   * Errs on the side of applying the removal so destroyed sessions never linger as
+   * ghosts while `/viewer/sessions` fails; a session that only changed scope will
+   * reappear cleanly on the next successful scoped fetch.
+   */
+  private noteScopedFailure(scope: "stopped" | "children", parentId: string | undefined, now: number): void {
+    const released: R[] = [];
+    const seen = new Set<string>();
+    for (const [id, pending] of [...this.pendingRemovals.entries()]) {
+      if (pending.scope !== scope) continue;
+      if (scope === "children" && pending.parentId !== parentId) continue;
+      pending.failures += 1;
+      if (pending.failures >= this.maxPendingRemovalFailures || now - pending.addedAtMs >= this.pendingRemovalMaxAgeMs) {
+        this.pendingRemovals.delete(id);
+        if (!this.liveSessions.has(id) && !seen.has(id)) {
+          seen.add(id);
+          released.push(pending.row);
+        }
+      }
+    }
+    if (!released.length) return;
+    for (const orphan of this.pruneOrphanedParents()) {
+      if (!seen.has(orphan.id)) {
+        seen.add(orphan.id);
+        released.push(orphan);
+      }
+    }
+    this.rebuildSessions();
+    this.onChange?.({ kind: "scoped", initial: false, updated: [], confirmedRemoved: released });
+  }
+
+  private scheduleStoppedRefresh(gen: number, initial: boolean, now = Date.now()): Promise<void> {
     if (gen !== this.generation || this.endpointSupported === false) return Promise.resolve();
     if (this.stoppedInFlight) {
       this.stoppedDirty = true;
@@ -964,6 +1053,7 @@ export class ScopedFeedStore<R extends ScopedSessionRow> {
     this.stoppedInFlight = true;
     const run = (async () => {
       let currentInitial = initial;
+      let currentNow = now;
       for (;;) {
         this.stoppedDirty = false;
         try {
@@ -976,9 +1066,12 @@ export class ScopedFeedStore<R extends ScopedSessionRow> {
             this.handleEndpointUnsupported();
             return;
           }
-          this.debug(`viewer/sessions?scope=stopped failed: ${err instanceof Error ? err.message : String(err)}`);
+          const safeErr = cleanName(err instanceof Error ? err.message : String(err));
+          this.debug(`viewer/sessions?scope=stopped failed: ${safeErr}`);
+          this.noteScopedFailure("stopped", undefined, currentNow);
         }
         currentInitial = false;
+        currentNow = Date.now();
         if (!this.stoppedDirty || gen !== this.generation || this.endpointSupported === false) break;
       }
     })().finally(() => {
@@ -993,6 +1086,11 @@ export class ScopedFeedStore<R extends ScopedSessionRow> {
 
   private handleEndpointUnsupported(): void {
     this.endpointSupported = false;
+    this.childrenQueue.length = 0;
+    this.childrenDirty.clear();
+    for (const entry of this.childrenResolvers.values()) entry.resolve();
+    this.childrenResolvers.clear();
+    this.childrenPromises.clear();
     const removed: R[] = [];
     for (const pending of this.pendingRemovals.values()) {
       removed.push(pending.row);
@@ -1008,7 +1106,6 @@ export class ScopedFeedStore<R extends ScopedSessionRow> {
 
   private applyStoppedRows(rows: R[], initial: boolean): void {
     this.endpointSupported = true;
-    this.stoppedLoadedOnce = true;
     const oldStopped = new Map(this.stoppedRoots);
     const nextStopped = new Map<string, R>();
     const updated: R[] = [];
@@ -1069,6 +1166,7 @@ export class ScopedFeedStore<R extends ScopedSessionRow> {
     gen: number,
     initial: boolean,
     visited?: Set<string>,
+    now = Date.now(),
   ): Promise<void> {
     if (gen !== this.generation || this.endpointSupported === false || !parentId) return Promise.resolve();
     if (this.childrenInFlight.has(parentId)) {
@@ -1085,7 +1183,7 @@ export class ScopedFeedStore<R extends ScopedSessionRow> {
         resolveFn = resolve;
       });
       this.childrenPromises.set(parentId, promise);
-      this.childrenResolvers.set(parentId, { resolve: resolveFn, initial, visited, gen });
+      this.childrenResolvers.set(parentId, { resolve: resolveFn, initial, visited, gen, now });
     }
     this.drainChildrenQueue(gen);
     return promise;
@@ -1093,7 +1191,7 @@ export class ScopedFeedStore<R extends ScopedSessionRow> {
 
   private readonly childrenResolvers = new Map<
     string,
-    { resolve: () => void; initial: boolean; visited?: Set<string>; gen: number }
+    { resolve: () => void; initial: boolean; visited?: Set<string>; gen: number; now: number }
   >();
 
   private drainChildrenQueue(gen: number): void {
@@ -1104,9 +1202,9 @@ export class ScopedFeedStore<R extends ScopedSessionRow> {
       this.childrenInFlight.add(parentId);
       this.activeChildWorkers += 1;
       const meta = this.childrenResolvers.get(parentId);
-      void this.runChildFetch(parentId, gen, meta?.initial ?? false, meta?.visited).finally(() => {
+      void this.runChildFetch(parentId, gen, meta?.initial ?? false, meta?.visited, meta?.now ?? Date.now()).finally(() => {
         if (gen !== this.generation) return;
-        this.activeChildWorkers -= 1;
+        this.activeChildWorkers = Math.max(0, this.activeChildWorkers - 1);
         this.childrenInFlight.delete(parentId);
         if (this.childrenDirty.has(parentId) && this.parentExists(parentId) && this.endpointSupported !== false) {
           this.childrenDirty.delete(parentId);
@@ -1128,6 +1226,7 @@ export class ScopedFeedStore<R extends ScopedSessionRow> {
     gen: number,
     initial: boolean,
     visited?: Set<string>,
+    now = Date.now(),
   ): Promise<void> {
     try {
       const rows = await this.fetchAllPages({ scope: "children", parent_id: parentId }, gen);
@@ -1146,9 +1245,10 @@ export class ScopedFeedStore<R extends ScopedSessionRow> {
         }
         return;
       }
-      this.debug(
-        `viewer/sessions?scope=children&parent_id=${parentId} failed: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      const safeParent = cleanName(parentId);
+      const safeErr = cleanName(err instanceof Error ? err.message : String(err));
+      this.debug(`viewer/sessions?scope=children&parent_id=${safeParent} failed: ${safeErr}`);
+      this.noteScopedFailure("children", parentId, now);
     }
   }
 

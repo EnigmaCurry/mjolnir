@@ -52,6 +52,7 @@ export function cleanRow<
     project_label?: string;
     display_location?: string;
     storage_problem?: string;
+    question_message?: string;
     launch_error?: string;
     preview?: string[];
   },
@@ -63,6 +64,7 @@ export function cleanRow<
   const projectLabel = row.project_label === undefined ? undefined : cleanName(row.project_label);
   const displayLocation = row.display_location === undefined ? undefined : cleanName(row.display_location);
   const storageProblem = row.storage_problem === undefined ? undefined : cleanName(row.storage_problem);
+  const questionMessage = row.question_message === undefined ? undefined : cleanName(row.question_message);
   const launchError = row.launch_error === undefined ? undefined : cleanMessage(row.launch_error);
   let preview = row.preview;
   if (Array.isArray(row.preview)) {
@@ -82,6 +84,7 @@ export function cleanRow<
     projectLabel === row.project_label &&
     displayLocation === row.display_location &&
     storageProblem === row.storage_problem &&
+    questionMessage === row.question_message &&
     launchError === row.launch_error &&
     preview === row.preview
   ) {
@@ -96,6 +99,7 @@ export function cleanRow<
     ...(row.project_label === undefined ? {} : { project_label: projectLabel }),
     ...(row.display_location === undefined ? {} : { display_location: displayLocation }),
     ...(row.storage_problem === undefined ? {} : { storage_problem: storageProblem }),
+    ...(row.question_message === undefined ? {} : { question_message: questionMessage }),
     ...(row.launch_error === undefined ? {} : { launch_error: launchError }),
     ...(row.preview === undefined ? {} : { preview }),
   };
