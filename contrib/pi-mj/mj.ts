@@ -38,6 +38,7 @@
 // web/src/api/events.ts), which the contract does not cover:
 //
 //   GET  /api/v1/viewer/events?format=changes[&since=INC:SEQ]   SSE: snapshot, then deltas
+//   GET  /api/v1/viewer/sessions?scope=stopped|children[&parent_id=ID]   v3.4.0+ omitted rows
 //   GET  /api/v1/conversations/{id}?after_seq=N&presentation_key=K
 //   GET  /api/v1/sessions/{id}/row   (launch_error), .../notification-message
 //   POST /api/v1/actions   {action: "set-plan-mode" | "run-shell" | "cancel-shell"
@@ -100,11 +101,14 @@ import {
   classifyFrame,
   HEALTHY_STREAM_MS,
   ReconnectBackoff,
+  SCOPED_REFRESH_INTERVAL_MS,
+  ScopedFeedStore,
   SseParser,
   type FeedConversationVersion,
   type FeedCursor,
   type FeedFrame,
   type FeedWorkspace,
+  type ScopedChangeEvent,
 } from "./feed.ts";
 import {
   aboardSubagents,
@@ -221,18 +225,30 @@ interface Row {
   /** Summary rows carry only the ids of open question forms. */
   pending_elicitation_ids?: string[];
   subagent_parent_id?: string | null;
+  subagent_session_ids?: string[];
+  reviewer_session_ids?: string[];
   subagent_task_name?: string;
   activity?: string;
   activity_details?: ActivityDetailsWire | null;
   activity_state?: ActivityStateWire | null;
   /** Changes whenever the session's config options (model, effort, ...) do. */
   config_options_ref?: string;
+  /** Resolved capabilities from `interned` (including `resume` on v3.4.0+ summary rows). */
+  capabilities?: { resume?: boolean; [key: string]: unknown };
+  capabilities_ref?: string;
+  given_title?: string;
+  project_label?: string;
+  display_location?: string;
+  storage_problem?: string;
+  launch_error?: string;
+  launch_error_kind?: string;
   /** Whether a verified checkpoint exists to resume from. */
   has_checkpoint?: boolean;
   has_error?: boolean;
   updated_at?: string;
   last_activity_at_ms?: number;
   last_message_at_ms?: number;
+  [key: string]: unknown;
 }
 
 /** One of a session's settings, from its `config_options` (`GET /sessions/{id}`). */
@@ -538,7 +554,20 @@ interface Attached {
 export default function (pi: ExtensionAPI) {
   const daemon = new Daemon();
   const sessions = new Map<string, Row>();
-  /** Monotonic counter bumped whenever `sessions` changes in `applyFrame`. */
+  /**
+   * Mjolnir v3.4.0+ scopes `/viewer/events` to live/exceptional sessions and
+   * moves suspended/stopped roots and parked sub-agents to `/viewer/sessions`.
+   * `scopedFeed` combines both with live-wins precedence and avoids misreading
+   * `[id, null]` scope transitions as session destruction.
+   */
+  const scopedFeed = new ScopedFeedStore<Row>({
+    fetchPage: (query, signal) => daemon.request<unknown>("GET", `/viewer/sessions?${query.toString()}`, undefined, signal),
+    isNotFound: (err) => err instanceof HttpError && err.status === 404,
+    cleanRow,
+    onChange: (event) => applyScopedChange(event),
+  });
+  let scopedRefreshTimer: ReturnType<typeof setInterval> | undefined;
+  /** Monotonic counter bumped whenever `sessions` changes in `applyFrame` or scoped sync. */
   let feedRevision = 0;
   /** Direct children indexed by `subagent_parent_id`, rebuilt once per feed frame. */
   const childrenByParent = new Map<string, Row[]>();
@@ -1845,6 +1874,12 @@ export default function (pi: ExtensionAPI) {
   function ensureFeed(): void {
     if (feed) return;
     feed = new AbortController();
+    if (!scopedRefreshTimer) {
+      scopedRefreshTimer = setInterval(() => {
+        if (live && link === "live") scopedFeed.periodicTick();
+      }, SCOPED_REFRESH_INTERVAL_MS);
+      scopedRefreshTimer.unref?.();
+    }
     void runFeed(feed.signal);
   }
 
@@ -1907,11 +1942,94 @@ export default function (pi: ExtensionAPI) {
       } finally {
         if (healthyTimer) clearTimeout(healthyTimer);
         decisionCards.discardStaging();
+        scopedFeed.resetConnection();
         conn.abort();
         signal.removeEventListener("abort", onAbort);
       }
       await sleep(backoff.onFailure(), signal);
     }
+  }
+
+  function applyScopedChange(event: ScopedChangeEvent<Row>): void {
+    if (!live) return;
+    const frameNow = Date.now();
+    if (event.kind === "snapshot") {
+      sessions.clear();
+      // States already there when the console connects are not news.
+      for (const row of scopedFeed.sessions.values()) {
+        const clean = cleanRow(row);
+        if (clean.notifications_ignored === true) knownIgnoredSessions.add(clean.id);
+        else if (clean.notifications_ignored === false) knownIgnoredSessions.delete(clean.id);
+        sessions.set(clean.id, clean);
+        workTimes.observeRow(clean, frameNow);
+      }
+      for (const id of [...knownIgnoredSessions]) {
+        if (!sessions.has(id)) knownIgnoredSessions.delete(id);
+      }
+      for (const clean of sessions.values()) {
+        checkAlert(clean, !alertSeen.has(clean.id));
+      }
+    } else {
+      for (const id of [...sessions.keys()]) {
+        if (!scopedFeed.sessions.has(id)) sessions.delete(id);
+      }
+      for (const row of scopedFeed.sessions.values()) {
+        const clean = cleanRow(row);
+        sessions.set(clean.id, clean);
+      }
+      for (const row of event.updated) {
+        const clean = sessions.get(row.id) ?? cleanRow(row);
+        if (clean.notifications_ignored === true) knownIgnoredSessions.add(clean.id);
+        else if (clean.notifications_ignored === false) knownIgnoredSessions.delete(clean.id);
+        if (!clean.notification_card) noticeBackoff.clearSession(clean.id);
+        workTimes.observeRow(clean, frameNow);
+        watch(clean);
+        checkAlert(clean, event.kind === "scoped" ? (event.initial || !alertSeen.has(clean.id)) : false);
+      }
+      for (const gone of event.confirmedRemoved) {
+        knownIgnoredSessions.delete(gone.id);
+        noticeBackoff.clearSession(gone.id);
+        workTimes.delete(gone.id);
+        lifecycles.delete(gone.id);
+        const title = destroying.get(gone.id);
+        if (title !== undefined) {
+          destroying.delete(gone.id);
+          note([`destroyed ${short(gone.id)} ${title}`]);
+        }
+      }
+    }
+    feedRevision += 1;
+    childrenByParent.clear();
+    for (const r of sessions.values()) {
+      if (!r.subagent_parent_id) continue;
+      let list = childrenByParent.get(r.subagent_parent_id);
+      if (!list) {
+        list = [];
+        childrenByParent.set(r.subagent_parent_id, list);
+      }
+      list.push(r);
+    }
+    stampRows(sessions.values(), stamps, Date.now());
+    activeFormWatch?.sync();
+    reconcileAttention(event.initial);
+    mapRedraw?.();
+    if (attached) {
+      const a = attached;
+      const row = sessions.get(a.id);
+      if (row) a.title = row.title;
+      if (row) settingsOf(a.id);
+      const isNowLive = isLive(row);
+      if (isNowLive && !a.wasLive) wentLive(a);
+      // A prompt the daemon refused for now goes again at each change of the row.
+      else if (isNowLive && a.pending.length) void sendPending(a);
+      if (row?.lifecycle === "failed" && !a.problem?.startsWith("failed")) {
+        a.problem = "failed";
+        void explainFailure(a);
+      }
+      a.wasLive = isNowLive;
+      if (event.kind === "scoped") settle(a);
+    }
+    if (event.kind === "scoped") refresh();
   }
 
   function applyFrame(rawFrame: unknown): "snapshot" | "delta" | null {
@@ -1935,93 +2053,29 @@ export default function (pi: ExtensionAPI) {
       return null;
     }
     const frameNow = Date.now();
-    const isInitialSnapshot = classified.action === "snapshot" && !initialSnapshotSeen;
+    const frame = classified.frame;
+    cursor = frame.cursor;
+    for (const [id, version] of Object.entries(frame.conversation_versions ?? {})) {
+      versions.set(id, version.latest_seq);
+    }
     if (classified.action === "snapshot") {
       decisionCards.discardStaging();
       initialSnapshotSeen = true;
       const snap = classified.frame;
-      sessions.clear();
-      // States already there when the console connects are not news.
-      for (const row of snap.snapshot.sessions) {
-        const clean = cleanRow(row);
-        if (clean.notifications_ignored === true) knownIgnoredSessions.add(clean.id);
-        else if (clean.notifications_ignored === false) knownIgnoredSessions.delete(clean.id);
-        sessions.set(clean.id, clean);
-        workTimes.observeRow(clean, frameNow);
-      }
-      for (const id of [...knownIgnoredSessions]) {
-        if (!sessions.has(id)) knownIgnoredSessions.delete(id);
-      }
-      for (const clean of sessions.values()) {
-        checkAlert(clean, !alertSeen.has(clean.id));
-      }
       workspaces.clear();
       for (const w of snap.snapshot.workspaces ?? []) workspaces.set(w.id, w.name);
+      scopedFeed.applySnapshot(snap, frameNow);
     } else if (classified.action === "delta") {
       const delta = classified.frame;
-      for (const [id, row] of delta.sessions) {
-        if (row) {
-          const clean = cleanRow(row);
-          if (clean.notifications_ignored === true) knownIgnoredSessions.add(id);
-          else if (clean.notifications_ignored === false) knownIgnoredSessions.delete(id);
-          if (!clean.notification_card) noticeBackoff.clearSession(id);
-          sessions.set(id, clean);
-          workTimes.observeRow(clean, frameNow);
-          watch(clean);
-          checkAlert(clean, false);
-        } else {
-          sessions.delete(id);
-          knownIgnoredSessions.delete(id);
-          noticeBackoff.clearSession(id);
-          workTimes.delete(id);
-          const title = destroying.get(id);
-          if (title !== undefined) {
-            destroying.delete(id);
-            note([`destroyed ${short(id)} ${title}`]);
-          }
-        }
-      }
       // When a change carries the workspaces, it carries all of them (the web
       // viewer replaces its list with it): a workspace left out was removed.
       if (delta.metadata?.workspaces) {
         workspaces.clear();
         for (const w of delta.metadata.workspaces) workspaces.set(w.id, w.name);
       }
+      scopedFeed.applyDelta(delta);
     }
-    const frame = classified.frame;
-    cursor = frame.cursor;
-    feedRevision += 1;
-    childrenByParent.clear();
-    for (const r of sessions.values()) {
-      if (!r.subagent_parent_id) continue;
-      let list = childrenByParent.get(r.subagent_parent_id);
-      if (!list) {
-        list = [];
-        childrenByParent.set(r.subagent_parent_id, list);
-      }
-      list.push(r);
-    }
-    stampRows(sessions.values(), stamps, Date.now());
-    activeFormWatch?.sync();
-    reconcileAttention(isInitialSnapshot);
-    for (const [id, version] of Object.entries(frame.conversation_versions ?? {})) {
-      versions.set(id, version.latest_seq);
-    }
-    mapRedraw?.();
     if (attached) {
-      const a = attached;
-      const row = sessions.get(a.id);
-      if (row) a.title = row.title;
-      if (row) settingsOf(a.id);
-      const live = isLive(row);
-      if (live && !a.wasLive) wentLive(a);
-      // A prompt the daemon refused for now goes again at each change of the row.
-      else if (live && a.pending.length) void sendPending(a);
-      if (row?.lifecycle === "failed" && !a.problem?.startsWith("failed")) {
-        a.problem = "failed";
-        void explainFailure(a);
-      }
-      a.wasLive = live;
       const version = frame.conversation_versions?.[attached.id];
       if (version && version.latest_seq > attached.wanted) {
         attached.wanted = version.latest_seq;
@@ -2337,6 +2391,7 @@ export default function (pi: ExtensionAPI) {
   async function waitForSnapshot(): Promise<void> {
     for (let i = 0; i < 100 && !cursor; i++) await sleep(100);
     if (!cursor) throw new Error(`the daemon is not reached: ${link}`);
+    await scopedFeed.waitForInitialSync(5_000);
   }
 
   function list(): void {
@@ -2802,7 +2857,7 @@ export default function (pi: ExtensionAPI) {
       return;
     }
     const row = sessions.get(a.id);
-    if (row && row.has_checkpoint === false) {
+    if (row && (row.has_checkpoint === false || (row.has_checkpoint === undefined && row.capabilities?.resume === false))) {
       // It never got as far as a checkpoint (it failed while starting), so a
       // resume has nothing to restore: say so, and what to do instead.
       if (prompt) notify(ctx, "mj: not sent: the session is not running", "warning");
@@ -5999,6 +6054,11 @@ export default function (pi: ExtensionAPI) {
       clearInterval(officersTimer);
       officersTimer = undefined;
     }
+    if (scopedRefreshTimer) {
+      clearInterval(scopedRefreshTimer);
+      scopedRefreshTimer = undefined;
+    }
+    scopedFeed.stop();
     threadClose?.();
     workTimes.clear();
     toolDetails.clear();

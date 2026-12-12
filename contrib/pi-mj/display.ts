@@ -38,17 +38,66 @@ export function cleanName(text: string): string {
   return sanitizeTerminalLine(String(text ?? ""));
 }
 
-/** A row of the daemon's feed as pi-mj keeps it: its title, activity and sub-agent task name cleaned, everything else as it came. */
-export function cleanRow<R extends { title: string; activity?: string; subagent_task_name?: string }>(row: R): R {
+/**
+ * A row of the daemon's feed or `/viewer/sessions` as pi-mj keeps it: its
+ * human-readable text fields cleaned of terminal controls, everything else
+ * (including ids) as it came.
+ */
+export function cleanRow<
+  R extends {
+    title: string;
+    activity?: string;
+    subagent_task_name?: string;
+    given_title?: string;
+    project_label?: string;
+    display_location?: string;
+    storage_problem?: string;
+    launch_error?: string;
+    preview?: string[];
+  },
+>(row: R): R {
   const title = cleanName(row.title ?? "");
   const activity = row.activity === undefined ? undefined : cleanName(row.activity);
   const subagentTaskName = row.subagent_task_name === undefined ? undefined : cleanName(row.subagent_task_name);
-  if (title === row.title && activity === row.activity && subagentTaskName === row.subagent_task_name) return row;
+  const givenTitle = row.given_title === undefined ? undefined : cleanName(row.given_title);
+  const projectLabel = row.project_label === undefined ? undefined : cleanName(row.project_label);
+  const displayLocation = row.display_location === undefined ? undefined : cleanName(row.display_location);
+  const storageProblem = row.storage_problem === undefined ? undefined : cleanName(row.storage_problem);
+  const launchError = row.launch_error === undefined ? undefined : cleanMessage(row.launch_error);
+  let preview = row.preview;
+  if (Array.isArray(row.preview)) {
+    let previewChanged = false;
+    const cleanedPreview = row.preview.map((line) => {
+      const next = cleanName(line);
+      if (next !== line) previewChanged = true;
+      return next;
+    });
+    if (previewChanged) preview = cleanedPreview;
+  }
+  if (
+    title === row.title &&
+    activity === row.activity &&
+    subagentTaskName === row.subagent_task_name &&
+    givenTitle === row.given_title &&
+    projectLabel === row.project_label &&
+    displayLocation === row.display_location &&
+    storageProblem === row.storage_problem &&
+    launchError === row.launch_error &&
+    preview === row.preview
+  ) {
+    return row;
+  }
   return {
     ...row,
     title,
     ...(row.activity === undefined ? {} : { activity }),
     ...(row.subagent_task_name === undefined ? {} : { subagent_task_name: subagentTaskName }),
+    ...(row.given_title === undefined ? {} : { given_title: givenTitle }),
+    ...(row.project_label === undefined ? {} : { project_label: projectLabel }),
+    ...(row.display_location === undefined ? {} : { display_location: displayLocation }),
+    ...(row.storage_problem === undefined ? {} : { storage_problem: storageProblem }),
+    ...(row.launch_error === undefined ? {} : { launch_error: launchError }),
+    ...(row.preview === undefined ? {} : { preview }),
   };
 }
 
