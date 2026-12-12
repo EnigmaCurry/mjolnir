@@ -63,14 +63,15 @@ func (f *launcherFixture) credentialFree() {
 	if err := writeLauncherSettings(f.setup, ghLauncherSettingsFile, ghLauncherSettings{CredentialFree: true}); err != nil {
 		f.t.Fatal(err)
 	}
-	entries := []gitConfigEntry{{key: "user.name", value: "Isolated Author"}}
+	// fork: gitConfigEntry aliases core.GitConfigEntry (exported Key/Value) and core.RenderGitConfig.
+	entries := []gitConfigEntry{{Key: "user.name", Value: "Isolated Author"}}
 	for _, host := range githubCredentialHosts {
 		entries = append(entries,
-			gitConfigEntry{key: "credential.https://" + host + ".helper"},
-			gitConfigEntry{key: "http.https://" + host + ".extraheader"})
+			gitConfigEntry{Key: "credential.https://" + host + ".helper"},
+			gitConfigEntry{Key: "http.https://" + host + ".extraheader"})
 	}
-	entries = append(entries, gitConfigEntry{key: "core.sshCommand", value: sshCommandFor(f.bin)})
-	rendered, err := renderGitConfig(entries)
+	entries = append(entries, gitConfigEntry{Key: "core.sshCommand", Value: sshCommandFor(f.bin)})
+	rendered, err := core.RenderGitConfig(entries)
 	if err != nil {
 		f.t.Fatal(err)
 	}
