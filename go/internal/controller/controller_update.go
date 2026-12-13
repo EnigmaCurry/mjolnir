@@ -1072,6 +1072,10 @@ func (UpdateOutcomeDevelopmentBuild) isUpdateOutcome() {}
 // from. What the download or the package manager prints goes to output, so
 // standard output stays free for the caller's report.
 func UpdateNow(ctx context.Context, output *os.File) (UpdateOutcome, error) {
+	// fork: local builds never check for or apply an update.
+	if !isSelfUpdateEnabled() {
+		return UpdateOutcomeDevelopmentBuild{}, nil
+	}
 	if core.IsDevelopmentBuild() {
 		return UpdateOutcomeDevelopmentBuild{}, nil
 	}

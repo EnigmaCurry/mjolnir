@@ -893,6 +893,9 @@ func TestSelfUpdateBuildFlagDefaultsOff(t *testing.T) {
 	if outcome := CheckPromptAndApply(context.Background()); outcome != (StartupUpdateOutcomeSkipped{}) {
 		t.Fatalf("CheckPromptAndApply() = %#v, want StartupUpdateOutcomeSkipped", outcome)
 	}
+	if outcome, err := UpdateNow(context.Background(), os.Stdout); err != nil || outcome != (UpdateOutcomeDevelopmentBuild{}) {
+		t.Fatalf("UpdateNow() = (%#v, %v), want (UpdateOutcomeDevelopmentBuild{}, nil)", outcome, err)
+	}
 	original := selfUpdateEnabled
 	defer func() { selfUpdateEnabled = original }()
 
