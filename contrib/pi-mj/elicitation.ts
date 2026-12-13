@@ -187,6 +187,7 @@ export function createThreadOverlayGate(opts: ThreadOverlayGateOptions = {}): Th
   let handle: ThreadOverlayHandle | undefined;
   let asideDepth = 0;
   let hideDepth = 0;
+  const activeDockedScopes = new Set<{ promoted: boolean }>();
 
   const notifyReady = (): void => {
     if (!opts.onReadyToAsk) return;
@@ -220,19 +221,34 @@ export function createThreadOverlayGate(opts: ThreadOverlayGateOptions = {}): Th
     unmount(target?: ThreadOverlayHandle): void {
       if (target && handle !== target) return;
       handle = undefined;
+      // If a docked scope lost its overlay mid-flight, promote it to a hiding
+      // scope so any newly mounted overlay cannot cover a native fallback dialog.
+      if (activeDockedScopes.size > 0) {
+        for (const scope of activeDockedScopes) {
+          scope.promoted = true;
+          hideDepth++;
+        }
+        activeDockedScopes.clear();
+      }
     },
     async aside<T>(fn: () => Promise<T>, asideOpts?: ThreadOverlayGateAsideOptions): Promise<T> {
-      const shouldHide = (asideOpts?.hideOverlay ?? true) || handle === undefined;
+      const wantHide = asideOpts?.hideOverlay ?? true;
+      const scope = { promoted: wantHide || handle === undefined || hideDepth > 0 };
       asideDepth++;
-      if (shouldHide) hideDepth++;
+      if (scope.promoted) hideDepth++;
+      else activeDockedScopes.add(scope);
       try {
-        if (shouldHide && hideDepth === 1 && handle) {
+        if (scope.promoted && hideDepth === 1 && handle) {
           handle.setHidden(true);
         }
         return await fn();
       } finally {
-        const wasHiding = shouldHide && hideDepth === 1;
-        if (shouldHide) hideDepth = Math.max(0, hideDepth - 1);
+        const wasHiding = scope.promoted && hideDepth === 1;
+        if (scope.promoted) {
+          hideDepth = Math.max(0, hideDepth - 1);
+        } else {
+          activeDockedScopes.delete(scope);
+        }
         asideDepth = Math.max(0, asideDepth - 1);
         if (wasHiding && handle) {
           handle.setHidden(false);
@@ -252,6 +268,8 @@ export interface AutoAskTracker {
   pickNext(forms: readonly PendingFormTarget[], nowMs?: number): PendingFormTarget | undefined;
   /** Mark a form as presented to the user so it is not auto-reopened. */
   markAsked(requestId: string): void;
+  /** Forget that `requestId` was presented so it can be auto-offered again (e.g. after thread close). */
+  unmarkAsked(requestId: string): void;
   /** Temporarily defer retrying `requestId` after a transient read failure or empty race. */
   markRetryAfter(requestId: string, untilMs: number): void;
   /** Earliest pending retry timestamp among `forms`, if any are currently in cooldown. */
@@ -282,6 +300,10 @@ export function createAutoAskTracker(): AutoAskTracker {
     },
     markAsked(requestId) {
       asked.add(requestId);
+      retryAfter.delete(requestId);
+    },
+    unmarkAsked(requestId) {
+      asked.delete(requestId);
       retryAfter.delete(requestId);
     },
     markRetryAfter(requestId, untilMs) {
@@ -662,7 +684,8 @@ export type ElicitationOutcome =
   | { kind: "answered" }
   | { kind: "declined" }
   | { kind: "answered_elsewhere" }
-  | { kind: "already_resolved" };
+  | { kind: "already_resolved" }
+  | { kind: "interrupted" };
 
 export interface RunGuardedElicitationOptions {
   client: ElicitationClient;
@@ -673,7 +696,7 @@ export interface RunGuardedElicitationOptions {
   onWatch?: (watch: ElicitationWatch | undefined) => void;
   fill: (
     signal: AbortSignal,
-  ) => Promise<Record<string, string | number | boolean | string[]> | "decline" | "closed" | undefined>;
+  ) => Promise<Record<string, string | number | boolean | string[]> | "decline" | "closed" | "interrupted" | undefined>;
   pollMs?: number;
 }
 
@@ -682,6 +705,8 @@ export interface RunGuardedElicitationOptions {
  *
  * - Closes `fill` via `signal` as soon as the daemon drops the request, sending
  *   nothing and returning `{ kind: "answered_elsewhere" }`.
+ * - When the local thread view closes mid-form (`"interrupted"`), sends nothing
+ *   and returns `{ kind: "interrupted" }` so the request stays open on the daemon.
  * - On submit or Esc (`undefined` -> decline), verifies the request is still
  *   open before POSTing and treats 404/409/410 as `{ kind: "already_resolved" }`.
  */
@@ -695,7 +720,7 @@ export async function runGuardedElicitation(opts: RunGuardedElicitationOptions):
     pollMs: opts.pollMs,
   });
   opts.onWatch?.(watch);
-  let filled: Record<string, string | number | boolean | string[]> | "decline" | "closed" | undefined;
+  let filled: Record<string, string | number | boolean | string[]> | "decline" | "closed" | "interrupted" | undefined;
   try {
     filled = await opts.fill(watch.signal);
   } catch (e) {
@@ -707,6 +732,9 @@ export async function runGuardedElicitation(opts: RunGuardedElicitationOptions):
   }
   if (watch.closedElsewhere || filled === "closed") {
     return { kind: "answered_elsewhere" };
+  }
+  if (filled === "interrupted") {
+    return { kind: "interrupted" };
   }
   const choice = filled ?? "decline";
   const response: ElicitationAnswer =

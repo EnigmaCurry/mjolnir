@@ -98,6 +98,7 @@ import {
 } from "./elicitation.ts";
 import { cleanColored, cleanLine, cleanMessage, cleanName, cleanOfficer, cleanRow, cleanSettings, createStreamCleaner, endStyled } from "./display.ts";
 import {
+  canDockDialog,
   ChecklistDialogModel,
   computeThreadDialogBudget,
   computeThreadSubagentBudgetForDialog,
@@ -670,9 +671,11 @@ export default function (pi: ExtensionAPI) {
     title: string,
     options: string[],
     opts?: Parameters<ExtensionContext["ui"]["select"]>[2],
+    forcedHost?: ThreadDialogHost,
   ): Promise<string | undefined> {
-    const host = activeThreadDialogHost();
+    const host = forcedHost ?? activeThreadDialogHost();
     if (host) {
+      if (host.isClosed) return undefined;
       const shown = options.map(cleanLine);
       const picked = await host.select(cleanMessage(title), shown, opts?.signal);
       if (picked === undefined) return undefined;
@@ -691,9 +694,13 @@ export default function (pi: ExtensionAPI) {
     title: string,
     placeholder?: string,
     opts?: Parameters<ExtensionContext["ui"]["input"]>[2],
+    forcedHost?: ThreadDialogHost,
   ): Promise<string | undefined> {
-    const host = activeThreadDialogHost();
-    if (host) return host.input(cleanMessage(title), placeholder === undefined ? undefined : cleanLine(placeholder), opts?.signal);
+    const host = forcedHost ?? activeThreadDialogHost();
+    if (host) {
+      if (host.isClosed) return Promise.resolve(undefined);
+      return host.input(cleanMessage(title), placeholder === undefined ? undefined : cleanLine(placeholder), opts?.signal);
+    }
     return ctx.ui.input(cleanMessage(title), placeholder === undefined ? undefined : cleanLine(placeholder), opts);
   }
 
@@ -702,9 +709,13 @@ export default function (pi: ExtensionAPI) {
     title: string,
     message: string,
     opts?: Parameters<ExtensionContext["ui"]["confirm"]>[2],
+    forcedHost?: ThreadDialogHost,
   ): Promise<boolean> {
-    const host = activeThreadDialogHost();
-    if (host) return host.confirm(cleanMessage(title), cleanMessage(message), opts?.signal);
+    const host = forcedHost ?? activeThreadDialogHost();
+    if (host) {
+      if (host.isClosed) return Promise.resolve(false);
+      return host.confirm(cleanMessage(title), cleanMessage(message), opts?.signal);
+    }
     return ctx.ui.confirm(cleanMessage(title), cleanMessage(message), opts);
   }
 
@@ -1521,8 +1532,9 @@ export default function (pi: ExtensionAPI) {
       [showAllLabel, cancelLabel],
     );
     const labels = [...itemLabels, showAllLabel, cancelLabel];
-    const run = async (): Promise<void> => {
-      const picked = await uiSelect(ctx, `Hidden notifications (${hidden.length}) — pick to restore`, labels);
+    const run = async (host?: ThreadDialogHost): Promise<void> => {
+      const picked = await uiSelect(ctx, `Hidden notifications (${hidden.length}) — pick to restore`, labels, undefined, host);
+      if (host?.isClosed) return;
       if (!picked || picked === cancelLabel) return;
       if (picked === showAllLabel) {
         const n = localDismissals.unhideMany(hidden.map((i) => i.id));
@@ -1543,7 +1555,7 @@ export default function (pi: ExtensionAPI) {
         reportAttention(ctx, `restored ${chosen.who}'s ${chosen.tag}`, "accent", flashCb);
       }
     };
-    if (threadClose) await dockDialog(run);
+    if (threadClose) await dockOrAside(run);
     else await run();
   }
 
@@ -1574,15 +1586,17 @@ export default function (pi: ExtensionAPI) {
     else if (card.summary) headerParts.push(cleanLine(card.summary.split(/\r?\n/)[0] ?? ""));
     const title = `${item.who} — ${headerParts.join("\n")}`;
 
-    const run = async (): Promise<void> => {
-      const picked = await uiSelect(ctx, title, labels);
+    const run = async (host?: ThreadDialogHost): Promise<void> => {
+      const picked = await uiSelect(ctx, title, labels, undefined, host);
+      if (host?.isClosed) return;
       if (!picked || picked === cancelChoice) return;
       if (dismissChoice && picked === dismissChoice) {
         await dismissAttentionItem(ctx, item, flashCb);
         return;
       }
       if (picked === noteChoice) {
-        const noteText = await uiInput(ctx, `${item.who}: note for "${cleanName(card.headline) || "decision"}"`, "Type your response…");
+        const noteText = await uiInput(ctx, `${item.who}: note for "${cleanName(card.headline) || "decision"}"`, "Type your response…", undefined, host);
+        if (host?.isClosed) return;
         if (!noteText || !noteText.trim()) return;
         try {
           pendingDismissals.add(item.id);
@@ -1622,7 +1636,7 @@ export default function (pi: ExtensionAPI) {
       }
       refresh();
     };
-    if (threadClose) await dockDialog(run);
+    if (threadClose) await dockOrAside(run);
     else await run();
   }
 
@@ -2891,10 +2905,12 @@ export default function (pi: ExtensionAPI) {
     }
     const where = row ? ` on ${row.target_id}` : "";
     const yes = ctx.hasUI
-      ? await dockDialog(() => uiConfirm(ctx,
+      ? await dockOrAside((host) => uiConfirm(ctx,
           `Resume "${a.title}"?`,
           `It is ${phase(row)}. Resuming restores its checkpoint${where}` +
             (prompt ? ", then sends what you typed." : "."),
+          undefined,
+          host,
         ))
       : false;
     if (attached !== a) return;
@@ -3519,10 +3535,14 @@ export default function (pi: ExtensionAPI) {
     items: string[],
     escape = "skip",
     signal?: AbortSignal,
+    forcedHost?: ThreadDialogHost,
   ): Promise<boolean[] | undefined> {
     if (signal?.aborted) return Promise.resolve(undefined);
-    const host = activeThreadDialogHost();
-    if (host) return host.checklist(cleanMessage(title), items.map(cleanLine), escape, signal);
+    const host = forcedHost ?? activeThreadDialogHost();
+    if (host) {
+      if (host.isClosed) return Promise.resolve(undefined);
+      return host.checklist(cleanMessage(title), items.map(cleanLine), escape, signal);
+    }
     return ctx.ui.custom<boolean[] | undefined>((tui, theme, keybindings, done) => {
       const checked = items.map(() => false);
       let at = 0;
@@ -3782,7 +3802,7 @@ export default function (pi: ExtensionAPI) {
     answering = true;
     refresh();
     try {
-      await dockDialog(() => answerNow(ctx, ref, opts));
+      await answerNow(ctx, ref, opts);
     } finally {
       answering = false;
       refresh();
@@ -3829,52 +3849,84 @@ export default function (pi: ExtensionAPI) {
         "info",
       );
     }
-    for (let i = 0; i < requests.length; i++) {
-      const request = requests[i];
-      if (i > 0) {
+    if (!live || !ctx.hasUI) return;
+    // Decide where (or whether) to show the form right now, after GET /elicitations
+    // resolved, rather than at answer() entry:
+    // - Auto-opened forms never clobber an open dialog (Decision Card, /copy pick),
+    //   never open behind the F1 map or over F2/F3/face, and never open after detach.
+    //   Leaving the request unmarked in autoAsk lets onReadyToAsk / mount retry it.
+    // - User-requested forms (/mj answer, ? in map) never open invisibly behind the
+    //   map or a hidden handover screen.
+    if (opts.auto) {
+      const hostNow = activeThreadDialogHost();
+      if (
+        mapRedraw ||
+        overlayGate.isAside ||
+        overlayGate.isHidden ||
+        attached?.id !== row.id ||
+        (THREAD_VIEW && (!hostNow || hostNow.isBusy))
+      ) {
+        return;
+      }
+    } else if (mapRedraw || overlayGate.isHidden) {
+      return;
+    }
+    await dockOrAside(async (targetHost) => {
+      for (let i = 0; i < requests.length; i++) {
+        const request = requests[i];
+        if (targetHost?.isClosed) return;
+        if (opts.auto && (!live || mapRedraw || (targetHost && overlayGate.isHidden) || attached?.id !== row.id)) return;
+        if (i > 0) {
+          try {
+            if (!(await isElicitationStillOpen(elicitationClient.list, holder, request.id))) {
+              autoAsk.markAsked(request.id);
+              notify(ctx, `mj: ${row.title}'s question was answered elsewhere`, "info");
+              continue;
+            }
+          } catch (e) {
+            const msg = `mj: could not check ${row.title}'s question: ${(e as Error).message}`;
+            if (THREAD_VIEW && attached?.id === row.id) note([msg]);
+            return notify(ctx, msg, "error");
+          }
+          if (targetHost?.isClosed) return;
+        }
+        autoAsk.markAsked(request.id);
         try {
-          if (!(await isElicitationStillOpen(elicitationClient.list, holder, request.id))) {
-            autoAsk.markAsked(request.id);
+          // Esc in any of its dialogs (undefined) declines the form, as its
+          // "Decline to answer" choice does; the turn then goes on. If the
+          // request is resolved elsewhere while open, the dialog closes itself
+          // and nothing is sent. If the thread view closes locally mid-form,
+          // nothing is sent and autoAsk unmarks the request so it is offered again.
+          const outcome = await runGuardedElicitation({
+            client: elicitationClient,
+            sessionId: holder,
+            requestId: request.id,
+            getRow: () => sessions.get(holder),
+            isFeedLive: () => link === "live",
+            onWatch: (watch) => {
+              activeFormWatch = watch;
+            },
+            fill: (signal) => fillForm(ctx, row.title, request, row.id, signal, targetHost),
+          });
+          if (outcome.kind === "interrupted") {
+            autoAsk.unmarkAsked(request.id);
+            return;
+          }
+          if (outcome.kind === "answered_elsewhere") {
             notify(ctx, `mj: ${row.title}'s question was answered elsewhere`, "info");
-            continue;
+          } else if (outcome.kind === "already_resolved") {
+            notify(ctx, `mj: ${row.title}'s question was already resolved`, "info");
+          } else {
+            notify(ctx, `mj: ${outcome.kind === "declined" ? "declined" : "answered"} ${row.title}'s question`, "info");
           }
         } catch (e) {
-          const msg = `mj: could not check ${row.title}'s question: ${(e as Error).message}`;
+          const msg = `mj: the answer was not taken: ${(e as Error).message}`;
+          targetHost?.flash(msg, "error");
           if (THREAD_VIEW && attached?.id === row.id) note([msg]);
           return notify(ctx, msg, "error");
         }
       }
-      autoAsk.markAsked(request.id);
-      try {
-        // Esc in any of its dialogs (undefined) declines the form, as its
-        // "Decline to answer" choice does; the turn then goes on. If the
-        // request is resolved elsewhere while open, the dialog closes itself
-        // and nothing is sent.
-        const outcome = await runGuardedElicitation({
-          client: elicitationClient,
-          sessionId: holder,
-          requestId: request.id,
-          getRow: () => sessions.get(holder),
-          isFeedLive: () => link === "live",
-          onWatch: (watch) => {
-            activeFormWatch = watch;
-          },
-          fill: (signal) => fillForm(ctx, row.title, request, row.id, signal),
-        });
-        if (outcome.kind === "answered_elsewhere") {
-          notify(ctx, `mj: ${row.title}'s question was answered elsewhere`, "info");
-        } else if (outcome.kind === "already_resolved") {
-          notify(ctx, `mj: ${row.title}'s question was already resolved`, "info");
-        } else {
-          notify(ctx, `mj: ${outcome.kind === "declined" ? "declined" : "answered"} ${row.title}'s question`, "info");
-        }
-      } catch (e) {
-        const msg = `mj: the answer was not taken: ${(e as Error).message}`;
-        activeThreadDialogHost()?.flash(msg, "error");
-        if (THREAD_VIEW && attached?.id === row.id) note([msg]);
-        return notify(ctx, msg, "error");
-      }
-    }
+    });
   }
 
   /** Long form messages already written into the chat, by request id. */
@@ -3885,7 +3937,8 @@ export default function (pi: ExtensionAPI) {
    * field naming it, as mj-core decides) is offered as "Type your own
    * answer…", or after picking the option it details. Only answered fields
    * are sent, as the web viewer does. Undefined: Esc, decline it; "closed":
-   * aborted because the request closed elsewhere.
+   * aborted because the request closed elsewhere; "interrupted": the docked
+   * thread view closed locally so nothing should be sent.
    */
   async function fillForm(
     ctx: ExtensionContext,
@@ -3893,7 +3946,8 @@ export default function (pi: ExtensionAPI) {
     request: ElicitationRequest,
     sessionId?: string,
     signal?: AbortSignal,
-  ): Promise<Record<string, string | number | boolean | string[]> | "decline" | "closed" | undefined> {
+    formHost?: ThreadDialogHost,
+  ): Promise<Record<string, string | number | boolean | string[]> | "decline" | "closed" | "interrupted" | undefined> {
     const content: Record<string, string | number | boolean | string[]> = {};
     const fields = request.fields ?? [];
     const companions = new Map<string, ElicitationField>();
@@ -3916,7 +3970,6 @@ export default function (pi: ExtensionAPI) {
     // "Proposed plan", which the attached session's chat shows; it can come a
     // moment after the review, so it is not waited for here.
     const planShown = /^Review the agent's plan/.test(reqMessage) && sessionId !== undefined && attached?.id === sessionId;
-    const formHost = activeThreadDialogHost();
     const baseContext: FormContextBlock[] = [];
     if (long && !planShown) {
       if (formHost) {
@@ -3935,13 +3988,14 @@ export default function (pi: ExtensionAPI) {
     const SKIP = "(leave it unanswered)";
     const DECLINE = "Decline to answer";
     const text = async (f: ElicitationField, optional: boolean): Promise<string | undefined> => {
-      if (signal?.aborted) return undefined;
+      if (signal?.aborted || formHost?.isClosed) return undefined;
       const fTitle = sanitizeTerminalLine(f.title);
       const fDesc = f.description ? sanitizeTerminalLine(f.description) : "";
       const got = await uiInput(ctx,
         `${fTitle}${fDesc ? `: ${fDesc}` : ""}${optional ? " (Enter to skip)" : ""}`,
         "",
         { signal },
+        formHost,
       );
       return got?.trim();
     };
@@ -3951,6 +4005,7 @@ export default function (pi: ExtensionAPI) {
     try {
       for (const f of fields) {
         if (signal?.aborted) return "closed";
+        if (formHost?.isClosed) return "interrupted";
         if (companionIds.has(f.id)) continue;
         const count = asked.length > 1 ? `${asked.indexOf(f) + 1} of ${asked.length}: ` : "";
         const companion = companions.get(f.id);
@@ -3983,14 +4038,16 @@ export default function (pi: ExtensionAPI) {
         if (f.kind === "single_select" || f.kind === "boolean") {
           const choices = f.kind === "boolean" ? ["Yes", "No"] : labels;
           const extra = [...(companion && !detail ? [OWN] : []), ...(f.required ? [] : [SKIP]), DECLINE];
-          const picked = await uiSelect(ctx, question, [...choices, ...extra], { signal });
+          const picked = await uiSelect(ctx, question, [...choices, ...extra], { signal }, formHost);
           if (signal?.aborted) return "closed";
+          if (formHost?.isClosed) return "interrupted";
           if (picked === undefined) return undefined;
           if (picked === DECLINE) return "decline";
           if (picked === SKIP) continue;
           if (picked === OWN) {
             const own = await text(companion!, false);
             if (signal?.aborted) return "closed";
+            if (formHost?.isClosed) return "interrupted";
             if (own === undefined) return undefined;
             if (own) content[companion!.id] = own;
             continue;
@@ -4006,26 +4063,31 @@ export default function (pi: ExtensionAPI) {
           if (companion && detail && companion.custom_answer_option === option.value) {
             const more = await text(companion, true);
             if (signal?.aborted) return "closed";
+            if (formHost?.isClosed) return "interrupted";
             if (more === undefined) return undefined;
             if (more) content[companion.id] = more;
           }
         } else if (f.kind === "multi_select") {
-          const checked = await checklist(ctx, question, labels, "decline to answer", signal);
+          const checked = await checklist(ctx, question, labels, "decline to answer", signal, formHost);
           if (signal?.aborted) return "closed";
+          if (formHost?.isClosed) return "interrupted";
           if (checked === undefined) return undefined;
           const values = opts.filter((_, i) => checked[i]).map((o) => o.value);
           if (values.length) content[f.id] = values;
           if (companion && !detail) {
             const own = await text(companion, true);
             if (signal?.aborted) return "closed";
+            if (formHost?.isClosed) return "interrupted";
             if (own === undefined) return undefined;
             if (own) content[companion.id] = own;
           }
         } else if (f.kind === "integer" || f.kind === "number") {
           for (;;) {
             if (signal?.aborted) return "closed";
-            const raw = await uiInput(ctx, question, f.required ? "" : "Enter to skip", { signal });
+            if (formHost?.isClosed) return "interrupted";
+            const raw = await uiInput(ctx, question, f.required ? "" : "Enter to skip", { signal }, formHost);
             if (signal?.aborted) return "closed";
+            if (formHost?.isClosed) return "interrupted";
             if (raw === undefined) return undefined;
             if (!raw.trim() && !f.required) break;
             const n = Number(raw.trim());
@@ -4043,13 +4105,15 @@ export default function (pi: ExtensionAPI) {
             notify(ctx, warnMsg, "warning");
           }
         } else {
-          const got = await uiInput(ctx, question, f.required ? "" : "Enter to skip", { signal });
+          const got = await uiInput(ctx, question, f.required ? "" : "Enter to skip", { signal }, formHost);
           if (signal?.aborted) return "closed";
+          if (formHost?.isClosed) return "interrupted";
           if (got === undefined) return undefined;
           if (got.trim()) content[f.id] = got.trim();
         }
       }
       if (signal?.aborted) return "closed";
+      if (formHost?.isClosed) return "interrupted";
       return content;
     } finally {
       formHost?.setFormContext([]);
@@ -4238,6 +4302,9 @@ export default function (pi: ExtensionAPI) {
    * goes on in the background, as it always does); F1 is the map.
    */
   interface ThreadDialogHost {
+    readonly isClosed: boolean;
+    readonly isBusy: boolean;
+    canDock(): boolean;
     select(title: string, options: string[], signal?: AbortSignal): Promise<string | undefined>;
     checklist(title: string, items: string[], escapeLabel?: string, signal?: AbortSignal): Promise<boolean[] | undefined>;
     input(title: string, placeholder?: string, signal?: AbortSignal): Promise<string | undefined>;
@@ -4258,7 +4325,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   function activeThreadDialogHost(): ThreadDialogHost | undefined {
-    return threadDialogHost && !overlayGate.isHidden ? threadDialogHost : undefined;
+    return threadDialogHost && !threadDialogHost.isClosed && !overlayGate.isHidden ? threadDialogHost : undefined;
   }
 
   /** An external full-screen screen over the view (F2/F3/face): hides the view while open and re-checks pending questions on close. */
@@ -4266,9 +4333,17 @@ export default function (pi: ExtensionAPI) {
     return overlayGate.aside(fn);
   }
 
-  /** An in-thread dialog scope (questions, decisions, copy pick, resume): keeps the thread visible above the docked dialog while holding modal exclusivity. */
-  function dockDialog<T>(fn: () => Promise<T>): Promise<T> {
-    return overlayGate.aside(fn, { hideOverlay: false });
+  /**
+   * Run a dialog scope inside the mounted thread when the terminal has enough
+   * rows to dock (`canDock()`), otherwise hide the thread overlay via `aside()`
+   * and fall back to pi's native dialogs.
+   */
+  function dockOrAside<T>(fn: (host: ThreadDialogHost | undefined) => Promise<T>): Promise<T> {
+    const host = activeThreadDialogHost();
+    if (host && host.canDock()) {
+      return overlayGate.aside(() => fn(host), { hideOverlay: false });
+    }
+    return overlayGate.aside(() => fn(undefined));
   }
 
   /** Run a shell line in the attached session: its block shows in the conversation. */
@@ -4438,7 +4513,12 @@ export default function (pi: ExtensionAPI) {
         setFocused?(focused: boolean): void;
         cancel(): void;
       };
+      type QueuedDialog = {
+        start(): void;
+        interrupt(): void;
+      };
       let activeDialog: ActiveDockedDialog | undefined;
+      const dialogQueue: QueuedDialog[] = [];
       let formContextBlocks: FormContextBlock[] = [];
       let dialogStartRow = 0;
       let dialogHeight = 0;
@@ -4447,52 +4527,89 @@ export default function (pi: ExtensionAPI) {
       let dialogScrollable = false;
       const wrapDialogLine = (text: string, width: number): string[] => wrapTextWithAnsi(text, Math.max(1, width));
 
+      const activateNextDialog = (): void => {
+        if (closed || activeDialog) return;
+        const next = dialogQueue.shift();
+        if (next) next.start();
+      };
+
       const mountDialog = <T>(
         signal: AbortSignal | undefined,
         defaultAbortValue: T,
         factory: (finish: (value: T) => void) => Omit<ActiveDockedDialog, "cancel">,
       ): Promise<T> => {
         if (closed || signal?.aborted) return Promise.resolve(defaultAbortValue);
-        if (openTool) closeToolDetail();
-        if (flash?.tone === "accent") {
-          if (flashTimer) {
-            clearTimeout(flashTimer);
-            flashTimer = undefined;
-          }
-          flash = undefined;
-        }
-        activeDialog?.cancel();
         return new Promise<T>((resolve) => {
           let settled = false;
-          let dlg!: ActiveDockedDialog;
+          let dlg: ActiveDockedDialog | undefined;
           const finish = (value: T): void => {
             if (settled) return;
             settled = true;
             signal?.removeEventListener("abort", onAbort);
-            if (activeDialog === dlg) {
+            const qIdx = dialogQueue.indexOf(queuedEntry);
+            if (qIdx >= 0) dialogQueue.splice(qIdx, 1);
+            if (dlg && activeDialog === dlg) {
               activeDialog.setFocused?.(false);
               activeDialog = undefined;
-              (editor as unknown as { focused: boolean }).focused = component.focused;
+              if (!closed) {
+                activateNextDialog();
+                if (!activeDialog) {
+                  (editor as unknown as { focused: boolean }).focused = component.focused;
+                }
+              }
             }
-            tui.requestRender();
+            if (!closed) tui.requestRender();
             resolve(value);
           };
           const onAbort = () => finish(defaultAbortValue);
           signal?.addEventListener("abort", onAbort, { once: true });
-          const body = factory(finish);
-          dlg = {
-            ...body,
-            cancel: () => finish(defaultAbortValue),
+          const queuedEntry: QueuedDialog = {
+            start() {
+              if (settled || closed || signal?.aborted) {
+                finish(defaultAbortValue);
+                return;
+              }
+              if (openTool) closeToolDetail();
+              if (flash?.tone === "accent") {
+                if (flashTimer) {
+                  clearTimeout(flashTimer);
+                  flashTimer = undefined;
+                }
+                flash = undefined;
+              }
+              const body = factory(finish);
+              dlg = {
+                ...body,
+                cancel: () => finish(defaultAbortValue),
+              };
+              activeDialog = dlg;
+              (editor as unknown as { focused: boolean }).focused = false;
+              dlg.setFocused?.(component.focused);
+              if (signal?.aborted) queueMicrotask(onAbort);
+              tui.requestRender();
+            },
+            interrupt() {
+              finish(defaultAbortValue);
+            },
           };
-          activeDialog = dlg;
-          (editor as unknown as { focused: boolean }).focused = false;
-          dlg.setFocused?.(component.focused);
-          if (signal?.aborted) queueMicrotask(onAbort);
-          tui.requestRender();
+          // Strictly one docked dialog at a time: never cancel an open dialog;
+          // wait FIFO until the active dialog finishes.
+          if (!activeDialog) queuedEntry.start();
+          else dialogQueue.push(queuedEntry);
         });
       };
 
       const dialogHost: ThreadDialogHost = {
+        get isClosed() {
+          return closed;
+        },
+        get isBusy() {
+          return activeDialog !== undefined || dialogQueue.length > 0;
+        },
+        canDock() {
+          const rows = typeof tui?.terminal?.rows === "number" ? tui.terminal.rows : process.stdout.rows || 40;
+          return canDockDialog(rows, 2);
+        },
         select(title, options, signal) {
           return mountDialog<string | undefined>(signal, undefined, (finish) => {
             const model = new SelectDialogModel(title, options);
@@ -4679,7 +4796,9 @@ export default function (pi: ExtensionAPI) {
         subagentExpiryTimer = undefined;
         if (threadDialogHost === dialogHost) threadDialogHost = undefined;
         formContextBlocks = [];
+        const queued = dialogQueue.splice(0);
         activeDialog?.cancel();
+        for (const q of queued) q.interrupt();
         threadRedraw = undefined;
         threadClose = undefined;
         overlayGate.unmount(handle);
@@ -4767,7 +4886,7 @@ export default function (pi: ExtensionAPI) {
             return;
           }
           const labels = choices.map((c) => cleanLine(c.label));
-          const chosenLabel = await dockDialog(() => uiSelect(ctx, "Copy which entry?", labels));
+          const chosenLabel = await dockOrAside((host) => uiSelect(ctx, "Copy which entry?", labels, undefined, host));
           if (!chosenLabel) return;
           const picked = choices[labels.indexOf(chosenLabel)];
           if (!picked) return;
@@ -5125,9 +5244,12 @@ export default function (pi: ExtensionAPI) {
           if (activeDialog) {
             const desiredDialogRows = activeDialog.desiredRows(width);
             const budget = computeThreadDialogBudget({ rows, topRows, desiredDialogRows });
-            const renderedDialog = activeDialog.render(width, budget.maxDialogRows);
+            const renderedDialog =
+              budget.maxDialogRows > 0
+                ? activeDialog.render(width, budget.maxDialogRows)
+                : { lines: [], help: "", itemHits: [], confirmHits: [], scrollable: false };
             const dialogLines = renderedDialog.lines;
-            const room = Math.max(1, rows - topRows - dialogLines.length - 2);
+            const room = Math.max(0, rows - topRows - dialogLines.length - 2);
             visibleAttentionHits = [];
             editorStartRow = rows;
             editorHeight = 0;
@@ -5140,19 +5262,22 @@ export default function (pi: ExtensionAPI) {
             lastRoom = room;
             lastMaxScroll = Math.max(0, body.length - room);
             scroll = Math.min(scroll, lastMaxScroll);
-            const from = Math.max(0, body.length - room - scroll);
-            const shown = body.slice(from, from + room);
-            const top = from > 0 ? theme.fg("dim", `… ${from} lines above`) : "";
+            const from = room > 0 ? Math.max(0, body.length - room - scroll) : body.length;
+            const shown = room > 0 ? body.slice(from, from + room) : [];
+            const top = room > 0 && from > 0 ? theme.fg("dim", `… ${from} lines above`) : "";
             if (top && shown.length) shown[0] = top;
             const padTop = Math.max(0, room - shown.length);
             while (shown.length < room) shown.unshift("");
-            visibleToolHits = projectToolHits(bodyToolHits, {
-              topRows,
-              room,
-              from,
-              padTop,
-              hasAboveBanner: from > 0,
-            });
+            visibleToolHits =
+              room > 0
+                ? projectToolHits(bodyToolHits, {
+                    topRows,
+                    room,
+                    from,
+                    padTop,
+                    hasAboveBanner: from > 0,
+                  })
+                : [];
             const dialogRule = theme.fg("accent", "─".repeat(width));
             const dialogHelp = flash ? theme.fg(flash.tone, flash.text) : theme.fg("dim", renderedDialog.help);
             return [...headerLines, rule, ...shown, dialogRule, ...dialogLines, dialogHelp].map(fit).slice(0, rows);

@@ -749,6 +749,35 @@ test("AutoAskTracker retries after transient fetch errors and advances across mu
   assert.equal(tracker.hasAsked("q1"), true);
   assert.equal(tracker.pickNext([q1], 5000), undefined);
   assert.deepEqual(tracker.pickNext([q1, q2], 5000), q2);
+
+  // Unmarking q1 (e.g. thread view closed locally before user answered) allows re-offering it.
+  tracker.unmarkAsked("q1");
+  assert.equal(tracker.hasAsked("q1"), false);
+  assert.deepEqual(tracker.pickNext([q1, q2], 5000), q1);
+});
+
+test("runGuardedElicitation returns interrupted with zero GET/POST calls when thread closes locally", async () => {
+  let listCalls = 0;
+  let respondCalls = 0;
+  const outcome = await runGuardedElicitation({
+    client: {
+      async list() {
+        listCalls++;
+        return [{ id: "q1" }];
+      },
+      async respond() {
+        respondCalls++;
+      },
+    },
+    sessionId: "s1",
+    requestId: "q1",
+    getRow: () => ({ id: "s1", pending_elicitations: [{ id: "q1" }] }),
+    isFeedLive: () => true,
+    fill: async () => "interrupted",
+  });
+  assert.deepEqual(outcome, { kind: "interrupted" });
+  assert.equal(listCalls, 0);
+  assert.equal(respondCalls, 0);
 });
 
 test("buildOptionLabels normalizes multiline text and avoids collisions with duplicates or reserved choices", () => {

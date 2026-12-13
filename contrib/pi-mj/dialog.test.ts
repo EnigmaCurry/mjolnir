@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  canDockDialog,
   ChecklistDialogModel,
   computeListViewport,
   computeThreadDialogBudget,
@@ -13,6 +14,7 @@ import {
   formatFormContextLines,
   layoutDialogTitle,
   layoutInputDialog,
+  MIN_DOCK_ROWS,
   SelectDialogModel,
   type DialogTheme,
 } from "./dialog.ts";
@@ -217,4 +219,24 @@ test("dialog.ts strictly avoids cleanColored and routes all untrusted strings th
   const src = readFileSync(join(dir, "dialog.ts"), "utf8");
   assert.match(src, /import \{ cleanLine, cleanMessage \} from "\.\/display\.ts";/);
   assert.equal((src.match(/\bcleanColored\(/g) ?? []).length, 0);
+});
+
+test("canDockDialog enforces MIN_DOCK_ROWS and header room before docking", () => {
+  assert.equal(MIN_DOCK_ROWS, 6);
+  assert.equal(canDockDialog(4, 2), false);
+  assert.equal(canDockDialog(5, 2), false);
+  assert.equal(canDockDialog(6, 2), true);
+  assert.equal(canDockDialog(24, 2), true);
+  assert.equal(canDockDialog(8, 6), false);
+  assert.equal(canDockDialog(10, 6), true);
+});
+
+test("ConfirmDialogModel clips choiceHits strictly within narrow terminal widths", () => {
+  const cf = new ConfirmDialogModel("Resume?", "Suspended.");
+  for (const width of [4, 10, 14, 16, 40]) {
+    const out = cf.render({ width, maxRows: 3, theme: plainTheme, wrap: simpleWrap, truncate: simpleTruncate });
+    for (const hit of out.choiceHits) {
+      assert.ok(hit.startX >= 0 && hit.startX < hit.endX && hit.endX <= width, `width=${width} bad hit ${JSON.stringify(hit)}`);
+    }
+  }
 });

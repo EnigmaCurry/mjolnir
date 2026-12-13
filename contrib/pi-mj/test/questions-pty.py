@@ -236,6 +236,10 @@ class MockServer:
                 q.put(payload)
 
     def set_elic(self, elic, with_card=True, attention=None):
+        self.set_elics([elic], with_card=with_card, attention=attention)
+
+    def set_elics(self, elics, with_card=True, attention=None):
+        first = elics[0]
         card = (
             {
                 "badge": "needs_input",
@@ -243,9 +247,9 @@ class MockServer:
                 "dismissal": None,
                 "holder": BASE_ROW["id"],
                 "form": {
-                    "request_id": elic["id"],
+                    "request_id": first["id"],
                     "raised_at_ms": 1,
-                    "message": elic["message"],
+                    "message": first["message"],
                 },
             }
             if with_card
@@ -255,10 +259,10 @@ class MockServer:
             row_updates={
                 "chat_phase": "running",
                 "attention": attention or ("needs_input" if with_card else "working"),
-                "pending_elicitations": [elic],
+                "pending_elicitations": list(elics),
                 "notification_card": card,
             },
-            elicitations=[elic],
+            elicitations=list(elics),
         )
 
     def clear_elic(self):
@@ -285,7 +289,7 @@ class MockServer:
         self.s.shutdown()
 
 
-def run_pi(ms, rows=40, cols=120):
+def run_pi(ms, rows=40, cols=120, extra_ext_code=None):
     tmp = tempfile.mkdtemp(prefix="pimj-pty-")
     bindir = os.path.join(tmp, "bin")
     os.makedirs(bindir)
@@ -294,6 +298,12 @@ def run_pi(ms, rows=40, cols=120):
     os.chmod(os.path.join(bindir, "mj"), 0o755)
     agent_dir = os.path.join(tmp, "pi-agent")
     os.makedirs(agent_dir)
+    cmd = ["pi", "--no-session", "--no-extensions", "--no-mcp", "--offline", "-e", MJ_TS]
+    if extra_ext_code:
+        ext_path = os.path.join(tmp, "helper.ts")
+        with open(ext_path, "w") as f:
+            f.write(extra_ext_code)
+        cmd.extend(["-e", ext_path])
     env = dict(
         os.environ,
         PATH=f"{bindir}:{os.environ.get('PATH', '')}",
@@ -305,7 +315,7 @@ def run_pi(ms, rows=40, cols=120):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
     proc = subprocess.Popen(
-        ["pi", "--no-session", "--no-extensions", "--no-mcp", "--offline", "-e", MJ_TS],
+        cmd,
         stdin=slave,
         stdout=slave,
         stderr=slave,
@@ -697,6 +707,122 @@ def main():
                 "note": "proceed with canary",
             },
             str(dec_posts),
+        )
+    finally:
+        cleanup()
+        ms.close()
+
+    # 6a. Multi-request form + threadClose (/mj detach): neither request is declined,
+    #     q-multi-2 does NOT open natively, and q-multi-1 is auto-offered again on re-attach.
+    ms = MockServer()
+    trig_dir = tempfile.mkdtemp(prefix="pimj-multi-trig-")
+    trig_file = os.path.join(trig_dir, "detach")
+    detach_helper = f"""
+import {{ existsSync }} from "node:fs";
+import type {{ ExtensionAPI }} from "@earendil-works/pi-coding-agent";
+export default function (pi: ExtensionAPI) {{
+  pi.on("session_start", () => {{
+    const t = setInterval(() => {{
+      if (existsSync({json.dumps(trig_file)})) {{
+        clearInterval(t);
+        pi.sendUserMessage("/mj detach", {{ expandPromptTemplates: true }});
+      }}
+    }}, 50);
+  }});
+}}
+"""
+    pump, _pump_raw, send, cleanup = run_pi(ms, rows=24, cols=80, extra_ext_code=detach_helper)
+    try:
+        pump(2.0)
+        ms.set_elics([
+            make_elic("q-multi-1", "MULTI_FIRST_Q"),
+            make_elic("q-multi-2", "MULTI_SECOND_Q", opts=[{"value": "S1", "title": "SECOND_ONLY_OPT"}]),
+        ])
+        out1 = pump(1.2)
+        check("Multi-request Q1 opens docked", "MULTI_FIRST_Q" in out1)
+        with open(trig_file, "w") as f:
+            f.write("1")
+        out_re = pump(2.0)
+        check(
+            "Multi-request threadClose sends ZERO decline POSTs and does not open Q2 natively",
+            len(ms.posts) == 0 and "SECOND_ONLY_OPT" not in out_re,
+            f"posts={ms.posts}",
+        )
+        check("Multi-request Q1 is re-offered automatically on re-attach", "MULTI_FIRST_Q" in out_re)
+        send("\r")
+        pump(1.0)
+        check(
+            "Re-offered Q1 submits accept cleanly",
+            len(ms.posts) == 1 and ms.posts[0][0].endswith("/q-multi-1") and ms.posts[0][1]["action"] == "accept",
+            str(ms.posts),
+        )
+    finally:
+        cleanup()
+        shutil.rmtree(trig_dir, ignore_errors=True)
+        ms.close()
+
+    # 6b. F2 (/rooms handover -> aside()) during slow GET /elicitations: question must NOT pop
+    #     over /rooms and must open docked immediately after /rooms closes.
+    ms = MockServer(elic_delay=0.8)
+    rooms_helper = """
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { matchesKey } from "@earendil-works/pi-tui";
+export default function (pi: ExtensionAPI) {
+  pi.events.on("ship:rooms", (ask: { ctx: any; wait: (p: Promise<unknown>) => void }) => {
+    ask.wait(
+      ask.ctx.ui.custom<void>((_tui: any, _theme: any, _kb: any, done: () => void) => ({
+        invalidate() {},
+        render() { return ["ROOMS_HANDOVER_SCREEN", "Press Esc to close"]; },
+        handleInput(data: string) { if (matchesKey(data, "escape")) done(); },
+      })),
+    );
+  });
+}
+"""
+    pump, _pump_raw, send, cleanup = run_pi(ms, rows=24, cols=80, extra_ext_code=rooms_helper)
+    try:
+        pump(2.0)
+        ms.set_elic(make_elic("q-f2-race", "F2_RACE_QUESTION", opts=[{"value": "F2A", "title": "F2_RACE_OPT"}]))
+        pump(0.2)  # drain pre-F2 attention strip update while GET /elicitations is still in flight
+        send("\x1bOQ")  # F2
+        out_f2 = pump(1.0)
+        check(
+            "F2 handover during slow GET /elicitations keeps /rooms clear and sends no POST",
+            "ROOMS_HANDOVER_SCREEN" in out_f2 and "F2_RACE_OPT" not in out_f2 and len(ms.posts) == 0,
+            f"posts={ms.posts}",
+        )
+        send("\x1b")  # close /rooms
+        out_after_f2 = pump(1.8)
+        check(
+            "Closing F2 handover opens deferred question docked",
+            "F2_RACE_QUESTION" in out_after_f2 and "F2_RACE_OPT" in out_after_f2 and "↑↓ navigate" in out_after_f2,
+        )
+        send("\r")
+        pump(1.0)
+        check(
+            "F2-deferred question submits accept cleanly",
+            len(ms.posts) == 1 and ms.posts[0][1] == {"action": "accept", "content": {"question_0": "F2A"}},
+            str(ms.posts),
+        )
+    finally:
+        cleanup()
+        ms.close()
+
+    # 6c. Tiny terminal (rows=5, below MIN_DOCK_ROWS=6): falls back to native dialog and submits cleanly.
+    ms = MockServer()
+    pump, _pump_raw, send, cleanup = run_pi(ms, rows=5, cols=80)
+    try:
+        pump(2.0)
+        ms.set_elic(make_elic("q-rows5", "TINY_5_ROW_Q"))
+        pump(1.2)
+        send("\r")
+        pump(1.0)
+        check(
+            "5-row terminal falls back to native dialog without tight-looping and submits accept cleanly",
+            len(ms.posts) == 1
+            and ms.posts[0][1] == {"action": "accept", "content": {"question_0": "A"}}
+            and ms.elic_gets <= 4,
+            f"posts={ms.posts} gets={ms.elic_gets}",
         )
     finally:
         cleanup()
