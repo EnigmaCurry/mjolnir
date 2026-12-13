@@ -51,7 +51,7 @@
 // the first /mj command, and everything stops with the pi session.
 
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Editor, type EditorTheme, Markdown, matchesKey, Text, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { Editor, type EditorTheme, Input, Markdown, matchesKey, Text, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -71,6 +71,7 @@ import {
   executeDismissAll,
   executeDismissItem,
   findAttentionHitAtPoint,
+  isDecisionCardOpen,
   LocalDismissalStore,
   MAX_ATTENTION_ROWS,
   NoticeFetchBackoff,
@@ -97,6 +98,23 @@ import {
   type ThreadOverlayHandle,
 } from "./elicitation.ts";
 import { cleanColored, cleanLine, cleanMessage, cleanName, cleanOfficer, cleanRow, cleanSettings, createStreamCleaner, endStyled } from "./display.ts";
+import {
+  canDockDialog,
+  ChecklistDialogModel,
+  computeThreadDialogBudget,
+  computeThreadSubagentBudgetForDialog,
+  ConfirmDialogModel,
+  createDockFlowHold,
+  formatFormContextLines,
+  layoutInputDialog,
+  layoutTooSmallDialogFrame,
+  renderTooSmallDialogLine,
+  SelectDialogModel,
+  type ConfirmChoiceHit,
+  type DialogItemHit,
+  type DockFlowLease,
+  type FormContextBlock,
+} from "./dialog.ts";
 import {
   classifyFrame,
   HEALTHY_STREAM_MS,
@@ -658,7 +676,17 @@ export default function (pi: ExtensionAPI) {
     title: string,
     options: string[],
     opts?: Parameters<ExtensionContext["ui"]["select"]>[2],
+    forcedHost?: ThreadDialogHost,
   ): Promise<string | undefined> {
+    const host = forcedHost;
+    if (host) {
+      if (host.isClosed) return undefined;
+      const shown = options.map(cleanLine);
+      const picked = await host.select(cleanMessage(title), shown, opts?.signal);
+      if (picked === undefined) return undefined;
+      const at = shown.indexOf(picked);
+      return at < 0 ? undefined : options[at];
+    }
     const shown = options.map(cleanLine);
     const picked = await ctx.ui.select(cleanMessage(title), shown, opts);
     if (picked === undefined) return undefined;
@@ -671,7 +699,13 @@ export default function (pi: ExtensionAPI) {
     title: string,
     placeholder?: string,
     opts?: Parameters<ExtensionContext["ui"]["input"]>[2],
+    forcedHost?: ThreadDialogHost,
   ): Promise<string | undefined> {
+    const host = forcedHost;
+    if (host) {
+      if (host.isClosed) return Promise.resolve(undefined);
+      return host.input(cleanMessage(title), placeholder === undefined ? undefined : cleanLine(placeholder), opts?.signal);
+    }
     return ctx.ui.input(cleanMessage(title), placeholder === undefined ? undefined : cleanLine(placeholder), opts);
   }
 
@@ -680,7 +714,13 @@ export default function (pi: ExtensionAPI) {
     title: string,
     message: string,
     opts?: Parameters<ExtensionContext["ui"]["confirm"]>[2],
+    forcedHost?: ThreadDialogHost,
   ): Promise<boolean> {
+    const host = forcedHost;
+    if (host) {
+      if (host.isClosed) return Promise.resolve(false);
+      return host.confirm(cleanMessage(title), cleanMessage(message), opts?.signal);
+    }
     return ctx.ui.confirm(cleanMessage(title), cleanMessage(message), opts);
   }
 
@@ -1335,6 +1375,11 @@ export default function (pi: ExtensionAPI) {
 
   /** Open Decision Cards from Mjolnir v3.3.0's `decision_cards_*` SSE frames. */
   const decisionCards = new DecisionCardStore();
+  /** Live watchers notified whenever `decisionCards` commits a change or clears. */
+  const activeDecisionWatches = new Set<() => void>();
+  function syncDecisionWatches(): void {
+    for (const sync of [...activeDecisionWatches]) sync();
+  }
   /** Locally dismissed attention items (persisted across pi restarts for kinds with no daemon dismissal). */
   const localDismissals = new LocalDismissalStore();
   /** Optimistically hidden item IDs while a daemon dismissal request is in flight or awaiting the next feed delta. */
@@ -1497,35 +1542,44 @@ export default function (pi: ExtensionAPI) {
       [showAllLabel, cancelLabel],
     );
     const labels = [...itemLabels, showAllLabel, cancelLabel];
-    const run = async (): Promise<void> => {
-      const picked = await uiSelect(ctx, `Hidden notifications (${hidden.length}) — pick to restore`, labels);
-      if (!picked || picked === cancelLabel) return;
-      if (picked === showAllLabel) {
-        const n = localDismissals.unhideMany(hidden.map((i) => i.id));
-        refresh();
-        reportAttention(ctx, `restored ${n} hidden notification${n === 1 ? "" : "s"}`, "accent", flashCb);
-        return;
-      }
+    const flow = await dockOrAsideFlow("hidden-attention", async (host): Promise<AttentionItem | "all" | undefined> => {
+      const picked = await uiSelect(ctx, `Hidden notifications (${hidden.length}) — pick to restore`, labels, undefined, host);
+      if (host?.isClosed) return undefined;
+      if (!picked || picked === cancelLabel) return undefined;
+      if (picked === showAllLabel) return "all";
       const idx = itemLabels.indexOf(picked);
-      const chosen = idx >= 0 ? hidden[idx] : undefined;
-      if (!chosen) return;
-      localDismissals.unhide(chosen.id);
+      return idx >= 0 ? hidden[idx] : undefined;
+    });
+    if (!flow.acquired) {
+      reportDialogBusy(ctx, flashCb);
+      return;
+    }
+    const chosen = flow.value;
+    if (!chosen) return;
+    if (chosen === "all") {
+      const n = localDismissals.unhideMany(hidden.map((i) => i.id));
       refresh();
-      if (chosen.kind === "form") {
-        void answer(ctx, chosen.sessionId, { holder: chosen.holderId, targetRequestId: chosen.formRequestId });
-      } else if (chosen.kind === "decision" || chosen.kind === "review_checkin") {
-        void openDecisionDialog(ctx, chosen, flashCb);
-      } else {
-        reportAttention(ctx, `restored ${chosen.who}'s ${chosen.tag}`, "accent", flashCb);
-      }
-    };
-    if (threadClose) await aside(run);
-    else await run();
+      reportAttention(ctx, `restored ${n} hidden notification${n === 1 ? "" : "s"}`, "accent", flashCb);
+      return;
+    }
+    localDismissals.unhide(chosen.id);
+    refresh();
+    if (chosen.kind === "form") {
+      void answer(ctx, chosen.sessionId, { holder: chosen.holderId, targetRequestId: chosen.formRequestId });
+    } else if (chosen.kind === "decision" || chosen.kind === "review_checkin") {
+      void openDecisionDialog(ctx, chosen, flashCb);
+    } else {
+      reportAttention(ctx, `restored ${chosen.who}'s ${chosen.tag}`, "accent", flashCb);
+    }
   }
 
   async function openDecisionDialog(ctx: ExtensionContext, item: AttentionItem, flashCb?: AttentionFlash): Promise<void> {
-    const card: DecisionCardWire | undefined = decisionCards.get(item.decisionCard?.decision_id ?? "") ?? item.decisionCard;
-    if (!card) return;
+    const decisionId = item.decisionCard?.decision_id ?? "";
+    if (!decisionId) return;
+    const card: DecisionCardWire | undefined = decisionCards.get(decisionId);
+    if (!card || card.status !== "open") {
+      return reportAttention(ctx, `${item.who}'s decision was answered elsewhere`, "accent", flashCb);
+    }
     if (card.suspended) {
       return reportAttention(ctx, `${item.who}: session is suspended — resume it to answer this decision`, "warning", flashCb);
     }
@@ -1550,16 +1604,82 @@ export default function (pi: ExtensionAPI) {
     else if (card.summary) headerParts.push(cleanLine(card.summary.split(/\r?\n/)[0] ?? ""));
     const title = `${item.who} — ${headerParts.join("\n")}`;
 
-    const run = async (): Promise<void> => {
-      const picked = await uiSelect(ctx, title, labels);
-      if (!picked || picked === cancelChoice) return;
-      if (dismissChoice && picked === dismissChoice) {
-        await dismissAttentionItem(ctx, item, flashCb);
-        return;
-      }
-      if (picked === noteChoice) {
-        const noteText = await uiInput(ctx, `${item.who}: note for "${cleanName(card.headline) || "decision"}"`, "Type your response…");
-        if (!noteText || !noteText.trim()) return;
+    const isStillOpen = (): boolean => isDecisionCardOpen(decisionCards.get(decisionId));
+
+    const flow = await dockOrAsideFlow("decision", async (host): Promise<void> => {
+      const ac = new AbortController();
+      let closedElsewhere = false;
+      const sync = (): void => {
+        if (!isStillOpen() && !ac.signal.aborted) {
+          closedElsewhere = true;
+          ac.abort();
+        }
+      };
+      activeDecisionWatches.add(sync);
+      try {
+        sync();
+        if (closedElsewhere) {
+          reportAttention(ctx, `${item.who}'s decision was answered elsewhere`, "accent", flashCb);
+          return;
+        }
+        const picked = await uiSelect(ctx, title, labels, { signal: ac.signal }, host);
+        if (host?.isClosed) return;
+        sync();
+        if (closedElsewhere || ac.signal.aborted) {
+          reportAttention(ctx, `${item.who}'s decision was answered elsewhere`, "accent", flashCb);
+          return;
+        }
+        if (!picked || picked === cancelChoice) return;
+        if (dismissChoice && picked === dismissChoice) {
+          await dismissAttentionItem(ctx, item, flashCb);
+          return;
+        }
+        if (picked === noteChoice) {
+          sync();
+          if (closedElsewhere || !isStillOpen()) {
+            reportAttention(ctx, `${item.who}'s decision was answered elsewhere`, "accent", flashCb);
+            return;
+          }
+          const noteText = await uiInput(
+            ctx,
+            `${item.who}: note for "${cleanName(card.headline) || "decision"}"`,
+            "Type your response…",
+            { signal: ac.signal },
+            host,
+          );
+          if (host?.isClosed) return;
+          sync();
+          if (closedElsewhere || ac.signal.aborted) {
+            reportAttention(ctx, `${item.who}'s decision was answered elsewhere`, "accent", flashCb);
+            return;
+          }
+          if (!noteText || !noteText.trim()) return;
+          try {
+            pendingDismissals.add(item.id);
+            refresh();
+            await daemon.request("POST", "/actions", {
+              action: "respond-decision",
+              session_id: card.session_id,
+              decision_id: card.decision_id,
+              kind: "note",
+              note: noteText.trim(),
+            });
+            reportAttention(ctx, `sent decision note to ${item.who}`, "accent", flashCb);
+          } catch (e) {
+            pendingDismissals.delete(item.id);
+            reportAttention(ctx, `could not send decision note: ${(e as Error).message}`, "error", flashCb);
+          }
+          refresh();
+          return;
+        }
+        const chosenIdx = optionLabels.indexOf(picked);
+        const chosenOpt = chosenIdx >= 0 ? opts[chosenIdx] : undefined;
+        if (!chosenOpt) return;
+        sync();
+        if (closedElsewhere || !isStillOpen()) {
+          reportAttention(ctx, `${item.who}'s decision was answered elsewhere`, "accent", flashCb);
+          return;
+        }
         try {
           pendingDismissals.add(item.id);
           refresh();
@@ -1567,39 +1687,22 @@ export default function (pi: ExtensionAPI) {
             action: "respond-decision",
             session_id: card.session_id,
             decision_id: card.decision_id,
-            kind: "note",
-            note: noteText.trim(),
+            kind: "option",
+            option_id: chosenOpt.id,
           });
-          reportAttention(ctx, `sent decision note to ${item.who}`, "accent", flashCb);
+          reportAttention(ctx, `answered ${item.who}'s decision`, "accent", flashCb);
         } catch (e) {
           pendingDismissals.delete(item.id);
-          reportAttention(ctx, `could not send decision note: ${(e as Error).message}`, "error", flashCb);
+          reportAttention(ctx, `could not answer decision: ${(e as Error).message}`, "error", flashCb);
         }
         refresh();
-        return;
+      } finally {
+        activeDecisionWatches.delete(sync);
       }
-      const chosenIdx = optionLabels.indexOf(picked);
-      const chosenOpt = chosenIdx >= 0 ? opts[chosenIdx] : undefined;
-      if (!chosenOpt) return;
-      try {
-        pendingDismissals.add(item.id);
-        refresh();
-        await daemon.request("POST", "/actions", {
-          action: "respond-decision",
-          session_id: card.session_id,
-          decision_id: card.decision_id,
-          kind: "option",
-          option_id: chosenOpt.id,
-        });
-        reportAttention(ctx, `answered ${item.who}'s decision`, "accent", flashCb);
-      } catch (e) {
-        pendingDismissals.delete(item.id);
-        reportAttention(ctx, `could not answer decision: ${(e as Error).message}`, "error", flashCb);
-      }
-      refresh();
-    };
-    if (threadClose) await aside(run);
-    else await run();
+    });
+    if (!flow.acquired) {
+      reportDialogBusy(ctx, flashCb);
+    }
   }
 
   function activateAttentionHit(ctx: ExtensionContext, hit: AttentionHit, flashCb?: AttentionFlash): void {
@@ -1731,7 +1834,7 @@ export default function (pi: ExtensionAPI) {
   function askAttachedForm(): void {
     const a = attached;
     const row = a ? sessions.get(a.id) : undefined;
-    if (!a || !row || !ui?.hasUI || answering || mapRedraw || !overlayGate.canAutoAsk(THREAD_VIEW)) return;
+    if (!a || !row || !ui?.hasUI || answering || dockFlowHold.isHeld || mapRedraw || !overlayGate.canAutoAsk(THREAD_VIEW)) return;
     const pending = pendingFormsInRow(row);
     if (!pending.length) {
       clearAutoAskRetry();
@@ -2037,6 +2140,7 @@ export default function (pi: ExtensionAPI) {
     if (dec.handled) {
       if (dec.committed) {
         feedRevision += 1;
+        syncDecisionWatches();
         reconcileAttention(dec.isInitialCatchUp);
         mapRedraw?.();
         refresh();
@@ -2866,13 +2970,21 @@ export default function (pi: ExtensionAPI) {
       return refresh();
     }
     const where = row ? ` on ${row.target_id}` : "";
-    const yes = ctx.hasUI
-      ? await aside(() => uiConfirm(ctx,
-          `Resume "${a.title}"?`,
-          `It is ${phase(row)}. Resuming restores its checkpoint${where}` +
-            (prompt ? ", then sends what you typed." : "."),
-        ))
-      : false;
+    let yes = false;
+    if (ctx.hasUI) {
+      const flow = await dockOrAsideFlow("confirm", (host) => uiConfirm(ctx,
+        `Resume "${a.title}"?`,
+        `It is ${phase(row)}. Resuming restores its checkpoint${where}` +
+          (prompt ? ", then sends what you typed." : "."),
+        undefined,
+        host,
+      ));
+      if (!flow.acquired) {
+        reportDialogBusy(ctx);
+        return;
+      }
+      yes = flow.value;
+    }
     if (attached !== a) return;
     if (!yes) {
       a.problem = "the session is not running: /mj resume starts it";
@@ -3495,8 +3607,14 @@ export default function (pi: ExtensionAPI) {
     items: string[],
     escape = "skip",
     signal?: AbortSignal,
+    forcedHost?: ThreadDialogHost,
   ): Promise<boolean[] | undefined> {
     if (signal?.aborted) return Promise.resolve(undefined);
+    const host = forcedHost;
+    if (host) {
+      if (host.isClosed) return Promise.resolve(undefined);
+      return host.checklist(cleanMessage(title), items.map(cleanLine), escape, signal);
+    }
     return ctx.ui.custom<boolean[] | undefined>((tui, theme, keybindings, done) => {
       const checked = items.map(() => false);
       let at = 0;
@@ -3750,13 +3868,20 @@ export default function (pi: ExtensionAPI) {
    */
   async function answer(ctx: ExtensionContext, ref: string, opts: AnswerOptions = {}): Promise<void> {
     if (answering) {
-      if (!opts.auto) notify(ctx, "mj: a question form is already open", "info");
+      if (!opts.auto) {
+        if (threadDialogHost && !threadDialogHost.isClosed) threadDialogHost.flash(BUSY_DIALOG_MSG, "warning");
+        else notify(ctx, "mj: a question form is already open", "info");
+      }
+      return;
+    }
+    if (dockFlowHold.isHeld) {
+      if (!opts.auto) reportDialogBusy(ctx);
       return;
     }
     answering = true;
     refresh();
     try {
-      await aside(() => answerNow(ctx, ref, opts));
+      await answerNow(ctx, ref, opts);
     } finally {
       answering = false;
       refresh();
@@ -3803,50 +3928,86 @@ export default function (pi: ExtensionAPI) {
         "info",
       );
     }
-    for (let i = 0; i < requests.length; i++) {
-      const request = requests[i];
-      if (i > 0) {
+    if (!live || !ctx.hasUI) return;
+    // Decide where (or whether) to show the form right now, after GET /elicitations
+    // resolved, rather than at answer() entry:
+    // - Auto-opened forms never clobber an open dialog (Decision Card, /copy pick),
+    //   never open behind the F1 map or over F2/F3/face, and never open after detach.
+    //   Leaving the request unmarked in autoAsk lets onReadyToAsk / mount retry it.
+    // - User-requested forms (/mj answer, ? in map) never open invisibly behind the
+    //   map or a hidden handover screen.
+    if (opts.auto) {
+      if (
+        mapRedraw ||
+        overlayGate.isAside ||
+        overlayGate.isHidden ||
+        dockFlowHold.isHeld ||
+        attached?.id !== row.id ||
+        (THREAD_VIEW && !activeThreadDialogHost())
+      ) {
+        return;
+      }
+    } else if (mapRedraw || overlayGate.isHidden) {
+      return;
+    }
+    const flow = await dockOrAsideFlow("form", async (targetHost) => {
+      for (let i = 0; i < requests.length; i++) {
+        const request = requests[i];
+        if (targetHost?.isClosed) return;
+        if (opts.auto && (!live || mapRedraw || (targetHost && overlayGate.isHidden) || attached?.id !== row.id)) return;
+        if (i > 0) {
+          try {
+            if (!(await isElicitationStillOpen(elicitationClient.list, holder, request.id))) {
+              autoAsk.markAsked(request.id);
+              notify(ctx, `mj: ${row.title}'s question was answered elsewhere`, "info");
+              continue;
+            }
+          } catch (e) {
+            const msg = `mj: could not check ${row.title}'s question: ${(e as Error).message}`;
+            if (THREAD_VIEW && attached?.id === row.id) note([msg]);
+            return notify(ctx, msg, "error");
+          }
+          if (targetHost?.isClosed) return;
+        }
+        autoAsk.markAsked(request.id);
         try {
-          if (!(await isElicitationStillOpen(elicitationClient.list, holder, request.id))) {
-            autoAsk.markAsked(request.id);
+          // Esc in any of its dialogs (undefined) declines the form, as its
+          // "Decline to answer" choice does; the turn then goes on. If the
+          // request is resolved elsewhere while open, the dialog closes itself
+          // and nothing is sent. If the thread view closes locally mid-form,
+          // nothing is sent and autoAsk unmarks the request so it is offered again.
+          const outcome = await runGuardedElicitation({
+            client: elicitationClient,
+            sessionId: holder,
+            requestId: request.id,
+            getRow: () => sessions.get(holder),
+            isFeedLive: () => link === "live",
+            onWatch: (watch) => {
+              activeFormWatch = watch;
+            },
+            fill: (signal) => fillForm(ctx, row.title, request, row.id, signal, targetHost),
+          });
+          if (outcome.kind === "interrupted") {
+            autoAsk.unmarkAsked(request.id);
+            return;
+          }
+          if (outcome.kind === "answered_elsewhere") {
             notify(ctx, `mj: ${row.title}'s question was answered elsewhere`, "info");
-            continue;
+          } else if (outcome.kind === "already_resolved") {
+            notify(ctx, `mj: ${row.title}'s question was already resolved`, "info");
+          } else {
+            notify(ctx, `mj: ${outcome.kind === "declined" ? "declined" : "answered"} ${row.title}'s question`, "info");
           }
         } catch (e) {
-          const msg = `mj: could not check ${row.title}'s question: ${(e as Error).message}`;
+          const msg = `mj: the answer was not taken: ${(e as Error).message}`;
+          targetHost?.flash(msg, "error");
           if (THREAD_VIEW && attached?.id === row.id) note([msg]);
           return notify(ctx, msg, "error");
         }
       }
-      autoAsk.markAsked(request.id);
-      try {
-        // Esc in any of its dialogs (undefined) declines the form, as its
-        // "Decline to answer" choice does; the turn then goes on. If the
-        // request is resolved elsewhere while open, the dialog closes itself
-        // and nothing is sent.
-        const outcome = await runGuardedElicitation({
-          client: elicitationClient,
-          sessionId: holder,
-          requestId: request.id,
-          getRow: () => sessions.get(holder),
-          isFeedLive: () => link === "live",
-          onWatch: (watch) => {
-            activeFormWatch = watch;
-          },
-          fill: (signal) => fillForm(ctx, row.title, request, row.id, signal),
-        });
-        if (outcome.kind === "answered_elsewhere") {
-          notify(ctx, `mj: ${row.title}'s question was answered elsewhere`, "info");
-        } else if (outcome.kind === "already_resolved") {
-          notify(ctx, `mj: ${row.title}'s question was already resolved`, "info");
-        } else {
-          notify(ctx, `mj: ${outcome.kind === "declined" ? "declined" : "answered"} ${row.title}'s question`, "info");
-        }
-      } catch (e) {
-        const msg = `mj: the answer was not taken: ${(e as Error).message}`;
-        if (THREAD_VIEW && attached?.id === row.id) note([msg]);
-        return notify(ctx, msg, "error");
-      }
+    });
+    if (!flow.acquired && !opts.auto) {
+      reportDialogBusy(ctx);
     }
   }
 
@@ -3858,7 +4019,8 @@ export default function (pi: ExtensionAPI) {
    * field naming it, as mj-core decides) is offered as "Type your own
    * answer…", or after picking the option it details. Only answered fields
    * are sent, as the web viewer does. Undefined: Esc, decline it; "closed":
-   * aborted because the request closed elsewhere.
+   * aborted because the request closed elsewhere; "interrupted": the docked
+   * thread view closed locally so nothing should be sent.
    */
   async function fillForm(
     ctx: ExtensionContext,
@@ -3866,7 +4028,8 @@ export default function (pi: ExtensionAPI) {
     request: ElicitationRequest,
     sessionId?: string,
     signal?: AbortSignal,
-  ): Promise<Record<string, string | number | boolean | string[]> | "decline" | "closed" | undefined> {
+    formHost?: ThreadDialogHost,
+  ): Promise<Record<string, string | number | boolean | string[]> | "decline" | "closed" | "interrupted" | undefined> {
     const content: Record<string, string | number | boolean | string[]> = {};
     const fields = request.fields ?? [];
     const companions = new Map<string, ElicitationField>();
@@ -3889,9 +4052,14 @@ export default function (pi: ExtensionAPI) {
     // "Proposed plan", which the attached session's chat shows; it can come a
     // moment after the review, so it is not waited for here.
     const planShown = /^Review the agent's plan/.test(reqMessage) && sessionId !== undefined && attached?.id === sessionId;
-    if (long && !planShown && !formsWritten.has(request.id)) {
-      formsWritten.add(request.id);
-      if (live) pi.appendEntry("mj-form", { title: safeSessionTitle, heading: reqTitle || "A question", text: reqMessage });
+    const baseContext: FormContextBlock[] = [];
+    if (long && !planShown) {
+      if (formHost) {
+        baseContext.push({ heading: reqTitle || "A question", text: reqMessage });
+      } else if (!formsWritten.has(request.id)) {
+        formsWritten.add(request.id);
+        if (live) pi.appendEntry("mj-form", { title: safeSessionTitle, heading: reqTitle || "A question", text: reqMessage });
+      }
     }
     const head = long
       ? [`${safeSessionTitle} asks: ${reqTitle || "a question"} (${planShown ? "the proposed plan is above" : "read it above"})`, reqDescription]
@@ -3902,112 +4070,138 @@ export default function (pi: ExtensionAPI) {
     const SKIP = "(leave it unanswered)";
     const DECLINE = "Decline to answer";
     const text = async (f: ElicitationField, optional: boolean): Promise<string | undefined> => {
-      if (signal?.aborted) return undefined;
+      activeFormWatch?.sync();
+      if (signal?.aborted || formHost?.isClosed) return undefined;
       const fTitle = sanitizeTerminalLine(f.title);
       const fDesc = f.description ? sanitizeTerminalLine(f.description) : "";
       const got = await uiInput(ctx,
         `${fTitle}${fDesc ? `: ${fDesc}` : ""}${optional ? " (Enter to skip)" : ""}`,
         "",
         { signal },
+        formHost,
       );
       return got?.trim();
     };
     // Which question of how many, when there are several; whether one may
     // be left unanswered shows as the "(leave it unanswered)" choice.
     const asked = fields.filter((f) => !companionIds.has(f.id));
-    for (const f of fields) {
-      if (signal?.aborted) return "closed";
-      if (companionIds.has(f.id)) continue;
-      const count = asked.length > 1 ? `${asked.indexOf(f) + 1} of ${asked.length}: ` : "";
-      const companion = companions.get(f.id);
-      const detail = companion?.custom_answer_option != null && companion.custom_answer_option !== ALONGSIDE_OPTION;
-      const fTitle = sanitizeTerminalLine(f.title);
-      const fDesc = f.description ? sanitizeTerminalText(f.description, { preserveNewlines: true }) : "";
-      const opts = f.options ?? [];
-      const labels = buildOptionLabels(opts, [OWN, SKIP, DECLINE]);
-      const previews = formatOptionPreviews(opts);
-      let previewHint = "";
-      if (previews) {
-        if (previews.inline) {
-          previewHint = `\n\n${previews.text}`;
+    try {
+      for (const f of fields) {
+        activeFormWatch?.sync();
+        if (signal?.aborted) return "closed";
+        if (formHost?.isClosed) return "interrupted";
+        if (companionIds.has(f.id)) continue;
+        const count = asked.length > 1 ? `${asked.indexOf(f) + 1} of ${asked.length}: ` : "";
+        const companion = companions.get(f.id);
+        const detail = companion?.custom_answer_option != null && companion.custom_answer_option !== ALONGSIDE_OPTION;
+        const fTitle = sanitizeTerminalLine(f.title);
+        const fDesc = f.description ? sanitizeTerminalText(f.description, { preserveNewlines: true }) : "";
+        const opts = f.options ?? [];
+        const labels = buildOptionLabels(opts, [OWN, SKIP, DECLINE]);
+        const previews = formatOptionPreviews(opts);
+        const fieldContext = [...baseContext];
+        let previewHint = "";
+        if (previews) {
+          if (previews.inline) {
+            previewHint = `\n\n${previews.text}`;
+          } else {
+            if (formHost) {
+              fieldContext.push({ heading: `${fTitle || "Options"} — option previews`, text: previews.text });
+            } else {
+              const previewKey = `${request.id}:${f.id}:previews`;
+              if (!formsWritten.has(previewKey)) {
+                formsWritten.add(previewKey);
+                if (live) pi.appendEntry("mj-form", { title: safeSessionTitle, heading: `${fTitle || "Options"} — option previews`, text: previews.text });
+              }
+            }
+            previewHint = " (see option previews above)";
+          }
+        }
+        formHost?.setFormContext(fieldContext);
+        const question = `${head}\n\n${count}${fTitle}${fDesc ? `: ${fDesc}` : ""}${previewHint}`;
+        if (f.kind === "single_select" || f.kind === "boolean") {
+          const choices = f.kind === "boolean" ? ["Yes", "No"] : labels;
+          const extra = [...(companion && !detail ? [OWN] : []), ...(f.required ? [] : [SKIP]), DECLINE];
+          const picked = await uiSelect(ctx, question, [...choices, ...extra], { signal }, formHost);
+          if (signal?.aborted) return "closed";
+          if (formHost?.isClosed) return "interrupted";
+          if (picked === undefined) return undefined;
+          if (picked === DECLINE) return "decline";
+          if (picked === SKIP) continue;
+          if (picked === OWN) {
+            const own = await text(companion!, false);
+            if (signal?.aborted) return "closed";
+            if (formHost?.isClosed) return "interrupted";
+            if (own === undefined) return undefined;
+            if (own) content[companion!.id] = own;
+            continue;
+          }
+          if (f.kind === "boolean") {
+            content[f.id] = picked === "Yes";
+            continue;
+          }
+          const idx = labels.indexOf(picked);
+          if (idx < 0) return undefined;
+          const option = opts[idx];
+          content[f.id] = option.value;
+          if (companion && detail && companion.custom_answer_option === option.value) {
+            const more = await text(companion, true);
+            if (signal?.aborted) return "closed";
+            if (formHost?.isClosed) return "interrupted";
+            if (more === undefined) return undefined;
+            if (more) content[companion.id] = more;
+          }
+        } else if (f.kind === "multi_select") {
+          const checked = await checklist(ctx, question, labels, "decline to answer", signal, formHost);
+          if (signal?.aborted) return "closed";
+          if (formHost?.isClosed) return "interrupted";
+          if (checked === undefined) return undefined;
+          const values = opts.filter((_, i) => checked[i]).map((o) => o.value);
+          if (values.length) content[f.id] = values;
+          if (companion && !detail) {
+            const own = await text(companion, true);
+            if (signal?.aborted) return "closed";
+            if (formHost?.isClosed) return "interrupted";
+            if (own === undefined) return undefined;
+            if (own) content[companion.id] = own;
+          }
+        } else if (f.kind === "integer" || f.kind === "number") {
+          for (;;) {
+            if (signal?.aborted) return "closed";
+            if (formHost?.isClosed) return "interrupted";
+            const raw = await uiInput(ctx, question, f.required ? "" : "Enter to skip", { signal }, formHost);
+            if (signal?.aborted) return "closed";
+            if (formHost?.isClosed) return "interrupted";
+            if (raw === undefined) return undefined;
+            if (!raw.trim() && !f.required) break;
+            const n = Number(raw.trim());
+            const bad =
+              !Number.isFinite(n) || (f.kind === "integer" && !Number.isInteger(n)) ||
+              (f.minimum !== undefined && n < f.minimum) || (f.maximum !== undefined && n > f.maximum);
+            if (!bad) {
+              content[f.id] = n;
+              break;
+            }
+            const warnMsg =
+              `mj: ${fTitle} takes ${f.kind === "integer" ? "a whole number" : "a number"}` +
+              `${f.minimum !== undefined ? ` from ${f.minimum}` : ""}${f.maximum !== undefined ? ` to ${f.maximum}` : ""}`;
+            formHost?.flash(warnMsg, "warning");
+            notify(ctx, warnMsg, "warning");
+          }
         } else {
-          const previewKey = `${request.id}:${f.id}:previews`;
-          if (!formsWritten.has(previewKey)) {
-            formsWritten.add(previewKey);
-            if (live) pi.appendEntry("mj-form", { title: safeSessionTitle, heading: `${fTitle || "Options"} — option previews`, text: previews.text });
-          }
-          previewHint = " (see option previews above)";
+          const got = await uiInput(ctx, question, f.required ? "" : "Enter to skip", { signal }, formHost);
+          if (signal?.aborted) return "closed";
+          if (formHost?.isClosed) return "interrupted";
+          if (got === undefined) return undefined;
+          if (got.trim()) content[f.id] = got.trim();
         }
       }
-      const question = `${head}\n\n${count}${fTitle}${fDesc ? `: ${fDesc}` : ""}${previewHint}`;
-      if (f.kind === "single_select" || f.kind === "boolean") {
-        const choices = f.kind === "boolean" ? ["Yes", "No"] : labels;
-        const extra = [...(companion && !detail ? [OWN] : []), ...(f.required ? [] : [SKIP]), DECLINE];
-        const picked = await uiSelect(ctx, question, [...choices, ...extra], { signal });
-        if (signal?.aborted) return "closed";
-        if (picked === undefined) return undefined;
-        if (picked === DECLINE) return "decline";
-        if (picked === SKIP) continue;
-        if (picked === OWN) {
-          const own = await text(companion!, false);
-          if (signal?.aborted) return "closed";
-          if (own === undefined) return undefined;
-          if (own) content[companion!.id] = own;
-          continue;
-        }
-        if (f.kind === "boolean") {
-          content[f.id] = picked === "Yes";
-          continue;
-        }
-        const idx = labels.indexOf(picked);
-        if (idx < 0) return undefined;
-        const option = opts[idx];
-        content[f.id] = option.value;
-        if (companion && detail && companion.custom_answer_option === option.value) {
-          const more = await text(companion, true);
-          if (signal?.aborted) return "closed";
-          if (more === undefined) return undefined;
-          if (more) content[companion.id] = more;
-        }
-      } else if (f.kind === "multi_select") {
-        const checked = await checklist(ctx, question, labels, "decline to answer", signal);
-        if (signal?.aborted) return "closed";
-        if (checked === undefined) return undefined;
-        const values = opts.filter((_, i) => checked[i]).map((o) => o.value);
-        if (values.length) content[f.id] = values;
-        if (companion && !detail) {
-          const own = await text(companion, true);
-          if (signal?.aborted) return "closed";
-          if (own === undefined) return undefined;
-          if (own) content[companion.id] = own;
-        }
-      } else if (f.kind === "integer" || f.kind === "number") {
-        for (;;) {
-          if (signal?.aborted) return "closed";
-          const raw = await uiInput(ctx, question, f.required ? "" : "Enter to skip", { signal });
-          if (signal?.aborted) return "closed";
-          if (raw === undefined) return undefined;
-          if (!raw.trim() && !f.required) break;
-          const n = Number(raw.trim());
-          const bad =
-            !Number.isFinite(n) || (f.kind === "integer" && !Number.isInteger(n)) ||
-            (f.minimum !== undefined && n < f.minimum) || (f.maximum !== undefined && n > f.maximum);
-          if (!bad) {
-            content[f.id] = n;
-            break;
-          }
-          notify(ctx, `mj: ${fTitle} takes ${f.kind === "integer" ? "a whole number" : "a number"}` +
-            `${f.minimum !== undefined ? ` from ${f.minimum}` : ""}${f.maximum !== undefined ? ` to ${f.maximum}` : ""}`, "warning");
-        }
-      } else {
-        const got = await uiInput(ctx, question, f.required ? "" : "Enter to skip", { signal });
-        if (signal?.aborted) return "closed";
-        if (got === undefined) return undefined;
-        if (got.trim()) content[f.id] = got.trim();
-      }
+      if (signal?.aborted) return "closed";
+      if (formHost?.isClosed) return "interrupted";
+      return content;
+    } finally {
+      formHost?.setFormContext([]);
     }
-    if (signal?.aborted) return "closed";
-    return content;
   }
 
   function recipeText(chosen: (typeof TOOLSETS)[number][]): string {
@@ -4191,19 +4385,100 @@ export default function (pi: ExtensionAPI) {
    * thread, and its agent works on underneath. Esc pops out (the session
    * goes on in the background, as it always does); F1 is the map.
    */
+  interface ThreadDialogHost {
+    readonly isClosed: boolean;
+    readonly isBusy: boolean;
+    canDock(): boolean;
+    select(title: string, options: string[], signal?: AbortSignal): Promise<string | undefined>;
+    checklist(title: string, items: string[], escapeLabel?: string, signal?: AbortSignal): Promise<boolean[] | undefined>;
+    input(title: string, placeholder?: string, signal?: AbortSignal): Promise<string | undefined>;
+    confirm(title: string, message: string, signal?: AbortSignal): Promise<boolean>;
+    setFormContext(blocks: FormContextBlock[]): void;
+    flash(text: string, tone?: "accent" | "warning" | "error"): void;
+  }
+
   const THREAD_VIEW = true;
+  const BUSY_DIALOG_MSG = "answer the open question first";
   let threadRedraw: (() => void) | undefined;
   let threadClose: (() => void) | undefined;
+  let threadDialogHost: ThreadDialogHost | undefined;
   const overlayGate = createThreadOverlayGate({
     onRestore: () => threadRedraw?.(),
     onReadyToAsk: () => {
-      if (live) askAttachedForm();
+      if (live && !dockFlowHold.isHeld) askAttachedForm();
+    },
+  });
+  const dockFlowHold = createDockFlowHold({
+    onRelease: () => {
+      queueMicrotask(() => {
+        if (live && !dockFlowHold.isHeld && !overlayGate.isAside) askAttachedForm();
+      });
     },
   });
 
-  /** A dialog over the view: the view is hidden while it is open, and any question that arrived meanwhile opens once it closes. */
+  function reportDialogBusy(ctx: ExtensionContext, flashCb?: AttentionFlash): void {
+    if (flashCb) flashCb(BUSY_DIALOG_MSG, "warning");
+    else if (threadDialogHost && !threadDialogHost.isClosed) threadDialogHost.flash(BUSY_DIALOG_MSG, "warning");
+    else notify(ctx, `mj: ${BUSY_DIALOG_MSG}`, "info");
+  }
+
+  function activeThreadDialogHost(): ThreadDialogHost | undefined {
+    return threadDialogHost && !threadDialogHost.isClosed && !overlayGate.isHidden ? threadDialogHost : undefined;
+  }
+
+  function scopeThreadDialogHost(host: ThreadDialogHost, lease: DockFlowLease): ThreadDialogHost {
+    const owned = (): boolean => dockFlowHold.isOwner(lease) && !host.isClosed;
+    return {
+      get isClosed() {
+        return host.isClosed;
+      },
+      get isBusy() {
+        return host.isBusy;
+      },
+      canDock: () => host.canDock(),
+      select: (title, options, signal) => (owned() ? host.select(title, options, signal) : Promise.resolve(undefined)),
+      checklist: (title, items, escapeLabel, signal) =>
+        owned() ? host.checklist(title, items, escapeLabel, signal) : Promise.resolve(undefined),
+      input: (title, placeholder, signal) => (owned() ? host.input(title, placeholder, signal) : Promise.resolve(undefined)),
+      confirm: (title, message, signal) => (owned() ? host.confirm(title, message, signal) : Promise.resolve(false)),
+      setFormContext: (blocks) => {
+        if (owned()) host.setFormContext(blocks);
+      },
+      flash: (text, tone) => {
+        if (!host.isClosed) host.flash(text, tone);
+      },
+    };
+  }
+
+  /** An external full-screen screen over the view (F2/F3/face): hides the view while open and re-checks pending questions on close. */
   function aside<T>(fn: () => Promise<T>): Promise<T> {
     return overlayGate.aside(fn);
+  }
+
+  /**
+   * Acquire the single dock flow hold and run one complete dialog flow either
+   * docked inside the mounted thread (when `canDock()` holds) or via pi's
+   * native dialogs (`overlayGate.aside` hiding the overlay). Refuses at once
+   * if another flow already holds the dock — never queues or interleaves.
+   */
+  function dockOrAsideFlow<T>(
+    owner: string,
+    fn: (host: ThreadDialogHost | undefined) => Promise<T>,
+  ): Promise<{ acquired: true; value: T } | { acquired: false; holder: string }> {
+    return dockFlowHold.run(owner, async (lease) => {
+      const host = activeThreadDialogHost();
+      if (host && host.canDock()) {
+        const scoped = scopeThreadDialogHost(host, lease);
+        try {
+          return await overlayGate.aside(() => fn(scoped), { hideOverlay: false });
+        } finally {
+          if (dockFlowHold.isOwner(lease) && !host.isClosed) {
+            host.setFormContext([]);
+          }
+        }
+      }
+      return await overlayGate.aside(() => fn(undefined));
+    });
   }
 
   /** Run a shell line in the attached session: its block shows in the conversation. */
@@ -4355,6 +4630,269 @@ export default function (pi: ExtensionAPI) {
         flashTimer.unref?.();
         tui.requestRender();
       };
+      type ActiveDockedDialog = {
+        desiredRows(width: number): number;
+        render(
+          width: number,
+          maxRows: number,
+        ): {
+          lines: string[];
+          help: string;
+          itemHits?: DialogItemHit[];
+          confirmHits?: ConfirmChoiceHit[];
+          scrollable?: boolean;
+        };
+        handleInput(data: string): void;
+        handleClick?(dialogRow: number, x: number): boolean;
+        handleWheel?(deltaUp: number): boolean;
+        setFocused?(focused: boolean): void;
+        cancel(): void;
+      };
+      let activeDialog: ActiveDockedDialog | undefined;
+      let formContextBlocks: FormContextBlock[] = [];
+      let dialogStartRow = 0;
+      let dialogHeight = 0;
+      let dialogItemHits: DialogItemHit[] = [];
+      let dialogConfirmHits: ConfirmChoiceHit[] = [];
+      let dialogScrollable = false;
+      let dialogTooSmall = false;
+      let lastTopRows = 2;
+      const currentRows = (): number =>
+        typeof tui?.terminal?.rows === "number" ? tui.terminal.rows : process.stdout.rows || 40;
+      const isDialogTooSmallNow = (): boolean => !canDockDialog(currentRows(), lastTopRows);
+      const wrapDialogLine = (text: string, width: number): string[] => wrapTextWithAnsi(text, Math.max(1, width));
+
+      const mountDialog = <T>(
+        signal: AbortSignal | undefined,
+        defaultAbortValue: T,
+        factory: (finish: (value: T) => void) => Omit<ActiveDockedDialog, "cancel">,
+      ): Promise<T> => {
+        if (closed || signal?.aborted || activeDialog) return Promise.resolve(defaultAbortValue);
+        if (openTool) closeToolDetail();
+        if (flash?.tone === "accent") {
+          if (flashTimer) {
+            clearTimeout(flashTimer);
+            flashTimer = undefined;
+          }
+          flash = undefined;
+        }
+        return new Promise<T>((resolve) => {
+          let settled = false;
+          let dlg: ActiveDockedDialog | undefined;
+          const finish = (value: T): void => {
+            if (settled) return;
+            settled = true;
+            signal?.removeEventListener("abort", onAbort);
+            if (dlg && activeDialog === dlg) {
+              activeDialog.setFocused?.(false);
+              activeDialog = undefined;
+              if (!closed) {
+                (editor as unknown as { focused: boolean }).focused = component.focused;
+              }
+            }
+            if (!closed) tui.requestRender();
+            resolve(value);
+          };
+          const onAbort = () => finish(defaultAbortValue);
+          signal?.addEventListener("abort", onAbort, { once: true });
+          const body = factory(finish);
+          dlg = {
+            ...body,
+            cancel: () => finish(defaultAbortValue),
+          };
+          activeDialog = dlg;
+          (editor as unknown as { focused: boolean }).focused = false;
+          dlg.setFocused?.(component.focused);
+          if (signal?.aborted) queueMicrotask(onAbort);
+          tui.requestRender();
+        });
+      };
+
+      const dialogHost: ThreadDialogHost = {
+        get isClosed() {
+          return closed;
+        },
+        get isBusy() {
+          return activeDialog !== undefined || dockFlowHold.isHeld;
+        },
+        canDock() {
+          return canDockDialog(currentRows(), 2);
+        },
+        select(title, options, signal) {
+          return mountDialog<string | undefined>(signal, undefined, (finish) => {
+            const model = new SelectDialogModel(title, options);
+            return {
+              desiredRows: (width) => model.desiredRows(width, wrapDialogLine),
+              render: (width, maxRows) =>
+                model.render({ width, maxRows, theme, wrap: wrapDialogLine, truncate: truncateToWidth }),
+              handleInput(data) {
+                if (keybindings.matches(data, "tui.select.up") || matchesKey(data, "up")) {
+                  model.move(-1, true);
+                } else if (keybindings.matches(data, "tui.select.down") || matchesKey(data, "down")) {
+                  model.move(1, true);
+                } else if (matchesKey(data, "home")) {
+                  model.moveTo(0);
+                } else if (matchesKey(data, "end")) {
+                  model.moveTo(model.options.length - 1);
+                } else if (keybindings.matches(data, "tui.select.confirm") || matchesKey(data, "enter")) {
+                  finish(model.currentOption());
+                } else if (
+                  keybindings.matches(data, "tui.select.cancel") ||
+                  matchesKey(data, "escape") ||
+                  matchesKey(data, "ctrl+c")
+                ) {
+                  finish(undefined);
+                }
+              },
+              handleClick(dialogRow) {
+                const hit = dialogItemHits.find((h) => h.dialogRow === dialogRow);
+                if (!hit) return false;
+                model.moveTo(hit.index);
+                finish(model.currentOption());
+                return true;
+              },
+              handleWheel(deltaUp) {
+                return model.move(deltaUp > 0 ? -1 : 1, false);
+              },
+            };
+          });
+        },
+        checklist(title, items, escapeLabel = "skip", signal) {
+          return mountDialog<boolean[] | undefined>(signal, undefined, (finish) => {
+            const model = new ChecklistDialogModel(title, items, escapeLabel);
+            return {
+              desiredRows: (width) => model.desiredRows(width, wrapDialogLine),
+              render: (width, maxRows) =>
+                model.render({ width, maxRows, theme, wrap: wrapDialogLine, truncate: truncateToWidth }),
+              handleInput(data) {
+                if (keybindings.matches(data, "tui.select.up") || matchesKey(data, "up")) {
+                  model.move(-1);
+                } else if (keybindings.matches(data, "tui.select.down") || matchesKey(data, "down")) {
+                  model.move(1);
+                } else if (data === " ") {
+                  model.toggle();
+                } else if (keybindings.matches(data, "tui.select.confirm") || matchesKey(data, "enter")) {
+                  finish([...model.checked]);
+                } else if (
+                  keybindings.matches(data, "tui.select.cancel") ||
+                  matchesKey(data, "escape") ||
+                  matchesKey(data, "ctrl+c")
+                ) {
+                  finish(undefined);
+                }
+              },
+              handleClick(dialogRow) {
+                const hit = dialogItemHits.find((h) => h.dialogRow === dialogRow);
+                if (!hit) return false;
+                model.toggle(hit.index);
+                return true;
+              },
+              handleWheel(deltaUp) {
+                return model.move(deltaUp > 0 ? -1 : 1);
+              },
+            };
+          });
+        },
+        input(title, placeholder, signal) {
+          return mountDialog<string | undefined>(signal, undefined, (finish) => {
+            const inputField = new Input();
+            inputField.onSubmit = (val) => finish(val);
+            inputField.onEscape = () => finish(undefined);
+            return {
+              desiredRows: (width) =>
+                layoutInputDialog({
+                  title,
+                  placeholder,
+                  width,
+                  maxRows: 100,
+                  theme,
+                  wrap: wrapDialogLine,
+                  truncate: truncateToWidth,
+                }).titleLines.length + 1,
+              render: (width, maxRows) => {
+                const laid = layoutInputDialog({
+                  title,
+                  placeholder,
+                  width,
+                  maxRows,
+                  theme,
+                  wrap: wrapDialogLine,
+                  truncate: truncateToWidth,
+                });
+                const inputLines = inputField.render(Math.max(1, width - 2)).map((line) => ` ${line}`);
+                return {
+                  lines: [...laid.titleLines, ...inputLines].slice(0, maxRows),
+                  help: laid.help,
+                };
+              },
+              handleInput(data) {
+                if (matchesKey(data, "ctrl+c")) {
+                  finish(undefined);
+                  return;
+                }
+                inputField.handleInput(data);
+              },
+              setFocused(focused) {
+                (inputField as unknown as { focused: boolean }).focused = focused;
+              },
+            };
+          });
+        },
+        confirm(title, message, signal) {
+          return mountDialog<boolean>(signal, false, (finish) => {
+            const model = new ConfirmDialogModel(title, message, true);
+            return {
+              desiredRows: (width) => model.desiredRows(width, wrapDialogLine),
+              render: (width, maxRows) => {
+                const rendered = model.render({ width, maxRows, theme, wrap: wrapDialogLine, truncate: truncateToWidth });
+                return {
+                  lines: rendered.lines,
+                  help: rendered.help,
+                  confirmHits: rendered.choiceHits,
+                };
+              },
+              handleInput(data) {
+                if (
+                  matchesKey(data, "left") ||
+                  matchesKey(data, "right") ||
+                  matchesKey(data, "up") ||
+                  matchesKey(data, "down") ||
+                  matchesKey(data, "tab")
+                ) {
+                  model.toggle();
+                } else if (data === "y" || data === "Y") {
+                  finish(true);
+                } else if (data === "n" || data === "N") {
+                  finish(false);
+                } else if (keybindings.matches(data, "tui.select.confirm") || matchesKey(data, "enter")) {
+                  finish(model.selected);
+                } else if (
+                  keybindings.matches(data, "tui.select.cancel") ||
+                  matchesKey(data, "escape") ||
+                  matchesKey(data, "ctrl+c")
+                ) {
+                  finish(false);
+                }
+              },
+              handleClick(dialogRow, x) {
+                const hit = dialogConfirmHits.find((h) => h.dialogRow === dialogRow && x >= h.startX && x < h.endX);
+                if (!hit) return false;
+                finish(hit.value);
+                return true;
+              },
+            };
+          });
+        },
+        setFormContext(blocks) {
+          formContextBlocks = blocks.slice();
+          if (formContextBlocks.length > 0) scroll = 0;
+          if (!closed) tui.requestRender();
+        },
+        flash(text, tone = "accent") {
+          showFlash(text, tone);
+        },
+      };
+
       const end = (how: "back" | "map" | "gone") => {
         if (closed) return;
         closed = true;
@@ -4364,12 +4902,16 @@ export default function (pi: ExtensionAPI) {
         flashTimer = undefined;
         if (subagentExpiryTimer) clearTimeout(subagentExpiryTimer);
         subagentExpiryTimer = undefined;
+        if (threadDialogHost === dialogHost) threadDialogHost = undefined;
+        formContextBlocks = [];
+        activeDialog?.cancel();
         threadRedraw = undefined;
         threadClose = undefined;
         overlayGate.unmount(handle);
         handle = undefined;
         finish(how);
       };
+      threadDialogHost = dialogHost;
       threadRedraw = () => tui.requestRender();
       threadClose = () => end("gone");
       // The console's own session (MJ_PI_ROOT): there is no pi to go back to.
@@ -4450,7 +4992,12 @@ export default function (pi: ExtensionAPI) {
             return;
           }
           const labels = choices.map((c) => cleanLine(c.label));
-          const chosenLabel = await aside(() => uiSelect(ctx, "Copy which entry?", labels));
+          const flow = await dockOrAsideFlow("copy-pick", (host) => uiSelect(ctx, "Copy which entry?", labels, undefined, host));
+          if (!flow.acquired) {
+            reportDialogBusy(ctx, showFlash);
+            return;
+          }
+          const chosenLabel = flow.value;
           if (!chosenLabel) return;
           const picked = choices[labels.indexOf(chosenLabel)];
           if (!picked) return;
@@ -4545,7 +5092,12 @@ export default function (pi: ExtensionAPI) {
         },
         set focused(v: boolean) {
           this._focused = v;
-          (editor as unknown as { focused: boolean }).focused = v;
+          if (activeDialog) {
+            (editor as unknown as { focused: boolean }).focused = false;
+            activeDialog.setFocused?.(v);
+          } else {
+            (editor as unknown as { focused: boolean }).focused = v;
+          }
         },
         invalidate() {
           renderedEntries.clear();
@@ -4603,17 +5155,19 @@ export default function (pi: ExtensionAPI) {
           }
           const row = sessions.get(a.id);
           const officer = officerOf(a.id);
-          const input = editor.render(width);
+          const input = activeDialog ? [] : editor.render(width);
           const attentionState = currentAttentionState();
           const attentionItems = attentionState.visible;
-          const hasAttentionItems = attentionItems.length > 0 || attentionState.hidden.length > 0;
-          // Leave room for the header, rules, attention strip, input, help, and conversation.
-          const maxSubRows = computeThreadSubagentBudget({
-            rows,
-            inputRows: input.length,
-            hasAttentionItems,
-            maxSubagentCap: MAX_ABOARD_SUBAGENT_ROWS,
-          });
+          const hasAttentionItems = !activeDialog && (attentionItems.length > 0 || attentionState.hidden.length > 0);
+          // Leave room for the header, rules, attention strip, input/dialog, help, and conversation.
+          const maxSubRows = activeDialog
+            ? computeThreadSubagentBudgetForDialog({ rows, maxSubagentCap: MAX_ABOARD_SUBAGENT_ROWS })
+            : computeThreadSubagentBudget({
+                rows,
+                inputRows: input.length,
+                hasAttentionItems,
+                maxSubagentCap: MAX_ABOARD_SUBAGENT_ROWS,
+              });
           const now = Date.now();
           const aboardKey = `${feedRevision}:${officersRevision}:${maxSubRows}:${expiryGeneration}`;
           if (aboardKey !== cachedAboardKey) {
@@ -4777,18 +5331,104 @@ export default function (pi: ExtensionAPI) {
           const attachedQuestionInStrip = shownAttentionItems.some(
             (i) => i.sessionId === a.id && (i.kind === "question" || i.kind === "form"),
           );
-          if (pendingForm && !answering && !attachedFormInStrip) {
-            const asks = [
-              `? ${sanitizeTerminalLine((pendingForm.message ?? "the agent has a question for you").split("\n")[0]) || "the agent has a question for you"} (/answer to answer it)`,
-              ...formQuestions(row!).map((q) => `  · ${q}`),
-            ];
-            for (const line of asks) body.push(...wrapIndented(line, width, "").map((p) => theme.fg("warning", p)));
-          } else if (!pendingForm && row?.attention === "needs_input" && !answering && !attachedQuestionInStrip && row.notification_card !== null) {
-            body.push(...wrapIndented("? its reply above asks you something: type your answer", width, "").map((p) => theme.fg("warning", p)));
+          if (!activeDialog) {
+            if (pendingForm && !answering && !attachedFormInStrip) {
+              const asks = [
+                `? ${sanitizeTerminalLine((pendingForm.message ?? "the agent has a question for you").split("\n")[0]) || "the agent has a question for you"} (/answer to answer it)`,
+                ...formQuestions(row!).map((q) => `  · ${q}`),
+              ];
+              for (const line of asks) body.push(...wrapIndented(line, width, "").map((p) => theme.fg("warning", p)));
+            } else if (!pendingForm && row?.attention === "needs_input" && !answering && !attachedQuestionInStrip && row.notification_card !== null) {
+              body.push(...wrapIndented("? its reply above asks you something: type your answer", width, "").map((p) => theme.fg("warning", p)));
+            }
           }
           for (const lines of a.notes) for (const line of lines) body.push(...wrapIndented(line, width, "  ").map((p) => theme.fg("dim", p)));
           if (a.pending.length) body.push(theme.fg("dim", `${a.pending.length} prompt${a.pending.length > 1 ? "s" : ""} waiting to be sent`));
           if (a.problem) body.push(...wrapIndented(cleanLine(a.problem), width, "").map((p) => theme.fg("error", p)));
+          if (formContextBlocks.length > 0) {
+            body.push(...formatFormContextLines(formContextBlocks, { width, theme, wrap: wrapDialogLine }));
+          }
+          const fit = (line: string) => {
+            const cut = truncateToWidth(line, width);
+            return cut + " ".repeat(Math.max(0, width - visibleWidth(cut)));
+          };
+          if (activeDialog) {
+            lastTopRows = topRows;
+            const dialogRule = theme.fg("accent", "─".repeat(width));
+            if (!canDockDialog(rows, topRows)) {
+              dialogTooSmall = true;
+              visibleAttentionHits = [];
+              visibleToolHits = [];
+              editorStartRow = rows;
+              editorHeight = 0;
+              dialogStartRow = rows;
+              dialogHeight = 0;
+              dialogItemHits = [];
+              dialogConfirmHits = [];
+              dialogScrollable = false;
+              const noticeLine = renderTooSmallDialogLine({ width, theme, truncate: truncateToWidth });
+              const frame = layoutTooSmallDialogFrame({
+                rows,
+                headerLines,
+                rule,
+                dialogRule,
+                noticeLine,
+                bodyLines: body,
+                scroll,
+              });
+              lastBodyLength = body.length;
+              lastRoom = frame.convRows;
+              lastMaxScroll = frame.maxScroll;
+              scroll = frame.clampedScroll;
+              return frame.lines.map(fit).slice(0, rows);
+            }
+            dialogTooSmall = false;
+            const desiredDialogRows = activeDialog.desiredRows(width);
+            const budget = computeThreadDialogBudget({ rows, topRows, desiredDialogRows });
+            const renderedDialog =
+              budget.maxDialogRows > 0
+                ? activeDialog.render(width, budget.maxDialogRows)
+                : { lines: [], help: "", itemHits: [], confirmHits: [], scrollable: false };
+            const dialogLines = renderedDialog.lines;
+            const room = Math.max(0, rows - topRows - dialogLines.length - 2);
+            visibleAttentionHits = [];
+            editorStartRow = rows;
+            editorHeight = 0;
+            dialogStartRow = topRows + room + 1;
+            dialogHeight = dialogLines.length;
+            dialogItemHits = renderedDialog.itemHits ?? [];
+            dialogConfirmHits = renderedDialog.confirmHits ?? [];
+            dialogScrollable = Boolean(renderedDialog.scrollable);
+            lastBodyLength = body.length;
+            lastRoom = room;
+            lastMaxScroll = Math.max(0, body.length - room);
+            scroll = Math.min(scroll, lastMaxScroll);
+            const from = room > 0 ? Math.max(0, body.length - room - scroll) : body.length;
+            const shown = room > 0 ? body.slice(from, from + room) : [];
+            const top = room > 0 && from > 0 ? theme.fg("dim", `… ${from} lines above`) : "";
+            if (top && shown.length) shown[0] = top;
+            const padTop = Math.max(0, room - shown.length);
+            while (shown.length < room) shown.unshift("");
+            visibleToolHits =
+              room > 0
+                ? projectToolHits(bodyToolHits, {
+                    topRows,
+                    room,
+                    from,
+                    padTop,
+                    hasAboveBanner: from > 0,
+                  })
+                : [];
+            const dialogHelp = flash ? theme.fg(flash.tone, flash.text) : theme.fg("dim", renderedDialog.help);
+            return [...headerLines, rule, ...shown, dialogRule, ...dialogLines, dialogHelp].map(fit).slice(0, rows);
+          }
+          dialogTooSmall = false;
+          lastTopRows = topRows;
+          dialogStartRow = rows;
+          dialogHeight = 0;
+          dialogItemHits = [];
+          dialogConfirmHits = [];
+          dialogScrollable = false;
           const leave = atHome ? "/quit ends the console (it goes on)" : ROOT ? "esc or ctrl+d back to the console's session (it goes on)" : "esc or ctrl+d back to pi (it goes on)";
           const help = flash
             ? theme.fg(flash.tone, flash.text)
@@ -4820,10 +5460,6 @@ export default function (pi: ExtensionAPI) {
             padTop,
             hasAboveBanner: from > 0,
           });
-          const fit = (line: string) => {
-            const cut = truncateToWidth(line, width);
-            return cut + " ".repeat(Math.max(0, width - visibleWidth(cut)));
-          };
           const stripBlock = showStripTopRule ? [rule, ...strip.lines] : strip.lines;
           return [...headerLines, rule, ...shown, ...stripBlock, rule, ...input, help].map(fit).slice(0, rows);
         },
@@ -4846,6 +5482,31 @@ export default function (pi: ExtensionAPI) {
             ) {
               closeToolDetail();
               return { handled: true, render: true };
+            }
+            return undefined;
+          }
+          if (activeDialog) {
+            if (dialogTooSmall || isDialogTooSmallNow()) {
+              if (event.type === "wheel" && lastRoom > 0) {
+                const deltaUp = -(event.wheelDelta ?? 0);
+                const changed = deltaUp !== 0 && stepScroll(deltaUp);
+                return { handled: true, render: changed };
+              }
+              return undefined;
+            }
+            const inDialog = dialogHeight > 0 && event.y >= dialogStartRow && event.y < dialogStartRow + dialogHeight;
+            if (event.type === "wheel") {
+              const deltaUp = -(event.wheelDelta ?? 0);
+              if (inDialog && dialogScrollable && activeDialog.handleWheel) {
+                const changed = deltaUp !== 0 && activeDialog.handleWheel(deltaUp);
+                return { handled: true, render: changed };
+              }
+              const changed = deltaUp !== 0 && stepScroll(deltaUp);
+              return { handled: true, render: changed };
+            }
+            if (inDialog && event.type === "click" && event.button === "left") {
+              const handled = Boolean(activeDialog.handleClick?.(event.y - dialogStartRow, event.x));
+              if (handled) return { handled: true, render: true };
             }
             return undefined;
           }
@@ -4920,6 +5581,54 @@ export default function (pi: ExtensionAPI) {
             } else if (matchesKey(data, "end") || data === "G") {
               detailScroll = detailMaxScroll;
             }
+            tui.requestRender();
+            return;
+          }
+          if (activeDialog) {
+            if (isDialogTooSmallNow()) {
+              if (
+                keybindings.matches(data, "tui.select.cancel") ||
+                matchesKey(data, "escape") ||
+                matchesKey(data, "ctrl+c")
+              ) {
+                activeDialog.cancel();
+                tui.requestRender();
+                return;
+              }
+              if (lastRoom > 0 && matchesKey(data, "pageUp")) {
+                stepScroll(10);
+                tui.requestRender();
+                return;
+              }
+              if (lastRoom > 0 && matchesKey(data, "pageDown")) {
+                stepScroll(-10);
+                tui.requestRender();
+                return;
+              }
+              return;
+            }
+            if (flash) {
+              if (flashTimer) {
+                clearTimeout(flashTimer);
+                flashTimer = undefined;
+              }
+              flash = undefined;
+            }
+            if (matchesKey(data, "alt+n")) {
+              reportDialogBusy(ctx, showFlash);
+              return;
+            }
+            if (matchesKey(data, "pageUp")) {
+              stepScroll(10);
+              tui.requestRender();
+              return;
+            }
+            if (matchesKey(data, "pageDown")) {
+              stepScroll(-10);
+              tui.requestRender();
+              return;
+            }
+            activeDialog.handleInput(data);
             tui.requestRender();
             return;
           }
@@ -6064,6 +6773,8 @@ export default function (pi: ExtensionAPI) {
     toolDetails.clear();
     bellController.stop();
     decisionCards.clear();
+    syncDecisionWatches();
+    activeDecisionWatches.clear();
     pendingDismissals.clear();
     knownIgnoredSessions.clear();
     noticeBackoff.clear();
@@ -6081,6 +6792,8 @@ export default function (pi: ExtensionAPI) {
     clearAutoAskRetry();
     activeFormWatch?.stop();
     activeFormWatch = undefined;
+    threadDialogHost = undefined;
+    dockFlowHold.releaseAll();
     overlayGate.unmount();
     for (const shell of shells.values()) shell.fail(new Error("pi's session was replaced"));
     feed?.abort();

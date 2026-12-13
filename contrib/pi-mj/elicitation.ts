@@ -131,14 +131,28 @@ export interface ThreadOverlayGateOptions {
   schedule?: (fn: () => void) => void;
 }
 
+export interface ThreadOverlayGateAsideOptions {
+  /**
+   * Whether to hide the thread overlay while `fn` runs (default `true`, for
+   * external full-screen overlays like F2/F3/`/face`). Pass `false` for
+   * docked in-thread dialogs so the thread view stays visible while `isAside`
+   * still blocks concurrent auto-asks and triggers `onReadyToAsk` on close.
+   * When the thread overlay is not yet mounted, falls back to hiding any
+   * overlay that mounts mid-`fn` so native pi dialogs are never covered.
+   */
+  hideOverlay?: boolean;
+}
+
 export interface ThreadOverlayGate {
   readonly isMounted: boolean;
   readonly isAside: boolean;
+  /** True only while an aside scope is actively hiding the thread overlay. */
+  readonly isHidden: boolean;
   /**
-   * Whether `askAttachedForm` may open a modal dialog right now. When
+   * Whether `askAttachedForm` may open a dialog right now. When
    * `threadView` is true, requires the thread overlay handle to be mounted so
-   * `aside()` can hide it before `ctx.ui.select()` opens — preventing the
-   * fullscreen thread overlay from mounting on top of an open dialog.
+   * the question renders in the mounted thread (or cleanly hides it if needed)
+   * rather than being covered when the overlay mounts.
    */
   canAutoAsk(threadView: boolean): boolean;
   /** Register the mounted fullscreen thread overlay handle. */
@@ -146,29 +160,34 @@ export interface ThreadOverlayGate {
   /** Clear the thread overlay handle when the thread view closes. */
   unmount(handle?: ThreadOverlayHandle): void;
   /**
-   * Run `fn` as a modal dialog outside the fullscreen thread overlay. Hides the
-   * thread overlay for the full duration (even if the overlay mounts mid-dialog)
-   * and notifies `onReadyToAsk` once the outermost `aside()` finishes.
+   * Run `fn` as a modal scope. By default hides the thread overlay for the
+   * full duration (even if the overlay mounts mid-dialog). With
+   * `{ hideOverlay: false }` while mounted, keeps the thread overlay visible
+   * for docked in-thread dialogs while still preventing overlapping auto-asks
+   * and notifying `onReadyToAsk` once the outermost scope finishes.
    */
-  aside<T>(fn: () => Promise<T>): Promise<T>;
+  aside<T>(fn: () => Promise<T>, opts?: ThreadOverlayGateAsideOptions): Promise<T>;
 }
 
 /**
- * Single owner of fullscreen-thread-overlay visibility vs modal dialogs
- * (`answer`, F2 `/rooms`, F3 `/post`, `/face`, `/copy pick`, `offerResume`).
+ * Single owner of fullscreen-thread-overlay visibility and modal exclusivity
+ * (`answer`, decision cards, `/copy pick`, `offerResume`, F2 `/rooms`, F3
+ * `/post`, `/face`).
  *
  * Makes two classes of missed-question bugs structurally impossible:
  * 1. Startup / `/reload` / closing F1 map calling `askAttachedForm()` before
  *    `showThread()` has mounted its handle, causing the 100% overlay to mount
- *    over `ctx.ui.select()` (hiding the question and letting Esc silently
- *    decline it).
- * 2. A question arriving while F2/F3/`/face`/`/copy pick` holds `aside()`,
- *    then never opening once that dialog closes because nothing re-checked.
+ *    over a dialog (hiding the question and letting Esc silently decline it).
+ * 2. A question arriving while F2/F3/`/face`/`/copy pick`/a decision card
+ *    holds `aside()`, then never opening once that dialog closes because
+ *    nothing re-checked.
  */
 export function createThreadOverlayGate(opts: ThreadOverlayGateOptions = {}): ThreadOverlayGate {
   const schedule = opts.schedule ?? ((fn: () => void) => queueMicrotask(fn));
   let handle: ThreadOverlayHandle | undefined;
   let asideDepth = 0;
+  let hideDepth = 0;
+  const activeDockedScopes = new Set<{ promoted: boolean }>();
 
   const notifyReady = (): void => {
     if (!opts.onReadyToAsk) return;
@@ -184,37 +203,59 @@ export function createThreadOverlayGate(opts: ThreadOverlayGateOptions = {}): Th
     get isAside() {
       return asideDepth > 0;
     },
+    get isHidden() {
+      return hideDepth > 0;
+    },
     canAutoAsk(threadView: boolean): boolean {
       if (asideDepth > 0) return false;
       return !threadView || handle !== undefined;
     },
     mount(next: ThreadOverlayHandle): void {
       handle = next;
-      if (asideDepth > 0) {
+      if (hideDepth > 0) {
         next.setHidden(true);
-      } else {
+      } else if (asideDepth === 0) {
         notifyReady();
       }
     },
     unmount(target?: ThreadOverlayHandle): void {
       if (target && handle !== target) return;
       handle = undefined;
+      // If a docked scope lost its overlay mid-flight, promote it to a hiding
+      // scope so any newly mounted overlay cannot cover a native fallback dialog.
+      if (activeDockedScopes.size > 0) {
+        for (const scope of activeDockedScopes) {
+          scope.promoted = true;
+          hideDepth++;
+        }
+        activeDockedScopes.clear();
+      }
     },
-    async aside<T>(fn: () => Promise<T>): Promise<T> {
+    async aside<T>(fn: () => Promise<T>, asideOpts?: ThreadOverlayGateAsideOptions): Promise<T> {
+      const wantHide = asideOpts?.hideOverlay ?? true;
+      const scope = { promoted: wantHide || handle === undefined || hideDepth > 0 };
       asideDepth++;
+      if (scope.promoted) hideDepth++;
+      else activeDockedScopes.add(scope);
       try {
-        if (asideDepth === 1 && handle) {
+        if (scope.promoted && hideDepth === 1 && handle) {
           handle.setHidden(true);
         }
         return await fn();
       } finally {
+        const wasHiding = scope.promoted && hideDepth === 1;
+        if (scope.promoted) {
+          hideDepth = Math.max(0, hideDepth - 1);
+        } else {
+          activeDockedScopes.delete(scope);
+        }
         asideDepth = Math.max(0, asideDepth - 1);
+        if (wasHiding && handle) {
+          handle.setHidden(false);
+          handle.focus?.();
+        }
         if (asideDepth === 0) {
-          if (handle) {
-            handle.setHidden(false);
-            handle.focus?.();
-            opts.onRestore?.();
-          }
+          if (handle) opts.onRestore?.();
           notifyReady();
         }
       }
@@ -227,6 +268,8 @@ export interface AutoAskTracker {
   pickNext(forms: readonly PendingFormTarget[], nowMs?: number): PendingFormTarget | undefined;
   /** Mark a form as presented to the user so it is not auto-reopened. */
   markAsked(requestId: string): void;
+  /** Forget that `requestId` was presented so it can be auto-offered again (e.g. after thread close). */
+  unmarkAsked(requestId: string): void;
   /** Temporarily defer retrying `requestId` after a transient read failure or empty race. */
   markRetryAfter(requestId: string, untilMs: number): void;
   /** Earliest pending retry timestamp among `forms`, if any are currently in cooldown. */
@@ -257,6 +300,10 @@ export function createAutoAskTracker(): AutoAskTracker {
     },
     markAsked(requestId) {
       asked.add(requestId);
+      retryAfter.delete(requestId);
+    },
+    unmarkAsked(requestId) {
+      asked.delete(requestId);
       retryAfter.delete(requestId);
     },
     markRetryAfter(requestId, untilMs) {
@@ -637,7 +684,8 @@ export type ElicitationOutcome =
   | { kind: "answered" }
   | { kind: "declined" }
   | { kind: "answered_elsewhere" }
-  | { kind: "already_resolved" };
+  | { kind: "already_resolved" }
+  | { kind: "interrupted" };
 
 export interface RunGuardedElicitationOptions {
   client: ElicitationClient;
@@ -648,7 +696,7 @@ export interface RunGuardedElicitationOptions {
   onWatch?: (watch: ElicitationWatch | undefined) => void;
   fill: (
     signal: AbortSignal,
-  ) => Promise<Record<string, string | number | boolean | string[]> | "decline" | "closed" | undefined>;
+  ) => Promise<Record<string, string | number | boolean | string[]> | "decline" | "closed" | "interrupted" | undefined>;
   pollMs?: number;
 }
 
@@ -657,6 +705,8 @@ export interface RunGuardedElicitationOptions {
  *
  * - Closes `fill` via `signal` as soon as the daemon drops the request, sending
  *   nothing and returning `{ kind: "answered_elsewhere" }`.
+ * - When the local thread view closes mid-form (`"interrupted"`), sends nothing
+ *   and returns `{ kind: "interrupted" }` so the request stays open on the daemon.
  * - On submit or Esc (`undefined` -> decline), verifies the request is still
  *   open before POSTing and treats 404/409/410 as `{ kind: "already_resolved" }`.
  */
@@ -670,7 +720,7 @@ export async function runGuardedElicitation(opts: RunGuardedElicitationOptions):
     pollMs: opts.pollMs,
   });
   opts.onWatch?.(watch);
-  let filled: Record<string, string | number | boolean | string[]> | "decline" | "closed" | undefined;
+  let filled: Record<string, string | number | boolean | string[]> | "decline" | "closed" | "interrupted" | undefined;
   try {
     filled = await opts.fill(watch.signal);
   } catch (e) {
@@ -682,6 +732,9 @@ export async function runGuardedElicitation(opts: RunGuardedElicitationOptions):
   }
   if (watch.closedElsewhere || filled === "closed") {
     return { kind: "answered_elsewhere" };
+  }
+  if (filled === "interrupted") {
+    return { kind: "interrupted" };
   }
   const choice = filled ?? "decline";
   const response: ElicitationAnswer =
