@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { isDecisionCardOpen } from "./attention.ts";
 import {
   canDockDialog,
   ChecklistDialogModel,
@@ -11,11 +12,15 @@ import {
   computeThreadDialogBudget,
   computeThreadSubagentBudgetForDialog,
   ConfirmDialogModel,
+  createDockFlowHold,
   formatFormContextLines,
   layoutDialogTitle,
   layoutInputDialog,
+  layoutTooSmallDialogFrame,
   MIN_DOCK_ROWS,
+  renderTooSmallDialogLine,
   SelectDialogModel,
+  TOO_SMALL_DIALOG_NOTICE,
   type DialogTheme,
 } from "./dialog.ts";
 
@@ -239,4 +244,165 @@ test("ConfirmDialogModel clips choiceHits strictly within narrow terminal widths
       assert.ok(hit.startX >= 0 && hit.startX < hit.endX && hit.endX <= width, `width=${width} bad hit ${JSON.stringify(hit)}`);
     }
   }
+});
+
+test("createDockFlowHold acquires, refuses concurrent flows, checks lease ownership, and releases cleanly on every exit", async () => {
+  let releases = 0;
+  const hold = createDockFlowHold({
+    onRelease: () => {
+      releases += 1;
+    },
+  });
+  assert.equal(hold.isHeld, false);
+  assert.equal(hold.holder, undefined);
+
+  // Manual acquire, refusal, forged lease rejection, and idempotent release
+  const lease1 = hold.tryAcquire("decision");
+  assert.ok(lease1);
+  assert.equal(hold.isHeld, true);
+  assert.equal(hold.holder, "decision");
+  assert.equal(hold.isOwner(lease1), true);
+  assert.equal(hold.tryAcquire("form"), null);
+  assert.equal(
+    hold.isOwner({ owner: "decision", active: true, release() {} }),
+    false,
+    "forged lease must never pass isOwner",
+  );
+  let ranSecond = false;
+  const refused = await hold.run("form", async () => {
+    ranSecond = true;
+    return "nope";
+  });
+  assert.deepEqual(refused, { acquired: false, holder: "decision" });
+  assert.equal(ranSecond, false);
+
+  lease1.release();
+  lease1.release(); // idempotent
+  assert.equal(hold.isHeld, false);
+  assert.equal(lease1.active, false);
+  assert.equal(hold.isOwner(lease1), false);
+  assert.equal(releases, 1);
+
+  // Normal return via run()
+  const ok = await hold.run("form", async (lease) => {
+    assert.equal(hold.isHeld, true);
+    assert.equal(hold.isOwner(lease), true);
+    return 42;
+  });
+  assert.deepEqual(ok, { acquired: true, value: 42 });
+  assert.equal(hold.isHeld, false);
+  assert.equal(releases, 2);
+
+  // Abort exit via run()
+  const ac = new AbortController();
+  const aborted = await hold.run("form-abort", async () => {
+    return await new Promise<string>((resolve) => {
+      ac.signal.addEventListener("abort", () => resolve("aborted"), { once: true });
+      ac.abort();
+    });
+  });
+  assert.deepEqual(aborted, { acquired: true, value: "aborted" });
+  assert.equal(hold.isHeld, false);
+  assert.equal(releases, 3);
+
+  // View close / detach resolving early
+  let closeView!: () => void;
+  const viewClosePromise = hold.run("form-close", async () => {
+    await new Promise<void>((resolve) => {
+      closeView = resolve;
+    });
+    return "interrupted";
+  });
+  assert.equal(hold.isHeld, true);
+  closeView();
+  assert.deepEqual(await viewClosePromise, { acquired: true, value: "interrupted" });
+  assert.equal(hold.isHeld, false);
+  assert.equal(releases, 4);
+
+  // Thrown error still releases hold so next flow can acquire
+  await assert.rejects(
+    () =>
+      hold.run("form-throw", async () => {
+        throw new Error("boom");
+      }),
+    /boom/,
+  );
+  assert.equal(hold.isHeld, false);
+  assert.equal(releases, 5);
+
+  // Shutdown releaseAll() clears any active manual lease
+  const leaseShut = hold.tryAcquire("copy-pick");
+  assert.ok(leaseShut);
+  hold.releaseAll();
+  assert.equal(hold.isHeld, false);
+  assert.equal(leaseShut.active, false);
+  assert.equal(releases, 6);
+
+  // Re-acquirable after every exit mode
+  const finalRes = await hold.run("confirm", async () => true);
+  assert.deepEqual(finalRes, { acquired: true, value: true });
+  assert.equal(hold.isHeld, false);
+  assert.equal(releases, 7);
+});
+
+test("renderTooSmallDialogLine and layoutTooSmallDialogFrame fit within rows and keep notice visible across tiny heights", () => {
+  const notice = renderTooSmallDialogLine({ width: 80, theme: plainTheme, truncate: simpleTruncate });
+  assert.ok(notice.includes(TOO_SMALL_DIALOG_NOTICE));
+
+  const narrow = renderTooSmallDialogLine({ width: 20, theme: plainTheme, truncate: simpleTruncate });
+  assert.ok(narrow.length <= 20);
+
+  for (const rows of [1, 2, 3, 4, 5]) {
+    const frame = layoutTooSmallDialogFrame({
+      rows,
+      headerLines: ["HEADER"],
+      rule: "----",
+      dialogRule: "====",
+      noticeLine: notice,
+      bodyLines: ["conv-1", "conv-2", "conv-3"],
+      scroll: 0,
+    });
+    assert.ok(frame.lines.length <= rows, `rows=${rows} overflowed (${frame.lines.length})`);
+    assert.ok(frame.lines.includes(notice), `rows=${rows} omitted notice: ${JSON.stringify(frame.lines)}`);
+  }
+
+  // Tall header (e.g. aboard sub-agents on an 8-row or 6-row terminal)
+  for (const rows of [6, 8]) {
+    const frame = layoutTooSmallDialogFrame({
+      rows,
+      headerLines: ["H0", "H1", "H2", "H3", "H4"],
+      rule: "----",
+      dialogRule: "====",
+      noticeLine: notice,
+      bodyLines: ["conv-1"],
+      scroll: 0,
+    });
+    assert.ok(frame.lines.length <= rows, `tall header rows=${rows} overflowed (${frame.lines.length})`);
+    assert.ok(frame.lines.includes(notice), `tall header rows=${rows} omitted notice`);
+  }
+});
+
+test("isDecisionCardOpen distinguishes open vs resolved, removed, or suspended cards", () => {
+  const base = {
+    decision_id: "d1",
+    session_id: "s1",
+    status: "open",
+    created_at_ms: 1,
+    headline: "Approve?",
+  };
+  assert.equal(isDecisionCardOpen(base), true);
+  assert.equal(isDecisionCardOpen({ ...base, status: "resolved" }), false);
+  assert.equal(isDecisionCardOpen({ ...base, status: "dismissed" }), false);
+  assert.equal(isDecisionCardOpen({ ...base, suspended: true }), false);
+  assert.equal(isDecisionCardOpen(undefined), false);
+});
+
+test("mj.ts uses single-flow dockFlowHold without cross-flow dialogQueue", () => {
+  const dir = dirname(fileURLToPath(import.meta.url));
+  const src = readFileSync(join(dir, "mj.ts"), "utf8");
+  assert.equal(src.includes("dialogQueue"), false, "cross-flow dialogQueue must be removed");
+  assert.equal(src.includes("activateNextDialog"), false, "activateNextDialog must be removed");
+  assert.match(src, /const dockFlowHold = createDockFlowHold\(/);
+  assert.match(src, /function dockOrAsideFlow</);
+  assert.match(src, /const activeDecisionWatches = new Set<\(\) => void>\(\);/);
 });

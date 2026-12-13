@@ -32,6 +32,144 @@ export interface DialogLayoutBudget {
  */
 export const MIN_DOCK_ROWS = 6;
 
+export const TOO_SMALL_DIALOG_NOTICE = "Window too small to answer — resize taller, or press Esc to cancel";
+
+export interface DockFlowLease {
+  readonly owner: string;
+  readonly active: boolean;
+  release(): void;
+}
+
+export interface DockFlowHold {
+  readonly isHeld: boolean;
+  readonly holder: string | undefined;
+  tryAcquire(owner: string): DockFlowLease | null;
+  isOwner(lease: DockFlowLease | null | undefined): boolean;
+  run<T>(
+    owner: string,
+    fn: (lease: DockFlowLease) => Promise<T>,
+  ): Promise<{ acquired: true; value: T } | { acquired: false; holder: string }>;
+  releaseAll(): void;
+}
+
+/**
+ * Single owner of the docked-dialog flow hold.
+ *
+ * At most one multi-step dialog flow (a whole question form, a whole decision
+ * card including its note input, `/copy pick`, hidden-attention restore, or a
+ * resume confirmation) may hold the dock at a time. No cross-flow queue exists:
+ * a second caller is refused immediately (or deferred by auto-ask until
+ * `onRelease`), and `run()` always releases the lease in `finally` across
+ * normal completion, abort, view close, detach, shutdown, and thrown errors.
+ */
+export function createDockFlowHold(opts: { onRelease?: () => void } = {}): DockFlowHold {
+  let current: { owner: string; released: boolean; lease: DockFlowLease } | undefined;
+
+  const tryAcquire = (owner: string): DockFlowLease | null => {
+    if (current && !current.released) return null;
+    const entry: { owner: string; released: boolean; lease: DockFlowLease } = {
+      owner,
+      released: false,
+      lease: null as unknown as DockFlowLease,
+    };
+    const lease: DockFlowLease = {
+      get owner() {
+        return entry.owner;
+      },
+      get active() {
+        return !entry.released && current === entry;
+      },
+      release() {
+        if (entry.released) return;
+        entry.released = true;
+        if (current === entry) {
+          current = undefined;
+          opts.onRelease?.();
+        }
+      },
+    };
+    entry.lease = lease;
+    current = entry;
+    return lease;
+  };
+
+  return {
+    get isHeld() {
+      return current !== undefined && !current.released;
+    },
+    get holder() {
+      return current && !current.released ? current.owner : undefined;
+    },
+    tryAcquire,
+    isOwner(lease) {
+      return Boolean(lease && current && !current.released && current.lease === lease);
+    },
+    async run<T>(owner: string, fn: (lease: DockFlowLease) => Promise<T>) {
+      const lease = tryAcquire(owner);
+      if (!lease) {
+        return { acquired: false as const, holder: current?.owner ?? "" };
+      }
+      try {
+        const value = await fn(lease);
+        return { acquired: true as const, value };
+      } finally {
+        lease.release();
+      }
+    },
+    releaseAll() {
+      current?.lease.release();
+    },
+  };
+}
+
+/**
+ * Render the single plain notice shown in place of a docked dialog when the
+ * terminal is resized below `canDockDialog(rows, topRows)`.
+ */
+export function renderTooSmallDialogLine(opts: {
+  width: number;
+  theme: DialogTheme;
+  truncate: (text: string, width: number) => string;
+}): string {
+  const width = Math.max(1, Math.trunc(opts.width));
+  return opts.truncate(` ${opts.theme.fg("warning", TOO_SMALL_DIALOG_NOTICE)}`, width);
+}
+
+/**
+ * Assemble a `showThread` frame when a dialog is already docked and the
+ * terminal has been resized below `canDockDialog(rows, topRows)`.
+ * Always fits within `rows` and always keeps `noticeLine` visible on screen.
+ */
+export function layoutTooSmallDialogFrame(opts: {
+  rows: number;
+  headerLines: readonly string[];
+  rule: string;
+  dialogRule: string;
+  noticeLine: string;
+  bodyLines: readonly string[];
+  scroll: number;
+}): { lines: string[]; convRows: number; maxScroll: number; clampedScroll: number } {
+  const rows = Math.max(1, Math.trunc(opts.rows));
+  if (rows === 1) {
+    return { lines: [opts.noticeLine], convRows: 0, maxScroll: opts.bodyLines.length, clampedScroll: 0 };
+  }
+  if (rows === 2) {
+    const head = opts.headerLines[0] ?? opts.dialogRule;
+    return { lines: [head, opts.noticeLine], convRows: 0, maxScroll: opts.bodyLines.length, clampedScroll: 0 };
+  }
+  const topLines = [...opts.headerLines, opts.rule];
+  const maxTopRows = Math.max(1, rows - 2);
+  const keptTop = topLines.length <= maxTopRows ? topLines : topLines.slice(0, maxTopRows);
+  const convRows = Math.max(0, rows - keptTop.length - 2);
+  const maxScroll = Math.max(0, opts.bodyLines.length - convRows);
+  const clampedScroll = Math.min(Math.max(0, opts.scroll), maxScroll);
+  const from = convRows > 0 ? Math.max(0, opts.bodyLines.length - convRows - clampedScroll) : opts.bodyLines.length;
+  const shown = convRows > 0 ? opts.bodyLines.slice(from, from + convRows) : [];
+  while (shown.length < convRows) shown.unshift("");
+  const lines = [...keptTop, ...shown, opts.dialogRule, opts.noticeLine].slice(0, rows);
+  return { lines, convRows, maxScroll, clampedScroll };
+}
+
 /**
  * Whether a terminal of `rows` height with `topRows` header+rule rows has
  * enough room to dock a dialog with at least 1 conversation row and 1 dialog

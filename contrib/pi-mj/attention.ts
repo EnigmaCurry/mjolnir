@@ -143,6 +143,11 @@ export type DecisionFrameResult =
   | { handled: false }
   | { handled: true; committed: boolean; isInitialCatchUp: boolean };
 
+/** Whether a Decision Card in the store is still open and answerable. */
+export function isDecisionCardOpen(card: DecisionCardWire | undefined): boolean {
+  return card !== undefined && card.status === "open" && card.suspended !== true;
+}
+
 /**
  * Tracks open Decision Cards from Mjolnir v3.3.0's `decision_cards_*` SSE
  * frames on `event: runtime`. Buffers reset/batch sequences until

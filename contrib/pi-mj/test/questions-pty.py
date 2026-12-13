@@ -29,6 +29,7 @@ import queue
 import re
 import select
 import shutil
+import signal
 import socketserver
 import struct
 import subprocess
@@ -282,6 +283,12 @@ class MockServer:
             for q in list(self.sse_queues):
                 q.put(payload)
 
+    def remove_decision(self, decision_id):
+        with self.lock:
+            payload = f"event: runtime\ndata: {json.dumps({'kind': 'decision_card_removed', 'decision_id': decision_id})}\n\n".encode()
+            for q in list(self.sse_queues):
+                q.put(payload)
+
     def close(self):
         with self.lock:
             for q in self.sse_queues:
@@ -341,6 +348,15 @@ def run_pi(ms, rows=40, cols=120, extra_ext_code=None):
 
     def send(s):
         os.write(master, s.encode())
+
+    def resize(new_rows, new_cols):
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", new_rows, new_cols, 0, 0))
+        try:
+            proc.send_signal(signal.SIGWINCH)
+        except ProcessLookupError:
+            pass
+
+    send.resize = resize
 
     def cleanup():
         proc.terminate()
@@ -823,6 +839,167 @@ export default function (pi: ExtensionAPI) {
             and ms.posts[0][1] == {"action": "accept", "content": {"question_0": "A"}}
             and ms.elic_gets <= 4,
             f"posts={ms.posts} gets={ms.elic_gets}",
+        )
+    finally:
+        cleanup()
+        ms.close()
+
+    # 6d. Single dock flow hold (Decision B): user-requested dialog while held refuses with one-line
+    #     note, while auto-ask backs off unmarked and retries automatically once the holder releases.
+    ms = MockServer()
+    pump, _pump_raw, send, cleanup = run_pi(ms, rows=24, cols=80)
+    try:
+        pump(2.0)
+        ms.push_decision(
+            {
+                "decision_id": "dec-hold-b",
+                "session_id": BASE_ROW["id"],
+                "status": "open",
+                "kind": "review_checkin",
+                "created_at_ms": 1797000010000,
+                "headline": "Approve hold B?",
+                "options": [{"id": "approve", "label": "Approve B"}],
+            }
+        )
+        pump(0.8)
+        send("\x1bn")  # Alt+N opens Decision Card and acquires dock hold
+        out_dec = pump(0.6)
+        check("6d setup: Decision Card holds the dock", "Approve hold B?" in out_dec)
+        # Auto-ask arrives while Decision Card holds the dock -> backs off without disturbing it.
+        ms.set_elic(make_elic("q-auto-b", "AUTO_B_Q", opts=[{"value": "AB1", "title": "AUTO_B_OPT"}]))
+        out_during = pump(0.8)
+        check(
+            "6d: auto-ask backs off while Decision Card holds dock (no clobber, no POST)",
+            "AUTO_B_OPT" not in out_during and len(ms.posts) == 0,
+            f"posts={ms.posts}",
+        )
+        # User presses Alt+N while Decision Card is open -> refused at once with one-line note.
+        send("\x1bn")
+        out_refused = pump(0.5)
+        check(
+            "6d: user-requested dialog while dock is held shows one-line refusal note",
+            "answer the open question first" in out_refused,
+            f"screen={out_refused!r}",
+        )
+        # Answer Decision Card -> releases dock hold -> deferred auto-ask opens automatically!
+        send("\r")
+        out_retry = pump(1.5)
+        dec_posts = [p for p in ms.posts if p[0] == "/api/v1/actions" and p[1].get("decision_id") == "dec-hold-b"]
+        check(
+            "6d: releasing dock hold submits Decision Card and auto-retries deferred question",
+            len(dec_posts) == 1 and "AUTO_B_Q" in out_retry and "AUTO_B_OPT" in out_retry,
+            f"posts={ms.posts}",
+        )
+        send("\r")
+        pump(1.0)
+        elic_posts = [p for p in ms.posts if "elicitations/q-auto-b" in p[0]]
+        check(
+            "6d: retried auto-ask submits accept cleanly",
+            len(elic_posts) == 1 and elic_posts[0][1] == {"action": "accept", "content": {"question_0": "AB1"}},
+            str(elic_posts),
+        )
+    finally:
+        cleanup()
+        ms.close()
+
+    # 6e. Live Decision Card auto-close (Decision C): resolving/removing a Decision Card elsewhere
+    #     closes the docked dialog immediately and sends nothing.
+    ms = MockServer()
+    pump, _pump_raw, send, cleanup = run_pi(ms, rows=24, cols=80)
+    try:
+        pump(2.0)
+        ms.push_decision(
+            {
+                "decision_id": "dec-live-c",
+                "session_id": BASE_ROW["id"],
+                "status": "open",
+                "kind": "review_checkin",
+                "created_at_ms": 1797000010000,
+                "headline": "Live close decision?",
+                "options": [{"id": "approve", "label": "Approve C"}],
+            }
+        )
+        pump(0.8)
+        send("\x1bn")
+        out_open = pump(0.6)
+        check("6e setup: Decision Card opens docked", "Live close decision?" in out_open)
+        ms.remove_decision("dec-live-c")
+        out_closed = pump(0.8)
+        check(
+            "6e: removing Decision Card elsewhere closes docked dialog with answered-elsewhere note",
+            "answered elsewhere" in out_closed and "Approve C" not in out_closed,
+            f"screen={out_closed!r}",
+        )
+        send("\r")
+        pump(0.5)
+        dec_posts = [p for p in ms.posts if p[0] == "/api/v1/actions" and p[1].get("decision_id") == "dec-live-c"]
+        check("6e: closed Decision Card sends ZERO respond-decision POSTs", len(dec_posts) == 0, str(ms.posts))
+    finally:
+        cleanup()
+        ms.close()
+
+    # 6f. Resize while docked (Decision D): shrinking to 4 rows shows plain notice and ignores
+    #     answer keys (Enter, Space, digits, text), resizing back resumes cleanly, and Esc at 4 rows declines.
+    ms = MockServer()
+    pump, _pump_raw, send, cleanup = run_pi(ms, rows=24, cols=80)
+    try:
+        pump(2.0)
+        ms.set_elic(
+            {
+                "id": "q-resize-d",
+                "message": "Resize multi-field Q",
+                "fields": [
+                    {
+                        "id": "choice",
+                        "kind": "single_select",
+                        "title": "Pick one",
+                        "required": True,
+                        "options": [
+                            {"value": "D1", "title": "OPT_D1"},
+                            {"value": "D2", "title": "OPT_D2"},
+                        ],
+                    },
+                    {
+                        "id": "note",
+                        "kind": "text",
+                        "title": "Resize note",
+                        "required": True,
+                    },
+                ],
+            }
+        )
+        out_open = pump(1.2)
+        check("6f setup: multi-field question docked at 80x24", "OPT_D1" in out_open)
+        send.resize(4, 80)
+        out_small = pump(0.8)
+        check(
+            "6f: shrinking to 4 rows shows plain too-small notice and hides options",
+            "Window too small to answer" in out_small and "OPT_D1" not in out_small,
+            f"screen={out_small!r}",
+        )
+        # Answer keys (Enter, Space, digits, letters) do nothing while too small.
+        send("\r 1x")
+        pump(0.8)
+        check("6f: Enter/Space/digits/letters do not submit while at 4 rows", len(ms.posts) == 0, str(ms.posts))
+        # Resize back to 24 rows -> same docked dialog resumes cleanly (no switch to native).
+        send.resize(24, 80)
+        out_big = pump(0.8)
+        check("6f: resizing back to 24 rows restores docked select", "OPT_D1" in out_big and "↑↓ navigate" in out_big)
+        send("\r")  # picks OPT_D1 -> advances to text field "Resize note"
+        out_field2 = pump(0.8)
+        check("6f: Enter after resize-back advances to field 2 text input", "Resize note" in out_field2 and "enter submit" in out_field2)
+        # Shrink again to 4 rows during text input -> typed text + Enter ignored, Esc declines!
+        send.resize(4, 80)
+        pump(0.6)
+        send("ignored_text\r")
+        pump(0.6)
+        check("6f: typing + Enter on text input ignored while at 4 rows", len(ms.posts) == 0, str(ms.posts))
+        send("\x1b")  # Esc keeps its meaning: declines the form!
+        pump(1.0)
+        check(
+            "6f: Esc while at 4 rows declines the form cleanly",
+            len(ms.posts) == 1 and ms.posts[0][1] == {"action": "decline"},
+            str(ms.posts),
         )
     finally:
         cleanup()

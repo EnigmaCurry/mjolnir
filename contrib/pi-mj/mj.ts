@@ -71,6 +71,7 @@ import {
   executeDismissAll,
   executeDismissItem,
   findAttentionHitAtPoint,
+  isDecisionCardOpen,
   LocalDismissalStore,
   MAX_ATTENTION_ROWS,
   NoticeFetchBackoff,
@@ -103,11 +104,15 @@ import {
   computeThreadDialogBudget,
   computeThreadSubagentBudgetForDialog,
   ConfirmDialogModel,
+  createDockFlowHold,
   formatFormContextLines,
   layoutInputDialog,
+  layoutTooSmallDialogFrame,
+  renderTooSmallDialogLine,
   SelectDialogModel,
   type ConfirmChoiceHit,
   type DialogItemHit,
+  type DockFlowLease,
   type FormContextBlock,
 } from "./dialog.ts";
 import {
@@ -673,7 +678,7 @@ export default function (pi: ExtensionAPI) {
     opts?: Parameters<ExtensionContext["ui"]["select"]>[2],
     forcedHost?: ThreadDialogHost,
   ): Promise<string | undefined> {
-    const host = forcedHost ?? activeThreadDialogHost();
+    const host = forcedHost;
     if (host) {
       if (host.isClosed) return undefined;
       const shown = options.map(cleanLine);
@@ -696,7 +701,7 @@ export default function (pi: ExtensionAPI) {
     opts?: Parameters<ExtensionContext["ui"]["input"]>[2],
     forcedHost?: ThreadDialogHost,
   ): Promise<string | undefined> {
-    const host = forcedHost ?? activeThreadDialogHost();
+    const host = forcedHost;
     if (host) {
       if (host.isClosed) return Promise.resolve(undefined);
       return host.input(cleanMessage(title), placeholder === undefined ? undefined : cleanLine(placeholder), opts?.signal);
@@ -711,7 +716,7 @@ export default function (pi: ExtensionAPI) {
     opts?: Parameters<ExtensionContext["ui"]["confirm"]>[2],
     forcedHost?: ThreadDialogHost,
   ): Promise<boolean> {
-    const host = forcedHost ?? activeThreadDialogHost();
+    const host = forcedHost;
     if (host) {
       if (host.isClosed) return Promise.resolve(false);
       return host.confirm(cleanMessage(title), cleanMessage(message), opts?.signal);
@@ -1370,6 +1375,11 @@ export default function (pi: ExtensionAPI) {
 
   /** Open Decision Cards from Mjolnir v3.3.0's `decision_cards_*` SSE frames. */
   const decisionCards = new DecisionCardStore();
+  /** Live watchers notified whenever `decisionCards` commits a change or clears. */
+  const activeDecisionWatches = new Set<() => void>();
+  function syncDecisionWatches(): void {
+    for (const sync of [...activeDecisionWatches]) sync();
+  }
   /** Locally dismissed attention items (persisted across pi restarts for kinds with no daemon dismissal). */
   const localDismissals = new LocalDismissalStore();
   /** Optimistically hidden item IDs while a daemon dismissal request is in flight or awaiting the next feed delta. */
@@ -1532,36 +1542,44 @@ export default function (pi: ExtensionAPI) {
       [showAllLabel, cancelLabel],
     );
     const labels = [...itemLabels, showAllLabel, cancelLabel];
-    const run = async (host?: ThreadDialogHost): Promise<void> => {
+    const flow = await dockOrAsideFlow("hidden-attention", async (host): Promise<AttentionItem | "all" | undefined> => {
       const picked = await uiSelect(ctx, `Hidden notifications (${hidden.length}) — pick to restore`, labels, undefined, host);
-      if (host?.isClosed) return;
-      if (!picked || picked === cancelLabel) return;
-      if (picked === showAllLabel) {
-        const n = localDismissals.unhideMany(hidden.map((i) => i.id));
-        refresh();
-        reportAttention(ctx, `restored ${n} hidden notification${n === 1 ? "" : "s"}`, "accent", flashCb);
-        return;
-      }
+      if (host?.isClosed) return undefined;
+      if (!picked || picked === cancelLabel) return undefined;
+      if (picked === showAllLabel) return "all";
       const idx = itemLabels.indexOf(picked);
-      const chosen = idx >= 0 ? hidden[idx] : undefined;
-      if (!chosen) return;
-      localDismissals.unhide(chosen.id);
+      return idx >= 0 ? hidden[idx] : undefined;
+    });
+    if (!flow.acquired) {
+      reportDialogBusy(ctx, flashCb);
+      return;
+    }
+    const chosen = flow.value;
+    if (!chosen) return;
+    if (chosen === "all") {
+      const n = localDismissals.unhideMany(hidden.map((i) => i.id));
       refresh();
-      if (chosen.kind === "form") {
-        void answer(ctx, chosen.sessionId, { holder: chosen.holderId, targetRequestId: chosen.formRequestId });
-      } else if (chosen.kind === "decision" || chosen.kind === "review_checkin") {
-        void openDecisionDialog(ctx, chosen, flashCb);
-      } else {
-        reportAttention(ctx, `restored ${chosen.who}'s ${chosen.tag}`, "accent", flashCb);
-      }
-    };
-    if (threadClose) await dockOrAside(run);
-    else await run();
+      reportAttention(ctx, `restored ${n} hidden notification${n === 1 ? "" : "s"}`, "accent", flashCb);
+      return;
+    }
+    localDismissals.unhide(chosen.id);
+    refresh();
+    if (chosen.kind === "form") {
+      void answer(ctx, chosen.sessionId, { holder: chosen.holderId, targetRequestId: chosen.formRequestId });
+    } else if (chosen.kind === "decision" || chosen.kind === "review_checkin") {
+      void openDecisionDialog(ctx, chosen, flashCb);
+    } else {
+      reportAttention(ctx, `restored ${chosen.who}'s ${chosen.tag}`, "accent", flashCb);
+    }
   }
 
   async function openDecisionDialog(ctx: ExtensionContext, item: AttentionItem, flashCb?: AttentionFlash): Promise<void> {
-    const card: DecisionCardWire | undefined = decisionCards.get(item.decisionCard?.decision_id ?? "") ?? item.decisionCard;
-    if (!card) return;
+    const decisionId = item.decisionCard?.decision_id ?? "";
+    if (!decisionId) return;
+    const card: DecisionCardWire | undefined = decisionCards.get(decisionId);
+    if (!card || card.status !== "open") {
+      return reportAttention(ctx, `${item.who}'s decision was answered elsewhere`, "accent", flashCb);
+    }
     if (card.suspended) {
       return reportAttention(ctx, `${item.who}: session is suspended — resume it to answer this decision`, "warning", flashCb);
     }
@@ -1586,18 +1604,82 @@ export default function (pi: ExtensionAPI) {
     else if (card.summary) headerParts.push(cleanLine(card.summary.split(/\r?\n/)[0] ?? ""));
     const title = `${item.who} — ${headerParts.join("\n")}`;
 
-    const run = async (host?: ThreadDialogHost): Promise<void> => {
-      const picked = await uiSelect(ctx, title, labels, undefined, host);
-      if (host?.isClosed) return;
-      if (!picked || picked === cancelChoice) return;
-      if (dismissChoice && picked === dismissChoice) {
-        await dismissAttentionItem(ctx, item, flashCb);
-        return;
-      }
-      if (picked === noteChoice) {
-        const noteText = await uiInput(ctx, `${item.who}: note for "${cleanName(card.headline) || "decision"}"`, "Type your response…", undefined, host);
+    const isStillOpen = (): boolean => isDecisionCardOpen(decisionCards.get(decisionId));
+
+    const flow = await dockOrAsideFlow("decision", async (host): Promise<void> => {
+      const ac = new AbortController();
+      let closedElsewhere = false;
+      const sync = (): void => {
+        if (!isStillOpen() && !ac.signal.aborted) {
+          closedElsewhere = true;
+          ac.abort();
+        }
+      };
+      activeDecisionWatches.add(sync);
+      try {
+        sync();
+        if (closedElsewhere) {
+          reportAttention(ctx, `${item.who}'s decision was answered elsewhere`, "accent", flashCb);
+          return;
+        }
+        const picked = await uiSelect(ctx, title, labels, { signal: ac.signal }, host);
         if (host?.isClosed) return;
-        if (!noteText || !noteText.trim()) return;
+        sync();
+        if (closedElsewhere || ac.signal.aborted) {
+          reportAttention(ctx, `${item.who}'s decision was answered elsewhere`, "accent", flashCb);
+          return;
+        }
+        if (!picked || picked === cancelChoice) return;
+        if (dismissChoice && picked === dismissChoice) {
+          await dismissAttentionItem(ctx, item, flashCb);
+          return;
+        }
+        if (picked === noteChoice) {
+          sync();
+          if (closedElsewhere || !isStillOpen()) {
+            reportAttention(ctx, `${item.who}'s decision was answered elsewhere`, "accent", flashCb);
+            return;
+          }
+          const noteText = await uiInput(
+            ctx,
+            `${item.who}: note for "${cleanName(card.headline) || "decision"}"`,
+            "Type your response…",
+            { signal: ac.signal },
+            host,
+          );
+          if (host?.isClosed) return;
+          sync();
+          if (closedElsewhere || ac.signal.aborted) {
+            reportAttention(ctx, `${item.who}'s decision was answered elsewhere`, "accent", flashCb);
+            return;
+          }
+          if (!noteText || !noteText.trim()) return;
+          try {
+            pendingDismissals.add(item.id);
+            refresh();
+            await daemon.request("POST", "/actions", {
+              action: "respond-decision",
+              session_id: card.session_id,
+              decision_id: card.decision_id,
+              kind: "note",
+              note: noteText.trim(),
+            });
+            reportAttention(ctx, `sent decision note to ${item.who}`, "accent", flashCb);
+          } catch (e) {
+            pendingDismissals.delete(item.id);
+            reportAttention(ctx, `could not send decision note: ${(e as Error).message}`, "error", flashCb);
+          }
+          refresh();
+          return;
+        }
+        const chosenIdx = optionLabels.indexOf(picked);
+        const chosenOpt = chosenIdx >= 0 ? opts[chosenIdx] : undefined;
+        if (!chosenOpt) return;
+        sync();
+        if (closedElsewhere || !isStillOpen()) {
+          reportAttention(ctx, `${item.who}'s decision was answered elsewhere`, "accent", flashCb);
+          return;
+        }
         try {
           pendingDismissals.add(item.id);
           refresh();
@@ -1605,39 +1687,22 @@ export default function (pi: ExtensionAPI) {
             action: "respond-decision",
             session_id: card.session_id,
             decision_id: card.decision_id,
-            kind: "note",
-            note: noteText.trim(),
+            kind: "option",
+            option_id: chosenOpt.id,
           });
-          reportAttention(ctx, `sent decision note to ${item.who}`, "accent", flashCb);
+          reportAttention(ctx, `answered ${item.who}'s decision`, "accent", flashCb);
         } catch (e) {
           pendingDismissals.delete(item.id);
-          reportAttention(ctx, `could not send decision note: ${(e as Error).message}`, "error", flashCb);
+          reportAttention(ctx, `could not answer decision: ${(e as Error).message}`, "error", flashCb);
         }
         refresh();
-        return;
+      } finally {
+        activeDecisionWatches.delete(sync);
       }
-      const chosenIdx = optionLabels.indexOf(picked);
-      const chosenOpt = chosenIdx >= 0 ? opts[chosenIdx] : undefined;
-      if (!chosenOpt) return;
-      try {
-        pendingDismissals.add(item.id);
-        refresh();
-        await daemon.request("POST", "/actions", {
-          action: "respond-decision",
-          session_id: card.session_id,
-          decision_id: card.decision_id,
-          kind: "option",
-          option_id: chosenOpt.id,
-        });
-        reportAttention(ctx, `answered ${item.who}'s decision`, "accent", flashCb);
-      } catch (e) {
-        pendingDismissals.delete(item.id);
-        reportAttention(ctx, `could not answer decision: ${(e as Error).message}`, "error", flashCb);
-      }
-      refresh();
-    };
-    if (threadClose) await dockOrAside(run);
-    else await run();
+    });
+    if (!flow.acquired) {
+      reportDialogBusy(ctx, flashCb);
+    }
   }
 
   function activateAttentionHit(ctx: ExtensionContext, hit: AttentionHit, flashCb?: AttentionFlash): void {
@@ -1769,7 +1834,7 @@ export default function (pi: ExtensionAPI) {
   function askAttachedForm(): void {
     const a = attached;
     const row = a ? sessions.get(a.id) : undefined;
-    if (!a || !row || !ui?.hasUI || answering || mapRedraw || !overlayGate.canAutoAsk(THREAD_VIEW)) return;
+    if (!a || !row || !ui?.hasUI || answering || dockFlowHold.isHeld || mapRedraw || !overlayGate.canAutoAsk(THREAD_VIEW)) return;
     const pending = pendingFormsInRow(row);
     if (!pending.length) {
       clearAutoAskRetry();
@@ -2075,6 +2140,7 @@ export default function (pi: ExtensionAPI) {
     if (dec.handled) {
       if (dec.committed) {
         feedRevision += 1;
+        syncDecisionWatches();
         reconcileAttention(dec.isInitialCatchUp);
         mapRedraw?.();
         refresh();
@@ -2904,15 +2970,21 @@ export default function (pi: ExtensionAPI) {
       return refresh();
     }
     const where = row ? ` on ${row.target_id}` : "";
-    const yes = ctx.hasUI
-      ? await dockOrAside((host) => uiConfirm(ctx,
-          `Resume "${a.title}"?`,
-          `It is ${phase(row)}. Resuming restores its checkpoint${where}` +
-            (prompt ? ", then sends what you typed." : "."),
-          undefined,
-          host,
-        ))
-      : false;
+    let yes = false;
+    if (ctx.hasUI) {
+      const flow = await dockOrAsideFlow("confirm", (host) => uiConfirm(ctx,
+        `Resume "${a.title}"?`,
+        `It is ${phase(row)}. Resuming restores its checkpoint${where}` +
+          (prompt ? ", then sends what you typed." : "."),
+        undefined,
+        host,
+      ));
+      if (!flow.acquired) {
+        reportDialogBusy(ctx);
+        return;
+      }
+      yes = flow.value;
+    }
     if (attached !== a) return;
     if (!yes) {
       a.problem = "the session is not running: /mj resume starts it";
@@ -3538,7 +3610,7 @@ export default function (pi: ExtensionAPI) {
     forcedHost?: ThreadDialogHost,
   ): Promise<boolean[] | undefined> {
     if (signal?.aborted) return Promise.resolve(undefined);
-    const host = forcedHost ?? activeThreadDialogHost();
+    const host = forcedHost;
     if (host) {
       if (host.isClosed) return Promise.resolve(undefined);
       return host.checklist(cleanMessage(title), items.map(cleanLine), escape, signal);
@@ -3796,7 +3868,14 @@ export default function (pi: ExtensionAPI) {
    */
   async function answer(ctx: ExtensionContext, ref: string, opts: AnswerOptions = {}): Promise<void> {
     if (answering) {
-      if (!opts.auto) notify(ctx, "mj: a question form is already open", "info");
+      if (!opts.auto) {
+        if (threadDialogHost && !threadDialogHost.isClosed) threadDialogHost.flash(BUSY_DIALOG_MSG, "warning");
+        else notify(ctx, "mj: a question form is already open", "info");
+      }
+      return;
+    }
+    if (dockFlowHold.isHeld) {
+      if (!opts.auto) reportDialogBusy(ctx);
       return;
     }
     answering = true;
@@ -3858,20 +3937,20 @@ export default function (pi: ExtensionAPI) {
     // - User-requested forms (/mj answer, ? in map) never open invisibly behind the
     //   map or a hidden handover screen.
     if (opts.auto) {
-      const hostNow = activeThreadDialogHost();
       if (
         mapRedraw ||
         overlayGate.isAside ||
         overlayGate.isHidden ||
+        dockFlowHold.isHeld ||
         attached?.id !== row.id ||
-        (THREAD_VIEW && (!hostNow || hostNow.isBusy))
+        (THREAD_VIEW && !activeThreadDialogHost())
       ) {
         return;
       }
     } else if (mapRedraw || overlayGate.isHidden) {
       return;
     }
-    await dockOrAside(async (targetHost) => {
+    const flow = await dockOrAsideFlow("form", async (targetHost) => {
       for (let i = 0; i < requests.length; i++) {
         const request = requests[i];
         if (targetHost?.isClosed) return;
@@ -3927,6 +4006,9 @@ export default function (pi: ExtensionAPI) {
         }
       }
     });
+    if (!flow.acquired && !opts.auto) {
+      reportDialogBusy(ctx);
+    }
   }
 
   /** Long form messages already written into the chat, by request id. */
@@ -3988,6 +4070,7 @@ export default function (pi: ExtensionAPI) {
     const SKIP = "(leave it unanswered)";
     const DECLINE = "Decline to answer";
     const text = async (f: ElicitationField, optional: boolean): Promise<string | undefined> => {
+      activeFormWatch?.sync();
       if (signal?.aborted || formHost?.isClosed) return undefined;
       const fTitle = sanitizeTerminalLine(f.title);
       const fDesc = f.description ? sanitizeTerminalLine(f.description) : "";
@@ -4004,6 +4087,7 @@ export default function (pi: ExtensionAPI) {
     const asked = fields.filter((f) => !companionIds.has(f.id));
     try {
       for (const f of fields) {
+        activeFormWatch?.sync();
         if (signal?.aborted) return "closed";
         if (formHost?.isClosed) return "interrupted";
         if (companionIds.has(f.id)) continue;
@@ -4314,18 +4398,56 @@ export default function (pi: ExtensionAPI) {
   }
 
   const THREAD_VIEW = true;
+  const BUSY_DIALOG_MSG = "answer the open question first";
   let threadRedraw: (() => void) | undefined;
   let threadClose: (() => void) | undefined;
   let threadDialogHost: ThreadDialogHost | undefined;
   const overlayGate = createThreadOverlayGate({
     onRestore: () => threadRedraw?.(),
     onReadyToAsk: () => {
-      if (live) askAttachedForm();
+      if (live && !dockFlowHold.isHeld) askAttachedForm();
+    },
+  });
+  const dockFlowHold = createDockFlowHold({
+    onRelease: () => {
+      queueMicrotask(() => {
+        if (live && !dockFlowHold.isHeld && !overlayGate.isAside) askAttachedForm();
+      });
     },
   });
 
+  function reportDialogBusy(ctx: ExtensionContext, flashCb?: AttentionFlash): void {
+    if (flashCb) flashCb(BUSY_DIALOG_MSG, "warning");
+    else if (threadDialogHost && !threadDialogHost.isClosed) threadDialogHost.flash(BUSY_DIALOG_MSG, "warning");
+    else notify(ctx, `mj: ${BUSY_DIALOG_MSG}`, "info");
+  }
+
   function activeThreadDialogHost(): ThreadDialogHost | undefined {
     return threadDialogHost && !threadDialogHost.isClosed && !overlayGate.isHidden ? threadDialogHost : undefined;
+  }
+
+  function scopeThreadDialogHost(host: ThreadDialogHost, lease: DockFlowLease): ThreadDialogHost {
+    const owned = (): boolean => dockFlowHold.isOwner(lease) && !host.isClosed;
+    return {
+      get isClosed() {
+        return host.isClosed;
+      },
+      get isBusy() {
+        return host.isBusy;
+      },
+      canDock: () => host.canDock(),
+      select: (title, options, signal) => (owned() ? host.select(title, options, signal) : Promise.resolve(undefined)),
+      checklist: (title, items, escapeLabel, signal) =>
+        owned() ? host.checklist(title, items, escapeLabel, signal) : Promise.resolve(undefined),
+      input: (title, placeholder, signal) => (owned() ? host.input(title, placeholder, signal) : Promise.resolve(undefined)),
+      confirm: (title, message, signal) => (owned() ? host.confirm(title, message, signal) : Promise.resolve(false)),
+      setFormContext: (blocks) => {
+        if (owned()) host.setFormContext(blocks);
+      },
+      flash: (text, tone) => {
+        if (!host.isClosed) host.flash(text, tone);
+      },
+    };
   }
 
   /** An external full-screen screen over the view (F2/F3/face): hides the view while open and re-checks pending questions on close. */
@@ -4334,16 +4456,29 @@ export default function (pi: ExtensionAPI) {
   }
 
   /**
-   * Run a dialog scope inside the mounted thread when the terminal has enough
-   * rows to dock (`canDock()`), otherwise hide the thread overlay via `aside()`
-   * and fall back to pi's native dialogs.
+   * Acquire the single dock flow hold and run one complete dialog flow either
+   * docked inside the mounted thread (when `canDock()` holds) or via pi's
+   * native dialogs (`overlayGate.aside` hiding the overlay). Refuses at once
+   * if another flow already holds the dock — never queues or interleaves.
    */
-  function dockOrAside<T>(fn: (host: ThreadDialogHost | undefined) => Promise<T>): Promise<T> {
-    const host = activeThreadDialogHost();
-    if (host && host.canDock()) {
-      return overlayGate.aside(() => fn(host), { hideOverlay: false });
-    }
-    return overlayGate.aside(() => fn(undefined));
+  function dockOrAsideFlow<T>(
+    owner: string,
+    fn: (host: ThreadDialogHost | undefined) => Promise<T>,
+  ): Promise<{ acquired: true; value: T } | { acquired: false; holder: string }> {
+    return dockFlowHold.run(owner, async (lease) => {
+      const host = activeThreadDialogHost();
+      if (host && host.canDock()) {
+        const scoped = scopeThreadDialogHost(host, lease);
+        try {
+          return await overlayGate.aside(() => fn(scoped), { hideOverlay: false });
+        } finally {
+          if (dockFlowHold.isOwner(lease) && !host.isClosed) {
+            host.setFormContext([]);
+          }
+        }
+      }
+      return await overlayGate.aside(() => fn(undefined));
+    });
   }
 
   /** Run a shell line in the attached session: its block shows in the conversation. */
@@ -4513,32 +4648,34 @@ export default function (pi: ExtensionAPI) {
         setFocused?(focused: boolean): void;
         cancel(): void;
       };
-      type QueuedDialog = {
-        start(): void;
-        interrupt(): void;
-      };
       let activeDialog: ActiveDockedDialog | undefined;
-      const dialogQueue: QueuedDialog[] = [];
       let formContextBlocks: FormContextBlock[] = [];
       let dialogStartRow = 0;
       let dialogHeight = 0;
       let dialogItemHits: DialogItemHit[] = [];
       let dialogConfirmHits: ConfirmChoiceHit[] = [];
       let dialogScrollable = false;
+      let dialogTooSmall = false;
+      let lastTopRows = 2;
+      const currentRows = (): number =>
+        typeof tui?.terminal?.rows === "number" ? tui.terminal.rows : process.stdout.rows || 40;
+      const isDialogTooSmallNow = (): boolean => !canDockDialog(currentRows(), lastTopRows);
       const wrapDialogLine = (text: string, width: number): string[] => wrapTextWithAnsi(text, Math.max(1, width));
-
-      const activateNextDialog = (): void => {
-        if (closed || activeDialog) return;
-        const next = dialogQueue.shift();
-        if (next) next.start();
-      };
 
       const mountDialog = <T>(
         signal: AbortSignal | undefined,
         defaultAbortValue: T,
         factory: (finish: (value: T) => void) => Omit<ActiveDockedDialog, "cancel">,
       ): Promise<T> => {
-        if (closed || signal?.aborted) return Promise.resolve(defaultAbortValue);
+        if (closed || signal?.aborted || activeDialog) return Promise.resolve(defaultAbortValue);
+        if (openTool) closeToolDetail();
+        if (flash?.tone === "accent") {
+          if (flashTimer) {
+            clearTimeout(flashTimer);
+            flashTimer = undefined;
+          }
+          flash = undefined;
+        }
         return new Promise<T>((resolve) => {
           let settled = false;
           let dlg: ActiveDockedDialog | undefined;
@@ -4546,16 +4683,11 @@ export default function (pi: ExtensionAPI) {
             if (settled) return;
             settled = true;
             signal?.removeEventListener("abort", onAbort);
-            const qIdx = dialogQueue.indexOf(queuedEntry);
-            if (qIdx >= 0) dialogQueue.splice(qIdx, 1);
             if (dlg && activeDialog === dlg) {
               activeDialog.setFocused?.(false);
               activeDialog = undefined;
               if (!closed) {
-                activateNextDialog();
-                if (!activeDialog) {
-                  (editor as unknown as { focused: boolean }).focused = component.focused;
-                }
+                (editor as unknown as { focused: boolean }).focused = component.focused;
               }
             }
             if (!closed) tui.requestRender();
@@ -4563,39 +4695,16 @@ export default function (pi: ExtensionAPI) {
           };
           const onAbort = () => finish(defaultAbortValue);
           signal?.addEventListener("abort", onAbort, { once: true });
-          const queuedEntry: QueuedDialog = {
-            start() {
-              if (settled || closed || signal?.aborted) {
-                finish(defaultAbortValue);
-                return;
-              }
-              if (openTool) closeToolDetail();
-              if (flash?.tone === "accent") {
-                if (flashTimer) {
-                  clearTimeout(flashTimer);
-                  flashTimer = undefined;
-                }
-                flash = undefined;
-              }
-              const body = factory(finish);
-              dlg = {
-                ...body,
-                cancel: () => finish(defaultAbortValue),
-              };
-              activeDialog = dlg;
-              (editor as unknown as { focused: boolean }).focused = false;
-              dlg.setFocused?.(component.focused);
-              if (signal?.aborted) queueMicrotask(onAbort);
-              tui.requestRender();
-            },
-            interrupt() {
-              finish(defaultAbortValue);
-            },
+          const body = factory(finish);
+          dlg = {
+            ...body,
+            cancel: () => finish(defaultAbortValue),
           };
-          // Strictly one docked dialog at a time: never cancel an open dialog;
-          // wait FIFO until the active dialog finishes.
-          if (!activeDialog) queuedEntry.start();
-          else dialogQueue.push(queuedEntry);
+          activeDialog = dlg;
+          (editor as unknown as { focused: boolean }).focused = false;
+          dlg.setFocused?.(component.focused);
+          if (signal?.aborted) queueMicrotask(onAbort);
+          tui.requestRender();
         });
       };
 
@@ -4604,11 +4713,10 @@ export default function (pi: ExtensionAPI) {
           return closed;
         },
         get isBusy() {
-          return activeDialog !== undefined || dialogQueue.length > 0;
+          return activeDialog !== undefined || dockFlowHold.isHeld;
         },
         canDock() {
-          const rows = typeof tui?.terminal?.rows === "number" ? tui.terminal.rows : process.stdout.rows || 40;
-          return canDockDialog(rows, 2);
+          return canDockDialog(currentRows(), 2);
         },
         select(title, options, signal) {
           return mountDialog<string | undefined>(signal, undefined, (finish) => {
@@ -4796,9 +4904,7 @@ export default function (pi: ExtensionAPI) {
         subagentExpiryTimer = undefined;
         if (threadDialogHost === dialogHost) threadDialogHost = undefined;
         formContextBlocks = [];
-        const queued = dialogQueue.splice(0);
         activeDialog?.cancel();
-        for (const q of queued) q.interrupt();
         threadRedraw = undefined;
         threadClose = undefined;
         overlayGate.unmount(handle);
@@ -4886,7 +4992,12 @@ export default function (pi: ExtensionAPI) {
             return;
           }
           const labels = choices.map((c) => cleanLine(c.label));
-          const chosenLabel = await dockOrAside((host) => uiSelect(ctx, "Copy which entry?", labels, undefined, host));
+          const flow = await dockOrAsideFlow("copy-pick", (host) => uiSelect(ctx, "Copy which entry?", labels, undefined, host));
+          if (!flow.acquired) {
+            reportDialogBusy(ctx, showFlash);
+            return;
+          }
+          const chosenLabel = flow.value;
           if (!chosenLabel) return;
           const picked = choices[labels.indexOf(chosenLabel)];
           if (!picked) return;
@@ -5242,6 +5353,36 @@ export default function (pi: ExtensionAPI) {
             return cut + " ".repeat(Math.max(0, width - visibleWidth(cut)));
           };
           if (activeDialog) {
+            lastTopRows = topRows;
+            const dialogRule = theme.fg("accent", "─".repeat(width));
+            if (!canDockDialog(rows, topRows)) {
+              dialogTooSmall = true;
+              visibleAttentionHits = [];
+              visibleToolHits = [];
+              editorStartRow = rows;
+              editorHeight = 0;
+              dialogStartRow = rows;
+              dialogHeight = 0;
+              dialogItemHits = [];
+              dialogConfirmHits = [];
+              dialogScrollable = false;
+              const noticeLine = renderTooSmallDialogLine({ width, theme, truncate: truncateToWidth });
+              const frame = layoutTooSmallDialogFrame({
+                rows,
+                headerLines,
+                rule,
+                dialogRule,
+                noticeLine,
+                bodyLines: body,
+                scroll,
+              });
+              lastBodyLength = body.length;
+              lastRoom = frame.convRows;
+              lastMaxScroll = frame.maxScroll;
+              scroll = frame.clampedScroll;
+              return frame.lines.map(fit).slice(0, rows);
+            }
+            dialogTooSmall = false;
             const desiredDialogRows = activeDialog.desiredRows(width);
             const budget = computeThreadDialogBudget({ rows, topRows, desiredDialogRows });
             const renderedDialog =
@@ -5278,10 +5419,11 @@ export default function (pi: ExtensionAPI) {
                     hasAboveBanner: from > 0,
                   })
                 : [];
-            const dialogRule = theme.fg("accent", "─".repeat(width));
             const dialogHelp = flash ? theme.fg(flash.tone, flash.text) : theme.fg("dim", renderedDialog.help);
             return [...headerLines, rule, ...shown, dialogRule, ...dialogLines, dialogHelp].map(fit).slice(0, rows);
           }
+          dialogTooSmall = false;
+          lastTopRows = topRows;
           dialogStartRow = rows;
           dialogHeight = 0;
           dialogItemHits = [];
@@ -5344,6 +5486,14 @@ export default function (pi: ExtensionAPI) {
             return undefined;
           }
           if (activeDialog) {
+            if (dialogTooSmall || isDialogTooSmallNow()) {
+              if (event.type === "wheel" && lastRoom > 0) {
+                const deltaUp = -(event.wheelDelta ?? 0);
+                const changed = deltaUp !== 0 && stepScroll(deltaUp);
+                return { handled: true, render: changed };
+              }
+              return undefined;
+            }
             const inDialog = dialogHeight > 0 && event.y >= dialogStartRow && event.y < dialogStartRow + dialogHeight;
             if (event.type === "wheel") {
               const deltaUp = -(event.wheelDelta ?? 0);
@@ -5435,12 +5585,38 @@ export default function (pi: ExtensionAPI) {
             return;
           }
           if (activeDialog) {
+            if (isDialogTooSmallNow()) {
+              if (
+                keybindings.matches(data, "tui.select.cancel") ||
+                matchesKey(data, "escape") ||
+                matchesKey(data, "ctrl+c")
+              ) {
+                activeDialog.cancel();
+                tui.requestRender();
+                return;
+              }
+              if (lastRoom > 0 && matchesKey(data, "pageUp")) {
+                stepScroll(10);
+                tui.requestRender();
+                return;
+              }
+              if (lastRoom > 0 && matchesKey(data, "pageDown")) {
+                stepScroll(-10);
+                tui.requestRender();
+                return;
+              }
+              return;
+            }
             if (flash) {
               if (flashTimer) {
                 clearTimeout(flashTimer);
                 flashTimer = undefined;
               }
               flash = undefined;
+            }
+            if (matchesKey(data, "alt+n")) {
+              reportDialogBusy(ctx, showFlash);
+              return;
             }
             if (matchesKey(data, "pageUp")) {
               stepScroll(10);
@@ -6597,6 +6773,8 @@ export default function (pi: ExtensionAPI) {
     toolDetails.clear();
     bellController.stop();
     decisionCards.clear();
+    syncDecisionWatches();
+    activeDecisionWatches.clear();
     pendingDismissals.clear();
     knownIgnoredSessions.clear();
     noticeBackoff.clear();
@@ -6615,6 +6793,7 @@ export default function (pi: ExtensionAPI) {
     activeFormWatch?.stop();
     activeFormWatch = undefined;
     threadDialogHost = undefined;
+    dockFlowHold.releaseAll();
     overlayGate.unmount();
     for (const shell of shells.values()) shell.fail(new Error("pi's session was replaced"));
     feed?.abort();
