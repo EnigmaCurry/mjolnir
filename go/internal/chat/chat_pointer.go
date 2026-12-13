@@ -115,8 +115,15 @@ func (s *ChatState) ComponentHandlesMouse(mouse tea.MouseMsg) bool {
 	// retained task/config/review geometry so those hidden states cannot
 	// steal transcript selection or pointer events above it.
 	if s.elicitation != nil {
+		_, press := mouse.(tea.MouseClickMsg)
+		_, release := mouse.(tea.MouseReleaseMsg)
+		if (press || release) && point.Button == tea.MouseLeft && s.elicitation.renderedAreaContains(point.X, point.Y) &&
+			s.elicitation.burstClick(s.elicitation.surface, point.X, point.Y, time.Now()) == burstClickAbsorb {
+			return true
+		}
 		return s.elicitation.componentHandlesMouseAt(point.X, point.Y)
 	}
+
 	if s.turnControlDialogOpen {
 		return s.turnControlDialog.CapturesPointer() || s.turnControlDialog.Contains(point.X, point.Y)
 	}

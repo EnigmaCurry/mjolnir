@@ -66,6 +66,12 @@ func HarnessKindOrdinal(kind HarnessKind) int {
 	return len(HarnessKindAll)
 }
 
+// UnknownHarnessKindError identifies an unsupported stored harness.
+type UnknownHarnessKindError struct{ Err error }
+
+func (e *UnknownHarnessKindError) Error() string { return e.Err.Error() }
+func (e *UnknownHarnessKindError) Unwrap() error { return e.Err }
+
 func (k *HarnessKind) UnmarshalText(text []byte) error {
 	for _, kind := range HarnessKindAll {
 		if string(kind) == string(text) {
@@ -78,7 +84,7 @@ func (k *HarnessKind) UnmarshalText(text []byte) error {
 	for i, kind := range HarnessKindAll {
 		expected[i] = string(kind)
 	}
-	return serdeUnknownVariant(string(text), expected...)
+	return &UnknownHarnessKindError{Err: serdeUnknownVariant(string(text), expected...)}
 }
 
 // AntigravityQuotaPool is one of the independent subscription pools returned
@@ -2186,8 +2192,15 @@ func (h *HarnessProfile) UnmarshalJSON(data []byte) error {
 }
 
 // ProfileDiscoveryInputs is the inputs that change advertised models and
-// efforts. Session defaults and UI preferences are deliberately absent. Use
-// this projection in every cache.
+// efforts: saved profile configuration and the names of inherited provider
+// keys the loading process resolves. Session defaults and UI preferences are
+// deliberately absent. Use this projection in every cache.
+//
+// The managed harness pin is absent too, although an upgrade changes what a
+// harness advertises: the daemon holds discovered capabilities only in
+// memory, so its catalogue never outlives the binary whose pins probed it,
+// and a dashboard of another build rebuilds these keys itself (#2087) and
+// must still find the daemon's entries.
 type ProfileDiscoveryInputs struct {
 	Kind        HarnessKind                 `json:"kind"`
 	Home        string                      `json:"home"`
@@ -2196,10 +2209,6 @@ type ProfileDiscoveryInputs struct {
 	// provider and model. Absent from the serialized inputs when unset, so
 	// the cache keys of profiles without one are unchanged.
 	CodexProfile *string `json:"codex_profile,omitempty"`
-	// ManagedInstall is the managed installation a probe actually runs. A
-	// harness upgrade changes what it advertises, so a cached catalogue from
-	// an older pin must never answer for this one.
-	ManagedInstall string `json:"managed_install"`
 	// InheritedEnvironment is the provider keys the profile takes from the
 	// environment Mjolnir runs in, by name: which ones are set decides which
 	// providers' models OpenCode offers. Absent when there are none, so the
@@ -2376,15 +2385,13 @@ func (h HarnessProfile) DiscoveryInputs() ProfileDiscoveryInputs {
 		Home:                 h.Home,
 		Environment:          environment,
 		CodexProfile:         cloneStringPointer(h.CodexProfile),
-		ManagedInstall:       Pin(h.Kind).InstallID,
 		InheritedEnvironment: inherited,
 	}
 }
 
 // CapabilitiesKey is the stable identity of configured capabilities,
 // independent of defaults, refreshed credentials and files the harness writes
-// inside its home. The managed pin is part of the identity because upgrading
-// it changes the models and efforts a probe reports.
+// inside its home.
 func (h HarnessProfile) CapabilitiesKey(id string) string {
 	return h.DiscoveryInputs().CapabilitiesKey(id, h.Enabled)
 }

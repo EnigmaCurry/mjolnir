@@ -821,6 +821,7 @@ else:
 	}
 }
 
+// Hard-won: #1310: a failed assertion must release the lock before TempDir cleanup.
 // Hard-won: 7f871fd03: inherited fixture writers made the shell probe silently select the wrong profile.
 func TestProfileBlockSelectsAndUpdatesTheLoginShellFileIdempotently(t *testing.T) {
 	type profileCase struct {
@@ -877,7 +878,9 @@ func TestProfileBlockSelectsAndUpdatesTheLoginShellFileIdempotently(t *testing.T
 				t.Fatal(err)
 			}
 		}
-		executor := core.CancellableProcessExecutorWithTimeout(5 * time.Second)
+		// Preview, lock acquisition and updates share an executor; their total
+		// duration depends on the host's shell and process startup speed.
+		executor := core.ProcessExecutor{}
 		path := installShellPath(t, tools) + ":/usr/bin:/bin"
 		environment := map[string]string{
 			"HOME":            hostHome,
@@ -913,6 +916,7 @@ func TestProfileBlockSelectsAndUpdatesTheLoginShellFileIdempotently(t *testing.T
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(profileLock.release)
 		firstUpdate, err := executor.Execute(&update)
 		if err != nil {
 			t.Fatal(err)
@@ -955,7 +959,6 @@ func TestProfileBlockSelectsAndUpdatesTheLoginShellFileIdempotently(t *testing.T
 				t.Fatalf("%s: %s", check.name, profile)
 			}
 		}
-		profileLock.release()
 	}
 }
 
@@ -968,7 +971,7 @@ func TestProfileSelectionFallsBackToShellThenSh(t *testing.T) {
 	mkdirAll(t, home, tools)
 	writeExecutable(t, filepath.Join(tools, "id"), "#!/bin/sh\nprintf 'test-user\\n'\n")
 	writeExecutable(t, filepath.Join(tools, "getent"), "#!/bin/sh\nexit 2\n")
-	executor := core.CancellableProcessExecutorWithTimeout(5 * time.Second)
+	executor := core.ProcessExecutor{}
 	binaryDir := filepath.Join(home, ".local/bin")
 	command := profileHostCommand(t, installShellPath(t, tools)+":/usr/bin:/bin", map[string]string{
 		"HOME":            installShellPath(t, home),

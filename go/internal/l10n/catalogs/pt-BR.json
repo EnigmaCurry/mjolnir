@@ -266,9 +266,6 @@
       "signaled (unknown signal)": "encerrado por sinal (sinal desconhecido)",
       "timed out": "tempo esgotado"
     },
-    "short age": {
-      "now": "agora"
-    },
     "short refreshing status": {
       "check": "verif",
       "refresh": "atualiz."
@@ -499,6 +496,10 @@
       "one": "há %d dia",
       "other": "há %d dias"
     },
+    "%d decision": {
+      "one": "%d decisão",
+      "other": "%d decisões"
+    },
     "%d draft": {
       "one": "%d rascunho",
       "other": "%d rascunhos"
@@ -573,10 +574,6 @@
       "other": "%d ativadas"
     },
     "%d on %s": "%d em %s",
-    "%d open": {
-      "one": "%d aberto",
-      "other": "%d abertos"
-    },
     "%d queued": {
       "one": "%d na fila",
       "other": "%d na fila"
@@ -597,7 +594,6 @@
       "other": "%d revisões · Local %d%% · Etapa 2 %d%% · %s"
     },
     "%d seconds since the Unix epoch": "%d segundos desde a época Unix",
-    "%d sess": "%d sess",
     "%d session": {
       "one": "%d sessão",
       "other": "%d sessões"
@@ -657,6 +653,10 @@
     "%d untracked file will not be kept (ignored files are never kept):": {
       "one": "%d arquivo não rastreado não será mantido (arquivos ignorados nunca são mantidos):",
       "other": "%d arquivos não rastreados não serão mantidos (arquivos ignorados nunca são mantidos):"
+    },
+    "%d update": {
+      "one": "%d novidade",
+      "other": "%d novidades"
     },
     "%d waiting": {
       "one": "%d em espera",
@@ -1085,7 +1085,9 @@
     "Already have an account? Choose Continue and add it in Settings.": "Já tem uma conta? Escolha Continuar e adicione-a em Configurações.",
     "Also list workers created by other Mjolnir instances, or by builds that left no instance stamp": "Listar também os workers criados por outras instâncias do Mjolnir, ou por builds que não deixaram nenhuma marca de instância",
     "Alt+1-9 choose option, Enter confirms": "Alt+1-9 escolher opção, Enter confirmar",
+    "Alt+1-9 or Space choose option · Enter confirms": "Alt+1-9 ou Space escolher opção · Enter confirmar",
     "Alt+q 1-9 context": "Alt+q 1-9 contexto",
+    "Alt+←/→ steps": "Alt+←/→ etapas",
     "Amazon Bedrock usage billing": "cobrança por uso do Amazon Bedrock",
     "Amazon EC2": "Amazon EC2",
     "An Amazon Bedrock API key is available.": "Há uma chave de API do Amazon Bedrock disponível.",
@@ -1096,8 +1098,6 @@
     "An entry named %s already exists.": "Já existe uma entrada chamada %s.",
     "An image attachment failed; remove its marker or attach it again": "Um anexo de imagem falhou; remova o marcador ou anexe-o novamente",
     "An image upload was interrupted. Re-paste the failed attachment to retry.": "O envio de uma imagem foi interrompido. Cole novamente o anexo com falha para tentar de novo.",
-    "Answer & Next": "Responder & avançar",
-    "Answer & Next submits; Previous returns to unanswered questions": "Responder & avançar envia; Anterior volta às perguntas sem resposta",
     "Answer failed: %s": "A resposta falhou: %s",
     "Answer failed: see daemon log reference %s": "A resposta falhou: consulte a referência %s do log do daemon",
     "Answer sent; follow-up failed: %s": "Resposta enviada; o acompanhamento falhou: %s",
@@ -1637,6 +1637,7 @@
     "Daemon protocol: %d": "Protocolo do daemon: %d",
     "Daemon stderr:": "Saída de erro do daemon:",
     "Decisions": "Decisões",
+    "Decline": "Recusar",
     "DeepSeek API key": "Chave de API da DeepSeek",
     "Default": "Padrão",
     "Default (%s)": "Padrão (%s)",
@@ -2105,6 +2106,7 @@
     "Install mbx on %s from Settings › Setup › Machines to enable the shared build cache.": "Instale o mbx em %s em Configurações › Preparação › Máquinas para ativar o cache de compilação compartilhado.",
     "Install or upgrade to Git %s or newer on %s, ensure it is the `git` found on PATH, then rerun `mj doctor`.": "Instale ou faça upgrade do Git %s ou mais recente em %s, garanta que seja o `git` encontrado no PATH e execute `mj doctor` de novo.",
     "Install the AWS CLI to let doctor verify the chain, or verify the profile's AWS credentials through the harness. Native harness login is not required.": "Instale a CLI da AWS para que o doctor verifique a cadeia ou verifique as credenciais da AWS do perfil pelo harness. O login nativo do harness não é necessário.",
+    "Install the latest Mjolnir release without asking, the way this mj was installed": "Instalar a versão mais recente do Mjolnir sem perguntar, da forma como este mj foi instalado",
     "Install the official signed package: %s": "Instale o pacote assinado oficial: %s",
     "Install your public key on the host with `ssh-copy-id %s`.": "Instale sua chave pública no host com `ssh-copy-id %s`.",
     "Install your public key on the host with `ssh-copy-id -i %s.pub %s`.": "Instale sua chave pública no host com `ssh-copy-id -i %s.pub %s`.",
@@ -2582,7 +2584,9 @@
     "Operation: %s": "Operação: %s",
     "Operator away: off": "Operador ausente: desligado",
     "Operator away: on": "Operador ausente: ligado",
+    "Option %d chosen — Enter or Confirm sends it.": "Opção %d escolhida — Enter ou Confirmar envia.",
     "Option %d chosen — Enter or Confirm sends it; Alt+%d clears.": "Opção %d escolhida — Enter ou Confirmar a envia; Alt+%d a limpa.",
+    "Option %d chosen — Enter or Next continues.": "Opção %d escolhida — Enter ou Próximo continua.",
     "Optional positive byte limit for transcript compaction. Leave blank for the default.": "Limite opcional e positivo em bytes para a compactação da transcrição. Deixe em branco para usar o padrão.",
     "Optional. Offer only these models from this profile, one exact model name per entry. Leave empty to offer everything the profile advertises. The profile's current model is always offered.": "Opcional. Oferecer somente estes modelos deste perfil, um nome exato de modelo por entrada. Deixe vazio para oferecer tudo o que o perfil anuncia. O modelo atual do perfil é sempre oferecido.",
     "Optional. Read-only advisor for hard questions, and consulted for a second opinion when before-push review pauses at a check-in.": "Opcional. Consultor somente leitura para perguntas difíceis, consultado para uma segunda opinião quando a revisão antes do push pausa em uma consulta.",
@@ -2610,6 +2614,7 @@
     "Override the destination configuration directory": "Substituir o diretório de configuração do destino",
     "Override the destination data directory": "Substituir o diretório de dados do destino",
     "Override the oracle model for this session": "Substituir o modelo do oráculo para esta sessão",
+    "PERMISSION": "PERMISSÃO",
     "PLAN MODE": "MODO DE PLANEJAMENTO",
     "PREFIX": "PREFIXO",
     "PROFILE": "PERFIL",
@@ -2634,6 +2639,7 @@
     "Permanently destroyed session %s": "Sessão %s destruída permanentemente",
     "Permanently destroyed suspended session %s": "Sessão suspensa %s destruída permanentemente",
     "Permanently remove the selected session, its target, and its recovery archive.": "Remover permanentemente a sessão selecionada, seu destino e seu arquivo de recuperação.",
+    "PgUp/PgDn scroll": "PgUp/PgDn rolar",
     "PgUp/PgDn scroll the full details. Esc dismisses.": "PgUp/PgDn rolam os detalhes completos. Esc dispensa.",
     "PgUp/PgDn: scroll": "PgUp/PgDn: rolar",
     "Pick up a recent project, or find another on GitHub or by URL or path.": "Retome um projeto recente ou encontre outro no GitHub ou por URL ou caminho.",
@@ -2695,6 +2701,7 @@
     "Print help (see a summary with '-h')": "Mostrar a ajuda (ver um resumo com '-h')",
     "Print help (see more with '--help')": "Mostrar a ajuda (ver mais com '--help')",
     "Print help for the subcommand(s)": "Mostrar a ajuda dos subcomandos",
+    "Print one JSON object that says what happened, for a program": "Exibir um objeto JSON que informa o que aconteceu, para um programa",
     "Print only the API bearer token for external HTTP clients": "Mostrar apenas o bearer token da API para clientes HTTP externos",
     "Print the API base URL": "Mostrar a URL base da API",
     "Print the API response as JSON": "Mostrar a resposta da API no formato JSON",
@@ -2778,6 +2785,7 @@
     "Push: %s": "Push: %s",
     "Put the keyboard on the workspace tabs.": "Colocar o teclado nas abas dos espaços de trabalho.",
     "Q%d": "Q%d",
+    "QUESTION": "PERGUNTA",
     "Question": "Pergunta",
     "Question %d/%d · %d unanswered": "Pergunta %d/%d · %d sem resposta",
     "Queue an external event in a session's durable mailbox": "Colocar um evento externo na fila da caixa de correio durável de uma sessão",
@@ -3516,7 +3524,6 @@
     "TLS private key file": "Arquivo da chave privada TLS",
     "TYPE": "TIPO",
     "Tab controls · ↑/↓ choose · Space toggle · Enter answer · Alt+←/→ questions": "Tab controles · ↑/↓ escolher · Space alternar · Enter responder · Alt+←/→ perguntas",
-    "Tab controls · ↑/↓ move · Space pick · Enter answer · Alt+←/→ questions": "Tab controles · ↑/↓ mover · Space escolher · Enter responder · Alt+←/→ perguntas",
     "Tab moves": "Tab mudar de campo",
     "Taken only so the command can explain itself. `mj suspend <id>` is a common mistake, and every session command in this CLI names its session with `--session`, so clap's \"unexpected argument\" would leave the person guessing which option it wanted": "Aceito apenas para que o comando possa se explicar. `mj suspend <id>` é um erro comum, e todos os comandos de sessão deste CLI indicam a sessão com `--session`, então o \"argumento inesperado\" do clap deixaria o operador adivinhando qual opção era a pretendida",
     "Tank": "Saldo",
@@ -3701,7 +3708,7 @@
     "This ACP harness does not expose compatible plan/default modes.": "Este harness ACP não expõe modos plan/default compatíveis.",
     "This Codex ACP version does not expose collaboration_mode with plan/default values.": "Esta versão do Codex ACP não expõe collaboration_mode com os valores plan/default.",
     "This Grok Build version does not expose compatible plan/default modes.": "Esta versão do Grok Build não expõe modos plan/default compatíveis.",
-    "This Windows session runs directly in the selected checkout, not in a managed clone. Mjolnir tools and project memory are available for supported harnesses, except starting sub-agents with report folders and waking parked sub-agents. Codex receives mailbox messages at the end of a turn. The pre-push review gate, Git sandbox, and gh approval rules are not yet available. Codex Git sandbox enforcement on Windows has not been verified.": "Esta sessão do Windows é executada diretamente no repositório selecionado, não em um clone gerenciado. As ferramentas do Mjolnir e a memória do projeto estão disponíveis para os harnesses compatíveis, exceto iniciar subagentes com pastas de relatórios e reativar subagentes em repouso. O Codex recebe mensagens da caixa de correio ao final do turno. O bloqueio de push, o isolamento do Git e as regras de aprovação do gh ainda não estão disponíveis. A aplicação do isolamento do Git do Codex no Windows não foi verificada.",
+    "This Windows session runs directly in the selected checkout, not in a managed clone. Mjolnir tools and project memory are available for supported harnesses, except starting sub-agents with report folders and waking parked sub-agents. Codex receives mailbox messages at the end of a turn. The Git sandbox and gh approval rules are not yet available. Codex Git sandbox enforcement on Windows has not been verified.": "Esta sessão do Windows é executada diretamente no repositório selecionado, não em um clone gerenciado. As ferramentas do Mjolnir e a memória do projeto estão disponíveis para os harnesses compatíveis, exceto iniciar subagentes com pastas de relatórios e reativar subagentes em repouso. O Codex recebe mensagens da caixa de correio ao final do turno. O isolamento do Git e as regras de aprovação do gh ainda não estão disponíveis. A aplicação do isolamento do Git do Codex no Windows não foi verificada.",
     "This action is available in the web viewer.": "Esta ação está disponível no visualizador web.",
     "This action is unavailable here.": "Esta ação não está disponível aqui.",
     "This agent does not accept images; only text can be pasted": "Este agente não aceita imagens; somente texto pode ser colado",
@@ -3771,6 +3778,7 @@
     "Tool calls": "Chamadas de ferramenta",
     "Tool details unavailable: %s": "Detalhes da ferramenta indisponíveis: %s",
     "Tool output lines": "Linhas de saída das ferramentas",
+    "Tool permission": "Permissão da ferramenta",
     "Total %s · %s · estimated API USD": "Total %s · %s · USD de API estimados",
     "Total cache budget (GB)": "Orçamento total do cache (GB)",
     "Total: %d reclaimed": "Total: %d recuperados",
@@ -3813,6 +3821,7 @@
     "Up/Down/PgUp/PgDn: scroll | Esc: return": "Up/Down/PgUp/PgDn: rolar | Esc: voltar",
     "Update Mjolnir to that build or newer. Do not lower the version value by hand or replace the file.": "Faça upgrade do Mjolnir para esse build ou um mais novo. Não reduza o valor da versão manualmente nem substitua o arquivo.",
     "Update Mjolnir to the build that wrote config.toml or newer, then rerun `mj doctor`.": "Faça upgrade do Mjolnir para o build que gravou o config.toml ou um mais novo e execute `mj doctor` de novo.",
+    "Updated mj from %s to %s.": "O mj foi atualizado de %s para %s.",
     "Updating goal…": "Atualizando o objetivo…",
     "Updating…": "Atualizando…",
     "Upgrade container and restart…": "Fazer upgrade do contêiner e reiniciar…",
@@ -3971,6 +3980,7 @@
     "You: ": "Você: ",
     "Your GitHub repositories. Search by name or owner/repository.": "Seus repositórios do GitHub. Pesquise por nome ou proprietário/repositório.",
     "Your changes have not been saved.": "Suas alterações não foram salvas.",
+    "Your daemon runs over SSH on %s, which must also be updated to %s to connect.": "Seu daemon é executado por SSH em %s, que também precisa ser atualizado para %s para conectar.",
     "ZONE": "ZONA",
     "Zones in preference order; repeat or separate with commas. Listed regions without explicit zones try all available ordinary zones": "Zonas em ordem de preferência; repita a opção ou separe com vírgulas. As regiões listadas sem zonas explícitas tentam todas as zonas comuns disponíveis",
     "Zoom pane": "Ampliar o painel",
@@ -4134,6 +4144,7 @@
     "check controller ownership after failing to read daemon.json: %w": "verificar a propriedade do controlador após falhar ao ler daemon.json: %w",
     "check refused": "verificação recusada",
     "checking project directory %s": "verificação do diretório de projeto %s",
+    "child session is closing or stopped; queued message was not delivered": "a sessão filha está sendo fechada ou está parada; a mensagem na fila não foi entregue",
     "choose": "escolher",
     "choose --owner or one or more --repo values, not both": "escolha --owner ou um ou mais valores de --repo, não ambos",
     "clear resource sizing cannot be combined with an explicit allocation": "limpar o dimensionamento de recursos não pode ser combinado com uma alocação explícita",
@@ -4467,6 +4478,9 @@
     "message queued for session %s as turn %d": "mensagem colocada na fila para a sessão %s como turno %d",
     "message text must contain 1 to %d bytes": "o texto da mensagem deve conter de 1 a %d bytes",
     "missing Git repo": "repositório Git ausente",
+    "mj %s is a development build. Build it again to update it.": "O mj %s é uma compilação de desenvolvimento. Compile-a novamente para atualizá-la.",
+    "mj %s is available; this is %s. Run: %s": "O mj %s está disponível; este é o %s. Execute: %s",
+    "mj %s is up to date.": "O mj %s está atualizado.",
     "mj go needs an interactive terminal": "mj go precisa de um terminal interativo",
     "mj go selects its workspace from the folder; omit --workspace": "mj go escolhe o espaço de trabalho pela pasta; omita --workspace",
     "mj new needs more than it was given. Pass:\n  %s": "mj new precisa de mais do que recebeu. Informe:\n  %s",
@@ -4579,6 +4593,7 @@
       "other": "nota: %d workers criados por outras instâncias ou por instâncias desconhecidas não foram listados; passe --all-instances para incluí-los"
     },
     "note: %s": "nota: %s",
+    "nothing needs you": "nada precisa de você",
     "nothing to recover": "nada para recuperar",
     "nothing to recover for this instance": "nada para recuperar para esta instância",
     "notification card not found": "cartão de notificação não encontrado",

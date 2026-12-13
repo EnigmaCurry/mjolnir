@@ -93,44 +93,12 @@ jobs:
     # does not stop this one, so one run reports every failure. -timeout only
     # makes a hung test print its stack before the job's own limit kills the
     # runner without one; it is not a speed budget.
-    #
-    # NOT_ON_WINDOWS_TESTS names the known failures this lane's tracking issue
-    # (#1310) lists, so that they do not hold a release. The three worker
-    # tests end their launch on Windows before the ACP supervisor spec they
-    # read is written (fixed on master in fa61abbaf). The rest failed the
-    # first run of release 3.4.0 at this commit: fixtures with POSIX paths,
-    # tests that expect Windows sub-agents the build now refuses for the time
-    # being, the cleanup dispatch markers, and the replacement of a running
-    # executable, which fails on most runs. The last four each failed one
-    # Windows run of this release's code and passed the others, on waits a
-    # loaded runner did not meet or, for the Node probe, a rename Windows
-    # refused. Drop a name when its test passes here.
+
     - name: go test
       if: ${{ !cancelled() && inputs.isolate == '' }}
       env:
         CGO_ENABLED: "0"
-        NOT_ON_WINDOWS_TESTS: TestACodexResumeLaunchesItsBridgeOnTheAcceptedModel|TestANewCodexSessionLaunchesItsBridgeOnItsCreationModel|TestAWorkerPassesTheExcludedVariablesToItsBridge|TestAFileExportResolvesARelativePathAgainstTheAgentsDirectory|TestAReportRootIsUnderTheWorkspaceOrInsideABareProject|TestRawGitSessionUsesOriginDeltaRawPolicyAndRemovesLaunchRecordOnDestroy|TestRegisterSubagentEnforcesOrchestratorAndDepthTwoRules|TestSpawnOrchestratorChecksDestinationAndPersistsOnlyExplicitRepositoryBundles|TestWindowsCleanupDispatchReportsMarkers|TestZipReleaseReplacesARunningWindowsExecutable|TestSinglePortContainerIsRecreatedOnlyWhenIdle|TestResolveBundleRequiresAnExactRootSet|TestWindowsNodeProbeSerializesWithRepair|TestDaemonSurvivesCompatibleMigrationThenExitsOnAnIncompatibleOne
-      # A test that fails is run again, twice at most, and the step passes
-      # when it then passes: five runs of this release's code each failed one
-      # different test on a wait this runner did not meet (#1310). More than
-      # five failures are not run again, and the step prints every test that
-      # needed a second run. gotestsum is the version go.yml reports with.
-      run: |
-        $bin = Join-Path $env:RUNNER_TEMP 'gotestsum-bin'
-        $env:GOBIN = $bin
-        go install gotest.tools/gotestsum@v1.13.0
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        # The tests must not inherit it.
-        Remove-Item Env:GOBIN
-        $gotestsum = Join-Path $bin 'gotestsum.exe'
-        $report = Join-Path $env:RUNNER_TEMP 'rerun-report.txt'
-        & $gotestsum --format pkgname-and-test-fails --rerun-fails=2 --rerun-fails-max-failures=5 --rerun-fails-report $report '--packages=./...' -- -count=1 -timeout 45m -skip "^($env:NOT_ON_WINDOWS_TESTS)$"
-        $status = $LASTEXITCODE
-        if (Test-Path -LiteralPath $report) {
-          Write-Output 'Tests that failed and were run again:'
-          Get-Content -LiteralPath $report
-        }
-        exit $status
+      run: go test -count=1 -timeout 45m ./...
 
     # Manual dispatch only. A panic or a timeout ends a package's test process
     # and hides every test after it; this names every failing test of the

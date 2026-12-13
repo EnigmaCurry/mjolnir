@@ -163,6 +163,7 @@
     "decision option": {
       "recommended": {
         "in": [
+          "internal/chat/chat_elicitation.go",
           "internal/tui/decision_cards.go"
         ]
       }
@@ -920,13 +921,6 @@
       "timed out": {
         "in": [
           "internal/transcript/projection_observation.go"
-        ]
-      }
-    },
-    "short age": {
-      "now": {
-        "in": [
-          "internal/tui/render_sessions.go"
         ]
       }
     },
@@ -1762,6 +1756,12 @@
       ],
       "other": "%d days ago"
     },
+    "%d decision": {
+      "in": [
+        "internal/tui/render_sessions.go"
+      ],
+      "other": "%d decisions"
+    },
     "%d draft": {
       "in": [
         "internal/tui/workspaces.go"
@@ -1895,12 +1895,6 @@
         "internal/tui/resume.go"
       ]
     },
-    "%d open": {
-      "in": [
-        "internal/tui/render_sessions.go"
-      ],
-      "other": "%d open"
-    },
     "%d queued": {
       "in": [
         "internal/chat/chat_active_render.go"
@@ -1945,15 +1939,9 @@
         "internal/cli/api_commands.go"
       ]
     },
-    "%d sess": {
-      "in": [
-        "internal/tui/render_sessions.go"
-      ]
-    },
     "%d session": {
       "in": [
         "internal/cli/main.go",
-        "internal/tui/render_sessions.go",
         "internal/tui/workspaces.go"
       ],
       "other": "%d sessions"
@@ -2056,6 +2044,12 @@
         "internal/tui/dialogs_render.go"
       ],
       "other": "%d untracked files will not be kept (ignored files are never kept):"
+    },
+    "%d update": {
+      "in": [
+        "internal/tui/render_sessions.go"
+      ],
+      "other": "%d updates"
     },
     "%d waiting": {
       "in": [
@@ -4059,9 +4053,19 @@
         "internal/tui/decision_cards.go"
       ]
     },
+    "Alt+1-9 or Space choose option · Enter confirms": {
+      "in": [
+        "internal/chat/chat_elicitation.go"
+      ]
+    },
     "Alt+q 1-9 context": {
       "in": [
         "internal/tui/decision_cards.go"
+      ]
+    },
+    "Alt+←/→ steps": {
+      "in": [
+        "internal/chat/chat_elicitation.go"
       ]
     },
     "Amazon Bedrock usage billing": {
@@ -4113,16 +4117,6 @@
     "An image upload was interrupted. Re-paste the failed attachment to retry.": {
       "in": [
         "internal/chat/chat_input_state.go"
-      ]
-    },
-    "Answer & Next": {
-      "in": [
-        "internal/chat/chat_elicitation.go"
-      ]
-    },
-    "Answer & Next submits; Previous returns to unanswered questions": {
-      "in": [
-        "internal/chat/chat_elicitation.go"
       ]
     },
     "Answer failed: %s": {
@@ -4739,6 +4733,7 @@
     },
     "Cancel turn": {
       "in": [
+        "internal/chat/chat_elicitation.go",
         "internal/chat/chat_turn_control.go"
       ]
     },
@@ -5514,6 +5509,7 @@
     },
     "Confirm": {
       "in": [
+        "internal/chat/chat_elicitation.go",
         "internal/tui/dialogs_render.go"
       ]
     },
@@ -5544,6 +5540,7 @@
     },
     "Confirm option %d": {
       "in": [
+        "internal/chat/chat_elicitation.go",
         "internal/tui/priority_cards.go"
       ]
     },
@@ -6744,6 +6741,11 @@
     "Decisions": {
       "in": [
         "internal/tui/priority.go"
+      ]
+    },
+    "Decline": {
+      "in": [
+        "internal/chat/chat_elicitation.go"
       ]
     },
     "DeepSeek API key": {
@@ -8972,6 +8974,11 @@
         "internal/setup/doctor_harness.go"
       ]
     },
+    "Install the latest Mjolnir release without asking, the way this mj was installed": {
+      "in": [
+        "internal/cli/root.go"
+      ]
+    },
     "Install the official signed package: %s": {
       "in": [
         "internal/setup/doctor.go"
@@ -10435,6 +10442,7 @@
     },
     "Next": {
       "in": [
+        "internal/chat/chat_elicitation.go",
         "internal/tui/wizards_dashboard.go",
         "internal/tui/wizards_picker.go",
         "internal/tui/wizards_render.go"
@@ -11329,9 +11337,20 @@
         "internal/cli/main.go"
       ]
     },
+    "Option %d chosen — Enter or Confirm sends it.": {
+      "in": [
+        "internal/chat/chat_elicitation.go"
+      ]
+    },
     "Option %d chosen — Enter or Confirm sends it; Alt+%d clears.": {
       "in": [
+        "internal/chat/chat_elicitation.go",
         "internal/tui/decision_cards.go"
+      ]
+    },
+    "Option %d chosen — Enter or Next continues.": {
+      "in": [
+        "internal/chat/chat_elicitation.go"
       ]
     },
     "Optional positive byte limit for transcript compaction. Leave blank for the default.": {
@@ -11475,6 +11494,12 @@
         "internal/cli/main.go"
       ]
     },
+    "PERMISSION": {
+      "in": [
+        "internal/chat/chat_elicitation.go",
+        "internal/tui/priority_cards.go"
+      ]
+    },
     "PLAN MODE": {
       "in": [
         "internal/chat/chat_active_render.go"
@@ -11595,6 +11620,11 @@
     "Permanently remove the selected session, its target, and its recovery archive.": {
       "in": [
         "internal/tui/actions.go"
+      ]
+    },
+    "PgUp/PgDn scroll": {
+      "in": [
+        "internal/chat/chat_elicitation.go"
       ]
     },
     "PgUp/PgDn scroll the full details. Esc dismisses.": {
@@ -11908,6 +11938,11 @@
     "Print help for the subcommand(s)": {
       "in": [
         "internal/cli/clapparse.go"
+      ]
+    },
+    "Print one JSON object that says what happened, for a program": {
+      "in": [
+        "internal/cli/update_command.go"
       ]
     },
     "Print only the API bearer token for external HTTP clients": {
@@ -12333,8 +12368,15 @@
         "internal/tui/render_sessions.go"
       ]
     },
+    "QUESTION": {
+      "in": [
+        "internal/chat/chat_elicitation.go",
+        "internal/tui/priority_cards.go"
+      ]
+    },
     "Question": {
       "in": [
+        "internal/chat/chat_elicitation.go",
         "internal/chat/chat_transcript_render.go",
         "internal/tui/render_sessions.go",
         "internal/wiretypes/review.go"
@@ -15818,11 +15860,6 @@
         "internal/chat/chat_elicitation.go"
       ]
     },
-    "Tab controls · ↑/↓ move · Space pick · Enter answer · Alt+←/→ questions": {
-      "in": [
-        "internal/chat/chat_elicitation.go"
-      ]
-    },
     "Tab moves": {
       "in": [
         "internal/chat/components_dialog.go"
@@ -16742,7 +16779,7 @@
         "internal/chat/chat.go"
       ]
     },
-    "This Windows session runs directly in the selected checkout, not in a managed clone. Mjolnir tools and project memory are available for supported harnesses, except starting sub-agents with report folders and waking parked sub-agents. Codex receives mailbox messages at the end of a turn. The pre-push review gate, Git sandbox, and gh approval rules are not yet available. Codex Git sandbox enforcement on Windows has not been verified.": {
+    "This Windows session runs directly in the selected checkout, not in a managed clone. Mjolnir tools and project memory are available for supported harnesses, except starting sub-agents with report folders and waking parked sub-agents. Codex receives mailbox messages at the end of a turn. The Git sandbox and gh approval rules are not yet available. Codex Git sandbox enforcement on Windows has not been verified.": {
       "in": [
         "internal/controller/controller_worktree.go"
       ]
@@ -17086,6 +17123,11 @@
         "internal/client/settings_schema.go"
       ]
     },
+    "Tool permission": {
+      "in": [
+        "internal/chat/chat_elicitation.go"
+      ]
+    },
     "Total %s · %s · estimated API USD": {
       "in": [
         "internal/tui/session_usage_report.go"
@@ -17296,6 +17338,11 @@
     "Update Mjolnir to the build that wrote config.toml or newer, then rerun `mj doctor`.": {
       "in": [
         "internal/setup/doctor.go"
+      ]
+    },
+    "Updated mj from %s to %s.": {
+      "in": [
+        "internal/cli/update_command.go"
       ]
     },
     "Updating goal…": {
@@ -18067,6 +18114,11 @@
     "Your changes have not been saved.": {
       "in": [
         "internal/chat/components_dialog_core.go"
+      ]
+    },
+    "Your daemon runs over SSH on %s, which must also be updated to %s to connect.": {
+      "in": [
+        "internal/cli/update_command.go"
       ]
     },
     "ZONE": {
@@ -18863,6 +18915,11 @@
     "checking project directory %s": {
       "in": [
         "internal/cli/dashboard_actions.go"
+      ]
+    },
+    "child session is closing or stopped; queued message was not delivered": {
+      "in": [
+        "internal/daemon/daemon_resume.go"
       ]
     },
     "choose": {
@@ -20536,6 +20593,21 @@
         "internal/cli/import_dashboard.go"
       ]
     },
+    "mj %s is a development build. Build it again to update it.": {
+      "in": [
+        "internal/cli/update_command.go"
+      ]
+    },
+    "mj %s is available; this is %s. Run: %s": {
+      "in": [
+        "internal/cli/update_command.go"
+      ]
+    },
+    "mj %s is up to date.": {
+      "in": [
+        "internal/cli/update_command.go"
+      ]
+    },
     "mj go needs an interactive terminal": {
       "in": [
         "internal/cli/go.go"
@@ -21090,6 +21162,11 @@
     "note: %s": {
       "in": [
         "internal/cli/api_commands.go"
+      ]
+    },
+    "nothing needs you": {
+      "in": [
+        "internal/tui/render_sessions.go"
       ]
     },
     "nothing to recover": {

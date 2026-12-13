@@ -5845,6 +5845,7 @@ func TestACodexResumeLaunchesItsBridgeOnTheAcceptedModel(t *testing.T) {
 	config := launchConfig(filepath.Join(temp, "profile"))
 	config.Cwd = temp
 	config.BridgeCommand = stubRuntimeBridge(t, temp)
+	config.HarnessRuntime = core.HarnessRuntimePolicyImage
 	config.Environment["CODEX_CONFIG"] = `{"default_permissions":"project","tui":"never"}`
 	expectDaemonLaunchFailure(t, root, config)
 
@@ -5880,6 +5881,7 @@ func TestANewCodexSessionLaunchesItsBridgeOnItsCreationModel(t *testing.T) {
 		config := launchConfig(filepath.Join(temp, "profile"))
 		config.Cwd = temp
 		config.BridgeCommand = stubRuntimeBridge(t, temp)
+		config.HarnessRuntime = core.HarnessRuntimePolicyImage
 		config.InitialModel = runtimeRelayString("gpt-6-luna")
 		expectDaemonLaunchFailure(t, root, config)
 		model, ok := runtimeRelayPinnedCodexConfig(t, root)["model"].(string)
@@ -5994,6 +5996,7 @@ func TestAWorkerPassesTheExcludedVariablesToItsBridge(t *testing.T) {
 	config := launchConfig(filepath.Join(temp, "profile"))
 	config.Cwd = temp
 	config.BridgeCommand = stubRuntimeBridge(t, temp)
+	config.HarnessRuntime = core.HarnessRuntimePolicyImage
 	config.ExcludedEnvironment = []string{"CODEX_API_KEY", "OPENAI_API_KEY"}
 	// As a target setting would put it there, past the controller.
 	config.Environment["OPENAI_API_KEY"] = "sk-svcacct-target"
@@ -9179,7 +9182,6 @@ func runtimeRelayAwait[T any](t *testing.T, task *core.JoinHandle[T]) {
 }
 
 func TestPushGateStartupAndEnvironmentFollowHarnessAndPrimaryOwnership(t *testing.T) {
-	skipOnWindows(t, windowsLacksReviewGate)
 	for _, harness := range []core.HarnessKind{core.HarnessKindCodex, core.HarnessKindClaude, core.HarnessKindMuse} {
 		temp := t.TempDir()
 		repository := gitRepository(t, temp)
@@ -9235,7 +9237,6 @@ func TestPushGateStartupAndEnvironmentFollowHarnessAndPrimaryOwnership(t *testin
 }
 
 func TestAnOwningOrchestratorPinsTheStartAndInstallsThePushGate(t *testing.T) {
-	skipOnWindows(t, windowsLacksReviewGate)
 	temp := t.TempDir()
 	repository := gitRepository(t, temp)
 	launch := launchConfig("/test/profile")
@@ -9280,8 +9281,8 @@ func TestAnOwningOrchestratorPinsTheStartAndInstallsThePushGate(t *testing.T) {
 	}
 }
 
+// Hard-won: #1310: Windows may spell the resolved hooks path differently from the temporary directory.
 func TestPushGateStartupReportsARefusedHookInstallOnce(t *testing.T) {
-	skipOnWindows(t, windowsLacksReviewGate)
 	temp := t.TempDir()
 	repository := gitRepository(t, temp)
 	hooks := filepath.Join(repository, ".git/hooks")
@@ -9295,7 +9296,9 @@ func TestPushGateStartupReportsARefusedHookInstallOnce(t *testing.T) {
 	if len(notices) != 1 {
 		t.Fatalf("notices = %q", notices)
 	}
-	if !strings.Contains(notices[0], filepath.Join(hooks, "pre-push.before-mj")) {
+	resolvedHooks, err := core.Canonicalize(hooks)
+	runtimeRelayMust(t, err)
+	if !strings.Contains(notices[0], filepath.Join(resolvedHooks, "pre-push.before-mj")) {
 		t.Fatalf("%s", notices[0])
 	}
 	if !strings.Contains(notices[0], "the gate is not installed") {

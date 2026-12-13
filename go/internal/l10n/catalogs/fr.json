@@ -266,9 +266,6 @@
       "signaled (unknown signal)": "arrêtée par un signal (signal inconnu)",
       "timed out": "délai dépassé"
     },
-    "short age": {
-      "now": "maintenant"
-    },
     "short refreshing status": {
       "check": "vérif",
       "refresh": "actu"
@@ -499,6 +496,10 @@
       "one": "il y a %d jour",
       "other": "il y a %d jours"
     },
+    "%d decision": {
+      "one": "%d décision",
+      "other": "%d décisions"
+    },
     "%d draft": {
       "one": "%d brouillon",
       "other": "%d brouillons"
@@ -573,10 +574,6 @@
       "other": "%d activées"
     },
     "%d on %s": "%d dans %s",
-    "%d open": {
-      "one": "%d ouverte",
-      "other": "%d ouvertes"
-    },
     "%d queued": {
       "one": "%d en file",
       "other": "%d en file"
@@ -597,7 +594,6 @@
       "other": "%d relectures · Local %d %% · Étape 2 %d %% · %s"
     },
     "%d seconds since the Unix epoch": "%d secondes depuis l'époque Unix",
-    "%d sess": "%d sess",
     "%d session": {
       "one": "%d session",
       "other": "%d sessions"
@@ -657,6 +653,10 @@
     "%d untracked file will not be kept (ignored files are never kept):": {
       "one": "%d fichier non suivi ne sera pas conservé (les fichiers ignorés ne le sont jamais) :",
       "other": "%d fichiers non suivis ne seront pas conservés (les fichiers ignorés ne le sont jamais) :"
+    },
+    "%d update": {
+      "one": "%d nouveauté",
+      "other": "%d nouveautés"
     },
     "%d waiting": {
       "one": "%d en attente",
@@ -1085,7 +1085,9 @@
     "Already have an account? Choose Continue and add it in Settings.": "Vous avez déjà un compte ? Choisissez Continuer et ajoutez-le dans Paramètres.",
     "Also list workers created by other Mjolnir instances, or by builds that left no instance stamp": "Lister aussi les workers créés par d'autres instances de Mjolnir, ou par des builds qui n'ont laissé aucune marque d'instance",
     "Alt+1-9 choose option, Enter confirms": "Alt+1-9 choisir une option, Enter confirmer",
+    "Alt+1-9 or Space choose option · Enter confirms": "Alt+1-9 ou Space choisir une option · Enter confirmer",
     "Alt+q 1-9 context": "Alt+q 1-9 contexte",
+    "Alt+←/→ steps": "Alt+←/→ étapes",
     "Amazon Bedrock usage billing": "facturation à l'usage d'Amazon Bedrock",
     "Amazon EC2": "Amazon EC2",
     "An Amazon Bedrock API key is available.": "Une clé d'API Amazon Bedrock est disponible.",
@@ -1096,8 +1098,6 @@
     "An entry named %s already exists.": "Une entrée nommée %s existe déjà.",
     "An image attachment failed; remove its marker or attach it again": "Une image jointe a échoué ; retirez son marqueur ou joignez-la à nouveau",
     "An image upload was interrupted. Re-paste the failed attachment to retry.": "Un envoi d'image a été interrompu. Collez de nouveau la pièce jointe en échec pour réessayer.",
-    "Answer & Next": "Répondre & suivante",
-    "Answer & Next submits; Previous returns to unanswered questions": "Répondre & suivante envoie ; Précédente revient aux questions sans réponse",
     "Answer failed: %s": "La réponse a échoué : %s",
     "Answer failed: see daemon log reference %s": "La réponse a échoué : voir la référence %s du journal du démon",
     "Answer sent; follow-up failed: %s": "Réponse envoyée ; la suite a échoué : %s",
@@ -1637,6 +1637,7 @@
     "Daemon protocol: %d": "Protocole du démon : %d",
     "Daemon stderr:": "Sortie d'erreur du démon :",
     "Decisions": "Décisions",
+    "Decline": "Refuser",
     "DeepSeek API key": "Clé d'API DeepSeek",
     "Default": "Par défaut",
     "Default (%s)": "Par défaut (%s)",
@@ -2105,6 +2106,7 @@
     "Install mbx on %s from Settings › Setup › Machines to enable the shared build cache.": "Installez mbx sur %s depuis Paramètres › Configuration › Machines pour activer le cache de compilation partagé.",
     "Install or upgrade to Git %s or newer on %s, ensure it is the `git` found on PATH, then rerun `mj doctor`.": "Installez ou mettez à niveau Git %s ou plus récent sur %s, vérifiez que c'est le `git` trouvé dans le PATH, puis relancez `mj doctor`.",
     "Install the AWS CLI to let doctor verify the chain, or verify the profile's AWS credentials through the harness. Native harness login is not required.": "Installez la CLI AWS pour que doctor vérifie la chaîne, ou vérifiez les identifiants AWS du profil via le harness. La connexion native du harness n'est pas requise.",
+    "Install the latest Mjolnir release without asking, the way this mj was installed": "Installer la dernière version de Mjolnir sans poser de question, de la façon dont ce mj a été installé",
     "Install the official signed package: %s": "Installez le paquet signé officiel : %s",
     "Install your public key on the host with `ssh-copy-id %s`.": "Installez votre clé publique sur l'hôte avec `ssh-copy-id %s`.",
     "Install your public key on the host with `ssh-copy-id -i %s.pub %s`.": "Installez votre clé publique sur l'hôte avec `ssh-copy-id -i %s.pub %s`.",
@@ -2582,7 +2584,9 @@
     "Operation: %s": "Opération : %s",
     "Operator away: off": "Opérateur absent : désactivé",
     "Operator away: on": "Opérateur absent : activé",
+    "Option %d chosen — Enter or Confirm sends it.": "Option %d choisie — Enter ou Confirmer l’envoie.",
     "Option %d chosen — Enter or Confirm sends it; Alt+%d clears.": "Option %d choisie — Enter ou Confirmer l'envoie ; Alt+%d l'efface.",
+    "Option %d chosen — Enter or Next continues.": "Option %d choisie — Enter ou Suivant continue.",
     "Optional positive byte limit for transcript compaction. Leave blank for the default.": "Limite facultative en octets, positive, pour le compactage de la transcription. Laisser vide pour la valeur par défaut.",
     "Optional. Offer only these models from this profile, one exact model name per entry. Leave empty to offer everything the profile advertises. The profile's current model is always offered.": "Facultatif. Ne proposer que ces modèles de ce profil, un nom de modèle exact par entrée. Laisser vide pour proposer tout ce que le profil annonce. Le modèle actuel du profil est toujours proposé.",
     "Optional. Read-only advisor for hard questions, and consulted for a second opinion when before-push review pauses at a check-in.": "Facultatif. Conseiller en lecture seule pour les questions difficiles, consulté pour un second avis quand la relecture avant le push s'arrête pour un point d'étape.",
@@ -2610,6 +2614,7 @@
     "Override the destination configuration directory": "Remplacer le répertoire de configuration de la destination",
     "Override the destination data directory": "Remplacer le répertoire de données de la destination",
     "Override the oracle model for this session": "Remplacer le modèle de l'oracle pour cette session",
+    "PERMISSION": "AUTORISATION",
     "PLAN MODE": "MODE PLAN",
     "PREFIX": "PRÉFIXE",
     "PROFILE": "PROFIL",
@@ -2634,6 +2639,7 @@
     "Permanently destroyed session %s": "Session %s détruite définitivement",
     "Permanently destroyed suspended session %s": "Session suspendue %s détruite définitivement",
     "Permanently remove the selected session, its target, and its recovery archive.": "Supprimer définitivement la session sélectionnée, sa cible et son archive de récupération.",
+    "PgUp/PgDn scroll": "PgUp/PgDn défiler",
     "PgUp/PgDn scroll the full details. Esc dismisses.": "PgUp/PgDn faire défiler tous les détails. Esc fermer.",
     "PgUp/PgDn: scroll": "PgUp/PgDn : défiler",
     "Pick up a recent project, or find another on GitHub or by URL or path.": "Reprenez un projet récent, ou trouvez-en un autre sur GitHub ou par URL ou chemin.",
@@ -2695,6 +2701,7 @@
     "Print help (see a summary with '-h')": "Afficher l'aide (voir un résumé avec '-h')",
     "Print help (see more with '--help')": "Afficher l'aide (voir plus de détails avec '--help')",
     "Print help for the subcommand(s)": "Afficher l'aide de la ou des sous-commandes",
+    "Print one JSON object that says what happened, for a program": "Afficher un objet JSON qui indique ce qui s'est passé, pour un programme",
     "Print only the API bearer token for external HTTP clients": "Afficher uniquement le bearer token de l'API pour les clients HTTP externes",
     "Print the API base URL": "Afficher l'URL de base de l'API",
     "Print the API response as JSON": "Afficher la réponse de l'API au format JSON",
@@ -2778,6 +2785,7 @@
     "Push: %s": "Push : %s",
     "Put the keyboard on the workspace tabs.": "Placer le clavier sur les onglets des espaces de travail.",
     "Q%d": "Q%d",
+    "QUESTION": "QUESTION",
     "Question": "Question",
     "Question %d/%d · %d unanswered": "Question %d/%d · %d sans réponse",
     "Queue an external event in a session's durable mailbox": "Mettre un événement externe en file d'attente dans la boîte aux lettres durable d'une session",
@@ -3516,7 +3524,6 @@
     "TLS private key file": "Fichier de la clé privée TLS",
     "TYPE": "TYPE",
     "Tab controls · ↑/↓ choose · Space toggle · Enter answer · Alt+←/→ questions": "Tab contrôles · ↑/↓ choisir · Space basculer · Enter répondre · Alt+←/→ questions",
-    "Tab controls · ↑/↓ move · Space pick · Enter answer · Alt+←/→ questions": "Tab contrôles · ↑/↓ déplacer · Space choisir · Enter répondre · Alt+←/→ questions",
     "Tab moves": "Tab changer de champ",
     "Taken only so the command can explain itself. `mj suspend <id>` is a common mistake, and every session command in this CLI names its session with `--session`, so clap's \"unexpected argument\" would leave the person guessing which option it wanted": "Accepté uniquement pour que la commande puisse s'expliquer. `mj suspend <id>` est une erreur courante, et chaque commande de session de ce CLI désigne sa session avec `--session` ; l'« argument inattendu » de clap laisserait donc l'opérateur deviner quelle option était voulue",
     "Tank": "Solde",
@@ -3701,7 +3708,7 @@
     "This ACP harness does not expose compatible plan/default modes.": "Ce harness ACP n'expose pas de modes plan/default compatibles.",
     "This Codex ACP version does not expose collaboration_mode with plan/default values.": "Cette version de Codex ACP n'expose pas collaboration_mode avec les valeurs plan/default.",
     "This Grok Build version does not expose compatible plan/default modes.": "Cette version de Grok Build n'expose pas de modes plan/default compatibles.",
-    "This Windows session runs directly in the selected checkout, not in a managed clone. Mjolnir tools and project memory are available for supported harnesses, except starting sub-agents with report folders and waking parked sub-agents. Codex receives mailbox messages at the end of a turn. The pre-push review gate, Git sandbox, and gh approval rules are not yet available. Codex Git sandbox enforcement on Windows has not been verified.": "Cette session Windows s’exécute directement dans le dépôt sélectionné, et non dans un clone géré. Les outils Mjolnir et la mémoire du projet sont disponibles pour les harness compatibles, sauf le démarrage de sous-agents avec des dossiers de rapports et la réactivation de sous-agents en veille. Codex reçoit les messages de la boîte aux lettres à la fin du tour. Le verrou de push, le bac à sable Git et les règles d’approbation gh ne sont pas encore disponibles. L’application du bac à sable Git de Codex sur Windows n’a pas été vérifiée.",
+    "This Windows session runs directly in the selected checkout, not in a managed clone. Mjolnir tools and project memory are available for supported harnesses, except starting sub-agents with report folders and waking parked sub-agents. Codex receives mailbox messages at the end of a turn. The Git sandbox and gh approval rules are not yet available. Codex Git sandbox enforcement on Windows has not been verified.": "Cette session Windows s’exécute directement dans le dépôt sélectionné, et non dans un clone géré. Les outils Mjolnir et la mémoire du projet sont disponibles pour les harness compatibles, sauf le démarrage de sous-agents avec des dossiers de rapports et la réactivation de sous-agents en veille. Codex reçoit les messages de la boîte aux lettres à la fin du tour. Le bac à sable Git et les règles d’approbation gh ne sont pas encore disponibles. L’application du bac à sable Git de Codex sur Windows n’a pas été vérifiée.",
     "This action is available in the web viewer.": "Cette action est disponible dans la visionneuse web.",
     "This action is unavailable here.": "Cette action n'est pas disponible ici.",
     "This agent does not accept images; only text can be pasted": "Cet agent n'accepte pas les images ; seul du texte peut être collé",
@@ -3771,6 +3778,7 @@
     "Tool calls": "Appels d'outil",
     "Tool details unavailable: %s": "Détails de l'outil indisponibles : %s",
     "Tool output lines": "Lignes de sortie des outils",
+    "Tool permission": "Autorisation de l’outil",
     "Total %s · %s · estimated API USD": "Total %s · %s · USD API estimés",
     "Total cache budget (GB)": "Budget total du cache (Go)",
     "Total: %d reclaimed": "Total : %d récupérés",
@@ -3813,6 +3821,7 @@
     "Up/Down/PgUp/PgDn: scroll | Esc: return": "Up/Down/PgUp/PgDn : défiler | Esc : revenir",
     "Update Mjolnir to that build or newer. Do not lower the version value by hand or replace the file.": "Mettez Mjolnir à niveau vers ce build ou un plus récent. Ne baissez pas la valeur de version à la main et ne remplacez pas le fichier.",
     "Update Mjolnir to the build that wrote config.toml or newer, then rerun `mj doctor`.": "Mettez Mjolnir à niveau vers le build qui a écrit config.toml ou un plus récent, puis relancez `mj doctor`.",
+    "Updated mj from %s to %s.": "mj a été mis à niveau de %s vers %s.",
     "Updating goal…": "Mise à jour de l'objectif…",
     "Updating…": "Mise à jour…",
     "Upgrade container and restart…": "Mettre à niveau le conteneur et redémarrer…",
@@ -3971,6 +3980,7 @@
     "You: ": "Vous : ",
     "Your GitHub repositories. Search by name or owner/repository.": "Vos dépôts GitHub. Recherchez par nom ou propriétaire/dépôt.",
     "Your changes have not been saved.": "Vos modifications n'ont pas été enregistrées.",
+    "Your daemon runs over SSH on %s, which must also be updated to %s to connect.": "Votre démon s'exécute via SSH sur %s, qui doit aussi être mis à niveau vers %s pour que la connexion fonctionne.",
     "ZONE": "ZONE",
     "Zones in preference order; repeat or separate with commas. Listed regions without explicit zones try all available ordinary zones": "Zones par ordre de préférence ; répétez l'option ou séparez les valeurs par des virgules. Les régions listées sans zones explicites essaient toutes les zones ordinaires disponibles",
     "Zoom pane": "Agrandir le volet",
@@ -4134,6 +4144,7 @@
     "check controller ownership after failing to read daemon.json: %w": "vérifier la propriété du contrôleur après l'échec de lecture de daemon.json: %w",
     "check refused": "vérification refusée",
     "checking project directory %s": "vérification du répertoire de projet %s",
+    "child session is closing or stopped; queued message was not delivered": "la session enfant se ferme ou est arrêtée ; le message en file d'attente n'a pas été livré",
     "choose": "choisir",
     "choose --owner or one or more --repo values, not both": "choisissez --owner ou une ou plusieurs valeurs --repo, pas les deux",
     "clear resource sizing cannot be combined with an explicit allocation": "l'effacement du dimensionnement des ressources ne peut pas être combiné avec une allocation explicite",
@@ -4467,6 +4478,9 @@
     "message queued for session %s as turn %d": "message mis en file d'attente pour la session %s comme tour %d",
     "message text must contain 1 to %d bytes": "le texte du message doit contenir de 1 à %d octets",
     "missing Git repo": "dépôt Git manquant",
+    "mj %s is a development build. Build it again to update it.": "mj %s est une version de développement. Compilez-la de nouveau pour la mettre à niveau.",
+    "mj %s is available; this is %s. Run: %s": "mj %s est disponible ; ceci est %s. Exécutez : %s",
+    "mj %s is up to date.": "mj %s est à jour.",
     "mj go needs an interactive terminal": "mj go a besoin d'un terminal interactif",
     "mj go selects its workspace from the folder; omit --workspace": "mj go choisit son espace de travail d'après le dossier ; omettez --workspace",
     "mj new needs more than it was given. Pass:\n  %s": "mj new a besoin de plus que ce qui lui a été donné. Indiquez :\n  %s",
@@ -4579,6 +4593,7 @@
       "other": "remarque : %d workers créés par d'autres instances ou par des instances inconnues n'ont pas été listés ; passez --all-instances pour les inclure"
     },
     "note: %s": "note : %s",
+    "nothing needs you": "rien ne demande votre attention",
     "nothing to recover": "rien à récupérer",
     "nothing to recover for this instance": "rien à récupérer pour cette instance",
     "notification card not found": "carte de notification introuvable",

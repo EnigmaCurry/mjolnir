@@ -4,6 +4,81 @@ Work list for `.agents/plans/sentry-error-reporting.md` Milestone 2. Line number
 
 Static audit of current checkout. Four calls in `controller_move_session_test_fixtures.go` are test support, excluded from production counts and listed separately. Server is code in the daemon process, split out as requested; shared libraries show their likely process and ambiguity. P is a conservative potential exposure flag, not proof that every occurrence contains private data. L means a same-object loop/retry or reconnect path is plausible, with the basis shown; other request-driven calls can of course recur across requests. C records what must be traced before assigning a definitive level.
 
+## Milestone 1 decisions: daemon and server
+
+| Site (file and message) | Decision | Reason |
+|---|---|---|
+| `go/internal/cli/main.go:762`: Mjolnir exited with an error | ERROR | Daemon startup or runtime returned an unhandled failure; no automatic retry and the launcher receives the exit. |
+| `go/internal/daemon/daemon_capacity.go:1046`: the daemon capacity service was started twice | ERROR | Unexpected state violates an ownership or service invariant. |
+| `go/internal/daemon/daemon_capacity.go:1120`: the daemon capacity poller stopped | ERROR | Essential task or feed failed without a successful replacement; investigation is needed. |
+| `go/internal/daemon/daemon_continuation.go:1010`: Jev authorization seed task failed | ERROR | JoinSet reports a panic here; aborted shutdown work is excluded and this seed is lost. |
+| `go/internal/daemon/daemon_continuation.go:1020`: quota recovery task failed | ERROR | Panicked task is retried with backoff for unchanged evidence; repeats; tracked in #2074. |
+| `go/internal/daemon/daemon_delegation.go:653`: delegation quota refresh intent feed stopped | ERROR | Essential task or feed failed without a successful replacement; investigation is needed. |
+| `go/internal/daemon/daemon_delegation.go:662`: delegation quota service stopped | ERROR | Essential task or feed failed without a successful replacement; investigation is needed. |
+| `go/internal/daemon/daemon_delegation.go:924`: untracked quota source scan completion | ERROR | Unexpected state violates an ownership or service invariant. |
+| `go/internal/daemon/daemon_delegation.go:1021`: delegation task failed during shutdown | ERROR | JoinSet only reports panic or abort; abort is excluded and a panic indicates a broken task. |
+| `go/internal/daemon/daemon_delegation.go:1030`: delegation completion failed during shutdown | ERROR | JoinSet only reports panic or abort; abort is excluded and a panic indicates a broken completion. |
+| `go/internal/daemon/daemon_diagnostics.go:222`: daemon progress reporter panicked | ERROR | Recovered panic indicates a broken task or handler invariant. |
+| `go/internal/daemon/daemon_diagnostics.go:231`: daemon progress heartbeat panicked | ERROR | Recovered panic indicates a broken task or handler invariant. |
+| `go/internal/daemon/daemon_diagnostics.go:277`: daemon progress reporter failed during shutdown | ERROR | Thread join failure is a panic; it is not the ordinary stop signal. |
+| `go/internal/daemon/daemon_lifecycle.go:1156`: Move prompt disposition remains saved | ERROR / DEBUG | Blocking cancellation or runtime shutdown is DEBUG; other settlement failures remain ERROR. |
+| `go/internal/daemon/daemon_mailbox_delivery.go:835`: mailbox outbox row contains an invalid event | ERROR | Invalid durable row survives the in-memory skip and can recur; repeats; tracked in #2070. |
+| `go/internal/daemon/daemon_mailbox_delivery.go:1257`: finished key retirement task panicked | ERROR | Panic releases the in-flight slot and a later sweep can retry the same parent; repeats; tracked in #2081. |
+| `go/internal/daemon/daemon_pprof.go:27`: MJ_DAEMON_PPROF_ADDR must be a loopback IP address and port such as 127.0.0.1:6061; pprof is off | WARN | Invalid optional profiler configuration is recovered by disabling profiling; the daemon continues without retry. |
+| `go/internal/daemon/daemon_pprof.go:32`: MJ_DAEMON_PPROF_ADDR must be a loopback address; pprof is off | WARN | Invalid optional profiler configuration is recovered by disabling profiling; the daemon continues without retry. |
+| `go/internal/daemon/daemon_prewarm.go:435`: reviewer prewarm task stopped | ERROR | JoinSet failure is a panic; cancellation exits before this branch and the host remains marked running. |
+| `go/internal/daemon/daemon_process.go:777`: daemon shutdown did not finish in time; exiting | ERROR | Watchdog forces exit after the daemon failed to finish shutdown; abandoned work needs investigation. |
+| `go/internal/daemon/daemon_process.go:832`: daemon store compatibility reader failed | ERROR | Reader join failure cancels the daemon rather than retrying; the mandatory guard stopped. |
+| `go/internal/daemon/daemon_process.go:837`: daemon store schema diverged underneath the daemon; shutting down | ERROR | Unexpected state violates an ownership or service invariant. |
+| `go/internal/daemon/daemon_process_refresher.go:121`: startup configuration reader panicked | ERROR | Recovered panic indicates a broken task or handler invariant. |
+| `go/internal/daemon/daemon_process_refresher.go:148`: daemon durable state is unavailable; shutting down | ERROR | Unexpected state violates an ownership or service invariant. |
+| `go/internal/daemon/daemon_process_refresher.go:161`: worker target preparation failed | ERROR | Essential task or feed failed without a successful replacement; investigation is needed. |
+| `go/internal/daemon/daemon_process_refresher.go:221`: provider refresh task stopped | ERROR | Essential task or feed failed without a successful replacement; investigation is needed. |
+| `go/internal/daemon/daemon_process_refresher.go:241`: credential staging observation stopped | ERROR | Essential task or feed failed without a successful replacement; investigation is needed. |
+| `go/internal/daemon/daemon_process_refresher.go:273`: credential target preparation stopped | ERROR | Essential task or feed failed without a successful replacement; investigation is needed. |
+| `go/internal/daemon/daemon_process_refresher.go:301`: removed-host observation stopped | ERROR | Join failure clears inflight and allows re-enqueue; repeats; tracked in #2071. |
+| `go/internal/daemon/daemon_process_refresher.go:309`: database publication feed stopped | ERROR | Essential task or feed failed without a successful replacement; investigation is needed. |
+| `go/internal/daemon/daemon_process_refresher.go:365`: credential staging observation stopped | ERROR | Essential task or feed failed without a successful replacement; investigation is needed. |
+| `go/internal/daemon/daemon_process_refresher.go:411`: daemon configuration reader failed | ERROR | Essential task or feed failed without a successful replacement; investigation is needed. |
+| `go/internal/daemon/daemon_process_run.go:866`: session CPU publication channel closed | ERROR | Unexpected publisher loss stops the CPU feed; shutdown cancellation is excluded. |
+| `go/internal/daemon/daemon_serve.go:110`: Web Push service stopped | ERROR / DEBUG | Startup cancellation or runtime shutdown is DEBUG; other service failures remain ERROR and are not restarted. |
+| `go/internal/daemon/daemon_state.go:1606`: prompt history could not be stored | Removed | The audited message is absent from this checkout; no current call remains at this site. |
+| `go/internal/daemon/daemon_state.go:1685`: could not read the startup step to abandon | ERROR | Abandonment failure leaves a step unsettled and the drain retries; repeats; tracked in #2077. |
+| `go/internal/daemon/daemon_state.go:1732`: could not fail an abandoned startup group | ERROR | Abandonment failure leaves a step unsettled and the drain retries; repeats; tracked in #2077. |
+| `go/internal/daemon/daemon_state.go:1738`: startup draft recovery remains saved | ERROR | Retained draft recovery can be retried; repeats; tracked in #2072. |
+| `go/internal/daemon/daemon_state.go:1745`: could not settle a delivered session message | ERROR | Abandonment failure leaves a step unsettled and the drain retries; repeats; tracked in #2077. |
+| `go/internal/daemon/daemon_state.go:1748`: could not report an abandoned session message | ERROR | Abandonment failure leaves a step unsettled and the drain retries; repeats; tracked in #2077. |
+| `go/internal/daemon/daemon_state.go:1757`: could not mark an abandoned startup step failed | ERROR | Abandonment failure leaves a step unsettled and the drain retries; repeats; tracked in #2077. |
+| `go/internal/daemon/daemon_state.go:2015`: could not record unavailable startup session | ERROR | Persistence or settlement failed, leaving durable work unresolved. |
+| `go/internal/daemon/daemon_state.go:2181`: the startup delivery task panicked | ERROR | Recovered panic indicates a broken task or handler invariant. |
+| `go/internal/daemon/daemon_state.go:2327`: a background task panicked | ERROR | Recovered panic indicates a broken task or handler invariant. |
+| `go/internal/daemon/daemon_terminal_streams.go:586`: adoption controller task panicked | ERROR | Recovered panic indicates a broken task or handler invariant. |
+| `go/internal/daemon/daemon_terminal_streams.go:594`: adoption controller task failed | ERROR / DEBUG | Typed cancellation or runtime shutdown is DEBUG; other adoption failures remain ERROR and reach the caller. |
+| `go/internal/daemon/pollers_capacity.go:216`: capacity probe task failed during shutdown | ERROR | JoinSet panic is distinct from aborted shutdown tasks, which are excluded. |
+| `go/internal/daemon/pollers_capacity.go:490`: timed-out capacity probe task failed | ERROR / DEBUG | Cancelled or shutdown join is DEBUG; other join failures remain ERROR and may repeat, tracked in #2080. |
+| `go/internal/daemon/pollers_quota.go:519`: a Claude grant renewal task failed; it is not restarted until its profile changes | ERROR | A panicked renewal task remains registered and cannot renew until profile changes. |
+| `go/internal/daemon/pollers_quota.go:535`: a Claude grant renewal task failed | ERROR / DEBUG | Aborted or cancelled drain tasks are DEBUG; other join failures remain ERROR. |
+| `go/internal/daemon/pollers_quota.go:770`: refusing a second concurrent quota check | ERROR | Caller invariant forbids concurrent checks for one profile; the duplicate is rejected. |
+| `go/internal/daemon/pollers_quota.go:819`: a quota check finished that the poller never started | ERROR | Unexpected state violates an ownership or service invariant. |
+| `go/internal/daemon/pollers_runtime_feed.go:232`: runtime feed stopped | ERROR | Non-cancellation reader failure terminates the feed and is sent to its consumer; context cancellation is DEBUG. |
+| `go/internal/daemon/server_runtime_actions.go:97`: prompt history could not be stored | Removed | The audited message is absent from this checkout; no current call remains at this site. |
+| `go/internal/daemon/worker_upgrade.go:286`: worker upgrade attempt supervisor failed | ERROR | A panic drops the outcome and later observation can retry; repeats; tracked in #2079. |
+| `go/internal/daemon/worker_upgrade.go:415`: worker harness failure settlement task failed | ERROR | Blocking settlement join failure leaves the preparation failure unsettled; repeats; tracked in #2079. |
+| `go/internal/server/server_api.go:105`: daemon HTTP mutation panicked | ERROR | Recovered panic indicates a broken task or handler invariant. |
+| `go/internal/server/server_api_events.go:193`: encode native API event | ERROR | Event encoding failure terminates the stream and indicates a malformed internal event. |
+| `go/internal/server/server_api_events.go:242`: encode transient API activity | ERROR | Event encoding failure terminates the stream and indicates a malformed internal event. |
+| `go/internal/server/server_api_terminal_operations.go:691`: daemon HTTP operation panicked | ERROR | Recovered panic indicates a broken task or handler invariant. |
+| `go/internal/server/server_auth.go:263`: could not persist viewer logout | ERROR | Disk revocation failure leaves logout unsaved, including if the client disconnects; response asks for retry. |
+| `go/internal/server/server_handlers.go:132`: could not project browser snapshot | ERROR | Snapshot projection or encoding failed; the caller receives a generic HTTP 500. |
+| `go/internal/server/server_handlers.go:137`: could not project browser snapshot | ERROR | Snapshot projection or encoding failed; the caller receives a generic HTTP 500. |
+| `go/internal/server/server_handlers.go:165`: could not read browser view | ERROR | Browser view read failed; the caller receives a generic HTTP 500. |
+| `go/internal/server/server_handlers.go:175`: could not project browser detail row | ERROR | Detail projection or encoding failed, including broken interned references; the caller receives a generic HTTP 500. |
+| `go/internal/server/server_handlers.go:183`: could not project browser detail row | ERROR | Detail projection or encoding failed, including broken interned references; the caller receives a generic HTTP 500. |
+| `go/internal/server/server_handlers.go:319`: could not read the notification message | ERROR | Stored transcript read or decoding failed; the caller receives a generic HTTP 500. |
+| `go/internal/server/server_handlers.go:815`: could not project conversation | ERROR / DEBUG | Request cancellation or runtime shutdown is DEBUG; other projection failures remain ERROR and return HTTP 500. |
+| `go/internal/server/server_handlers.go:1493`: could not encode browser publication | ERROR | A failed publication closes the stream and reconnect can repeat it; repeats; tracked in #2073. |
+| `go/internal/daemon/daemon_lifecycle.go`: lifecycle operation outcome lines | Settled by #1989 | Lifecycle outcome ownership and cancellation classification were reworked by #1989. |
+
 | Site | Message | Attributes (key=value expression) | Process | Class and reason | Flags |
 |---|---|---|---|---|---|
 | go/internal/chat/chat_active.go:345 | chat transcript projection failed | detail=detail | CLI/TUI | C — need to trace error origin, cancellation/retry and whether failure reaches the requesting user | P: error/panic/free text may include paths, command output or user data |
@@ -159,3 +234,44 @@ The following functions reside in a non-`_test.go` file but are explicitly fixtu
 ## Search coverage and limitations
 
 Searched all non-`_test.go` Go files for `.Error`, `ErrorContext`, `slog.Log`, `LogAttrs`, `slog.LevelError`, and slog logger creation. The 145 direct `slog.Error` calls include four fixture calls above. The three dynamic `slog.Log` paths in quota telemetry, Claude grant renewal and daemon command stage reporting use only DEBUG/INFO/WARN. `slog.NewLogLogger` in server uses WARN and the SSH proxy uses DEBUG. Shared code is not an exclusive daemon allowlist. No runtime measurements were performed; C and P are deliberately conservative, and flagging a site P does not identify which occurrences contain sensitive values.
+
+## Milestone 1 decisions: other daemon-process packages
+
+| Site (file and message) | Decision | Reason |
+|---|---|---|
+| `go/internal/controller/controller_checkpoint_leftovers.go:380` — host snapshot cache sweep panicked | ERROR | Sweep goroutine panicked; its work ends without a result and needs investigation. |
+| `go/internal/controller/controller_move_session_recovery.go:269` — background task panicked | ERROR | The supervised Move background loop panicked and stops; this is an invariant failure. |
+| `go/internal/controller/controller_resume_session.go:1923` — could not rebuild the durable projection after a failed resume | ERROR | Canonical projection reconstruction failed during Resume rollback; the durable projection is not restored and no retry is scheduled. |
+| `go/internal/controller/controller_resume_session.go:1928` — could not restore the durable projection after a failed resume | ERROR | Saving the restored projection failed during Resume rollback; durable state remains wrong and no retry is scheduled. |
+| `go/internal/core/local_sockets.go:126` — failed to restore working directory after binding a unix socket | ERROR | Process working directory could not be restored; this is a process-wide invariant failure in any caller. |
+| `go/internal/core/skills.go:832` — could not return the harness's own skills to the previous tree after a failed swap | ERROR | Failed swap also failed to return harness-owned skills; user data may be stranded in all callers. |
+| `go/internal/core/skills.go:842` — could not restore the previous skills tree after a failed swap | ERROR | Failed swap also failed to restore the previous skills tree; manual recovery is needed in all callers. |
+| `go/internal/core/skills.go:865` — could not move a harness-owned skills directory back | ERROR | Rolling back a partially moved skills tree failed; harness-owned files can be stranded in all callers. |
+| `go/internal/harnessinstall/harness_install.go:248` — managed harness garbage collection task failed | DEBUG on expected stop; ERROR otherwise | Join reports context cancellation, runtime shutdown refusal or panic; expected stops log DEBUG and a panic ends GC without retry. This applies to all callers. |
+| `go/internal/reviewhost/review_host_dispatch.go:458` — could not persist supervisor review check-in | DEBUG on expected stop; ERROR otherwise | The blocking join can report cancellation or runtime shutdown, while a store failure needs attention and has no synchronous supervisor reply or automatic retry. |
+| `go/internal/reviewhost/review_host_events.go:1310` — push review verdict task stopped | ERROR | Only a recovered panic sets deliveryDone.err; ordinary RecordApproval errors travel in the result, and the host receives the panic as failure. No automatic retry here. |
+| `go/internal/reviewhost/review_host_operations.go:149` — push review operation task panicked | ERROR | Push review operation panicked; the operation cannot complete normally. |
+| `go/internal/reviewhost/review_host_reviewer_child.go:501` — a supervised child close has no owner | ERROR | A supervised child-close completion has no owner, violating the task ownership invariant. |
+| `go/internal/reviewhost/runtime_support.go:42` — review host task panicked | ERROR | The review host task panicked and stops; a person needs to investigate the invariant failure. |
+| `go/internal/sessionruntime/session_manager_actor.go:1038` — reviewer operation task failed | ERROR | JoinSet reports only panic or ErrAborted; abort is excluded and the reviewer operation replies separately, leaving a panic as the logged error. |
+| `go/internal/sessionruntime/session_manager_actor.go:2012` — owner granted conflicting session relay leases | ERROR | Two conflicting relay leases violate the single-owner invariant. |
+| `go/internal/sessionruntime/session_manager_actor.go:2494` — reviewer operation task failed during shutdown | ERROR | JoinSet reports panic or ErrAborted; shutdown abort is excluded, so the logged failure is a panic, not cancellation. |
+| `go/internal/sessionruntime/session_manager_channels.go:388` — session request task failed | ERROR | Request completion failure is set only by a recovered panic; its request cannot complete normally. |
+| `go/internal/sessionruntime/session_manager_remote.go:211` — remote session actor met an unknown command | ERROR | An unknown actor command violates the sealed command protocol. |
+| `go/internal/sessionruntime/session_manager_remote.go:367` — launch registration lost its durable state feed | ERROR | The writer publishes this error after failed durable publication or writer termination; the manager stops and no retry is scheduled. This string is not a cancellation result. |
+| `go/internal/sessionruntime/session_manager_remote.go:426` — launch registration lost its durable state feed | ERROR | The same durable publication error drops the launch event and stops the manager; no retry is scheduled. The originating writer reports the publication failure. |
+| `go/internal/sessionruntime/session_manager_spawn.go:165` — launch registration lost its durable state feed | ERROR | The writer publishes this error after failed durable publication or writer termination; the manager stops and no retry is scheduled. This string is not a cancellation result. |
+| `go/internal/sessionruntime/session_manager_spawn.go:217` — launch registration lost its durable state feed | ERROR | The same durable publication error drops the launch event and stops the manager; no retry is scheduled. The originating writer reports the publication failure. |
+| `go/internal/sessionruntime/session_manager_spawn.go:255` — session relay actor completed under the wrong registration | ERROR | An actor completed under another registration, violating task identity ownership. |
+| `go/internal/sessionruntime/session_manager_spawn.go:264` — session relay actor failed | ERROR | JoinSet excludes ErrAborted; a panic triggers immediate replacement and can repeat for the same actor; repeats; tracked in #2075. |
+| `go/internal/sessionruntime/session_manager_spawn.go:345` — session relay actor failed during shutdown | ERROR | JoinSet excludes ErrAborted; during shutdown only a recovered task panic reaches this log, with no retry. |
+| `go/internal/sessionruntime/session_manager_spawn.go:364` — session relay actor failed while being aborted | ERROR | JoinSet excludes ErrAborted; while aborting only a recovered task panic reaches this log, with no retry. |
+| `go/internal/sessionruntime/session_manager_standalone.go:1099` — history task failed during cleanup | ERROR | JoinSet excludes ErrAborted; a second history task panicked during cleanup. Pending requests are restarted on sync; repeats; tracked in #2078. |
+| `go/internal/sessionruntime/session_manager_subagent_queue.go:77` — delegation observer failed during retirement | ERROR | Join with the live caller context returns task panic; observer cancellation returns normally and caller cancellation is excluded. No observer retry follows retirement. |
+| `go/internal/sessionruntime/worker_client_credential_sync.go:412` — remote profile ownership probe stopped | ERROR | Blocking join can return panic or runtime shutdown refusal; unsuccessful probes are rescheduled with backoff and can repeat; repeats; tracked in #2076. |
+| `go/internal/sessionruntime/worker_client_credential_sync.go:737` — credential sync coordinator stopped | ERROR | Coordinator recovered a panic and stops credential synchronization; no replacement is started here. |
+| `go/internal/sessionruntime/worker_client_credential_targets.go:92` — credential profile observation panicked | ERROR | A credential observation task panicked, breaking its observation invariant. |
+| `go/internal/sessionwiki/sessionwiki.go:1543` — the SessionWiki sync thread panicked | ERROR | The SessionWiki sync thread panicked and stops; sync no longer progresses. |
+| `go/internal/store/database_schema.go:6104` — failed to restore foreign key enforcement | ERROR | Restoring SQLite foreign-key enforcement failed, leaving a broken store invariant in all callers. |
+| `go/internal/store/database_startup.go:484` — Move draft recovery remains saved | ERROR | Draft decode or merge failure leaves the rejecting row intact; store Move writes and daemon startup delivery repeat recovery; repeats; tracked in #2072. |
+| `go/internal/store/database_writer.go:558` — could not establish store compatibility; refusing the operation | INFO for incompatible revision; ERROR otherwise | A typed incompatible revision is an expected refusal; metadata corruption, rollback and I/O failures need attention because writes, including asynchronous prompt history, can be lost. This applies to all callers. |

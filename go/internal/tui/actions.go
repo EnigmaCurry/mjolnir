@@ -128,6 +128,7 @@ const (
 	CommandIdPriorityFilter
 	CommandIdPriorityPreviousCard
 	CommandIdPriorityNextCard
+	CommandIdNotificationResume
 )
 
 var commandIdNames = [...]string{
@@ -226,6 +227,7 @@ var commandIdNames = [...]string{
 	"PriorityFilter",
 	"PriorityPreviousCard",
 	"PriorityNextCard",
+	"NotificationResume",
 }
 
 // String is the variant name, as Rust's derived Debug prints it.
@@ -923,7 +925,7 @@ func commandTable() []CommandSpec {
 				if dashboard.NotificationFormOwnsKeyboard() {
 					return AvailabilityHidden{}
 				}
-				return notificationAvailable(dashboard)
+				return priorityStreamAvailable(dashboard)
 			},
 		},
 		{
@@ -939,7 +941,7 @@ func commandTable() []CommandSpec {
 				if dashboard.NotificationFormOwnsKeyboard() {
 					return AvailabilityHidden{}
 				}
-				return notificationAvailable(dashboard)
+				return priorityStreamAvailable(dashboard)
 			},
 		},
 		{
@@ -1996,6 +1998,15 @@ func spec(id CommandId) *CommandSpec {
 	panic("every CommandId has one entry in COMMANDS")
 }
 
+// priorityStreamAvailable is for commands that move the whole stream, which
+// need cards but not a selected one.
+func priorityStreamAvailable(dashboard *DashboardState) Availability {
+	if len(dashboard.priorityDeck()) == 0 {
+		return AvailabilityHidden{}
+	}
+	return AvailabilityReady{}
+}
+
 func notificationAvailable(dashboard *DashboardState) Availability {
 	if len(dashboard.notificationEntries()) == 0 {
 		return AvailabilityHidden{}
@@ -2365,7 +2376,7 @@ func (d *DashboardState) dispatchCommandInner(id CommandId) DashboardAction {
 			}
 		}
 		return DashboardActionNone{}
-	case CommandIdNotificationOpen, CommandIdNotificationSend, CommandIdNotificationRestore,
+	case CommandIdNotificationOpen, CommandIdNotificationResume, CommandIdNotificationSend, CommandIdNotificationRestore,
 		CommandIdNotificationDefault, CommandIdNotificationPreviousMessage, CommandIdNotificationNextMessage:
 		return d.notificationAction(id)
 	case CommandIdNotificationClear:
