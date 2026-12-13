@@ -51,7 +51,7 @@
 // the first /mj command, and everything stops with the pi session.
 
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Editor, type EditorTheme, Markdown, matchesKey, Text, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { Editor, type EditorTheme, Input, Markdown, matchesKey, Text, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -97,6 +97,18 @@ import {
   type ThreadOverlayHandle,
 } from "./elicitation.ts";
 import { cleanColored, cleanLine, cleanMessage, cleanName, cleanOfficer, cleanRow, cleanSettings, createStreamCleaner, endStyled } from "./display.ts";
+import {
+  ChecklistDialogModel,
+  computeThreadDialogBudget,
+  computeThreadSubagentBudgetForDialog,
+  ConfirmDialogModel,
+  formatFormContextLines,
+  layoutInputDialog,
+  SelectDialogModel,
+  type ConfirmChoiceHit,
+  type DialogItemHit,
+  type FormContextBlock,
+} from "./dialog.ts";
 import {
   classifyFrame,
   HEALTHY_STREAM_MS,
@@ -659,6 +671,14 @@ export default function (pi: ExtensionAPI) {
     options: string[],
     opts?: Parameters<ExtensionContext["ui"]["select"]>[2],
   ): Promise<string | undefined> {
+    const host = activeThreadDialogHost();
+    if (host) {
+      const shown = options.map(cleanLine);
+      const picked = await host.select(cleanMessage(title), shown, opts?.signal);
+      if (picked === undefined) return undefined;
+      const at = shown.indexOf(picked);
+      return at < 0 ? undefined : options[at];
+    }
     const shown = options.map(cleanLine);
     const picked = await ctx.ui.select(cleanMessage(title), shown, opts);
     if (picked === undefined) return undefined;
@@ -672,6 +692,8 @@ export default function (pi: ExtensionAPI) {
     placeholder?: string,
     opts?: Parameters<ExtensionContext["ui"]["input"]>[2],
   ): Promise<string | undefined> {
+    const host = activeThreadDialogHost();
+    if (host) return host.input(cleanMessage(title), placeholder === undefined ? undefined : cleanLine(placeholder), opts?.signal);
     return ctx.ui.input(cleanMessage(title), placeholder === undefined ? undefined : cleanLine(placeholder), opts);
   }
 
@@ -681,6 +703,8 @@ export default function (pi: ExtensionAPI) {
     message: string,
     opts?: Parameters<ExtensionContext["ui"]["confirm"]>[2],
   ): Promise<boolean> {
+    const host = activeThreadDialogHost();
+    if (host) return host.confirm(cleanMessage(title), cleanMessage(message), opts?.signal);
     return ctx.ui.confirm(cleanMessage(title), cleanMessage(message), opts);
   }
 
@@ -1519,7 +1543,7 @@ export default function (pi: ExtensionAPI) {
         reportAttention(ctx, `restored ${chosen.who}'s ${chosen.tag}`, "accent", flashCb);
       }
     };
-    if (threadClose) await aside(run);
+    if (threadClose) await dockDialog(run);
     else await run();
   }
 
@@ -1598,7 +1622,7 @@ export default function (pi: ExtensionAPI) {
       }
       refresh();
     };
-    if (threadClose) await aside(run);
+    if (threadClose) await dockDialog(run);
     else await run();
   }
 
@@ -2867,7 +2891,7 @@ export default function (pi: ExtensionAPI) {
     }
     const where = row ? ` on ${row.target_id}` : "";
     const yes = ctx.hasUI
-      ? await aside(() => uiConfirm(ctx,
+      ? await dockDialog(() => uiConfirm(ctx,
           `Resume "${a.title}"?`,
           `It is ${phase(row)}. Resuming restores its checkpoint${where}` +
             (prompt ? ", then sends what you typed." : "."),
@@ -3497,6 +3521,8 @@ export default function (pi: ExtensionAPI) {
     signal?: AbortSignal,
   ): Promise<boolean[] | undefined> {
     if (signal?.aborted) return Promise.resolve(undefined);
+    const host = activeThreadDialogHost();
+    if (host) return host.checklist(cleanMessage(title), items.map(cleanLine), escape, signal);
     return ctx.ui.custom<boolean[] | undefined>((tui, theme, keybindings, done) => {
       const checked = items.map(() => false);
       let at = 0;
@@ -3756,7 +3782,7 @@ export default function (pi: ExtensionAPI) {
     answering = true;
     refresh();
     try {
-      await aside(() => answerNow(ctx, ref, opts));
+      await dockDialog(() => answerNow(ctx, ref, opts));
     } finally {
       answering = false;
       refresh();
@@ -3844,6 +3870,7 @@ export default function (pi: ExtensionAPI) {
         }
       } catch (e) {
         const msg = `mj: the answer was not taken: ${(e as Error).message}`;
+        activeThreadDialogHost()?.flash(msg, "error");
         if (THREAD_VIEW && attached?.id === row.id) note([msg]);
         return notify(ctx, msg, "error");
       }
@@ -3889,9 +3916,15 @@ export default function (pi: ExtensionAPI) {
     // "Proposed plan", which the attached session's chat shows; it can come a
     // moment after the review, so it is not waited for here.
     const planShown = /^Review the agent's plan/.test(reqMessage) && sessionId !== undefined && attached?.id === sessionId;
-    if (long && !planShown && !formsWritten.has(request.id)) {
-      formsWritten.add(request.id);
-      if (live) pi.appendEntry("mj-form", { title: safeSessionTitle, heading: reqTitle || "A question", text: reqMessage });
+    const formHost = activeThreadDialogHost();
+    const baseContext: FormContextBlock[] = [];
+    if (long && !planShown) {
+      if (formHost) {
+        baseContext.push({ heading: reqTitle || "A question", text: reqMessage });
+      } else if (!formsWritten.has(request.id)) {
+        formsWritten.add(request.id);
+        if (live) pi.appendEntry("mj-form", { title: safeSessionTitle, heading: reqTitle || "A question", text: reqMessage });
+      }
     }
     const head = long
       ? [`${safeSessionTitle} asks: ${reqTitle || "a question"} (${planShown ? "the proposed plan is above" : "read it above"})`, reqDescription]
@@ -3915,99 +3948,112 @@ export default function (pi: ExtensionAPI) {
     // Which question of how many, when there are several; whether one may
     // be left unanswered shows as the "(leave it unanswered)" choice.
     const asked = fields.filter((f) => !companionIds.has(f.id));
-    for (const f of fields) {
-      if (signal?.aborted) return "closed";
-      if (companionIds.has(f.id)) continue;
-      const count = asked.length > 1 ? `${asked.indexOf(f) + 1} of ${asked.length}: ` : "";
-      const companion = companions.get(f.id);
-      const detail = companion?.custom_answer_option != null && companion.custom_answer_option !== ALONGSIDE_OPTION;
-      const fTitle = sanitizeTerminalLine(f.title);
-      const fDesc = f.description ? sanitizeTerminalText(f.description, { preserveNewlines: true }) : "";
-      const opts = f.options ?? [];
-      const labels = buildOptionLabels(opts, [OWN, SKIP, DECLINE]);
-      const previews = formatOptionPreviews(opts);
-      let previewHint = "";
-      if (previews) {
-        if (previews.inline) {
-          previewHint = `\n\n${previews.text}`;
+    try {
+      for (const f of fields) {
+        if (signal?.aborted) return "closed";
+        if (companionIds.has(f.id)) continue;
+        const count = asked.length > 1 ? `${asked.indexOf(f) + 1} of ${asked.length}: ` : "";
+        const companion = companions.get(f.id);
+        const detail = companion?.custom_answer_option != null && companion.custom_answer_option !== ALONGSIDE_OPTION;
+        const fTitle = sanitizeTerminalLine(f.title);
+        const fDesc = f.description ? sanitizeTerminalText(f.description, { preserveNewlines: true }) : "";
+        const opts = f.options ?? [];
+        const labels = buildOptionLabels(opts, [OWN, SKIP, DECLINE]);
+        const previews = formatOptionPreviews(opts);
+        const fieldContext = [...baseContext];
+        let previewHint = "";
+        if (previews) {
+          if (previews.inline) {
+            previewHint = `\n\n${previews.text}`;
+          } else {
+            if (formHost) {
+              fieldContext.push({ heading: `${fTitle || "Options"} — option previews`, text: previews.text });
+            } else {
+              const previewKey = `${request.id}:${f.id}:previews`;
+              if (!formsWritten.has(previewKey)) {
+                formsWritten.add(previewKey);
+                if (live) pi.appendEntry("mj-form", { title: safeSessionTitle, heading: `${fTitle || "Options"} — option previews`, text: previews.text });
+              }
+            }
+            previewHint = " (see option previews above)";
+          }
+        }
+        formHost?.setFormContext(fieldContext);
+        const question = `${head}\n\n${count}${fTitle}${fDesc ? `: ${fDesc}` : ""}${previewHint}`;
+        if (f.kind === "single_select" || f.kind === "boolean") {
+          const choices = f.kind === "boolean" ? ["Yes", "No"] : labels;
+          const extra = [...(companion && !detail ? [OWN] : []), ...(f.required ? [] : [SKIP]), DECLINE];
+          const picked = await uiSelect(ctx, question, [...choices, ...extra], { signal });
+          if (signal?.aborted) return "closed";
+          if (picked === undefined) return undefined;
+          if (picked === DECLINE) return "decline";
+          if (picked === SKIP) continue;
+          if (picked === OWN) {
+            const own = await text(companion!, false);
+            if (signal?.aborted) return "closed";
+            if (own === undefined) return undefined;
+            if (own) content[companion!.id] = own;
+            continue;
+          }
+          if (f.kind === "boolean") {
+            content[f.id] = picked === "Yes";
+            continue;
+          }
+          const idx = labels.indexOf(picked);
+          if (idx < 0) return undefined;
+          const option = opts[idx];
+          content[f.id] = option.value;
+          if (companion && detail && companion.custom_answer_option === option.value) {
+            const more = await text(companion, true);
+            if (signal?.aborted) return "closed";
+            if (more === undefined) return undefined;
+            if (more) content[companion.id] = more;
+          }
+        } else if (f.kind === "multi_select") {
+          const checked = await checklist(ctx, question, labels, "decline to answer", signal);
+          if (signal?.aborted) return "closed";
+          if (checked === undefined) return undefined;
+          const values = opts.filter((_, i) => checked[i]).map((o) => o.value);
+          if (values.length) content[f.id] = values;
+          if (companion && !detail) {
+            const own = await text(companion, true);
+            if (signal?.aborted) return "closed";
+            if (own === undefined) return undefined;
+            if (own) content[companion.id] = own;
+          }
+        } else if (f.kind === "integer" || f.kind === "number") {
+          for (;;) {
+            if (signal?.aborted) return "closed";
+            const raw = await uiInput(ctx, question, f.required ? "" : "Enter to skip", { signal });
+            if (signal?.aborted) return "closed";
+            if (raw === undefined) return undefined;
+            if (!raw.trim() && !f.required) break;
+            const n = Number(raw.trim());
+            const bad =
+              !Number.isFinite(n) || (f.kind === "integer" && !Number.isInteger(n)) ||
+              (f.minimum !== undefined && n < f.minimum) || (f.maximum !== undefined && n > f.maximum);
+            if (!bad) {
+              content[f.id] = n;
+              break;
+            }
+            const warnMsg =
+              `mj: ${fTitle} takes ${f.kind === "integer" ? "a whole number" : "a number"}` +
+              `${f.minimum !== undefined ? ` from ${f.minimum}` : ""}${f.maximum !== undefined ? ` to ${f.maximum}` : ""}`;
+            formHost?.flash(warnMsg, "warning");
+            notify(ctx, warnMsg, "warning");
+          }
         } else {
-          const previewKey = `${request.id}:${f.id}:previews`;
-          if (!formsWritten.has(previewKey)) {
-            formsWritten.add(previewKey);
-            if (live) pi.appendEntry("mj-form", { title: safeSessionTitle, heading: `${fTitle || "Options"} — option previews`, text: previews.text });
-          }
-          previewHint = " (see option previews above)";
+          const got = await uiInput(ctx, question, f.required ? "" : "Enter to skip", { signal });
+          if (signal?.aborted) return "closed";
+          if (got === undefined) return undefined;
+          if (got.trim()) content[f.id] = got.trim();
         }
       }
-      const question = `${head}\n\n${count}${fTitle}${fDesc ? `: ${fDesc}` : ""}${previewHint}`;
-      if (f.kind === "single_select" || f.kind === "boolean") {
-        const choices = f.kind === "boolean" ? ["Yes", "No"] : labels;
-        const extra = [...(companion && !detail ? [OWN] : []), ...(f.required ? [] : [SKIP]), DECLINE];
-        const picked = await uiSelect(ctx, question, [...choices, ...extra], { signal });
-        if (signal?.aborted) return "closed";
-        if (picked === undefined) return undefined;
-        if (picked === DECLINE) return "decline";
-        if (picked === SKIP) continue;
-        if (picked === OWN) {
-          const own = await text(companion!, false);
-          if (signal?.aborted) return "closed";
-          if (own === undefined) return undefined;
-          if (own) content[companion!.id] = own;
-          continue;
-        }
-        if (f.kind === "boolean") {
-          content[f.id] = picked === "Yes";
-          continue;
-        }
-        const idx = labels.indexOf(picked);
-        if (idx < 0) return undefined;
-        const option = opts[idx];
-        content[f.id] = option.value;
-        if (companion && detail && companion.custom_answer_option === option.value) {
-          const more = await text(companion, true);
-          if (signal?.aborted) return "closed";
-          if (more === undefined) return undefined;
-          if (more) content[companion.id] = more;
-        }
-      } else if (f.kind === "multi_select") {
-        const checked = await checklist(ctx, question, labels, "decline to answer", signal);
-        if (signal?.aborted) return "closed";
-        if (checked === undefined) return undefined;
-        const values = opts.filter((_, i) => checked[i]).map((o) => o.value);
-        if (values.length) content[f.id] = values;
-        if (companion && !detail) {
-          const own = await text(companion, true);
-          if (signal?.aborted) return "closed";
-          if (own === undefined) return undefined;
-          if (own) content[companion.id] = own;
-        }
-      } else if (f.kind === "integer" || f.kind === "number") {
-        for (;;) {
-          if (signal?.aborted) return "closed";
-          const raw = await uiInput(ctx, question, f.required ? "" : "Enter to skip", { signal });
-          if (signal?.aborted) return "closed";
-          if (raw === undefined) return undefined;
-          if (!raw.trim() && !f.required) break;
-          const n = Number(raw.trim());
-          const bad =
-            !Number.isFinite(n) || (f.kind === "integer" && !Number.isInteger(n)) ||
-            (f.minimum !== undefined && n < f.minimum) || (f.maximum !== undefined && n > f.maximum);
-          if (!bad) {
-            content[f.id] = n;
-            break;
-          }
-          notify(ctx, `mj: ${fTitle} takes ${f.kind === "integer" ? "a whole number" : "a number"}` +
-            `${f.minimum !== undefined ? ` from ${f.minimum}` : ""}${f.maximum !== undefined ? ` to ${f.maximum}` : ""}`, "warning");
-        }
-      } else {
-        const got = await uiInput(ctx, question, f.required ? "" : "Enter to skip", { signal });
-        if (signal?.aborted) return "closed";
-        if (got === undefined) return undefined;
-        if (got.trim()) content[f.id] = got.trim();
-      }
+      if (signal?.aborted) return "closed";
+      return content;
+    } finally {
+      formHost?.setFormContext([]);
     }
-    if (signal?.aborted) return "closed";
-    return content;
   }
 
   function recipeText(chosen: (typeof TOOLSETS)[number][]): string {
@@ -4191,9 +4237,19 @@ export default function (pi: ExtensionAPI) {
    * thread, and its agent works on underneath. Esc pops out (the session
    * goes on in the background, as it always does); F1 is the map.
    */
+  interface ThreadDialogHost {
+    select(title: string, options: string[], signal?: AbortSignal): Promise<string | undefined>;
+    checklist(title: string, items: string[], escapeLabel?: string, signal?: AbortSignal): Promise<boolean[] | undefined>;
+    input(title: string, placeholder?: string, signal?: AbortSignal): Promise<string | undefined>;
+    confirm(title: string, message: string, signal?: AbortSignal): Promise<boolean>;
+    setFormContext(blocks: FormContextBlock[]): void;
+    flash(text: string, tone?: "accent" | "warning" | "error"): void;
+  }
+
   const THREAD_VIEW = true;
   let threadRedraw: (() => void) | undefined;
   let threadClose: (() => void) | undefined;
+  let threadDialogHost: ThreadDialogHost | undefined;
   const overlayGate = createThreadOverlayGate({
     onRestore: () => threadRedraw?.(),
     onReadyToAsk: () => {
@@ -4201,9 +4257,18 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  /** A dialog over the view: the view is hidden while it is open, and any question that arrived meanwhile opens once it closes. */
+  function activeThreadDialogHost(): ThreadDialogHost | undefined {
+    return threadDialogHost && !overlayGate.isHidden ? threadDialogHost : undefined;
+  }
+
+  /** An external full-screen screen over the view (F2/F3/face): hides the view while open and re-checks pending questions on close. */
   function aside<T>(fn: () => Promise<T>): Promise<T> {
     return overlayGate.aside(fn);
+  }
+
+  /** An in-thread dialog scope (questions, decisions, copy pick, resume): keeps the thread visible above the docked dialog while holding modal exclusivity. */
+  function dockDialog<T>(fn: () => Promise<T>): Promise<T> {
+    return overlayGate.aside(fn, { hideOverlay: false });
   }
 
   /** Run a shell line in the attached session: its block shows in the conversation. */
@@ -4355,6 +4420,254 @@ export default function (pi: ExtensionAPI) {
         flashTimer.unref?.();
         tui.requestRender();
       };
+      type ActiveDockedDialog = {
+        desiredRows(width: number): number;
+        render(
+          width: number,
+          maxRows: number,
+        ): {
+          lines: string[];
+          help: string;
+          itemHits?: DialogItemHit[];
+          confirmHits?: ConfirmChoiceHit[];
+          scrollable?: boolean;
+        };
+        handleInput(data: string): void;
+        handleClick?(dialogRow: number, x: number): boolean;
+        handleWheel?(deltaUp: number): boolean;
+        setFocused?(focused: boolean): void;
+        cancel(): void;
+      };
+      let activeDialog: ActiveDockedDialog | undefined;
+      let formContextBlocks: FormContextBlock[] = [];
+      let dialogStartRow = 0;
+      let dialogHeight = 0;
+      let dialogItemHits: DialogItemHit[] = [];
+      let dialogConfirmHits: ConfirmChoiceHit[] = [];
+      let dialogScrollable = false;
+      const wrapDialogLine = (text: string, width: number): string[] => wrapTextWithAnsi(text, Math.max(1, width));
+
+      const mountDialog = <T>(
+        signal: AbortSignal | undefined,
+        defaultAbortValue: T,
+        factory: (finish: (value: T) => void) => Omit<ActiveDockedDialog, "cancel">,
+      ): Promise<T> => {
+        if (closed || signal?.aborted) return Promise.resolve(defaultAbortValue);
+        if (openTool) closeToolDetail();
+        if (flash?.tone === "accent") {
+          if (flashTimer) {
+            clearTimeout(flashTimer);
+            flashTimer = undefined;
+          }
+          flash = undefined;
+        }
+        activeDialog?.cancel();
+        return new Promise<T>((resolve) => {
+          let settled = false;
+          let dlg!: ActiveDockedDialog;
+          const finish = (value: T): void => {
+            if (settled) return;
+            settled = true;
+            signal?.removeEventListener("abort", onAbort);
+            if (activeDialog === dlg) {
+              activeDialog.setFocused?.(false);
+              activeDialog = undefined;
+              (editor as unknown as { focused: boolean }).focused = component.focused;
+            }
+            tui.requestRender();
+            resolve(value);
+          };
+          const onAbort = () => finish(defaultAbortValue);
+          signal?.addEventListener("abort", onAbort, { once: true });
+          const body = factory(finish);
+          dlg = {
+            ...body,
+            cancel: () => finish(defaultAbortValue),
+          };
+          activeDialog = dlg;
+          (editor as unknown as { focused: boolean }).focused = false;
+          dlg.setFocused?.(component.focused);
+          if (signal?.aborted) queueMicrotask(onAbort);
+          tui.requestRender();
+        });
+      };
+
+      const dialogHost: ThreadDialogHost = {
+        select(title, options, signal) {
+          return mountDialog<string | undefined>(signal, undefined, (finish) => {
+            const model = new SelectDialogModel(title, options);
+            return {
+              desiredRows: (width) => model.desiredRows(width, wrapDialogLine),
+              render: (width, maxRows) =>
+                model.render({ width, maxRows, theme, wrap: wrapDialogLine, truncate: truncateToWidth }),
+              handleInput(data) {
+                if (keybindings.matches(data, "tui.select.up") || matchesKey(data, "up")) {
+                  model.move(-1, true);
+                } else if (keybindings.matches(data, "tui.select.down") || matchesKey(data, "down")) {
+                  model.move(1, true);
+                } else if (matchesKey(data, "home")) {
+                  model.moveTo(0);
+                } else if (matchesKey(data, "end")) {
+                  model.moveTo(model.options.length - 1);
+                } else if (keybindings.matches(data, "tui.select.confirm") || matchesKey(data, "enter")) {
+                  finish(model.currentOption());
+                } else if (
+                  keybindings.matches(data, "tui.select.cancel") ||
+                  matchesKey(data, "escape") ||
+                  matchesKey(data, "ctrl+c")
+                ) {
+                  finish(undefined);
+                }
+              },
+              handleClick(dialogRow) {
+                const hit = dialogItemHits.find((h) => h.dialogRow === dialogRow);
+                if (!hit) return false;
+                model.moveTo(hit.index);
+                finish(model.currentOption());
+                return true;
+              },
+              handleWheel(deltaUp) {
+                return model.move(deltaUp > 0 ? -1 : 1, false);
+              },
+            };
+          });
+        },
+        checklist(title, items, escapeLabel = "skip", signal) {
+          return mountDialog<boolean[] | undefined>(signal, undefined, (finish) => {
+            const model = new ChecklistDialogModel(title, items, escapeLabel);
+            return {
+              desiredRows: (width) => model.desiredRows(width, wrapDialogLine),
+              render: (width, maxRows) =>
+                model.render({ width, maxRows, theme, wrap: wrapDialogLine, truncate: truncateToWidth }),
+              handleInput(data) {
+                if (keybindings.matches(data, "tui.select.up") || matchesKey(data, "up")) {
+                  model.move(-1);
+                } else if (keybindings.matches(data, "tui.select.down") || matchesKey(data, "down")) {
+                  model.move(1);
+                } else if (data === " ") {
+                  model.toggle();
+                } else if (keybindings.matches(data, "tui.select.confirm") || matchesKey(data, "enter")) {
+                  finish([...model.checked]);
+                } else if (
+                  keybindings.matches(data, "tui.select.cancel") ||
+                  matchesKey(data, "escape") ||
+                  matchesKey(data, "ctrl+c")
+                ) {
+                  finish(undefined);
+                }
+              },
+              handleClick(dialogRow) {
+                const hit = dialogItemHits.find((h) => h.dialogRow === dialogRow);
+                if (!hit) return false;
+                model.toggle(hit.index);
+                return true;
+              },
+              handleWheel(deltaUp) {
+                return model.move(deltaUp > 0 ? -1 : 1);
+              },
+            };
+          });
+        },
+        input(title, placeholder, signal) {
+          return mountDialog<string | undefined>(signal, undefined, (finish) => {
+            const inputField = new Input();
+            inputField.onSubmit = (val) => finish(val);
+            inputField.onEscape = () => finish(undefined);
+            return {
+              desiredRows: (width) =>
+                layoutInputDialog({
+                  title,
+                  placeholder,
+                  width,
+                  maxRows: 100,
+                  theme,
+                  wrap: wrapDialogLine,
+                  truncate: truncateToWidth,
+                }).titleLines.length + 1,
+              render: (width, maxRows) => {
+                const laid = layoutInputDialog({
+                  title,
+                  placeholder,
+                  width,
+                  maxRows,
+                  theme,
+                  wrap: wrapDialogLine,
+                  truncate: truncateToWidth,
+                });
+                const inputLines = inputField.render(Math.max(1, width - 2)).map((line) => ` ${line}`);
+                return {
+                  lines: [...laid.titleLines, ...inputLines].slice(0, maxRows),
+                  help: laid.help,
+                };
+              },
+              handleInput(data) {
+                if (matchesKey(data, "ctrl+c")) {
+                  finish(undefined);
+                  return;
+                }
+                inputField.handleInput(data);
+              },
+              setFocused(focused) {
+                (inputField as unknown as { focused: boolean }).focused = focused;
+              },
+            };
+          });
+        },
+        confirm(title, message, signal) {
+          return mountDialog<boolean>(signal, false, (finish) => {
+            const model = new ConfirmDialogModel(title, message, true);
+            return {
+              desiredRows: (width) => model.desiredRows(width, wrapDialogLine),
+              render: (width, maxRows) => {
+                const rendered = model.render({ width, maxRows, theme, wrap: wrapDialogLine, truncate: truncateToWidth });
+                return {
+                  lines: rendered.lines,
+                  help: rendered.help,
+                  confirmHits: rendered.choiceHits,
+                };
+              },
+              handleInput(data) {
+                if (
+                  matchesKey(data, "left") ||
+                  matchesKey(data, "right") ||
+                  matchesKey(data, "up") ||
+                  matchesKey(data, "down") ||
+                  matchesKey(data, "tab")
+                ) {
+                  model.toggle();
+                } else if (data === "y" || data === "Y") {
+                  finish(true);
+                } else if (data === "n" || data === "N") {
+                  finish(false);
+                } else if (keybindings.matches(data, "tui.select.confirm") || matchesKey(data, "enter")) {
+                  finish(model.selected);
+                } else if (
+                  keybindings.matches(data, "tui.select.cancel") ||
+                  matchesKey(data, "escape") ||
+                  matchesKey(data, "ctrl+c")
+                ) {
+                  finish(false);
+                }
+              },
+              handleClick(dialogRow, x) {
+                const hit = dialogConfirmHits.find((h) => h.dialogRow === dialogRow && x >= h.startX && x < h.endX);
+                if (!hit) return false;
+                finish(hit.value);
+                return true;
+              },
+            };
+          });
+        },
+        setFormContext(blocks) {
+          formContextBlocks = blocks.slice();
+          if (formContextBlocks.length > 0) scroll = 0;
+          if (!closed) tui.requestRender();
+        },
+        flash(text, tone = "accent") {
+          showFlash(text, tone);
+        },
+      };
+
       const end = (how: "back" | "map" | "gone") => {
         if (closed) return;
         closed = true;
@@ -4364,12 +4677,16 @@ export default function (pi: ExtensionAPI) {
         flashTimer = undefined;
         if (subagentExpiryTimer) clearTimeout(subagentExpiryTimer);
         subagentExpiryTimer = undefined;
+        if (threadDialogHost === dialogHost) threadDialogHost = undefined;
+        formContextBlocks = [];
+        activeDialog?.cancel();
         threadRedraw = undefined;
         threadClose = undefined;
         overlayGate.unmount(handle);
         handle = undefined;
         finish(how);
       };
+      threadDialogHost = dialogHost;
       threadRedraw = () => tui.requestRender();
       threadClose = () => end("gone");
       // The console's own session (MJ_PI_ROOT): there is no pi to go back to.
@@ -4450,7 +4767,7 @@ export default function (pi: ExtensionAPI) {
             return;
           }
           const labels = choices.map((c) => cleanLine(c.label));
-          const chosenLabel = await aside(() => uiSelect(ctx, "Copy which entry?", labels));
+          const chosenLabel = await dockDialog(() => uiSelect(ctx, "Copy which entry?", labels));
           if (!chosenLabel) return;
           const picked = choices[labels.indexOf(chosenLabel)];
           if (!picked) return;
@@ -4545,7 +4862,12 @@ export default function (pi: ExtensionAPI) {
         },
         set focused(v: boolean) {
           this._focused = v;
-          (editor as unknown as { focused: boolean }).focused = v;
+          if (activeDialog) {
+            (editor as unknown as { focused: boolean }).focused = false;
+            activeDialog.setFocused?.(v);
+          } else {
+            (editor as unknown as { focused: boolean }).focused = v;
+          }
         },
         invalidate() {
           renderedEntries.clear();
@@ -4603,17 +4925,19 @@ export default function (pi: ExtensionAPI) {
           }
           const row = sessions.get(a.id);
           const officer = officerOf(a.id);
-          const input = editor.render(width);
+          const input = activeDialog ? [] : editor.render(width);
           const attentionState = currentAttentionState();
           const attentionItems = attentionState.visible;
-          const hasAttentionItems = attentionItems.length > 0 || attentionState.hidden.length > 0;
-          // Leave room for the header, rules, attention strip, input, help, and conversation.
-          const maxSubRows = computeThreadSubagentBudget({
-            rows,
-            inputRows: input.length,
-            hasAttentionItems,
-            maxSubagentCap: MAX_ABOARD_SUBAGENT_ROWS,
-          });
+          const hasAttentionItems = !activeDialog && (attentionItems.length > 0 || attentionState.hidden.length > 0);
+          // Leave room for the header, rules, attention strip, input/dialog, help, and conversation.
+          const maxSubRows = activeDialog
+            ? computeThreadSubagentBudgetForDialog({ rows, maxSubagentCap: MAX_ABOARD_SUBAGENT_ROWS })
+            : computeThreadSubagentBudget({
+                rows,
+                inputRows: input.length,
+                hasAttentionItems,
+                maxSubagentCap: MAX_ABOARD_SUBAGENT_ROWS,
+              });
           const now = Date.now();
           const aboardKey = `${feedRevision}:${officersRevision}:${maxSubRows}:${expiryGeneration}`;
           if (aboardKey !== cachedAboardKey) {
@@ -4777,18 +5101,67 @@ export default function (pi: ExtensionAPI) {
           const attachedQuestionInStrip = shownAttentionItems.some(
             (i) => i.sessionId === a.id && (i.kind === "question" || i.kind === "form"),
           );
-          if (pendingForm && !answering && !attachedFormInStrip) {
-            const asks = [
-              `? ${sanitizeTerminalLine((pendingForm.message ?? "the agent has a question for you").split("\n")[0]) || "the agent has a question for you"} (/answer to answer it)`,
-              ...formQuestions(row!).map((q) => `  · ${q}`),
-            ];
-            for (const line of asks) body.push(...wrapIndented(line, width, "").map((p) => theme.fg("warning", p)));
-          } else if (!pendingForm && row?.attention === "needs_input" && !answering && !attachedQuestionInStrip && row.notification_card !== null) {
-            body.push(...wrapIndented("? its reply above asks you something: type your answer", width, "").map((p) => theme.fg("warning", p)));
+          if (!activeDialog) {
+            if (pendingForm && !answering && !attachedFormInStrip) {
+              const asks = [
+                `? ${sanitizeTerminalLine((pendingForm.message ?? "the agent has a question for you").split("\n")[0]) || "the agent has a question for you"} (/answer to answer it)`,
+                ...formQuestions(row!).map((q) => `  · ${q}`),
+              ];
+              for (const line of asks) body.push(...wrapIndented(line, width, "").map((p) => theme.fg("warning", p)));
+            } else if (!pendingForm && row?.attention === "needs_input" && !answering && !attachedQuestionInStrip && row.notification_card !== null) {
+              body.push(...wrapIndented("? its reply above asks you something: type your answer", width, "").map((p) => theme.fg("warning", p)));
+            }
           }
           for (const lines of a.notes) for (const line of lines) body.push(...wrapIndented(line, width, "  ").map((p) => theme.fg("dim", p)));
           if (a.pending.length) body.push(theme.fg("dim", `${a.pending.length} prompt${a.pending.length > 1 ? "s" : ""} waiting to be sent`));
           if (a.problem) body.push(...wrapIndented(cleanLine(a.problem), width, "").map((p) => theme.fg("error", p)));
+          if (formContextBlocks.length > 0) {
+            body.push(...formatFormContextLines(formContextBlocks, { width, theme, wrap: wrapDialogLine }));
+          }
+          const fit = (line: string) => {
+            const cut = truncateToWidth(line, width);
+            return cut + " ".repeat(Math.max(0, width - visibleWidth(cut)));
+          };
+          if (activeDialog) {
+            const desiredDialogRows = activeDialog.desiredRows(width);
+            const budget = computeThreadDialogBudget({ rows, topRows, desiredDialogRows });
+            const renderedDialog = activeDialog.render(width, budget.maxDialogRows);
+            const dialogLines = renderedDialog.lines;
+            const room = Math.max(1, rows - topRows - dialogLines.length - 2);
+            visibleAttentionHits = [];
+            editorStartRow = rows;
+            editorHeight = 0;
+            dialogStartRow = topRows + room + 1;
+            dialogHeight = dialogLines.length;
+            dialogItemHits = renderedDialog.itemHits ?? [];
+            dialogConfirmHits = renderedDialog.confirmHits ?? [];
+            dialogScrollable = Boolean(renderedDialog.scrollable);
+            lastBodyLength = body.length;
+            lastRoom = room;
+            lastMaxScroll = Math.max(0, body.length - room);
+            scroll = Math.min(scroll, lastMaxScroll);
+            const from = Math.max(0, body.length - room - scroll);
+            const shown = body.slice(from, from + room);
+            const top = from > 0 ? theme.fg("dim", `… ${from} lines above`) : "";
+            if (top && shown.length) shown[0] = top;
+            const padTop = Math.max(0, room - shown.length);
+            while (shown.length < room) shown.unshift("");
+            visibleToolHits = projectToolHits(bodyToolHits, {
+              topRows,
+              room,
+              from,
+              padTop,
+              hasAboveBanner: from > 0,
+            });
+            const dialogRule = theme.fg("accent", "─".repeat(width));
+            const dialogHelp = flash ? theme.fg(flash.tone, flash.text) : theme.fg("dim", renderedDialog.help);
+            return [...headerLines, rule, ...shown, dialogRule, ...dialogLines, dialogHelp].map(fit).slice(0, rows);
+          }
+          dialogStartRow = rows;
+          dialogHeight = 0;
+          dialogItemHits = [];
+          dialogConfirmHits = [];
+          dialogScrollable = false;
           const leave = atHome ? "/quit ends the console (it goes on)" : ROOT ? "esc or ctrl+d back to the console's session (it goes on)" : "esc or ctrl+d back to pi (it goes on)";
           const help = flash
             ? theme.fg(flash.tone, flash.text)
@@ -4820,10 +5193,6 @@ export default function (pi: ExtensionAPI) {
             padTop,
             hasAboveBanner: from > 0,
           });
-          const fit = (line: string) => {
-            const cut = truncateToWidth(line, width);
-            return cut + " ".repeat(Math.max(0, width - visibleWidth(cut)));
-          };
           const stripBlock = showStripTopRule ? [rule, ...strip.lines] : strip.lines;
           return [...headerLines, rule, ...shown, ...stripBlock, rule, ...input, help].map(fit).slice(0, rows);
         },
@@ -4846,6 +5215,23 @@ export default function (pi: ExtensionAPI) {
             ) {
               closeToolDetail();
               return { handled: true, render: true };
+            }
+            return undefined;
+          }
+          if (activeDialog) {
+            const inDialog = dialogHeight > 0 && event.y >= dialogStartRow && event.y < dialogStartRow + dialogHeight;
+            if (event.type === "wheel") {
+              const deltaUp = -(event.wheelDelta ?? 0);
+              if (inDialog && dialogScrollable && activeDialog.handleWheel) {
+                const changed = deltaUp !== 0 && activeDialog.handleWheel(deltaUp);
+                return { handled: true, render: changed };
+              }
+              const changed = deltaUp !== 0 && stepScroll(deltaUp);
+              return { handled: true, render: changed };
+            }
+            if (inDialog && event.type === "click" && event.button === "left") {
+              const handled = Boolean(activeDialog.handleClick?.(event.y - dialogStartRow, event.x));
+              if (handled) return { handled: true, render: true };
             }
             return undefined;
           }
@@ -4920,6 +5306,28 @@ export default function (pi: ExtensionAPI) {
             } else if (matchesKey(data, "end") || data === "G") {
               detailScroll = detailMaxScroll;
             }
+            tui.requestRender();
+            return;
+          }
+          if (activeDialog) {
+            if (flash) {
+              if (flashTimer) {
+                clearTimeout(flashTimer);
+                flashTimer = undefined;
+              }
+              flash = undefined;
+            }
+            if (matchesKey(data, "pageUp")) {
+              stepScroll(10);
+              tui.requestRender();
+              return;
+            }
+            if (matchesKey(data, "pageDown")) {
+              stepScroll(-10);
+              tui.requestRender();
+              return;
+            }
+            activeDialog.handleInput(data);
             tui.requestRender();
             return;
           }
@@ -6081,6 +6489,7 @@ export default function (pi: ExtensionAPI) {
     clearAutoAskRetry();
     activeFormWatch?.stop();
     activeFormWatch = undefined;
+    threadDialogHost = undefined;
     overlayGate.unmount();
     for (const shell of shells.values()) shell.fail(new Error("pi's session was replaced"));
     feed?.abort();

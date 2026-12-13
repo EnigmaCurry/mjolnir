@@ -579,6 +579,85 @@ test("ThreadOverlayGate hides a thread overlay that mounts mid-aside and wakes p
   assert.equal(gate.isMounted, false);
 });
 
+test("ThreadOverlayGate aside({ hideOverlay: false }) keeps mounted overlay visible while blocking concurrent auto-ask", async () => {
+  const events: string[] = [];
+  const scheduled: (() => void)[] = [];
+  let hidden = false;
+  const gate = createThreadOverlayGate({
+    onRestore: () => events.push("restore"),
+    onReadyToAsk: () => events.push("ready"),
+    schedule: (fn) => scheduled.push(fn),
+  });
+
+  gate.mount({
+    setHidden(v) {
+      hidden = v;
+      events.push(v ? "hide" : "show");
+    },
+    focus() {
+      events.push("focus");
+    },
+  });
+  scheduled.shift()!(); // initial ready
+  assert.deepEqual(events, ["ready"]);
+
+  await gate.aside(
+    async () => {
+      assert.equal(hidden, false, "overlay stays visible for docked dialog");
+      assert.equal(gate.isAside, true, "modal exclusivity still active");
+      assert.equal(gate.isHidden, false);
+      assert.equal(gate.canAutoAsk(true), false, "concurrent auto-ask blocked");
+
+      // Nested full-screen aside (hideOverlay: true) still hides & restores cleanly.
+      await gate.aside(async () => {
+        assert.equal(hidden, true);
+        assert.equal(gate.isHidden, true);
+      });
+      assert.equal(hidden, false);
+      assert.equal(gate.isHidden, false);
+      assert.equal(gate.isAside, true, "outer docked scope still holds modal gate");
+      assert.equal(scheduled.length, 0, "onReadyToAsk waits for outermost scope");
+    },
+    { hideOverlay: false },
+  );
+
+  assert.equal(hidden, false);
+  assert.equal(gate.isAside, false);
+  assert.equal(gate.isHidden, false);
+  assert.equal(gate.canAutoAsk(true), true);
+  assert.equal(scheduled.length, 1);
+  scheduled.shift()!();
+  assert.deepEqual(events, ["ready", "hide", "show", "focus", "restore", "ready"]);
+});
+
+test("ThreadOverlayGate aside({ hideOverlay: false }) started while unmounted still hides an overlay that mounts mid-dialog", async () => {
+  const gate = createThreadOverlayGate({ schedule: (fn) => fn() });
+  let hidden = false;
+  let release!: () => void;
+  const pending = gate.aside(
+    () =>
+      new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+    { hideOverlay: false },
+  );
+
+  assert.equal(gate.isAside, true);
+  assert.equal(gate.isHidden, true, "unmounted start protects native pi dialog from late mount");
+  gate.mount({
+    setHidden(v) {
+      hidden = v;
+    },
+  });
+  assert.equal(hidden, true);
+
+  release();
+  await pending;
+  assert.equal(hidden, false);
+  assert.equal(gate.isAside, false);
+  assert.equal(gate.isHidden, false);
+});
+
 test("pendingFormsInRow finds elicitations with or without notification_card and respects sub-agent ownership", () => {
   assert.deepEqual(pendingFormsInRow(undefined), []);
 

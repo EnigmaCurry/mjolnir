@@ -97,10 +97,21 @@ def strip_ansi(s):
 
 
 class MockServer:
-    def __init__(self, elic_delay=0.0, fail_first_elic_get=0):
+    def __init__(self, elic_delay=0.0, fail_first_elic_get=0, entries=None):
         self.seq = 1
         self.row = dict(BASE_ROW)
         self.elicitations = []
+        self.entries = entries or [
+            {
+                "id": 1,
+                "updated_seq": 1,
+                "role": "agent",
+                "label": "Construct",
+                "lines": ["Ready."],
+                "glyph": "◆",
+                "tone": "agent",
+            }
+        ]
         self.sse_queues = []
         self.posts = []
         self.elic_gets = 0
@@ -131,12 +142,14 @@ class MockServer:
                                 "workspaces": [{"id": "ws-1", "name": "agent-face"}],
                             },
                             "conversation_versions": {
-                                ms.row["id"]: {"latest_seq": 1, "presentation_key": "pk1"}
+                                ms.row["id"]: {"latest_seq": len(ms.entries), "presentation_key": "pk1"}
                             },
                         }
                         ms.sse_queues.append(q)
                     try:
                         self.wfile.write(f"event: runtime\ndata: {json.dumps(snap)}\n\n".encode())
+                        self.wfile.write(b'event: runtime\ndata: {"kind":"decision_cards_reset"}\n\n')
+                        self.wfile.write(b'event: runtime\ndata: {"kind":"decision_cards_synced"}\n\n')
                         self.wfile.flush()
                         while True:
                             c = q.get()
@@ -150,20 +163,10 @@ class MockServer:
                 if self.path.startswith("/api/v1/conversations/"):
                     body = json.dumps(
                         {
-                            "latest_seq": 1,
+                            "latest_seq": len(ms.entries),
                             "presentation_key": "pk1",
                             "reset": False,
-                            "entries": [
-                                {
-                                    "id": 1,
-                                    "updated_seq": 1,
-                                    "role": "agent",
-                                    "label": "Construct",
-                                    "lines": ["Ready."],
-                                    "glyph": "◆",
-                                    "tone": "agent",
-                                }
-                            ],
+                            "entries": ms.entries,
                         }
                     ).encode()
                     self.send_response(200)
@@ -269,6 +272,12 @@ class MockServer:
             elicitations=[],
         )
 
+    def push_decision(self, card):
+        with self.lock:
+            payload = f"event: runtime\ndata: {json.dumps({'kind': 'decision_card', 'card': card})}\n\n".encode()
+            for q in list(self.sse_queues):
+                q.put(payload)
+
     def close(self):
         with self.lock:
             for q in self.sse_queues:
@@ -276,7 +285,7 @@ class MockServer:
         self.s.shutdown()
 
 
-def run_pi(ms):
+def run_pi(ms, rows=40, cols=120):
     tmp = tempfile.mkdtemp(prefix="pimj-pty-")
     bindir = os.path.join(tmp, "bin")
     os.makedirs(bindir)
@@ -294,7 +303,7 @@ def run_pi(ms):
         TERM="xterm-256color",
     )
     master, slave = pty.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
     proc = subprocess.Popen(
         ["pi", "--no-session", "--no-extensions", "--no-mcp", "--offline", "-e", MJ_TS],
         stdin=slave,
@@ -501,6 +510,193 @@ def main():
             "Long preview Q submits value L1",
             len(ms.posts) == 2 and ms.posts[1][1] == {"action": "accept", "content": {"question_0": "L1"}},
             str(ms.posts),
+        )
+    finally:
+        cleanup()
+        ms.close()
+
+    # 5. Docked question & decision card at 80x24: conversation stays visible above,
+    #    PgUp/PgDn scrolls conversation while question is open, every field kind works
+    #    (single_select + Other text, multi_select, boolean, text, integer with invalid retry),
+    #    Esc declines, and Decision Card + Write a note keeps conversation visible.
+    conv_entries = [
+        {
+            "id": i,
+            "updated_seq": i,
+            "role": "agent" if i % 2 == 0 else "user",
+            "label": "Construct" if i % 2 == 0 else "You",
+            "lines": [f"History turn #{i:02d}: earlier context marker {i:02d}."],
+            "glyph": "●" if i % 2 == 0 else "❯",
+            "tone": "agent" if i % 2 == 0 else "user",
+        }
+        for i in range(1, 18)
+    ]
+    conv_entries.append(
+        {
+            "id": 18,
+            "updated_seq": 18,
+            "role": "agent",
+            "label": "Construct",
+            "lines": ["FINAL_CONTEXT_LINE: check this right above the question."],
+            "glyph": "●",
+            "tone": "agent",
+        }
+    )
+    ms = MockServer(entries=conv_entries)
+    pump, _pump_raw, send, cleanup = run_pi(ms, rows=24, cols=80)
+    try:
+        pump(2.2)
+        all_fields_elic = {
+            "id": "q-all-kinds",
+            "message": "Complete rollout parameters",
+            "fields": [
+                {
+                    "id": "mode",
+                    "title": "Mode",
+                    "required": True,
+                    "secret": False,
+                    "kind": "single_select",
+                    "options": [
+                        {"value": "fast", "title": "Fast"},
+                        {"value": "safe", "title": "Safe"},
+                    ],
+                },
+                {
+                    "id": "mode_custom",
+                    "title": "Other mode",
+                    "required": False,
+                    "secret": False,
+                    "custom_answer_for": "mode",
+                    "custom_answer_option": "\u001falongside",
+                    "kind": "text",
+                },
+                {
+                    "id": "regions",
+                    "title": "Regions",
+                    "required": False,
+                    "secret": False,
+                    "kind": "multi_select",
+                    "options": [
+                        {"value": "eu", "title": "EU"},
+                        {"value": "us", "title": "US"},
+                    ],
+                },
+                {"id": "dry_run", "title": "Dry run", "required": True, "secret": False, "kind": "boolean"},
+                {"id": "note", "title": "Release note", "required": False, "secret": False, "kind": "text"},
+                {"id": "retries", "title": "Retries", "required": True, "secret": False, "kind": "integer", "minimum": 1},
+            ],
+        }
+        ms.set_elic(all_fields_elic)
+        out_open = pump(1.2)
+        check(
+            "80x24 docked question keeps conversation visible above question",
+            "FINAL_CONTEXT_LINE" in out_open and "Complete rollout parameters" in out_open and "↑↓ navigate" in out_open,
+        )
+        # PgUp scrolls conversation while question stays open!
+        send("\x1b[5~\x1b[5~")  # PgUp x2
+        out_pgup = pump(0.8)
+        check(
+            "PgUp scrolls earlier conversation history while question stays open",
+            "History turn #10" in out_pgup or "History turn #09" in out_pgup or "History turn #11" in out_pgup,
+        )
+        send("\x1b[6~\x1b[6~")  # PgDn x2 back to bottom
+        pump(0.5)
+
+        # Field 1: pick "Type your own answer…" (Down, Down, Enter), then type "custom-canary"
+        send("\x1b[B\x1b[B\r")
+        out_other = pump(0.7)
+        check("Other text input keeps conversation visible above", "Other mode" in out_other and "enter submit" in out_other)
+        send("custom-canary\r")
+        out_multi = pump(0.7)
+        check("Multi-select opens after Other text", "Regions" in out_multi and "space toggle" in out_multi)
+        # Field 2: Down to US, Space to toggle, Enter
+        send("\x1b[B \r")
+        out_bool = pump(0.7)
+        check("Boolean field opens after multi-select", "Dry run" in out_bool and "Yes" in out_bool)
+        # Field 3: Down to No, Enter
+        send("\x1b[B\r")
+        out_text = pump(0.7)
+        check("Free text field opens after boolean", "Release note" in out_text and "enter submit" in out_text)
+        # Field 4: type free text + Enter
+        send("ship it\r")
+        out_int = pump(0.7)
+        check("Integer field opens after free text", "Retries" in out_int)
+        # Field 5: invalid text -> warning flash, then valid integer 3
+        send("abc\r")
+        out_warn = pump(0.7)
+        check("Invalid integer shows validation warning", "whole number" in out_warn)
+        send("3\r")
+        pump(1.0)
+        check(
+            "All field kinds submitted exact expected payload",
+            len(ms.posts) == 1
+            and ms.posts[0][1]
+            == {
+                "action": "accept",
+                "content": {
+                    "mode_custom": "custom-canary",
+                    "regions": ["us"],
+                    "dry_run": False,
+                    "note": "ship it",
+                    "retries": 3,
+                },
+            },
+            str(ms.posts),
+        )
+        ms.clear_elic()
+        pump(0.5)
+
+        # Esc declines cleanly
+        ms.set_elic(make_elic("q-esc", "Decline me?"))
+        pump(1.0)
+        send("\x1b")
+        pump(1.0)
+        check(
+            "Esc in docked question submits decline",
+            len(ms.posts) == 2 and ms.posts[1][1] == {"action": "decline"},
+            str(ms.posts),
+        )
+        ms.clear_elic()
+        pump(0.5)
+
+        # Decision Card keeps conversation visible above + Write a note submits
+        ms.push_decision(
+            {
+                "decision_id": "dec-docked",
+                "session_id": BASE_ROW["id"],
+                "status": "open",
+                "kind": "review_checkin",
+                "created_at_ms": 1797000010000,
+                "headline": "Approve docked cutover?",
+                "options": [{"id": "yes", "label": "Approve"}],
+            }
+        )
+        pump(1.0)
+        send("\x1bn")  # Alt+N opens review_checkin decision card
+        out_dec = pump(0.8)
+        check(
+            "Decision card opens docked with conversation visible above",
+            "Approve docked cutover?" in out_dec and "↑↓ navigate" in out_dec,
+        )
+        # Down to "Write a note…", Enter, type note, Enter
+        send("\x1b[B\r")
+        out_note = pump(0.7)
+        check("Decision card note input opens docked", "Write a note" in out_note or "note for" in out_note)
+        send("proceed with canary\r")
+        pump(1.0)
+        dec_posts = [p for p in ms.posts if p[0] == "/api/v1/actions" and p[1].get("action") == "respond-decision"]
+        check(
+            "Decision card note submits respond-decision note",
+            len(dec_posts) == 1
+            and dec_posts[0][1]
+            == {
+                "action": "respond-decision",
+                "session_id": BASE_ROW["id"],
+                "decision_id": "dec-docked",
+                "kind": "note",
+                "note": "proceed with canary",
+            },
+            str(dec_posts),
         )
     finally:
         cleanup()

@@ -131,14 +131,28 @@ export interface ThreadOverlayGateOptions {
   schedule?: (fn: () => void) => void;
 }
 
+export interface ThreadOverlayGateAsideOptions {
+  /**
+   * Whether to hide the thread overlay while `fn` runs (default `true`, for
+   * external full-screen overlays like F2/F3/`/face`). Pass `false` for
+   * docked in-thread dialogs so the thread view stays visible while `isAside`
+   * still blocks concurrent auto-asks and triggers `onReadyToAsk` on close.
+   * When the thread overlay is not yet mounted, falls back to hiding any
+   * overlay that mounts mid-`fn` so native pi dialogs are never covered.
+   */
+  hideOverlay?: boolean;
+}
+
 export interface ThreadOverlayGate {
   readonly isMounted: boolean;
   readonly isAside: boolean;
+  /** True only while an aside scope is actively hiding the thread overlay. */
+  readonly isHidden: boolean;
   /**
-   * Whether `askAttachedForm` may open a modal dialog right now. When
+   * Whether `askAttachedForm` may open a dialog right now. When
    * `threadView` is true, requires the thread overlay handle to be mounted so
-   * `aside()` can hide it before `ctx.ui.select()` opens — preventing the
-   * fullscreen thread overlay from mounting on top of an open dialog.
+   * the question renders in the mounted thread (or cleanly hides it if needed)
+   * rather than being covered when the overlay mounts.
    */
   canAutoAsk(threadView: boolean): boolean;
   /** Register the mounted fullscreen thread overlay handle. */
@@ -146,29 +160,33 @@ export interface ThreadOverlayGate {
   /** Clear the thread overlay handle when the thread view closes. */
   unmount(handle?: ThreadOverlayHandle): void;
   /**
-   * Run `fn` as a modal dialog outside the fullscreen thread overlay. Hides the
-   * thread overlay for the full duration (even if the overlay mounts mid-dialog)
-   * and notifies `onReadyToAsk` once the outermost `aside()` finishes.
+   * Run `fn` as a modal scope. By default hides the thread overlay for the
+   * full duration (even if the overlay mounts mid-dialog). With
+   * `{ hideOverlay: false }` while mounted, keeps the thread overlay visible
+   * for docked in-thread dialogs while still preventing overlapping auto-asks
+   * and notifying `onReadyToAsk` once the outermost scope finishes.
    */
-  aside<T>(fn: () => Promise<T>): Promise<T>;
+  aside<T>(fn: () => Promise<T>, opts?: ThreadOverlayGateAsideOptions): Promise<T>;
 }
 
 /**
- * Single owner of fullscreen-thread-overlay visibility vs modal dialogs
- * (`answer`, F2 `/rooms`, F3 `/post`, `/face`, `/copy pick`, `offerResume`).
+ * Single owner of fullscreen-thread-overlay visibility and modal exclusivity
+ * (`answer`, decision cards, `/copy pick`, `offerResume`, F2 `/rooms`, F3
+ * `/post`, `/face`).
  *
  * Makes two classes of missed-question bugs structurally impossible:
  * 1. Startup / `/reload` / closing F1 map calling `askAttachedForm()` before
  *    `showThread()` has mounted its handle, causing the 100% overlay to mount
- *    over `ctx.ui.select()` (hiding the question and letting Esc silently
- *    decline it).
- * 2. A question arriving while F2/F3/`/face`/`/copy pick` holds `aside()`,
- *    then never opening once that dialog closes because nothing re-checked.
+ *    over a dialog (hiding the question and letting Esc silently decline it).
+ * 2. A question arriving while F2/F3/`/face`/`/copy pick`/a decision card
+ *    holds `aside()`, then never opening once that dialog closes because
+ *    nothing re-checked.
  */
 export function createThreadOverlayGate(opts: ThreadOverlayGateOptions = {}): ThreadOverlayGate {
   const schedule = opts.schedule ?? ((fn: () => void) => queueMicrotask(fn));
   let handle: ThreadOverlayHandle | undefined;
   let asideDepth = 0;
+  let hideDepth = 0;
 
   const notifyReady = (): void => {
     if (!opts.onReadyToAsk) return;
@@ -184,15 +202,18 @@ export function createThreadOverlayGate(opts: ThreadOverlayGateOptions = {}): Th
     get isAside() {
       return asideDepth > 0;
     },
+    get isHidden() {
+      return hideDepth > 0;
+    },
     canAutoAsk(threadView: boolean): boolean {
       if (asideDepth > 0) return false;
       return !threadView || handle !== undefined;
     },
     mount(next: ThreadOverlayHandle): void {
       handle = next;
-      if (asideDepth > 0) {
+      if (hideDepth > 0) {
         next.setHidden(true);
-      } else {
+      } else if (asideDepth === 0) {
         notifyReady();
       }
     },
@@ -200,21 +221,25 @@ export function createThreadOverlayGate(opts: ThreadOverlayGateOptions = {}): Th
       if (target && handle !== target) return;
       handle = undefined;
     },
-    async aside<T>(fn: () => Promise<T>): Promise<T> {
+    async aside<T>(fn: () => Promise<T>, asideOpts?: ThreadOverlayGateAsideOptions): Promise<T> {
+      const shouldHide = (asideOpts?.hideOverlay ?? true) || handle === undefined;
       asideDepth++;
+      if (shouldHide) hideDepth++;
       try {
-        if (asideDepth === 1 && handle) {
+        if (shouldHide && hideDepth === 1 && handle) {
           handle.setHidden(true);
         }
         return await fn();
       } finally {
+        const wasHiding = shouldHide && hideDepth === 1;
+        if (shouldHide) hideDepth = Math.max(0, hideDepth - 1);
         asideDepth = Math.max(0, asideDepth - 1);
+        if (wasHiding && handle) {
+          handle.setHidden(false);
+          handle.focus?.();
+        }
         if (asideDepth === 0) {
-          if (handle) {
-            handle.setHidden(false);
-            handle.focus?.();
-            opts.onRestore?.();
-          }
+          if (handle) opts.onRestore?.();
           notifyReady();
         }
       }

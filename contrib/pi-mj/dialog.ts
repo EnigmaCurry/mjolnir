@@ -1,0 +1,478 @@
+// Docked in-thread dialogs for pi-mj's showThread view:
+//   - layout budget arithmetic keeping the conversation visible above the dialog
+//   - pure state + rendering for select, checklist, confirm, and input dialogs
+//   - form context formatting (long messages and long option previews rendered
+//     in the scrollable conversation body above the dialog)
+//
+// Kept free of pi imports so `node --test contrib/pi-mj/dialog.test.ts` can
+// exercise all logic directly.
+
+import { cleanLine, cleanMessage } from "./display.ts";
+
+export interface DialogTheme {
+  fg(color: string, text: string): string;
+  bold?(text: string): string;
+}
+
+export interface DialogLayoutBudget {
+  /** Minimum conversation rows guaranteed whenever terminal height permits. */
+  minConvRows: number;
+  /** Maximum rows the docked dialog may occupy. */
+  maxDialogRows: number;
+  /** Actual rows allocated to the docked dialog. */
+  dialogRows: number;
+  /** Remaining rows available for the conversation body above the dialog. */
+  convRows: number;
+}
+
+/**
+ * Compute how many aboard-subagent header rows may be shown while a docked
+ * dialog is open, keeping enough room for both conversation lines and the
+ * dialog on short terminals (e.g. 80x24).
+ */
+export function computeThreadSubagentBudgetForDialog(opts: {
+  rows: number;
+  maxSubagentCap: number;
+}): number {
+  const rows = Math.max(0, Math.trunc(opts.rows));
+  const cap = Math.max(0, Math.trunc(opts.maxSubagentCap));
+  // Reserve 2 rows for primary header + top rule, 2 rows for dialog rule + help,
+  // and at least 16 rows for conversation + dialog combined before giving rows
+  // to aboard sub-agents.
+  const spare = Math.max(0, rows - 20);
+  return Math.min(cap, spare);
+}
+
+/**
+ * Allocate vertical rows inside `showThread` when a docked dialog replaces the
+ * bottom editor. Guarantees the conversation keeps visible lines above the
+ * dialog even on small terminals (80x24 or shorter) while letting the dialog
+ * claim only the rows it actually needs up to `maxDialogRows`.
+ */
+export function computeThreadDialogBudget(opts: {
+  rows: number;
+  topRows: number;
+  desiredDialogRows: number;
+}): DialogLayoutBudget {
+  const rows = Math.max(4, Math.trunc(opts.rows));
+  const topRows = Math.max(1, Math.trunc(opts.topRows));
+  const desired = Math.max(1, Math.trunc(opts.desiredDialogRows));
+  // Bottom chrome: 1 separator rule above the dialog + 1 help/hint line below.
+  const inner = Math.max(2, rows - topRows - 2);
+  let minConvRows: number;
+  if (inner >= 18) {
+    minConvRows = Math.min(8, Math.floor(inner / 3));
+  } else if (inner >= 9) {
+    minConvRows = Math.max(3, Math.floor(inner / 3));
+  } else {
+    minConvRows = Math.max(1, Math.floor(inner / 3));
+  }
+  const maxDialogRows = Math.max(1, inner - minConvRows);
+  const dialogRows = Math.max(1, Math.min(desired, maxDialogRows));
+  const convRows = Math.max(1, inner - dialogRows);
+  return { minConvRows, maxDialogRows, dialogRows, convRows };
+}
+
+/**
+ * Wrap a dialog title (which may contain multiple lines/paragraphs) to `width`
+ * and cap it to `maxRows` lines. If capping is needed, collapses blank lines
+ * first and then preserves the first line (speaker/heading) and the trailing
+ * lines (the active field prompt) with a `…` marker between them.
+ */
+export function layoutDialogTitle(
+  title: string,
+  width: number,
+  maxRows: number,
+  wrap: (text: string, width: number) => string[],
+): string[] {
+  const safeWidth = Math.max(1, Math.trunc(width));
+  const safeMax = Math.max(1, Math.trunc(maxRows));
+  const cleaned = cleanMessage(title).trimEnd();
+  if (!cleaned) return [];
+  const rawLines = cleaned.split("\n");
+  const wrapped: string[] = [];
+  for (const line of rawLines) {
+    if (!line.trim()) {
+      if (wrapped.length > 0 && wrapped[wrapped.length - 1] !== "") wrapped.push("");
+      continue;
+    }
+    wrapped.push(...wrap(line, safeWidth));
+  }
+  while (wrapped.length > 0 && wrapped[wrapped.length - 1] === "") wrapped.pop();
+  if (wrapped.length <= safeMax) return wrapped;
+
+  // Compact away internal blank lines first so short terminals keep full text.
+  const compact = wrapped.filter((l) => l.length > 0);
+  if (compact.length <= safeMax) return compact;
+  if (safeMax === 1) return [compact[compact.length - 1]];
+  if (safeMax === 2) return [compact[0], compact[compact.length - 1]];
+  const tailCount = safeMax - 2;
+  return [compact[0], "…", ...compact.slice(-tailCount)];
+}
+
+export interface ListViewport {
+  start: number;
+  end: number;
+  above: number;
+  below: number;
+  scrollable: boolean;
+}
+
+/**
+ * Compute the visible slice of a selectable list of `totalItems` for a
+ * viewport of `maxRows`, keeping `selectedIndex` in view. When the list
+ * overflows `maxRows`, reserves 1 row for a scroll summary indicator.
+ */
+export function computeListViewport(totalItems: number, selectedIndex: number, maxRows: number): ListViewport {
+  const total = Math.max(0, Math.trunc(totalItems));
+  const cap = Math.max(1, Math.trunc(maxRows));
+  if (total === 0) return { start: 0, end: 0, above: 0, below: 0, scrollable: false };
+  if (total <= cap) return { start: 0, end: total, above: 0, below: 0, scrollable: false };
+
+  const visibleSlots = Math.max(1, cap - 1);
+  const clamped = Math.max(0, Math.min(total - 1, Math.trunc(selectedIndex)));
+  let start = Math.max(0, clamped - Math.floor(visibleSlots / 2));
+  if (start + visibleSlots > total) start = Math.max(0, total - visibleSlots);
+  const end = Math.min(total, start + visibleSlots);
+  return {
+    start,
+    end,
+    above: start,
+    below: Math.max(0, total - end),
+    scrollable: true,
+  };
+}
+
+function formatScrollIndicator(vp: ListViewport): string {
+  const parts: string[] = [];
+  if (vp.above > 0) parts.push(`↑ ${vp.above} above`);
+  if (vp.below > 0) parts.push(`↓ ${vp.below} below`);
+  return `  ${parts.join(" · ")}`;
+}
+
+export interface DialogItemHit {
+  /** 0-based row offset within the rendered dialog lines. */
+  dialogRow: number;
+  /** Option/item index in the underlying array. */
+  index: number;
+}
+
+export interface RenderedListDialog {
+  lines: string[];
+  help: string;
+  itemHits: DialogItemHit[];
+  scrollable: boolean;
+}
+
+export interface RenderListOptions {
+  width: number;
+  maxRows: number;
+  theme: DialogTheme;
+  wrap: (text: string, width: number) => string[];
+  truncate: (text: string, width: number) => string;
+}
+
+/** Pure state + renderer for a docked single-choice list (`uiSelect`). */
+export class SelectDialogModel {
+  readonly title: string;
+  readonly options: readonly string[];
+  selectedIndex = 0;
+
+  constructor(title: string, options: readonly string[]) {
+    this.title = cleanMessage(title);
+    this.options = options.map(cleanLine);
+  }
+
+  /** Move selection by `delta`; wraps on single-step keyboard moves when `wrapAround` is true. */
+  move(delta: number, wrapAround = true): boolean {
+    const n = this.options.length;
+    if (n <= 1) return false;
+    const prev = this.selectedIndex;
+    if (wrapAround && (delta === 1 || delta === -1)) {
+      this.selectedIndex = (prev + delta + n) % n;
+    } else {
+      this.selectedIndex = Math.max(0, Math.min(n - 1, prev + delta));
+    }
+    return this.selectedIndex !== prev;
+  }
+
+  moveTo(index: number): boolean {
+    if (!this.options.length) return false;
+    const next = Math.max(0, Math.min(this.options.length - 1, Math.trunc(index)));
+    if (next === this.selectedIndex) return false;
+    this.selectedIndex = next;
+    return true;
+  }
+
+  currentOption(): string | undefined {
+    return this.options[this.selectedIndex];
+  }
+
+  /** Uncapped row count the dialog wants at `width`. */
+  desiredRows(width: number, wrap: (text: string, width: number) => string[]): number {
+    const innerW = Math.max(1, width - 1);
+    const titleLines = layoutDialogTitle(this.title, innerW, 100, wrap);
+    return Math.max(1, titleLines.length + this.options.length);
+  }
+
+  render(opts: RenderListOptions): RenderedListDialog {
+    const width = Math.max(1, Math.trunc(opts.width));
+    const maxRows = Math.max(1, Math.trunc(opts.maxRows));
+    const innerW = Math.max(1, width - 1);
+    const n = this.options.length;
+    const minOptionRows = n === 0 ? 0 : Math.min(n, Math.max(1, Math.min(5, maxRows - 1)));
+    const maxTitleRows = n === 0 ? maxRows : Math.max(1, maxRows - minOptionRows);
+    const titleLines = layoutDialogTitle(this.title, innerW, maxTitleRows, opts.wrap);
+    const optionBudget = Math.max(1, maxRows - titleLines.length);
+    const vp = computeListViewport(n, this.selectedIndex, optionBudget);
+
+    const lines: string[] = [];
+    const itemHits: DialogItemHit[] = [];
+    for (const line of titleLines) {
+      lines.push(line ? opts.truncate(` ${opts.theme.fg("accent", line)}`, width) : "");
+    }
+    for (let i = vp.start; i < vp.end; i++) {
+      const selected = i === this.selectedIndex;
+      const prefix = selected ? opts.theme.fg("accent", " → ") : "   ";
+      const label = selected ? opts.theme.fg("accent", this.options[i]) : this.options[i];
+      itemHits.push({ dialogRow: lines.length, index: i });
+      lines.push(opts.truncate(prefix + label, width));
+    }
+    if (vp.scrollable) {
+      lines.push(opts.truncate(opts.theme.fg("dim", formatScrollIndicator(vp)), width));
+    }
+    return {
+      lines: lines.slice(0, maxRows),
+      help: "↑↓ navigate · enter select · esc cancel · pgup/pgdn scroll",
+      itemHits,
+      scrollable: vp.scrollable,
+    };
+  }
+}
+
+/** Pure state + renderer for a docked multi-choice checklist (`checklist`). */
+export class ChecklistDialogModel {
+  readonly title: string;
+  readonly items: readonly string[];
+  readonly escapeLabel: string;
+  readonly checked: boolean[];
+  selectedIndex = 0;
+
+  constructor(title: string, items: readonly string[], escapeLabel = "skip") {
+    this.title = cleanMessage(title);
+    this.items = items.map(cleanLine);
+    this.escapeLabel = cleanLine(escapeLabel) || "skip";
+    this.checked = this.items.map(() => false);
+  }
+
+  move(delta: number): boolean {
+    const n = this.items.length;
+    if (n <= 1) return false;
+    const next = Math.max(0, Math.min(n - 1, this.selectedIndex + Math.trunc(delta)));
+    if (next === this.selectedIndex) return false;
+    this.selectedIndex = next;
+    return true;
+  }
+
+  toggle(index = this.selectedIndex): boolean {
+    if (index < 0 || index >= this.items.length) return false;
+    this.selectedIndex = index;
+    this.checked[index] = !this.checked[index];
+    return true;
+  }
+
+  desiredRows(width: number, wrap: (text: string, width: number) => string[]): number {
+    const innerW = Math.max(1, width - 1);
+    const titleLines = layoutDialogTitle(this.title, innerW, 100, wrap);
+    return Math.max(1, titleLines.length + this.items.length);
+  }
+
+  render(opts: RenderListOptions): RenderedListDialog {
+    const width = Math.max(1, Math.trunc(opts.width));
+    const maxRows = Math.max(1, Math.trunc(opts.maxRows));
+    const innerW = Math.max(1, width - 1);
+    const n = this.items.length;
+    const minItemRows = n === 0 ? 0 : Math.min(n, Math.max(1, Math.min(5, maxRows - 1)));
+    const maxTitleRows = n === 0 ? maxRows : Math.max(1, maxRows - minItemRows);
+    const titleLines = layoutDialogTitle(this.title, innerW, maxTitleRows, opts.wrap);
+    const itemBudget = Math.max(1, maxRows - titleLines.length);
+    const vp = computeListViewport(n, this.selectedIndex, itemBudget);
+
+    const lines: string[] = [];
+    const itemHits: DialogItemHit[] = [];
+    for (const line of titleLines) {
+      lines.push(line ? opts.truncate(` ${opts.theme.fg("accent", line)}`, width) : "");
+    }
+    for (let i = vp.start; i < vp.end; i++) {
+      const selected = i === this.selectedIndex;
+      const pointer = selected ? opts.theme.fg("accent", " › ") : "   ";
+      const box = this.checked[i] ? opts.theme.fg("accent", "[x] ") : "[ ] ";
+      itemHits.push({ dialogRow: lines.length, index: i });
+      lines.push(opts.truncate(pointer + box + this.items[i], width));
+    }
+    if (vp.scrollable) {
+      lines.push(opts.truncate(opts.theme.fg("dim", formatScrollIndicator(vp)), width));
+    }
+    return {
+      lines: lines.slice(0, maxRows),
+      help: `↑↓ move · space toggle · enter accept · esc ${this.escapeLabel} · pgup/pgdn scroll`,
+      itemHits,
+      scrollable: vp.scrollable,
+    };
+  }
+}
+
+export interface ConfirmChoiceHit {
+  dialogRow: number;
+  startX: number;
+  endX: number;
+  value: boolean;
+}
+
+export interface RenderedConfirmDialog {
+  lines: string[];
+  help: string;
+  choiceHits: ConfirmChoiceHit[];
+}
+
+/** Pure state + renderer for a docked yes/no confirmation (`uiConfirm`). */
+export class ConfirmDialogModel {
+  readonly title: string;
+  readonly message: string;
+  selected = true;
+
+  constructor(title: string, message: string, defaultValue = true) {
+    this.title = cleanMessage(title);
+    this.message = cleanMessage(message);
+    this.selected = defaultValue;
+  }
+
+  toggle(): void {
+    this.selected = !this.selected;
+  }
+
+  setSelected(value: boolean): boolean {
+    if (this.selected === value) return false;
+    this.selected = value;
+    return true;
+  }
+
+  desiredRows(width: number, wrap: (text: string, width: number) => string[]): number {
+    const innerW = Math.max(1, width - 1);
+    const combined = this.message ? `${this.title}\n${this.message}` : this.title;
+    const textLines = layoutDialogTitle(combined, innerW, 100, wrap);
+    return Math.max(2, textLines.length + 1);
+  }
+
+  render(opts: RenderListOptions): RenderedConfirmDialog {
+    const width = Math.max(1, Math.trunc(opts.width));
+    const maxRows = Math.max(2, Math.trunc(opts.maxRows));
+    const innerW = Math.max(1, width - 1);
+    const maxTextRows = Math.max(1, maxRows - 1);
+    const titleLines = layoutDialogTitle(this.title, innerW, Math.max(1, maxTextRows - (this.message ? 1 : 0)), opts.wrap);
+    const remainingTextRows = Math.max(0, maxTextRows - titleLines.length);
+    const messageLines =
+      this.message && remainingTextRows > 0 ? layoutDialogTitle(this.message, innerW, remainingTextRows, opts.wrap) : [];
+
+    const lines: string[] = [];
+    for (const line of titleLines) {
+      lines.push(line ? opts.truncate(` ${opts.theme.fg("accent", line)}`, width) : "");
+    }
+    for (const line of messageLines) {
+      lines.push(line ? opts.truncate(` ${line}`, width) : "");
+    }
+    const dialogRow = lines.length;
+    const yesPlain = this.selected ? "→ [Yes]" : "  [Yes]";
+    const noPlain = !this.selected ? "→ [No]" : "  [No]";
+    const gap = "   ";
+    const yesStyled = this.selected ? opts.theme.fg("accent", yesPlain) : opts.theme.fg("dim", yesPlain);
+    const noStyled = !this.selected ? opts.theme.fg("accent", noPlain) : opts.theme.fg("dim", noPlain);
+    lines.push(opts.truncate(` ${yesStyled}${gap}${noStyled}`, width));
+
+    const yesStart = 1;
+    const yesEnd = yesStart + yesPlain.length;
+    const noStart = yesEnd + gap.length;
+    const noEnd = noStart + noPlain.length;
+    return {
+      lines: lines.slice(0, maxRows),
+      help: "←→/↑↓ choose · enter confirm · y/n · esc cancel · pgup/pgdn scroll",
+      choiceHits: [
+        { dialogRow, startX: yesStart, endX: yesEnd, value: true },
+        { dialogRow, startX: noStart, endX: noEnd, value: false },
+      ],
+    };
+  }
+}
+
+export interface RenderedInputDialogLayout {
+  titleLines: string[];
+  help: string;
+}
+
+/**
+ * Compute title lines and help hint for a docked single-line text input dialog.
+ * Reserves 1 row for the `Input` component itself.
+ */
+export function layoutInputDialog(opts: {
+  title: string;
+  placeholder?: string;
+  width: number;
+  maxRows: number;
+  theme: DialogTheme;
+  wrap: (text: string, width: number) => string[];
+  truncate: (text: string, width: number) => string;
+}): RenderedInputDialogLayout {
+  const width = Math.max(1, Math.trunc(opts.width));
+  const maxRows = Math.max(2, Math.trunc(opts.maxRows));
+  const innerW = Math.max(1, width - 1);
+  const titleMax = Math.max(1, maxRows - 1);
+  const rawTitle = layoutDialogTitle(opts.title, innerW, titleMax, opts.wrap);
+  const titleLines = rawTitle.map((line) => (line ? opts.truncate(` ${opts.theme.fg("accent", line)}`, width) : ""));
+  const placeholder = opts.placeholder ? cleanLine(opts.placeholder) : "";
+  const help = placeholder
+    ? `${placeholder} · enter submit · esc cancel · pgup/pgdn scroll`
+    : "enter submit · esc cancel · pgup/pgdn scroll";
+  return { titleLines, help };
+}
+
+export interface FormContextBlock {
+  heading: string;
+  text: string;
+}
+
+/**
+ * Format long form messages or long option previews as sanitized, wrapped
+ * lines to display at the bottom of `showThread`'s scrollable conversation
+ * body while the form is open.
+ */
+export function formatFormContextLines(
+  blocks: readonly FormContextBlock[],
+  opts: {
+    width: number;
+    theme: DialogTheme;
+    wrap: (text: string, width: number) => string[];
+  },
+): string[] {
+  if (!blocks.length) return [];
+  const width = Math.max(1, Math.trunc(opts.width));
+  const out: string[] = [];
+  for (const block of blocks) {
+    const heading = cleanLine(block.heading);
+    const body = cleanMessage(block.text).trimEnd();
+    if (!heading && !body) continue;
+    if (heading) {
+      out.push(...opts.wrap(`? ${heading}`, width).map((l) => opts.theme.fg("accent", l)));
+    }
+    if (body) {
+      for (const rawLine of body.split("\n")) {
+        if (!rawLine) {
+          out.push("");
+          continue;
+        }
+        out.push(...opts.wrap(rawLine, Math.max(1, width - 2)).map((l) => `  ${l}`));
+      }
+    }
+    out.push("");
+  }
+  return out;
+}
