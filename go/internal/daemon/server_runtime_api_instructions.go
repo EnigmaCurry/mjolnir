@@ -39,6 +39,7 @@ func (r *RuntimeState) SetSessionInstructions(ctx context.Context, sessionID str
 		return controller.StandingInstructionsResult{}, err
 	}
 	admission := foreground.Admission()
+	defer admission.Release()
 	return loaded.SetSessionStandingInstructions(
 		ctx,
 		&admission,
