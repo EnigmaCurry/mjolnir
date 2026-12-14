@@ -99,7 +99,7 @@ func ReadSessionStandingInstructionsAt(layout DataLayout, sessionID string) (*st
 		}
 		return nil, fmt.Errorf("read standing instructions %s for session %s: %w", path, sessionID, err)
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	info, err := file.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("stat standing instructions %s for session %s: %w", path, sessionID, err)
