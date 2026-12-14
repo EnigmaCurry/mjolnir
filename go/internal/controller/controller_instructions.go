@@ -131,19 +131,41 @@ func (c *Controller) SetSessionStandingInstructions(
 
 	handle, err := manager.WaitForSession(ctx, sessionID, upgradeLeaseTimeout)
 	if err != nil {
-		return StandingInstructionsResult{}, err
+		if ctx.Err() != nil {
+			return StandingInstructionsResult{}, ctx.Err()
+		}
+		return StandingInstructionsResult{}, core.RefusalPreconditionf(
+			"session %s has no live worker connection (%v); omit --restart to update stored instructions for its next start",
+			sessionID, err,
+		)
 	}
 	lease, err := handle.LeaseConnection(ctx, admission)
 	if err != nil {
-		return StandingInstructionsResult{}, err
+		if ctx.Err() != nil {
+			return StandingInstructionsResult{}, ctx.Err()
+		}
+		if _, ok := core.RefusalOf(err); ok {
+			return StandingInstructionsResult{}, err
+		}
+		return StandingInstructionsResult{}, core.RefusalPreconditionf(
+			"session %s has no live worker connection (%v); omit --restart to update stored instructions for its next start",
+			sessionID, err,
+		)
 	}
 	defer lease.Release()
 
 	conn := lease.ConnectionMut()
+	if !workerRunsInstalledBuild(conn.Client.WorkerBuild(), core.WorkerBuildID()) {
+		return StandingInstructionsResult{}, core.RefusalPreconditionf(
+			"session %s is running an older worker build that predates standing instructions; run `mj restart --session %s` to upgrade the worker and apply stored instructions (or omit --restart to store them first)",
+			sessionID, sessionID,
+		)
+	}
 	protocolVersion := conn.ProtocolVersion()
 	if protocolVersion < core.RelayStagedInPlaceReloadProtocol {
-		return StandingInstructionsResult{}, core.RefusalPrecondition(
-			"this session's worker does not support in-place harness restart; restart the session worker first or omit --restart",
+		return StandingInstructionsResult{}, core.RefusalPreconditionf(
+			"this session's worker does not support in-place harness restart; run `mj restart --session %s` to upgrade the worker first or omit --restart",
+			sessionID,
 		)
 	}
 	storeID := conn.Operational.Get().StoreID
@@ -164,21 +186,28 @@ func (c *Controller) SetSessionStandingInstructions(
 	}
 
 	if _, err := conn.Client.HoldInPlaceMoveDispatch(ctx, opID, expectedStoreID); err != nil {
+		var rejected *sessionruntime.RelayRejected
+		if errors.As(err, &rejected) && rejected.Err.Code == core.RelayErrorCodeInvalidState {
+			return StandingInstructionsResult{}, core.RefusalPreconditionf(
+				"cannot hold worker dispatch for standing instructions reload: %s", rejected.Err.Message,
+			)
+		}
 		return StandingInstructionsResult{}, fmt.Errorf("hold worker dispatch for standing instructions reload: %w", err)
 	}
 	holdActive := true
-	releaseHold := func() error {
+	preCommitExpected := false
+	releaseHold := func(expectedRestarted *bool) error {
 		if !holdActive {
 			return nil
 		}
 		holdActive = false
 		releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		return conn.Client.ReleaseInPlaceMoveDispatch(releaseCtx, opID, expectedStoreID)
+		return conn.Client.ReleaseInPlaceMoveDispatchChecked(releaseCtx, opID, expectedStoreID, expectedRestarted)
 	}
 	defer func() {
 		if holdActive {
-			if err := releaseHold(); err != nil {
+			if err := releaseHold(&preCommitExpected); err != nil {
 				slog.Warn("could not release worker dispatch hold after standing instructions reload error",
 					"session_id", sessionID, "operation_id", opID, "error", err)
 			}
@@ -190,20 +219,27 @@ func (c *Controller) SetSessionStandingInstructions(
 		return StandingInstructionsResult{}, err
 	}
 	if inPlaceRestartBlockedByWork(&operational) {
-		_ = releaseHold()
+		_ = releaseHold(&preCommitExpected)
 		return StandingInstructionsResult{}, core.RefusalPrecondition(
 			"cannot restart harness while a turn or active work is in progress; wait for it to finish or omit --restart",
 		)
 	}
 
-	previousInstructions, err := core.ReadSessionStandingInstructions(sessionID)
-	if err != nil {
-		return StandingInstructionsResult{}, err
+	// Read any valid previous sidecar for pre-commit rollback. A corrupt sidecar
+	// on disk must never block set or clear from replacing or removing it.
+	previousInstructions, previousErr := core.ReadSessionStandingInstructions(sessionID)
+	previousValid := previousErr == nil
+	if previousErr != nil {
+		slog.Warn("existing standing instructions sidecar is corrupt; replacing or clearing it",
+			"session_id", sessionID, "error", previousErr)
 	}
 	if err := writeOrClear(instructions); err != nil {
 		return StandingInstructionsResult{}, err
 	}
 	rollbackSidecar := func() {
+		if !previousValid {
+			return
+		}
 		if rollbackErr := writeOrClear(previousInstructions); rollbackErr != nil {
 			slog.Warn("could not roll back standing instructions sidecar after failed reload",
 				"session_id", sessionID, "error", rollbackErr)
@@ -248,28 +284,67 @@ func (c *Controller) SetSessionStandingInstructions(
 
 	if err := conn.Client.RestartHarnessInPlace(ctx, opID, expectedStoreID, &launchConfig, &candidateID); err != nil {
 		var rejected *sessionruntime.RelayRejected
-		committed := false
 		if errors.As(err, &rejected) {
 			switch rejected.Err.Detail.(type) {
 			case core.RelayErrorDetailReloadFailedAfterCommit:
-				committed = true
+				// The worker committed the new candidate before failing to start
+				// the harness: keep the stored sidecar and release the hold with
+				// expectedRestarted=nil so the worker does not remain held.
+				if releaseErr := releaseHold(nil); releaseErr != nil {
+					slog.Warn("could not release worker dispatch hold after post-commit reload failure",
+						"session_id", sessionID, "operation_id", opID, "error", releaseErr)
+				}
+				return StandingInstructionsResult{}, fmt.Errorf(
+					"in-place harness restart failed after commit; standing instructions are stored and will apply at the next harness start: %w",
+					err,
+				)
 			case core.RelayErrorDetailReloadInProgress:
-				committed = true
+				// The worker committed and is still starting the replacement harness.
+				// Keep the stored sidecar, keep the candidate, and do not release the hold.
 				holdActive = false
+				return StandingInstructionsResult{}, fmt.Errorf(
+					"in-place harness restart outcome is unknown (reload still in progress); standing instructions are stored and will apply at the next harness start: %w",
+					err,
+				)
 			case core.RelayErrorDetailDesynchronized,
 				core.RelayErrorDetailElicitationNotPending,
 				core.RelayErrorDetailStoreMismatch,
 				nil:
+				if rejected.Err.Code != core.RelayErrorCodeInternal {
+					// Definite pre-commit rejection: restore previous sidecar, clean up
+					// the staged candidate, and release the hold with expected=false.
+					rollbackSidecar()
+					_ = workerstaging.RemoveReloadCandidate(executor, &backend, workerRoot, candidateID)
+					if releaseErr := releaseHold(&preCommitExpected); releaseErr != nil {
+						slog.Warn("could not release worker dispatch hold after pre-commit reload refusal",
+							"session_id", sessionID, "operation_id", opID, "error", releaseErr)
+					}
+					if rejected.Err.Code == core.RelayErrorCodeInvalidState {
+						return StandingInstructionsResult{}, core.RefusalPreconditionf(
+							"cannot restart harness in place: %s", rejected.Err.Message,
+						)
+					}
+					return StandingInstructionsResult{}, fmt.Errorf("restart harness in place: %w", err)
+				}
 			}
 		}
-		if !committed {
-			rollbackSidecar()
-			_ = workerstaging.RemoveReloadCandidate(executor, &backend, workerRoot, candidateID)
+		// Ambiguous / unknown outcome (timeout, context cancellation, EOF, transport
+		// disconnect, or untyped internal error): the worker may already have
+		// committed pending-reload.json. Keep the stored sidecar and candidate;
+		// only attempt a checked pre-commit release (expectedRestarted=false),
+		// which the worker atomically refuses if it committed or restarted.
+		if releaseErr := releaseHold(&preCommitExpected); releaseErr != nil {
+			slog.Warn("could not release worker dispatch hold after ambiguous reload error",
+				"session_id", sessionID, "operation_id", opID, "error", releaseErr)
 		}
-		return StandingInstructionsResult{}, fmt.Errorf("restart harness in place: %w", err)
+		return StandingInstructionsResult{}, fmt.Errorf(
+			"in-place harness restart outcome is unknown; standing instructions are stored and will apply at the next harness start: %w",
+			err,
+		)
 	}
 
-	if err := releaseHold(); err != nil {
+	restartedExpected := true
+	if err := releaseHold(&restartedExpected); err != nil {
 		return StandingInstructionsResult{}, fmt.Errorf("release worker dispatch hold after standing instructions reload: %w", err)
 	}
 

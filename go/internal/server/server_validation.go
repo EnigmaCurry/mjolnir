@@ -862,6 +862,11 @@ func validateNewAction(action ControllerActionNew, snapshot *ViewerSnapshot) err
 			return err
 		}
 	}
+	if action.StandingInstructions != nil {
+		if err := core.ValidateStandingInstructions(*action.StandingInstructions); err != nil {
+			return apiErrorBadRequestf("%s", err.Error())
+		}
+	}
 	// An acknowledgement names repositories the preflight reported. Unbounded
 	// or malformed entries would travel to the controller and be compared
 	// against a real set, so they are refused here.

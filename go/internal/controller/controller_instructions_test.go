@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -259,5 +260,289 @@ func TestStandingInstructionsRestartRefusedWhileTurnRunning(t *testing.T) {
 	}
 	if status.InPlaceMoveHold != nil {
 		t.Fatalf("dispatch hold leaked after busy refusal: %+v", status.InPlaceMoveHold)
+	}
+}
+
+func TestStandingInstructionsAmbiguousReloadKeepsSidecarAndReportsUnknown(t *testing.T) {
+	skipLocalBareOnWindows(t)
+	if !stagedIsolated(t) {
+		return
+	}
+	installIsolatedWriter(t)
+	ctx := context.Background()
+	fixture := TestFixturesInPlaceFixture(core.HarnessKindClaude, core.HarnessKindCodex)
+	defer fixture.Drop()
+	relayRoot := worker.SeedSourceRelay(fixture.WorkerRoot)
+
+	initial := "Original orders."
+	requireNoError(t, core.WriteSessionStandingInstructions(core.LatchRelaySession, initial))
+	requireNoError(t, os.WriteFile(filepath.Join(relayRoot, "lose-in-place-restart-reply"), []byte("1"), 0o600))
+
+	channels := StartSourceRelayManager(ctx, relayRoot)
+	defer func() {
+		requireNoError(t, channels.Shutdown.Shutdown(ctx))
+	}()
+
+	admission := store.SessionAdmission(core.LatchRelaySession)
+	updated := "Updated orders after dropped reply."
+	_, err := fixture.Controller.SetSessionStandingInstructions(
+		ctx, &admission, core.LatchRelaySession, &updated, true, stagedMoveExecutor(), &channels.Control,
+	)
+	if err == nil {
+		t.Fatal("expected error when restart reply is dropped")
+	}
+	if !strings.Contains(err.Error(), "outcome is unknown") || !strings.Contains(err.Error(), "next harness start") {
+		t.Fatalf("unexpected ambiguous reload error: %v", err)
+	}
+
+	// Sidecar MUST stay updated (source of truth), NEVER rolled back to initial.
+	got, err := fixture.Controller.GetSessionStandingInstructions(core.LatchRelaySession)
+	requireNoError(t, err)
+	if got == nil || *got != updated {
+		t.Fatalf("sidecar rolled back on ambiguous reload: got=%v want=%q", got, updated)
+	}
+	// Worker had already committed the new launch.json before dropping its reply.
+	reloaded, err := core.WorkerLaunchConfigRead(filepath.Join(fixture.WorkerRoot, "launch.json"))
+	requireNoError(t, err)
+	if reloaded.StandingInstructions == nil || *reloaded.StandingInstructions != updated {
+		t.Fatalf("committed launch.json standing instructions = %v, want %q", reloaded.StandingInstructions, updated)
+	}
+}
+
+func TestStandingInstructionsReloadFailedAfterCommitKeepsSidecarAndReleasesHold(t *testing.T) {
+	skipLocalBareOnWindows(t)
+	if !stagedIsolated(t) {
+		return
+	}
+	installIsolatedWriter(t)
+	ctx := context.Background()
+	fixture := TestFixturesInPlaceFixture(core.HarnessKindClaude, core.HarnessKindCodex)
+	defer fixture.Drop()
+	relayRoot := worker.SeedSourceRelay(fixture.WorkerRoot)
+
+	initial := "Original orders."
+	requireNoError(t, core.WriteSessionStandingInstructions(core.LatchRelaySession, initial))
+	requireNoError(t, os.WriteFile(filepath.Join(relayRoot, "fail-in-place-after-commit"), []byte("1"), 0o600))
+
+	channels := StartSourceRelayManager(ctx, relayRoot)
+	defer func() {
+		requireNoError(t, channels.Shutdown.Shutdown(ctx))
+	}()
+
+	admission := store.SessionAdmission(core.LatchRelaySession)
+	updated := "Updated orders before post-commit failure."
+	_, err := fixture.Controller.SetSessionStandingInstructions(
+		ctx, &admission, core.LatchRelaySession, &updated, true, stagedMoveExecutor(), &channels.Control,
+	)
+	if err == nil {
+		t.Fatal("expected error on post-commit harness failure")
+	}
+	if !strings.Contains(err.Error(), "next harness start") {
+		t.Fatalf("unexpected post-commit failure error: %v", err)
+	}
+	got, err := fixture.Controller.GetSessionStandingInstructions(core.LatchRelaySession)
+	requireNoError(t, err)
+	if got == nil || *got != updated {
+		t.Fatalf("sidecar rolled back after post-commit failure: got=%v want=%q", got, updated)
+	}
+	// Hold must be released cleanly so the worker is not stuck held.
+	handle, err := channels.Control.WaitForSession(ctx, core.LatchRelaySession, upgradeLeaseTimeout)
+	requireNoError(t, err)
+	lease, err := handle.LeaseConnection(ctx, &admission)
+	requireNoError(t, err)
+	defer lease.Release()
+	status, err := lease.ConnectionMut().Client.Status(ctx)
+	requireNoError(t, err)
+	if status.InPlaceMoveHold != nil {
+		t.Fatalf("dispatch hold leaked after post-commit failure: %+v", status.InPlaceMoveHold)
+	}
+}
+
+func TestStandingInstructionsPreCommitRejectionRollsBackSidecarAndReturns409(t *testing.T) {
+	skipLocalBareOnWindows(t)
+	if !stagedIsolated(t) {
+		return
+	}
+	installIsolatedWriter(t)
+	ctx := context.Background()
+	fixture := TestFixturesInPlaceFixture(core.HarnessKindClaude, core.HarnessKindCodex)
+	defer fixture.Drop()
+	relayRoot := worker.SeedSourceRelay(fixture.WorkerRoot)
+
+	initial := "Original orders before pre-commit refusal."
+	requireNoError(t, core.WriteSessionStandingInstructions(core.LatchRelaySession, initial))
+	requireNoError(t, os.WriteFile(filepath.Join(relayRoot, "reject-in-place-restart"), []byte("1"), 0o600))
+
+	channels := StartSourceRelayManager(ctx, relayRoot)
+	defer func() {
+		requireNoError(t, channels.Shutdown.Shutdown(ctx))
+	}()
+
+	admission := store.SessionAdmission(core.LatchRelaySession)
+	updated := "Should roll back on definite pre-commit refusal."
+	_, err := fixture.Controller.SetSessionStandingInstructions(
+		ctx, &admission, core.LatchRelaySession, &updated, true, stagedMoveExecutor(), &channels.Control,
+	)
+	if err == nil {
+		t.Fatal("expected pre-commit refusal error")
+	}
+	refusal, ok := core.RefusalOf(err)
+	if !ok || refusal.Kind() != core.RefusalKindPrecondition {
+		t.Fatalf("pre-commit refusal error = %v (type %T), want RefusalPrecondition (409)", err, err)
+	}
+	got, err := fixture.Controller.GetSessionStandingInstructions(core.LatchRelaySession)
+	requireNoError(t, err)
+	if got == nil || *got != initial {
+		t.Fatalf("sidecar was not rolled back on pre-commit refusal: got=%v want=%q", got, initial)
+	}
+	stagedAssertCandidatesEmpty(t, fixture.WorkerRoot)
+	handle, err := channels.Control.WaitForSession(ctx, core.LatchRelaySession, upgradeLeaseTimeout)
+	requireNoError(t, err)
+	lease, err := handle.LeaseConnection(ctx, &admission)
+	requireNoError(t, err)
+	defer lease.Release()
+	status, err := lease.ConnectionMut().Client.Status(ctx)
+	requireNoError(t, err)
+	if status.InPlaceMoveHold != nil {
+		t.Fatalf("dispatch hold leaked after pre-commit refusal: %+v", status.InPlaceMoveHold)
+	}
+}
+
+func TestStandingInstructionsOldWorkerRefusesRestartAllowsStoreAndBlocksInPlaceMove(t *testing.T) {
+	skipLocalBareOnWindows(t)
+	if !stagedIsolated(t) {
+		return
+	}
+	installIsolatedWriter(t)
+	ctx := context.Background()
+
+	// Direct gate unit checks.
+	current := core.WorkerBuildID()
+	old := "older-worker-build-8eaec17e7"
+	if err := EnsureWorkerSupportsStandingInstructions("s1", &current); err != nil {
+		t.Fatalf("current build rejected: %v", err)
+	}
+	for _, build := range []*string{nil, &old} {
+		err := EnsureWorkerSupportsStandingInstructions("s1", build)
+		refusal, ok := core.RefusalOf(err)
+		if !ok || refusal.Kind() != core.RefusalKindPrecondition || !strings.Contains(err.Error(), "mj restart --session s1") {
+			t.Fatalf("old build (%v) err = %v, want 409 naming mj restart", build, err)
+		}
+	}
+
+	fixture := TestFixturesInPlaceFixture(core.HarnessKindClaude, core.HarnessKindCodex)
+	defer fixture.Drop()
+	relayRoot := worker.SeedSourceRelay(fixture.WorkerRoot)
+	requireNoError(t, os.WriteFile(filepath.Join(relayRoot, "worker-build-override"), []byte(old), 0o600))
+
+	channels := StartSourceRelayManager(ctx, relayRoot)
+	defer func() {
+		requireNoError(t, channels.Shutdown.Shutdown(ctx))
+	}()
+
+	admission := store.SessionAdmission(core.LatchRelaySession)
+	orders := "Orders stored while worker is old."
+
+	// 1. set --restart against an older worker refuses with 409 naming mj restart, without modifying sidecar.
+	_, err := fixture.Controller.SetSessionStandingInstructions(
+		ctx, &admission, core.LatchRelaySession, &orders, true, stagedMoveExecutor(), &channels.Control,
+	)
+	if err == nil {
+		t.Fatal("expected set --restart refusal on older worker")
+	}
+	refusal, ok := core.RefusalOf(err)
+	if !ok || refusal.Kind() != core.RefusalKindPrecondition {
+		t.Fatalf("old worker set --restart err = %v, want RefusalPrecondition (409)", err)
+	}
+	if !strings.Contains(err.Error(), "predates standing instructions") || !strings.Contains(err.Error(), "mj restart --session "+core.LatchRelaySession) {
+		t.Fatalf("old worker set --restart message = %q", err.Error())
+	}
+	got, err := fixture.Controller.GetSessionStandingInstructions(core.LatchRelaySession)
+	requireNoError(t, err)
+	if got != nil {
+		t.Fatalf("sidecar modified on refused old-worker set --restart: %q", *got)
+	}
+
+	// 2. clear --restart against an older worker also refuses cleanly with 409 naming mj restart.
+	_, err = fixture.Controller.SetSessionStandingInstructions(
+		ctx, &admission, core.LatchRelaySession, nil, true, stagedMoveExecutor(), &channels.Control,
+	)
+	refusal, ok = core.RefusalOf(err)
+	if !ok || refusal.Kind() != core.RefusalKindPrecondition || !strings.Contains(err.Error(), "mj restart --session "+core.LatchRelaySession) {
+		t.Fatalf("old worker clear --restart err = %v, want 409 naming mj restart", err)
+	}
+
+	// 3. set WITHOUT --restart stores the instructions cleanly.
+	res, err := fixture.Controller.SetSessionStandingInstructions(
+		ctx, &admission, core.LatchRelaySession, &orders, false, stagedMoveExecutor(), &channels.Control,
+	)
+	requireNoError(t, err)
+	if res.Restarted || res.Instructions == nil || *res.Instructions != orders {
+		t.Fatalf("unexpected set without restart result: %+v", res)
+	}
+
+	// 4. In-place Move against the older worker refuses cleanly BEFORE fencing/holding dispatch
+	//    and never delivers standing_instructions to the older worker.
+	operation := InPlaceOperation(&fixture.Controller, InPlaceDestinationProfile)
+	moveErr := fixture.Controller.ExecuteMove(ctx, &admission, &operation, nil, stagedMoveExecutor(), &channels.Control, MoveSourceRelay{})
+	if moveErr == nil {
+		t.Fatal("expected in-place Move refusal on older worker with standing instructions")
+	}
+	if !strings.Contains(moveErr.Error(), "predates standing instructions") || !strings.Contains(moveErr.Error(), "mj restart --session "+core.LatchRelaySession) {
+		t.Fatalf("old worker in-place Move error = %q", moveErr.Error())
+	}
+	if operation.InPlaceState.IsFenced() {
+		t.Fatal("in-place Move fenced an older worker before refusing standing instructions")
+	}
+	// Stored instructions were NOT dropped.
+	got, err = fixture.Controller.GetSessionStandingInstructions(core.LatchRelaySession)
+	requireNoError(t, err)
+	if got == nil || *got != orders {
+		t.Fatalf("standing instructions dropped after refused in-place Move: got=%v want=%q", got, orders)
+	}
+}
+
+func TestStandingInstructionsCorruptSidecarFailsLaunchClearlyAndClearRecovers(t *testing.T) {
+	skipLocalBareOnWindows(t)
+	if !stagedIsolated(t) {
+		return
+	}
+	installIsolatedWriter(t)
+	ctx := context.Background()
+	fixture := TestFixturesInPlaceFixture(core.HarnessKindClaude, core.HarnessKindCodex)
+	defer fixture.Drop()
+	relayRoot := worker.SeedSourceRelay(fixture.WorkerRoot)
+
+	sidecar := core.CurrentDataLayout().SessionStandingInstructions(core.LatchRelaySession)
+	requireNoError(t, os.MkdirAll(filepath.Dir(sidecar), 0o700))
+	requireNoError(t, os.WriteFile(sidecar, []byte{0xff, 0xfe, 0x00}, 0o600))
+
+	// Launch fails clearly, naming both the sidecar path and `mj instructions clear`.
+	backend := localBareLocator(core.LatchRelaySession)
+	_, err := fixture.Controller.currentWorkerLaunchConfig(core.LatchRelaySession, &backend)
+	if err == nil {
+		t.Fatal("expected launch failure with corrupt sidecar")
+	}
+	for _, want := range []string{sidecar, "mj instructions clear --session " + core.LatchRelaySession} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("corrupt launch error %q missing %q", err.Error(), want)
+		}
+	}
+
+	// clear --restart recovers cleanly from a corrupt sidecar.
+	channels := StartSourceRelayManager(ctx, relayRoot)
+	defer func() {
+		requireNoError(t, channels.Shutdown.Shutdown(ctx))
+	}()
+	admission := store.SessionAdmission(core.LatchRelaySession)
+	res, err := fixture.Controller.SetSessionStandingInstructions(
+		ctx, &admission, core.LatchRelaySession, nil, true, stagedMoveExecutor(), &channels.Control,
+	)
+	requireNoError(t, err)
+	if !res.Restarted || res.Instructions != nil {
+		t.Fatalf("unexpected clear --restart recovery result: %+v", res)
+	}
+	if _, statErr := os.Stat(sidecar); !os.IsNotExist(statErr) {
+		t.Fatalf("corrupt sidecar still exists after clear --restart: %v", statErr)
 	}
 }
