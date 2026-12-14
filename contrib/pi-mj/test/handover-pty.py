@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real-pi PTY regression suite for pi-mj ship handover keys/commands (F4/F5, /memory, /sound).
+"""Real-pi PTY regression suite for pi-mj ship handover keys/commands (F4/F5, /sound).
 
 Usage:
     python3 contrib/pi-mj/test/handover-pty.py [path/to/mj.ts]
@@ -8,9 +8,9 @@ Starts a local mock Mjolnir daemon, launches real `pi` in an isolated temp
 PI_CODING_AGENT_DIR with `MJ_PI_ROOT` set, and verifies:
   1. F5 (`ship:sound`) and F4 (`ship:memory`) hand over from the session view
      and return cleanly to the view on Esc.
-  2. `/sound ...` and `/memory ...` typed in the session view hand over with
-     their arguments without being sent as session prompts, while prefix-colliding
-     commands like `/soundboard` still go to the session as prompts.
+  2. `/sound ...` typed in the session view hands over with its arguments without
+     being sent as a session prompt, while `/memory`, `/memory foo`, and
+     prefix-colliding commands like `/soundboard` go to the session as prompts.
   3. F5 and F4 also hand over while the tool-detail reader pane (`openTool`) is open.
   4. Without a listener (no helm loaded), F4 and F5 report the standard
      "nothing in this pi session answers it" note (same as F2/F3).
@@ -417,12 +417,27 @@ def main():
         send("\x1b")
         pump(0.6)
 
-        # /memory with args hands over without sending prompt
-        send("/memory bridge\r")
-        out_mem = pump(0.8)
-        check("/memory bridge hands over with args and sends no prompt", "MEMORY_HANDOVER_SCREEN args=bridge" in out_mem and len(ms.posts) == 0, str(ms.posts))
-        send("\x1b")
-        pump(0.6)
+        # /memory and /memory foo go to the session as normal prompts (not handed over)
+        send("/memory\r")
+        out_mem_bare = pump(0.8)
+        prompt_posts = [p for p in ms.posts if p[0].endswith("/prompt")]
+        check(
+            "/memory reaches the session as a prompt (no handover)",
+            "MEMORY_HANDOVER_SCREEN" not in out_mem_bare
+            and len(prompt_posts) == 1
+            and prompt_posts[0][1].get("text") == "/memory",
+            str(prompt_posts),
+        )
+        send("/memory foo\r")
+        out_mem_arg = pump(0.8)
+        prompt_posts = [p for p in ms.posts if p[0].endswith("/prompt")]
+        check(
+            "/memory foo reaches the session as a prompt (no handover)",
+            "MEMORY_HANDOVER_SCREEN" not in out_mem_arg
+            and len(prompt_posts) == 2
+            and prompt_posts[1][1].get("text") == "/memory foo",
+            str(prompt_posts),
+        )
 
         # /soundboard is NOT swallowed; sent as prompt to session
         send("/soundboard\r")
@@ -430,7 +445,7 @@ def main():
         prompt_posts = [p for p in ms.posts if p[0].endswith("/prompt")]
         check(
             "/soundboard is sent to session as a normal prompt",
-            len(prompt_posts) == 1 and prompt_posts[0][1].get("text") == "/soundboard",
+            len(prompt_posts) == 3 and prompt_posts[2][1].get("text") == "/soundboard",
             str(prompt_posts),
         )
 

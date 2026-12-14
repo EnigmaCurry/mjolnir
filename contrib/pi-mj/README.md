@@ -139,10 +139,10 @@ always does. F1 (or `/map`) pops out to the map. In the view, Enter sends what
 is typed to the session, slash commands too (`/compact`, `/clear`), but
 `/answer`, which answers its question form, and `/face ...`, which is
 agent-face's command in this pi (`/face settings` there is the session's
-officer's: their uniform, face and voice); F2–F5 (or `/rooms`, `/post`,
-`/memory`, `/sound`) are agent-face's too, where it is loaded: the ship's
-rooms, where the session's officer is posted, Memory Core, and the ship's
-speakers and volume; `!command` runs in the session's
+officer's: their uniform, face and voice); F2–F5 (and `/rooms`, `/post`,
+`/sound`) are agent-face's too, where it is loaded: the ship's rooms, where
+the session's officer is posted, Memory Core (F4; typed `/memory` goes to the
+session), and the ship's speakers and volume; `!command` runs in the session's
 checkout and its block shows in the conversation; PgUp and PgDn scroll.
 
 **Tool calls in the thread view.** Consecutive tool calls pack onto compact

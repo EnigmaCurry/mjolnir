@@ -5080,11 +5080,10 @@ export default function (pi: ExtensionAPI) {
         // to it on `ship:face`, with the view hidden while it has a screen up.
         const faceArgs = matchSlashCommandArgs(text, "/face");
         if (faceArgs !== null) return handOver("ship:face", faceArgs, "/face");
-        // (And the ship's rooms, this officer's post, Memory Core, and sound, as F2–F5 are.)
+        // (And the ship's rooms, this officer's post, and sound, as F2, F3, F5 are;
+        // F4 opens Memory Core while typed `/memory` goes on to the session.)
         if (text === "/rooms") return handOver("ship:rooms", "", "/rooms");
         if (text === "/post") return handOver("ship:post", "", "/post", refreshPostsNow);
-        const memoryArgs = matchSlashCommandArgs(text, "/memory");
-        if (memoryArgs !== null) return handOver("ship:memory", memoryArgs, "/memory");
         const soundArgs = matchSlashCommandArgs(text, "/sound");
         if (soundArgs !== null) return handOver("ship:sound", soundArgs, "/sound");
         if (text.startsWith("!")) return void shellInSession(a, text.replace(/^!+/, "").trim());
