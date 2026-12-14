@@ -605,10 +605,11 @@ test("matchSlashCommandArgs matches exact commands and arguments without prefix 
   assert.equal(matchSlashCommandArgs("/facebook", "/face"), null);
 });
 
-test("mj.ts hands over F4/F5 and /memory /sound on ship:memory and ship:sound in all thread handlers and footer", () => {
+test("mj.ts hands over F4/F5 and /sound (not typed /memory) in all thread handlers and footer", () => {
   const dir = dirname(fileURLToPath(import.meta.url));
   const src = readFileSync(join(dir, "mj.ts"), "utf8");
-  assert.match(src, /matchSlashCommandArgs\(text, "\/memory"\)[\s\S]{0,120}handOver\("ship:memory", memoryArgs, "\/memory"\)/);
+  assert.doesNotMatch(src, /matchSlashCommandArgs\(text, "\/memory"\)/);
+  assert.doesNotMatch(src, /handOver\("ship:memory"[^)]*"\/memory"/);
   assert.match(src, /matchSlashCommandArgs\(text, "\/sound"\)[\s\S]{0,120}handOver\("ship:sound", soundArgs, "\/sound"\)/);
   // Tool-detail key handler
   assert.match(src, /if \(openTool\) \{[\s\S]{0,800}matchesKey\(data, "f4"\)[\s\S]{0,120}handOver\("ship:memory", "", "F4"\)/);
