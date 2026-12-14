@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -269,6 +270,76 @@ func TestWorkerLaunchConfigStandingInstructionsJSON(t *testing.T) {
 	}
 	if decoded.StandingInstructions == nil || *decoded.StandingInstructions != orders {
 		t.Fatalf("decoded StandingInstructions = %v, want %q", decoded.StandingInstructions, orders)
+	}
+}
+
+func TestReadSessionStandingInstructionsCorruptAndBounded(t *testing.T) {
+	layout := DataLayoutAt(t.TempDir())
+	sessionID := "0123456789abcdef0123456789abcdef"
+	path := layout.SessionStandingInstructions(sessionID)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Oversized file is rejected before loading and error names path + `mj instructions clear`.
+	if err := os.WriteFile(path, []byte(strings.Repeat("a", MaxStandingInstructionsBytes+4096)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := ReadSessionStandingInstructionsAt(layout, sessionID)
+	if err == nil {
+		t.Fatal("expected error for oversized sidecar")
+	}
+	for _, want := range []string{path, "mj instructions clear --session " + sessionID, "limit"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("oversized error %q missing %q", err.Error(), want)
+		}
+	}
+
+	// Invalid UTF-8 file names path + `mj instructions clear`.
+	if err := os.WriteFile(path, []byte{0xff, 0xfe}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = ReadSessionStandingInstructionsAt(layout, sessionID)
+	if err == nil {
+		t.Fatal("expected error for invalid UTF-8 sidecar")
+	}
+	for _, want := range []string{path, "mj instructions clear --session " + sessionID, "UTF-8"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("utf8 error %q missing %q", err.Error(), want)
+		}
+	}
+
+	// Non-regular entry (directory) at sidecar path is rejected as corrupt.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err = ReadSessionStandingInstructionsAt(layout, sessionID)
+	if err == nil {
+		t.Fatal("expected error for directory at sidecar path")
+	}
+	if !strings.Contains(err.Error(), "not a regular file") || !strings.Contains(err.Error(), "mj instructions clear --session "+sessionID) {
+		t.Fatalf("directory error = %q", err.Error())
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink at sidecar path is rejected before opening.
+	target := filepath.Join(t.TempDir(), "target.md")
+	if err := os.WriteFile(target, []byte("Valid text."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err == nil {
+		_, err = ReadSessionStandingInstructionsAt(layout, sessionID)
+		if err == nil {
+			t.Fatal("expected error for symlink at sidecar path")
+		}
+		if !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("symlink error = %q", err.Error())
+		}
 	}
 }
 

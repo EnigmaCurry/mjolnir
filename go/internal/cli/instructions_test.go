@@ -94,6 +94,10 @@ func TestReadStandingInstructionsFileValidation(t *testing.T) {
 	if _, err := readOptionalStandingInstructionsFile(&dash, &dash, nil); err == nil {
 		t.Fatal("expected refusal when both prompt and --instructions-file read stdin")
 	}
+
+	if _, err := readStandingInstructionsFile(dir); err == nil || !strings.Contains(err.Error(), "directory") {
+		t.Fatalf("directory err = %v, want directory error", err)
+	}
 }
 
 func TestAPIClientSessionInstructionsRoundTrip(t *testing.T) {

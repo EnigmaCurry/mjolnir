@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -101,23 +102,42 @@ func (args *instructionsArgs) bind(cmd *cobra.Command, run func() error) {
 }
 
 func readStandingInstructionsFile(path string) (string, error) {
-	var text string
+	var raw []byte
 	if path == "-" {
-		read, err := readStdin()
+		read, err := io.ReadAll(io.LimitReader(os.Stdin, core.MaxStandingInstructionsBytes+1))
 		if err != nil {
-			return "", err
+			return "", l10n.Errorf("read instructions from standard input: %w", err)
 		}
-		text = read
+		raw = read
 	} else {
-		read, err := os.ReadFile(path)
+		file, err := os.Open(path)
 		if err != nil {
 			return "", l10n.Errorf("read instructions file %s: %w", path, err)
 		}
-		if !utf8.Valid(read) {
-			return "", l10n.Errorf("read instructions file %s: %w", path, errors.New("stream did not contain valid UTF-8")) //l10n:ignore standard UTF-8 error text
+		defer file.Close()
+		info, err := file.Stat()
+		if err != nil {
+			return "", l10n.Errorf("read instructions file %s: %w", path, err)
 		}
-		text = string(read)
+		if info.IsDir() {
+			return "", l10n.Errorf("read instructions file %s: is a directory", path)
+		}
+		if info.Mode().IsRegular() && info.Size() > core.MaxStandingInstructionsBytes {
+			return "", fmt.Errorf("standing instructions exceed %d-byte limit (%d bytes)", core.MaxStandingInstructionsBytes, info.Size())
+		}
+		read, err := io.ReadAll(io.LimitReader(file, core.MaxStandingInstructionsBytes+1))
+		if err != nil {
+			return "", l10n.Errorf("read instructions file %s: %w", path, err)
+		}
+		raw = read
 	}
+	if len(raw) > core.MaxStandingInstructionsBytes {
+		return "", fmt.Errorf("standing instructions exceed %d-byte limit", core.MaxStandingInstructionsBytes)
+	}
+	if !utf8.Valid(raw) {
+		return "", l10n.Errorf("read instructions file %s: %w", path, errors.New("stream did not contain valid UTF-8")) //l10n:ignore standard UTF-8 error text
+	}
+	text := string(raw)
 	if err := core.ValidateStandingInstructions(text); err != nil {
 		return "", err
 	}

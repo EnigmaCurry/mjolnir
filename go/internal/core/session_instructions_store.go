@@ -10,6 +10,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -60,23 +61,68 @@ func ReadSessionStandingInstructions(sessionID string) (*string, error) {
 	return ReadSessionStandingInstructionsAt(CurrentDataLayout(), sessionID)
 }
 
+func corruptStandingInstructionsError(sessionID, path string, reason error) error {
+	return fmt.Errorf(
+		"corrupt standing instructions file %s for session %s: %w; run `mj instructions clear --session %s` to remove it or `mj instructions set --session %s --file <path>` to replace it",
+		path, sessionID, reason, sessionID, sessionID,
+	)
+}
+
 // ReadSessionStandingInstructionsAt reads the standing instructions sidecar for
 // sessionID from layout, returning (nil, nil) when none is set.
+//
+// Reads are bounded to MaxStandingInstructionsBytes + 1 bytes and non-regular
+// files (including symlinks, FIFOs, devices, and directories) are rejected
+// before opening so a corrupt sidecar cannot stall or exhaust daemon memory.
 func ReadSessionStandingInstructionsAt(layout DataLayout, sessionID string) (*string, error) {
 	if err := ValidateID("session", sessionID); err != nil {
 		return nil, err
 	}
 	path := layout.SessionStandingInstructions(sessionID)
-	body, err := os.ReadFile(path)
+	lstatInfo, err := os.Lstat(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("read standing instructions for session %s: %w", sessionID, err)
+		return nil, fmt.Errorf("read standing instructions %s for session %s: %w", path, sessionID, err)
+	}
+	if !lstatInfo.Mode().IsRegular() {
+		return nil, corruptStandingInstructionsError(sessionID, path, fmt.Errorf("sidecar is not a regular file (%s)", lstatInfo.Mode()))
+	}
+	if lstatInfo.Size() > MaxStandingInstructionsBytes {
+		return nil, corruptStandingInstructionsError(sessionID, path, fmt.Errorf("standing instructions exceed %d-byte limit (%d bytes)", MaxStandingInstructionsBytes, lstatInfo.Size()))
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read standing instructions %s for session %s: %w", path, sessionID, err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat standing instructions %s for session %s: %w", path, sessionID, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, corruptStandingInstructionsError(sessionID, path, fmt.Errorf("sidecar is not a regular file (%s)", info.Mode()))
+	}
+	if info.Size() > MaxStandingInstructionsBytes {
+		return nil, corruptStandingInstructionsError(sessionID, path, fmt.Errorf("standing instructions exceed %d-byte limit (%d bytes)", MaxStandingInstructionsBytes, info.Size()))
+	}
+	body, err := io.ReadAll(io.LimitReader(file, MaxStandingInstructionsBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read standing instructions %s for session %s: %w", path, sessionID, err)
+	}
+	if len(body) > MaxStandingInstructionsBytes {
+		return nil, corruptStandingInstructionsError(sessionID, path, fmt.Errorf("standing instructions exceed %d-byte limit", MaxStandingInstructionsBytes))
+	}
+	if !utf8.Valid(body) {
+		return nil, corruptStandingInstructionsError(sessionID, path, errors.New("standing instructions must be valid UTF-8"))
 	}
 	text := string(body)
 	if err := ValidateStandingInstructions(text); err != nil {
-		return nil, fmt.Errorf("invalid standing instructions for session %s: %w", sessionID, err)
+		return nil, corruptStandingInstructionsError(sessionID, path, err)
 	}
 	return &text, nil
 }
