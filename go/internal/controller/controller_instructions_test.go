@@ -139,10 +139,7 @@ func TestStandingInstructionsLaunchIsolationAndCrud(t *testing.T) {
 
 func TestStandingInstructionsRestartInPlace(t *testing.T) {
 	skipLocalBareOnWindows(t)
-	if !IsolatedTestChild(
-		"internal/controller.TestStandingInstructionsRestartInPlace",
-		"MJ_TEST_STANDING_INSTRUCTIONS_RELOAD_CHILD",
-	) {
+	if !stagedIsolated(t) {
 		return
 	}
 	installIsolatedWriter(t)
@@ -191,10 +188,7 @@ func TestStandingInstructionsRestartInPlace(t *testing.T) {
 
 func TestStandingInstructionsRestartRefusedWhileTurnRunning(t *testing.T) {
 	skipLocalBareOnWindows(t)
-	if !IsolatedTestChild(
-		"internal/controller.TestStandingInstructionsRestartRefusedWhileTurnRunning",
-		"MJ_TEST_STANDING_INSTRUCTIONS_BUSY_CHILD",
-	) {
+	if !stagedIsolated(t) {
 		return
 	}
 	installIsolatedWriter(t)
@@ -230,6 +224,18 @@ func TestStandingInstructionsRestartRefusedWhileTurnRunning(t *testing.T) {
 	}()
 
 	admission := store.SessionAdmission(core.LatchRelaySession)
+	handle, err := channels.Control.WaitForSession(ctx, core.LatchRelaySession, upgradeLeaseTimeout)
+	requireNoError(t, err)
+	leaseBefore, err := handle.LeaseConnection(ctx, &admission)
+	requireNoError(t, err)
+	beforeStatus, err := leaseBefore.ConnectionMut().Client.Status(ctx)
+	requireNoError(t, err)
+	leaseBefore.Release()
+	if beforeStatus.ActivePrompt == nil {
+		t.Fatal("expected an active prompt before busy restart test")
+	}
+	activeBeforeID := beforeStatus.ActivePrompt.CommandID
+
 	replacement := "Must not replace while busy."
 	_, err = fixture.Controller.SetSessionStandingInstructions(
 		ctx, &admission, core.LatchRelaySession, &replacement, true, stagedMoveExecutor(), &channels.Control,
@@ -243,15 +249,13 @@ func TestStandingInstructionsRestartRefusedWhileTurnRunning(t *testing.T) {
 	if got == nil || *got != initial {
 		t.Fatalf("instructions changed on refused busy restart: got=%v, want %q", got, initial)
 	}
-	handle, err := channels.Control.WaitForSession(ctx, core.LatchRelaySession, upgradeLeaseTimeout)
-	requireNoError(t, err)
 	lease, err := handle.LeaseConnection(ctx, &admission)
 	requireNoError(t, err)
 	defer lease.Release()
 	status, err := lease.ConnectionMut().Client.Status(ctx)
 	requireNoError(t, err)
-	if status.ActivePrompt == nil || status.ActivePrompt.CommandID != "cmd-running" {
-		t.Fatalf("active prompt was unexpectedly altered: %+v", status.ActivePrompt)
+	if status.ActivePrompt == nil || status.ActivePrompt.CommandID != activeBeforeID {
+		t.Fatalf("active prompt was unexpectedly altered: got=%+v want=%q", status.ActivePrompt, activeBeforeID)
 	}
 	if status.InPlaceMoveHold != nil {
 		t.Fatalf("dispatch hold leaked after busy refusal: %+v", status.InPlaceMoveHold)

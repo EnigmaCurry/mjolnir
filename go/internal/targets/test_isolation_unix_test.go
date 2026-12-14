@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -76,4 +77,24 @@ func TestIsolatedTestTerminatesItsProcessGroupOnExit(t *testing.T) {
 	if read != 0 {
 		t.Fatal("sentinel stream must hit EOF once sleep is killed")
 	}
+}
+
+func TestIsolatedTestPanicsWhenZeroTestsMatch(t *testing.T) {
+	defer func() {
+		recovered := recover()
+		if recovered == nil {
+			t.Fatal("expected panic when isolated test pattern matches zero tests")
+		}
+		message := ""
+		switch v := recovered.(type) {
+		case string:
+			message = v
+		default:
+			t.Fatalf("unexpected panic type %T: %v", recovered, recovered)
+		}
+		if !strings.Contains(message, "matched zero tests") {
+			t.Fatalf("expected zero-tests panic message, got: %s", message)
+		}
+	}()
+	NewIsolatedTest("internal/targets.TestDoesNotExistAtAll").Run()
 }
