@@ -280,6 +280,17 @@ func ClassifyOrphanedInPlaceMoveHold(hold *InPlaceMoveHold, currentMove *MoveOpe
 	if owner != nil && (owner.IsActive() || owner.AwaitsWorkerReload()) {
 		return OrphanedInPlaceMoveHoldAction{Kind: OrphanedInPlaceMoveHoldOwnedByActiveMove}
 	}
+	// Standing-instructions reloads persist their sidecar before calling
+	// RestartHarnessInPlace and own no MoveOperation row; when no MoveOperation
+	// owns the hold, an orphaned instructions-reload hold is always released
+	// with no expectation about the harness so the session is never wedged.
+	if owner == nil && IsInstructionsReloadOperationID(hold.OperationID) {
+		return OrphanedInPlaceMoveHoldAction{
+			Kind:                     OrphanedInPlaceMoveHoldRelease,
+			OperationID:              hold.OperationID,
+			ExpectedHarnessRestarted: nil,
+		}
+	}
 	// A settled record names the destination; a missing fence alone does not
 	// prove that a started reload's destination has been recorded.
 	settled := owner != nil && (owner.Phase == MovePhaseCompleted ||

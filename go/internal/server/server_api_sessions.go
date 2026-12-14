@@ -341,6 +341,11 @@ func startSession(ctx context.Context, state *serverState, r *http.Request) (*Re
 			return nil, err
 		}
 	}
+	if request.StandingInstructions != nil {
+		if err := core.ValidateStandingInstructions(*request.StandingInstructions); err != nil {
+			return nil, ApiFailureBadRequest(err.Error())
+		}
+	}
 	profileHint, targetID, err := resolveLaunch(ctx, state, &request)
 	if err != nil {
 		return nil, err
@@ -505,6 +510,7 @@ func startSession(ctx context.Context, state *serverState, r *http.Request) (*Re
 		NoGithubEvents:        request.NoGithubEvents,
 		NoGithubCredentials:   request.NoGithubCredentials,
 		NotificationsIgnored:  request.NotificationsIgnored,
+		StandingInstructions:  request.StandingInstructions,
 		WorkspaceID:           workspaceID,
 		ProfileID:             profileID,
 		BundleID:              bundleID,

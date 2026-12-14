@@ -235,6 +235,9 @@ func router(state *serverState) *Router {
 		Route(get, "/sessions/{session_id}/suspend-preflight", suspendPreflight).
 		Route(get, "/sessions/{session_id}/working-context", sessionWorkingContext).
 		Route(get, "/sessions/{session_id}/git-status", sessionGitStatus).
+		Route(get, "/sessions/{session_id}/instructions", getSessionInstructions).
+		Route(put, "/sessions/{session_id}/instructions", setSessionInstructions, promptBody).
+		Route(delete, "/sessions/{session_id}/instructions", clearSessionInstructions, promptBody).
 		Route(post, "/sessions/{session_id}/restart", restartAgent).
 		Route(get, "/sessions/{session_id}/container-upgrade", containerUpgradePreview).
 		Route(post, "/sessions/{session_id}/container-upgrade", upgradeContainer).

@@ -1200,6 +1200,9 @@ type CreateSessionRequest struct {
 	// core.SessionRecord.NotificationsIgnored.
 	NotificationsIgnored bool    `json:"notifications_ignored,omitempty" serde:"default"`
 	InitialPrompt        *string `json:"initial_prompt" serde:"default"`
+	// StandingInstructions are optional user standing orders for a top-level
+	// session, persisted as a per-session sidecar file (fork feature).
+	StandingInstructions *string `json:"standing_instructions,omitempty" serde:"default"`
 	WorkspaceID          string  `json:"workspace_id"`
 	ProfileID            string  `json:"profile_id"`
 	// Provider: when ProfileID is empty and this is set, load-balance across

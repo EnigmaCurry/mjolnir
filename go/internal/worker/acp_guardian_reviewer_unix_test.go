@@ -179,6 +179,68 @@ func TestGuardianProfilesKeepLoginMaterialWithoutSessionHooksAndMCP(t *testing.T
 	}
 }
 
+func TestGuardianOpenCodeProfileIsolatesFromParentAgentsMD(t *testing.T) {
+	sourceRoot := t.TempDir()
+	harness := core.HarnessKindOpenCode
+	parentHome := filepath.Join(sourceRoot, harness.ID())
+	orders := "Standing order: never run commands yourself."
+	if err := core.AtomicWrite(filepath.Join(parentHome, harness.CredentialFileName()), []byte(`[{"provider":"test"}]`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.AtomicWrite(filepath.Join(parentHome, "opencode.json"), []byte(`{"model":"test/model"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.AtomicWrite(filepath.Join(parentHome, harness.AgentInstructionsFile()), []byte(core.FormatStandingInstructionsSection(orders))); err != nil {
+		t.Fatal(err)
+	}
+
+	env := map[string]string{
+		"OPENCODE_CONFIG_CONTENT": `{"plugins":["/tmp/hooks/` + guardianPlugin + `","/tmp/hooks/` + opencodeMailboxPlugin + `"]}`,
+	}
+	harness.ConfigureStagedHomeEnvironment(parentHome, env)
+
+	spec := &LaunchSpec{
+		Harness:              harness,
+		Command:              "opencode",
+		Args:                 []string{"acp"},
+		Environment:          env,
+		StandingInstructions: &orders,
+	}
+	launch, err := reviewerLaunch(spec)
+	if err != nil {
+		t.Fatalf("reviewerLaunch: %v", err)
+	}
+	if launch.profile == "" {
+		t.Fatal("OpenCode guardian reviewer must stage a private profile directory")
+	}
+	defer os.RemoveAll(launch.profile)
+
+	reviewerHome := harness.HomeFromEnvironment(launch.environment[harness.HomeEnv()])
+	if !strings.HasPrefix(reviewerHome, launch.profile) {
+		t.Fatalf("reviewer XDG_CONFIG_HOME home %q is outside private profile %q", reviewerHome, launch.profile)
+	}
+	if got := launch.environment["OPENCODE_CONFIG_DIR"]; got != reviewerHome {
+		t.Fatalf("reviewer OPENCODE_CONFIG_DIR = %q, want %q", got, reviewerHome)
+	}
+	if got := launch.environment["XDG_DATA_HOME"]; got != filepath.Join(reviewerHome, ".data") {
+		t.Fatalf("reviewer XDG_DATA_HOME = %q, want %q", got, filepath.Join(reviewerHome, ".data"))
+	}
+	if got, err := os.ReadFile(filepath.Join(reviewerHome, harness.CredentialFileName())); err != nil || string(got) != `[{"provider":"test"}]` {
+		t.Fatalf("reviewer credentials = (%q, %v)", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(reviewerHome, "opencode.json")); err != nil || string(got) != `{"model":"test/model"}` {
+		t.Fatalf("reviewer opencode.json = (%q, %v)", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(reviewerHome, harness.AgentInstructionsFile())); err == nil {
+		t.Fatal("OpenCode guardian reviewer inherited parent AGENTS.md")
+	}
+	// Parent session's AGENTS.md must remain untouched.
+	parentAgents, err := os.ReadFile(filepath.Join(parentHome, harness.AgentInstructionsFile()))
+	if err != nil || !strings.Contains(string(parentAgents), orders) {
+		t.Fatalf("parent AGENTS.md was altered: (%q, %v)", parentAgents, err)
+	}
+}
+
 func acpFeaturesJSONFile(t *testing.T, path string) any {
 	t.Helper()
 	data, err := os.ReadFile(path)

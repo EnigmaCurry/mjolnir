@@ -318,7 +318,7 @@ func ClassifyDataEntry(relative string) Classification {
 		// attachments.
 		third, ok := layoutThirdName(relative)
 		switch {
-		case !ok || third == AttachmentDir || third == "attachments.deleted":
+		case !ok || third == AttachmentDir || third == "attachments.deleted" || third == SessionStandingInstructionsFile:
 			return knownClassification(MigrateActionCopy)
 		case third == "attachments.lock":
 			return knownClassification(MigrateActionSkip)
@@ -382,6 +382,11 @@ func (l DataLayout) SessionsDir() string { return l.entry(layoutSessions) }
 
 func (l DataLayout) SessionAttachmentsDir(sessionID string) string {
 	return filepath.Join(l.SessionsDir(), sessionID, AttachmentDir)
+}
+
+// SessionStandingInstructions is the per-session standing instructions sidecar.
+func (l DataLayout) SessionStandingInstructions(sessionID string) string {
+	return filepath.Join(l.SessionsDir(), sessionID, SessionStandingInstructionsFile)
 }
 
 // SessionMirrorBuildDir is one published build of a session's live mirror.

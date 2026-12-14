@@ -3822,6 +3822,9 @@ func (c *Controller) destroyStoppedSessionSteps(ctx context.Context, sessionID s
 	if err := attachments.RemoveSessionData(); err != nil {
 		return "", false, fmt.Errorf("remove session image attachments: %w", err)
 	}
+	if err := core.RemoveSessionStandingInstructions(sessionID); err != nil {
+		return "", false, fmt.Errorf("remove session standing instructions: %w", err)
+	}
 	if err := store.DeleteSession(sessionID); err != nil {
 		return "", false, fmt.Errorf("destroy stopped session in database: %w", err)
 	}
@@ -4307,6 +4310,9 @@ func (c *Controller) forceDestroySessionSteps(ctx context.Context, sessionID str
 		if err := attachments.RemoveSessionData(); err != nil {
 			return DestroyOutcome{}, fmt.Errorf("remove session image attachments: %w", err)
 		}
+		if err := core.RemoveSessionStandingInstructions(sessionID); err != nil {
+			return DestroyOutcome{}, fmt.Errorf("remove session standing instructions: %w", err)
+		}
 		if err := deleteArg(sessionID); err != nil {
 			return DestroyOutcome{}, fmt.Errorf("force destroy session in database: %w", err)
 		}
@@ -4673,6 +4679,9 @@ func finishRetiredSessionDestroy(sessionID string) error {
 	}
 	if err := attachments.RemoveSessionData(); err != nil {
 		return fmt.Errorf("remove retired-harness session image attachments: %w", err)
+	}
+	if err := core.RemoveSessionStandingInstructions(sessionID); err != nil {
+		return fmt.Errorf("remove retired-harness session standing instructions: %w", err)
 	}
 	if _, err := store.DeleteRetiredHarnessSession(sessionID); err != nil {
 		return err

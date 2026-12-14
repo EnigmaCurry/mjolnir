@@ -242,6 +242,8 @@ type ExportRuntime interface {
 	SessionWorkingContext(ctx context.Context, sessionID string) (client.SessionWorkingContext, bool, error)
 	// (Rust provides a default body.)
 	SessionGitStatus(ctx context.Context, sessionID string) (core.SessionGitStatus, bool, error)
+	GetSessionInstructions(ctx context.Context, sessionID string) (*string, error)
+	SetSessionInstructions(ctx context.Context, sessionID string, instructions *string, restart bool) (controller.StandingInstructionsResult, error)
 	// (Rust provides a default body.)
 	WikiSyncRequest() (client.WikiSyncStatus, error)
 	// (Rust provides a default body.)

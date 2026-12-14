@@ -1204,6 +1204,8 @@ func commandName(parsed command) string {
 		return "set-config"
 	case commandMcp:
 		return "mcp"
+	case commandInstructions:
+		return "instructions"
 	case commandClose:
 		return "close"
 	case commandCancelTurn:
@@ -1439,6 +1441,8 @@ func runCommand(ctx context.Context, parsed command, requestedWorkspace *string,
 		return setConfig(ctx, parsed.args)
 	case commandMcp:
 		return mcpRun(parsed.args)
+	case commandInstructions:
+		return instructionsRun(ctx, parsed.args)
 	case commandApiToken:
 		return apiToken(ctx)
 	case commandApiInfo:

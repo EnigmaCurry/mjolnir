@@ -41,11 +41,25 @@ func compose(ctx context.Context, spec *LaunchSpec, mcpAvailable bool, events *R
 			index = *contents
 		}
 	}
+	managedSubagent := spec.ManagedSubagent
+	if v, ok := core.LookupEnvironment(spec.Environment, core.SessionManagedSubagentEnv); ok && v == "1" {
+		managedSubagent = true
+	}
+	var reportDirectory *string
+	if directory, ok := core.LookupEnvironment(spec.Environment, core.ChildReportDirEnv); ok {
+		reportDirectory = &directory
+	}
+	isChild := managedSubagent || spec.HasParentPeer || spec.TaskName != nil || spec.InstructionRole != nil || spec.Discovery || (reportDirectory != nil && *reportDirectory != "")
 	facts := core.InstructionContext{
 		Harness:         spec.Harness,
 		Memory:          spec.ProjectMemory,
 		HistoryTools:    mcpAvailable && spec.ProjectMemory != nil && spec.ProjectMemory.HistorySocket != nil,
 		InstructionRole: spec.InstructionRole,
+		IsChild:         isChild,
+		ReportDirectory: reportDirectory,
+	}
+	if !isChild {
+		facts.StandingInstructions = spec.StandingInstructions
 	}
 	if socket := spec.SubagentMCPSocket; socket != nil && mcpAvailable &&
 		(spec.Harness != core.HarnessKindClaude || socket.ProfileRegistration) {
@@ -54,9 +68,6 @@ func compose(ctx context.Context, spec *LaunchSpec, mcpAvailable bool, events *R
 			ReviewTools:          socket.ReviewTools,
 			OrchestratorsEnabled: socket.OrchestratorsEnabled,
 		}
-	}
-	if directory, ok := core.LookupEnvironment(spec.Environment, core.ChildReportDirEnv); ok {
-		facts.ReportDirectory = &directory
 	}
 	return core.Compose(&facts, index, indexFailed), nil
 }

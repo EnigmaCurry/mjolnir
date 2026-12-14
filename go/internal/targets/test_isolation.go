@@ -153,13 +153,18 @@ func (t *IsolatedTest) environment() []string {
 }
 
 // Run runs the child and fails this test with its output if it did not
-// pass.
+// pass or if the child's `-test.run` pattern matched zero tests.
 func (t *IsolatedTest) Run() core.ProcessOutput {
 	name := t.name
 	output := t.Output()
+	stdout := lossyText(output.Stdout)
 	if output.Status == nil || !output.Status.Success() {
 		panic(fmt.Sprintf("isolated %s failed\nstdout:\n%s\nstderr:\n%s",
-			name, lossyText(output.Stdout), lossyText(output.Stderr)))
+			name, stdout, lossyText(output.Stderr)))
+	}
+	if strings.Contains(stdout, "testing: warning: no tests to run") || !strings.Contains(stdout, "=== RUN") {
+		panic(fmt.Sprintf("isolated %s matched zero tests\nstdout:\n%s\nstderr:\n%s",
+			name, stdout, lossyText(output.Stderr)))
 	}
 	return output
 }

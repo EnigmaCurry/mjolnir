@@ -301,6 +301,9 @@ func validateMoveRequest(request *core.MoveSessionRequest, snapshot *ViewerSnaps
 	if strings.TrimSpace(preparation.OperationID) == "" || strings.TrimSpace(preparation.Fingerprint) == "" {
 		return apiErrorBadRequestf("move confirmation is missing its preparation identity")
 	}
+	if core.IsInstructionsReloadOperationID(strings.TrimSpace(preparation.OperationID)) {
+		return apiErrorBadRequestf("move operation_id cannot use the reserved %s- prefix", core.InstructionsReloadOperationPrefix)
+	}
 	if len(preparation.QueuedCommands) > maxMoveQueueItems {
 		return apiErrorBadRequestf("move queue is too large; prepare again")
 	}
@@ -860,6 +863,11 @@ func validateNewAction(action ControllerActionNew, snapshot *ViewerSnapshot) err
 	if action.Title != nil {
 		if err := validateTitle(*action.Title); err != nil {
 			return err
+		}
+	}
+	if action.StandingInstructions != nil {
+		if err := core.ValidateStandingInstructions(*action.StandingInstructions); err != nil {
+			return apiErrorBadRequestf("%s", err.Error())
 		}
 	}
 	// An acknowledgement names repositories the preflight reported. Unbounded

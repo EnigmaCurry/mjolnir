@@ -42,3 +42,16 @@ func EnsureWorkerSupportsInPlaceMove(sessionID string, workerProtocol uint32, is
 	}
 	return errors.New(PreReleaseWorkerManualRefusal(sessionID))
 }
+
+// EnsureWorkerSupportsStandingInstructions refuses an in-place reload carrying
+// standing_instructions when the live worker runs an older build (which rejects
+// unknown JSON fields in WorkerLaunchConfig).
+func EnsureWorkerSupportsStandingInstructions(sessionID string, workerBuild *string) error {
+	if workerRunsInstalledBuild(workerBuild, core.WorkerBuildID()) {
+		return nil
+	}
+	return core.RefusalPreconditionf(
+		"session %s has standing instructions, but its worker predates standing instructions and cannot reload them in place; run `mj restart --session %s` to upgrade the worker first",
+		sessionID, sessionID,
+	)
+}

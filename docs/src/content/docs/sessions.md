@@ -751,3 +751,26 @@ The session shows **Checking quota** while Mjolnir works out the reset time. Quo
 The `set-container-settings` API action accepts `resource_allocation`, for example
 `{"kind":"container","cpus":4,"memory_bytes":8589934592}`, alongside `session_id`
 and `mounts`. The old `cpus` and `memory` string fields are refused.
+
+## Per-session standing instructions
+
+A top-level session can carry standing instructions (UTF-8 text, up to 64 KiB) that are appended to Mjolnir's composed system prompt after the delegation policy so they remain active across context compaction on every harness and target:
+
+- ACP harnesses (`claude`, `codex`, `dsh`, `muse`): delivered through ACP `systemPrompt` (`mode: append`) on every `session/new`, `session/load`, and `session/resume`.
+- Antigravity (`antigravity`): delivered through `_meta.antigravity.systemPrompt.append` on every `session/new`, `session/load`, and `session/resume`.
+- Staging-delivered harnesses (`open-code`, `kimi`, `grok`, `muse-native`): appended to the session's staged `AGENTS.md` after `# Delegation policy`.
+
+Sub-agents, orchestrator children, oracles, reviewers, and brief writers never inherit standing instructions, and setting or clearing instructions on a child session is refused.
+
+Attach instructions when creating a session, or manage them on an existing session:
+
+```sh
+mj new --bundle my-project --instructions-file ./orders.md
+mj instructions show --session <session-id> [--json]
+mj instructions set --session <session-id> --file ./orders.md [--restart] [--json]
+mj instructions clear --session <session-id> [--restart] [--json]
+```
+
+Without `--restart`, updates take effect at the session's next harness start (for example `mj resume` or `mj move`). With `--restart`, Mjolnir reloads the running harness bridge in place while preserving the worker and conversation, refusing if a turn or active work is in progress rather than cancelling it.
+
+The HTTP API exposes `standing_instructions` on `POST /api/v1/sessions` plus `GET`, `PUT`, and `DELETE /api/v1/sessions/{session_id}/instructions` (using standard API authentication). Instructions are persisted as a mode-`0600` sidecar file under `<data_dir>/sessions/<session_id>/standing-instructions.md` so they survive suspend/resume, restart, `mj move`, daemon restarts, `mj migrate`, and binary upgrades without changing the store schema, and are removed when the session is destroyed.

@@ -3220,6 +3220,24 @@ func syncConnectionOnce(ctx context.Context, gate *core.RecoveryGate, target *se
 	if err != nil {
 		return nil, err
 	}
+	if hold := current.OperationalState().InPlaceMoveHold; hold != nil &&
+		core.IsInstructionsReloadOperationID(hold.OperationID) &&
+		(hold.ReloadPhase == nil || hold.ReloadPhase.Phase != core.InPlaceReloadPhaseCommitted) {
+		outcome, err := reopenSubagentAdmissionAfterMove(ctx, gate, target, current, observation)
+		switch {
+		case err != nil:
+			slog.Debug("could not release orphaned standing instructions reload hold on sync; the next connection will retry",
+				"session_id", target.SessionID, "error", err)
+			return nil, fmt.Errorf("release orphaned standing instructions reload hold on sync: %w", err)
+		case outcome.GateBusy != nil:
+			*deferredRepair = outcome.GateBusy
+		case outcome.WorkerMutated:
+			if _, err := current.syncReads(ctx, actor, false); err != nil {
+				return nil, err
+			}
+			reads.Changed = true
+		}
+	}
 	*cpuReply = reads.CPUReply
 	current.StartObserving(ctx, target)
 	if reads.Changed || observation != nil {
@@ -3343,6 +3361,12 @@ func reopenSubagentAdmissionAfterMove(ctx context.Context, gate *core.RecoveryGa
 			slog.Warn("keeping an in-place Move dispatch hold whose reload took effect; no active Move can settle it",
 				"session_id", id, "operation_id", action.OperationID, "harness_restarted", activeHold.HarnessRestarted)
 		case core.OrphanedInPlaceMoveHoldRelease:
+			if core.IsInstructionsReloadOperationID(action.OperationID) &&
+				activeHold.ReloadPhase != nil && activeHold.ReloadPhase.Phase == core.InPlaceReloadPhaseCommitted {
+				slog.Debug("deferring orphaned standing instructions reload hold release while reload is still committed",
+					"session_id", id, "operation_id", action.OperationID)
+				break
+			}
 			slog.Info("releasing orphaned in-place Move dispatch hold with no active intent",
 				"session_id", id, "operation_id", action.OperationID)
 			err := connection.Client.ReleaseInPlaceMoveDispatchChecked(ctx, action.OperationID, *liveStoreID, action.ExpectedHarnessRestarted)

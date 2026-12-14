@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"net/http"
 	"reflect"
+	"strings"
 	"sync"
 
 	"github.com/BrokkAi/mjolnir/go/internal/client"
@@ -424,6 +425,9 @@ func moveSession(ctx context.Context, state *serverState, r *http.Request) (*Res
 	}
 	if request.Preparation.Selection.SessionID != sessionID {
 		return nil, ApiFailureBadRequestf("session id differs from request path")
+	}
+	if core.IsInstructionsReloadOperationID(strings.TrimSpace(request.Preparation.OperationID)) {
+		return nil, ApiFailureBadRequestf("move operation_id cannot use the reserved %s- prefix", core.InstructionsReloadOperationPrefix)
 	}
 	recordRequestSession(ctx, request.Preparation.Selection.SessionID)
 	backend, err := dashboardBackend(state)

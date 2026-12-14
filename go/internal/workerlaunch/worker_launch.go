@@ -574,6 +574,15 @@ func StageWorkerFilesFor(ctx context.Context, config *core.Config, state *core.S
 				return fail(err)
 			}
 		}
+		if upgradeRetainedWorker {
+			worker, err := workerstaging.WorkerInstallForTarget(backend, executor)
+			if err != nil {
+				return fail(err)
+			}
+			if err := workerstaging.InstallWorkerBinary(executor, backend, sessionID, worker, "hel"); err != nil {
+				return fail(err)
+			}
+		}
 		if err := workerstaging.ClearProfileConfiguration(
 			executor,
 			backend,
@@ -605,13 +614,6 @@ func StageWorkerFilesFor(ctx context.Context, config *core.Config, state *core.S
 			}
 		}
 		if upgradeRetainedWorker {
-			worker, err := workerstaging.WorkerInstallForTarget(backend, executor)
-			if err != nil {
-				return fail(err)
-			}
-			if err := workerstaging.InstallWorkerBinary(executor, backend, sessionID, worker, "hel"); err != nil {
-				return fail(err)
-			}
 			return &launch, stagedProfile, nil
 		}
 		return nil, stagedProfile, nil
@@ -1132,6 +1134,14 @@ func sessionLaunchConfigWithSourceAndResolver(config *core.Config, state *core.S
 	}
 	launch.Orchestrator = subagent != nil && subagent.Orchestrator
 	launch.OrchestratorsEnabled = subagent == nil && launch.Subagents.OrchestratorsEnabled()
+	launch.StandingInstructions = nil
+	if subagent == nil && !launch.IsChildLaunch() {
+		standing, err := core.ReadSessionStandingInstructions(sessionID)
+		if err != nil {
+			return fail(err)
+		}
+		launch.StandingInstructions = standing
+	}
 
 	// The child's harness opens on its spawn model instead of switching
 	// to it from the profile default before the first turn (issue 1217).

@@ -276,6 +276,9 @@ type StartSessionRequest struct {
 	Model            *string `json:"model" serde:"default"`
 	Effort           *string `json:"effort" serde:"default"`
 	Prompt           *string `json:"prompt" serde:"default"`
+	// StandingInstructions are optional user standing orders for this top-level
+	// session, appended to composed system instructions (fork feature).
+	StandingInstructions *string `json:"standing_instructions,omitempty" serde:"default"`
 	// Cpus is the container CPU limit, at least 2. Omitted takes the
 	// target's default size, the one the viewer's create form selects.
 	// Container targets only.

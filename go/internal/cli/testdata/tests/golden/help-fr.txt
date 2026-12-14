@@ -55,6 +55,7 @@ Commandes :
   hosts              Afficher le CPU, la RAM et l'espace disque de chaque hôte selon la dernière lecture du démon
   set-config         Appliquer un paramètre de configuration de session
   mcp                Ajouter, lister ou retirer les serveurs MCP que reçoit chaque session
+  instructions       Set, clear, or show per-session standing instructions
   help               Afficher ce message ou l'aide de la ou des sous-commandes indiquées
 
 Options :
