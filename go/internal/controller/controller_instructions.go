@@ -256,6 +256,10 @@ func (c *Controller) SetSessionStandingInstructions(
 			case core.RelayErrorDetailReloadInProgress:
 				committed = true
 				holdActive = false
+			case core.RelayErrorDetailDesynchronized,
+				core.RelayErrorDetailElicitationNotPending,
+				core.RelayErrorDetailStoreMismatch,
+				nil:
 			}
 		}
 		if !committed {
