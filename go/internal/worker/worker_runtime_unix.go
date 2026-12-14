@@ -996,6 +996,7 @@ func buildACPSetup(setup acpPreparationSetup) (*preparedAcpSetup, error) {
 		ManagedSubagent:       setup.managedSubagent,
 		TaskName:              launchTaskName(root),
 		InstructionRole:       core.InstructionRoleFromLaunch(&config),
+		StandingInstructions:  topLevelStandingInstructions(&config),
 		UtilMCPSocket:         claudeSocket,
 		SubagentMCPSocket:     launchSubagentMcpSocket(root, &config, setup.subagentRole, setup.profileRegistration),
 		ProjectMemory:         config.ProjectMemory,

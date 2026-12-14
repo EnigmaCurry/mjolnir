@@ -198,6 +198,19 @@ func launchSubagentPolicy(config *core.WorkerLaunchConfig) core.SubagentPolicy {
 	return config.Subagents
 }
 
+// topLevelStandingInstructions returns the session's standing instructions only
+// for top-level sessions, stripping them defensively for any child role.
+func topLevelStandingInstructions(config *core.WorkerLaunchConfig) *string {
+	if config == nil || config.StandingInstructions == nil || *config.StandingInstructions == "" {
+		return nil
+	}
+	if core.InstructionRoleFromLaunch(config) != nil || config.HandbackTool || config.Orchestrator {
+		return nil
+	}
+	copied := *config.StandingInstructions
+	return &copied
+}
+
 // launchExtraMcpServers are the configured MCP servers a launch
 // configuration exposes, in name order: the global `[mcp]` servers and a
 // reviewer launch's own.
@@ -263,8 +276,9 @@ type LaunchSpec struct {
 	// TaskName is the managed child's task name from its peer identity,
 	// when it has one. A new Codex session opened for such a child is
 	// titled with it before its first prompt (see renameNewCodexSession).
-	TaskName        *string
-	InstructionRole *core.InstructionRole
+	TaskName             *string
+	InstructionRole      *core.InstructionRole
+	StandingInstructions *string
 	// SubagentMCPSocket is the private Mjolnir socket: parent delegation or
 	// child handback.
 	SubagentMCPSocket *SubagentMcpSocket
