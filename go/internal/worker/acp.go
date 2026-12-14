@@ -1316,7 +1316,11 @@ func runInner(ctx context.Context, spec LaunchSpec, requests *async.MpscReceiver
 				MjolnirGuardian:      launchConfig.MjolnirGuardian,
 			}
 			spec.InstructionRole = core.InstructionRoleFromLaunch(launchConfig)
-			spec.StandingInstructions = topLevelStandingInstructions(launchConfig)
+			if reload.managedSubagent || spec.HasParentPeer {
+				spec.StandingInstructions = nil
+			} else {
+				spec.StandingInstructions = topLevelStandingInstructions(launchConfig)
+			}
 			spec.ProjectMemory = launchConfig.ProjectMemory
 			spec.SubagentMCPSocket = reload.subagentMCPSocket
 			spec.UtilMCPSocket = reload.utilMCPSocket

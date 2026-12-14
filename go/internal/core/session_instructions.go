@@ -52,6 +52,33 @@ func InstructionRoleFromLaunch(config *WorkerLaunchConfig) *InstructionRole {
 	panic(fmt.Sprintf("unclassified subagent kind %v", *config.SubagentKind))
 }
 
+// IsChildLaunch reports whether this launch belongs to any child session
+// (managed sub-agent, worker, oracle, reviewer, brief writer, orchestrator,
+// or any session carrying a child report directory). Standing instructions
+// are strictly for top-level sessions and must never be delivered to a child.
+func (c *WorkerLaunchConfig) IsChildLaunch() bool {
+	if c == nil {
+		return true
+	}
+	if c.IsManagedSubagent() || c.HandbackTool || c.Orchestrator || c.SubagentKind != nil || c.ReviewerLaunch != nil {
+		return true
+	}
+	if InstructionRoleFromLaunch(c) != nil {
+		return true
+	}
+	if dir, ok := LookupEnvironment(c.Environment, ChildReportDirEnv); ok && strings.TrimSpace(dir) != "" {
+		return true
+	}
+	if role, ok := c.SubagentMCPRole(); ok {
+		switch role {
+		case SubagentMcpRoleChild, SubagentMcpRoleOrchestrator, SubagentMcpRoleFetchOnly:
+			return true
+		default:
+		}
+	}
+	return false
+}
+
 type AgentTools struct {
 	Role                 SubagentMcpRole
 	ReviewTools          bool
@@ -64,6 +91,7 @@ type InstructionContext struct {
 	Agents               *AgentTools
 	HistoryTools         bool
 	InstructionRole      *InstructionRole
+	IsChild              bool
 	ReportDirectory      *string
 	StandingInstructions *string
 }
@@ -71,13 +99,15 @@ type InstructionContext struct {
 // InstructionContextFromLaunch: native-file harnesses offer servers from
 // durable launch facts, before ACP starts.
 func InstructionContextFromLaunch(launch *WorkerLaunchConfig) InstructionContext {
+	isChild := launch.IsChildLaunch()
 	facts := InstructionContext{
 		Harness:         launch.Harness,
 		Memory:          launch.ProjectMemory,
 		HistoryTools:    launch.ProjectMemory != nil && launch.ProjectMemory.HistorySocket != nil,
 		InstructionRole: InstructionRoleFromLaunch(launch),
+		IsChild:         isChild,
 	}
-	if facts.InstructionRole == nil && !launch.HandbackTool && !launch.Orchestrator && launch.StandingInstructions != nil {
+	if !isChild && launch.StandingInstructions != nil && *launch.StandingInstructions != "" {
 		copied := *launch.StandingInstructions
 		facts.StandingInstructions = &copied
 	}
@@ -88,7 +118,7 @@ func InstructionContextFromLaunch(launch *WorkerLaunchConfig) InstructionContext
 			OrchestratorsEnabled: launch.OrchestratorsEnabled,
 		}
 	}
-	if directory, ok := launch.Environment[ChildReportDirEnv]; ok {
+	if directory, ok := LookupEnvironment(launch.Environment, ChildReportDirEnv); ok {
 		facts.ReportDirectory = &directory
 	}
 	return facts
@@ -108,7 +138,7 @@ func Compose(facts *InstructionContext, index string, indexFailed bool) string {
 		sections = append(sections, ComposeStartupPromptContext(facts.Memory.Root, facts.Memory.RepositoryRoots, index, unavailable))
 	}
 	agentSocket := facts.Agents
-	topLevel := facts.InstructionRole == nil
+	topLevel := facts.InstructionRole == nil && !facts.IsChild
 	if agentSocket != nil {
 		switch agentSocket.Role {
 		case SubagentMcpRoleChild, SubagentMcpRoleOrchestrator, SubagentMcpRoleFetchOnly:
@@ -171,7 +201,7 @@ func Compose(facts *InstructionContext, index string, indexFailed bool) string {
 	if facts.ReportDirectory != nil {
 		sections = append(sections, ReportDirectoryNote(*facts.ReportDirectory))
 	}
-	if topLevel && facts.StandingInstructions != nil && *facts.StandingInstructions != "" {
+	if topLevel && facts.ReportDirectory == nil && facts.StandingInstructions != nil && *facts.StandingInstructions != "" {
 		sections = append(sections, FormatStandingInstructionsSection(*facts.StandingInstructions))
 	}
 	return strings.Join(sections, "\n\n")

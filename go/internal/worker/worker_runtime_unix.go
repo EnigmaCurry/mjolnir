@@ -974,6 +974,11 @@ func buildACPSetup(setup acpPreparationSetup) (*preparedAcpSetup, error) {
 	if utilMCPActive {
 		claudeSocket = launchUtilMcpSocket(root, config.Harness, config.GithubSubscribe, setup.profileRegistration)
 	}
+	hasParentPeer := launchHasParentPeer(root)
+	var standingInstructions *string
+	if !hasParentPeer && !setup.managedSubagent {
+		standingInstructions = topLevelStandingInstructions(&config)
+	}
 	acpSpec := LaunchSpec{
 		OperatorAway:  operatorAway,
 		LoginIdentity: loginIdentity,
@@ -994,9 +999,10 @@ func buildACPSetup(setup acpPreparationSetup) (*preparedAcpSetup, error) {
 		ExtraMCPServers:       launchExtraMcpServers(&config),
 		SubagentPolicy:        launchSubagentPolicy(&config),
 		ManagedSubagent:       setup.managedSubagent,
+		HasParentPeer:         hasParentPeer,
 		TaskName:              launchTaskName(root),
 		InstructionRole:       core.InstructionRoleFromLaunch(&config),
-		StandingInstructions:  topLevelStandingInstructions(&config),
+		StandingInstructions:  standingInstructions,
 		UtilMCPSocket:         claudeSocket,
 		SubagentMCPSocket:     launchSubagentMcpSocket(root, &config, setup.subagentRole, setup.profileRegistration),
 		ProjectMemory:         config.ProjectMemory,

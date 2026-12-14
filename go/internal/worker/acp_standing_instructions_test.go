@@ -157,27 +157,73 @@ func TestStandingInstructionsNeverLeakToSubagentsInWorker(t *testing.T) {
 		{"handback-tool", core.WorkerLaunchConfig{HandbackTool: true, StandingInstructions: &orders}},
 		{"orchestrator", core.WorkerLaunchConfig{Orchestrator: true, StandingInstructions: &orders}},
 		{"reviewer", core.WorkerLaunchConfig{ReviewerLaunch: &core.ReviewerLaunchConfig{Role: core.ReviewChildRoleReviewer}, StandingInstructions: &orders}},
+		{"managed-subagent-env", core.WorkerLaunchConfig{Environment: map[string]string{core.SessionManagedSubagentEnv: "1"}, StandingInstructions: &orders}},
+		{"child-report-dir-env", core.WorkerLaunchConfig{Environment: map[string]string{core.ChildReportDirEnv: "/tmp/reports/child"}, StandingInstructions: &orders}},
 	} {
 		if got := topLevelStandingInstructions(&tc.launch); got != nil {
 			t.Fatalf("%s leaked instructions in topLevelStandingInstructions: %q", tc.name, *got)
 		}
 	}
 
-	childSpec := &LaunchSpec{
-		Harness:              core.HarnessKindAntigravity,
-		ManagedSubagent:      true,
-		InstructionRole:      &workerRole,
-		StandingInstructions: &orders,
-		SubagentMCPSocket: &SubagentMcpSocket{
-			Path: "/tmp/child.sock",
-			Role: core.SubagentMcpRoleChild,
+	taskName := "worker-slice"
+	for _, tc := range []struct {
+		name string
+		spec *LaunchSpec
+	}{
+		{
+			name: "worker-child",
+			spec: &LaunchSpec{
+				Harness:              core.HarnessKindAntigravity,
+				ManagedSubagent:      true,
+				InstructionRole:      &workerRole,
+				StandingInstructions: &orders,
+				SubagentMCPSocket: &SubagentMcpSocket{
+					Path: "/tmp/child.sock",
+					Role: core.SubagentMcpRoleChild,
+				},
+			},
 		},
-	}
-	text, err := compose(ctx, childSpec, true, nil)
-	if err != nil {
-		t.Fatalf("compose child: %v", err)
-	}
-	if strings.Contains(text, orders) || strings.Contains(text, core.StandingInstructionsHeading) {
-		t.Fatalf("child ACP compose leaked standing instructions:\n%s", text)
+		{
+			name: "parent-peer-only",
+			spec: &LaunchSpec{
+				Harness:              core.HarnessKindClaude,
+				HasParentPeer:        true,
+				StandingInstructions: &orders,
+			},
+		},
+		{
+			name: "task-name-only",
+			spec: &LaunchSpec{
+				Harness:              core.HarnessKindCodex,
+				TaskName:             &taskName,
+				StandingInstructions: &orders,
+			},
+		},
+		{
+			name: "discovery-probe",
+			spec: &LaunchSpec{
+				Harness:              core.HarnessKindClaude,
+				Discovery:            true,
+				StandingInstructions: &orders,
+			},
+		},
+		{
+			name: "managed-subagent-env-in-spec",
+			spec: &LaunchSpec{
+				Harness:              core.HarnessKindClaude,
+				Environment:          map[string]string{core.SessionManagedSubagentEnv: "1"},
+				StandingInstructions: &orders,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text, err := compose(ctx, tc.spec, true, nil)
+			if err != nil {
+				t.Fatalf("compose %s: %v", tc.name, err)
+			}
+			if strings.Contains(text, orders) || strings.Contains(text, core.StandingInstructionsHeading) {
+				t.Fatalf("%s ACP compose leaked standing instructions:\n%s", tc.name, text)
+			}
+		})
 	}
 }

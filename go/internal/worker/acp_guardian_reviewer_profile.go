@@ -43,16 +43,22 @@ func reviewerRemoveSessionEnvironment(environment map[string]string) {
 // which the caller removes once the reviewer is gone; "" when the harness
 // keeps no staged home to copy.
 func reviewerProfileStage(harness core.HarnessKind, environment map[string]string, args []string) (string, error) {
-	if harness == core.HarnessKindOpenCode || harness == core.HarnessKindDsh || harness == core.HarnessKindMcode {
+	if harness == core.HarnessKindDsh || harness == core.HarnessKindMcode {
 		return "", nil
 	}
-	value, ok := core.LookupEnvironment(environment, harness.HomeEnv())
-	if !ok {
+	var source string
+	if value, ok := core.LookupEnvironment(environment, harness.HomeEnv()); ok {
+		source = harness.HomeFromEnvironment(value)
+	} else if harness == core.HarnessKindOpenCode {
+		if configDir, ok := core.LookupEnvironment(environment, "OPENCODE_CONFIG_DIR"); ok && configDir != "" {
+			source = configDir
+		}
+	}
+	if source == "" {
 		// Standalone bridges can supply a self-contained command instead of
 		// a worker-staged harness profile.
 		return "", nil
 	}
-	source := harness.HomeFromEnvironment(value)
 	profile, err := os.MkdirTemp("", "mj-guardian-")
 	if err != nil {
 		return "", err
@@ -150,8 +156,18 @@ func reviewerProfileStage(harness core.HarnessKind, environment map[string]strin
 				}
 			}
 		}
+	case core.HarnessKindOpenCode:
+		// Copy only provider/model config; credentials (.data/opencode/mjolnir-credentials.json)
+		// were copied above, and AGENTS.md (which carries Mjolnir's composed session
+		// instructions and per-session standing orders) is intentionally omitted.
+		if err := reviewerCopyFile(source, home, "opencode.json"); err != nil {
+			return "", err
+		}
+		if err := reviewerCopyFile(source, home, "opencode.jsonc"); err != nil {
+			return "", err
+		}
 	default:
-		panic("unreachable: OpenCode, DSH and MiniMax Code stage no reviewer home")
+		panic("unreachable: DSH and MiniMax Code stage no reviewer home")
 	}
 	harness.ConfigureStagedHomeEnvironment(home, environment)
 	staged = true

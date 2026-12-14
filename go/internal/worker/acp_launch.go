@@ -204,7 +204,7 @@ func topLevelStandingInstructions(config *core.WorkerLaunchConfig) *string {
 	if config == nil || config.StandingInstructions == nil || *config.StandingInstructions == "" {
 		return nil
 	}
-	if core.InstructionRoleFromLaunch(config) != nil || config.HandbackTool || config.Orchestrator {
+	if config.IsChildLaunch() {
 		return nil
 	}
 	copied := *config.StandingInstructions
@@ -273,6 +273,10 @@ type LaunchSpec struct {
 	// ManagedSubagent: this session belongs to another Mjolnir session,
 	// independently of its MCP role.
 	ManagedSubagent bool
+	// HasParentPeer is true when the worker's peer identity file records a
+	// parent session ID, identifying this session as a child even if other
+	// role flags are absent.
+	HasParentPeer bool
 	// TaskName is the managed child's task name from its peer identity,
 	// when it has one. A new Codex session opened for such a child is
 	// titled with it before its first prompt (see renameNewCodexSession).
@@ -346,6 +350,16 @@ func launchTaskName(root string) *string {
 		return nil
 	}
 	return peer.TaskName
+}
+
+// launchHasParentPeer reports whether this worker's peer identity file records
+// a parent session ID.
+func launchHasParentPeer(root string) bool {
+	var peer core.WorkerPeerInfo
+	if !readOptionalJSON(filepath.Join(root, core.WorkerPeerFile), &peer) {
+		return false
+	}
+	return peer.ParentSessionID != nil && strings.TrimSpace(*peer.ParentSessionID) != ""
 }
 
 // Clone is LaunchSpec's derived Clone: the copy shares the handles Rust

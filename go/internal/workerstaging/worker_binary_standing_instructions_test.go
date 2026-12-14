@@ -60,4 +60,24 @@ func TestAppendComposedSessionInstructionsOpenCodeStandingOrders(t *testing.T) {
 	if strings.Contains(string(childRaw), orders) || strings.Contains(string(childRaw), core.StandingInstructionsHeading) {
 		t.Fatalf("child staged AGENTS.md leaked standing instructions:\n%s", childRaw)
 	}
+
+	// A managed subagent launch carrying only MJ_SESSION_MANAGED_SUBAGENT=1
+	// alongside a parent subagent policy must also never receive standing orders.
+	envChildStage := t.TempDir()
+	envChildLaunch := core.WorkerLaunchConfig{
+		Harness:              core.HarnessKindOpenCode,
+		Subagents:            policy,
+		Environment:          map[string]string{core.SessionManagedSubagentEnv: "1"},
+		StandingInstructions: &orders,
+	}
+	if err := AppendComposedSessionInstructions(&envChildLaunch, envChildStage, "", false); err != nil {
+		t.Fatalf("AppendComposedSessionInstructions env child: %v", err)
+	}
+	envChildRaw, err := os.ReadFile(filepath.Join(envChildStage, "AGENTS.md"))
+	if err != nil {
+		t.Fatalf("read env child AGENTS.md: %v", err)
+	}
+	if strings.Contains(string(envChildRaw), orders) || strings.Contains(string(envChildRaw), core.StandingInstructionsHeading) {
+		t.Fatalf("managed-subagent-env staged AGENTS.md leaked standing instructions:\n%s", envChildRaw)
+	}
 }

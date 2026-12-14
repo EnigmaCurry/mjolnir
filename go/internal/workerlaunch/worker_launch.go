@@ -1133,7 +1133,7 @@ func sessionLaunchConfigWithSourceAndResolver(config *core.Config, state *core.S
 	launch.Orchestrator = subagent != nil && subagent.Orchestrator
 	launch.OrchestratorsEnabled = subagent == nil && launch.Subagents.OrchestratorsEnabled()
 	launch.StandingInstructions = nil
-	if subagent == nil {
+	if subagent == nil && !launch.IsChildLaunch() {
 		standing, err := core.ReadSessionStandingInstructions(sessionID)
 		if err != nil {
 			return fail(err)
