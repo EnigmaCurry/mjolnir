@@ -842,3 +842,30 @@ func TestStandingInstructionsHoldReleasedExactlyOnceAcrossPaths(t *testing.T) {
 		t.Fatalf("after lost reply + reconnect: release count = %d, want 4", got)
 	}
 }
+
+func TestMoveSessionRejectsReservedInstructionsReloadOperationID(t *testing.T) {
+	ctrl := &Controller{}
+	_, err := ctrl.MoveSessionManagedControlledWithAdmission(
+		context.Background(),
+		nil,
+		nil,
+		core.MoveSessionRequest{
+			Preparation: core.MovePreparation{
+				Selection:   core.MoveSelection{SessionID: "session-1"},
+				OperationID: core.InstructionsReloadOperationPrefix + "-spoofed",
+				Fingerprint: "fp-1",
+			},
+		},
+		nil,
+		core.ProcessExecutor{},
+		nil,
+		func() {},
+	)
+	if err == nil {
+		t.Fatal("expected MoveSessionManagedControlledWithAdmission to reject reserved instructions-reload- prefix")
+	}
+	refusal, ok := core.RefusalOf(err)
+	if !ok || refusal.Kind() != core.RefusalKindPrecondition || !strings.Contains(err.Error(), "reserved") {
+		t.Fatalf("unexpected refusal for reserved move operation_id: %v", err)
+	}
+}

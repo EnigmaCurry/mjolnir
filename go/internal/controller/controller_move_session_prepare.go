@@ -10,6 +10,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/BrokkAi/mjolnir/go/internal/async"
@@ -490,6 +491,11 @@ func (c *Controller) MoveSessionManagedControlledWithAdmission(ctx context.Conte
 	V0 string
 	V1 core.QuotaMoveContinuation
 }, executor core.CommandExecutor, manager *sessionruntime.SessionManagerControl, onAccepted func()) (core.MoveOutcome, error) {
+	if core.IsInstructionsReloadOperationID(strings.TrimSpace(request.Preparation.OperationID)) {
+		return core.MoveOutcome{}, core.RefusalPreconditionf(
+			"move operation_id cannot use the reserved %s- prefix", core.InstructionsReloadOperationPrefix,
+		)
+	}
 	if err := c.EnsureSupportedOnWindowsTarget(request.Preparation.Selection.SessionID, request.Preparation.Selection.TargetTemplateID, "move"); err != nil {
 		return core.MoveOutcome{}, err
 	}

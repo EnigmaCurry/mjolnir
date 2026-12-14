@@ -228,3 +228,44 @@ func TestSessionInstructionsRoutesCRUDValidationAndSubagentRefusal(t *testing.T)
 		t.Fatalf("final GET = %+v, want nil instructions", got)
 	}
 }
+
+func TestMoveSessionRouteRejectsReservedInstructionsReloadPrefix(t *testing.T) {
+	recorded := &dashboardRecorder{profileBackend: &profileBackend{}}
+	backend := &FakeBackend{dashboardBackend: recorded}
+	srv := apiOptionsWithClientState(t, backend, nil, absentPreferencesPath(t), nil)
+	srv.options.SetLoopbackToken("terminal-token")
+	app := serve(srv.options)
+
+	profile, target := "codex-1", "podman"
+	payload, err := json.Marshal(core.MoveSessionRequest{
+		Preparation: core.MovePreparation{
+			InPlace: true,
+			Selection: core.MoveSelection{
+				SessionID:        "session-1",
+				ProfileID:        &profile,
+				TargetTemplateID: &target,
+			},
+			SourceProfileID:        "codex-1",
+			SourceTargetTemplateID: "podman",
+			Fingerprint:            "fp-1",
+			OperationID:            core.InstructionsReloadOperationPrefix + "-spoofed",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/session-1/lifecycle/move", strings.NewReader(string(payload)))
+	req.Header.Set("Authorization", "Bearer terminal-token")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /api/v1/sessions/session-1/lifecycle/move with reserved prefix status = %d, want 400 (%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "reserved") {
+		t.Fatalf("unexpected 400 body: %s", rec.Body.String())
+	}
+	if calls := recorded.calls.All(); len(calls) != 0 {
+		t.Fatalf("refused move reached backend: %v", calls)
+	}
+}
