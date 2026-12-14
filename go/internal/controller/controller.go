@@ -865,6 +865,8 @@ type SessionLaunchOptions struct {
 	// Start with notifications ignored; see `SessionRecord::notifications_ignored`.
 	NotificationsIgnored bool
 	InitialPrompt        *string
+	// StandingInstructions are optional user standing orders for a top-level session.
+	StandingInstructions *string
 	WorkspaceID          string
 	AdditionalMounts     []core.AdditionalMount
 	ResourceAllocation   core.SessionResourceAllocation
@@ -1105,6 +1107,11 @@ func (c *Controller) RegisterSessionReportingReview(profileID string, bundleID s
 }
 
 func (c *Controller) registerSessionWithExecutor(profileID string, bundleID string, targetID string, title string, options SessionLaunchOptions, executor core.CommandExecutor) (SessionRegistration, error) {
+	if options.StandingInstructions != nil {
+		if err := core.ValidateStandingInstructions(*options.StandingInstructions); err != nil {
+			return SessionRegistration{}, core.RefusalPrecondition(err.Error())
+		}
+	}
 	providerKey := options.ProviderKey
 	oracleChoice := options.OracleChoice
 	launchBase := (*string)(nil)
@@ -1363,6 +1370,14 @@ func (c *Controller) registerSessionWithExecutor(profileID string, bundleID stri
 		LastCheckpointError:  nil,
 		Checkpoint:           nil,
 	}
+	// Write the per-session standing instructions sidecar before committing the
+	// session row so provisioning and worker launch always observe it once the
+	// session exists; clean it up if the database insert fails.
+	if options.StandingInstructions != nil {
+		if err := core.WriteSessionStandingInstructions(id, *options.StandingInstructions); err != nil {
+			return SessionRegistration{}, err
+		}
+	}
 	// Creation authors the whole record, so it writes the whole row. The
 	// record reaches memory only once it is durable: a session this process
 	// alone knows about is one the database can never resume or clean up.
@@ -1377,6 +1392,9 @@ func (c *Controller) registerSessionWithExecutor(profileID string, bundleID stri
 		PreferenceKey:         preferenceKey,
 	})
 	if err != nil {
+		if options.StandingInstructions != nil {
+			_ = core.RemoveSessionStandingInstructions(id)
+		}
 		return SessionRegistration{}, err
 	}
 	policy := *record.Subagents

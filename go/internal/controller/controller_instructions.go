@@ -1,0 +1,284 @@
+// Fork feature: per-session standing instructions (agent-face #186).
+//
+// Reads, updates, and clears a top-level session's standing instructions
+// sidecar file, and optionally restarts the running harness in place through
+// the worker's staged reload mechanism (`RelayRequestRestartHarnessInPlace`)
+// without cancelling an active turn.
+
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
+	"github.com/BrokkAi/mjolnir/go/internal/store"
+	"github.com/BrokkAi/mjolnir/go/internal/targets"
+	"github.com/BrokkAi/mjolnir/go/internal/workerstaging"
+)
+
+// StandingInstructionsResult reports the stored standing instructions after a
+// set or clear operation and whether the live harness was restarted in place.
+type StandingInstructionsResult struct {
+	Instructions *string
+	Restarted    bool
+}
+
+// GetSessionStandingInstructions returns the stored standing instructions for
+// sessionID, or (nil, nil) when none are set.
+func (c *Controller) GetSessionStandingInstructions(sessionID string) (*string, error) {
+	if c.State.Sessions.GetShared(sessionID) == nil {
+		return nil, fmt.Errorf("unknown session %s", sessionID)
+	}
+	return core.ReadSessionStandingInstructions(sessionID)
+}
+
+// SetSessionStandingInstructions updates (when instructions != nil) or clears
+// (when instructions == nil) a top-level session's standing instructions.
+//
+// Sub-agent and child sessions are refused. When restart is true, the live
+// harness bridge is restarted in place using staged reload while the worker
+// process and conversation remain intact; if a turn or other active work is in
+// progress, the call refuses without cancelling it and leaves the stored
+// instructions unchanged.
+func (c *Controller) SetSessionStandingInstructions(
+	ctx context.Context,
+	admission *core.SessionAdmission,
+	sessionID string,
+	instructions *string,
+	restart bool,
+	executor core.CommandExecutor,
+	manager *sessionruntime.SessionManagerControl,
+) (StandingInstructionsResult, error) {
+	session := c.State.Sessions.GetShared(sessionID)
+	if session == nil {
+		return StandingInstructionsResult{}, fmt.Errorf("unknown session %s", sessionID)
+	}
+	if c.State.Subagents.ContainsKey(sessionID) {
+		return StandingInstructionsResult{}, core.RefusalPrecondition("standing instructions cannot be set on a sub-agent or child session")
+	}
+	if sub, err := store.LoadSubagent(sessionID); err != nil {
+		return StandingInstructionsResult{}, err
+	} else if sub != nil {
+		return StandingInstructionsResult{}, core.RefusalPrecondition("standing instructions cannot be set on a sub-agent or child session")
+	}
+	if instructions != nil {
+		if err := core.ValidateStandingInstructions(*instructions); err != nil {
+			return StandingInstructionsResult{}, core.RefusalPrecondition(err.Error())
+		}
+	}
+
+	writeOrClear := func(value *string) error {
+		if value == nil {
+			return core.RemoveSessionStandingInstructions(sessionID)
+		}
+		return core.WriteSessionStandingInstructions(sessionID, *value)
+	}
+
+	if !restart {
+		if err := writeOrClear(instructions); err != nil {
+			return StandingInstructionsResult{}, err
+		}
+		return StandingInstructionsResult{
+			Instructions: cloneInstructionsPtr(instructions),
+			Restarted:    false,
+		}, nil
+	}
+
+	if (session.State != core.SessionStateRunning && session.State != core.SessionStateDisconnected) || session.Target == nil {
+		return StandingInstructionsResult{}, core.RefusalPreconditionf(
+			"session %s is not running; omit --restart to update stored instructions for its next start",
+			sessionID,
+		)
+	}
+	if manager == nil {
+		return StandingInstructionsResult{}, core.RefusalPrecondition("live session manager is unavailable for in-place harness restart")
+	}
+	backend, err := targets.BackendLocator(session.Target, session, &c.Config)
+	if err != nil {
+		return StandingInstructionsResult{}, err
+	}
+	if backend.HostOS().IsWindows() {
+		return StandingInstructionsResult{}, core.RefusalPrecondition("in-place harness restart is not supported on Windows targets; omit --restart to apply standing instructions on the next start")
+	}
+	workerRoot, err := core.WorkerRoot(&backend, sessionID)
+	if err != nil {
+		return StandingInstructionsResult{}, err
+	}
+	if moveOp, err := store.LoadMoveOperation(sessionID); err != nil {
+		return StandingInstructionsResult{}, err
+	} else if moveOp != nil && moveOp.HoldsSourceEnvironment() {
+		return StandingInstructionsResult{}, core.RefusalPrecondition("a Move still owns this session; wait for it to finish before restarting the harness")
+	}
+	if owned, err := store.ContainerUpgradeOwnsTarget(sessionID); err != nil {
+		return StandingInstructionsResult{}, err
+	} else if owned {
+		return StandingInstructionsResult{}, core.RefusalPrecondition("a container upgrade owns this session; wait for it to finish before restarting the harness")
+	}
+
+	owner, err := store.WorkerPermitAcquire(ctx, sessionID, admission)
+	if err != nil {
+		return StandingInstructionsResult{}, err
+	}
+	defer owner.Release()
+	if err := owner.VerifyTarget(session.Target); err != nil {
+		return StandingInstructionsResult{}, err
+	}
+
+	handle, err := manager.WaitForSession(ctx, sessionID, upgradeLeaseTimeout)
+	if err != nil {
+		return StandingInstructionsResult{}, err
+	}
+	lease, err := handle.LeaseConnection(ctx, admission)
+	if err != nil {
+		return StandingInstructionsResult{}, err
+	}
+	defer lease.Release()
+
+	conn := lease.ConnectionMut()
+	protocolVersion := conn.ProtocolVersion()
+	if protocolVersion < core.RelayStagedInPlaceReloadProtocol {
+		return StandingInstructionsResult{}, core.RefusalPrecondition(
+			"this session's worker does not support in-place harness restart; restart the session worker first or omit --restart",
+		)
+	}
+	storeID := conn.Operational.Get().StoreID
+	if storeID == nil {
+		return StandingInstructionsResult{}, core.RefusalPrecondition(
+			"this session's worker does not expose a durable store_id; omit --restart to apply standing instructions on the next start",
+		)
+	}
+	expectedStoreID := *storeID
+
+	opID, err := core.NewCommandID("instructions-reload")
+	if err != nil {
+		return StandingInstructionsResult{}, err
+	}
+	candidateID, err := core.NewCommandID("reload-candidate")
+	if err != nil {
+		return StandingInstructionsResult{}, err
+	}
+
+	if _, err := conn.Client.HoldInPlaceMoveDispatch(ctx, opID, expectedStoreID); err != nil {
+		return StandingInstructionsResult{}, fmt.Errorf("hold worker dispatch for standing instructions reload: %w", err)
+	}
+	holdActive := true
+	releaseHold := func() error {
+		if !holdActive {
+			return nil
+		}
+		holdActive = false
+		releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return conn.Client.ReleaseInPlaceMoveDispatch(releaseCtx, opID, expectedStoreID)
+	}
+	defer func() {
+		if holdActive {
+			if err := releaseHold(); err != nil {
+				slog.Warn("could not release worker dispatch hold after standing instructions reload error",
+					"session_id", sessionID, "operation_id", opID, "error", err)
+			}
+		}
+	}()
+
+	operational, err := conn.Client.Status(ctx)
+	if err != nil {
+		return StandingInstructionsResult{}, err
+	}
+	if inPlaceRestartBlockedByWork(&operational) {
+		_ = releaseHold()
+		return StandingInstructionsResult{}, core.RefusalPrecondition(
+			"cannot restart harness while a turn or active work is in progress; wait for it to finish or omit --restart",
+		)
+	}
+
+	previousInstructions, err := core.ReadSessionStandingInstructions(sessionID)
+	if err != nil {
+		return StandingInstructionsResult{}, err
+	}
+	if err := writeOrClear(instructions); err != nil {
+		return StandingInstructionsResult{}, err
+	}
+	rollbackSidecar := func() {
+		if rollbackErr := writeOrClear(previousInstructions); rollbackErr != nil {
+			slog.Warn("could not roll back standing instructions sidecar after failed reload",
+				"session_id", sessionID, "error", rollbackErr)
+		}
+	}
+
+	previousSession := *c.State.Sessions.Index(sessionID)
+	if operational.NativeSessionID != nil {
+		copied := *operational.NativeSessionID
+		c.State.Sessions.IndexMut(sessionID).NativeSessionID = &copied
+	}
+	defer func() {
+		c.State.Sessions.Insert(sessionID, previousSession)
+	}()
+
+	if _, err := c.prepareWorkerFilesFor(
+		owner.ScopeBlocking(ctx),
+		sessionID,
+		&backend,
+		workerRoot,
+		executor,
+		workerstaging.WorkerFilePreparation{
+			Kind:            workerstaging.WorkerFilePreparationStageCandidate,
+			OperationID:     opID,
+			ExpectedStoreID: expectedStoreID,
+			CandidateID:     candidateID,
+			WorkerProtocol:  protocolVersion,
+		},
+		workerstaging.LaunchHistoryStored{},
+	); err != nil {
+		rollbackSidecar()
+		_ = workerstaging.RemoveReloadCandidate(executor, &backend, workerRoot, candidateID)
+		return StandingInstructionsResult{}, fmt.Errorf("stage standing instructions reload candidate: %w", err)
+	}
+
+	launchConfig, err := c.currentWorkerLaunchConfig(sessionID, &backend)
+	if err != nil {
+		rollbackSidecar()
+		_ = workerstaging.RemoveReloadCandidate(executor, &backend, workerRoot, candidateID)
+		return StandingInstructionsResult{}, fmt.Errorf("build launch config for standing instructions reload: %w", err)
+	}
+
+	if err := conn.Client.RestartHarnessInPlace(ctx, opID, expectedStoreID, &launchConfig, &candidateID); err != nil {
+		var rejected *sessionruntime.RelayRejected
+		committed := false
+		if errors.As(err, &rejected) {
+			switch rejected.Err.Detail.(type) {
+			case core.RelayErrorDetailReloadFailedAfterCommit:
+				committed = true
+			case core.RelayErrorDetailReloadInProgress:
+				committed = true
+				holdActive = false
+			}
+		}
+		if !committed {
+			rollbackSidecar()
+			_ = workerstaging.RemoveReloadCandidate(executor, &backend, workerRoot, candidateID)
+		}
+		return StandingInstructionsResult{}, fmt.Errorf("restart harness in place: %w", err)
+	}
+
+	if err := releaseHold(); err != nil {
+		return StandingInstructionsResult{}, fmt.Errorf("release worker dispatch hold after standing instructions reload: %w", err)
+	}
+
+	return StandingInstructionsResult{
+		Instructions: cloneInstructionsPtr(instructions),
+		Restarted:    true,
+	}, nil
+}
+
+func cloneInstructionsPtr(value *string) *string {
+	if value == nil {
+		return nil
+	}
+	copied := *value
+	return &copied
+}
