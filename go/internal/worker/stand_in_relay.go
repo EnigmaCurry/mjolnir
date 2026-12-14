@@ -1679,6 +1679,35 @@ func SeedFailedAfterCommitHold(sourceRelay, operationID string) {
 	standInMust(relay.markInPlaceHarnessFailedAfterCommit(operationID, store, "startup failed"), "mark the reload failed after commit")
 }
 
+// SeedCommittedHold leaves operationID's hold with its reload committed and
+// still starting (what a worker holds after a crash mid-reload).
+func SeedCommittedHold(sourceRelay, operationID string) {
+	SeedInPlaceHold(sourceRelay, operationID, false)
+	relay, err := DurableRelayOpen(sourceRelay, core.LatchRelaySession, "1.0.0")
+	standInMust(err, "open the source relay")
+	defer relay.Shutdown()
+	store := *relay.OperationalState().StoreID
+	standInMust(relay.markInPlaceHarnessCommitted(operationID, store), "mark the reload committed")
+}
+
+// FinishCommittedHold advances a Committed hold to Started, mirroring
+// finishCommittedReload once the replacement harness opens its session.
+func FinishCommittedHold(sourceRelay string) {
+	var relay *DurableRelay
+	var err error
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		relay, err = DurableRelayOpen(sourceRelay, core.LatchRelaySession, "1.0.0")
+		if err == nil || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	standInMust(err, "open the source relay")
+	defer relay.Shutdown()
+	standInMust(relay.finishCommittedReload(), "finish committed reload")
+}
+
 // KeepQuestionLive keeps a stand-in harness's real responder registration
 // alive across relay requests. The result holds it (Rust: Box<dyn Send>).
 func KeepQuestionLive(relay *DurableRelay, question core.ElicitationRequest) any {

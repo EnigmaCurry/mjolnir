@@ -6,8 +6,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
 	"github.com/BrokkAi/mjolnir/go/internal/worker"
 )
@@ -544,5 +546,299 @@ func TestStandingInstructionsCorruptSidecarFailsLaunchClearlyAndClearRecovers(t 
 	}
 	if _, statErr := os.Stat(sidecar); !os.IsNotExist(statErr) {
 		t.Fatalf("corrupt sidecar still exists after clear --restart: %v", statErr)
+	}
+}
+
+func countRecordedInPlaceRequests(t *testing.T, relayRoot string, method string) int {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(relayRoot, "in-place-move-requests.log"))
+	if os.IsNotExist(err) {
+		return 0
+	}
+	requireNoError(t, err)
+	count := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if strings.TrimSpace(line) == method {
+			count++
+		}
+	}
+	return count
+}
+
+func waitForClearedHold(t *testing.T, ctx context.Context, control *sessionruntime.SessionManagerControl, admission *core.SessionAdmission) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		handle, err := control.WaitForSession(ctx, core.LatchRelaySession, upgradeLeaseTimeout)
+		if err == nil {
+			lease, leaseErr := handle.LeaseConnection(ctx, admission)
+			if leaseErr == nil {
+				status, statusErr := lease.ConnectionMut().Client.Status(ctx)
+				lease.Release()
+				if statusErr == nil && status.InPlaceMoveHold == nil {
+					return
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for worker InPlaceMoveHold to clear")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestStandingInstructionsTimeoutMidReloadReleasesHoldOnce(t *testing.T) {
+	skipLocalBareOnWindows(t)
+	if !stagedIsolated(t) {
+		return
+	}
+	installIsolatedWriter(t)
+	t.Setenv("MJ_TEST_RECORD_IN_PLACE_MOVE_REQUESTS", "1")
+	ctx := context.Background()
+	fixture := TestFixturesInPlaceFixture(core.HarnessKindClaude, core.HarnessKindCodex)
+	defer fixture.Drop()
+	relayRoot := worker.SeedSourceRelay(fixture.WorkerRoot)
+
+	initial := "Orders before timeout."
+	requireNoError(t, core.WriteSessionStandingInstructions(core.LatchRelaySession, initial))
+	// Stand-in commits, marks Started, then stalls the reply for 3s before exiting.
+	stallMarker := filepath.Join(relayRoot, "stall-in-place-restart-reply")
+	requireNoError(t, os.WriteFile(stallMarker, []byte("1"), 0o600))
+
+	channels := StartSourceRelayManager(ctx, relayRoot)
+	defer func() {
+		requireNoError(t, channels.Shutdown.Shutdown(ctx))
+	}()
+
+	admission := store.SessionAdmission(core.LatchRelaySession)
+	// Ensure the initial connection is established before starting the short timeout.
+	_, err := channels.Control.WaitForSession(ctx, core.LatchRelaySession, upgradeLeaseTimeout)
+	requireNoError(t, err)
+
+	updated := "Orders after timeout."
+	// Longer than candidate staging (~500ms), shorter than the 3s stalled reply.
+	shortCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+	_, err = fixture.Controller.SetSessionStandingInstructions(
+		shortCtx, &admission, core.LatchRelaySession, &updated, true, stagedMoveExecutor(), &channels.Control,
+	)
+	cancel()
+	if err == nil || !strings.Contains(err.Error(), "outcome is unknown") {
+		t.Fatalf("expected unknown-outcome timeout error, got: %v", err)
+	}
+	if _, statErr := os.Stat(stallMarker); !os.IsNotExist(statErr) {
+		t.Fatalf("timeout fired before RestartHarnessInPlace reached worker (stall marker still present: %v)", statErr)
+	}
+	// Sidecar stays updated.
+	got, err := fixture.Controller.GetSessionStandingInstructions(core.LatchRelaySession)
+	requireNoError(t, err)
+	if got == nil || *got != updated {
+		t.Fatalf("sidecar rolled back on timeout: got=%v want=%q", got, updated)
+	}
+
+	// The SAME session manager reconnects after the dropped lease and releases the hold ONCE.
+	waitForClearedHold(t, ctx, &channels.Control, &admission)
+	if releases := countRecordedInPlaceRequests(t, relayRoot, "release_in_place_move_dispatch"); releases != 1 {
+		t.Fatalf("release_in_place_move_dispatch count = %d, want 1 (never released twice)", releases)
+	}
+
+	// Subsequent clear --restart succeeds cleanly and releases its own hold once.
+	res, err := fixture.Controller.SetSessionStandingInstructions(
+		ctx, &admission, core.LatchRelaySession, nil, true, stagedMoveExecutor(), &channels.Control,
+	)
+	requireNoError(t, err)
+	if !res.Restarted || res.Instructions != nil {
+		t.Fatalf("unexpected follow-up clear --restart result: %+v", res)
+	}
+	if releases := countRecordedInPlaceRequests(t, relayRoot, "release_in_place_move_dispatch"); releases != 2 {
+		t.Fatalf("total release_in_place_move_dispatch count = %d, want 2", releases)
+	}
+}
+
+func TestStandingInstructionsWorkerCrashMidReloadReleasesHoldOnce(t *testing.T) {
+	skipLocalBareOnWindows(t)
+	if !stagedIsolated(t) {
+		return
+	}
+	installIsolatedWriter(t)
+	t.Setenv("MJ_TEST_RECORD_IN_PLACE_MOVE_REQUESTS", "1")
+	ctx := context.Background()
+	fixture := TestFixturesInPlaceFixture(core.HarnessKindClaude, core.HarnessKindCodex)
+	defer fixture.Drop()
+	relayRoot := worker.SeedSourceRelay(fixture.WorkerRoot)
+
+	// Simulate worker crash mid-reload: durable relay has an instructions-reload-* hold
+	// persisted in Committed phase (as reconcileCommittedReload leaves it while the
+	// restarted worker is still opening its harness).
+	opID := core.InstructionsReloadOperationPrefix + "-worker-crash-1"
+	worker.SeedCommittedHold(relayRoot, opID)
+
+	// Phase 1: Daemon connects while worker is still Committed.
+	// Actor must keep connection alive and NOT send a doomed release RPC yet.
+	channels := StartSourceRelayManager(ctx, relayRoot)
+	admission := store.SessionAdmission(core.LatchRelaySession)
+	handle, err := channels.Control.WaitForSession(ctx, core.LatchRelaySession, upgradeLeaseTimeout)
+	requireNoError(t, err)
+	lease, err := handle.LeaseConnection(ctx, &admission)
+	requireNoError(t, err)
+	status, err := lease.ConnectionMut().Client.Status(ctx)
+	lease.Release()
+	requireNoError(t, err)
+	if status.InPlaceMoveHold == nil || status.InPlaceMoveHold.ReloadPhase == nil ||
+		status.InPlaceMoveHold.ReloadPhase.Phase != core.InPlaceReloadPhaseCommitted {
+		t.Fatalf("expected Committed hold while worker is mid-startup: %+v", status.InPlaceMoveHold)
+	}
+	if releases := countRecordedInPlaceRequests(t, relayRoot, "release_in_place_move_dispatch"); releases != 0 {
+		t.Fatalf("release_in_place_move_dispatch sent while still Committed: count = %d, want 0", releases)
+	}
+	// A concurrent set --restart while still Committed refuses cleanly with 409.
+	orders := "Orders while prior reload committed."
+	_, err = fixture.Controller.SetSessionStandingInstructions(
+		ctx, &admission, core.LatchRelaySession, &orders, true, stagedMoveExecutor(), &channels.Control,
+	)
+	refusal, ok := core.RefusalOf(err)
+	if !ok || refusal.Kind() != core.RefusalKindPrecondition || !strings.Contains(err.Error(), "still in progress") {
+		t.Fatalf("expected 409 still-in-progress refusal while Committed, got: %v", err)
+	}
+	requireNoError(t, channels.Shutdown.Shutdown(ctx))
+
+	// Phase 2: Worker finishes opening its harness (finishCommittedReload -> Started).
+	worker.FinishCommittedHold(relayRoot)
+
+	reconnected := StartSourceRelayManager(ctx, relayRoot)
+	defer func() {
+		requireNoError(t, reconnected.Shutdown.Shutdown(ctx))
+	}()
+	waitForClearedHold(t, ctx, &reconnected.Control, &admission)
+	if releases := countRecordedInPlaceRequests(t, relayRoot, "release_in_place_move_dispatch"); releases != 1 {
+		t.Fatalf("release_in_place_move_dispatch count after Committed->Started = %d, want 1", releases)
+	}
+}
+
+func TestStandingInstructionsDaemonRestartMidReloadReleasesHoldOnce(t *testing.T) {
+	skipLocalBareOnWindows(t)
+	if !stagedIsolated(t) {
+		return
+	}
+	installIsolatedWriter(t)
+	t.Setenv("MJ_TEST_RECORD_IN_PLACE_MOVE_REQUESTS", "1")
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name string
+		seed func(relayRoot, opID string)
+	}{
+		{
+			name: "daemon-died-pre-commit",
+			seed: func(relayRoot, opID string) { worker.SeedInPlaceHold(relayRoot, opID, false) },
+		},
+		{
+			name: "daemon-died-after-started",
+			seed: func(relayRoot, opID string) { worker.SeedInPlaceHold(relayRoot, opID, true) },
+		},
+		{
+			name: "daemon-died-after-failed-commit",
+			seed: func(relayRoot, opID string) { worker.SeedFailedAfterCommitHold(relayRoot, opID) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := TestFixturesInPlaceFixture(core.HarnessKindClaude, core.HarnessKindCodex)
+			defer fixture.Drop()
+			relayRoot := worker.SeedSourceRelay(fixture.WorkerRoot)
+
+			opID := core.InstructionsReloadOperationPrefix + "-" + tc.name
+			tc.seed(relayRoot, opID)
+
+			// New daemon starts with no MoveOperation row and reconnects to the worker.
+			channels := StartSourceRelayManager(ctx, relayRoot)
+			defer func() {
+				requireNoError(t, channels.Shutdown.Shutdown(ctx))
+			}()
+			admission := store.SessionAdmission(core.LatchRelaySession)
+			waitForClearedHold(t, ctx, &channels.Control, &admission)
+
+			// Wait briefly for a steady-state sync tick to prove no duplicate release is sent.
+			time.Sleep(250 * time.Millisecond)
+			if releases := countRecordedInPlaceRequests(t, relayRoot, "release_in_place_move_dispatch"); releases != 1 {
+				t.Fatalf("%s: release_in_place_move_dispatch count = %d, want 1", tc.name, releases)
+			}
+		})
+	}
+}
+
+func TestStandingInstructionsHoldReleasedExactlyOnceAcrossPaths(t *testing.T) {
+	skipLocalBareOnWindows(t)
+	if !stagedIsolated(t) {
+		return
+	}
+	installIsolatedWriter(t)
+	t.Setenv("MJ_TEST_RECORD_IN_PLACE_MOVE_REQUESTS", "1")
+	ctx := context.Background()
+	fixture := TestFixturesInPlaceFixture(core.HarnessKindClaude, core.HarnessKindCodex)
+	defer fixture.Drop()
+	relayRoot := worker.SeedSourceRelay(fixture.WorkerRoot)
+
+	channels := StartSourceRelayManager(ctx, relayRoot)
+	defer func() {
+		requireNoError(t, channels.Shutdown.Shutdown(ctx))
+	}()
+	admission := store.SessionAdmission(core.LatchRelaySession)
+
+	// 1. Happy path set --restart -> exactly 1 release.
+	v1 := "Standing orders v1."
+	res, err := fixture.Controller.SetSessionStandingInstructions(
+		ctx, &admission, core.LatchRelaySession, &v1, true, stagedMoveExecutor(), &channels.Control,
+	)
+	requireNoError(t, err)
+	if !res.Restarted {
+		t.Fatal("expected Restarted=true")
+	}
+	if got := countRecordedInPlaceRequests(t, relayRoot, "release_in_place_move_dispatch"); got != 1 {
+		t.Fatalf("after happy set: release count = %d, want 1", got)
+	}
+
+	// 2. Definite pre-commit rejection -> exactly 1 additional release (total 2).
+	rejectMarker := filepath.Join(relayRoot, "reject-in-place-restart")
+	requireNoError(t, os.WriteFile(rejectMarker, []byte("1"), 0o600))
+	v2 := "Standing orders v2 rejected."
+	_, err = fixture.Controller.SetSessionStandingInstructions(
+		ctx, &admission, core.LatchRelaySession, &v2, true, stagedMoveExecutor(), &channels.Control,
+	)
+	if err == nil {
+		t.Fatal("expected pre-commit rejection")
+	}
+	requireNoError(t, os.Remove(rejectMarker))
+	if got := countRecordedInPlaceRequests(t, relayRoot, "release_in_place_move_dispatch"); got != 2 {
+		t.Fatalf("after pre-commit rejection: release count = %d, want 2", got)
+	}
+
+	// 3. Post-commit failure -> exactly 1 additional release (total 3).
+	failMarker := filepath.Join(relayRoot, "fail-in-place-after-commit")
+	requireNoError(t, os.WriteFile(failMarker, []byte("1"), 0o600))
+	v3 := "Standing orders v3 failed after commit."
+	_, err = fixture.Controller.SetSessionStandingInstructions(
+		ctx, &admission, core.LatchRelaySession, &v3, true, stagedMoveExecutor(), &channels.Control,
+	)
+	if err == nil {
+		t.Fatal("expected post-commit failure")
+	}
+	requireNoError(t, os.Remove(failMarker))
+	if got := countRecordedInPlaceRequests(t, relayRoot, "release_in_place_move_dispatch"); got != 3 {
+		t.Fatalf("after post-commit failure: release count = %d, want 3", got)
+	}
+
+	// 4. Lost reply -> same session manager reconnects and releases hold once (total 4).
+	loseMarker := filepath.Join(relayRoot, "lose-in-place-restart-reply")
+	requireNoError(t, os.WriteFile(loseMarker, []byte("1"), 0o600))
+	v4 := "Standing orders v4 lost reply."
+	_, err = fixture.Controller.SetSessionStandingInstructions(
+		ctx, &admission, core.LatchRelaySession, &v4, true, stagedMoveExecutor(), &channels.Control,
+	)
+	if err == nil {
+		t.Fatal("expected lost reply error")
+	}
+	waitForClearedHold(t, ctx, &channels.Control, &admission)
+	time.Sleep(250 * time.Millisecond)
+	if got := countRecordedInPlaceRequests(t, relayRoot, "release_in_place_move_dispatch"); got != 4 {
+		t.Fatalf("after lost reply + reconnect: release count = %d, want 4", got)
 	}
 }
