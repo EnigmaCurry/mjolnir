@@ -1,0 +1,275 @@
+package core
+
+import (
+	"encoding/json"
+	"os"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestValidateStandingInstructions(t *testing.T) {
+	if err := ValidateStandingInstructions("Rule 1: Always delegate edits."); err != nil {
+		t.Fatalf("valid instructions rejected: %v", err)
+	}
+	exact := strings.Repeat("a", MaxStandingInstructionsBytes)
+	if err := ValidateStandingInstructions(exact); err != nil {
+		t.Fatalf("exact limit instructions rejected: %v", err)
+	}
+	tooBig := strings.Repeat("a", MaxStandingInstructionsBytes+1)
+	if err := ValidateStandingInstructions(tooBig); err == nil || !strings.Contains(err.Error(), "limit") {
+		t.Fatalf("oversized error = %v, want limit error", err)
+	}
+	for _, blank := range []string{"", "   \n\t  "} {
+		if err := ValidateStandingInstructions(blank); err == nil {
+			t.Fatalf("expected empty/whitespace %q to be rejected", blank)
+		}
+	}
+	if err := ValidateStandingInstructions(string([]byte{0xff, 0xfe, 'x'})); err == nil || !strings.Contains(err.Error(), "UTF-8") {
+		t.Fatalf("invalid UTF-8 error = %v, want UTF-8 error", err)
+	}
+}
+
+func TestSessionStandingInstructionsStoreRoundTripAndMode(t *testing.T) {
+	layout := DataLayoutAt(t.TempDir())
+	sessionID := "0123456789abcdef0123456789abcdef"
+
+	got, err := ReadSessionStandingInstructionsAt(layout, sessionID)
+	if err != nil {
+		t.Fatalf("read missing: %v", err)
+	}
+	if got != nil {
+		t.Fatalf("missing instructions = %q, want nil", *got)
+	}
+
+	orders := "You change nothing by your own hand.\n"
+	if err := WriteSessionStandingInstructionsAt(layout, sessionID, orders); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(layout.SessionStandingInstructions(sessionID))
+		if err != nil {
+			t.Fatalf("stat sidecar: %v", err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("sidecar mode = %04o, want 0600", perm)
+		}
+	}
+
+	got, err = ReadSessionStandingInstructionsAt(layout, sessionID)
+	if err != nil {
+		t.Fatalf("read after write: %v", err)
+	}
+	if got == nil || *got != orders {
+		t.Fatalf("got = %v, want %q", got, orders)
+	}
+
+	updated := "Updated standing orders."
+	if err := WriteSessionStandingInstructionsAt(layout, sessionID, updated); err != nil {
+		t.Fatalf("overwrite: %v", err)
+	}
+	got, err = ReadSessionStandingInstructionsAt(layout, sessionID)
+	if err != nil {
+		t.Fatalf("read after overwrite: %v", err)
+	}
+	if got == nil || *got != updated {
+		t.Fatalf("got = %v, want %q", got, updated)
+	}
+
+	if err := RemoveSessionStandingInstructionsAt(layout, sessionID); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	// Removing twice is idempotent.
+	if err := RemoveSessionStandingInstructionsAt(layout, sessionID); err != nil {
+		t.Fatalf("second remove: %v", err)
+	}
+	got, err = ReadSessionStandingInstructionsAt(layout, sessionID)
+	if err != nil {
+		t.Fatalf("read after remove: %v", err)
+	}
+	if got != nil {
+		t.Fatalf("got after remove = %q, want nil", *got)
+	}
+
+	if err := WriteSessionStandingInstructionsAt(layout, "../escape", orders); err == nil {
+		t.Fatal("expected invalid session id to be rejected")
+	}
+}
+
+func TestComposeStandingInstructionsTopLevelOnlyAndOrdering(t *testing.T) {
+	orders := "You change nothing by your own hand."
+
+	// Top-level session with Mjolnir parent delegation tools: standing
+	// instructions must appear AFTER the delegation routing policy under the
+	// standing instructions heading.
+	parent := InstructionContext{
+		Harness: HarnessKindAntigravity,
+		Agents: &AgentTools{
+			Role:                 SubagentMcpRoleParent,
+			ReviewTools:          true,
+			OrchestratorsEnabled: true,
+		},
+		HistoryTools:         true,
+		StandingInstructions: &orders,
+	}
+	composed := Compose(&parent, "", false)
+	if !strings.Contains(composed, StandingInstructionsHeading) {
+		t.Fatalf("top-level compose missing heading:\n%s", composed)
+	}
+	if !strings.Contains(composed, orders) {
+		t.Fatalf("top-level compose missing orders:\n%s", composed)
+	}
+	delegationIdx := strings.Index(composed, DelegationRouting)
+	ordersIdx := strings.Index(composed, StandingInstructionsHeading)
+	if delegationIdx < 0 || ordersIdx <= delegationIdx {
+		t.Fatalf("standing instructions must appear after delegation routing (delegation=%d, orders=%d)", delegationIdx, ordersIdx)
+	}
+	if !strings.HasSuffix(composed, FormatStandingInstructionsSection(orders)) {
+		t.Fatalf("standing instructions must be the final section:\n%s", composed)
+	}
+
+	// Top-level session without mj-agents (message-only or no tools) still receives them.
+	plainTopLevel := InstructionContext{
+		Harness:              HarnessKindClaude,
+		StandingInstructions: &orders,
+	}
+	if got := Compose(&plainTopLevel, "", false); !strings.Contains(got, orders) {
+		t.Fatalf("plain top-level compose missing orders:\n%s", got)
+	}
+
+	// Child sessions must NEVER receive standing instructions, regardless of role.
+	for _, tc := range []struct {
+		name  string
+		facts InstructionContext
+	}{
+		{
+			name: "worker-child",
+			facts: InstructionContext{
+				Harness:              HarnessKindAntigravity,
+				Agents:               &AgentTools{Role: SubagentMcpRoleChild},
+				InstructionRole:      ptrRole(InstructionRoleWorker),
+				StandingInstructions: &orders,
+			},
+		},
+		{
+			name: "oracle-child",
+			facts: InstructionContext{
+				Harness:              HarnessKindClaude,
+				Agents:               &AgentTools{Role: SubagentMcpRoleChild},
+				InstructionRole:      ptrRole(InstructionRoleOracle),
+				StandingInstructions: &orders,
+			},
+		},
+		{
+			name: "reviewer-child",
+			facts: InstructionContext{
+				Harness:              HarnessKindCodex,
+				Agents:               &AgentTools{Role: SubagentMcpRoleChild},
+				InstructionRole:      ptrRole(InstructionRoleReviewer),
+				StandingInstructions: &orders,
+			},
+		},
+		{
+			name: "brief-writer-child",
+			facts: InstructionContext{
+				Harness:              HarnessKindCodex,
+				Agents:               &AgentTools{Role: SubagentMcpRoleChild},
+				InstructionRole:      ptrRole(InstructionRoleBriefWriter),
+				StandingInstructions: &orders,
+			},
+		},
+		{
+			name: "orchestrator-child",
+			facts: InstructionContext{
+				Harness:              HarnessKindAntigravity,
+				Agents:               &AgentTools{Role: SubagentMcpRoleOrchestrator},
+				StandingInstructions: &orders,
+			},
+		},
+		{
+			name: "fetch-only-child",
+			facts: InstructionContext{
+				Harness:              HarnessKindOpenCode,
+				Agents:               &AgentTools{Role: SubagentMcpRoleFetchOnly},
+				StandingInstructions: &orders,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Compose(&tc.facts, "", false)
+			if strings.Contains(got, orders) || strings.Contains(got, StandingInstructionsHeading) {
+				t.Fatalf("%s leaked standing instructions:\n%s", tc.name, got)
+			}
+		})
+	}
+}
+
+func TestInstructionContextFromLaunchStripsChildStandingInstructions(t *testing.T) {
+	orders := "Top-level orders only."
+	topLaunch := WorkerLaunchConfig{
+		Harness:              HarnessKindOpenCode,
+		StandingInstructions: &orders,
+	}
+	if ctx := InstructionContextFromLaunch(&topLaunch); ctx.StandingInstructions == nil || *ctx.StandingInstructions != orders {
+		t.Fatalf("top-level launch lost standing instructions: %+v", ctx.StandingInstructions)
+	}
+
+	workerKind := SubagentKindWorker
+	for _, tc := range []struct {
+		name   string
+		launch WorkerLaunchConfig
+	}{
+		{"subagent-kind", WorkerLaunchConfig{Harness: HarnessKindOpenCode, SubagentKind: &workerKind, StandingInstructions: &orders}},
+		{"handback-tool", WorkerLaunchConfig{Harness: HarnessKindOpenCode, HandbackTool: true, StandingInstructions: &orders}},
+		{"orchestrator", WorkerLaunchConfig{Harness: HarnessKindOpenCode, Orchestrator: true, StandingInstructions: &orders}},
+		{"reviewer", WorkerLaunchConfig{Harness: HarnessKindOpenCode, ReviewerLaunch: &ReviewerLaunchConfig{Role: ReviewChildRoleReviewer}, StandingInstructions: &orders}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if ctx := InstructionContextFromLaunch(&tc.launch); ctx.StandingInstructions != nil {
+				t.Fatalf("%s leaked standing instructions into InstructionContext", tc.name)
+			}
+		})
+	}
+}
+
+func TestWorkerLaunchConfigStandingInstructionsJSON(t *testing.T) {
+	base := WorkerLaunchConfig{
+		SessionID:            "sess-1",
+		RunMode:              WorkerRunModeHarness,
+		Subagents:            SubagentPolicy{Mode: SubagentPolicyNative},
+		Harness:              HarnessKindAntigravity,
+		BridgeCommand:        "agy",
+		BridgeArgs:           []string{"acp"},
+		Environment:          map[string]string{},
+		Cwd:                  "/workspace",
+		ExecutionPolicy:      ExecutionPolicyUnconstrained,
+		ReviewTrigger:        ReviewTriggerOff,
+		ClaudePermissionMode: ClaudePermissionModeAuto,
+		MjolnirGuardian:      true,
+		SubtleSubagents:      true,
+	}
+	// Omitted when unset so older workers see no new field.
+	raw, err := json.Marshal(base)
+	if err != nil {
+		t.Fatalf("marshal without instructions: %v", err)
+	}
+	if strings.Contains(string(raw), "standing_instructions") {
+		t.Fatalf("standing_instructions should be omitted when nil: %s", raw)
+	}
+
+	orders := "Never edit directly."
+	base.StandingInstructions = &orders
+	raw, err = json.Marshal(base)
+	if err != nil {
+		t.Fatalf("marshal with instructions: %v", err)
+	}
+	var decoded WorkerLaunchConfig
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal with instructions: %v", err)
+	}
+	if decoded.StandingInstructions == nil || *decoded.StandingInstructions != orders {
+		t.Fatalf("decoded StandingInstructions = %v, want %q", decoded.StandingInstructions, orders)
+	}
+}
+
+func ptrRole(r InstructionRole) *InstructionRole { return &r }

@@ -433,6 +433,10 @@ type WorkerLaunchConfig struct {
 	// refuse those launches. The contents (including a bearer token) are
 	// discarded while parsing.
 	ObservePolicy *struct{}
+	// StandingInstructions are optional user standing orders for a top-level
+	// session. Written only when non-empty so launches without them stay
+	// readable by older workers, and never populated for sub-agent children.
+	StandingInstructions *string
 }
 
 type workerLaunchConfigWireOut struct {
@@ -477,6 +481,7 @@ type workerLaunchConfigWireOut struct {
 	ExecutionPolicy           ExecutionPolicy            `json:"execution_policy"`
 	ClaudePermissionMode      *ClaudePermissionMode      `json:"claude_permission_mode,omitempty"`
 	MjolnirGuardian           *bool                      `json:"mjolnir_guardian,omitempty"`
+	StandingInstructions      *string                    `json:"standing_instructions,omitempty"`
 }
 
 func (c WorkerLaunchConfig) MarshalJSON() ([]byte, error) {
@@ -535,6 +540,10 @@ func (c WorkerLaunchConfig) MarshalJSON() ([]byte, error) {
 		guardian := c.MjolnirGuardian
 		out.MjolnirGuardian = &guardian
 	}
+	if c.StandingInstructions != nil && *c.StandingInstructions != "" {
+		copied := *c.StandingInstructions
+		out.StandingInstructions = &copied
+	}
 	return SerdeJSON(out)
 }
 
@@ -584,6 +593,7 @@ type workerLaunchConfigWireIn struct {
 	ClaudePermissionMode      *ClaudePermissionMode      `json:"claude_permission_mode"`
 	MjolnirGuardian           *bool                      `json:"mjolnir_guardian"`
 	ObservePolicy             json.RawMessage            `json:"observe_policy"`
+	StandingInstructions      *string                    `json:"standing_instructions"`
 }
 
 // workerLaunchPathList reads a `#[serde(default)] Vec<PathBuf>`: absent is
@@ -733,6 +743,10 @@ func (c *WorkerLaunchConfig) UnmarshalJSON(data []byte) error {
 	}
 	if in.ObservePolicy != nil && string(bytes.TrimSpace(in.ObservePolicy)) != "null" {
 		out.ObservePolicy = &struct{}{}
+	}
+	if in.StandingInstructions != nil && *in.StandingInstructions != "" {
+		copied := *in.StandingInstructions
+		out.StandingInstructions = &copied
 	}
 	*c = out
 	return nil

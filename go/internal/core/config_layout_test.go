@@ -11,6 +11,7 @@ func TestAttachmentAndLegacyEntriesKeepTheirMigrationSemantics(t *testing.T) {
 	}{
 		{"sessions/id/attachments.lock", knownClassification(MigrateActionSkip)},
 		{"sessions/id/attachments.deleted", knownClassification(MigrateActionCopy)},
+		{"sessions/id/standing-instructions.md", knownClassification(MigrateActionCopy)},
 		{"backups/old", knownClassification(MigrateActionCopyOptional)},
 		{"moves/old", knownClassification(MigrateActionCopyOptional)},
 		{"git-brokers/x", knownClassification(MigrateActionSkip)},

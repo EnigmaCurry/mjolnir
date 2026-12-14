@@ -59,12 +59,13 @@ type AgentTools struct {
 }
 
 type InstructionContext struct {
-	Harness         HarnessKind
-	Memory          *ProjectMemoryLaunchConfig
-	Agents          *AgentTools
-	HistoryTools    bool
-	InstructionRole *InstructionRole
-	ReportDirectory *string
+	Harness              HarnessKind
+	Memory               *ProjectMemoryLaunchConfig
+	Agents               *AgentTools
+	HistoryTools         bool
+	InstructionRole      *InstructionRole
+	ReportDirectory      *string
+	StandingInstructions *string
 }
 
 // InstructionContextFromLaunch: native-file harnesses offer servers from
@@ -75,6 +76,10 @@ func InstructionContextFromLaunch(launch *WorkerLaunchConfig) InstructionContext
 		Memory:          launch.ProjectMemory,
 		HistoryTools:    launch.ProjectMemory != nil && launch.ProjectMemory.HistorySocket != nil,
 		InstructionRole: InstructionRoleFromLaunch(launch),
+	}
+	if facts.InstructionRole == nil && !launch.HandbackTool && !launch.Orchestrator && launch.StandingInstructions != nil {
+		copied := *launch.StandingInstructions
+		facts.StandingInstructions = &copied
 	}
 	if role, ok := launch.SubagentMCPRole(); ok {
 		facts.Agents = &AgentTools{
@@ -165,6 +170,9 @@ func Compose(facts *InstructionContext, index string, indexFailed bool) string {
 	}
 	if facts.ReportDirectory != nil {
 		sections = append(sections, ReportDirectoryNote(*facts.ReportDirectory))
+	}
+	if topLevel && facts.StandingInstructions != nil && *facts.StandingInstructions != "" {
+		sections = append(sections, FormatStandingInstructionsSection(*facts.StandingInstructions))
 	}
 	return strings.Join(sections, "\n\n")
 }
