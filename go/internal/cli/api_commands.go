@@ -274,6 +274,8 @@ type newArgs struct {
 	prompt *string
 	// promptFile reads the first prompt from this file instead.
 	promptFile *string
+	// instructionsFile reads per-session standing instructions from this file.
+	instructionsFile *string
 	// json prints the response as JSON instead of text.
 	json      bool
 	workspace workspaceName
@@ -314,6 +316,7 @@ func (args *newArgs) bind(cmd *cobra.Command, run func() error) {
 	meta.option("memory_gib", "Container memory limit in GiB. Omitted takes the default size: this bundle's configured size, else the target's, else the size last chosen for that host, else 8 GiB, capped at the host's", storeU64(&args.memoryGiB, 1), withValueName("GIB"))
 	meta.positional("prompt", "The first prompt. `-` reads it from standard input", storeOptional(&args.prompt))
 	meta.option("prompt_file", "Read the first prompt from this file instead", storeOptional(&args.promptFile), pathValue())
+	meta.option("instructions_file", "Read per-session standing instructions from this UTF-8 file (top-level sessions only; at most 64 KiB)", storeOptional(&args.instructionsFile), pathValue())
 	meta.flag(&args.json, "json", jsonHelp)
 	args.workspace.bind(cmd)
 	leaf(cmd, run)
@@ -1692,6 +1695,10 @@ func newSession(ctx context.Context, args newArgs, requestedWorkspace *string) e
 	if err != nil {
 		return err
 	}
+	standingInstructions, err := readOptionalStandingInstructionsFile(args.instructionsFile, args.prompt, args.promptFile)
+	if err != nil {
+		return err
+	}
 	api, workspaceID, targetID, projectDirectory, options, err := inferNewSessionInputs(ctx, &args, requestedWorkspace)
 	if err != nil {
 		return err
@@ -1739,6 +1746,7 @@ func newSession(ctx context.Context, args newArgs, requestedWorkspace *string) e
 		Model:                 args.model,
 		Effort:                args.effort,
 		Prompt:                prompt,
+		StandingInstructions:  standingInstructions,
 		Cpus:                  args.cpus,
 		MemoryBytes:           memoryBytes,
 	}
