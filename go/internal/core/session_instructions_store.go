@@ -27,6 +27,17 @@ const MaxStandingInstructionsBytes = 64 * 1024
 // data directory (`<data_dir>/sessions/<session_id>/standing-instructions.md`).
 const SessionStandingInstructionsFile = "standing-instructions.md"
 
+// InstructionsReloadOperationPrefix is the operation ID prefix used by in-place
+// standing instructions reloads so orphaned-hold classification distinguishes
+// them from Move-owned holds without relying on a SQLite MoveOperation row.
+const InstructionsReloadOperationPrefix = "instructions-reload"
+
+// IsInstructionsReloadOperationID reports whether operationID belongs to a
+// standing-instructions in-place reload rather than an in-place Move.
+func IsInstructionsReloadOperationID(operationID string) bool {
+	return strings.HasPrefix(operationID, InstructionsReloadOperationPrefix+"-")
+}
+
 // StandingInstructionsHeading introduces the session's standing orders inside
 // composed system instructions for top-level sessions.
 const StandingInstructionsHeading = "## Session standing instructions\n\n" +

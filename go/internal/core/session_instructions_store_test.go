@@ -343,4 +343,222 @@ func TestReadSessionStandingInstructionsCorruptAndBounded(t *testing.T) {
 	}
 }
 
+func TestClassifyOrphanedInPlaceMoveHoldTable(t *testing.T) {
+	boolPtr := func(v bool) *bool { return &v }
+	phasePtr := func(p InPlaceReloadPhaseKind, msg string) *InPlaceReloadPhase {
+		return &InPlaceReloadPhase{Phase: p, Message: msg}
+	}
+
+	activeMove := &MoveOperation{
+		OperationID:  "move-1",
+		InPlace:      true,
+		Phase:        MovePhaseCapturing,
+		InPlaceState: InPlaceMoveState{Kind: InPlaceMoveStateUnfenced},
+	}
+	fencedFailedMove := &MoveOperation{
+		OperationID:  "move-1",
+		InPlace:      true,
+		Phase:        MovePhaseFailed,
+		InPlaceState: InPlaceMoveState{Kind: InPlaceMoveStateHoldingDispatch, ExpectedStoreID: "store-1"},
+	}
+	completedMove := &MoveOperation{
+		OperationID:  "move-1",
+		InPlace:      true,
+		Phase:        MovePhaseCompleted,
+		InPlaceState: InPlaceMoveState{Kind: InPlaceMoveStateUnfenced},
+	}
+	failedUnfencedMove := &MoveOperation{
+		OperationID:  "move-1",
+		InPlace:      true,
+		Phase:        MovePhaseFailed,
+		InPlaceState: InPlaceMoveState{Kind: InPlaceMoveStateUnfenced},
+	}
+	otherMove := &MoveOperation{
+		OperationID:  "move-other",
+		InPlace:      true,
+		Phase:        MovePhaseCompleted,
+		InPlaceState: InPlaceMoveState{Kind: InPlaceMoveStateUnfenced},
+	}
+	crossTargetMove := &MoveOperation{
+		OperationID:  "move-1",
+		InPlace:      false,
+		Phase:        MovePhaseCompleted,
+		InPlaceState: InPlaceMoveState{Kind: InPlaceMoveStateUnfenced},
+	}
+
+	cases := []struct {
+		name             string
+		hold             InPlaceMoveHold
+		currentMove      *MoveOperation
+		wantKind         OrphanedInPlaceMoveHoldActionKind
+		wantExpected     *bool
+		checkOperationID bool
+	}{
+		// Standing-instructions reload holds: ALWAYS Release with ExpectedHarnessRestarted=nil.
+		{
+			name:             "instructions-reload pre-commit nil move",
+			hold:             InPlaceMoveHold{OperationID: "instructions-reload-1", HarnessRestarted: false, ReloadPhase: nil},
+			currentMove:      nil,
+			wantKind:         OrphanedInPlaceMoveHoldRelease,
+			wantExpected:     nil,
+			checkOperationID: true,
+		},
+		{
+			name:             "instructions-reload committed nil move",
+			hold:             InPlaceMoveHold{OperationID: "instructions-reload-2", HarnessRestarted: false, ReloadPhase: phasePtr(InPlaceReloadPhaseCommitted, "")},
+			currentMove:      nil,
+			wantKind:         OrphanedInPlaceMoveHoldRelease,
+			wantExpected:     nil,
+			checkOperationID: true,
+		},
+		{
+			name:             "instructions-reload started nil move",
+			hold:             InPlaceMoveHold{OperationID: "instructions-reload-3", HarnessRestarted: true, ReloadPhase: phasePtr(InPlaceReloadPhaseStarted, "")},
+			currentMove:      nil,
+			wantKind:         OrphanedInPlaceMoveHoldRelease,
+			wantExpected:     nil,
+			checkOperationID: true,
+		},
+		{
+			name:             "instructions-reload failed-after-commit nil move",
+			hold:             InPlaceMoveHold{OperationID: "instructions-reload-4", HarnessRestarted: false, ReloadPhase: phasePtr(InPlaceReloadPhaseFailedAfterCommit, "boom")},
+			currentMove:      nil,
+			wantKind:         OrphanedInPlaceMoveHoldRelease,
+			wantExpected:     nil,
+			checkOperationID: true,
+		},
+		{
+			name:             "instructions-reload unaffected by unrelated active MoveOperation",
+			hold:             InPlaceMoveHold{OperationID: "instructions-reload-5", HarnessRestarted: true, ReloadPhase: phasePtr(InPlaceReloadPhaseStarted, "")},
+			currentMove:      activeMove,
+			wantKind:         OrphanedInPlaceMoveHoldRelease,
+			wantExpected:     nil,
+			checkOperationID: true,
+		},
+
+		// Ordinary in-place Move holds: must match 8eaec17e7 classification verbatim.
+		{
+			name:             "ordinary move pre-commit nil owner -> Release(false)",
+			hold:             InPlaceMoveHold{OperationID: "move-1", HarnessRestarted: false, ReloadPhase: nil},
+			currentMove:      nil,
+			wantKind:         OrphanedInPlaceMoveHoldRelease,
+			wantExpected:     boolPtr(false),
+			checkOperationID: true,
+		},
+		{
+			name:             "ordinary move restarted without phase nil owner -> KeepUnsettled",
+			hold:             InPlaceMoveHold{OperationID: "move-1", HarnessRestarted: true, ReloadPhase: nil},
+			currentMove:      nil,
+			wantKind:         OrphanedInPlaceMoveHoldKeepUnsettled,
+			checkOperationID: true,
+		},
+		{
+			name:             "ordinary move committed nil owner -> KeepUnsettled",
+			hold:             InPlaceMoveHold{OperationID: "move-1", HarnessRestarted: false, ReloadPhase: phasePtr(InPlaceReloadPhaseCommitted, "")},
+			currentMove:      nil,
+			wantKind:         OrphanedInPlaceMoveHoldKeepUnsettled,
+			checkOperationID: true,
+		},
+		{
+			name:             "ordinary move started nil owner -> KeepUnsettled",
+			hold:             InPlaceMoveHold{OperationID: "move-1", HarnessRestarted: true, ReloadPhase: phasePtr(InPlaceReloadPhaseStarted, "")},
+			currentMove:      nil,
+			wantKind:         OrphanedInPlaceMoveHoldKeepUnsettled,
+			checkOperationID: true,
+		},
+		{
+			name:             "ordinary move failed-after-commit nil owner -> KeepUnsettled",
+			hold:             InPlaceMoveHold{OperationID: "move-1", HarnessRestarted: false, ReloadPhase: phasePtr(InPlaceReloadPhaseFailedAfterCommit, "boom")},
+			currentMove:      nil,
+			wantKind:         OrphanedInPlaceMoveHoldKeepUnsettled,
+			checkOperationID: true,
+		},
+		{
+			name:        "ordinary move active owner -> OwnedByActiveMove",
+			hold:        InPlaceMoveHold{OperationID: "move-1", HarnessRestarted: false, ReloadPhase: nil},
+			currentMove: activeMove,
+			wantKind:    OrphanedInPlaceMoveHoldOwnedByActiveMove,
+		},
+		{
+			name:        "ordinary move fenced owner awaiting reload -> OwnedByActiveMove",
+			hold:        InPlaceMoveHold{OperationID: "move-1", HarnessRestarted: false, ReloadPhase: phasePtr(InPlaceReloadPhaseCommitted, "")},
+			currentMove: fencedFailedMove,
+			wantKind:    OrphanedInPlaceMoveHoldOwnedByActiveMove,
+		},
+		{
+			name:             "ordinary move completed owner -> Release(nil)",
+			hold:             InPlaceMoveHold{OperationID: "move-1", HarnessRestarted: true, ReloadPhase: phasePtr(InPlaceReloadPhaseStarted, "")},
+			currentMove:      completedMove,
+			wantKind:         OrphanedInPlaceMoveHoldRelease,
+			wantExpected:     nil,
+			checkOperationID: true,
+		},
+		{
+			name:             "ordinary move failed unfenced owner + FailedAfterCommit -> Release(nil)",
+			hold:             InPlaceMoveHold{OperationID: "move-1", HarnessRestarted: false, ReloadPhase: phasePtr(InPlaceReloadPhaseFailedAfterCommit, "boom")},
+			currentMove:      failedUnfencedMove,
+			wantKind:         OrphanedInPlaceMoveHoldRelease,
+			wantExpected:     nil,
+			checkOperationID: true,
+		},
+		{
+			name:             "ordinary move failed unfenced owner + Started -> KeepUnsettled",
+			hold:             InPlaceMoveHold{OperationID: "move-1", HarnessRestarted: true, ReloadPhase: phasePtr(InPlaceReloadPhaseStarted, "")},
+			currentMove:      failedUnfencedMove,
+			wantKind:         OrphanedInPlaceMoveHoldKeepUnsettled,
+			checkOperationID: true,
+		},
+		{
+			name:             "ordinary move mismatched owner -> KeepUnsettled",
+			hold:             InPlaceMoveHold{OperationID: "move-1", HarnessRestarted: true, ReloadPhase: phasePtr(InPlaceReloadPhaseStarted, "")},
+			currentMove:      otherMove,
+			wantKind:         OrphanedInPlaceMoveHoldKeepUnsettled,
+			checkOperationID: true,
+		},
+		{
+			name:             "ordinary move non-inplace owner -> KeepUnsettled",
+			hold:             InPlaceMoveHold{OperationID: "move-1", HarnessRestarted: true, ReloadPhase: phasePtr(InPlaceReloadPhaseStarted, "")},
+			currentMove:      crossTargetMove,
+			wantKind:         OrphanedInPlaceMoveHoldKeepUnsettled,
+			checkOperationID: true,
+		},
+		// Prefix boundaries: only exact "instructions-reload-" matches.
+		{
+			name:             "prefix without dash is ordinary move -> KeepUnsettled",
+			hold:             InPlaceMoveHold{OperationID: "instructions-reload", HarnessRestarted: true, ReloadPhase: phasePtr(InPlaceReloadPhaseStarted, "")},
+			currentMove:      nil,
+			wantKind:         OrphanedInPlaceMoveHoldKeepUnsettled,
+			checkOperationID: true,
+		},
+		{
+			name:             "substring in move id is ordinary move -> KeepUnsettled",
+			hold:             InPlaceMoveHold{OperationID: "move-instructions-reload-1", HarnessRestarted: true, ReloadPhase: phasePtr(InPlaceReloadPhaseStarted, "")},
+			currentMove:      nil,
+			wantKind:         OrphanedInPlaceMoveHoldKeepUnsettled,
+			checkOperationID: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ClassifyOrphanedInPlaceMoveHold(&tc.hold, tc.currentMove)
+			if got.Kind != tc.wantKind {
+				t.Fatalf("Kind = %v, want %v", got.Kind, tc.wantKind)
+			}
+			if tc.checkOperationID && got.OperationID != tc.hold.OperationID {
+				t.Fatalf("OperationID = %q, want %q", got.OperationID, tc.hold.OperationID)
+			}
+			if tc.wantExpected == nil {
+				if got.ExpectedHarnessRestarted != nil {
+					t.Fatalf("ExpectedHarnessRestarted = %v, want nil", *got.ExpectedHarnessRestarted)
+				}
+			} else {
+				if got.ExpectedHarnessRestarted == nil || *got.ExpectedHarnessRestarted != *tc.wantExpected {
+					t.Fatalf("ExpectedHarnessRestarted = %v, want %v", got.ExpectedHarnessRestarted, *tc.wantExpected)
+				}
+			}
+		})
+	}
+}
+
 func ptrRole(r InstructionRole) *InstructionRole { return &r }

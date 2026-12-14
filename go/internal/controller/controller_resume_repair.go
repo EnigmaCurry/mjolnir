@@ -216,6 +216,10 @@ func releaseOrphanedInPlaceHold(ctx context.Context, sessionID string, relay *se
 	action := core.ClassifyOrphanedInPlaceMoveHold(hold, currentMove)
 	switch action.Kind {
 	case core.OrphanedInPlaceMoveHoldRelease:
+		if core.IsInstructionsReloadOperationID(action.OperationID) &&
+			hold.ReloadPhase != nil && hold.ReloadPhase.Phase == core.InPlaceReloadPhaseCommitted {
+			return false, nil
+		}
 		if err := relay.ReleaseInPlaceMoveDispatchChecked(ctx, action.OperationID, *storeID, action.ExpectedHarnessRestarted); err != nil {
 			return false, fmt.Errorf("release settled in-place Move dispatch hold during repair: %w", err)
 		}

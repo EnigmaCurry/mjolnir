@@ -271,6 +271,17 @@ type OrphanedInPlaceMoveHoldAction struct {
 }
 
 func ClassifyOrphanedInPlaceMoveHold(hold *InPlaceMoveHold, currentMove *MoveOperation) OrphanedInPlaceMoveHoldAction {
+	// Standing-instructions reloads persist their sidecar before calling
+	// RestartHarnessInPlace and own no MoveOperation row; an orphaned hold
+	// from one is always released with no expectation about the harness so
+	// the session is never wedged behind it.
+	if IsInstructionsReloadOperationID(hold.OperationID) {
+		return OrphanedInPlaceMoveHoldAction{
+			Kind:                     OrphanedInPlaceMoveHoldRelease,
+			OperationID:              hold.OperationID,
+			ExpectedHarnessRestarted: nil,
+		}
+	}
 	var owner *MoveOperation
 	if currentMove != nil && currentMove.InPlace && currentMove.OperationID == hold.OperationID {
 		owner = currentMove

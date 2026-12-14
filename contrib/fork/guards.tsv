@@ -32,3 +32,5 @@ go/internal/cli/api_commands.go	instructions_file	mj new --instructions-file CLI
 go/internal/worker/acp_guardian_reviewer_profile.go	case core\.HarnessKindOpenCode:	OpenCode guardian reviewer stages private home without parent AGENTS.md (agent-face #186)
 go/internal/controller/controller_move_session_execute.go	EnsureWorkerSupportsStandingInstructions	in-place Move refuses delivering standing_instructions to older workers (agent-face #186)
 go/internal/server/server_validation.go	core\.ValidateStandingInstructions	POST /api/v1/actions validates standing_instructions like POST /sessions (agent-face #186)
+go/internal/core/state_move_machine.go	IsInstructionsReloadOperationID	orphaned standing instructions reload holds release with nil expectation (agent-face #186)
+go/internal/sessionruntime/session_manager_actor.go	IsInstructionsReloadOperationID	session actor releases orphaned standing instructions holds once reload leaves Committed (agent-face #186)
