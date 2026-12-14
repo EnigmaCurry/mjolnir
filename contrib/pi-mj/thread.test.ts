@@ -1,6 +1,9 @@
 // node --test contrib/pi-mj/thread.test.ts (node 23.6 or later: it runs TypeScript itself)
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   applyScrollDelta,
   buildCopyPickChoices,
@@ -12,6 +15,7 @@ import {
   formatCopyNotice,
   historyItemToEntry,
   HistoryWindow,
+  matchSlashCommandArgs,
   mergeHistoryPage,
   osc52Sequence,
   parseCopyCommand,
@@ -582,4 +586,36 @@ test("reconcileHistoryOnTranscript clears olderEntries/cursor/hasMoreHistory on 
   assert.equal(state.hasMoreHistory, true);
   assert.equal(state.liveClearId, null);
   assert.equal(state.historyGeneration, 3);
+});
+
+test("matchSlashCommandArgs matches exact commands and arguments without prefix collisions", () => {
+  assert.equal(matchSlashCommandArgs("/sound", "/sound"), "");
+  assert.equal(matchSlashCommandArgs("  /sound  ", "/sound"), "");
+  assert.equal(matchSlashCommandArgs("/sound 50", "/sound"), "50");
+  assert.equal(matchSlashCommandArgs("/sound\tmute  ", "/sound"), "mute");
+  assert.equal(matchSlashCommandArgs("/soundboard", "/sound"), null);
+  assert.equal(matchSlashCommandArgs("/sound-check", "/sound"), null);
+
+  assert.equal(matchSlashCommandArgs("/memory", "/memory"), "");
+  assert.equal(matchSlashCommandArgs("/memory bridge notes", "/memory"), "bridge notes");
+  assert.equal(matchSlashCommandArgs("/memory-leak", "/memory"), null);
+
+  assert.equal(matchSlashCommandArgs("/face", "/face"), "");
+  assert.equal(matchSlashCommandArgs("/face settings", "/face"), "settings");
+  assert.equal(matchSlashCommandArgs("/facebook", "/face"), null);
+});
+
+test("mj.ts hands over F4/F5 and /memory /sound on ship:memory and ship:sound in all thread handlers and footer", () => {
+  const dir = dirname(fileURLToPath(import.meta.url));
+  const src = readFileSync(join(dir, "mj.ts"), "utf8");
+  assert.match(src, /matchSlashCommandArgs\(text, "\/memory"\)[\s\S]{0,120}handOver\("ship:memory", memoryArgs, "\/memory"\)/);
+  assert.match(src, /matchSlashCommandArgs\(text, "\/sound"\)[\s\S]{0,120}handOver\("ship:sound", soundArgs, "\/sound"\)/);
+  // Tool-detail key handler
+  assert.match(src, /if \(openTool\) \{[\s\S]{0,800}matchesKey\(data, "f4"\)[\s\S]{0,120}handOver\("ship:memory", "", "F4"\)/);
+  assert.match(src, /if \(openTool\) \{[\s\S]{0,950}matchesKey\(data, "f5"\)[\s\S]{0,120}handOver\("ship:sound", "", "F5"\)/);
+  // Main thread key handler (after activeDialog guard)
+  assert.match(src, /if \(matchesKey\(data, "f4"\)\) return handOver\("ship:memory", "", "F4"\);/);
+  assert.match(src, /if \(matchesKey\(data, "f5"\)\) return handOver\("ship:sound", "", "F5"\);/);
+  // Footer hint
+  assert.match(src, /F1 map · F2 rooms · F3 post · F4 memory · F5 sound/);
 });

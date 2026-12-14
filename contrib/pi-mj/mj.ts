@@ -151,6 +151,7 @@ import {
   entryPlainText,
   formatCopyNotice,
   HistoryWindow,
+  matchSlashCommandArgs,
   mergeHistoryPage,
   parseCopyCommand,
   reconcileHistoryOnTranscript,
@@ -4450,7 +4451,7 @@ export default function (pi: ExtensionAPI) {
     };
   }
 
-  /** An external full-screen screen over the view (F2/F3/face): hides the view while open and re-checks pending questions on close. */
+  /** An external full-screen screen over the view (F2–F5/face): hides the view while open and re-checks pending questions on close. */
   function aside<T>(fn: () => Promise<T>): Promise<T> {
     return overlayGate.aside(fn);
   }
@@ -5014,8 +5015,8 @@ export default function (pi: ExtensionAPI) {
         const res = await copyToClipboard(target.text);
         showFlash(formatCopyNotice(target.description, res), !res.ok ? "error" : res.multiplexer ? "warning" : "accent");
       };
-      // Something of agent-face's in this pi (its `/face`, the helm's F2, an
-      // officer's F3), asked for from the view: handed to it on `event`, the
+      // Something of agent-face's in this pi (its `/face`, the helm's F2/F4/F5,
+      // an officer's F3), asked for from the view: handed to it on `event`, the
       // view hidden while it has a screen of its own up.
       const handOver = (event: string, args: string, what: string, onDone?: () => void): void =>
         void aside(
@@ -5077,10 +5078,15 @@ export default function (pi: ExtensionAPI) {
         // `/face ...` is agent-face's own command in this pi (face mode, and
         // `/face settings`, which is then this session's officer's): handed
         // to it on `ship:face`, with the view hidden while it has a screen up.
-        if (text === "/face" || text.startsWith("/face ")) return handOver("ship:face", text.slice(5).trim(), "/face");
-        // (And the ship's rooms and this officer's post, as F2 and F3 are.)
+        const faceArgs = matchSlashCommandArgs(text, "/face");
+        if (faceArgs !== null) return handOver("ship:face", faceArgs, "/face");
+        // (And the ship's rooms, this officer's post, Memory Core, and sound, as F2–F5 are.)
         if (text === "/rooms") return handOver("ship:rooms", "", "/rooms");
         if (text === "/post") return handOver("ship:post", "", "/post", refreshPostsNow);
+        const memoryArgs = matchSlashCommandArgs(text, "/memory");
+        if (memoryArgs !== null) return handOver("ship:memory", memoryArgs, "/memory");
+        const soundArgs = matchSlashCommandArgs(text, "/sound");
+        if (soundArgs !== null) return handOver("ship:sound", soundArgs, "/sound");
         if (text.startsWith("!")) return void shellInSession(a, text.replace(/^!+/, "").trim());
         // Anything else, slash commands too (/compact, /clear...), is for the session.
         void say(ctx, value);
@@ -5434,7 +5440,7 @@ export default function (pi: ExtensionAPI) {
             ? theme.fg(flash.tone, flash.text)
             : theme.fg(
                 "dim",
-                `enter send · click/tab tools · alt+n dismiss · !cmd · /answer · /copy · wheel/pgup/pgdn scroll · ${leave} · F1 map · F2 rooms · F3 post`,
+                `enter send · click/tab tools · alt+n dismiss · !cmd · /answer · /copy · wheel/pgup/pgdn scroll · ${leave} · F1 map · F2 rooms · F3 post · F4 memory · F5 sound`,
               );
           const showStripTopRule = strip.lines.length > 0 && rows - topRows - strip.lines.length - input.length - 2 >= 2;
           const stripBlockRows = strip.lines.length + (showStripTopRule ? 1 : 0);
@@ -5549,6 +5555,14 @@ export default function (pi: ExtensionAPI) {
               handOver("ship:post", "", "F3", refreshPostsNow);
               return;
             }
+            if (matchesKey(data, "f4")) {
+              handOver("ship:memory", "", "F4");
+              return;
+            }
+            if (matchesKey(data, "f5")) {
+              handOver("ship:sound", "", "F5");
+              return;
+            }
             if (keybindings.matches(data, "app.message.copy") || data === "c") {
               const t = tui as unknown as {
                 hasActiveSelection?: () => boolean;
@@ -5645,6 +5659,8 @@ export default function (pi: ExtensionAPI) {
           if (matchesKey(data, "f1")) return end("map");
           if (matchesKey(data, "f2")) return handOver("ship:rooms", "", "F2");
           if (matchesKey(data, "f3")) return handOver("ship:post", "", "F3", refreshPostsNow);
+          if (matchesKey(data, "f4")) return handOver("ship:memory", "", "F4");
+          if (matchesKey(data, "f5")) return handOver("ship:sound", "", "F5");
           if (matchesKey(data, "alt+n")) {
             dismissTopAttentionItem(ctx, showFlash);
             tui.requestRender();

@@ -139,9 +139,10 @@ always does. F1 (or `/map`) pops out to the map. In the view, Enter sends what
 is typed to the session, slash commands too (`/compact`, `/clear`), but
 `/answer`, which answers its question form, and `/face ...`, which is
 agent-face's command in this pi (`/face settings` there is the session's
-officer's: their uniform, face and voice); F2 and F3 (or `/rooms`, `/post`)
-are agent-face's too, where it is loaded: the ship's rooms, and where the
-session's officer is posted; `!command` runs in the session's
+officer's: their uniform, face and voice); F2–F5 (or `/rooms`, `/post`,
+`/memory`, `/sound`) are agent-face's too, where it is loaded: the ship's
+rooms, where the session's officer is posted, Memory Core, and the ship's
+speakers and volume; `!command` runs in the session's
 checkout and its block shows in the conversation; PgUp and PgDn scroll.
 
 **Tool calls in the thread view.** Consecutive tool calls pack onto compact
@@ -171,9 +172,9 @@ neutralised; very large outputs are capped (500 lines / 64 KB) with a
 | `c` / copy key (in opened tool) | Copies the cleaned tool detail to the clipboard |
 | `Tab` / `Shift+Tab` or `]` / `[` (in opened tool) | Jumps to the next / previous tool call |
 | `Esc` / `q` / `Enter` / click `[× close]` | Closes the opened tool reader (second `Esc` pops out of the thread) |
-| `F1` / `F2` / `F3` | Map / ship rooms / officer post |
+| `F1` / `F2` / `F3` / `F4` / `F5` | Map / ship rooms / officer post / Memory Core / speakers & volume |
 
-A dialog it needs (a form's questions, a decision card, `/copy pick`, hidden notifications, or whether to resume it) docks at the bottom of the session's view in place of the input line, taking only the rows it needs so the conversation's last lines stay visible above it and remain scrollable with `PgUp`/`PgDn` or the mouse wheel (`dialog.ts`, tried by `node --test contrib/pi-mj/dialog.test.ts`). One dialog flow holds the dock from start to finish: a second user-requested dialog while one is open is refused with a one-line note (`answer the open question first`), while an auto-opened question waits and opens once the active dialog closes. Both question forms and decision cards close themselves if resolved elsewhere. On very short terminals (fewer than 6 rows, or when header chrome leaves under 2 inner rows), new dialogs fall back to hiding the view and using pi's native dialogs; resizing an already-docked dialog below that threshold shows a plain too-small notice and ignores answer keys (keeping `Esc`) until resized tall enough again. Long form messages and long option previews render in the scrollable conversation area directly above the dialog while the form is open. Only external full-screen extensions (`F2`, `F3`, `/face`) hide the view while they are open. `/reload` typed in the view is pi's own,
+A dialog it needs (a form's questions, a decision card, `/copy pick`, hidden notifications, or whether to resume it) docks at the bottom of the session's view in place of the input line, taking only the rows it needs so the conversation's last lines stay visible above it and remain scrollable with `PgUp`/`PgDn` or the mouse wheel (`dialog.ts`, tried by `node --test contrib/pi-mj/dialog.test.ts`). One dialog flow holds the dock from start to finish: a second user-requested dialog while one is open is refused with a one-line note (`answer the open question first`), while an auto-opened question waits and opens once the active dialog closes. Both question forms and decision cards close themselves if resolved elsewhere. On very short terminals (fewer than 6 rows, or when header chrome leaves under 2 inner rows), new dialogs fall back to hiding the view and using pi's native dialogs; resizing an already-docked dialog below that threshold shows a plain too-small notice and ignores answer keys (keeping `Esc`) until resized tall enough again. Long form messages and long option previews render in the scrollable conversation area directly above the dialog while the form is open. Only external full-screen extensions (`F2`–`F5`, `/face`) hide the view while they are open. `/reload` typed in the view is pi's own,
 not the session's: the view closes and pi reloads its extensions, skills and
 settings as `/reload` at its prompt does (`/mj reload` is the same, from
 anywhere), and is then back in pi, attached to nothing. (`THREAD_VIEW` in
