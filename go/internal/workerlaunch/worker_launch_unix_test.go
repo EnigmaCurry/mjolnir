@@ -971,3 +971,86 @@ func TestWindowsRefreshAndCandidateRequirePreparedSeedHelper(t *testing.T) {
 		}
 	}
 }
+
+func TestStandingInstructionsRefreshProfileUpgradesOldWorkerBeforeWritingLaunchJSON(t *testing.T) {
+	const marker = "MJ_TEST_STANDING_REFRESH_UPGRADES_OLD_WORKER"
+	if os.Getenv(marker) == "" {
+		targets.NewIsolatedTest(targets.TestName("mj_worker_launch::worker_launch::tests", t.Name())).IsolatedStore(t.TempDir()).Env(marker, "1").Run()
+		return
+	}
+	writer := store.InstallIsolatedTestWriter()
+	defer writer.Shutdown()
+
+	const id = "77777777777777777777777777777777"
+	root := filepath.Join(t.TempDir(), id)
+	workerLaunchMust(t, os.MkdirAll(root, 0o700))
+	project := t.TempDir()
+	profileHome := t.TempDir()
+	workerLaunchMust(t, os.WriteFile(filepath.Join(profileHome, "auth.json"), []byte(`{"token":"test"}`), 0o600))
+
+	config := core.DefaultConfig()
+	config.Targets["localhost"] = core.TargetTemplateLocalBare{}
+	config.Profiles["codex"] = core.NewHarnessProfile(core.HarnessKindCodex, profileHome)
+
+	backend := &core.TargetsTargetLocator{Kind: core.TargetsTargetLocatorLocalBare, WorkerRoot: root}
+	session := store.CheckpointTestSession(id)
+	session.LastProfile, session.HarnessKind = "codex", core.HarnessKindCodex
+	session.TargetTemplateID, session.ProjectDirectory = "localhost", &project
+	session.Target = core.TargetLocatorLocalBare{WorkerRoot: root}
+	session.NoProjectMemory = true
+	workerLaunchMust(t, store.SaveSession(&session))
+	state := workerLaunchValue[core.StateState](t)(store.LoadState())
+
+	orders := "Standing orders must wait for current worker."
+	workerLaunchMust(t, core.WriteSessionStandingInstructions(id, orders))
+
+	// Plant an old worker binary that prints a pre-feature build-id and a sentinel launch.json.
+	oldBuild := "1.0.0+" + strings.Repeat("0", 40)
+	oldWorkerScript := "#!/bin/sh\nif [ \"$1\" = \"worker\" ] && [ \"$2\" = \"build-id\" ]; then printf '" + oldBuild + "\\n'; exit 0; fi\nexit 0\n"
+	workerLaunchMust(t, os.WriteFile(filepath.Join(root, "hel"), []byte(oldWorkerScript), 0o755))
+	sentinelLaunch := `{"legacy":"keep-untouched"}`
+	launchPath := filepath.Join(root, "launch.json")
+	workerLaunchMust(t, os.WriteFile(launchPath, []byte(sentinelLaunch), 0o600))
+
+	// 1. If the worker binary cannot be upgraded, RefreshProfile fails BEFORE overwriting launch.json.
+	savedBinary := os.Getenv("MJ_WORKER_BINARY")
+	t.Setenv("MJ_WORKER_BINARY", filepath.Join(t.TempDir(), "missing-worker"))
+	store.WorkerTestScope(context.Background(), id, func(ctx context.Context) struct{} {
+		_, _, err := StageWorkerFilesFor(ctx, &config, &state, id, backend, root, core.ProcessExecutor{},
+			workerstaging.WorkerFilePreparation{Kind: workerstaging.WorkerFilePreparationRefreshProfile},
+			workerstaging.LaunchHistoryStored{}, nil)
+		if err == nil {
+			t.Fatal("expected RefreshProfile to fail when old worker cannot be upgraded")
+		}
+		return struct{}{}
+	})
+	rawLaunch, err := os.ReadFile(launchPath)
+	workerLaunchMust(t, err)
+	if string(rawLaunch) != sentinelLaunch {
+		t.Fatalf("launch.json was overwritten before worker upgrade succeeded: %s", rawLaunch)
+	}
+
+	// 2. With a valid current worker binary available, RefreshProfile upgrades the worker
+	//    and then writes launch.json carrying standing_instructions.
+	t.Setenv("MJ_WORKER_BINARY", savedBinary)
+	store.WorkerTestScope(context.Background(), id, func(ctx context.Context) struct{} {
+		pending, _, err := StageWorkerFilesFor(ctx, &config, &state, id, backend, root, core.ProcessExecutor{},
+			workerstaging.WorkerFilePreparation{Kind: workerstaging.WorkerFilePreparationRefreshProfile},
+			workerstaging.LaunchHistoryStored{}, nil)
+		if err != nil {
+			t.Fatalf("RefreshProfile with valid current worker failed: %v", err)
+		}
+		if pending == nil || pending.StandingInstructions == nil || *pending.StandingInstructions != orders {
+			t.Fatalf("unexpected pending launch after upgrade: %+v", pending)
+		}
+		return struct{}{}
+	})
+	if err := core.VerifyWorkerBuild(filepath.Join(root, "hel")); err != nil {
+		t.Fatalf("retained worker binary was not upgraded to current build: %v", err)
+	}
+	written, err := core.WorkerLaunchConfigRead(launchPath)
+	workerLaunchMust(t, err)
+	if written.StandingInstructions == nil || *written.StandingInstructions != orders {
+		t.Fatalf("written launch.json StandingInstructions = %v, want %q", written.StandingInstructions, orders)
+	}
+}

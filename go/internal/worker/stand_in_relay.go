@@ -458,6 +458,7 @@ func (s *latchRelayState) handleRelayRequest(request *core.RelayRequestEnvelope,
 					message := "replacement harness failed after commit"
 					standInMust(relay.markInPlaceHarnessFailedAfterCommit(restart.OperationID, restart.ExpectedStoreID, message),
 						"record the failure after commit")
+					relay.cancelInPlaceHarnessRestart(restart.OperationID)
 					exit, err := json.Marshal(struct {
 						Reason                string `json:"reason"`
 						HarnessStartupFailure struct {
@@ -633,12 +634,14 @@ func handlePreRelayRequest(root string, request *core.RelayRequestEnvelope, maxP
 	var payload core.RelayResponsePayload
 	switch hello := request.Request.(type) {
 	case core.RelayRequestHello:
+		negotiated := min(maxProtocol, hello.Supported.Max)
 		payload = core.RelayResponsePayloadHello{
-			Negotiated: min(maxProtocol, hello.Supported.Max),
+			Negotiated: negotiated,
 			// The stand-in always negotiates down to its configured
 			// protocol, as the Rust one does.
 			RelayVersion: "older-protocol-test",
 			SessionID:    core.LatchRelaySession,
+			WorkerBuild:  standInWorkerBuild(root, negotiated),
 		}
 	case core.RelayRequestPollSubagentQueue, core.RelayRequestWaitForChange, core.RelayRequestSubagentRequests:
 		if response := subagentConnectionResponse(request); response != nil {
@@ -697,7 +700,23 @@ func recordLatchRelayStart() {
 }
 
 // openLatchRelay opens the latch test's relay journal the first time a
-// request needs it, recording what a worker would have recorded by then.
+func standInWorkerBuild(root string, negotiated uint32) *string {
+	if override, err := os.ReadFile(filepath.Join(root, "worker-build-override")); err == nil {
+		build := strings.TrimSpace(string(override))
+		if build == "" {
+			return nil
+		}
+		return &build
+	}
+	if negotiated >= core.RelayStagedInPlaceReloadProtocol {
+		build := core.WorkerBuildID()
+		return &build
+	}
+	return nil
+}
+
+// openLatchRelay opens the stand-in relay journal on the first request that
+// needs it, recording what a worker would have recorded by then.
 func openLatchRelay(root string, checkpointOnly, running bool, fresh, replacedUnused *string) *DurableRelay {
 	var relay *DurableRelay
 	var err error
@@ -707,6 +726,14 @@ func openLatchRelay(root string, checkpointOnly, running bool, fresh, replacedUn
 		relay, err = DurableRelayOpen(root, core.LatchRelaySession, "1.0.0")
 	}
 	standInMust(err, "open the test relay journal")
+	if override, err := os.ReadFile(filepath.Join(root, "worker-build-override")); err == nil {
+		build := strings.TrimSpace(string(override))
+		if build == "" {
+			relay.SetWorkerBuild(nil)
+		} else {
+			relay.SetWorkerBuild(&build)
+		}
+	}
 	relay.SetTurnVerdictHarness(core.HarnessKindCodex)
 	if relay.OperationalState().NativeSessionID == nil {
 		// A launch that names no native session has nothing to load, so the

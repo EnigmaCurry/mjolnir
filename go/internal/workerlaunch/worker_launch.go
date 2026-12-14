@@ -574,6 +574,15 @@ func StageWorkerFilesFor(ctx context.Context, config *core.Config, state *core.S
 				return fail(err)
 			}
 		}
+		if upgradeRetainedWorker {
+			worker, err := workerstaging.WorkerInstallForTarget(backend, executor)
+			if err != nil {
+				return fail(err)
+			}
+			if err := workerstaging.InstallWorkerBinary(executor, backend, sessionID, worker, "hel"); err != nil {
+				return fail(err)
+			}
+		}
 		if err := workerstaging.ClearProfileConfiguration(
 			executor,
 			backend,
@@ -605,13 +614,6 @@ func StageWorkerFilesFor(ctx context.Context, config *core.Config, state *core.S
 			}
 		}
 		if upgradeRetainedWorker {
-			worker, err := workerstaging.WorkerInstallForTarget(backend, executor)
-			if err != nil {
-				return fail(err)
-			}
-			if err := workerstaging.InstallWorkerBinary(executor, backend, sessionID, worker, "hel"); err != nil {
-				return fail(err)
-			}
 			return &launch, stagedProfile, nil
 		}
 		return nil, stagedProfile, nil

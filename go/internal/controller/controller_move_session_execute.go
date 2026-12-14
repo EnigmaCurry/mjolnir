@@ -323,6 +323,7 @@ func (c *Controller) executeInPlaceSwap(ctx context.Context, admission *core.Ses
 		return errors.New("in-place Move requires a live worker connection")
 	}
 	protocolVersion := controllerRelayLeaseConnectionMut(&sourceRelay.v0).ProtocolVersion()
+	sourceWorkerBuild := controllerRelayLeaseConnectionMut(&sourceRelay.v0).Client.WorkerBuild()
 	// A Move that already holds the worker's dispatch hold may be
 	// settling a reload an older worker already restarted. That
 	// needs no staged reload, so the gate waits until the hold
@@ -330,6 +331,17 @@ func (c *Controller) executeInPlaceSwap(ctx context.Context, admission *core.Ses
 	if !operation.InPlaceState.IsFenced() && !operation.InPlaceState.HandoffComplete() {
 		if err := EnsureWorkerSupportsInPlaceMove(id, protocolVersion, operation.QuotaStopReason != nil); err != nil {
 			return err
+		}
+		if !c.State.Subagents.ContainsKey(id) {
+			standing, err := core.ReadSessionStandingInstructions(id)
+			if err != nil {
+				return err
+			}
+			if standing != nil {
+				if err := EnsureWorkerSupportsStandingInstructions(id, sourceWorkerBuild); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	destProfileID := operation.SourceProfileID
@@ -906,6 +918,12 @@ func (c *Controller) executeInPlaceReload(ctx context.Context, operation *core.M
 	if err != nil {
 		c.State.Sessions.Insert(id, *previousSession)
 		return err
+	}
+	if launchConfig.StandingInstructions != nil {
+		if err := EnsureWorkerSupportsStandingInstructions(id, conn.Client.WorkerBuild()); err != nil {
+			c.State.Sessions.Insert(id, *previousSession)
+			return err
+		}
 	}
 	// The worker answers only once the replacement harness
 	// has opened its session, or has failed to, so the
