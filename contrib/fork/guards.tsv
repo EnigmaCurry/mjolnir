@@ -17,3 +17,15 @@ go/internal/daemon/server_runtime_phone_actions.go	ControllerActionRespondElicit
 tests/e2e/reliability_lab.py	if text == "help":	scripted help prompt for contrib/pi-mj/lab.py
 contrib/forgejo/forgejo-repo	.	Forgejo repository helper
 contrib/pi-mj/mj.ts	.	pi-mj: /mj in pi
+go/internal/core/session_instructions_store.go	const MaxStandingInstructionsBytes	per-session standing instructions sidecar store and 64 KiB cap (agent-face #186)
+go/internal/core/session_instructions.go	FormatStandingInstructionsSection	top-level standing instructions composed after delegation policy (agent-face #186)
+go/internal/core/worker_launch.go	standing_instructions,omitempty	WorkerLaunchConfig carries optional per-session standing instructions (agent-face #186)
+go/internal/core/config_layout.go	SessionStandingInstructionsFile	mj migrate copies per-session standing instructions sidecar (agent-face #186)
+go/internal/workerlaunch/worker_launch.go	ReadSessionStandingInstructions	top-level worker launch loads standing instructions, never children (agent-face #186)
+go/internal/worker/acp_instructions.go	facts\.StandingInstructions = spec\.StandingInstructions	ACP composer delivers standing instructions (agent-face #186)
+go/internal/worker/acp.go	spec\.StandingInstructions = topLevelStandingInstructions	in-place harness reload updates standing instructions (agent-face #186)
+go/internal/controller/controller_instructions.go	func \(c \*Controller\) SetSessionStandingInstructions	controller standing instructions CRUD and idle-only in-place reload (agent-face #186)
+go/internal/controller/controller_lifecycle.go	RemoveSessionStandingInstructions	session destroy cleans up standing instructions sidecar (agent-face #186)
+go/internal/server/server_api_routes.go	/sessions/\{session_id\}/instructions	HTTP routes for per-session standing instructions (agent-face #186)
+go/internal/cli/instructions.go	func instructionsRun	mj instructions set/clear/show CLI (agent-face #186)
+go/internal/cli/api_commands.go	instructions_file	mj new --instructions-file CLI flag (agent-face #186)
