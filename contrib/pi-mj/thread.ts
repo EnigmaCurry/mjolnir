@@ -804,3 +804,17 @@ export function formatCopyNotice(description: string, result: CopyResult): strin
     ? `${base} — over 75 KB; terminals with a small OSC 52 limit may truncate`
     : base;
 }
+
+/**
+ * Match a slash command with optional trailing arguments (`"/sound"` or
+ * `"/sound 50"` -> `""` or `"50"`), rejecting prefix collisions like
+ * `"/soundboard"`.
+ */
+export function matchSlashCommandArgs(text: string, command: string): string | null {
+  const trimmed = text.trim();
+  if (trimmed === command) return "";
+  if (trimmed.startsWith(`${command} `) || trimmed.startsWith(`${command}\t`)) {
+    return trimmed.slice(command.length).trim();
+  }
+  return null;
+}
