@@ -274,6 +274,8 @@ type SubagentBackend interface {
 	WikiSession(ctx context.Context, wikiID string) (*client.WikiSessionInfo, error)
 	SessionWorkingContext(ctx context.Context, sessionID string) (*client.SessionWorkingContext, error)
 	SessionGitStatus(ctx context.Context, sessionID string) (*core.SessionGitStatus, error)
+	GetSessionInstructions(ctx context.Context, sessionID string) (*string, error)
+	SetSessionInstructions(ctx context.Context, sessionID string, instructions *string, restart bool) (SessionInstructionsResult, error)
 	// WikiRestore starts a session from an archived transcript, answering with
 	// its registration, or nil when the index holds no session with that id.
 	WikiRestore(ctx context.Context, request client.WikiRestoreRequest) (*client.RegisteredSession, error)
@@ -387,6 +389,14 @@ func (SubagentBackendDefaults) StopBackgroundTask(ctx context.Context, sessionID
 func (SubagentBackendDefaults) PushNotice(sessionID string, message l10n.Message) {}
 
 func (SubagentBackendDefaults) PushNoticef(sessionID string, format l10n.Text, args ...any) {}
+
+func (SubagentBackendDefaults) GetSessionInstructions(ctx context.Context, sessionID string) (*string, error) {
+	return nil, controllerUnavailable()
+}
+
+func (SubagentBackendDefaults) SetSessionInstructions(ctx context.Context, sessionID string, instructions *string, restart bool) (SessionInstructionsResult, error) {
+	return SessionInstructionsResult{}, controllerUnavailable()
+}
 
 func (SubagentBackendDefaults) ProfileLoginErrors() (map[string]string, error) {
 	return map[string]string{}, nil

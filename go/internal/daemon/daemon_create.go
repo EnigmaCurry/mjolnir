@@ -891,6 +891,7 @@ prepareDestination:
 			NoGithubCredentials:   request.NoGithubCredentials,
 			NotificationsIgnored:  request.NotificationsIgnored,
 			InitialPrompt:         request.InitialPrompt,
+			StandingInstructions:  request.StandingInstructions,
 			WorkspaceID:           request.WorkspaceID,
 			AdditionalMounts:      request.AdditionalMounts,
 			ResourceAllocation:    request.ResourceAllocation,

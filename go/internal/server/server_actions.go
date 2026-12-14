@@ -425,6 +425,9 @@ type ControllerActionNew struct {
 	NoGithubCredentials bool `json:"no_github_credentials,omitempty" serde:"default"`
 	// NotificationsIgnored starts with notifications ignored.
 	NotificationsIgnored bool `json:"notifications_ignored,omitempty" serde:"default"`
+	// StandingInstructions are optional user standing orders for a top-level
+	// session (fork feature).
+	StandingInstructions *string `json:"standing_instructions,omitempty" serde:"default"`
 	// WorkspaceID is which workspace the session belongs to. Optional on the
 	// wire so a viewer cached from before workspaces reached the phone still
 	// parses, but a controller holding more than one workspace refuses an
