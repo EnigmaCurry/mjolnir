@@ -880,8 +880,9 @@ func SessionCredentialGitconfig(entries []SessionGitCredentialFile) (string, err
 // depends on host SSH configuration/keys rather than HTTPS credentials:
 // explicit SSH schemes (`ssh://`, `git+ssh://`, `ssh+git://`, any case) or
 // SCP-like `[user@]host:path` / `[user@][ipv6]:path` remotes with no path
-// separator before the host/path colon (excluding single-letter Windows drive
-// paths like `C:/...`).
+// separator before the host/path colon, no Git remote-helper `::` transport
+// prefix (such as `gcrypt::`, `hg::`, `ext::`, `fd::`), and excluding
+// single-letter Windows drive paths like `C:/...`.
 func IsSSHGitRemoteURL(raw string) bool {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -919,7 +920,19 @@ func IsSSHGitRemoteURL(raw string) bool {
 	if colon <= 0 || colon == len(trimmed)-1 {
 		return false
 	}
+	// Git remote-helper syntax (`<helper>::<address>`, e.g. `gcrypt::`, `hg::`,
+	// `ext::`, `fd::`) is a non-SSH helper transport, never SCP-like SSH.
+	if colon+1 < len(trimmed) && trimmed[colon+1] == ':' {
+		return false
+	}
 	if colon == 1 && ((trimmed[0] >= 'a' && trimmed[0] <= 'z') || (trimmed[0] >= 'A' && trimmed[0] <= 'Z')) {
+		return false
+	}
+	hostPart := trimmed[:colon]
+	if strings.ContainsAny(hostPart, " \t\r\n") {
+		return false
+	}
+	if at := strings.LastIndexByte(hostPart, '@'); at >= 0 && at == len(hostPart)-1 {
 		return false
 	}
 	return true

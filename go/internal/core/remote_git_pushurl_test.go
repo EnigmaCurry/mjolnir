@@ -32,6 +32,16 @@ func TestIsSSHGitRemoteURL(t *testing.T) {
 		{"./relative:path/repo.git", false},
 		{"C:/Users/dev/repo", false},
 		{`C:\Users\dev\repo`, false},
+		// Git remote-helper transports (`<helper>::<address>`) are never SSH
+		{"gcrypt::/srv/git/repo.git", false},
+		{"hg::/srv/hg/repo", false},
+		{"ext::echo hi", false},
+		{"fd::0", false},
+		{"gcrypt::git@github.com:org/repo.git", false},
+		{"gcrypt::ssh://git@example.com/org/repo.git", false},
+		// Malformed / non-host strings
+		{"git@:org/repo.git", false},
+		{"not a host:org/repo.git", false},
 		{"", false},
 		{"   ", false},
 		{"host:", false},
@@ -58,17 +68,23 @@ func TestFilterContainerPushURLs(t *testing.T) {
 			want:     nil,
 		},
 		{
-			name:     "https fetch keeps https pushurl and drops ssh variants",
+			name:     "https fetch keeps https and remote-helper pushurls and drops ssh variants",
 			fetchURL: "HTTPS://github.com/EnigmaCurry/ratchet.git",
 			pushURLs: []string{
 				"git@deploy--github.com--enigmacurry-ratchet:EnigmaCurry/ratchet.git",
 				"https://mirror.example.com/EnigmaCurry/ratchet.git",
+				"gcrypt::/srv/git/repo.git",
+				"hg::/srv/hg/repo",
 				"ssh://git@github.com/EnigmaCurry/ratchet.git",
 				"git+ssh://git@example.com/repo.git",
 				"ssh+git://git@example.com/repo.git",
 				"deploy-alias:EnigmaCurry/ratchet.git",
 			},
-			want: []string{"https://mirror.example.com/EnigmaCurry/ratchet.git"},
+			want: []string{
+				"https://mirror.example.com/EnigmaCurry/ratchet.git",
+				"gcrypt::/srv/git/repo.git",
+				"hg::/srv/hg/repo",
+			},
 		},
 		{
 			name:     "ssh fetch preserves ssh pushurls",
