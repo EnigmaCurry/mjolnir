@@ -176,6 +176,7 @@ func (c *Controller) restoreIntoTargetRun(ctx context.Context, sessionID string,
 			primaryRepositoryRoot = &root
 		}
 	}
+	_, isContainerTarget := backend.ContainerEngine()
 	restoreSpec := checkpoint.CheckpointRestoreSpec{
 		ReportRoot:    &reportRootTarget,
 		ArchivePath:   archivePath,
@@ -191,6 +192,7 @@ func (c *Controller) restoreIntoTargetRun(ctx context.Context, sessionID string,
 		RestoreNative:         restore.NativeContinuity,
 		PrimaryRepositoryRoot: primaryRepositoryRoot,
 		QueuePolicy:           queuePolicy,
+		ContainerTarget:       isContainerTarget,
 	}
 
 	// Prepare the worker root before the worker binary is installed:

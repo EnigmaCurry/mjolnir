@@ -1057,6 +1057,12 @@ func (c *Controller) createProvisionedTarget(ctx context.Context, sessionID stri
 	if (containerGithubToken != nil || session.NoGithubCredentials) && bundle != nil {
 		useGithubHTTPSURLs(bundle)
 	}
+	// fork: after GitHub HTTPS rewrites, drop any remaining SSH push URLs
+	// (such as host deploy-key aliases) on container targets whose fetch URL
+	// is HTTPS (agent-face #191).
+	if _, container := target.ContainerEngine(); container && bundle != nil {
+		*bundle = core.FilterContainerBundlePushURLs(bundle)
+	}
 	cgroups, haveCgroups, err := preflightLaunchTarget(resolvedTemplate, &target, executor)
 	if err != nil {
 		return provisionedTarget{}, err

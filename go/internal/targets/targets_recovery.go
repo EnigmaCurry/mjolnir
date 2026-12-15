@@ -66,6 +66,11 @@ func RecoverCheckoutPlan(
 			missing.Repositories = append(missing.Repositories, repository)
 		}
 	}
+	// fork: do not carry host-only SSH pushurl entries into a container when
+	// recovering a checkout whose fetch URL is HTTPS (agent-face #191).
+	if _, container := locator.ContainerEngine(); container {
+		missing = core.FilterContainerBundlePushURLs(&missing)
+	}
 	return core.CommandPlan{
 		Description: "reconstruct missing checkout in staging",
 		Commands: CloneCommands(&missing, workspace, credentials, func(args []string) core.CommandSpec {

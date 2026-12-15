@@ -319,8 +319,10 @@ exec slopcop "$@"
 // githubCLITokenWrapper is the `gh` wrapper body of a session with GitHub
 // credentials, after the line that sets token_file: it exports the
 // session's latest token.
-const githubCLITokenWrapper = `if [ -f "$token_file" ]; then
-    IFS= read -r GH_TOKEN < "$token_file"
+const githubCLITokenWrapper = `if [ -f "$token_file" ] && [ -r "$token_file" ]; then
+    GH_TOKEN=
+    IFS= read -r GH_TOKEN < "$token_file" || [ -n "$GH_TOKEN" ]
+    GH_TOKEN=${GH_TOKEN%"$(printf '\r')"}
     export GH_TOKEN
     unset GITHUB_TOKEN
 else
@@ -438,7 +440,7 @@ func configureGitSetupWithInstaller(ctx context.Context, root, tokenPath string,
 		return fmt.Errorf("resolve session GitHub token path: %w", err)
 	}
 	forgeCredentials := filepath.Join(filepath.Dir(absoluteToken), GitCredentialsDirectory, "config")
-	return configureGitConfigFile(root, environment, &paths, savedHome, extraGlobalInclude, &forgeCredentials)
+	return configureGitConfigFile(root, environment, &paths, savedHome, extraGlobalInclude, absoluteToken, &forgeCredentials)
 }
 
 // gitAuthorIdentity retains identity without including any source
@@ -679,7 +681,7 @@ const originalGitConfigGlobal = "MJ_ORIGINAL_GIT_CONFIG_GLOBAL"
 // `GIT_CONFIG_COUNT`, so each git command in the session fails with
 // "missing config key GIT_CONFIG_KEY_0". One path variable carries no
 // credential-shaped name, and a file cannot be partly delivered.
-func configureGitConfigFile(root string, environment map[string]string, paths *GithubCliPaths, savedHome, extraGlobalInclude, forgeCredentials *string) error {
+func configureGitConfigFile(root string, environment map[string]string, paths *GithubCliPaths, savedHome, extraGlobalInclude *string, tokenPath string, forgeCredentials *string) error {
 	path := paths.gitConfig
 	if gitEnvIsSymlink(path) {
 		return fmt.Errorf("Git configuration %s is a symbolic link", path)
@@ -779,15 +781,23 @@ func configureGitConfigFile(root string, environment map[string]string, paths *G
 		entries = append(entries, gitConfigEntry{Key: "include.path", Value: *forgeCredentials})
 	}
 
-	// The empty value clears image and user helpers before the absolute Hel
-	// helper is added. Settings later in the file win, so these outrank every
+	// The empty value clears image and user helpers before the session helpers
+	// are added. Settings later in the file win, so these outrank every
 	// included file.
-	// Git runs the helper through its own shell, which takes a Windows path
-	// with forward slashes.
-	helper := "!" + core.PosixQuote(filepath.ToSlash(paths.wrapper)) + " auth git-credential"
+	// fork: put a direct POSIX sh token-file helper first so HTTPS Git
+	// operations work with a synced github-token even when `gh` is absent
+	// (e.g. after container-upgrade replaces the writable layer; #191).
+	// Keep the `gh` wrapper helper second as a fallback so bare/ssh-bare
+	// sessions without a synced token still fall through to host `gh auth login`.
+	tokenHelper := githubTokenCredentialHelper(tokenPath)
+	ghFallbackHelper := githubGhFallbackCredentialHelper(paths.wrapper, paths.bin)
 	for _, host := range []string{"github.com", "gist.github.com"} {
 		key := "credential.https://" + host + ".helper"
-		entries = append(entries, gitConfigEntry{Key: key}, gitConfigEntry{Key: key, Value: helper})
+		entries = append(entries,
+			gitConfigEntry{Key: key},
+			gitConfigEntry{Key: key, Value: tokenHelper},
+			gitConfigEntry{Key: key, Value: ghFallbackHelper},
+		)
 	}
 
 	rendered, err := core.RenderGitConfig(entries)
@@ -802,6 +812,33 @@ func configureGitConfigFile(root string, environment map[string]string, paths *G
 	}
 	applyEnvOverrides(environment, map[string]string{globalKey: pathText})
 	return nil
+}
+
+// fork: githubTokenCredentialHelper renders a POSIX sh Git credential helper
+// that reads tokenPath on `get` with no dependency on the `gh` binary.
+// Git runs `!` helpers through its own shell, which accepts forward-slash
+// paths on both Unix and Git for Windows. If tokenPath is absent, unreadable,
+// or empty, it exits 0 silently so the next helper in the chain can run.
+func githubTokenCredentialHelper(tokenPath string) string {
+	quoted := core.PosixQuote(filepath.ToSlash(tokenPath))
+	return fmt.Sprintf(
+		`!f() { if [ "$1" = get ] && [ -f %s ] && [ -r %s ]; then token=; IFS= read -r token < %s || [ -n "$token" ]; token=${token%%"$(printf '\r')"}; if [ -n "$token" ]; then printf '%%s\n' username=x-access-token "password=$token"; fi; fi; }; f`,
+		quoted, quoted, quoted,
+	)
+}
+
+// fork: githubGhFallbackCredentialHelper falls through to the session's `gh`
+// wrapper (`auth git-credential`) when a real `gh` binary exists on PATH
+// outside the session wrapper directory. That preserves host `gh auth login`
+// fallback on bare/ssh-bare sessions while staying silent on `store`/`erase`
+// or empty-token lookups in containers where `gh` is not installed (#191).
+func githubGhFallbackCredentialHelper(wrapperPath, binDir string) string {
+	quotedWrapper := core.PosixQuote(filepath.ToSlash(wrapperPath))
+	quotedBin := core.PosixQuote(filepath.ToSlash(binDir))
+	return fmt.Sprintf(
+		`!f() { d=%s; p=; o=$IFS; IFS=:; for e in $PATH; do if [ "$e" != "$d" ] && [ ! -f "$e/../github-shell-env" ]; then if [ -z "$p" ]; then p=$e; else p=$p:$e; fi; fi; done; IFS=$o; if [ -n "$p" ] && PATH=$p command -v gh >/dev/null 2>&1; then exec %s auth git-credential "$@"; fi; }; f`,
+		quotedBin, quotedWrapper,
+	)
 }
 
 // takeEnvironmentGitConfig moves inherited GIT_CONFIG_COUNT entries out of

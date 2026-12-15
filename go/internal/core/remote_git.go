@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -873,6 +874,113 @@ func SessionCredentialGitconfig(entries []SessionGitCredentialFile) (string, err
 		)
 	}
 	return RenderGitConfig(lines)
+}
+
+// fork: IsSSHGitRemoteURL reports whether raw is an SSH Git remote URL that
+// depends on host SSH configuration/keys rather than HTTPS credentials:
+// explicit SSH schemes (`ssh://`, `git+ssh://`, `ssh+git://`, any case) or
+// SCP-like `[user@]host:path` / `[user@][ipv6]:path` remotes with no path
+// separator before the host/path colon, no Git remote-helper `::` transport
+// prefix (such as `gcrypt::`, `hg::`, `ext::`, `fd::`), and excluding
+// single-letter Windows drive paths like `C:/...`.
+func IsSSHGitRemoteURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	if scheme, _, hasScheme := strings.Cut(trimmed, "://"); hasScheme {
+		switch strings.ToLower(scheme) {
+		case "ssh", "git+ssh", "ssh+git":
+			return true
+		default:
+			return false
+		}
+	}
+	colon := -1
+	inBracket := false
+	for i := 0; i < len(trimmed); i++ {
+		switch trimmed[i] {
+		case '[':
+			inBracket = true
+		case ']':
+			inBracket = false
+		case '/', '\\':
+			if !inBracket {
+				return false
+			}
+		case ':':
+			if !inBracket {
+				colon = i
+			}
+		}
+		if colon >= 0 {
+			break
+		}
+	}
+	if colon <= 0 || colon == len(trimmed)-1 {
+		return false
+	}
+	// Git remote-helper syntax (`<helper>::<address>`, e.g. `gcrypt::`, `hg::`,
+	// `ext::`, `fd::`) is a non-SSH helper transport, never SCP-like SSH.
+	if colon+1 < len(trimmed) && trimmed[colon+1] == ':' {
+		return false
+	}
+	if colon == 1 && ((trimmed[0] >= 'a' && trimmed[0] <= 'z') || (trimmed[0] >= 'A' && trimmed[0] <= 'Z')) {
+		return false
+	}
+	hostPart := trimmed[:colon]
+	if strings.ContainsAny(hostPart, " \t\r\n") {
+		return false
+	}
+	if at := strings.LastIndexByte(hostPart, '@'); at >= 0 && at == len(hostPart)-1 {
+		return false
+	}
+	return true
+}
+
+// fork: FilterContainerPushURLs drops SSH push URLs (such as host-only
+// deploy-key aliases copied from a local checkout's `remote.origin.pushurl`)
+// when a container repository's fetch URL is HTTPS, so `git push` falls back
+// to the HTTPS fetch URL instead of failing on an unresolvable host SSH alias
+// (agent-face #191). Explicit `https://` (and other non-SSH) push URLs are
+// kept, and repositories whose fetch URL is not `https://` are returned
+// unchanged.
+func FilterContainerPushURLs(fetchURL string, pushURLs []string) []string {
+	if len(pushURLs) == 0 {
+		return nil
+	}
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(fetchURL)), "https://") {
+		return slices.Clone(pushURLs)
+	}
+	kept := make([]string, 0, len(pushURLs))
+	for _, url := range pushURLs {
+		if IsSSHGitRemoteURL(url) {
+			continue
+		}
+		kept = append(kept, url)
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+	return kept
+}
+
+// fork: FilterContainerBundlePushURLs returns a copy of bundle with SSH
+// push URLs removed from every repository whose fetch URL is HTTPS.
+func FilterContainerBundlePushURLs(bundle *ProjectBundleSpec) ProjectBundleSpec {
+	filtered := *bundle
+	if len(bundle.Repositories) == 0 {
+		return filtered
+	}
+	filtered.Repositories = make([]RepositorySpec, len(bundle.Repositories))
+	copy(filtered.Repositories, bundle.Repositories)
+	for i := range filtered.Repositories {
+		repo := &filtered.Repositories[i]
+		if repo.URL != nil {
+			repo.PushURLs = FilterContainerPushURLs(*repo.URL, repo.PushURLs)
+		}
+	}
+	return filtered
 }
 
 // GithubOwnerRepo is the owner and repository of a GitHub source, in the

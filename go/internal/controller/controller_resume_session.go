@@ -565,7 +565,11 @@ func (c *Controller) resumeSessionWithOriginUnderPermit(ctx context.Context, ses
 			}
 			var conversionSource *core.NetworkGitSource
 			if historyConversion != nil {
-				conversionSource = &historyConversion.source
+				copied := historyConversion.source
+				if template, ok := c.Config.Targets[targetID]; ok && core.ResourceAllocationKindFrom(template) == core.ResourceAllocationKindContainer {
+					copied.PushURLs = core.FilterContainerPushURLs(copied.FetchURL, copied.PushURLs)
+				}
+				conversionSource = &copied
 			}
 			prepared, err := c.prepareMirrorArchive(&previous, &selection, convertingRaw, conversionSource, syncExclusion)
 			if err != nil {

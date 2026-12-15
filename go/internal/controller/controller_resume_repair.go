@@ -1574,6 +1574,7 @@ func (c *Controller) recoverMissingCheckout(ctx context.Context, sessionID strin
 				})
 			}
 		}
+		_, isContainerTarget := backend.ContainerEngine()
 		recovery = checkpoint.CheckoutRecoverySpec{
 			Version:             1,
 			CheckpointSha256:    sourceID,
@@ -1595,6 +1596,7 @@ func (c *Controller) recoverMissingCheckout(ctx context.Context, sessionID strin
 				RestoreNative:         false,
 				QueuePolicy:           checkpoint.QueueRestorePolicyRestore,
 				PrimaryRepositoryRoot: nil,
+				ContainerTarget:       isContainerTarget,
 			},
 		}
 	}
