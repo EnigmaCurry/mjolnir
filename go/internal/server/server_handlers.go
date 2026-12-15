@@ -934,6 +934,7 @@ func action(ctx context.Context, state *serverState, r *http.Request) (*Response
 				return nil, selectionFailure
 			}
 			created.ProfileID = selection.ProfileID
+			created.ExpectedHarness = &selection.SelectedHarness
 			autoPrimarySelection = &selection
 		}
 		decoded = created
@@ -1483,14 +1484,7 @@ func preflightResume(ctx context.Context, state *serverState, r *http.Request) (
 	}
 	recordRequestSession(ctx, request.SessionID)
 	snapshot := state.snapshotRx.Borrow()
-	known := false
-	for session := range snapshot.Sessions.Iter() {
-		if session.ID == request.SessionID {
-			known = true
-			break
-		}
-	}
-	if !known {
+	if _, known := snapshot.Sessions.Get(request.SessionID); !known {
 		return nil, apiErrorNotFoundf("unknown session")
 	}
 	backend, err := viewerBackend(state)
@@ -1827,23 +1821,25 @@ func publishBrowserChanges(ctx context.Context, state *serverState, source Brows
 	for {
 		// Observe the wake before reading, so a runtime change that races the
 		// capture remains pending.
-		revisions.BorrowAndUpdate()
+		revision := revisions.BorrowAndUpdate()
 		versions := map[string]conversationVersion{}
 		for id, transcript := range conversations.BorrowAndUpdate().All() {
 			versions[id] = conversationVersion{LatestSeq: transcript.LatestSeq, PresentationKey: transcript.PresentationKey}
 		}
 		views, err := source.Views(reconnect)
-		sent := true
-		if err == nil {
-			taken, takenCardsSynced := reconnect, reconnectCardsSynced
-			reconnectCardsSynced = false
-			err = feed.write(views, taken, takenCardsSynced, versions, func(frame encodedFrame) bool {
-				sent = send(SSEEvent{Event: "runtime", ID: frame.id, Data: frame.data})
-				return sent
-			})
-		}
 		if err != nil {
-			slog.Error("could not encode browser publication", "error", err.Error())
+			state.reportBrowserPublicationFailure(fmt.Sprintf("views:%d:%s", revision, err.Error()), err)
+			return
+		}
+		sent := true
+		taken, takenCardsSynced := reconnect, reconnectCardsSynced
+		reconnectCardsSynced = false
+		err = feed.write(views, taken, takenCardsSynced, versions, func(frame encodedFrame) bool {
+			sent = send(SSEEvent{Event: "runtime", ID: frame.id, Data: frame.data})
+			return sent
+		})
+		if err != nil {
+			state.reportBrowserPublicationFailure(fmt.Sprintf("write:%s:%d:%d:%s", views.Cursor.Incarnation, views.Cursor.Sequence, revision, err.Error()), err)
 			return
 		}
 		reconnect = nil
@@ -1874,6 +1870,23 @@ func publishBrowserChanges(ctx context.Context, state *serverState, source Brows
 			return
 		}
 	}
+}
+
+// reportBrowserPublicationFailure logs a browser feed failure once for its
+// publication and error. A reconnect reads the same failed publication again;
+// it is reported at DEBUG until the publication or error changes.
+func (s *serverState) reportBrowserPublicationFailure(key string, err error) {
+	s.publicationFailureMu.Lock()
+	repeated := s.publicationFailureKey == key
+	if !repeated {
+		s.publicationFailureKey = key
+	}
+	s.publicationFailureMu.Unlock()
+	if repeated {
+		slog.Debug("could not encode browser publication", "error", err.Error())
+		return
+	}
+	slog.Error("could not encode browser publication", "error", err.Error())
 }
 
 // projectCatalogQuery is the query of the project catalog refresh.

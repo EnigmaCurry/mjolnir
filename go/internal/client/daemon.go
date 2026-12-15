@@ -478,6 +478,7 @@ type WikiRow struct {
 	Project string  `json:"project"`
 	Title   string  `json:"title"`
 	Started *string `json:"started"`
+	Ended   *string `json:"ended,omitempty"`
 	Msgs    int64   `json:"msgs"`
 	Preview *string `json:"preview"`
 	// Archived: the tool deleted its own copy and the history index kept the
@@ -703,7 +704,8 @@ func (k *SessionTextMatchKind) UnmarshalText(text []byte) error {
 }
 
 // SessionTextMatch is one live session whose conversation contains a search
-// query.
+// query. A SessionTextSearchPage lists matches best match first, by each
+// session's best-ranked message.
 type SessionTextMatch struct {
 	SessionID string               `json:"session_id"`
 	Kind      SessionTextMatchKind `json:"kind"`
@@ -732,6 +734,16 @@ func (v *SessionTextSearchPage) UnmarshalJSON(data []byte) error {
 	type plain SessionTextSearchPage
 	return wiretypes.DaemonDecodeStruct(data, (*plain)(v), true)
 }
+
+// WikiSearchTab is the resume-dialog history tab a search answers. The empty
+// value requests the untabbed search used by the web viewer and agents.
+type WikiSearchTab string
+
+const (
+	WikiSearchTabSuspended WikiSearchTab = "suspended"
+	WikiSearchTabImport    WikiSearchTab = "import"
+	WikiSearchTabArchived  WikiSearchTab = "archived"
+)
 
 // WikiSearchPage is one page of search results with the state of the index
 // behind them.
@@ -2624,12 +2636,12 @@ func (c *DaemonClient) WebAccess(ctx context.Context) (WebViewerAccess, error) {
 	return api.WebAccess(ctx)
 }
 
-func (c *DaemonClient) SubagentOptions(ctx context.Context, profile string, model *string, config *core.Config) (core.SubagentOptions, error) {
+func (c *DaemonClient) SubagentOptions(ctx context.Context, profile string, model *string, harness *core.HarnessKind, config *core.Config) (core.SubagentOptions, error) {
 	api, err := c.HTTP(ctx)
 	if err != nil {
 		return core.SubagentOptions{}, err
 	}
-	return api.SubagentOptions(ctx, profile, model, config)
+	return api.SubagentOptions(ctx, profile, model, harness, config)
 }
 
 func (c *DaemonClient) WarmProfileCapabilities(ctx context.Context, config core.Config) error {
@@ -2803,12 +2815,12 @@ func (c *DaemonClient) ArchiveSpacePreview(ctx context.Context, olderThanDays *u
 	return api.ArchiveSpacePreview(ctx, olderThanDays)
 }
 
-func (c *DaemonClient) SaveSetup(ctx context.Context, original, updated string) (core.Config, error) {
+func (c *DaemonClient) SaveSetup(ctx context.Context, original, updated string, secrets map[string]string) (core.Config, error) {
 	api, err := c.HTTP(ctx)
 	if err != nil {
 		return core.Config{}, err
 	}
-	return api.SaveSetup(ctx, original, updated)
+	return api.SaveSetup(ctx, original, updated, secrets)
 }
 
 func (c *DaemonClient) RuntimeChanges(ctx context.Context, cursor *wiretypes.RuntimeCursor, wait bool) (wiretypes.RuntimeFrame, error) {
@@ -3328,8 +3340,12 @@ const (
 	// FailureCodeProtocol: a failed reply names its reason with
 	// `failure_code`, which an older client's strict reader rejects.
 	FailureCodeProtocol = providerOfProfileProtocol + 1
-	ProtocolVersion     = FailureCodeProtocol
-	MaxFrameBytes       = 8 * 1024 * 1024
+	// Version 134, HarnessScopedChoicesProtocol: SubagentChoice and
+	// BriefWriterConfig add an optional harness qualifier, which older strict
+	// decoders reject.
+	HarnessScopedChoicesProtocol = FailureCodeProtocol + 1
+	ProtocolVersion              = HarnessScopedChoicesProtocol
+	MaxFrameBytes                = 8 * 1024 * 1024
 	// StopTimeout is how long a daemon is given to exit after it accepts a
 	// stop.
 	//

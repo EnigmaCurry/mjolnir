@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"weak"
@@ -284,6 +285,7 @@ type surfaceNotice struct {
 }
 
 type RuntimeState struct {
+	ec2Replacement             atomic.Pointer[ec2ReplacementService]
 	forceDestroyPreemptTimeout time.Duration
 	startupRetryBackoff        time.Duration
 	mailboxWake                mailboxReconcileWake
@@ -294,7 +296,7 @@ type RuntimeState struct {
 	apiCredential              async.OnceLock[string]
 	everAttached               atomic.Bool
 	revisions                  runtimeRevisions
-	workspacesTx               *async.WatchSender[[]core.WorkspaceRecord]
+	workspacesTx               *async.WatchSender[store.WorkspaceListing]
 	workspaceRefresh           async.Mutex[struct{}]
 	sessionManager             sessionruntime.SessionManagerControl
 	// Shared with the role-assignment sync task, which invalidates the
@@ -317,9 +319,7 @@ type RuntimeState struct {
 	// session. See `maybe_recover_fenced_in_place_move`.
 	fencedMoveRecovery async.Mutex[map[string]fencedMoveRecoveryState]
 	sourceStopRecovery async.Mutex[map[string]sourceStopRecoveryState]
-	// Archive refusals for unchanged session records, reset on daemon restart.
-	workspaceCloses async.Mutex[map[string]*atomic.Bool]
-	loginTerminals  async.Mutex[map[string]loginInput]
+	loginTerminals     async.Mutex[map[string]loginInput]
 	// sessionTerminals is the input connections of the session terminals
 	// viewers are attached to (daemon_session_terminal.go).
 	sessionTerminals async.Mutex[map[string]*sessionTerminalLink]
@@ -348,7 +348,9 @@ type RuntimeState struct {
 	// against checkout-mutating blocker remediation. Weak references reclaim
 	// entries automatically once no caller holds the gate.
 	borrowerRegistrationGates async.Mutex[map[string]weak.Pointer[async.RwLock[struct{}]]]
-	workerUpgradeObserver     *WorkerUpgradeObserver
+	// Detached Windows create-recovery tasks started at daemon startup.
+	startupCreateRecovery sync.WaitGroup
+	workerUpgradeObserver *WorkerUpgradeObserver
 	// Recent background notices, newest last, with the id of the next one.
 	// Bounded: a surface that never attaches must not make this grow.
 	notices      async.Mutex[[]surfaceNotice]
@@ -387,7 +389,9 @@ type RuntimeState struct {
 	quotaReserveRefresh *async.Notify
 	// machineGained is the owner's signal that the configuration gained a
 	// machine (runtimeStateOwner.machineGained).
-	machineGained *async.Notify
+	machineGained     *async.Notify
+	ec2ImdsReconcile  *async.Notify
+	keepS3CleanupWake *async.Notify
 }
 
 // One monotonic cursor shared by daemon snapshots and their wake-up feed.
@@ -933,6 +937,7 @@ type daemonLifecycleResult interface{ isDaemonLifecycleResult() }
 type daemonLifecycleResultDone struct {
 	alreadyPermanentlyClosed bool
 	idleSkipped              bool
+	retryPreparation         bool
 }
 
 type daemonLifecycleResultDeferredCleanup struct{}

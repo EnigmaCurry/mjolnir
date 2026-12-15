@@ -33,6 +33,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/sessiontypes"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
 	"github.com/BrokkAi/mjolnir/go/internal/targets"
+	"github.com/BrokkAi/mjolnir/go/internal/telemetry"
 	"github.com/BrokkAi/mjolnir/go/internal/workerstaging"
 )
 
@@ -133,24 +134,25 @@ func WorkerPlacement(ctx context.Context, config *core.Config, state *core.State
 	return backend, workerRoot, nil
 }
 
-// StagedWorkerProfile is the AWS profile and login identity staged for a
-// worker. Login is nil unless a profile refresh copied a login; AwsProfile
-// is nil when no AWS credentials were staged.
+// StagedWorkerProfile carries the settings and credential identities staged
+// together for a worker. Login is nil unless a profile refresh copied a
+// login; AwsProfile is nil when no AWS credentials were staged.
 type StagedWorkerProfile struct {
 	Login      core.LoginFingerprint
 	AwsProfile *string
+	Settings   []byte
 }
 
-// PrepareWorkerFiles installs a new worker's files and returns the AWS
-// profile staged for it (nil when none). ctx must carry the session's worker
+// PrepareWorkerFiles installs a new worker's files and returns the staged
+// profile and exact settings. ctx must carry the session's worker
 // permit (Rust: worker_lifecycle::require).
-func PrepareWorkerFiles(ctx context.Context, config *core.Config, state *core.StateState, sessionID string, backend *core.TargetsTargetLocator, workerRoot string, executor core.CommandExecutor, history workerstaging.LaunchHistory) (*string, error) {
+func PrepareWorkerFiles(ctx context.Context, config *core.Config, state *core.StateState, sessionID string, backend *core.TargetsTargetLocator, workerRoot string, executor core.CommandExecutor, history workerstaging.LaunchHistory) (*StagedWorkerProfile, error) {
 	profile, err := PrepareWorkerFilesFor(ctx, config, state, sessionID, backend, workerRoot, executor,
 		workerstaging.WorkerFilePreparation{Kind: workerstaging.WorkerFilePreparationInstall}, history)
 	if err != nil {
 		return nil, err
 	}
-	return profile.AwsProfile, nil
+	return &profile, nil
 }
 
 // PrepareWorkerFilesFor stages the worker's files for preparation and
@@ -163,7 +165,7 @@ func PrepareWorkerFilesFor(ctx context.Context, config *core.Config, state *core
 		return StagedWorkerProfile{}, err
 	}
 	if launch != nil && !candidate {
-		if err := workerstaging.PrepareInstalledManagedHarness(executor, backend, workerRoot, launch); err != nil {
+		if err := workerstaging.PrepareInstalledManagedHarness(executor, backend, workerRoot, launch, stagedProfile.Settings); err != nil {
 			return StagedWorkerProfile{}, err
 		}
 	}
@@ -299,8 +301,12 @@ func StageWorkerFilesFor(ctx context.Context, config *core.Config, state *core.S
 		}
 		return workerstaging.InstallMemorySeed(executor, backend, sessionID, seedStage, destination)
 	}
-	launchPath := filepath.Join(staging, "launch.json")
+	launchPath := filepath.Join(staging, "settings.json")
 	if err := launch.Write(launchPath); err != nil {
+		return fail(err)
+	}
+	settings, err := os.ReadFile(launchPath)
+	if err != nil {
 		return fail(err)
 	}
 	ownershipPath := filepath.Join(staging, "ownership.json")
@@ -374,7 +380,7 @@ func StageWorkerFilesFor(ctx context.Context, config *core.Config, state *core.S
 			executor.NotifyNotice(l10n.F("Codex on Windows: omitted %d Linux filesystem grants (full list: daemon log): %s", len(removed), strings.Join(removed, ", ")))
 		}
 	}
-	var stagedProfile StagedWorkerProfile
+	stagedProfile := StagedWorkerProfile{Settings: settings}
 	if awsSource != nil {
 		credentials, err := targets.Obtain(sessionID, awsSource, executor)
 		if err != nil {
@@ -462,13 +468,6 @@ func StageWorkerFilesFor(ctx context.Context, config *core.Config, state *core.S
 			return fail(err)
 		}
 		sharedPaths = append(sharedPaths, legacy[:]...)
-	}
-	// A session without project memory gets no replica, no baseline and
-	// no history server: nothing of the workspace's memory reaches it.
-	if !backend.HostOS().IsWindows() && projectMemory != nil && projectMemory.MCPDelivery == core.ProjectMemoryMcpDeliveryHarnessProfile {
-		if err := workerstaging.ConfigureKimiHistoryMCP(profileStage, workerRoot, projectMemory.HistorySocket); err != nil {
-			return fail(err)
-		}
 	}
 	if core.DeliveredByStaging(profile.Kind) {
 		// Rust's `Result<String, String>`: the index text, or the reason it
@@ -592,6 +591,10 @@ func StageWorkerFilesFor(ctx context.Context, config *core.Config, state *core.S
 		); err != nil {
 			return fail(err)
 		}
+		layout, err := workerstaging.SettledWorkerRootLayout(executor, backend, workerRoot, "")
+		if err != nil {
+			return fail(err)
+		}
 		if err := workerstaging.InstallWorkerProfileFiles(
 			executor,
 			backend,
@@ -605,6 +608,7 @@ func StageWorkerFilesFor(ctx context.Context, config *core.Config, state *core.S
 				SharedLogin: sharedLogin,
 				SharedPaths: sharedPaths,
 			},
+			layout,
 		); err != nil {
 			return fail(err)
 		}
@@ -622,19 +626,19 @@ func StageWorkerFilesFor(ctx context.Context, config *core.Config, state *core.S
 	if err != nil {
 		return fail(err)
 	}
-	if err := workerstaging.InstallWorkerFiles(
-		executor,
-		backend,
-		sessionID,
-		workerRoot,
-		targetProfileHome,
-		worker,
-		launchPath,
-		ownershipPath,
-		profileStage,
-		sharedLogin,
-		sharedPaths,
-	); err != nil {
+	layout, err := workerstaging.SettledWorkerRootLayout(executor, backend, workerRoot, "")
+	if err != nil {
+		return fail(err)
+	}
+	if preparation.BinaryInstalled {
+		err = workerstaging.InstallWorkerProfileFiles(executor, backend, sessionID, workerRoot, targetProfileHome, workerstaging.StagedWorkerProfile{
+			Launch: launchPath, Ownership: ownershipPath, Profile: profileStage,
+			SharedLogin: sharedLogin, SharedPaths: sharedPaths,
+		}, layout)
+	} else {
+		err = workerstaging.InstallWorkerFiles(executor, backend, sessionID, workerRoot, targetProfileHome, worker, launchPath, ownershipPath, profileStage, sharedLogin, sharedPaths, layout)
+	}
+	if err != nil {
 		return fail(err)
 	}
 	source, _ := worker.HostBinary()
@@ -829,7 +833,7 @@ func DiagnoseWorkerControlled(config *core.Config, state *core.StateState, sessi
 	}
 	binaryFailure, binaryFailed := workerstaging.WorkerBinaryProbeFailure(executor, &backend, workerRoot)
 	var probe string
-	if result, err := workerstaging.DiagnoseWorkerReadOnly(executor, &backend, workerRoot); err != nil {
+	if result, err := workerstaging.DiagnoseWorkerEvidence(executor, &backend, workerRoot, sessionID); err != nil {
 		probe = "the worker could not be probed: " + err.Error()
 	} else {
 		probe = result.String()
@@ -879,12 +883,6 @@ func WorkerRecoveryPlanWithResolver(ctx context.Context, config *core.Config, st
 		return fail(err)
 	}
 
-	var exitRecord *targets.WorkerExitRecordRead
-	if workerstaging.WindowsHost(&backend) == nil {
-		record := workerstaging.WorkerExitRecordReadOf(&backend, workerRoot)
-		exitRecord = &record
-	}
-
 	binaryRefresh, err := workerstaging.WorkerBinaryRefreshPlan(&backend, sessionID)
 	if err != nil {
 		return fail(err)
@@ -893,24 +891,12 @@ func WorkerRecoveryPlanWithResolver(ctx context.Context, config *core.Config, st
 	if err != nil {
 		return fail(err)
 	}
-	restart, err := targets.NewWorkerControlPlan(
-		fmt.Sprintf("restart Mjolnir worker for session %s", sessionID),
-		[]targets.ControlCommand{
-			workerstaging.StopWorkerCommand(&backend, workerRoot),
-			targets.ControlCommandFromCommandSpec(workerstaging.StartWorkerCommand(&backend, workerRoot)),
-		},
-		&backend,
-		sessionID,
-	)
-	if err != nil {
-		return fail(err)
-	}
 	return sessiontypes.WorkerRecoveryPlan{
-		SourceTarget:  sourceTarget,
-		Target:        target,
-		Workspace:     workspace,
-		LivenessProbe: livenessProbe,
-		ExitRecord:    exitRecord,
+		SourceTarget:     sourceTarget,
+		Target:           target,
+		Workspace:        workspace,
+		LivenessProbe:    livenessProbe,
+		ReadExitFromRoot: workerstaging.WindowsHost(&backend) == nil,
 		WindowsProbeLocator: func() *core.TargetsTargetLocator {
 			if workerstaging.WindowsHost(&backend) != nil {
 				return &backend
@@ -920,7 +906,8 @@ func WorkerRecoveryPlanWithResolver(ctx context.Context, config *core.Config, st
 		WindowsProbeRoot: workerRoot,
 		BinaryRefresh:    binaryRefresh,
 		LaunchRefresh:    &launchRefresh,
-		Restart:          restart,
+		LaunchLocator:    backend,
+		LaunchRoot:       workerRoot,
 	}, nil
 }
 
@@ -1108,6 +1095,16 @@ func sessionLaunchConfigWithSourceAndResolver(config *core.Config, state *core.S
 		core.RemoveEnvironmentForTarget(launch.Environment, core.SessionRawLaunchRecordEnv, backend.HostOS())
 	}
 	workerstaging.ApplyJevSettingsForTarget(&launch, &config.Jev, backend.HostOS())
+	decision := telemetry.StartDecision()
+	for _, environment := range []map[string]string{launch.TargetEnvironment, launch.Environment} {
+		core.RemoveEnvironmentForTarget(environment, core.WorkerTelemetryCapture, backend.HostOS())
+		core.RemoveEnvironmentForTarget(environment, core.WorkerTelemetryConsent, backend.HostOS())
+	}
+	// Older workers decode this existing map but pass the directives to their
+	// harness; these values are not secrets and new workers consume them.
+	core.SetEnvironmentForTarget(launch.TargetEnvironment, core.WorkerTelemetryCapture, decision.Capture(), backend.HostOS())
+	core.SetEnvironmentForTarget(launch.TargetEnvironment, core.WorkerTelemetryConsent, decision.Consent, backend.HostOS())
+
 	launch.AgentMailboxesEnabled = true
 	var subagentView *core.SubagentRecord
 	if subagent != nil {
@@ -1134,6 +1131,7 @@ func sessionLaunchConfigWithSourceAndResolver(config *core.Config, state *core.S
 	}
 	launch.Orchestrator = subagent != nil && subagent.Orchestrator
 	launch.OrchestratorsEnabled = subagent == nil && launch.Subagents.OrchestratorsEnabled()
+	launch.Subagents = launch.Subagents.ForWorkerLaunch()
 	launch.StandingInstructions = nil
 	if subagent == nil && !launch.IsChildLaunch() {
 		standing, err := core.ReadSessionStandingInstructions(sessionID)

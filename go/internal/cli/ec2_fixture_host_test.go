@@ -47,8 +47,10 @@ var ec2SSHFixture = ec2ScriptLines(
 	`unset XDG_CONFIG_HOME XDG_DATA_HOME`,
 	`for remote_command do :; done`,
 	// The host's boot ID lives in a fixture file that a reboot replaces.
+	// The command names it through the variable, quoted: the path can hold
+	// a space.
 	`[ -e "$MJ_EC2_FIXTURE_SHELL_DIR/boot_id" ] || echo boot-1 > "$MJ_EC2_FIXTURE_SHELL_DIR/boot_id"`,
-	`remote_command=$(printf '%s' "$remote_command" | sed "s#/proc/sys/kernel/random/boot_id#$MJ_EC2_FIXTURE_SHELL_DIR/boot_id#g")`,
+	`remote_command=$(printf '%s' "$remote_command" | sed "s#/proc/sys/kernel/random/boot_id#\"\$MJ_EC2_FIXTURE_SHELL_DIR/boot_id\"#g")`,
 	`case "$remote_command" in`,
 	`*worker-binaries/.upload-*mkdir*|*mkdir*worker-binaries/.upload-*) if [ -e "$MJ_EC2_FIXTURE_SHELL_DIR/parallel-podman" ]; then touch "$HOME/worker-started"; tries=0; while [ ! -e "$HOME/pull-started" ]; do tries=$((tries+1)); [ "$tries" -lt 500 ] || exit 99; sleep 0.01; done; fi; exec sh -c "$remote_command" ;;`,
 	`*hel-mbx-stage*) if [ -e "$MJ_EC2_FIXTURE_SHELL_DIR/fail-mbx-upload" ]; then sh -c "$remote_command"; exit 1; fi; exec sh -c "$remote_command" ;;`,
@@ -66,18 +68,12 @@ var ec2SSHFixture = ec2ScriptLines(
 
 // ec2InstallPythonFake installs, under name in bin, a fake command written in
 // Python: program, saved beside it as <name>.py and run by this machine's
-// python3 under the name this machine gives the file. On Windows the fake
+// Python 3 under the name this machine gives the file. On Windows the fake
 // runs from Git's shell, which rewrites any argument of a native program that
 // looks like a POSIX path; MSYS2_ARG_CONV_EXCL keeps the arguments as given.
 func ec2InstallPythonFake(t *testing.T, bin, name, program string) {
 	t.Helper()
-	python, err := exec.LookPath("python3")
-	if err == nil {
-		python, err = filepath.Abs(python)
-	}
-	if err != nil {
-		t.Fatalf("the fake %s needs python3: %v", name, err)
-	}
+	python := core.TestPython()
 	source := filepath.Join(bin, name+".py")
 	if err := os.WriteFile(source, []byte(program), 0o666); err != nil {
 		t.Fatalf("write the fake %s: %v", name, err)

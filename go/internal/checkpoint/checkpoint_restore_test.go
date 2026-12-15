@@ -1659,3 +1659,85 @@ func TestAnArchiveCarriesASystemLinesWordsUnderItsOwnSchema(t *testing.T) {
 		t.Fatalf("a schema 18 archive with a system line's words read as %v", err)
 	}
 }
+
+func TestDestinationMemorySpecExcludesLaunchSecrets(t *testing.T) {
+	settings := []byte(`{"environment":{"TOKEN":"secret-env"},"mcp_servers":{"server":{"token":"secret-mcp"}},"project_memory":{"root":"/home/user/memory","baseline_root":"/home/user/base","history_socket":"secret-socket"}}`)
+	memory, err := DestinationMemoryFromSettings(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := CheckpointRestoreSpec{DestinationMemory: memory, QueuePolicy: QueueRestorePolicyRestore}
+	for _, value := range []any{spec, CheckoutRecoverySpec{Restore: spec}} {
+		body, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, forbidden := range []string{"environment", "mcp_servers", "secret-env", "secret-mcp", "secret-socket"} {
+			if bytes.Contains(body, []byte(forbidden)) {
+				t.Fatalf("spec contains %q: %s", forbidden, body)
+			}
+		}
+		if !bytes.Contains(body, []byte("/home/user/memory")) {
+			t.Fatalf("missing destination memory: %s", body)
+		}
+	}
+}
+
+func TestWindowsAttachedMirrorArchiveRestoresWithoutChangingCheckout(t *testing.T) {
+	temp := t.TempDir()
+	spec, _ := checkpointFixture(t, temp)
+	checkpointMust(ExportCheckpoint(&spec))(t)
+	manifest := checkpointMust(ReadCheckpointManifest(spec.OutputPath))(t)
+	repository := manifest.Repositories[0].Metadata
+	repository.ID = "host-checkout"
+	repository.RelativeDestination = "checkout"
+	repositoryCheckout := filepath.Join(spec.WorkspaceRoot, "app")
+	mirrorDir := filepath.Join(temp, "mirror")
+	checkpointMkdirAll(t, mirrorDir)
+	origin := "https://example.test/repository.git"
+	snapshot := checkpointMust(CaptureLiveWorkspaceSnapshot(SystemGit{}, repositoryCheckout, filepath.Join(mirrorDir, "pack"), &origin, nil))(t)
+	if snapshot.Pack != nil {
+		checkpointWriteFile(t, filepath.Join(mirrorDir, "pack"), checkpointReadFile(t, *snapshot.Pack))
+	}
+	checkpointWriteFile(t, filepath.Join(mirrorDir, "metadata"), checkpointMust(core.SerdeJSON(snapshot.Metadata))(t))
+	checkpointWriteFile(t, filepath.Join(mirrorDir, "checkout"), []byte(`{"checkout_subdirectory":null}`))
+	files := []ManifestFile{}
+	add := func(name, storage string) {
+		contents := checkpointReadFile(t, filepath.Join(mirrorDir, storage))
+		sum := sha256.Sum256(contents)
+		hash := core.LowerHex(sum[:])
+		files = append(files, ManifestFile{Path: name, SyncType: core.SyncTypeWholeFile, Storage: storage, Len: uint64(len(contents)), Sha256: &hash, ChunkHashes: []string{}, PageHashes: []string{}, Patches: []SqlitePatch{}})
+	}
+	add("git/metadata.json", "metadata")
+	add("git/checkout.json", "checkout")
+	if snapshot.Pack != nil {
+		add("git/pack", "pack")
+	}
+	primary := "host-checkout"
+	mirror := Manifest{PrimaryRepository: &primary, Files: files, Git: core.GitCaptureCaptured{}}
+	archive := checkpointMust(SynthesizeMirrorArchive(mirrorDir, &mirror, spec.CanonicalSession, spec.Session,
+		spec.Target, spec.Bundle, []core.RepositoryMetadata{repository}, nil, temp))(t)
+	defer archive.Close() //nolint:errcheck // test cleanup
+	workspace := filepath.Join(temp, "workspace")
+	checkpointMkdirAll(t, workspace)
+	checkout := repositoryCheckout
+	headBefore := gitLine(checkout, "rev-parse", "HEAD")
+	statusBefore := gitLine(checkout, "status", "--porcelain")
+	checkpointNoError(t, RestoreCheckpoint(&CheckpointRestoreSpec{
+		ArchivePath:           archive.Path,
+		WorkspaceRoot:         workspace,
+		ReportRoot:            nil,
+		RelayRoot:             filepath.Join(temp, "relay"),
+		HarnessHome:           filepath.Join(temp, "home"),
+		RestoreRepositories:   false,
+		RestoreNative:         false,
+		QueuePolicy:           QueueRestorePolicyRestore,
+		PrimaryRepositoryRoot: &checkout,
+	}, SystemGit{}))
+	if got := gitLine(checkout, "rev-parse", "HEAD"); got != headBefore {
+		t.Fatalf("checkout HEAD changed from %s to %s", headBefore, got)
+	}
+	if got := gitLine(checkout, "status", "--porcelain"); got != statusBefore {
+		t.Fatalf("checkout status changed from %q to %q", statusBefore, got)
+	}
+}

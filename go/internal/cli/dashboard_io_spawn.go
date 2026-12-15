@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net/http"
 	"os"
 	"slices"
 	"strings"
@@ -324,11 +325,21 @@ func spawnAsyncJob[T any](
 		default:
 			value, err = outcome.value, outcome.err
 		}
-		if err != nil {
+		if err != nil && !dashboardExpectedRefusal(err) {
 			slog.Error("dashboard save was not confirmed", "operation", label, "error", err.Error())
 		}
 		report(label, updates, toUpdate(value, err))
 	})
+}
+
+// HTTP clients retain the typed response status; in-process refusals retain
+// core.Refusal. Neither is an unconfirmed save.
+func dashboardExpectedRefusal(err error) bool {
+	if _, ok := core.RefusalOf(err); ok {
+		return true
+	}
+	var response *client.HttpApiError
+	return errors.As(err, &response) && (response.Status >= http.StatusBadRequest && response.Status < http.StatusInternalServerError) && (response.Code == nil || *response.Code != client.DeliveryUnconfirmedCode)
 }
 
 func spawnCriticalAsync[T any](
@@ -428,6 +439,59 @@ func spawnWorkspaceManagementOperation(
 	return spawnBackgroundAsync(label, updates, saveAckTimeout, work, toUpdate)
 }
 
+func spawnWorkspaceMutation(
+	generation uint64,
+	label string,
+	updates *async.Unbounded[dashboardIoUpdate],
+	tracker client.CriticalOperationTracker,
+	work func(ctx context.Context) (workspaceMutationResult, error),
+) *dashboardTask {
+	toUpdate := func(result workspaceMutationResult, err error) dashboardIoUpdate {
+		return dashboardIoUpdateWorkspaceMutation{generation: generation, result: result, err: err}
+	}
+	return spawnCriticalAsync(tracker, label, updates, saveAckTimeout, work, toUpdate)
+}
+
+// spawnWorkspaceRefresh reloads the manager's list after a confirmed mutation.
+// It is read-only, bounded separately from the mutation, and superseded by
+// any later snapshot or mutation.
+func spawnWorkspaceRefresh(
+	generation, revision uint64,
+	after tui.WorkspaceMutation,
+	updates *async.Unbounded[dashboardIoUpdate],
+) *dashboardTask {
+	label := "refreshing workspaces"
+	return spawnDashboardTask(func(ctx context.Context) {
+		timeout := saveAckTimeout
+		outcome := awaitTask(ctx, &timeout, func(ctx context.Context) ([]tui.WorkspaceManagementEntry, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) ([]tui.WorkspaceManagementEntry, error) {
+				return loadWorkspaceManagementEntries(ctx, api)
+			})
+		})
+		if outcome.status == taskAborted {
+			return
+		}
+		var (
+			entries []tui.WorkspaceManagementEntry
+			err     error
+		)
+		switch outcome.status {
+		case taskTimedOut:
+			err = context.DeadlineExceeded
+			slog.Warn("dashboard background operation failed", "operation", label, "error", err.Error())
+		default:
+			entries, err = blockingResult(label, outcome.value, outcome.err, outcome.joinErr)
+		}
+		report(label, updates, dashboardIoUpdate(dashboardIoUpdateWorkspaceRefresh{
+			generation: generation,
+			revision:   revision,
+			after:      after,
+			entries:    entries,
+			err:        err,
+		}))
+	})
+}
+
 func spawnWorkspaceManagementLoad(generation uint64, updates *async.Unbounded[dashboardIoUpdate]) *dashboardTask {
 	namesUpdates := updates
 	return spawnWorkspaceManagementOperation(
@@ -511,23 +575,22 @@ func spawnWorkspaceCreate(
 	updates *async.Unbounded[dashboardIoUpdate],
 	tracker client.CriticalOperationTracker,
 ) *dashboardTask {
-	return spawnWorkspaceManagementOperation(
+	return spawnWorkspaceMutation(
 		generation,
 		l10n.T("creating workspace"),
 		updates,
-		&tracker,
-		func(ctx context.Context) (workspaceManagementResult, error) {
-			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (workspaceManagementResult, error) {
+		tracker,
+		func(ctx context.Context) (workspaceMutationResult, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (workspaceMutationResult, error) {
 				workspace, err := api.CreateWorkspace(ctx, name)
 				if err != nil {
-					return workspaceManagementResult{}, err
+					return workspaceMutationResult{}, err
 				}
-				entries, err := loadWorkspaceManagementEntries(ctx, api)
-				if err != nil {
-					return workspaceManagementResult{}, err
-				}
-				selected := workspace.ID
-				return workspaceManagementResult{entries: &entries, selectWorkspace: &selected}, nil
+				return workspaceMutationResult{mutation: tui.WorkspaceMutationResult{
+					Kind:        tui.WorkspaceMutationCreate,
+					Created:     &workspace,
+					WorkspaceID: workspace.ID,
+				}}, nil
 			})
 		},
 	)
@@ -540,68 +603,44 @@ func spawnWorkspaceRename(
 	updates *async.Unbounded[dashboardIoUpdate],
 	tracker client.CriticalOperationTracker,
 ) *dashboardTask {
-	return spawnWorkspaceManagementOperation(
+	return spawnWorkspaceMutation(
 		generation,
 		l10n.T("renaming workspace"),
 		updates,
-		&tracker,
-		func(ctx context.Context) (workspaceManagementResult, error) {
-			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (workspaceManagementResult, error) {
+		tracker,
+		func(ctx context.Context) (workspaceMutationResult, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (workspaceMutationResult, error) {
 				if err := api.RenameWorkspace(ctx, workspaceID, name); err != nil {
-					return workspaceManagementResult{}, err
+					return workspaceMutationResult{}, err
 				}
-				entries, err := loadWorkspaceManagementEntries(ctx, api)
-				if err != nil {
-					return workspaceManagementResult{}, err
-				}
-				return workspaceManagementResult{entries: &entries}, nil
+				return workspaceMutationResult{mutation: tui.WorkspaceMutationResult{
+					Kind:        tui.WorkspaceMutationRename,
+					WorkspaceID: workspaceID,
+					Name:        name,
+				}}, nil
 			})
 		},
 	)
 }
 
-func spawnWorkspaceCloseCancel(workspaceID string, updates *async.Unbounded[dashboardIoUpdate]) *dashboardTask {
-	return spawnBackgroundAsync(
-		"cancel workspace close",
+func spawnWorkspaceClose(generation uint64, workspaceID string, updates *async.Unbounded[dashboardIoUpdate], tracker client.CriticalOperationTracker) *dashboardTask {
+	return spawnWorkspaceMutation(
+		generation,
+		l10n.T("Deleting workspace…"),
 		updates,
-		saveAckTimeout,
-		func(ctx context.Context) (struct{}, error) {
-			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (struct{}, error) {
-				return unit(api.CancelWorkspaceClose(ctx, workspaceID))
+		tracker,
+		func(ctx context.Context) (workspaceMutationResult, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (workspaceMutationResult, error) {
+				if err := api.CloseWorkspace(ctx, workspaceID); err != nil {
+					return workspaceMutationResult{}, err
+				}
+				return workspaceMutationResult{mutation: tui.WorkspaceMutationResult{
+					Kind:        tui.WorkspaceMutationClose,
+					WorkspaceID: workspaceID,
+				}}, nil
 			})
-		},
-		func(_ struct{}, err error) dashboardIoUpdate {
-			return dashboardIoUpdateWorkspaceCloseCancelled{err: err}
 		},
 	)
-}
-
-// spawnWorkspaceClose: the daemon owns stopping. Detaching the UI must not
-// wait for checkpoints, and ordinary save acknowledgement deadlines are too
-// short for them.
-func spawnWorkspaceClose(generation uint64, workspaceID string, updates *async.Unbounded[dashboardIoUpdate]) *dashboardTask {
-	return spawnDashboardTask(func(ctx context.Context) {
-		closingWorkspaceID := workspaceID
-		// The close is its own task: aborting this one stops only the
-		// report, as dropping a Rust JoinHandle does not abort its task.
-		work := core.Spawn(func() taskAnswer[struct{}] {
-			closeCtx := context.Background()
-			value, err := actionHTTPRequest(closeCtx, ConnectOrStart, func(api *client.HttpDaemonClient) (struct{}, error) {
-				return unit(api.CloseWorkspace(closeCtx, workspaceID))
-			})
-			return taskAnswer[struct{}]{value: value, err: err}
-		})
-		answer, joinErr := work.Join(ctx)
-		if ctx.Err() != nil {
-			return
-		}
-		_, err := blockingResult("closing workspace", answer.value, answer.err, joinErr)
-		report[dashboardIoUpdate]("closing workspace", updates, dashboardIoUpdateWorkspaceClosed{
-			generation:  generation,
-			workspaceID: closingWorkspaceID,
-			err:         err,
-		})
-	})
 }
 
 func spawnWorkspaceDraftRecovery(
@@ -656,18 +695,17 @@ func spawnWorkspaceDraftDiscard(
 	updates *async.Unbounded[dashboardIoUpdate],
 	tracker client.CriticalOperationTracker,
 ) *dashboardTask {
-	discardUpdates := updates
-	return spawnWorkspaceManagementOperation(
+	return spawnWorkspaceMutation(
 		generation,
 		l10n.T("discarding workspace drafts"),
 		updates,
-		&tracker,
-		func(ctx context.Context) (workspaceManagementResult, error) {
-			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (workspaceManagementResult, error) {
+		tracker,
+		func(ctx context.Context) (workspaceMutationResult, error) {
+			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (workspaceMutationResult, error) {
 				single := draftID != nil
 				count, err := api.DiscardDrafts(ctx, workspaceID, draftID)
 				if err != nil {
-					return workspaceManagementResult{}, err
+					return workspaceMutationResult{}, err
 				}
 				var message string
 				switch {
@@ -676,15 +714,18 @@ func spawnWorkspaceDraftDiscard(
 				default:
 					message = l10n.Count(count, "Discarded %d draft.", "Discarded %d drafts.", count)
 				}
-				_ = discardUpdates.Send(dashboardIoUpdateWorkspaceManagement{
-					generation: generation,
-					result:     workspaceManagementResult{draftNotice: &message},
-				})
-				entries, err := loadWorkspaceManagementEntries(ctx, api)
-				if err != nil {
-					return workspaceManagementResult{}, err
+				kind := tui.WorkspaceMutationDiscardAll
+				if single {
+					kind = tui.WorkspaceMutationDiscard
 				}
-				return workspaceManagementResult{entries: &entries}, nil
+				return workspaceMutationResult{
+					mutation: tui.WorkspaceMutationResult{
+						Kind:        kind,
+						WorkspaceID: workspaceID,
+						DraftID:     draftID,
+					},
+					draftNotice: &message,
+				}, nil
 			})
 		},
 	)
@@ -926,6 +967,7 @@ func spawnSetupSave(
 	generation uint64,
 	original string,
 	updated string,
+	secrets map[string]string,
 	loginProfile *string,
 	updates *async.Unbounded[dashboardIoUpdate],
 	tracker client.CriticalOperationTracker,
@@ -939,7 +981,7 @@ func spawnSetupSave(
 			// The daemon checks the edit against the stored sessions it would
 			// disturb; only it opens the store.
 			return actionDaemonRequest(ctx, ConnectOrStart, func(daemonClient *client.DaemonClient) (core.Config, error) {
-				return daemonClient.SaveSetup(ctx, original, updated)
+				return daemonClient.SaveSetup(ctx, original, updated, secrets)
 			})
 		},
 		func(config core.Config, err error) dashboardIoUpdate {
@@ -1978,29 +2020,6 @@ func awaitDaemonCreation(ctx context.Context, sessionID string, cancelled *atomi
 // after a lost connection before the wait is asked again.
 const followCreateWaitRetryDelay = 250 * time.Millisecond
 
-// cancellationContext is a context that ends with ctx or once cancelled is
-// set, which the flag's pollers see within 50 ms (Rust's `cancellation()`
-// future).
-func cancellationContext(ctx context.Context, cancelled *atomic.Bool) (context.Context, context.CancelFunc) {
-	derived, cancel := context.WithCancel(ctx)
-	go func() {
-		ticker := time.NewTicker(50 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			if cancelled.Load() {
-				cancel()
-				return
-			}
-			select {
-			case <-derived.Done():
-				return
-			case <-ticker.C:
-			}
-		}
-	}()
-	return derived, cancel
-}
-
 // followCreateWait is the loop of awaitDaemonCreation, with the way it
 // reaches a daemon given, so a test can answer it from a fake daemon.
 func followCreateWait(
@@ -2011,7 +2030,7 @@ func followCreateWait(
 ) (daemonfeed.LifecycleSuccess, error) {
 	// Every wait below, including the connection and the backoff, is watched
 	// beside this, so a cancel ends the follow promptly.
-	watched, stop := cancellationContext(ctx, cancelled)
+	watched, stop := core.ContextCancelledWhen(ctx, cancelled.Load)
 	defer stop()
 	for {
 		// One attempt, with no reconnect inside the client: a daemon that
@@ -2083,6 +2102,8 @@ func spawnWikiSearch(
 	requestID uint64,
 	query string,
 	userOnly bool,
+	mostRecent bool,
+	tab client.WikiSearchTab,
 	delay time.Duration,
 	updates *async.Unbounded[dashboardIoUpdate],
 ) context.CancelFunc {
@@ -2111,17 +2132,23 @@ func spawnWikiSearch(
 			})
 			return struct{}{}
 		})
-		result, err := supervisedWikiTask(ctx, "searching the session archive", func(ctx context.Context) (client.WikiSearchPage, error) {
-			return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (client.WikiSearchPage, error) {
-				return api.WikiSearch(ctx, query, wikiSearchLimit, userOnly)
+		if strings.TrimSpace(query) == "" || tab != "" {
+			var scope *client.WikiSearchScope
+			if tab != "" {
+				scope = &client.WikiSearchScope{Tab: tab, Recent: mostRecent}
+			}
+			result, err := supervisedWikiTask(ctx, "searching the session archive", func(ctx context.Context) (client.WikiSearchPage, error) {
+				return actionHTTPRequest(ctx, ConnectOrStart, func(api *client.HttpDaemonClient) (client.WikiSearchPage, error) {
+					return api.WikiSearch(ctx, query, wikiSearchLimit, userOnly, scope)
+				})
 			})
-		})
-		if ctx.Err() == nil {
-			report[dashboardIoUpdate]("searching the session archive", updates, dashboardIoUpdateWikiRows{
-				requestID: requestID,
-				page:      result,
-				err:       err,
-			})
+			if ctx.Err() == nil {
+				report[dashboardIoUpdate]("searching the session archive", updates, dashboardIoUpdateWikiRows{
+					requestID: requestID,
+					page:      result,
+					err:       err,
+				})
+			}
 		}
 		// The supervisor of the live branch never panics: its job reports
 		// its own failure.

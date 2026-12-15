@@ -26,7 +26,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/workerreview"
 )
 
-// finalizeSessionBridge refreshes the accepted model and the
+// finalizeSessionBridge refreshes the accepted model, native grants and
 // temporary-directory record for the session bridge that is about to start.
 func finalizeSessionBridge(launch *LaunchSpec) error {
 	if launch.BridgeSpecPath == nil {
@@ -55,6 +55,18 @@ func finalizeSessionBridge(launch *LaunchSpec) error {
 	}
 
 	environment := supervisorEnvironment(&spec, launch.Environment)
+	if launch.Harness == core.HarnessKindKimi {
+		// Only the completed launch knows which tools this session will
+		// register over ACP. Reconcile before Kimi reads its private home,
+		// including when a reload changes the available servers.
+		home, _ := core.LookupEnvironment(environment, launch.Harness.HomeEnv())
+		sessionID, _ := core.LookupEnvironment(environment, "MJ_SESSION_ID")
+		if privateStagedHome(root, sessionID, home) {
+			if err := configureKimiMCPRules(home, launch); err != nil {
+				return err
+			}
+		}
+	}
 	names := []string{"TMPDIR"}
 	if runtime.GOOS == "windows" {
 		names = []string{"TMP", "TEMP", "USERPROFILE"}
@@ -155,7 +167,9 @@ func prepareHarnessLaunchInner(ctx context.Context, harness core.HarnessKind, po
 	if spec.Environment == nil {
 		spec.Environment = map[string]string{}
 	}
-	removeEnvKey(spec.Environment, core.FastinoKeyEnvironment)
+	for _, name := range []string{core.FastinoKeyEnvironment, core.WorkerTelemetryCapture, core.WorkerTelemetryConsent} {
+		removeEnvKey(spec.Environment, name)
+	}
 	environment, err := launchEnvironment(ctx, spec.Environment)
 	if err != nil {
 		return nil, err
@@ -165,7 +179,9 @@ func prepareHarnessLaunchInner(ctx context.Context, harness core.HarnessKind, po
 		removeEnvKey(spec.Environment, name)
 	}
 	applyEnvOverrides(environment, spec.Environment)
-	removeEnvKey(environment, core.FastinoKeyEnvironment)
+	for _, name := range []string{core.FastinoKeyEnvironment, core.WorkerTelemetryCapture, core.WorkerTelemetryConsent} {
+		removeEnvKey(environment, name)
+	}
 	for _, name := range spec.ExcludedEnvironment {
 		removeEnvKey(environment, name)
 	}

@@ -158,6 +158,9 @@ func TestADrivePathKeepsItsRootAndReadsBothSeparators(t *testing.T) {
 		{`D:\`, "", false, "", false},
 		{`D:\x`, `D:\`, true, "x", true},
 		{"D://", "", false, "", false},
+		{`\\server\share`, "", false, "share", true},
+		{`\\server\share\`, "", false, "share", true},
+		{`\\server\share\checkout`, `\\server\share`, true, "checkout", true},
 		{"/srv/repo/.git", "/srv/repo", true, ".git", true},
 	} {
 		parent, hasParent := ProjectParent(r.path)
@@ -306,6 +309,10 @@ func TestWindowsTargetJoinMatchesWindowsComponentOutcomes(t *testing.T) {
 		{`C:\repo`, `//server/share/x`, `\\server\share/x`},
 		{`C:\parent`, `//server/share/repo`, `\\server\share/repo`},
 		{`C:\repo`, `\\?\C:\x`, `\\?\C:\x`},
+		// A verbatim path takes no `/`, so none may follow its `\\?\` (#2044).
+		{`C:\repo`, `//?/C:/x/y`, `\\?\C:\x\y`},
+		{`C:\repo`, `//?/UNC/server/share/repo`, `\\?\UNC\server\share\repo`},
+		{`\\?\C:\repo`, `/other/x`, `\\?\C:\other\x`},
 		{`C:\repo`, `.\child`, `C:\repo\.\child`},
 		{`C:\repo`, `link\..\x`, `C:\repo\link\..\x`},
 	} {

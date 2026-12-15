@@ -13,13 +13,16 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -75,7 +78,8 @@ func runClientWithDeadlineErr(command *exec.Cmd, log string) (*os.ProcessState, 
 	command.Stdin = nil
 	command.Stdout = file
 	command.Stderr = file
-	if err := command.Start(); err != nil {
+	command, err = startClientCommand(command)
+	if err != nil {
 		return nil, "", err
 	}
 	done := make(chan struct{})
@@ -95,6 +99,42 @@ func runClientWithDeadlineErr(command *exec.Cmd, log string) (*os.ProcessState, 
 		<-done
 		return nil, "", fmt.Errorf("upgrade client did not exit within 180s: %s", read())
 	}
+}
+
+// startClientCommand starts a client, retrying only while exec reports
+// ETXTBSY. Another test goroutine can fork while a copied executable's write
+// descriptor is still open, and its child inherits that descriptor until its
+// own exec closes it; the condition clears on its own. An exec.Cmd cannot be
+// started twice, so a retry clones its launch fields.
+func startClientCommand(command *exec.Cmd) (*exec.Cmd, error) {
+	delay := time.Millisecond
+	for {
+		err := command.Start()
+		if err == nil || !errors.Is(err, syscall.ETXTBSY) {
+			return command, err
+		}
+		command = cloneClientCommand(command)
+		time.Sleep(delay)
+		delay = min(delay*2, 50*time.Millisecond)
+	}
+}
+
+func cloneClientCommand(command *exec.Cmd) *exec.Cmd {
+	var args []string
+	if len(command.Args) > 1 {
+		args = command.Args[1:]
+	}
+	cloned := exec.Command(command.Path, args...)
+	cloned.Args = slices.Clone(command.Args)
+	cloned.Env = slices.Clone(command.Env)
+	cloned.Dir = command.Dir
+	cloned.Stdin = command.Stdin
+	cloned.Stdout = command.Stdout
+	cloned.Stderr = command.Stderr
+	cloned.ExtraFiles = command.ExtraFiles
+	cloned.SysProcAttr = command.SysProcAttr
+	cloned.WaitDelay = command.WaitDelay
+	return cloned
 }
 
 // runClientWithDeadline is runClientWithDeadlineErr that fails the test.
@@ -471,4 +511,101 @@ func rerunTest(t testing.TB, name string) *exec.Cmd {
 		t.Fatal(err)
 	}
 	return newCommand(executable, "-test.run=^"+name+"$", "-test.count=1")
+}
+
+func TestDaemonUnreadableConfigPreservesTelemetryConsent(t *testing.T) {
+	t.Setenv("CI", "false")
+	t.Setenv("DO_NOT_TRACK", "0")
+	storage := upgradeStorage(t)
+	config := filepath.Join(storage.path(), "config", "config.toml")
+	if err := os.Remove(config); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(config, 0700); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(storage.path(), "data", "telemetry")
+	consent := strings.Repeat("a", 32)
+	pending := filepath.Join(root, "pending", consent, "event.json")
+	if err := os.MkdirAll(filepath.Dir(pending), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "consent"), []byte(consent), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pending, []byte("pending"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	logsDir := filepath.Join(storage.path(), "data", "logs")
+	if err := os.MkdirAll(logsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	crash := filepath.Join(logsDir, "mj-daemon-20261211T000000Z-123.crash")
+	if err := os.WriteFile(crash, []byte("mj-crash {}\npanic: x\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	result := runCaptured(t, upgradeCommand(t, storage, "daemon-run"))
+	if result.Status.Success() {
+		t.Fatal("daemon accepted unreadable config")
+	}
+	if !strings.Contains(string(result.Stderr), config) {
+		t.Fatalf("config path missing from error: %s", result.Stderr)
+	}
+	logs, err := filepath.Glob(filepath.Join(storage.path(), "data", "logs", "mj-daemon-*.log"))
+	if err != nil || len(logs) != 1 {
+		t.Fatalf("daemon logs: %v %v", logs, err)
+	}
+	diagnostic, err := os.ReadFile(logs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(diagnostic), "telemetry decided") || !strings.Contains(string(diagnostic), "configuration error") {
+		t.Fatalf("telemetry decision missing: %s", diagnostic)
+	}
+	if _, err := os.Stat(crash); err != nil {
+		t.Fatalf("crash not retained: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "consent")); err != nil || string(data) != consent {
+		t.Fatalf("consent changed: %q %v", data, err)
+	}
+	if data, err := os.ReadFile(pending); err != nil || string(data) != "pending" {
+		t.Fatalf("pending changed: %q %v", data, err)
+	}
+}
+
+func TestDaemonRecoversConfigRenameBeforeStartupSnapshot(t *testing.T) {
+	storage := upgradeStorage(t)
+	data := filepath.Join(storage.path(), "data")
+	if err := os.MkdirAll(data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(storage.path(), "config", "config.toml")
+	config := core.DefaultConfig()
+	config.Phone.Enabled = false
+	config.Profiles["old"] = core.NewHarnessProfile(core.HarnessKindCodex, filepath.Join(storage.path(), "profile"))
+	if err := config.SaveTo(configPath); err != nil {
+		t.Fatal(err)
+	}
+	journal := filepath.Join(data, "config-rename.json")
+	if err := os.WriteFile(journal, []byte(`{"kind":"profile","old_id":"old","new_id":"new"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	startHostDaemon(t, storage)
+	recovered, err := core.ConfigLoadFrom(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := recovered.Profiles["new"]; !ok {
+		t.Fatal("rename was not recovered")
+	}
+	if _, ok := recovered.Profiles["old"]; ok {
+		t.Fatal("old profile remains")
+	}
+	if _, err := os.Stat(journal); !os.IsNotExist(err) {
+		t.Fatalf("rename journal remains: %v", err)
+	}
+	stopped := runCaptured(t, upgradeCommand(t, storage, "daemon", "stop"))
+	if !stopped.Status.Success() {
+		t.Fatal(stopped.Stderr)
+	}
 }

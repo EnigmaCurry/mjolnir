@@ -1,4 +1,4 @@
-=== search hits on each tab (120x40) ===
+=== suspended search hit (120x40) ===
 ╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────────────────────────╮
 │ default                            ≡ ││                                                                              │
 ╰──────────────────────────────────────╯│                                                                              │
@@ -6,11 +6,10 @@
 │ Create                                                                                                               │
 │         ╭ × Sessions ──────────────────────────────────────────────────────────────────────────────────────╮         │
 │  Prior  │                                                                                                  │         │
-│         │  Live · 0   Suspended · 1   Import · 2   Archived · 1                                            │         │
+│         │  Live · 0   Suspended · 1   Import   Archived                                                    │         │
 │No sess  │                                                                                                  │         │
 │Create   │ Search: the phrase                                                                               │         │
-│         │                                                                                                  │         │
-│         │ ☐ User messages only                                                                             │         │
+│         │ ☐ User messages only    Sort: Best match                                                         │         │
 │         │                                                                                                  │         │
 │         │ ╭ 1 match · ? Syncing session index… ──────────────────────────────────────────────────────────╮ │         │
 │         │ │  PROFILE         TARGET                    LAST ACTIVE     SESSION                           │ │         │
@@ -24,23 +23,24 @@
 │         │ ╭ Transcript · no hits ────────────────────────────────────────────────────────────────────────╮ │         │
 │         │ │Loading the matching passages…                                                                │ │         │
 │         │ │                                                                                              │ │         │
+│         │ │                                                                                              │ │         │
 │         │ │                                                                                              │ │  ───────╯
 │         │ │                                                                                              │ │  ───────╮
-│         │ │                                                                                              │ │         │
 │         │ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │         │
+│         │                                                                                                  │         │
 │         │                                                                                                  │  ───────╯
-│         │                                                                                                  │   ▁   ▄ ╮
-│         │                                 hel · Publication status unknown                                 │  achine │
-│         │                                                                                                  │  ───────╯
-│         │   Cancel     Destroy     Resume                                                                  │   ▁   ▄ ╮
-│         ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯         │
+│         │                                 hel · Publication status unknown                                 │   ▁   ▄ ╮
+│         │                                                                                                  │  achine │
+│         │   Cancel     Destroy     Resume                                                                  │  ───────╯
+│         ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯   ▁   ▄ ╮
 │                                                                                                                      │
 │                                                                                                                      │
+│                                      ││OPENAI                                                                        │
 │                                      ││ + 2 refreshing…                                                              │
 ╰──────────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────╯
 / search (filter a/b/w/i/d) · Tab pane │ ctrl+b then c create · g sessions · a read · b panes · q detach · : / ? palette
-tab hit counts: [0, 1, 2, 1]
-=== search result on another tab (120x40) ===
+tab hit counts: [0, 1, 0, 0]
+=== import search hit (120x40) ===
 ╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────────────────────────╮
 │ default                            ≡ ││                                                                              │
 ╰──────────────────────────────────────╯│                                                                              │
@@ -48,41 +48,124 @@ tab hit counts: [0, 1, 2, 1]
 │ Create                                                                                                               │
 │         ╭ × Sessions ──────────────────────────────────────────────────────────────────────────────────────╮         │
 │  Prior  │                                                                                                  │         │
-│         │  Live · 0   Suspended · 0   Import · 1   Archived · 0                                            │         │
+│         │  Live · 0   Suspended   Import · 1   Archived                                                    │         │
 │No sess  │                                                                                                  │         │
 │Create   │ Search: the phrase                                                                               │         │
+│         │ ☐ User messages only    Sort: Best match                                                         │         │
 │         │                                                                                                  │         │
-│         │ ☐ User messages only                                                                             │         │
-│         │                                                                                                  │         │
-│         │ ╭ 0 matches · ? Syncing session index… ────────────────────────────────────────────────────────╮ │         │
+│         │ ╭ 1 match · ? Syncing session index… ──────────────────────────────────────────────────────────╮ │         │
 │         │ │  PROFILE         TARGET                    LAST ACTIVE     SESSION                           │ │         │
-│         │ │No matches here · 1 on Import                                                                 │ │         │
+│         │ │codex-1         local/hel                 just now        Native alpha                        │ │         │
 │         │ │                                                                                              │ │         │
 │         │ │                                                                                              │ │         │
 │         │ │                                                                                              │ │         │
 │         │ │                                                                                              │ │         │
-│         │ │                                                                                              │ │         │
-│         │ │                                                                                              │ │         │
-│         │ │                                                                                              │ │         │
+│         │ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │         │
+│         │                                                                                                  │         │
+│         │ ╭ Transcript · no hits ────────────────────────────────────────────────────────────────────────╮ │         │
+│         │ │Loading the matching passages…                                                                │ │         │
 │         │ │                                                                                              │ │         │
 │         │ │                                                                                              │ │         │
 │         │ │                                                                                              │ │  ───────╯
 │         │ │                                                                                              │ │  ───────╮
-│         │ │                                                                                              │ │         │
 │         │ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │         │
+│         │                                                                                                  │         │
 │         │                                                                                                  │  ───────╯
-│         │                                                                                                  │   ▁   ▄ ╮
+│         │                                  master · 1.0KB · ~/Projects/hel                                 │   ▁   ▄ ╮
 │         │                                                                                                  │  achine │
-│         │                                                                                                  │  ───────╯
-│         │   Cancel     Destroy     Resume                                                                  │   ▁   ▄ ╮
-│         ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯         │
+│         │   Cancel     Import                                                                              │  ───────╯
+│         ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯   ▁   ▄ ╮
 │                                                                                                                      │
 │                                                                                                                      │
+│                                      ││OPENAI                                                                        │
 │                                      ││ + 2 refreshing…                                                              │
 ╰──────────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────╯
 / search (filter a/b/w/i/d) · Tab pane │ ctrl+b then c create · g sessions · a read · b panes · q detach · : / ? palette
 tab hit counts after refresh: [0, 0, 1, 0]
-empty tab message: "No matches here · 1 on Import"
+=== history search best match (120x40) ===
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────────────────────────╮
+│ default                            ≡ ││                                                                              │
+╰──────────────────────────────────────╯│                                                                              │
+╭ Sessio                                                                                                               │
+│ Create                                                                                                               │
+│         ╭ × Sessions ──────────────────────────────────────────────────────────────────────────────────────╮         │
+│  Prior  │                                                                                                  │         │
+│         │  Live · 0   Suspended   Import · 2   Archived                                                    │         │
+│No sess  │                                                                                                  │         │
+│Create   │ Search: the phrase                                                                               │         │
+│         │ ☐ User messages only    Sort: Best match                                                         │         │
+│         │                                                                                                  │         │
+│         │ ╭ 2 matches · ? Syncing session index… ────────────────────────────────────────────────────────╮ │         │
+│         │ │  PROFILE         TARGET                    LAST ACTIVE     SESSION                           │ │         │
+│         │ │codex-1         local/hel                 just now        Native beta                         │ │         │
+│         │ │codex-1         local/hel                 just now        Native alpha                        │ │         │
+│         │ │                                                                                              │ │         │
+│         │ │                                                                                              │ │         │
+│         │ │                                                                                              │ │         │
+│         │ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │         │
+│         │                                                                                                  │         │
+│         │ ╭ Transcript · no hits ────────────────────────────────────────────────────────────────────────╮ │         │
+│         │ │Loading the matching passages…                                                                │ │         │
+│         │ │                                                                                              │ │         │
+│         │ │                                                                                              │ │         │
+│         │ │                                                                                              │ │  ───────╯
+│         │ │                                                                                              │ │  ───────╮
+│         │ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │         │
+│         │                                                                                                  │         │
+│         │                                                                                                  │  ───────╯
+│         │                                  master · 1.0KB · ~/Projects/hel                                 │   ▁   ▄ ╮
+│         │                                                                                                  │  achine │
+│         │   Cancel     Import                                                                              │  ───────╯
+│         ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯   ▁   ▄ ╮
+│                                                                                                                      │
+│                                                                                                                      │
+│                                      ││OPENAI                                                                        │
+│                                      ││ + 2 refreshing…                                                              │
+╰──────────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────╯
+/ search (filter a/b/w/i/d) · Tab pane │ ctrl+b then c create · g sessions · a read · b panes · q detach · : / ? palette
+history sort action: SearchArchivedSessions { request_id: 3, query: "the phrase", user_only: false, most_recent: true, tab: "import" }
+history sort started a new search: true
+=== history search most recent (120x40) ===
+╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────────────────────────╮
+│ default                            ≡ ││                                                                              │
+╰──────────────────────────────────────╯│                                                                              │
+╭ Sessio                                                                                                               │
+│ Create                                                                                                               │
+│         ╭ × Sessions ──────────────────────────────────────────────────────────────────────────────────────╮         │
+│  Prior  │                                                                                                  │         │
+│         │  Live · 0   Suspended   Import · 2   Archived                                                    │         │
+│No sess  │                                                                                                  │         │
+│Create   │ Search: the phrase                                                                               │         │
+│         │ ☐ User messages only    Sort: Most recent                                                        │         │
+│         │                                                                                                  │         │
+│         │ ╭ 2 matches · ? Syncing session index… ────────────────────────────────────────────────────────╮ │         │
+│         │ │  PROFILE         TARGET                    LAST ACTIVE     SESSION                           │ │         │
+│         │ │codex-1         local/hel                 Sep 2, 2026     Native alpha                        │ │         │
+│         │ │codex-1         local/hel                 Sep 3, 2026     Native beta                         │ │         │
+│         │ │                                                                                              │ │         │
+│         │ │                                                                                              │ │         │
+│         │ │                                                                                              │ │         │
+│         │ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │         │
+│         │                                                                                                  │         │
+│         │ ╭ Transcript · no hits ────────────────────────────────────────────────────────────────────────╮ │         │
+│         │ │Loading the matching passages…                                                                │ │         │
+│         │ │                                                                                              │ │         │
+│         │ │                                                                                              │ │         │
+│         │ │                                                                                              │ │  ───────╯
+│         │ │                                                                                              │ │  ───────╮
+│         │ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │         │
+│         │                                                                                                  │         │
+│         │                                                                                                  │  ───────╯
+│         │                                  master · 1.0KB · ~/Projects/hel                                 │   ▁   ▄ ╮
+│         │                                                                                                  │  achine │
+│         │   Cancel     Import                                                                              │  ───────╯
+│         ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯   ▁   ▄ ╮
+│                                                                                                                      │
+│                                                                                                                      │
+│                                      ││OPENAI                                                                        │
+│                                      ││ + 2 refreshing…                                                              │
+╰──────────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────╯
+/ search (filter a/b/w/i/d) · Tab pane │ ctrl+b then c create · g sessions · a read · b panes · q detach · : / ? palette
 === preview opens at first matching passage (120x40) ===
 ╭ Workspaces ──────── ✦ MJOLNIR vX.Y.Z ╮╭ Conversation ────────────────────────────────────────────────────────────────╮
 │ default                            ≡ ││                                                                              │
@@ -91,11 +174,10 @@ empty tab message: "No matches here · 1 on Import"
 │ Create                                                                                                               │
 │         ╭ × Sessions ──────────────────────────────────────────────────────────────────────────────────────╮         │
 │  Prior  │                                                                                                  │         │
-│         │  Live · 0   Suspended · 0   Import · 0   Archived · 3                                            │         │
+│         │  Live · 0   Suspended   Import   Archived · 3                                                    │         │
 │No sess  │                                                                                                  │         │
 │Create   │ Search: needle                                                                                   │         │
-│         │                                                                                                  │         │
-│         │ ☐ User messages only                                                                             │         │
+│         │ ☐ User messages only    Sort: Best match                                                         │         │
 │         │                                                                                                  │         │
 │         │ ╭ 3 matches · ? Syncing session index… ────────────────────────────────────────────────────────╮ │         │
 │         │ │  PROFILE         TARGET                    LAST ACTIVE     SESSION                           │ │         │
@@ -109,18 +191,19 @@ empty tab message: "No matches here · 1 on Import"
 │         │ ╭ Transcript · hit 1/2 ─────────────────────────────────────────────────────────────────[↑]─[↓]╮ │         │
 │         │ │User: needle                                                                                  ▐ │         │
 │         │ │                                                                                              │ │         │
-│         │ │Assistant: filler line 0                                                                      │ │  ───────╯
-│         │ │filler line 1                                                                                 │ │  ───────╮
-│         │ │filler line 2                                                                                 │ │         │
+│         │ │Assistant: filler line 0                                                                      │ │         │
+│         │ │filler line 1                                                                                 │ │  ───────╯
+│         │ │filler line 2                                                                                 │ │  ───────╮
 │         │ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │         │
+│         │                                                                                                  │         │
 │         │                                                                                                  │  ───────╯
-│         │                                                                                                  │   ▁   ▄ ╮
-│         │                          archived · 7 messages · the last thing it said                          │  achine │
-│         │                                                                                                  │  ───────╯
-│         │   Cancel     Restore                                                                             │   ▁   ▄ ╮
-│         ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯         │
+│         │                          archived · 7 messages · the last thing it said                          │   ▁   ▄ ╮
+│         │                                                                                                  │  achine │
+│         │   Cancel     Restore                                                                             │  ───────╯
+│         ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯   ▁   ▄ ╮
 │                                                                                                                      │
 │                                                                                                                      │
+│                                      ││OPENAI                                                                        │
 │                                      ││ + 2 refreshing…                                                              │
 ╰──────────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────╯
 / search (filter a/b/w/i/d) · Tab pane │ ctrl+b then c create · g sessions · a read · b panes · q detach · : / ? palette
@@ -132,11 +215,10 @@ empty tab message: "No matches here · 1 on Import"
 │ Create                                                                                                               │
 │         ╭ × Sessions ──────────────────────────────────────────────────────────────────────────────────────╮         │
 │  Prior  │                                                                                                  │         │
-│         │  Live · 0   Suspended · 0   Import · 0   Archived · 3                                            │         │
+│         │  Live · 0   Suspended   Import   Archived · 3                                                    │         │
 │No sess  │                                                                                                  │         │
 │Create   │ Search: needle                                                                                   │         │
-│         │                                                                                                  │         │
-│         │ ☐ User messages only                                                                             │         │
+│         │ ☐ User messages only    Sort: Best match                                                         │         │
 │         │                                                                                                  │         │
 │         │ ╭ 3 matches · ? Syncing session index… ────────────────────────────────────────────────────────╮ │         │
 │         │ │  PROFILE         TARGET                    LAST ACTIVE     SESSION                           │ │         │
@@ -150,18 +232,19 @@ empty tab message: "No matches here · 1 on Import"
 │         │ ╭ Transcript · hit 2/2 ─────────────────────────────────────────────────────────────────[↑]─[↓]╮ │         │
 │         │ │filler line 57                                                                                │ │         │
 │         │ │filler line 58                                                                                │ │         │
-│         │ │filler line 59                                                                                │ │  ───────╯
-│         │ │needle                                                                                        │ │  ───────╮
-│         │ │*[… 2 messages omitted …]*                                                                    ▐ │         │
+│         │ │filler line 59                                                                                │ │         │
+│         │ │needle                                                                                        │ │  ───────╯
+│         │ │*[… 2 messages omitted …]*                                                                    ▐ │  ───────╮
 │         │ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │         │
+│         │                                                                                                  │         │
 │         │                                                                                                  │  ───────╯
-│         │                                                                                                  │   ▁   ▄ ╮
-│         │                          archived · 7 messages · the last thing it said                          │  achine │
-│         │                                                                                                  │  ───────╯
-│         │   Cancel     Restore                                                                             │   ▁   ▄ ╮
-│         ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯         │
+│         │                          archived · 7 messages · the last thing it said                          │   ▁   ▄ ╮
+│         │                                                                                                  │  achine │
+│         │   Cancel     Restore                                                                             │  ───────╯
+│         ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯   ▁   ▄ ╮
 │                                                                                                                      │
 │                                                                                                                      │
+│                                      ││OPENAI                                                                        │
 │                                      ││ + 2 refreshing…                                                              │
 ╰──────────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────╯
 / search (filter a/b/w/i/d) · Tab pane │ ctrl+b then c create · g sessions · a read · b panes · q detach · : / ? palette
@@ -173,11 +256,10 @@ empty tab message: "No matches here · 1 on Import"
 │ Create                                                                                                               │
 │         ╭ × Sessions ──────────────────────────────────────────────────────────────────────────────────────╮         │
 │  Prior  │                                                                                                  │         │
-│         │  Live · 0   Suspended · 0   Import · 0   Archived · 3                                            │         │
+│         │  Live · 0   Suspended   Import   Archived · 3                                                    │         │
 │No sess  │                                                                                                  │         │
 │Create   │ Search: needle                                                                                   │         │
-│         │                                                                                                  │         │
-│         │ ☐ User messages only                                                                             │         │
+│         │ ☐ User messages only    Sort: Best match                                                         │         │
 │         │                                                                                                  │         │
 │         │ ╭ 3 matches · ? Syncing session index… ────────────────────────────────────────────────────────╮ │         │
 │         │ │  PROFILE         TARGET                    LAST ACTIVE     SESSION                           │ │         │
@@ -191,18 +273,19 @@ empty tab message: "No matches here · 1 on Import"
 │         │ ╭ Transcript · hit 1/2 ─────────────────────────────────────────────────────────────────[↑]─[↓]╮ │         │
 │         │ │User: needle                                                                                  ▐ │         │
 │         │ │                                                                                              │ │         │
-│         │ │Assistant: filler line 0                                                                      │ │  ───────╯
-│         │ │filler line 1                                                                                 │ │  ───────╮
-│         │ │filler line 2                                                                                 │ │         │
+│         │ │Assistant: filler line 0                                                                      │ │         │
+│         │ │filler line 1                                                                                 │ │  ───────╯
+│         │ │filler line 2                                                                                 │ │  ───────╮
 │         │ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │         │
+│         │                                                                                                  │         │
 │         │                                                                                                  │  ───────╯
-│         │                                                                                                  │   ▁   ▄ ╮
-│         │                          archived · 7 messages · the last thing it said                          │  achine │
-│         │                                                                                                  │  ───────╯
-│         │   Cancel     Restore                                                                             │   ▁   ▄ ╮
-│         ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯         │
+│         │                          archived · 7 messages · the last thing it said                          │   ▁   ▄ ╮
+│         │                                                                                                  │  achine │
+│         │   Cancel     Restore                                                                             │  ───────╯
+│         ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯   ▁   ▄ ╮
 │                                                                                                                      │
 │                                                                                                                      │
+│                                      ││OPENAI                                                                        │
 │                                      ││ + 2 refreshing…                                                              │
 ╰──────────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────╯
 / search (filter a/b/w/i/d) · Tab pane │ ctrl+b then c create · g sessions · a read · b panes · q detach · : / ? palette
@@ -214,11 +297,10 @@ empty tab message: "No matches here · 1 on Import"
 │ Create                                                                                                               │
 │         ╭ × Sessions ──────────────────────────────────────────────────────────────────────────────────────╮         │
 │  Prior  │                                                                                                  │         │
-│         │  Live · 0   Suspended · 0   Import · 0   Archived · 3                                            │         │
+│         │  Live · 0   Suspended   Import   Archived · 3                                                    │         │
 │No sess  │                                                                                                  │         │
 │Create   │ Search: needle                                                                                   │         │
-│         │                                                                                                  │         │
-│         │ ☐ User messages only                                                                             │         │
+│         │ ☐ User messages only    Sort: Best match                                                         │         │
 │         │                                                                                                  │         │
 │         │ ╭ 3 matches · ? Syncing session index… ────────────────────────────────────────────────────────╮ │         │
 │         │ │  PROFILE         TARGET                    LAST ACTIVE     SESSION                           │ │         │
@@ -232,18 +314,19 @@ empty tab message: "No matches here · 1 on Import"
 │         │ ╭ Transcript · hit 2/2 ─────────────────────────────────────────────────────────────────[↑]─[↓]╮ │         │
 │         │ │filler line 57                                                                                │ │         │
 │         │ │filler line 58                                                                                │ │         │
-│         │ │filler line 59                                                                                │ │  ───────╯
-│         │ │needle                                                                                        │ │  ───────╮
-│         │ │*[… 2 messages omitted …]*                                                                    ▐ │         │
+│         │ │filler line 59                                                                                │ │         │
+│         │ │needle                                                                                        │ │  ───────╯
+│         │ │*[… 2 messages omitted …]*                                                                    ▐ │  ───────╮
 │         │ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │         │
+│         │                                                                                                  │         │
 │         │                                                                                                  │  ───────╯
-│         │                                                                                                  │   ▁   ▄ ╮
-│         │                          archived · 7 messages · the last thing it said                          │  achine │
-│         │                                                                                                  │  ───────╯
-│         │   Cancel     Restore                                                                             │   ▁   ▄ ╮
-│         ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯         │
+│         │                          archived · 7 messages · the last thing it said                          │   ▁   ▄ ╮
+│         │                                                                                                  │  achine │
+│         │   Cancel     Restore                                                                             │  ───────╯
+│         ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯   ▁   ▄ ╮
 │                                                                                                                      │
 │                                                                                                                      │
+│                                      ││OPENAI                                                                        │
 │                                      ││ + 2 refreshing…                                                              │
 ╰──────────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────╯
 / search (filter a/b/w/i/d) · Tab pane │ ctrl+b then c create · g sessions · a read · b panes · q detach · : / ? palette
@@ -258,8 +341,7 @@ empty tab message: "No matches here · 1 on Import"
 │         │  Live   Suspended   Import   Archived                                                            │         │
 │No sess  │                                                                                                  │         │
 │Create   │ Search:                                                                                          │         │
-│         │                                                                                                  │         │
-│         │ ☐ User messages only                                                                             │         │
+│         │ ☐ User messages only    Sort: Best match                                                         │         │
 │         │                                                                                                  │         │
 │         │ ╭ Archived sessions · newest first · ? Syncing session index… ─────────────────────────────────╮ │         │
 │         │ │  PROFILE         TARGET                    LAST ACTIVE     SESSION                           │ │         │
@@ -273,18 +355,19 @@ empty tab message: "No matches here · 1 on Import"
 │         │ ╭ Archived transcript ─────────────────────────────────────────────────────────────────────────╮ │         │
 │         │ │Loading the archived transcript…                                                              │ │         │
 │         │ │                                                                                              │ │         │
+│         │ │                                                                                              │ │         │
 │         │ │                                                                                              │ │  ───────╯
 │         │ │                                                                                              │ │  ───────╮
-│         │ │                                                                                              │ │         │
 │         │ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │         │
+│         │                                                                                                  │         │
 │         │                                                                                                  │  ───────╯
-│         │                                                                                                  │   ▁   ▄ ╮
-│         │                          archived · 7 messages · the last thing it said                          │  achine │
-│         │                                                                                                  │  ───────╯
-│         │   Cancel     Restore                                                                             │   ▁   ▄ ╮
-│         ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯         │
+│         │                          archived · 7 messages · the last thing it said                          │   ▁   ▄ ╮
+│         │                                                                                                  │  achine │
+│         │   Cancel     Restore                                                                             │  ───────╯
+│         ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯   ▁   ▄ ╮
 │                                                                                                                      │
 │                                                                                                                      │
+│                                      ││OPENAI                                                                        │
 │                                      ││ + 2 refreshing…                                                              │
 ╰──────────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────╯
 / search (filter a/b/w/i/d) · Tab pane │ ctrl+b then c create · g sessions · a read · b panes · q detach · : / ? palette
@@ -297,11 +380,10 @@ briefing request action: None
 │ Create                                                                                                               │
 │         ╭ × Sessions ──────────────────────────────────────────────────────────────────────────────────────╮         │
 │  Prior  │                                                                                                  │         │
-│         │  Live · 0   Suspended · 0   Import · 0   Archived · 1                                            │         │
+│         │  Live · 0   Suspended   Import   Archived · 1                                                    │         │
 │No sess  │                                                                                                  │         │
 │Create   │ Search: needle                                                                                   │         │
-│         │                                                                                                  │         │
-│         │ ☐ User messages only                                                                             │         │
+│         │ ☐ User messages only    Sort: Best match                                                         │         │
 │         │                                                                                                  │         │
 │         │ ╭ 1 match · ? Syncing session index… ──────────────────────────────────────────────────────────╮ │         │
 │         │ │  PROFILE         TARGET                    LAST ACTIVE     SESSION                           │ │         │
@@ -315,18 +397,19 @@ briefing request action: None
 │         │ ╭ Transcript · no hits ────────────────────────────────────────────────────────────────────────╮ │         │
 │         │ │Loading the matching passages…                                                                │ │         │
 │         │ │                                                                                              │ │         │
+│         │ │                                                                                              │ │         │
 │         │ │                                                                                              │ │  ───────╯
 │         │ │                                                                                              │ │  ───────╮
-│         │ │                                                                                              │ │         │
 │         │ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │         │
+│         │                                                                                                  │         │
 │         │                                                                                                  │  ───────╯
-│         │                                                                                                  │   ▁   ▄ ╮
-│         │                          archived · 7 messages · the last thing it said                          │  achine │
-│         │                                                                                                  │  ───────╯
-│         │   Cancel     Restore                                                                             │   ▁   ▄ ╮
-│         ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯         │
+│         │                          archived · 7 messages · the last thing it said                          │   ▁   ▄ ╮
+│         │                                                                                                  │  achine │
+│         │   Cancel     Restore                                                                             │  ───────╯
+│         ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯   ▁   ▄ ╮
 │                                                                                                                      │
 │                                                                                                                      │
+│                                      ││OPENAI                                                                        │
 │                                      ││ + 2 refreshing…                                                              │
 ╰──────────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────╯
 / search (filter a/b/w/i/d) · Tab pane │ ctrl+b then c create · g sessions · a read · b panes · q detach · : / ? palette
@@ -342,11 +425,10 @@ new query request action: LoadArchivedHits { wiki_id: "archive-0", query: "other
 │ Create                                                                                                               │
 │         ╭ × Sessions ──────────────────────────────────────────────────────────────────────────────────────╮         │
 │  Prior  │                                                                                                  │         │
-│         │  Live · 0   Suspended · 0   Import · 0   Archived · 1                                            │         │
+│         │  Live · 0   Suspended   Import   Archived · 1                                                    │         │
 │No sess  │                                                                                                  │         │
 │Create   │ Search: other                                                                                    │         │
-│         │                                                                                                  │         │
-│         │ ☐ User messages only                                                                             │         │
+│         │ ☐ User messages only    Sort: Best match                                                         │         │
 │         │                                                                                                  │         │
 │         │ ╭ 1 match · ? Syncing session index… ──────────────────────────────────────────────────────────╮ │         │
 │         │ │  PROFILE         TARGET                    LAST ACTIVE     SESSION                           │ │         │
@@ -360,18 +442,19 @@ new query request action: LoadArchivedHits { wiki_id: "archive-0", query: "other
 │         │ ╭ Transcript · no hits ────────────────────────────────────────────────────────────────────────╮ │         │
 │         │ │Loading the matching passages…                                                                │ │         │
 │         │ │                                                                                              │ │         │
+│         │ │                                                                                              │ │         │
 │         │ │                                                                                              │ │  ───────╯
 │         │ │                                                                                              │ │  ───────╮
-│         │ │                                                                                              │ │         │
 │         │ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │         │
+│         │                                                                                                  │         │
 │         │                                                                                                  │  ───────╯
-│         │                                                                                                  │   ▁   ▄ ╮
-│         │                          archived · 7 messages · the last thing it said                          │  achine │
-│         │                                                                                                  │  ───────╯
-│         │   Cancel     Restore                                                                             │   ▁   ▄ ╮
-│         ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯         │
+│         │                          archived · 7 messages · the last thing it said                          │   ▁   ▄ ╮
+│         │                                                                                                  │  achine │
+│         │   Cancel     Restore                                                                             │  ───────╯
+│         ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯   ▁   ▄ ╮
 │                                                                                                                      │
 │                                                                                                                      │
+│                                      ││OPENAI                                                                        │
 │                                      ││ + 2 refreshing…                                                              │
 ╰──────────────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────╯
 / search (filter a/b/w/i/d) · Tab pane │ ctrl+b then c create · g sessions · a read · b panes · q detach · : / ? palette

@@ -4,10 +4,12 @@
 //
 // Connection-local triggers collect affected keys, including cascading
 // deletes and writes made through another connection on the writer's
-// goroutine. Keys are hints, never commit receipts: after the operation
-// returns we read committed rows and publish only actual differences. A
-// rolled-back transaction therefore cannot publish a change. Nothing is added
-// to the durable schema.
+// goroutine. Keys are hints, never commit receipts: before a transaction
+// commits we read the changed rows through it, refuse the commit if they do
+// not make a valid state, and publish only actual differences once the
+// operation returns. A rolled-back transaction therefore cannot publish a
+// change, and an invalid change cannot commit. Nothing is added to the
+// durable schema.
 
 package store
 
@@ -17,98 +19,117 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"reflect"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
-	"weak"
 
 	"modernc.org/sqlite"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 )
 
-// pendingChanges is the change collector of one accepted writer job: the
-// (kind, key) pairs its writes touched in the store at path.
-type pendingChanges struct {
-	path string
-	keys map[[2]string]struct{}
+// writerOperation is one accepted writer job: the (kind, key) pairs its
+// writes touched in the store at path, and what the job will publish.
+//
+// Each transaction of the job computes the next publication from its own
+// uncommitted view of the store, so the state that is checked, the state
+// that commits and the state that is published are the same. A change the
+// check rejects is rolled back and its caller gets the error: nothing
+// invalid is stored, and the writer keeps serving.
+type writerOperation struct {
+	label        string
+	path         string
+	sessionsRoot string
+	previous     *CommittedState
+	// keys and unchecked are guarded by pending. unchecked holds the
+	// connections whose open transaction changed a published record since it
+	// was last checked.
+	keys      map[[2]string]struct{}
+	unchecked map[int64]struct{}
+	// committing covers one transaction's check, its commit and next, so two
+	// connections cannot record their results out of commit order. The
+	// holder already has SQLite's write lock.
+	committing sync.Mutex
+	// next is what the job's commits so far publish, nil for no change.
+	next  *CommittedState
+	wakes committedMailboxWakes
 }
 
 // pending is Rust's thread-local PENDING. A writer runs one job at a time for
-// its store, so the collector of the job in progress is kept per store path.
+// its store, so the job in progress is kept per store path.
 var pending = struct {
 	sync.Mutex
-	byPath map[string]*pendingChanges
-}{byPath: map[string]*pendingChanges{}}
+	byPath map[string]*writerOperation
+}{byPath: map[string]*writerOperation{}}
 
 // changedRecordFunction is the SQL function the observer triggers call.
 //
 // Rust registers mj_changed_record(kind, key) on each connection as a
 // closure over that connection's store path. modernc.org/sqlite registers
 // functions for every connection the driver opens, so the Go function takes
-// the path as a leading argument: each connection's temporary triggers pass
-// the identifier observedStoreID gave its path. The triggers and the
-// function exist only on the connection, never in the durable schema.
+// the connection as a leading argument: each connection's temporary triggers
+// pass the number observeConnection gave it. The triggers and the function
+// exist only on the connection, never in the durable schema.
 const changedRecordFunction = "mj_changed_record"
 
 func init() {
 	sqlite.MustRegisterScalarFunction(changedRecordFunction, 3, changedRecord)
 }
 
-// observedStores numbers the store paths observeConnection has seen, so a
-// trigger names its store without quoting a path into SQL.
-var observedStores = struct {
-	sync.Mutex
-	ids   map[string]int64
-	paths []string
-}{ids: map[string]int64{}}
-
-func observedStoreID(path string) int64 {
-	observedStores.Lock()
-	defer observedStores.Unlock()
-	if id, ok := observedStores.ids[path]; ok {
-		return id
-	}
-	id := int64(len(observedStores.paths))
-	observedStores.paths = append(observedStores.paths, path)
-	observedStores.ids[path] = id
-	return id
+// observedConnection is what the triggers and hooks of one connection know
+// about it.
+type observedConnection struct {
+	id   int64
+	path string
+	// outside is set while a lone statement runs that began when no writer
+	// job was in progress. It belongs to no job, also when one starts while
+	// the statement waits for the write lock. Guarded by pending.
+	outside bool
 }
 
-func observedStorePath(id int64) (string, bool) {
-	observedStores.Lock()
-	defer observedStores.Unlock()
-	if id < 0 || id >= int64(len(observedStores.paths)) {
-		return "", false
-	}
-	return observedStores.paths[id], true
-}
-
-// observedConnections is the store path of each observed connection, so
-// finishOperation takes the collector of the store its writer runs on (in
-// Rust the writer thread's single PENDING). An entry goes away with its
-// connection.
+// observedConnections finds a connection by the number its triggers pass. An
+// entry goes away with its connection.
 var observedConnections = struct {
 	sync.Mutex
-	paths map[weak.Pointer[Connection]]string
-}{paths: map[weak.Pointer[Connection]]string{}}
+	last int64
+	byID map[int64]*observedConnection
+}{byID: map[int64]*observedConnection{}}
 
-func observedConnectionPath(connection *Connection) (string, bool) {
-	observedConnections.Lock()
-	defer observedConnections.Unlock()
-	path, ok := observedConnections.paths[weak.Make(connection)]
-	return path, ok
+// operation is the writer job the connection's writes belong to, nil outside
+// one. The caller holds pending.
+func (o *observedConnection) operation() *writerOperation {
+	if o.outside {
+		return nil
+	}
+	return pending.byPath[o.path]
+}
+
+// beginOutsideJobs decides, once for a lone statement, whether it belongs to
+// a writer job. It reports true when it does not; endOutsideJobs then ends
+// the statement.
+func (o *observedConnection) beginOutsideJobs() bool {
+	pending.Lock()
+	defer pending.Unlock()
+	o.outside = o.operation() == nil
+	return o.outside
+}
+
+func (o *observedConnection) endOutsideJobs() {
+	pending.Lock()
+	defer pending.Unlock()
+	o.outside = false
 }
 
 // changedRecord records one changed (kind, key) for the job in progress on
 // the store its trigger observes; outside a job it does nothing.
 func changedRecord(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
-	store, ok := args[0].(int64)
+	id, ok := args[0].(int64)
 	if !ok {
-		return nil, fmt.Errorf("%s: invalid store argument %T", changedRecordFunction, args[0])
+		return nil, fmt.Errorf("%s: invalid connection argument %T", changedRecordFunction, args[0])
 	}
 	kind, err := changedRecordText(args[1])
 	if err != nil {
@@ -118,14 +139,17 @@ func changedRecord(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value
 	if err != nil {
 		return nil, err
 	}
-	path, ok := observedStorePath(store)
-	if !ok {
+	observedConnections.Lock()
+	observed := observedConnections.byID[id]
+	observedConnections.Unlock()
+	if observed == nil {
 		return int64(0), nil
 	}
 	pending.Lock()
 	defer pending.Unlock()
-	if changes := pending.byPath[path]; changes != nil && changes.path == path {
-		changes.keys[[2]string{kind, key}] = struct{}{}
+	if operation := observed.operation(); operation != nil {
+		operation.keys[[2]string{kind, key}] = struct{}{}
+		operation.unchecked[id] = struct{}{}
 	}
 	return int64(0), nil
 }
@@ -179,18 +203,18 @@ var observedTables = [][3]string{
 // collector is active only inside an accepted writer job and only for that
 // job's database path.
 func observeConnection(connection *Connection, path string) error {
-	store := observedStoreID(path)
-	key := weak.Make(connection)
 	observedConnections.Lock()
-	observedConnections.paths[key] = path
+	observedConnections.last++
+	observed := &observedConnection{id: observedConnections.last, path: path}
+	observedConnections.byID[observed.id] = observed
 	observedConnections.Unlock()
-	runtime.AddCleanup(connection, func(key weak.Pointer[Connection]) {
+	runtime.AddCleanup(connection, func(id int64) {
 		observedConnections.Lock()
-		delete(observedConnections.paths, key)
+		delete(observedConnections.byID, id)
 		observedConnections.Unlock()
-	}, key)
-	for _, observed := range observedTables {
-		table, kind, column := observed[0], observed[1], observed[2]
+	}, observed.id)
+	for _, entry := range observedTables {
+		table, kind, column := entry[0], entry[1], entry[2]
 		// Observe tables that exist; opening a connection must not depend
 		// on an unrelated optional table. Its own read/write still reports
 		// damage.
@@ -228,7 +252,7 @@ func observeConnection(connection *Connection, path string) error {
 				default:
 					key = fmt.Sprintf("CAST(%s.%s AS TEXT)", reference, column)
 				}
-				fmt.Fprintf(&calls, "SELECT %s(%d, '%s', %s);", changedRecordFunction, store, kind, key)
+				fmt.Fprintf(&calls, "SELECT %s(%d, '%s', %s);", changedRecordFunction, observed.id, kind, key)
 			}
 			condition := ""
 			switch {
@@ -251,16 +275,123 @@ func observeConnection(connection *Connection, path string) error {
 			}
 		}
 	}
+	if err := connection.Raw(observed.hook); err != nil {
+		return err
+	}
+	connection.observed = observed
 	return nil
 }
 
-func beginOperation(path string) {
+// hook makes SQLite itself refuse a commit that skipped the check, such as a
+// write run through Query outside a transaction. The hooks cannot check the
+// change themselves: SQLite forbids a commit hook to use its connection.
+func (o *observedConnection) hook(driverConn any) error {
+	hooks, ok := driverConn.(sqlite.HookRegisterer)
+	if !ok {
+		return fmt.Errorf("the SQLite driver connection %T has no commit hook", driverConn)
+	}
+	hooks.RegisterCommitHook(func() int32 {
+		pending.Lock()
+		operation := o.operation()
+		refused := false
+		if operation != nil {
+			_, refused = operation.unchecked[o.id]
+		}
+		pending.Unlock()
+		if !refused {
+			return 0
+		}
+		slog.Error("a database write tried to commit without its state check; it was rolled back", "operation", operation.label)
+		return 1
+	})
+	hooks.RegisterRollbackHook(func() {
+		pending.Lock()
+		defer pending.Unlock()
+		if operation := o.operation(); operation != nil {
+			delete(operation.unchecked, o.id)
+		}
+	})
+	return nil
+}
+
+// operationToCheck is the writer job transaction belongs to, nil when the
+// commit has nothing to check. Once a job has changed a published record,
+// every later transaction that holds the write lock is checked too: part of a
+// record can come from a table that has no trigger of its own.
+func (c *Connection) operationToCheck(transaction *Transaction) *writerOperation {
+	if c.observed == nil {
+		return nil
+	}
+	pending.Lock()
+	defer pending.Unlock()
+	operation := c.observed.operation()
+	if operation == nil || len(operation.keys) == 0 {
+		return nil
+	}
+	if _, unchecked := operation.unchecked[c.observed.id]; !unchecked && !transaction.immediate {
+		return nil
+	}
+	return operation
+}
+
+// commitChecked commits transaction once the state it leaves is known to be
+// valid, and keeps that state for the job's publication.
+func (c *Connection) commitChecked(transaction *Transaction) error {
+	operation := c.operationToCheck(transaction)
+	if operation == nil {
+		return transaction.Tx.Commit()
+	}
+	operation.committing.Lock()
+	defer operation.committing.Unlock()
+	next, wakes, err := operation.prepare(transaction)
+	if err != nil {
+		// Some callers drop the error of a best-effort write.
+		slog.Error("a database write was refused and rolled back", "operation", operation.label, "error", err)
+		return errors.Join(
+			fmt.Errorf("database refused %s and rolled its change back: %w", operation.label, err),
+			transaction.Tx.Rollback(),
+		)
+	}
+	pending.Lock()
+	delete(operation.unchecked, c.observed.id)
+	pending.Unlock()
+	if err := transaction.Tx.Commit(); err != nil {
+		return err
+	}
+	operation.next, operation.wakes = next, wakes
+	return nil
+}
+
+func beginOperation(label, path string, previous *CommittedState) *writerOperation {
 	pending.Lock()
 	defer pending.Unlock()
 	if _, nested := pending.byPath[path]; nested {
 		panic("nested database writer operation")
 	}
-	pending.byPath[path] = &pendingChanges{path: path, keys: map[[2]string]struct{}{}}
+	operation := &writerOperation{
+		label:        label,
+		path:         path,
+		sessionsRoot: sessionsRootFor(path),
+		previous:     previous,
+		keys:         map[[2]string]struct{}{},
+		unchecked:    map[int64]struct{}{},
+	}
+	pending.byPath[path] = operation
+	return operation
+}
+
+// finish ends the job and returns what it publishes, nil when nothing
+// published changed.
+func (o *writerOperation) finish(connection *Connection) (*CommittedState, committedMailboxWakes, error) {
+	pending.Lock()
+	delete(pending.byPath, o.path)
+	pending.Unlock()
+	if !connection.isAutocommit() {
+		return nil, committedMailboxWakes{}, errors.New("writer job left a transaction open")
+	}
+	o.committing.Lock()
+	defer o.committing.Unlock()
+	return o.next, o.wakes, nil
 }
 
 type CommittedState struct {
@@ -269,19 +400,32 @@ type CommittedState struct {
 	RetiredContainerAllocations RetiredContainerAllocations
 	Moves                       core.SnapshotMap[string, core.MoveOperation]
 	NativeAgents                core.SnapshotMap[string, core.SnapshotMap[string, core.NativeAgentSummary]]
-	// StartupGroups is each session's latest startup group, keyed by
-	// session. A session with no group has no entry. API status readers ask
-	// this record instead of the store, and a change to it publishes a
-	// revision.
-	StartupGroups core.SnapshotMap[string, StartupGroupStatus]
-	// SubagentReports and Turns cache records only for retained (active,
-	// non-parked) sessions so historical stopped and parked children are read
-	// from SQLite on demand instead of remaining pinned in daemon memory.
+	// StartupGroups, SubagentReports and Turns cache records only for retained
+	// (active, non-parked) sessions so historical stopped and parked records
+	// are read from SQLite on demand instead of remaining pinned in daemon
+	// memory. A retained session with no record has no entry.
+	StartupGroups   core.SnapshotMap[string, StartupGroupStatus]
 	SubagentReports core.SnapshotMap[string, core.SubagentReport]
 	Turns           core.SnapshotMap[string, CommittedTurn]
 	// WaitRevisions: only this session's committed wait inputs advance this
 	// token.
 	WaitRevisions core.SnapshotMap[string, uint64]
+}
+
+// StartupStatus returns the published status when it is authoritative.
+// Offline readers and historical sessions must read SQLite instead.
+func (c *CommittedState) StartupStatus(sessionID string) (*StartupGroupStatus, bool) {
+	if c == nil {
+		return nil, false
+	}
+	record := c.State.Sessions.GetShared(sessionID)
+	if record == nil {
+		return nil, true
+	}
+	if !SessionRuntimeStateRetained(record) {
+		return nil, false
+	}
+	return c.StartupGroups.GetShared(sessionID), true
 }
 
 type CommittedTurn struct {
@@ -404,10 +548,54 @@ func committedTurnRead(connection Queryer, id string, previous *CommittedTurn) (
 	}, nil
 }
 
-// SessionRuntimeStateRetained reports whether a session's SubagentReports and
-// Turns entries are cached in CommittedState.
+// SessionRuntimeStateRetained reports whether a session's runtime records are
+// cached in CommittedState.
 func SessionRuntimeStateRetained(record *core.SessionRecord) bool {
 	return record != nil && record.State.IsActive() && record.State != core.SessionStateParked
+}
+
+// refreshRuntimeRecords returns IDs whose cached record changed or whose
+// durable inputs changed directly while their session was uncached.
+func refreshRuntimeRecords[T any](
+	sessions core.SnapshotMap[string, core.SessionRecord],
+	records *core.SnapshotMap[string, T],
+	retentionKeys, directKeys map[string]struct{},
+	load func(id string, previous *T) (*T, error),
+	equal func(a, b *T) bool,
+) ([]string, error) {
+	keys := directKeys
+	if len(retentionKeys) != 0 {
+		keys = maps.Clone(directKeys)
+		maps.Copy(keys, retentionKeys)
+	}
+	var changedIDs []string
+	for _, key := range slices.Sorted(maps.Keys(keys)) {
+		record := sessions.GetShared(key)
+		retained := SessionRuntimeStateRetained(record)
+		previous := records.GetShared(key)
+		var next *T
+		if retained {
+			var err error
+			next, err = load(key, previous)
+			if err != nil {
+				return nil, err
+			}
+		}
+		recordChanged := !equal(previous, next)
+		if recordChanged {
+			if next != nil {
+				records.InsertShared(key, *next)
+			} else {
+				records.RemoveShared(key)
+			}
+		} else if record != nil && !retained {
+			_, recordChanged = directKeys[key]
+		}
+		if recordChanged {
+			changedIDs = append(changedIDs, key)
+		}
+	}
+	return changedIDs, nil
 }
 
 // committedStateBootstrap is CommittedState::bootstrap: every published
@@ -418,61 +606,40 @@ func committedStateBootstrap(connection *Connection, sessionsRoot string) (*Comm
 		return nil, err
 	}
 	defer transaction.Rollback()
-	state, err := LoadStateWith(transaction, sessionsRoot)
-	if err != nil {
-		return nil, err
-	}
-	ids, err := committedStrings(transaction, "SELECT session_id FROM materialized_sessions")
+	var retainedIDs []string
+	state, err := loadStateWith(transaction, sessionsRoot, &retainedIDs)
 	if err != nil {
 		return nil, err
 	}
 	turns := core.NewSnapshotMap[string, CommittedTurn]()
-	for _, id := range ids {
-		if !SessionRuntimeStateRetained(state.Sessions.GetShared(id)) {
-			continue
-		}
-		turn, err := committedTurnRead(transaction, id, nil)
+	startupGroups := core.NewSnapshotMap[string, StartupGroupStatus]()
+	startupGroupStatement, err := transaction.Prepare(startupStatusQuery)
+	if err != nil {
+		return nil, err
+	}
+	defer startupGroupStatement.Close()
+	subagentReports := core.NewSnapshotMap[string, core.SubagentReport]()
+	for _, sessionID := range retainedIDs {
+		turn, err := committedTurnRead(transaction, sessionID, nil)
 		if err != nil {
 			return nil, err
 		}
 		if turn != nil {
-			turns.InsertShared(id, *turn)
+			turns.InsertShared(sessionID, *turn)
 		}
-	}
-	startupGroups := core.NewSnapshotMap[string, StartupGroupStatus]()
-	sessionIDs, err := committedStrings(transaction, `SELECT s.session_id FROM sessions s
-         WHERE EXISTS (SELECT 1 FROM startup_steps st WHERE st.session_id = s.session_id AND st.group_id IS NOT NULL)`)
-	if err != nil {
-		return nil, err
-	}
-	for _, sessionID := range sessionIDs {
-		if !state.Sessions.ContainsKey(sessionID) {
-			continue
-		}
-		group, err := loadLatestStartupStatusWith(transaction, sessionID)
+		group, err := loadStartupStatusWith(transaction, startupGroupStatement, sessionID, nil)
 		if err != nil {
 			return nil, err
 		}
 		if group != nil {
 			startupGroups.Insert(sessionID, *group)
 		}
-	}
-	subagentReports := core.NewSnapshotMap[string, core.SubagentReport]()
-	children, err := committedStrings(transaction, `SELECT s.session_id FROM sessions s
-         WHERE EXISTS (SELECT 1 FROM subagent_handbacks h WHERE h.child_session_id = s.session_id)`)
-	if err != nil {
-		return nil, err
-	}
-	for _, child := range children {
-		if !SessionRuntimeStateRetained(state.Sessions.GetShared(child)) {
-			continue
-		}
-		report, err := loadSubagentReportWith(transaction, child)
+		report, err := loadSubagentReportWith(transaction, sessionID)
 		if err != nil {
 			return nil, err
 		}
 		if report != nil {
-			subagentReports.Insert(child, *report)
+			subagentReports.Insert(sessionID, *report)
 		}
 	}
 	operations, err := loadMoveOperationsWith(transaction)
@@ -547,37 +714,26 @@ func (w *committedMailboxWakes) emit() {
 	}
 }
 
-// finishOperation reads all changed records from one committed WAL snapshot.
-// The caller owns the sole write lane, so no later job can overtake this
-// publication. Nil when nothing published changed.
-func finishOperation(connection *Connection, previous *CommittedState, sessionsRoot string, wakes *committedMailboxWakes) (*CommittedState, error) {
-	var changes *pendingChanges
-	if path, ok := observedConnectionPath(connection); ok {
-		pending.Lock()
-		changes = pending.byPath[path]
-		delete(pending.byPath, path)
-		pending.Unlock()
-	}
-	if changes == nil {
-		return nil, errors.New("database writer operation has no change collector")
-	}
-	if !connection.isAutocommit() {
-		return nil, errors.New("writer job left a transaction open")
-	}
-	if len(changes.keys) == 0 {
-		return nil, nil
-	}
-	keys := slices.SortedFunc(maps.Keys(changes.keys), func(a, b [2]string) int {
+// prepare reads every record the job has changed, as transaction would commit
+// it, and returns the state to publish: nil when nothing published changed.
+// The writer owns the sole write lane, so no later job can overtake it.
+func (o *writerOperation) prepare(transaction *Transaction) (*CommittedState, committedMailboxWakes, error) {
+	pending.Lock()
+	keys := slices.SortedFunc(maps.Keys(o.keys), func(a, b [2]string) int {
 		if order := strings.Compare(a[0], b[0]); order != 0 {
 			return order
 		}
 		return strings.Compare(a[1], b[1])
 	})
-	transaction, err := connection.BeginWith(TransactionDeferred)
-	if err != nil {
-		return nil, err
-	}
-	defer transaction.Rollback()
+	pending.Unlock()
+	var wakes committedMailboxWakes
+	next, err := changedCommittedState(transaction, o.previous, keys, o.sessionsRoot, &wakes)
+	return next, wakes, err
+}
+
+// changedCommittedState is previous with the records named by keys read again
+// from transaction. Nil when none of them differ.
+func changedCommittedState(transaction *Transaction, previous *CommittedState, keys [][2]string, sessionsRoot string, wakes *committedMailboxWakes) (*CommittedState, error) {
 	var interns *sessionInterns
 	state := previous.State
 	// The plain maps of the published state are shared; each is copied
@@ -592,13 +748,18 @@ func finishOperation(connection *Connection, previous *CommittedState, sessionsR
 	var mountHistory map[string][]string
 	changed := false
 	relations := map[string]struct{}{}
-	startupKeys := map[string]struct{}{}
-	reportKeys := map[string]struct{}{}
+	addChildren := func(parent string) error {
+		children, err := committedStrings(transaction,
+			"SELECT child_session_id FROM subagent_sessions WHERE parent_session_id=?1", parent)
+		for _, child := range children {
+			relations[child] = struct{}{}
+		}
+		return err
+	}
+	retentionKeys := map[string]struct{}{}
+	directStartupKeys := map[string]struct{}{}
 	directReportKeys := map[string]struct{}{}
-	unretainedReportKeys := map[string]struct{}{}
-	turnKeys := map[string]struct{}{}
 	directTurnKeys := map[string]struct{}{}
-	unretainedTurnKeys := map[string]struct{}{}
 	retiredAllocations := previous.RetiredContainerAllocations
 	environmentOwners := map[string]struct{}{}
 	for _, change := range keys {
@@ -610,7 +771,6 @@ func finishOperation(connection *Connection, previous *CommittedState, sessionsR
 		kind, key := change[0], change[1]
 		switch kind {
 		case "turn":
-			turnKeys[key] = struct{}{}
 			directTurnKeys[key] = struct{}{}
 		case "move":
 			operation, err := loadMoveOperationWith(transaction, key)
@@ -737,14 +897,11 @@ func finishOperation(connection *Connection, previous *CommittedState, sessionsR
 				changed = true
 			}
 			if retentionChanged {
-				reportKeys[key] = struct{}{}
-				turnKeys[key] = struct{}{}
+				retentionKeys[key] = struct{}{}
 			}
 			// A formerly unsupported parent/child may now be readable.
 			// Re-evaluate only its indexed relationships, not all history.
 			if membershipChanged {
-				startupKeys[key] = struct{}{}
-				reportKeys[key] = struct{}{}
 				children, err := committedStrings(transaction, `SELECT child_session_id FROM subagent_sessions
                          WHERE parent_session_id=?1 OR child_session_id=?1`, key)
 				if err != nil {
@@ -767,16 +924,16 @@ func finishOperation(connection *Connection, previous *CommittedState, sessionsR
 					state.EnvironmentOwners.Remove(key)
 				}
 				changed = true
+				// What a session may spawn depends on whether it owns its
+				// environment.
+				if err := addChildren(key); err != nil {
+					return nil, err
+				}
 			}
 		case "relation":
 			relations[key] = struct{}{}
-			children, err := committedStrings(transaction,
-				"SELECT child_session_id FROM subagent_sessions WHERE parent_session_id=?1", key)
-			if err != nil {
+			if err := addChildren(key); err != nil {
 				return nil, err
-			}
-			for _, child := range children {
-				relations[child] = struct{}{}
 			}
 		case "operator_away":
 			var presence core.OperatorPresence
@@ -864,83 +1021,36 @@ func finishOperation(connection *Connection, previous *CommittedState, sessionsR
 				changed = true
 			}
 		case "startup":
-			startupKeys[key] = struct{}{}
+			directStartupKeys[key] = struct{}{}
 		case "report":
-			reportKeys[key] = struct{}{}
 			directReportKeys[key] = struct{}{}
 		default:
 			return nil, fmt.Errorf("unknown committed record kind %s", kind)
 		}
 	}
-	for _, key := range slices.Sorted(maps.Keys(startupKeys)) {
-		var group *StartupGroupStatus
-		if state.Sessions.ContainsKey(key) {
-			var err error
-			group, err = loadLatestStartupStatusWith(transaction, key)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if !committedRecordEqual(startupGroups.GetShared(key), group) {
-			if group != nil {
-				startupGroups.Insert(key, *group)
-			} else {
-				startupGroups.Remove(key)
-			}
-			changed = true
-		}
+	startupChanges, err := refreshRuntimeRecords(state.Sessions, &startupGroups, retentionKeys, directStartupKeys,
+		func(key string, _ *StartupGroupStatus) (*StartupGroupStatus, error) {
+			return loadLatestStartupStatusWith(transaction, key)
+		}, committedRecordEqual[StartupGroupStatus])
+	if err != nil {
+		return nil, err
 	}
-	for _, key := range slices.Sorted(maps.Keys(reportKeys)) {
-		record := state.Sessions.GetShared(key)
-		var report *core.SubagentReport
-		if SessionRuntimeStateRetained(record) {
-			var err error
-			report, err = loadSubagentReportWith(transaction, key)
-			if err != nil {
-				return nil, err
-			}
-		} else if record != nil {
-			if _, direct := directReportKeys[key]; direct {
-				unretainedReportKeys[key] = struct{}{}
-				changed = true
-			}
-		}
-		if !committedRecordEqual(subagentReports.GetShared(key), report) {
-			if report != nil {
-				subagentReports.Insert(key, *report)
-			} else {
-				subagentReports.Remove(key)
-			}
-			changed = true
-		}
+	reportChanges, err := refreshRuntimeRecords(state.Sessions, &subagentReports, retentionKeys, directReportKeys,
+		func(key string, _ *core.SubagentReport) (*core.SubagentReport, error) {
+			return loadSubagentReportWith(transaction, key)
+		}, committedRecordEqual[core.SubagentReport])
+	if err != nil {
+		return nil, err
 	}
-	for _, key := range slices.Sorted(maps.Keys(turnKeys)) {
-		record := state.Sessions.GetShared(key)
-		current := turns.GetShared(key)
-		var turn *CommittedTurn
-		if SessionRuntimeStateRetained(record) {
-			var err error
-			turn, err = committedTurnRead(transaction, key, current)
-			if err != nil {
-				return nil, err
-			}
-		} else if record != nil {
-			if _, direct := directTurnKeys[key]; direct {
-				unretainedTurnKeys[key] = struct{}{}
-				changed = true
-			}
-		}
-		if !current.Equal(turn) {
-			if turn != nil {
-				turns.InsertShared(key, *turn)
-			} else {
-				turns.RemoveShared(key)
-			}
-			changed = true
-		}
+	turnChanges, err := refreshRuntimeRecords(state.Sessions, &turns, retentionKeys, directTurnKeys,
+		func(key string, previous *CommittedTurn) (*CommittedTurn, error) {
+			return committedTurnRead(transaction, key, previous)
+		}, (*CommittedTurn).Equal)
+	if err != nil {
+		return nil, err
 	}
-	sortedRelations := slices.Sorted(maps.Keys(relations))
-	for _, key := range sortedRelations {
+	changed = changed || len(startupChanges) > 0 || len(reportChanges) > 0 || len(turnChanges) > 0
+	for _, key := range slices.Sorted(maps.Keys(relations)) {
 		var text, category *string
 		err := transaction.QueryRow(`SELECT c.record_json, `+storedSubagentCategorySQL+`
              FROM subagent_sessions c WHERE c.child_session_id=?1`, key).Scan(&text, &category)
@@ -965,9 +1075,13 @@ func finishOperation(connection *Connection, previous *CommittedState, sessionsR
 				state.Subagents.Remove(key)
 			}
 			changed = true
+			// What a session may spawn depends on its own relation too.
+			if err := addChildren(key); err != nil {
+				return nil, err
+			}
 		}
 	}
-	for _, key := range sortedRelations {
+	for _, key := range slices.Sorted(maps.Keys(relations)) {
 		if err := state.ValidateSubagent(key); err != nil {
 			return nil, err
 		}
@@ -987,6 +1101,17 @@ func finishOperation(connection *Connection, previous *CommittedState, sessionsR
 		if stateChanged || (old != nil && (old.Archived != record.Archived || old.LastProfile != record.LastProfile || !committedRecordEqual(old.LastError, record.LastError))) {
 			wakes.mailboxTargets = append(wakes.mailboxTargets, id)
 		}
+		// A child state transition can atomically settle a pooled oracle
+		// and enqueue the combined answer to its parent.
+		if stateChanged {
+			relation := state.Subagents.GetShared(id)
+			if relation == nil {
+				relation = previous.State.Subagents.GetShared(id)
+			}
+			if relation != nil {
+				wakes.mailboxTargets = append(wakes.mailboxTargets, relation.ParentSessionID)
+			}
+		}
 		if stateChanged && ((record != nil && (record.State == core.SessionStateRunning || record.State == core.SessionStateDisconnected || record.State == core.SessionStateProvisioning || record.State == core.SessionStateCheckpointing || record.State == core.SessionStateParked)) ||
 			state.Subagents.GetShared(id) != nil || previous.State.Subagents.GetShared(id) != nil) {
 			wakes.questions = true
@@ -1005,38 +1130,25 @@ func finishOperation(connection *Connection, previous *CommittedState, sessionsR
 			wakes.mailboxTargets = append(wakes.mailboxTargets, relation.ParentSessionID)
 		}
 	}
-	for id := range previous.StartupGroups.Changes(startupGroups, committedRecordEqual[StartupGroupStatus]) {
+	for _, id := range startupChanges {
 		waitRevisions.InsertShared(id, next)
 		if wakes != nil {
 			wakes.mailboxTargets = append(wakes.mailboxTargets, id)
 		}
 	}
-	notifiedReports := map[string]struct{}{}
-	for id := range previous.SubagentReports.Changes(subagentReports, committedRecordEqual[core.SubagentReport]) {
-		notifiedReports[id] = struct{}{}
+	for _, id := range reportChanges {
 		waitRevisions.InsertShared(id, next)
 		if wakes != nil {
 			wakes.reportTargets = append(wakes.reportTargets, id)
 		}
 	}
-	for _, id := range slices.Sorted(maps.Keys(unretainedReportKeys)) {
-		if _, seen := notifiedReports[id]; seen {
-			continue
-		}
-		waitRevisions.InsertShared(id, next)
-		if wakes != nil {
-			wakes.reportTargets = append(wakes.reportTargets, id)
-		}
-	}
-	for id := range previous.Turns.Changes(turns, (*CommittedTurn).Equal) {
-		waitRevisions.InsertShared(id, next)
-	}
-	for _, id := range slices.Sorted(maps.Keys(unretainedTurnKeys)) {
+	for _, id := range turnChanges {
 		waitRevisions.InsertShared(id, next)
 	}
 	for _, id := range slices.Sorted(maps.Keys(environmentOwners)) {
 		var allocations *retiredContainerAllocations
 		if !state.Sessions.ContainsKey(id) {
+			var err error
 			if allocations, err = retiredContainerAllocationsWith(transaction, id); err != nil {
 				return nil, err
 			}
@@ -1049,9 +1161,6 @@ func finishOperation(connection *Connection, previous *CommittedState, sessionsR
 			}
 			changed = true
 		}
-	}
-	if err := transaction.Commit(); err != nil {
-		return nil, err
 	}
 	if !changed {
 		return nil, nil

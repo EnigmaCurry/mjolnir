@@ -5,6 +5,7 @@
 package worker
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -66,6 +67,13 @@ func (checkpointNativeState) Restore(session *core.SessionManifest, home string,
 }
 
 func exportCheckpoint(spec *checkpoint.CheckpointExportSpec) (checkpoint.TargetCheckpoint, error) {
+	root, err := checkpoint.ResolveTargetPath(spec.RelayRoot)
+	if err != nil {
+		return checkpoint.TargetCheckpoint{}, err
+	}
+	if err := SettleStandaloneRoot(root); err != nil {
+		return checkpoint.TargetCheckpoint{}, err
+	}
 	return checkpoint.ExportCheckpointWithNativeState(spec, checkpoint.SystemGit{}, checkpointNativeState{})
 }
 
@@ -252,6 +260,13 @@ func CaptureFromSpecReader(reader io.Reader) (checkpoint.CapturedCheckpoint, err
 	if err != nil {
 		return checkpoint.CapturedCheckpoint{}, err
 	}
+	root, err := checkpoint.ResolveTargetPath(spec.RelayRoot)
+	if err != nil {
+		return checkpoint.CapturedCheckpoint{}, err
+	}
+	if err := SettleStandaloneRoot(root); err != nil {
+		return checkpoint.CapturedCheckpoint{}, err
+	}
 	return checkpoint.CaptureCheckpointWithNativeState(&spec, checkpoint.SystemGit{}, checkpointNativeState{})
 }
 
@@ -392,6 +407,9 @@ func RestoreMissingFromSpecFile(path string, seedPath *string) error {
 	if err != nil {
 		return err
 	}
+	if err := SettleStandaloneRoot(spec.RelayRoot); err != nil {
+		return err
+	}
 	owner, err := WorkerRootOwnerAcquire(spec.RelayRoot)
 	if err != nil {
 		return err
@@ -424,6 +442,9 @@ func RestoreMissingFromSpecFile(path string, seedPath *string) error {
 func RestoreFromSpecFile(path string) error {
 	spec, err := readRestoreSpec(path)
 	if err != nil {
+		return err
+	}
+	if err := SettleStandaloneRoot(spec.RelayRoot); err != nil {
 		return err
 	}
 	return checkpoint.RestoreCheckpointWithNativeState(&spec, checkpoint.SystemGit{}, checkpointNativeState{})
@@ -462,4 +483,22 @@ func resolveRestoreSpec(spec checkpoint.CheckpointRestoreSpec) (checkpoint.Check
 		}
 	}
 	return spec, nil
+}
+
+// RestoreKeepS3Command reads a private restore specification and applies it.
+func RestoreKeepS3Command(ctx context.Context, specPath string) error {
+	var reader io.Reader = os.Stdin
+	if specPath != "-" {
+		f, err := os.Open(specPath)
+		if err != nil {
+			return fmt.Errorf("open keep restore spec: %w", err)
+		}
+		defer func() { _ = f.Close() }()
+		reader = f
+	}
+	var spec checkpoint.KeepS3RestoreSpec
+	if err := json.NewDecoder(reader).Decode(&spec); err != nil {
+		return errors.New("invalid keep restore spec")
+	}
+	return checkpoint.RestoreKeepS3(ctx, &spec, nil)
 }

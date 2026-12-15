@@ -1820,6 +1820,11 @@ func RunDaemonOwned(ctx context.Context, owner *WorkerRootOwner, config core.Wor
 	return err
 }
 
+func initializeChildQuotaRecovery(relay *DurableRelay, config *core.WorkerLaunchConfig) {
+	relay.recoversChildQuota = config.SubagentKind != nil && config.SubagentKind.RecoversQuota() &&
+		!relay.jevDisabled
+}
+
 func runDaemonBody(ctx context.Context, owner *WorkerRootOwner, config core.WorkerLaunchConfig, clients *clientsSlot) error {
 	root := owner.Root()
 	// The daemon owns its launch config, as Rust's takes it by value; the
@@ -1963,8 +1968,7 @@ func runDaemonBody(ctx context.Context, owner *WorkerRootOwner, config core.Work
 	if disabled, _ := core.LookupEnvironment(config.Environment, core.DisabledEnvironment); disabled == "1" {
 		durableRelay.jevDisabled = true
 	}
-	durableRelay.recoversChildQuota = config.SubagentKind != nil && *config.SubagentKind == core.SubagentKindWorker &&
-		!durableRelay.jevDisabled
+	initializeChildQuotaRecovery(durableRelay, &config)
 	if err := durableRelay.setManagedSubagent(config.IsManagedSubagent()); err != nil {
 		return err
 	}
@@ -2025,6 +2029,7 @@ func runDaemonBody(ctx context.Context, owner *WorkerRootOwner, config core.Work
 		}
 	}
 	relay := NewRelayCell(durableRelay)
+	relay.rootOwner = owner
 	// The writer goroutine owns the relay from here, as Rust's writer thread
 	// does, and Rust drops the last RelayCell with the runtime, before the
 	// exit record is written and the root's ownership is released: every
@@ -2955,7 +2960,9 @@ func initializeLaunchEnvironment(config *core.WorkerLaunchConfig, startupDirecto
 	targetEnvironment := make(map[string]string, len(config.TargetEnvironment))
 	applyEnvOverrides(targetEnvironment, config.TargetEnvironment)
 	config.TargetEnvironment = targetEnvironment
-	environment := maps.Clone(targetEnvironment)
+	config.Environment = maps.Clone(config.Environment)
+	ConsumeWorkerTelemetry(config)
+	environment := maps.Clone(config.TargetEnvironment)
 	applyEnvOverrides(environment, config.Environment)
 	for _, directive := range []string{core.SessionNitroMbxEnv, core.SessionGitConfigIncludePath, core.FastinoKeyEnvironment} {
 		removeEnvKey(environment, directive)
@@ -3300,24 +3307,17 @@ func applyProfileConfiguration(
 		}
 		if privateStagedHome(root, config.SessionID, home) {
 			sessionID := config.SessionID
-			role := subagentRole
 			extraMCPServers := slices.Clone(config.McpServers)
-			githubSubscribe := config.GithubSubscribe
 			if _, err := boundedBlockingPreparationStep(ctx, &budget, func(stepCtx context.Context) (struct{}, error) {
 				if stepCtx.Err() != nil {
 					return struct{}{}, errors.New("preparation cancelled before configuring the Kimi profile")
-				}
-				if err := configureKimiSubagentMCPWithGithub(root, sessionID, home, role, reviewTools, githubSubscribe); err != nil {
-					return struct{}{}, err
 				}
 				return struct{}{}, configureExtraMCPProfile(root, sessionID, home, core.HarnessKindKimi, extraMCPServers)
 			}); err != nil {
 				return false, false, nil, err
 			}
-			profileRegistration = true
-		} else {
-			profileRegistration = false
 		}
+		profileRegistration = false
 	case config.Harness == core.HarnessKindDsh:
 		budget, err := preparationStep(ctx, root, status, "harness-profile", localPreparationStepTimeout)
 		if err != nil {
@@ -4385,6 +4385,26 @@ func serveClientWithSharedCredentials(ctx context.Context, stream net.Conn, rela
 			default:
 			}
 			switch envelope.Request.(type) {
+			case core.RelayRequestKeepS3Scan, core.RelayRequestKeepS3Upload:
+				response, interrupted := keepS3Response(ctx, relay, envelope, frames)
+				releaseMutation()
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if interrupted != nil {
+					ended, err := interrupted.disconnected()
+					if err != nil {
+						return err
+					}
+					if ended {
+						return nil
+					}
+					return errors.New("protocol error: received a request before the keep S3 response")
+				}
+				if err := writeLoggedResponse(writer, &response, sessionID, core.RelayRequestMethodName(envelope.Request)); err != nil {
+					return err
+				}
+				continue
 			case core.RelayRequestPrepareSync, core.RelayRequestReadSyncRange, core.RelayRequestReleaseSync:
 				operation := core.RelayRequestMethodName(envelope.Request)
 				response, interrupted := liveSyncResponse(ctx, relay, envelope, &liveSync, frames)
@@ -4667,7 +4687,7 @@ func serveClientWithSharedCredentials(ctx context.Context, stream net.Conn, rela
 							return answered{err: err}
 						}
 						return answered{payload: core.RelayResponsePayloadAttachmentData{Data: base64.StdEncoding.EncodeToString(data)}}
-					case core.RelayRequestCrashReports, core.RelayRequestAbortLiveBaseline, core.RelayRequestRetireFinishedKeys, core.RelayRequestListPinnedFinishedKeys, core.RelayRequestAckMailbox, core.RelayRequestAckRetiredLogin, core.RelayRequestAcknowledge, core.RelayRequestAntigravityStop, core.RelayRequestAttach, core.RelayRequestAwsCredentialsScope, core.RelayRequestAwsCredentialsState, core.RelayRequestBeginLiveBaseline, core.RelayRequestClaimSubagentRequests, core.RelayRequestCommandRetentionStatus, core.RelayRequestCompleteGuardianRequest, core.RelayRequestCompleteHistoryRequest, core.RelayRequestCompleteSubagentRequest, core.RelayRequestCpuUsage, core.RelayRequestCredentialState, core.RelayRequestDiscardHeldMoveCommands, core.RelayRequestDrainMailbox, core.RelayRequestGithubTokenState, core.RelayRequestGuardianRequests, core.RelayRequestHello, core.RelayRequestHistoryQuery, core.RelayRequestHistoryRequests, core.RelayRequestHoldInPlaceMoveDispatch, core.RelayRequestInstallAwsCredentials, core.RelayRequestInstallCredentials, core.RelayRequestInstallGithubToken, core.RelayRequestInstallProjectMemorySnapshot, core.RelayRequestInstallPromptContext, core.RelayRequestInstallSkills, core.RelayRequestInstallSlopcopLogin, core.RelayRequestPollSubagentQueue, core.RelayRequestPrepareSync, core.RelayRequestProjectMemorySnapshot, core.RelayRequestProjectMemoryTransfer, core.RelayRequestReadCheckpointMailbox, core.RelayRequestReadCheckpointMailboxPage, core.RelayRequestReadCheckpointNativeUse, core.RelayRequestReadCheckpointQuotaInput, core.RelayRequestReadCredentials, core.RelayRequestReadLiveBaselinePage, core.RelayRequestReadPendingElicitation, core.RelayRequestReadQueuedCommand, core.RelayRequestReadRetiredLogins, core.RelayRequestReadSyncRange, core.RelayRequestReleaseInPlaceMoveDispatch, core.RelayRequestReleaseSync, core.RelayRequestRemoveAwsCredentials, core.RelayRequestRemoveGithubToken, core.RelayRequestRemoveSlopcopLogin, core.RelayRequestReplaceProjectMemoryTree, core.RelayRequestRequestQuiesce, core.RelayRequestReserveIdle, core.RelayRequestReserveSuspendIdle, core.RelayRequestRespondElicitation, core.RelayRequestRestartHarnessInPlace, core.RelayRequestReviewer, core.RelayRequestSessionTerminal, core.RelayRequestSetOperatorAway, core.RelayRequestSetSubagentAdmission, core.RelayRequestSkillsState, core.RelayRequestSlopcopLoginState, core.RelayRequestStatus, core.RelayRequestStopBackgroundTask, core.RelayRequestSubagentRequests, core.RelayRequestSubmit, core.RelayRequestSubmitFront, core.RelayRequestSubmitPeerMailbox, core.RelayRequestUpdateCommandRetention, core.RelayRequestWaitForChange:
+					case core.RelayRequestCrashReports, core.RelayRequestAbortLiveBaseline, core.RelayRequestRetireFinishedKeys, core.RelayRequestListPinnedFinishedKeys, core.RelayRequestAckMailbox, core.RelayRequestAckRetiredLogin, core.RelayRequestAcknowledge, core.RelayRequestAntigravityStop, core.RelayRequestAttach, core.RelayRequestAwsCredentialsScope, core.RelayRequestAwsCredentialsState, core.RelayRequestBeginLiveBaseline, core.RelayRequestClaimSubagentRequests, core.RelayRequestCommandRetentionStatus, core.RelayRequestCompleteGuardianRequest, core.RelayRequestCompleteHistoryRequest, core.RelayRequestCompleteSubagentRequest, core.RelayRequestCpuUsage, core.RelayRequestCredentialState, core.RelayRequestDiscardHeldMoveCommands, core.RelayRequestDrainMailbox, core.RelayRequestGithubTokenState, core.RelayRequestGuardianRequests, core.RelayRequestHello, core.RelayRequestHistoryQuery, core.RelayRequestHistoryRequests, core.RelayRequestHoldInPlaceMoveDispatch, core.RelayRequestInstallAwsCredentials, core.RelayRequestInstallCredentials, core.RelayRequestInstallGithubToken, core.RelayRequestInstallProjectMemorySnapshot, core.RelayRequestInstallPromptContext, core.RelayRequestInstallSkills, core.RelayRequestInstallSlopcopLogin, core.RelayRequestPollSubagentQueue, core.RelayRequestKeepS3Scan, core.RelayRequestKeepS3Upload, core.RelayRequestPrepareSync, core.RelayRequestProjectMemorySnapshot, core.RelayRequestProjectMemoryTransfer, core.RelayRequestReadCheckpointMailbox, core.RelayRequestReadCheckpointMailboxPage, core.RelayRequestReadCheckpointNativeUse, core.RelayRequestReadCheckpointQuotaInput, core.RelayRequestReadCredentials, core.RelayRequestReadLiveBaselinePage, core.RelayRequestReadPendingElicitation, core.RelayRequestReadQueuedCommand, core.RelayRequestReadRetiredLogins, core.RelayRequestReadSyncRange, core.RelayRequestReleaseInPlaceMoveDispatch, core.RelayRequestReleaseSync, core.RelayRequestRemoveAwsCredentials, core.RelayRequestRemoveGithubToken, core.RelayRequestRemoveSlopcopLogin, core.RelayRequestReplaceProjectMemoryTree, core.RelayRequestRequestQuiesce, core.RelayRequestReserveIdle, core.RelayRequestReserveSuspendIdle, core.RelayRequestRespondElicitation, core.RelayRequestRestartHarnessInPlace, core.RelayRequestReviewer, core.RelayRequestSessionTerminal, core.RelayRequestSetOperatorAway, core.RelayRequestSetSubagentAdmission, core.RelayRequestSkillsState, core.RelayRequestSlopcopLoginState, core.RelayRequestStatus, core.RelayRequestStopBackgroundTask, core.RelayRequestSubagentRequests, core.RelayRequestSubmit, core.RelayRequestSubmitFront, core.RelayRequestSubmitPeerMailbox, core.RelayRequestUpdateCommandRetention, core.RelayRequestWaitForChange:
 						panic("unreachable")
 					}
 					panic("unreachable")
@@ -4749,7 +4769,7 @@ func serveClientWithSharedCredentials(ctx context.Context, stream net.Conn, rela
 							return answered{err: err}
 						}
 						return answered{payload: core.RelayResponsePayloadRetiredLoginAcknowledged{}}
-					case core.RelayRequestCrashReports, core.RelayRequestAbortLiveBaseline, core.RelayRequestRetireFinishedKeys, core.RelayRequestListPinnedFinishedKeys, core.RelayRequestAckMailbox, core.RelayRequestAcknowledge, core.RelayRequestAntigravityStop, core.RelayRequestAttach, core.RelayRequestAttachmentPresent, core.RelayRequestAwsCredentialsScope, core.RelayRequestAwsCredentialsState, core.RelayRequestBeginLiveBaseline, core.RelayRequestClaimSubagentRequests, core.RelayRequestCommandRetentionStatus, core.RelayRequestCompleteGuardianRequest, core.RelayRequestCompleteHistoryRequest, core.RelayRequestCompleteSubagentRequest, core.RelayRequestCpuUsage, core.RelayRequestCredentialState, core.RelayRequestDiscardHeldMoveCommands, core.RelayRequestDrainMailbox, core.RelayRequestFileAttachmentPresent, core.RelayRequestGithubTokenState, core.RelayRequestGuardianRequests, core.RelayRequestHello, core.RelayRequestHistoryQuery, core.RelayRequestHistoryRequests, core.RelayRequestHoldInPlaceMoveDispatch, core.RelayRequestInstallAttachment, core.RelayRequestInstallAwsCredentials, core.RelayRequestInstallCredentials, core.RelayRequestInstallFileAttachment, core.RelayRequestInstallGithubToken, core.RelayRequestInstallProjectMemorySnapshot, core.RelayRequestInstallPromptContext, core.RelayRequestInstallSkills, core.RelayRequestInstallSlopcopLogin, core.RelayRequestPollSubagentQueue, core.RelayRequestPrepareSync, core.RelayRequestProjectMemorySnapshot, core.RelayRequestProjectMemoryTransfer, core.RelayRequestReadAttachment, core.RelayRequestReadCheckpointMailbox, core.RelayRequestReadCheckpointMailboxPage, core.RelayRequestReadCheckpointNativeUse, core.RelayRequestReadCheckpointQuotaInput, core.RelayRequestReadCredentials, core.RelayRequestReadFileAttachment, core.RelayRequestReadLiveBaselinePage, core.RelayRequestReadPendingElicitation, core.RelayRequestReadQueuedCommand, core.RelayRequestReadSyncRange, core.RelayRequestReleaseInPlaceMoveDispatch, core.RelayRequestReleaseSync, core.RelayRequestRemoveAwsCredentials, core.RelayRequestRemoveGithubToken, core.RelayRequestRemoveSlopcopLogin, core.RelayRequestReplaceProjectMemoryTree, core.RelayRequestRequestQuiesce, core.RelayRequestReserveIdle, core.RelayRequestReserveSuspendIdle, core.RelayRequestRespondElicitation, core.RelayRequestRestartHarnessInPlace, core.RelayRequestReviewer, core.RelayRequestSessionTerminal, core.RelayRequestSetOperatorAway, core.RelayRequestSetSubagentAdmission, core.RelayRequestSkillsState, core.RelayRequestSlopcopLoginState, core.RelayRequestStatus, core.RelayRequestStopBackgroundTask, core.RelayRequestSubagentRequests, core.RelayRequestSubmit, core.RelayRequestSubmitFront, core.RelayRequestSubmitPeerMailbox, core.RelayRequestUpdateCommandRetention, core.RelayRequestWaitForChange:
+					case core.RelayRequestCrashReports, core.RelayRequestAbortLiveBaseline, core.RelayRequestRetireFinishedKeys, core.RelayRequestListPinnedFinishedKeys, core.RelayRequestAckMailbox, core.RelayRequestAcknowledge, core.RelayRequestAntigravityStop, core.RelayRequestAttach, core.RelayRequestAttachmentPresent, core.RelayRequestAwsCredentialsScope, core.RelayRequestAwsCredentialsState, core.RelayRequestBeginLiveBaseline, core.RelayRequestClaimSubagentRequests, core.RelayRequestCommandRetentionStatus, core.RelayRequestCompleteGuardianRequest, core.RelayRequestCompleteHistoryRequest, core.RelayRequestCompleteSubagentRequest, core.RelayRequestCpuUsage, core.RelayRequestCredentialState, core.RelayRequestDiscardHeldMoveCommands, core.RelayRequestDrainMailbox, core.RelayRequestFileAttachmentPresent, core.RelayRequestGithubTokenState, core.RelayRequestGuardianRequests, core.RelayRequestHello, core.RelayRequestHistoryQuery, core.RelayRequestHistoryRequests, core.RelayRequestHoldInPlaceMoveDispatch, core.RelayRequestInstallAttachment, core.RelayRequestInstallAwsCredentials, core.RelayRequestInstallCredentials, core.RelayRequestInstallFileAttachment, core.RelayRequestInstallGithubToken, core.RelayRequestInstallProjectMemorySnapshot, core.RelayRequestInstallPromptContext, core.RelayRequestInstallSkills, core.RelayRequestInstallSlopcopLogin, core.RelayRequestPollSubagentQueue, core.RelayRequestKeepS3Scan, core.RelayRequestKeepS3Upload, core.RelayRequestPrepareSync, core.RelayRequestProjectMemorySnapshot, core.RelayRequestProjectMemoryTransfer, core.RelayRequestReadAttachment, core.RelayRequestReadCheckpointMailbox, core.RelayRequestReadCheckpointMailboxPage, core.RelayRequestReadCheckpointNativeUse, core.RelayRequestReadCheckpointQuotaInput, core.RelayRequestReadCredentials, core.RelayRequestReadFileAttachment, core.RelayRequestReadLiveBaselinePage, core.RelayRequestReadPendingElicitation, core.RelayRequestReadQueuedCommand, core.RelayRequestReadSyncRange, core.RelayRequestReleaseInPlaceMoveDispatch, core.RelayRequestReleaseSync, core.RelayRequestRemoveAwsCredentials, core.RelayRequestRemoveGithubToken, core.RelayRequestRemoveSlopcopLogin, core.RelayRequestReplaceProjectMemoryTree, core.RelayRequestRequestQuiesce, core.RelayRequestReserveIdle, core.RelayRequestReserveSuspendIdle, core.RelayRequestRespondElicitation, core.RelayRequestRestartHarnessInPlace, core.RelayRequestReviewer, core.RelayRequestSessionTerminal, core.RelayRequestSetOperatorAway, core.RelayRequestSetSubagentAdmission, core.RelayRequestSkillsState, core.RelayRequestSlopcopLoginState, core.RelayRequestStatus, core.RelayRequestStopBackgroundTask, core.RelayRequestSubagentRequests, core.RelayRequestSubmit, core.RelayRequestSubmitFront, core.RelayRequestSubmitPeerMailbox, core.RelayRequestUpdateCommandRetention, core.RelayRequestWaitForChange:
 						panic("unreachable")
 					}
 					panic("unreachable")
@@ -4969,7 +4989,7 @@ func serveClientWithSharedCredentials(ctx context.Context, stream net.Conn, rela
 						}
 						return nil
 					}
-				case core.RelayRequestCrashReports, core.RelayRequestAbortLiveBaseline, core.RelayRequestRetireFinishedKeys, core.RelayRequestListPinnedFinishedKeys, core.RelayRequestAckMailbox, core.RelayRequestAckRetiredLogin, core.RelayRequestAcknowledge, core.RelayRequestAntigravityStop, core.RelayRequestAttach, core.RelayRequestAttachmentPresent, core.RelayRequestAwsCredentialsScope, core.RelayRequestAwsCredentialsState, core.RelayRequestBeginLiveBaseline, core.RelayRequestClaimSubagentRequests, core.RelayRequestCommandRetentionStatus, core.RelayRequestCompleteGuardianRequest, core.RelayRequestCompleteHistoryRequest, core.RelayRequestCompleteSubagentRequest, core.RelayRequestCpuUsage, core.RelayRequestCredentialState, core.RelayRequestDiscardHeldMoveCommands, core.RelayRequestDrainMailbox, core.RelayRequestFileAttachmentPresent, core.RelayRequestGithubTokenState, core.RelayRequestGuardianRequests, core.RelayRequestHello, core.RelayRequestHoldInPlaceMoveDispatch, core.RelayRequestInstallAttachment, core.RelayRequestInstallAwsCredentials, core.RelayRequestInstallCredentials, core.RelayRequestInstallFileAttachment, core.RelayRequestInstallGithubToken, core.RelayRequestInstallProjectMemorySnapshot, core.RelayRequestInstallPromptContext, core.RelayRequestInstallSkills, core.RelayRequestInstallSlopcopLogin, core.RelayRequestPollSubagentQueue, core.RelayRequestPrepareSync, core.RelayRequestProjectMemorySnapshot, core.RelayRequestProjectMemoryTransfer, core.RelayRequestReadAttachment, core.RelayRequestReadCheckpointMailbox, core.RelayRequestReadCheckpointMailboxPage, core.RelayRequestReadCheckpointNativeUse, core.RelayRequestReadCheckpointQuotaInput, core.RelayRequestReadCredentials, core.RelayRequestReadFileAttachment, core.RelayRequestReadLiveBaselinePage, core.RelayRequestReadPendingElicitation, core.RelayRequestReadQueuedCommand, core.RelayRequestReadRetiredLogins, core.RelayRequestReadSyncRange, core.RelayRequestReleaseInPlaceMoveDispatch, core.RelayRequestReleaseSync, core.RelayRequestRemoveAwsCredentials, core.RelayRequestRemoveGithubToken, core.RelayRequestRemoveSlopcopLogin, core.RelayRequestReplaceProjectMemoryTree, core.RelayRequestRequestQuiesce, core.RelayRequestReserveIdle, core.RelayRequestReserveSuspendIdle, core.RelayRequestRespondElicitation, core.RelayRequestRestartHarnessInPlace, core.RelayRequestReviewer, core.RelayRequestSessionTerminal, core.RelayRequestSetOperatorAway, core.RelayRequestSetSubagentAdmission, core.RelayRequestSkillsState, core.RelayRequestSlopcopLoginState, core.RelayRequestStatus, core.RelayRequestStopBackgroundTask, core.RelayRequestSubagentRequests, core.RelayRequestSubmit, core.RelayRequestSubmitFront, core.RelayRequestSubmitPeerMailbox, core.RelayRequestUpdateCommandRetention, core.RelayRequestWaitForChange:
+				case core.RelayRequestCrashReports, core.RelayRequestAbortLiveBaseline, core.RelayRequestRetireFinishedKeys, core.RelayRequestListPinnedFinishedKeys, core.RelayRequestAckMailbox, core.RelayRequestAckRetiredLogin, core.RelayRequestAcknowledge, core.RelayRequestAntigravityStop, core.RelayRequestAttach, core.RelayRequestAttachmentPresent, core.RelayRequestAwsCredentialsScope, core.RelayRequestAwsCredentialsState, core.RelayRequestBeginLiveBaseline, core.RelayRequestClaimSubagentRequests, core.RelayRequestCommandRetentionStatus, core.RelayRequestCompleteGuardianRequest, core.RelayRequestCompleteHistoryRequest, core.RelayRequestCompleteSubagentRequest, core.RelayRequestCpuUsage, core.RelayRequestCredentialState, core.RelayRequestDiscardHeldMoveCommands, core.RelayRequestDrainMailbox, core.RelayRequestFileAttachmentPresent, core.RelayRequestGithubTokenState, core.RelayRequestGuardianRequests, core.RelayRequestHello, core.RelayRequestHoldInPlaceMoveDispatch, core.RelayRequestInstallAttachment, core.RelayRequestInstallAwsCredentials, core.RelayRequestInstallCredentials, core.RelayRequestInstallFileAttachment, core.RelayRequestInstallGithubToken, core.RelayRequestInstallProjectMemorySnapshot, core.RelayRequestInstallPromptContext, core.RelayRequestInstallSkills, core.RelayRequestInstallSlopcopLogin, core.RelayRequestPollSubagentQueue, core.RelayRequestKeepS3Scan, core.RelayRequestKeepS3Upload, core.RelayRequestPrepareSync, core.RelayRequestProjectMemorySnapshot, core.RelayRequestProjectMemoryTransfer, core.RelayRequestReadAttachment, core.RelayRequestReadCheckpointMailbox, core.RelayRequestReadCheckpointMailboxPage, core.RelayRequestReadCheckpointNativeUse, core.RelayRequestReadCheckpointQuotaInput, core.RelayRequestReadCredentials, core.RelayRequestReadFileAttachment, core.RelayRequestReadLiveBaselinePage, core.RelayRequestReadPendingElicitation, core.RelayRequestReadQueuedCommand, core.RelayRequestReadRetiredLogins, core.RelayRequestReadSyncRange, core.RelayRequestReleaseInPlaceMoveDispatch, core.RelayRequestReleaseSync, core.RelayRequestRemoveAwsCredentials, core.RelayRequestRemoveGithubToken, core.RelayRequestRemoveSlopcopLogin, core.RelayRequestReplaceProjectMemoryTree, core.RelayRequestRequestQuiesce, core.RelayRequestReserveIdle, core.RelayRequestReserveSuspendIdle, core.RelayRequestRespondElicitation, core.RelayRequestRestartHarnessInPlace, core.RelayRequestReviewer, core.RelayRequestSessionTerminal, core.RelayRequestSetOperatorAway, core.RelayRequestSetSubagentAdmission, core.RelayRequestSkillsState, core.RelayRequestSlopcopLoginState, core.RelayRequestStatus, core.RelayRequestStopBackgroundTask, core.RelayRequestSubagentRequests, core.RelayRequestSubmit, core.RelayRequestSubmitFront, core.RelayRequestSubmitPeerMailbox, core.RelayRequestUpdateCommandRetention, core.RelayRequestWaitForChange:
 					panic("unreachable")
 				}
 				var body core.RelayResponseBody = core.RelayResponseBodyOk{Payload: payload}
@@ -5103,7 +5123,7 @@ func serveClientWithSharedCredentials(ctx context.Context, stream net.Conn, rela
 						default:
 							body = core.RelayResponseBodyOk{Payload: core.RelayResponsePayloadSubagentAdmissionChanged{Open: request.Open}}
 						}
-					case core.RelayRequestCrashReports, core.RelayRequestAbortLiveBaseline, core.RelayRequestRetireFinishedKeys, core.RelayRequestListPinnedFinishedKeys, core.RelayRequestAckMailbox, core.RelayRequestAckRetiredLogin, core.RelayRequestAcknowledge, core.RelayRequestAntigravityStop, core.RelayRequestAttach, core.RelayRequestAttachmentPresent, core.RelayRequestAwsCredentialsScope, core.RelayRequestAwsCredentialsState, core.RelayRequestBeginLiveBaseline, core.RelayRequestCommandRetentionStatus, core.RelayRequestCompleteGuardianRequest, core.RelayRequestCompleteHistoryRequest, core.RelayRequestCpuUsage, core.RelayRequestCredentialState, core.RelayRequestDiscardHeldMoveCommands, core.RelayRequestDrainMailbox, core.RelayRequestFileAttachmentPresent, core.RelayRequestGithubTokenState, core.RelayRequestGuardianRequests, core.RelayRequestHello, core.RelayRequestHistoryQuery, core.RelayRequestHistoryRequests, core.RelayRequestHoldInPlaceMoveDispatch, core.RelayRequestInstallAttachment, core.RelayRequestInstallAwsCredentials, core.RelayRequestInstallCredentials, core.RelayRequestInstallFileAttachment, core.RelayRequestInstallGithubToken, core.RelayRequestInstallProjectMemorySnapshot, core.RelayRequestInstallPromptContext, core.RelayRequestInstallSkills, core.RelayRequestInstallSlopcopLogin, core.RelayRequestPrepareSync, core.RelayRequestProjectMemorySnapshot, core.RelayRequestProjectMemoryTransfer, core.RelayRequestReadAttachment, core.RelayRequestReadCheckpointMailbox, core.RelayRequestReadCheckpointMailboxPage, core.RelayRequestReadCheckpointNativeUse, core.RelayRequestReadCheckpointQuotaInput, core.RelayRequestReadCredentials, core.RelayRequestReadFileAttachment, core.RelayRequestReadLiveBaselinePage, core.RelayRequestReadPendingElicitation, core.RelayRequestReadQueuedCommand, core.RelayRequestReadRetiredLogins, core.RelayRequestReadSyncRange, core.RelayRequestReleaseInPlaceMoveDispatch, core.RelayRequestReleaseSync, core.RelayRequestRemoveAwsCredentials, core.RelayRequestRemoveGithubToken, core.RelayRequestRemoveSlopcopLogin, core.RelayRequestReplaceProjectMemoryTree, core.RelayRequestRequestQuiesce, core.RelayRequestReserveIdle, core.RelayRequestReserveSuspendIdle, core.RelayRequestRespondElicitation, core.RelayRequestRestartHarnessInPlace, core.RelayRequestReviewer, core.RelayRequestSessionTerminal, core.RelayRequestSetOperatorAway, core.RelayRequestSkillsState, core.RelayRequestSlopcopLoginState, core.RelayRequestStatus, core.RelayRequestStopBackgroundTask, core.RelayRequestSubmit, core.RelayRequestSubmitFront, core.RelayRequestSubmitPeerMailbox, core.RelayRequestUpdateCommandRetention, core.RelayRequestWaitForChange:
+					case core.RelayRequestCrashReports, core.RelayRequestAbortLiveBaseline, core.RelayRequestRetireFinishedKeys, core.RelayRequestListPinnedFinishedKeys, core.RelayRequestAckMailbox, core.RelayRequestAckRetiredLogin, core.RelayRequestAcknowledge, core.RelayRequestAntigravityStop, core.RelayRequestAttach, core.RelayRequestAttachmentPresent, core.RelayRequestAwsCredentialsScope, core.RelayRequestAwsCredentialsState, core.RelayRequestBeginLiveBaseline, core.RelayRequestCommandRetentionStatus, core.RelayRequestCompleteGuardianRequest, core.RelayRequestCompleteHistoryRequest, core.RelayRequestCpuUsage, core.RelayRequestCredentialState, core.RelayRequestDiscardHeldMoveCommands, core.RelayRequestDrainMailbox, core.RelayRequestFileAttachmentPresent, core.RelayRequestGithubTokenState, core.RelayRequestGuardianRequests, core.RelayRequestHello, core.RelayRequestHistoryQuery, core.RelayRequestHistoryRequests, core.RelayRequestHoldInPlaceMoveDispatch, core.RelayRequestInstallAttachment, core.RelayRequestInstallAwsCredentials, core.RelayRequestInstallCredentials, core.RelayRequestInstallFileAttachment, core.RelayRequestInstallGithubToken, core.RelayRequestInstallProjectMemorySnapshot, core.RelayRequestInstallPromptContext, core.RelayRequestInstallSkills, core.RelayRequestInstallSlopcopLogin, core.RelayRequestKeepS3Scan, core.RelayRequestKeepS3Upload, core.RelayRequestPrepareSync, core.RelayRequestProjectMemorySnapshot, core.RelayRequestProjectMemoryTransfer, core.RelayRequestReadAttachment, core.RelayRequestReadCheckpointMailbox, core.RelayRequestReadCheckpointMailboxPage, core.RelayRequestReadCheckpointNativeUse, core.RelayRequestReadCheckpointQuotaInput, core.RelayRequestReadCredentials, core.RelayRequestReadFileAttachment, core.RelayRequestReadLiveBaselinePage, core.RelayRequestReadPendingElicitation, core.RelayRequestReadQueuedCommand, core.RelayRequestReadRetiredLogins, core.RelayRequestReadSyncRange, core.RelayRequestReleaseInPlaceMoveDispatch, core.RelayRequestReleaseSync, core.RelayRequestRemoveAwsCredentials, core.RelayRequestRemoveGithubToken, core.RelayRequestRemoveSlopcopLogin, core.RelayRequestReplaceProjectMemoryTree, core.RelayRequestRequestQuiesce, core.RelayRequestReserveIdle, core.RelayRequestReserveSuspendIdle, core.RelayRequestRespondElicitation, core.RelayRequestRestartHarnessInPlace, core.RelayRequestReviewer, core.RelayRequestSessionTerminal, core.RelayRequestSetOperatorAway, core.RelayRequestSkillsState, core.RelayRequestSlopcopLoginState, core.RelayRequestStatus, core.RelayRequestStopBackgroundTask, core.RelayRequestSubmit, core.RelayRequestSubmitFront, core.RelayRequestSubmitPeerMailbox, core.RelayRequestUpdateCommandRetention, core.RelayRequestWaitForChange:
 						panic("unreachable")
 					}
 				}
@@ -5961,7 +5981,7 @@ func restartHarnessInPlaceResponse(ctx context.Context, envelope core.RelayReque
 	}
 	var candidatesDir *os.File
 	if staged {
-		path := filepath.Join(relayRoot, core.ReloadCandidatesDir)
+		path := filepath.Join(relayRoot, runtimeReloadLayout().candidates)
 		if dir, err := core.OpenDirNoFollow(path); err != nil {
 			// The candidate can still be retired; the startup sweep will
 			// reclaim it without a live handle.
@@ -6000,7 +6020,7 @@ func restartHarnessInPlaceResponse(ctx context.Context, envelope core.RelayReque
 	defer writer.release()
 	launchConfig := request.LaunchConfig
 	if staged {
-		path := filepath.Join(relayRoot, core.ReloadCandidatesDir, *request.CandidateID, "launch.json")
+		path := filepath.Join(relayRoot, runtimeReloadLayout().candidates, *request.CandidateID, runtimeReloadLayout().settings)
 		launch, err := core.WorkerLaunchConfigRead(path)
 		if err != nil {
 			return answer(compactionError(core.RelayErrorCodeInvalidState, "read candidate launch: "+err.Error()))

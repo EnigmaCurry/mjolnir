@@ -92,6 +92,9 @@ func waitForLatchSession(ctx context.Context, t *testing.T, channels *sessionrun
 func shutdownLatchSessionManager(ctx context.Context, t *testing.T, channels *sessionruntime.SessionManagerChannels) {
 	t.Helper()
 	requireNoError(t, channels.Shutdown.Shutdown(ctx))
+	ended, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	requireNoError(t, sessionruntime.RelayProxiesEndedForTest(ended))
 }
 
 // latchALiveCheckpoint starts a session manager against a live relay and
@@ -345,11 +348,14 @@ func observeWorkerThatExitsDuringHarnessStartup(t *testing.T, reason string, ref
 	requireNoError(t, os.WriteFile(filepath.Join(root, "resume-discard-before-ready"), nil, 0o666))
 	requireNoError(t, os.WriteFile(filepath.Join(root, "exit-while-waiting-for-native"), nil, 0o666))
 	exit, err := json.Marshal(map[string]any{
+		"launch_id":               "fixture-launch",
 		"reason":                  reason,
 		"harness_startup_failure": map[string]any{"message": refusal},
 	})
 	requireNoError(t, err)
-	requireNoError(t, os.WriteFile(filepath.Join(root, core.WorkerExitFile), exit, 0o666))
+	requireNoError(t, os.WriteFile(filepath.Join(root, core.FencedWorkerExitFile), exit, 0o666))
+	requireNoError(t, os.WriteFile(filepath.Join(root, core.WorkerLaunchStateFile), []byte(`{"revision":1,"operation_id":"fixture-launch","state":"accepted"}`), 0600))
+	requireNoError(t, os.WriteFile(filepath.Join(root, "hel"), []byte("#!/bin/sh\nif [ \"$2\" = read-launch ]; then printf '%s' '{\"revision\":1,\"operation_id\":\"fixture-launch\",\"state\":\"accepted\"}'; fi\n"), 0o755))
 	session := store.CheckpointTestSession(core.LatchRelaySession)
 	session.Target = core.TargetLocatorLocalBare{WorkerRoot: root}
 	requireNoError(t, store.SaveSession(&session))
@@ -958,7 +964,14 @@ func TestEndingTheCheckpointLatchReturnsTheConnectionToItsActor(t *testing.T) {
 		}()
 
 		relayRoot := t.TempDir()
-		_, handle, relay, barrierCommandID, cursor := latchALiveCheckpoint(ctx, t, relayRoot, nil, ReleaseSupportSupported, false)
+		channels, handle, relay, barrierCommandID, cursor := latchALiveCheckpoint(ctx, t, relayRoot, nil, ReleaseSupportSupported, false)
+		t.Cleanup(func() {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			controllerRelayLeaseRelease(relay)
+			shutdownLatchSessionManager(cleanupCtx, t, channels)
+			requireNoError(t, sessionruntime.RelayProxiesEndedForTest(cleanupCtx))
+		})
 
 		// Latch phase: the projection must be read at the exact ready cursor,
 		// so the actor cannot reach the relay at all.
@@ -1014,12 +1027,23 @@ func TestWorkspaceLeaseBlocksPromptsAndReleasesWithoutAdvancingRecovery(t *testi
 		ctx := context.Background()
 		installIsolatedWriter(t)
 		root := t.TempDir()
-		_, handle, relay, barrier, _ := latchALiveCheckpoint(ctx, t, root, nil, ReleaseSupportSupported, false)
+		channels, handle, relay, barrier, _ := latchALiveCheckpoint(ctx, t, root, nil, ReleaseSupportSupported, false)
+		relayReleased := false
+		t.Cleanup(func() {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			if !relayReleased {
+				controllerRelayLeaseRelease(relay)
+			}
+			shutdownLatchSessionManager(cleanupCtx, t, channels)
+			requireNoError(t, sessionruntime.RelayProxiesEndedForTest(cleanupCtx))
+		})
 		releaseID, err := core.NewCommandID("release-initial")
 		requireNoError(t, err)
 		_, err = controllerRelayLeaseConnectionMut(&relay).Submit(ctx, releaseID, core.RelayCommandReleaseCheckpoint{BarrierCommandID: barrier})
 		requireNoError(t, err)
 		controllerRelayLeaseRelease(relay)
+		relayReleased = true
 		WaitUntilTheActorServesAgain(ctx, handle)
 		before := handle.CurrentView().Snapshot.Operational.Get().RecoveryFloorOrdinal
 		admission := store.SessionAdmission(handle.SessionID)

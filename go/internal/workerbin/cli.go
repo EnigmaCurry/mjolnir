@@ -547,6 +547,11 @@ func newCliCommand(parsed *cli) *cobra.Command {
 			id: id, long: kebab(id), help: help, action: clapSet, required: true,
 		})
 	}
+	optionalString := func(flags *pflag.FlagSet, target *string, id, help string) {
+		addClapArg(flags, clapStringValue{target}, clapArgSpec{
+			id: id, long: kebab(id), help: help, action: clapSet,
+		})
+	}
 	optionalText := func(flags *pflag.FlagSet, target **string, id, help string) {
 		addClapArg(flags, clapOptionValue[string]{target, func(text string) (string, error) { return text, nil }}, clapArgSpec{
 			id: id, long: kebab(id), help: help, action: clapSet,
@@ -598,6 +603,11 @@ func newCliCommand(parsed *cli) *cobra.Command {
 	var liveness workerCommandLiveness
 	var holder workerCommandHolder
 	var windowsProbe workerCommandWindowsProbe
+	var suspendRecords workerCommandReadSuspendRecords
+	var clearSuspendRecords workerCommandClearSuspendRecords
+	var writeSuspendRecord workerCommandWriteSuspendRecord
+	var suspendOrigins workerCommandSuspendOrigins
+	var pollSuspendWorker workerCommandPollSuspendWorker
 	var windowsGit workerCommandWindowsGit
 	var windowsMemorySeed workerCommandWindowsMemorySeed
 	var stop workerCommandStop
@@ -610,8 +620,13 @@ func newCliCommand(parsed *cli) *cobra.Command {
 	var windowsStore workerCommandWindowsStore
 	var writePrivate workerCommandWritePrivateFile
 	var publishLaunch workerCommandPublishLaunch
+	var readLaunch workerCommandReadLaunch
+	var finishCutover workerCommandFinishCutover
+	var resetRoot workerCommandResetRoot
 	var revokeLaunch workerCommandRevokeLaunch
 	var ensureDirectory workerCommandEnsureDirectory
+	var removeWorkerRootFile workerCommandRemoveWorkerRootFile
+	var removeSubagentReports workerCommandRemoveSubagentReports
 	var clearProfile workerCommandClearWindowsProfile
 	var proxy workerCommandProxy
 	var acpSupervisor workerCommandAcpSupervisor
@@ -619,6 +634,7 @@ func newCliCommand(parsed *cli) *cobra.Command {
 	var resolveSuspendBlockers workerCommandResolveSuspendBlockers
 	var suspendPreflight workerCommandSuspendPreflight
 	var restoreCheckpoint workerCommandRestoreCheckpoint
+	var restoreKeepS3 workerCommandRestoreKeepS3
 	var removeRawLaunch workerCommandRemoveRawLaunchRecord
 	var windowsCleanup workerCommandWindowsCleanup
 	var discardQueued workerCommandDiscardQueuedPrompts
@@ -671,6 +687,9 @@ func newCliCommand(parsed *cli) *cobra.Command {
 			func(flags *pflag.FlagSet) {
 				path(flags, &windowsProbe.root, "root", "")
 				text(flags, &windowsProbe.mode, "mode", "")
+				optionalString(flags, &windowsProbe.settingsName, "settings_name", "")
+				optionalString(flags, &windowsProbe.startupName, "startup_name", "")
+				optionalString(flags, &windowsProbe.exitName, "exit_name", "")
 			},
 			func() workerCommand { return windowsProbe }),
 		leaf("holder", "Print the pid of the worker holding a root's lock, or nothing", true,
@@ -688,6 +707,28 @@ func newCliCommand(parsed *cli) *cobra.Command {
 				path(flags, &quiesce.checkout, "checkout", "")
 				repeated(flags, &quiesce.childSessions, "child_sessions", "child-session", "", false)
 			}, func() workerCommand { return quiesce }),
+		leaf("poll-suspend-worker", "Poll suspend worker liveness and progress", true, func(flags *pflag.FlagSet) {
+			path(flags, &pollSuspendWorker.root, "root", "")
+			addClapArg(flags, clapParsedValue[uint32]{&pollSuspendWorker.pid, parseClapU32}, clapArgSpec{id: "pid", long: "pid", action: clapSet, required: true})
+			addClapArg(flags, clapParsedValue[uint64]{&pollSuspendWorker.start, parseClapU64}, clapArgSpec{id: "start", long: "start", action: clapSet, required: true})
+		}, func() workerCommand { return pollSuspendWorker }),
+		leaf("suspend-origins", "Read suspend acceptance and Git origins", true, func(flags *pflag.FlagSet) {
+			path(flags, &suspendOrigins.root, "root", "")
+			repeated(flags, &suspendOrigins.repositories, "repository", "repository", "", false)
+		}, func() workerCommand { return suspendOrigins }),
+		leaf("write-suspend-record", "Write a suspend record", true, func(flags *pflag.FlagSet) {
+			path(flags, &writeSuspendRecord.root, "root", "")
+			text(flags, &writeSuspendRecord.name, "name", "")
+			text(flags, &writeSuspendRecord.size, "size", "")
+		}, func() workerCommand { return writeSuspendRecord }),
+		leaf("clear-suspend-records", "Clear suspend records", true, func(flags *pflag.FlagSet) {
+			path(flags, &clearSuspendRecords.root, "root", "")
+			repeated(flags, &clearSuspendRecords.names, "name", "name", "", false)
+		}, func() workerCommand { return clearSuspendRecords }),
+		leaf("read-suspend-records", "Read suspend records", true, func(flags *pflag.FlagSet) {
+			path(flags, &suspendRecords.root, "root", "")
+			repeated(flags, &suspendRecords.names, "name", "name", "", false)
+		}, func() workerCommand { return suspendRecords }),
 		leaf("identity-alive", "Print `alive` or `dead` for a recorded worker process identity in this target's PID namespace", true,
 			func(flags *pflag.FlagSet) {
 				addClapArg(flags, clapParsedValue[uint32]{&identityAlive.pid, parseClapU32}, clapArgSpec{
@@ -699,14 +740,18 @@ func newCliCommand(parsed *cli) *cobra.Command {
 			}, func() workerCommand { return identityAlive }),
 		leaf("build-id", "Print this worker's compatibility identity. The controller asks an image's worker this before linking a session to it", true,
 			nil, func() workerCommand { return workerCommandBuildID{} }),
+		leaf("git-cache", "Run one operation on this host's Git clone cache, read as JSON from standard input", true,
+			nil, func() workerCommand { return workerCommandGitCache{} }),
 		leaf("discover-config", "Discover profile model choices without submitting a prompt", false,
 			func(flags *pflag.FlagSet) { path(flags, &discoverConfig.spec, "spec", "") },
 			func() workerCommand { return discoverConfig }),
-		workerLaunchLeaf(leaf, path, flag, &launch),
+		workerLaunchLeaf(leaf, path, optionalString, flag, &launch),
 		leaf("run", "Own an ACP bridge and durable session event log", false,
 			func(flags *pflag.FlagSet) {
 				path(flags, &run.root, "root", "")
 				path(flags, &run.config, "config", "")
+				optionalString(flags, &run.launchID, "launch_id", "")
+				optionalString(flags, &run.launchRevision, "launch_revision", "")
 			}, func() workerCommand { return run }),
 		leaf("prepare-harness", "Prepare an exact managed harness without starting a session worker", false,
 			func(flags *pflag.FlagSet) { path(flags, &prepareHarness.config, "config", "") },
@@ -717,19 +762,42 @@ func newCliCommand(parsed *cli) *cobra.Command {
 				repeated(flags, &clearProfile.clear, "clear", "clear", "", false)
 				repeated(flags, &clearProfile.protected, "protected", "protected", "", false)
 			}, func() workerCommand { return clearProfile }),
+		leaf("read-launch", "Read the current worker launch", true, func(flags *pflag.FlagSet) {
+			path(flags, &readLaunch.root, "root", "")
+		}, func() workerCommand { return readLaunch }),
+		leaf("finish-cutover", "Finish worker root cutover", true, func(flags *pflag.FlagSet) {
+			path(flags, &finishCutover.root, "root", "")
+		}, func() workerCommand { return finishCutover }),
+		leaf("reset-root", "Reset worker state under its root lock", true, func(flags *pflag.FlagSet) {
+			path(flags, &resetRoot.root, "root", "")
+			text(flags, &resetRoot.mode, "mode", "")
+			text(flags, &resetRoot.revision, "expected_revision", "")
+			text(flags, &resetRoot.state, "expected_state", "")
+			optionalString(flags, &resetRoot.profile, "profile", "")
+		}, func() workerCommand { return resetRoot }),
 		leaf("publish-launch", "Publish a worker launch", true, func(flags *pflag.FlagSet) {
 			path(flags, &publishLaunch.root, "root", "")
 			text(flags, &publishLaunch.operationID, "operation_id", "")
 			text(flags, &publishLaunch.revision, "expected_revision", "")
 			text(flags, &publishLaunch.state, "expected_state", "")
-			text(flags, &publishLaunch.digest, "build_digest", "")
-			path(flags, &publishLaunch.inputs, "boot_inputs", "")
+			text(flags, &publishLaunch.buildID, "build_id", "")
+			text(flags, &publishLaunch.settingsDigest, "settings_digest", "")
 		}, func() workerCommand { return publishLaunch }),
 		leaf("revoke-launch", "Revoke a worker launch", true, func(flags *pflag.FlagSet) {
 			path(flags, &revokeLaunch.root, "root", "")
 			text(flags, &revokeLaunch.operationID, "operation_id", "")
 			text(flags, &revokeLaunch.revision, "expected_revision", "")
+			text(flags, &revokeLaunch.state, "expected_state", "")
 		}, func() workerCommand { return revokeLaunch }),
+		leaf("remove-subagent-reports", "Remove sub-agent report directories", true, func(flags *pflag.FlagSet) {
+			path(flags, &removeSubagentReports.root, "root", "")
+			path(flags, &removeSubagentReports.expectedRoot, "expected_root", "")
+			repeated(flags, &removeSubagentReports.children, "child", "child", "", true)
+		}, func() workerCommand { return removeSubagentReports }),
+		leaf("remove-worker-root-file", "Remove a file from a stopped worker root", true, func(flags *pflag.FlagSet) {
+			path(flags, &removeWorkerRootFile.root, "root", "")
+			text(flags, &removeWorkerRootFile.name, "name", "")
+		}, func() workerCommand { return removeWorkerRootFile }),
 		leaf("ensure-directory", "Create a target directory", true,
 			func(flags *pflag.FlagSet) {
 				path(flags, &ensureDirectory.path, "path", "")
@@ -792,6 +860,9 @@ func newCliCommand(parsed *cli) *cobra.Command {
 				flag(flags, &windowsCleanup.stop, "stop", "", true)
 				repeated(flags, &windowsCleanup.paths, "paths", "path", "", true)
 			}, func() workerCommand { return windowsCleanup }),
+		leaf("restore-keep-s3", "Restore verified keep files from S3", false,
+			func(flags *pflag.FlagSet) { path(flags, &restoreKeepS3.spec, "spec", "") },
+			func() workerCommand { return restoreKeepS3 }),
 		leaf("restore-checkpoint", "Restore a verified archive into a freshly cloned target", false,
 			func(flags *pflag.FlagSet) {
 				path(flags, &restoreCheckpoint.spec, "spec", "")

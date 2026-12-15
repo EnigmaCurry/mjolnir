@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -138,21 +139,58 @@ func smRegisterWithRecoveryTarget(t *testing.T) {
 // smMissingWorkspaceTarget is the relay target of the missing workspace
 // tests: its worker is unreachable, its workspace is missing, and restarting
 // it touches restarted.
-func smMissingWorkspaceTarget(missing, restarted, description string) sessiontypes.RelaySessionTarget {
+// smWriteFenceWorker installs a stand-in worker that answers the launch fence
+// and touches restarted when it runs. A local Windows worker starts through
+// `worker launch` rather than `worker run`.
+func smWriteFenceWorker(t *testing.T, root, restarted string) {
+	t.Helper()
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Forward slashes are valid to Windows, to its POSIX shell and in JSON.
+	shellRoot := core.PosixQuote(filepath.ToSlash(root))
+	script := fmt.Sprintf(`#!/bin/sh
+case "$2" in
+ build-id) printf '%%s\n' %s ;;
+ read-launch) if [ -f %s/worker-launch-state.json ]; then cat %s/worker-launch-state.json; else printf '{}'; fi ;;
+ publish-launch)
+  while [ "$#" -gt 0 ]; do case "$1" in --operation-id) op="$2"; shift ;; --settings-digest) digest="$2"; shift ;; esac; shift; done
+  cat > %s/settings
+  if command -v sha256sum >/dev/null; then sum=sha256sum; else sum='shasum -a 256'; fi
+  [ "$($sum < %s/settings | cut -d' ' -f1)" = "$digest" ] || exit 1
+  printf '{"revision":1,"operation_id":"%%s","state":"pending","build_id":"%%s","boot_inputs":"%%s/boot"}' "$op" %s %s > %s/worker-launch-state.json
+  printf published ;;
+ revoke-launch) printf already-accepted ;;
+ finish-cutover) printf published ;;
+ run | launch) sed 's/"state":"pending"/"state":"accepted"/' %s/worker-launch-state.json > %s/accepted && mv %s/accepted %s/worker-launch-state.json && touch %s ;;
+ *) exit 1 ;;
+esac
+`, core.PosixQuote(core.WorkerBuildID()), shellRoot, shellRoot, shellRoot, shellRoot, core.PosixQuote(core.WorkerBuildID()), shellRoot, shellRoot, shellRoot, shellRoot, shellRoot, shellRoot, core.PosixQuote(filepath.ToSlash(restarted)))
+	core.InstallFakeWorker(root, "hel", script)
+}
+
+func smMissingWorkspaceTarget(t *testing.T, missing, restarted string) sessiontypes.RelaySessionTarget {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), core.LeasedRelaySession)
+	smWriteFenceWorker(t, root, restarted)
+	source := core.TargetLocatorLocalBare{WorkerRoot: root}
+	record, err := store.LoadSessionRecord(core.LeasedRelaySession)
+	if err != nil || record == nil {
+		t.Fatalf("load session: %v", err)
+	}
+	record.Target = source
+	if err := store.SaveSession(record); err != nil {
+		t.Fatal(err)
+	}
 	return sessiontypes.RelaySessionTarget{
 		SessionID: core.LeasedRelaySession,
 		Spec:      core.NewCommandSpec("sh", []string{"-c", "exit 1"}),
 		WorkerRecovery: &sessiontypes.WorkerRecoveryPlan{
-			SourceTarget: smRecoverySourceTarget(),
-			Workspace: &sessiontypes.WorkerWorkspace{
-				Target:    core.ManagedWorktreeTargetLocal{},
-				Directory: missing,
-			},
+			SourceTarget:  source,
+			Workspace:     &sessiontypes.WorkerWorkspace{Target: core.ManagedWorktreeTargetLocal{}, Directory: missing},
 			LivenessProbe: smControlPlan(core.NewCommandSpec("printf", []string{"dead\n"})),
-			Restart: targets.WorkerControlPlanFromCommandPlan(core.CommandPlan{
-				Description: description,
-				Commands:    []core.CommandSpec{core.NewCommandSpec("touch", []string{restarted})},
-			}),
+			LaunchRoot:    root, LaunchLocator: core.TargetsTargetLocator{Kind: core.TargetsTargetLocatorLocalBare, WorkerRoot: root},
+			LaunchRefresh: &sessiontypes.WorkerLaunchRefreshPlan{Settings: []byte(`{}`)},
 		},
 	}
 }
@@ -173,7 +211,7 @@ func TestMissingWorkspaceActorParksUntilItsTargetChanges(t *testing.T) {
 		directory := t.TempDir()
 		missing := filepath.Join(directory, "worktree")
 		restarted := filepath.Join(directory, "worker-restarted")
-		target := smMissingWorkspaceTarget(missing, restarted, "restart after workspace restore")
+		target := smMissingWorkspaceTarget(t, missing, restarted)
 		manager, err := SpawnSessionManager(context.Background())
 		if err != nil {
 			t.Fatal(err)
@@ -245,7 +283,7 @@ func TestMissingWorkspaceActorRetriesWhenRecoveryPlanChanges(t *testing.T) {
 	if err := os.Mkdir(restored, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	target := smMissingWorkspaceTarget(missing, restarted, "restart with restored workspace")
+	target := smMissingWorkspaceTarget(t, missing, restarted)
 	manager, err := SpawnSessionManager(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -846,4 +884,176 @@ func smWaitReconnectObserver(t *testing.T, relayRoot string) {
 		log, _ := os.ReadFile(filepath.Join(relayRoot, core.RelayRequestLog))
 		return strings.Contains(string(log), "poll_subagent_queue\n")
 	})
+}
+
+func TestTriggerLiveSyncSchedulesWithoutDisturbingFinal(t *testing.T) {
+	manager, managerRx := async.NewMpsc[ManagerCommand](1)
+	commands, commandsRx := async.NewMpsc[ActorCommand](1)
+	control := SessionManagerControl{Commands: manager}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	done := make(chan bool, 1)
+	go func() { done <- control.TriggerLiveSync(ctx, "session-1", "spot") }()
+	request, ok := managerRx.Recv(ctx)
+	if !ok {
+		t.Fatal("missing manager lookup")
+	}
+	request.(ManagerCommandSession).Reply.Send(&ManagedSessionHandle{Commands: commands})
+	if !<-done {
+		t.Fatal("trigger not sent")
+	}
+	command, ok := commandsRx.Recv(ctx)
+	if !ok {
+		t.Fatal("missing actor command")
+	}
+	target := smTarget("sh")
+	recovery, recoveryRx := async.NewWatch(target.WorkerRecovery)
+	_ = recovery
+	_, actorRx := async.NewMpsc[ActorCommand](1)
+	releases := async.NewUnbounded[ReturnedConnection]()
+	_, retirement := async.NewWatch(false)
+	view, _ := async.NewWatch(client.ManagedSessionView{})
+	updates, _ := CoalescedUpdateChannel()
+	actor := newSessionActor(ctx, target, NewActorCommandQueue(actorRx, "session-1"), releases, retirement, view, updates, recoveryRx)
+	defer actor.stopStorage()
+	actor.liveRetryAt = time.Now().Add(time.Hour)
+	actor.handleCommand(command)
+	if actor.livePending == nil || *actor.livePending != "spot" || !actor.liveRetryAt.IsZero() || !actor.liveSyncReady(time.Now()) {
+		t.Fatal("trigger did not clear retry backoff")
+	}
+	actor.livePending = nil
+	actor.finalPending = []pendingFinalSync{{}}
+	actor.liveRetryAt = time.Now().Add(time.Hour)
+	actor.handleCommand(ActorCommandTriggerLiveSync{Trigger: "later"})
+	if actor.livePending != nil || len(actor.finalPending) != 1 || actor.liveRetryAt.IsZero() {
+		t.Fatal("trigger disturbed final sync")
+	}
+	if (SessionManagerControl{}).TriggerLiveSync(ctx, "none", "x") {
+		t.Fatal("zero manager accepted trigger")
+	}
+}
+
+func TestKeepS3SyncProviderRunsOnlyForPublishedNonFinalProtocol120Syncs(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		protocol  uint32
+		isFinal   bool
+		receipt   bool
+		resultErr error
+		provider  bool
+		wantCalls int
+	}{
+		{name: "non-final", protocol: core.RelayKeepS3Protocol, receipt: true, provider: true, wantCalls: 1},
+		{name: "newer protocol", protocol: core.RelayKeepS3Protocol + 1, receipt: true, provider: true, wantCalls: 1},
+		{name: "final", protocol: core.RelayKeepS3Protocol, isFinal: true, receipt: true, provider: true},
+		{name: "old protocol", protocol: core.RelayKeepS3Protocol - 1, receipt: true, provider: true},
+		{name: "stale publication", protocol: core.RelayKeepS3Protocol, provider: true},
+		{name: "publication failed", protocol: core.RelayKeepS3Protocol, receipt: true, resultErr: errors.New("publish failed"), provider: true},
+		{name: "not installed", protocol: core.RelayKeepS3Protocol, receipt: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := &RelayClient{protocolVersion: test.protocol}
+			calls := 0
+			var provider KeepS3SyncProvider
+			if test.provider {
+				provider = func(_ context.Context, sessionID string, got *RelayClient) error {
+					calls++
+					if sessionID != "session" || got != client {
+						t.Fatalf("provider arguments %q %p", sessionID, got)
+					}
+					return errors.New("keep upload failed")
+				}
+			}
+			var receipt *SyncPublication
+			if test.receipt {
+				receipt = &SyncPublication{Generation: 1}
+			}
+			err := syncKeepS3AfterPublication(t.Context(), "session", client, test.isFinal, receipt, test.resultErr, provider)
+			var keepErr *keepS3SyncError
+			if (errors.As(err, &keepErr)) != (test.wantCalls > 0) {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if calls != test.wantCalls {
+				t.Fatalf("provider calls = %d, want %d", calls, test.wantCalls)
+			}
+		})
+	}
+}
+
+func TestKeepS3RetryPreservesUrgentTrigger(t *testing.T) {
+	for _, urgent := range []bool{false, true} {
+		t.Run(fmt.Sprint(urgent), func(t *testing.T) {
+			previous := "old mirror failure"
+			_, actorRx := async.NewMpsc[ActorCommand](1)
+			releases := async.NewUnbounded[ReturnedConnection]()
+			_, retirement := async.NewWatch(false)
+			view, _ := async.NewWatch(client.ManagedSessionView{})
+			updates, _ := CoalescedUpdateChannel()
+			target := smTarget("sh")
+			_, recovery := async.NewWatch(target.WorkerRecovery)
+			actor := newSessionActor(t.Context(), target, NewActorCommandQueue(actorRx, "session-1"), releases, retirement, view, updates, recovery)
+			defer actor.stopStorage()
+			actor.liveLastError.value = &previous
+			client := &RelayClient{protocolVersion: core.RelayKeepS3Protocol}
+			calls := 0
+			started, finish := make(chan struct{}), make(chan struct{})
+			provider := func(context.Context, string, *RelayClient) error {
+				calls++
+				if calls == 1 {
+					close(started)
+					<-finish
+					return errors.New("upload failed")
+				}
+				return nil
+			}
+			receipt := &SyncPublication{Generation: 1}
+			complete := func(err error) {
+				tx, rx := async.NewOneshot[async.Result[*FinalSyncReceipt]]()
+				tx.Send(async.Result[*FinalSyncReceipt]{Err: err})
+				actor.liveResult = rx
+				actor.handleMemoryDone(nil)
+			}
+			result := make(chan error, 1)
+			go func() {
+				result <- syncKeepS3AfterPublication(t.Context(), "session", client, false, receipt, nil, provider)
+			}()
+			<-started
+			if urgent {
+				actor.liveRetryAt = time.Now().Add(time.Hour)
+				actor.handleCommand(ActorCommandTriggerLiveSync{Trigger: "ec2_spot_interruption"})
+			}
+			close(finish)
+			err := <-result
+			actor.reportLiveSyncOutcome("session", err, true)
+			complete(err)
+			if actor.liveLastError.value != nil {
+				t.Fatal("keep error was reported as a mirror error")
+			}
+			if actor.livePending == nil || actor.liveFailures != 1 {
+				t.Fatal("retry not scheduled")
+			}
+			if urgent {
+				if *actor.livePending != "ec2_spot_interruption" || !actor.liveRetryAt.IsZero() {
+					t.Fatal("urgent trigger was delayed")
+				}
+			} else {
+				if *actor.livePending != "keep_s3_retry" || actor.liveRetryAt.IsZero() || actor.liveSyncReady(time.Now()) {
+					t.Fatal("backoff not scheduled")
+				}
+				if !actor.liveSyncReady(actor.liveRetryAt.Add(time.Nanosecond)) {
+					t.Fatal("retry never becomes ready")
+				}
+			}
+			actor.livePending = nil
+			err = syncKeepS3AfterPublication(t.Context(), "session", client, false, receipt, nil, provider)
+			if err != nil || calls != 2 {
+				t.Fatalf("retry: calls=%d error=%v", calls, err)
+			}
+			actor.reportLiveSyncOutcome("session", err, true)
+			complete(err)
+			if actor.liveFailures != 0 || !actor.liveRetryAt.IsZero() || actor.lastKeepS3Error != "" {
+				t.Fatal("success did not clear retry")
+			}
+		})
+	}
 }

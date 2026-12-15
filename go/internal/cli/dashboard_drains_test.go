@@ -3,6 +3,8 @@
 package cli
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -213,5 +215,188 @@ func TestDashboardCreateRequestRemembersOnlyOrdinaryLaunches(t *testing.T) {
 		if req.OracleChoice == nil || req.OracleChoice.Model != "oracle-model" {
 			t.Fatalf("oracle choice: %+v", req.OracleChoice)
 		}
+	}
+}
+
+func TestWorkspaceDeleteConfirmedThenRefreshFails(t *testing.T) {
+	for _, refreshErr := range []error{errors.New("offline"), context.DeadlineExceeded} {
+		t.Run(refreshErr.Error(), func(t *testing.T) {
+			state := core.NewStateState()
+			state.Sessions.Insert("session", core.SessionRecord{ID: "session", WorkspaceID: "deleted"})
+			dashboard := tui.NewDashboardState(core.DefaultConfig(), state, map[string]wiretypes.ProfileQuota{})
+			load := dashboard.BeginWorkspaceManager().(tui.DashboardActionLoadWorkspaceManagement)
+			entries := []tui.WorkspaceManagementEntry{{Workspace: core.WorkspaceRecord{ID: "deleted", Name: "ZDeleteSentinel"}}, {Workspace: core.WorkspaceRecord{ID: "kept", Name: "Kept"}}}
+			dashboard.FinishWorkspaceManagement(load.Generation, entries, nil, false)
+			terminal := newDashboardTerminal(140, 40)
+			render := func() string {
+				terminal.draw(func(frame *chat.Frame) { tui.RenderCombined(frame, dashboard, nil, nil, false) })
+				return terminal.content()
+			}
+			if !strings.Contains(render(), "ZDeleteSentinel") {
+				t.Fatal("workspace missing before deletion")
+			}
+			pending := "deleted"
+			watch := async.NewWatchCell(daemonfeed.RuntimeStateUpdate{
+				WorkspaceNames: map[string]string{"deleted": "ZDeleteSentinel", "kept": "Kept"},
+			})
+			c := dashboardContext{
+				dashboard:                 dashboard,
+				controller:                controller.Controller{State: state},
+				chats:                     map[string]*chat.ActiveChat{"session": actionsOpenChat("session")},
+				pendingWorkspaceSelection: &pending,
+				knownWorkspaces:           map[string]struct{}{"deleted": {}, "kept": {}},
+				knownWorkspaceLayouts:     map[string]struct{}{"deleted": {}, "kept": {}},
+				workspaceLayouts:          map[string]core.ConversationLayout{},
+				runtimeState:              daemonfeed.NewFeed(daemonfeed.NewWatchSource(watch)),
+				runtimeSubagentParents:    async.NewWatchCell(map[string]struct{}{}),
+			}
+			c.chats["session"].SetDraft("unsent text")
+			c.composerDrafts.capture("session", "unsent text", "")
+			c.applyDashboardIoUpdate(dashboardIoUpdateWorkspaceMutation{
+				generation: load.Generation,
+				result: workspaceMutationResult{mutation: tui.WorkspaceMutationResult{
+					Kind:        tui.WorkspaceMutationClose,
+					WorkspaceID: "deleted",
+				}},
+			})
+			if notice := drainsTestNotice(dashboard); notice == nil || *notice != "Workspace deleted." {
+				t.Fatalf("delete notice = %v", drainsTestDescribe(notice))
+			}
+			if c.pendingWorkspaceSelection != nil {
+				t.Fatal("deleted workspace selection remains pending")
+			}
+			if draft := c.composerDrafts.open("session", ""); draft.Text != "unsent text" {
+				t.Fatalf("the delete result itself discarded the draft: %q", draft.Text)
+			}
+			watch.SendReplace(daemonfeed.RuntimeStateUpdate{WorkspaceNames: map[string]string{"kept": "Kept"}})
+			c.drainRuntimeState()
+			if _, ok := c.chats["session"]; ok {
+				t.Fatal("composer remained open")
+			}
+			if draft := c.composerDrafts.open("session", ""); draft.Text != "" {
+				t.Fatalf("reopened draft = %q", draft.Text)
+			}
+			if _, _, ok := c.composerDrafts.start("session", true); ok {
+				t.Fatal("discarded text would be saved on a later switch")
+			}
+			if strings.Contains(render(), "ZDeleteSentinel") {
+				t.Fatal("deleted workspace remained in the manager")
+			}
+			c.applyDashboardIoUpdate(dashboardIoUpdateWorkspaceRefresh{
+				generation: load.Generation,
+				revision:   dashboard.WorkspaceManagementRevision(),
+				after:      tui.WorkspaceMutationClose,
+				err:        refreshErr,
+			})
+			if strings.Contains(render(), "ZDeleteSentinel") {
+				t.Fatal("deleted workspace returned after a failed refresh")
+			}
+			if notice := drainsTestNotice(dashboard); notice == nil || *notice != "The workspace was deleted, but the list could not be refreshed." {
+				t.Fatalf("notice = %v", drainsTestDescribe(notice))
+			}
+		})
+	}
+}
+
+func TestDefaultWorkspaceDeletionFromFeedDiscardsComposers(t *testing.T) {
+	state := core.NewStateState()
+	state.Sessions.Insert("session", core.SessionRecord{ID: "session", WorkspaceID: core.DefaultWorkspaceID})
+	dashboard := tui.NewDashboardState(core.DefaultConfig(), state, map[string]wiretypes.ProfileQuota{})
+	keep := "keep"
+	dashboard.SetActiveWorkspace(&keep)
+	watch := async.NewWatchCell(daemonfeed.RuntimeStateUpdate{
+		WorkspaceNames:         map[string]string{"keep": "Keep", core.DefaultWorkspaceID: "default"},
+		DefaultWorkspaceExists: true,
+	})
+	c := dashboardContext{
+		dashboard:              dashboard,
+		controller:             controller.Controller{State: state},
+		chats:                  map[string]*chat.ActiveChat{"session": actionsOpenChat("session")},
+		departedRecords:        map[string]core.SessionRecord{},
+		questionDrafts:         map[string][]cachedQuestionDraft{},
+		transcriptPositions:    map[string]chat.TranscriptPosition{},
+		attachments:            map[string]*sessionAttachment{},
+		openingChatSessions:    map[tui.PaneId]string{},
+		startup:                idleStartupSession(),
+		readReceipts:           readReceipts{sessions: map[string]*receipt{}, failures: map[string]string{}},
+		knownWorkspaces:        workspaceExistence(watch.Borrow().WorkspaceNames, watch.Borrow().DefaultWorkspaceExists),
+		knownWorkspaceLayouts:  map[string]struct{}{"keep": {}, core.DefaultWorkspaceID: {}},
+		workspaceLayouts:       map[string]core.ConversationLayout{},
+		runtimeState:           daemonfeed.NewFeed(daemonfeed.NewWatchSource(watch)),
+		runtimeSubagentParents: async.NewWatchCell(map[string]struct{}{}),
+	}
+	c.chats["session"].SetDraft("unsent text")
+	c.composerDrafts.capture("session", "unsent text", "")
+
+	// An empty default workspace is hidden from the list but still exists;
+	// its unsent composer must survive.
+	watch.SendReplace(daemonfeed.RuntimeStateUpdate{
+		WorkspaceNames:         map[string]string{"keep": "Keep"},
+		DefaultWorkspaceExists: true,
+		Records:                state.Sessions,
+	})
+	c.drainRuntimeState()
+	if _, ok := c.chats["session"]; !ok {
+		t.Fatal("an existing hidden default workspace discarded its composer")
+	}
+	if draft := c.composerDrafts.open("session", ""); draft.Text != "unsent text" {
+		t.Fatalf("draft after hidden existing default = %q", draft.Text)
+	}
+
+	// Deleting the raw default row is the existence transition that owns
+	// disposal, even without the delete response.
+	watch.SendReplace(daemonfeed.RuntimeStateUpdate{
+		WorkspaceNames:         map[string]string{"keep": "Keep"},
+		DefaultWorkspaceExists: false,
+		Records:                state.Sessions,
+	})
+	c.drainRuntimeState()
+	if _, ok := c.chats["session"]; ok {
+		t.Fatal("deleted default workspace left its composer open")
+	}
+	if draft := c.composerDrafts.open("session", ""); draft.Text != "" {
+		t.Fatalf("draft after default workspace deletion = %q", draft.Text)
+	}
+	if _, _, ok := c.composerDrafts.start("session", true); ok {
+		t.Fatal("discarded default workspace text would be saved later")
+	}
+	if _, known := c.knownWorkspaces[core.DefaultWorkspaceID]; known {
+		t.Fatal("deleted default workspace remained in the existence set")
+	}
+}
+
+func TestWorkspaceRenameConfirmedThenRefreshFails(t *testing.T) {
+	state := core.NewStateState()
+	dashboard := tui.NewDashboardState(core.DefaultConfig(), state, map[string]wiretypes.ProfileQuota{})
+	load := dashboard.BeginWorkspaceManager().(tui.DashboardActionLoadWorkspaceManagement)
+	dashboard.FinishWorkspaceManagement(load.Generation, []tui.WorkspaceManagementEntry{{Workspace: core.WorkspaceRecord{ID: "a", Name: "Before"}}, {Workspace: core.WorkspaceRecord{ID: "b", Name: "Other"}}}, nil, false)
+	terminal := newDashboardTerminal(140, 40)
+	render := func() string {
+		terminal.draw(func(frame *chat.Frame) { tui.RenderCombined(frame, dashboard, nil, nil, false) })
+		return terminal.content()
+	}
+	c := dashboardContext{dashboard: dashboard, controller: controller.Controller{State: state}}
+	c.applyDashboardIoUpdate(dashboardIoUpdateWorkspaceMutation{
+		generation: load.Generation,
+		result: workspaceMutationResult{mutation: tui.WorkspaceMutationResult{
+			Kind:        tui.WorkspaceMutationRename,
+			WorkspaceID: "a",
+			Name:        "After",
+		}},
+	})
+	if strings.Contains(render(), "Before") || !strings.Contains(render(), "After") {
+		t.Fatalf("confirmed rename not applied:\n%s", render())
+	}
+	c.applyDashboardIoUpdate(dashboardIoUpdateWorkspaceRefresh{
+		generation: load.Generation,
+		revision:   dashboard.WorkspaceManagementRevision(),
+		after:      tui.WorkspaceMutationRename,
+		err:        errors.New("offline"),
+	})
+	if strings.Contains(render(), "Before") || !strings.Contains(render(), "After") {
+		t.Fatalf("confirmed rename lost after failed refresh:\n%s", render())
+	}
+	if notice := drainsTestNotice(dashboard); notice == nil || *notice != "The workspace was renamed, but the list could not be refreshed." {
+		t.Fatalf("notice = %v", drainsTestDescribe(notice))
 	}
 }

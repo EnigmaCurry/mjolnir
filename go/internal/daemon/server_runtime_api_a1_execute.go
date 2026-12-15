@@ -344,6 +344,7 @@ func (a *ApiBackend) executeSpawn(ctx context.Context, parentSessionID string, r
 			return nil, errors.New(apiFailureText(err))
 		}
 		selected := store.PreparedSpawn{
+			Harness:   &resolved.SelectedHarness,
 			ProfileID: resolved.ProfileID,
 			Model:     resolved.Model,
 			Effort:    resolved.Effort,
@@ -370,6 +371,7 @@ func (a *ApiBackend) executeSpawn(ctx context.Context, parentSessionID string, r
 		ReviewerLaunch:      nil,
 		ParentSessionID:     parentSessionID,
 		TaskName:            action.TaskName,
+		ExpectedHarness:     selection.Harness,
 		ProfileID:           selection.ProfileID,
 		Model:               &model,
 		Effort:              selection.Effort,
@@ -430,7 +432,9 @@ func (a *ApiBackend) executeSpawn(ctx context.Context, parentSessionID string, r
 // one, falling back to the observed record only when the
 // projection lacks the child: mixing the observation's newer
 // profile with the projection's older live selection would
-// attribute one profile's model to another.
+// attribute one profile's model to another. Child relations are
+// read first so the filters and limit run before the category and
+// turn-selection reads.
 func (a *ApiBackend) executeListAgents(ctx context.Context, parentSessionID string, action core.SubagentToolActionListAgents) (any, error) {
 	if err := action.Validate(); err != nil {
 		return nil, err
@@ -466,20 +470,20 @@ func (a *ApiBackend) executeListAgents(ctx context.Context, parentSessionID stri
 		}
 		pendingSpawns = loaded
 	}
-	listed, err := apiBlocking(ctx, "load children and their selections", func() ([]store.SubagentListingDetails, error) {
-		return store.ListSubagentDetails(parentSessionID)
+	listed, err := apiBlocking(ctx, "load child relations", func() ([]core.SubagentRecord, error) {
+		return store.ListSubagents(parentSessionID)
 	})
 	if err != nil {
 		return nil, err
 	}
-	details := make([]store.SubagentListingDetails, 0, len(listed))
-	for _, detail := range listed {
-		if detail.Relation.Kind == core.SubagentKindWorker {
-			details = append(details, detail)
+	relations := make([]core.SubagentRecord, 0, len(listed))
+	for _, relation := range listed {
+		if relation.Kind == core.SubagentKindWorker {
+			relations = append(relations, relation)
 		}
 	}
-	for _, detail := range details {
-		delete(pendingSpawns, detail.Relation.RequestKey)
+	for _, relation := range relations {
+		delete(pendingSpawns, relation.RequestKey)
 	}
 	messages, err := apiBlocking(ctx, "read sub-agent mailbox messages", func() ([]store.SubagentMailboxMessage, error) {
 		return store.SubagentMailboxMessages(parentSessionID)
@@ -519,14 +523,14 @@ func (a *ApiBackend) executeListAgents(ctx context.Context, parentSessionID stri
 		resolvedChildID = resolved
 	}
 	type listCandidate struct {
-		detail        store.SubagentListingDetails
+		relation      core.SubagentRecord
 		observation   childLifecycleObservation
 		displayRecord *core.SessionRecord
 	}
-	candidates := make([]listCandidate, 0, len(details))
-	for index := range details {
-		detail := &details[index]
-		childID := detail.Relation.ChildSessionID
+	candidates := make([]listCandidate, 0, len(relations))
+	for index := range relations {
+		relation := &relations[index]
+		childID := relation.ChildSessionID
 		// One observation decides visibility, progress, state, and
 		// the rendered entry: the record ChildParkSnapshot returns
 		// with the life was read under the owner lock, and the close
@@ -576,7 +580,7 @@ func (a *ApiBackend) executeListAgents(ctx context.Context, parentSessionID stri
 			omittedFiltered++
 			continue
 		}
-		if action.SpawnRequestID != nil && detail.Relation.RequestKey != *action.SpawnRequestID {
+		if action.SpawnRequestID != nil && relation.RequestKey != *action.SpawnRequestID {
 			omittedFiltered++
 			continue
 		}
@@ -584,13 +588,13 @@ func (a *ApiBackend) executeListAgents(ctx context.Context, parentSessionID stri
 			omittedStopped++
 			continue
 		}
-		candidates = append(candidates, listCandidate{detail: *detail, observation: observation, displayRecord: displayRecord})
+		candidates = append(candidates, listCandidate{relation: *relation, observation: observation, displayRecord: displayRecord})
 	}
 	childIDs := make([]string, 0, len(candidates))
 	lifecycle := make(map[string]childLifecycleObservation, len(candidates))
 	for _, cand := range candidates {
-		childIDs = append(childIDs, cand.detail.Relation.ChildSessionID)
-		lifecycle[cand.detail.Relation.ChildSessionID] = cand.observation
+		childIDs = append(childIDs, cand.relation.ChildSessionID)
+		lifecycle[cand.relation.ChildSessionID] = cand.observation
 	}
 	var starts map[string]sessionruntime.StartStatus
 	deliveries := map[string][]store.ProjectedMailboxDelivery{}
@@ -611,7 +615,7 @@ func (a *ApiBackend) executeListAgents(ctx context.Context, parentSessionID stri
 	}
 	inputs.addMailboxMessages(messages, deliveries)
 	type preparedChild struct {
-		detail        store.SubagentListingDetails
+		relation      core.SubagentRecord
 		displayRecord *core.SessionRecord
 		observation   childLifecycleObservation
 		progress      childProgress
@@ -620,7 +624,7 @@ func (a *ApiBackend) executeListAgents(ctx context.Context, parentSessionID stri
 	}
 	prepared := make([]preparedChild, 0, len(candidates))
 	for _, cand := range candidates {
-		childID := cand.detail.Relation.ChildSessionID
+		childID := cand.relation.ChildSessionID
 		// This listing reports state; the mailbox carries reports.
 		unknown := childProgress{
 			reportView: childReportSelectionUnloaded{},
@@ -652,7 +656,7 @@ func (a *ApiBackend) executeListAgents(ctx context.Context, parentSessionID stri
 			omittedStopped++
 			continue
 		}
-		prepared = append(prepared, preparedChild{detail: cand.detail, displayRecord: cand.displayRecord, observation: cand.observation, progress: *progress, state: state, output: output})
+		prepared = append(prepared, preparedChild{relation: cand.relation, displayRecord: cand.displayRecord, observation: cand.observation, progress: *progress, state: state, output: output})
 	}
 	// The limit is applied once, to the entries that survived every
 	// filter, so a child hidden only after its status is computed can
@@ -661,10 +665,29 @@ func (a *ApiBackend) executeListAgents(ctx context.Context, parentSessionID stri
 		omittedLimit += len(prepared) - *action.Limit
 		prepared = prepared[len(prepared)-*action.Limit:]
 	}
+	detailsByChild := map[string]store.SubagentListingDetails{}
+	if len(prepared) > 0 {
+		detailIDs := make([]string, 0, len(prepared))
+		for _, item := range prepared {
+			detailIDs = append(detailIDs, item.relation.ChildSessionID)
+		}
+		listedDetails, err := apiBlocking(ctx, "load child listing details", func() ([]store.SubagentListingDetails, error) {
+			return store.ListSubagentDetailsAmong(parentSessionID, detailIDs)
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, detail := range listedDetails {
+			detailsByChild[detail.Relation.ChildSessionID] = detail
+		}
+	}
 	agents := make([]any, 0, len(prepared))
 	for index := range prepared {
 		item := &prepared[index]
-		detail := &item.detail
+		detail, found := detailsByChild[item.relation.ChildSessionID]
+		if !found {
+			detail = store.SubagentListingDetails{Relation: item.relation}
+		}
 		relation := &detail.Relation
 		displayRecord := item.displayRecord
 		progress := &item.progress
@@ -700,7 +723,7 @@ func (a *ApiBackend) executeListAgents(ctx context.Context, parentSessionID stri
 		if displayRecord != nil {
 			currentProfile = &displayRecord.LastProfile
 		}
-		selection := liveAgentSelection(projectionPtr, detail, currentProfile)
+		selection := liveAgentSelection(projectionPtr, &detail, currentProfile)
 		entry.Set("model", selection.Model)
 		entry.Set("effort", optionalValue(selection.Effort))
 		inputs.Annotate(relation.ChildSessionID, entry)
@@ -952,7 +975,7 @@ func handbackReply(delivered bool) jsonvalue.Object {
 func (a *ApiBackend) handbackFromJournal(ctx context.Context, childID string, mayHaveSubmitted bool, handback *core.SubagentHandback) (settled bool, delivered bool, checked bool, err error) {
 	unknown := func(cause error) (bool, bool, bool, error) {
 		if mayHaveSubmitted {
-			return false, false, false, &handbackWorkerUnavailable{cause}
+			return false, false, false, &retryableDelegationError{cause}
 		}
 		return false, false, false, nil
 	}
@@ -990,7 +1013,7 @@ func mirrorKeptHandback(ctx context.Context, childID string, kept *core.Subagent
 	if _, err := apiBlocking(ctx, "record sub-agent report", func() (struct{}, error) {
 		return struct{}{}, store.MirrorSubagentHandback(childID, kept)
 	}); err != nil {
-		return &handbackWorkerUnavailable{fmt.Errorf("Mjolnir could not store the report your worker kept yet: %w", err)}
+		return &retryableDelegationError{fmt.Errorf("Mjolnir could not store the report your worker kept yet: %w", err)}
 	}
 	return nil
 }
@@ -1017,7 +1040,7 @@ func mirrorKeptHandback(ctx context.Context, childID string, kept *core.Subagent
 // reached the worker. Before any submit could have happened, a worker that
 // cannot be reached gets a visible failure, and nothing is written that the
 // worker could later contradict. After one may have happened, the outcome is
-// the journal's: every failure is a handbackWorkerUnavailable, the durable
+// the journal's: every failure is a retryableDelegationError, the durable
 // request stays unanswered and is executed again, and the retry finds the
 // outcome in the journal instead of a stored error. Only a worker older than
 // the colocated protocol, which has no local route and so no second writer,
@@ -1025,7 +1048,7 @@ func mirrorKeptHandback(ctx context.Context, childID string, kept *core.Subagent
 func (a *ApiBackend) recordHandbackWithWorker(ctx context.Context, childID string, requestID string, mayHaveSubmitted bool, journalChecked bool, handback *core.SubagentHandback) (bool, error) {
 	unreachable := func(cause error) error {
 		if mayHaveSubmitted {
-			return &handbackWorkerUnavailable{cause}
+			return &retryableDelegationError{cause}
 		}
 		return fmt.Errorf("%w, so the report was not recorded; call handback again in a moment", cause)
 	}
@@ -1075,14 +1098,14 @@ func (a *ApiBackend) recordHandbackWithWorker(ctx context.Context, childID strin
 			if errors.As(err, &refused) && !errors.As(err, &unconfirmed) {
 				return false, fmt.Errorf("your worker refused the report, so it was not recorded; call handback again in a moment: %w", err)
 			}
-			return false, &handbackWorkerUnavailable{fmt.Errorf("your worker did not confirm the report yet: %w", err)}
+			return false, &retryableDelegationError{fmt.Errorf("your worker did not confirm the report yet: %w", err)}
 		}
 		if err := handle.SyncNow(ctx); err != nil {
-			return false, &handbackWorkerUnavailable{fmt.Errorf("Mjolnir could not read the report back from your worker yet: %w", err)}
+			return false, &retryableDelegationError{fmt.Errorf("Mjolnir could not read the report back from your worker yet: %w", err)}
 		}
 		kept = keptHandback(&handle, handback.CommandID)
 		if kept == nil {
-			return false, &handbackWorkerUnavailable{errors.New("your worker's journal does not show the report for this turn yet")}
+			return false, &retryableDelegationError{errors.New("your worker's journal does not show the report for this turn yet")}
 		}
 	}
 	if err := mirrorKeptHandback(ctx, childID, kept); err != nil {
@@ -1113,13 +1136,3 @@ func keptHandback(handle *client.SessionHandle, commandID string) *core.Subagent
 func sameHandback(a, b *core.SubagentHandback) bool {
 	return a.Message == b.Message
 }
-
-// handbackWorkerUnavailable is a handback whose outcome is not settled yet:
-// the worker may have kept it without confirming, or the report it kept
-// could not be read back or mirrored into SQLite yet. It is never a stored
-// answer; the request is retried and the retry reads the outcome from the
-// journal.
-type handbackWorkerUnavailable struct{ err error }
-
-func (e *handbackWorkerUnavailable) Error() string { return e.err.Error() }
-func (e *handbackWorkerUnavailable) Unwrap() error { return e.err }

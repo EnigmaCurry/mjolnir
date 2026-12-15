@@ -251,15 +251,17 @@ func (p *pollableWorkerInputs) prepare() []sessiontypes.RelaySessionTarget {
 // Records, control ownership and eligibility change under one lock. External
 // work receives copied inputs and reports its result back to this owner.
 type runtimeStateOwner struct {
-	controllerField controller.Controller
-	roleSync        *async.Unbounded[roleSyncRequest]
+	deadConfiguredEc2Operations map[string]deadEc2OperationInfo
+	preSwapAdmissions           map[string]int
+	controllerField             controller.Controller
+	roleSync                    *async.Unbounded[roleSyncRequest]
 	// The snapshot last handed to the persistence task. `None` after a write
 	// failed, so the next install retries the transition it swallowed.
 	lastRoleSnapshot *core.RoleAssignmentSnapshot
 	configSnapshot   core.SharedSnapshot[core.Config]
 	configKeys       map[string]string
 	lifecycle        map[string]*activeLifecycle
-	lifecycleIntents map[string][]*arcIdentity
+	lifecycleIntents map[string][]*lifecycleTicket
 	// Children with input being routed to them, by count: a park refuses
 	// while one is held (HoldChildInput).
 	inputRouting map[string]int
@@ -294,7 +296,9 @@ type runtimeStateOwner struct {
 	// machineGained is signalled when an installed configuration has a
 	// machine the one it replaced did not (installConfig); the availability
 	// runner then asks what it runs.
-	machineGained *async.Notify
+	machineGained     *async.Notify
+	ec2ImdsReconcile  *async.Notify
+	keepS3CleanupWake *async.Notify
 }
 
 type roleSyncRequest struct {
@@ -618,12 +622,16 @@ func (r *runtimeStateOwner) installConfig(config core.Config) *async.OneshotRece
 		// one it has just gained is asked what it runs now rather than when
 		// a picker next opens. The check's own additions are runtimes, not
 		// machines, so they do not ask again.
+		reconcileImds := !reflect.DeepEqual(r.controllerField.Config.DisabledTargets, config.DisabledTargets) || !reflect.DeepEqual(r.controllerField.Config.Machines, config.Machines) || !reflect.DeepEqual(r.controllerField.Config.Targets, config.Targets)
 		if gainsMachine(&r.controllerField.Config, &config) {
 			r.machineGained.NotifyOne()
 		}
 		r.configSnapshot = core.NewSharedSnapshot(config)
 		r.configKeys = core.DaemonCapabilityKeys(&config)
 		r.controllerField.Config = config
+		if reconcileImds {
+			r.ec2ImdsReconcile.NotifyOne()
+		}
 		// Role protection is classified from global config at refresh
 		// time; wake the telemetry task so the edit applies now.
 		r.quotaReserveRefresh.NotifyOne()
@@ -696,7 +704,7 @@ func newRuntimeStateOwner(controllerArg controller.Controller, reviewerEnded rev
 		configKeys:          core.DaemonCapabilityKeys(&controllerArg.Config),
 		controllerField:     controllerArg,
 		lifecycle:           map[string]*activeLifecycle{},
-		lifecycleIntents:    map[string][]*arcIdentity{},
+		lifecycleIntents:    map[string][]*lifecycleTicket{},
 		sessionGate:         core.NewRecoveryGate(),
 		indexes:             indexes,
 		relaySessions:       map[string]struct{}{},
@@ -705,6 +713,8 @@ func newRuntimeStateOwner(controllerArg controller.Controller, reviewerEnded rev
 		reviewerEnded:       reviewerEnded,
 		quotaReserveRefresh: async.NewNotify(),
 		machineGained:       async.NewNotify(),
+		ec2ImdsReconcile:    async.NewNotify(),
+		keepS3CleanupWake:   async.NewNotify(),
 	}
 }
 

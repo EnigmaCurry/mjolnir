@@ -6,6 +6,8 @@ Run after go/scripts/build.sh: python3 tests/e2e/full_disk_diagnostics.py --work
 Only /dev/full receives failed writes. No live instance or real disk is filled.
 """
 
+import worker_launch
+
 import argparse
 import json
 import http.client
@@ -19,7 +21,7 @@ import tempfile
 import sys
 import time
 
-from reliability_lab import daemon_request
+from reliability_lab import web_viewer_access
 
 
 def wait_for(predicate, process, label):
@@ -59,7 +61,7 @@ def main():
         (root / "worker.log").symlink_to("/dev/full")
         # Force the startup-error diagnostic that used to call eprintln. The
         # already-resolved-environment flag preserves this test-only directory.
-        (root / "worker-startup.json").mkdir()
+        (root / worker_launch.LAYOUTS[True]["startup"]).mkdir()
         bridge = base / "recorded_acp.py"
         # Recorded initialize/new-session replies keep a real supervisor and
         # worker alive without contacting a provider or using host credentials.
@@ -92,8 +94,7 @@ for line in sys.stdin:
                    RUST_LOG="warn", XDG_CACHE_HOME=str(base / "cache"))
         with open("/dev/full", "wb", buffering=0) as full:
             worker = subprocess.Popen(
-                [str(worker_binary), "--login-environment-ready", "worker", "run",
-                 "--root", str(root), "--config", str(config_path)],
+                worker_launch.argv(worker_binary, root, config_path, env=env, login_environment_ready=True),
                 env=env, stdin=subprocess.DEVNULL, stdout=full, stderr=full,
                 start_new_session=True,
             )
@@ -124,10 +125,10 @@ for line in sys.stdin:
                 assert worker.poll() is None
             finally:
                 stop(worker)
-                if (root / "worker-exit.json").exists():
-                    (args.evidence / "worker-exit.json").write_bytes((root / "worker-exit.json").read_bytes())
+                if (root / worker_launch.layout(root)["exit"]).exists():
+                    (args.evidence / "worker-exit.json").write_bytes((root / worker_launch.layout(root)["exit"]).read_bytes())
             assert worker.returncode == 0, f"worker stopped with {worker.returncode}"
-            record_bytes = (root / "worker-exit.json").read_bytes()
+            record_bytes = (root / worker_launch.layout(root)["exit"]).read_bytes()
             record = json.loads(record_bytes)
             assert len(record_bytes) == 16 * 1024
             assert record["reason"] == "worker stopped"
@@ -152,10 +153,10 @@ for line in sys.stdin:
                 wait_for(metadata_path.exists, daemon, "isolated daemon ready")
                 # The enabled viewer prints its code to full stdout at startup.
                 def viewer_ready():
-                    access = daemon_request(base / "data", {"action": "web_viewer_access"})["value"]
+                    access = web_viewer_access(base / "data")
                     return "Ready" in access
                 wait_for(viewer_ready, daemon, "viewer ready after full-stdout diagnostic")
-                access = daemon_request(base / "data", {"action": "web_viewer_access"})["value"]["Ready"]
+                access = web_viewer_access(base / "data")["Ready"]
                 url = urllib.parse.urlsplit(access["viewer_url"])
                 connection = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
                 try:

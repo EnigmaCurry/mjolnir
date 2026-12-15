@@ -7,19 +7,47 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"strings"
 
 	"github.com/BrokkAi/mjolnir/go/internal/checkpoint"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/launchfence"
 	"github.com/BrokkAi/mjolnir/go/internal/profilecatalog"
 	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
 	"github.com/BrokkAi/mjolnir/go/internal/sessiontypes"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
 	"github.com/BrokkAi/mjolnir/go/internal/targets"
+	"github.com/BrokkAi/mjolnir/go/internal/worker"
 	"github.com/BrokkAi/mjolnir/go/internal/workerstaging"
 )
+
+func (c *Controller) cleanupSettledMoveKeepS3(ctx context.Context, sessionID string, executor core.CommandExecutor) {
+	current := c.State.Sessions.GetShared(sessionID)
+	if current == nil || current.Target == nil {
+		return
+	}
+	backend, err := targets.BackendLocator(current.Target, current, &c.Config)
+	if err == nil {
+		c.cleanupSettledKeepS3(ctx, sessionID, &backend, executor)
+	}
+}
+
+func (c *Controller) cleanupSettledKeepS3(ctx context.Context, sessionID string, backend *core.TargetsTargetLocator, executor core.CommandExecutor) {
+	current := c.State.Sessions.GetShared(sessionID)
+	if current == nil {
+		return
+	}
+	template, ok := c.Config.Targets[current.TargetTemplateID]
+	if !ok {
+		return
+	}
+	if err := c.CleanupSessionKeepS3AfterMove(ctx, sessionID, template, backend, executor); err != nil {
+		slog.Warn("could not clean up the previous EC2 keep S3 destination after Move", "session_id", sessionID, "error", err)
+	}
+}
 
 func (c *Controller) moveNativeContinuity(operation *core.MoveOperation) (bool, error) {
 	if preparation := operation.AcceptedPreparation; preparation != nil {
@@ -111,6 +139,10 @@ func (c *Controller) settleInPlaceReloadFailure(operation *core.MoveOperation, f
 	return store.SaveMoveOperation(operation)
 }
 
+func pendingMoveReload(backend *core.TargetsTargetLocator, id, root string, layout core.WorkerRootLayout, executor core.CommandExecutor) (core.PendingInPlaceReload, bool, error) {
+	return readWire[core.PendingInPlaceReload](backend, id, root, layout.PendingReload, executor)
+}
+
 func (c *Controller) committedInPlaceLaunch(operation *core.MoveOperation, executor core.CommandExecutor) (core.WorkerLaunchConfig, bool, error) {
 	id := operation.Selection.SessionID
 	session := c.State.Sessions.GetShared(id)
@@ -128,7 +160,16 @@ func (c *Controller) committedInPlaceLaunch(operation *core.MoveOperation, execu
 	if err != nil {
 		return core.WorkerLaunchConfig{}, false, err
 	}
-	pending, found, err := readWire[core.PendingInPlaceReload](&backend, id, root, core.PendingReloadFile, executor)
+	layout, err := workerstaging.SettledWorkerRootLayout(executor, &backend, root, "")
+	if err != nil {
+		return core.WorkerLaunchConfig{}, false, err
+	}
+	return committedInPlaceLaunchWithLayout(operation, &backend, root, layout, executor)
+}
+
+func committedInPlaceLaunchWithLayout(operation *core.MoveOperation, backend *core.TargetsTargetLocator, root string, layout core.WorkerRootLayout, executor core.CommandExecutor) (core.WorkerLaunchConfig, bool, error) {
+	id := operation.Selection.SessionID
+	pending, found, err := pendingMoveReload(backend, id, root, layout, executor)
 	if err != nil {
 		return core.WorkerLaunchConfig{}, false, err
 	}
@@ -136,15 +177,18 @@ func (c *Controller) committedInPlaceLaunch(operation *core.MoveOperation, execu
 		if err := core.ValidateCandidateID(pending.CandidateID); err != nil {
 			return core.WorkerLaunchConfig{}, false, err
 		}
-		return readWire[core.WorkerLaunchConfig](
-			&backend,
+		candidate, found, err := readWire[core.WorkerLaunchConfig](
+			backend,
 			id,
 			root,
-			fmt.Sprintf("%s/%s/launch.json", core.ReloadCandidatesDir, pending.CandidateID),
+			fmt.Sprintf("%s/%s/%s", layout.ReloadCandidates, pending.CandidateID, layout.Settings),
 			executor,
 		)
+		if err != nil || found {
+			return candidate, found, err
+		}
 	}
-	launch, found, err := readWire[core.WorkerLaunchConfig](&backend, id, root, "launch.json", executor)
+	launch, found, err := readWire[core.WorkerLaunchConfig](backend, id, root, layout.Settings, executor)
 	if err != nil {
 		return core.WorkerLaunchConfig{}, false, err
 	}
@@ -171,11 +215,22 @@ func (c *Controller) committedInPlaceFailure(operation *core.MoveOperation, exec
 	if err != nil {
 		return committedReloadFailure{}, false, err
 	}
-	exit, found, err := readWire[workerstaging.WorkerExitRecord](&backend, id, root, core.WorkerExitFile, executor)
+	layout, err := workerstaging.SettledWorkerRootLayout(executor, &backend, root, "")
 	if err != nil {
 		return committedReloadFailure{}, false, err
 	}
-	if !found || exit.HarnessStartupFailure == nil {
+	record, _, err := launchfence.ReadWorkerRootWithLayout(executor, &backend, root, layout)
+	if err != nil {
+		return committedReloadFailure{}, false, err
+	}
+	if layout.RequireLaunchID && (record.State != worker.LaunchAccepted || record.OperationID == "") {
+		return committedReloadFailure{}, false, nil
+	}
+	exit, found, err := readWorkerExitRecord(&backend, id, root, layout.ExitEvidence, executor)
+	if err != nil {
+		return committedReloadFailure{}, false, err
+	}
+	if !found || exit == nil || (layout.RequireLaunchID && exit.LaunchID != record.OperationID) || exit.HarnessStartupFailure == nil {
 		return committedReloadFailure{}, false, nil
 	}
 	failure := exit.HarnessStartupFailure
@@ -189,7 +244,7 @@ func (c *Controller) committedInPlaceFailure(operation *core.MoveOperation, exec
 	if strings.TrimSpace(core.LossyUTF8(liveness.Stdout)) != "dead" {
 		return committedReloadFailure{}, false, nil
 	}
-	launch, found, err := c.committedInPlaceLaunch(operation, executor)
+	launch, found, err := committedInPlaceLaunchWithLayout(operation, &backend, root, layout, executor)
 	if err != nil {
 		return committedReloadFailure{}, false, err
 	}
@@ -225,9 +280,57 @@ func (c *Controller) CleanupRetainedMoveSource(ctx context.Context, sessionID st
 			return struct{}{}, errors.New("retained Move source is missing")
 		}
 		source := &retained.Source
+		environment, err := store.RetainedMoveEnvironment(operationID)
+		if err != nil {
+			return struct{}{}, err
+		}
+		if environment == nil {
+			return struct{}{}, errors.New("retained Move source has no recorded environment owner")
+		}
+		var loss *ConfirmedTargetLoss
+		distinctHost := func(other *core.SessionRecord) (bool, error) {
+			oldIdentity, oldOK := recordedSSHIdentity(source)
+			newIdentity, newOK := recordedSSHIdentity(other)
+			if !oldOK || !newOK || core.HostPathEqual(oldIdentity, newIdentity) {
+				return false, nil
+			}
+			if loss == nil {
+				instance, found := RecordedEc2HostForSession(source, core.Ec2RecordsDir())
+				if !found {
+					return false, nil
+				}
+				gone := instance.ConfirmedTerminated
+				if !gone {
+					var err error
+					gone, err = ec2InstanceGone(&instance, executor)
+					if err != nil {
+						return false, err
+					}
+				}
+				if !gone {
+					return false, nil
+				}
+				placement := environment.Placement
+				placementSession := &core.SessionRecord{TargetRuntime: placement.Runtime}
+				placementIdentity, ok := recordedSSHIdentity(placementSession)
+				if !ok || !core.HostPathEqual(placementIdentity, oldIdentity) ||
+					!reflect.DeepEqual(placement.Target, source.Target) ||
+					source.MachineID != nil && !optionalMachineIDEqual(placement.MachineID, source.MachineID) || placement.TargetTemplateID != source.TargetTemplateID {
+					return false, errors.New("retained source no longer matches its environment placement")
+				}
+				loss = &ConfirmedTargetLoss{target: source.Target, machineID: placement.MachineID, targetTemplateID: source.TargetTemplateID, ec2: &instance}
+			}
+			return true, nil
+		}
 		for session := range c.State.Sessions.Values() {
 			if session.Target != nil && source.Target != nil && reflect.DeepEqual(session.Target, source.Target) {
-				return struct{}{}, errors.New("retained source is still referenced by an active session")
+				distinct, err := distinctHost(session)
+				if err != nil {
+					return struct{}{}, err
+				}
+				if !distinct {
+					return struct{}{}, errors.New("retained source is still referenced by an active session")
+				}
 			}
 		}
 		if checkout, ok := source.RecordCheckout().(core.CheckoutManagedWorktree); ok {
@@ -236,20 +339,18 @@ func (c *Controller) CleanupRetainedMoveSource(ctx context.Context, sessionID st
 				if err != nil {
 					continue
 				}
-				if managed, ok := other.(core.CheckoutManagedWorktree); ok &&
-					reflect.DeepEqual(managed.Worktree, checkout.Worktree) {
-					return struct{}{}, errors.New("retained checkout is still referenced by a session")
+				if managed, ok := other.(core.CheckoutManagedWorktree); ok && reflect.DeepEqual(managed.Worktree, checkout.Worktree) {
+					distinct, err := distinctHost(c.State.Sessions.GetShared(otherID))
+					if err != nil {
+						return struct{}{}, err
+					}
+					if !distinct {
+						return struct{}{}, errors.New("retained checkout is still referenced by a session")
+					}
 				}
 			}
 		}
-		environment, err := store.RetainedMoveEnvironment(operationID)
-		if err != nil {
-			return struct{}{}, err
-		}
-		if environment == nil {
-			return struct{}{}, errors.New("retained Move source has no recorded environment owner")
-		}
-		if _, _, err := retireOwnedEnvironment(ctx, *environment, &c.Config, executor, BranchDispositionKeep, CheckoutDispositionRemove); err != nil {
+		if _, _, err := retireOwnedEnvironmentWithLoss(ctx, *environment, &c.Config, executor, BranchDispositionKeep, CheckoutDispositionRemove, cloneRetirementPrerequisiteNone, loss); err != nil {
 			return struct{}{}, err
 		}
 		return struct{}{}, store.ForgetRetainedMoveSource(operationID)
@@ -542,10 +643,33 @@ func (c *Controller) moveConfirmation(selection *core.MoveSelection, conversion 
 	if err != nil {
 		return false, nil, "", err
 	}
+	useCapturedQueue := false
 	if operation != nil && operation.QueueAdmissionStarted && !operation.QueueAdmissionFinished {
 		if !core.MoveSelectionEqual(&operation.Selection, selection) {
 			return false, nil, "", errors.New("queue admission is incomplete on the live destination; retry that move before selecting another destination")
 		}
+		useCapturedQueue = true
+	} else if operation != nil && !operation.InPlace && !operation.QueueAdmissionFinished {
+		generation, err := store.LoadSuspendGeneration(source.ID)
+		if err != nil {
+			return false, nil, "", err
+		}
+		retrySource := *source
+		if generation != nil {
+			retrySource.LifecycleGenerationPinned = true
+		}
+		if core.RetryMoveOperation(operation, &retrySource, selection) {
+			retained := false
+			if source.State == core.SessionStateParked && operation.RecoverySession != nil {
+				retained = operation.CheckpointRetained() || generation != nil
+			}
+			willRecapture := core.CrossTargetMoveCapturesSource(source.State) && !retained && operation.DestinationTarget == nil
+			if !willRecapture {
+				useCapturedQueue = operation.SourceSnapshot != nil || operation.RestoreArtifact() != nil || generation != nil
+			}
+		}
+	}
+	if useCapturedQueue {
 		var capturedPrompts []core.CanonicalQueuedPrompt
 		if snapshot := operation.SourceSnapshot; snapshot != nil {
 			capturedPrompts = snapshot.QueuedPrompts
@@ -559,7 +683,14 @@ func (c *Controller) moveConfirmation(selection *core.MoveSelection, conversion 
 			}
 			capturedPrompts = verified.CanonicalSession.QueuedPrompts
 		} else {
-			prompts, _, err := c.moveMirrorQueue(operation)
+			mirrorOp := operation
+			if mirrorOp.RecoverySession == nil {
+				copied := *operation
+				recovery := *source
+				copied.RecoverySession = &recovery
+				mirrorOp = &copied
+			}
+			prompts, _, err := c.moveMirrorQueue(mirrorOp)
 			if err != nil {
 				return false, nil, "", err
 			}

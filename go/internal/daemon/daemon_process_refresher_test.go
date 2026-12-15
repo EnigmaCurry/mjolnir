@@ -20,6 +20,87 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/targets"
 )
 
+func TestRemovedHostObservationPanicIsNotRepeatedForTheSameSessionRevision(t *testing.T) {
+	tasks := async.NewJoinSet[string]()
+	inflight := removedHostRefreshes{}
+	started := make(chan string, 16)
+	release := make(chan struct{})
+	work := func(_ context.Context, observation removedHostObservation) string {
+		started <- observation.id
+		switch observation.id {
+		case "bad":
+			panic("observation boom")
+		case "slow":
+			<-release
+		}
+		return observation.id
+	}
+	observations := []removedHostObservation{
+		{id: "bad", updatedAt: "rev-1"},
+		{id: "slow", updatedAt: "rev-1"},
+	}
+	inflight.enqueue(observations, tasks, work)
+	for range 2 {
+		<-started
+	}
+	result, ok := tasks.JoinNext(t.Context())
+	if !ok || result.Err == nil {
+		t.Fatalf("bad observation result = %#v, %v; want panic", result, ok)
+	}
+	if id, failed := inflight.joined(result); !failed || id != "bad" {
+		t.Fatalf("joined failed observation = %q, %v; want bad, true", id, failed)
+	}
+	// The same failing revision is held, and the failure did not clear the
+	// other observation's in-flight marker.
+	inflight.enqueue(observations, tasks, work)
+	select {
+	case id := <-started:
+		t.Fatalf("re-enqueued %s while its revision was unchanged or still in flight", id)
+	default:
+	}
+	close(release)
+	result, ok = tasks.JoinNext(t.Context())
+	if !ok || result.Err != nil {
+		t.Fatalf("slow observation result = %#v, %v; want success", result, ok)
+	}
+	if id, failed := inflight.joined(result); failed || id != "slow" {
+		t.Fatalf("joined slow observation = %q, %v; want slow, false", id, failed)
+	}
+
+	// A new session revision retries once and holds that revision in turn.
+	next := []removedHostObservation{{id: "bad", updatedAt: "rev-2"}}
+	inflight.enqueue(next, tasks, work)
+	if id := <-started; id != "bad" {
+		t.Fatalf("started = %q, want bad", id)
+	}
+	result, ok = tasks.JoinNext(t.Context())
+	if !ok || result.Err == nil {
+		t.Fatalf("new-revision observation result = %#v, %v; want panic", result, ok)
+	}
+	if id, failed := inflight.joined(result); !failed || id != "bad" {
+		t.Fatalf("joined new-revision observation = %q, %v; want bad, true", id, failed)
+	}
+	inflight.enqueue(next, tasks, work)
+	select {
+	case id := <-started:
+		t.Fatalf("re-enqueued %s for the same new revision", id)
+	default:
+	}
+
+	// Dropping the observation clears the held failure; if it is observed
+	// again at the same revision, it is tried afresh.
+	inflight.enqueue(nil, tasks, work)
+	inflight.enqueue(next, tasks, work)
+	if id := <-started; id != "bad" {
+		t.Fatalf("started after observation returned = %q, want bad", id)
+	}
+	result, ok = tasks.JoinNext(t.Context())
+	if !ok || result.Err == nil {
+		t.Fatalf("returned observation result = %#v, %v; want panic", result, ok)
+	}
+	inflight.joined(result)
+}
+
 // Hard-won: #1675: bootstrap attached ordinary relay actors before admitting Create recovery
 func TestFirstWorkerTargetPublicationExcludesAnOwnedInterruptedCreate(t *testing.T) {
 	const child = "MJ_TEST_CREATE_BOOTSTRAP_FENCE"
@@ -38,7 +119,9 @@ func TestFirstWorkerTargetPublicationExcludesAnOwnedInterruptedCreate(t *testing
 	}
 	data := core.CurrentDataLayout().Root()
 	config := core.DefaultConfig()
-	config.Profiles["codex"] = core.NewHarnessProfile(core.HarnessKindCodex, filepath.Join(data, "profile"))
+	profile := core.NewHarnessProfile(core.HarnessKindCodex, filepath.Join(data, "profile"))
+	profile.Models = []string{"allowed-model"}
+	config.Profiles["codex"] = profile
 	config.Targets["local"] = core.TargetTemplateLocalBare{}
 	if err := config.Save(); err != nil {
 		t.Fatal(err)
@@ -49,6 +132,7 @@ func TestFirstWorkerTargetPublicationExcludesAnOwnedInterruptedCreate(t *testing
 	}{
 		{"interrupted", core.SessionStateDisconnected},
 		{"running-peer", core.SessionStateRunning},
+		{"stopped-history", core.SessionStateStopped},
 	} {
 		record := runtimeTestSession(entry.id, workspace.ID, entry.state)
 		record.ProjectDirectory = &data
@@ -114,6 +198,14 @@ func TestFirstWorkerTargetPublicationExcludesAnOwnedInterruptedCreate(t *testing
 	}
 	if want := []string{"running-peer"}; !slices.Equal(sessionIDs, want) {
 		t.Fatalf("published targets = %v, want %v", sessionIDs, want)
+	}
+	policies := state.sessionManager.ModelPolicies.Borrow()
+	policy, found := policies["running-peer"]
+	if !found || policy.Profile != "codex" || !slices.Equal(policy.Offer.Models, []string{"allowed-model"}) {
+		t.Fatalf("policy when target is published = %+v, found %v", policy, found)
+	}
+	if _, found := policies["stopped-history"]; found {
+		t.Fatal("a historical session without an actor received a policy")
 	}
 	cancelToken(cancellation)
 	if _, err := refresher.Join(t.Context()); err != nil {

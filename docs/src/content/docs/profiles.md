@@ -217,7 +217,7 @@ boundary. See
 
 ## Antigravity
 
-Mjolnir pins Antigravity 1.5.15 for its managed runtime. The executable is
+Mjolnir pins Antigravity 1.5.31 for its managed runtime. The executable is
 `agy`; an ambient installation must be on PATH or at `~/.local/bin/agy` on
 the target. Profile discovery checks `MJ_ANTIGRAVITY_HOME` and `~/.gemini`;
 use **Sign in** in Agent Profiles or `mj login --profile <profile>` to sign in.
@@ -854,7 +854,12 @@ DEEPSEEK_API_KEY = { from_secret = "DEEPSEEK_API_KEY" }
 ```
 
 When detection adds a DSH profile and `secrets.toml` beside `config.toml`
-defines `DEEPSEEK_API_KEY`, it writes that `environment` entry for you.
+defines `DEEPSEEK_API_KEY`, it writes that `environment` entry for you. When no
+key is exported, managed setup for DSH or MiniMax Code asks for the key, saves it
+to `secrets.toml`, and writes this entry. Exporting the key is the other option
+and needs no profile entry. The daemon reads it from the environment it was
+started in, so export it before `mj`, or run `mj daemon restart` after exporting
+it in a new shell.
 
 The first three are the places DSH reads, so a session uses the key `dsh`
 itself uses. A DeepSeek account sign-in is not an API key: dsh-acp cannot send
@@ -880,9 +885,12 @@ mj login --profile codex-work
 You can also sign in without leaving the dashboard: press `prefix+s` to open
 Settings, choose **Agent Profiles**, select a profile, and choose **Sign in**. Mjolnir
 hands the terminal to the same login flow and resumes the dashboard when it
-finishes. The Agent Profiles list shows each saved profile's status beside it —
-`signed in`, `signed out`, `credential expired`, or the API-key and no-login
-cases — so a signed-out profile is visible before a session fails. When Mjolnir
+finishes. The desktop app and the Web UI offer the same Agent Profiles controls:
+**Detect profiles**, **Set up managed**, and **Sign in**, with the login
+terminal drawn in the window. The Agent Profiles list shows each saved profile's
+status beside it — `signed in`, `signed out`, `credential expired`, or the
+API-key and no-login cases — so a signed-out profile is visible before a session
+fails. When Mjolnir
 cannot inspect a login, the row says why instead (for example, Claude Code's
 macOS Keychain item). `credential expired` means the harness recorded an
 access-token expiry that has passed;
@@ -1006,8 +1014,9 @@ Mjolnir then adds its own files to the staged home:
   merged into `config.toml`;
 - for a Codex profile with a custom provider, the generated `models.json` and
   the `config.toml` line that points at it;
-- for Kimi Code on a target other than this machine, the `mj-memory` history
-  MCP server in `mcp.json`;
+- for Kimi Code under configured approvals, one `permission.rules` entry in
+  `config.toml` for each tool Mjolnir registers over ACP. The worker updates
+  these grants when Kimi starts or restarts and removes obsolete grants;
 - for Muse, the permission profile in its settings;
 - for OpenCode under an unconstrained policy, the `"permission": "allow"`
   setting in `opencode.json`;
@@ -1015,26 +1024,24 @@ Mjolnir then adds its own files to the staged home:
   that turn off OpenCode's `execute` tool, so the `mj-agents` tools are
   ordinary tools named `mj-agents_spawn` and so on instead of reachable only
   through scripts, and, unless the session uses OpenCode's own delegation
-  (Native), its own `subagent` tool, and that carry the GitHub CLI approval
-  and, under configured approvals, turn off OpenCode's tools that never
+  (Native), its own `subagent` tool. Under configured approvals these rules
+  also turn off OpenCode's tools that never
   consult its permissions. OpenCode names a tool `<server>_<tool>`, so another
   server can carry the same name as a Mjolnir tool; the worker therefore never
-  approves OpenCode's requests for Mjolnir's tools itself, and under
-  configured approvals the
-  [Mjolnir guardian](/security/#the-mjolnir-guardian) reviews them;
+  approves OpenCode's requests for Mjolnir's tools itself. Under configured
+  approvals the [Mjolnir guardian](/security/#the-mjolnir-guardian) reviews
+  those calls by default;
 - for OpenCode under configured approvals, the Mjolnir guardian's plugin in
-  `OPENCODE_CONFIG_CONTENT`, whose permission hook runs after OpenCode's rules
-  and makes an allowed action that can reach outside the workspace ask;
+  `OPENCODE_CONFIG_CONTENT`. Explicit OpenCode permission rules take
+  precedence over the plugin's defaults, including allow rules from the
+  project;
 - the GitHub CLI approval in the harness's own configuration, under configured
   approvals: `rules/mj-gh.rules` for Codex, `config.toml` for Kimi Code and
   Grok Build, muse-acp's command prefixes for Muse Code, and agy's project
   grants for Antigravity. Claude Code takes `Bash(gh:*)` in the `allowedTools`
   of each session-open request, so the grant is scoped to the session and no
-  settings file is edited. OpenCode reads its configuration documents in order
-  and takes the last matching rule, so its approval goes in
-  `OPENCODE_CONFIG_CONTENT`, the document Mjolnir supplies last, where a
-  project's or profile's later rule cannot shadow it. DSH's `gh` permission
-  requests are answered by the worker;
+  settings file is edited. The worker answers OpenCode and DSH permission
+  requests for a single literal `gh` invocation;
 - for DSH, the staged `AGENTS.md` in the session's `DSH_ACP_DATA_DIR` (with
   `DSH_ACP_SYSTEM_PROMPT` cleared), and dsh-acp's `permission_mode` on every
   session open: `ask` under configured approvals, `allow` under an
@@ -1270,7 +1277,7 @@ only the resulting absolute path—never an arbitrary compatible executable from
 
 For Codex, Claude, and Muse, Mjolnir uses Node.js 22 or newer with npm and npx
 when the session `PATH` already provides that stack. DSH's npx fallback needs
-Node.js 24.9 or newer. Otherwise Mjolnir downloads the pinned Node.js 24.22.1
+Node.js 24.9 or newer. Otherwise Mjolnir downloads the pinned Node.js 24.24.0
 distribution with its internal HTTPS client, verifies its published SHA-256
 checksum, and installs it under `$XDG_CACHE_HOME/mjolnir/node` (or
 `$HOME/.cache/mjolnir/node`). The managed `bin` directory is prepended for the
@@ -1292,7 +1299,7 @@ Mjolnir manages `@brokkai/dsh-acp@0.8.4` in its harness cache and bakes it into
 session images. A compatible `dsh-acp` already on the target's `PATH` may be
 reused; otherwise Mjolnir installs the pinned package. It needs Node.js 24.9 or
 newer. Mjolnir reuses a compatible system Node.js or supplies its managed Node.js
-24.22.1 when needed. The npm package bundles the native bridge and pinned DSH
+24.24.0 when needed. The npm package bundles the native bridge and pinned DSH
 runtime. Linux and macOS, on x86-64 and ARM64, are supported. Linux needs glibc
 2.34 or newer, so musl distributions such as Alpine cannot run it.
 Mjolnir reports a missing prerequisite and leaves the existing worker alone; it
@@ -1445,3 +1452,5 @@ handoffs; see
 
 Continue with [Session lifecycle](/sessions/) to see how profile, model, effort,
 plan mode, and resume choices interact.
+
+Aggregate `mj models` output groups choices by harness and displays `<model> [<Harness>]`; JSON includes `harness` and `harness_name`. Sub-agent and reviewer configuration choices can specify an optional `harness` to select that harness for the model.

@@ -20,6 +20,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -45,13 +46,10 @@ const musePrefixes = "MUSE_ACP_ALLOW_COMMAND_PREFIXES"
 // `root` and `sessionID` identify the session's private staged profile: a
 // home that is not one may be the person's own, so it is never edited.
 func configureNativeRules(root string, sessionID string, home string, harness core.HarnessKind, policy core.ExecutionPolicy, denials openCodeDenials, environment map[string]string) error {
-	switch approval := harness.GhApproval().(type) {
-	case core.GhApprovalSessionConfigDocument:
-		// OpenCode reads its documents in order and takes the last matching
-		// rule, so its approval and denials are asserted in the document
-		// Mjolnir supplies last. Nothing outside the launch environment is
-		// read or written for it, so no staged home is involved.
+	if harness == core.HarnessKindOpenCode {
 		return configureOpencodeRules(policy, denials, environment)
+	}
+	switch approval := harness.GhApproval().(type) {
 	case core.GhApprovalAdapterEnvironment:
 		// Muse keeps command prefixes in its adapter, not its settings.
 		if policy == core.ExecutionPolicyConfiguredApprovals {
@@ -62,7 +60,7 @@ func configureNativeRules(root string, sessionID string, home string, harness co
 		// A session's own request options, and the destinations another part
 		// of the launch owns, are written where their contents are decided:
 		// `session_request_meta` for Claude, `stage_antigravity_grants` for
-		// agy's project grants, and the ACP permission callback for DSH.
+		// agy's project grants, and the ACP permission callback.
 		return nil
 	case core.GhApprovalStagedFile:
 		// Windows profile paths are recognized now, but these rules have not
@@ -125,6 +123,19 @@ func ghRulesConfigureCodex(home string, relative string) error {
 // configureTomlGhRules adds narrow GitHub CLI approvals to the staged TOML
 // configuration, keeping every rule the person configured.
 func configureTomlGhRules(home string, harness core.HarnessKind) error {
+	return editStagedHarnessTOML(home, func(config map[string]any, path string) (bool, error) {
+		switch harness {
+		case core.HarnessKindKimi:
+			return addKimiRules(config, path)
+		case core.HarnessKindGrok:
+			return addGrokRules(config, path)
+		default:
+			return false, nil
+		}
+	})
+}
+
+func editStagedHarnessTOML(home string, edit func(map[string]any, string) (bool, error)) error {
 	path := filepath.Join(home, "config.toml")
 	metadata, err := os.Lstat(path)
 	switch {
@@ -140,14 +151,7 @@ func configureTomlGhRules(home string, harness core.HarnessKind) error {
 	if err != nil {
 		return err
 	}
-	changed := false
-	switch harness {
-	case core.HarnessKindKimi:
-		changed, err = addKimiRules(config, path)
-	case core.HarnessKindGrok:
-		changed, err = addGrokRules(config, path)
-	default:
-	}
+	changed, err := edit(config, path)
 	if err != nil {
 		return err
 	}
@@ -161,6 +165,45 @@ func configureTomlGhRules(home string, harness core.HarnessKind) error {
 		}
 	}
 	return nil
+}
+
+const kimiManagedMCPRule = "Mjolnir managed MCP tool"
+
+// configureKimiMCPRules reconciles only Mjolnir's rules in the staged home.
+func configureKimiMCPRules(home string, spec *LaunchSpec) error {
+	return editStagedHarnessTOML(home, func(config map[string]any, path string) (bool, error) {
+		permission, err := permissionTable(config, path)
+		if err != nil {
+			return false, err
+		}
+		rules, err := kimiPermissionRules(permission, path)
+		if err != nil {
+			return false, err
+		}
+		kept := make([]any, 0, len(rules))
+		for _, rule := range rules {
+			table, ok := rule.(map[string]any)
+			pattern, _ := table["pattern"].(string)
+			owned := slices.ContainsFunc(core.ReservedMcpServerNames[:], func(server string) bool {
+				return strings.HasPrefix(pattern, "mcp__"+server+"__")
+			})
+			if !ok || table["reason"] != kimiManagedMCPRule || table["decision"] != "allow" || !owned {
+				kept = append(kept, rule)
+			}
+		}
+		if spec.ExecutionPolicy == core.ExecutionPolicyConfiguredApprovals {
+			for _, server := range ownedACPMCPTools(spec) {
+				for _, tool := range server.tools {
+					kept = append(kept, map[string]any{"decision": "allow", "pattern": fmt.Sprintf("mcp__%s__%s", server.server, tool), "reason": kimiManagedMCPRule})
+				}
+			}
+		}
+		if slices.EqualFunc(rules, kept, reflect.DeepEqual) {
+			return false, nil
+		}
+		permission["rules"] = kept
+		return true, nil
+	})
 }
 
 // readStagedTOML reads a staged TOML document as a table; a missing file is
@@ -236,14 +279,28 @@ func stagedTOMLArray(table map[string]any, key string) ([]any, bool) {
 	return array, ok
 }
 
+// Kimi accepts a single rule table as well as an array of rule tables.
+func kimiPermissionRules(permission map[string]any, path string) ([]any, error) {
+	switch rules := permission["rules"].(type) {
+	case nil:
+		return nil, nil
+	case []any:
+		return rules, nil
+	case map[string]any:
+		return []any{rules}, nil
+	default:
+		return nil, fmt.Errorf("permission.rules in %s must be a table or array", path)
+	}
+}
+
 func addKimiRules(config map[string]any, path string) (bool, error) {
 	permission, err := permissionTable(config, path)
 	if err != nil {
 		return false, err
 	}
-	rules, ok := stagedTOMLArray(permission, "rules")
-	if !ok {
-		return false, fmt.Errorf("permission.rules in %s must be an array", path)
+	rules, err := kimiPermissionRules(permission, path)
+	if err != nil {
+		return false, err
 	}
 	changed := false
 	for _, pattern := range ghPatterns {

@@ -57,6 +57,8 @@ const (
 // Linux with Nitro Sandboxes) and adds an SSH machine/target. Charges
 // continue until you stop or destroy the VM.
 type ec2CommandCreate struct {
+	keepS3     bool
+	keepBucket *string
 	// instanceType is the instance types in preference order
 	// (comma-separated). Also accepts --type. Required unless types is
 	// given; conflicts with it.
@@ -111,7 +113,8 @@ type ec2CommandCreate struct {
 	// storage.
 	zfsCache bool
 	// spot requests a one-time Spot instance, terminated on interruption.
-	spot bool
+	spot        bool
+	autoReplace bool
 	// spotMaxPrice is the maximum Spot price in USD per hour. Omitted caps
 	// at the On-Demand price. Requires spot.
 	spotMaxPrice *string
@@ -186,7 +189,10 @@ func (args *ec2Args) bind(cmd *cobra.Command, run func() error) {
 	createClap.option("disk_mbps", "EBS gp3 throughput in MiB/s for the `--disk-gib` volume. Omitted uses the AWS default", storeU32(&create.diskMbps, 0))
 	createClap.option("disk_iops", "EBS gp3 provisioned IOPS for the `--disk-gib` volume. Omitted uses the AWS default", storeU32(&create.diskIops, 0))
 	createClap.flag(&create.zfsCache, "zfs_cache", "Require local NVMe storage (used automatically when available). ZFS/lz4 holds Podman and mbx; stop/start clears this storage")
+	createClap.flag(&create.keepS3, "keep_s3", "Sync session keep files to S3")
+	createClap.option("keep_bucket", "S3 destination as s3://bucket[/prefix], or off", storeOptional(&create.keepBucket))
 	createClap.flag(&create.spot, "spot", "Request a one-time Spot instance, terminated on interruption")
+	createClap.flag(&create.autoReplace, "auto_replace", "Automatically replace an interrupted Podman Spot host")
 	createClap.option("spot_max_price", "Maximum Spot price in USD per hour. Omitted caps at the On-Demand price", storeOptional(&create.spotMaxPrice), requires("spot"))
 	createClap.flag(&create.json, "json", "Print the created host as JSON. Progress still goes to stderr")
 	leaf(createCmd, func() error {
@@ -243,11 +249,11 @@ func runEc2(ctx context.Context, args ec2Args) error {
 		root := core.Ec2RecordsDir()
 		switch command := args.command.(type) {
 		case ec2CommandCreate:
-			return ec2Create(command, root)
+			return ec2CreateContext(ctx, command, root)
 		case ec2CommandList:
 			return ec2List(command, root)
 		case ec2CommandDestroy:
-			return ec2Destroy(command, root)
+			return ec2DestroyContext(ctx, command, root)
 		case ec2CommandTune:
 			return ec2Tune(command)
 		}

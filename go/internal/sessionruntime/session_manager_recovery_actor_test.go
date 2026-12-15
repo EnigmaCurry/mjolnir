@@ -5,10 +5,14 @@
 package sessionruntime
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/pprof"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -57,20 +61,13 @@ func TestUnresponsiveLiveRelayWorkerIsRestartedAndReconnected(t *testing.T) {
 	defer writer.Shutdown()
 	smFailIfTheActorStalls(t, "unresponsive live relay worker was never restarted")
 	smRegisterWithRecoveryTarget(t)
-	relayRoot := t.TempDir()
+	relayRoot := smRelayRoot(t)
 	restarted := filepath.Join(relayRoot, "worker-restarted")
-	target := sessiontypes.RelaySessionTarget{
-		SessionID: core.LeasedRelaySession,
-		Spec:      smRestartableRelaySpec(t, relayRoot, restarted),
-		WorkerRecovery: &sessiontypes.WorkerRecoveryPlan{
-			SourceTarget:  smRecoverySourceTarget(),
-			LivenessProbe: smControlPlan(core.NewCommandSpec("printf", []string{"alive\n"}).WithPurpose("probe test relay worker")),
-			Restart: targets.WorkerControlPlanFromCommandPlan(core.CommandPlan{
-				Description: "restart test relay worker",
-				Commands:    []core.CommandSpec{smRestartPlanCommand(restarted)},
-			}),
-		},
-	}
+	target := smMissingWorkspaceTarget(t, "", restarted)
+	target.Spec = smRestartableRelaySpec(t, relayRoot, restarted)
+	target.WorkerRecovery.Workspace = nil
+	target.WorkerRecovery.LivenessProbe = smControlPlan(core.NewCommandSpec("printf", []string{"alive\n"}).WithPurpose("probe test relay worker"))
+
 	commandsTx, commandsRx := async.NewMpsc[ActorCommand](4)
 	_ = commandsTx
 	releases := async.NewUnbounded[ReturnedConnection]()
@@ -84,9 +81,15 @@ func TestUnresponsiveLiveRelayWorkerIsRestartedAndReconnected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	done := make(chan struct{})
 	ctx, stop := context.WithCancel(context.Background())
-	defer stop()
-	go RunSessionActor(ctx, target, commandsRx, releases, retirementRx, viewTx, updates, recoveryRx)
+	// The actor drops its connection on the way out, so the wait for the relay
+	// proxy starts only once no new one can.
+	defer func() { stop(); <-done }()
+	go func() {
+		defer close(done)
+		RunSessionActor(ctx, target, commandsRx, releases, retirementRx, viewTx, updates, recoveryRx)
+	}()
 
 	waiting, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -127,6 +130,8 @@ func TestUnresponsiveLiveRelayWorkerIsRestartedAndReconnected(t *testing.T) {
 // without waiting out a backoff.
 //
 // Hard-won: 540c9202: The actor must wait for measured space before resuming worker recovery.
+// Hard-won: #2118: The fake SSH must answer shared-connection checks, not execute the hostname.
+// Hard-won: #2121: Fake SSH cleanup killed its locally detached worker before it touched the restart marker.
 func TestRelayActorWaitsForDiskSpaceThenRecoversItsWorker(t *testing.T) {
 	const child = "MJ_TEST_FULL_DISK_RECOVERY_CHILD"
 	if !smIsChild(child) {
@@ -136,7 +141,13 @@ func TestRelayActorWaitsForDiskSpaceThenRecoversItsWorker(t *testing.T) {
 	}
 	writer := store.InstallIsolatedTestWriter()
 	defer writer.Shutdown()
-	smFailIfTheActorStalls(t, "full-disk relay actor never recovered")
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	core.SetSSHConnectionSharingForTest(&core.SshSharingForTest{Kind: core.SshSharingForTestDirectory, Directory: core.ShortTempDir(t)})
+	defer core.SetSSHConnectionSharingForTest(nil)
+	// The stall watchdog outlasts the sum of this test's budgets (the full-disk
+	// view, two reconnects and the recovery), so a missed deadline reports its
+	// own diagnostics instead of ending the process without them.
+	smFailIfTheActorStallsAfter(t, 2*time.Minute, "full-disk relay actor never recovered")
 	const host = "precision-3260"
 	sourceTarget := core.TargetLocatorSshBare{Host: host, Workspace: "work/" + core.LeasedRelaySession}
 	RegisterLeasedRelaySession()
@@ -145,19 +156,65 @@ func TestRelayActorWaitsForDiskSpaceThenRecoversItsWorker(t *testing.T) {
 		t.Fatalf("record: %v %v", record, err)
 	}
 	record.Target = sourceTarget
+	settings := core.TargetRuntimeSettingsFromTemplate(core.TargetTemplateLocalBare{})
+	settings.Kind = "ssh-bare"
+	settings.Connection = core.TargetConnectionSsh{SSH: core.SshConnection{Host: host}}
+	record.TargetRuntime = &settings
 	if err := store.SaveSession(record); err != nil {
 		t.Fatal(err)
 	}
 	relayRoot := t.TempDir()
 	restarted := filepath.Join(relayRoot, "worker-restarted")
+	workerRoot := filepath.Join(relayRoot, "worker")
+	smWriteFenceWorker(t, workerRoot, restarted)
+	if err := os.WriteFile(filepath.Join(workerRoot, core.WorkerLaunchStateFile), []byte(`{"revision":1,"operation_id":"full-disk-launch","state":"accepted"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Run this synthetic SSH target locally, mapping its worker root into the fixture.
+	// A real SSH command leaves the remote worker outside the local process group.
+	// The stand-in worker is short-lived, so wait for it before fake SSH exits.
+	sshDir := t.TempDir()
+	sshTrace := filepath.Join(sshDir, "trace")
+	remoteRoot := ".local/share/hel/workers/" + core.LeasedRelaySession
+	shellRoot, err := core.POSIXShellPath(workerRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shellTrace := core.PosixQuote(filepath.ToSlash(sshTrace))
+	sshScript := fmt.Sprintf(`#!/bin/sh
+ case " $* " in *" -O check "*) printf 'master check\n' >> %s; exit 0 ;; esac
+ for arg do command="$arg"; done
+ command=$(printf '%%s' "$command" | sed 's|%s|%s|g; s|</dev/null &|</dev/null|')
+ printf 'command: %%s\n' "$command" >> %s
+ sh -c "$command"
+ status=$?
+ printf 'status: %%s\n' "$status" >> %s
+ exit "$status"
+`, shellTrace, remoteRoot, shellRoot, shellTrace, shellTrace)
+	core.InstallFakeCommand(sshDir, "ssh", sshScript)
+	t.Setenv("PATH", sshDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	config, err := core.ConfigLoad()
+	if err != nil {
+		t.Fatal(err)
+	}
+	locator, err := targets.BackendLocator(sourceTarget, record, &config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	launchRoot, err := core.WorkerRoot(&locator, core.LeasedRelaySession)
+	if err != nil {
+		t.Fatal(err)
+	}
 	stoppedAt := time.Now().UTC().Add(-60 * time.Second)
-	exitRecord := fmt.Sprintf(`{"reason":"relay coordinator failed: No space left on device (os error 28)","at":"%s"}`,
+	exitRecord := fmt.Sprintf(`{"launch_id":"full-disk-launch","reason":"relay coordinator failed: No space left on device (os error 28)","at":"%s"}`,
 		stoppedAt.Format("2006-01-02T15:04:05Z"))
 	target := sessiontypes.RelaySessionTarget{
 		SessionID: core.LeasedRelaySession,
 		Spec:      smRestartableRelaySpec(t, relayRoot, restarted),
 		WorkerRecovery: &sessiontypes.WorkerRecoveryPlan{
 			SourceTarget:  sourceTarget,
+			LaunchLocator: locator, LaunchRoot: launchRoot,
+			LaunchRefresh: &sessiontypes.WorkerLaunchRefreshPlan{Settings: []byte(`{}`)},
 			ExitRecord:    &targets.WorkerExitRecordRead{Command: ptrSpec(core.NewCommandSpec("printf", []string{"%s", exitRecord}).WithPurpose("read test worker exit record"))},
 			LivenessProbe: smControlPlan(core.NewCommandSpec("printf", []string{"dead\n"}).WithPurpose("probe test relay worker")),
 			Restart: targets.WorkerControlPlanFromCommandPlan(core.CommandPlan{
@@ -173,11 +230,21 @@ func TestRelayActorWaitsForDiskSpaceThenRecoversItsWorker(t *testing.T) {
 	waiting, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	var detail string
+	started := time.Now()
+	var transitions []string
 	for detail == "" {
 		if err := actor.view.Changed(waiting); err != nil {
-			t.Fatalf("the session never said its disk was full: %v", err)
+			launch, launchErr := os.ReadFile(filepath.Join(workerRoot, core.WorkerLaunchStateFile))
+			trace, traceErr := os.ReadFile(sshTrace)
+			attemptLog, attemptErr := os.ReadFile(attempts)
+			_, restartErr := os.Stat(restarted)
+			var stacks bytes.Buffer
+			stackErr := pprof.Lookup("goroutine").WriteTo(&stacks, 2)
+			final := actor.view.Borrow()
+			t.Fatalf("the session never said its disk was full: %v\nviews: %s\nfinal view: %+v error=%+v\nlaunch: %s (%v)\nexit record: %s\nrestart marker: %v\nattempts: %s (%v)\nSSH trace: %s (%v)\ngoroutines (%v):\n%s", err, strings.Join(transitions, "\n"), final, final.Error, launch, launchErr, exitRecord, restartErr, attemptLog, attemptErr, trace, traceErr, stackErr, stacks.String())
 		}
 		view := actor.view.BorrowAndUpdate()
+		transitions = append(transitions, fmt.Sprintf("%s connected=%t error=%+v", time.Since(started), view.Connected, view.Error))
 		if view.Error != nil && view.Error.Kind == wiretypes.ViewErrorKindUnreachable && strings.HasPrefix(view.Error.Detail(), "disk full: ") {
 			detail = view.Error.Detail()
 		}
@@ -185,6 +252,12 @@ func TestRelayActorWaitsForDiskSpaceThenRecoversItsWorker(t *testing.T) {
 	for _, want := range []string{host, "No space left on device", "will not be restarted until space is freed"} {
 		if !strings.Contains(detail, want) {
 			t.Fatalf("detail %q does not mention %q", detail, want)
+		}
+	}
+	if runtime.GOOS == "linux" {
+		trace, err := os.ReadFile(sshTrace)
+		if err != nil || !strings.Contains(string(trace), "master check\n") {
+			t.Fatalf("shared SSH was not checked: %s (%v)", trace, err)
 		}
 	}
 
@@ -204,9 +277,26 @@ func TestRelayActorWaitsForDiskSpaceThenRecoversItsWorker(t *testing.T) {
 
 	// Space is freed: the storage owner's next measurement wakes the actor.
 	targets.RecordSamples([]core.HostStorageSample{targets.TestStorageSample(host, 40<<30, 40<<30)}, uint64(time.Now().Unix()))
+	// The recovery has its own budget, which starts now: it is not the time
+	// left over from the wait for the full-disk view. It runs the restart plan
+	// through the fake SSH, about fifteen commands that each start a shell, and
+	// took 16 s on the Windows runner of the 3.5.0 release, where the 20 s that
+	// began before the full-disk view ran out a moment before the actor
+	// reconnected. The budget is that measurement with room for a slower
+	// runner; a recovery that never finishes still fails here.
+	recovering, stopRecovering := context.WithTimeout(context.Background(), time.Minute)
+	defer stopRecovering()
 	for {
-		if err := actor.view.Changed(waiting); err != nil {
-			t.Fatalf("relay stayed disconnected: %+v: %v", actor.view.Borrow().Error, err)
+		if err := actor.view.Changed(recovering); err != nil {
+			trace, _ := os.ReadFile(sshTrace)
+			files, _ := os.ReadDir(workerRoot)
+			for _, file := range files {
+				if strings.HasSuffix(file.Name(), ".log") {
+					data, _ := os.ReadFile(filepath.Join(workerRoot, file.Name()))
+					t.Logf("%s: %s", file.Name(), data)
+				}
+			}
+			t.Fatalf("relay stayed disconnected: %+v: %v\nSSH trace: %s", actor.view.Borrow().Error, err, trace)
 		}
 		if view := actor.view.BorrowAndUpdate(); view.Connected {
 			if _, err := os.Stat(restarted); err != nil {
@@ -345,11 +435,7 @@ func TestManagerUpdatesRecoveryPlanWithoutReplacingConnectedActor(t *testing.T) 
 	probe := core.NewCommandSpec("sh", []string{"-c", `touch "$PROBED"; printf starting`})
 	probe.Env["PROBED"] = probed
 	plan.LivenessProbe = smControlPlan(probe)
-	plan.LaunchRefresh = &sessiontypes.WorkerLaunchRefreshPlan{
-		ExpectedSHA256:  "new-digest",
-		InstalledDigest: core.NewCommandSpec("printf", []string{"old-digest"}),
-		Replace:         core.CommandPlan{Description: "updated launch", Commands: []core.CommandSpec{}},
-	}
+	plan.LaunchRefresh = &sessiontypes.WorkerLaunchRefreshPlan{Settings: []byte(`{}`)}
 	target.WorkerRecovery = &plan
 	manager.Targets.SendReplace([]sessiontypes.RelaySessionTarget{target})
 	same, err := manager.Control.WaitForSession(ctx, core.LeasedRelaySession, 5*time.Second)

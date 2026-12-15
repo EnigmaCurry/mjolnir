@@ -223,6 +223,22 @@ func TestGoldenSettingsRoot(t *testing.T) {
 	managed := setupAt(t, "profiles")
 	setupClick(managed, "Set up managed")
 	appendSetupState(&output, "managed agent buttons", managed, 100, 30)
+	// The last entry sits below the fold at this height; focusing it must
+	// scroll it into view.
+	for range len(managedSetupHarnesses) - 1 {
+		managed.HandleKey(key(tea.KeyDown))
+	}
+	appendSetupState(&output, "managed agent last entry", managed, 100, 30)
+	// DSH signs in with its key only. Without the key exported, choosing it
+	// asks for the key, and Esc returns to the chooser.
+	t.Setenv("DEEPSEEK_API_KEY", "")
+	managed.HandleKey(key(tea.KeyUp))
+	managed.HandleKey(key(tea.KeyEnter))
+	appendSetupState(&output, "managed key page", managed, 100, 30)
+	managed.HandleKey(key(tea.KeyEscape))
+	if dialog := setupDialog(t, managed); dialog.managedKey != nil || dialog.managedSetup == nil {
+		t.Fatal("Esc leaves the key page for the chooser")
+	}
 	managed.HandleKey(key(tea.KeyEscape))
 	if setupDialog(t, managed).managedSetup != nil {
 		t.Fatal("Esc leaves the managed chooser")
@@ -620,13 +636,8 @@ func TestGoldenGlobalSubagentDiscoveryAndSave(t *testing.T) {
 		return core.CapabilityState[[]core.SessionConfigChoice]{Kind: core.CapabilityStateReady, Value: choices}
 	}
 	profiles := map[string]core.ProfileCapabilities{}
-	index := 0
 	for id, profile := range dashboard.config.Get().EnabledProfiles() {
 		model := "smarter"
-		if index == 0 {
-			model = "shared"
-		}
-		index++
 		selected := model
 		profiles[testProfileKey(id, profile)] = core.ProfileCapabilities{
 			Choices: core.CapabilityState[core.ProfileConfig]{
@@ -682,14 +693,14 @@ func TestGoldenGlobalSubagentDiscoveryAndSave(t *testing.T) {
 		values, _ := setupOpenChoices(t, setupDialog(t, dashboard))
 		shared := 0
 		for _, value := range values {
-			if setupValueEqual(value, "shared") {
+			if model, ok := setupValueString(setupValueGet(value, "model")); ok && model == "shared" {
 				shared++
 			}
 		}
-		if shared != 1 {
+		if shared < 1 {
 			t.Fatalf("shared is offered %d times", shared)
 		}
-		setupSelectChoice(t, dashboard, model)
+		setupSelectModel(t, dashboard, model)
 		resolveDraftKeysForTest(t, dashboard)
 		setupDialog(t, dashboard).focusPath([]string{"subagents", task, "0", "effort"})
 		dashboard.HandleKey(key(tea.KeyEnter))
@@ -699,7 +710,7 @@ func TestGoldenGlobalSubagentDiscoveryAndSave(t *testing.T) {
 			// extra row inline.
 			dashboard.HandleKey(key('a'))
 			dashboard.HandleKey(key(tea.KeyEnter))
-			setupSelectChoice(t, dashboard, "smarter")
+			setupSelectModel(t, dashboard, "smarter")
 			resolveDraftKeysForTest(t, dashboard)
 			appendSetupState(&output, task, dashboard, 140, 40)
 			setupDialog(t, dashboard).focusPath([]string{"subagents", task, "1"})

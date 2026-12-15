@@ -319,8 +319,93 @@ func (b *wikiFailureBackend) WikiSyncWatch(ctx context.Context, epoch string, af
 	return client.WikiSyncStatus{}, b.answer(ctx, epoch)
 }
 
-func (b *wikiFailureBackend) WikiSearch(ctx context.Context, query string, limit int, userOnly bool) (client.WikiSearchPage, error) {
+func (b *wikiFailureBackend) WikiSearch(ctx context.Context, query string, limit int, userOnly bool, recent bool, tab client.WikiSearchTab) (client.WikiSearchPage, error) {
 	return client.WikiSearchPage{}, b.answer(ctx, query)
+}
+
+type wikiOrderBackend struct {
+	*FakeBackend
+	recent []bool
+	tabs   []client.WikiSearchTab
+}
+
+func (b *wikiOrderBackend) WikiSearch(ctx context.Context, query string, limit int, userOnly bool, recent bool, tab client.WikiSearchTab) (client.WikiSearchPage, error) {
+	b.recent = append(b.recent, recent)
+	b.tabs = append(b.tabs, tab)
+	row := client.WikiRow{ID: "row"}
+	if tab != "" {
+		ended := "2026-01-01"
+		row.Ended = &ended
+	}
+	return client.WikiSearchPage{Rows: []client.WikiRow{row}}, nil
+}
+
+func TestWikiSearchOrderIsRankUnlessRecentIsRequested(t *testing.T) {
+	backend := &wikiOrderBackend{FakeBackend: &FakeBackend{}}
+	state := &serverState{upgradeGate: core.NewGate(), subagent: backend, shutdown: context.Background()}
+	app := NewRouter().Route(http.MethodGet, "/wiki/search", wikiSearch).Serve(state)
+	for _, target := range []string{
+		"/wiki/search?q=needle",
+		"/wiki/search?q=needle&order=recent&tab=suspended",
+		"/wiki/search?q=needle&tab=import",
+		"/wiki/search?q=needle&tab=archived",
+	} {
+		response := httptest.NewRecorder()
+		app.ServeHTTP(response, httptest.NewRequest(http.MethodGet, target, nil))
+		if response.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d: %s", target, response.Code, response.Body.String())
+		}
+		var page struct {
+			Rows []json.RawMessage `json:"rows"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(target, "tab=") {
+			if !bytes.Contains(page.Rows[0], []byte(`"ended":"2026-01-01"`)) {
+				t.Fatalf("tabbed response: %s", response.Body.String())
+			}
+		} else {
+			var old struct {
+				ID           string  `json:"id"`
+				Tool         string  `json:"tool"`
+				Project      string  `json:"project"`
+				Title        string  `json:"title"`
+				Started      *string `json:"started"`
+				Msgs         int64   `json:"msgs"`
+				Preview      *string `json:"preview"`
+				Archived     bool    `json:"archived"`
+				NativeID     *string `json:"native_id"`
+				Snippet      *string `json:"snippet"`
+				HelSessionID *string `json:"hel_session_id"`
+				Target       *string `json:"target"`
+				Profile      *string `json:"profile"`
+				Harness      *string `json:"harness"`
+			}
+			decoder := json.NewDecoder(bytes.NewReader(page.Rows[0]))
+			decoder.DisallowUnknownFields()
+			if err := decoder.Decode(&old); err != nil {
+				t.Fatalf("legacy response: %v", err)
+			}
+		}
+	}
+	if !reflect.DeepEqual(backend.recent, []bool{false, true, false, false}) {
+		t.Fatalf("recent flags = %v, want [false true false false]", backend.recent)
+	}
+	wantTabs := []client.WikiSearchTab{"", client.WikiSearchTabSuspended, client.WikiSearchTabImport, client.WikiSearchTabArchived}
+	if !reflect.DeepEqual(backend.tabs, wantTabs) {
+		t.Fatalf("tabs = %v, want %v", backend.tabs, wantTabs)
+	}
+	response := httptest.NewRecorder()
+	app.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/wiki/search?q=needle&order=recent", nil))
+	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "recent order requires a search tab") {
+		t.Fatalf("recent without tab: status = %d: %s", response.Code, response.Body.String())
+	}
+	response = httptest.NewRecorder()
+	app.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/wiki/search?q=needle&tab=unknown", nil))
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("unknown tab: status = %d: %s", response.Code, response.Body.String())
+	}
 }
 
 // A client that disconnects during a SessionWiki sync watch or search is not a
@@ -827,25 +912,24 @@ type patternBody struct {
 	chunk, total int
 	fill         func(index int) byte
 	hash         io.Writer
-	index        int
 	sent         int
-	pending      []byte
 }
 
+// Read fills p itself, so the body allocates nothing per chunk and the
+// upload's memory is the server's alone.
 func (b *patternBody) Read(p []byte) (int, error) {
-	if len(b.pending) == 0 {
-		if b.sent >= b.total {
-			return 0, io.EOF
-		}
-		b.pending = bytes.Repeat([]byte{b.fill(b.index)}, b.chunk)
-		if b.hash != nil {
-			_, _ = b.hash.Write(b.pending) // a hash's Write never fails
-		}
-		b.index++
-		b.sent += b.chunk
+	if b.sent >= b.total {
+		return 0, io.EOF
 	}
-	count := copy(p, b.pending)
-	b.pending = b.pending[count:]
+	value := b.fill(b.sent / b.chunk)
+	count := min(len(p), b.chunk-b.sent%b.chunk, b.total-b.sent)
+	for i := range count {
+		p[i] = value
+	}
+	if b.hash != nil {
+		_, _ = b.hash.Write(p[:count]) // a hash's Write never fails
+	}
+	b.sent += count
 	return count, nil
 }
 
@@ -881,6 +965,13 @@ func TestStreamingFileUploadHandles200MibBoundedRssAndTruncationSafety(t *testin
 	const chunkSize = 64 * 1024
 	expectedHash := sha256.New()
 	body := &patternBody{chunk: chunkSize, total: totalBytes, fill: func(index int) byte { return byte((index * 31) % 251) }, hash: expectedHash}
+	// A first request loads what every request uses once (the interface
+	// catalogs, about 16 MB of allocations); measure from after it, so the
+	// growth is the large upload's own.
+	warm := serveWithin(t, app, putRequest("/api/v1/sessions/session-1/files?path=warm.bin", strings.NewReader("warm")), within, "the warm-up upload did not finish")
+	if warm.Code != http.StatusOK {
+		t.Fatalf("warm-up status = %d: %s", warm.Code, warm.Body.String())
+	}
 	rssBefore, haveRSS := currentVMRSSKiB()
 
 	upload := putRequest("/api/v1/sessions/session-1/files?path=big/200mib.bin", body)

@@ -79,6 +79,14 @@ func (s SettingsText) ApplyValue(draft *any, path []string, input SettingInput) 
 	case SettingInputChoice:
 		choice, hasChoice = typed.Value, true
 	}
+	if modelFieldPath(path) {
+		var value any = text
+		if hasChoice {
+			value = choice
+		}
+		_, err := WriteModelSelection(draft, path[:len(path)-1], value)
+		return nil, err
+	}
 	var rewritten *string
 	parent := path[:len(path)-1]
 	parentValue, found := settingsPointer(*draft, Pointer(parent))
@@ -97,7 +105,7 @@ func (s SettingsText) ApplyValue(draft *any, path []string, input SettingInput) 
 			case PathKindLocal:
 				expanded, err := core.ExpandLocal(text)
 				if err != nil {
-					return nil, settingsError(err.Error())
+					return nil, settingsError(s.loc.Reason(err))
 				}
 				if expanded != text {
 					rewritten = &expanded
@@ -105,11 +113,11 @@ func (s SettingsText) ApplyValue(draft *any, path []string, input SettingInput) 
 				text = expanded
 			case PathKindRelativeDestination:
 				if err := core.ValidateRelativeDestination(text); err != nil {
-					return nil, settingsError(err.Error())
+					return nil, settingsError(s.loc.Reason(err))
 				}
 				needs, err := core.NeedsHome(text)
 				if err != nil {
-					return nil, settingsError(err.Error())
+					return nil, settingsError(s.loc.Reason(err))
 				}
 				if needs {
 					return nil, settingsError(s.loc.T("Repository destinations must be safe relative paths; ~ is not supported."))
@@ -167,25 +175,30 @@ func (s SettingsText) ApplyValue(draft *any, path []string, input SettingInput) 
 		reference, isReference, err := core.EnvironmentValueTypedReference(text)
 		if isReference {
 			if err != nil {
-				return nil, settingsError(err.Error())
+				return nil, settingsError(s.loc.Reason(err))
 			}
 			encoded, err := wiretypes.SettingsToValue(reference)
 			if err != nil {
-				return nil, settingsError(err.Error())
+				return nil, settingsError(s.loc.Reason(err))
 			}
 			value = encoded
 		} else if err := core.JevConfigValidateFastinoKey(text); err != nil {
-			return nil, settingsError(err.Error())
+			return nil, settingsError(s.loc.Reason(err))
+		}
+	}
+	if bucket, ok := value.(string); ok && settingsPathIs(path, "targets", "*", "keep_bucket") && bucket != "" {
+		if _, _, _, err := core.ParseEc2KeepBucket(bucket); err != nil {
+			return nil, settingsError(s.loc.T("Enter off or a valid s3://bucket[/prefix] location."))
 		}
 	}
 	if isPrefix {
 		var keys core.KeysConfig
 		if err := settingsFromValue(settingsGet(*draft, "keys"), &keys); err != nil {
-			return nil, settingsError(err.Error())
+			return nil, settingsError(s.loc.Reason(err))
 		}
 		keys.Prefix, _ = value.(string)
 		if _, err := keys.Resolve(); err != nil {
-			return nil, settingsError(err.Error())
+			return nil, settingsError(s.loc.Reason(err))
 		}
 	}
 	if clear && !settingsHasNull(defaults, key) && !isPrefix && !(isNumber && number.Defaulted) {
@@ -215,6 +228,14 @@ func (s SettingsText) ApplyValue(draft *any, path []string, input SettingInput) 
 		settingsPointerMut(draft, Pointer(parentPath), func(target *any) { *target = replacement })
 	} else {
 		settingsPointerMut(draft, Pointer(path), func(target *any) { *target = value })
+	}
+	if changed && len(path) == 3 && path[0] == "targets" && (key == "machine" || key == "kind") {
+		refreshKeepS3Target(draft, path[1])
+	}
+	if changed && len(path) >= 3 && path[0] == "machines" && (path[2] == "identity_file" || path[2] == "extra_args" || path[2] == "kind") {
+		for _, id := range RuntimeIDsOnMachine(*draft, path[1]) {
+			refreshKeepS3Target(draft, id)
+		}
 	}
 	if changed && len(path) == 4 && key == "model" &&
 		((path[0] == "subagents" && isSettingsTask(path[1])) || (path[0] == "review" && path[1] == "reviewers")) {
@@ -267,6 +288,17 @@ func (s SettingsText) Stage(draft *any, path []string, value any) error {
 		if HiddenKey(parent, parentValue, path[depth]) {
 			return settingsError(s.loc.T("Settings does not offer this setting here"))
 		}
+	}
+	if modelFieldPath(path) {
+		parsed, err := ParseStagedModelSelection(*draft, path[:len(path)-1], value)
+		if err != nil {
+			return err
+		}
+		changed, err := WriteModelSelection(draft, path[:len(path)-1], parsed)
+		if changed {
+			invalidateModelEfforts(draft, path[:len(path)-1])
+		}
+		return err
 	}
 	if wanted, ok := value.(bool); ok {
 		if held, ok := current.(bool); ok {
@@ -327,12 +359,12 @@ func (s SettingsText) StageAll(draft *any, edits []wiretypes.SettingEdit) ([][]s
 		if len(edit.Value) > 0 {
 			parsed, err := jsonvalue.Parse(edit.Value)
 			if err != nil {
-				return nil, settingsError(s.loc.F("%s: %v", edit.Dotted(), err))
+				return nil, settingsError(s.loc.F("%s: %v", edit.Dotted(), s.loc.Reason(err)))
 			}
 			value = parsed
 		}
 		if err := s.Stage(&staged, path, value); err != nil {
-			return nil, settingsError(s.loc.F("%s: %v", edit.Dotted(), err))
+			return nil, settingsError(s.loc.F("%s: %v", edit.Dotted(), s.loc.Reason(err)))
 		}
 		paths = append(paths, path)
 	}
@@ -341,7 +373,7 @@ func (s SettingsText) StageAll(draft *any, edits []wiretypes.SettingEdit) ([][]s
 		err = config.Validate()
 	}
 	if err != nil {
-		return nil, settingsError(s.loc.F("these settings would not save: %v", err))
+		return nil, settingsError(s.loc.F("these settings would not save: %v", s.loc.Reason(err)))
 	}
 	*draft = staged
 	return paths, nil
@@ -361,7 +393,7 @@ func ProfileChangeNotice(before, after any, capabilities *core.ProfileCapabiliti
 	afterKeys := core.CarryCapabilityKeys(&beforeConfig, beforeKeys, &afterConfig)
 	beforeView := core.ProfileCapabilitiesView{Snapshot: capabilities, Config: &beforeConfig, Keys: beforeKeys}
 	afterView := core.ProfileCapabilitiesView{Snapshot: capabilities, Config: &afterConfig, Keys: afterKeys}
-	return core.FormatOrphanedModelUsesNotice(core.OrphanedModelUses(beforeView, afterView))
+	return core.FormatOrphanedModelUsesNotice(settingsHere().loc, core.OrphanedModelUses(beforeView, afterView))
 }
 
 // Toggle flips the checkbox at path, returning a notice for a disabled
@@ -430,7 +462,7 @@ func (s SettingsText) EditAddEntry(draft *any, collection []string, name *string
 		var entry any
 		switch {
 		case isReviewers || isSubagentList:
-			entry = jsonvalue.Object{{Key: "model", Value: ""}, {Key: "effort", Value: nil}}
+			entry = jsonvalue.Object{{Key: "harness", Value: nil}, {Key: "model", Value: ""}, {Key: "effort", Value: nil}}
 		case len(collection) > 0 && collection[len(collection)-1] == "repositories":
 			entry = RepositoryDefault()
 		default:
@@ -748,6 +780,11 @@ func (s SettingsText) RemoveEntry(draft *any, path []string) (Removal, error) {
 	}
 	if removedFromList && slices.Equal(parent, []string{"review", "reviewers"}) {
 		clearReviewLegacy(draft)
+	}
+	if removedFromList && len(parent) == 3 && parent[0] == "machines" && parent[2] == "extra_args" {
+		for _, id := range RuntimeIDsOnMachine(*draft, parent[1]) {
+			refreshKeepS3Target(draft, id)
+		}
 	}
 	var notice *string
 	if targets, ok := settingsObject(settingsGet(*draft, "targets")); ok && len(runtimes) > 0 {

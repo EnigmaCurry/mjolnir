@@ -6,13 +6,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"log/slog"
 	"maps"
 	"reflect"
 	"runtime/debug"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"time"
 	"weak"
 
@@ -68,12 +68,16 @@ func sessionMessageTerminalReason(state *core.SessionState) (string, bool) {
 }
 
 // Rust: `RuntimeState::new`.
-func newRuntimeState(sessionManager sessionruntime.SessionManagerControl, controllerArg controller.Controller, sessionGate *core.RecoveryGate, workerUpgradeObserver *WorkerUpgradeObserver, workspaces []core.WorkspaceRecord) *RuntimeState {
-	state := runtimeStateNewWithControllerLoader(sessionManager, controllerArg, sessionGate, workerUpgradeObserver, workspaces, controller.ControllerLoad)
+func newRuntimeState(sessionManager sessionruntime.SessionManagerControl, controllerArg controller.Controller, sessionGate *core.RecoveryGate, workerUpgradeObserver *WorkerUpgradeObserver, workspaces []core.WorkspaceRecord) (*RuntimeState, iter.Seq[*core.SessionRecord]) {
+	return newRuntimeStateWithWorkspaceListing(sessionManager, controllerArg, sessionGate, workerUpgradeObserver, store.WorkspaceListing{Workspaces: workspaces})
+}
+
+func newRuntimeStateWithWorkspaceListing(sessionManager sessionruntime.SessionManagerControl, controllerArg controller.Controller, sessionGate *core.RecoveryGate, workerUpgradeObserver *WorkerUpgradeObserver, workspaces store.WorkspaceListing) (*RuntimeState, iter.Seq[*core.SessionRecord]) {
+	state := runtimeStateNewWithWorkspaceListingAndControllerLoader(sessionManager, controllerArg, sessionGate, workerUpgradeObserver, workspaces, controller.ControllerLoad)
 	requests, task := spawnRoleSync(state.ownerField)
-	withOwner(state, func(owner *runtimeStateOwner) struct{} {
+	startupActive := withOwner(state, func(owner *runtimeStateOwner) iter.Seq[*core.SessionRecord] {
 		owner.setRoleSync(requests)
-		return struct{}{}
+		return owner.activeRecords()
 	})
 	*state.roleSyncTask.Lock() = task
 	state.roleSyncTask.Unlock()
@@ -85,7 +89,7 @@ func newRuntimeState(sessionManager sessionruntime.SessionManagerControl, contro
 		}
 		state.committed = committed
 	}
-	return state
+	return state, startupActive
 }
 
 func (r *RuntimeState) shutdownRoleSync(ctx context.Context) error {
@@ -113,6 +117,10 @@ var spawnWikiIndexer = sessionwiki.SpawnWikiIndexer
 
 // Rust: `RuntimeState::new_with_controller_loader`.
 func runtimeStateNewWithControllerLoader(sessionManager sessionruntime.SessionManagerControl, controllerArg controller.Controller, sessionGate *core.RecoveryGate, workerUpgradeObserver *WorkerUpgradeObserver, workspaces []core.WorkspaceRecord, controllerLoader func() (controller.Controller, error)) *RuntimeState {
+	return runtimeStateNewWithWorkspaceListingAndControllerLoader(sessionManager, controllerArg, sessionGate, workerUpgradeObserver, store.WorkspaceListing{Workspaces: workspaces}, controllerLoader)
+}
+
+func runtimeStateNewWithWorkspaceListingAndControllerLoader(sessionManager sessionruntime.SessionManagerControl, controllerArg controller.Controller, sessionGate *core.RecoveryGate, workerUpgradeObserver *WorkerUpgradeObserver, workspaces store.WorkspaceListing, controllerLoader func() (controller.Controller, error)) *RuntimeState {
 	// Revisions are opaque cursors, so give every daemon incarnation a
 	// fresh high-water mark. Clients that survive a daemon restart must
 	// never wait on, or render, a cursor from the previous process as if
@@ -176,9 +184,9 @@ func runtimeStateNewWithControllerLoader(sessionManager sessionruntime.SessionMa
 	})
 	runtimeOwner.sessionGate = sessionGate
 	owner := async.NewMutex(runtimeOwner)
-	var quotaReserveRefresh, machineGained *async.Notify
+	var quotaReserveRefresh, machineGained, ec2ImdsReconcile, keepS3CleanupWake *async.Notify
 	owner.With(func(held *runtimeStateOwner) {
-		quotaReserveRefresh, machineGained = held.quotaReserveRefresh, held.machineGained
+		quotaReserveRefresh, machineGained, ec2ImdsReconcile, keepS3CleanupWake = held.quotaReserveRefresh, held.machineGained, held.ec2ImdsReconcile, held.keepS3CleanupWake
 	})
 	recentLaunch, recentLaunchReceiver := async.NewWatch[*core.RecentLaunch](nil)
 	recentLaunchReceiver.Close()
@@ -207,6 +215,8 @@ func runtimeStateNewWithControllerLoader(sessionManager sessionruntime.SessionMa
 		quotaTelemetry:        accounts.NewQuotaTelemetryStore(),
 		quotaReserveRefresh:   quotaReserveRefresh,
 		machineGained:         machineGained,
+		ec2ImdsReconcile:      ec2ImdsReconcile,
+		keepS3CleanupWake:     keepS3CleanupWake,
 	}
 	state.rejectedLogins.Logins.OnChange = state.mailboxWake.wakeUnchecked
 	state.nextNoticeID.Store(1)
@@ -218,7 +228,6 @@ func runtimeStateNewWithControllerLoader(sessionManager sessionruntime.SessionMa
 	initLocked(&state.phoneStatusField, client.WebViewerStatus(client.WebViewerStatusStarting{}))
 	initLocked(&state.fencedMoveRecovery, map[string]fencedMoveRecoveryState{})
 	initLocked(&state.sourceStopRecovery, map[string]sourceStopRecoveryState{})
-	initLocked(&state.workspaceCloses, map[string]*atomic.Bool{})
 	initLocked(&state.loginTerminals, map[string]loginInput{})
 	initLocked(&state.sessionTerminals, map[string]*sessionTerminalLink{})
 	initLocked(&state.workspaceResumeAdmission, map[string]*async.RwLock[struct{}]{})
@@ -411,11 +420,26 @@ func (r *RuntimeState) Wiki() *sessionwiki.WikiIndexer {
 
 // Search the user's SessionWiki index, with this daemon's own live
 // sessions marked so a surface can resume them instead of restoring them.
-func (r *RuntimeState) WikiSearch(ctx context.Context, query string, limit int, userOnly bool) (client.WikiSearchPage, error) {
-	live := r.liveSessionIDs()
+func (r *RuntimeState) WikiSearch(ctx context.Context, query string, limit int, userOnly bool, recent bool, tab client.WikiSearchTab) (client.WikiSearchPage, error) {
+	records := r.sessionRecords()
+	var live, active map[string]struct{}
+	var adopted map[store.NativeConversationKey]struct{}
+	if tab != "" {
+		live, active = wikiSessionIDs(records)
+		if tab == client.WikiSearchTabImport || tab == client.WikiSearchTabArchived {
+			projected := withOwner(r, func(owner *runtimeStateOwner) core.SnapshotMap[string, core.SessionRecord] {
+				return owner.projectedRecords()
+			})
+			var err error
+			adopted, err = adoptedNativeSessions(ctx, projected)
+			if err != nil {
+				return client.WikiSearchPage{}, err
+			}
+		}
+	}
 	status := r.wiki.Status()
 	rows, err := blocking(ctx, func() ([]client.WikiRow, error) {
-		return sessionwiki.QueryRows(query, limit, live, false, userOnly)
+		return sessionwiki.QueryRows(ctx, query, limit, records.ContainsKey, live, active, false, userOnly, recent, tab, adopted)
 	})
 	if err != nil {
 		return client.WikiSearchPage{}, err
@@ -423,9 +447,23 @@ func (r *RuntimeState) WikiSearch(ctx context.Context, query string, limit int, 
 	return client.WikiSearchPage{Rows: rows, Status: status}, nil
 }
 
+func wikiSessionIDs(records core.SnapshotMap[string, core.SessionRecord]) (map[string]struct{}, map[string]struct{}) {
+	live, active := map[string]struct{}{}, map[string]struct{}{}
+	for id, record := range records.All() {
+		live[id] = struct{}{}
+		if record.State.IsActive() {
+			active[id] = struct{}{}
+		}
+	}
+	return live, active
+}
+
 // Search the live sessions from the index as it stands.
 func (r *RuntimeState) SessionTextSearch(ctx context.Context, query string, userOnly bool) (client.SessionTextSearchPage, error) {
-	live := r.liveSessionIDs()
+	live := map[string]struct{}{}
+	for id := range r.sessionRecords().Keys() {
+		live[id] = struct{}{}
+	}
 	matches, err := blocking(ctx, func() ([]client.SessionTextMatch, error) {
 		return sessionwiki.SessionTextMatches(query, live, userOnly)
 	})
@@ -469,7 +507,7 @@ func (r *RuntimeState) WikiHits(ctx context.Context, wikiID string, query string
 func (r *RuntimeState) WikiSession(ctx context.Context, wikiID string) (client.WikiSessionInfo, bool, error) {
 	// A session with a record here is one `mj resume` can take; anything
 	// else has to be restored or imported first.
-	known := r.liveSessionIDs()
+	known := r.sessionRecords().ContainsKey
 	info, err := blocking(ctx, func() (*client.WikiSessionInfo, error) {
 		return sessionwiki.WikiSession(wikiID, known)
 	})
@@ -592,16 +630,6 @@ func (r *RuntimeState) wikiRestoreAllocation(ctx context.Context, request client
 func (r *RuntimeState) sessionRecords() core.SnapshotMap[string, core.SessionRecord] {
 	return withOwner(r, func(owner *runtimeStateOwner) core.SnapshotMap[string, core.SessionRecord] {
 		return owner.controller().State.Sessions
-	})
-}
-
-func (r *RuntimeState) liveSessionIDs() map[string]struct{} {
-	return withOwner(r, func(owner *runtimeStateOwner) map[string]struct{} {
-		ids := map[string]struct{}{}
-		for id := range owner.controller().State.Sessions.Keys() {
-			ids[id] = struct{}{}
-		}
-		return ids
 	})
 }
 
@@ -978,7 +1006,7 @@ func (r *RuntimeState) phoneStatus() client.WebViewerStatus {
 	return *status
 }
 
-func (r *RuntimeState) workspaces() *async.WatchReceiver[[]core.WorkspaceRecord] {
+func (r *RuntimeState) workspaces() *async.WatchReceiver[store.WorkspaceListing] {
 	return r.workspacesTx.Subscribe()
 }
 
@@ -1056,7 +1084,7 @@ func (r *RuntimeState) RemoveProject(ctx context.Context, bundleID string) error
 }
 
 // Hand a changed workspace list to the terminal clients and the web viewer.
-func (r *RuntimeState) publishWorkspaces(workspaces []core.WorkspaceRecord) {
+func (r *RuntimeState) publishWorkspaces(workspaces store.WorkspaceListing) {
 	r.workspacesTx.SendReplace(workspaces)
 	r.publishRevision()
 }
@@ -1066,7 +1094,7 @@ func (r *RuntimeState) refreshWorkspaces(ctx context.Context) error {
 	// publish an older list after a newer removal has been published.
 	r.workspaceRefresh.Lock()
 	defer r.workspaceRefresh.Unlock()
-	workspaces, err := store.ListWorkspaces()
+	workspaces, err := store.ListWorkspacesListing()
 	if err != nil {
 		return err
 	}

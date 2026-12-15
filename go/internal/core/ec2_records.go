@@ -12,6 +12,7 @@ package core
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -31,8 +32,10 @@ type Ec2InstanceRef struct {
 	Region     string
 	// Account is the AWS account the record names, nil for a locator that
 	// names none.
-	Account    *string
-	AwsProfile *string
+	Account             *string
+	AwsProfile          *string
+	ConfirmedTerminated bool
+	Spot                bool
 }
 
 // ec2StoredState mirrors `mj ec2`'s record state; legacy records without one
@@ -46,12 +49,14 @@ const (
 )
 
 type ec2StoredRecord struct {
-	operation  string
-	region     string
-	account    *string
-	awsProfile *string
-	instanceID *string
-	state      ec2StoredState
+	operation          string
+	region             string
+	account            *string
+	awsProfile         *string
+	instanceID         *string
+	state              ec2StoredState
+	instanceTerminated bool
+	spot               bool
 }
 
 // decodeEc2StoredRecord reads a record as serde does: operation and region
@@ -60,7 +65,7 @@ type ec2StoredRecord struct {
 func decodeEc2StoredRecord(data []byte) (ec2StoredRecord, bool) {
 	// serde refuses a field given twice; a repeated unknown member is
 	// ignored.
-	members, err := serdeObjectMembers(data, []string{"operation", "region", "account", "aws_profile", "instance_id", "state"})
+	members, err := serdeObjectMembers(data, []string{"operation", "region", "account", "aws_profile", "instance_id", "state", "instance_terminated", "spot"})
 	if err != nil || members == nil {
 		return ec2StoredRecord{}, false
 	}
@@ -100,6 +105,16 @@ func decodeEc2StoredRecord(data []byte) (ec2StoredRecord, bool) {
 	if record.instanceID, ok = optional("instance_id"); !ok {
 		return ec2StoredRecord{}, false
 	}
+	if raw, present := members["instance_terminated"]; present {
+		if string(bytes.TrimSpace(raw)) == "null" || json.Unmarshal(raw, &record.instanceTerminated) != nil {
+			return ec2StoredRecord{}, false
+		}
+	}
+	if raw, present := members["spot"]; present {
+		if string(bytes.TrimSpace(raw)) == "null" || json.Unmarshal(raw, &record.spot) != nil {
+			return ec2StoredRecord{}, false
+		}
+	}
 	record.state = ec2StoredStateActive
 	if _, present := members["state"]; present {
 		state, ok := required("state")
@@ -119,12 +134,20 @@ func decodeEc2StoredRecord(data []byte) (ec2StoredRecord, bool) {
 // LookupEc2HostForLocator is the EC2 instance behind locator, from the local
 // records in Ec2RecordsDir.
 func LookupEc2HostForLocator(locator *TargetsTargetLocator) (Ec2InstanceRef, bool) {
-	return LookupEc2HostForLocatorIn(locator, Ec2RecordsDir())
+	ref, ok, _ := LookupEc2HostForLocatorChecked(locator)
+	return ref, ok
 }
-
-// LookupEc2HostForLocatorIn is LookupEc2HostForLocator against an explicit
-// records root.
-func LookupEc2HostForLocatorIn(locator *TargetsTargetLocator, recordsRoot string) (Ec2InstanceRef, bool) {
+func LookupEc2HostForLocatorIn(locator *TargetsTargetLocator, root string) (Ec2InstanceRef, bool) {
+	ref, ok, _ := LookupEc2HostForLocatorCheckedIn(locator, root)
+	return ref, ok
+}
+func LookupEc2HostForLocatorChecked(locator *TargetsTargetLocator) (Ec2InstanceRef, bool, error) {
+	return LookupEc2HostForLocatorCheckedIn(locator, Ec2RecordsDir())
+}
+func LookupEc2HostForLocatorCheckedIn(locator *TargetsTargetLocator, root string) (Ec2InstanceRef, bool, error) {
+	if locator == nil {
+		return Ec2InstanceRef{}, false, nil
+	}
 	switch locator.Kind {
 	case TargetsTargetLocatorAwsEc2:
 		found := Ec2InstanceRef{InstanceID: locator.InstanceID, Region: locator.Region}
@@ -132,17 +155,18 @@ func LookupEc2HostForLocatorIn(locator *TargetsTargetLocator, recordsRoot string
 			profile := locator.Profile
 			found.AwsProfile = &profile
 		}
-		return found, true
+		return found, true, nil
 	case TargetsTargetLocatorSshPodman, TargetsTargetLocatorSshNitro, TargetsTargetLocatorSshBare, TargetsTargetLocatorSshHostBare:
 		for _, identity := range SSHIdentityFiles(locator.SSH) {
-			if found, ok := ec2RecordForIdentity(identity, recordsRoot); ok {
-				return found, true
+			found, ok, err := LookupEc2HostForIdentityChecked(identity, root)
+			if err != nil || ok {
+				return found, ok, err
 			}
 		}
 	default:
-		// other locators name no EC2 host
+		// Other locators name no EC2 host.
 	}
-	return Ec2InstanceRef{}, false
+	return Ec2InstanceRef{}, false, nil
 }
 
 // SSHIdentityFiles is the identity files named by `-i <path>` or `-i<path>`
@@ -166,34 +190,53 @@ func SSHIdentityFiles(ssh *SshTarget) []string {
 	return files
 }
 
-func ec2RecordForIdentity(identity, recordsRoot string) (Ec2InstanceRef, bool) {
+func ec2IdentityOperation(identity, recordsRoot string) ([]string, string, bool) {
 	// Paths compare by components, as Rust's Path does: `.` is dropped and
 	// `..` is kept, never resolved.
 	components := statePathComponents(identity)
 	if len(components) < 3 || components[len(components)-1] != "id_ed25519" {
-		return Ec2InstanceRef{}, false
+		return nil, "", false
 	}
 	operation := components[len(components)-2]
 	// Only a key directly inside the records root names a record; this also
 	// rejects `..` components, which never compare equal to the root.
 	if operation == ".." || operation == "/" ||
 		!slices.Equal(components[:len(components)-2], statePathComponents(recordsRoot)) {
-		return Ec2InstanceRef{}, false
+		return nil, "", false
 	}
-	// The record beside the key: the key's parent built from its
-	// components, as Path::parent and join do, without cleaning `..`.
+	return components, operation, true
+}
+
+// Ec2IdentityOperation identifies the record named by an EC2 identity path.
+func Ec2IdentityOperation(identity, recordsRoot string) (string, bool) {
+	_, operation, ok := ec2IdentityOperation(identity, recordsRoot)
+	return operation, ok
+}
+
+func IsEc2ManagedIdentityPath(identity, recordsRoot string) bool {
+	_, _, ok := ec2IdentityOperation(identity, recordsRoot)
+	return ok
+}
+
+// LookupEc2HostForIdentity resolves the original identity without refreshing SSH configuration.
+func LookupEc2HostForIdentity(identity, root string) (Ec2InstanceRef, bool) {
+	ref, ok, _ := LookupEc2HostForIdentityChecked(identity, root)
+	return ref, ok
+}
+func LookupEc2HostForIdentityChecked(identity, root string) (Ec2InstanceRef, bool, error) {
+	components, operation, ok := ec2IdentityOperation(identity, root)
+	if !ok {
+		return Ec2InstanceRef{}, false, nil
+	}
 	data, err := os.ReadFile(ec2ComponentsPath(components[:len(components)-1]) + string(filepath.Separator) + "resources.json")
 	if err != nil {
-		return Ec2InstanceRef{}, false
+		return Ec2InstanceRef{}, false, fmt.Errorf("read EC2 record %s: %w", operation, err)
 	}
 	record, ok := decodeEc2StoredRecord(data)
-	if !ok || record.operation != operation || record.state != ec2StoredStateActive {
-		return Ec2InstanceRef{}, false
+	if !ok || record.operation != operation || (record.state != ec2StoredStateActive && !(record.state == ec2StoredStateCleanedUp && record.instanceTerminated)) || record.instanceID == nil || *record.instanceID == "" {
+		return Ec2InstanceRef{}, false, fmt.Errorf("invalid or inactive EC2 record %s", operation)
 	}
-	if record.instanceID == nil || *record.instanceID == "" {
-		return Ec2InstanceRef{}, false
-	}
-	return Ec2InstanceRef{InstanceID: *record.instanceID, Region: record.region, Account: record.account, AwsProfile: record.awsProfile}, true
+	return Ec2InstanceRef{InstanceID: *record.instanceID, Region: record.region, Account: record.account, AwsProfile: record.awsProfile, ConfirmedTerminated: record.instanceTerminated, Spot: record.spot}, true, nil
 }
 
 // ec2ComponentsPath is the path whose Path::components are components (the

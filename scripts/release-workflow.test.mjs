@@ -50,14 +50,22 @@ const atTag = text => text.replaceAll('${{ env.RELEASE_TAG }}', TAG);
 // and the notices it downloaded, and uploads what that script's interface
 // says it writes for the runner's operating system.
 const RUNNERS = { linux: 'ubuntu-latest', macos: 'macos-latest', windows: 'windows-latest' };
+// The job of release.yml that runs each build. The macOS job calls go-macos.yml,
+// which holds its runner and its steps, so those are read from that file.
+const BUILD_JOB = { linux: 'build-linux', macos: 'macos', windows: 'build-windows' };
+const macosWorkflow = workflowFile('go-macos.yml');
+const macosLane = jobBlocks(macosWorkflow.slice(macosWorkflow.indexOf('\njobs:\n'))).macos;
 for (const [build, artifacts] of Object.entries(BUILDS)) {
-  test(`build-${build} packages on ${RUNNERS[build]} and uploads exactly the files the release plan names`, t => {
-    const block = jobs[`build-${build}`];
-    assert.ok(block, `release.yml has no build-${build} job`);
+  test(`${BUILD_JOB[build]} packages on ${RUNNERS[build]} and uploads exactly the files the release plan names`, t => {
+    const caller = jobs[BUILD_JOB[build]];
+    assert.ok(caller, `release.yml has no ${BUILD_JOB[build]} job`);
+    if (build === 'macos') assert.match(caller, /^    uses: \.\/\.github\/workflows\/go-macos\.yml$/m);
+    const block = build === 'macos' ? macosLane : caller;
+    assert.ok(block, 'go-macos.yml has no macos job');
     assert.match(block, new RegExp(`^    runs-on: ${RUNNERS[build]}$`, 'm'));
     // One runner each: the organisation's macOS runners are capped.
     assert.doesNotMatch(block, /^    strategy:/m);
-    assert.ok(block.includes(`contains(fromJSON(needs.verify-version.outputs.build), '${build}')`));
+    assert.ok(caller.includes(`contains(fromJSON(needs.verify-version.outputs.build), '${build}')`));
 
     const dir = fixture(t);
     const files = artifacts.flatMap(artifact => archiveFiles(artifact.slice('archive-'.length), TAG));
@@ -85,7 +93,8 @@ for file in $PACKAGED; do printf '%s' "$file" > "$out/$file"; done`);
       { tag: TAG, commit: COMMIT, notices: notices[1].trim() },
     );
 
-    const uploaded = uploads(block);
+    // The macOS job also uploads the desktop installers, which are not archives.
+    const uploaded = uploads(block).filter(upload => upload.name.startsWith('archive-'));
     assert.deepEqual(uploaded.map(upload => upload.name), artifacts);
     for (const upload of uploaded) {
       const expected = archiveFiles(upload.name.slice('archive-'.length), TAG);
@@ -96,14 +105,14 @@ for file in $PACKAGED; do printf '%s' "$file" > "$out/$file"; done`);
   });
 }
 
-test('release.yml has one build job for each build of the release plan and no other', () => {
-  const builds = Object.keys(jobs).filter(job => job.startsWith('build-')).map(job => job.slice('build-'.length));
-  assert.deepEqual(builds.sort(), Object.keys(BUILDS).sort());
+test('release.yml has one job for each build of the release plan and no other', () => {
+  const builds = Object.keys(jobs).filter(job => job.startsWith('build-') || job === 'macos');
+  assert.deepEqual(builds.sort(), Object.values(BUILD_JOB).sort());
   assert.deepEqual(Object.values(BUILDS).flat().sort(), TARGETS.map(target => `archive-${target}`).sort());
   assert.deepEqual(uploads(jobs['release-notices']).map(upload => upload.name), ['release-notices']);
   // No other job may add to what the release job downloads as archive-*.
   for (const [job, block] of Object.entries(jobs)) {
-    if (job.startsWith('build-') || job === 'import') continue;
+    if (Object.values(BUILD_JOB).includes(job) || job === 'import') continue;
     for (const upload of uploads(block)) assert.doesNotMatch(upload.name, /^archive-/, job);
   }
 });
@@ -205,7 +214,7 @@ done`);
 // release moves to the new Linux archive. The Rust side is a published
 // release, pinned, and is unpacked apart from the new archive because a
 // preflight may carry the same tag as that release.
-const gate = jobs['switch-from-rust'];
+const gate = jobs['upgrade-from-3-1-0'];
 const lastRustRelease = gate.match(/^      LAST_RUST_RELEASE: (v\d+\.\d+\.\d+)$/m)?.[1];
 function archive(dir, name, marker) {
   mkdirSync(join(dir, 'build', name), { recursive: true });
@@ -252,15 +261,15 @@ done`);
       ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, FIXTURE: dir,
       RELEASE_TAG: tag, LAST_RUST_RELEASE: lastRustRelease, MJ_RELIABILITY_ARTIFACTS: join(dir, 'evidence'),
     };
-    const fetched = bash(runStep(gate, "Download the last Rust release's x86_64 Linux archive"), { cwd: dir, env });
+    const fetched = bash(runStep(gate, "Download the 3.1.0 x86_64 Linux archive"), { cwd: dir, env });
     assert.equal(fetched.status, 0, fetched.stderr);
     assert.equal(
       readFileSync(join(dir, 'gh-arguments'), 'utf8').trim(),
       `release download ${lastRustRelease} --repo BrokkAi/mjolnir --dir switch/rust --pattern ${rust}.tar.gz --pattern ${rust}.tar.gz.sha256`,
     );
-    const step = gate.split('      - name: Hand one store from the Rust release to this release, one way\n')[1].split('\n      - ')[0];
+    const step = gate.split('      - name: Upgrade a 3.1.0 install to this release\n')[1].split('\n      - ')[0];
     assert.match(step, /^        working-directory: switch$/m);
-    const result = bash(runStep(gate, 'Hand one store from the Rust release to this release, one way'), { cwd: work, env });
+    const result = bash(runStep(gate, 'Upgrade a 3.1.0 install to this release'), { cwd: work, env });
     if (corrupt) {
       assert.notEqual(result.status, 0);
       assert.ok(!existsSync(join(dir, 'python-arguments')), 'the switch ran on an archive that failed its checksum');
@@ -283,8 +292,8 @@ test('the gate decides the release', () => {
   const announcement = jobs.release.split('      - name: Announce release on Discord\n')[1];
   assert.match(announcement, /^        continue-on-error: true$/m);
   const needs = jobs.release.match(/^    needs: \[(.+)\]$/m)[1].split(', ');
-  assert.ok(needs.includes('switch-from-rust'));
-  assert.ok(jobs.release.includes("(needs.switch-from-rust.result == 'success' || needs.verify-version.outputs.gate != 'true') &&"));
+  assert.ok(needs.includes('upgrade-from-3-1-0'));
+  assert.ok(jobs.release.includes("(needs.upgrade-from-3-1-0.result == 'success' || needs.verify-version.outputs.gate != 'true') &&"));
   assert.ok(gate.includes("needs.verify-version.outputs.gate == 'true'"));
   assert.match(gate, /^    needs: \[verify-version, import, build-linux\]$/m);
 });
@@ -323,7 +332,7 @@ test('release.yml calls only Go and script checks, each on the released commit',
     {
       'publish-daemon-image': 'publish-daemon-image.yml',
       ci: 'go.yml',
-      'ci-macos': 'go-macos.yml',
+      macos: 'go-macos.yml',
       'ci-windows': 'go-windows.yml',
       checks: 'checks.yml',
       desktop: 'desktop.yml',
@@ -335,7 +344,7 @@ test('release.yml calls only Go and script checks, each on the released commit',
     for (const input of inputs) assert.ok(accepted.includes(input), `${job} passes ${input}, which ${workflow} does not accept`);
     assert.ok(block.includes('commit: ${{ needs.verify-version.outputs.commit }}'), `${job} is not given the released commit`);
   }
-  for (const job of ['ci', 'ci-macos', 'ci-windows', 'checks']) {
+  for (const job of ['ci', 'macos', 'ci-windows', 'checks']) {
     const workflow = workflowFile(called[job].workflow);
     assert.match(workflow, /^  CI_COMMIT: \$\{\{ inputs\.commit \|\| github\.sha \}\}$/m);
     const checkouts = workflow.match(/uses: actions\/checkout@v\d+/g).length;

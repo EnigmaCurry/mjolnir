@@ -104,6 +104,54 @@ var AntigravityQuotaPoolAll = [3]AntigravityQuotaPool{
 	AntigravityQuotaPoolGemini, AntigravityQuotaPoolClaude, AntigravityQuotaPoolArgon,
 }
 
+func subagentProviderPoolKey(provider QuotaProvider) string {
+	return fmt.Sprintf("%d/%s", QuotaProviderOrdinal(provider), provider.DisplayName())
+}
+
+// subagentChoiceQuotaPool identifies the one choice a load-balanced category
+// may draw from a quota pool. Unknown opaque models on multi-vendor harnesses
+// carry no pool constraint rather than being guessed into a provider.
+func subagentChoiceQuotaPool(choice SubagentChoice) (key, label string, provider QuotaProvider, constrained bool) {
+	provider = ModelProvider(choice.Model)
+	if choice.Harness == nil {
+		if provider == nil {
+			return "", "", provider, false
+		}
+		return subagentProviderPoolKey(provider), provider.DisplayName(), provider, true
+	}
+	harness := *choice.Harness
+	switch harness {
+	case HarnessKindAntigravity:
+		switch provider.(type) {
+		case QuotaProviderAnthropic, QuotaProviderOpenAI:
+			return "antigravity/claude", "Antigravity (Claude & GPT)", provider, true
+		case QuotaProviderGoogle, QuotaProviderDeepSeek, QuotaProviderMeta,
+			QuotaProviderMoonshot, QuotaProviderOther, QuotaProviderXAI,
+			QuotaProviderZai, nil:
+		}
+		if ModelMatchesScope(choice.Model, "claude,gpt") {
+			return "antigravity/claude", "Antigravity (Claude & GPT)", provider, true
+		}
+		if ModelMatchesScope(choice.Model, "argon,g1-pro") {
+			// Argon is separate on Pro plans but shares Gemini's pool on Ultra.
+			return "antigravity/argon", "Antigravity (Argon)", provider, true
+		}
+		if _, ok := provider.(QuotaProviderGoogle); ok || ModelMatchesScope(choice.Model, "gemini") {
+			return "antigravity/gemini", "Antigravity (Gemini)", provider, true
+		}
+		return "", "", provider, false
+	case HarnessKindOpenCode, HarnessKindCodex:
+		if provider == nil {
+			return "", "", provider, false
+		}
+		return string(harness) + "/" + subagentProviderPoolKey(provider), provider.DisplayName(), provider, true
+	case HarnessKindClaude, HarnessKindKimi, HarnessKindGrok, HarnessKindMuse,
+		HarnessKindMuseNative, HarnessKindDsh, HarnessKindMcode:
+		return string(harness), harness.DisplayName(), provider, true
+	}
+	panic(fmt.Sprintf("unknown harness kind %q", harness))
+}
+
 func (p AntigravityQuotaPool) Label() string { //l10n:ignore a model family's name, the same in every language
 	switch p {
 	case AntigravityQuotaPoolGemini:
@@ -513,28 +561,20 @@ type GhApprovalLaunchFile struct{ Value string }
 // including a home Mjolnir does not own.
 type GhApprovalSessionOptions struct{}
 
-// GhApprovalSessionConfigDocument is a configuration document the launch
-// supplies in this environment variable, for a harness whose last-read
-// document must carry the rule. OpenCode takes the last matching permission
-// rule across its documents, so a rule in the staged file alone is shadowed
-// by a project or profile document that follows it.
-type GhApprovalSessionConfigDocument struct{ Value string }
-
 // GhApprovalAdapterEnvironment: the adapter that serves the harness reads
 // this variable from its environment; the harness itself has no settings key
 // for a command.
 type GhApprovalAdapterEnvironment struct{ Value string }
 
-// GhApprovalAcpRequest: the harness asks for approval over ACP and reads no
-// configuration of its own; the worker answers the request.
+// GhApprovalAcpRequest means the worker approves a single literal gh
+// invocation when the harness asks over ACP.
 type GhApprovalAcpRequest struct{}
 
-func (GhApprovalStagedFile) isGhApproval()            {}
-func (GhApprovalLaunchFile) isGhApproval()            {}
-func (GhApprovalSessionOptions) isGhApproval()        {}
-func (GhApprovalSessionConfigDocument) isGhApproval() {}
-func (GhApprovalAdapterEnvironment) isGhApproval()    {}
-func (GhApprovalAcpRequest) isGhApproval()            {}
+func (GhApprovalStagedFile) isGhApproval()         {}
+func (GhApprovalLaunchFile) isGhApproval()         {}
+func (GhApprovalSessionOptions) isGhApproval()     {}
+func (GhApprovalAdapterEnvironment) isGhApproval() {}
+func (GhApprovalAcpRequest) isGhApproval()         {}
 
 // StagedSetting is a setting the controller writes into a staged harness
 // profile because the harness reads it from disk and no launch-time channel
@@ -743,6 +783,12 @@ func (k HarnessKind) ConfigureHomeEnvironmentForTarget(home string, targetOS Ssh
 	if k == HarnessKindAntigravity {
 		// The managed pin owns updates, including during login/discovery.
 		SetEnvironmentForTarget(environment, "AGY_CLI_DISABLE_AUTO_UPDATE", "true", targetOS)
+		// agy otherwise keeps its login in the OS keyring (Windows Credential
+		// Manager, macOS Keychain, or a Linux secret service) under one fixed
+		// target whatever --gemini-dir says. Mjolnir stages only the token
+		// file into session homes, and container and remote targets have no
+		// keyring, so login and sessions both use file storage.
+		SetEnvironmentForTarget(environment, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1", targetOS)
 	}
 	if k == HarnessKindKimi {
 		// Kimi treats a session lock recorded under another hostname, or
@@ -1077,11 +1123,6 @@ func (k HarnessKind) GhApproval() GhApproval {
 		return GhApprovalSessionOptions{}
 	case HarnessKindKimi, HarnessKindGrok:
 		return GhApprovalStagedFile{Value: "config.toml"}
-	case HarnessKindOpenCode:
-		// OpenCode merges its configuration documents and takes the last
-		// matching permission rule, so the rule is asserted in the document
-		// Mjolnir supplies last.
-		return GhApprovalSessionConfigDocument{Value: "OPENCODE_CONFIG_CONTENT"}
 	case HarnessKindMuse:
 		// Muse keeps command prefixes in its adapter, not its settings.
 		return GhApprovalAdapterEnvironment{Value: "MUSE_ACP_ALLOW_COMMAND_PREFIXES"}
@@ -1092,9 +1133,8 @@ func (k HarnessKind) GhApproval() GhApproval {
 		// agy's Auto mode answers commands from its project's grant file,
 		// which the launch stages for the servers it registers.
 		return GhApprovalLaunchFile{Value: "config/projects/default-cli-project.json"}
-	case HarnessKindDsh, HarnessKindMcode:
-		// dsh-acp has no configuration of its own; its permission mode is
-		// all-or-nothing, so the worker answers its `gh` requests.
+	case HarnessKindDsh, HarnessKindMcode, HarnessKindOpenCode:
+		// The worker answers `gh` permission requests over ACP.
 		return GhApprovalAcpRequest{}
 	}
 	panic(fmt.Sprintf("unknown harness kind %q", string(k)))
@@ -1122,16 +1162,22 @@ func (k HarnessKind) APIKeyVariable() (string, bool) {
 	panic(fmt.Sprintf("unknown harness kind %q", string(k)))
 }
 
+// LaunchOwnedVariable is a variable Mjolnir sets on every launch of a
+// harness, with where its value comes from instead.
+type LaunchOwnedVariable struct {
+	Name    string
+	Instead l10n.Text
+}
+
 // LaunchOwnedEnvironment is the variables Mjolnir sets on every launch of
-// this harness, each with where its value comes from instead. A profile's
-// `environment` cannot set them, because the launch would silently replace
-// the value.
-func (k HarnessKind) LaunchOwnedEnvironment() [][2]string {
+// this harness. A profile's `environment` cannot set them, because the launch
+// would silently replace the value.
+func (k HarnessKind) LaunchOwnedEnvironment() []LaunchOwnedVariable {
 	if k == HarnessKindDsh {
-		return [][2]string{
-			{"DSH_ACP_DSH_HOME", "native DSH state lives under the profile home"},
-			{"DSH_ACP_SYSTEM_PROMPT", "put DSH's instructions in AGENTS.md in the profile home"},
-			{"DSH_ACP_PERMISSION_MODE", "the target's permission mode decides it"},
+		return []LaunchOwnedVariable{
+			{Name: "DSH_ACP_DSH_HOME", Instead: "native DSH state lives under the profile home"},
+			{Name: "DSH_ACP_SYSTEM_PROMPT", Instead: "put DSH's instructions in AGENTS.md in the profile home"},
+			{Name: "DSH_ACP_PERMISSION_MODE", Instead: "the target's permission mode decides it"},
 		}
 	}
 	return nil
@@ -1698,6 +1744,17 @@ func ParseHarnessKind(value string) (HarnessKind, error) {
 		}
 	}
 	return "", fmt.Errorf("unknown harness kind %s", debugString(value))
+}
+
+// ParseHarnessFlag accepts both the configuration spelling and the stable ID.
+func ParseHarnessFlag(text string) (HarnessKind, error) {
+	text = strings.TrimSpace(text)
+	for _, kind := range HarnessKindAll {
+		if strings.EqualFold(text, string(kind)) || strings.EqualFold(text, kind.ID()) {
+			return kind, nil
+		}
+	}
+	return "", fmt.Errorf("unknown harness kind %s", debugString(text))
 }
 
 // QuotaProvider is the company that meters a profile's allowance,
@@ -2627,59 +2684,59 @@ func (h HarnessProfile) validate(id string) error {
 		leaf := h.Kind.ProductLeaf()
 		name := h.Kind.DisplayName()
 		if part, _ := pathFileName(h.Home); part != leaf {
-			return fmt.Errorf("%s profile %s home must end in /%s (its XDG configuration directory)", name, debugString(id), leaf)
+			return l10n.NewError("%s profile %s home must end in /%s (its XDG configuration directory)", name, debugString(id), leaf)
 		}
 		if h.Environment.ContainsKey("XDG_DATA_HOME") {
-			return fmt.Errorf("%s profile %s must not override its managed XDG_DATA_HOME", name, debugString(id))
+			return l10n.NewError("%s profile %s must not override its managed XDG_DATA_HOME", name, debugString(id))
 		}
 	}
 	if h.Home == "" {
-		return fmt.Errorf("profile %s has an empty home path", debugString(id))
+		return l10n.NewError("profile %s has an empty home path", debugString(id))
 	}
 	// The entries as written, so one whose reference did not resolve is
 	// checked too.
 	environment := h.Environment.Sources()
 	for key := range environment {
 		if strings.TrimSpace(key) == "" || strings.Contains(key, "=") {
-			return fmt.Errorf("profile %s contains an invalid environment variable name", debugString(id))
+			return l10n.NewError("profile %s contains an invalid environment variable name", debugString(id))
 		}
 	}
 	if _, ok := environment[h.Kind.HomeEnv()]; ok {
-		return fmt.Errorf("profile %s must use `home`, not override %s in `environment`", debugString(id), h.Kind.HomeEnv())
+		return l10n.NewError("profile %s must use `home`, not override %s in `environment`", debugString(id), h.Kind.HomeEnv())
 	}
 	for _, owned := range h.Kind.LaunchOwnedEnvironment() {
-		if _, ok := environment[owned[0]]; ok {
-			return fmt.Errorf("profile %s must not set %s in `environment`; %s", debugString(id), owned[0], owned[1])
+		if _, ok := environment[owned.Name]; ok {
+			return l10n.NewError("profile %s must not set %s in `environment`; %s", debugString(id), owned.Name, l10n.Msg(owned.Instead))
 		}
 	}
 	if h.ContextWindowBytes != nil && *h.ContextWindowBytes < 32*1024 {
-		return fmt.Errorf("profile %s: `context_window_bytes` must be at least 32768", debugString(id))
+		return l10n.NewError("profile %s: `context_window_bytes` must be at least 32768", debugString(id))
 	}
 	if name := h.CodexProfile; name != nil {
 		if h.Kind != HarnessKindCodex {
-			return fmt.Errorf("profile %s: `codex_profile` applies only to a Codex profile", debugString(id))
+			return l10n.NewError("profile %s: `codex_profile` applies only to a Codex profile", debugString(id))
 		}
 		if !IsOverlayName(*name) {
-			return fmt.Errorf("profile %s: `codex_profile` %s must be a plain name of ASCII letters, digits, '-' or '_', naming <home>/<name>%s",
+			return l10n.NewError("profile %s: `codex_profile` %s must be a plain name of ASCII letters, digits, '-' or '_', naming <home>/<name>%s",
 				debugString(id), debugString(*name), OverlaySuffix)
 		}
 	}
 	if reviewer := h.GuardianReviewModel; reviewer != nil {
 		if strings.TrimSpace(*reviewer) == "" {
-			return fmt.Errorf("profile %s: `guardian_review_model` must be %s, %s, or a model slug from the provider's catalog",
+			return l10n.NewError("profile %s: `guardian_review_model` must be %s, %s, or a model slug from the provider's catalog",
 				debugString(id), debugString(GuardianReviewNewestFlash), debugString(GuardianReviewSession))
 		}
 		// Whether a Codex profile names a custom provider is up to its home,
 		// which EnsureReady reads; another harness never does.
 		if h.Kind != HarnessKindCodex {
-			return fmt.Errorf("profile %s: `guardian_review_model` applies only to a Codex profile whose config.toml names a custom model provider, because Mjolnir generates the model catalog only for those", debugString(id))
+			return l10n.NewError("profile %s: `guardian_review_model` applies only to a Codex profile whose config.toml names a custom model provider, because Mjolnir generates the model catalog only for those", debugString(id))
 		}
 	}
 	if h.ClaudePermissionMode != nil && h.Kind != HarnessKindClaude {
-		return fmt.Errorf("profile %s: `claude_permission_mode` applies only to a Claude profile", debugString(id))
+		return l10n.NewError("profile %s: `claude_permission_mode` applies only to a Claude profile", debugString(id))
 	}
 	if !h.ThirdPartyModels && h.Kind != HarnessKindAntigravity {
-		return fmt.Errorf("profile %s: `third_party_models` applies only to an Antigravity profile", debugString(id))
+		return l10n.NewError("profile %s: `third_party_models` applies only to an Antigravity profile", debugString(id))
 	}
 	if h.AWS != nil {
 		if err := h.AWS.Validate(id); err != nil {
@@ -2779,10 +2836,10 @@ func (h *HarnessProfile) resolveDshKey() {
 	// A DSH file Mjolnir cannot use keeps a lower source usable: the session
 	// sends only the key, so DSH's own refusal of the file does not stop it.
 	// It is the reason when no source has a key.
-	var problems []string
+	var problems []error
 	usable := func(key *string, err error) *string {
 		if err != nil {
-			problems = append(problems, err.Error())
+			problems = append(problems, err)
 			return nil
 		}
 		if key == nil || strings.TrimSpace(*key) == "" {
@@ -2802,7 +2859,7 @@ func (h *HarnessProfile) resolveDshKey() {
 		key = usable(dshDotenv(home, envKey))
 	}
 	if len(problems) > 0 {
-		slog.Warn("DSH credentials have problems", "problems", strings.Join(problems, "; "), "home", home)
+		slog.Warn("DSH credentials have problems", "problems", joinedReasons(problems), "home", home)
 	}
 	if key != nil {
 		h.Environment.supply(envKey, *key)
@@ -2812,12 +2869,12 @@ func (h *HarnessProfile) resolveDshKey() {
 		return
 	}
 	if accountSignedIn {
-		problems = append(problems, fmt.Sprintf(
+		problems = append(problems, l10n.NewError(
 			"DSH in %s is signed in to a DeepSeek account but holds no API key; dsh-acp authenticates only with an API key, so save one in DSH's Models settings, or export %s and run `mj daemon restart`",
 			home, envKey))
 	}
 	if len(problems) > 0 {
-		h.Environment.refuse(envKey, strings.Join(problems, "; "))
+		h.Environment.refuse(envKey, joinedReasons(problems))
 	}
 }
 
@@ -2885,16 +2942,16 @@ func (h HarnessProfile) ready(id string) error {
 	}
 	if needsKey && !h.SuppliesAPIKey(envKey) {
 		if h.Kind == HarnessKindDsh {
-			return fmt.Errorf(
+			return l10n.NewError(
 				"DSH authenticates with %[1]s, which is found neither in DSH's own credentials (%[2]s), the environment Mjolnir started with, %[3]s, nor under [profiles.%[4]s.environment]; save a key in DSH, export %[1]s and run `mj daemon restart`, or put it in secrets.toml and add `%[1]s = { from_secret = \"%[1]s\" }` under [profiles.%[4]s.environment]",
 				envKey, filepath.Join(h.Home, dshCredentialsFile), filepath.Join(h.Home, dshDotenvFile), id)
 		}
-		return fmt.Errorf(
+		return l10n.NewError(
 			"%[1]s authenticates with %[2]s, which is set neither in the environment Mjolnir started with nor under [profiles.%[3]s.environment]; export %[2]s and run `mj daemon restart`, or put it in secrets.toml and add `%[2]s = { from_secret = \"%[2]s\" }` under [profiles.%[3]s.environment]",
 			source, envKey, id)
 	}
 	if h.GuardianReviewModel != nil && (provider == nil || provider.Custom() == nil) {
-		return fmt.Errorf(
+		return l10n.NewError(
 			"`guardian_review_model` applies only to a Codex profile whose %s names a custom model provider, because Mjolnir generates the model catalog only for those",
 			h.DescribeCodexConfig())
 	}
@@ -2917,14 +2974,14 @@ func (h HarnessProfile) ensureDshProfilePatchValid() error {
 	}
 	path := filepath.Join(home, DshSdkProfilePatchPath)
 	unreadable := func(err error) error {
-		return fmt.Errorf("read DSH profile patch %s: %s; fix the file's permissions or contents", path, ioErrorDisplay(err))
+		return l10n.NewError("read DSH profile patch %s: %s; fix the file's permissions or contents", path, ioErrorDisplay(err))
 	}
 	// Look before reading: opening a FIFO would wait for a writer.
 	info, err := os.Stat(path)
 	switch {
 	case err == nil && info.Mode().IsRegular():
 	case err == nil:
-		return fmt.Errorf("DSH profile patch %s is not a regular file; replace it with a regular YAML file", path)
+		return l10n.NewError("DSH profile patch %s is not a regular file; replace it with a regular YAML file", path)
 	case errors.Is(err, fs.ErrNotExist):
 		return nil
 	default:
@@ -2946,7 +3003,7 @@ func (h HarnessProfile) ensureDshProfilePatchValid() error {
 		}
 		if err != nil {
 			line, column, info := yamlErrorPosition(err)
-			return fmt.Errorf("DSH profile patch %s is not valid YAML at line %d, column %d: %s; fix the profile configuration", path, line, column, info)
+			return l10n.NewError("DSH profile patch %s is not valid YAML at line %d, column %d: %s; fix the profile configuration", path, line, column, info)
 		}
 	}
 }
@@ -2980,31 +3037,29 @@ func (h HarnessProfile) ensureInstructionsDeliverable(staged *string) error {
 	}
 	problem, err := FindUndeliverableDshInstructions(checked)
 	if err != nil {
-		return fmt.Errorf("read %s: %w", checked, err)
+		return l10n.NewError("read %s: %s", checked, err)
 	}
 	switch problem := problem.(type) {
 	case nil:
 		return nil
 	case UndeliverableDshInstructionsNotRegularFile:
-		return fmt.Errorf("%s is not a regular file, but dsh-acp accepts instructions only from a regular AGENTS.md. Replace it with a regular file.", own)
+		return l10n.NewError("%s is not a regular file, but dsh-acp accepts instructions only from a regular AGENTS.md. Replace it with a regular file.", own)
 	case UndeliverableDshInstructionsNotUtf8:
-		return fmt.Errorf("%s is not UTF-8 text (line %d has the first byte that is not), but dsh-acp accepts only UTF-8 instructions. Save the file as UTF-8.", own, problem.Line)
+		return l10n.NewError("%s is not UTF-8 text (line %d has the first byte that is not), but dsh-acp accepts only UTF-8 instructions. Save the file as UTF-8.", own, problem.Line)
 	case UndeliverableDshInstructionsTooLong:
 		limit := uint64(DshACPInstructionsLimit)
 		var ownBytes uint64
 		if info, err := os.Stat(own); err == nil {
 			ownBytes = uint64(info.Size())
 		}
-		size := fmt.Sprintf("%s is %d bytes", own, problem.Bytes)
+		size := l10n.Msg("%s is %d bytes", own, problem.Bytes)
 		if problem.Bytes > ownBytes {
-			size = fmt.Sprintf("%s is %d bytes, and with the %d bytes Mjolnir adds to describe this session's environment, DSH's instructions would be %d bytes",
+			size = l10n.Msg("%s is %d bytes, and with the %d bytes Mjolnir adds to describe this session's environment, DSH's instructions would be %d bytes",
 				own, ownBytes, problem.Bytes-ownBytes, problem.Bytes)
 		}
-		excess := "1 byte"
-		if problem.Bytes-limit != 1 {
-			excess = fmt.Sprintf("%d bytes", problem.Bytes-limit)
-		}
-		return fmt.Errorf("%s, but dsh-acp loads at most %d bytes from each instruction file. Shorten the file by at least %s.", size, limit, excess)
+		over := int(problem.Bytes - limit)
+		excess := l10n.CountMsg(over, "%d byte", "%d bytes", over)
+		return l10n.NewError("%s, but dsh-acp loads at most %d bytes from each instruction file. Shorten the file by at least %s.", size, limit, excess)
 	}
 	panic(fmt.Sprintf("unknown undeliverable instructions %T", problem))
 }
@@ -3012,7 +3067,7 @@ func (h HarnessProfile) ensureInstructionsDeliverable(staged *string) error {
 // profileRefusal is a profile that cannot start, as the reason its client is
 // given.
 func profileRefusal(id string, err error) error {
-	return RefusalPreconditionf("profile %s: %s", debugString(id), err.Error())
+	return RefusalPreconditionf("profile %s: %s", debugString(id), err)
 }
 
 // ModelService is the service a profile's harness sends model requests to,

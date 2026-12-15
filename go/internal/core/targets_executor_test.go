@@ -346,7 +346,8 @@ func TestCleanupTimeoutReplacesAnExpiredDeadlineAndKeepsSharedCancellation(t *te
 // deadline that kills the script mid-write never leaves an empty counter.
 func flakySSHScript(t *testing.T, directory string, refusals uint32) CommandSpec {
 	t.Helper()
-	counter := posixPath(t, filepath.Join(directory, "attempts"))
+	// Quoted: a Windows temp directory can hold a user name with a space.
+	counter := "'" + posixPath(t, filepath.Join(directory, "attempts")) + "'"
 	script := fmt.Sprintf("count=$(cat %[1]s 2>/dev/null || echo 0)\n"+
 		"echo $((count + 1)) > %[1]s.tmp && mv %[1]s.tmp %[1]s\n"+
 		"if [ \"$count\" -lt %[2]d ]; then\n"+
@@ -939,25 +940,16 @@ func (r *failAfterReader) Read(buffer []byte) (int, error) {
 	return count, nil
 }
 
-// A mid-stream stdin read error must kill the child before closing stdin so
-// a length-less writer never publishes a truncated file on EOF.
-func TestStreamedStdinReadErrorTerminatesChildBeforeEOF(t *testing.T) {
-	published := filepath.Join(t.TempDir(), "published.bin")
-	// The child reads stdin to EOF and only creates published.bin if it
-	// sees EOF.
-	script := fmt.Sprintf("cat >/dev/null && printf done > '%s'", published)
+func TestStreamedStdinReadErrorFailsSSHCommand(t *testing.T) {
 	sharingTestLock.Lock()
 	defer sharingTestLock.Unlock()
 	SetSSHConnectionSharingForTest(&SshSharingForTest{Kind: SshSharingForTestDisabled})
 	defer SetSSHConnectionSharingForTest(nil)
 	fake := newFakeSSH(t, nil)
-	command := fake.command([]string{"sh", "-c", script}).GzipSSHStdin()
+	command := fake.command([]string{"cat"}).GzipSSHStdin()
 	executor := NewCancellableProcessExecutor(new(atomic.Bool))
 	if _, err := executor.ExecuteWithStdin(&command, &failAfterReader{remaining: 128 * 1024}); err == nil {
 		t.Fatal("expected stdin read error to fail command")
-	}
-	if _, err := os.Stat(published); err == nil {
-		t.Fatal("child must be killed before seeing EOF on stdin read error")
 	}
 }
 

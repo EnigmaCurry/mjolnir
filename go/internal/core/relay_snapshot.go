@@ -246,6 +246,20 @@ func RelayCommandIsRelayLocal(command RelayCommand) bool {
 	}
 }
 
+// RelayCommandNeedsRetryFinish reports whether a non-terminal duplicate
+// submit must still reach the worker so it can resume relay-local completion.
+func RelayCommandNeedsRetryFinish(command RelayCommand) bool {
+	if RelayCommandIsRelayLocal(command) {
+		return true
+	}
+	switch command.(type) {
+	case RelayCommandCancelTurn, RelayCommandCancelTurnTarget:
+		return true
+	default:
+		return false
+	}
+}
+
 func RelayCommandIsEffectfulACP(command RelayCommand) bool {
 	switch command.(type) {
 	case RelayCommandClearContext, RelayCommandPrompt, RelayCommandHandbackReminder, RelayCommandHoldFollowUp,
@@ -1379,6 +1393,9 @@ func (s *RelayOperationalState) SafeToMove(harness HarnessKind, purpose MovePurp
 	if purpose == MovePurposeManual {
 		return s.SafeToReplace(harness)
 	}
+	if s.HarnessPreparationFailed() || (s.Steering != nil && s.Steering.HoldsQueue()) {
+		return false
+	}
 	facts := s.Facts()
 	return SafeToMove(&facts, harness, purpose)
 }
@@ -1909,6 +1926,31 @@ func RelayCommandsEqual(a, b RelayCommand) bool {
 	return err == nil && bytes.Equal(left, right)
 }
 
+// NormalizeRelayCommand applies the worker's context-command normalization so
+// command identity comparisons match what the worker accepts.
+func NormalizeRelayCommand(command RelayCommand) RelayCommand {
+	if prompt, ok := command.(RelayCommandPrompt); ok && len(prompt.Prompt) == 1 {
+		if maintenance, args, isContext := ContextCommandOf(prompt.Prompt); isContext {
+			if maintenance == ContextCommandClear && args == "" {
+				return RelayCommandClearContext{}
+			}
+			if maintenance == ContextCommandCompact {
+				text := "/compact"
+				if args != "" {
+					text += " " + args
+				}
+				return RelayCommandPrompt{Prompt: []acpschema.ContentBlock{relayTextBlock(text)}}
+			}
+		}
+	}
+	return command
+}
+
+// RelayCommandIdentityDigest identifies a command after worker context normalization.
+func RelayCommandIdentityDigest(command RelayCommand) (string, error) {
+	return relayCommandDigest(NormalizeRelayCommand(command))
+}
+
 func relayCommandDigest(command RelayCommand) (string, error) {
 	// Object insertion order is not part of command equality, including ACP
 	// extension metadata.
@@ -2062,6 +2104,8 @@ type RelaySnapshot struct {
 	TurnCompletion *TurnCompletion    `json:"turn_completion,omitempty"`
 	Continuation   ContinuationState  `json:"continuation"`
 	Steering       *SteeringOperation `json:"steering,omitempty"`
+	// Mail arriving during an operator interrupt waits for the next turn.
+	OperatorInterruptID string `json:"operator_interrupt_id,omitempty"`
 	// Receiver of each accepted legacy Cancel, retained until that command
 	// settles.
 	CancelSteerReceivers map[string]string      `json:"cancel_steer_receivers,omitempty"`

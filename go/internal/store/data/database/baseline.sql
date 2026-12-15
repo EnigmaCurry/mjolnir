@@ -204,7 +204,7 @@ CREATE TABLE subagent_sessions (
     child_session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
     parent_session_id TEXT NOT NULL REFERENCES sessions(session_id),
     request_key TEXT NOT NULL,
-    record_json TEXT NOT NULL CHECK(json_valid(record_json)), notification_epoch INTEGER NOT NULL DEFAULT 0 CHECK(notification_epoch >= 0),
+    record_json TEXT NOT NULL CHECK(json_valid(record_json)), notification_epoch INTEGER NOT NULL DEFAULT 0 CHECK(notification_epoch >= 0), parked_host_loss_suppressed INTEGER NOT NULL DEFAULT 0,
     CHECK(child_session_id <> parent_session_id),
     UNIQUE(parent_session_id, request_key)
 ) STRICT;
@@ -514,7 +514,7 @@ CREATE TABLE session_turn_selections (
                 session_id TEXT NOT NULL REFERENCES session_contexts(session_id),
                 command_id TEXT NOT NULL,
                 model TEXT,
-                effort TEXT, profile TEXT, category TEXT, started_at_ms INTEGER,
+                effort TEXT, profile TEXT, category TEXT, started_at_ms INTEGER, harness_kind TEXT, model_identity TEXT,
                 PRIMARY KEY(session_id, command_id)
             ) STRICT;
 

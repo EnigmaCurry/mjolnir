@@ -263,7 +263,8 @@ type StartSessionRequest struct {
 	WorkspaceID          *string `json:"workspace_id" serde:"default"`
 	// ProfileID omitted follows the saved default, or anchors model-based
 	// profile selection when Model is supplied.
-	ProfileID *string `json:"profile_id" serde:"default"`
+	ProfileID *string           `json:"profile_id" serde:"default"`
+	Harness   *core.HarnessKind `json:"harness,omitempty"`
 	// TargetID omitted follows the saved default. See the type's own
 	// documentation.
 	TargetID *string `json:"target_id" serde:"default"`
@@ -1173,6 +1174,8 @@ type WikiSearchQuery struct {
 	Q        *string `json:"q" serde:"default"`
 	Limit    *uint   `json:"limit" serde:"default"`
 	UserOnly *bool   `json:"user_only" serde:"default"`
+	Order    *string `json:"order" serde:"default"`
+	Tab      *string `json:"tab" serde:"default"`
 }
 
 // WikiBriefQuery is the query of the wiki brief. Rust: deny_unknown_fields.

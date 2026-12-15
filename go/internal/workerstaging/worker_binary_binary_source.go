@@ -3,6 +3,7 @@
 package workerstaging
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -493,7 +494,7 @@ func captureWorkerBinarySources() (*WorkerBinarySourceSnapshot, error) {
 		return nil, fmt.Errorf("resolve Mjolnir controller binary: %w", rustIOError(err))
 	}
 	cacheRoot := core.CurrentDataLayout().PinnedWorkersDir()
-	shared, err := pinnedCacheUseShared(cacheRoot)
+	shared, err := pinnedCacheUseShared(context.Background(), cacheRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -532,16 +533,34 @@ func openPinnedCacheLock(cacheRoot string) (*os.File, error) {
 	return file, nil
 }
 
-func pinnedCacheUseShared(cacheRoot string) (*pinnedCacheUse, error) {
+func pinnedCacheUseShared(ctx context.Context, cacheRoot string) (*pinnedCacheUse, error) {
 	file, err := openPinnedCacheLock(cacheRoot)
 	if err != nil {
 		return nil, err
 	}
-	if err := lockSharedBlocking(file); err != nil {
-		file.Close() //nolint:errcheck // lock file: closing releases the lock; nothing is written
-		return nil, fmt.Errorf("lock the pinned worker cache for use: %w", rustIOError(err))
+	for {
+		if err := ctx.Err(); err != nil {
+			file.Close() //nolint:errcheck // no lock was acquired
+			return nil, err
+		}
+		locked, err := core.TryLockFile(file, true)
+		if err != nil {
+			file.Close() //nolint:errcheck // no lock was acquired
+			return nil, fmt.Errorf("lock the pinned worker cache for use: %w", rustIOError(err))
+		}
+		if locked {
+			return &pinnedCacheUse{lock: core.NewFileLock(file), file: file}, nil
+		}
+		// Match the backoff used by core's cancellable file lock.
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			file.Close() //nolint:errcheck // no lock was acquired
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
 	}
-	return &pinnedCacheUse{lock: core.NewFileLock(file), file: file}, nil
 }
 
 // pinnedCacheUseExclusive is the exclusive hold, or nil while another process
@@ -1049,15 +1068,25 @@ func CopyWorkerSourceToCache(source, cacheRoot string) (string, error) {
 // became the artifact. The final publication is atomic and never replaces
 // an artifact another daemon may have already captured.
 func PublishCachedWorker(temporary *os.File, cacheRoot, digest string) (string, error) {
+	return publishCachedWorker(context.Background(), temporary, cacheRoot, digest, syncDirectory)
+}
+
+func publishCachedWorker(ctx context.Context, temporary *os.File, cacheRoot, digest string, sync func(string) error) (string, error) {
 	name := temporary.Name()
 	closeErr := temporary.Close()
-	// The temporary name never becomes the artifact: publication links it
-	// under the artifact's name, as persist_noclobber does.
+	// The temporary name never outlives this call: publication moves it to
+	// the artifact's name, or it is removed on failure.
 	defer core.RemoveLeftover(name, core.LeftoverScratch)
 	if closeErr != nil {
 		return "", fmt.Errorf("write pinned worker staging file %s: %w", name, rustIOError(closeErr))
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if err := core.VerifyUnpublishedWorkerBuild(name); err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	directory := pathJoin(cacheRoot, digest)
@@ -1066,39 +1095,50 @@ func PublishCachedWorker(temporary *os.File, cacheRoot, digest string) (string, 
 	}
 	destination := pathJoin(directory, "hel")
 	if isFile(destination) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		if err := verifyCachedWorker(destination, digest); err != nil {
+			return "", err
+		}
+		if err := ctx.Err(); err != nil {
 			return "", err
 		}
 		return destination, nil
 	}
-	err := os.Link(name, destination)
-	switch {
-	case err == nil:
-		if runtime.GOOS != "windows" {
-			if err := syncDirectory(directory); err != nil {
-				return "", fmt.Errorf("flush pinned worker cache %s: %w", directory, rustIOError(err))
-			}
-		}
-		return destination, nil
-	case errors.Is(err, os.ErrExist):
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	published, err := publishCacheArtifactNoReplace(name, destination)
+	if err != nil {
+		return "", fmt.Errorf("publish pinned worker artifact %s: %w", destination, rustIOError(err))
+	}
+	if !published {
 		if isFile(destination) {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
 			if err := verifyCachedWorker(destination, digest); err != nil {
+				return "", err
+			}
+			if err := ctx.Err(); err != nil {
 				return "", err
 			}
 			return destination, nil
 		}
+		return "", fmt.Errorf("publish pinned worker artifact %s: %w", destination, rustIOError(os.ErrExist))
 	}
-	return "", fmt.Errorf("publish pinned worker artifact %s: %w", destination, rustIOError(linkCause(err)))
-}
-
-// linkCause is the OS error of a failed link, as tempfile's persist error
-// carries it.
-func linkCause(err error) error {
-	var linkErr *os.LinkError
-	if errors.As(err, &linkErr) {
-		return linkErr.Err
+	// A completed publication is finished, not abandoned.
+	var syncErr error
+	if runtime.GOOS != "windows" {
+		if err := sync(directory); err != nil {
+			syncErr = fmt.Errorf("flush pinned worker cache %s: %w", directory, rustIOError(err))
+		}
 	}
-	return err
+	if err := errors.Join(ctx.Err(), syncErr); err != nil {
+		return "", err
+	}
+	return destination, nil
 }
 
 // syncDirectory flushes a directory's entries to disk.
@@ -1112,8 +1152,12 @@ func syncDirectory(directory string) error {
 }
 
 func verifyCachedWorker(path, digest string) error {
-	actual, err := core.VerifiedWorkerBuildDigest(path)
-	if err != nil {
+	var actual string
+	if err := core.RetryWhileBusy(func() error {
+		var err error
+		actual, err = core.VerifiedWorkerBuildDigest(path)
+		return err
+	}); err != nil {
 		return err
 	}
 	if actual != digest {
@@ -1145,6 +1189,10 @@ func NativeWorkerBinaryPrerequisite() (WorkerBinaryAvailability, error) {
 }
 
 func WorkerBinaryForArch(arch string, requirement WorkerBinaryRequirement) (WorkerBinaryAvailability, error) {
+	return workerBinaryForArch(context.Background(), arch, requirement)
+}
+
+func workerBinaryForArch(ctx context.Context, arch string, requirement WorkerBinaryRequirement) (WorkerBinaryAvailability, error) {
 	if snapshot := PinnedWorkerBinarySources.Get(); snapshot != nil {
 		pinned, pinnedErr := snapshot.Resolve(arch, requirement)
 		if PinnedSourceIsUsable(pinned, pinnedErr, isFile) {
@@ -1155,7 +1203,7 @@ func WorkerBinaryForArch(arch string, requirement WorkerBinaryRequirement) (Work
 		// session on this daemon until someone restarted it, which is
 		// #1068: a build directory that a cache reaper removed took every
 		// later session with it. Look again instead.
-		return resolveWorkerSourceAgain(arch, requirement, pinnedErr)
+		return resolveWorkerSourceAgain(ctx, arch, requirement, pinnedErr)
 	}
 	current, err := os.Executable()
 	if err != nil {
@@ -1191,13 +1239,13 @@ func PinnedSourceIsUsable(pinned WorkerBinaryAvailability, pinnedErr error, isFi
 //
 // A resolved local binary is copied into the daemon's own pinned cache, so
 // whatever removed the first one cannot remove this one too.
-func resolveWorkerSourceAgain(arch string, requirement WorkerBinaryRequirement, pinnedError error) (WorkerBinaryAvailability, error) {
+func resolveWorkerSourceAgain(ctx context.Context, arch string, requirement WorkerBinaryRequirement, pinnedError error) (WorkerBinaryAvailability, error) {
 	current, err := os.Executable()
 	if err != nil {
 		return nil, fmt.Errorf("resolve Mjolnir controller binary: %w", rustIOError(err))
 	}
 	cacheRoot := core.CurrentDataLayout().PinnedWorkersDir()
-	shared, err := pinnedCacheUseShared(cacheRoot)
+	shared, err := pinnedCacheUseShared(ctx, cacheRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -1214,6 +1262,11 @@ func resolveWorkerSourceAgain(arch string, requirement WorkerBinaryRequirement, 
 	local, ok := resolved.(WorkerBinaryAvailabilityLocal)
 	if !ok {
 		return resolved, nil
+	}
+	// Cancellation stops waiting for the cache, but a copy that has started
+	// still publishes and syncs its directory as a commit point.
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	path, err := CopyWorkerSourceToCache(local.Path, cacheRoot)
 	if err != nil {

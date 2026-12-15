@@ -100,24 +100,30 @@ type dashboardIoUpdateRepositoryRemotesRepaired struct {
 	err        error
 }
 
-type dashboardIoUpdateWorkspaceClosed struct {
-	generation  uint64
-	workspaceID string
-	// err is the daemon's confirmation, nil when it closed the workspace.
-	// The dashboard removes the workspace from the manager it already shows
-	// instead of querying everything again.
-	err error
-}
-
-type dashboardIoUpdateWorkspaceCloseCancelled struct{ err error }
-
 // dashboardIoUpdateWorkspaceManagement is a workspace manager snapshot
-// loaded away from the event loop. The selection hint is set only by a
-// successful create; the dashboard must still verify the modal generation
-// before applying it. (Rust attaches this comment to WorkspaceClosed.)
+// loaded away from the event loop, or a recovered draft.
 type dashboardIoUpdateWorkspaceManagement struct {
 	generation uint64
 	result     workspaceManagementResult
+	err        error
+}
+
+// dashboardIoUpdateWorkspaceMutation is a workspace manager mutation's
+// confirmed result. Its read-only list refresh runs separately so a refresh
+// failure cannot turn a committed mutation into a reported failure.
+type dashboardIoUpdateWorkspaceMutation struct {
+	generation uint64
+	result     workspaceMutationResult
+	err        error
+}
+
+// dashboardIoUpdateWorkspaceRefresh is the read-only list refresh that
+// follows a confirmed workspace mutation.
+type dashboardIoUpdateWorkspaceRefresh struct {
+	generation uint64
+	revision   uint64
+	after      tui.WorkspaceMutation
+	entries    []tui.WorkspaceManagementEntry
 	err        error
 }
 
@@ -727,9 +733,9 @@ func (dashboardIoUpdateOperatorAway) isDashboardIoUpdate()                  {}
 func (dashboardIoUpdateProfileHydration) isDashboardIoUpdate()              {}
 func (dashboardIoUpdateSessionUsageFinished) isDashboardIoUpdate()          {}
 func (dashboardIoUpdateRepositoryRemotesRepaired) isDashboardIoUpdate()     {}
-func (dashboardIoUpdateWorkspaceClosed) isDashboardIoUpdate()               {}
-func (dashboardIoUpdateWorkspaceCloseCancelled) isDashboardIoUpdate()       {}
 func (dashboardIoUpdateWorkspaceManagement) isDashboardIoUpdate()           {}
+func (dashboardIoUpdateWorkspaceMutation) isDashboardIoUpdate()             {}
+func (dashboardIoUpdateWorkspaceRefresh) isDashboardIoUpdate()              {}
 func (dashboardIoUpdateWorkspacePaneSizes) isDashboardIoUpdate()            {}
 func (dashboardIoUpdateWorkspaceLayouts) isDashboardIoUpdate()              {}
 func (dashboardIoUpdateMaterializedSessionProjection) isDashboardIoUpdate() {}
@@ -822,6 +828,8 @@ func (dashboardIoUpdateClipboardWritten) isDashboardIoUpdate()              {}
 // activeLifecycleOperation is a lifecycle operation this dashboard started
 // and is still waiting on.
 type activeLifecycleOperation struct {
+	moveSource *core.SessionRecord
+	moveChoice *tui.ProfileChoice
 	retirement *chatRetirement
 	cancelled  *atomic.Bool
 	kind       tui.SessionOperationKind
@@ -837,18 +845,19 @@ type activeLifecycleOperation struct {
 }
 
 type workspaceManagementResult struct {
-	// entries is nil for a result that only reports a recovered draft or a
-	// draft notice.
+	// entries is nil for a result that only reports a recovered draft.
 	entries *[]tui.WorkspaceManagementEntry
 	// recoveredDraft is the draft a recovery claimed; nil for other results.
-	recoveredDraft     *recoveredWorkspaceDraft
-	draftNotice        *string
-	selectWorkspace    *string
-	deletedWorkspaceID *string
+	recoveredDraft *recoveredWorkspaceDraft
 	// detailsPending: the entries carry the workspace list ahead of their
 	// drafts: the dialog shows them at once and keeps mutations off until
 	// the details answer.
 	detailsPending bool
+}
+
+type workspaceMutationResult struct {
+	mutation    tui.WorkspaceMutationResult
+	draftNotice *string
 }
 
 // recoveredWorkspaceDraft is Rust's `(source, session_id, text)`.
@@ -1158,31 +1167,6 @@ func (c *dashboardContext) applyDashboardIoUpdate(update dashboardIoUpdate) {
 			c.dashboard.CacheWorkspaceLayout(workspaceID, layout)
 			c.layoutPersistence.remember(workspaceID, layout)
 		}
-	case dashboardIoUpdateWorkspaceClosed:
-		generation := update.generation
-		if finished, ok := c.dashboard.WorkspaceCloseFinished(update.workspaceID); ok {
-			generation = finished
-		}
-		deleted := update.err == nil
-		management := dashboardIoUpdateWorkspaceManagement{generation: generation, err: update.err}
-		if deleted {
-			entries := c.dashboard.WorkspaceEntriesWithout(update.workspaceID)
-			deletedWorkspaceID := update.workspaceID
-			management.result = workspaceManagementResult{
-				entries:            &entries,
-				deletedWorkspaceID: &deletedWorkspaceID,
-			}
-		}
-		c.applyDashboardIoUpdate(management)
-		if deleted {
-			c.dashboard.SetNotice(l10n.T("Workspace deleted."))
-		}
-	case dashboardIoUpdateWorkspaceCloseCancelled:
-		if update.err == nil {
-			c.dashboard.SetNotice(l10n.T("Workspace deletion cancellation requested; completed suspensions cannot be undone."))
-		} else {
-			c.dashboard.SetNotice(l10n.F("Could not cancel workspace close: %s", update.err.Error()))
-		}
 	case dashboardIoUpdateWorkspaceManagement:
 		if update.err != nil {
 			if !c.dashboard.FinishWorkspaceManagement(update.generation, nil, update.err, false).Foreground {
@@ -1194,30 +1178,37 @@ func (c *dashboardContext) applyDashboardIoUpdate(update dashboardIoUpdate) {
 		if draft := result.recoveredDraft; draft != nil {
 			c.applyWorkspaceDraftRecovery(update.generation, draft.source, draft.sessionID, draft.text)
 		}
-		if result.draftNotice != nil {
-			c.dashboard.WorkspaceDraftNotice(update.generation, *result.draftNotice)
-		}
 		if result.entries == nil {
 			return
 		}
-		// The runtime feed alone owns tab names, layouts and the active tab.
-		// A deletion owns only the composers, because the feed also hides an
-		// empty default it cannot tell apart from a deleted one.
-		if deleted := result.deletedWorkspaceID; deleted != nil {
-			c.discardWorkspaceComposers(*deleted)
-			if pending := c.pendingWorkspaceSelection; pending != nil && *pending == *deleted {
+		c.applyWorkspaceManagementSnapshot(update.generation, *result.entries, result.detailsPending)
+	case dashboardIoUpdateWorkspaceMutation:
+		if update.err != nil {
+			if !c.dashboard.FinishWorkspaceManagement(update.generation, nil, update.err, false).Foreground {
+				c.dashboard.SetNotice(l10n.F("Workspace operation failed: %s", update.err.Error()))
+			}
+			return
+		}
+		result := update.result
+		if result.draftNotice != nil {
+			c.dashboard.WorkspaceDraftNotice(update.generation, *result.draftNotice)
+		}
+		outcome := c.dashboard.FinishWorkspaceMutation(update.generation, result.mutation)
+		if result.mutation.Kind == tui.WorkspaceMutationClose {
+			// The runtime feed alone owns tab names, layouts, the active tab
+			// and composer disposal for every workspace, including the legacy
+			// default whose deletion is carried by the feed's snapshot fact.
+			workspaceID := result.mutation.WorkspaceID
+			c.dashboard.SetNotice(l10n.T("Workspace deleted."))
+			if pending := c.pendingWorkspaceSelection; pending != nil && *pending == workspaceID {
 				c.pendingWorkspaceSelection = nil
 			}
 		}
-		// The TUI owns the modal generation guard. It returns whether this
-		// result still belongs to the visible manager, so a late create
-		// cannot switch another tab.
-		outcome := c.dashboard.FinishWorkspaceManagement(update.generation, *result.entries, nil, result.detailsPending)
-		if closing, ok := outcome.Action.(tui.DashboardActionCloseWorkspace); ok {
-			spawnWorkspaceClose(closing.Generation, closing.WorkspaceID, c.dashboardIoTx)
-		}
-		if outcome.Foreground && result.selectWorkspace != nil {
-			workspaceID := *result.selectWorkspace
+		if result.mutation.Kind == tui.WorkspaceMutationCreate && outcome.Foreground && result.mutation.Created != nil {
+			// The TUI owns the modal generation guard. It returns whether this
+			// result still belongs to the visible manager, so a late create
+			// cannot switch another tab.
+			workspaceID := result.mutation.Created.ID
 			c.dashboard.CancelModal()
 			if _, known := c.knownWorkspaceLayouts[workspaceID]; known {
 				c.selectWorkspace(&workspaceID)
@@ -1226,6 +1217,22 @@ func (c *dashboardContext) applyDashboardIoUpdate(update dashboardIoUpdate) {
 				c.pendingWorkspaceSelection = &workspaceID
 			}
 		}
+		if closing, ok := outcome.Action.(tui.DashboardActionCloseWorkspace); ok {
+			spawnWorkspaceClose(closing.Generation, closing.WorkspaceID, c.dashboardIoTx, c.criticalOperations)
+		}
+		if c.dashboard.WorkspaceManagementIsCurrent(update.generation) && c.dashboardIoTx != nil {
+			revision := c.dashboard.WorkspaceManagementRevision()
+			spawnWorkspaceRefresh(update.generation, revision, result.mutation.Kind, c.dashboardIoTx)
+		}
+	case dashboardIoUpdateWorkspaceRefresh:
+		if !c.dashboard.WorkspaceManagementAcceptsRefresh(update.generation, update.revision) {
+			return
+		}
+		if update.err != nil {
+			c.dashboard.SetNotice(workspaceRefreshFailureNotice(update.after))
+			return
+		}
+		c.applyWorkspaceManagementSnapshot(update.generation, update.entries, false)
 	case dashboardIoUpdateNativeAgentHistory:
 		c.dashboard.NativeAgentHistoryLoaded(update.owner, update.child, update.page, update.err)
 	case dashboardIoUpdateNativeAgentStopped:
@@ -1595,11 +1602,11 @@ func (c *dashboardContext) applyDashboardIoUpdate(update dashboardIoUpdate) {
 			return
 		}
 		if update.dialog {
-			if requestID, query, userOnly, ok := c.dashboard.RefreshWikiSearch(); ok {
+			if requestID, query, userOnly, mostRecent, ok := c.dashboard.RefreshWikiSearch(); ok {
 				previous := c.wikiSearchTask
 				c.wikiSearchTask = &generationTask{
 					generation: requestID,
-					cancel:     spawnWikiSearch(requestID, query, userOnly, 0, c.dashboardIoTx),
+					cancel:     spawnWikiSearch(requestID, query, userOnly, mostRecent, c.dashboard.ResumeWikiSearchTab(), 0, c.dashboardIoTx),
 				}
 				// Rust drops the replaced guard, which cancels its task.
 				if previous != nil {
@@ -2226,6 +2233,9 @@ func (c *dashboardContext) applyLifecycleReloaded(reloaded *lifecycleReloaded) {
 	}
 	if failure := update.failure; failure != nil {
 		message := failure.Error()
+		if failure.code == core.MoveProviderChangedCode && operation != nil && operation.moveSource != nil && operation.moveChoice != nil && c.dashboard.ReopenMoveAfterProviderChange(*operation.moveSource, *operation.moveChoice) {
+			return
+		}
 		switch {
 		case operation != nil && operation.kind == tui.SessionOperationKindSuspending:
 			showSuspensionFailure(c.dashboard, sessionID, message, operation)
@@ -2350,6 +2360,29 @@ func spawnWorkerDiagnosis(
 		})
 		return struct{}{}
 	})
+}
+
+func (c *dashboardContext) applyWorkspaceManagementSnapshot(generation uint64, entries []tui.WorkspaceManagementEntry, detailsPending bool) tui.WorkspaceManagementOutcome {
+	outcome := c.dashboard.FinishWorkspaceManagement(generation, entries, nil, detailsPending)
+	if closing, ok := outcome.Action.(tui.DashboardActionCloseWorkspace); ok {
+		spawnWorkspaceClose(closing.Generation, closing.WorkspaceID, c.dashboardIoTx, c.criticalOperations)
+	}
+	return outcome
+}
+
+func workspaceRefreshFailureNotice(after tui.WorkspaceMutation) string {
+	switch after {
+	case tui.WorkspaceMutationCreate:
+		return l10n.T("The workspace was created, but the list could not be refreshed.")
+	case tui.WorkspaceMutationRename:
+		return l10n.T("The workspace was renamed, but the list could not be refreshed.")
+	case tui.WorkspaceMutationClose:
+		return l10n.T("The workspace was deleted, but the list could not be refreshed.")
+	case tui.WorkspaceMutationDiscard, tui.WorkspaceMutationDiscardAll:
+		return l10n.T("The drafts were discarded, but the list could not be refreshed.")
+	default:
+		return l10n.T("The list could not be refreshed.")
+	}
 }
 
 // showSuspensionFailure shows a failed suspend: an interrupt refusal offers

@@ -52,11 +52,41 @@ type Connection struct {
 	// immediate is rusqlite's transaction behaviour for Begin: true for
 	// TransactionBehavior::Immediate, false for the Deferred default.
 	immediate bool
+	// open is the transaction in progress, nil outside one.
+	open *Transaction
+	// observed is set once the connection's writes report what they change
+	// (observeConnection).
+	observed *observedConnection
 }
 
 // Transaction is rusqlite's Transaction. Dropping a Rust transaction rolls
 // it back; Go callers defer Rollback, which does nothing after Commit.
-type Transaction = sql.Tx
+type Transaction struct {
+	*sql.Tx
+	connection *Connection
+	// immediate is whether the transaction took the write lock when it
+	// began.
+	immediate bool
+}
+
+// Commit commits the transaction. Inside a writer job it first checks the
+// state the job would publish, and rolls back when that state is invalid.
+func (t *Transaction) Commit() error {
+	defer t.ended()
+	return t.connection.commitChecked(t)
+}
+
+// Rollback undoes the transaction; after Commit it does nothing.
+func (t *Transaction) Rollback() error {
+	defer t.ended()
+	return t.Tx.Rollback()
+}
+
+func (t *Transaction) ended() {
+	if t.connection.open == t {
+		t.connection.open = nil
+	}
+}
 
 // Queryer is what a function that takes Rust's `&Connection` needs when it
 // only runs statements: *Connection, *Transaction and the store's readers
@@ -122,9 +152,31 @@ func openConnectionWith(path string, query string) (*Connection, error) {
 }
 
 // Exec runs one or more statements without results: rusqlite's execute and
-// execute_batch.
+// execute_batch. A statement outside a transaction commits itself, so in a
+// writer job it gets a transaction, whose Commit can check it first. Any
+// other statement runs as it is given: BEGIN, VACUUM and some pragmas fail,
+// or do nothing, inside a transaction.
 func (c *Connection) Exec(query string, args ...any) (sql.Result, error) {
-	return c.conn.ExecContext(context.Background(), query, args...)
+	if c.open != nil || c.observed == nil {
+		return c.conn.ExecContext(context.Background(), query, args...)
+	}
+	if c.observed.beginOutsideJobs() {
+		defer c.observed.endOutsideJobs()
+		return c.conn.ExecContext(context.Background(), query, args...)
+	}
+	transaction, err := c.BeginWith(TransactionImmediate)
+	if err != nil {
+		return nil, err
+	}
+	defer transaction.Rollback()
+	result, err := transaction.Exec(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	if err := transaction.Commit(); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 // Query runs a statement returning rows.
@@ -156,7 +208,12 @@ func (c *Connection) Begin() (*Transaction, error) {
 // BeginWith starts a transaction with behavior: rusqlite's
 // transaction_with_behavior.
 func (c *Connection) BeginWith(behavior TransactionBehavior) (*Transaction, error) {
-	return c.conn.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: behavior == TransactionDeferred})
+	transaction, err := c.conn.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: behavior == TransactionDeferred})
+	if err != nil {
+		return nil, err
+	}
+	c.open = &Transaction{Tx: transaction, connection: c, immediate: behavior == TransactionImmediate}
+	return c.open, nil
 }
 
 // SetTransactionBehavior is rusqlite's set_transaction_behavior: the
@@ -182,10 +239,10 @@ func (c *Connection) Close() error {
 // sqlite3_get_autocommit, so it asks SQLite: BEGIN fails inside a
 // transaction and is rolled back at once outside one.
 func (c *Connection) isAutocommit() bool {
-	if _, err := c.Exec("BEGIN"); err != nil {
+	if _, err := c.conn.ExecContext(context.Background(), "BEGIN"); err != nil {
 		return false
 	}
-	_, err := c.Exec("ROLLBACK")
+	_, err := c.conn.ExecContext(context.Background(), "ROLLBACK")
 	return err == nil
 }
 
@@ -5964,6 +6021,258 @@ PRAGMA user_version=%[1]d;`, sessionFailureFactsRevision))
 			_, err = tx.Exec(fmt.Sprintf(`
 INSERT INTO schema_migrations(version, applied_at) VALUES (%[1]d, strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now'));
 PRAGMA user_version=%[1]d;`, sessionFailureWordsRevision))
+			if err != nil {
+				return err
+			}
+			return tx.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+
+	// Compatible: the new table and suppression marker are ignored by older builds.
+	if version < ec2HostReplacementsRevision {
+		if err := func() error {
+			tx, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			present, err := tableHasColumn(tx, "subagent_sessions", "parked_host_loss_suppressed")
+			if err != nil {
+				return err
+			}
+			if !present {
+				if _, err := tx.Exec("ALTER TABLE subagent_sessions ADD COLUMN parked_host_loss_suppressed INTEGER NOT NULL DEFAULT 0"); err != nil {
+					return err
+				}
+			}
+			_, err = tx.Exec(`CREATE TABLE IF NOT EXISTS ec2_host_replacements (
+ target_name TEXT PRIMARY KEY, replacement_id TEXT NOT NULL, old_operation TEXT NOT NULL,
+ old_instance_id TEXT NOT NULL, region TEXT NOT NULL, account TEXT NOT NULL, aws_profile TEXT,
+ completed_new_operation TEXT, current_attempt_index INTEGER NOT NULL DEFAULT 0,
+ current_attempt_operation TEXT, current_attempt_disposition TEXT, phase TEXT NOT NULL,
+ started_at TEXT NOT NULL, updated_at TEXT NOT NULL, placements_json TEXT NOT NULL,
+ sessions_to_resume_json TEXT NOT NULL, resumed_sessions_json TEXT NOT NULL,
+ reap_timestamps_json TEXT NOT NULL, last_error TEXT
+);
+CREATE TRIGGER IF NOT EXISTS clear_parked_host_loss_suppression AFTER UPDATE OF state ON sessions
+ WHEN NEW.state != 'lost' BEGIN
+ UPDATE subagent_sessions SET parked_host_loss_suppressed=0 WHERE child_session_id=NEW.session_id AND parked_host_loss_suppressed != 0;
+END;
+INSERT INTO schema_migrations(version, applied_at) VALUES (197, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+PRAGMA user_version=197;`)
+			if err != nil {
+				return err
+			}
+			return tx.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+
+	// Compatible: older builds never read or write these additive tables.
+	// An older daemon delivers pooled finishes singly, preserving the answers.
+	if version < oraclePoolRevision {
+		if err := func() error {
+			tx, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			_, err = tx.Exec(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS oracle_pool_rounds (
+    owner_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    request_id TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    delivered_event_key TEXT,
+    PRIMARY KEY (owner_session_id, request_id)
+);
+CREATE TABLE IF NOT EXISTS oracle_pool_members (
+    owner_session_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    choice_json TEXT NOT NULL,
+    dispatch_key TEXT NOT NULL UNIQUE,
+    child_session_id TEXT,
+    outcome_json TEXT,
+    PRIMARY KEY (owner_session_id, request_id, ordinal),
+    FOREIGN KEY (owner_session_id, request_id) REFERENCES oracle_pool_rounds(owner_session_id, request_id) ON DELETE CASCADE
+);
+CREATE UNIQUE INDEX IF NOT EXISTS oracle_pool_rounds_open ON oracle_pool_rounds(owner_session_id) WHERE delivered_event_key IS NULL;
+INSERT INTO schema_migrations(version, applied_at) VALUES (%[1]d, strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now'));
+PRAGMA user_version=%[1]d;`, oraclePoolRevision))
+			if err != nil {
+				return err
+			}
+			return tx.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+
+	// Compatible: older builds ignore the delivery filter, and the notification
+	// observer derives it again from the current cards after startup.
+	if version < phoneEligibleRevision {
+		if err := func() error {
+			tx, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			present, err := tableHasColumn(tx, "push_entries", "phone_eligible")
+			if err != nil {
+				return err
+			}
+			if !present {
+				if _, err := tx.Exec("ALTER TABLE push_entries ADD COLUMN phone_eligible INTEGER NOT NULL DEFAULT 0"); err != nil {
+					return err
+				}
+			}
+			if _, err := tx.Exec(fmt.Sprintf(`INSERT INTO schema_migrations(version, applied_at) VALUES (%[1]d, strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now'));
+PRAGMA user_version=%[1]d;`, phoneEligibleRevision)); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+
+	// Compatible: old builds ignore the additional projection table.
+	if version < acceptedCommandsRevision {
+		if err := func() error {
+			tx, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			_, err = tx.Exec(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS materialized_accepted_commands (
+                session_id TEXT NOT NULL REFERENCES materialized_sessions(session_id) ON DELETE CASCADE,
+                command_id TEXT NOT NULL CHECK(length(trim(command_id)) > 0),
+                accepted_ordinal INTEGER NOT NULL CHECK(accepted_ordinal > 0),
+                command_digest TEXT NOT NULL,
+                terminal_ordinal INTEGER CHECK(terminal_ordinal IS NULL OR terminal_ordinal > 0),
+                discarded INTEGER NOT NULL DEFAULT 0 CHECK(discarded IN (0, 1)),
+                PRIMARY KEY(session_id, command_id)
+            ) STRICT;
+INSERT INTO schema_migrations(version, applied_at) VALUES (%[1]d, strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now'));
+PRAGMA user_version=%[1]d;`, acceptedCommandsRevision))
+			if err != nil {
+				return err
+			}
+			return tx.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+
+	// Breaking: older readers reject the optional harness key inside persisted SubagentChoice JSON (sessions.subagents, sessions.review_json, sessions.oracle_choice, oracle_pool_members.choice_json, subagent_preference.policy, role_assignment_state.snapshot_json).
+	if version < harnessScopedChoicesRevision {
+		if err := func() error {
+			tx, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			present, err := tableHasColumn(tx, "session_turn_selections", "harness_kind")
+			if err != nil {
+				return err
+			}
+			if !present {
+				if _, err := tx.Exec("ALTER TABLE session_turn_selections ADD COLUMN harness_kind TEXT"); err != nil {
+					return err
+				}
+			}
+			present, err = tableHasColumn(tx, "session_turn_selections", "model_identity")
+			if err != nil {
+				return err
+			}
+			if !present {
+				if _, err := tx.Exec("ALTER TABLE session_turn_selections ADD COLUMN model_identity TEXT"); err != nil {
+					return err
+				}
+			}
+			_, err = tx.Exec(fmt.Sprintf(`UPDATE schema_compatibility SET minimum_compatible_version = %[1]d WHERE singleton = 1;
+INSERT INTO schema_migrations(version, applied_at) VALUES (%[1]d, strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now'));
+PRAGMA user_version=%[1]d;`, harnessScopedChoicesRevision))
+			if err != nil {
+				return err
+			}
+			return tx.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+
+	// Compatible: the replacement index changes no data or reader contract.
+	if version < startupStepsMetadataIndexRevision {
+		if err := func() error {
+			tx, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			_, err = tx.Exec(fmt.Sprintf(`DROP INDEX startup_steps_session_sequence;
+CREATE INDEX startup_steps_session_sequence
+                ON startup_steps(session_id, sequence, group_id, phase);
+INSERT INTO schema_migrations(version, applied_at) VALUES (%[1]d, strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now'));
+PRAGMA user_version=%[1]d;`, startupStepsMetadataIndexRevision))
+			if err != nil {
+				return err
+			}
+			return tx.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+
+	// Compatible: older builds ignore the additive session_keep_s3 and ec2_keep_s3_bucket_setup tables; the floor stays at 201.
+	if version < sessionKeepS3Revision {
+		if err := func() error {
+			tx, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			_, err = tx.Exec(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS session_keep_s3 (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+    bucket TEXT NOT NULL,
+    prefix TEXT NOT NULL,
+    region TEXT NOT NULL,
+    account TEXT NOT NULL,
+    aws_profile TEXT,
+    is_default_bucket INTEGER NOT NULL DEFAULT 0,
+    manifest_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ec2_keep_s3_bucket_setup (bucket_key TEXT PRIMARY KEY, created_at_ms INTEGER NOT NULL);
+INSERT INTO schema_migrations(version, applied_at) VALUES (%[1]d, strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now'));
+PRAGMA user_version=%[1]d;`, sessionKeepS3Revision))
+			if err != nil {
+				return err
+			}
+			return tx.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+
+	// Compatible: older builds ignore descendant interrupt intent records.
+	if version < descendantInterruptsRevision {
+		if err := func() error {
+			tx, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			_, err = tx.Exec(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS descendant_interrupts (
+    child_id TEXT NOT NULL REFERENCES subagent_sessions(child_session_id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL,
+    command_id TEXT NOT NULL,
+    PRIMARY KEY(child_id, turn_id, command_id)
+) STRICT;
+INSERT INTO schema_migrations(version, applied_at) VALUES (%[1]d, strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now'));
+PRAGMA user_version=%[1]d;`, descendantInterruptsRevision))
 			if err != nil {
 				return err
 			}

@@ -466,7 +466,7 @@ func RemoveBundle(bundleID string) (core.Config, error) {
 		return core.Config{}, err
 	}
 	if refusal, ok := state.BundleRemovalRefusal(bundleID); ok {
-		return core.Config{}, errors.New(refusal)
+		return core.Config{}, refusal
 	}
 	config, _, err := core.ConfigUpdate(func(config *core.Config) (struct{}, error) {
 		if _, ok := config.Bundles[bundleID]; !ok {
@@ -895,24 +895,82 @@ func ControllerLoad() (Controller, error) {
 	return Controller{Config: config, State: state}, nil
 }
 
-// EnsureSupportedOnWindowsTarget refuses operation for a session that runs on
-// a Windows host, or for a move or resume toward one (destination), before
-// anything is mutated or probed. A Windows worker cannot yet checkpoint,
-// suspend, resume or move, and their POSIX commands would only fail later.
-func (c *Controller) EnsureSupportedOnWindowsTarget(sessionID string, destination *string, operation string) error {
-	sourceIsWindows := false
-	if session := c.State.Sessions.GetShared(sessionID); session != nil && session.TargetRuntime != nil {
-		sourceIsWindows = session.TargetRuntime.HostOS().IsWindows()
+// RequireManagedCloneTarget checks the target before recording a managed clone.
+func RequireManagedCloneTarget(template core.TargetTemplate) error {
+	if !core.ManagedCloneSupported(template) {
+		return core.RefusalUnusablef("a Windows host reached over SSH cannot have a managed clone yet (#1791); omit `create_managed_worktree` to run in the selected checkout")
 	}
-	destinationIsWindows := false
-	if destination != nil {
-		if template, ok := c.Config.Targets[*destination]; ok {
-			destinationIsWindows = template.HostOS().IsWindows()
+	return nil
+}
+
+// windowsTargetUnsupported marks the confirmed Windows policy refusal while
+// preserving its underlying refusal for callers and error reporting.
+type windowsTargetUnsupported struct{ error }
+
+func (e windowsTargetUnsupported) Unwrap() error { return e.error }
+
+func IsWindowsTargetUnsupported(err error) bool {
+	var unsupported windowsTargetUnsupported
+	return errors.As(err, &unsupported)
+}
+
+// EnsureSupportedOnWindowsTarget decides whether an operation is supported on
+// the recorded placement and requested destination before target work.
+func (c *Controller) EnsureSupportedOnWindowsTarget(sessionID string, destination *string, operation string) error {
+	session := c.State.Sessions.GetShared(sessionID)
+	sourceWindows, sourceKnown := false, false
+	if session != nil {
+		if session.TargetRuntime != nil {
+			sourceWindows, sourceKnown = session.TargetRuntime.HostOS().IsWindows(), true
+		} else if session.Target != nil {
+			if backend, err := targets.BackendLocator(session.Target, session, &c.Config); err == nil {
+				sourceWindows, sourceKnown = backend.HostOS().IsWindows(), true
+			}
 		}
 	}
-	if sourceIsWindows || destinationIsWindows {
-		// The person asked for it, so they are told why it cannot run.
-		return core.RefusalUnusablef("%s is not yet supported on Windows targets", operation)
+	destinationWindows := sourceWindows
+	var target core.TargetTemplate
+	if destination != nil && *destination != "" {
+		if selected, ok := c.Config.Targets[*destination]; ok {
+			target = selected
+			destinationWindows = selected.HostOS().IsWindows()
+		}
+	}
+	if operation == "move" && (sourceWindows || destinationWindows) {
+		return windowsTargetUnsupported{core.RefusalPreconditionf("Move is not yet supported on Windows targets")}
+	}
+	if operation == "resume" && (sourceKnown && sourceWindows != destinationWindows || !sourceKnown && destinationWindows) {
+		return windowsTargetUnsupported{core.RefusalPreconditionf("Resuming between Windows and another operating system is not supported because checkout and harness state compatibility has not been proven (#1957). Resume on the original target instead.")}
+	}
+	if sourceWindows && c.State.Subagents.ContainsKey(sessionID) {
+		if owns, known := c.State.OwnsEnvironment(sessionID); known && owns {
+			return windowsTargetUnsupported{core.RefusalPreconditionf("Orchestrators with their own placement are not yet supported on Windows targets (#1791)")}
+		}
+	}
+	if operation == "resume" && sourceWindows && session != nil && target != nil {
+		same := destination != nil && *destination == session.TargetTemplateID
+		connectionChanged := false
+		if session.TargetRuntime != nil {
+			switch connection := session.TargetRuntime.Connection.(type) {
+			case core.TargetConnectionSsh:
+				if ssh := target.SSHConnection(); ssh != nil {
+					same = core.SameSshConnection(connection.SSH, *ssh)
+					connectionChanged = !same
+				} else {
+					same = false
+				}
+			case core.TargetConnectionLocal:
+				_, same = target.(core.TargetTemplateLocalBare)
+			default:
+				same = false
+			}
+		}
+		if connectionChanged {
+			return windowsTargetUnsupported{core.RefusalPreconditionf("The target's connection settings changed since the session was suspended; restore them to resume, or destroy the session")}
+		}
+		if !same {
+			return windowsTargetUnsupported{core.RefusalPreconditionf("Resuming a Windows session on another target is not yet supported; resume on its original target")}
+		}
 	}
 	return nil
 }
@@ -962,10 +1020,38 @@ func (c *Controller) backfillTargetRuntime() error {
 	}
 	for _, id := range missing {
 		session := c.State.Sessions.GetMut(id)
-		runtime, err := session.TargetRuntimeSettings(&c.Config)
-		if err != nil {
-			slog.Warn("target access needs configuration repair", "session_id", session.ID, "error", err.Error())
-			continue
+		recordedTarget := session.Target
+		var recordedRuntime *core.TargetRuntimeSettings
+		if recordedTarget == nil {
+			// A stopped raw session clears its live locator but keeps its
+			// environment placement, which recorded the host it ran on.
+			environment, err := store.SessionEnvironment(session.ID)
+			if err != nil {
+				// Without the record, today's template may name another host,
+				// so nothing is saved; the next start tries again.
+				slog.Warn("saved environment is unreadable, so target access is not backfilled", "session_id", session.ID, "error", err.Error())
+				continue
+			}
+			if environment != nil {
+				if environment.Placement.Runtime != nil {
+					copied := *environment.Placement.Runtime
+					recordedRuntime = &copied
+				}
+				if recordedTarget == nil {
+					recordedTarget = environment.Placement.Target
+				}
+			}
+		}
+		var runtime *core.TargetRuntimeSettings
+		if recordedRuntime != nil {
+			runtime = recordedRuntime
+		} else {
+			var err error
+			runtime, err = c.backfillRuntimeForRecordedTarget(session, recordedTarget)
+			if err != nil {
+				slog.Warn("target access needs configuration repair", "session_id", session.ID, "error", err.Error())
+				continue
+			}
 		}
 		owned := *runtime
 		backfilled, err := store.BackfillTargetRuntime(session.ID, session.TargetTemplateID, &owned)
@@ -973,6 +1059,57 @@ func (c *Controller) backfillTargetRuntime() error {
 			return err
 		}
 		session.TargetRuntime = backfilled
+	}
+	return nil
+}
+
+// backfillRuntimeForRecordedTarget fills a missing runtime without trusting a
+// repointed target template when the recorded placement still identifies the
+// host it ran on.
+func (c *Controller) backfillRuntimeForRecordedTarget(session *core.SessionRecord, recordedTarget core.TargetLocator) (*core.TargetRuntimeSettings, error) {
+	runtime, err := core.TargetRuntimeSettingsFor(
+		session.ID, session.TargetTemplateID, session.MachineID, recordedTarget, nil, &c.Config)
+	if err == nil || recordedTarget == nil {
+		return runtime, err
+	}
+	switch locator := recordedTarget.(type) {
+	case core.TargetLocatorLocalBare:
+		synthesized := core.TargetRuntimeSettingsFromTemplate(core.TargetTemplateLocalBare{})
+		return &synthesized, nil
+	case core.TargetLocatorSshBare:
+		if synthesized := c.backfillSSHBareRuntime(locator.Host); synthesized != nil {
+			return synthesized, nil
+		}
+	case core.TargetLocatorSshHostBare:
+		if synthesized := c.backfillSSHBareRuntime(locator.Host); synthesized != nil {
+			return synthesized, nil
+		}
+	default:
+	}
+	return nil, err
+}
+
+func (c *Controller) backfillSSHBareRuntime(host string) *core.TargetRuntimeSettings {
+	for _, id := range sortedKeys(c.Config.Targets) {
+		template, ok := c.Config.Targets[id].(core.TargetTemplateSshBare)
+		if !ok || template.SSH.Host != host {
+			continue
+		}
+		runtime := core.TargetRuntimeSettingsFromTemplate(template)
+		return &runtime
+	}
+	for _, id := range sortedKeys(c.Config.Machines) {
+		machine, ok := c.Config.Machines[id].(core.MachineSsh)
+		if !ok || machine.SSH.Host != host {
+			continue
+		}
+		template := core.TargetTemplateSshBare{
+			SSH:             machine.SSH,
+			Permissions:     core.PermissionModeGuardian,
+			WorkspacePrefix: machine.WorkspacePrefix,
+		}
+		runtime := core.TargetRuntimeSettingsFromTemplate(template)
+		return &runtime
 	}
 	return nil
 }
@@ -1158,15 +1295,14 @@ func (c *Controller) registerSessionWithExecutor(profileID string, bundleID stri
 	if refusal, refused := core.TargetLaunchRefusal(profile.Kind, template); refused {
 		return SessionRegistration{}, core.RefusalUnusable(refusal)
 	}
-	if template.HostOS().IsWindows() && (branch != nil || launchBase != nil) {
+	if !core.ManagedCloneSupported(template) && (branch != nil || launchBase != nil) {
 		return SessionRegistration{}, core.RefusalUnusablef(
-			"a Windows target runs in the selected checkout (managed clones are not yet " +
-				"supported, #1791), so `branch` and `base` cannot choose its starting revision")
+			"a Windows host reached over SSH cannot have a managed clone yet (#1791), so `branch` and `base` cannot choose its starting revision")
 	}
-	if options.CreateManagedWorktree != nil && *options.CreateManagedWorktree && template.HostOS().IsWindows() {
-		return SessionRegistration{}, core.RefusalUnusablef(
-			"a managed clone is not yet supported on Windows targets (#1791); " +
-				"omit `create_managed_worktree` to run in the selected checkout")
+	if options.CreateManagedWorktree != nil && *options.CreateManagedWorktree {
+		if err := RequireManagedCloneTarget(template); err != nil {
+			return SessionRegistration{}, err
+		}
 	}
 	if (options.ProjectDirectory != nil) != core.IsBareProjectTarget(template) {
 		return SessionRegistration{}, errors.New("raw project directories require a bare target, and bare targets require one")
@@ -1238,6 +1374,7 @@ func (c *Controller) registerSessionWithExecutor(profileID string, bundleID stri
 			profile.Kind.DisplayName())
 	}
 	plainDirectory := false
+	primaryCheckout := false
 	var project *core.ProjectBundleSnapshot
 	if bundle != nil {
 		snapshot, err := mjimport.Snapshot(bundle, executor, true)
@@ -1262,6 +1399,7 @@ func (c *Controller) registerSessionWithExecutor(profileID string, bundleID stri
 			return SessionRegistration{}, err
 		}
 		plainDirectory = resolved.PlainDirectory
+		primaryCheckout = !resolved.PlainDirectory && core.HostPathEqual(resolved.CheckoutRoot, resolved.RepositoryRoot)
 		id, snapshot, err := mjimport.AcceptResolvedDirectory(host, directory, resolved)
 		if err != nil {
 			return SessionRegistration{}, err
@@ -1271,8 +1409,18 @@ func (c *Controller) registerSessionWithExecutor(profileID string, bundleID stri
 	}
 	// The choice is stored as requested. The automatic rules apply at
 	// every launch; this reports what they do to this one.
+	managedClone := options.CreateManagedWorktree != nil && *options.CreateManagedWorktree
+	if options.CreateManagedWorktree == nil && (branch != nil || launchBase != nil) {
+		managedClone = true
+	}
+	if options.CreateManagedWorktree == nil && branch == nil && launchBase == nil && primaryCheckout {
+		managedClone = true
+	}
+	if managedClone && !core.ManagedCloneSupported(template) {
+		managedClone = false
+	}
 	var reviewNotice *string
-	if notice, ok := directCheckoutNotice(template); ok {
+	if notice, ok := directCheckoutNotice(template, managedClone); ok {
 		// The one notice a Windows session gets; it also says there is no review gate.
 		reviewNotice = &notice
 	} else if off, ok := core.AutomaticReviewOffFor(&c.Config.Review, options.Review, plainDirectory); ok {

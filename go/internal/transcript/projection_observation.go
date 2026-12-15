@@ -140,7 +140,12 @@ func queuedPromptsEqual(left, right []core.MaterializedQueuedPrompt) bool {
 func cloneSessionConfiguration(configuration core.SessionConfiguration) core.SessionConfiguration {
 	values := make(map[string]any, len(configuration.Values))
 	maps.Copy(values, configuration.Values)
-	return core.SessionConfiguration{Goal: configuration.Goal, Values: values}
+	var identity *core.SessionModelIdentity
+	if configuration.ModelIdentity != nil {
+		copied := *configuration.ModelIdentity
+		identity = &copied
+	}
+	return core.SessionConfiguration{Goal: configuration.Goal, ModelIdentity: identity, Values: values}
 }
 
 // keepHandoffState keeps the hidden handoff state the harness cannot see
@@ -245,6 +250,7 @@ func projectObservation(current *core.MaterializedSession, index *ProjectionInde
 			return err
 		}
 		configuration.Values = values
+		configuration.ModelIdentity = core.ModelIdentityFromConfigOptions(observation.ConfigOptions, nil)
 		keepHandoffState(current, &configuration)
 		mutation.Configuration = &configuration
 	case core.RelayObservationSessionModesConfigured:
@@ -339,12 +345,34 @@ func projectObservation(current *core.MaterializedSession, index *ProjectionInde
 			continuationID: observation.ContinuationID,
 		}, mutation)
 	case core.RelayObservationConfigurationUpdated:
-		if observation.Key == HandoffStateKey {
+		if observation.Key == HandoffStateKey || observation.Key == core.ModelIdentityProjectionKey {
 			slog.Warn("harness attempted to change reserved handoff state key")
 			return nil
 		}
 		configuration := cloneSessionConfiguration(current.Configuration)
 		configuration.Values[observation.Key] = observation.Value
+		if identity := configuration.ModelIdentity; identity != nil {
+			optionID := identity.OptionID
+			if optionID != "" && optionID != "model" {
+				if observation.Key == optionID {
+					configuration.Values["model"] = observation.Value
+				}
+				if observation.Key == "model" {
+					configuration.Values[optionID] = observation.Value
+				}
+			}
+			if identity.Identity != "" {
+				surface := core.AcpSessionSurfaceFromConfiguration(configuration.Values)
+				current, ok := surface.CurrentModel()
+				if !ok || strings.TrimSpace(current) != strings.TrimSpace(identity.Value) {
+					if optionID != "" && optionID != "model" {
+						configuration.ModelIdentity = &core.SessionModelIdentity{OptionID: optionID}
+					} else {
+						configuration.ModelIdentity = nil
+					}
+				}
+			}
+		}
 		mutation.Configuration = &configuration
 	case core.RelayObservationCheckpointReady:
 	case core.RelayObservationUserShellOutput:
@@ -580,6 +608,11 @@ func projectCommandQueued(
 	mutation *core.MaterializedSessionMutation,
 ) error {
 	commandID := observation.CommandID
+	digest, err := core.RelayCommandIdentityDigest(observation.Command)
+	if err != nil {
+		return err
+	}
+	mutation.AcceptedCommands = append(mutation.AcceptedCommands, core.MaterializedAcceptedCommand{CommandID: commandID, AcceptedOrdinal: event.Ordinal, CommandDigest: digest})
 	mutation.FinishedKeyPins = append(mutation.FinishedKeyPins, observation.FinishedKeyPins...)
 	switch command := observation.Command.(type) {
 	case core.RelayCommandInstallPromptContext:
@@ -786,6 +819,7 @@ func projectCommandCompleted(
 	mutation *core.MaterializedSessionMutation,
 ) error {
 	commandID := observation.CommandID
+	mutation.CompletedCommands = append(mutation.CompletedCommands, core.MaterializedCompletedCommand{CommandID: commandID, TerminalOrdinal: event.Ordinal})
 	queue := slices.DeleteFunc(slices.Clone(current.QueuedPrompts), func(queued core.MaterializedQueuedPrompt) bool {
 		return queued.CommandID == commandID
 	})
@@ -868,10 +902,14 @@ func projectCommandCompleted(
 		closeStreams(index, mutation, event.RecordedAtMs)
 		setExecution(mutation, core.MaterializedExecutionStateClosed{})
 	case core.RelayCommandOutcomeQueueChanged:
+		for _, id := range outcome.RemovedCommandIds {
+			mutation.CompletedCommands = append(mutation.CompletedCommands, core.MaterializedCompletedCommand{CommandID: id, TerminalOrdinal: event.Ordinal})
+		}
 		queue = slices.DeleteFunc(queue, func(queued core.MaterializedQueuedPrompt) bool {
 			return slices.Contains(outcome.RemovedCommandIds, queued.CommandID)
 		})
 	case core.RelayCommandOutcomeSteered:
+		mutation.CompletedCommands = append(mutation.CompletedCommands, core.MaterializedCompletedCommand{CommandID: outcome.QueuedCommandID, TerminalOrdinal: event.Ordinal})
 		if err := projectSteeredPrompt(current, index, event, &queue, outcome.QueuedCommandID, mutation); err != nil {
 			return err
 		}
@@ -931,6 +969,7 @@ func projectCommandFailure(
 	mutation *core.MaterializedSessionMutation,
 ) {
 	commandID := failure.commandID
+	mutation.CompletedCommands = append(mutation.CompletedCommands, core.MaterializedCompletedCommand{CommandID: commandID, TerminalOrdinal: event.Ordinal})
 	command := failure.command
 	message := failure.message
 	if command == core.RelayCommandKindClearContext {
@@ -1309,7 +1348,7 @@ func deliveredMessages(index *ProjectionIndex, delivery *core.RelayEvent, events
 }
 
 func userShellItemID(commandID string) string {
-	return "shell:" + commandID
+	return core.UserShellItemPrefix + commandID
 }
 
 // clearContextQueuedItemID is the stable id of the transcript row that
@@ -1317,7 +1356,7 @@ func userShellItemID(commandID string) string {
 // command id, so the command's own completion can read back the acceptance
 // ordinal the row's position carries without a full transcript walk.
 func clearContextQueuedItemID(commandID string) string {
-	return "clear-queued:" + commandID
+	return core.ClearContextQueuedItemPrefix + commandID
 }
 
 // PlanProposalItemID is the stable id of the captured plan proposal created

@@ -33,6 +33,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"iter"
 	"log/slog"
 	"math"
@@ -48,12 +49,13 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/serdejson"
 )
 
 // MbxVersion is the mbx release Mjolnir installs for host setup and Nitro
 // guests.
-const MbxVersion = "1.30.0"
+const MbxVersion = "2.1.0"
 
 // RawProjectContextID is the stable context identity for a bare project at
 // the serialized path boundary.
@@ -200,13 +202,13 @@ func (p *PhoneConfig) UnmarshalJSON(data []byte) error {
 func (p PhoneConfig) validate() error {
 	bind, err := netip.ParseAddrPort(p.Bind)
 	if err != nil {
-		return fmt.Errorf("parse phone bind address %s: invalid socket address syntax", debugString(p.Bind))
+		return l10n.NewError("parse phone bind address %s: invalid socket address syntax", debugString(p.Bind))
 	}
 	if (p.TLSCert != nil) != (p.TLSKey != nil) {
-		return errors.New("phone TLS requires both `tls_cert` and `tls_key`")
+		return l10n.NewError("phone TLS requires both `tls_cert` and `tls_key`")
 	}
 	if !bind.Addr().IsLoopback() && p.TLSCert == nil {
-		return errors.New("a non-loopback phone bind requires TLS")
+		return l10n.NewError("a non-loopback phone bind requires TLS")
 	}
 	return nil
 }
@@ -252,7 +254,8 @@ func (r *ReviewConfig) UnmarshalJSON(data []byte) error {
 // the change and hands back relations between it and the rest of the
 // repository, which every reviewer's prompt then carries.
 type BriefWriterConfig struct {
-	Enabled bool `json:"enabled" toml:"enabled"`
+	Enabled bool         `json:"enabled" toml:"enabled"`
+	Harness *HarnessKind `json:"harness,omitempty" toml:"harness,omitempty"`
 	// Model is required while Enabled. Resolved to a profile like a reviewer's.
 	Model  string  `json:"model" toml:"model"`
 	Effort *string `json:"effort,omitempty" toml:"effort,omitempty"`
@@ -263,7 +266,7 @@ func (b BriefWriterConfig) Choice() *SubagentChoice {
 	if !b.Enabled {
 		return nil
 	}
-	return &SubagentChoice{Model: b.Model, Effort: cloneStringPointer(b.Effort)}
+	return &SubagentChoice{Harness: CloneHarness(b.Harness), Model: b.Model, Effort: cloneStringPointer(b.Effort)}
 }
 
 const MaxReviewers = 3
@@ -623,7 +626,7 @@ func ApplyLegacyOverride(list []SubagentChoice, count *int, model, effort *strin
 			first := global.Reviewers[0]
 			uniform = &first
 			for _, slot := range global.Reviewers {
-				if !slot.equal(first) {
+				if !slot.Equal(first) {
 					uniform = nil
 					break
 				}
@@ -662,16 +665,45 @@ func ApplyLegacyOverride(list []SubagentChoice, count *int, model, effort *strin
 		last := result[len(result)-1]
 		size := min(max(*count, 1), MaxReviewers)
 		for len(result) < size {
-			result = append(result, SubagentChoice{Model: last.Model, Effort: cloneStringPointer(last.Effort)})
+			result = append(result, last.Clone())
 		}
 		result = result[:size]
 	}
 	return result
 }
 
-// equal is SubagentChoice's PartialEq.
-func (s SubagentChoice) equal(other SubagentChoice) bool {
-	return s.Model == other.Model && equalStringPointers(s.Effort, other.Effort)
+// Equal compares a complete configured model choice.
+func (s SubagentChoice) Equal(other SubagentChoice) bool {
+	return HarnessEqual(s.Harness, other.Harness) && s.Model == other.Model && equalStringPointers(s.Effort, other.Effort)
+}
+
+// Clone copies a choice without sharing its optional fields.
+func (s SubagentChoice) Clone() SubagentChoice {
+	s.Harness = CloneHarness(s.Harness)
+	s.Effort = cloneStringPointer(s.Effort)
+	return s
+}
+
+// HarnessEqual compares optional harness qualifiers.
+func HarnessEqual(left, right *HarnessKind) bool {
+	return left == nil && right == nil || left != nil && right != nil && *left == *right
+}
+
+// CloneHarness copies an optional harness qualifier.
+func CloneHarness(harness *HarnessKind) *HarnessKind {
+	if harness == nil {
+		return nil
+	}
+	cloned := *harness
+	return &cloned
+}
+
+// FormatHarnessModelLabel distinguishes equal model names from different harnesses.
+func FormatHarnessModelLabel(model string, harness *HarnessKind) string {
+	if harness == nil {
+		return model
+	}
+	return fmt.Sprintf("%s [%s]", model, harness.DisplayName())
 }
 
 // SessionWikiConfig controls indexing every session into the user's
@@ -705,7 +737,7 @@ func (s SessionWikiConfig) isDefault() bool { return s.ArchiveAfterDays == nil }
 // validate rejects an age that would archive a session the moment it stops.
 func (s SessionWikiConfig) validate() error {
 	if s.ArchiveAfterDays != nil && *s.ArchiveAfterDays == 0 {
-		return errors.New("[sessionwiki] archive_after_days = 0 would remove a session as soon as it stops; " +
+		return l10n.NewError("[sessionwiki] archive_after_days = 0 would remove a session as soon as it stops; " +
 			"use 1 or more, or leave it empty to keep every session")
 	}
 	return nil
@@ -713,15 +745,15 @@ func (s SessionWikiConfig) validate() error {
 
 func (r ReviewConfig) validate(profiles map[string]HarnessProfile) error {
 	if len(r.Reviewers) > MaxReviewers {
-		return fmt.Errorf("[review] supports at most %d reviewers", MaxReviewers)
+		return l10n.NewError("[review] supports at most %d reviewers", MaxReviewers)
 	}
 	for _, reviewer := range r.Reviewers {
 		if strings.TrimSpace(reviewer.Model) == "" {
-			return errors.New("[review] reviewer model must not be empty")
+			return l10n.NewError("[review] reviewer model must not be empty")
 		}
 	}
 	if writer := r.BriefWriter; writer != nil && writer.Enabled && strings.TrimSpace(writer.Model) == "" {
-		return errors.New("[review] brief_writer needs a model while it is enabled")
+		return l10n.NewError("[review] brief_writer needs a model while it is enabled")
 	}
 	return nil
 }
@@ -729,6 +761,16 @@ func (r ReviewConfig) validate(profiles map[string]HarnessProfile) error {
 func defaultSubagentLimit() int { return 8 }
 
 func isDefaultSubagentLimit(value int) bool { return value == defaultSubagentLimit() }
+
+// SubagentOracleMode selects how oracle choices answer questions.
+type SubagentOracleMode string
+
+const (
+	OracleModeBalance SubagentOracleMode = "balance"
+	OracleModePool    SubagentOracleMode = "pool"
+)
+
+func (s SubagentConfig) PoolsOracles() bool { return s.OracleMode == OracleModePool }
 
 // SubagentConfig is the global policy for Mjolnir-managed child agents.
 // Sessions choose Native or Mjolnir; task model and effort choices are
@@ -744,8 +786,9 @@ type SubagentConfig struct {
 	Subtle          []SubagentChoice `json:"subtle,omitempty" toml:"subtle,omitempty"`
 	// Oracle is the read-only advisor behind `ask_oracle`. Optional, and
 	// independent of the other categories.
-	Oracle        []SubagentChoice `json:"oracle,omitempty" toml:"oracle,omitempty"`
-	MaxConcurrent int              `json:"max_concurrent" toml:"max_concurrent"`
+	Oracle        []SubagentChoice   `json:"oracle,omitempty" toml:"oracle,omitempty"`
+	MaxConcurrent int                `json:"max_concurrent" toml:"max_concurrent"`
+	OracleMode    SubagentOracleMode `json:"oracle_mode" toml:"oracle_mode"`
 }
 
 func (s SubagentConfig) MarshalJSON() ([]byte, error) {
@@ -754,6 +797,7 @@ func (s SubagentConfig) MarshalJSON() ([]byte, error) {
 	object.fieldUnless(len(s.Straightforward) == 0, "straightforward", s.Straightforward)
 	object.fieldUnless(len(s.Subtle) == 0, "subtle", s.Subtle)
 	object.fieldUnless(len(s.Oracle) == 0, "oracle", s.Oracle)
+	object.fieldUnless(s.OracleMode == "" || s.OracleMode == OracleModeBalance, "oracle_mode", s.OracleMode)
 	object.fieldUnless(isDefaultSubagentLimit(s.MaxConcurrent), "max_concurrent", s.MaxConcurrent)
 	return object.finish()
 }
@@ -772,6 +816,12 @@ func (s *SubagentConfig) UnmarshalJSON(data []byte) error {
 	config.Straightforward = input.Straightforward.choices
 	config.Subtle = input.Subtle.choices
 	config.Oracle = input.Oracle.choices
+	if input.OracleMode != nil {
+		if *input.OracleMode != OracleModeBalance && *input.OracleMode != OracleModePool {
+			return l10n.NewError("[subagents] oracle_mode: %s", serdeUnknownVariant(string(*input.OracleMode), "balance", "pool"))
+		}
+		config.OracleMode = *input.OracleMode
+	}
 	if input.MaxConcurrent != nil {
 		config.MaxConcurrent = *input.MaxConcurrent
 	}
@@ -804,11 +854,12 @@ var retiredKeys = [][]string{
 // subagentConfigInput is serde's SubagentConfigInput, the shape
 // SubagentConfig is read through (`#[serde(from = ...)]`).
 type subagentConfigInput struct {
-	Primary         oneOrManyChoices `json:"primary"`
-	Straightforward oneOrManyChoices `json:"straightforward"`
-	Subtle          oneOrManyChoices `json:"subtle"`
-	Oracle          oneOrManyChoices `json:"oracle"`
-	MaxConcurrent   *int             `json:"max_concurrent"`
+	Primary         oneOrManyChoices    `json:"primary"`
+	Straightforward oneOrManyChoices    `json:"straightforward"`
+	Subtle          oneOrManyChoices    `json:"subtle"`
+	Oracle          oneOrManyChoices    `json:"oracle"`
+	MaxConcurrent   *int                `json:"max_concurrent"`
+	OracleMode      *SubagentOracleMode `json:"oracle_mode"`
 	// The rest are accepted only so that old files still load.
 	Enabled             *bool            `json:"enabled"`
 	EligibleProfiles    *map[string]bool `json:"eligible_profiles"`
@@ -828,6 +879,22 @@ func (o *oneOrManyChoices) UnmarshalJSON(data []byte) error {
 		o.choices = nil
 		return nil
 	}
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		var one SubagentChoice
+		if err := json.Unmarshal(data, &one); err != nil {
+			return err
+		}
+		o.choices = []SubagentChoice{one}
+		return nil
+	}
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		var many []SubagentChoice
+		if err := json.Unmarshal(data, &many); err != nil {
+			return err
+		}
+		o.choices = many
+		return nil
+	}
 	var one SubagentChoice
 	if err := json.Unmarshal(data, &one); err == nil {
 		o.choices = []SubagentChoice{one}
@@ -843,35 +910,64 @@ func (o *oneOrManyChoices) UnmarshalJSON(data []byte) error {
 
 func validateSubagentCategory(task string, choices []SubagentChoice) error {
 	type pair struct {
-		model  string
-		effort string
-		has    bool
+		harness HarnessKind
+		model   string
+		effort  string
+		has     bool
+	}
+	type poolUse struct {
+		choice string
+		label  string
 	}
 	seenPairs := map[pair]bool{}
-	seenProviders := map[string]string{}
+	seenPools := map[string]poolUse{}
+	unqualifiedProviders := map[string]poolUse{}
+	qualifiedProviders := map[string]poolUse{}
 	for _, choice := range choices {
 		if strings.TrimSpace(choice.Model) == "" {
-			return fmt.Errorf("[subagents.%s] model cannot be empty", task)
+			return l10n.NewError("[subagents.%s] model cannot be empty", task)
 		}
 		if choice.Effort != nil && *choice.Effort == "adaptive" {
-			return fmt.Errorf("[subagents.%s] adaptive effort is no longer supported", task)
+			return l10n.NewError("[subagents.%s] adaptive effort is no longer supported", task)
 		}
 		key := pair{model: NormalizeModel(strings.TrimSpace(choice.Model))}
+		if choice.Harness != nil {
+			key.harness = *choice.Harness
+		}
 		if choice.Effort != nil {
 			key.effort, key.has = *choice.Effort, true
 		}
 		if seenPairs[key] {
-			return fmt.Errorf("[subagents.%s] duplicate model/effort entry (%s)", task, choice.Model)
+			return l10n.NewError("[subagents.%s] duplicate model/effort entry (%s)", task, FormatHarnessModelLabel(choice.Model, choice.Harness))
 		}
 		seenPairs[key] = true
-		if provider := ModelProvider(choice.Model); provider != nil {
-			identity := fmt.Sprintf("%d/%s", QuotaProviderOrdinal(provider), provider.DisplayName())
-			if previous, ok := seenProviders[identity]; ok {
-				return fmt.Errorf("[subagents.%s] may configure at most one model per provider (both %s and %s belong to %s)",
-					task, previous, choice.Model, provider.DisplayName())
-			}
-			seenProviders[identity] = choice.Model
+		if task == "oracle" {
+			continue
 		}
+		pool, label, provider, constrained := subagentChoiceQuotaPool(choice)
+		if !constrained {
+			continue
+		}
+		formatted := FormatHarnessModelLabel(choice.Model, choice.Harness)
+		if choice.Harness == nil {
+			unqualifiedProviders[pool] = poolUse{choice: formatted, label: label}
+			if previous, ok := qualifiedProviders[pool]; ok {
+				return l10n.NewError("[subagents.%s] may configure at most one model per provider (both %s and %s belong to %s)",
+					task, previous.choice, formatted, label)
+			}
+		} else if provider != nil {
+			providerKey := subagentProviderPoolKey(provider)
+			qualifiedProviders[providerKey] = poolUse{choice: formatted, label: label}
+			if previous, ok := unqualifiedProviders[providerKey]; ok {
+				return l10n.NewError("[subagents.%s] may configure at most one model per provider (both %s and %s belong to %s)",
+					task, previous.choice, formatted, provider.DisplayName())
+			}
+		}
+		if previous, ok := seenPools[pool]; ok {
+			return l10n.NewError("[subagents.%s] may configure at most one model per provider (both %s and %s belong to %s)",
+				task, previous.choice, formatted, label)
+		}
+		seenPools[pool] = poolUse{choice: formatted, label: label}
 	}
 	return nil
 }
@@ -883,8 +979,9 @@ func validateSubagentCategory(task string, choices []SubagentChoice) error {
 // rather than run at the default. A field added here therefore needs a daemon
 // socket protocol version, as before #1557.
 type SubagentChoice struct {
-	Model  string  `json:"model" toml:"model"`
-	Effort *string `json:"effort,omitempty" toml:"effort,omitempty"`
+	Harness *HarnessKind `json:"harness,omitempty" toml:"harness,omitempty"`
+	Model   string       `json:"model" toml:"model"`
+	Effort  *string      `json:"effort,omitempty" toml:"effort,omitempty"`
 }
 
 // UnmarshalJSON applies serde's deny_unknown_fields and the required `model`.
@@ -894,8 +991,8 @@ func (s *SubagentChoice) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	for key := range fields {
-		if key != "model" && key != "effort" {
-			return fmt.Errorf("unknown field `%s`, expected `model` or `effort`", key)
+		if key != "harness" && key != "model" && key != "effort" {
+			return fmt.Errorf("unknown field `%s`, expected `harness`, `model` or `effort`", key)
 		}
 	}
 	if _, ok := fields["model"]; !ok {
@@ -912,7 +1009,7 @@ func (s *SubagentChoice) UnmarshalJSON(data []byte) error {
 
 // DefaultSubagentConfig is SubagentConfig's Default.
 func DefaultSubagentConfig() SubagentConfig {
-	return SubagentConfig{MaxConcurrent: defaultSubagentLimit()}
+	return SubagentConfig{MaxConcurrent: defaultSubagentLimit(), OracleMode: OracleModeBalance}
 }
 
 // PrimaryChoices is the choices configured for top-level primary
@@ -969,7 +1066,7 @@ func (s SubagentConfig) OracleConfigured() bool { return anyChoiceNamesAModel(s.
 func (s SubagentConfig) IsConfigured() bool { return anyChoiceNamesAModel(s.Straightforward) }
 
 func (s SubagentConfig) isDefault() bool {
-	return s.MaxConcurrent == defaultSubagentLimit() && len(s.Primary) == 0 &&
+	return (s.OracleMode == "" || s.OracleMode == OracleModeBalance) && s.MaxConcurrent == defaultSubagentLimit() && len(s.Primary) == 0 &&
 		len(s.Straightforward) == 0 && len(s.Subtle) == 0 && len(s.Oracle) == 0
 }
 
@@ -988,11 +1085,14 @@ func (s SubagentConfig) Validate() error {
 			return err
 		}
 	}
+	if s.OracleMode != "" && s.OracleMode != OracleModeBalance && s.OracleMode != OracleModePool {
+		return l10n.NewError("[subagents] oracle_mode: %s", serdeUnknownVariant(string(s.OracleMode), "balance", "pool"))
+	}
 	if len(s.Subtle) > 0 && len(s.Straightforward) == 0 {
-		return errors.New("[subagents.subtle] requires [subagents.straightforward]; configure straightforward alone or both")
+		return l10n.NewError("[subagents.subtle] requires [subagents.straightforward]; configure straightforward alone or both")
 	}
 	if s.MaxConcurrent < 1 || s.MaxConcurrent > 64 {
-		return errors.New("[subagents] `max_concurrent` must be between 1 and 64")
+		return l10n.NewError("[subagents] `max_concurrent` must be between 1 and 64")
 	}
 	return nil
 }
@@ -1016,6 +1116,32 @@ func (c *legacyBuildCacheConfig) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*c = legacyBuildCacheConfig(value)
+	return nil
+}
+
+// DefaultTelemetryEnabled is the default for telemetry collection.
+const DefaultTelemetryEnabled = false
+
+type TelemetryConfig struct {
+	Enabled bool `json:"enabled" toml:"enabled"`
+}
+
+func DefaultTelemetryConfig() TelemetryConfig {
+	return TelemetryConfig{Enabled: DefaultTelemetryEnabled}
+}
+func (t TelemetryConfig) isDefault() bool { return t == DefaultTelemetryConfig() }
+func (t TelemetryConfig) MarshalJSON() ([]byte, error) {
+	var object serdeObject
+	object.fieldUnless(t.isDefault(), "enabled", t.Enabled)
+	return object.finish()
+}
+func (t *TelemetryConfig) UnmarshalJSON(data []byte) error {
+	type plain TelemetryConfig
+	value := plain(DefaultTelemetryConfig())
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	*t = TelemetryConfig(value)
 	return nil
 }
 
@@ -1071,14 +1197,14 @@ func (j JevConfig) isDefault() bool { return j == DefaultJevConfig() }
 // JevConfigValidateFastinoKey is Rust's JevConfig::validate_fastino_key.
 func JevConfigValidateFastinoKey(key string) error {
 	if len(key) > 4096 {
-		return errors.New("A Fastino key can be at most 4096 bytes.")
+		return l10n.NewError("A Fastino key can be at most 4096 bytes.")
 	}
 	if strings.IndexFunc(key, unicode.IsSpace) >= 0 {
-		return errors.New("A Fastino key can contain no whitespace.")
+		return l10n.NewError("A Fastino key can contain no whitespace.")
 	}
 	for i := 0; i < len(key); i++ {
 		if key[i] < 0x21 || key[i] > 0x7e {
-			return errors.New("A Fastino key must use printable ASCII.")
+			return l10n.NewError("A Fastino key must use printable ASCII.")
 		}
 	}
 	return nil
@@ -1214,20 +1340,30 @@ func sha256JSONHex(value any, what string) string {
 // ahead of a request; aggregating harnesses advertise hundreds of models.
 func (c Config) SelectedModels(id string) []string {
 	models := map[string]struct{}{}
+	var harness *HarnessKind
+	if id != "" {
+		if profile, ok := c.Profiles[id]; ok {
+			harness = &profile.Kind
+		}
+	}
+	include := func(choice SubagentChoice) {
+		if harness == nil || choice.Harness == nil || *choice.Harness == *harness {
+			models[choice.Model] = struct{}{}
+		}
+	}
 	for _, choices := range [][]SubagentChoice{
 		c.Subagents.Primary, c.Subagents.Straightforward, c.Subagents.Subtle, c.Subagents.Oracle,
 	} {
 		for _, choice := range choices {
-			models[choice.Model] = struct{}{}
+			include(choice)
 		}
 	}
-	_ = id
 	for _, choice := range c.Review.Reviewers {
-		models[choice.Model] = struct{}{}
+		include(choice)
 	}
 	if writer := c.Review.BriefWriter; writer != nil {
 		if choice := writer.Choice(); choice != nil {
-			models[choice.Model] = struct{}{}
+			include(*choice)
 		}
 	}
 	return sortedKeys(models)
@@ -1575,10 +1711,10 @@ func (i ImagesConfig) validate(bundles map[string]ProjectBundle) error {
 				valid = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-'
 			}
 			if !valid {
-				return fmt.Errorf("bundle %s image platform %s must be linux/<arch>", debugString(bundleID), debugString(platform))
+				return l10n.NewError("bundle %s image platform %s must be linux/<arch>", debugString(bundleID), debugString(platform))
 			}
 			if strings.TrimSpace(image) == "" || strings.IndexFunc(image, unicode.IsSpace) >= 0 {
-				return fmt.Errorf("bundle %s image for %s must be a non-empty image reference without whitespace",
+				return l10n.NewError("bundle %s image for %s must be a non-empty image reference without whitespace",
 					debugString(bundleID), debugString(platform))
 			}
 		}
@@ -1620,6 +1756,7 @@ type Config struct {
 	Sessionwiki   SessionWikiConfig
 	Subagents     SubagentConfig
 	Jev           JevConfig
+	Telemetry     TelemetryConfig
 	Quota         QuotaConfig
 	Keys          KeysConfig
 	LegacyStartup struct{}
@@ -1710,6 +1847,7 @@ type storedConfig struct {
 	Subagents    SubagentConfig           `json:"subagents" toml:"subagents"`
 	BuildCache   legacyBuildCacheConfig   `json:"build_cache" toml:"build_cache"`
 	Jev          JevConfig                `json:"jev" toml:"jev"`
+	Telemetry    TelemetryConfig          `json:"telemetry" toml:"telemetry"`
 	Quota        QuotaConfig              `json:"quota" toml:"quota"`
 	Keys         KeysConfig               `json:"keys" toml:"keys"`
 	// LegacyStartup is the retired [startup] section, read whole and dropped.
@@ -1744,6 +1882,7 @@ func (s storedConfig) MarshalJSON() ([]byte, error) {
 	object.fieldUnless(s.Sessionwiki.isDefault(), "sessionwiki", s.Sessionwiki)
 	object.fieldUnless(s.Subagents.isDefault(), "subagents", s.Subagents)
 	object.fieldUnless(s.Jev.isDefault(), "jev", s.Jev)
+	object.fieldUnless(s.Telemetry.isDefault(), "telemetry", s.Telemetry)
 	object.fieldUnless(s.Quota.isDefault(), "quota", s.Quota)
 	object.fieldUnless(s.Keys.IsDefault(), "keys", s.Keys)
 	object.fieldUnless(len(s.Profiles) == 0, "profiles", s.Profiles)
@@ -1779,6 +1918,7 @@ func (s *storedConfig) UnmarshalJSON(data []byte) error {
 		Subagents:    DefaultSubagentConfig(),
 		BuildCache:   defaultLegacyBuildCacheConfig(),
 		Jev:          DefaultJevConfig(),
+		Telemetry:    DefaultTelemetryConfig(),
 		Keys:         DefaultKeysConfig(),
 		Profiles:     map[string]HarnessProfile{},
 		Bundles:      map[string]ProjectBundle{},
@@ -1809,6 +1949,7 @@ func (s *storedConfig) UnmarshalJSON(data []byte) error {
 		"subagents":             &value.Subagents,
 		"build_cache":           &value.BuildCache,
 		"jev":                   &value.Jev,
+		"telemetry":             &value.Telemetry,
 		"quota":                 &value.Quota,
 		"keys":                  &value.Keys,
 		"profiles":              &value.Profiles,
@@ -1940,7 +2081,7 @@ func takeTargetEnabled(id string, value any) (bool, error) {
 		return flag, nil
 	}
 	rendered, _ := json.Marshal(enabled)
-	return false, fmt.Errorf("target %s has enabled = %s; write true or false", debugString(id), rendered)
+	return false, l10n.NewError("target %s has enabled = %s; write true or false", debugString(id), rendered)
 }
 
 // interpretedTarget is a [targets.<id>] table read from a file, once its
@@ -2014,14 +2155,14 @@ func newlyUnknownTargetKeys(id, kind string, table map[string]any) []string {
 func interpretTarget(id string, value any, version uint32) (interpretedTarget, error) {
 	table, ok := value.(map[string]any)
 	if !ok {
-		return nil, fmt.Errorf("target %s must be a table", debugString(id))
+		return nil, l10n.NewError("target %s must be a table", debugString(id))
 	}
 	kind, ok := table["kind"].(string)
 	if !ok {
-		return nil, fmt.Errorf("target %s needs a kind: one of %s", debugString(id), strings.Join(storedTargetKinds[:], ", "))
+		return nil, l10n.NewError("target %s needs a kind: one of %s", debugString(id), strings.Join(storedTargetKinds[:], ", "))
 	}
 	if _, ok := table["permissions"]; ok && kind != "bare" && kind != "ssh-bare" {
-		return nil, fmt.Errorf("target %s sets `permissions`, which only applies to a bare runtime", debugString(id))
+		return nil, l10n.NewError("target %s sets `permissions`, which only applies to a bare runtime", debugString(id))
 	}
 	// The message must stand alone: a failure here becomes a plain string
 	// inside the TOML or JSON deserializer's own error, which keeps no source
@@ -2045,20 +2186,20 @@ func interpretTarget(id string, value any, version uint32) (interpretedTarget, e
 			}
 			target, err := UnmarshalStoredTargetJSON(data)
 			if err != nil {
-				return nil, fmt.Errorf("target %s (%s): %s", debugString(id), kind, err)
+				return nil, l10n.NewError("target %s (%s): %s", debugString(id), kind, err)
 			}
 			return interpretedTargetStored{Target: target}, nil
 		}
 	} else if newKind, machine, ok := legacyKindAdvice(kind); !ok {
-		return nil, fmt.Errorf("target %s has unknown kind %s; use one of %s",
+		return nil, l10n.NewError("target %s has unknown kind %s; use one of %s",
 			debugString(id), debugString(kind), strings.Join(storedTargetKinds[:], ", "))
 	} else if version > 11 {
-		return nil, fmt.Errorf("target %s uses the old kind %s; write kind = %s and machine = %s",
+		return nil, l10n.NewError("target %s uses the old kind %s; write kind = %s and machine = %s",
 			debugString(id), debugString(kind), debugString(newKind), debugString(machine))
 	}
 	target, err := UnmarshalTargetTemplateJSON(data)
 	if err != nil {
-		return nil, fmt.Errorf("target %s (%s): %s", debugString(id), kind, err)
+		return nil, l10n.NewError("target %s (%s): %s", debugString(id), kind, err)
 	}
 	return interpretedTargetLegacy{Target: target}, nil
 }
@@ -2154,7 +2295,7 @@ func configFromStored(stored storedConfig) (Config, error) {
 		}
 		resolved[id] = target
 	}
-	// Versions 1 through 24 acquire this build's defaults in memory and
+	// Versions 1 through 25 acquire this build's defaults in memory and
 	// upgrade on the next ordinary save. Version 12 splits machines from
 	// runtimes; version 13 added automatic continuation (since removed);
 	// version 14 moves the global cache opt-out onto machines; version 15
@@ -2166,9 +2307,9 @@ func configFromStored(stored storedConfig) (Config, error) {
 	// session GitHub credential default; 23 adds target-specific sub-agent
 	// choices; 24 generalizes [subagents] into multi-pair category lists and
 	// drops [subagents.yolo.*]; 25 adds configured MCP servers under
-	// [mcp.servers].
+	// [mcp.servers]; 26 adds harness-qualified model choices.
 	version := stored.Version
-	if version >= 1 && version <= 24 {
+	if version >= 1 && version <= 25 {
 		version = ConfigVersion
 	}
 	bundles := stored.Bundles
@@ -2193,6 +2334,7 @@ func configFromStored(stored storedConfig) (Config, error) {
 		Sessionwiki:     stored.Sessionwiki,
 		Subagents:       stored.Subagents,
 		Jev:             stored.Jev,
+		Telemetry:       stored.Telemetry,
 		Quota:           stored.Quota,
 		Keys:            stored.Keys,
 		Profiles:        profiles,
@@ -2273,6 +2415,7 @@ func storedConfigFrom(config Config) storedConfig {
 		Subagents:    config.Subagents,
 		BuildCache:   defaultLegacyBuildCacheConfig(),
 		Jev:          config.Jev,
+		Telemetry:    config.Telemetry,
 		Quota:        config.Quota,
 		Keys:         config.Keys,
 		Profiles:     config.Profiles,
@@ -2302,6 +2445,7 @@ func DefaultConfig() Config {
 		Guardian:        DefaultGuardianConfig(),
 		Subagents:       DefaultSubagentConfig(),
 		Jev:             DefaultJevConfig(),
+		Telemetry:       DefaultTelemetryConfig(),
 		Keys:            DefaultKeysConfig(),
 		Profiles:        map[string]HarnessProfile{},
 		Bundles:         map[string]ProjectBundle{},
@@ -2627,10 +2771,10 @@ func (c Config) NativeContinuity(sourceKind HarnessKind, sourceProfileID, destin
 // the daemon, from loading.
 func (c Config) Validate() error {
 	if c.Version != ConfigVersion {
-		return fmt.Errorf("unsupported Mjolnir config version %d; expected %d", c.Version, ConfigVersion)
+		return l10n.NewError("unsupported Mjolnir config version %d; expected %d", c.Version, ConfigVersion)
 	}
 	if c.Guardian.GpuDevice != nil && uint64(*c.Guardian.GpuDevice) > math.MaxInt32 {
-		return errors.New("guardian.gpu_device exceeds the supported device index")
+		return l10n.NewError("guardian.gpu_device exceeds the supported device index")
 	}
 	if err := c.Phone.validate(); err != nil {
 		return err
@@ -2811,13 +2955,13 @@ func ConfigLanguageFrom(path string) (language string, ok bool) {
 }
 
 // ConfigLoadFrom reads the config from path, returning DefaultConfig when the
-// file is missing and an error when it is malformed or was written by a newer
-// Mjolnir.
+// file is missing and an error when it cannot be read, is malformed, or was
+// written by a newer Mjolnir.
 func ConfigLoadFrom(path string) (Config, error) {
-	if _, err := os.Stat(path); err != nil {
+	contents, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
 		return DefaultConfig(), nil
 	}
-	contents, err := os.ReadFile(path)
 	if err != nil {
 		return Config{}, fmt.Errorf("read Mjolnir config %s: %w", path, err)
 	}
@@ -3283,13 +3427,13 @@ func serdeUnknownVariant(variant string, expected ...string) error {
 	}
 	switch len(quoted) {
 	case 0:
-		return fmt.Errorf("unknown variant `%s`, there are no variants", variant)
+		return l10n.NewError("unknown variant `%s`, there are no variants", variant)
 	case 1:
-		return fmt.Errorf("unknown variant `%s`, expected %s", variant, quoted[0])
+		return l10n.NewError("unknown variant `%s`, expected %s", variant, quoted[0])
 	case 2:
-		return fmt.Errorf("unknown variant `%s`, expected %s or %s", variant, quoted[0], quoted[1])
+		return l10n.NewError("unknown variant `%s`, expected %s or %s", variant, quoted[0], quoted[1])
 	}
-	return fmt.Errorf("unknown variant `%s`, expected one of %s", variant, strings.Join(quoted, ", "))
+	return l10n.NewError("unknown variant `%s`, expected one of %s", variant, strings.Join(quoted, ", "))
 }
 
 // debugString formats a string as Rust's `{:?}` does.
@@ -4024,12 +4168,13 @@ func serdeJSON(value any) ([]byte, error) {
 // RoleAssignmentSnapshot is the global role choices retained for the usage
 // timeline.
 type RoleAssignmentSnapshot struct {
-	Primary         []SubagentChoice `json:"primary"`
-	Subtle          []SubagentChoice `json:"subtle"`
-	Straightforward []SubagentChoice `json:"straightforward"`
-	Oracle          []SubagentChoice `json:"oracle"`
-	Reviewers       []SubagentChoice `json:"reviewers"`
-	BriefWriter     *SubagentChoice  `json:"brief_writer"`
+	Primary         []SubagentChoice   `json:"primary"`
+	Subtle          []SubagentChoice   `json:"subtle"`
+	Straightforward []SubagentChoice   `json:"straightforward"`
+	Oracle          []SubagentChoice   `json:"oracle"`
+	OracleMode      SubagentOracleMode `json:"oracle_mode,omitempty"`
+	Reviewers       []SubagentChoice   `json:"reviewers"`
+	BriefWriter     *SubagentChoice    `json:"brief_writer"`
 }
 
 // MarshalJSON writes the snapshot as serde does: every list, empty or not.
@@ -4050,7 +4195,7 @@ func RoleAssignmentSnapshotFromConfig(config *Config) RoleAssignmentSnapshot {
 	clone := func(choices []SubagentChoice) []SubagentChoice {
 		cloned := make([]SubagentChoice, 0, len(choices))
 		for _, choice := range choices {
-			cloned = append(cloned, SubagentChoice{Model: choice.Model, Effort: cloneStringPointer(choice.Effort)})
+			cloned = append(cloned, choice.Clone())
 		}
 		return cloned
 	}
@@ -4070,6 +4215,7 @@ func RoleAssignmentSnapshotFromConfig(config *Config) RoleAssignmentSnapshot {
 		Subtle:          clone(config.Subagents.Subtle),
 		Straightforward: clone(config.Subagents.Straightforward),
 		Oracle:          clone(config.Subagents.Oracle),
+		OracleMode:      config.Subagents.OracleMode,
 		Reviewers:       reviewers,
 		BriefWriter:     briefWriter,
 	}
@@ -4082,12 +4228,13 @@ func (s RoleAssignmentSnapshot) Equal(other RoleAssignmentSnapshot) bool {
 		roleChoicesEqual(s.Subtle, other.Subtle) &&
 		roleChoicesEqual(s.Straightforward, other.Straightforward) &&
 		roleChoicesEqual(s.Oracle, other.Oracle) &&
+		(s.OracleMode == OracleModePool) == (other.OracleMode == OracleModePool) &&
 		roleChoicesEqual(s.Reviewers, other.Reviewers) &&
 		roleChoicesEqual(roleChoiceSlice(s.BriefWriter), roleChoiceSlice(other.BriefWriter))
 }
 
 func roleChoicesEqual(a, b []SubagentChoice) bool {
-	return slices.EqualFunc(a, b, SubagentChoice.equal)
+	return slices.EqualFunc(a, b, SubagentChoice.Equal)
 }
 
 // roleChoiceSlice is Option::as_slice.
@@ -4102,10 +4249,11 @@ func roleChoiceSlice(choice *SubagentChoice) []SubagentChoice {
 // role, or false when nothing did.
 func DiffRoleAssignments(old, new *RoleAssignmentSnapshot) (string, bool) {
 	choice := func(c SubagentChoice) string {
+		model := FormatHarnessModelLabel(c.Model, c.Harness)
 		if c.Effort != nil && *c.Effort != "" {
-			return fmt.Sprintf("%s (%s)", c.Model, *c.Effort)
+			return fmt.Sprintf("%s (%s)", model, *c.Effort)
 		}
-		return c.Model
+		return model
 	}
 	diff := func(label string, old, new []SubagentChoice) (string, bool) {
 		if roleChoicesEqual(old, new) {
@@ -4165,6 +4313,15 @@ func DiffRoleAssignments(old, new *RoleAssignmentSnapshot) (string, bool) {
 		if change, ok := diff(entry.label, entry.old, entry.new); ok {
 			changes = append(changes, change)
 		}
+	}
+	if (old.OracleMode == OracleModePool) != (new.OracleMode == OracleModePool) {
+		mode := func(m SubagentOracleMode) string {
+			if m == OracleModePool {
+				return "pool"
+			}
+			return "balance"
+		}
+		changes = append(changes, fmt.Sprintf("Oracle mode: %s → %s", mode(old.OracleMode), mode(new.OracleMode)))
 	}
 	if len(changes) == 0 {
 		return "", false

@@ -328,6 +328,12 @@ func LoadStateFrom(path string) (core.StateState, error) {
 
 // LoadStateWith loads the controller state through connection.
 func LoadStateWith(connection Queryer, sessionsRoot string) (core.StateState, error) {
+	return loadStateWith(connection, sessionsRoot, nil)
+}
+
+// loadStateWith appends retained session IDs in catalog order while decoding
+// when retainedIDs is non-nil.
+func loadStateWith(connection Queryer, sessionsRoot string, retainedIDs *[]string) (core.StateState, error) {
 	state := core.NewStateState()
 	if err := connection.QueryRow("SELECT away,revision FROM operator_away WHERE singleton=1").
 		Scan(&state.OperatorPresence.Away, &state.OperatorPresence.Revision); err != nil {
@@ -396,6 +402,9 @@ func LoadStateWith(connection Queryer, sessionsRoot string) (core.StateState, er
 				return err
 			}
 			if session != nil {
+				if retainedIDs != nil && SessionRuntimeStateRetained(session) {
+					*retainedIDs = append(*retainedIDs, session.ID)
+				}
 				sessions[session.ID] = *session
 			}
 		}
@@ -733,7 +742,7 @@ type storedSessionContext struct {
 	workspaceID string
 }
 
-func existingContexts(tx *sql.Tx) (map[string]storedSessionContext, error) {
+func existingContexts(tx *Transaction) (map[string]storedSessionContext, error) {
 	rows, err := tx.Query("SELECT session_id, bundle_id, workspace_id FROM session_contexts")
 	if err != nil {
 		return nil, err
@@ -751,7 +760,7 @@ func existingContexts(tx *sql.Tx) (map[string]storedSessionContext, error) {
 	return contexts, rows.Err()
 }
 
-func sessionExists(tx *sql.Tx, sessionID string) (bool, error) {
+func sessionExists(tx *Transaction, sessionID string) (bool, error) {
 	var one int64
 	err := tx.QueryRow("SELECT 1 FROM sessions WHERE session_id = ?1", sessionID).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -769,7 +778,11 @@ func nonNilSlice[T any](values []T) []T {
 	return values
 }
 
-func writeMaterializedSession(tx *sql.Tx, materialized *core.MaterializedSession, preserveQueue bool, advanceGeneration bool) error {
+func writeMaterializedSession(tx *Transaction, materialized *core.MaterializedSession, preserveQueue bool, advanceGeneration bool) error {
+	return writeMaterializedSessionWithMirrorCut(tx, materialized, preserveQueue, advanceGeneration, nil)
+}
+
+func writeMaterializedSessionWithMirrorCut(tx *Transaction, materialized *core.MaterializedSession, preserveQueue bool, advanceGeneration bool, mirrorCutOrdinal *uint64) error {
 	execution, runningStartedAtMs := materializedExecutionColumns(materialized.Execution)
 	configuration, err := databaseMarshalJSON(materialized.Configuration)
 	if err != nil {
@@ -901,9 +914,44 @@ func writeMaterializedSession(tx *sql.Tx, materialized *core.MaterializedSession
 			}
 		}
 	}
-	if !preserveQueue {
-		return replaceMaterializedQueue(tx, materialized.SessionID, materialized.QueuedPrompts)
+	if _, err := tx.Exec(`DELETE FROM api_config_results WHERE session_id = ?1 AND command_id IN (
+ SELECT command_id FROM materialized_accepted_commands WHERE session_id = ?1 AND discarded = 0 AND (accepted_ordinal > ?2 OR terminal_ordinal > ?2))`, sessionID, materialized.AppliedEventOrdinal); err != nil {
+		return err
 	}
+	if _, err := tx.Exec("DELETE FROM materialized_accepted_commands WHERE session_id = ?1 AND discarded = 0 AND accepted_ordinal > ?2", sessionID, materialized.AppliedEventOrdinal); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("UPDATE materialized_accepted_commands SET terminal_ordinal = NULL WHERE session_id = ?1 AND discarded = 0 AND terminal_ordinal > ?2", sessionID, materialized.AppliedEventOrdinal); err != nil {
+		return err
+	}
+	if !preserveQueue {
+		if advanceGeneration {
+			if err := replaceRestoredMaterializedQueue(tx, materialized.SessionID, materialized.QueuedPrompts, mirrorCutOrdinal); err != nil {
+				return err
+			}
+		} else {
+			for i := range materialized.QueuedPrompts {
+				if _, isConfig := materialized.QueuedPrompts[i].Kind.(core.QueuedCommandKindSetConfig); isConfig {
+					if _, err := tx.Exec("DELETE FROM api_config_results WHERE session_id = ?1 AND command_id = ?2", sessionID, materialized.QueuedPrompts[i].CommandID); err != nil {
+						return err
+					}
+				}
+			}
+			if err := replaceMaterializedQueue(tx, materialized.SessionID, materialized.QueuedPrompts); err != nil {
+				return err
+			}
+		}
+	}
+	// Retain obsolete usage for accounting without masking restored live input.
+	if _, err := tx.Exec(`INSERT INTO materialized_accepted_commands(session_id, command_id, accepted_ordinal, command_digest, terminal_ordinal, discarded)
+ SELECT u.session_id, u.command_id, max(u.completed_ordinal, 1), '', NULL, 1 FROM session_turn_usage u
+ WHERE u.session_id = ?1 AND u.completed_ordinal > ?2 AND (json_extract(u.body, '$.accepted_ordinal') IS NULL OR json_extract(u.body, '$.accepted_ordinal') > ?2)
+ AND NOT EXISTS (SELECT 1 FROM materialized_queued_prompts q WHERE q.session_id = u.session_id AND q.command_id = u.command_id)
+ AND NOT EXISTS (SELECT 1 FROM materialized_transcript_items t WHERE t.session_id = u.session_id AND (t.stable_id IN ('user:' || u.command_id, 'context-cleared:' || u.command_id) OR (t.stable_id = 'harness-turn:' || u.command_id AND t.stable_id <> 'harness-turn:' || CAST(t.position AS TEXT))))
+ ON CONFLICT(session_id, command_id) DO NOTHING`, sessionID, materialized.AppliedEventOrdinal); err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -944,7 +992,7 @@ func transcriptStorageMetadata(body core.TranscriptBody, position uint64, latest
 	return core.TranscriptBodyRole(body).StorageKind(), settled, updateOrdinal
 }
 
-func upsertTranscriptItem(tx *sql.Tx, sessionID string, item *core.TranscriptItem) error {
+func upsertTranscriptItem(tx *Transaction, sessionID string, item *core.TranscriptItem) error {
 	itemKind, settled, updateOrdinal := transcriptStorageMetadata(item.Body, item.Position, item.LatestContentEventOrdinal)
 	body, err := databaseMarshalJSON(item.Body)
 	if err != nil {
@@ -990,7 +1038,58 @@ func upsertTranscriptItem(tx *sql.Tx, sessionID string, item *core.TranscriptIte
 	}
 }
 
-func replaceMaterializedQueue(tx *sql.Tx, sessionID string, queuedPrompts []core.MaterializedQueuedPrompt) error {
+// replaceRestoredMaterializedQueue replaces a restored session's projected
+// queue while preserving AcceptedOrdinal for commands that survived restore,
+// clearing stale api_config_results for restored queued SetConfig commands,
+// and (when mirrorCutOrdinal is set) deleting pending
+// materialized_accepted_commands receipts strictly after the restore cut
+// (accepted_ordinal > cut) for dropped queued commands so post-capture lost
+// work can be resubmitted while explicitly discarded work at or before the
+// restore point keeps its acceptance receipt.
+func replaceRestoredMaterializedQueue(tx *Transaction, sessionID string, nextQueue []core.MaterializedQueuedPrompt, mirrorCutOrdinal *uint64) error {
+	existing, err := readMaterializedQueuedPrompts(tx, sessionID)
+	if err != nil {
+		return err
+	}
+	existingAccepted := make(map[string]*uint64, len(existing))
+	for i := range existing {
+		if existing[i].AcceptedOrdinal != nil {
+			ordinal := *existing[i].AcceptedOrdinal
+			existingAccepted[existing[i].CommandID] = &ordinal
+		}
+	}
+	updated := slices.Clone(nextQueue)
+	kept := make(map[string]struct{}, len(updated))
+	for i := range updated {
+		kept[updated[i].CommandID] = struct{}{}
+		if updated[i].AcceptedOrdinal == nil {
+			if ordinal := existingAccepted[updated[i].CommandID]; ordinal != nil {
+				copied := *ordinal
+				updated[i].AcceptedOrdinal = &copied
+			}
+		}
+		if _, isConfig := updated[i].Kind.(core.QueuedCommandKindSetConfig); isConfig {
+			if _, err := tx.Exec("DELETE FROM api_config_results WHERE session_id = ?1 AND command_id = ?2", sessionID, updated[i].CommandID); err != nil {
+				return err
+			}
+		}
+	}
+	if mirrorCutOrdinal != nil {
+		for i := range existing {
+			if _, stillKept := kept[existing[i].CommandID]; !stillKept {
+				if _, err := tx.Exec(
+					"DELETE FROM materialized_accepted_commands WHERE session_id = ?1 AND command_id = ?2 AND discarded = 0 AND terminal_ordinal IS NULL AND accepted_ordinal > ?3",
+					sessionID, existing[i].CommandID, *mirrorCutOrdinal,
+				); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return replaceMaterializedQueue(tx, sessionID, updated)
+}
+
+func replaceMaterializedQueue(tx *Transaction, sessionID string, queuedPrompts []core.MaterializedQueuedPrompt) error {
 	commandIDs := map[string]struct{}{}
 	for _, prompt := range queuedPrompts {
 		if isRustBlank(prompt.CommandID) {
@@ -1081,11 +1180,11 @@ func parseMaterializedExecution(execution string, runningStartedAtMs *int64) (co
 // insertSession writes every field of a session, including the ones other
 // writers own. Only a flow that authors the whole record — creation, import,
 // resume, or orphan adoption — may use this.
-func insertSession(tx *sql.Tx, session *core.SessionRecord, sessionsRoot string) error {
+func insertSession(tx *Transaction, session *core.SessionRecord, sessionsRoot string) error {
 	return insertSessionWithParent(tx, session, nil, sessionsRoot)
 }
 
-func insertSessionWithParent(tx *sql.Tx, session *core.SessionRecord, parent *string, sessionsRoot string) error {
+func insertSessionWithParent(tx *Transaction, session *core.SessionRecord, parent *string, sessionsRoot string) error {
 	previousError, err := previousSessionError(tx, session.ID)
 	if err != nil {
 		return err
@@ -1279,7 +1378,7 @@ func insertSessionWithParent(tx *sql.Tx, session *core.SessionRecord, parent *st
 // titles, drafts, archive visibility, the checkout and launch choices, the
 // review and GitHub choices (chosen once, at creation), the target
 // (replaceTargets below) and the checkpoint (replaceCheckpoint).
-func updateLifecycleFields(tx *sql.Tx, session *core.SessionRecord) error {
+func updateLifecycleFields(tx *Transaction, session *core.SessionRecord) error {
 	previousError, err := previousSessionError(tx, session.ID)
 	if err != nil {
 		return err
@@ -1379,11 +1478,11 @@ func updateLifecycleFields(tx *sql.Tx, session *core.SessionRecord) error {
 	return replaceTargets(tx, session)
 }
 
-func replaceTargets(tx *sql.Tx, session *core.SessionRecord) error {
+func replaceTargets(tx *Transaction, session *core.SessionRecord) error {
 	return replaceTargetsWithParent(tx, session, nil)
 }
 
-func replaceTargetsWithParent(tx *sql.Tx, session *core.SessionRecord, parent *string) error {
+func replaceTargetsWithParent(tx *Transaction, session *core.SessionRecord, parent *string) error {
 	if err := captureSessionEnvironment(tx, session, parent); err != nil {
 		return err
 	}
@@ -1507,7 +1606,7 @@ func relativizeCheckpointArchivePaths(connection Queryer, sessionsRoot string) e
 	return nil
 }
 
-func replaceCheckpoint(tx *sql.Tx, session *core.SessionRecord, sessionsRoot string) error {
+func replaceCheckpoint(tx *Transaction, session *core.SessionRecord, sessionsRoot string) error {
 	if _, err := tx.Exec("DELETE FROM session_checkpoints WHERE session_id = ?1", session.ID); err != nil {
 		return err
 	}
@@ -1630,7 +1729,7 @@ func blobColumn(value []byte) any {
 	return value
 }
 
-func insertTarget(tx *sql.Tx, sessionID string, target core.TargetLocator, machineID *core.MachineID) error {
+func insertTarget(tx *Transaction, sessionID string, target core.TargetLocator, machineID *core.MachineID) error {
 	if err := validateTargetForStore(target, sessionID); err != nil {
 		return err
 	}
@@ -1911,7 +2010,7 @@ func decodeTargetInner(row []any, start int, sessionID string) (core.TargetLocat
 // read-write mounts are stored there as not read-only and recorded again in
 // session_mount_access. Older builds rewrite session_mounts without touching
 // that table, which is what keeps the read-write choice.
-func replaceMounts(tx *sql.Tx, sessionID string, mounts []core.AdditionalMount) error {
+func replaceMounts(tx *Transaction, sessionID string, mounts []core.AdditionalMount) error {
 	if _, err := tx.Exec("DELETE FROM session_mounts WHERE session_id = ?1", sessionID); err != nil {
 		return err
 	}
@@ -2544,7 +2643,7 @@ func decodeSession(row []any, interns *sessionInterns) (*core.SessionRecord, err
 		return nil, err
 	}
 	if kind != nil && record.LastError != nil {
-		record.SetLastFailure(core.SessionFailureKind(*kind), *record.LastError)
+		record.LastFailure = &core.KindedSessionFailure{Kind: core.SessionFailureKind(*kind), Text: *record.LastError}
 		if record.LastFailure.Words, err = decodeOptionalColumnJSON[l10n.Message](row, 43); err != nil {
 			return nil, err
 		}
@@ -2734,7 +2833,7 @@ func RecordOperatorAwayWorkerProtocol(session string, expectedGeneration uint64,
 // updateContainerRequests: only explicit dialog choices change next-creation
 // requests. A nil allocation leaves it as it is; a pointer to a nil
 // allocation clears it. A nil mounts leaves the mounts as they are.
-func updateContainerRequests(tx *sql.Tx, sessionID string, allocation *core.SessionResourceAllocation, mounts *[]core.AdditionalMount) error {
+func updateContainerRequests(tx *Transaction, sessionID string, allocation *core.SessionResourceAllocation, mounts *[]core.AdditionalMount) error {
 	if allocation != nil {
 		var encoded any
 		if *allocation != nil {

@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -28,16 +27,17 @@ func acquireRootOwner(root string, lockFD *int32, loginEnvironmentReady bool) (*
 	if lockFD != nil {
 		owner, err = worker.WorkerRootOwnerFromReexec(root, int(*lockFD))
 	} else {
-		owner, err = worker.WorkerRootOwnerAcquire(root)
+		owner, err = worker.WorkerRootOwnerAcquirePublished(root)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if err := owner.PrepareStartup(loginEnvironmentReady); err != nil {
-		owner.Release()
-		return nil, err
-	}
+
 	return owner, nil
+}
+
+func prepareRootOwner(owner *worker.WorkerRootOwner, reexec bool) error {
+	return owner.PrepareStartup(reexec)
 }
 
 // bootstrapLoginEnvironmentReexec discovers the target's login environment
@@ -75,6 +75,7 @@ func bootstrapLoginEnvironmentReexec(command workerCommand, needsLogin bool, own
 		if err != nil {
 			return err
 		}
+		worker.ConsumeWorkerTelemetry(&launch)
 		// On a container target the worker's own environment is the image's
 		// declared `ENV`, which a minimal-seed login shell cannot reproduce.
 		// Restore it before the deliberate target settings, which win. This
@@ -113,7 +114,7 @@ func bootstrapLoginEnvironmentReexec(command workerCommand, needsLogin bool, own
 		}
 	}
 	if push, ok := command.(workerCommandPushBranch); ok {
-		launch, err := core.WorkerLaunchConfigRead(filepath.Join(push.root, "launch.json"))
+		launch, err := branchExportSettings(push.root)
 		if err != nil {
 			return fmt.Errorf("load branch export target settings; %s: %w", worker.SessionSetupGuidance, err)
 		}
@@ -130,6 +131,8 @@ func bootstrapLoginEnvironmentReexec(command workerCommand, needsLogin bool, own
 	// The worker consumes this setting from its launch map. It never enters
 	// the process environment where subprocesses could inherit it.
 	delete(environment, core.FastinoKeyEnvironment)
+	delete(environment, core.WorkerTelemetryCapture)
+	delete(environment, core.WorkerTelemetryConsent)
 	delete(environment, core.SessionGitConfigIncludePath)
 	// The reliability lab's crash hooks run inside the worker after this
 	// environment-isolating re-exec. Carry only those feature-gated test
@@ -175,4 +178,15 @@ func bootstrapLoginEnvironmentReexec(command workerCommand, needsLogin bool, own
 		}
 	}
 	return fmt.Errorf("start worker with target login environment: %w", execErr)
+}
+
+func branchExportSettings(root string) (core.WorkerLaunchConfig, error) {
+	if err := worker.SettleStandaloneRoot(root); err != nil {
+		return core.WorkerLaunchConfig{}, err
+	}
+	path, err := core.CurrentLocalWorkerSettingsPath(root)
+	if err != nil {
+		return core.WorkerLaunchConfig{}, err
+	}
+	return core.WorkerLaunchConfigRead(path)
 }

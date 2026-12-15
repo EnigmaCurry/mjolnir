@@ -360,6 +360,8 @@ test('move prepares against a destination and confirms with the preparation', as
     await expect(page.getByRole('heading', { name: 'Move session' }).first()).toBeVisible();
 
     await page.getByLabel('Target').selectOption('pod');
+    await page.getByRole('button', { name: 'Auto (fake)', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Auto (fake) → p1' })).toBeVisible();
     await page.getByRole('button', { name: 'Prepare move' }).click();
     await expect(page.getByText('Checked before the move')).toBeVisible();
     await expect(page.getByText('Same host — no network transfer')).toBeVisible();
@@ -371,10 +373,14 @@ test('move prepares against a destination and confirms with the preparation', as
       subagents: { mode: 'native' },
     });
 
+    const selectionChecks = server.requests('POST', '/api/v1/profiles/select').length;
     await page.getByRole('button', { name: 'Confirm move' }).click();
     await expect.poll(() => postedActions(server).filter(body => body.action === 'move').length).toBe(1);
+    expect(server.requests('POST', '/api/v1/profiles/select')).toHaveLength(selectionChecks);
     const move = postedActions(server).find(body => body.action === 'move');
+    expect(move.request.expected_provider).toEqual({ Other: 'fake' });
     expect(move.request.preparation.fingerprint).toBe('fp-1');
+    expect(move.request.preparation.selection.profile_id).toBe('p1');
     expect(move.request.acknowledge_interruption).toBe(false);
     await guards.assertClean();
   } finally {
@@ -474,10 +480,10 @@ test('targets and quota render readings and post their refresh actions', async (
     await page.goto(`${server.url}/#quota`);
     await expect(page.getByRole('heading', { name: 'Quota' }).first()).toBeVisible();
     await expect(page.getByText('fake subscription quota')).toBeVisible();
-    await expect(page.getByText('55% used')).toBeVisible();
-    await expect(page.getByRole('progressbar', { name: 'Weekly window usage' })).toHaveAttribute(
+    await expect(page.getByText('45% remaining')).toBeVisible();
+    await expect(page.getByRole('progressbar', { name: 'Weekly window remaining' })).toHaveAttribute(
       'aria-valuenow',
-      '55',
+      '45',
     );
     await page.getByRole('button', { name: 'Refresh quota for p1' }).click();
     await expect.poll(() =>

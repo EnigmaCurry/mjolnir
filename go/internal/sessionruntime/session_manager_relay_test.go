@@ -82,7 +82,14 @@ func smIsChild(marker string) bool {
 // it.
 func smFailIfTheActorStalls(t *testing.T, reason string) {
 	t.Helper()
-	timer := time.AfterFunc(60*time.Second, func() {
+	smFailIfTheActorStallsAfter(t, 60*time.Second, reason)
+}
+
+// smFailIfTheActorStallsAfter is smFailIfTheActorStalls for a test whose own
+// waits add up to more than a minute.
+func smFailIfTheActorStallsAfter(t *testing.T, limit time.Duration, reason string) {
+	t.Helper()
+	timer := time.AfterFunc(limit, func() {
 		fmt.Fprintln(os.Stderr, reason)
 		os.Exit(101)
 	})
@@ -169,20 +176,25 @@ func smSubmit(t *testing.T, commands async.MpscSender[ActorCommand], command cor
 	return response
 }
 
-// Hard-won: e8138769: An unreachable relay must publish its error instead of self-deadlocking the dashboard.
+// Hard-won: e8138769, #2020: An unreachable relay must publish its error instead of self-deadlocking the dashboard.
 func TestUnreachableRelayPublishesErrorView(t *testing.T) {
 	const child = "MJ_TEST_UNREACHABLE_RELAY_CHILD"
 	if !smIsChild(child) {
 		smRunInIsolatedChild(t, child, "TestUnreachableRelayPublishesErrorView")
 		return
 	}
+	writer := store.InstallIsolatedTestWriter()
+	defer writer.Shutdown()
+	RegisterLeasedRelaySession()
 	// The actor's reconnect backoff runs on the bubble's clock, as it did on
 	// tokio's paused one.
 	synctest.Test(t, func(t *testing.T) {
 		// A regression in the publish path deadlocks the actor instead of
 		// returning an error, so convert a hang into a hard failure.
 		smFailIfTheActorStalls(t, "unreachable relay error view was never published")
-		actor := smStartActor(t, smTarget("hel-relay-program-that-does-not-exist"))
+		target := smTarget("hel-relay-program-that-does-not-exist")
+		target.SessionID = core.LeasedRelaySession
+		actor := smStartActor(t, target)
 		ctx := context.Background()
 		for {
 			if err := actor.view.Changed(ctx); err != nil {
@@ -204,7 +216,7 @@ func TestUnreachableRelayPublishesErrorView(t *testing.T) {
 		if !ok {
 			t.Fatal("dashboard feed received the error view")
 		}
-		if update.SessionID != "session-1" {
+		if update.SessionID != core.LeasedRelaySession {
 			t.Fatalf("session = %s", update.SessionID)
 		}
 		if update.View.Connected {
@@ -709,9 +721,20 @@ func TestAQuietSessionStopsPollingItsWorkerUntilWorkIsInFlight(t *testing.T) {
 		t.Fatalf("the fixture relay must start quiet: %s", quiet.Reason())
 	}
 
-	// The delegation connection reads the queue and acknowledges that read as
-	// it connects; count what the quiet session costs after that.
-	time.Sleep(time.Second)
+	// Connecting costs a burst of requests, which a loaded runner is still
+	// sending seconds later. It ends with both connections, the session's and
+	// the delegation queue's, waiting for changes; count what the quiet session
+	// costs after that.
+	for {
+		log, _ := os.ReadFile(filepath.Join(relayRoot, core.RelayRequestLog))
+		if strings.Count(string(log), "wait_for_change") >= 2 {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("the session never settled into its change waits:\n%s", log)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	before := smRelayRequestsLogged(relayRoot)
 	time.Sleep(3 * time.Second)
 	if idle := smRelayRequestsLogged(relayRoot) - before; idle > 6 {

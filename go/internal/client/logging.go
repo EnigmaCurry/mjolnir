@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"math"
@@ -34,6 +35,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/logfmt"
+	"github.com/BrokkAi/mjolnir/go/internal/telemetry"
 )
 
 // RetainedLogs is the minimum number of logs retained per kind.
@@ -215,12 +217,18 @@ var panicLogWriter atomic.Pointer[rotatingLogFile]
 func PanicLog(reason string) {
 	core.DiagnosticStderr("%s", reason)
 	if writer := panicLogWriter.Load(); writer != nil {
-		file, err := os.OpenFile(writer.currentPath(), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+		writer.mu.Lock()
+		err := writer.file.initialize()
+		var file *os.File
+		if err == nil {
+			file, err = os.OpenFile(writer.file.path, os.O_WRONLY|os.O_APPEND, 0o600)
+		}
+		writer.mu.Unlock()
 		if err != nil {
 			core.DiagnosticStderr("Mjolnir could not open panic log: %s", err)
 			return
 		}
-		if _, err := file.Write([]byte(core.FormatChronoRFC3339(time.Now()) + " " + reason + "\n")); err != nil {
+		if _, err := file.Write([]byte(core.FormatChronoRFC3339(time.Now()) + " " + logfmt.FormatMessage(reason) + "\n")); err != nil {
 			core.DiagnosticStderr("Mjolnir could not write panic log: %s", err)
 		}
 		if err := file.Close(); err != nil {
@@ -233,26 +241,51 @@ func PanicLog(reason string) {
 // out of space; it keeps trying to create the log on later lines instead of
 // making a diagnostic file a prerequisite for daemon startup.
 type deferredLogFile struct {
-	path string
-	file *os.File
+	path            string
+	file            *os.File
+	remainingHeader string
 }
 
 // Write creates the file owner-only on the first write. The descriptor
 // remains valid after ENOSPC and is not replaced.
 func (f *deferredLogFile) Write(bytes []byte) (int, error) {
+	err := f.initialize()
+	if err != nil {
+		return 0, err
+	}
+	return f.file.Write(bytes)
+}
+
+// initialize completes the header before any payload is written.
+func (f *deferredLogFile) initialize() error {
 	if f.file == nil {
 		if parent := filepath.Dir(f.path); parent != f.path {
 			if err := os.MkdirAll(parent, 0o777); err != nil {
-				return 0, err
+				return err
 			}
 		}
-		file, err := os.OpenFile(f.path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+		file, err := os.OpenFile(f.path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|os.O_APPEND, 0o600)
+		if errors.Is(err, fs.ErrExist) {
+			file, err = os.OpenFile(f.path, os.O_WRONLY|os.O_APPEND, 0o600)
+		} else if err == nil {
+			f.remainingHeader = core.DiagnosticLogHeader
+		}
 		if err != nil {
-			return 0, err
+			return err
 		}
 		f.file = file
 	}
-	return f.file.Write(bytes)
+	if f.remainingHeader != "" {
+		n, err := f.file.Write([]byte(f.remainingHeader))
+		f.remainingHeader = f.remainingHeader[n:]
+		if err != nil {
+			return err
+		}
+		if f.remainingHeader != "" {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
 }
 
 // Flush is std::fs::File's flush, which has nothing buffered to write: it
@@ -261,8 +294,8 @@ func (f *deferredLogFile) Flush() error {
 	return nil
 }
 
-// rotatingLogFile is touched only by the log worker. The mutex protects its
-// published path, never the descriptor.
+// rotatingLogFile serializes segment selection and initialization with panic
+// logging, but does not hold the mutex while writing a normal record.
 type rotatingLogFile struct {
 	directory  string
 	kind       ProcessKind
@@ -282,6 +315,7 @@ func (f *rotatingLogFile) currentPath() string {
 }
 
 func (f *rotatingLogFile) Write(b []byte) (int, error) {
+	f.mu.Lock()
 	now := f.now().UTC()
 	if now.Format("2006-01-02") != f.opened.Format("2006-01-02") {
 		if f.file.file != nil {
@@ -297,12 +331,19 @@ func (f *rotatingLogFile) Write(b []byte) (int, error) {
 		f.file = &deferredLogFile{path: path}
 		f.opened = now
 	}
-	n, err := f.file.Write(b)
-	if f.file.file != nil && f.currentPath() != f.file.path {
-		path := f.file.path
-		f.mu.Lock()
-		f.path = path
+	if err := f.file.initialize(); err != nil {
 		f.mu.Unlock()
+		return 0, err
+	}
+	file := f.file.file
+	path := f.file.path
+	rotated := f.path != path
+	if rotated {
+		f.path = path
+	}
+	f.mu.Unlock()
+	n, err := file.Write(b)
+	if rotated {
 		if pruneErr := pruneLogsForRotation(f.directory, RetainedLogs-1, path); pruneErr != nil {
 			core.DiagnosticStderr("Mjolnir could not prune diagnostic logs: %s", pruneErr)
 		}
@@ -344,14 +385,18 @@ func StartControllerLog(command string, kind ProcessKind) (*ControllerLog, error
 	}
 	panicLogWriter.CompareAndSwap(nil, rotating)
 	filter, filterError := envFilter("info")
-	handler, err := logfmt.NewTracingHandler(filter, writer)
+	handler, err := logfmt.NewControllerHandler(filter, writer)
 	if err != nil {
 		return nil, fmt.Errorf("install Mjolnir log subscriber: %w", err)
 	}
 	if !controllerLogInstalled.CompareAndSwap(false, true) {
 		return nil, errors.New("install Mjolnir log subscriber: a global default trace dispatcher has already been set")
 	}
-	slog.SetDefault(slog.New(handler))
+	var finalHandler slog.Handler = handler
+	if kind == ProcessKindDaemon {
+		finalHandler = telemetry.NewHandler(handler, telemetry.QueueActive, core.BuildIdentity{BuildID: core.BuildID()})
+	}
+	slog.SetDefault(slog.New(finalHandler))
 	// Preserve existing RUST_LOG filters after moving this module to
 	// mj-client.
 	slog.Info("Mjolnir started",
@@ -398,7 +443,7 @@ func logFilenameAt(kind ProcessKind, now time.Time) string {
 // started under this data directory yet, or its metadata predates this
 // process.
 func currentDaemonPID(dataDir string) (uint32, bool) {
-	body, err := os.ReadFile(core.DataLayoutAt(dataDir).DaemonJSON())
+	body, err := core.ReadSharedFile(core.DataLayoutAt(dataDir).DaemonJSON())
 	if err != nil {
 		return 0, false
 	}
@@ -829,4 +874,31 @@ func RemoveFile(path string) error {
 		return &fs.PathError{Op: "remove", Path: path, Err: err}
 	}
 	return nil
+}
+
+// OldestRetainedDaemonLog reads the files left by the shared log pruner.
+func OldestRetainedDaemonLog(directory string) (time.Time, error) {
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return time.Time{}, err
+	}
+	var oldest time.Time
+	for _, entry := range entries {
+		kind, _, ok := parseLogFilename(entry.Name())
+		if !ok || kind != ProcessKindDaemon {
+			continue
+		}
+		parsed := core.ParseLogName(entry.Name())
+		if parsed == nil {
+			continue
+		}
+		started, ok := daemonLogStarted(parsed.Started)
+		if !ok {
+			continue
+		}
+		if oldest.IsZero() || started.Before(oldest) {
+			oldest = started
+		}
+	}
+	return oldest, nil
 }

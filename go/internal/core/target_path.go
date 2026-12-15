@@ -68,7 +68,7 @@ func IsAbsoluteOnHostOrTarget(path string) bool {
 // both `/` and `\` on every controller, where Path::file_name would not on a
 // POSIX one; a drive root has none.
 func ProjectFileName(path string) (string, bool) {
-	if !IsWindowsAbsolute(path) {
+	if !IsAbsoluteIncludingUNCForSSH(SshHostOsWindows, path) {
 		return pathFileName(path)
 	}
 	trimmed := strings.TrimRight(path, `/\`)
@@ -83,23 +83,18 @@ func ProjectFileName(path string) (string, bool) {
 // last `/` or `\` on every controller and keeps its root: the parent of
 // `D:/.git` is `D:/`, and a drive root has no parent.
 func ProjectParent(path string) (string, bool) {
-	if !IsWindowsAbsolute(path) {
+	if !IsAbsoluteIncludingUNCForSSH(SshHostOsWindows, path) {
 		return pathParent(path)
 	}
 	trimmed := strings.TrimRight(path, `/\`)
-	if len(trimmed) <= 2 {
+	parent := ParentForSSH(SshHostOsWindows, path)
+	if strings.HasPrefix(parent, `\\`) {
+		parent = strings.TrimRight(parent, `\`)
+	}
+	if len(parent) >= len(trimmed) {
 		return "", false
 	}
-	cut := strings.LastIndexAny(trimmed, `/\`)
-	if cut < 0 {
-		return "", false
-	}
-	prefix := trimmed[:cut]
-	if len(prefix) == 2 {
-		// `D:` alone is not a root: keep the separator.
-		return trimmed[:cut+1], true
-	}
-	return prefix, true
+	return path[:len(parent)], true
 }
 
 // IsProjectAbsolute is IsAbsoluteOnHostOrTarget, or a Windows drive path: for
@@ -210,6 +205,8 @@ func HasParentDirForSSH(os SshHostOs, path string) bool {
 }
 
 // IsAbsoluteForSSH is IsAbsolute for a target of the given operating system.
+// On Windows it accepts drive-absolute paths only; project admission and
+// cross-platform fetch rely on this restriction.
 func IsAbsoluteForSSH(os SshHostOs, path string) bool {
 	switch os {
 	case SshHostOsPosix:
@@ -218,6 +215,14 @@ func IsAbsoluteForSSH(os SshHostOs, path string) bool {
 		return IsWindowsAbsolute(path)
 	}
 	panic("unclassified SSH host os " + string(os))
+}
+
+// IsAbsoluteIncludingUNCForSSH also accepts Windows UNC paths for checkpoint restore.
+func IsAbsoluteIncludingUNCForSSH(os SshHostOs, path string) bool {
+	if os == SshHostOsWindows {
+		return windowsPathIsAbsolute(path)
+	}
+	return IsAbsoluteForSSH(os, path)
 }
 
 // TextForSSH is Text for a target of the given operating system: a Windows
@@ -230,6 +235,19 @@ func TextForSSH(os SshHostOs, path string) string {
 		return strings.ReplaceAll(path, "/", `\`)
 	}
 	panic("unclassified SSH host os " + string(os))
+}
+
+// ComponentsForSSH splits a target path without discarding dot components.
+// Empty components from roots and repeated separators are omitted.
+func ComponentsForSSH(os SshHostOs, path string) []string {
+	switch os {
+	case SshHostOsPosix:
+		return strings.FieldsFunc(path, func(r rune) bool { return r == '/' })
+	case SshHostOsWindows:
+		return strings.FieldsFunc(path, func(r rune) bool { return r == '/' || r == '\\' })
+	default:
+		panic("unclassified SSH host os " + string(os))
+	}
 }
 
 // ParentForSSH returns the target-side parent using the target's separators.
@@ -611,7 +629,7 @@ func rustPathPush(base, part string) string {
 			return part
 		}
 		if part != "" && isPathSeparator(part[0]) {
-			return filepath.VolumeName(base) + part
+			return rootedOnVolume(filepath.VolumeName(base), part)
 		}
 		if base != "" && !isPathSeparator(base[len(base)-1]) {
 			base += `\`
@@ -633,7 +651,7 @@ func rustPathPushForOS(base, part string, windows bool) string {
 			return part
 		}
 		if part != "" && isPathSeparatorForOS(part[0], true) {
-			return strings.ReplaceAll(base[:windowsVolumeNameLen(base)], "/", `\`) + part
+			return rootedOnVolume(strings.ReplaceAll(base[:windowsVolumeNameLen(base)], "/", `\`), part)
 		}
 		if base != "" && !isPathSeparatorForOS(base[len(base)-1], true) {
 			base += `\`
@@ -647,6 +665,16 @@ func rustPathPushForOS(base, part string, windows bool) string {
 		base += "/"
 	}
 	return base + part
+}
+
+// rootedOnVolume puts the rooted `part` on a Windows `volume`. Windows takes a
+// verbatim `\\?\` path as written, where `/` does not separate, so what follows
+// that prefix is written with `\`.
+func rootedOnVolume(volume, part string) string {
+	if strings.HasPrefix(volume, `\\?\`) {
+		part = strings.ReplaceAll(part, "/", `\`)
+	}
+	return volume + part
 }
 
 // pathParent is Rust's `Path::parent`: the text before the last component,

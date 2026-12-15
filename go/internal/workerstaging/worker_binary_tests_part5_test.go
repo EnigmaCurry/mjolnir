@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/sessiontypes"
@@ -134,89 +135,6 @@ func TestStageKimiProfilePreservesDeviceIdentity(t *testing.T) {
 	}
 	if !isFile(filepath.Join(staged, "credentials/kimi-code.json")) {
 		t.Fatal("the login was not staged")
-	}
-}
-
-func TestStagedKimiProfileBindsHistoryToolsToTheTargetRuntime(t *testing.T) {
-	home := t.TempDir()
-	original := map[string]any{
-		"mcpServers": map[string]any{
-			"user-server": map[string]any{"command": "user-mcp", "args": []any{"serve"}},
-		},
-		"userSetting": true,
-	}
-	originalBody, err := json.MarshalIndent(original, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeFixture(t, filepath.Join(home, "mcp.json"), originalBody)
-	staged := t.TempDir()
-	profile := core.NewHarnessProfile(core.HarnessKindKimi, home)
-	if err := StageProfile(&profile, core.SkillSourcesForHome(profile.Home), staged); err != nil {
-		t.Fatal(err)
-	}
-	socket := "/var/lib/hel/workers/session/control.sock"
-	memory := core.ProjectMemoryLaunchConfig{
-		HistorySocket:   &socket,
-		ProjectKey:      "project",
-		Root:            "/var/lib/hel/profiles/session/projects/project/memory",
-		RepositoryRoots: map[string]string{},
-		MCPDelivery:     core.ProjectMemoryMcpDeliveryHarnessProfile,
-	}
-
-	if err := ConfigureKimiHistoryMCP(staged, "/var/lib/hel/workers/session", memory.HistorySocket); err != nil {
-		t.Fatal(err)
-	}
-
-	configured := readJSONFile(t, filepath.Join(staged, "mcp.json"))
-	if configured["userSetting"] != true || jsonAt(configured, "mcpServers", "user-server", "command") != "user-mcp" {
-		t.Fatalf("%v", configured)
-	}
-	if !jsonEquals(t, jsonAt(configured, "mcpServers", "mj-memory"), `{
-            "transport": "stdio",
-            "command": "/var/lib/hel/workers/session/hel",
-            "args": [
-                "worker",
-                "memory-mcp",
-                "--history-socket",
-                "/var/lib/hel/workers/session/control.sock"
-            ],
-            "runtime_id": "local"
-        }`) {
-		t.Fatalf("%v", jsonAt(configured, "mcpServers", "mj-memory"))
-	}
-	if readFixture(t, filepath.Join(home, "mcp.json")) != string(originalBody) {
-		t.Fatal("the controller-side Kimi profile must remain unchanged")
-	}
-}
-
-func TestStagedKimiHistoryMcpResolvesSSHPathsFromTargetHome(t *testing.T) {
-	staged := t.TempDir()
-	socket := ".local/share/hel/workers/session/control.sock"
-	memory := core.ProjectMemoryLaunchConfig{
-		HistorySocket:   &socket,
-		ProjectKey:      "project",
-		Root:            ".local/share/hel/profiles/session/projects/project/memory",
-		RepositoryRoots: map[string]string{},
-		MCPDelivery:     core.ProjectMemoryMcpDeliveryHarnessProfile,
-	}
-
-	if err := ConfigureKimiHistoryMCP(staged, ".local/share/hel/workers/session", memory.HistorySocket); err != nil {
-		t.Fatal(err)
-	}
-
-	server := jsonAt(readJSONFile(t, filepath.Join(staged, "mcp.json")), "mcpServers", "mj-memory")
-	if jsonAt(server, "command") != "sh" || jsonAt(server, "runtime_id") != "local" {
-		t.Fatalf("%v", server)
-	}
-	if !jsonEquals(t, jsonAt(server, "args"), `[
-            "-c",
-            "exec \"$HOME/$1\" worker memory-mcp --history-socket \"$HOME/$2\"",
-            "mj-memory",
-            ".local/share/hel/workers/session/hel",
-            ".local/share/hel/workers/session/control.sock"
-        ]`) {
-		t.Fatalf("%v", server)
 	}
 }
 
@@ -943,12 +861,21 @@ func TestAnUnchangedWorkerSourceIsNotReadAgainWhenPinning(t *testing.T) {
 
 	// Damage the pinned copy without changing its length. A pin that read
 	// the source or re-hashed the copy would notice; the indexed one does
-	// not.
+	// not. Move mtime explicitly past the coarse filesystem clock tick so the
+	// overwrite cannot share the pin's identity by landing in the same tick.
 	info, err := os.Stat(source)
 	if err != nil {
 		t.Fatal(err)
 	}
+	pinnedInfo, err := os.Stat(first)
+	if err != nil {
+		t.Fatal(err)
+	}
 	writeFixture(t, first, make([]byte, info.Size()))
+	damagedTime := pinnedInfo.ModTime().Add(time.Hour)
+	if err := os.Chtimes(first, damagedTime, damagedTime); err != nil {
+		t.Fatal(err)
+	}
 	if _, ok := IndexedPinnedWorker(cache, first); ok {
 		t.Fatal("a damaged copy is still indexed")
 	}
@@ -1435,6 +1362,15 @@ func checkLocalReloadCandidateFiles(t *testing.T) {
 	}
 	if got := readFixture(t, filepath.Join(root, "launch.json")); got != "live" {
 		t.Fatal(got)
+	}
+	writeFixture(t, filepath.Join(root, core.WorkerLaunchStateFile), []byte(`{"revision":1}`))
+	if err := InstallReloadCandidate(core.ProcessExecutor{}, &locator, "test-session", root, "fenced", manifest, StagedWorkerProfile{
+		Launch: launch, Ownership: launch, Profile: stage,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readFixture(t, filepath.Join(root, core.FencedReloadCandidatesDir, "fenced", core.FencedWorkerSettingsFile)); got != "candidate" {
+		t.Fatalf("fenced settings: %q", got)
 	}
 }
 

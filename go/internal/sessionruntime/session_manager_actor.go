@@ -444,6 +444,7 @@ type sessionActor struct {
 	lifecycle         ActorLifecycle
 	deferredSubmits   []DeferredSubmit
 	nextLeaseID       uint64
+	crashReports      *crashReportOwner
 	reviewerTasks     *async.JoinSet[struct{}]
 	// reviewerConnections and reviewerTails are keyed by role.
 	reviewerConnections map[reviewerKey]*cachedRelayClient
@@ -475,6 +476,7 @@ type sessionActor struct {
 	memory              syncTask
 	memoryPending       bool
 	livePending         *string
+	lastKeepS3Error     string
 	liveFailures        uint32
 	liveRetryAt         time.Time
 	finalPending        []pendingFinalSync
@@ -493,6 +495,8 @@ func runSessionActorInner(ctx context.Context, target sessiontypes.RelaySessionT
 	actor := newSessionActor(ctx, target, commands, releases, retirement, viewTx, updates, workerRecovery)
 	defer commands.Close()
 	defer updates.Release()
+	// Even an actor panic must finish its crash task before replacement.
+	defer actor.crashReports.stop()
 	actor.run()
 }
 
@@ -505,6 +509,8 @@ func (a *sessionActor) reconnectDelayBase() time.Duration {
 
 // newSessionActor is the state of an actor that has not run yet.
 func newSessionActor(ctx context.Context, target sessiontypes.RelaySessionTarget, commands *ActorCommandQueue, releases *async.Unbounded[ReturnedConnection], retirement *async.WatchReceiver[bool], viewTx *async.WatchSender[client.ManagedSessionView], updates CoalescedUpdateSender, workerRecovery *async.WatchReceiver[*sessiontypes.WorkerRecoveryPlan]) *sessionActor {
+	crashReports := newCrashReportOwner(ctx, target.SessionID)
+	ctx = context.WithValue(ctx, crashReportOwnerKey{}, crashReports)
 	reviewerContext, reviewerCancel := context.WithCancel(ctx)
 	storageChanged, stopStorage := targetsStorageSubscribe()
 	return &sessionActor{
@@ -520,6 +526,7 @@ func newSessionActor(ctx context.Context, target sessiontypes.RelaySessionTarget
 		credentialsOwed:     true,
 		nextCPURead:         time.Now(),
 		nextLeaseID:         1,
+		crashReports:        crashReports,
 		reviewerTasks:       async.NewJoinSet[struct{}](),
 		reviewerConnections: map[reviewerKey]*cachedRelayClient{},
 		reviewerTails:       map[reviewerKey]*async.OneshotReceiver[struct{}]{},
@@ -667,6 +674,10 @@ func (a *sessionActor) beginPass() bool {
 	scheduleMemorySync(&a.target, a.connection, a.memorySlot, &a.memory, &a.memoryPending)
 	wasIdle := a.memory.task == nil
 	repositoryProvider, hasProvider := a.updates.SyncRepositories.Get()
+	var keepS3Provider KeepS3SyncProvider
+	if a.updates.KeepS3Sync != nil {
+		keepS3Provider, _ = a.updates.KeepS3Sync.Get()
+	}
 	var protocol *uint32
 	if a.connection != nil {
 		version := a.connection.ProtocolVersion()
@@ -687,19 +698,19 @@ func (a *sessionActor) beginPass() bool {
 		pendingTrigger = &finalTrigger
 	}
 	resultTx, resultRx := async.NewOneshot[async.Result[*FinalSyncReceipt]]()
-	var projection *async.Unbounded[ProjectionRequest]
+	isFinal := len(a.finalPending) > 0
+	projection := a.projection
 	var selectedRepositories *[]core.SyncRepository
 	historyOnly := false
 	finalCoversLive := false
 	var caller context.Context
-	if len(a.finalPending) > 0 {
+	if isFinal {
 		caller = a.finalPending[0].ctx
-		projection = a.projection
 		selectedRepositories = a.finalPending[0].repositories
 		historyOnly = a.finalPending[0].historyOnly
 		finalCoversLive = !historyOnly && selectedRepositories == nil
 	}
-	coversLive := len(a.finalPending) == 0 || finalCoversLive
+	coversLive := !isFinal || finalCoversLive
 	if a.liveSyncReady(time.Now()) {
 		scheduleLiveSync(liveSyncWorker{target: &a.target, protocol: protocol, caller: caller}, a.memorySlot, &a.memory, pendingTrigger,
 			func(ctx context.Context, target sessiontypes.RelaySessionTarget, guard *core.ProjectMemorySyncGuard, trigger string) error {
@@ -719,7 +730,7 @@ func (a *sessionActor) beginPass() bool {
 					if provided.Err != nil {
 						return nil, provided.Err
 					}
-					if projection != nil {
+					if isFinal {
 						publication, err := runFinalLiveSync(ctx, &target, guard, trigger, provided.Value, historyOnly, projection)
 						if err != nil {
 							return nil, err
@@ -731,13 +742,13 @@ func (a *sessionActor) beginPass() bool {
 							SyncExclusion:       guard,
 						}, nil
 					}
-					_, err = RunLiveSync(ctx, &target, guard, trigger, provided.Value)
+					_, err = runOrdinaryLiveSync(ctx, &target, guard, trigger, provided.Value, projection, keepS3Provider)
 					return nil, err
 				}()
 				// The receipt carries the exclusion on; every other end releases
 				// it here, as dropping the guard does.
 				// Record the outcome while this sync still owns the exclusion.
-				a.liveLastError.report(target.SessionID, err, coversLive)
+				a.reportLiveSyncOutcome(target.SessionID, err, coversLive)
 				sent := resultTx.Send(async.Result[*FinalSyncReceipt]{Value: receipt, Err: err})
 				if receipt == nil || !sent {
 					guard.Release()
@@ -1017,7 +1028,7 @@ func (a *sessionActor) handle(event actorEvent) (stop bool) {
 	case evAborted, evCommandClosed:
 		return true
 	case evProjection:
-		event.request.Reply.Send(a.catchUpForFinalSync(event.request.Ordinal))
+		event.request.Reply.Send(a.catchUpForLiveSync(event.request.Ordinal))
 	case evActivity:
 		return a.handleActivity(event.activity)
 	case evOwnerChanged:
@@ -1060,20 +1071,23 @@ func (a *sessionActor) handle(event actorEvent) (stop bool) {
 	return false
 }
 
-// catchUpForFinalSync catches the projection up to ordinal for a final live
-// sync, which reads the projection the actor owns.
-func (a *sessionActor) catchUpForFinalSync(ordinal uint64) error {
+// catchUpForLiveSync catches the projection up to ordinal before a live sync
+// publishes, so every published mirror satisfies capture_ordinal <= frontier.
+func (a *sessionActor) catchUpForLiveSync(ordinal uint64) error {
 	if a.lifecycle.IsLeased() {
-		return errors.New("session connection is leased during final live sync")
+		return errors.New("session connection is leased during live sync")
 	}
 	if a.connection == nil {
-		return errors.New("session connection is unavailable during final live sync")
+		return errors.New("session connection is unavailable during live sync")
+	}
+	if a.connection.Materialized.AppliedEventOrdinal >= ordinal {
+		return nil
 	}
 	if _, err := a.connection.SyncInPlace(a.ctx); err != nil {
-		return fmt.Errorf("catch up projection for final live sync: %w", err)
+		return fmt.Errorf("catch up projection for live sync: %w", err)
 	}
 	if applied := a.connection.Materialized.AppliedEventOrdinal; applied < ordinal {
-		return fmt.Errorf("projection reached ordinal %d but final live sync requires %d", applied, ordinal)
+		return fmt.Errorf("projection reached ordinal %d but live sync requires %d", applied, ordinal)
 	}
 	return nil
 }
@@ -1214,6 +1228,14 @@ func (a *sessionActor) deliver(submission DeferredSubmit) {
 	DeliverSubmit(a.ctx, &a.target, &a.connection, submission, a.viewTx, a.updates, &a.repairWaiting)
 }
 
+func (a *sessionActor) reportLiveSyncOutcome(sessionID string, err error, coversLive bool) {
+	var keepErr *keepS3SyncError
+	if errors.As(err, &keepErr) {
+		err = nil
+	}
+	a.liveLastError.report(sessionID, err, coversLive)
+}
+
 func (a *sessionActor) handleMemoryDone(taskErr error) {
 	a.memory.task = nil
 	if result := a.liveResult; result != nil {
@@ -1229,12 +1251,28 @@ func (a *sessionActor) handleMemoryDone(taskErr error) {
 		a.finalCoversLive = false
 		a.finalCoveredPending = nil
 		if answer.Err == nil {
+			a.lastKeepS3Error = ""
 			if reply == nil || coversLive {
 				a.liveFailures = 0
 				a.liveRetryAt = time.Time{}
 			}
 			if reply != nil && coveredPending != nil && a.livePending == coveredPending {
 				a.livePending = nil
+			}
+		} else if keepErr := (*keepS3SyncError)(nil); errors.As(answer.Err, &keepErr) {
+			if msg := keepErr.Error(); msg != a.lastKeepS3Error {
+				slog.Warn("EC2 keep S3 sync failed; retrying with backoff while the published live mirror remains intact", "session_id", a.target.SessionID, "error", msg)
+				a.lastKeepS3Error = msg
+			}
+			if reply == nil && !isSyncCancelled(answer.Err) {
+				if a.liveFailures < ^uint32(0) {
+					a.liveFailures++
+				}
+				if a.livePending == nil {
+					trigger := "keep_s3_retry"
+					a.livePending = &trigger
+					a.liveRetryAt = time.Now().Add(reconnectDelay(a.reconnectDelayBase(), a.liveFailures))
+				}
 			}
 		} else if reply == nil && !isSyncCancelled(answer.Err) {
 			if a.liveFailures < ^uint32(0) {
@@ -1264,7 +1302,8 @@ func (a *sessionActor) handleMemoryDone(taskErr error) {
 		a.memory.cancel()
 		a.memory.cancel = nil
 	}
-	if taskErr != nil {
+	var keepErr *keepS3SyncError
+	if taskErr != nil && !errors.As(taskErr, &keepErr) {
 		slog.Warn("project-memory synchronization task failed", "session_id", a.target.SessionID, "error", taskErr)
 	}
 }
@@ -1509,6 +1548,11 @@ func (a *sessionActor) tickFailed(err error) (stop bool) {
 			kind = wiretypes.ViewErrorKindProjectionIntegrity
 		}
 		a.publishFailure(&wiretypes.ViewError{Kind: kind, Message: detail})
+		if !deterministic && a.updates.SessionUnreachable != nil {
+			if notify, ok := a.updates.SessionUnreachable.Get(); ok && notify != nil {
+				go notify(id)
+			}
+		}
 	}
 	// A session whose record has reached a terminal state is never coming
 	// back on this actor. Without this the actor reconnects to a socket that
@@ -1737,6 +1781,12 @@ func (a *sessionActor) handleCommand(command ActorCommand) (stop bool) {
 		}
 	}
 	switch command := command.(type) {
+	case ActorCommandTriggerLiveSync:
+		if len(a.finalPending) == 0 {
+			trigger := command.Trigger
+			a.livePending = &trigger
+			a.liveRetryAt = time.Time{}
+		}
 	case ActorCommandFinalLiveSync:
 		a.finalPending = append(a.finalPending, pendingFinalSync{
 			ctx:          command.Context,
@@ -2292,6 +2342,7 @@ func (a *sessionActor) leaseUnverified(command ActorCommandLease, mode LeaseMode
 		Operational:          core.NewSharedSnapshot(status),
 		historyJobs:          async.NewJoinSet[core.HistoryResult](),
 		historyActive:        map[string]async.AbortHandle{},
+		historyFailed:        map[string]struct{}{},
 		guardianJobs:         async.NewJoinSet[core.GuardianReviewResult](),
 		guardianActive:       map[string]struct{}{},
 		lifetime:             lifetime,
@@ -2470,12 +2521,14 @@ func (c *cachedRelayClient) closeWhenIdle() {
 // every request it will never answer.
 func (a *sessionActor) shutdown() {
 	id := a.target.SessionID
+	a.crashReports.stop()
 	a.updates.CredentialWakes.InvalidateProfile(id)
 	// Retirement cancels the sync; the task keeps the slot until all
 	// already-started blocking filesystem work has completed.
 	if a.memory.cancel != nil {
 		a.memory.cancel()
 	}
+	a.projection.Close()
 	if task := a.memory.task; task != nil {
 		live := a.liveResult
 		go func() {
@@ -2798,11 +2851,14 @@ func SubmitActorCommand(ctx context.Context, gate *core.RecoveryGate, target *se
 			}
 			sessionID := target.SessionID
 			var key *string
+			var checkCommandID string
+			var checkCommand core.RelayCommand
 			if !beforeConnect {
 				key = mailboxKey
+				checkCommandID, checkCommand = commandID, command
 			}
 			reading := core.SpawnBlocking(func() async.Result[store.ActorSubmissionSnapshot] {
-				snapshot, err := store.ActorSubmissionCheck(sessionID, key)
+				snapshot, err := store.ActorSubmissionCheckForCommand(sessionID, key, checkCommandID, checkCommand)
 				return async.Result[store.ActorSubmissionSnapshot]{Value: snapshot, Err: err}
 			})
 			read, err := reading.Join(ctx)
@@ -2833,6 +2889,19 @@ func SubmitActorCommand(ctx context.Context, gate *core.RecoveryGate, target *se
 						prior = *firstError
 					}
 					return 0, fmt.Errorf("relay command %s prevented by mailbox state (%s) after: %s", commandID, mailboxSubmissionStateDebug(status), prior)
+				}
+			}
+			if snapshot.Command != nil {
+				switch status := snapshot.Command.(type) {
+				case store.CommandSubmissionStateAccepted:
+					return status.Value, nil
+				case store.CommandSubmissionStateUnverifiable:
+					return 0, &RelayRejected{Err: core.RelayProtocolError{Code: core.RelayErrorCodeInvalidState, Retryable: false, Message: store.UnverifiableLegacyCommandMessage}}
+				case store.CommandSubmissionStateConflict:
+					return 0, &RelayRejected{Err: core.RelayProtocolError{Code: core.RelayErrorCodeInvalidRequest, Retryable: false, Message: store.CommandIDConflictMessage}}
+				case store.CommandSubmissionStatePending:
+				case store.CommandSubmissionStateDeliveredWithoutOrdinal:
+					return 0, &RelayRejected{Err: core.RelayProtocolError{Code: core.RelayErrorCodeInvalidState, Retryable: false, Message: store.DeliveredWithoutOrdinalMessage}}
 				}
 			}
 			if !beforeConnect && mailboxKey != nil {
@@ -3207,6 +3276,17 @@ func syncConnectionOnce(ctx context.Context, gate *core.RecoveryGate, target *se
 		snapshot := fresh.Snapshot()
 		if err := observeWorkerReadiness(ctx, target, &snapshot, observation); err != nil {
 			return nil, err
+		}
+		if owner, ok := ctx.Value(crashReportOwnerKey{}).(*crashReportOwner); ok && fresh.Client.ProtocolVersion() >= core.RelayCrashReportsProtocol {
+			page, err := fresh.Client.CrashReports(ctx, []string{}, "")
+			if err != nil {
+				if fresh.Client.abandoned != nil || RelayTransportDeadMarks(err) || ctx.Err() != nil {
+					return nil, err
+				}
+				slog.Warn("could not read session worker crashes; reports remain for the next attachment", "session_id", target.SessionID, "error", err)
+			} else if len(page.Reports) != 0 {
+				owner.start(*target, page)
+			}
 		}
 		*connection = fresh
 		installed = true

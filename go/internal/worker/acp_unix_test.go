@@ -84,6 +84,7 @@ for line in sys.stdin:
             'modes':{'currentModeId':'default','availableModes':[{'id':m,'name':m} for m in ('default','acceptEdits','plan','auto')]}}})
         update({'sessionUpdate':'async_task_spawned','taskType':'turn','asyncTaskId':'live-turn'})
         update({'sessionUpdate':'agent_message_chunk', 'content':{'type':'text','text':'live reply'}})
+        update({'sessionUpdate':'agent_message_chunk', 'content':{'type':'text','text':'trace-end'}})
         continue
     else:
         result = {}
@@ -96,18 +97,23 @@ for line in sys.stdin:
 		// handler runs, which is the order that exposed the race.
 		eventsQueue := newRuntimeEventQueue(1)
 		events := eventsQueue.rx
-		spec := acpTestsSpec(core.HarnessKindClaude, "python3", temp)
+		spec := acpTestsSpec(core.HarnessKindClaude, core.TestPython(), temp)
 		spec.Args = []string{script}
 		spec.ResumeSession = acpTestsStringPointer("native")
 		spec.NativeSessionHistory = NativeSessionHistoryMayHaveHistory
 		runner := acpTestsStartRun(spec, requests, eventsQueue)
+		defer func() {
+			requests.rx.Close()
+			runner.abort()
+			acpTestsDrain(events, runner)
+			runner.waitBriefly(ioTimeout)
+		}()
 		time.Sleep(500 * time.Millisecond)
 		var trace []string
+	tracing:
 		for {
-			event, closed, timedOut := acpTestsNext(events, runner, 2*time.Second)
-			if closed || timedOut {
-				break
-			}
+			event := acpTestsExpectEvent(t, events, runner, 10*time.Second,
+				"the runtime must emit the trace marker", "the runtime ended before the trace marker")
 			switch event := event.(type) {
 			case core.RuntimeEventAirTaskChanged:
 				if spawned, ok := event.Update.(core.AirTaskUpdateTurnSpawned); ok {
@@ -116,6 +122,9 @@ for line in sys.stdin:
 			case core.RuntimeEventSessionUpdate:
 				update, _ := acpTestsUpdateValue(t, event)
 				if text, ok := acpTestsString(acpTestsGet(update, "content", "text")); ok {
+					if text == "trace-end" {
+						break tracing
+					}
 					trace = append(trace, "text "+text)
 				}
 			case core.RuntimeEventNativeAgent:
@@ -125,10 +134,6 @@ for line in sys.stdin:
 			default:
 			}
 		}
-		requests.rx.Close()
-		runner.abort()
-		acpTestsDrain(events, runner)
-		runner.waitBriefly(ioTimeout)
 		expected := []string{"turn old-turn replayed=true"}
 		if nativeChildren {
 			expected = append(expected, "replay-commit")
@@ -196,7 +201,7 @@ for line in sys.stdin:
 		requests := newCommandChannel(4)
 		eventsQueue := newRuntimeEventQueue(64)
 		events := eventsQueue.rx
-		spec := acpTestsSpec(harness, "python3", temp)
+		spec := acpTestsSpec(harness, core.TestPython(), temp)
 		spec.Args = []string{script}
 		spec.ResumeSession = acpTestsStringPointer("native")
 		spec.NativeSessionHistory = NativeSessionHistoryMayHaveHistory
@@ -386,7 +391,7 @@ for line in sys.stdin:
 	requests := newCommandChannel(4)
 	eventsQueue := newRuntimeEventQueue(64)
 	events := eventsQueue.rx
-	spec := acpTestsSpec(core.HarnessKindCodex, "python3", temp)
+	spec := acpTestsSpec(core.HarnessKindCodex, core.TestPython(), temp)
 	spec.Args = []string{script}
 	if sendPrompt {
 		spec.NativeSessionHistory = NativeSessionHistoryLoadBeforeReplace
@@ -535,7 +540,7 @@ for line in sys.stdin:
 	requests := newCommandChannel(1)
 	eventsQueue := newRuntimeEventQueue(64)
 	events := eventsQueue.rx
-	spec := acpTestsSpec(core.HarnessKindCodex, "python3", temp)
+	spec := acpTestsSpec(core.HarnessKindCodex, core.TestPython(), temp)
 	spec.Args = []string{script}
 	spec.SubagentMCPSocket = &SubagentMcpSocket{
 		Path:                 filepath.Join(temp, "subagents.sock"),
@@ -611,8 +616,13 @@ def read():
     return json.loads(line) if line else None
 
 def write(payload):
-    sys.stdout.write(json.dumps(payload) + "\n")
-    sys.stdout.flush()
+    try:
+        sys.stdout.write(json.dumps(payload) + "\n")
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # The worker closed its end while stopping this bridge; exit cleanly
+        # rather than letting Python report an interpreter-shutdown failure.
+        os._exit(0)
 
 second = os.path.exists(marker)
 while True:
@@ -666,7 +676,7 @@ while True:
 	if err := os.MkdirAll(profile, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	spec := acpTestsSpec(core.HarnessKindKimi, "python3", temp)
+	spec := acpTestsSpec(core.HarnessKindKimi, core.TestPython(), temp)
 	spec.Args = []string{script}
 	spec.Environment = map[string]string{"KIMI_CODE_HOME": profile}
 	spec.ProjectMemory = &core.ProjectMemoryLaunchConfig{
@@ -770,7 +780,7 @@ while True:
 	requests := newCommandChannel(4)
 	eventsQueue := newRuntimeEventQueue(64)
 	events := eventsQueue.rx
-	spec := acpTestsSpec(core.HarnessKindKimi, "python3", temp)
+	spec := acpTestsSpec(core.HarnessKindKimi, core.TestPython(), temp)
 	spec.Args = []string{script}
 	runner := acpTestsStartRun(spec, requests, eventsQueue)
 	defer runner.abort()
@@ -997,7 +1007,7 @@ func missingClaudeSessionError() map[string]any {
 }
 
 func missingNativeSessionSpec(directory, script string, harness core.HarnessKind, nativeSessionHistory NativeSessionHistory) LaunchSpec {
-	spec := acpTestsSpec(harness, "python3", directory)
+	spec := acpTestsSpec(harness, core.TestPython(), directory)
 	spec.Args = []string{script}
 	spec.ResumeSession = acpTestsStringPointer("missing-thread")
 	spec.NativeSessionHistory = nativeSessionHistory
@@ -1157,7 +1167,7 @@ func TestRealBridgeRetirementRunsThroughWorkerFifoWithoutSerialization(t *testin
 	relay := NewRelayCell(durable)
 	spec := silentBridgeSpec(core.StallPolicy{})
 	spec.Harness = core.HarnessKindCodex
-	spec.Command = "python3"
+	spec.Command = core.TestPython()
 	spec.Args = []string{"-u", "-c", `
 import json, sys
 for line in sys.stdin:
@@ -1985,7 +1995,7 @@ func TestReloadLaunchConfigPropagatesReplacementBridgeStartupFailure(t *testing.
 	spec := silentBridgeSpec(core.StallPolicy{})
 	spec.Cwd = temp
 	spec.Harness = core.HarnessKindCodex
-	spec.Command = "python3"
+	spec.Command = core.TestPython()
 	spec.Args = []string{
 		"-u",
 		"-c",
@@ -2078,7 +2088,7 @@ if "%[1]s" == "ses-initial":
 	resumeInitial := "ses-initial"
 	spec.ResumeSession = &resumeInitial
 	spec.NativeSessionHistory = NativeSessionHistoryMayHaveHistory
-	spec.Command = "python3"
+	spec.Command = core.TestPython()
 	spec.Args = []string{"-u", "-c", bridgeScript("ses-initial")}
 
 	requests := newCommandChannel(8)
@@ -2098,7 +2108,7 @@ if "%[1]s" == "ses-initial":
 	} else {
 		nextLaunch.NativeSessionID = nil
 	}
-	nextCommand := "python3"
+	nextCommand := core.TestPython()
 	nextArgs := []string{"-u", "-c",
 		"from pathlib import Path\nPath('replacement-spawned').touch()\n" + bridgeScript("ses-reloaded")}
 	spawned := filepath.Join(temp, "replacement-spawned")
@@ -2334,7 +2344,7 @@ for line in sys.stdin:
 `
 	spec := silentBridgeSpec(core.StallPolicy{})
 	spec.Cwd = temp
-	spec.Command = "python3"
+	spec.Command = core.TestPython()
 	spec.Args = []string{"-u", "-c", script}
 	spec.Harness = core.HarnessKindClaude
 	socket := workerSocket(core.SubagentMcpRoleParent)

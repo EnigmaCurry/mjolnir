@@ -1,7 +1,7 @@
 ---
 title: Referencia de la CLI
 description: Comandos públicos de mj para el tablero, la configuración inicial, el diagnóstico, el inicio de sesión, la importación, los puntos de control, el control del daemon y la recuperación.
-sourceHash: "214e3198af5f"
+sourceHash: "1405ffc80b68"
 ---
 
 Ejecutar `mj` sin subcomando inicia el daemon por usuario cuando hace falta y abre el tablero en el terminal. Si no existe ningún espacio de trabajo, crea uno con el nombre del directorio actual y lo deja listo para una nueva sesión explícita. En caso contrario, abre el espacio de trabajo solicitado o el que se abrió más recientemente. La interfaz del terminal necesita al menos 60 columnas, y 80 para que la barra lateral Sesiones se sitúe junto a la conversación.
@@ -55,7 +55,7 @@ mj daemon fence --to <destination> [--note <text>]
 mj daemon unfence
 ```
 
-- `status` imprime el PID del daemon, su versión, la hora de inicio, el número de clientes conectados y el estado del visor. Cuando el visor está listo, también imprime la URL y el código de acceso de seis dígitos; si no, informa del estado desactivado, iniciándose, detenido o de error.
+- `status` imprime el PID del daemon, su versión, la hora de inicio, el número de clientes conectados, el estado del visor y la decisión de telemetría (recopilación y envío, por qué están desactivados, ruta de la cola y número de eventos pendientes). Cuando el visor está listo, también imprime la URL y el código de acceso de seis dígitos; si no, informa del estado desactivado, iniciándose, detenido o de error.
 - `stop` detiene de forma ordenada el daemon controlador. Los workers desconectados siguen en ejecución.
 - `endpoint --json` imprime las credenciales de control locales; `--existing` se niega a iniciar un daemon. `afk` establece o informa de la ausencia del operador. `fence` detiene el daemon y marca el almacén de esta instancia como movido; `unfence` borra esa marca sin iniciarlo.
 - `stop --force` se ocupa de un daemon que no responde; cuando el daemon se ejecuta en un contenedor, forzar la detención también detiene los workers dentro de ese contenedor. `--suspend-sessions` suspende primero las sesiones activas, y `--discard-untracked` permite descartar su estado sin seguimiento.
@@ -82,7 +82,9 @@ mj ec2 tune <host>
 mj migrate <destination> [--dry-run]
 ```
 
-EC2 create aprovisiona un host gestionado; `--spot` solicita un host Spot de un solo uso, y `--spot-max-price <USD/h>` establece opcionalmente un precio máximo. Sin un máximo, el límite es el precio On-Demand. Los rechazos por falta de capacidad Spot pasan al siguiente tipo y zona en orden de preferencia; un precio máximo inferior al precio Spot detiene la búsqueda, porque AWS mantiene abierta esa solicitud. Los hosts Spot no se pueden detener ni iniciar; AWS puede recuperarlos con un aviso de unos dos minutos dado con el mejor esfuerzo, y las sesiones pierden el trabajo posterior a su último punto de control. List muestra los hosts gestionados y las operaciones sin terminar, destroy termina uno y elimina sus recursos, y tune vuelve a aplicar el ajuste del host. Create también acepta `--type` y `--zone`; ejecuta `mj ec2 create --help` para ver todas sus opciones. `migrate` mueve el almacén de la instancia a una dirección SSH; `--dry-run` inspecciona sin modificar los hosts.
+EC2 create aprovisiona un host gestionado; `--spot` solicita un host Spot de un solo uso, y `--spot-max-price <USD/h>` establece opcionalmente un precio máximo. Sin un máximo, el límite es el precio On-Demand. Los rechazos por falta de capacidad Spot pasan al siguiente tipo y zona en orden de preferencia; un precio máximo inferior al precio Spot detiene la búsqueda, porque AWS mantiene abierta esa solicitud. Los hosts Spot no se pueden detener ni iniciar; AWS puede recuperarlos con un aviso de unos dos minutos dado con el mejor esfuerzo, y un vigilante IMDSv2 envía el punto de control en vivo y, si está habilitada, la copia keep en S3. `--auto-replace` con `--spot` también provisiona un reemplazo y reanuda las sesiones interrumpidas. List muestra los hosts gestionados y las operaciones sin terminar, destroy termina uno y elimina sus recursos, y tune vuelve a aplicar el ajuste del host. Create también acepta `--type` y `--zone`; ejecuta `mj ec2 create --help` para ver todas sus opciones. `migrate` mueve el almacén de la instancia a una dirección SSH; `--dry-run` inspecciona sin modificar los hosts.
+
+`--keep-s3` activa la sincronización de `.mj/keep` con S3 en destinos EC2 que no son Spot (en Spot está activa por defecto). `--keep-bucket s3://bucket[/prefix]` selecciona un bucket y prefijo; `--keep-bucket off` desactiva la sincronización. Reanudar tras la pérdida del host restaura y verifica los archivos guardados antes de iniciar el worker. Consulta [contenido del punto de control y recuperación S3](/es/durability/#archivos-temporales-y-recuperación-de-ec2-s3).
 
 ## Diagnosticar la instalación
 
@@ -99,6 +101,15 @@ Doctor comprueba la compatibilidad de la configuración, la autenticación de lo
 `doctor instructions` imprime los pasos de preparación para un host Linux o macOS. Las skills de agente existentes pueden seguir usando `mj setup instructions`.
 
 `--json` emite un array legible por máquina. `--smoke` agrega sondeos reales y desechables de descarga y ejecución cuando un destino los admite; ejecútalo después de resolver las comprobaciones corregibles habituales, porque puede descargar una imagen y aprovisionar recursos de corta duración.
+
+## Actualizar Mjolnir
+
+```text
+mj update
+mj update --json
+```
+
+Instala sin preguntar la última versión del canal desde el que se instaló este `mj`: la misma actualización que ofrece la comprobación de inicio. No reinicia nada; el siguiente comando `mj` que se conecte reemplazará el daemon en ejecución. `--json` imprime un objeto JSON con el resultado. Consulta [Mantener Mjolnir actualizado](/es/install/).
 
 ## Autenticar un perfil
 
@@ -361,6 +372,7 @@ mj prompt --session <id> [<text>|-] [--prompt-file <path>] [--command-id <id>]
 mj event --session <id> [--key <key>] [--wake] <text>
 mj clear-queue --session <id> [--command-id <id>] [--json]
 mj notices --session <id> [--json]
+mj trace --session <id> [--json]
 mj message --session <id> [<text>|-] [--prompt-file <path>] [--command-id <id>] [--json]
 mj wait --session <id> [--turn <turn-id>] [--timeout <seconds>] [--return-on-input] [--json]
 mj transcript --session <id> [--after-seq <seq>] [--limit <count>]
@@ -403,6 +415,10 @@ mj ui settings <path>=<value>... [--json]
 ```
 
 `mj sessions` imprime el ID, el STATE y el TITLE de cada sesión, y luego una línea con sangría con su destino, su host y su perfil. El host es la máquina a la que apunta ahora el destino de la sesión. `--target <id>` lista solo las sesiones de ese destino, y `--host <name>` solo las sesiones de esa máquina; ambas usan los nombres que muestra `mj hosts`. Una flota de instancias EC2 aparece como un solo host, así que selecciona las sesiones de una flota con `--target`. Un nombre que `mj hosts` no lista falla mostrando los nombres conocidos en lugar de imprimir una lista vacía.
+
+`mj trace --session <id>` usa el ID completo de sesión que muestra `mj sessions` para imprimir una cronología UTC finita de los eventos conservados en la base de datos, la transcripción (incluidas las herramientas), los avisos, los registros de diagnóstico locales correspondientes y el registro del worker local cuando está disponible. Las entradas de la transcripción aparecen en su hora de creación con su estado final o más reciente. Los registros locales del worker, incluidos los archivos antiguos, se leen tal cual, con un registro sin marca de tiempo por línea en el orden del archivo. Aparecen primero, con `-` en texto o sin el campo `time` en JSON. Lee la instancia local sin iniciar el daemon y no obtiene registros remotos. La salida de texto muestra una vista previa del contenido. `--json` emite un objeto JSON por línea con el cuerpo completo de las transcripciones almacenadas y `detail_error` para los detalles no disponibles. Los registros compartidos deben comenzar con `# mj-log-v2` y contener los ID exactos de sesión proporcionados por quien los escribe. El comando omite los archivos compartidos antiguos y avisa por la salida de error estándar si mencionan el ID solicitado. Los resúmenes de pérdida de registros compartidos también producen avisos por la salida de error estándar. La salida puede contener información privada. Revísala antes de compartirla.
+
+Si el worker se reinicia durante la lectura, pueden repetirse o faltar líneas, o mezclarse datos de dos ejecuciones. Si `mj trace` detecta la rotación de los registros, muestra un aviso y omite los registros del worker. Vuelve a ejecutar el comando después del reinicio para obtener una vista actualizada.
 
 `mj new --at <sha>` inicia el espacio de trabajo con checkout en ese ID de commit
 completo en el repositorio principal del bundle, antes del primer prompt.

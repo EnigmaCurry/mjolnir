@@ -70,9 +70,6 @@ func failedIsolatedTest(t *testing.T) *targets.IsolatedTest {
 // cannot produce a worker must say so before it compacts anything.
 // Hard-won: 721bea6b94f2: a missing worker binary was discovered only after minutes of paid transcript compaction.
 func TestAResumePreflightsTheWorkerBinaryBeforeCompacting(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("#1292: a local managed checkout runs mkdir and requires POSIX paths")
-	}
 	// MJ_WORKER_BINARY, MJ_DATA_DIR, and MJ_CONFIG_DIR are process-global,
 	// so run the half that sets them in an exact child test.
 	if _, ok := os.LookupEnv(failedWorkerPreflightChild); !ok {
@@ -192,9 +189,8 @@ func TestLostBundleSessionsReachResumeCompatibilityBeforeTheRecordChanges(t *tes
 	}
 	detail := alternateErrorText(err)
 	if (core.TargetTemplateLocalBare{}).HostOS().IsWindows() {
-		// A Windows target cannot resume yet, which resume says before it
-		// asks what the session's bundle needs.
-		if !strings.Contains(detail, "resume is not yet supported on Windows targets") {
+		// A cross-OS resume is refused before inspecting the bundle.
+		if !strings.Contains(detail, "#1957") {
 			t.Fatalf("%s", detail)
 		}
 	} else {
@@ -607,9 +603,6 @@ func TestFailedResumeProvisioningPreservesCheckpointAndProjectionLineage(t *test
 }
 
 func TestFailedResumeRetiresACheckoutItRecreated(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("#1292: a local managed checkout runs mkdir and requires POSIX paths")
-	}
 	mirrorCase, inChild := os.LookupEnv(failedRetiredWorktreeResumeChild)
 	if !inChild {
 		for _, mirrorCase := range []string{"missing", "invalid"} {

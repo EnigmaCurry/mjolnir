@@ -592,7 +592,6 @@ func TestPodmanClosePersistsStoppedBeforeDeferredStorageCleanup(t *testing.T) {
 }
 
 func TestVerifiedCloseRetiresManagedCheckoutButKeepsArchiveAndBranch(t *testing.T) {
-	lifecycleAIgnoredOnWindows(t, "#1292: a local managed checkout runs mkdir and requires POSIX paths")
 	if !inIsolatedStore(t) {
 		return
 	}
@@ -646,7 +645,6 @@ func TestVerifiedCloseRetiresManagedCheckoutButKeepsArchiveAndBranch(t *testing.
 }
 
 func TestForceStopReusesVerifiedArchiveAndLeavesSessionResumable(t *testing.T) {
-	lifecycleAIgnoredOnWindows(t, "#1292: a local managed checkout runs mkdir and requires POSIX paths")
 	if !inIsolatedStore(t) {
 		return
 	}
@@ -670,7 +668,7 @@ func TestForceStopReusesVerifiedArchiveAndLeavesSessionResumable(t *testing.T) {
 
 	PersistControllerFixture(&controller)
 	_, err = lifecycleAScope(t, sessionID, func(ctx context.Context) (SuspendWithoutCheckpointOutcome, error) {
-		return controller.suspendWithoutCheckpointWith(ctx, sessionID, true, core.ProcessExecutor{}, func(*core.SessionRecord) error { return nil })
+		return controller.suspendWithoutCheckpointWith(ctx, sessionID, true, core.ProcessExecutor{}, true, func(*core.SessionRecord) error { return nil })
 	})
 	requireNoError(t, err)
 
@@ -722,7 +720,7 @@ func TestClosingAWedgedProvisioningSessionTearsDownItsTargetAndSettles(t *testin
 
 	PersistControllerFixture(&controller)
 	outcome, err := lifecycleAScope(t, sessionID, func(ctx context.Context) (SuspendWithoutCheckpointOutcome, error) {
-		return controller.suspendWithoutCheckpointWith(ctx, sessionID, true, core.ProcessExecutor{}, func(*core.SessionRecord) error { return nil })
+		return controller.suspendWithoutCheckpointWith(ctx, sessionID, true, core.ProcessExecutor{}, true, func(*core.SessionRecord) error { return nil })
 	})
 	requireNoError(t, err)
 
@@ -760,7 +758,7 @@ func TestClosingWithoutACheckpointRefusesASessionThatHasOneToTake(t *testing.T) 
 
 	PersistControllerFixture(&controller)
 	outcome, err := lifecycleAScope(t, sessionID, func(ctx context.Context) (SuspendWithoutCheckpointOutcome, error) {
-		return controller.suspendWithoutCheckpointWith(ctx, sessionID, true, failingExecutor{}, func(*core.SessionRecord) error { return nil })
+		return controller.suspendWithoutCheckpointWith(ctx, sessionID, true, failingExecutor{}, true, func(*core.SessionRecord) error { return nil })
 	})
 	requireNoError(t, err)
 
@@ -804,7 +802,7 @@ func TestClosingAFailedSubagentTearsDownItsTargetWithoutACheckpoint(t *testing.T
 	reports := seedChildReports(t, &controller, sessionID, directory)
 	PersistControllerFixture(&controller)
 	_, err := lifecycleAScope(t, sessionID, func(ctx context.Context) (SuspendWithoutCheckpointOutcome, error) {
-		return controller.suspendWithoutCheckpointWith(ctx, sessionID, true, core.ProcessExecutor{}, func(*core.SessionRecord) error { return nil })
+		return controller.suspendWithoutCheckpointWith(ctx, sessionID, true, core.ProcessExecutor{}, true, func(*core.SessionRecord) error { return nil })
 	})
 	requireNoError(t, err)
 

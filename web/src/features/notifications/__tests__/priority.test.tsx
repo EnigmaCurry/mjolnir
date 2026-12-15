@@ -32,6 +32,7 @@ const elicitationRow = (id: string, overrides: Partial<ViewerSession> = {}): Vie
       entries: [],
       dismissal: null,
       holder: null,
+      has_decision_form: true,
       form: { source: 'elicitation', request_id: 'e1', message: 'Which colour?' },
     },
     pending_elicitations: [
@@ -102,7 +103,7 @@ function fakeLayout(options: { stack?: boolean; bar?: number } = {}): () => void
 // Muted summary rows must not inflate the Priority badge.
 it('counts review check-ins but not ordinary decisions on muted summary rows', () => {
   const row = { ...summaryRow('s1'), notifications_ignored: true } as SessionRow;
-  const ordinary = decision('ordinary', 's1', NOW);
+  const ordinary = decision('ordinary', 's1', NOW, { hidden_in_priority: true });
   hydrate([row], [ordinary]);
   expect(useSessionStore.getState().attentionCount).toBe(0);
   const checkin = decision('checkin', 's1', NOW, { kind: 'review_checkin' });
@@ -115,7 +116,7 @@ const originalDispatch = useSessionStore.getState().dispatchAction;
 beforeAll(loadScreens, 60_000);
 
 beforeEach(() => {
-  useUiStore.setState({ route: { name: 'priority' }, layers: [], priorityTab: 'activity', activeDecisionId: null, priorityScrollTop: { activity: 0, decisions: 0 }, priorityAnchor: { activity: null, decisions: null }, decisionDrafts: {}, elicitationSubmissions: {} });
+  useUiStore.setState({ route: { name: 'priority' }, layers: [], priorityTab: 'activity', activeDecisionId: null, pendingDecisionId: null, priorityScrollTop: { activity: 0, decisions: 0 }, priorityAnchor: { activity: null, decisions: null }, decisionDrafts: {}, elicitationSubmissions: {} });
 });
 afterEach(() => {
   cleanup();
@@ -126,6 +127,20 @@ afterEach(() => {
 });
 
 describe('Priority feed', () => {
+  it('overrides the empty-state action for desktop and keeps workspace navigation by default', () => {
+    hydrate([], []);
+    const emptyAction = { label: 'Create desktop session', onClick: vi.fn() };
+    render(<NotificationsView emptyAction={emptyAction} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Create desktop session' }));
+    expect(emptyAction.onClick).toHaveBeenCalledTimes(1);
+    expect(useUiStore.getState().route).toEqual({ name: 'priority' });
+
+    cleanup();
+    render(<NotificationsView />);
+    fireEvent.click(screen.getByRole('button', { name: 'Open Workspaces' }));
+    expect(useUiStore.getState().route).toEqual({ name: 'workspace' });
+  });
+
   it('interleaves cards and notifications newest first, decisions before notifications on a tie', () => {
     const rows = [
       liveRow('s1', { title: 'Old failure', attention: 'failed', last_message_at_ms: NOW - 5_000 }),
@@ -215,7 +230,7 @@ describe('Priority feed', () => {
       notifications_ignored: true,
       notification_card: notification(),
     });
-    const cards = [decision('plain', 's1', NOW - 1_000), decision('ck', 's1', NOW - 2_000, { kind: 'review_checkin' })];
+    const cards = [decision('plain', 's1', NOW - 1_000, { hidden_in_priority: true }), decision('ck', 's1', NOW - 2_000, { kind: 'review_checkin' })];
     expect(attentionCount([muted], undefined, [cards[0]])).toBe(0);
     expect(attentionCount([muted], undefined, cards)).toBe(1);
     hydrate([muted], cards);
@@ -439,6 +454,7 @@ describe('Decisions tab', () => {
     } as unknown as SessionRow;
     const formOnly = liveRow('f', {
       notification_card: notification({
+        has_decision_form: true,
         form: { source: 'elicitation', request_id: 'e1', message: 'Q?', raised_at_ms: NOW },
       }),
     });
@@ -490,7 +506,7 @@ describe('Decisions tab', () => {
     const muted = liveRow('s2', { title: 'Muted', notifications_ignored: true });
     hydrate(
       [liveRow('s1', { title: 'Alpha session' }), muted],
-      [decision('one', 's1', NOW - 1_000), decision('two', 's1', NOW - 2_000), decision('hidden', 's2', NOW), decision('ck', 's2', NOW - 3_000, { kind: 'review_checkin' })],
+      [decision('one', 's1', NOW - 1_000), decision('two', 's1', NOW - 2_000), decision('hidden', 's2', NOW, { hidden_in_priority: true }), decision('ck', 's2', NOW - 3_000, { kind: 'review_checkin' })],
     );
     render(<NotificationsView />);
     expect(screen.getAllByRole('article')).toHaveLength(3); // Activity: full cards, no grouping
@@ -513,6 +529,7 @@ describe('Decisions tab', () => {
       ...liveRow(id, {
         title: 'Asker',
         notification_card: notification({
+          has_decision_form: true,
           form: { source: 'elicitation', request_id: 'e1', message: 'Summary question?', raised_at_ms: NOW - 1_000 },
         }),
         last_message_at_ms: NOW - 1_000,
@@ -528,6 +545,7 @@ describe('Decisions tab', () => {
       title: 'Asker',
       last_message_at_ms: NOW - 1_000,
       notification_card: notification({
+        has_decision_form: true,
         form: { source: 'elicitation', request_id: 'e1', message: 'Summary question?', raised_at_ms: NOW - 1_000 },
       }),
     });
@@ -625,6 +643,7 @@ describe('Decisions tab', () => {
         entries: [],
         dismissal: null,
         holder: 'child-1',
+        has_decision_form: true,
         form: { source: 'elicitation', request_id: 'e1', message: 'Child question?', raised_at_ms: NOW - 1_000 },
       },
       last_message_at_ms: NOW - 1_000,
@@ -763,6 +782,7 @@ describe('Decisions tab', () => {
         entries: [],
         dismissal: null,
         holder: 'child-1',
+        has_decision_form: true,
         form: { source: 'elicitation', request_id: 'e1', message: 'Child question?', raised_at_ms: NOW - 1_000 },
       },
       last_message_at_ms: NOW - 1_000,
@@ -799,6 +819,7 @@ describe('Decisions tab', () => {
         entries: [],
         dismissal: null,
         holder: 's1',
+        has_decision_form: true,
         form: { source: 'elicitation', request_id: 'e2', message: 'Fresh question?', raised_at_ms: NOW - 500 },
       },
       last_message_at_ms: NOW - 500,
@@ -827,6 +848,7 @@ describe('Decisions tab', () => {
         entries: [],
         dismissal: null,
         holder: 's1',
+        has_decision_form: true,
         form: { source: 'elicitation', request_id: 'e2', message: 'Fresh question?', raised_at_ms: NOW - 500 },
       },
       last_message_at_ms: NOW - 500,
@@ -898,6 +920,7 @@ describe('Decisions tab', () => {
         entries: [],
         dismissal: null,
         holder: 'child-1',
+        has_decision_form: true,
         form: { source: 'elicitation', request_id: 'person-req', message: 'Approve deploy?', raised_at_ms: NOW - 1_000 },
       },
       // Parent-routed request appears FIRST in pending_elicitations; the human
@@ -966,6 +989,7 @@ describe('Decisions tab', () => {
           entries: [],
           dismissal: null,
           holder: 's2',
+          has_decision_form: true,
           form: { source: 'elicitation', request_id: 'e-alt', message: 'Pick or write custom', raised_at_ms: NOW - 500 },
         },
         pending_elicitations: [
@@ -1030,6 +1054,7 @@ describe('Decisions tab', () => {
         entries: [],
         dismissal: null,
         holder: 'child-1',
+        has_decision_form: true,
         form: { source: 'elicitation', request_id: 'e1', message: 'Child question?', raised_at_ms: NOW - 1_000 },
       },
       last_message_at_ms: NOW - 1_000,
@@ -1083,6 +1108,7 @@ describe('Decisions tab', () => {
         entries: [],
         dismissal: null,
         holder: 's2',
+        has_decision_form: true,
         form: { source: 'elicitation', request_id: 'e-zero', message: 'Zero ts?', raised_at_ms: 0 },
       },
       pending_elicitations: [
@@ -1111,6 +1137,7 @@ describe('Decisions tab', () => {
         entries: [],
         dismissal: null,
         holder: 'reviewer-child',
+        has_decision_form: true,
         form: {
           source: 'elicitation',
           request_id: 'review.reviewer-child.perm-1',
@@ -1162,6 +1189,7 @@ describe('Decisions tab', () => {
         entries: [],
         dismissal: null,
         holder: 'reviewer-child',
+        has_decision_form: true,
         form: {
           source: 'elicitation',
           request_id: 'review.reviewer-child.perm-2',
@@ -1336,6 +1364,343 @@ describe('Decisions tab', () => {
     } finally { restore(); }
   });
 
+  it('keeps a pending decision target across prior cursors and restored scroll until the card arrives', () => {
+    const restore = fakeLayout({ stack: true });
+    try {
+      hydrate([liveRow('s1', { title: 'Decider' })], [decision('d1', 's1', NOW - 1_000)]);
+      useSessionStore.setState({ decisionCardsCursor: { incarnation: 'inc', sequence: 1 } });
+      useUiStore.setState({
+        priorityTab: 'decisions',
+        priorityScrollTop: { activity: 0, decisions: 50 },
+        pendingDecisionId: 'd3',
+      });
+      const { container } = render(<AppShell><NotificationsView /></AppShell>);
+      const main = container.querySelector('main') as HTMLElement;
+      fireEvent.scroll(main);
+      expect(useUiStore.getState().pendingDecisionId).toBe('d3');
+
+      // An unrelated sync while d3 is still in flight keeps d3 armed.
+      act(() => {
+        useSessionStore.setState({
+          decisionCards: [decision('d1', 's1', NOW - 1_000), decision('d2', 's1', NOW - 2_000)],
+          decisionCardsCursor: { incarnation: 'inc', sequence: 2 },
+        });
+      });
+      expect(useUiStore.getState().pendingDecisionId).toBe('d3');
+
+      act(() => {
+        useSessionStore.setState({
+          decisionCards: [1, 2, 3].map(n => decision(`d${n}`, 's1', NOW - n * 1_000)),
+          decisionCardsCursor: { incarnation: 'inc', sequence: 3 },
+        });
+      });
+
+      expect(screen.getByText('3 / 3')).toBeInTheDocument();
+      expect(main.scrollTop).toBe(200);
+      expect(useUiStore.getState().activeDecisionId).toBe('d3');
+      expect(useUiStore.getState().pendingDecisionId).toBeNull();
+    } finally { restore(); }
+  });
+
+  it('cancels a pending decision target on manual scroll input so a late card does not hijack focus', () => {
+    const restore = fakeLayout({ stack: true });
+    try {
+      hydrate([liveRow('s1', { title: 'Decider' })], [decision('d1', 's1', NOW - 1_000), decision('d2', 's1', NOW - 2_000)]);
+      useSessionStore.setState({ decisionCardsCursor: { incarnation: 'inc', sequence: 1 } });
+      useUiStore.setState({ priorityTab: 'decisions', pendingDecisionId: 'd3' });
+      const { container } = render(<AppShell><NotificationsView /></AppShell>);
+      const main = container.querySelector('main') as HTMLElement;
+
+      fireEvent.wheel(main);
+      expect(useUiStore.getState().pendingDecisionId).toBeNull();
+
+      act(() => {
+        useSessionStore.setState({
+          decisionCards: [1, 2, 3].map(n => decision(`d${n}`, 's1', NOW - n * 1_000)),
+          decisionCardsCursor: { incarnation: 'inc', sequence: 2 },
+        });
+      });
+
+      expect(screen.getByText('1 / 3')).toBeInTheDocument();
+      expect(main.scrollTop).toBe(0);
+    } finally { restore(); }
+  });
+
+  it('cancels a pending decision target when the user interacts with controls outside main', () => {
+    const restore = fakeLayout({ stack: true });
+    try {
+      hydrate([liveRow('s1', { title: 'Decider' })], [decision('d1', 's1', NOW - 1_000)]);
+      useSessionStore.setState({ decisionCardsCursor: { incarnation: 'inc', sequence: 1 } });
+      useUiStore.setState({ priorityTab: 'decisions', pendingDecisionId: 'd3' });
+      render(
+        <div>
+          <aside>
+            <input aria-label="Sidebar filter" />
+          </aside>
+          <main>
+            <NotificationsView />
+          </main>
+        </div>,
+      );
+      const filter = screen.getByLabelText('Sidebar filter');
+      filter.focus();
+      fireEvent.keyDown(filter, { key: 'a' });
+      expect(useUiStore.getState().pendingDecisionId).toBeNull();
+
+      // Re-arm and verify clicking outside main also cancels without stealing focus on late arrival.
+      act(() => {
+        useUiStore.setState({ pendingDecisionId: 'd3' });
+      });
+      fireEvent.pointerDown(filter);
+      expect(useUiStore.getState().pendingDecisionId).toBeNull();
+
+      act(() => {
+        useSessionStore.setState({
+          decisionCards: [decision('d1', 's1', NOW - 1_000), decision('d3', 's1', NOW - 3_000)],
+          decisionCardsCursor: { incarnation: 'inc', sequence: 2 },
+        });
+      });
+      expect(document.activeElement).toBe(filter);
+    } finally { restore(); }
+  });
+
+  it('keeps the decision target through held Enter but cancels on a fresh press while Priority loads', () => {
+    const restore = fakeLayout({ stack: true });
+    try {
+      hydrate([liveRow('s1', { title: 'Decider' })], [decision('d1', 's1', NOW - 1_000), decision('d3', 's1', NOW - 3_000)]);
+      useUiStore.setState({ route: { name: 'priority' }, priorityTab: 'decisions', pendingDecisionId: 'd3' });
+      const { rerender } = render(
+        <div>
+          <aside>
+            <input aria-label="Sidebar filter" />
+          </aside>
+          <AppShell>
+            <div role="status">Loading…</div>
+          </AppShell>
+        </div>,
+      );
+      const filter = screen.getByLabelText('Sidebar filter');
+      filter.focus();
+      fireEvent.keyDown(filter, { key: 'Enter', ctrlKey: true, shiftKey: true, repeat: true });
+      expect(useUiStore.getState().pendingDecisionId).toBe('d3');
+      fireEvent.keyDown(filter, { key: 'Enter', repeat: true });
+      expect(useUiStore.getState().pendingDecisionId).toBe('d3');
+      fireEvent.keyDown(filter, { key: 'Enter' });
+      expect(useUiStore.getState().pendingDecisionId).toBeNull();
+
+      rerender(
+        <div>
+          <aside>
+            <input aria-label="Sidebar filter" />
+          </aside>
+          <AppShell>
+            <NotificationsView />
+          </AppShell>
+        </div>,
+      );
+      expect(document.activeElement).toBe(filter);
+    } finally { restore(); }
+  });
+
+  it('preserves topmost-visible recovery when the active card resolves while a pending target is absent', () => {
+    const restore = fakeLayout({ stack: true });
+    try {
+      hydrate(
+        [liveRow('s1', { title: 'Decider' })],
+        [1, 2, 3, 4].map(n => decision(`d${n}`, 's1', NOW - n * 1_000)),
+      );
+      useUiStore.setState({ priorityTab: 'decisions', activeDecisionId: 'd3', pendingDecisionId: 'gone' });
+      const { container } = render(<AppShell><NotificationsView /></AppShell>);
+      const main = container.querySelector('main') as HTMLElement;
+      main.scrollTop = 200; // d3 is at top of view, d4 below it
+      fireEvent.scroll(main);
+      expect(screen.getByText('3 / 4')).toBeInTheDocument();
+
+      // Active card d3 resolves while `gone` is still pending: falls through to topmost visible d4.
+      act(() => {
+        useSessionStore.setState({
+          decisionCards: [1, 2, 4].map(n => decision(`d${n}`, 's1', NOW - n * 1_000)),
+        });
+      });
+
+      expect(screen.getByText('3 / 3')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '‹ Previous' })).toBeEnabled();
+      expect(useUiStore.getState().activeDecisionId).toBe('d4');
+      expect(useUiStore.getState().pendingDecisionId).toBe('gone');
+    } finally { restore(); }
+  });
+
+  it('surfaces launch failures counted by attentionCount and lets them be dismissed', () => {
+    hydrate([], []);
+    useSessionStore.setState(state => ({
+      meta: {
+        ...state.meta!,
+        launch_failures: [{ id: 'lf-1', workspace_id: 'w1', error: 'Clone failed.' }],
+      },
+    }));
+    render(<NotificationsView />);
+    expect(useSessionStore.getState().attentionCount).toBe(1);
+    expect(screen.getByText('1 awaiting you')).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Activity (1)' })).toBeInTheDocument();
+    expect(screen.getByText('A session could not be started')).toBeInTheDocument();
+    expect(screen.getByText('Clone failed.')).toBeInTheDocument();
+    expect(screen.queryByText('All caught up')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss launch failure' }));
+    expect(useSessionStore.getState().attentionCount).toBe(0);
+    expect(screen.queryByText('A session could not be started')).not.toBeInTheDocument();
+    expect(screen.getByText('All caught up')).toBeInTheDocument();
+  });
+
+  it('anchors Activity scroll restoration on launch failures when opening one and returning', () => {
+    const restore = fakeLayout({ stack: true });
+    try {
+      const failures = [1, 2, 3, 4, 5, 6].map(index => ({
+        id: `lf-${index}`,
+        workspace_id: 'w1',
+        error: `Failure ${index}.`,
+        ...(index === 3 ? { session_id: 's-fail-3' } : {}),
+      }));
+      hydrate(
+        [
+          liveRow('s-fail-3', { title: 'Failed launch' }),
+          liveRow('s-other', { title: 'Later activity', notification_card: notification({ since_ms: NOW - 60_000 }) }),
+        ],
+        [],
+      );
+      useSessionStore.setState(state => ({ meta: { ...state.meta!, launch_failures: failures } }));
+
+      const { unmount } = render(<main><NotificationsView /></main>);
+      const main = document.querySelector('main')!;
+      main.scrollTop = 150;
+      fireEvent.scroll(main);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Open' }));
+      expect(useUiStore.getState().priorityAnchor.activity).toEqual({
+        key: 'launch-failure:lf-3',
+        offset: 50,
+      });
+      expect(useUiStore.getState().route).toEqual({
+        name: 'conversation',
+        sessionId: 's-fail-3',
+        from: 'priority',
+      });
+
+      unmount();
+      // Remove the oldest failure while away; returning should keep lf-3 at offset 50 (scrollTop 50).
+      useSessionStore.setState(state => ({
+        meta: { ...state.meta!, launch_failures: failures.slice(1) },
+      }));
+      useUiStore.setState({ route: { name: 'priority' }, priorityTab: 'activity' });
+      render(<main><NotificationsView /></main>);
+      expect(document.querySelector('main')!.scrollTop).toBe(50);
+    } finally {
+      restore();
+    }
+  });
+
+  it('preserves a pending decision target across an initial 401 sign-in challenge', () => {
+    useUiStore.setState({ route: { name: 'priority' }, priorityTab: 'decisions', pendingDecisionId: 'd3' });
+    useSessionStore.getState().handleSignedOut();
+    expect(useUiStore.getState().pendingDecisionId).toBe('d3');
+  });
+
+  it('keeps in-memory launch-failure dismissals across same-daemon resets and clears on incarnation change or sign-out', () => {
+    const failure = { id: 'lf-1', workspace_id: 'w1', error: 'Clone failed.' };
+    const snapshot = (incarnation: string, sequence: number, launchFailures?: typeof failure[]) => ({
+      ...metadata(launchFailures ? { launch_failures: launchFailures } : {}),
+      sessions: [],
+      interned: {},
+      cursor: { incarnation, sequence },
+    });
+
+    useSessionStore.getState().handleSignedOut();
+    useSessionStore.getState().applySnapshot(snapshot('daemon-a', 1, [failure]));
+    expect(useSessionStore.getState().attentionCount).toBe(1);
+
+    // Dismissing for the first time during reset_required (when cursor is null)
+    // survives the replacement snapshot for the same daemon incarnation.
+    useSessionStore.getState().applyFrame({ kind: 'reset_required' });
+    expect(useSessionStore.getState().cursor).toBeNull();
+    useSessionStore.getState().dismissLaunchFailure('lf-1');
+    expect(useSessionStore.getState().attentionCount).toBe(0);
+    useSessionStore.getState().applySnapshot(snapshot('daemon-a', 2, [failure]));
+    expect(useSessionStore.getState().attentionCount).toBe(0);
+
+    // A replacement snapshot from a different daemon incarnation clears dismissals
+    // even if the new daemon reuses the same failure ID.
+    useSessionStore.getState().applyFrame({ kind: 'reset_required' });
+    useSessionStore.getState().applySnapshot(snapshot('daemon-b', 1, [failure]));
+    expect(useSessionStore.getState().attentionCount).toBe(1);
+
+    // Returning to daemon-a starts fresh (dismissals are in-memory per connection).
+    useSessionStore.getState().applySnapshot(snapshot('daemon-a', 3, [failure]));
+    expect(useSessionStore.getState().attentionCount).toBe(1);
+
+    // Sign-out clears in-memory dismissals for the same incarnation too.
+    useSessionStore.getState().dismissLaunchFailure('lf-1');
+    expect(useSessionStore.getState().attentionCount).toBe(0);
+    useSessionStore.getState().handleSignedOut();
+    useSessionStore.getState().applySnapshot(snapshot('daemon-a', 4, [failure]));
+    expect(useSessionStore.getState().attentionCount).toBe(1);
+  });
+
+  it('preserves launch-failure dismissals on unrelated deltas and prunes them when cleared by the daemon', () => {
+    const failure = { id: 'lf-1', workspace_id: 'w1', error: 'Clone failed.' };
+    useSessionStore.getState().handleSignedOut();
+    useSessionStore.getState().applySnapshot({
+      ...metadata({ launch_failures: [failure] }),
+      sessions: [],
+      interned: {},
+      cursor: { incarnation: 'daemon-a', sequence: 1 },
+    });
+    useSessionStore.getState().dismissLaunchFailure('lf-1');
+    expect(useSessionStore.getState().attentionCount).toBe(0);
+
+    // Delta omitting launch_failures leaves the dismissal intact.
+    useSessionStore.getState().applyFrame({
+      kind: 'delta',
+      from: { incarnation: 'daemon-a', sequence: 1 },
+      cursor: { incarnation: 'daemon-a', sequence: 2 },
+      metadata: { revision: 2, server_time_ms: NOW, generated_at: '2026-04-17T12:00:01Z' },
+      sessions: [],
+      detail_changed: [],
+      interned: {},
+    });
+    expect(useSessionStore.getState().dismissedLaunchFailureIds).toEqual({ 'lf-1': true });
+    expect(useSessionStore.getState().attentionCount).toBe(0);
+
+    // Delta explicitly reporting an empty failure list prunes the dismissed ID.
+    useSessionStore.getState().applyFrame({
+      kind: 'delta',
+      from: { incarnation: 'daemon-a', sequence: 2 },
+      cursor: { incarnation: 'daemon-a', sequence: 3 },
+      metadata: { revision: 3, server_time_ms: NOW, generated_at: '2026-04-17T12:00:02Z', launch_failures: [] },
+      sessions: [],
+      detail_changed: [],
+      interned: {},
+    });
+    expect(useSessionStore.getState().dismissedLaunchFailureIds).toEqual({});
+    expect(useSessionStore.getState().attentionCount).toBe(0);
+
+    // A full snapshot omitting launch_failures also prunes dismissed IDs.
+    useSessionStore.getState().applySnapshot({
+      ...metadata({ launch_failures: [failure] }),
+      sessions: [],
+      interned: {},
+      cursor: { incarnation: 'daemon-a', sequence: 4 },
+    });
+    useSessionStore.getState().dismissLaunchFailure('lf-1');
+    expect(useSessionStore.getState().dismissedLaunchFailureIds).toEqual({ 'lf-1': true });
+    useSessionStore.getState().applySnapshot({
+      ...metadata({}),
+      sessions: [],
+      interned: {},
+      cursor: { incarnation: 'daemon-a', sequence: 5 },
+    });
+    expect(useSessionStore.getState().dismissedLaunchFailureIds).toEqual({});
+  });
+
   it('does not swallow Alt+brackets when there is only one decision', () => {
     hydrate([liveRow('s1', { title: 'Decider' })], [decision('d1', 's1', NOW)]);
     useUiStore.setState({ priorityTab: 'decisions' });
@@ -1416,6 +1781,7 @@ describe('Decisions tab', () => {
         entries: [],
         dismissal: null,
         holder: 'child-1',
+        has_decision_form: true,
         form: { source: 'elicitation', request_id: 'perm-1', message: 'Allow tool call?', raised_at_ms: NOW - 1_000 },
       },
       last_message_at_ms: NOW - 1_000,
@@ -1457,7 +1823,7 @@ describe('Decisions tab', () => {
 
   it('requires an explicit permission choice before confirming and disables unavailable decline', async () => {
     useUiStore.setState({ priorityTab: 'decisions' });
-    const row = elicitationRow('s1', { pending_elicitations: [{ id: 'p1', message: 'Run command?', tool_permission: { skip: false }, fields: [{ id: 'choice', title: 'Permission', kind: 'single_select', required: true, default: 'allow', options: [{ value: 'allow', title: 'Allow' }] }] }], notification_card: notification({ form: { source: 'elicitation', request_id: 'p1', message: 'Run command?', raised_at_ms: NOW - 1000 } }) });
+    const row = elicitationRow('s1', { pending_elicitations: [{ id: 'p1', message: 'Run command?', tool_permission: { skip: false }, fields: [{ id: 'choice', title: 'Permission', kind: 'single_select', required: true, default: 'allow', options: [{ value: 'allow', title: 'Allow' }] }] }], notification_card: notification({ has_decision_form: true, form: { source: 'elicitation', request_id: 'p1', message: 'Run command?', raised_at_ms: NOW - 1000 } }) });
     hydrate([row], []);
     const fetchMock = mockFetch({ '/api/v1/actions': () => new Response(null, { status: 202 }) });
     render(<NotificationsView />);
@@ -1496,6 +1862,7 @@ describe('Decisions tab', () => {
         },
       ],
       notification_card: notification({
+        has_decision_form: true,
         form: { source: 'elicitation', request_id: 'perm-1', message: 'Run git push?', raised_at_ms: NOW - 1_000 },
       }),
     });
@@ -1554,6 +1921,7 @@ describe('Decisions tab', () => {
         entries: [],
         dismissal: null,
         holder: 'reviewer-1',
+        has_decision_form: true,
         form: {
           source: 'elicitation',
           request_id: 'review.reviewer-1.perm-9',
@@ -1650,6 +2018,7 @@ describe('Decisions tab', () => {
         entries: [],
         dismissal: null,
         holder: 'reviewer-nested',
+        has_decision_form: true,
         form: {
           source: 'elicitation',
           request_id: 'review.reviewer-nested.perm-nested',
@@ -1866,6 +2235,7 @@ describe('Decisions tab', () => {
         entries: [],
         dismissal: null,
         holder: 'reviewer-1',
+        has_decision_form: true,
         form: {
           source: 'elicitation',
           request_id: 'review.reviewer-1.perm-draft',

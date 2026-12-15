@@ -6,7 +6,7 @@ import { useUiStore } from '../../../stores/useUiStore';
 import { liveRow, metadata, mockFetch, snapshot } from '../../../test-utils';
 import NotificationsView from '../NotificationsView';
 import { NotificationItem } from '../NotificationItem';
-import { inboxItems } from '../notificationsLogic';
+import { inboxItems, selectPriorityEntries } from '../notificationsLogic';
 
 const NOW = Date.parse('2026-11-25T12:00:00Z');
 
@@ -144,10 +144,12 @@ describe('Notifications inbox', () => {
         }),
       }),
     ]);
+    const original = useSessionStore.getState().sessionsById.s1;
+    useSessionStore.getState().applySnapshot(snapshot([original], { sequence: 1 }));
     const fetchMock = mockFetch({
       '/api/v1/actions': () => new Response(null, { status: 202 }),
     });
-    render(<NotificationsView />);
+    const view = render(<NotificationsView />);
 
     const item = screen.getByTestId('notification-s1');
     fireEvent.click(within(item).getByRole('button', { name: 'Dismiss' }));
@@ -158,6 +160,25 @@ describe('Notifications inbox', () => {
       target: { question: { turn_id: 'turn-9', completed_ordinal: 7 } },
     });
     await waitFor(() => expect(screen.queryByTestId('notification-s1')).not.toBeInTheDocument());
+    view.unmount();
+    expect(selectPriorityEntries(useSessionStore.getState()).entries).toHaveLength(0);
+    const fresh = liveRow('s1', { attention: 'needs_input', notification_card: card({ dismissal: { question: { turn_id: 'new', completed_ordinal: 8 } } }) });
+    act(() => useSessionStore.getState().applySnapshot(snapshot([fresh], { sequence: 2 })));
+    expect(selectPriorityEntries(useSessionStore.getState()).entries.map(entry => entry.id)).toEqual(['s1']);
+    act(() => useSessionStore.getState().applySnapshot(snapshot([original], { sequence: 3 })));
+    expect(selectPriorityEntries(useSessionStore.getState()).entries.map(entry => entry.id)).toEqual(['s1']);
+  });
+
+  it('does not accept a dismissal response from a previous identity', async () => {
+    const row = liveRow('s1', { attention: 'needs_input', notification_card: card() });
+    hydrate([row]);
+    let respond!: (value: Response) => void;
+    mockFetch({ '/api/v1/actions': () => new Promise<Response>(resolve => { respond = resolve; }) });
+    const pending = useSessionStore.getState().dismissNotification(row);
+    hydrate([row]);
+    respond(new Response(null, { status: 202 }));
+    await pending;
+    expect(selectPriorityEntries(useSessionStore.getState()).entries.map(entry => entry.id)).toEqual(['s1']);
   });
 
   it('keeps a dismissal only for the identity accepted by the server', () => {
@@ -178,7 +199,7 @@ describe('Notifications inbox', () => {
   });
 
   it('shows a compact question in Activity and a live form in Decisions', () => {
-    hydrate([liveRow('s1', { attention: 'needs_input', notification_card: card({ form: { source: 'elicitation', request_id: 'e1', message: 'Which colour?', raised_at_ms: NOW - 1000 } }), pending_elicitations: [{ id: 'e1', message: 'Which colour?', fields: [{ id: 'colour', title: 'Colour', kind: 'text', required: false }] }] })]);
+    hydrate([liveRow('s1', { attention: 'needs_input', notification_card: card({ has_decision_form: true, form: { source: 'elicitation', request_id: 'e1', message: 'Which colour?', raised_at_ms: NOW - 1000 } }), pending_elicitations: [{ id: 'e1', message: 'Which colour?', fields: [{ id: 'colour', title: 'Colour', kind: 'text', required: false }] }] })]);
     mockFetch({});
     render(<NotificationsView />);
     const item = screen.getByTestId('notification-s1');
@@ -190,7 +211,7 @@ describe('Notifications inbox', () => {
   });
 
   it('mutes the session via the server action and removes it from Activity and Decisions when the stream confirms', async () => {
-    const row = liveRow('s1', { attention: 'needs_input', notification_card: card({ form: { source: 'elicitation', request_id: 'e1', message: 'Question', raised_at_ms: NOW } }) });
+    const row = liveRow('s1', { attention: 'needs_input', notification_card: card({ has_decision_form: true, form: { source: 'elicitation', request_id: 'e1', message: 'Question', raised_at_ms: NOW } }) });
     hydrate([row]);
     const fetchMock = mockFetch({ '/api/v1/actions': () => new Response(null, { status: 202 }) });
     useUiStore.setState({ priorityTab: 'activity' });
@@ -288,6 +309,7 @@ describe('Notifications inbox', () => {
         title: 'Asker',
         attention: 'needs_input',
         notification_card: card({
+          has_decision_form: true,
           form: { source: 'elicitation', request_id: 'e1', message: 'Pick one?', raised_at_ms: NOW - 1_000 },
         }),
       }),
@@ -399,6 +421,7 @@ describe('Notifications inbox', () => {
         title: 'Asker',
         attention: 'needs_input',
         notification_card: card({
+          has_decision_form: true,
           form: { source: 'elicitation', request_id: 'e1', message: 'Pick one?', raised_at_ms: NOW - 1_000 },
         }),
       }),

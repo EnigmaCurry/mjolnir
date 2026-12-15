@@ -8,11 +8,37 @@ import (
 	"encoding/json"
 	"net/http"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/store"
 )
+
+func TestRenameWorkspaceRefusesAStaleWorkspaceAsPrecondition(t *testing.T) {
+	if !inIsolatedStore(t, "TestRenameWorkspaceRefusesAStaleWorkspaceAsPrecondition") {
+		return
+	}
+	writer := store.InstallIsolatedTestWriter()
+	defer func() {
+		if err := writer.Shutdown(); err != nil {
+			t.Error(err)
+		}
+	}()
+	workspace, err := store.CreateWorkspace("Before")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CloseWorkspace(workspace.ID); err != nil {
+		t.Fatal(err)
+	}
+	app, _ := apiApp(t, &FakeBackend{}, nil)
+	response := request(app, http.MethodPatch, "/api/v1/workspaces/"+workspace.ID, jsonAPIHeaders, `{"name":"After"}`)
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "This workspace no longer exists.") {
+		t.Fatalf("renaming a deleted workspace: status = %d: %s", response.Code, response.Body.String())
+	}
+}
 
 func TestViewerCookieReachesProfileQueryBackend(t *testing.T) {
 	app, _ := apiApp(t, &FakeBackend{profileBackend: true}, nil)
@@ -49,6 +75,27 @@ func TestViewerCookieReachesProfileQueryBackend(t *testing.T) {
 			}
 		}
 		requireJSONEqual(t, response.Body.String(), route.expected)
+	}
+}
+
+func TestViewerProviderSelectionForMoveChecksSession(t *testing.T) {
+	app, _ := apiApp(t, &FakeBackend{profileBackend: true}, func(snapshot *ViewerSnapshot) {
+		snapshot.Sessions.Rows.GetMut("session-1").Capabilities.MoveSession = true
+	})
+	cookie := loginCookie(t, app)
+	for _, tc := range []struct {
+		id     string
+		status int
+	}{
+		{"session-1", http.StatusOK},
+		{"missing", http.StatusNotFound},
+		{"../bad", http.StatusBadRequest},
+	} {
+		body := `{"provider":"OpenAI","profile_id":null,"target_template_id":null,"move_session_id":` + strconv.Quote(tc.id) + `}`
+		response := request(app, http.MethodPost, "/api/v1/profiles/select", map[string]string{"Cookie": cookie, "Content-Type": "application/json"}, body)
+		if response.Code != tc.status {
+			t.Fatalf("session %q: status = %d, want %d: %s", tc.id, response.Code, tc.status, response.Body.String())
+		}
 	}
 }
 
@@ -97,16 +144,6 @@ func TestWorkspaceAndProjectMutationsRefuseUpgradeDraining(t *testing.T) {
 		if response.Code != http.StatusServiceUnavailable {
 			t.Fatalf("%s %s: status = %d, want 503: %s", route.method, route.path, response.Code, response.Body.String())
 		}
-	}
-	cancelClose := request(app, http.MethodDelete, "/api/v1/workspaces/sample/close", apiBearer, "")
-	// Cancelling an in-flight close is never refused as a handoff during drain;
-	// it reaches the backend (FakeBackend has no active close implementation).
-	body := jsonBody(t, cancelClose)
-	if code, present := body["code"]; present && code != nil {
-		t.Fatalf("code = %v, want none", code)
-	}
-	if body["error"] != "workspace close cancellation is unavailable" {
-		t.Fatalf("error = %v", body["error"])
 	}
 	if call, ok, _ := server.bundles.TryRecv(); ok {
 		t.Fatalf("a refused bundle reached the backend: %+v", call)

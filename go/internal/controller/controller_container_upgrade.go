@@ -300,6 +300,9 @@ func (c *Controller) upgradeContainerWorkerAttempt(ctx context.Context, admissio
 // advanced. Nested in `upgrade_container_worker` in Rust.
 func (c *Controller) startReplacementWorker(ctx context.Context, owner *store.WorkerPermit, target core.TargetLocator, backend *core.TargetsTargetLocator, root string, executor core.CommandExecutor) error {
 	sessionID := owner.SessionID()
+	if err := workerstaging.FenceDeadWorker(ctx, owner, executor, backend, root); err != nil {
+		return err
+	}
 	if err := owner.SettleDeadRestart(ctx, target); err != nil {
 		return err
 	}
@@ -323,13 +326,17 @@ func (c *Controller) startReplacementWorker(ctx context.Context, owner *store.Wo
 	if err := workerstaging.InstallStagedWorkerBinary(owner, staging.Name(), executor, backend, sessionID); err != nil {
 		return err
 	}
-	if err := c.installLaunchConfig(ctx, sessionID, backend, &launch, executor); err != nil {
+	if err := c.prepareLaunchConfig(ctx, sessionID, backend, &launch, executor); err != nil {
 		return err
 	}
 	if err := owner.BeginRestart(ctx, target, core.WorkerBuildID()); err != nil {
 		return err
 	}
-	return workerstaging.StartWorkerDurably(ctx, owner, target, executor, backend, root, &c.Config.Github)
+	settings, err := workerstaging.EncodeWorkerLaunchSettings(&launch)
+	if err != nil {
+		return err
+	}
+	return workerstaging.StartWorkerDurably(ctx, owner, target, executor, backend, root, &c.Config.Github, settings)
 }
 
 // The answer of an idle reservation: nil when the worker is not idle yet.
@@ -368,11 +375,11 @@ func waitForContainerUpgrade(ctx context.Context, executor core.CommandExecutor)
 }
 
 func (c *Controller) RecoverRemovedRestartContainer(ctx context.Context, sessionID string, executor core.CommandExecutor) error {
-	return c.recoverRemovedContainerWithMode(ctx, sessionID, executor, false, false)
+	return c.recoverRemovedContainerWithMode(ctx, sessionID, executor, false, false, nil)
 }
 
-func (c *Controller) recoverRemovedResumeContainer(ctx context.Context, sessionID string, discardQueue bool, executor core.CommandExecutor) error {
-	result := c.recoverRemovedContainerWithMode(ctx, sessionID, executor, true, discardQueue)
+func (c *Controller) recoverRemovedResumeContainer(ctx context.Context, sessionID string, discardQueue bool, executor core.CommandExecutor, rebindWorkspaceID *string) error {
+	result := c.recoverRemovedContainerWithMode(ctx, sessionID, executor, true, discardQueue, rebindWorkspaceID)
 	if result != nil {
 		current := c.State.Sessions.GetMut(sessionID)
 		if current == nil {
@@ -388,7 +395,7 @@ func (c *Controller) recoverRemovedResumeContainer(ctx context.Context, sessionI
 	return result
 }
 
-func (c *Controller) recoverRemovedContainerWithMode(ctx context.Context, sessionID string, executor core.CommandExecutor, forResume bool, discardQueue bool) error {
+func (c *Controller) recoverRemovedContainerWithMode(ctx context.Context, sessionID string, executor core.CommandExecutor, forResume bool, discardQueue bool, rebindWorkspaceID *string) error {
 	record, ok := c.State.Sessions.Get(sessionID)
 	if !ok {
 		return errors.New("session missing")
@@ -556,18 +563,18 @@ func (c *Controller) recoverRemovedContainerWithMode(ctx context.Context, sessio
 		if err != nil {
 			return err
 		}
-		_, err = c.recoverMissingCheckout(ctx, sessionID, discardQueue, executor, &selection)
+		_, err = c.recoverMissingCheckout(ctx, sessionID, discardQueue, executor, &selection, rebindWorkspaceID)
 		return err
 	case resumeEnvironmentWorkerMissing:
 		if record.NativeSessionID == nil {
-			_, err := c.repairExistingEnvironment(ctx, sessionID, retainedWorkerMissing{}, discardQueue, executor)
+			_, err := c.repairExistingEnvironment(ctx, sessionID, retainedWorkerMissing{}, discardQueue, executor, rebindWorkspaceID)
 			return err
 		}
 	case resumeEnvironmentUnknown:
 		return fmt.Errorf("replacement storage was kept; retry Resume when its components are reachable: %w", environment.value)
 	default:
 	}
-	_, err = c.recoverMissingParentData(ctx, sessionID, discardQueue, executor)
+	_, err = c.recoverMissingParentData(ctx, sessionID, discardQueue, executor, rebindWorkspaceID)
 	return err
 }
 

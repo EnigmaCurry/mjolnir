@@ -3,6 +3,7 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -185,6 +186,25 @@ func TestGoldenWorkspaceManagerDrafts(t *testing.T) {
 	}, nil, false)
 	dashboard.WorkspaceDraftNotice(generation, "Draft discarded.")
 	workspacesAppendState(&output, "draft discard completed", drawn(dashboard, 110, 32))
+
+	dashboard.mode = ModeDashboard{}
+	dashboard.SetActiveWorkspace(workspacesStringPtr("beta"))
+	deleteGeneration := workspacesLoadGeneration(t, chord(dashboard, CommandIdCloseWorkspace))
+	dashboard.FinishWorkspaceManagement(deleteGeneration, []WorkspaceManagementEntry{beta}, nil, false)
+	workspacesAppendState(&output, "delete workspace confirmation", drawn(dashboard, 110, 32))
+	dashboard.workspaceManagerMutation(WorkspaceMutationClose)
+	workspacesAppendState(&output, "delete workspace pending", drawn(dashboard, 110, 32))
+	dashboard.FinishWorkspaceManagement(deleteGeneration, nil, fmt.Errorf("This workspace still has open sessions:\nExample session\nSuspend or close them first, then delete the workspace."), false)
+	workspacesAppendState(&output, "delete workspace refusal", drawn(dashboard, 110, 32))
+	var namesList []string
+	for i := 1; i <= 30; i++ {
+		namesList = append(namesList, fmt.Sprintf("Session %02d", i))
+	}
+	manager := workspacesManagerOf(t, dashboard)
+	manager.setError("This workspace still has open sessions:\n" + strings.Join(namesList, "\n") + "\nSuspend or close them first, then delete the workspace.")
+	workspacesAppendState(&output, "long refusal at the start", drawn(dashboard, 110, 32))
+	dashboard.HandleKey(tea.KeyPressMsg{Code: tea.KeyEnd})
+	workspacesAppendState(&output, "long refusal at the end", drawn(dashboard, 110, 32))
 
 	dashboard.mode = ModeDashboard{}
 	names := map[string]string{}
@@ -452,7 +472,7 @@ func TestManagerViewsKeepRenameIdentityAcrossReorderedRefresh(t *testing.T) {
 	}
 }
 
-func TestDeleteWithActiveSessionsUsesTheCancellableSuspensionWorkflow(t *testing.T) {
+func TestDeleteWithActiveSessionsRequestsConfirmation(t *testing.T) {
 	dashboard := dashboardWithSession(runningSession())
 	generation := workspacesLoadGeneration(t, dashboard.BeginWorkspaceManager())
 	busyEntry := workspacesEntry("a", "Project alpha")
@@ -473,7 +493,7 @@ func TestDeleteWithActiveSessionsUsesTheCancellableSuspensionWorkflow(t *testing
 		t.Fatalf("view %#v", workspacesManagerOf(t, dashboard).view)
 	}
 	rendered := strings.Join(workspacesDrawManager(dashboard), "\n")
-	if !strings.Contains(rendered, "Suspend 2 sessions") ||
+	if !strings.Contains(rendered, "Suspend or close open sessions first.") ||
 		!strings.Contains(rendered, "Discard 1 saved draft and") ||
 		strings.Contains(rendered, "Force delete") {
 		t.Fatal(rendered)
@@ -511,7 +531,7 @@ func TestWorkspaceShortcutsLoadTheActiveWorkspaceAndIgnoreStaleReplies(t *testin
 }
 
 // Hard-won: 25c6af83: Close used placeholder (s) pluralization
-func TestClosingWorkspaceConfirmsCountsAndSupportsCancellationWhileBusy(t *testing.T) {
+func TestClosingWorkspaceConfirmsDrafts(t *testing.T) {
 	dashboard := dashboardWithSession(runningSession())
 	dashboard.SetActiveWorkspace(workspacesStringPtr("a"))
 	generation := workspacesLoadGeneration(t, chord(dashboard, CommandIdCloseWorkspace))
@@ -520,7 +540,7 @@ func TestClosingWorkspaceConfirmsCountsAndSupportsCancellationWhileBusy(t *testi
 	dashboard.FinishWorkspaceManagement(generation, []WorkspaceManagementEntry{workspace}, nil, false)
 	rendered := strings.Join(workspacesDrawManager(dashboard), "\n")
 	// Launch finding R5-10: the counts agree with their nouns, not "(s)".
-	if !strings.Contains(rendered, "Suspend 2 sessions and") ||
+	if !strings.Contains(rendered, "Suspend or close open sessions first.") ||
 		!strings.Contains(rendered, "Resumable histories") ||
 		!strings.Contains(rendered, "Discard 0 saved drafts") ||
 		strings.Contains(rendered, "(s)") {
@@ -547,11 +567,6 @@ func TestClosingWorkspaceConfirmsCountsAndSupportsCancellationWhileBusy(t *testi
 	if manager.busy == nil || *manager.busy != WorkspaceMutationClose {
 		t.Fatal("the delete is in flight")
 	}
-	manager.syncForm()
-	manager.form.Focus(WorkspaceControlCancelClose)
-	if action := dashboard.HandleKey(workspacesEnter()); action != DashboardAction(DashboardActionCancelWorkspaceClose{WorkspaceID: "a"}) {
-		t.Fatalf("Enter = %s", combinedActionDebug(action))
-	}
 	if action := chord(dashboard, CommandIdQuitDetach); action != DashboardAction(DashboardActionQuitDetach{}) {
 		t.Fatalf("quit = %s", combinedActionDebug(action))
 	}
@@ -559,53 +574,6 @@ func TestClosingWorkspaceConfirmsCountsAndSupportsCancellationWhileBusy(t *testi
 	manager = workspacesManagerOf(t, dashboard)
 	if manager.busy != nil || manager.error == nil || *manager.error != "stop failed; retry" {
 		t.Fatalf("busy %v, error %v", manager.busy, manager.error)
-	}
-}
-
-func TestAWorkspaceCloseCanRunInBackgroundAndReopenForCancellation(t *testing.T) {
-	dashboard := dashboardWithSession(runningSession())
-	dashboard.SetActiveWorkspace(workspacesStringPtr("a"))
-	generation := workspacesLoadGeneration(t, chord(dashboard, CommandIdCloseWorkspace))
-	workspace := workspacesEntry("a", "Example")
-	workspace.Workspace.SessionCount = 1
-	dashboard.FinishWorkspaceManagement(generation, []WorkspaceManagementEntry{workspace}, nil, false)
-	if _, ok := dashboard.workspaceManagerMutation(WorkspaceMutationClose).(DashboardActionCloseWorkspace); !ok {
-		t.Fatal("the delete starts")
-	}
-	dashboard.HandleKey(tea.KeyPressMsg{Code: tea.KeyEscape})
-	if _, ok := dashboard.mode.(ModeDashboard); !ok {
-		t.Fatal("navigation is available while stopping")
-	}
-	reopened := workspacesLoadGeneration(t, chord(dashboard, CommandIdCloseWorkspace))
-	if reopened == generation {
-		t.Fatal("the reopened dialog has its own generation")
-	}
-	dashboard.FinishWorkspaceManagement(reopened, []WorkspaceManagementEntry{workspacesEntry("a", "Example")}, nil, false)
-	if manager := workspacesManagerOf(t, dashboard); manager.busy == nil || *manager.busy != WorkspaceMutationClose {
-		t.Fatal("the reopened dialog shows the delete in flight")
-	}
-	lines := strings.Join(workspacesDrawManager(dashboard), "\n")
-	if !strings.Contains(lines, "Cancel deletion") || !strings.Contains(lines, "Continue working") {
-		t.Fatal(lines)
-	}
-	if owner, ok := dashboard.WorkspaceCloseFinished("a"); !ok || owner != reopened {
-		t.Fatalf("owner %d, %v", owner, ok)
-	}
-	dashboard.FinishWorkspaceManagement(reopened, nil, fmt.Errorf("stop failed"), false)
-	if manager := workspacesManagerOf(t, dashboard); manager.busy != nil || manager.error == nil || *manager.error != "stop failed" {
-		t.Fatalf("busy %v, error %v", manager.busy, manager.error)
-	}
-	if _, ok := dashboard.workspaceManagerMutation(WorkspaceMutationClose).(DashboardActionCloseWorkspace); !ok {
-		t.Fatal("failure remains retryable")
-	}
-	if owner, ok := dashboard.WorkspaceCloseFinished("a"); !ok || owner != reopened {
-		t.Fatalf("owner %d, %v", owner, ok)
-	}
-	dashboard.FinishWorkspaceManagement(reopened, []WorkspaceManagementEntry{}, nil, false)
-	// The dialog came from the Close shortcut, so a finished close returns
-	// to the dashboard rather than to the manager's list (B-11).
-	if _, ok := dashboard.mode.(ModeDashboard); !ok {
-		t.Fatalf("mode %T", dashboard.mode)
 	}
 }
 
@@ -619,7 +587,9 @@ func TestEscInAWorkspaceDialogOpenedByShortcutReturnsToTheDashboard(t *testing.T
 		dashboard := dashboardWithSession(runningSession())
 		dashboard.SetActiveWorkspace(workspacesStringPtr("a"))
 		generation := workspacesLoadGeneration(t, chord(dashboard, command))
-		dashboard.FinishWorkspaceManagement(generation, []WorkspaceManagementEntry{workspacesEntry("a", "Example")}, nil, false)
+		entry := workspacesEntry("a", "Example")
+		entry.Workspace.SessionCount = 1
+		dashboard.FinishWorkspaceManagement(generation, []WorkspaceManagementEntry{entry}, nil, false)
 		if _, list := workspacesManagerOf(t, dashboard).view.(WorkspaceManagerViewList); list {
 			t.Fatalf("%v: the shortcut opens its own view", command)
 		}
@@ -675,7 +645,11 @@ func TestARenameOpenedByShortcutReturnsToTheDashboardWhenItLands(t *testing.T) {
 		t.Fatal("Enter renames")
 	}
 
-	if !dashboard.FinishWorkspaceManagement(generation, []WorkspaceManagementEntry{workspacesEntry("a", "Renamed")}, nil, false).Foreground {
+	if !dashboard.FinishWorkspaceMutation(generation, WorkspaceMutationResult{
+		Kind:        WorkspaceMutationRename,
+		WorkspaceID: "a",
+		Name:        "Renamed",
+	}).Foreground {
 		t.Fatal("the result belongs to the visible manager")
 	}
 
@@ -702,13 +676,220 @@ func TestACloseOpenedByShortcutReturnsToTheDashboardWhenItFinishes(t *testing.T)
 		t.Fatal("Enter deletes")
 	}
 
-	if owner, ok := dashboard.WorkspaceCloseFinished("a"); ok {
-		generation = owner
-	}
-	dashboard.FinishWorkspaceManagement(generation, []WorkspaceManagementEntry{workspacesEntry("b", "Other")}, nil, false)
+	dashboard.FinishWorkspaceMutation(generation, WorkspaceMutationResult{
+		Kind:        WorkspaceMutationClose,
+		WorkspaceID: "a",
+	})
 
 	if _, ok := dashboard.mode.(ModeDashboard); !ok {
 		t.Fatalf("mode %T", dashboard.mode)
+	}
+}
+
+func TestConfirmedWorkspaceMutationsUpdateLocallyAndSupersedeRefresh(t *testing.T) {
+	dashboard := dashboardWithSession(runningSession())
+	dashboard.SetActiveWorkspace(workspacesStringPtr("a"))
+	generation := workspacesLoadGeneration(t, dashboard.BeginWorkspaceManager())
+	alpha := workspacesEntry("a", "Alpha")
+	alpha.Drafts = []WorkspaceDraftEntry{workspacesDraft()}
+	dashboard.FinishWorkspaceManagement(generation, []WorkspaceManagementEntry{alpha, workspacesEntry("b", "Beta")}, nil, false)
+	manager := workspacesManagerOf(t, dashboard)
+	manager.view = WorkspaceManagerViewDrafts{WorkspaceID: "a"}
+	if action := dashboard.workspaceManagerMutation(WorkspaceMutationDiscardAll); action != DashboardAction(DashboardActionDiscardWorkspaceDrafts{Generation: generation, WorkspaceID: "a"}) {
+		t.Fatalf("discard action = %s", combinedActionDebug(action))
+	}
+	if !dashboard.FinishWorkspaceMutation(generation, WorkspaceMutationResult{Kind: WorkspaceMutationDiscardAll, WorkspaceID: "a"}).Foreground {
+		t.Fatal("discard confirmation was ignored")
+	}
+	if manager.busy != nil {
+		t.Fatalf("manager still busy: %v", *manager.busy)
+	}
+	if entry := manager.selectedEntry(); entry == nil || entry.Workspace.ID != "a" || len(entry.Drafts) != 0 {
+		t.Fatalf("discard not applied locally: %+v", manager.entries)
+	}
+	revision := dashboard.WorkspaceManagementRevision()
+	if !dashboard.WorkspaceManagementAcceptsRefresh(generation, revision) {
+		t.Fatal("the current snapshot should accept its refresh")
+	}
+	manager.view = WorkspaceManagerViewRename{WorkspaceID: "a"}
+	if action := dashboard.workspaceManagerMutation(WorkspaceMutationRename); action == DashboardAction(DashboardActionNone{}) {
+		t.Fatal("rename did not start")
+	}
+	if dashboard.WorkspaceManagementAcceptsRefresh(generation, revision) {
+		t.Fatal("a refresh from before a new mutation must be refused")
+	}
+	if !dashboard.FinishWorkspaceMutation(generation, WorkspaceMutationResult{Kind: WorkspaceMutationRename, WorkspaceID: "a", Name: "Renamed"}).Foreground {
+		t.Fatal("rename confirmation was ignored")
+	}
+	if _, list := manager.view.(WorkspaceManagerViewList); !list {
+		t.Fatalf("rename did not return to the list: %#v", manager.view)
+	}
+	if entry := manager.selectedEntry(); entry == nil || entry.Workspace.ID != "a" || entry.Workspace.Name != "Renamed" {
+		t.Fatalf("rename not applied locally: %+v", manager.entries)
+	}
+
+	manager.view = WorkspaceManagerViewCreate{}
+	manager.name = chat.TextInputFromValue("Created")
+	if action := dashboard.workspaceManagerMutation(WorkspaceMutationCreate); action == DashboardAction(DashboardActionNone{}) {
+		t.Fatal("create did not start")
+	}
+	created := core.WorkspaceRecord{ID: "c", Name: "Created"}
+	if !dashboard.FinishWorkspaceMutation(generation, WorkspaceMutationResult{Kind: WorkspaceMutationCreate, Created: &created, WorkspaceID: "c"}).Foreground {
+		t.Fatal("create confirmation was ignored")
+	}
+	if len(manager.entries) != 3 || manager.entries[0].Workspace.ID != "b" || manager.entries[1].Workspace.ID != "c" || manager.entries[2].Workspace.ID != "a" {
+		t.Fatalf("create not added in order: %+v", manager.entries)
+	}
+}
+
+func workspacesStartRename(t *testing.T, dashboard *DashboardState) (*WorkspaceManager, uint64) {
+	t.Helper()
+	dashboard.SetActiveWorkspace(workspacesStringPtr("a"))
+	generation := workspacesLoadGeneration(t, dashboard.BeginWorkspaceManager())
+	dashboard.FinishWorkspaceManagement(generation, []WorkspaceManagementEntry{
+		workspacesEntry("a", "Alpha"),
+		workspacesEntry("b", "Beta"),
+	}, nil, false)
+	manager := workspacesManagerOf(t, dashboard)
+	manager.view = WorkspaceManagerViewRename{WorkspaceID: "a"}
+	manager.name = chat.TextInputFromValue("Renamed")
+	if _, ok := dashboard.workspaceManagerMutation(WorkspaceMutationRename).(DashboardActionRenameWorkspace); !ok {
+		t.Fatal("rename did not start")
+	}
+	return manager, generation
+}
+
+func TestBusyWorkspaceManagerReceivesResultBehindLaunchFailure(t *testing.T) {
+	for _, timeout := range []bool{false, true} {
+		name := "success"
+		if timeout {
+			name = "timeout"
+		}
+		t.Run(name, func(t *testing.T) {
+			dashboard := dashboardWithSession(runningSession())
+			manager, generation := workspacesStartRename(t, dashboard)
+			dashboard.ShowLaunchFailure("launch failed", nil)
+			if _, ok := dashboard.mode.(ModeConfirm); !ok {
+				t.Fatalf("launch failure did not displace the manager: %T", dashboard.mode)
+			}
+			var outcome WorkspaceManagementOutcome
+			if timeout {
+				outcome = dashboard.FinishWorkspaceManagement(generation, nil, errors.New("timed out"), false)
+				if manager.error == nil || !strings.Contains(*manager.error, "timed out") {
+					t.Fatalf("timeout error = %v", manager.error)
+				}
+			} else {
+				outcome = dashboard.FinishWorkspaceMutation(generation, WorkspaceMutationResult{
+					Kind:        WorkspaceMutationRename,
+					WorkspaceID: "a",
+					Name:        "Renamed",
+				})
+			}
+			if outcome.Foreground {
+				t.Fatal("a displaced manager was reported as foreground")
+			}
+			if manager.busy != nil {
+				t.Fatalf("displaced manager stayed busy: %v", *manager.busy)
+			}
+			if !timeout {
+				revision := dashboard.WorkspaceManagementRevision()
+				if !dashboard.WorkspaceManagementAcceptsRefresh(generation, revision) {
+					t.Fatal("a displaced unlocked manager refused its refresh")
+				}
+				entries := []WorkspaceManagementEntry{workspacesEntry("a", "Renamed"), workspacesEntry("b", "Beta")}
+				if dashboard.FinishWorkspaceManagement(generation, entries, nil, false).Foreground {
+					t.Fatal("refresh of a displaced manager was reported as foreground")
+				}
+				if _, ok := dashboard.mode.(ModeConfirm); !ok {
+					t.Fatal("the manager refresh displaced the launch failure")
+				}
+			}
+			dashboard.HandleKey(key(tea.KeyEscape))
+			restored := workspacesManagerOf(t, dashboard)
+			if restored != manager {
+				t.Fatal("Escape restored a different manager")
+			}
+			if restored.busy != nil || restored.loading {
+				t.Fatalf("restored manager is locked: busy=%v loading=%v", restored.busy, restored.loading)
+			}
+			if timeout {
+				if restored.error == nil || !strings.Contains(*restored.error, "timed out") {
+					t.Fatalf("restored error = %v", restored.error)
+				}
+			} else if entry := restored.selectedEntry(); entry == nil || entry.Workspace.ID != "a" || entry.Workspace.Name != "Renamed" {
+				t.Fatalf("restored entries = %+v", restored.entries)
+			}
+		})
+	}
+}
+
+func TestSuspendFailureConfirmationKeepsBusyWorkspaceManager(t *testing.T) {
+	for _, confirmation := range []struct {
+		name string
+		show func(*DashboardState)
+	}{
+		{"close failed", func(dashboard *DashboardState) {
+			dashboard.ShowCloseFailure("session-1", "archive unavailable")
+		}},
+		{"interrupt refusal", func(dashboard *DashboardState) {
+			dashboard.ShowSuspendInterruptConfirmation("session-1", "interrupt required", core.SuspendConsent{})
+		}},
+	} {
+		t.Run(confirmation.name, func(t *testing.T) {
+			dashboard := dashboardWithSession(runningSession())
+			manager, generation := workspacesStartRename(t, dashboard)
+			confirmation.show(dashboard)
+			if _, ok := dashboard.mode.(ModeConfirm); !ok {
+				t.Fatalf("suspend failure did not displace the manager: %T", dashboard.mode)
+			}
+			if dashboard.FinishWorkspaceMutation(generation, WorkspaceMutationResult{
+				Kind:        WorkspaceMutationRename,
+				WorkspaceID: "a",
+				Name:        "Renamed",
+			}).Foreground {
+				t.Fatal("a displaced manager was reported as foreground")
+			}
+			dashboard.HandleKey(key(tea.KeyEscape))
+			restored := workspacesManagerOf(t, dashboard)
+			if restored != manager || restored.busy != nil {
+				t.Fatalf("restored manager = %p busy=%v, saved %p", restored, restored.busy, manager)
+			}
+			if entry := restored.selectedEntry(); entry == nil || entry.Workspace.Name != "Renamed" {
+				t.Fatalf("restored entries = %+v", restored.entries)
+			}
+		})
+	}
+}
+
+func TestReopeningWorkspaceManagerDuringMutationReusesItsOperation(t *testing.T) {
+	dashboard := dashboardWithSession(runningSession())
+	manager, generation := workspacesStartRename(t, dashboard)
+	// A dialog that does not carry the manager as its previous mode still
+	// must not let reopening start a new manager generation over the
+	// mutation already in flight.
+	dashboard.ShowNormalRestart("session-1")
+	dashboard.HandleKey(key(tea.KeyEscape))
+	if _, ok := dashboard.mode.(ModeDashboard); !ok {
+		t.Fatalf("mode after Escape = %T", dashboard.mode)
+	}
+	if action := dashboard.BeginWorkspaceManager(); action != DashboardAction(DashboardActionNone{}) {
+		t.Fatalf("reopening during a mutation started a load: %s", combinedActionDebug(action))
+	}
+	if workspacesManagerOf(t, dashboard) != manager {
+		t.Fatal("reopening replaced the busy manager")
+	}
+	if manager.busy == nil || *manager.busy != WorkspaceMutationRename {
+		t.Fatalf("reopened manager busy = %v", manager.busy)
+	}
+	if !dashboard.FinishWorkspaceMutation(generation, WorkspaceMutationResult{
+		Kind:        WorkspaceMutationRename,
+		WorkspaceID: "a",
+		Name:        "Renamed",
+	}).Foreground {
+		t.Fatal("the reopened manager did not receive its result")
+	}
+	if manager.busy != nil {
+		t.Fatalf("manager stayed busy: %v", *manager.busy)
 	}
 }
 
@@ -783,5 +964,39 @@ func TestTheListDeleteButtonActsAtOnceOnlyForAnEmptyWorkspace(t *testing.T) {
 	workspacesManagerOf(t, dashboard).resetToList()
 	if action := pressDelete(1); action != DashboardAction(DashboardActionCloseWorkspace{Generation: generation, WorkspaceID: "empty"}) {
 		t.Fatalf("action %s", combinedActionDebug(action))
+	}
+}
+
+func TestWorkspaceDeleteLocksUntilResult(t *testing.T) {
+	d := dashboardWithSession(runningSession())
+	d.SetActiveWorkspace(workspacesStringPtr("a"))
+	gen := workspacesLoadGeneration(t, d.BeginWorkspaceManager())
+	a := workspacesEntry("a", "A")
+	b := workspacesEntry("b", "B")
+	b.Workspace.SessionCount = 1
+	c := workspacesEntry("c", "C")
+	d.FinishWorkspaceManagement(gen, []WorkspaceManagementEntry{a, b, c}, nil, false)
+	manager := workspacesManagerOf(t, d)
+	manager.selectIndex(1)
+	manager.openSelectedCommand(true)
+	if _, ok := d.workspaceManagerMutation(WorkspaceMutationClose).(DashboardActionCloseWorkspace); !ok {
+		t.Fatal("delete did not start")
+	}
+	if text := strings.Join(workspacesDrawManager(d), "\n"); !strings.Contains(text, "Deleting workspace…") {
+		t.Fatal(text)
+	}
+	d.HandleKey(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if _, ok := d.mode.(ModeWorkspaceManager); !ok {
+		t.Fatal("Escape dismissed a pending delete")
+	}
+	if _, ok := d.workspaceManagerMutation(WorkspaceMutationClose).(DashboardActionCloseWorkspace); ok {
+		t.Fatal("duplicate delete")
+	}
+	d.FinishWorkspaceManagement(gen, []WorkspaceManagementEntry{a, c}, nil, false)
+	if manager.busy != nil || len(manager.entries) != 2 || manager.selectedEntry().Workspace.ID != "c" {
+		t.Fatalf("entries = %+v, selection = %d, busy = %v", manager.entries, manager.selected, manager.busy)
+	}
+	if active, ok := d.ActiveWorkspaceID(); !ok || active != "a" {
+		t.Fatalf("active workspace = %q, %v; want a", active, ok)
 	}
 }

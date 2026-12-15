@@ -8,6 +8,8 @@ Run --help for arguments. GUI and Apple-container missions remain manual.
 
 from __future__ import annotations
 
+import worker_launch
+
 import argparse
 import http.cookiejar
 import json
@@ -20,7 +22,7 @@ import subprocess
 import time
 import urllib.request
 
-from reliability_lab import daemon_request
+from reliability_lab import web_viewer_access
 
 
 class Lab:
@@ -152,7 +154,7 @@ kind = "bare"
 
     def viewer_logout(self):
         access = self.until(
-            lambda: daemon_request(self.data, {"action": "web_viewer_access"})["value"],
+            lambda: web_viewer_access(self.data),
             lambda value: isinstance(value, dict) and "Ready" in value, "viewer readiness",
         )["Ready"]
         base = access["viewer_url"].rstrip("/")
@@ -233,7 +235,7 @@ kind = "bare"
         self.wait_reply("MAC_RESUME_OK")
         self.check("suspend and resume with a space-containing data path", True)
         worker_root = self.data / "workers" / self.session
-        launch = json.loads(worker_root.joinpath("launch.json").read_text())
+        launch = json.loads(worker_root.joinpath(worker_launch.layout(worker_root)["settings"]).read_text())
         staged_home = Path(launch["harness_home"])
         assert staged_home.is_dir() and not staged_home.is_symlink()
         assert staged_home.is_relative_to(worker_root), "resumed harness uses the profile home"

@@ -233,7 +233,6 @@ type ExportRuntime interface {
 	// (Rust provides a default body.)
 	CloseWorkspace(ctx context.Context, id string, admission *core.UpgradeWork) error
 	// (Rust provides a default body.)
-	CancelWorkspaceClose(id string) error
 	// (Rust provides a default body.)
 	ListWorkspaceDrafts(ctx context.Context) ([]client.WorkspaceDrafts, error)
 	// (Rust provides a default body.)
@@ -249,7 +248,7 @@ type ExportRuntime interface {
 	// (Rust provides a default body.)
 	WikiSyncWatch(ctx context.Context, epoch string, after uint64) (client.WikiSyncStatus, error)
 	// (Rust provides a default body.)
-	WikiSearch(ctx context.Context, query string, limit int, userOnly bool) (client.WikiSearchPage, error)
+	WikiSearch(ctx context.Context, query string, limit int, userOnly bool, recent bool, tab client.WikiSearchTab) (client.WikiSearchPage, error)
 	// (Rust provides a default body.)
 	WikiBrief(ctx context.Context, wikiID string, maxChars int) (string, bool, error)
 	// (Rust provides a default body.)
@@ -628,11 +627,6 @@ func (r *RuntimeState) CloseWorkspace2(ctx context.Context, id string, admission
 	return r.CloseWorkspaceWithAdmission(ctx, id, admission)
 }
 
-// Rust: `ExportRuntime::cancel_workspace_close`.
-func (r *RuntimeState) CancelWorkspaceClose(id string) error {
-	return r.cancelWorkspaceClose(id)
-}
-
 // Rust: `ExportRuntime::list_workspace_drafts`.
 func (r *RuntimeState) ListWorkspaceDrafts(ctx context.Context) ([]client.WorkspaceDrafts, error) {
 	return r.listWorkspaceDrafts(ctx)
@@ -711,8 +705,8 @@ func (r *RuntimeState) WikiSyncWatch(ctx context.Context, epoch string, after ui
 }
 
 // Rust: `ExportRuntime::wiki_search`.
-func (r *RuntimeState) WikiSearch2(ctx context.Context, query string, limit int, userOnly bool) (client.WikiSearchPage, error) {
-	return r.WikiSearch(ctx, query, limit, userOnly)
+func (r *RuntimeState) WikiSearch2(ctx context.Context, query string, limit int, userOnly bool, recent bool, tab client.WikiSearchTab) (client.WikiSearchPage, error) {
+	return r.WikiSearch(ctx, query, limit, userOnly, recent, tab)
 }
 
 // Rust: `ExportRuntime::wiki_brief`.
@@ -1050,7 +1044,7 @@ func (a *ApiBackend) discoverProfileCandidates(ctx context.Context, ids []struct
 	return candidates, nil
 }
 
-func (a *ApiBackend) reviewerCandidates(ctx context.Context) (accounts.SubagentCandidates, error) {
+func (a *ApiBackend) reviewerCandidates(ctx context.Context, harnesses []core.HarnessKind) (accounts.SubagentCandidates, error) {
 	candidates, err := a.profileCatalogField.Candidates()
 	if err != nil {
 		return accounts.SubagentCandidates{}, err
@@ -1060,6 +1054,9 @@ func (a *ApiBackend) reviewerCandidates(ctx context.Context) (accounts.SubagentC
 		V1 core.HarnessKind
 	}, 0, len(candidates))
 	for _, candidate := range candidates {
+		if len(harnesses) > 0 && !slices.Contains(harnesses, candidate.Kind) {
+			continue
+		}
 		ids = append(ids, struct {
 			V0 string
 			V1 core.HarnessKind
@@ -1276,11 +1273,10 @@ func (a *ApiBackend) executeSubagentToolDurableWithPeer(ctx context.Context, par
 		}
 		result, outcomeErr = a.executeSubagentToolPreparedOutcome(ctx, parent, prepared.Request, &prepared, handbackReview, peerAccepted, peerEventKey)
 	}
-	// The child's worker may have kept the report while its answer was
-	// lost; storing the error would fix a wrong answer for good. As with an
-	// unknown review, this is a task failure the dispatcher retries.
-	var unsettled *handbackWorkerUnavailable
-	if errors.As(outcomeErr, &unsettled) {
+	// A retryable execution has no durable answer yet. Leave the request
+	// queued so the dispatcher resumes the same effect with backoff.
+	var retryable *retryableDelegationError
+	if errors.As(outcomeErr, &retryable) {
 		return delegationResult{}, outcomeErr
 	}
 	// Rust's task is dropped at the await a cancellation interrupts, so a
@@ -1433,6 +1429,20 @@ func logSubagentToolCall(sessionID string, request *core.SubagentToolRequest, st
 func (a *ApiBackend) executeSubagentToolPrepared(ctx context.Context, parentSessionID string, request core.SubagentToolRequest, prepared *store.PreparedDelegation, handbackReview *childReview, peerAccepted core.PeerEvidence, peerEventKey *string) core.SubagentToolResult {
 	result, _ := a.executeSubagentToolPreparedOutcome(ctx, parentSessionID, request, prepared, handbackReview, peerAccepted, peerEventKey)
 	return result
+}
+
+// retryableDelegationError leaves a durable request queued for another attempt.
+type retryableDelegationError struct{ err error }
+
+func (e *retryableDelegationError) Error() string { return e.err.Error() }
+func (e *retryableDelegationError) Unwrap() error { return e.err }
+
+// Handoff refusals at replay-safe delegation boundaries leave the request queued.
+func retryDelegationAfterHandoff(err error) error {
+	if isUpgradeHandoffRefusal(err) {
+		return &retryableDelegationError{err}
+	}
+	return err
 }
 
 // executeSubagentToolPreparedOutcome is executeSubagentToolPrepared that also
@@ -1673,7 +1683,7 @@ func (a *ApiBackend) executeSubagentToolInner(ctx context.Context, parentSession
 			closeErr = a.exports.CloseSubagent(ctx, childSessionID)
 		}
 		if closeErr != nil {
-			return nil, parentUnsealedMoveGuidance(ctx, childSessionID, closeErr)
+			return nil, retryDelegationAfterHandoff(parentUnsealedMoveGuidance(ctx, childSessionID, closeErr))
 		}
 		return jsonvalue.Object{
 			{Key: "child_session_id", Value: childSessionID},
@@ -1777,7 +1787,7 @@ func (a *ApiBackend) unparkChild(ctx context.Context, childID string) (bool, err
 	}
 }
 
-// What the store and the start tracker say about each of `ids`.
+// What the store says about each requested child's turns, startup, and reports.
 func (a *ApiBackend) childSnapshots(ctx context.Context, ids []string) ([]struct {
 	V0 string
 	V1 *core.MaterializedSessionSummary
@@ -1848,93 +1858,54 @@ func (a *ApiBackend) childSnapshotsWithDeliveries(ctx context.Context, ids []str
 		V1 *core.MaterializedSessionSummary
 		V2 childProgress
 	}
-	deliveries := make(map[string][]store.ProjectedMailboxDelivery, len(ids))
-	summarize := func(snapshots map[string]store.ChildProgressSnapshot) ([]childSummary, error) {
-		summaries := make([]childSummary, 0, len(ids))
-		for index, id := range ids {
-			snapshot, found := snapshots[id]
-			if !found {
-				return nil, fmt.Errorf("missing child snapshot for %s", id)
-			}
-			deliveries[id] = snapshot.MailboxDeliveries
-			var summary *core.MaterializedSessionSummary
-			if snapshot.TurnState != nil {
-				synthesized := synthesizedChildSummary(id, snapshot.TurnState.Execution)
-				summary = &synthesized
-			}
-			liveness := live[id]
-			progress := childProgressFromSnapshot(&snapshot, &liveness)
-			// A caller that decided from a captured lifecycle
-			// observation (list_agents or notificationChildren) reads the
-			// wake error from that observation's record, not from the store
-			// record the snapshot loaded; the two may disagree if the record
-			// changed since the observation was taken.
-			if captured, ok := lifecycle[id]; ok {
-				progress.wakeError = nil
-				if message, found := childWakeErrorObserved(captured.record, captured.isAutoSuspended()); found {
-					progress.wakeError = &message
-				}
-			} else if obs := observations[index]; obs.life != nil && *obs.life == core.ChildLifeAutoSuspended {
-				if message, found := childWakeErrorObserved(snapshot.Session, true); found {
-					progress.wakeError = &message
-				}
-			}
-			applyProjectedChildReport(&progress, snapshot.ReportView, snapshot.MailboxDeliveries)
-			summaries = append(summaries, childSummary{id, summary, progress})
-		}
-		return summaries, nil
-	}
-	committed, err := store.WriterCommittedState()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	if committed != nil {
-		starts := map[string]sessionruntime.StartStatus{}
-		for _, id := range ids {
-			_, status, err := startupContext(committed.StartupGroups.GetShared(id))
-			if err != nil {
-				return nil, nil, nil, err
-			}
-			if status != nil {
-				starts[id] = status
-			}
-		}
-		snapshots, err := apiBlocking(ctx, "read child progress snapshots", func() (map[string]store.ChildProgressSnapshot, error) {
-			return store.LoadChildProgressSnapshots(ids)
-		})
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		summaries, err := summarize(snapshots)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		if err := a.resolveChildStates(ctx, summaries, observations); err != nil {
-			return nil, nil, nil, err
-		}
-		return summaries, starts, deliveries, nil
-	}
-	// An offline backend has no writer publication to observe; one store
-	// snapshot supplies the turn, report, and delivery facts together.
+	// The store reads child facts from one SQLite snapshot, using published
+	// startup summaries only to reuse immutable step decoding.
 	snapshots, err := apiBlocking(ctx, "read child progress snapshots", func() (map[string]store.ChildProgressSnapshot, error) {
 		return store.LoadChildProgressSnapshots(ids)
 	})
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	summaries, err := summarize(snapshots)
-	if err != nil {
-		return nil, nil, nil, err
-	}
+	deliveries := make(map[string][]store.ProjectedMailboxDelivery, len(ids))
 	starts := map[string]sessionruntime.StartStatus{}
-	for _, id := range ids {
-		status, err := a.StartStatus(ctx, id)
+	summaries := make([]childSummary, 0, len(ids))
+	for index, id := range ids {
+		snapshot, found := snapshots[id]
+		if !found {
+			return nil, nil, nil, fmt.Errorf("missing child snapshot for %s", id)
+		}
+		deliveries[id] = snapshot.MailboxDeliveries
+		_, status, err := startupContext(snapshot.StartupStatus)
 		if err != nil {
 			return nil, nil, nil, err
 		}
 		if status != nil {
 			starts[id] = status
 		}
+		var summary *core.MaterializedSessionSummary
+		if snapshot.TurnState != nil {
+			synthesized := synthesizedChildSummary(id, snapshot.TurnState.Execution)
+			summary = &synthesized
+		}
+		liveness := live[id]
+		progress := childProgressFromSnapshot(&snapshot, &liveness)
+		// A caller that decided from a captured lifecycle
+		// observation (list_agents or notificationChildren) reads the
+		// wake error from that observation's record, not from the store
+		// record the snapshot loaded; the two may disagree if the record
+		// changed since the observation was taken.
+		if captured, ok := lifecycle[id]; ok {
+			progress.wakeError = nil
+			if message, found := childWakeErrorObserved(captured.record, captured.isAutoSuspended()); found {
+				progress.wakeError = &message
+			}
+		} else if obs := observations[index]; obs.life != nil && *obs.life == core.ChildLifeAutoSuspended {
+			if message, found := childWakeErrorObserved(snapshot.Session, true); found {
+				progress.wakeError = &message
+			}
+		}
+		applyProjectedChildReport(&progress, snapshot.ReportView, snapshot.MailboxDeliveries)
+		summaries = append(summaries, childSummary{id, summary, progress})
 	}
 	if err := a.resolveChildStates(ctx, summaries, observations); err != nil {
 		return nil, nil, nil, err
@@ -2856,7 +2827,22 @@ func (a *ApiBackend) reconcileExamined(ctx context.Context, parentID string, amo
 		if child.identity == nil {
 			panic("ready report has a finish identity")
 		}
-		notifications = append(notifications, store.SubagentFinishReport{Identity: *child.identity, Report: report})
+		finished := store.SubagentFinishReport{Identity: *child.identity, Report: report}
+		// Interrupt All cancels parent and child concurrently. Keep the report
+		// for the next turn without letting the cancellation restart the parent.
+		// An empty cancelled mailbox turn can still show a previous completed
+		// report. Use the latest turn's reason, leaving failures actionable.
+		if turn := child.progress.Answer; turn != nil && (child.state == "interrupted" || child.state == "completed") {
+			reason := turn.Outcome.Result().Reason
+			if reason != nil && *reason == core.OutcomeReasonRequestedCancellation {
+				finished.CancelledTurn = turn
+			}
+		}
+		if child.record != nil {
+			finished.ObservedState = child.record.State
+			finished.ObservedUpdatedAt = child.record.UpdatedAt
+		}
+		notifications = append(notifications, finished)
 	}
 	pendingFailures := failures
 	if _, err := apiBlocking(ctx, "enqueue finished child reports", func() (struct{}, error) {
@@ -4103,11 +4089,17 @@ func liveAgentSelection(projection *wiretypes.RuntimeProjection, detail *store.S
 		}
 	}
 	sameProfile := currentProfile != nil && *currentProfile == detail.Relation.ProfileID
+	// The stored selection belongs to the profile that ran that turn; it may
+	// differ from the profile the listing displays when a profile switch and
+	// a new turn landed after the projection was captured. A nil
+	// SelectionProfile is a legacy turn with no recorded profile.
+	selectionMatchesProfile := detail.SelectionProfile == nil ||
+		(currentProfile != nil && *detail.SelectionProfile == *currentProfile)
 	choose := func(live *string, stored *string, relation *string) *string {
 		if live != nil {
 			return live
 		}
-		if stored != nil {
+		if selectionMatchesProfile && stored != nil {
 			value := *stored
 			return &value
 		}
@@ -4183,28 +4175,22 @@ func loadStartupStatus(ctx context.Context, sessionID string) (sessionruntime.St
 }
 
 func loadStartupContext(ctx context.Context, sessionID string) (*string, sessionruntime.StartStatus, error) {
-	// The daemon's writer publishes each session's latest group with its
-	// other durable records, so a status read costs no store connection. A
-	// `mj wait` reads this on every revision it wakes for. Only a process
-	// without the writer reads the store.
+	// A retained session's latest group is already published, so a `mj wait`
+	// status read costs no store connection. Historical groups stay in SQLite
+	// until requested. A session absent from the committed catalog has no
+	// startup result, even if an orphaned startup row remains.
 	committed, err := store.WriterCommittedState()
 	if err != nil {
 		return nil, nil, err
 	}
-	var status *store.StartupGroupStatus
-	if committed != nil {
-		status = committed.StartupGroups.GetShared(sessionID)
-	} else {
-		status, err = apiBlocking(ctx, "read durable startup status", func() (*store.StartupGroupStatus, error) {
-			steps, err := store.LoadLatestStartupGroup(sessionID)
-			if err != nil {
-				return nil, err
-			}
-			return store.StartupGroupStatusOf(steps), nil
-		})
-		if err != nil {
-			return nil, nil, err
-		}
+	if status, known := committed.StartupStatus(sessionID); known {
+		return startupContext(status)
+	}
+	status, err := apiBlocking(ctx, "read durable startup status", func() (*store.StartupGroupStatus, error) {
+		return store.LoadLatestStartupStatus(sessionID)
+	})
+	if err != nil {
+		return nil, nil, err
 	}
 	return startupContext(status)
 }
@@ -5613,15 +5599,7 @@ func (a *ApiBackend) RefreshWorkspaces(ctx context.Context) error {
 // Rust: `SubagentBackend::close_workspace`.
 func (a *ApiBackend) CloseWorkspace(ctx context.Context, id string, admission *core.UpgradeWork) error {
 	if err := a.exports.CloseWorkspace(ctx, id, admission); err != nil {
-		return server.ApiFailureConflict(alternateText(err))
-	}
-	return nil
-}
-
-// Rust: `SubagentBackend::cancel_workspace_close`.
-func (a *ApiBackend) CancelWorkspaceClose(id string) error {
-	if err := a.exports.CancelWorkspaceClose(id); err != nil {
-		return server.ApiFailureConflict(alternateText(err))
+		return err
 	}
 	return nil
 }
@@ -5683,27 +5661,30 @@ func (a *ApiBackend) ProfileCapabilitiesSnapshot() *core.ProfileCapabilitiesSnap
 }
 
 // Rust: `SubagentBackend::subagent_candidates`.
-func (a *ApiBackend) SubagentCandidates(ctx context.Context, parentProfile string) (accounts.SubagentCandidates, error) {
+func (a *ApiBackend) SubagentCandidates(ctx context.Context, parentProfile string, harnesses []core.HarnessKind) (accounts.SubagentCandidates, error) {
 	ids, err := a.profileCatalogField.Candidates()
 	if err != nil {
 		return accounts.SubagentCandidates{}, err
 	}
+	ids = slices.DeleteFunc(ids, func(candidate profilecatalog.ProfileCandidate) bool {
+		return len(harnesses) > 0 && !slices.Contains(harnesses, candidate.Kind)
+	})
 	return a.discoverProfileCandidates(ctx, profileKindPairs(ids), "sub-agent")
 }
 
 // Rust: `SubagentBackend::reviewer_candidates`.
-func (a *ApiBackend) ReviewerCandidates(ctx context.Context) (accounts.SubagentCandidates, error) {
-	return a.reviewerCandidates(ctx)
+func (a *ApiBackend) ReviewerCandidates(ctx context.Context, harnesses []core.HarnessKind) (accounts.SubagentCandidates, error) {
+	return a.reviewerCandidates(ctx, harnesses)
 }
 
 // Rust: `SubagentBackend::reviewer_candidates_for_model`.
-func (a *ApiBackend) ReviewerCandidatesForModel(ctx context.Context, model string, tried []string) (accounts.SubagentCandidates, error) {
+func (a *ApiBackend) ReviewerCandidatesForModel(ctx context.Context, model string, tried []string, choice *core.SubagentChoice) (accounts.SubagentCandidates, error) {
 	candidates, err := a.profileCatalogField.Candidates()
 	if err != nil {
 		return accounts.SubagentCandidates{}, err
 	}
 	candidates = slices.DeleteFunc(candidates, func(candidate profilecatalog.ProfileCandidate) bool {
-		return slices.Contains(tried, candidate.ID)
+		return slices.Contains(tried, candidate.ID) || (choice != nil && choice.Harness != nil && candidate.Kind != *choice.Harness)
 	})
 	config, err := a.profileCatalogField.Live()
 	if err != nil {
@@ -5732,12 +5713,16 @@ func (a *ApiBackend) ReviewerCandidatesForModel(ctx context.Context, model strin
 			return offered
 		}):
 			stop()
-			ready, err := a.ReviewerReadyCandidates(ctx, model)
+			var harness *core.HarnessKind
+			if choice != nil {
+				harness = choice.Harness
+			}
+			ready, err := a.ReviewerReadyCandidates(ctx, model, harness)
 			if err != nil {
 				return accounts.SubagentCandidates{}, err
 			}
 			ready.Offered = slices.DeleteFunc(ready.Offered, func(candidate accounts.SubagentCandidate) bool {
-				return slices.Contains(tried, candidate.ProfileID)
+				return slices.Contains(tried, candidate.ProfileID) || (choice != nil && choice.Harness != nil && candidate.Harness != *choice.Harness)
 			})
 			ready.Unavailable = slices.DeleteFunc(ready.Unavailable, func(entry [2]string) bool {
 				return slices.Contains(tried, entry[0])
@@ -5781,7 +5766,7 @@ func (a *ApiBackend) ReviewerAutoconfigureCandidates(ctx context.Context) (accou
 	deadline := time.NewTimer(20 * time.Second)
 	defer deadline.Stop()
 	var answered, failed []string
-	var models []core.SessionConfigChoice
+	var profiles []core.AutoconfigureProfileModels
 	timedOut := false
 	for received := 0; received < len(ids) && !timedOut; received++ {
 		var found capabilityAnswer
@@ -5798,10 +5783,12 @@ func (a *ApiBackend) ReviewerAutoconfigureCandidates(ctx context.Context) (accou
 			unavailable = append(unavailable, [2]string{found.id, "its discovery returned nothing"})
 		} else if found.err == nil {
 			for _, choice := range found.choices {
-				models = append(models, choice.Models...)
+				profiles = append(profiles, core.AutoconfigureProfileModels{
+					Harness: config.Profiles[found.id].Kind, Models: choice.Models,
+				})
 			}
 			answered = append(answered, found.id)
-			if _, configured := core.Autoconfigure(core.MergedModelOffers(models), func(string) ([]core.SessionConfigChoice, bool) {
+			if _, configured := core.Autoconfigure(core.ModelOffers(profiles), func(core.HarnessKind, string) ([]core.SessionConfigChoice, bool) {
 				return nil, false
 			}); configured {
 				break
@@ -5852,7 +5839,7 @@ func (a *ApiBackend) CachedModelEfforts(profile string, model string) *[]core.Se
 }
 
 // Rust: `SubagentBackend::reviewer_ready_candidates`.
-func (a *ApiBackend) ReviewerReadyCandidates(ctx context.Context, model string) (accounts.SubagentCandidates, error) {
+func (a *ApiBackend) ReviewerReadyCandidates(ctx context.Context, model string, harness *core.HarnessKind) (accounts.SubagentCandidates, error) {
 	// Remove refused logins and missing native login files before the
 	// shared selector resolves the requested alias once over the
 	// remaining ready profiles.
@@ -5860,6 +5847,9 @@ func (a *ApiBackend) ReviewerReadyCandidates(ctx context.Context, model string) 
 	if err != nil {
 		return accounts.SubagentCandidates{}, err
 	}
+	candidates = slices.DeleteFunc(candidates, func(candidate profilecatalog.ProfileCandidate) bool {
+		return harness != nil && candidate.Kind != *harness
+	})
 	config, err := a.profileCatalogField.Live()
 	if err != nil {
 		return accounts.SubagentCandidates{}, err
@@ -5917,11 +5907,14 @@ func (a *ApiBackend) ReviewerReadyCandidates(ctx context.Context, model string) 
 }
 
 // Rust: `SubagentBackend::session_profile_candidates`.
-func (a *ApiBackend) SessionProfileCandidates(ctx context.Context) (accounts.SubagentCandidates, error) {
+func (a *ApiBackend) SessionProfileCandidates(ctx context.Context, harnesses []core.HarnessKind) (accounts.SubagentCandidates, error) {
 	ids, err := a.profileCatalogField.ConfiguredCandidates()
 	if err != nil {
 		return accounts.SubagentCandidates{}, err
 	}
+	ids = slices.DeleteFunc(ids, func(candidate profilecatalog.ProfileCandidate) bool {
+		return len(harnesses) > 0 && !slices.Contains(harnesses, candidate.Kind)
+	})
 	return a.discoverProfileCandidates(ctx, profileKindPairs(ids), "configured")
 }
 
@@ -5956,8 +5949,8 @@ func (a *ApiBackend) WikiSyncWatch(ctx context.Context, epoch string, after uint
 }
 
 // Rust: `SubagentBackend::wiki_search`.
-func (a *ApiBackend) WikiSearch(ctx context.Context, query string, limit int, userOnly bool) (client.WikiSearchPage, error) {
-	return a.exports.WikiSearch(ctx, query, limit, userOnly)
+func (a *ApiBackend) WikiSearch(ctx context.Context, query string, limit int, userOnly bool, recent bool, tab client.WikiSearchTab) (client.WikiSearchPage, error) {
+	return a.exports.WikiSearch(ctx, query, limit, userOnly, recent, tab)
 }
 
 // Rust: `SubagentBackend::request_ui`.
@@ -6016,7 +6009,8 @@ func (a *ApiBackend) WikiRestore(ctx context.Context, request client.WikiRestore
 
 // Rust: `SubagentBackend::start_subagent`.
 func (a *ApiBackend) StartSubagent(ctx context.Context, request sessiontypes.RegisterSubagentRequest) (core.SubagentRecord, error) {
-	return a.exports.SpawnSubagent(ctx, request)
+	record, err := a.exports.SpawnSubagent(ctx, request)
+	return record, retryDelegationAfterHandoff(err)
 }
 
 // Rust: `SubagentBackend::cancel_start`.

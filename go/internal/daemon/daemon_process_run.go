@@ -34,6 +34,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/sessionwiki"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
 	"github.com/BrokkAi/mjolnir/go/internal/targets"
+	"github.com/BrokkAi/mjolnir/go/internal/telemetry"
 	"github.com/BrokkAi/mjolnir/go/internal/workerlaunch"
 	"github.com/BrokkAi/mjolnir/go/internal/workerstaging"
 )
@@ -226,7 +227,92 @@ func RunDaemonProcess(ctx context.Context, launchID *string, logFile *string) er
 		panic("admitted launch decision")
 	}
 	fence.Drop()
-	setupDaemonCrashCapture(layout.LogsDir(), logFile)
+	databaseWriter, err := guard.StartDatabaseWriter()
+	if err != nil {
+		return err
+	}
+	// An interrupted config ID rename may rewrite config.toml. Complete it
+	// under startup admission before taking the single configuration snapshot.
+	startupWork, recoveryErr := core.UpgradeStartupRecovery()
+	if recoveryErr == nil {
+		defer startupWork.Release()
+		_, recoveryErr = controller.ControllerRecoverConfigIDRename()
+	}
+	// Telemetry never stops the daemon from starting: a step that fails
+	// lowers the decision (no upload, then no collection) and says so.
+	cfg, configErr := core.ConfigLoad()
+	instance, named := core.InstanceName()
+	if !named {
+		instance = ""
+	}
+	decision := telemetry.Decide(cfg.Telemetry, configErr, os.Getenv, core.IsDevelopmentBuild(), instance, telemetry.CompiledDSN)
+	consentUnknown := false
+	// A configuration that could not be read is not an opt-out: collect
+	// nothing this run, but leave the consent and the unsent events alone.
+	if configErr != nil {
+		slog.Warn("could not read the configuration; not collecting telemetry this run", "error", configErr)
+	} else if consented, err := telemetry.UpdateConsent(layout.Root(), decision); err != nil {
+		consentUnknown = true
+		slog.Warn("could not record telemetry upload consent; collecting without upload", "error", err)
+		decision.Upload, decision.Consent = false, ""
+		decision.Destination = telemetry.DestinationFor(decision.Capture())
+		decision.Reason = "consent not recorded"
+		decision.ReasonCode = telemetry.ReasonConsentNotRecorded
+	} else {
+		decision = consented
+	}
+	var spool *telemetry.Spool
+	deliberatelyOff := configErr == nil && !decision.Collect
+	if decision.Collect {
+		opened, err := telemetry.OpenSpool(layout.Root(), decision.Consent)
+		if err != nil {
+			slog.Warn("could not open the telemetry spool; not collecting", "error", err)
+			decision = telemetry.Decision{
+				Unavailable: true,
+				Reason:      "spool not opened",
+				ReasonCode:  telemetry.ReasonSpoolNotOpened,
+			}
+			decision.Destination = telemetry.DestinationFor(decision.Capture())
+		} else {
+			spool = opened
+		}
+	}
+	telemetry.SetStartDecision(decision)
+	slog.Info("telemetry decided", "collect", decision.Collect, "upload", decision.Upload, "reason", decision.Reason)
+	if spool != nil {
+		// With the current generation unknown, every pending generation
+		// might be the one the user consented to, so none is discarded.
+		if !consentUnknown {
+			if err := spool.DiscardPending(); err != nil {
+				slog.Warn("could not discard pending telemetry", "error", err)
+			}
+		}
+		oldest, err := client.OldestRetainedDaemonLog(layout.LogsDir())
+		if err != nil {
+			slog.Warn("could not inspect retained daemon logs", "error", err)
+		} else if !oldest.IsZero() {
+			if err := spool.Prune(oldest); err != nil {
+				slog.Warn("could not prune telemetry spool", "error", err)
+			}
+		}
+		stopSpool := telemetry.StartSpool(ctx, spool, decision.Destination)
+		defer stopSpool()
+	} else if deliberatelyOff {
+		// Only collection turned off discards unsent events; a spool that
+		// failed to open, or a configuration that could not be read, keeps
+		// them for a later start.
+		if err := telemetry.DiscardPendingExisting(layout.Root(), ""); err != nil {
+			slog.Warn("could not discard pending telemetry", "error", err)
+		}
+		if oldest, err := client.OldestRetainedDaemonLog(layout.LogsDir()); err != nil {
+			slog.Warn("could not inspect retained daemon logs", "error", err)
+		} else if !oldest.IsZero() {
+			if err := telemetry.PruneExisting(layout.Root(), oldest); err != nil {
+				slog.Warn("could not prune telemetry spool", "error", err)
+			}
+		}
+	}
+	setupDaemonCrashCapture(ctx, layout.LogsDir(), logFile)
 	sidecar := core.CurrentDataLayout().DaemonLaunchSidecar()
 	var previousLaunch *core.DaemonLaunch
 	switch bytes, readErr := os.ReadFile(sidecar); {
@@ -244,13 +330,9 @@ func RunDaemonProcess(ctx context.Context, launchID *string, logFile *string) er
 	// Preserve the predecessor's identity until its crash has been reported.
 	reportUncleanPreviousDaemon(previousLaunch, logFile)
 	maintainDaemonLaunchSidecar(sidecar, launchID, logFile)
-	databaseWriter, err := guard.StartDatabaseWriter()
-	if err != nil {
-		return err
-	}
 	logStartupPhase("open the store", opening)
 	var epilogueStarted atomic.Bool
-	outcome := async.Result[struct{}]{Err: runDaemonRuntime(ctx, &epilogueStarted, owner, cancellation, launchID)}
+	outcome := async.Result[struct{}]{Err: runDaemonRuntime(ctx, &epilogueStarted, owner, cancellation, launchID, cfg, configErr, recoveryErr, startupWork)}
 	cancelToken(cancellation)
 	if !epilogueStarted.Load() {
 		// Initialization failed before the runtime-owned epilogue existed.
@@ -340,7 +422,13 @@ type startupOwnership struct {
 	moveCloses     map[string]struct{}
 }
 
-func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPID *uint32, cancellation context.Context, launchID *string) error {
+func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPID *uint32, cancellation context.Context, launchID *string, config core.Config, configErr, recoveryErr error, startupWork *core.UpgradeWork) error {
+	if configErr != nil {
+		return configErr
+	}
+	if recoveryErr != nil {
+		return recoveryErr
+	}
 	uploads := core.CurrentDataLayout().UploadsDir()
 	if _, err := os.Stat(uploads); err == nil {
 		if err := os.RemoveAll(uploads); err != nil {
@@ -359,10 +447,6 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 	// Before this daemon can start a checkpoint, so every checkpoint file older
 	// than this belongs to a checkpoint that no longer runs.
 	started := time.Now()
-	startupWork, err := core.UpgradeStartupRecovery()
-	if err != nil {
-		return err
-	}
 	defer startupWork.Release()
 	// Freeze worker sources before any session can be created or upgraded.
 	// Copying binaries belongs on a blocking task, never the runtime event loop.
@@ -376,13 +460,6 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 		core.SshSessionsRemoveStaleMasterLocks()
 		return struct{}{}, nil
 	}); err != nil {
-		return err
-	}
-	if _, err := controller.ControllerRecoverConfigIDRename(); err != nil {
-		return err
-	}
-	config, err := core.ConfigLoad()
-	if err != nil {
 		return err
 	}
 	// Records written before secret references were stored as references hold
@@ -403,10 +480,11 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 		retiredIDs map[string]struct{}
 	}
 	loadedState, err := blockingTask(ctx, "prepare persisted daemon sessions", func() (loadedSessions, error) {
-		loaded, err := controller.ControllerLoad()
+		state, err := store.LoadState()
 		if err != nil {
 			return loadedSessions{}, err
 		}
+		loaded := controller.Controller{Config: config, State: state}
 		if err := loaded.PreparePersistedSessions(); err != nil {
 			return loadedSessions{}, err
 		}
@@ -502,7 +580,7 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 		// `/proc`.
 		Placement: placement(),
 	}
-	workspaces, err := blockingTask(ctx, "daemon workspace load task panicked", store.ListWorkspaces)
+	workspaces, err := blockingTask(ctx, "daemon workspace load task panicked", store.ListWorkspacesListing)
 	if err != nil {
 		return err
 	}
@@ -517,8 +595,8 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 	if err != nil {
 		return err
 	}
-	loadedConfig := core.DeepClone(loaded.Config)
-	manager.Control.UpdateModelPolicies(&loadedConfig, &loaded.State)
+	// The target refresher publishes policies before it publishes the first
+	// targets, so each actor has a policy before it can be started.
 	managerTargets := manager.Targets
 	managerUpdates := manager.Updates
 	managerControl := manager.Control
@@ -526,13 +604,14 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 	sessionGate := managerControl.SessionGate
 	// Worker upgrades share admission with foreground lifecycle operations.
 	workerUpgrades := WorkerUpgradeCoordinatorSpawn(managerControl, sessionGate)
-	state := newRuntimeState(
+	state, startupActive := newRuntimeStateWithWorkspaceListing(
 		managerControl,
 		controller.Controller{Config: core.DeepClone(loaded.Config), State: loaded.State},
 		sessionGate,
 		workerUpgrades.Observer(),
 		workspaces,
 	)
+	go state.Wiki().RunWarm(cancellation)
 	state.launchID = launchID
 	withOwner(state, func(owner *runtimeStateOwner) struct{} {
 		owner.seedMaterialized(materializedSeed)
@@ -549,6 +628,17 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 			return controller.Controller{Config: core.DeepClone(source.Config), State: source.State}
 		})
 		return synced.LiveSyncInputs(id, core.ProcessExecutor{}, repositories)
+	})
+	managerControl.InstallKeepS3SyncProvider(func(ctx context.Context, id string, client *sessionruntime.RelayClient) error {
+		runtime := syncRuntime.Value()
+		if runtime == nil {
+			return errors.New("daemon stopped before EC2 keep S3 sync")
+		}
+		synced := withOwner(runtime, func(owner *runtimeStateOwner) controller.Controller {
+			source := owner.controller()
+			return controller.Controller{Config: core.DeepClone(source.Config), State: source.State}
+		})
+		return synced.SyncSessionKeepToS3(ctx, id, client)
 	})
 	failureRuntime := weak.Make(state)
 	managerControl.InstallHarnessFailureHandler(func(ctx context.Context, id string, failure sessionruntime.HarnessStartupFailure) (bool, error) {
@@ -593,6 +683,9 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 	// are shut down before the process-level writer can be closed.
 	bootstrapping := time.Now()
 	ownership, bootstrapErr := func() (startupOwnership, error) {
+		if err := state.hydrateDeadConfiguredEc2Operations(ctx); err != nil {
+			return startupOwnership{}, err
+		}
 		type moveRecovery struct {
 			operations []core.MoveOperation
 			closes     map[string]struct{}
@@ -651,16 +744,7 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 		maps.Copy(lifecycleOwned, created)
 		type cleanupCounts struct{ retained, startup int }
 		counts := withOwner(state, func(owner *runtimeStateOwner) cleanupCounts {
-			var counts cleanupCounts
-			for session := range owner.controller().State.Sessions.Values() {
-				if session.State == core.SessionStateStopped && session.Target != nil {
-					counts.retained++
-				}
-				if session.State == core.SessionStateStartupCleanup {
-					counts.startup++
-				}
-			}
-			return counts
+			return cleanupCounts{retained: owner.indexes.retainedCleanup.Len(), startup: owner.indexes.startupCleanup.Len()}
 		})
 		state.resumeRetainedCleanups(ctx)
 		state.resumeStartupCleanups(ctx, cancellation, true)
@@ -689,6 +773,7 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 		recordDaemonCleanup(&outcome, "shut down code review host after bootstrap failure", errorResult(state.ReviewHost().Shutdown(background)))
 		recordDaemonCleanup(&outcome, "cancel bootstrap lifecycle operations", errorResult(state.cancelAndWaitLifecycles(background)))
 		recordDaemonCleanup(&outcome, "drain bootstrap startup deliveries", errorResult(state.cancelAndJoinStartupPrompts(background)))
+		recordDaemonCleanup(&outcome, "join bootstrap startup create recovery", errorResult(state.joinStartupCreateRecovery(background)))
 		recordDaemonCleanup(&outcome, "shut down bootstrap session manager", errorResult(managerShutdown.Shutdown(background)))
 		return outcome.Err
 	}
@@ -968,7 +1053,7 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 	interruptedClose := async.NewUnbounded[LifecycleUpdate]()
 	var interruptedCloseTasks []*core.JoinHandle[struct{}]
 	interruptedCloseIDs := map[string]struct{}{}
-	for _, id := range InterruptedSuspendSessionIDs(&loaded) {
+	for _, id := range interruptedSuspendSessionIDs(startupActive) {
 		interruptedCloseIDs[id] = struct{}{}
 	}
 	maps.Copy(interruptedCloseIDs, moveCloses)
@@ -1024,7 +1109,7 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 	// present; it is finished the way `mj destroy` finishes it. The branch is
 	// kept, because whether to delete it was that command's choice and is not
 	// recorded.
-	for _, sessionID := range InterruptedDestroySessionIDs(&loaded) {
+	for _, sessionID := range interruptedDestroySessionIDs(startupActive) {
 		recoveryState := state
 		recoveryShutdown := cancellation
 		updates := interruptedClose
@@ -1073,17 +1158,19 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 	{
 		owned := maps.Clone(moveOwned)
 		maps.Copy(owned, moveSessions)
-		unowned := UnownedInterruptedLifecycles(&loaded, owned)
+		unowned := unownedInterruptedLifecycles(startupActive, owned)
 		slog.Info("daemon startup: interrupted lifecycles to mark failed", "sessions", len(unowned))
 		if len(unowned) > 0 {
+			reconciliationConfig := core.DeepClone(loaded.Config)
 			upgradeWork := startupWork.Clone()
 			reconciliation = core.Spawn(func() struct{} {
 				defer upgradeWork.Release()
 				reconciled, joinErr := core.SpawnBlocking(func() async.Result[int] {
-					loadedAgain, err := controller.ControllerLoad()
+					persisted, err := store.LoadState()
 					if err != nil {
 						return async.Result[int]{Err: err}
 					}
+					loadedAgain := controller.Controller{Config: reconciliationConfig, State: persisted}
 					count := 0
 					for _, entry := range unowned {
 						sessionID, cause := entry.V0, entry.V1
@@ -1145,6 +1232,8 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 	var alertOutcome, mailboxOutcome, githubWatchOutcome async.Result[struct{}]
 	alertCollected, mailboxCollected, githubWatchCollected := false, false, false
 
+	managerControl.SetOnSessionUnreachable(state.NotifySessionUnreachable)
+
 	// Everything a client can use is initialized before this atomic
 	// publication. From here on every exit, including an error from the test
 	// hook or the event loop, flows through the same bounded epilogue.
@@ -1157,6 +1246,8 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 		return struct{}{}
 	})
 	autoAFK := spawn(state, cancellation)
+	ec2Replacement := spawnEc2ReplacementService(state, cancellation)
+	state.setEc2ReplacementService(ec2Replacement)
 	var autoAFKOutcome async.Result[struct{}]
 	autoAFKCollected := false
 	outcome := async.Result[struct{}]{Err: func() error {
@@ -1174,6 +1265,7 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 			"resumed_close_and_destroy_tasks", len(interruptedCloseTasks))
 		slog.Info("the daemon is serving")
 		startupWork.Release()
+		ec2Replacement.startStartupRecovery()
 
 		// The serving loop's blocking waits each run on a goroutine that
 		// delivers its result to the loop: a connection to accept, and the
@@ -1417,6 +1509,9 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 					return err
 				}
 				if changedDigest {
+					if digest.connected && !previousDigest.connected {
+						state.NotifySessionReconnected(update.SessionID)
+					}
 					if !digest.connected && !digest.hasSnapshot {
 						delete(mailboxDigests, update.SessionID)
 					} else {
@@ -1511,8 +1606,10 @@ func runDaemonRuntime(ctx context.Context, epilogueStarted *atomic.Bool, ownerPI
 		}
 	}
 	epilogue.record(&outcome, "join daemon client tasks", async.Result[struct{}]{})
+	epilogue.record(&outcome, "stop EC2 spot replacement service", errorResult(func() error { ec2Replacement.stop(); state.setEc2ReplacementService(nil); return nil }()))
 	epilogue.record(&outcome, "cancel daemon lifecycle operations", errorResult(state.cancelAndWaitLifecycles(background)))
 	epilogue.record(&outcome, "drain startup prompts", errorResult(state.cancelAndJoinStartupPrompts(background)))
+	epilogue.record(&outcome, "join startup create recovery", errorResult(state.joinStartupCreateRecovery(background)))
 	if reconciliation != nil {
 		epilogue.record(&outcome, "join interrupted lifecycle reconciliation", joinTask(reconciliation))
 	}

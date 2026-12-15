@@ -338,6 +338,15 @@ func (c *Controller) prepareCheckpointStop(ctx context.Context, admission *core.
 				if attempt.alreadyQuiescent() {
 					return nil
 				}
+				if core.TestHooksEnabled() {
+					if err := core.ReachTestHook("origin_delta_before_live_stop"); err != nil {
+						return err
+					}
+				}
+				// The live/dead decision is taken once, here, and everything
+				// after it depends on that answer. A worker found dead goes to
+				// the dead-worker capture, whose holder check runs before any
+				// upgrade; it is never upgraded.
 				mode, present, err := attempt.liveWorkerMode(executor)
 				if err != nil {
 					return err
@@ -345,12 +354,7 @@ func (c *Controller) prepareCheckpointStop(ctx context.Context, admission *core.
 				if !present || mode != core.WorkerRunModeHarness {
 					return nil
 				}
-				if core.TestHooksEnabled() {
-					if err := core.ReachTestHook("origin_delta_before_live_stop"); err != nil {
-						return err
-					}
-				}
-				_, quotaMove := exclusivity.closePurpose()
+				quotaMove := exclusivity == latchExclusivityQuota
 				stopped := func() error {
 					requiredProtocol, hasRequired := core.SourceCutMachineRequiredProtocol(quotaMove, mirrorSuspend)
 					capable, err := attempt.workerCapable(executor)
@@ -1221,7 +1225,7 @@ func (c *Controller) ResolveSuspendBlockers(sessionID string, executor core.Comm
 			return core.ResolveSuspendBlockersResponse{}, err
 		}
 		result, err = func() (core.WorkerResolveBlockersResult, error) {
-			command, err := sessionruntime.ResolveSuspendBlockersStdinCommand(&backend, sessionID)
+			command, err := targets.OperationsFor(&backend, workerstaging.ControlWorker{}).WorkerStdinCommand(sessionID, "hel", "resolve-suspend-blockers", false)
 			if err != nil {
 				return core.WorkerResolveBlockersResult{}, err
 			}
@@ -1240,7 +1244,7 @@ func (c *Controller) ResolveSuspendBlockers(sessionID string, executor core.Comm
 					return core.WorkerResolveBlockersResult{}, err
 				}
 				defer staging.Close()
-				command, err := sessionruntime.ResolveSuspendBlockersStdinCommandWithBinary(&backend, sessionID, staging.Name())
+				command, err := targets.OperationsFor(&backend, workerstaging.ControlWorker{}).WorkerStdinCommand(sessionID, staging.Name(), "resolve-suspend-blockers", false)
 				if err != nil {
 					return core.WorkerResolveBlockersResult{}, err
 				}
@@ -1369,17 +1373,7 @@ func (c *Controller) checkpointPreflight(sessionID string, dryRun bool, withoutC
 			if err != nil {
 				return core.SuspendPreflight{}, nil, err
 			}
-			root, err := core.WorkerRoot(&backend, sessionID)
-			if err != nil {
-				return core.SuspendPreflight{}, nil, err
-			}
-			buildProbe, err := core.CommandOnLocator(
-				core.SshTrafficClassControl,
-				&backend,
-				sessionID,
-				[]string{root + "/hel", "worker", "build-id"},
-				"identify worker preflight protocol",
-			)
+			buildProbe, err := targets.OperationsFor(&backend, workerstaging.ControlWorker{}).WorkerBuildIDCommand(sessionID)
 			if err != nil {
 				return core.SuspendPreflight{}, nil, err
 			}
@@ -1405,7 +1399,7 @@ func (c *Controller) checkpointPreflight(sessionID string, dryRun bool, withoutC
 				return core.SuspendPreflight{}, nil, err
 			}
 			workerResult, err := func() (core.WorkerSuspendPreflightResult, error) {
-				command, err := sessionruntime.SuspendPreflightStdinCommand(&backend, sessionID)
+				command, err := targets.OperationsFor(&backend, workerstaging.ControlWorker{}).WorkerStdinCommand(sessionID, "hel", "suspend-preflight", false)
 				if err != nil {
 					return core.WorkerSuspendPreflightResult{}, err
 				}
@@ -1429,7 +1423,7 @@ func (c *Controller) checkpointPreflight(sessionID string, dryRun bool, withoutC
 							return core.WorkerSuspendPreflightResult{}, fmt.Errorf("stage current worker binary for suspend preflight: %w", err)
 						}
 						defer staging.Close()
-						stagedCommand, err := sessionruntime.SuspendPreflightStdinCommandWithBinary(&backend, sessionID, staging.Name())
+						stagedCommand, err := targets.OperationsFor(&backend, workerstaging.ControlWorker{}).WorkerStdinCommand(sessionID, staging.Name(), "suspend-preflight", false)
 						if err != nil {
 							return core.WorkerSuspendPreflightResult{}, err
 						}
@@ -1946,7 +1940,7 @@ func (c *Controller) settleWithoutCheckpointAdmitted(ctx context.Context, admiss
 			return false, err
 		}
 		defer syncExclusion.Release()
-		outcome, err := c.suspendWithoutCheckpointWith(ctx, sessionID, consent.ConfirmNoCheckpoint, executor, settlement.withoutCheckpoint)
+		outcome, err := c.suspendWithoutCheckpointWith(ctx, sessionID, consent.ConfirmNoCheckpoint, executor, settlement.IsSuspendLike(), settlement.withoutCheckpoint)
 		if err != nil {
 			return false, err
 		}
@@ -2007,6 +2001,10 @@ func (c *Controller) SuspendSessionManagedControlledReserved(ctx context.Context
 }
 
 func (c *Controller) suspendSessionForMove(ctx context.Context, admission *core.SessionAdmission, sessionID string, executor core.CommandExecutor, manager *sessionruntime.SessionManagerControl, operation *core.MoveOperation, preparation *core.MovePreparation, disposition SourceTargetDisposition, sourceRelay MoveSourceRelay) (bool, error) {
+	// The relay is this function's to release: the checkpoint takes only its
+	// connection, and the permit and session admission that came with it
+	// would otherwise keep every later lifecycle of the session waiting.
+	defer sourceRelay.Drop()
 	// Rust: `source_relay.owner()`, a clone of the permit the relay holds.
 	var retained *store.WorkerPermit
 	if sourceRelay.v1 != nil {
@@ -3009,7 +3007,7 @@ func (c *Controller) diagnoseSuspensionWorker(ctx context.Context, sessionID str
 	} else {
 		// A diagnosis reports; it never installs or waits on the store.
 		bounded := core.NewBoundedProcessExecutor(5 * time.Second)
-		probe, err = workerstaging.DiagnoseWorkerReadOnly(&bounded, &backend, workerRoot)
+		probe, err = workerstaging.DiagnoseWorkerEvidence(&bounded, &backend, workerRoot, sessionID)
 	}
 	if err != nil {
 		slog.Warn("suspension failure worker diagnostic was unavailable; worker state remains unknown",
@@ -3163,7 +3161,7 @@ func (c *Controller) SuspendWithoutCheckpoint(ctx context.Context, sessionID str
 }
 
 func (c *Controller) StopWithoutCheckpoint(ctx context.Context, sessionID string, confirmNoCheckpoint bool, executor core.CommandExecutor, settlement SuspendSettlement, syncExclusion *core.ProjectMemorySyncGuard) (SuspendWithoutCheckpointOutcome, error) {
-	return c.suspendWithoutCheckpointWith(ctx, sessionID, confirmNoCheckpoint, executor, settlement.withoutCheckpoint)
+	return c.suspendWithoutCheckpointWith(ctx, sessionID, confirmNoCheckpoint, executor, settlement.IsSuspendLike(), settlement.withoutCheckpoint)
 }
 
 func (c *Controller) EnsureWithoutCheckpointAllowed(sessionID string, confirmNoCheckpoint bool, executor core.CommandExecutor, syncExclusion *core.ProjectMemorySyncGuard) error {
@@ -3212,7 +3210,7 @@ func (c *Controller) verifyExistingCheckpointForWithoutCheckpoint(sessionID stri
 	return verifiedCheckpoint, clonePrerequisite, nil
 }
 
-func (c *Controller) suspendWithoutCheckpointWith(ctx context.Context, sessionID string, confirmNoCheckpoint bool, executor core.CommandExecutor, persist func(*core.SessionRecord) error) (SuspendWithoutCheckpointOutcome, error) {
+func (c *Controller) suspendWithoutCheckpointWith(ctx context.Context, sessionID string, confirmNoCheckpoint bool, executor core.CommandExecutor, deleteKeep bool, persist func(*core.SessionRecord) error) (SuspendWithoutCheckpointOutcome, error) {
 	verifiedCheckpoint, clonePrerequisite, err := c.verifyExistingCheckpointForWithoutCheckpoint(sessionID, confirmNoCheckpoint, executor)
 	if err != nil {
 		return SuspendWithoutCheckpointOutcome{}, err
@@ -3299,7 +3297,7 @@ func (c *Controller) finishObservedSealedSuspend(ctx context.Context, sessionID 
 }
 
 func (c *Controller) destroyAfterVerifiedCheckpoint(ctx context.Context, sessionID string, verified *core.CheckpointMetadata, executor core.CommandExecutor, settlement SuspendSettlement) (bool, error) {
-	return c.DestroyAfterVerifiedCheckpointWith(ctx, sessionID, verified, executor, settlement.withCheckpoint)
+	return c.destroyAfterVerifiedSourceWith(ctx, sessionID, verifiedSuspendSourceArchive{value: verified}, executor, settlement.withCheckpoint, settlement.IsSuspendLike())
 }
 
 func (c *Controller) verifySuspendGeneration(sessionID string, generation int64, executor core.CommandExecutor) error {
@@ -3393,7 +3391,7 @@ func (c *Controller) recoverMoveFinalCapture(ctx context.Context, admission *cor
 }
 
 func (c *Controller) destroyAfterVerifiedGeneration(ctx context.Context, sessionID string, generation int64, executor core.CommandExecutor, settlement SuspendSettlement, syncExclusion *core.ProjectMemorySyncGuard) (bool, error) {
-	return c.destroyAfterVerifiedSourceWith(ctx, sessionID, verifiedSuspendSourceMirror{value: generation}, executor, settlement.withCheckpoint)
+	return c.destroyAfterVerifiedSourceWith(ctx, sessionID, verifiedSuspendSourceMirror{value: generation}, executor, settlement.withCheckpoint, settlement.IsSuspendLike())
 }
 
 func (c *Controller) settleFinalGeneration(ctx context.Context, sessionID string, generation int64, executor core.CommandExecutor, settlement SuspendSettlement, syncExclusion *core.ProjectMemorySyncGuard) (bool, error) {
@@ -3401,10 +3399,10 @@ func (c *Controller) settleFinalGeneration(ctx context.Context, sessionID string
 }
 
 func (c *Controller) DestroyAfterVerifiedCheckpointWith(ctx context.Context, sessionID string, verified *core.CheckpointMetadata, executor core.CommandExecutor, persist func(*core.SessionRecord) error) (bool, error) {
-	return c.destroyAfterVerifiedSourceWith(ctx, sessionID, verifiedSuspendSourceArchive{value: verified}, executor, persist)
+	return c.destroyAfterVerifiedSourceWith(ctx, sessionID, verifiedSuspendSourceArchive{value: verified}, executor, persist, true)
 }
 
-func (c *Controller) destroyAfterVerifiedSourceWith(ctx context.Context, sessionID string, verified verifiedSuspendSource, executor core.CommandExecutor, persist func(*core.SessionRecord) error) (bool, error) {
+func (c *Controller) destroyAfterVerifiedSourceWith(ctx context.Context, sessionID string, verified verifiedSuspendSource, executor core.CommandExecutor, persist func(*core.SessionRecord) error, deleteKeep bool) (bool, error) {
 	return store.RunBlocking(ctx, sessionID, "destroy after verified checkpoint with", executor, func(ctx context.Context) (bool, error) {
 		current := c.State.Sessions.GetShared(sessionID)
 		if current == nil {
@@ -3615,6 +3613,21 @@ func (c *Controller) cleanupStoppedTargetWith(ctx context.Context, sessionID str
 			return struct{}{}, nil
 		}
 		cleanup := func() error {
+			loss, err := recordedPlacementLoss(&previous, &c.Config, executor)
+			if err != nil {
+				return err
+			}
+			if loss != nil {
+				environment, err := store.SessionEnvironment(sessionID)
+				if err != nil {
+					return err
+				}
+				if environment == nil || environment.OwnerSessionID != sessionID {
+					return errors.New("session has no owned environment to reclaim")
+				}
+				_, _, err = retireOwnedEnvironmentWithLoss(ctx, *environment, &c.Config, executor, BranchDispositionKeep, CheckoutDispositionRemove, cloneRetirementPrerequisiteNone, loss)
+				return err
+			}
 			backend, err := targets.BackendLocator(previous.Target, &previous, &c.Config)
 			if err != nil {
 				return err
@@ -3809,6 +3822,10 @@ func (c *Controller) destroyStoppedSessionSteps(ctx context.Context, sessionID s
 	if operation != nil {
 		CleanupLocalMoveKeyFiles(operation.GrantedKeys)
 	}
+	if err := c.DeleteSessionKeepFromS3(ctx, sessionID, executor); err != nil {
+		slog.Warn("could not delete EC2 keep S3 data during Destroy; the session and its durable record were retained for retry", "session_id", sessionID, "error", err)
+		return "", false, err
+	}
 	if err := removeSessionCheckpointArchives(core.CurrentDataLayout().SessionsDir(), sessionID, session.Checkpoint); err != nil {
 		return "", false, err
 	}
@@ -3960,6 +3977,10 @@ func (c *Controller) destroyRetiredHarnessMember(ctx context.Context, gate *core
 			if err := c.CleanupPreparedMoveDestination(scoped, operation, executor); err != nil {
 				return err
 			}
+		}
+		if err := c.DeleteSessionKeepFromS3(scoped, id, executor); err != nil {
+			slog.Warn("could not delete EC2 keep S3 data during retired-session Destroy; its durable record was retained for retry", "session_id", id, "error", err)
+			return err
 		}
 		return finishRetiredSessionDestroy(id)
 	}()
@@ -4284,6 +4305,16 @@ func (c *Controller) forceDestroySessionSteps(ctx context.Context, sessionID str
 		}
 		if executor.CancellationRequested() {
 			return DestroyOutcome{}, errors.New("destroy cancelled before removing session data")
+		}
+		keepErr := c.DeleteSessionKeepFromS3(ctx, sessionID, executor)
+		resource := "EC2 keep S3 data"
+		if keepErr != nil && cleanup == destroyCleanupBestEffort {
+			if saved, err := store.LoadSessionKeepS3(sessionID); err == nil && saved != nil {
+				resource = fmt.Sprintf("EC2 keep S3 data at s3://%s/%s", saved.Bucket, saved.Prefix)
+			}
+		}
+		if _, err := outcome.cleanup(keepErr, &session, resource, cleanup, executor); err != nil {
+			return DestroyOutcome{}, err
 		}
 		if operation != nil {
 			CleanupLocalMoveKeyFiles(operation.GrantedKeys)

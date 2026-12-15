@@ -302,7 +302,7 @@ func SaveSubagentSession(session *core.SessionRecord, subagent *core.SubagentRec
 // worker without its first brief.
 func RegisterSubagentWithStartup(session *core.SessionRecord, subagent *core.SubagentRecord, startup []StartupDelivery, reportDir *string, category *string, ownEnvironment bool) error {
 	return RegisterSubagentWithStartupAdmitted(session, subagent, startup, reportDir, category, ownEnvironment,
-		nil)
+		nil, "")
 }
 
 // RegisterSubagentWithStartupAdmitted registers the child under
@@ -310,7 +310,7 @@ func RegisterSubagentWithStartup(session *core.SessionRecord, subagent *core.Sub
 // the slot, from the latest committed state and this transaction's rows.
 // liveWorkerCap is the most live workers the parent's workspace may have; nil
 // means no cap.
-func RegisterSubagentWithStartupAdmitted(session *core.SessionRecord, subagent *core.SubagentRecord, startup []StartupDelivery, reportDir *string, category *string, ownEnvironment bool, liveWorkerCap *int) error {
+func RegisterSubagentWithStartupAdmitted(session *core.SessionRecord, subagent *core.SubagentRecord, startup []StartupDelivery, reportDir *string, category *string, ownEnvironment bool, liveWorkerCap *int, replacesOracle string) error {
 	sessionCopy := *session
 	subagentCopy := *subagent
 	_, err := submitDatabaseWrite("save_subagent_session", func(*Connection) (unitResult, error) {
@@ -339,7 +339,16 @@ func RegisterSubagentWithStartupAdmitted(session *core.SessionRecord, subagent *
 		if liveWorkerCap != nil {
 			capacity = *liveWorkerCap
 		}
-		durable := core.WorkspaceDurableOf(&committed.State, subagentCopy.ParentSessionID, capacity)
+		keys, err := queryTextColumn(tx, "SELECT dispatch_key FROM oracle_pool_members WHERE owner_session_id=?1", subagentCopy.ParentSessionID)
+		if err != nil {
+			return unitResult{}, err
+		}
+		poolKeys := make(map[string]struct{}, len(keys))
+		for _, key := range keys {
+			poolKeys[key] = struct{}{}
+		}
+		_, isPool := poolKeys[subagentCopy.RequestKey]
+		durable := core.WorkspaceDurableOf(&committed.State, subagentCopy.ParentSessionID, capacity, poolKeys)
 		durable.ParentState = storedSessionState(parentState)
 		if !ownEnvironment {
 			upgrading, err := containerParentUpgrading(tx, subagentCopy.ParentSessionID)
@@ -349,19 +358,21 @@ func RegisterSubagentWithStartupAdmitted(session *core.SessionRecord, subagent *
 			durable.EnvironmentUpgrading = upgrading
 		}
 		if subagentCopy.Kind == core.SubagentKindOracle {
-			live, err := oracleIsLive(tx, subagentCopy.ParentSessionID)
+			live, err := liveOracleIDs(tx, subagentCopy.ParentSessionID)
 			if err != nil {
 				return unitResult{}, err
 			}
-			durable.OracleLive = live
+			durable.LiveOracles = live
 		} else {
-			durable.OracleLive = false
+			durable.LiveOracles = nil
 		}
 		// The daemon holds the registration gate's read side, so no repair is
 		// running; it refused earlier if one was.
 		if refusal := core.AdmitRegistration(&durable, core.RegistrationGateOpen, core.Registrant{
-			Kind:    subagentCopy.Kind,
-			Borrows: !ownEnvironment,
+			Kind:           subagentCopy.Kind,
+			OraclePool:     isPool,
+			ReplacesOracle: replacesOracle,
+			Borrows:        !ownEnvironment,
 		}); refusal != nil {
 			switch refusal := refusal.(type) {
 			case core.BorrowRefusalOracleAlreadyLive:
@@ -420,21 +431,27 @@ func RegisterSubagentWithStartupAdmitted(session *core.SessionRecord, subagent *
 	return err
 }
 
-// oracleIsLive is whether parentSessionID already has a live oracle, read
-// inside the registration's transaction.
-func oracleIsLive(tx Queryer, parentSessionID string) (bool, error) {
-	states, err := queryTextColumn(tx, `SELECT s.state FROM subagent_sessions c
-         JOIN sessions s ON s.session_id = c.child_session_id
-         WHERE c.parent_session_id = ?1 AND c.request_key LIKE 'oracle:%'`, parentSessionID)
+// liveOracleIDs are parentSessionID's live single-mode oracles, read inside
+// the registration's transaction.
+func liveOracleIDs(tx Queryer, parentSessionID string) ([]string, error) {
+	rows, err := tx.Query(`SELECT s.child_session_id, child.state FROM subagent_sessions s
+ JOIN sessions child ON child.session_id = s.child_session_id
+ WHERE s.parent_session_id = ?1 AND `+balanceOraclePredicate, parentSessionID)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	for _, stored := range states {
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id, stored string
+		if err := rows.Scan(&id, &stored); err != nil {
+			return nil, err
+		}
 		if state, ok := core.SessionStateFromStored(stored); ok && state.CanReceiveChildWork() {
-			return true, nil
+			ids = append(ids, id)
 		}
 	}
-	return false, nil
+	return ids, rows.Err()
 }
 
 // MarkSubagentTurnNoticed records the child turn whose completion notice the
@@ -600,27 +617,42 @@ func decodeSubagentRecords(stored []string) ([]core.SubagentRecord, error) {
 }
 
 // SubagentListingDetails is a child's durable role and latest turn selection
-// for the parent's listing.
+// for the parent's listing. SelectionProfile is the profile that ran the
+// selected turn, or nil for a selection recorded before profiles were
+// stored with turns.
 type SubagentListingDetails struct {
-	Relation  core.SubagentRecord
-	Category  *string
-	Selection core.UsageSelection
+	Relation         core.SubagentRecord
+	Category         *string
+	Selection        core.UsageSelection
+	SelectionProfile *string
 }
 
-func ListSubagentDetails(parent string) ([]SubagentListingDetails, error) {
+// ListSubagentDetailsAmong returns the parent's listing details for the given
+// children, in registration order. Callers filter relations before loading
+// selections so omitted children pay for neither the category nor the
+// selection subqueries.
+func ListSubagentDetailsAmong(parent string, childSessionIDs []string) ([]SubagentListingDetails, error) {
+	if len(childSessionIDs) == 0 {
+		return []SubagentListingDetails{}, nil
+	}
 	connection, err := openReader(DatabasePath())
 	if err != nil {
 		return nil, err
 	}
 	defer connection.Close()
-	rows, err := connection.Query(`SELECT c.record_json, `+storedSubagentCategorySQL+`, t.model, t.effort
+	ids, err := databaseMarshalJSON(nonNilSlice(childSessionIDs))
+	if err != nil {
+		return nil, err
+	}
+	rows, err := connection.Query(`SELECT c.record_json, `+storedSubagentCategorySQL+`, t.model, t.effort, t.profile
          FROM subagent_sessions c
-         LEFT JOIN sessions s ON s.session_id = c.child_session_id
          LEFT JOIN session_turn_selections t ON t.rowid = (
              SELECT rowid FROM session_turn_selections
              WHERE session_id = c.child_session_id ORDER BY rowid DESC LIMIT 1
-         ) AND (t.profile IS NULL OR t.profile = s.last_profile)
-         WHERE c.parent_session_id = ?1 ORDER BY c.rowid`, parent)
+         )
+         WHERE c.parent_session_id = ?1
+           AND c.child_session_id IN (SELECT value FROM json_each(?2))
+         ORDER BY c.rowid`, parent, string(ids))
 	if err != nil {
 		return nil, err
 	}
@@ -629,7 +661,7 @@ func ListSubagentDetails(parent string) ([]SubagentListingDetails, error) {
 	for rows.Next() {
 		var record string
 		var detail SubagentListingDetails
-		if err := rows.Scan(&record, &detail.Category, &detail.Selection.Model, &detail.Selection.Effort); err != nil {
+		if err := rows.Scan(&record, &detail.Category, &detail.Selection.Model, &detail.Selection.Effort, &detail.SelectionProfile); err != nil {
 			return nil, err
 		}
 		if detail.Relation, err = decodeSubagentRecord(record); err != nil {
@@ -1528,6 +1560,11 @@ func saveResumedSessionInEnvironmentTo(path string, session *core.SessionRecord,
 	if bundle != session.BundleID || workspace != session.WorkspaceID {
 		return fmt.Errorf("session %s context changed before resume publication", session.ID)
 	}
+	if requests != nil && requests.RebindWorkspaceID != nil {
+		if err := reassignResumableSessionWorkspaceTx(tx, session.ID, *requests.RebindWorkspaceID, true); err != nil {
+			return err
+		}
+	}
 	if environmentID != nil {
 		var owner string
 		if err := tx.QueryRow("SELECT owner_session_id FROM environments WHERE environment_id=?1", *environmentID).Scan(&owner); err != nil {
@@ -1613,6 +1650,9 @@ func saveResumedSessionInEnvironmentTo(path string, session *core.SessionRecord,
 	}
 	var purged []string
 	if closeMove != nil && closeMove.suspended && session.State == core.SessionStateStopped {
+		if err := retireSessionKeepS3InTx(tx, session.ID); err != nil {
+			return err
+		}
 		if purged, err = purgeBorrowedDescendantsInTx(tx, session.ID, nil); err != nil {
 			return err
 		}
@@ -2831,6 +2871,9 @@ func saveClosedSessionWith(session *core.SessionRecord, suspended bool, closeKin
 		}
 		var purged []string
 		if suspended && sessionCopy.State == core.SessionStateStopped {
+			if err := retireSessionKeepS3InTx(tx, sessionCopy.ID); err != nil {
+				return unitResult{}, err
+			}
 			if purged, err = purgeBorrowedDescendantsInTx(tx, sessionCopy.ID, nil); err != nil {
 				return unitResult{}, err
 			}
@@ -2882,6 +2925,9 @@ func saveSuspendedSessionWith(session *core.SessionRecord, closeKind *core.Close
 		if _, err := tx.Exec("DELETE FROM session_suspend_generations WHERE session_id=?1", sessionCopy.ID); err != nil {
 			return unitResult{}, err
 		}
+		if err := retireSessionKeepS3InTx(tx, sessionCopy.ID); err != nil {
+			return unitResult{}, err
+		}
 		purged, err := purgeBorrowedDescendantsInTx(tx, sessionCopy.ID, nil)
 		if err != nil {
 			return unitResult{}, err
@@ -2910,6 +2956,9 @@ func SettleStoppedSuspend(sessionID string) error {
 		}
 		if !stopped {
 			return unitResult{}, errors.New("suspend no longer names a stopped session")
+		}
+		if err := retireSessionKeepS3InTx(tx, sessionID); err != nil {
+			return unitResult{}, err
 		}
 		purged, err := purgeBorrowedDescendantsInTx(tx, sessionID, nil)
 		if err != nil {
@@ -3510,7 +3559,7 @@ func setSessionContainerSettingsTo(path string, sessionID string, allocation cor
 	return tx.Commit()
 }
 
-func writeContainerSettings(tx *sql.Tx, sessionID string, allocation core.SessionResourceAllocation, mounts []core.AdditionalMount, updatedAt string) error {
+func writeContainerSettings(tx *Transaction, sessionID string, allocation core.SessionResourceAllocation, mounts []core.AdditionalMount, updatedAt string) error {
 	var encoded any
 	if allocation != nil {
 		value, err := databaseMarshalJSON(allocation)
@@ -3596,9 +3645,16 @@ func setSessionACPTitleTo(path string, sessionID string, title *string) error {
 // When ctx carries the session's worker permit, the boot's pending staged
 // AWS profile is published in the same write.
 func MarkSessionWorkerConnected(ctx context.Context, sessionID string, nativeSessionID *string, updatedAt string) (*string, error) {
+	return MarkSessionWorkerConnectedInWorkspace(ctx, sessionID, nativeSessionID, updatedAt, nil)
+}
+
+// MarkSessionWorkerConnectedInWorkspace marks the worker connected and, when
+// workspaceID is set, moves the session and its detached drafts to that
+// workspace in the same transaction.
+func MarkSessionWorkerConnectedInWorkspace(ctx context.Context, sessionID string, nativeSessionID *string, updatedAt string, workspaceID *string) (*string, error) {
 	ownsWorker := Current(ctx, sessionID) != nil
 	return submitDatabaseWrite("mark_session_worker_connected", func(*Connection) (*string, error) {
-		return markSessionWorkerConnectedTo(DatabasePath(), sessionID, nativeSessionID, updatedAt, ownsWorker)
+		return markSessionWorkerConnectedInWorkspaceTo(DatabasePath(), sessionID, nativeSessionID, updatedAt, ownsWorker, workspaceID)
 	})
 }
 
@@ -3622,6 +3678,10 @@ func adoptNativeSessionIDTo(path string, sessionID string, nativeSessionID strin
 }
 
 func markSessionWorkerConnectedTo(path string, sessionID string, nativeSessionID *string, updatedAt string, ownsWorker bool) (*string, error) {
+	return markSessionWorkerConnectedInWorkspaceTo(path, sessionID, nativeSessionID, updatedAt, ownsWorker, nil)
+}
+
+func markSessionWorkerConnectedInWorkspaceTo(path string, sessionID string, nativeSessionID *string, updatedAt string, ownsWorker bool, workspaceID *string) (*string, error) {
 	if isRustBlank(updatedAt) {
 		return nil, errors.New("worker connection timestamp is empty")
 	}
@@ -3635,6 +3695,11 @@ func markSessionWorkerConnectedTo(path string, sessionID string, nativeSessionID
 		return nil, err
 	}
 	defer tx.Rollback()
+	if workspaceID != nil {
+		if err := reassignResumableSessionWorkspaceTx(tx, sessionID, *workspaceID, false); err != nil {
+			return nil, err
+		}
+	}
 	if err := markSessionWorkerConnectedWith(tx, sessionID, nativeSessionID, updatedAt); err != nil {
 		return nil, err
 	}
@@ -3663,7 +3728,7 @@ func markSessionWorkerConnectedTo(path string, sessionID string, nativeSessionID
 	return &staged.String, nil
 }
 
-func markSessionWorkerConnectedWith(tx *sql.Tx, sessionID string, nativeSessionID *string, updatedAt string) error {
+func markSessionWorkerConnectedWith(tx *Transaction, sessionID string, nativeSessionID *string, updatedAt string) error {
 	if err := updateOneSession(tx, sessionID, `UPDATE sessions
          SET state = 'running', close_kind = NULL,
              native_session_id = coalesce(?2, native_session_id),
@@ -4005,6 +4070,9 @@ func deleteSessionInTx(tx *Transaction, sessionID string) error {
 }
 
 func deleteSessionRowsInTx(tx *Transaction, sessionID string) error {
+	if _, err := oraclePoolLossWith(tx, sessionID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec("DELETE FROM sessions WHERE session_id = ?1", sessionID); err != nil {
 		return err
 	}
@@ -4150,9 +4218,13 @@ func DismissRecordedFailure(sessionID string, failure core.FailureIdentity) erro
 // SessionResumeOptions is what a resume may change about the session it
 // restarts. A nil AdditionalMounts or ResourceAllocation is no request.
 type SessionResumeOptions struct {
-	AdditionalMounts   *[]core.AdditionalMount
-	ResourceAllocation core.SessionResourceAllocation
-	DiscardQueue       bool
+	RequireVerifiedMirror bool
+	AdditionalMounts      *[]core.AdditionalMount
+	ResourceAllocation    core.SessionResourceAllocation
+	DiscardQueue          bool
+	// RebindWorkspaceID moves the session and its detached drafts to this
+	// workspace in the transaction that accepts the resume.
+	RebindWorkspaceID *string
 }
 
 func clearSubagentAutoSuspendAndParkedAt(tx Queryer, sessionID string) error {

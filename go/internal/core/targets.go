@@ -368,9 +368,13 @@ type CommandSpec struct {
 	// windows says which operating system's command line this is (see
 	// WindowsCommand). Executor-local, never persisted in command plans.
 	windows WindowsCommand
-	Cwd     *string
-	Purpose string
-	Stage   *ProvisionStage
+	// windowsHost is what a Windows controller runs in place of this command's
+	// script when it drives its own computer (see OnThisHost); an SSH host
+	// runs the command line. Executor-local, never persisted in command plans.
+	windowsHost []HostStep
+	Cwd         *string
+	Purpose     string
+	Stage       *ProvisionStage
 	// ParallelGroup: commands that share this marker and appear
 	// consecutively in a plan's command list may run concurrently under
 	// CommandPlan.ExecuteConcurrent. Commands without a marker, or whose
@@ -409,6 +413,10 @@ type CommandSpec struct {
 	// SSHSessionProbe: the session is a fail-fast probe: it is counted on a
 	// shard but never opens a master (see CommandSpec.SSHProbeSession).
 	SSHSessionProbe bool
+	// unsharedSSH leaves the caller's SSH arguments unchanged while retaining the host guard.
+	unsharedSSH bool
+	// sshLocalCommand is an explicitly local invocation, not a target command.
+	sshLocalCommand bool
 	// SSHGzipStdin and SSHGzipStdout compress stdin or stdout on the SSH
 	// wire (GzipSSHStdin, GzipSSHStdout). Always serialized, as serde writes
 	// them without a skip condition.
@@ -423,6 +431,10 @@ type CommandSpec struct {
 	// part of its arguments, environment, serialized plan, or debug
 	// representation.
 	sensitiveStdin *SensitiveCommandInput
+	// sensitiveEnv is environment that must reach the child without becoming
+	// part of its arguments, serialized plan or debug representation. It
+	// joins Env just before the child starts (see OnThisHost).
+	sensitiveEnv map[string]*SensitiveCommandInput
 	// KeepStdinOpen keeps the stdin pipe open after sending the initial
 	// input. On cancellation it is closed first so a cooperating command can
 	// clean up before being killed.
@@ -585,8 +597,24 @@ func (c CommandSpec) WithSSHSession(ssh *SshTarget, class SshTrafficClass) Comma
 	return c
 }
 
+// WithLocalSSHCommand marks a local invocation that does not address a target host.
+func (c CommandSpec) WithLocalSSHCommand() CommandSpec {
+	c.sshLocalCommand = true
+	return c
+}
+
+// WithUnsharedSSHHost records the target for the host guard without leasing a connection.
+func (c CommandSpec) WithUnsharedSSHHost(ssh *SshTarget) CommandSpec {
+	destination := c.SSHDestination
+	c = c.WithSSHSession(ssh, SshTrafficClassControl)
+	c.SSHDestination = destination
+	c.unsharedSSH = true
+	return c
+}
+
 // GzipSSHStdin compresses stdin on the SSH wire using gzip, after remote
-// admission.
+// admission. If input fails, the command fails, but the remote consumer may
+// see EOF first. It must check input completeness before committing changes.
 func (c CommandSpec) GzipSSHStdin() CommandSpec {
 	c.SSHGzipStdin = true
 	return c
@@ -626,6 +654,8 @@ func (c CommandSpec) Clone() CommandSpec {
 	c.Args = slices.Clone(c.Args)
 	c.Env = maps.Clone(c.Env)
 	c.EnvRemove = slices.Clone(c.EnvRemove)
+	c.windowsHost = slices.Clone(c.windowsHost)
+	c.sensitiveEnv = maps.Clone(c.sensitiveEnv)
 	c.Cwd = clonePointer(c.Cwd)
 	if c.Stage != nil {
 		stage := *c.Stage
@@ -679,6 +709,10 @@ func (c *CommandSpec) OpenSSHSessionWithoutMarker(executor CommandExecutor, walk
 
 func (c *CommandSpec) leaseSSHSession(executor CommandExecutor, walk *SshWalk, marker bool) (*SessionCommand, error) {
 	if c.SSHSession == nil {
+		program := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.ReplaceAll(c.Program, `\`, "/"))), ".exe")
+		if (program == "ssh" || program == "scp") && !c.sshLocalCommand {
+			return nil, fmt.Errorf("SSH target is required for %s", c.Purpose)
+		}
 		if c.SSHGzipStdin || c.SSHGzipStdout {
 			raw := c.Clone()
 			raw.SSHGzipStdin = false
@@ -691,6 +725,12 @@ func (c *CommandSpec) leaseSSHSession(executor CommandExecutor, walk *SshWalk, m
 	// Before the lease, the spawn, and any read of a caller's stream.
 	if err := c.RefuseUnsupportedHost(ssh.Os); err != nil {
 		return nil, err
+	}
+	if c.unsharedSSH {
+		command := c.Clone()
+		command.SSHSession = nil
+		command.unsharedSSH = false
+		return &SessionCommand{command: &command}, nil
 	}
 	waiting := BlockingOperationStart(
 		fmt.Sprintf("lease SSH connection to %s for %s", ssh.Destination, c.Purpose),
@@ -802,6 +842,27 @@ func (c *CommandSpec) SensitiveStdin() ([]byte, bool) {
 		return nil, false
 	}
 	return c.sensitiveStdin.bytes, true
+}
+
+// WithSensitiveEnv gives the child name=value without it appearing in argv,
+// serialization or debug output.
+func (c CommandSpec) WithSensitiveEnv(name string, value []byte) CommandSpec {
+	env := maps.Clone(c.sensitiveEnv)
+	if env == nil {
+		env = map[string]*SensitiveCommandInput{}
+	}
+	env[name] = &SensitiveCommandInput{bytes: value}
+	c.sensitiveEnv = env
+	return c
+}
+
+// SensitiveEnv is a command-owned secret variable, for test fakes.
+func (c *CommandSpec) SensitiveEnv(name string) (string, bool) {
+	value, ok := c.sensitiveEnv[name]
+	if !ok {
+		return "", false
+	}
+	return string(value.bytes), true
 }
 
 // SessionCommand is a command ready to spawn, together with the SSH session
@@ -1287,6 +1348,9 @@ type CommandExecutor interface {
 	// resumable work.
 	EndResumableWork(label string) error
 
+	// ExecuteWithStdin fails when input fails, but the consumer can see EOF
+	// first. It must check completeness (size, hash, parsing, or an archive
+	// end marker) before committing changes.
 	ExecuteWithStdin(command *CommandSpec, input io.Reader) (CommandOutput, error)
 
 	// ExecuteWithoutDeadline runs command with this executor's cancellation
@@ -1936,7 +2000,8 @@ func (e ProcessExecutor) ExecuteWithStdin(command *CommandSpec, input io.Reader)
 	// session is retried with the same stream. Plain process execution is not
 	// cancellable, so a transfer only ends when the child does.
 	return withSSHRefusalRetry(command, e, nil, func(command *CommandSpec, gate *StartGate) (CommandOutput, error) {
-		return streamCommandWithStdin(cancellableCommand(command), command, input, func() bool { return false }, nil, gate, nil)
+		never := func() bool { return false }
+		return streamCommandWithStdin(cancellableCommand(command, never), command, input, never, nil, gate, nil)
 	})
 }
 
@@ -2065,10 +2130,8 @@ func streamCommandWithStdin(
 		delivered bool
 		err       error
 	}
-	// When input.Read fails, keep stdin open until the supervisor has
-	// terminated the child process group. Otherwise closing stdin would
-	// deliver a clean EOF and let a length-less child (such as chunked `hel
-	// worker write-file`) publish a truncated file.
+	// On a read error, keep stdin open until the local process group has
+	// been terminated. A remote consumer can still see EOF on disconnect.
 	var inputFailed atomic.Bool
 	childDone := make(chan struct{})
 	var childDoneOnce sync.Once
@@ -2228,11 +2291,15 @@ func streamCommandWithStdin(
 				joinWriter()
 				return nil, fmt.Errorf("%w while %s", ErrOperationCancelled, command.Purpose)
 			}
-			if status == nil && inputFailed.Load() {
+			if inputFailed.Load() {
 				terminateCancellableChild(child, false)
 				markChildDone()
 				endReply()
-				if result := joinWriter(); result.err != nil {
+				result := joinWriter()
+				if status != nil && !status.Success() {
+					return status, nil
+				}
+				if result.err != nil {
 					return nil, result.err
 				}
 				return nil, fmt.Errorf("streamed command input failed while %s", command.Purpose)
@@ -2259,7 +2326,6 @@ func streamCommandWithStdin(
 			// then the owned group is terminated, which also releases a
 			// writer blocked on a pipe a descendant holds.
 			if status != nil {
-				markChildDone()
 				if exitedAt == nil {
 					now := time.Now()
 					exitedAt = &now
@@ -2272,6 +2338,7 @@ func streamCommandWithStdin(
 					if ownTree {
 						child.killTree()
 					}
+					markChildDone()
 					// Unblock an input reader once stdin streaming has
 					// actually started; a refused SSH attempt before the
 					// start marker must leave input untouched for retry.
@@ -2614,6 +2681,7 @@ func (e CancellableProcessExecutor) describeCancellation(command *CommandSpec, e
 }
 
 func configuredCommand(command *CommandSpec) *exec.Cmd {
+	command = command.OnThisHost()
 	process := exec.Command(command.Program, command.Args...)
 	if command.arg0 != nil && runtime.GOOS != "windows" {
 		process.Args[0] = *command.arg0
@@ -2713,8 +2781,11 @@ func targetsLookPathIn(program, path string) (string, bool) {
 	return "", false
 }
 
-func cancellableCommand(command *CommandSpec) *exec.Cmd {
+// cancellableCommand is command as the executors start it. cancelled ends what
+// preparing the start has to run first.
+func cancellableCommand(command *CommandSpec, cancelled func() bool) *exec.Cmd {
 	process := configuredCommand(command)
+	ApplyLocalPodmanConnection(process, command, cancelled)
 	targetsSetProcessGroup(process)
 	return process
 }
@@ -3069,7 +3140,7 @@ func (e CancellableProcessExecutor) ExecuteToFile(command *CommandSpec, output *
 // withProcess keeps terminal ownership through child cleanup on every
 // execution path.
 func (e CancellableProcessExecutor) withProcess(command *CommandSpec, run func(*exec.Cmd) (CommandOutput, error)) (CommandOutput, error) {
-	process := cancellableCommand(command)
+	process := cancellableCommand(command, e.IsCancelled)
 	if e.foregroundTerminal && runtime.GOOS != "windows" {
 		foreground, err := foregroundGroupPrepare(process)
 		if err != nil {
@@ -3540,8 +3611,10 @@ func (p *CommandPlan) ProvideTargetEnvironmentSecrets(target *TargetsTargetTempl
 	}
 	var readAndExport strings.Builder
 	var input []byte
+	var names []string
 	for index, secret := range secrets {
 		name, value := secret[0], secret[1]
+		names = append(names, name)
 		if err := ValidateInheritedEnvironmentName(name); err != nil {
 			return err
 		}
@@ -3568,6 +3641,13 @@ func (p *CommandPlan) ProvideTargetEnvironmentSecrets(target *TargetsTargetTempl
 		command.Program = "sh"
 		args := command.Args
 		command.Args = append([]string{"-c", readAndExport.String() + `exec "$@"`, "mj-secret-env", program}, args...)
+		// A Windows controller reads the values before its host steps, or
+		// before running the program.
+		steps := command.windowsHost
+		if len(steps) == 0 {
+			steps = []HostStep{HostExec{Run: append([]string{program}, args...)}}
+		}
+		command.windowsHost = append([]HostStep{HostReadSecrets{Names: names}}, steps...)
 	case TargetsTargetTemplateSshPodman, TargetsTargetTemplateSshDocker,
 		TargetsTargetTemplateSshAppleContainer, TargetsTargetTemplateSshNitro:
 		if len(command.Args) == 0 {
@@ -4906,6 +4986,8 @@ func CommandOverSSH(class SshTrafficClass, command CommandSpec, ssh *SshTarget) 
 	wrapped := SSHCommandOwned(class, ssh, remote)
 	command.Program = wrapped.Program
 	command.Args = wrapped.Args
+	// The remote host runs the command line, not this computer's form of it.
+	command.windowsHost = nil
 	// The wrapped command now opens an SSH session, so it is admitted and
 	// placed on a shared connection like any other.
 	command.SSHDestination = wrapped.SSHDestination

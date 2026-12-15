@@ -332,6 +332,14 @@ func startSession(ctx context.Context, state *serverState, r *http.Request) (*Re
 	if err != nil {
 		return nil, err
 	}
+	if request.Harness != nil {
+		if request.ProfileID != nil {
+			return nil, ApiFailureBadRequestf("harness conflicts with profile_id")
+		}
+		if request.Model == nil || strings.TrimSpace(*request.Model) == "" {
+			return nil, ApiFailureBadRequestf("harness requires a model")
+		}
+	}
 	backend, err := backend(state)
 	if err != nil {
 		return nil, err
@@ -364,11 +372,14 @@ func startSession(ctx context.Context, state *serverState, r *http.Request) (*Re
 	if request.ProfileID == nil {
 		switch {
 		case request.Model != nil:
-			selection, err := resolveSessionModelProfileSelection(ctx, backend, profileHint, *request.Model, request.Effort)
+			selection, err := resolveSessionModelProfileSelection(ctx, backend, profileHint, *request.Model, request.Effort, request.Harness)
 			if err != nil {
 				return nil, err
 			}
 			modelSelection = &selection
+			if request.Harness != nil && selection.SelectedHarness != *request.Harness {
+				return nil, ApiFailureConflictf("selected profile %s does not use harness %s", selection.ProfileID, *request.Harness)
+			}
 		case request.Effort == nil:
 			subagents, err := backend.SubagentConfig(ctx)
 			if err != nil {
@@ -534,6 +545,11 @@ func startSession(ctx context.Context, state *serverState, r *http.Request) (*Re
 		ProjectDirectory:      projectDirectory,
 		AdditionalMounts:      request.AdditionalMounts,
 		DirtyAck:              nil,
+	}
+	if modelSelection != nil {
+		created := action.(ControllerActionNew)
+		created.ExpectedHarness = &modelSelection.SelectedHarness
+		action = created
 	}
 	if err := validateActionLive(ctx, state, action); err != nil {
 		return nil, err
@@ -947,7 +963,20 @@ func wikiSearch(ctx context.Context, state *serverState, r *http.Request) (*Resp
 	if query.Q != nil {
 		text = *query.Q
 	}
-	page, err := backend.WikiSearch(ctx, text, limit, query.UserOnly != nil && *query.UserOnly)
+	recent := query.Order != nil && *query.Order == "recent"
+	var tab client.WikiSearchTab
+	if query.Tab != nil {
+		tab = client.WikiSearchTab(*query.Tab)
+		switch tab {
+		case client.WikiSearchTabSuspended, client.WikiSearchTabImport, client.WikiSearchTabArchived:
+		default:
+			return nil, ApiFailureBadRequestf("unknown wiki search tab %q", *query.Tab)
+		}
+	}
+	if recent && tab == "" {
+		return nil, ApiFailureBadRequestf("recent order requires a search tab")
+	}
+	page, err := backend.WikiSearch(ctx, text, limit, query.UserOnly != nil && *query.UserOnly, recent, tab)
 	if err != nil {
 		return nil, wikiInternalFailure(ctx, "session history search failed", err)
 	}

@@ -33,6 +33,10 @@ import (
 //	/settings/page => POST render_settings_page [named_body_limit(MAX_SETTINGS_BODY_BYTES)]
 //	/settings/edit => POST edit_settings [named_body_limit(MAX_SETTINGS_BODY_BYTES)]
 //	/settings/save => POST save_settings [named_body_limit(MAX_SETTINGS_BODY_BYTES)]
+//	/settings/profiles/login-statuses => POST profile_login_statuses [require_session]
+//	/settings/profiles/login-terminal => POST open_profile_login_terminal [require_session]
+//	/settings/profiles/login-terminal/{terminal_id}/input => POST send_login_input [require_session]
+//	/settings/profiles/managed => POST managed_profile_settings [named_body_limit(MAX_SETTINGS_BODY_BYTES), require_session]
 //	/viewer/web-access => GET web_access [require_session]
 //	/viewer/sessions/{session_id}/terminal => POST attach_session_terminal [require_session]
 //	/viewer/sessions/{session_id}/terminal/{terminal_id}/input => POST session_terminal_input [require_session]
@@ -71,6 +75,7 @@ import (
 //	/events => GET events::events
 //	/github-token => GET github_token
 //	/profiles/login-errors => GET profile_login_errors
+//	/telemetry/status => GET telemetry_status
 //	/profiles/{profile_id}/config => GET profile_config
 //	/profiles/{profile_id}/subagent-options => GET subagent_options
 //	/options => GET options
@@ -81,7 +86,7 @@ import (
 //	/workspaces/drafts => GET list_workspace_drafts
 //	/workspaces/{workspace_id} => PATCH rename_workspace
 //	/workspaces/{workspace_id}/touch => POST touch_workspace
-//	/workspaces/{workspace_id}/close => POST close_workspace, DELETE cancel_workspace_close
+//	/workspaces/{workspace_id}/close => POST close_workspace
 //	/workspaces/{workspace_id}/drafts/discard => POST discard_drafts
 //	/drafts/{draft_id} => GET recover_draft
 //	/sessions/{session_id}/terminal-draft => PUT persist_terminal_draft [named_body_limit(mj_client::daemon::MAX_FRAME_BYTES)]
@@ -142,6 +147,10 @@ func router(state *serverState) *Router {
 		Route(post, "/settings/page", renderSettingsPage, namedBodyLimit(maxSettingsBodyBytes)).
 		Route(post, "/settings/edit", editSettings, namedBodyLimit(maxSettingsBodyBytes)).
 		Route(post, "/settings/save", saveSettings, namedBodyLimit(maxSettingsBodyBytes)).
+		Route(post, "/settings/profiles/login-statuses", profileLoginStatuses).
+		Route(post, "/settings/profiles/login-terminal", openProfileLoginTerminal).
+		Route(post, "/settings/profiles/login-terminal/{terminal_id}/input", sendLoginInput).
+		Route(post, "/settings/profiles/managed", managedProfileSettings, namedBodyLimit(maxSettingsBodyBytes)).
 		RouteLayer(requireSession)
 	// What only the person at a signed-in viewer may do: read the phone
 	// sign-in details (the viewer code and the QR login URL are credentials),
@@ -198,8 +207,10 @@ func router(state *serverState) *Router {
 		Route(get, "/events", events).
 		Route(get, "/github-token", githubToken).
 		Route(get, "/profiles/login-errors", profileLoginErrors).
+		Route(get, "/telemetry/status", telemetryStatus).
 		Route(get, "/profiles/{profile_id}/config", profileConfig).
 		Route(get, "/profiles/{profile_id}/subagent-options", subagentOptions).
+		Route(get, "/subagent-options", subagentOptions).
 		Route(get, "/options", options).
 		Route(get, "/usage/report", usageReport).
 		Route(get, "/guardian/stats", guardianStats).
@@ -210,7 +221,6 @@ func router(state *serverState) *Router {
 		Route(patch, "/workspaces/{workspace_id}", renameWorkspace).
 		Route(post, "/workspaces/{workspace_id}/touch", touchWorkspace).
 		Route(post, "/workspaces/{workspace_id}/close", closeWorkspace).
-		Route(delete, "/workspaces/{workspace_id}/close", cancelWorkspaceClose).
 		Route(post, "/workspaces/{workspace_id}/drafts/discard", discardDrafts).
 		Route(get, "/drafts/{draft_id}", recoverDraft).
 		Route(put, "/sessions/{session_id}/terminal-draft", persistTerminalDraft, namedBodyLimit(client.MaxFrameBytes)).
@@ -423,6 +433,11 @@ func (SessionListQuery) DefaultQuery() SessionListQuery { return DefaultSessionL
 
 // profileConfigQuery is the query of the profile configuration routes. Rust:
 // deny_unknown_fields.
+type subagentOptionsQuery struct {
+	Model   *string `json:"model"`
+	Harness *string `json:"harness"`
+}
+
 type profileConfigQuery struct {
 	Model *string `json:"model"`
 	// Unrestricted returns the catalogue the harness advertises, before the

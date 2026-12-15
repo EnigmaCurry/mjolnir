@@ -262,7 +262,7 @@ func TestInterruptedStoppedRawAndPlainSuspendsRollBack(t *testing.T) {
 		ctx,
 		&admission,
 		core.LatchRelaySession,
-		core.ProcessExecutor{},
+		newFenceFixtureExecutor(t, core.ProcessExecutor{}),
 		&channels.Control,
 		&core.SuspendConsent{},
 		func(context.Context) error { panic("cancelled suspend entered child cascade") },
@@ -275,9 +275,7 @@ func TestInterruptedStoppedRawAndPlainSuspendsRollBack(t *testing.T) {
 	if got := controller.State.Sessions.Index(core.LatchRelaySession).State; got != core.SessionStateRunning {
 		t.Fatalf("state = %v", got)
 	}
-	if _, err := os.Stat(marker); err != nil {
-		t.Fatalf("the worker was not started again: %v", err)
-	}
+	requireDetachedWorkerStarted(t, marker)
 	if _, err := os.Stat(checkout); err != nil {
 		t.Fatalf("the checkout is gone: %v", err)
 	}
@@ -393,6 +391,8 @@ func TestCancelledContainerSuspendProbeRecordsRollbackForRecovery(t *testing.T) 
 root=$MJ_CANCELLED_CONTAINER_SUSPEND_FIXTURE
 cd "$root"
 case "$1 $2" in
+    # A Windows controller asks which machine connections Podman has.
+    "system connection") echo '[]' ;;
     # The existence check lists the engine's containers; the container is present.
     "container ls")
         if [ -f unreachable ]; then

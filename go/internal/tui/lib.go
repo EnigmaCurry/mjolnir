@@ -510,13 +510,15 @@ type DashboardActionResumeSession struct {
 type DashboardActionMoveSession struct {
 	// Subagents is the delegation policy for the destination; nil keeps the
 	// session's.
-	Subagents               *core.SubagentPolicy
-	Oracle                  *bool
-	OracleChoice            *core.SubagentChoice
-	Consent                 core.SuspendConsent
-	SkipKeepPaths           []string
-	SessionID               string
-	ProfileID               string
+	Subagents     *core.SubagentPolicy
+	Oracle        *bool
+	OracleChoice  *core.SubagentChoice
+	Consent       core.SuspendConsent
+	SkipKeepPaths []string
+	SessionID     string
+	ProfileID     string
+	// ExpectedProvider pins an automatic provider choice for preparation and confirmation.
+	ExpectedProvider        core.QuotaProvider
 	TargetTemplateID        string
 	AdditionalMounts        []core.AdditionalMount
 	ResourceAllocation      core.SessionResourceAllocation
@@ -524,7 +526,9 @@ type DashboardActionMoveSession struct {
 	// PreparationRequestID set requests asynchronous preparation; nil
 	// executes the preparation retained by the wizard.
 	PreparationRequestID *uint64
-	Queue                *core.ResumeQueueDisposition
+	// PreparedMove binds a deferred confirmation to the reviewed preparation.
+	PreparedMove *core.MovePreparation
+	Queue        *core.ResumeQueueDisposition
 }
 
 // DashboardActionRetryMove retries a retained Move checkpoint, using the
@@ -741,9 +745,11 @@ type DashboardActionImportSession struct {
 // the resume dialog. Answers can arrive out of order, so the request id
 // decides which one the dialog keeps.
 type DashboardActionSearchArchivedSessions struct {
-	RequestID uint64
-	Query     string
-	UserOnly  bool
+	RequestID  uint64
+	Query      string
+	UserOnly   bool
+	MostRecent bool
+	Tab        client.WikiSearchTab
 }
 
 // DashboardActionLoadResumeRecord fetches the whole record of the Mjolnir row
@@ -799,6 +805,8 @@ type DashboardActionSaveSetup struct {
 	Generation uint64
 	Original   string
 	Updated    string
+	// Secrets are written to the secrets file before the configuration.
+	Secrets map[string]string
 }
 
 // DashboardActionSaveSetupAndLogin saves a managed profile and then opens
@@ -808,6 +816,7 @@ type DashboardActionSaveSetupAndLogin struct {
 	Original   string
 	Updated    string
 	ProfileID  string
+	Secrets    map[string]string
 }
 
 // DashboardActionOpenManagedSetup opens the guided chooser for a harness
@@ -893,10 +902,6 @@ type DashboardActionRenameWorkspace struct {
 	Generation  uint64
 	WorkspaceID string
 	Name        string
-}
-
-type DashboardActionCancelWorkspaceClose struct {
-	WorkspaceID string
 }
 
 type DashboardActionCloseWorkspace struct {
@@ -1027,7 +1032,6 @@ func (DashboardActionStopNativeAgent) isDashboardAction()                {}
 func (DashboardActionLoadWorkspaceManagement) isDashboardAction()        {}
 func (DashboardActionCreateWorkspace) isDashboardAction()                {}
 func (DashboardActionRenameWorkspace) isDashboardAction()                {}
-func (DashboardActionCancelWorkspaceClose) isDashboardAction()           {}
 func (DashboardActionCloseWorkspace) isDashboardAction()                 {}
 func (DashboardActionRecoverWorkspaceDraft) isDashboardAction()          {}
 func (DashboardActionDiscardWorkspaceDrafts) isDashboardAction()         {}
@@ -1776,8 +1780,12 @@ type DashboardState struct {
 	// distinguishes its tabs from the pinned manager button.
 	workspaceControlFocus         WorkspaceControlFocus
 	workspaceManagementGeneration uint64
-	closingWorkspaces             map[string]struct{}
-	renderChangeSnapshot          RenderChangeSnapshot
+	workspaceManagementRevision   uint64
+	// workspaceManager is the manager for workspaceManagementGeneration. It
+	// stays reachable while another modal displaces the manager so a mutation
+	// already in flight still receives its result and refresh.
+	workspaceManager     *WorkspaceManager
+	renderChangeSnapshot RenderChangeSnapshot
 	// lastEventConsumed is whether a handler took responsibility for the
 	// event being dispatched.
 	lastEventConsumed bool
@@ -1923,7 +1931,6 @@ func NewDashboardState(config core.Config, state core.StateState, quotas map[str
 		workspacePaneSizesModified: map[string]struct{}{},
 		workspaceLayoutsModified:   map[string]struct{}{},
 		workspaceControlFocus:      WorkspaceControlFocusTabs,
-		closingWorkspaces:          map[string]struct{}{},
 	}
 	details := dashboard.sessionDetails.Mut()
 	for id := range dashboard.state.Get().Sessions.Keys() {

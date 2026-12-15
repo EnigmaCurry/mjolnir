@@ -369,8 +369,8 @@ effort = "medium"
 
 | Field | TOML type | Required | Default | Validation and behavior |
 | --- | --- | --- | --- | --- |
-| `brief_writer` | table | no | unset | Optional relation brief writer: `enabled` (boolean, default `false`), `model` (string, required when enabled), and `effort` (optional string). |
-| `reviewers` | array of tables | no | empty | Up to three choices, each with a nonempty `model` and optional `effort`. Each choice is served by an enabled profile offering that model and effort. |
+| `brief_writer` | table | no | unset | Optional relation brief writer: `enabled` (boolean, default `false`), `model` (string, required when enabled), `harness` (optional string), and `effort` (optional string). |
+| `reviewers` | array of tables | no | empty | Up to three choices, each with a nonempty `model` and optional `harness` and `effort`. Each choice is served by an enabled profile offering that model and effort. |
 
 An empty reviewer list means no reviewers are configured. Press **Autoconfigure** in Settings → Code Review to choose reviewers from enabled profiles' advertised models. The first available combination wins: Terra at high effort plus Sol at medium effort; two Sonnet reviewers at high effort; two DeepSeek Pro reviewers at high effort; two Grok reviewers at high effort; or two Kimi reviewers at high effort. Other providers, including Gemini, GLM, and Muse, use two copies of their best advertised full model at high effort. When Terra and Sol are available, Anthropic models are not added. Within a family, full models are preferred over reduced variants such as Flash or Mini, then subscription offerings win over usage-priced offerings, then models offered by more enabled profiles, then the newest advertised version. If no match exists, choose reviewers in **Settings → Code Review**. Reviewers run as hidden child sessions with independent conversations. See [Code review](/turn-review/).
 
@@ -532,7 +532,7 @@ choice is Native, so a Mjolnir or None session has no second delegation tree. Mj
 straightforward choice, configured in Settings → Sub-agents or config.toml, or a
 session override. The subtle choice is optional, but cannot be configured
 without straightforward. Each category holds one or more equal-peer `(model, effort)`
-pairs (at most one model per provider):
+pairs (at most one model per provider, except for the oracle):
 
 ```toml
 [subagents]
@@ -564,6 +564,12 @@ delegation choice. It is also consulted for a second opinion when before-push
 review pauses at a check-in. Legacy singular `[subagents.<category>]` tables still load
 as 1-element lists, and removed `[subagents.yolo.*]` / `use_same_on_all_targets`
 keys are ignored on load and omitted on save.
+
+Each choice can include an optional `harness` to pin the model to that harness.
+Settings uses a combined model value, for example
+`mj ui settings 'subagents.subtle.0.model={"harness":"dsh","model":"deepseek-flash"}'`;
+the separate `.harness` settings path is hidden. `mj models` groups aggregate
+models by harness and displays the harness name.
 
 Each choice requires a non-empty model. Effort is optional and must be offered
 by that model when specified; omitted effort uses the harness default. Adaptive
@@ -609,6 +615,7 @@ the read-only oracle automatically, independently of delegation policy.
 | `straightforward` | table or array of tables | no | empty | Model and optional effort choices for straightforward work. |
 | `subtle` | table or array of tables | no | empty | Model and optional effort choices for subtle work. |
 | `oracle` | table or array of tables | no | empty | Model and optional effort choices for the read-only oracle. |
+| `oracle_mode` | string | no | `"balance"` | `"balance"` picks one oracle per session by remaining quota; `"pool"` sends every question to every configured oracle and returns their labelled answers together. |
 | `max_concurrent` | integer | no | `8` | Between `1` and `64` slots. Live workers sharing an environment count against its owner. Each live orchestrator with its own environment uses one slot under its parent, and its workers count against its own limit. Idle live workers hold a slot. [Parked sub-agents](/sessions/#parked-sub-agents), reviewers, and oracles do not count. |
 
 A configuration file written before the per-session choice existed may still
@@ -692,7 +699,7 @@ Profiles do not select target-side executables. All bare workers, including
 localhost, SSH, and EC2, resolve an exact pinned runtime from their managed
 cache. Mjolnir manages `@brokkai/dsh-acp@0.8.4` there and bakes it into session
 images; a compatible target `dsh-acp` on `PATH` may be reused. DSH needs Node.js
-24.9 or newer, and Mjolnir supplies managed Node.js 24.22.1 when needed.
+24.9 or newer, and Mjolnir supplies managed Node.js 24.24.0 when needed.
 Containers use their image-provided runtime or the documented installer
 fallback. The `mj login` command invokes the harness's canonical
 controller-side command from `PATH`.
@@ -999,6 +1006,14 @@ Podman target. `mj ec2 list --region <region>` lists hosts and
 The former `aws-ec2` machine kind is read only for historical records and cannot
 launch sessions. Use [AWS EC2](/aws/) for command and storage options.
 
+Running sessions publish live-delta checkpoints to the daemon’s local `session-mirrors/` store on worker attach, turn completion, Git ref or commit changes, an EC2 Spot interruption notice, and explicit Suspend. Work after the latest published mirror can still be lost if the target disappears.
+
+`$MJ_KEEP_DIR` (`.mj/keep/<session-id>/`) holds large scratch files, evidence, and receipts. It is excluded from Git and daemon checkpoint mirrors. Move to another machine transfers it directly; Suspend discards it after the keep-discard consent prompt.
+
+On Spot EC2 targets, `.mj/keep` syncs to S3 by default; on non-Spot EC2 targets, opt in with `keep_s3 = true` (the EC2 target setting; Automatic enables it on Spot) or `mj ec2 create --keep-s3`. The default bucket, `mj-keep-<account-id>-<region>`, is created lazily with public access blocked, AES-256 default encryption, versioning off, and a one-day abort-incomplete-multipart rule. Override it with `keep_bucket = "s3://bucket[/prefix]"` or `--keep-bucket s3://bucket[/prefix]`; use `keep_bucket = "off"` or `--keep-bucket off` to disable sync, including on Spot.
+
+The daemon presigns short-lived URLs with its AWS credentials and sends them over the SSH relay; no IAM instance role is required. The worker uploads changed files directly to S3 on attach, turn completion, Git ref or commit changes, and Spot interruption notices, using multipart uploads above 16 MiB; the daemon completes multipart uploads and deletes removed keys. After EC2 host loss, automatic replacement or `mj resume` onto any target downloads and SHA-256-verifies saved files before starting the worker. A failed download or verification aborts Resume before worker start, preventing an empty directory from overwriting S3. Spot loss fencing preserves the prefix; intentional Suspend, Destroy, or Move to a target without matching S3 keep deletes the session prefix and incomplete multipart uploads.
+
 ### Build cache `[machines.<id>.build_cache]`
 
 Linux raw local/SSH sessions and Podman/Docker sessions share native Go,
@@ -1254,7 +1269,8 @@ EXAMPLE = "value"
 
 All common container fields are accepted, and `workspace_storage` supports all
 three Podman variants. A local Podman target runs rootless Podman on Linux,
-including WSL2. On macOS, use Docker or Apple container. On a Linux SSH machine
+including WSL2, and on native Windows through a Podman machine's rootless
+connection. On macOS, use Docker or Apple container. On a Linux SSH machine
 the container and any workspace volume live on that host, so supplemental
 directory sources are paths on it rather than on the controller. It always
 runs the harness unconstrained inside the container boundary. See
@@ -1462,3 +1478,12 @@ its path and describes the `MEMORY.md` index convention.
 Do not hand-edit the database or daemon files. Use the TUI, viewer, and commands
 in the [CLI reference](/cli-reference/). See [Durability and recovery](/durability/)
 before moving or deleting session archives.
+
+## Telemetry `[telemetry]`
+
+```toml
+[telemetry]
+enabled = false
+```
+
+Error report collection is off by default. Changes take effect when the daemon restarts. `DO_NOT_TRACK` and `CI` can also disable collection.

@@ -247,7 +247,11 @@ func NewReviewerMcpServer(server core.ReviewMcpServer) ReviewerMcpServer {
 // bridge.
 type LaunchSpec struct {
 	guardianReviewTimeout time.Duration
-	LoginIdentity         *ClaudeLoginIdentity
+	// goalControlAfterReceipt is a test hook that holds a goal control's
+	// acknowledgement timeout until the adapter has received the request, then
+	// returns the timeout to use.
+	goalControlAfterReceipt func() time.Duration
+	LoginIdentity           *ClaudeLoginIdentity
 	// OperatorAway is live availability shared with the worker control
 	// connection.
 	OperatorAway        *OperatorAway
@@ -264,9 +268,9 @@ type LaunchSpec struct {
 	ToolCacheDirectories  []string
 	ProjectMemory         *core.ProjectMemoryLaunchConfig
 
-	// ExtraMCPServers are extra stdio MCP servers this session gets beyond
-	// project memory. Reviewers can receive configured servers here; the
-	// primary gets none.
+	// ExtraMCPServers are the configured stdio MCP servers this session gets
+	// beyond Mjolnir's own: those of the global `[mcp]` configuration, and for
+	// a reviewer also its own.
 	ExtraMCPServers []ReviewerMcpServer
 	// SubagentPolicy independently controls native tool suppression.
 	SubagentPolicy core.SubagentPolicy
@@ -418,7 +422,9 @@ func stdioMCPServer(server schema.McpServerStdio) schema.McpServer {
 
 func projectHistoryMCP(spec *LaunchSpec) []schema.McpServer {
 	memory := spec.ProjectMemory
-	if memory == nil || memory.MCPDelivery == core.ProjectMemoryMcpDeliveryHarnessProfile {
+	// Older Kimi launches stored profile delivery. ACP registration takes
+	// precedence over a same-named project server on every session open.
+	if memory == nil || (spec.Harness != core.HarnessKindKimi && memory.MCPDelivery == core.ProjectMemoryMcpDeliveryHarnessProfile) {
 		return nil
 	}
 	if spec.Harness == core.HarnessKindClaude && memory.HistorySocket == nil {
@@ -459,6 +465,9 @@ func sessionRequestMeta(spec *LaunchSpec, includeHistoryTools bool, reopening bo
 			}}})
 		}
 		return meta
+	}
+	if spec.Harness == core.HarnessKindAntigravity {
+		return antigravityEagerServers(ownedACPMCPTools(spec))
 	}
 	if spec.Harness != core.HarnessKindClaude {
 		return nil
@@ -524,9 +533,26 @@ func sessionRequestMeta(spec *LaunchSpec, includeHistoryTools bool, reopening bo
 	return schema.Meta{{Key: "claudeCode", Value: claudeCode}}
 }
 
-// extraMCP is the reviewer's configured MCP servers, for harnesses that
-// accept a server over ACP. Claude and Kimi read their staged profile
-// instead, which the controller writes while staging the reviewer.
+// antigravityEagerServers asks agy to offer the tools of Mjolnir's own servers
+// to the model directly. Since 1.5.26 `agy acp` otherwise offers an ACP
+// client's MCP tools only through its own `call_mcp_tool`, so a call by the
+// tool's name is refused as unknown. agy does not keep the choice with the
+// conversation: every request that opens a session asks again. Configured
+// servers keep agy's default, so large ones do not fill the prompt.
+func antigravityEagerServers(owned []ownedMcpServerTools) schema.Meta {
+	names := []any{}
+	for _, server := range owned {
+		names = append(names, server.server)
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	return schema.Meta{{Key: "antigravity", Value: jsonvalue.Object{{Key: "eagerMcpServers", Value: names}}}}
+}
+
+// extraMCP is the servers a launch registers over ACP besides project
+// history: the configured ones and Mjolnir's own. Claude and Kimi take the
+// configured ones from their staged profile instead.
 func extraMCP(spec *LaunchSpec) []schema.McpServer {
 	var servers []schema.McpServer
 	if core.ReviewMcpDeliveryForHarness(spec.Harness) == core.ReviewMcpDeliveryAcp {
@@ -638,8 +664,8 @@ type ownedMcpServerTools struct {
 
 // ownedACPMCPTools is the Mjolnir-owned MCP servers this launch registers
 // over ACP, each with the tools it lists: project history, delegation and
-// review. Reviewer servers a person configured are not Mjolnir's, so they
-// are never in this list.
+// review. Servers a person configured are not Mjolnir's, so they are never
+// in this list.
 func ownedACPMCPTools(spec *LaunchSpec) []ownedMcpServerTools {
 	var owned []ownedMcpServerTools
 	for _, server := range projectHistoryMCP(spec) {
@@ -686,17 +712,6 @@ func approveOwnedMCP(spec *LaunchSpec, server schema.McpServerStdio) schema.McpS
 // reads that project's permission grants from `config/projects/<id>.json`
 // under its `--gemini-dir`.
 const antigravityProjectID = "default-cli-project"
-
-// ownedMCPServers is every server name Mjolnir may register, so a grant left
-// by an earlier launch for a server this launch no longer registers is
-// removed.
-var ownedMCPServers = [5]string{
-	memoryMCPServer,
-	core.UtilMCPServer,
-	core.LegacyClaudeMCPServer,
-	core.SubagentMCPServer,
-	core.ReviewMCPServer,
-}
 
 // antigravityGhGrant is agy's rule for commands whose first word is `gh`. Its
 // Auto mode sends a `gh` call that leaves the sandbox to its reviewer, and
@@ -1009,8 +1024,8 @@ func withAntigravityGrants(existing *any, servers []string, readRule string, sta
 		}
 		allow = slices.Clone(entries)
 	}
-	owned := make([]string, len(ownedMCPServers))
-	for i, server := range ownedMCPServers {
+	owned := make([]string, len(core.ReservedMcpServerNames))
+	for i, server := range core.ReservedMcpServerNames {
 		owned[i] = rule(server)
 	}
 	allow = slices.DeleteFunc(allow, func(entry any) bool {

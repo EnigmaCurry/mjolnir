@@ -237,6 +237,7 @@ exit 0
 		quote(restoreSpec),
 		restoreCommand,
 	)
+	enableFencedWorkerFixture(t)
 	// Only the behaviour goes in: the resume installs `MJ_WORKER_BINARY`, the
 	// checked-in dispatcher, as `hel`, and that reads `hel.script` beside it.
 	// A `hel` link planted here would make that install write through it into
@@ -335,6 +336,24 @@ exit 0
 		_, err = applyFencePage(preRestoreGeneration, rebuilt.AppliedEventOrdinal+1, rebuilt.AppliedEventDigest)
 		requireNoError(t, err)
 	}
+	testKeep := t.Name() == "TestInPlaceRestorePreservesLiveKeep"
+	keepPath := filepath.Join(checkout, ".mj", "keep", sessionID, "live")
+	keepRestoreCalls := 0
+	if testKeep {
+		requireNoError(t, os.MkdirAll(filepath.Dir(keepPath), 0700))
+		requireNoError(t, os.WriteFile(keepPath, []byte("live"), 0600))
+		requireNoError(t, store.SaveSessionKeepS3(&store.SessionKeepS3Record{SessionID: sessionID, Bucket: "bucket", Prefix: "prefix/", Region: "us-west-2", Manifest: store.KeepS3Manifest{Files: []store.KeepS3ManifestFile{{Path: "live", SHA256: "old"}}}}))
+		old := ec2KeepS3Hooks.exportCredentials
+		oldRestore := ec2KeepS3Hooks.restoreViaWorker
+		ec2KeepS3Hooks.exportCredentials = func(context.Context, *string, core.CommandExecutor) (core.S3Credentials, error) {
+			return core.S3Credentials{}, errors.New("unexpected S3 access")
+		}
+		ec2KeepS3Hooks.restoreViaWorker = func(*core.TargetsTargetLocator, string, []byte, core.CommandExecutor) error {
+			keepRestoreCalls++
+			return errors.New("unexpected S3 restore")
+		}
+		defer func() { ec2KeepS3Hooks.exportCredentials = old; ec2KeepS3Hooks.restoreViaWorker = oldRestore }()
+	}
 	var restoreErr error
 	store.WorkerTestScopeAsync(ctx, sessionID, func(ctx context.Context) struct{} {
 		owner, err := store.Require(ctx, sessionID)
@@ -382,6 +401,7 @@ exit 0
 				Profile:                   &profile,
 				Archive:                   &verified,
 				RestoredArchive:           verified.ArchivePath,
+				RestoredArchiveManifest:   &verified.Manifest,
 				ResumedProjectDirectory:   &checkout,
 				ResumedContainerWorkspace: nil,
 				RestoreRepositories:       false,
@@ -403,6 +423,12 @@ exit 0
 		)
 		return struct{}{}
 	})
+	if testKeep {
+		data, err := os.ReadFile(keepPath)
+		if err != nil || string(data) != "live" || keepRestoreCalls != 0 {
+			t.Fatalf("live keep changed or S3 restore attempted: %q, %v, calls %d", data, err, keepRestoreCalls)
+		}
+	}
 	if _, err := os.Stat(restoreSpec); err != nil {
 		t.Fatalf("resume did not reach restore: %v", restoreErr)
 	}
@@ -416,10 +442,15 @@ exit 0
 	if _, err := os.Stat(filepath.Join(workerRoot, "restore-spec.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the restore spec was uploaded to the worker root: %v", err)
 	}
-	launchBytes, err := os.ReadFile(filepath.Join(workerRoot, "launch.json"))
+	launchBytes, err := os.ReadFile(filepath.Join(workerRoot, core.FencedWorkerSettingsFile))
 	requireNoError(t, err)
 	var launch core.WorkerLaunchConfig
 	requireNoError(t, json.Unmarshal(launchBytes, &launch))
+	destinationMemory, err := checkpoint.DestinationMemoryFromSettings(launchBytes)
+	requireNoError(t, err)
+	if !reflect.DeepEqual(restoredSpec.DestinationMemory, destinationMemory) {
+		t.Fatal("restore memory paths differ from the published launch")
+	}
 	if launch.Cwd != checkout {
 		t.Fatalf("launch cwd = %q, want %q", launch.Cwd, checkout)
 	}
@@ -714,4 +745,9 @@ func TestOnlyTheArchivedUnusedSessionMayBeReplacedOnResume(t *testing.T) {
 	if store.RestoredNativeSessionAccepted("archived", "fresh", &another) {
 		t.Fatal("a fresh session replacing another session must be refused")
 	}
+}
+
+func TestInPlaceRestorePreservesLiveKeep(t *testing.T) {
+	skipLocalBareOnWindows(t)
+	freshNativeResumeForEachHarness(t, freshNativeOpeningNothingToLoad, freshNativeStoppedSubagentsNone)
 }

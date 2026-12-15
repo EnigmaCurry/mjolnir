@@ -36,16 +36,25 @@ func (r FinalSyncReceipt) String() string { //l10n:ignore debug form for logs an
 // SessionManagerControl is the cloneable command side of a session manager.
 // Copy it by value: every field is a shared handle.
 type SessionManagerControl struct {
-	SessionGate      *core.RecoveryGate
-	CredentialWakes  *CredentialWakes
-	HarnessFailure   *async.OnceLock[HarnessFailureHandler]
-	GuardianStage1   *async.OnceLock[GuardianStage1]
-	GuardianStats    *async.OnceLock[GuardianStatsRecorder]
-	SyncRepositories *async.OnceLock[SyncRepositoryProvider]
-	ModelPolicies    *async.WatchSender[map[string]SessionModelPolicy]
-	SessionCPU       *async.WatchReceiver[SessionCpuTable]
-	Commands         async.MpscSender[ManagerCommand]
-	Launches         *async.Unbounded[StartingEvent]
+	SessionGate        *core.RecoveryGate
+	CredentialWakes    *CredentialWakes
+	HarnessFailure     *async.OnceLock[HarnessFailureHandler]
+	SessionUnreachable *async.OnceLock[func(string)]
+	GuardianStage1     *async.OnceLock[GuardianStage1]
+	GuardianStats      *async.OnceLock[GuardianStatsRecorder]
+	SyncRepositories   *async.OnceLock[SyncRepositoryProvider]
+	KeepS3Sync         *async.OnceLock[KeepS3SyncProvider]
+	ModelPolicies      *async.WatchSender[map[string]SessionModelPolicy]
+	SessionCPU         *async.WatchReceiver[SessionCpuTable]
+	Commands           async.MpscSender[ManagerCommand]
+	Launches           *async.Unbounded[StartingEvent]
+}
+
+// SetOnSessionUnreachable installs the transport failure notification once.
+func (c SessionManagerControl) SetOnSessionUnreachable(fn func(string)) {
+	if !c.SessionUnreachable.Set(fn) {
+		panic("session unreachable handler installed once")
+	}
 }
 
 // StartingSessionRegistration owns a pre-commit launch registration.
@@ -98,6 +107,21 @@ type ManagedSessionHandle struct {
 	View      *async.WatchReceiver[client.ManagedSessionView]
 }
 
+// TriggerLiveSync requests a non-final live mirror sync when an actor exists.
+func (c SessionManagerControl) TriggerLiveSync(ctx context.Context, sessionID, trigger string) bool {
+	if c.Commands == (async.MpscSender[ManagerCommand]{}) {
+		return false
+	}
+	actor, err := c.FindSession(ctx, sessionID)
+	if err != nil || actor == nil {
+		return false
+	}
+	if actor.Commands == (async.MpscSender[ActorCommand]{}) {
+		return false
+	}
+	return actor.Commands.Send(ctx, ActorCommandTriggerLiveSync{Trigger: trigger}) == nil
+}
+
 // FinalLiveSync runs a final live sync of the session. A nil repositories
 // resolves them through the provider; a non-nil one uses exactly the supplied
 // list, including an empty list for native-only capture.
@@ -136,9 +160,17 @@ func (c SessionManagerControl) HoldLiveSync(ctx context.Context, sessionID strin
 	return c.SessionGate.ProjectMemorySyncSlot(sessionID).Checkpoint(ctx)
 }
 
+type KeepS3SyncProvider func(ctx context.Context, sessionID string, client *RelayClient) error
+
 func (c SessionManagerControl) InstallSyncRepositoryProvider(provider SyncRepositoryProvider) {
 	if !c.SyncRepositories.Set(provider) {
 		panic("sync repository provider installed once")
+	}
+}
+
+func (c SessionManagerControl) InstallKeepS3SyncProvider(provider KeepS3SyncProvider) {
+	if !c.KeepS3Sync.Set(provider) {
+		panic("keep S3 sync provider installed once")
 	}
 }
 

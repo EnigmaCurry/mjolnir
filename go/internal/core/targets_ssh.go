@@ -429,6 +429,19 @@ func prepareControlDir(dir string) (string, bool) {
 // user, or route. Two targets that differ in either get separate masters.
 // The class is spelled as Rust's Debug spells it ("Control", "Bulk"), which
 // the socket name hashes.
+// SameSshConnection reports whether two configurations have the same effective
+// connection identity, including options that redirect the destination.
+func SameSshConnection(a, b SshConnection) bool {
+	left, right := SshTargetFromSshConnection(&a), SshTargetFromSshConnection(&b)
+	return SameSshTarget(&left, &right)
+}
+
+// SameSshTarget reports whether two resolved targets have the same effective
+// connection identity, including options that redirect the destination.
+func SameSshTarget(a, b *SshTarget) bool {
+	return connectionKey(a, SshTrafficClassControl) == connectionKey(b, SshTrafficClassControl)
+}
+
 func connectionKey(ssh *SshTarget, class SshTrafficClass) string {
 	// Rust's Debug spelling of the class.
 	name := "Control"
@@ -2000,7 +2013,9 @@ func masterRunning(ssh *SshTarget, socket string, executor CommandExecutor) (boo
 func masterCheckCommand(ssh *SshTarget, socket string) CommandSpec {
 	args := append([]string{}, ssh.SSHArgs...)
 	args = append(args, "-o", controlPathOption(socket), "-O", "check", ssh.Destination)
-	return NewCommandSpec("ssh", args).WithPurpose("check a shared SSH connection")
+	command := NewCommandSpec("ssh", args).WithPurpose("check a shared SSH connection")
+	command = command.WithLocalSSHCommand()
+	return command
 }
 
 func masterOpenCommand(ssh *SshTarget, socket string) CommandSpec {
@@ -2020,6 +2035,7 @@ func masterOpenCommand(ssh *SshTarget, socket string) CommandSpec {
 	// started in the opener's process group before `ssh -f` forks the master
 	// survives when the opener exits; ssh stops the helper when the master exits.
 	command := NewCommandSpec("ssh", args).WithSSHDestination(ssh.Destination).WithPurpose("open a shared SSH connection")
+	command = command.WithLocalSSHCommand()
 	command.Detaches = true
 	return command
 }

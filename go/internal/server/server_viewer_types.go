@@ -225,7 +225,25 @@ type ViewerSnapshot struct {
 // the JSON (serde `from = "Vec<ViewerSession>", into = "Vec<ViewerSession>"`),
 // shared rows in process. The rows are keyed by id.
 type ViewerSessions struct {
-	Rows core.SnapshotMap[string, ViewerSession]
+	Rows        core.SnapshotMap[string, ViewerSession]
+	indexedRows core.SnapshotMap[string, ViewerSession]
+	feedRows    core.SnapshotMap[string, struct{}]
+}
+
+// IndexBrowserFeed updates candidate membership for these exact rows.
+func (s *ViewerSessions) IndexBrowserFeed() {
+	candidate := func(row *ViewerSession) bool {
+		return row != nil && isDirectlyIncludedInBrowserFeed(row, nil, nil)
+	}
+	sameMembership := func(a, b *ViewerSession) bool { return candidate(a) == candidate(b) }
+	for id, row := range s.indexedRows.Changes(s.Rows, sameMembership) {
+		if candidate(row) {
+			s.feedRows.Insert(id, struct{}{})
+		} else {
+			s.feedRows.Remove(id)
+		}
+	}
+	s.indexedRows = s.Rows
 }
 
 // Get is the session with this id.
@@ -397,11 +415,11 @@ func ViewerSnapshotFromConfigRecords(
 			panic("viewer session has a valid checkout owner: " + err.Error())
 		}
 		configurationIssue, hasConfigurationIssue := session.ConfigurationIssueIn(checkout, config)
-		resumeRefusals := map[string]string{}
+		resumeRefusals := map[string]l10n.Message{}
 		var incompatibleIDs, compatibleIDs []string
 		for _, targetID := range targetIDs {
 			if _, err := client.ResumeCompatibilityWithCheckout(session, checkout, config, targetID); err != nil {
-				resumeRefusals[targetID] = err.Error()
+				resumeRefusals[targetID] = resumeRefusalWords(err)
 				incompatibleIDs = append(incompatibleIDs, targetID)
 			} else {
 				compatibleIDs = append(compatibleIDs, targetID)
@@ -414,10 +432,12 @@ func ViewerSnapshotFromConfigRecords(
 		source := project.ProjectSource(config)
 		var subagentParentID, subagentTaskName *string
 		subagentOrchestrator := false
+		reviewerLaunch := false
 		if subagent := state.Subagents.GetShared(session.ID); subagent != nil {
 			parent, task := subagent.ParentSessionID, subagent.TaskName
 			subagentParentID, subagentTaskName = &parent, &task
 			subagentOrchestrator = subagent.Orchestrator
+			reviewerLaunch = subagent.Kind == core.SubagentKindReviewer
 		}
 		var subagentSessionIDs, reviewerSessionIDs []string
 		if own := children.GetShared(session.ID); own != nil {
@@ -494,6 +514,7 @@ func ViewerSnapshotFromConfigRecords(
 			resourceAllocation = &allocation
 		}
 		row := ViewerSession{
+			MoveExcludedHarnesses:     core.MoveProfileEligibility(session, checkout, config, reviewerLaunch).ExcludedHarnesses(),
 			Attention:                 core.SessionAttentionUnknown,
 			NotificationsIgnored:      session.NotificationsIgnored,
 			OracleChoice:              cloneSubagentChoice(session.OracleChoice),
@@ -730,6 +751,13 @@ func (s *ViewerSession) ApiActivity() core.ApiActivityState {
 // ViewerSession is one session in the public projection. Rust:
 // deny_unknown_fields. Members that are private to the daemon are
 // `#[serde(skip)]` (`json:"-"`).
+func resumeRefusalWords(err error) l10n.Message {
+	if refusal, ok := core.RefusalOf(err); ok {
+		return refusalWords(&refusal)
+	}
+	return l10n.Msg("%s", err.Error())
+}
+
 type ViewerSession struct {
 	Attention             core.SessionAttention       `json:"attention" serde:"default"`
 	UnreadFrontier        *uint64                     `json:"unread_frontier,omitempty" serde:"default"`
@@ -809,11 +837,13 @@ type ViewerSession struct {
 	// reviewers. The rest are workers, so a client lists each kind from this
 	// one field.
 	ReviewerSessionIDs []string `json:"reviewer_session_ids,omitempty" serde:"default"`
-	HarnessKind        string   `json:"harness_kind"`
-	ProfileID          string   `json:"profile_id"`
-	BundleID           string   `json:"bundle_id"`
-	TargetID           string   `json:"target_id"`
-	State              string   `json:"state"`
+	// MoveExcludedHarnesses are harness IDs that cannot carry this session.
+	MoveExcludedHarnesses []string `json:"move_excluded_harnesses,omitempty" serde:"default"`
+	HarnessKind           string   `json:"harness_kind"`
+	ProfileID             string   `json:"profile_id"`
+	BundleID              string   `json:"bundle_id"`
+	TargetID              string   `json:"target_id"`
+	State                 string   `json:"state"`
 	// Active is `SessionState::is_active`: the one definition of an open
 	// session, which the terminal also uses for its reviewer count.
 	Active    bool   `json:"active" serde:"default"`
@@ -872,8 +902,8 @@ type ViewerSession struct {
 	// ResumeRefusals is the controller's reason for each id in
 	// IncompatibleResumeTargets. It names project paths and SSH hosts, so it
 	// is never serialized: only in-process validation reads it, to tell the
-	// caller why a resume or move was refused.
-	ResumeRefusals map[string]string `json:"-"`
+	// caller why a resume or move was refused, in the language of that caller.
+	ResumeRefusals map[string]l10n.Message `json:"-"`
 	// CompatibleResumeTargets are the target ids this session can resume on, so
 	// the browser never has to subtract one set from another to find out.
 	CompatibleResumeTargets []string `json:"compatible_resume_targets,omitempty" serde:"default"`
@@ -998,7 +1028,7 @@ func (s *ViewerSession) Equal(other *ViewerSession) bool {
 		s.SupportsOpenRequest == other.SupportsOpenRequest &&
 		s.RetainedTarget == other.RetainedTarget &&
 		reflect.DeepEqual(s.RelayState, other.RelayState) &&
-		maps.Equal(s.ResumeRefusals, other.ResumeRefusals) &&
+		reflect.DeepEqual(s.ResumeRefusals, other.ResumeRefusals) &&
 		reflect.DeepEqual(s.ExecutionEnforcement, other.ExecutionEnforcement)
 }
 
@@ -1146,10 +1176,9 @@ type ViewerProfile struct {
 // ViewerQuotaWindow is one usage window a harness reports, such as a weekly or
 // five-hour limit.
 //
-// PercentUsed is the figure a person acts on, so it travels as a number rather
-// than inside a sentence. The controller computes headroom; this is its
-// complement, because a bar fills as a limit is consumed. Rust:
-// deny_unknown_fields.
+// PercentUsed is the complement of the provider's remaining headroom. Quota
+// bars show remaining headroom, so viewers convert it back to what is left.
+// Rust: deny_unknown_fields.
 type ViewerQuotaWindow struct {
 	Label string `json:"label"`
 	// Pool is the independent model pool, displayed as a separate row for the
@@ -1435,7 +1464,7 @@ func cloneSubagentChoice(choice *core.SubagentChoice) *core.SubagentChoice {
 	if choice == nil {
 		return nil
 	}
-	copied := *choice
+	copied := choice.Clone()
 	return &copied
 }
 

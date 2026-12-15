@@ -4,6 +4,8 @@
 package store
 
 import (
+	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -302,7 +304,9 @@ func TestCloseWorkspaceRefusesRemainingActiveSessions(t *testing.T) {
 	dtMust(seedLegacyDetachedDraft(database, workspace.ID, nil, "terminal", dtPtr(uint32(42)), "unfinished"))
 
 	err := dtErr(t, CloseWorkspaceAt(database, workspace.ID))
-	dtTrue(t, strings.Contains(err.Error(), "1 active sessions remain"), err)
+	var refusal *WorkspaceOpenSessionsError
+	dtTrue(t, errors.As(err, &refusal), err)
+	dtTrue(t, slices.Equal(refusal.SessionIDs, []string{active.ID}), refusal.SessionIDs)
 	dtEqual(t, len(dtMust(listDetachedDraftsAt(database, workspace.ID))), 1,
 		"a refused deletion must not drop the workspace's drafts")
 }
@@ -343,6 +347,95 @@ func TestOnlyResumableSessionsCanMoveToANewWorkspace(t *testing.T) {
 	dtOK(t, SaveSessionTo(database, &running))
 	dtTrue(t, ReassignResumableSessionWorkspaceAt(database, running.ID, destination.ID) != nil)
 	dtTrue(t, ReassignResumableSessionWorkspaceAt(database, stopped.ID, "missing-workspace") != nil)
+}
+
+func TestResumePublicationMovesWorkspaceAtomicallyWithDetachedDrafts(t *testing.T) {
+	database := dtDatabase(t, "hel.sqlite3")
+	source := dtMust(CreateWorkspaceAt(database, "Source"))
+	destination := dtMust(CreateWorkspaceAt(database, "Destination"))
+	stopped := session("session-resume-stopped", "project-1")
+	stopped.WorkspaceID = source.ID
+	stopped.State = core.SessionStateStopped
+	dtOK(t, SaveSessionTo(database, &stopped))
+	dtOK(t, dtSaveTerminalDraft(database, stopped.ID, "terminal-a", 1234, 1, core.DetachedSessionDraft{
+		Text: "kept across resume publication",
+	}))
+
+	reader, err := openReader(database)
+	dtOK(t, err)
+	changed, err := validateResumableSessionWorkspaceAssignment(reader, stopped.ID, destination.ID, true)
+	dtOK(t, err)
+	dtTrue(t, changed)
+	reader.Close()
+	dtEqual(t, dtMust(WorkspaceForSessionAt(database, stopped.ID)), dtPtr(source.ID))
+
+	requests := SessionResumeOptions{RebindWorkspaceID: &destination.ID}
+	dtOK(t, saveResumedSessionInEnvironmentTo(database, &stopped, nil, nil, &requests, nil, nil))
+	dtEqual(t, dtMust(WorkspaceForSessionAt(database, stopped.ID)), dtPtr(destination.ID))
+	moved := dtMust(listDetachedDraftsAt(database, destination.ID))
+	dtEqual(t, len(moved), 1)
+	dtEqual(t, moved[0].Text, "kept across resume publication")
+	dtEqual(t, len(dtMust(listDetachedDraftsAt(database, source.ID))), 0)
+
+	// A refused resume publication leaves both the session and its draft in place.
+	running := session("session-resume-running", "project-1")
+	running.WorkspaceID = source.ID
+	running.State = core.SessionStateRunning
+	dtOK(t, SaveSessionTo(database, &running))
+	dtOK(t, dtSaveTerminalDraft(database, running.ID, "terminal-b", 1234, 1, core.DetachedSessionDraft{
+		Text: "stays with the running session",
+	}))
+	refused := SessionResumeOptions{RebindWorkspaceID: &destination.ID}
+	dtTrue(t, saveResumedSessionInEnvironmentTo(database, &running, nil, nil, &refused, nil, nil) != nil)
+	dtEqual(t, dtMust(WorkspaceForSessionAt(database, running.ID)), dtPtr(source.ID))
+	remaining := dtMust(listDetachedDraftsAt(database, source.ID))
+	dtEqual(t, len(remaining), 1)
+	dtEqual(t, remaining[0].Text, "stays with the running session")
+
+	// The repair publication moves the workspace in the same write as the
+	// worker connection; an invalid destination leaves both unchanged.
+	repair := session("session-repair", "project-1")
+	repair.WorkspaceID = source.ID
+	repair.State = core.SessionStateError
+	dtOK(t, SaveSessionTo(database, &repair))
+	dtOK(t, dtSaveTerminalDraft(database, repair.ID, "terminal-c", 1234, 1, core.DetachedSessionDraft{
+		Text: "moves with repair publication",
+	}))
+	missing := "missing-workspace"
+	_, err = markSessionWorkerConnectedInWorkspaceTo(database, repair.ID, nil, "2030-01-01T00:00:00Z", false, &missing)
+	dtTrue(t, err != nil)
+	dtEqual(t, dtMust(WorkspaceForSessionAt(database, repair.ID)), dtPtr(source.ID))
+	dtEqual(t, len(dtMust(listDetachedDraftsAt(database, source.ID))), 2)
+	_, err = markSessionWorkerConnectedInWorkspaceTo(database, repair.ID, nil, "2030-01-01T00:00:00Z", false, &destination.ID)
+	dtOK(t, err)
+	dtEqual(t, dtMust(WorkspaceForSessionAt(database, repair.ID)), dtPtr(destination.ID))
+	repairState := dtSessionOf(dtMust(LoadStateFrom(database)), repair.ID)
+	dtEqual(t, repairState.State, core.SessionStateRunning)
+	repairDrafts := dtMust(listDetachedDraftsAt(database, destination.ID))
+	dtEqual(t, len(repairDrafts), 2)
+	stayed := dtMust(listDetachedDraftsAt(database, source.ID))
+	dtEqual(t, len(stayed), 1)
+	dtEqual(t, stayed[0].Text, "stays with the running session")
+}
+
+func TestWorkspaceListingReportsRawDefaultRowExistence(t *testing.T) {
+	database := dtDatabase(t, "hel.sqlite3")
+	listing := dtMust(ListWorkspacesListingFrom(database))
+	dtTrue(t, listing.DefaultWorkspaceExists)
+	dtTrue(t, !dtContains(dtWorkspaceIDs(listing.Workspaces), core.DefaultWorkspaceID))
+
+	record := session("default-session", "project-1")
+	record.WorkspaceID = core.DefaultWorkspaceID
+	record.State = core.SessionStateStopped
+	dtOK(t, SaveSessionTo(database, &record))
+	listing = dtMust(ListWorkspacesListingFrom(database))
+	dtTrue(t, listing.DefaultWorkspaceExists)
+	dtTrue(t, dtContains(dtWorkspaceIDs(listing.Workspaces), core.DefaultWorkspaceID))
+
+	dtOK(t, CloseWorkspaceAt(database, core.DefaultWorkspaceID))
+	listing = dtMust(ListWorkspacesListingFrom(database))
+	dtTrue(t, !listing.DefaultWorkspaceExists)
+	dtTrue(t, !dtContains(dtWorkspaceIDs(listing.Workspaces), core.DefaultWorkspaceID))
 }
 
 func TestAssigningNewSessionWorkspaceMovesManagedTerminalDraft(t *testing.T) {

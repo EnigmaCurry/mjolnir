@@ -12,8 +12,13 @@
 package workerbin
 
 import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+
 	"errors"
 	"fmt"
+	"github.com/BrokkAi/mjolnir/go/internal/checkpoint"
 	"os"
 	"strings"
 	"testing"
@@ -66,5 +71,38 @@ func TestWindowsStoreCommandParsesArguments(t *testing.T) {
 	}
 	if cmd.operation != "publish" || cmd.store != `C:\store` || cmd.upload != `C:\upload.exe` || cmd.digest != "digest" || cmd.root != `C:\root.exe` {
 		t.Fatalf("parsed: %#v", cmd)
+	}
+}
+
+func TestWindowsProbeNameArguments(t *testing.T) {
+	parsed, err := parseCli([]string{cliBinaryName, "worker", "windows-probe", "--root", "root", "--mode", "probe", "--settings-name", "settings", "--startup-name", "startup", "--exit-name", "exit"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := parsed.command.(commandWorker).command.(workerCommandWindowsProbe)
+	if got.settingsName != "settings" || got.startupName != "startup" || got.exitName != "exit" {
+		t.Fatalf("names: %+v", got)
+	}
+}
+
+func TestRestoreKeepS3Command(t *testing.T) {
+	dest := filepath.Join(t.TempDir(), ".mj", "keep", "id")
+	specPath := filepath.Join(t.TempDir(), "spec.json")
+	data, err := json.Marshal(checkpoint.KeepS3RestoreSpec{DestinationKeepDir: dest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(specPath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := parseCli([]string{cliBinaryName, "worker", "restore-keep-s3", "--spec", specPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runCommand(context.Background(), parsed.command, nil); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(dest); err != nil || !info.IsDir() {
+		t.Fatalf("destination: %v", err)
 	}
 }

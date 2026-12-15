@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
@@ -19,6 +20,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/controller"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
 	"github.com/BrokkAi/mjolnir/go/internal/sessionwiki"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
@@ -26,6 +28,86 @@ import (
 )
 
 const archiveHandoffRefusal = "archive_handoff_yield"
+
+var resumeProvisioningTestHook atomic.Pointer[func(context.Context)]
+
+//nolint:unused // The replacement reconciler calls this API in the next slice.
+type ec2HostResumeOutcome string
+
+type hostReplacementResume struct {
+	replacementID, expectedUpdatedAt, expectedNewOperation string
+}
+
+// replacementResumeEligible runs on the controller snapshot held by the lifecycle.
+// Mirror verification is enforced by the controller's pinned selection before provisioning.
+func replacementResumeEligible(c *controller.Controller, sessionID, targetName string, origin *hostReplacementResume) (bool, error) {
+	session := c.State.Sessions.GetShared(sessionID)
+	if session == nil {
+		return false, nil
+	}
+	if core.Ec2ResumeOriginDecision(core.Ec2ResumeOriginInput{State: session.State, HasTarget: session.Target != nil, UpdatedAt: session.UpdatedAt, ExpectedUpdatedAt: origin.expectedUpdatedAt, PublishedMirrorAtMs: session.PublishedMirrorAtMs, OwnedCheckout: true, AdditionalMounts: len(session.AdditionalMounts), DestinationMatches: true, MirrorVerified: true}) != core.Ec2ResumeStart {
+		return false, nil
+	}
+	checkout, err := c.State.Checkout(sessionID)
+	if err != nil {
+		return false, err
+	}
+	_, borrowed := checkout.(core.CheckoutBorrowed)
+	owner, known := c.State.EnvironmentOwnerID(sessionID)
+	machineID := core.MachineID(targetName)
+	machine, machineOK := c.Config.Machines[machineID].(core.MachineSsh)
+	target, targetOK := c.Config.Targets[targetName].(core.TargetTemplateSshPodman)
+	_, disabled := c.Config.DisabledTargets[targetName]
+	var resolved core.MachineID
+	var resolvedOK bool
+	if targetOK {
+		resolved, resolvedOK = core.TargetMachineID(target, c.Config.Machines)
+	}
+	key := filepath.Join(core.Ec2RecordsDir(), origin.expectedNewOperation, "id_ed25519")
+	matches := machineOK && targetOK && !disabled && resolvedOK && resolved == machineID && machine.SSH.IdentityFile != nil && target.SSH.IdentityFile != nil && core.HostPathEqual(*machine.SSH.IdentityFile, key) && core.HostPathEqual(*target.SSH.IdentityFile, key)
+	d := core.Ec2ResumeOriginDecision(core.Ec2ResumeOriginInput{State: session.State, HasTarget: session.Target != nil, UpdatedAt: session.UpdatedAt, ExpectedUpdatedAt: origin.expectedUpdatedAt, PublishedMirrorAtMs: session.PublishedMirrorAtMs, OwnedCheckout: !borrowed && (!known || owner == sessionID), AdditionalMounts: len(session.AdditionalMounts), DestinationMatches: matches, MirrorVerified: true})
+	return d == core.Ec2ResumeStart, nil
+}
+
+//nolint:unused // The replacement reconciler calls this API in the next slice.
+func (r *RuntimeState) resumeSessionForHostReplacement(ctx context.Context, candidate core.Ec2ResumeCandidate, targetName, replacementID, expectedNewOp string) (ec2HostResumeOutcome, error) {
+	session, err := blocking(ctx, func() (*core.SessionRecord, error) { return store.ReadDurableSessionRecord(candidate.SessionID) })
+	if err != nil {
+		return "failed", err
+	}
+	if session == nil {
+		return "skipped", nil
+	}
+	request := client.ResumeSessionRequest{SessionID: session.ID, WorkspaceID: session.WorkspaceID, ProfileID: session.LastProfile, TargetTemplateID: targetName}
+	origin := &hostReplacementResume{replacementID, candidate.ExpectedUpdatedAt, expectedNewOp}
+	started, err := r.startResumeSessionInner(ctx, request, NewLifecycleControl(), false, false, nil, origin)
+	if err != nil {
+		return "failed", err
+	}
+	result, err := waitStartedLifecycle(ctx, started)
+	if err != nil {
+		current, loadErr := blocking(ctx, func() (*core.SessionRecord, error) { return store.ReadDurableSessionRecord(candidate.SessionID) })
+		if loadErr != nil {
+			return "failed", errors.Join(err, loadErr)
+		}
+		if current != nil && core.Ec2ResumeOriginDecision(core.Ec2ResumeOriginInput{FailedAfterStart: true, HasTarget: current.Target != nil}) == core.Ec2ResumePreserveAttachedTarget {
+			// The controller retains the destination when startup might have succeeded.
+			return "failed", err
+		}
+		return "failed", err
+	}
+	if done, ok := result.(daemonLifecycleResultDone); ok && done.idleSkipped {
+		return "skipped", nil
+	}
+	return "resumed", nil
+}
+
+//nolint:unused // The replacement reconciler records failures in the next slice.
+func (r *RuntimeState) recordHostReplacementResumeFailure(ctx context.Context, candidate core.Ec2ResumeCandidate, words l10n.Message) (bool, error) {
+	return blocking(ctx, func() (bool, error) {
+		return store.RecordEc2ReplacementResumeFailureIfUnchanged(candidate.SessionID, candidate.ExpectedUpdatedAt, words.English(), &words)
+	})
+}
 
 // One selection for both archive execution and its reclaimable preview.
 // Rust: `RuntimeState::archive_selection`.
@@ -319,14 +401,14 @@ func (r *RuntimeState) startResumeSessionOrigin(ctx context.Context, request cli
 			}
 			hosts = &inventory
 		}
-		started, err := r.startResumeSessionInner(ctx, request, control, fromParent, fromAutoSuspended, hosts)
+		started, err := r.startResumeSessionInner(ctx, request, control, fromParent, fromAutoSuspended, hosts, nil)
 		if !errors.Is(err, errWindowsCreateDestinationChanged) {
 			return started, err
 		}
 	}
 }
 
-func (r *RuntimeState) startResumeSessionInner(ctx context.Context, request client.ResumeSessionRequest, control LifecycleControl, fromParent, fromAutoSuspended bool, hosts *windowsCreateHostInventory) (startedLifecycle, error) {
+func (r *RuntimeState) startResumeSessionInner(ctx context.Context, request client.ResumeSessionRequest, control LifecycleControl, fromParent, fromAutoSuspended bool, hosts *windowsCreateHostInventory, replacement *hostReplacementResume) (startedLifecycle, error) {
 	gate := r.workspaceResumeGate(request.WorkspaceID)
 	if err := acquireWorkspaceResumeGate(ctx, gate, &control); err != nil {
 		return startedLifecycle{}, err
@@ -361,7 +443,7 @@ func (r *RuntimeState) startResumeSessionInner(ctx context.Context, request clie
 	if err != nil {
 		return startedLifecycle{}, err
 	}
-	if retry != nil {
+	if retry != nil && replacement == nil {
 		record := *retry
 		if err := validateFailedLaunchRequest(request, &record); err != nil {
 			return startedLifecycle{}, err
@@ -375,24 +457,10 @@ func (r *RuntimeState) startResumeSessionInner(ctx context.Context, request clie
 		}
 		return r.startFailedLaunchRetry(ctx, record, string(encoded), control, *hosts)
 	}
-	// Refuse before any probe of the host: a Windows target has no
-	// checkpoint to resume from, and a probe would only mislead.
-	if _, err := blocking(ctx, func() (struct{}, error) {
-		loaded, err := controller.ControllerLoad()
-		if err != nil {
-			return struct{}{}, err
-		}
-		target := request.TargetTemplateID
-		return struct{}{}, loaded.EnsureSupportedOnWindowsTarget(request.SessionID, &target, "resume")
-	}); err != nil {
-		return startedLifecycle{}, err
-	}
 	sessionID := request.SessionID
 	profileID := request.ProfileID
 	targetTemplateID := request.TargetTemplateID
-	admissionTargetTemplateID := targetTemplateID
 	workspaceID := request.WorkspaceID
-	rebindWorkspaceID := workspaceID
 	operationSessionID := sessionID
 	var encodedKey []byte
 	if fromParent || fromAutoSuspended {
@@ -404,11 +472,18 @@ func (r *RuntimeState) startResumeSessionInner(ctx context.Context, request clie
 		return startedLifecycle{}, err
 	}
 	key := string(encodedKey)
+	if replacement != nil {
+		key = "host-replacement:" + replacement.replacementID
+	}
 	accepted, acceptance := async.NewWatch[*async.Result[struct{}]](nil)
 	result, err := r.admitPreparedLifecycle(ctx, sessionID, lifecycleKindResume,
 		lifecycleStartRequest(key, &workspaceID, &control),
 		acceptance,
 		func(ctx context.Context, state *RuntimeState, sessionID string, control LifecycleControl, _ core.SessionAdmission) (daemonLifecycleResult, error) {
+			// Check local refusals under admission, then take the running no-op.
+			// Provisioning prepares its helper, rechecks the prepared destination
+			// after cleanup, and rebinds the workspace with its first durable
+			// resume write.
 			// The acceptance sender ends with the work, accepted or not.
 			defer accepted.Close()
 			defer hold.release()
@@ -416,6 +491,22 @@ func (r *RuntimeState) startResumeSessionInner(ctx context.Context, request clie
 			session, err := blocking(ctx, func() (*core.SessionRecord, error) { return store.ReadDurableSessionRecord(sessionID) })
 			if err != nil {
 				return nil, err
+			}
+			if replacement != nil {
+				eligible, err := blocking(ctx, func() (bool, error) {
+					loaded, err := controller.ControllerLoad()
+					if err != nil {
+						return false, err
+					}
+					return replacementResumeEligible(&loaded, sessionID, targetTemplateID, replacement)
+				})
+				if err != nil {
+					return nil, err
+				}
+				if !eligible {
+					accepted.SendReplace(&async.Result[struct{}]{})
+					return daemonLifecycleResultDone{idleSkipped: true}, nil
+				}
 			}
 			if fromAutoSuspended {
 				if session == nil {
@@ -447,6 +538,28 @@ func (r *RuntimeState) startResumeSessionInner(ctx context.Context, request clie
 					return daemonLifecycleResultDone{}, nil
 				}
 			}
+			checked, err := blocking(ctx, controller.ControllerLoad)
+			if err != nil {
+				return nil, err
+			}
+			if replacement == nil {
+				if err := checked.EnsureSupportedOnWindowsTarget(sessionID, &request.TargetTemplateID, "resume"); err != nil {
+					return nil, err
+				}
+			}
+			effectiveTarget := request.TargetTemplateID
+			if effectiveTarget == "" {
+				if current := checked.State.Sessions.GetShared(sessionID); current != nil {
+					effectiveTarget = current.TargetTemplateID
+				}
+			}
+			if effectiveTarget != "" {
+				releaseEc2Guard, err := state.acquireEc2AdmissionGuard(&checked.Config, effectiveTarget)
+				if err != nil {
+					return nil, err
+				}
+				defer releaseEc2Guard()
+			}
 			attached := false
 			if session != nil && session.State == core.SessionStateRunning {
 				handle, err := state.sessionManager.FindSession(ctx, sessionID)
@@ -455,31 +568,38 @@ func (r *RuntimeState) startResumeSessionInner(ctx context.Context, request clie
 				}
 				attached = handle != nil && handle.CurrentView().Connected
 			}
-			// A stopped raw checkout has no live locator. Only a
-			// mirror-backed conversion needs its retained host classified;
-			// an ordinary in-place Resume must keep its existing path.
+			// Only a mirror-backed conversion needs its retained host classified.
 			stoppedConversion := false
 			if session != nil && session.State == core.SessionStateStopped && session.Target == nil {
-				converting, err := blocking(ctx, func() (bool, error) {
-					loaded, err := controller.ControllerLoad()
+				if current := checked.State.Sessions.GetShared(sessionID); current != nil {
+					checkout, err := checked.State.Checkout(sessionID)
 					if err != nil {
-						return false, err
+						return nil, err
 					}
-					record := loaded.State.Sessions.GetShared(sessionID)
-					if record == nil {
-						return false, nil
+					plan, err := client.ResumeCompatibilityWithCheckout(current, checkout, &checked.Config, effectiveTarget)
+					stoppedConversion = err == nil && plan == client.ResumePlanNeedsDaemonDecision
+				}
+			}
+			if session != nil && session.State == core.SessionStateRunning &&
+				(attached || !controller.RecordedPlacementIsRemote(session.Target)) {
+				accepted.SendReplace(&async.Result[struct{}]{})
+				if !fromAutoSuspended {
+					if err := state.resumeOwnedChildren(ctx, sessionID, &control); err != nil {
+						return nil, err
 					}
-					checkout, err := loaded.State.Checkout(sessionID)
-					if err != nil {
-						return false, err
-					}
-					plan, err := client.ResumeCompatibilityWithCheckout(record, checkout, &loaded.Config, admissionTargetTemplateID)
-					return err == nil && plan == client.ResumePlanNeedsDaemonDecision, nil
-				})
-				if err != nil {
+				}
+				return daemonLifecycleResultDone{}, nil
+			}
+			var preparedDestination *core.TargetsTargetLocator
+			if replacement == nil {
+				executor := newDaemonStageReportingExecutor(control.executor(), state, sessionID)
+				if err := resumableOffWorker(&executor, "prepare Windows resume destination", func() error {
+					var err error
+					preparedDestination, err = prepareWindowsResumeDestination(ctx, sessionID, request.TargetTemplateID, &control)
+					return err
+				}); err != nil {
 					return nil, err
 				}
-				stoppedConversion = converting
 			}
 			var loss *controller.ConfirmedTargetLoss
 			if session != nil && !attached &&
@@ -492,16 +612,6 @@ func (r *RuntimeState) startResumeSessionInner(ctx context.Context, request clie
 				if found {
 					loss = &admitted
 				}
-			}
-			if session != nil && session.State == core.SessionStateRunning &&
-				(attached || !controller.RecordedPlacementIsRemote(session.Target)) {
-				accepted.SendReplace(&async.Result[struct{}]{})
-				if !fromAutoSuspended {
-					if err := state.resumeOwnedChildren(ctx, sessionID, &control); err != nil {
-						return nil, err
-					}
-				}
-				return daemonLifecycleResultDone{}, nil
 			}
 			// Suspend may have produced this stopped placement while
 			// Resume waited. The admitted owner finishes its cleanup;
@@ -535,26 +645,46 @@ func (r *RuntimeState) startResumeSessionInner(ctx context.Context, request clie
 			if reserved {
 				defer capacityReservation.Drop()
 			}
-			if _, err := blocking(ctx, func() (struct{}, error) {
-				return struct{}{}, store.ReassignResumableSessionWorkspace(sessionID, rebindWorkspaceID)
-			}); err != nil {
+			runSuspendTestHook(ctx, &resumeProvisioningTestHook)
+			loaded, err := blocking(ctx, controller.ControllerLoad)
+			if err != nil {
 				return nil, err
 			}
-			type loadedController struct {
-				controller controller.Controller
-				err        error
+			if replacement == nil {
+				if _, found := loaded.Config.Targets[request.TargetTemplateID]; !found {
+					return nil, fmt.Errorf("unknown target %s", core.RustDebugString(request.TargetTemplateID))
+				}
 			}
-			load, err := core.SpawnBlocking(func() loadedController {
-				loaded, err := controller.ControllerLoad()
-				return loadedController{controller: loaded, err: err}
-			}).Join(ctx)
-			if err != nil {
-				return nil, fmt.Errorf("load controller for daemon resume task: %w", err)
+			// The held EC2 admission belongs to the config checked before preparation.
+			// Do not provision a different identity if the configuration changed.
+			if state.ec2IdentityForTargetInConfig(&checked.Config, effectiveTarget) != state.ec2IdentityForTargetInConfig(&loaded.Config, effectiveTarget) {
+				return nil, &ec2AdmissionError{target: effectiveTarget}
 			}
-			if load.err != nil {
-				return nil, load.err
+			if replacement == nil && (!sameWindowsResumeDestination(preparedDestination, &checked, sessionID, request.TargetTemplateID) ||
+				!sameWindowsResumeDestination(preparedDestination, &loaded, sessionID, request.TargetTemplateID)) {
+				return nil, core.RefusalPreconditionf("The target's connection settings changed since the session was suspended; restore them to resume, or destroy the session")
 			}
-			loaded := load.controller
+			if replacement == nil {
+				if err := loaded.EnsureSupportedOnWindowsTarget(sessionID, &request.TargetTemplateID, "resume"); err != nil {
+					return nil, err
+				}
+			}
+			if replacement != nil {
+				eligible, err := replacementResumeEligible(&loaded, sessionID, targetTemplateID, replacement)
+				if err != nil {
+					return nil, err
+				}
+				if !eligible {
+					accepted.SendReplace(&async.Result[struct{}]{})
+					return daemonLifecycleResultDone{idleSkipped: true}, nil
+				}
+			}
+			var rebindWorkspaceID *string
+			if replacement == nil {
+				rebind := workspaceID
+				rebindWorkspaceID = &rebind
+			}
+			// The replacement request retains the session's workspace, so no rebind is needed.
 			executor := newDaemonStageReportingExecutor(control.executor(), state, sessionID)
 			if _, err := loaded.ResumeSessionWithConfirmedLoss(
 				ctx,
@@ -562,9 +692,11 @@ func (r *RuntimeState) startResumeSessionInner(ctx context.Context, request clie
 				request.ProfileID,
 				request.TargetTemplateID,
 				store.SessionResumeOptions{
-					AdditionalMounts:   request.AdditionalMounts,
-					ResourceAllocation: request.ResourceAllocation,
-					DiscardQueue:       request.DiscardQueue,
+					RequireVerifiedMirror: replacement != nil,
+					AdditionalMounts:      request.AdditionalMounts,
+					ResourceAllocation:    request.ResourceAllocation,
+					DiscardQueue:          request.DiscardQueue,
+					RebindWorkspaceID:     rebindWorkspaceID,
 				},
 				request.RepositoryPreflight,
 				loss,
@@ -603,7 +735,7 @@ func (r *RuntimeState) startResumeSessionInner(ctx context.Context, request clie
 			}); err != nil {
 				return nil, err
 			}
-			if !fromParent && !fromAutoSuspended {
+			if !fromParent && !fromAutoSuspended && replacement == nil {
 				if err := state.resumeOwnedChildren(ctx, sessionID, &control); err != nil {
 					return nil, err
 				}
@@ -1149,12 +1281,14 @@ func (r *RuntimeState) recoverDestruction(ctx context.Context, sessionID string)
 }
 
 func (r *RuntimeState) startDestroySession(ctx context.Context, sessionID string, branch controller.BranchDisposition, kind lifecycleKind, index bool, request destroyRequest) (startedLifecycle, error) {
-	return r.startDestroySessionWithPreparation(ctx, sessionID, branch, kind, index, request, true)
+	return r.startDestroySessionWithPreparation(ctx, sessionID, branch, kind, index, request, true, nil)
 }
 
-// The phone already accepted its destroy under a hold. It cannot wait for
-// preparation; a missing helper is reported and prepared after that hold ends.
-func (r *RuntimeState) startDestroySessionWithPreparation(ctx context.Context, sessionID string, branch controller.BranchDisposition, kind lifecycleKind, index bool, request destroyRequest, prepare bool) (startedLifecycle, error) {
+// Phone and web destroy accept immediately under their hold and skip helper
+// preparation. Their best-effort Windows cleanup can leave remote files when
+// the helper is missing. A caller-owned control is shared with the destroy's
+// lifecycle so the phone's user cancel and the running destroy have one owner.
+func (r *RuntimeState) startDestroySessionWithPreparation(ctx context.Context, sessionID string, branch controller.BranchDisposition, kind lifecycleKind, index bool, request destroyRequest, prepare bool, control *LifecycleControl) (startedLifecycle, error) {
 	if prepare {
 		if err := prepareWindowsCleanupTree(ctx, sessionID); err != nil {
 			return startedLifecycle{}, err
@@ -1164,7 +1298,7 @@ func (r *RuntimeState) startDestroySessionWithPreparation(ctx context.Context, s
 	return r.startDestroyIndexedTree(ctx, sessionID, branch, kind, requestedSessionID, struct {
 		V0 bool
 		V1 destroyRequest
-	}{V0: index, V1: request}, nil)
+	}{V0: index, V1: request}, nil, control)
 }
 
 // Destroys one finished reviewer child the way a parent's suspend stops
@@ -1257,7 +1391,7 @@ func (r *RuntimeState) destroyIndexedTree(ctx context.Context, sessionID string,
 			V0 bool
 			V1 destroyRequest
 		}{V0: false, V1: destroyRequestAccepted},
-		loss)
+		loss, nil)
 	if err != nil {
 		return err
 	}
@@ -1268,7 +1402,7 @@ func (r *RuntimeState) destroyIndexedTree(ctx context.Context, sessionID string,
 func (r *RuntimeState) startDestroyIndexedTree(ctx context.Context, sessionID string, branch controller.BranchDisposition, kind lifecycleKind, requestedSessionID string, operation struct {
 	V0 bool
 	V1 destroyRequest
-}, inheritedLoss *controller.ConfirmedTargetLoss) (startedLifecycle, error) {
+}, inheritedLoss *controller.ConfirmedTargetLoss, control *LifecycleControl) (startedLifecycle, error) {
 	index, request := operation.V0, operation.V1
 	encodedKey, err := core.SerdeJSON([]any{kind.label(), branch == controller.BranchDispositionDelete, request == destroyRequestRecovery})
 	if err != nil {
@@ -1291,7 +1425,7 @@ func (r *RuntimeState) startDestroyIndexedTree(ctx context.Context, sessionID st
 		acceptedWork = work
 	}
 	accepted, acceptance := async.NewWatch[*async.Result[struct{}]](nil)
-	started, err := r.admitPreparedLifecycle(ctx, sessionID, kind, request.lifecycleStart(key), acceptance,
+	started, err := r.admitPreparedLifecycle(ctx, sessionID, kind, request.lifecycleStart(key, control), acceptance,
 		func(ctx context.Context, state *RuntimeState, sessionID string, control LifecycleControl, _ core.SessionAdmission) (daemonLifecycleResult, error) {
 			// The acceptance sender and the accepted-work hold end with the
 			// work, accepted or not.
@@ -1461,8 +1595,8 @@ const (
 	destroyRequestRecovery
 )
 
-func (d destroyRequest) lifecycleStart(key string) lifecycleStart {
-	start := lifecycleStartRequest(key, nil, nil)
+func (d destroyRequest) lifecycleStart(key string, control *LifecycleControl) lifecycleStart {
+	start := lifecycleStartRequest(key, nil, control)
 	switch d {
 	case destroyRequestAccepted:
 		return start.holdingThroughDrain()
@@ -1591,6 +1725,11 @@ func waitForLifecycleResult(ctx context.Context, result lifecycleWatch, timeout 
 	}
 }
 
+// autoSuspendedResumeRequest is the stored placement the mailbox wake uses.
+func autoSuspendedResumeRequest(record *core.SessionRecord) client.ResumeSessionRequest {
+	return client.ResumeSessionRequest{SessionID: record.ID, WorkspaceID: record.WorkspaceID, ProfileID: record.LastProfile, TargetTemplateID: record.TargetTemplateID}
+}
+
 func (r *RuntimeState) resumeAutoSuspendedChild(ctx context.Context, childSessionID string) error {
 	request, err := blocking(ctx, func() (*client.ResumeSessionRequest, error) {
 		loaded, err := controller.ControllerLoad()
@@ -1607,7 +1746,8 @@ func (r *RuntimeState) resumeAutoSuspendedChild(ctx context.Context, childSessio
 		if record.State == core.SessionStateRunning {
 			return nil, nil
 		}
-		return &client.ResumeSessionRequest{SessionID: childSessionID, WorkspaceID: record.WorkspaceID, ProfileID: record.LastProfile, TargetTemplateID: record.TargetTemplateID}, nil
+		request := autoSuspendedResumeRequest(record)
+		return &request, nil
 	})
 	if err != nil || request == nil {
 		return err

@@ -86,8 +86,11 @@ func TestAConversionArchiveCarriesTheCheckoutsRemoteAndTheConversation(t *testin
 	t.Cleanup(func() { requireNoError(t, captured.cleanup()) })
 
 	output := filepath.Join(directory, "converted.hel.zip")
-	converted, err := conversionCheckpoint(previous.ArchivePath, captured.repository, output)
+	converted, convertedManifest, err := conversionCheckpoint(previous.ArchivePath, captured.repository, output)
 	requireNoError(t, err)
+	if convertedManifest.Bundle.PrimaryRepository != repositoryID {
+		t.Fatalf("returned manifest primary repository = %q, want %q", convertedManifest.Bundle.PrimaryRepository, repositoryID)
+	}
 
 	// The archive provisioning will read: a real network clone of the
 	// checkout's own remote, landing where the archive says.
@@ -150,11 +153,11 @@ func TestAConversionArchiveCarriesTheCheckoutsRemoteAndTheConversation(t *testin
 const convRawConversionTestChild = "MJ_RAW_CONVERSION_TEST_CHILD"
 
 func TestAFailedRawConversionPreservesBundleContextAndCheckpoint(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("#1292: a local managed checkout runs mkdir and requires POSIX paths")
-	}
 	if runtime.GOOS == "darwin" {
 		t.Skip("local Podman is unavailable on macOS; Linux provides the target proof")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("#1957: converting a local Windows session to the Linux podman target is a cross-OS resume")
 	}
 	// MJ_DATA_DIR and MJ_CONFIG_DIR are process-global, so run the half
 	// that writes them in an exact child test.

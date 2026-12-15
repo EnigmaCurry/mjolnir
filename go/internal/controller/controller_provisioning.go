@@ -226,20 +226,21 @@ type preparedWorkerPayload struct {
 	backend          core.TargetsTargetLocator
 	workerRoot       string
 	launch           *core.WorkerLaunchConfig
+	settings         []byte
 	stagedAwsProfile *string
 }
 
-func (p *preparedWorkerPayload) prepareHarness(sessionID string, executor core.CommandExecutor) (core.TargetsTargetLocator, string, *string, error) {
+func (p *preparedWorkerPayload) prepareHarness(sessionID string, executor core.CommandExecutor) error {
 	timing := workerlaunch.NewLaunchPhaseTimer(sessionID, "prepare harness after checkout")
 	defer timing.End()
 	if p.launch != nil {
 		syncing := newStagedExecutor(executor, core.ProvisionStage{Kind: core.ProvisionStageSyncing})
 		defer syncing.End()
-		if err := workerstaging.PrepareInstalledManagedHarness(&syncing, &p.backend, p.workerRoot, p.launch); err != nil {
-			return core.TargetsTargetLocator{}, "", nil, err
+		if err := workerstaging.PrepareInstalledManagedHarness(&syncing, &p.backend, p.workerRoot, p.launch, p.settings); err != nil {
+			return err
 		}
 	}
-	return p.backend, p.workerRoot, p.stagedAwsProfile, nil
+	return nil
 }
 
 // Run one create to its end. `recovering` is set when a restarted
@@ -275,22 +276,20 @@ func (c *Controller) RunCreate(ctx context.Context, sessionID string, executor c
 			}
 			for {
 				var (
-					backend          core.TargetsTargetLocator
-					workerRoot       string
-					stagedAwsProfile *string
-					attempt          error
+					payload preparedWorkerPayload
+					attempt error
 				)
 				if ownsEnvironment {
-					backend, workerRoot, stagedAwsProfile, attempt = c.prepareOwnedCreate(ctx, sessionID, executor, child, rememberLaunchChoices)
+					payload, attempt = c.prepareOwnedCreate(ctx, sessionID, executor, child, rememberLaunchChoices)
 				} else {
-					backend, workerRoot, stagedAwsProfile, attempt = c.prepareBorrowedCreate(ctx, sessionID, executor)
+					payload, attempt = c.prepareBorrowedCreate(ctx, sessionID, executor)
 				}
 				var native *string
 				result := attempt
 				if attempt == nil {
 					native, result = func() (*string, error) {
 						if !ownsEnvironment {
-							if gate := containerStartGate(&backend); gate != nil {
+							if gate := containerStartGate(&payload.backend); gate != nil {
 								admitted, err := admitContainerStart(ctx, gate, executor)
 								if err != nil {
 									return nil, err
@@ -298,10 +297,10 @@ func (c *Controller) RunCreate(ctx context.Context, sessionID string, executor c
 								defer admitted.Release()
 							}
 						}
-						nativeSessionID, _, err := c.connectAndStartWorker(ctx, sessionID, executor, &backend, workerRoot, ownsEnvironment, stagedAwsProfile)
+						nativeSessionID, _, err := c.connectAndStartWorker(ctx, sessionID, executor, &payload, ownsEnvironment)
 						if err != nil {
 							if child {
-								err = explainProcessExhaustion(err, &backend, sessionID)
+								err = explainProcessExhaustion(err, &payload.backend, sessionID)
 							}
 							return nil, err
 						}
@@ -336,7 +335,7 @@ func (c *Controller) RunCreate(ctx context.Context, sessionID string, executor c
 			if err != nil {
 				return struct{}{}, err
 			}
-			return struct{}{}, store.FinishWorkerRestart(ctx, sessionID, owner.OperationID())
+			return struct{}{}, owner.FinishRestart(ctx)
 		}
 		failure := startErr
 		switch {
@@ -360,14 +359,14 @@ func (c *Controller) RunCreate(ctx context.Context, sessionID string, executor c
 	return err
 }
 
-func (c *Controller) prepareOwnedCreate(ctx context.Context, sessionID string, executor core.CommandExecutor, child bool, rememberLaunchChoices bool) (core.TargetsTargetLocator, string, *string, error) {
+func (c *Controller) prepareOwnedCreate(ctx context.Context, sessionID string, executor core.CommandExecutor, child bool, rememberLaunchChoices bool) (preparedWorkerPayload, error) {
 	total := workerlaunch.NewLaunchPhaseTimer(sessionID, "provision session")
 	defer total.End()
 	credentials := workerlaunch.NewLaunchPhaseTimer(sessionID, "resolve GitHub credentials")
 	token, hasToken, err := c.GithubTokenForSession(ctx, sessionID)
 	credentials.End()
 	if err != nil {
-		return core.TargetsTargetLocator{}, "", nil, fmt.Errorf("resolve GitHub credentials for session: %w", err)
+		return preparedWorkerPayload{}, fmt.Errorf("resolve GitHub credentials for session: %w", err)
 	}
 	var githubToken *string
 	if hasToken {
@@ -384,24 +383,24 @@ func (c *Controller) prepareOwnedCreate(ctx context.Context, sessionID string, e
 		func() bool { return false },
 	)
 	if err != nil {
-		return core.TargetsTargetLocator{}, "", nil, err
+		return preparedWorkerPayload{}, err
 	}
 	var payload preparedWorkerPayload
 	if child {
 		// Report paths under the checkout must wait for the clone to finish.
 		if err := executeRepositorySetup(sessionID, &repositories, executor); err != nil {
-			return core.TargetsTargetLocator{}, "", nil, err
+			return preparedWorkerPayload{}, err
 		}
 		backend, _, err := c.workerPlacement(ctx, sessionID)
 		if err != nil {
-			return core.TargetsTargetLocator{}, "", nil, err
+			return preparedWorkerPayload{}, err
 		}
 		if err := c.prepareSubagentReportDir(sessionID, &backend, executor); err != nil {
-			return core.TargetsTargetLocator{}, "", nil, err
+			return preparedWorkerPayload{}, err
 		}
 		payload, err = c.installWorkerPayload(ctx, sessionID, executor, repositories.createdContainer)
 		if err != nil {
-			return core.TargetsTargetLocator{}, "", nil, err
+			return preparedWorkerPayload{}, err
 		}
 	} else {
 		_, installed, err := executeConcurrentLanes(
@@ -413,44 +412,44 @@ func (c *Controller) prepareOwnedCreate(ctx context.Context, sessionID string, e
 			},
 		)
 		if err != nil {
-			return core.TargetsTargetLocator{}, "", nil, err
+			return preparedWorkerPayload{}, err
 		}
 		payload = installed
 	}
-	return payload.prepareHarness(sessionID, executor)
+	if err := payload.prepareHarness(sessionID, executor); err != nil {
+		return preparedWorkerPayload{}, err
+	}
+	return payload, nil
 }
 
-func (c *Controller) prepareBorrowedCreate(ctx context.Context, sessionID string, executor core.CommandExecutor) (core.TargetsTargetLocator, string, *string, error) {
+func (c *Controller) prepareBorrowedCreate(ctx context.Context, sessionID string, executor core.CommandExecutor) (preparedWorkerPayload, error) {
 	backend, workerRoot, err := c.workerPlacement(ctx, sessionID)
 	if err != nil {
-		return core.TargetsTargetLocator{}, "", nil, err
+		return preparedWorkerPayload{}, err
 	}
 	if err := core.VerifyLocator(&backend, sessionID); err != nil {
-		return core.TargetsTargetLocator{}, "", nil, err
+		return preparedWorkerPayload{}, err
 	}
 	syncing := newStagedExecutor(executor, core.ProvisionStage{Kind: core.ProvisionStageSyncing})
 	defer syncing.End()
 	// A borrowed child's report directory is already recorded, so creating
 	// it on the target does not depend on staging the worker files.
-	_, stagedAwsProfile, err := executeConcurrentLanes(
+	_, staged, err := executeConcurrentLanes(
 		func() (struct{}, error) {
 			return struct{}{}, c.prepareSubagentReportDir(sessionID, &backend, &syncing)
 		},
-		func() (*string, error) {
-			profile, ok, err := c.prepareWorkerFiles(ctx, sessionID, &backend, workerRoot, &syncing, workerstaging.LaunchHistoryStored{})
-			if err != nil || !ok {
-				return nil, err
-			}
-			return &profile, nil
+		func() (workerlaunch.StagedWorkerProfile, error) {
+			return c.prepareWorkerFilesFor(ctx, sessionID, &backend, workerRoot, &syncing,
+				workerstaging.WorkerFilePreparation{Kind: workerstaging.WorkerFilePreparationInstall}, workerstaging.LaunchHistoryStored{})
 		},
 	)
 	if err != nil {
-		return core.TargetsTargetLocator{}, "", nil, err
+		return preparedWorkerPayload{}, err
 	}
 	if err := core.ReachTestHook("subagent_create_before_worker_start"); err != nil {
-		return core.TargetsTargetLocator{}, "", nil, err
+		return preparedWorkerPayload{}, err
 	}
-	return backend, workerRoot, stagedAwsProfile, nil
+	return preparedWorkerPayload{backend: backend, workerRoot: workerRoot, settings: staged.Settings, stagedAwsProfile: staged.AwsProfile}, nil
 }
 
 func (c *Controller) recordChildStartupFailure(ctx context.Context, sessionID string, errorArg error, retry bool) error {
@@ -1114,7 +1113,8 @@ func (c *Controller) createProvisionedTarget(ctx context.Context, sessionID stri
 			}
 			exact = &buildcache.ExactCheckout{Destination: destination, Commit: session.Checkout.Commit}
 		}
-		preparedCache, err = buildcache.Prepare(&target, sessionID, bundle, &runtimeMounts, githubToken, exact, executor)
+		preparedCache, err = buildcache.Prepare(&target, sessionID, bundle, &runtimeMounts, githubToken, exact,
+			workerstaging.PublishHostWorker, executor)
 		if err != nil {
 			return provisionedTarget{}, err
 		}
@@ -1310,6 +1310,12 @@ func (c *Controller) rememberLaunchDirectory(sessionID string) error {
 }
 
 func (c *Controller) MarkWorkerConnected(ctx context.Context, sessionID string, nativeSessionID *string) error {
+	return c.markWorkerConnected(ctx, sessionID, nativeSessionID, nil)
+}
+
+// markWorkerConnected publishes a connected worker and, when workspaceID is
+// set, moves the session and its detached drafts there in the same write.
+func (c *Controller) markWorkerConnected(ctx context.Context, sessionID string, nativeSessionID *string, workspaceID *string) error {
 	session := c.State.Sessions.GetShared(sessionID)
 	if session == nil {
 		return fmt.Errorf("unknown session %s", sessionID)
@@ -1318,7 +1324,7 @@ func (c *Controller) MarkWorkerConnected(ctx context.Context, sessionID string, 
 		return fmt.Errorf("session %s has no provisioned target", sessionID)
 	}
 	updatedAt := now()
-	stagedAwsProfile, err := store.MarkSessionWorkerConnected(ctx, sessionID, nativeSessionID, updatedAt)
+	stagedAwsProfile, err := store.MarkSessionWorkerConnectedInWorkspace(ctx, sessionID, nativeSessionID, updatedAt, workspaceID)
 	if err != nil {
 		return err
 	}
@@ -1331,6 +1337,9 @@ func (c *Controller) MarkWorkerConnected(ctx context.Context, sessionID string, 
 	if nativeSessionID != nil {
 		native := *nativeSessionID
 		session.NativeSessionID = &native
+	}
+	if workspaceID != nil {
+		session.WorkspaceID = *workspaceID
 	}
 	session.UpdatedAt = updatedAt
 	session.LastError = nil
@@ -1367,11 +1376,13 @@ func (c *Controller) installWorkerPayload(ctx context.Context, sessionID string,
 		backend:          backend,
 		workerRoot:       workerRoot,
 		launch:           launch,
+		settings:         staged.Settings,
 		stagedAwsProfile: staged.AwsProfile,
 	}, nil
 }
 
-func (c *Controller) connectAndStartWorker(ctx context.Context, sessionID string, executor core.CommandExecutor, backend *core.TargetsTargetLocator, workerRoot string, initializeWorkspace bool, stagedAwsProfile *string) (string, bool, error) {
+func (c *Controller) connectAndStartWorker(ctx context.Context, sessionID string, executor core.CommandExecutor, payload *preparedWorkerPayload, initializeWorkspace bool) (string, bool, error) {
+	backend, workerRoot, stagedAwsProfile := &payload.backend, payload.workerRoot, payload.stagedAwsProfile
 	nativeSessionID, err := store.Run(ctx, sessionID, "connect and start worker", executor, func(ctx context.Context) (string, error) {
 		syncing := newStagedExecutor(executor, core.ProvisionStage{Kind: core.ProvisionStageSyncing})
 		defer syncing.End()
@@ -1415,7 +1426,7 @@ func (c *Controller) connectAndStartWorker(ctx context.Context, sessionID string
 				if session.Target == nil {
 					return nil, errors.New("worker start has no durable target")
 				}
-				if err := workerstaging.StartWorkerDurablyWithAwsProfile(ctx, owner, session.Target, executor, backend, workerRoot, &c.Config.Github, &stagedAwsProfile); err != nil {
+				if err := workerstaging.StartWorkerDurablyWithAwsProfile(ctx, owner, session.Target, executor, backend, workerRoot, &c.Config.Github, &stagedAwsProfile, payload.settings); err != nil {
 					return nil, err
 				}
 				return sessionruntime.ConnectStartedWorkerStatus(ctx, reconnect, sessionID, executor, backend, workerRoot)
@@ -1430,7 +1441,7 @@ func (c *Controller) connectAndStartWorker(ctx context.Context, sessionID string
 		if err != nil {
 			// The diagnosis reads the worker's state, so it runs before the
 			// worker is stopped.
-			return "", workerstaging.WorkerProbeDiagnosis(executor, backend, workerRoot, err)
+			return "", workerstaging.WorkerProbeDiagnosis(executor, backend, workerRoot, sessionID, err)
 		}
 		return native, nil
 	})

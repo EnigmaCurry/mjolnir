@@ -258,13 +258,31 @@ type acceptedSubmission struct {
 // beside the call under test, which waits for each acceptance.
 func (m *testRemoteManager) answerSubmissions(failures []client.SubmitFailure) []acceptedSubmission {
 	m.t.Helper()
+	return m.answerSubmissionsUntil(failures, nil)
+}
+
+// answerSubmissionsUntil is answerSubmissions, but it keeps waiting while done
+// is open: a call that needs more than the 300 ms quiet period before it
+// submits (a slow database write on Windows, for example) must still have its
+// submission answered instead of being left blocked on a reply that will
+// never come. Once done is closed, it returns after the quiet period.
+func (m *testRemoteManager) answerSubmissionsUntil(failures []client.SubmitFailure, done <-chan struct{}) []acceptedSubmission {
+	m.t.Helper()
 	var accepted []acceptedSubmission
 	for {
 		ctx, cancel := context.WithTimeout(m.t.Context(), 300*time.Millisecond)
 		request, ok := m.requests.Recv(ctx)
 		cancel()
 		if !ok {
-			return accepted
+			if done == nil {
+				return accepted
+			}
+			select {
+			case <-done:
+				return accepted
+			default:
+				continue
+			}
 		}
 		switch request := request.(type) {
 		case sessionruntime.RemoteSessionRequestSubmit:
@@ -315,6 +333,11 @@ func retainedStartupTestMove(session *core.SessionRecord) core.MoveOperation {
 // child skips its parent, with the child's reason.
 func runIsolatedChild(t *testing.T, test *targets.IsolatedTest) {
 	t.Helper()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	test.Env("MJ_TEST_FENCE_READ_WORKER", executable)
 	var output core.ProcessOutput
 	func() {
 		defer func() {
@@ -391,4 +414,19 @@ func skipLocalBareOnWindows(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("#1291: records a local bare session in its POSIX form; its Windows fixture is Milestone 5 of .agents/plans/windows-local-sessions.md")
 	}
+}
+
+// A container template and placement run Linux on every host. A local bare
+// session is a Windows session on a Windows host, which refuses move, suspend
+// and resume, so a test about one of those uses these.
+func posixContainerTarget() core.TargetTemplate {
+	return core.TargetTemplateLocalPodman{ContainerTemplate: core.ContainerTemplate{
+		Image:            core.DefaultSessionImage,
+		PullPolicy:       core.ImagePullPolicyAuto,
+		WorkspaceStorage: core.PodmanWorkspaceStoragePodmanVolume{},
+	}}
+}
+
+func posixContainerPlacement(sessionID string) core.TargetLocator {
+	return core.TargetLocatorLocalPodman{ContainerID: "mj-" + sessionID, WorkspaceStorage: core.PodmanWorkspaceLocatorContainerLayer{}}
 }

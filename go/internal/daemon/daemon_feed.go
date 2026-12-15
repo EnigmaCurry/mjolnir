@@ -721,7 +721,9 @@ func (r *RuntimeState) captureRuntime() (wiretypes.RuntimeCursor, error) {
 	storeRev, dbPath := store.DecisionCardsRevision(), store.DatabasePath()
 	var availabilityReport *setup.AvailabilityReport
 	r.availabilityField.With(func(state *availability) { availabilityReport = state.report })
-	full.Metadata.Workspaces = r.workspaces().Borrow()
+	workspaces := r.workspaces().Borrow()
+	full.Metadata.Workspaces = workspaces.Workspaces
+	full.Metadata.DefaultWorkspaceExists = workspaces.DefaultWorkspaceExists
 	full.Metadata.Reviews = reviews
 	r.notices.With(func(notices *[]surfaceNotice) {
 		full.Metadata.Notices = make([]wiretypes.RuntimeNotice, 0, len(*notices))
@@ -905,12 +907,12 @@ func (r *RuntimeState) captureRuntime() (wiretypes.RuntimeCursor, error) {
 }
 
 // sessionDecisionVisibilityChanges is the sessions that were added or
-// removed or changed state or archival: what decides whether their open
-// cards are shown and whether they are suspended.
+// removed or changed state, archival, or mute settings: what decides whether
+// their open cards are shown and whether they are suspended.
 func sessionDecisionVisibilityChanges(before, after core.SnapshotMap[string, core.SessionRecord]) []string {
 	var changed []string
 	for id := range before.Changes(after, func(a, b *core.SessionRecord) bool {
-		return a.State == b.State && a.Archived == b.Archived
+		return a.State == b.State && a.Archived == b.Archived && a.NotificationsIgnored == b.NotificationsIgnored
 	}) {
 		changed = append(changed, id)
 	}
@@ -973,6 +975,7 @@ func (i *decisionCardIndex) reconcile(raw *core.DecisionCard, records core.Snaps
 	}
 	card := *raw
 	card.Suspended = record.State == core.SessionStateStopped
+	card.HiddenInPriority = record.NotificationsIgnored && !card.IsReviewCheckin()
 	if held := i.visible.GetShared(card.DecisionID); held == nil || !server.DecisionCardWireEqual(held, &card) {
 		i.visible.Insert(card.DecisionID, card)
 	}

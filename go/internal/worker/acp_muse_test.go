@@ -198,7 +198,7 @@ func openMuse(t *testing.T, host string) museOpened {
 	if err != nil {
 		t.Fatal(err)
 	}
-	spec := acpDriveSpec("python3", core.HarnessKindMuse, core.ExecutionPolicyConfiguredApprovals, root)
+	spec := acpDriveSpec(core.TestPython(), core.HarnessKindMuse, core.ExecutionPolicyConfiguredApprovals, root)
 	spec.SubagentMCPSocket = &SubagentMcpSocket{
 		Path:                 filepath.Join(root, "subagents.sock"),
 		Role:                 core.SubagentMcpRoleMessageOnly,
@@ -346,7 +346,7 @@ func TestAMuseHostThatCouldNotStartReportsItsOwnDiagnostic(t *testing.T) {
 }
 
 func TestRealMuseAdapterChatSelectorsImagesPermissionsQuestionsAndResume(t *testing.T) {
-	acpDriveSkipUnlessIgnoredTestsRequested(t, "requires MJ_MUSE_ACP_TEST_BINARY pointing to verified muse-acp 0.28.0")
+	acpDriveSkipUnlessIgnoredTestsRequested(t, "requires MJ_MUSE_ACP_TEST_BINARY pointing to verified muse-acp 0.29.0")
 	adapter, ok := os.LookupEnv("MJ_MUSE_ACP_TEST_BINARY")
 	if !ok {
 		t.Fatal("set adapter path")

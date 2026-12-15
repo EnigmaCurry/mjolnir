@@ -31,6 +31,8 @@ type SettingsPage struct {
 	Actions    []SettingsAction `json:"actions,omitempty"`
 	// Add is adding an entry, on a page that lists entries.
 	Add *AddEntry `json:"add,omitempty"`
+	// ManagedSetup is the agents Set up managed offers on Agent Profiles.
+	ManagedSetup []ManagedHarness `json:"managed_setup,omitempty"`
 	// Removable is whether this page is an entry that may be removed.
 	Removable bool `json:"removable"`
 	// Notices is what this page cannot do here, and where it can be done.
@@ -531,10 +533,6 @@ func readOnly(path []string, draft any) bool {
 
 func (s SettingsText) notices(path []string) []string {
 	switch {
-	case settingsPathIs(path, "profiles"):
-		return []string{s.loc.T("Detect profiles and managed setup run in the terminal: open Settings › Agent Profiles in mj.")}
-	case settingsPathIs(path, "profiles", "*"):
-		return []string{s.loc.F("To sign this profile in, save it, then run `mj login --profile %s` in a terminal.", path[1])}
 	case len(path) >= 3 && path[0] == "machines" && path[2] == "build_cache":
 		return []string{s.loc.T("Build cache settings change in the terminal Settings, which inspects this machine's mbx installation first.")}
 	case settingsPathIs(path, "review"):
@@ -618,6 +616,9 @@ func (s SettingsText) row(draft any, pagePath []string, parent any, key string, 
 			choices := make([]SettingsChoice, len(typed.Value))
 			for i, choice := range typed.Value {
 				choices[i] = SettingsChoice{Value: choice, Label: s.OptionLabel(path, choice, draft)}
+			}
+			if modelFieldPath(path) {
+				value = ReadModelSelection(draft, path[:len(path)-1])
 			}
 			control = SettingsControlChoice{Value: settingsClone(value), Choices: choices}
 		default:
@@ -731,6 +732,17 @@ func (s SettingsText) RenderPage(draft any, path []string) (SettingsPage, error)
 	if slices.Equal(path, []string{"targets"}) {
 		actions = append(actions, SettingsAction{ID: DetectRuntimesAction, Label: s.loc.T("Detect runtimes")})
 	}
+	// Agent Profiles discovers installed agents and offers managed onboarding.
+	if slices.Equal(path, []string{"profiles"}) {
+		actions = append(actions,
+			SettingsAction{ID: DetectProfilesAction, Label: s.loc.T("Detect profiles")},
+			SettingsAction{ID: ManagedSetupAction, Label: s.loc.T("Set up managed")},
+		)
+	}
+	// A saved profile's page offers its interactive sign-in.
+	if len(path) == 2 && path[0] == "profiles" {
+		actions = append(actions, SettingsAction{ID: ProfileLoginAction, Label: s.loc.T("Sign in")})
+	}
 	// A machine's page asks the machine itself whether it answers and what
 	// it can run.
 	if len(path) == 2 && path[0] == "machines" && path[1] != core.LocalMachineID {
@@ -799,7 +811,7 @@ func (s SettingsText) Apply(draft *any, page []string, change SettingsEdit) (Edi
 				if kind, ok := PathKindOf(typed.Path); ok && kind == PathKindTarget {
 					needs, err := core.NeedsHome(*typed.Text)
 					if err != nil {
-						return EditResult{}, settingsError(err.Error())
+						return EditResult{}, settingsError(s.loc.Reason(err))
 					}
 					if needs {
 						return EditResult{}, settingsError(s.loc.T("Enter the full path on that machine. Only the terminal Settings resolves ~ on another machine."))

@@ -23,6 +23,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/checkpoint"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
+	"github.com/BrokkAi/mjolnir/go/internal/targets"
 )
 
 const (
@@ -981,23 +982,27 @@ func TestStagingCommandRunsInARealShellAndReportsTheRemoteHome(t *testing.T) {
 	}
 }
 
-// The export, pack, and restore specs carry paths and the whole conversation;
-// they cross SSH gzipped, and the path form of export, which sends no stdin,
-// does not.
+// POSIX spec commands request SSH gzip; Windows restore sends the spec
+// directly. The path form of export sends no stdin.
 func TestExportAndRestoreStreamTheirSpecGzippedOverSsh(t *testing.T) {
 	for _, locator := range ctLocators(t) {
 		export, err := ExportStdinCommand(locator, ctSession)
 		if err != nil {
 			t.Fatal(err)
 		}
-		restore, err := RestoreStdinCommand(locator, ctSession)
+		restore, err := targets.OperationsFor(locator, nil).WorkerStdinCommand(ctSession, "hel", "restore-checkpoint", true)
 		if err != nil {
 			t.Fatal(err)
 		}
+		_, isWindows := targets.WindowsTargetOf(locator)
+		if !export.SSHGzipStdin {
+			t.Fatalf("%s export: %q", locator.Kind, export.Args)
+		}
+		wantRestoreGzip := !isWindows
+		if restore.SSHGzipStdin != wantRestoreGzip {
+			t.Fatalf("%s restore: gzip=%v args=%q", locator.Kind, restore.SSHGzipStdin, restore.Args)
+		}
 		for _, command := range []core.CommandSpec{export, restore} {
-			if !command.SSHGzipStdin {
-				t.Fatalf("%s: %q", locator.Kind, command.Args)
-			}
 			if command.SSHGzipStdout {
 				t.Fatalf("%s gzips stdout", locator.Kind)
 			}

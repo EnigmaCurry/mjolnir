@@ -71,6 +71,7 @@ export type PermissionMode = string;
 /* -------------------------------------------------------------------------- */
 
 export interface SubagentChoice {
+  harness?: string;
   model: string;
   effort?: string;
 }
@@ -233,6 +234,7 @@ export interface CardForm {
 export interface NotificationCard {
   since_ms?: number;
   badge: NotificationKind;
+  has_decision_form?: boolean;
   /** Oldest first. */
   entries: NotificationStackEntry[];
   dismissal: NotificationDismissal | null;
@@ -654,6 +656,7 @@ export interface ViewerSession {
   prompt_images_supported: boolean;
   incompatible_resume_targets?: string[];
   compatible_resume_targets?: string[];
+  move_excluded_harnesses?: string[];
   project_label?: string;
   project_key?: string;
   display_location: string;
@@ -794,6 +797,7 @@ export interface ViewerQuota {
 export type QuotaProvider = 'Anthropic' | 'OpenAI' | 'Google' | 'XAI' | 'Moonshot' | 'DeepSeek' | 'Zai' | 'Meta' | { Other: string };
 
 export interface ProviderProfileSelectionRequest {
+  move_session_id?: string;
   provider: QuotaProvider;
   profile_id: string | null;
   target_template_id: string | null;
@@ -934,6 +938,7 @@ export interface DecisionEvidenceTable { type: 'table'; title?: string; headers:
 export interface DecisionEvidenceMarkdown { type: 'markdown'; title?: string; text: string }
 export type DecisionEvidenceBlock = DecisionEvidenceTable | DecisionEvidenceMarkdown;
 export interface DecisionCard {
+  hidden_in_priority?: boolean;
   decision_id: string; session_id: string; status: DecisionCardStatus;
   created_at_ms: number; updated_at_ms: number; resolved_at_ms?: number;
   response_kind?: DecisionResponseKind; chosen_option_id?: string; response_note?: string;
@@ -1466,6 +1471,7 @@ export interface MovePreparation {
 }
 
 export interface MoveSessionRequest {
+  expected_provider?: QuotaProvider;
   preparation: MovePreparation;
   queue?: ResumeQueueDisposition | null;
   acknowledge_interruption: boolean;
@@ -1690,8 +1696,15 @@ export interface PreflightNew {
   review_notice?: string;
 }
 
+export interface ModelOption extends SessionConfigChoice {
+  harness?: string;
+  harness_name?: string;
+}
+
 export interface SubagentOptions {
-  models: SessionConfigChoice[];
+  models: ModelOption[];
+  pending?: string[];
+  failed?: string[];
   efforts: SessionConfigChoice[];
   unavailable: string[];
 }
@@ -1706,6 +1719,7 @@ export interface WikiRow {
   project: string;
   title: string;
   started: string | null;
+  ended?: string | null;
   msgs: number;
   preview: string | null;
   archived: boolean;
@@ -1847,13 +1861,34 @@ export interface SettingsGroup {
   rows: SettingsRow[];
 }
 
+export interface SettingsAction {
+  id: string;
+  label: string;
+  disabled_reason?: string;
+}
+
+export interface SettingsAddEntry {
+  label: string;
+  named: boolean;
+  prompt?: string;
+}
+
+export interface ManagedHarnessChoice {
+  kind: string;
+  name: string;
+  description: string;
+  key_variable?: string;
+  login: boolean;
+}
+
 export interface SettingsPage {
   path: string[];
   breadcrumb: string[];
   help: string;
   groups: SettingsGroup[];
-  actions?: JsonValue[];
-  add?: JsonValue;
+  actions?: SettingsAction[];
+  add?: SettingsAddEntry | null;
+  managed_setup?: ManagedHarnessChoice[];
   removable: boolean;
   notices?: string[];
 }
@@ -1871,6 +1906,20 @@ export interface SettingsPageResponse {
   reviewer_options: JsonValue;
 }
 
+export interface ManagedProfileResponse extends SettingsDocument {
+  profile_id: string;
+  sign_in: boolean;
+}
+
+export type ProfileLoginStatus =
+  | 'SignedIn'
+  | 'Expired'
+  | 'SignedOut'
+  | { NotRequired: string }
+  | { Unknown: string };
+
+export type ProfileLoginStatuses = Record<string, ProfileLoginStatus>;
+
 export type SettingsEdit =
   | { kind: 'set'; path: string[]; text?: string; choice?: JsonValue }
   | { kind: 'toggle'; path: string[] }
@@ -1882,6 +1931,7 @@ export interface SettingsEditResponse {
   draft: JsonValue;
   page: SettingsPage;
   notice?: string;
+  warning?: string;
   error?: string;
 }
 

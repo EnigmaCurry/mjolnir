@@ -5,6 +5,8 @@
 package sessionwiki
 
 import (
+	"context"
+
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/mjimport"
 )
@@ -15,7 +17,7 @@ func wikiSessionForTest(wikiID string, knownSessions map[string]struct{}) (*clie
 		return nil, err
 	}
 	defer connection.Close()
-	return wikiSessionFrom(connection, wikiID, knownSessions, &topLevelSnapshot{}, mjimport.NewNativeScanCache())
+	return wikiSessionFrom(connection, wikiID, sessionMembership(knownSessions), &topLevelSnapshot{}, mjimport.NewNativeScanCache())
 }
 
 func queryRowsForTest(query string, limit int, includeToolMatches bool) ([]client.WikiRow, error) {
@@ -29,12 +31,17 @@ func queryRowsWithSnapshotForTest(query string, limit int, includeToolMatches bo
 	}
 	defer connection.Close()
 	return queryRowsFrom(
+		context.Background(),
 		connection,
 		query,
 		limit,
-		map[string]struct{}{},
+		sessionMembership(nil),
 		includeToolMatches,
 		false,
 		newQueryVisibility(ownership, mjimport.NewNativeScanCache()),
 	)
+}
+
+func sessionMembership(sessions map[string]struct{}) func(string) bool {
+	return func(id string) bool { _, ok := sessions[id]; return ok }
 }

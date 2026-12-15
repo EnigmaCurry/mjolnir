@@ -52,6 +52,9 @@ type NotificationsPane struct {
 	replies    map[string]*QuickReply
 	formErrors map[string]string
 	formArea   *uv.Rectangle
+	// formBurstPress is the press-time absorption decision for the current
+	// left-button gesture; see AbsorbsLiveFormBurstClick.
+	formBurstPress liveFormBurstPress
 	// scrollCard is the last active card, used to notice a change of card, and
 	// syncedTab the tab it was the active card of.
 	scrollCard *CardIdentity
@@ -71,7 +74,11 @@ type NotificationsPane struct {
 	textSignature      uint64
 	textSignatureWidth int
 	textSignatureValid bool
-	formText           *notificationFormText
+	// textSelection pins the stream text rows a Priority drag started on.
+	textSelection *priorityTextSelection
+	// textOnSelect installs the pin callback on the stream text surface.
+	textOnSelect func()
+	formText     *notificationFormText
 	// wrappedCache is the last wrapped layout of each session's card text,
 	// keyed by session: one entry per session, replaced when its text or
 	// width changes and pruned when the session leaves the deck.
@@ -139,8 +146,26 @@ type notificationPresentation struct {
 // notificationFormText is NotificationsPane.formText's `(text, width)`
 // pair: the inline form's message and the width it was laid out at.
 type notificationFormText struct {
-	text  string
-	width int
+	text    string
+	width   int
+	heading string
+}
+
+// priorityTextSelection is the Priority stream text row space a drag started
+// on. The row space stays alive until the next selection starts, so the drag
+// copies the text it began on even after stream updates replace the surface.
+type priorityTextSelection struct {
+	generation uint64
+	rows       *chat.SelectableText
+}
+
+// liveFormBurstPress is the press-time decision of the dashboard's
+// quick-second-click guard for the left-button gesture in progress. An
+// absorbed press keeps its drag and release; any other press releases them
+// to whatever captured the gesture.
+type liveFormBurstPress struct {
+	active   bool
+	absorbed bool
 }
 
 // newNotificationsPane is NotificationsPane::default.
@@ -327,8 +352,8 @@ func (d *DashboardState) pruneSkippedCards() {
 			return published == nil || published.GetShared(skipped.Value) == nil
 		case SkippedCardElicitation:
 			if published != nil {
-				live := published.GetShared(skipped.SessionID)
-				return live == nil || live.Form == nil || !live.Form.RequiresElicitation() || live.Form.RequestID != skipped.RequestID
+				form := published.GetShared(skipped.SessionID).DecisionForm()
+				return form == nil || form.RequestID != skipped.RequestID
 			}
 			reqID, ok := d.elicitationRequestID(skipped.SessionID, AttentionLevelWaiting, nil)
 			return !ok || reqID != skipped.RequestID
@@ -416,7 +441,7 @@ func (d *DashboardState) entryMatchesSkip(entry *NotificationEntry, skipped Skip
 // served attention when no published cards exist.
 func (d *DashboardState) elicitationRequestID(sessionID string, level AttentionLevel, published *wiretypes.NotificationCard) (string, bool) {
 	if published != nil {
-		if form := published.Form; form != nil && form.RequiresElicitation() {
+		if form := published.DecisionForm(); form != nil {
 			return form.RequestID, true
 		}
 		return "", false
@@ -444,12 +469,11 @@ func (d *DashboardState) hasPendingElicitations(sessionID string) bool {
 // waiting card whose form needs an elicitation, or, with no published card,
 // a waiting session with live pending requests to answer.
 func (d *DashboardState) candidateIsElicitation(candidate *priorityCandidate) bool {
+	if candidate.published != nil {
+		return candidate.published.DecisionForm() != nil
+	}
 	if candidate.level != AttentionLevelWaiting {
 		return false
-	}
-	if candidate.published != nil {
-		form := candidate.published.Form
-		return form != nil && form.RequiresElicitation()
 	}
 	if d.hasPendingElicitations(candidate.id) {
 		return true
@@ -767,8 +791,9 @@ func (d *DashboardState) buildPriorityCandidates() []priorityCandidate {
 	var candidates []priorityCandidate
 	cards := *d.decisionCards.Get()
 	for index := range cards {
-		if d.decisionVisible(&cards[index]) {
-			candidates = append(candidates, priorityCandidate{decision: &cards[index], id: cards[index].SessionID})
+		card := &cards[index]
+		if !card.HiddenInPriority && d.state.Get().Sessions.ContainsKey(card.SessionID) {
+			candidates = append(candidates, priorityCandidate{decision: card, id: card.SessionID})
 		}
 	}
 	shown := map[string]struct{}{}
@@ -1399,15 +1424,42 @@ func (d *DashboardState) ConversationPointerSession(chats map[string]*chat.Activ
 	return "", false
 }
 
-// AbsorbsLiveFormBurstClick applies the live dialog's burst rule before dashboard controls.
+// AbsorbsLiveFormBurstClick decides once at left press whether the live dialog's
+// burst rule takes the pointer gesture, then keeps that decision through its
+// drag and release. A press that was not absorbed never lets a later probe
+// absorb its release; dashboard pointer capture is checked before the guard.
 func (d *DashboardState) AbsorbsLiveFormBurstClick(chats map[string]*chat.ActiveChat, mouse tea.MouseMsg) bool {
-	if d.ModalOpen() || !d.ViewingPriority() {
+	at := mouse.Mouse()
+	switch mouse.(type) {
+	case tea.MouseClickMsg:
+		if at.Button != tea.MouseLeft {
+			return false
+		}
+		absorbed := d.liveFormBurstAbsorbsPress(chats, at.X, at.Y)
+		d.notifications.formBurstPress = liveFormBurstPress{active: true, absorbed: absorbed}
+		return absorbed
+	case tea.MouseMotionMsg:
+		if !d.notifications.formBurstPress.active {
+			return false
+		}
+		return d.notifications.formBurstPress.absorbed
+	case tea.MouseReleaseMsg:
+		if at.Button != tea.MouseLeft || !d.notifications.formBurstPress.active {
+			return false
+		}
+		absorbed := d.notifications.formBurstPress.absorbed
+		d.notifications.formBurstPress = liveFormBurstPress{}
+		return absorbed
+	default:
 		return false
 	}
-	_, press := mouse.(tea.MouseClickMsg)
-	_, release := mouse.(tea.MouseReleaseMsg)
-	at := mouse.Mouse()
-	if (!press && !release) || at.Button != tea.MouseLeft {
+}
+
+func (d *DashboardState) liveFormBurstAbsorbsPress(chats map[string]*chat.ActiveChat, x, y int) bool {
+	if d.ModalOpen() || !d.ViewingPriority() || d.ComponentPointerCaptured() {
+		return false
+	}
+	if _, captured := d.ConversationPointerSession(chats); captured {
 		return false
 	}
 	session, ok := d.NotificationFormSession()
@@ -1415,7 +1467,13 @@ func (d *DashboardState) AbsorbsLiveFormBurstClick(chats map[string]*chat.Active
 		return false
 	}
 	active := chats[session]
-	return active != nil && active.HasLiveComposer() && active.AbsorbsLiveFormBurstClick(at.X, at.Y, time.Now())
+	if active == nil || !active.HasLiveComposer() {
+		return false
+	}
+	if _, captured := active.ElicitationPointerSurface(); captured {
+		return false
+	}
+	return active.AbsorbsLiveFormBurstClick(x, y, time.Now())
 }
 
 // NotificationFormMouseOwnership reports (owned, true) when this
@@ -2084,10 +2142,34 @@ func (d *DashboardState) NotificationFormSelectionIsCurrent(generation uint64) b
 }
 
 func (d *DashboardState) NotificationSelectionText(generation uint64, selection *chat.SelectionRange) (string, bool) {
-	if !d.NotificationSelectionIsCurrent(generation) || d.notifications.textRows == nil {
+	pane := &d.notifications
+	if snapshot := pane.textSelection; snapshot != nil && snapshot.generation == generation {
+		return snapshot.rows.SelectionText(selection), true
+	}
+	if !d.NotificationSelectionIsCurrent(generation) || pane.textRows == nil {
 		return "", false
 	}
-	return d.notifications.textRows.SelectionText(selection), true
+	return pane.textRows.SelectionText(selection), true
+}
+
+func (d *DashboardState) pinPriorityTextSelection(generation uint64, rows *chat.SelectableText) {
+	if rows == nil {
+		return
+	}
+	pane := &d.notifications
+	if current := pane.textSelection; current != nil && current.generation == generation && current.rows == rows {
+		return
+	}
+	pane.textSelection = &priorityTextSelection{generation: generation, rows: rows}
+}
+
+// ClearPriorityTextSelection releases the pinned row space once a copy has
+// extracted it.
+func (d *DashboardState) ClearPriorityTextSelection(generation uint64) {
+	pane := &d.notifications
+	if pane.textSelection != nil && pane.textSelection.generation == generation {
+		pane.textSelection = nil
+	}
 }
 
 // AutoscrollNotificationSelection: selection edge scrolling uses the stream's

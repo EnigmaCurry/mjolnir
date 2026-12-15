@@ -43,6 +43,26 @@ func TestConfirmedMoveActionForwardsTheFingerprintedRequest(t *testing.T) {
 	}
 }
 
+func TestMoveProviderChangedRefusalReachesBrowser(t *testing.T) {
+	app := newViewerApp(t, nil, func(snapshot *ViewerSnapshot) {
+		snapshot.Sessions.Rows.GetMut("session-1").Capabilities.MoveSession = true
+	}, nil)
+	cookie := loginCookie(t, app.handler)
+	done := startViewerRequest(app.handler, http.MethodPost, "/api/v1/actions",
+		map[string]string{"Cookie": cookie, "Content-Type": "application/json"},
+		`{"action":"move","request":{"preparation":{"selection":{"session_id":"session-1","profile_id":"codex-1","target_template_id":"podman","clear_resource_allocation":false,"additional_mounts":null,"resource_allocation":null},"source_profile_id":"codex-1","source_target_template_id":"podman","cross_harness":false,"active":false,"queued_commands":[],"fingerprint":"fingerprint","operation_id":"move-1"},"queue":null,"acknowledge_interruption":false,"expected_provider":{"Other":"proxy"}}}`)
+	request := receiveAction(t, app.actions)
+	move, ok := request.Action.(ControllerActionMove)
+	if !ok || move.Request.ExpectedProvider != (core.QuotaProviderOther{Value: "proxy"}) {
+		t.Fatalf("action = %#v", request.Action)
+	}
+	request.Reply.Send(ActionOutcomeRefused{Refusal: core.RefusalPreconditionf("Selected profile %s is no longer available. Choose a profile again.", "codex-1").WithCode(core.MoveProviderChangedCode)})
+	response := awaitResponse(t, done)
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), `"code":"move_provider_changed"`) {
+		t.Fatalf("response = %d %s", response.Code, response.Body.String())
+	}
+}
+
 // A review reaches the phone with the single reviewer status and findings.
 func TestARunningReviewProjectsToThePhone(t *testing.T) {
 	const findings = "[P1] src/lib.rs:1 -- unbounded retry"
@@ -480,6 +500,25 @@ func TestEveryResponseCarriesTheSecurityHeaders(t *testing.T) {
 			t.Fatalf("%s leaks a referrer: %q", path, got)
 		}
 	}
+	for _, path := range []string{"/login-terminal", "/login-terminal.html"} {
+		app := newPlainViewerApp(t)
+		response := request(app.handler, http.MethodGet, path, nil, "")
+		if response.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d", path, response.Code)
+		}
+		policy := response.Header().Get("Content-Security-Policy")
+		if !strings.HasPrefix(policy, "default-src 'none';") ||
+			!strings.Contains(policy, "script-src 'self';") ||
+			!strings.Contains(policy, "style-src 'self' 'unsafe-inline'") ||
+			!strings.Contains(policy, "base-uri 'none'") ||
+			!strings.Contains(policy, "form-action 'none'") ||
+			!strings.Contains(policy, "frame-ancestors 'self'") {
+			t.Fatalf("%s has the wrong policy for its terminal frame: %s", path, policy)
+		}
+		if response.Header().Get("X-Content-Type-Options") != "nosniff" || response.Header().Get("Referrer-Policy") != "no-referrer" {
+			t.Fatalf("%s lacks the security headers", path)
+		}
+	}
 }
 
 // The policy forbids inline script and style, so the page must contain
@@ -499,6 +538,15 @@ func TestThePageCarriesNoInlineScriptOrStyle(t *testing.T) {
 		}
 		if !strings.Contains(page, `href="/icon.svg"`) {
 			t.Fatalf("%s names no icon, so browsers fall back to /favicon.ico", path)
+		}
+	}
+	for _, path := range []string{"/login-terminal", "/login-terminal.html"} {
+		page := fetchText(t, app.handler, path)
+		if strings.Contains(page, "<script>") || strings.Contains(page, "<style>") {
+			t.Fatalf("%s inlines script or style", path)
+		}
+		if !strings.Contains(page, `src="/assets/`) {
+			t.Fatalf("%s does not load its script as a hashed asset", path)
 		}
 	}
 }
@@ -538,7 +586,7 @@ func TestShellAssetsRevalidateWithStrongContentEtags(t *testing.T) {
 	type expectation struct{ path, cacheControl string }
 	var expectations []expectation
 	for _, path := range []string{
-		"/", "/login", "/push-sync.js", "/manifest.webmanifest", "/icon.svg",
+		"/", "/login", "/login-terminal", "/login-terminal.html", "/push-sync.js", "/manifest.webmanifest", "/icon.svg",
 		"/icon-192.png", "/icon-512.png", "/maskable-512.png", "/apple-touch-icon.png",
 	} {
 		expectations = append(expectations, expectation{path, "no-cache"})
@@ -557,7 +605,7 @@ func TestShellAssetsRevalidateWithStrongContentEtags(t *testing.T) {
 		if got := response.Header().Get("Cache-Control"); got != expected.cacheControl {
 			t.Fatalf("%s has the wrong cache contract: %q, want %q", path, got, expected.cacheControl)
 		}
-		if (path == "/" || path == "/login") && response.Header().Get("Content-Type") != "text/html; charset=utf-8" {
+		if (path == "/" || path == "/login" || path == "/login-terminal" || path == "/login-terminal.html") && response.Header().Get("Content-Type") != "text/html; charset=utf-8" {
 			t.Fatalf("%s: content type = %q", path, response.Header().Get("Content-Type"))
 		}
 		if strings.HasSuffix(path, ".js") && response.Header().Get("Content-Type") != "text/javascript; charset=utf-8" {

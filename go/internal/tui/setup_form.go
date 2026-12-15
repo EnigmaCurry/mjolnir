@@ -28,6 +28,12 @@ func setupButton(id SetupControl, label string, enabled bool) chat.ButtonSpec[Se
 // on the pages where they apply; the renderer, the inert mirror behind a
 // choice popup, and prepare all read this list so they cannot drift apart.
 func (d *SetupDialog) actions() []chat.ButtonSpec[SetupControl] {
+	if d.managedKey != nil {
+		return []chat.ButtonSpec[SetupControl]{
+			setupButton(SetupControlBack, l10n.T("Back"), true),
+			setupButton(SetupControlManagedContinue, l10n.T("Save key"), !d.saving),
+		}
+	}
 	// The search covers the page, so the page's own actions go with it and
 	// Back means "leave the search" rather than "leave this page".
 	if d.search != nil {
@@ -191,6 +197,7 @@ func (d *SetupDialog) noticeView() setupNoticeView {
 func (d *SetupDialog) expireNotice() {
 	if d.notice == nil {
 		d.noticeAnchor = nil
+		d.noticeScroll = 0
 		return
 	}
 	text := *d.notice
@@ -199,10 +206,20 @@ func (d *SetupDialog) expireNotice() {
 		if !d.noticeAnchor.view.equal(view) {
 			d.notice = nil
 			d.noticeAnchor = nil
+			d.noticeScroll = 0
 		}
 		return
 	}
 	d.noticeAnchor = &NoticeAnchor{text: text, view: view}
+	// A new notice starts at its first line, not wherever the last one was
+	// scrolled to.
+	d.noticeScroll = 0
+}
+
+// scrollNoticeBy moves a taller-than-the-dialog notice by step lines,
+// clamped to what the renderer last computed.
+func (d *SetupDialog) scrollNoticeBy(step int) {
+	d.noticeScroll = min(max(d.noticeScroll+step, 0), d.noticeMaxScroll)
 }
 
 // choicePosition is the index of the draft's value at path among values,
@@ -211,6 +228,9 @@ func (d *SetupDialog) choicePosition(path []string, values []any) int {
 	current, ok := setupLookup(d.draft, path)
 	if !ok {
 		return 0
+	}
+	if len(path) == 4 && path[0] == "subagents" && path[3] == "model" {
+		current = client.ReadModelSelection(d.draft, path[:3])
 	}
 	for index, value := range values {
 		if setupValueEqual(current, value) {
@@ -308,6 +328,9 @@ func (d *SetupDialog) prepare() {
 				break
 			}
 		}
+	}
+	if d.managedKey != nil {
+		initial = SetupControlManagedContinue
 	}
 	for _, action := range actions {
 		form.DeclareWithEnabled(action.ID, chat.ControlKindButton{}, action.Enabled && !comboOpen)
@@ -417,6 +440,9 @@ type setupOpenChoice struct {
 func (d *SetupDialog) reconcileControls() {
 	previous := d.descriptors
 	d.descriptors = nil
+	if d.managedKey != nil {
+		return
+	}
 	previousID := func(matches func(control *SettingControl) bool) SetupControl {
 		for i := range previous {
 			if matches(&previous[i]) {
@@ -496,7 +522,7 @@ func (d *SetupDialog) reconcileControls() {
 			case client.RowKindChoices:
 				choices := slices.Clone(rowKind.Value)
 				if current, isText := setupValueString(value); isSubagentCategoryPage(d.path) && isText &&
-					strings.TrimSpace(current) != "" &&
+					strings.TrimSpace(current) != "" && path[len(path)-1] != "model" &&
 					!slices.ContainsFunc(choices, func(choice any) bool { return setupValueEqual(choice, value) }) {
 					insertAt := 0
 					if path[len(path)-1] == "effort" && len(choices) > 0 && jsonvalue.IsNull(choices[0]) {
@@ -537,6 +563,9 @@ func (d *SetupDialog) reconcileControls() {
 				target := openValue.value
 				if openValue.oldLen == 1 {
 					target, _ = setupLookup(d.draft, path)
+					if len(path) == 4 && path[0] == "subagents" && path[3] == "model" {
+						target = client.ReadModelSelection(d.draft, path[:3])
+					}
 				}
 				position := slices.IndexFunc(choices.values, func(choice any) bool { return setupValueEqual(choice, target) })
 				d.combo.Open(id, max(position, 0))

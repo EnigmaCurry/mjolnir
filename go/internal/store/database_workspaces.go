@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
@@ -35,9 +36,15 @@ func workspacesWrite(label string, operation func() error) error {
 	return err
 }
 
-// workspacesUnknown is the refusal for a workspace the store does not have.
+// WorkspaceNotFoundError identifies a workspace that no longer exists.
+type WorkspaceNotFoundError struct{ WorkspaceID string }
+
+func (e *WorkspaceNotFoundError) Error() string {
+	return fmt.Sprintf("unknown workspace %s", core.RustDebugString(e.WorkspaceID))
+}
+
 func workspacesUnknown(workspaceID string) error {
-	return fmt.Errorf("unknown workspace %s", core.RustDebugString(workspaceID))
+	return &WorkspaceNotFoundError{WorkspaceID: workspaceID}
 }
 
 // workspacesImmediate runs body in an immediate transaction on a new
@@ -68,7 +75,20 @@ func workspacesImmediate(path string, body func(tx *Transaction) error) error {
 // workspace named `default`, so none of those sessions is hidden (launch
 // finding H-3).
 func ListWorkspaces() ([]core.WorkspaceRecord, error) {
-	return ListWorkspacesFrom(DatabasePath())
+	listing, err := ListWorkspacesListing()
+	if err != nil {
+		return nil, err
+	}
+	return listing.Workspaces, nil
+}
+
+// WorkspaceListing is the listed workspace snapshot together with whether the
+// raw legacy `default` workspace row still exists. The default row is hidden
+// from the list while it holds no sessions, so the list alone cannot tell an
+// emptied default workspace from a deleted one.
+type WorkspaceListing struct {
+	Workspaces             []core.WorkspaceRecord
+	DefaultWorkspaceExists bool
 }
 
 // refuseLegacyDefaultName refuses the name of the hidden `default` row. The
@@ -246,7 +266,39 @@ func SaveWorkspaceLayoutTo(path, workspaceID string, layout *core.ConversationLa
 }
 
 func ListWorkspacesFrom(path string) ([]core.WorkspaceRecord, error) {
-	return queryWorkspaces(path, "")
+	listing, err := ListWorkspacesListingFrom(path)
+	if err != nil {
+		return nil, err
+	}
+	return listing.Workspaces, nil
+}
+
+// ListWorkspacesListing reads the listed workspaces and the raw default row
+// existence from one read snapshot.
+func ListWorkspacesListing() (WorkspaceListing, error) {
+	return ListWorkspacesListingFrom(DatabasePath())
+}
+
+func ListWorkspacesListingFrom(path string) (WorkspaceListing, error) {
+	connection, err := openReader(path)
+	if err != nil {
+		return WorkspaceListing{}, err
+	}
+	defer connection.Close()
+	tx, err := connection.Begin()
+	if err != nil {
+		return WorkspaceListing{}, err
+	}
+	defer tx.Rollback()
+	workspaces, err := queryWorkspacesWith(tx, "")
+	if err != nil {
+		return WorkspaceListing{}, err
+	}
+	var defaultExists bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM workspaces WHERE workspace_id = ?1)", core.DefaultWorkspaceID).Scan(&defaultExists); err != nil {
+		return WorkspaceListing{}, err
+	}
+	return WorkspaceListing{Workspaces: workspaces, DefaultWorkspaceExists: defaultExists}, nil
 }
 
 // WorkspaceRecord is one listed workspace, read without aggregating every
@@ -265,6 +317,10 @@ func queryWorkspaces(path string, filter string, parameters ...any) ([]core.Work
 		return nil, err
 	}
 	defer connection.Close()
+	return queryWorkspacesWith(connection, filter, parameters...)
+}
+
+func queryWorkspacesWith(connection Queryer, filter string, parameters ...any) ([]core.WorkspaceRecord, error) {
 	rows, err := valuesQueryMap(connection, fmt.Sprintf(`SELECT w.workspace_id, w.name, w.created_at, w.last_opened_at,
                 s.harness_kind, s.state, count(s.session_id)
           FROM workspaces w
@@ -516,6 +572,35 @@ func DeleteWorkspaceAt(path, workspaceID string) error {
 	})
 }
 
+// WorkspaceOpenSessionsError identifies the sessions that prevented deletion.
+type WorkspaceOpenSessionsError struct {
+	SessionIDs []string
+}
+
+func (e *WorkspaceOpenSessionsError) Error() string {
+	return fmt.Sprintf("workspace is not empty (%d active sessions remain)", len(e.SessionIDs))
+}
+
+func activeWorkspaceSessionIDs(conn Queryer, workspaceID string) ([]string, error) {
+	ids, err := valuesQueryMap(conn, `SELECT s.session_id, s.harness_kind, s.state
+ FROM session_contexts c JOIN sessions s USING(session_id)
+ WHERE c.workspace_id = ?1 ORDER BY s.session_id`, []any{workspaceID}, func(rows *sql.Rows) (string, error) {
+		var id string
+		var harness, state *string
+		if err := rows.Scan(&id, &harness, &state); err != nil {
+			return "", err
+		}
+		if activeSessionGroupCount(harness, state, 1) == 0 {
+			return "", nil
+		}
+		return id, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(ids, func(id string) bool { return id == "" }), nil
+}
+
 // CloseWorkspace finishes a normal workspace close, retaining history but
 // discarding unsent text.
 func CloseWorkspace(workspaceID string) error {
@@ -530,12 +615,12 @@ func CloseWorkspaceAt(path, workspaceID string) error {
 
 func removeInactiveWorkspaceAt(path, workspaceID string, discardSessionDrafts bool) error {
 	return workspacesImmediate(path, func(tx *Transaction) error {
-		activeCount, err := activeWorkspaceSessionCount(tx, workspaceID)
+		activeIDs, err := activeWorkspaceSessionIDs(tx, workspaceID)
 		if err != nil {
 			return err
 		}
-		if activeCount != 0 {
-			return fmt.Errorf("workspace is not empty (%d active sessions remain)", activeCount)
+		if len(activeIDs) != 0 {
+			return &WorkspaceOpenSessionsError{SessionIDs: activeIDs}
 		}
 		if discardSessionDrafts {
 			if _, err := tx.Exec(`UPDATE sessions SET draft_input = '' WHERE session_id IN
@@ -571,36 +656,63 @@ func ReassignResumableSessionWorkspace(sessionID, workspaceID string) error {
 
 func ReassignResumableSessionWorkspaceAt(path, sessionID, workspaceID string) error {
 	return workspacesImmediate(path, func(tx *Transaction) error {
-		var currentWorkspace, state string
-		if err := tx.QueryRow(`SELECT c.workspace_id, s.state
+		return reassignResumableSessionWorkspaceTx(tx, sessionID, workspaceID, true)
+	})
+}
+
+// ValidateResumableSessionWorkspaceAssignment checks the read-only conditions
+// for moving a resumable session and its detached drafts to workspaceID.
+func ValidateResumableSessionWorkspaceAssignment(sessionID, workspaceID string) error {
+	connection, err := openReader(DatabasePath())
+	if err != nil {
+		return err
+	}
+	defer connection.Close()
+	_, err = validateResumableSessionWorkspaceAssignment(connection, sessionID, workspaceID, true)
+	return err
+}
+
+func validateResumableSessionWorkspaceAssignment(conn Queryer, sessionID, workspaceID string, requireResumable bool) (bool, error) {
+	var currentWorkspace, state string
+	if err := conn.QueryRow(`SELECT c.workspace_id, s.state
                FROM session_contexts c
                JOIN sessions s USING(session_id)
               WHERE c.session_id = ?1`, sessionID).Scan(&currentWorkspace, &state); err != nil {
-			return fmt.Errorf("find resumable session %s: %w", core.RustDebugString(sessionID), err)
-		}
+		return false, fmt.Errorf("find resumable session %s: %w", core.RustDebugString(sessionID), err)
+	}
+	if requireResumable {
 		switch storedSessionState(state) {
 		case core.SessionStateStopped, core.SessionStateLost, core.SessionStateError:
 		default:
-			return fmt.Errorf("session %s is not resumable", sessionID)
+			return false, fmt.Errorf("session %s is not resumable", sessionID)
 		}
-		var destinationExists bool
-		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM workspaces WHERE workspace_id = ?1)", workspaceID).Scan(&destinationExists); err != nil {
-			return err
-		}
-		if !destinationExists {
-			return workspacesUnknown(workspaceID)
-		}
-		if currentWorkspace != workspaceID {
-			if _, err := tx.Exec(`UPDATE detached_drafts SET workspace_id = ?2
-              WHERE session_id = ?1 AND revision IS NOT NULL`, sessionID, workspaceID); err != nil {
-				return err
-			}
-			if _, err := tx.Exec("UPDATE session_contexts SET workspace_id = ?2 WHERE session_id = ?1", sessionID, workspaceID); err != nil {
-				return err
-			}
-		}
+	}
+	var destinationExists bool
+	if err := conn.QueryRow("SELECT EXISTS(SELECT 1 FROM workspaces WHERE workspace_id = ?1)", workspaceID).Scan(&destinationExists); err != nil {
+		return false, err
+	}
+	if !destinationExists {
+		return false, workspacesUnknown(workspaceID)
+	}
+	return currentWorkspace != workspaceID, nil
+}
+
+func reassignResumableSessionWorkspaceTx(conn Queryer, sessionID, workspaceID string, requireResumable bool) error {
+	changed, err := validateResumableSessionWorkspaceAssignment(conn, sessionID, workspaceID, requireResumable)
+	if err != nil {
+		return err
+	}
+	if !changed {
 		return nil
-	})
+	}
+	if _, err := conn.Exec(`UPDATE detached_drafts SET workspace_id = ?2
+              WHERE session_id = ?1 AND revision IS NOT NULL`, sessionID, workspaceID); err != nil {
+		return err
+	}
+	if _, err := conn.Exec("UPDATE session_contexts SET workspace_id = ?2 WHERE session_id = ?1", sessionID, workspaceID); err != nil {
+		return err
+	}
+	return nil
 }
 
 // SetSessionsWorkspace moves sessions to another workspace, all together or

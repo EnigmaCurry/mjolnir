@@ -307,11 +307,18 @@ func containerLaunchScript(engine string, script string) string {
 // functions and script: shell text that redefines those functions or checks
 // the launch's preconditions before anything is created.
 func launchScript(engine, script, beforeScript string) string {
-	execUser := ""
+	return fmt.Sprintf("set -eu\nengine=%s\nexec_user=%s\n%s\n%s\n%s", engine, temporaryVolumeExecUser(engine), temporaryVolumeFunctions, beforeScript, script)
+}
+
+// temporaryVolumeExecUser is the user that makes a new container's /tmp
+// usable, or empty for the container's own user. Docker's own user is not
+// root, which the volume's ownership needs; Podman's root is mapped to ours.
+// The launch script and its Windows form both read it here.
+func temporaryVolumeExecUser(engine string) string {
 	if engine == "docker" {
-		execUser = "0"
+		return "0"
 	}
-	return fmt.Sprintf("set -eu\nengine=%s\nexec_user=%s\n%s\n%s\n%s", engine, execUser, temporaryVolumeFunctions, beforeScript, script)
+	return ""
 }
 
 // temporaryVolumeArgument is the managed /tmp volume for a container, or
@@ -519,9 +526,23 @@ func podmanContainerRunGated(
 	if ssh != nil {
 		beforeScript += sshPodmanStartedHook()
 	}
+	// The same launch, for a Windows controller's own Podman.
+	windowsLaunch := core.HostLaunch{
+		Engine:          "podman",
+		Session:         sessionID,
+		Container:       name,
+		TemporaryVolume: temporaryVolumeArgument(name, additionalMounts),
+		Run:             runArgs,
+	}
+	if gate == LaunchImageGateSharedPullOnMiss {
+		windowsLaunch.Image = template.Image
+		windowsLaunch.MissingStatus = ImageMissingStatus
+		windowsLaunch.MissingMarker = ImageMissingMarker
+	}
 	var wrapped []string
 	switch workspace.EffectiveKind() {
 	case core.TargetsPodmanWorkspaceLocatorHostPath:
+		windowsLaunch.Helper, windowsLaunch.Resource = workspace.Helper, workspace.Resource
 		wrapped = []string{
 			"sh",
 			"-c",
@@ -538,6 +559,7 @@ func podmanContainerRunGated(
 		if workspace.EffectiveKind() == core.TargetsPodmanWorkspaceLocatorVolume {
 			volume = workspace.Name
 		}
+		windowsLaunch.Volume = volume
 		wrapped = []string{
 			"sh",
 			"-c",
@@ -555,7 +577,7 @@ func podmanContainerRunGated(
 	if ssh != nil {
 		command = core.SSHCommandOwned(core.SshTrafficClassControl, ssh, wrapped)
 	} else {
-		command = core.NewCommandSpec(wrapped[0], wrapped[1:])
+		command = core.NewCommandSpec(wrapped[0], wrapped[1:]).WithWindowsHostSteps(windowsLaunch)
 	}
 	layer := workspace.EffectiveKind() == core.TargetsPodmanWorkspaceLocatorContainerLayer
 	var purpose string
@@ -732,10 +754,24 @@ func dockerContainerRun(
 	args = append(args, "--", "docker")
 	args = append(args, runArgs...)
 	purpose := "start session container"
+	command := core.NewCommandSpec("sh", args)
 	if overlaid {
 		purpose = "start Docker session container with isolated attachments"
+	} else {
+		// A Windows controller launches the same container itself. Its
+		// attachments are never copy-on-write: Docker Desktop reaches host
+		// directories through a file share, which cannot back the overlay
+		// (dockerAttachmentMode), so the overlay script has no Windows form.
+		command = command.WithWindowsHostSteps(core.HostLaunch{
+			Engine:          "docker",
+			Session:         sessionID,
+			Container:       name,
+			TemporaryVolume: temporaryVolumeArgument(name, additionalMounts),
+			Run:             runArgs,
+			ExecUser:        temporaryVolumeExecUser("docker"),
+		})
 	}
-	return core.NewCommandSpec("sh", args).
+	return command.
 		WithPurpose(purpose).
 		WithStage(core.ProvisionStage{Kind: core.ProvisionStageProvisioning}).
 		WithCreatesTarget(), nil

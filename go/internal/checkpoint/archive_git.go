@@ -471,8 +471,9 @@ func collectGitSnapshotInto[B repositoryPayloadBody](
 		if err != nil {
 			return RepositorySnapshotOf[B]{}, err
 		}
-		snapshot.LinkedWorktrees, err = collectLinkedWorktreeContents(runner, prepared, untrackedFiles,
-			linkedDirectories, progress, payloads)
+		snapshot.LinkedWorktrees, err = collectLinkedWorktrees(len(prepared), func(i int) (LinkedWorktreeSnapshotOf[B], error) {
+			return collectLinkedWorktreeContent(runner, &prepared[i], untrackedFiles, linkedDirectories, progress, payloads)
+		})
 		if err != nil {
 			return RepositorySnapshotOf[B]{}, err
 		}
@@ -945,13 +946,18 @@ func absoluteGitPath(repository string, output []byte) (string, error) {
 // worktree.
 func gitDirectories(runner GitCommandRunner, repository string) (gitDir string, commonDir string, err error) {
 	// One Git process prints a line for each.
-	output, err := gitBytes(runner, repository, []string{"rev-parse", "--absolute-git-dir", "--git-common-dir"}, nil,
-		"locate the Git directories")
+	arguments := []string{"rev-parse", "--absolute-git-dir", "--git-common-dir"}
+	output, err := runner.Run(repository, &GitCommand{Arguments: arguments})
 	if err != nil {
 		return "", "", err
 	}
-	lines := bytes.Split(bytes.TrimSuffix(output, []byte("\n")), []byte("\n"))
+	if output.Status != 0 {
+		return "", "", gitFailure("locate the Git directories", &output)
+	}
+	lines := bytes.Split(bytes.TrimSuffix(output.Stdout, []byte("\n")), []byte("\n"))
 	if len(lines) != 2 {
+		slog.Error("git returned unexpected directory output", "repository", repository, "arguments", arguments,
+			"stdout", fmt.Sprintf("%q", output.Stdout), "stderr", fmt.Sprintf("%q", output.Stderr))
 		return "", "", fmt.Errorf("git rev-parse printed %d lines for 2 Git directories; a path holds a line break", len(lines))
 	}
 	if gitDir, err = absoluteGitPath(repository, lines[0]); err != nil {
@@ -2421,33 +2427,25 @@ func includeWorktreeHistory[B repositoryPayloadBody](
 	return nil
 }
 
-func collectLinkedWorktreeContents[B repositoryPayloadBody](
-	runner GitCommandRunner,
-	worktrees []preparedWorktree[B],
-	untrackedFiles UntrackedFiles,
-	linkedWorktrees map[string]struct{},
-	progress func(GitSnapshotProgress) error,
-	payloads capturePayloads[B],
-) ([]LinkedWorktreeSnapshotOf[B], error) {
-	if len(worktrees) == 0 {
+// collectLinkedWorktrees waits for every checkout and reports results and
+// the first error in discovery order, independent of Git command timing.
+func collectLinkedWorktrees[T any](count int, collect func(int) (T, error)) ([]T, error) {
+	if count == 0 {
 		return nil, nil
 	}
-	snapshots := make([]LinkedWorktreeSnapshotOf[B], len(worktrees))
-	failures := make([]error, len(worktrees))
+	results := make([]T, count)
+	failures := make([]error, count)
 	var group sync.WaitGroup
-	for index := range worktrees {
+	for index := range count {
 		group.Go(func() {
-			snapshots[index], failures[index] = collectLinkedWorktreeContent(runner, &worktrees[index],
-				untrackedFiles, linkedWorktrees, progress, payloads)
+			results[index], failures[index] = collect(index)
 		})
 	}
 	group.Wait()
-	for _, err := range failures {
-		if err != nil {
-			return nil, err
-		}
+	if err := firstError(failures); err != nil {
+		return nil, err
 	}
-	return snapshots, nil
+	return results, nil
 }
 
 func collectLinkedWorktreeContent[B repositoryPayloadBody](
@@ -4041,8 +4039,8 @@ func removeWorktreeFile(path string) error {
 }
 
 // ensureNoSymlinkAncestors refuses a path whose already-existing
-// intermediate directories include a symlink, so a restore can never be
-// redirected out of `root`.
+// intermediate directories include a symlink or a Windows junction, so a
+// restore can never be redirected out of `root`.
 func ensureNoSymlinkAncestors(root string, relative string) error {
 	current := root
 	components := archivePathComponents(relative)
@@ -4055,7 +4053,7 @@ func ensureNoSymlinkAncestors(root string, relative string) error {
 		metadata, err := os.Lstat(current)
 		switch {
 		case err == nil:
-			if metadata.Mode()&fs.ModeSymlink != 0 {
+			if core.ModeIsLink(metadata.Mode()) {
 				return fmt.Errorf("path '%s' traverses a symlink", relative)
 			}
 		case errors.Is(err, fs.ErrNotExist):

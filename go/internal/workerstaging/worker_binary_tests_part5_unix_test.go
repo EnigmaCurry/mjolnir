@@ -205,7 +205,7 @@ func containerLaunch(t *testing.T, root string, harness core.HarnessKind) core.W
 	}
 	launch.Cwd = root
 	bin := filepath.Join(root, "node_modules/.bin")
-	containerExecutable(t, filepath.Join(bin, "node"), "#!/bin/sh\nprintf '%s\\n' "+core.PosixQuote(fmt.Sprintf(`{"version":"v24.22.1","execPath":%q}`, filepath.Join(bin, "node")))+"\n")
+	containerExecutable(t, filepath.Join(bin, "node"), "#!/bin/sh\nprintf '%s\\n' "+core.PosixQuote(fmt.Sprintf(`{"version":"v%s","execPath":%q}`, core.NodeVersion, filepath.Join(bin, "node")))+"\n")
 	for _, command := range []string{"npm", "npx"} {
 		containerExecutable(t, filepath.Join(bin, command), "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 11.6.2; fi\n")
 	}
@@ -303,7 +303,7 @@ func TestContainerRuntimePreparesBeforeStartupAndPreservesTheLiveWorkerOnUpgrade
 			t.Fatal(err)
 		}
 		var recorder commandRecorder
-		if err := PrepareInstalledManagedHarness(preparation(&recorder, false), &locator, root, &launch); err != nil {
+		if err := PrepareInstalledManagedHarness(preparation(&recorder, false), &locator, root, &launch, []byte(`{}`)); err != nil {
 			t.Fatal(err)
 		}
 		commands := recorder.all()

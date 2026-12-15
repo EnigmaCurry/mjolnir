@@ -14,6 +14,7 @@ import (
 
 	"github.com/BrokkAi/mjolnir/go/internal/async"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
+	"github.com/BrokkAi/mjolnir/go/internal/controller"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/server"
@@ -34,11 +35,14 @@ func (p *parkDeferred) Error() string {
 	return "worker lifecycle is busy"
 }
 
+var errAutomaticQuotaRecoveryDisabled = errors.New("automatic quota recovery is disabled")
+
 type lifecycleStart struct {
-	idleAutoSuspend   bool
-	origin            core.LifecycleOrigin
-	resumeWorkspaceID *string
-	requestKey        *string
+	idleAutoSuspend        bool
+	automaticQuotaRecovery bool
+	origin                 core.LifecycleOrigin
+	resumeWorkspaceID      *string
+	requestKey             *string
 	// The control the caller keeps to cancel or commit the operation; a new
 	// one when the caller does not need it.
 	control         *LifecycleControl
@@ -111,7 +115,7 @@ type lifecycleAdmissionOptions struct {
 // The work borrows its admission: the lifecycle releases it once the work
 // returns. It runs under the context the lifecycle gives it, which carries
 // the operation's worker permit, and not under the requester's.
-type lifecycleWork = func(context.Context, *RuntimeState, string, LifecycleControl, core.SessionAdmission) (daemonLifecycleResult, error)
+type lifecycleWork = func(context.Context, *RuntimeState, string, LifecycleControl, core.SessionAdmission, *controller.PreparedWindowsWake) (daemonLifecycleResult, error)
 
 func moveLifecycleRequest(kind lifecycleKind) core.LifecycleRequest {
 	switch kind {
@@ -137,7 +141,9 @@ func moveLifecycleRequest(kind lifecycleKind) core.LifecycleRequest {
 // Go has no generic closure types to erase: the work is already the boxed
 // type.
 func boxedLifecycleWork(work func(context.Context, *RuntimeState, string, LifecycleControl, core.SessionAdmission) (daemonLifecycleResult, error)) lifecycleWork {
-	return work
+	return func(ctx context.Context, state *RuntimeState, id string, control LifecycleControl, admission core.SessionAdmission, _ *controller.PreparedWindowsWake) (daemonLifecycleResult, error) {
+		return work(ctx, state, id, control, admission)
+	}
 }
 
 func (r *RuntimeState) startOrJoinLifecycle(ctx context.Context, sessionID string, kind lifecycleKind, work func(context.Context, *RuntimeState, string, LifecycleControl, core.SessionAdmission) (daemonLifecycleResult, error)) (lifecycleWatch, error) {
@@ -160,6 +166,10 @@ func (r *RuntimeState) startOrJoinLifecycleWithKey(ctx context.Context, sessionI
 }
 
 func (r *RuntimeState) startOrJoinLifecycleControlled(ctx context.Context, sessionID string, kind lifecycleKind, resumeWorkspaceID *string, requestKey *string, control *LifecycleControl, work func(context.Context, *RuntimeState, string, LifecycleControl, core.SessionAdmission) (daemonLifecycleResult, error)) (lifecycleWatch, error) {
+	return r.startOrJoinLifecycleControlledWork(ctx, sessionID, kind, resumeWorkspaceID, requestKey, control, boxedLifecycleWork(work))
+}
+
+func (r *RuntimeState) startOrJoinLifecycleControlledWork(ctx context.Context, sessionID string, kind lifecycleKind, resumeWorkspaceID *string, requestKey *string, control *LifecycleControl, work lifecycleWork) (lifecycleWatch, error) {
 	origin := core.LifecycleOriginPerson
 	switch kind {
 	case lifecycleKindCleanup, lifecycleKindStartupCleanup, lifecycleKindPark, lifecycleKindUnpark, lifecycleKindStopSubagent:
@@ -171,7 +181,7 @@ func (r *RuntimeState) startOrJoinLifecycleControlled(ctx context.Context, sessi
 		label := "archive stopped session"
 		deferrable = &label
 	}
-	return r.admitLifecycle(ctx, sessionID, kind, lifecycleStart{
+	started, err := r.admitLifecycleMode(ctx, sessionID, kind, lifecycleStart{
 		origin:              origin,
 		resumeWorkspaceID:   resumeWorkspaceID,
 		requestKey:          requestKey,
@@ -180,7 +190,12 @@ func (r *RuntimeState) startOrJoinLifecycleControlled(ctx context.Context, sessi
 		moveOperationID:     nil,
 		deferrableAdmission: deferrable,
 		holdsThroughDrain:   false,
-	}, work)
+	}, nil, admissionModeReplay, false, work)
+	if err != nil {
+		return nil, err
+	}
+	started.destroyAdmission.Release()
+	return started.result, nil
 }
 
 func (r *RuntimeState) admitLifecycle(ctx context.Context, sessionID string, kind lifecycleKind, start lifecycleStart, work func(context.Context, *RuntimeState, string, LifecycleControl, core.SessionAdmission) (daemonLifecycleResult, error)) (lifecycleWatch, error) {
@@ -215,6 +230,33 @@ func handoffNotStartedRefusal() error {
 	return core.RefusalPreconditionf("daemon upgrade handoff is waiting; the queued lifecycle request was not started").WithCode(core.HandoffRefusalCode)
 }
 
+// joinAcceptedChildClose reuses the lifecycle registry's existing join decision
+// before a retry performs any target preparation.
+func (r *RuntimeState) joinAcceptedChildClose(sessionID, key string) (*startedLifecycle, error) {
+	return withOwner2(r, func(owner *runtimeStateOwner) (*startedLifecycle, error) {
+		active := owner.lifecycle[sessionID]
+		if active == nil || active.kind != lifecycleKindSuspend || !active.permanentClose {
+			return nil, nil
+		}
+		if active.isRunning() {
+			if !active.isJoinable() {
+				return nil, nil
+			}
+		} else if !optionalStringsEqual(active.requestKey, &key) {
+			return nil, nil
+		}
+		if active.checkRequest(sessionID, lifecycleKindSuspend, &key, nil, true, true) != nil {
+			return nil, nil
+		}
+		start := lifecycleStartRequest(key, nil, nil).automatic()
+		joined, err := r.admitLifecycleLocked(owner, sessionID, lifecycleKindSuspend, start, lifecycleAdmissionOptions{mode: admissionModeReplay, permanentClose: true}, nil)
+		if err != nil {
+			return nil, err
+		}
+		return &joined, nil
+	})
+}
+
 // watchDraining reports on the returned channel once the daemon upgrade
 // handoff starts draining. The watcher ends when stop is called, which also
 // waits for it, so nothing keeps waiting on the gate after the caller moved
@@ -238,6 +280,19 @@ func watchDraining(ctx context.Context, enabled bool) (drained <-chan struct{}, 
 		cancel()
 		joined.Wait()
 	}
+}
+
+// cancelOnDrain cancels restartable preparation as soon as handoff drains.
+func cancelOnDrain(ctx context.Context, cancel context.CancelFunc) (<-chan struct{}, func()) {
+	draining, stop := watchDraining(ctx, true)
+	go func() {
+		select {
+		case <-draining:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return draining, stop
 }
 
 // watchCancelled reports on the returned channel once the control's cancel
@@ -312,7 +367,7 @@ func (r *RuntimeState) admitLifecycleMode(ctx context.Context, sessionID string,
 func (r *RuntimeState) admitLifecycleModeInner(ctx context.Context, sessionID string, kind lifecycleKind, start lifecycleStart, acceptance lifecycleAcceptance, mode admissionMode, permanentClose bool, work lifecycleWork) (startedLifecycle, error) {
 	revisions := r.revisions.subscribe()
 	defer revisions.Close()
-	ticket := new(arcIdentity)
+	ticket := &lifecycleTicket{origin: start.origin}
 	// Dropping a cancelled request removes its intent and wakes its successor.
 	queued := &lifecycleIntent{state: r, sessionID: sessionID, ticket: ticket}
 	defer queued.Drop()
@@ -329,7 +384,8 @@ func (r *RuntimeState) admitLifecycleModeInner(ctx context.Context, sessionID st
 			}
 		}
 		if start.origin == core.LifecycleOriginAutomatic {
-			_, intended := owner.lifecycleIntents[sessionID]
+			queue := owner.lifecycleIntents[sessionID]
+			intended := len(queue) > 0
 			if mode == admissionModeHousekeepingPark {
 				active, running := owner.lifecycle[sessionID]
 				admission := core.ParkAdmissionOf(&core.ParkAdmissionInput{
@@ -342,14 +398,21 @@ func (r *RuntimeState) admitLifecycleModeInner(ctx context.Context, sessionID st
 					return &parkDeferred{}
 				}
 			}
-			if intended && !start.queueAutomatic {
+			personWaiting := false
+			for _, pending := range queue {
+				if pending.origin == core.LifecycleOriginPerson {
+					personWaiting = true
+					break
+				}
+			}
+			if personWaiting && !start.queueAutomatic {
 				return fmt.Errorf("a person's lifecycle request is waiting for session %s", sessionID)
 			}
 		}
 		queue := owner.lifecycleIntents[sessionID]
 		if preempt {
 			// Destroy is the escape hatch, ahead of ordinary FIFO intents.
-			queue = append([]*arcIdentity{ticket}, queue...)
+			queue = append([]*lifecycleTicket{ticket}, queue...)
 		} else {
 			queue = append(queue, ticket)
 		}
@@ -538,6 +601,9 @@ func (r *RuntimeState) admitLifecycleLocked(lifecycleOwner *runtimeStateOwner, s
 	var supersededRestartIntent *string
 	if err := lifecycleOwner.ensureAvailable(); err != nil {
 		return startedLifecycle{}, err
+	}
+	if start.automaticQuotaRecovery && !lifecycleOwner.controller().Config.QuotaRecoveryEnabled() {
+		return startedLifecycle{}, errAutomaticQuotaRecoveryDisabled
 	}
 	// The wake is decided here, under the lock that orders it against a
 	// close's registration. The caller's earlier snapshot is only an early
@@ -872,6 +938,85 @@ type lifecycleReleases struct {
 	releases []func()
 }
 
+// reserveFenceGroup serializes fencing with lifecycle admission for the whole
+// environment. IDs must be in owner-before-descendant order.
+func (r *RuntimeState) reserveFenceGroup(ids []string) (map[string]*core.ForegroundAdmission, func(), bool) {
+	type reservation struct {
+		gates    map[string]*core.ForegroundAdmission
+		previous map[string]*activeLifecycle
+		entries  map[string]*activeLifecycle
+		senders  []*async.WatchSender[*lifecycleResult]
+	}
+	res := withOwner(r, func(owner *runtimeStateOwner) *reservation {
+		if owner.ensureAvailable() != nil {
+			return nil
+		}
+		for _, id := range ids {
+			active := owner.lifecycle[id]
+			_, closing := owner.inProgressCloseKind(id)
+			if len(owner.lifecycleIntents[id]) != 0 || closing || (active != nil && (active.isRunning() || active.restartIntent != nil)) {
+				return nil
+			}
+		}
+		v := &reservation{gates: make(map[string]*core.ForegroundAdmission), previous: make(map[string]*activeLifecycle), entries: make(map[string]*activeLifecycle)}
+		for _, id := range ids {
+			if _, duplicate := v.gates[id]; duplicate {
+				for _, held := range v.gates {
+					held.Release()
+				}
+				return nil
+			}
+			gate, refusal := owner.sessionGate.TryEnterForeground(id, "ec2 spot host fencing", core.LifecycleOriginAutomatic)
+			if refusal != nil {
+				for _, held := range v.gates {
+					held.Release()
+				}
+				return nil
+			}
+			v.gates[id] = gate
+		}
+		for _, id := range ids {
+			tx, rx := async.NewWatch[*lifecycleResult](nil)
+			control := NewLifecycleControl()
+			control.GrantCommit()
+			entry := &activeLifecycle{kind: lifecycleKindPark, origin: core.LifecycleOriginAutomatic, idleAutoSuspend: true, phase: lifecyclePhaseExecuting{}, control: control, result: rx, upgradeWork: async.NewMutex[*core.UpgradeWork](nil), progress: newLifecycleProgress()}
+			v.previous[id] = owner.lifecycle[id]
+			v.entries[id] = entry
+			v.senders = append(v.senders, tx)
+			owner.lifecycle[id] = entry
+		}
+		return v
+	})
+	if res == nil {
+		return nil, nil, false
+	}
+	return res.gates, func() {
+		withOwner(r, func(owner *runtimeStateOwner) struct{} {
+			for _, id := range ids {
+				if owner.lifecycle[id] == res.entries[id] {
+					if prior := res.previous[id]; prior != nil {
+						owner.lifecycle[id] = prior
+					} else {
+						delete(owner.lifecycle, id)
+					}
+				}
+			}
+			for _, gate := range res.gates {
+				gate.Release()
+			}
+			return struct{}{}
+		})
+		for _, tx := range res.senders {
+			tx.SendReplace(&lifecycleResult{Value: daemonLifecycleResultDone{}})
+			tx.Close()
+		}
+		for _, entry := range res.entries {
+			entry.result.Close()
+		}
+		r.publishRevision()
+	}, true
+}
+
 func (l *lifecycleReleases) add(release func()) {
 	l.releases = append(l.releases, release)
 }
@@ -950,6 +1095,8 @@ func (t *lifecycleTask) run() {
 	// publishes the result; the daemon's `blocking` helper is not used
 	// because it would add an admission hold of its own.
 	executor := newDaemonStageReportingExecutor(t.operationControl.executor(), state, sessionID)
+	var preparedWake *controller.PreparedWindowsWake
+	defer func() { preparedWake.Close() }()
 	var admission *core.ForegroundAdmission
 	var foregroundErr error
 	if t.parkAdmission != nil {
@@ -957,6 +1104,9 @@ func (t *lifecycleTask) run() {
 	} else {
 		if kind == lifecycleKindUnpark {
 			foregroundErr = executor.BeginResumableWork()
+			if foregroundErr == nil {
+				preparedWake, foregroundErr = t.prepareUnparkWorker(ctx, unparkTimeout)
+			}
 		}
 		if foregroundErr == nil {
 			label := kind.label()
@@ -988,7 +1138,9 @@ func (t *lifecycleTask) run() {
 		}
 		foregroundHold = admission
 		sessionAdmission := admission.Admission()
-		result = t.execute(ctx, sessionAdmission)
+		ownedWake := preparedWake
+		preparedWake = nil
+		result = t.execute(ctx, sessionAdmission, ownedWake)
 	}
 	if kind == lifecycleKindRestart || kind == lifecycleKindUpgradeContainer {
 		// End cancellation and decide durable release under the same owner
@@ -1021,7 +1173,10 @@ func (t *lifecycleTask) run() {
 	}) {
 		result = lifecycleResult{Value: daemonLifecycleResultDone{}}
 	}
-	handedOff := false
+	// Unpark's last gate check is EndResumableWork("subagent unpark launch"),
+	// before BeginUnpark and StartWorkerDurably. A handoff refusal therefore
+	// means no launch was committed; wake does not re-enter the gate afterward.
+	handedOff := kind == lifecycleKindUnpark && result.Err != nil && isUpgradeHandoffRefusal(lifecycleResultError(result.Err))
 	switch kind {
 	case lifecycleKindSuspend, lifecycleKindRestart, lifecycleKindUpgradeContainer, lifecycleKindCreate, lifecycleKindCleanup, lifecycleKindArchiveStopped:
 		handedOff = withOwner(state, func(owner *runtimeStateOwner) bool {
@@ -1273,6 +1428,7 @@ func (t *lifecycleTask) run() {
 		return struct{}{}
 	})
 	state.publishRevision()
+	state.wakeKeepS3Cleanup()
 	releaseStartupEnqueue()
 	// Keep the notice under upgrade admission, but publish the
 	// result first: the relay actor can queue submissions
@@ -1310,9 +1466,33 @@ func (t *lifecycleTask) run() {
 	state.publishRevision()
 }
 
+// wakeExecutionLease gives the callback sole ownership even if runtime shutdown
+// returns from Join before the callback has unwound.
+type wakeExecutionLease struct {
+	claimed  atomic.Bool
+	prepared *controller.PreparedWindowsWake
+}
+
+func (l *wakeExecutionLease) claim() (*controller.PreparedWindowsWake, bool) {
+	if !l.claimed.CompareAndSwap(false, true) {
+		return nil, false
+	}
+	return l.prepared, true
+}
+func (l *wakeExecutionLease) closeUnclaimed() {
+	if l.claimed.CompareAndSwap(false, true) {
+		l.prepared.Close()
+	}
+}
+
 // execute runs the lifecycle's work under the session's foreground admission
 // and answers how it ended. The work runs off the async workers (see run).
-func (t *lifecycleTask) execute(ctx context.Context, sessionAdmission core.SessionAdmission) lifecycleResult {
+func (t *lifecycleTask) execute(ctx context.Context, sessionAdmission core.SessionAdmission, prepared *controller.PreparedWindowsWake) lifecycleResult {
+	var lease *wakeExecutionLease
+	if t.kind == lifecycleKindUnpark {
+		lease = &wakeExecutionLease{prepared: prepared}
+		defer lease.closeUnclaimed()
+	}
 	state := t.state
 	sessionID := t.sessionID
 	kind := t.kind
@@ -1320,6 +1500,15 @@ func (t *lifecycleTask) execute(ctx context.Context, sessionAdmission core.Sessi
 	executing := core.SpawnOffAsyncWorkers(func(ctx context.Context) lifecycleOutcome {
 		begun.Store(true)
 		defer sessionAdmission.Release()
+		var wake *controller.PreparedWindowsWake
+		if lease != nil {
+			var claimed bool
+			wake, claimed = lease.claim()
+			if !claimed {
+				return lifecycleOutcome{err: core.OperationCancelled("wake execution was abandoned")}
+			}
+			defer wake.Close()
+		}
 		if t.supersededRestartIntent != nil {
 			intentID := *t.supersededRestartIntent
 			if kind == lifecycleKindForceDestroy || kind == lifecycleKindDestroyStopped {
@@ -1367,7 +1556,7 @@ func (t *lifecycleTask) execute(ctx context.Context, sessionAdmission core.Sessi
 			return lifecycleOutcome{err: err}
 		}
 		defer workerOwner.Release()
-		value, err := t.work(workerOwner.Scope(ctx), state, sessionID, t.operationControl, sessionAdmission)
+		value, err := t.work(workerOwner.Scope(ctx), state, sessionID, t.operationControl, sessionAdmission, wake)
 		return lifecycleOutcome{value: value, err: err}
 	})
 	var completed lifecycleOutcome
@@ -1617,10 +1806,14 @@ func (l *lifecycleAdmission) Drop() {
 
 // Arrival order lives with the lifecycle registry. Dropping a cancelled
 // request removes its intent and wakes its successor.
+type lifecycleTicket struct {
+	origin core.LifecycleOrigin
+}
+
 type lifecycleIntent struct {
 	state     *RuntimeState
 	sessionID string
-	ticket    *arcIdentity
+	ticket    *lifecycleTicket
 }
 
 // Rust: `Drop::drop`.

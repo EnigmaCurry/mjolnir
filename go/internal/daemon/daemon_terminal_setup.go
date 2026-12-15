@@ -15,6 +15,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/controller"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/profilecatalog"
 	"github.com/BrokkAi/mjolnir/go/internal/setup"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
 	"github.com/BrokkAi/mjolnir/go/internal/targets"
@@ -66,6 +67,12 @@ func (r *RuntimeState) SaveSetup(ctx context.Context, request client.SaveSetupRe
 		capabilities = snapshot.Get()
 	}
 	saved, err := terminalBlocking(ctx, func() (core.Config, error) {
+		// Secrets go first: a saved profile that references one must find it.
+		if len(request.Secrets) > 0 {
+			if err := core.SaveSecrets(core.SecretsPathBeside(core.ConfigPath()), request.Secrets); err != nil {
+				return core.Config{}, err
+			}
+		}
 		sessions, err := store.LoadState()
 		if err != nil {
 			return core.Config{}, err
@@ -208,7 +215,14 @@ func (r *RuntimeState) SubagentOptions(ctx context.Context, request client.Subag
 	if !found {
 		return core.SubagentOptions{}, errors.New("profile catalogue unavailable")
 	}
-	return catalog.OptionsFor(ctx, &config, request.Profile, request.Model)
+	selection := profilecatalog.ModelSelectionKey{}
+	if request.Harness != nil {
+		selection.Harness = *request.Harness
+	}
+	if request.Model != nil {
+		selection.Model = *request.Model
+	}
+	return catalog.OptionsFor(ctx, &config, request.Profile, selection)
 }
 
 // Rust: `SetupOperations::warm_profile_capabilities`.

@@ -355,17 +355,20 @@ type moveArgs struct {
 	subagentStraightforward *string
 	// subagentStraightforwardEffort overrides straightforward sub-agent
 	// effort (requires --subagent-straightforward).
-	subagentStraightforwardEffort *string
+	subagentStraightforwardEffort  *string
+	subagentStraightforwardHarness *string
 	// subagentSubtle overrides the configured model for subtle Mjolnir
 	// sub-agents.
 	subagentSubtle *string
 	// subagentSubtleEffort overrides subtle sub-agent effort (requires
 	// --subagent-subtle).
-	subagentSubtleEffort *string
+	subagentSubtleEffort  *string
+	subagentSubtleHarness *string
 	// subagentOracle overrides the oracle model for this session.
 	subagentOracle *string
 	// subagentOracleEffort is the oracle effort; requires --subagent-oracle.
-	subagentOracleEffort *string
+	subagentOracleEffort  *string
+	subagentOracleHarness *string
 	// subagentModel is retired (hidden); use the four per-type sub-agent
 	// flags.
 	subagentModel *string
@@ -423,10 +426,13 @@ func (args *moveArgs) bind(cmd *cobra.Command, run func() error) {
 	meta.flag(&args.orchestrators, "orchestrators", "Enable orchestrators (requires Mjolnir delegation)")
 	meta.option("subagent_straightforward", "Override the configured model for straightforward Mjolnir sub-agents", storeOptional(&args.subagentStraightforward))
 	meta.option("subagent_straightforward_effort", "Override straightforward sub-agent effort (requires --subagent-straightforward)", storeOptional(&args.subagentStraightforwardEffort))
+	meta.option("subagent_straightforward_harness", "Harness for the straightforward sub-agent", storeOptional(&args.subagentStraightforwardHarness), requires("subagent_straightforward"))
 	meta.option("subagent_subtle", "Override the configured model for subtle Mjolnir sub-agents", storeOptional(&args.subagentSubtle))
 	meta.option("subagent_subtle_effort", "Override subtle sub-agent effort (requires --subagent-subtle)", storeOptional(&args.subagentSubtleEffort))
+	meta.option("subagent_subtle_harness", "Harness for the subtle sub-agent", storeOptional(&args.subagentSubtleHarness), requires("subagent_subtle"))
 	meta.option("subagent_oracle", "Override the oracle model for this session", storeOptional(&args.subagentOracle))
 	meta.option("subagent_oracle_effort", "Oracle effort; requires --subagent-oracle", storeOptional(&args.subagentOracleEffort), requires("subagent_oracle"))
+	meta.option("subagent_oracle_harness", "Harness for the oracle sub-agent", storeOptional(&args.subagentOracleHarness), requires("subagent_oracle"))
 	meta.option("subagent_model", "Retired; use the four per-type sub-agent flags", storeOptional(&args.subagentModel), hidden())
 	meta.flag(&args.discardUntracked, "discard_untracked", "Discard untracked files, nested repositories, and untracked stashes on cross-target Move")
 	meta.flag(&args.abortOperation, "abort_operation", "Abort any in-progress Git operation before moving")
@@ -685,6 +691,14 @@ func (args *daemonRunArgs) bind(cmd *cobra.Command, run func() error) {
 	leaf(cmd, run)
 }
 
+// runBuildInfo reports the release channel and daemon image stamped by
+// go/scripts/build.sh. Release packaging asks the built mj for them because
+// -trimpath leaves -ldflags out of go version -m.
+func runBuildInfo() error {
+	fmt.Printf("channel=%s\nimage=%s\n", buildid.BuildChannel(), core.ReleaseContainerImage) //l10n:ignore machine-readable build identity for packaging checks
+	return nil
+}
+
 // runMain is the part of Rust's main that runs once the command line is
 // parsed: a removed command's notice (exit 2, clap's usage status), the
 // daemon-wait-exit helper before anything else starts, the open file limit,
@@ -704,6 +718,9 @@ func runMain(parsed cli, hooks DaemonHooks) error {
 	if pin, ok := parsed.command.(commandMigratePin); ok {
 		return runMigratePin(pin.args)
 	}
+	if _, ok := parsed.command.(commandBuildInfo); ok {
+		return runBuildInfo()
+	}
 	// First, before any child: every child inherits the limit.
 	core.RaiseOpenFileLimit()
 	core.Install(buildid.Identity())
@@ -722,6 +739,10 @@ func runMain(parsed cli, hooks DaemonHooks) error {
 	}
 	if parsed.instance != nil {
 		configureLanguage()
+	}
+	// A trace reads existing diagnostics without creating or pruning logs.
+	if _, ok := parsed.command.(commandTrace); ok {
+		return runLoggingPanics(parsed, nil, hooks)
 	}
 	if parsed.command == nil && !stdinAndStdoutAreTerminals() {
 		printNoninteractiveWelcome()
@@ -1108,6 +1129,8 @@ func commandName(parsed command) string {
 		return "daemon-run"
 	case commandDaemonWaitExit:
 		return "daemon-wait-exit"
+	case commandBuildInfo:
+		return "build-info"
 	case commandMigrate:
 		return "migrate"
 	case commandMigrateReceive:
@@ -1150,6 +1173,8 @@ func commandName(parsed command) string {
 		return "wait"
 	case commandTranscript:
 		return "transcript"
+	case commandTrace:
+		return "trace"
 	case commandUsage:
 		return "usage"
 	case commandEvents:
@@ -1280,7 +1305,7 @@ func runCommand(ctx context.Context, parsed command, requestedWorkspace *string,
 		return runDaemonCommand(ctx, parsed.args)
 	case commandDaemonRun:
 		return runDaemonRun(ctx, parsed.args, logFile, hooks)
-	case commandDaemonWaitExit, commandMigrateReceive, commandMigratePin:
+	case commandDaemonWaitExit, commandMigrateReceive, commandMigratePin, commandBuildInfo:
 		panic("internal command runs before anything else starts")
 	case commandMigrate:
 		return runMigrate(ctx, parsed.args)
@@ -1403,6 +1428,8 @@ func runCommand(ctx context.Context, parsed command, requestedWorkspace *string,
 		return usage(ctx, parsed.args)
 	case commandTranscript:
 		return transcript(ctx, parsed.args)
+	case commandTrace:
+		return trace(parsed.args.session, parsed.args.json)
 	case commandDiff:
 		return diff(ctx, parsed.args)
 	case commandExport:
@@ -1553,12 +1580,12 @@ func moveSession(ctx context.Context, args moveArgs) error {
 	if args.target == nil && args.profile == nil && args.cpus == nil {
 		return l10n.Errorf("name a destination with --target, --profile, or --cpus/--memory-gib; or pass --cancel to cancel a dormant Move")
 	}
-	subagents, err := subagentPolicy(args.subagents, args.subagentStraightforward, args.subagentStraightforwardEffort,
-		args.subagentSubtle, args.subagentSubtleEffort, args.subagentModel, args.subagentEffort, args.orchestrators)
+	subagents, err := subagentPolicy(args.subagents, args.subagentStraightforward, args.subagentStraightforwardEffort, args.subagentStraightforwardHarness,
+		args.subagentSubtle, args.subagentSubtleEffort, args.subagentSubtleHarness, args.subagentModel, args.subagentEffort, args.orchestrators)
 	if err != nil {
 		return err
 	}
-	oracleChoice, err := oracleOverride(args.subagentOracle, args.subagentOracleEffort)
+	oracleChoice, err := oracleOverride(args.subagentOracle, args.subagentOracleEffort, args.subagentOracleHarness)
 	if err != nil {
 		return err
 	}
@@ -2850,6 +2877,11 @@ func runDaemonCommand(ctx context.Context, args daemonArgs) error {
 			location, version, status.StartedAt,
 			l10n.Count(status.AttachedClients, "%d attached client", "%d attached clients", status.AttachedClients),
 			status.PhoneStatus))
+		if telemetryStatus, err := daemon.TelemetryStatus(ctx); err == nil {
+			fmt.Println(telemetryStatusLine(telemetryStatus))
+		} else if !telemetryStatusUnsupported(err) {
+			fmt.Println(l10n.F("Telemetry status is unavailable: %v", err))
+		}
 		if identity.Placement.Kind == client.DaemonPlacementKindHost {
 			if worker, ok := core.FindWorkerAncestor(status.Pid); ok {
 				fmt.Println(core.DaemonAncestryWarning(&worker))

@@ -6,8 +6,10 @@ description: Set up a disposable container target for Mjolnir and start your fir
 ## What container targets give you
 
 Each session on a container target runs in its own disposable, labeled
-container with one of these runtimes: Podman on Linux or WSL2, Docker with
-a reachable Linux daemon (including a VM on macOS), or Apple's `container`
+container with one of these runtimes: Podman on Linux, WSL2 or native Windows
+with a Podman machine, Docker with
+a reachable Linux daemon (including a VM on macOS or Docker Desktop on native
+Windows), or Apple's `container`
 runtime on macOS 26 or newer on Apple silicon. These runtimes can run on the
 controller host or on a supported host over SSH. Container isolation always
 selects Mjolnir's `unconstrained` execution policy. The `permissions` setting is
@@ -79,15 +81,19 @@ Install each runtime you want to use as a target:
 
 - **Rootless Podman 4.0 or newer** on Linux or WSL2. See
   [Podman for Mjolnir](/podman/) for installation and verification steps.
-- **Docker with a reachable Linux daemon**, including Colima on macOS. See
-  [Docker for Mjolnir](/docker/) for its OverlayFS and lifecycle contract.
+- **A Podman machine** on native Windows, for example from Podman Desktop. See
+  [Native Windows](/podman/#native-windows).
+- **Docker with a reachable Linux daemon**, including Colima on macOS and
+  Docker Desktop on native Windows. See [Docker for Mjolnir](/docker/) for its
+  OverlayFS and lifecycle contract, and [Native Windows](/docker/#native-windows).
 - **Apple's `container` CLI** on macOS 26 or newer on Apple silicon.
 
 Linux controller releases require glibc 2.28 or newer. Session workers are
 separate static musl binaries: both Linux architectures are bundled beside
 `mj` as `mj-worker-<arch>-unknown-linux-musl`. The controller selects and uploads
-the worker matching the container or remote host. macOS bundles also include
-a native `mj-worker` for local bare sessions.
+the worker matching the container or remote host. macOS bundles include a
+native `mj-worker`, and the native Windows archive carries `mj-worker.exe`, for
+local bare sessions.
 
 ## Session images
 

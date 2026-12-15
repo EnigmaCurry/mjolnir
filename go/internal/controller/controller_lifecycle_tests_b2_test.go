@@ -30,6 +30,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
 	"github.com/BrokkAi/mjolnir/go/internal/targets"
+	"github.com/BrokkAi/mjolnir/go/internal/worker"
 )
 
 // Answers every command as a present target, except the platform probe,
@@ -177,7 +178,7 @@ func TestClosingAChildRecoversATurnThatNeverSettlesAfterCancellation(t *testing.
 	log := core.NewCapturedLog()
 	slog.SetDefault(slog.New(log))
 	admission := store.SessionAdmission(core.LatchRelaySession)
-	_, err = controller.SuspendSubagentControlled(ctx, &admission, core.LatchRelaySession, executor, &channels.Control, beforeClose)
+	_, err = controller.SuspendSubagentControlled(ctx, &admission, core.LatchRelaySession, newFenceFixtureExecutor(t, executor), &channels.Control, beforeClose)
 	if got := beforeCloseCalls.Load(); got != 1 {
 		t.Fatalf("before_close ran %d times", got)
 	}
@@ -364,7 +365,22 @@ func TestRawGitSessionUsesOriginDeltaRawPolicyAndRemovesLaunchRecordOnDestroy(t 
 	}
 	scratch := filepath.Join(repo, "scratch.txt")
 	requireNoError(t, os.WriteFile(scratch, []byte("local work\n"), 0o666))
-	rawPreflight, err := controller.SuspendPreflight("raw-session", false, false, false, core.ProcessExecutor{})
+	// The preflight runs as a bare SSH session: a local one is a Windows session
+	// on a Windows host, which refuses suspend.
+	sshSession := rawSession
+	sshSession.TargetTemplateID = "ssh-bare"
+	sshSession.Target = core.TargetLocatorSshBare{Host: "example.test", Workspace: "/workers/raw-session"}
+	sshState := core.NewStateState()
+	sshState.EnvironmentOwners.Insert("raw-session", "raw-session")
+	sshState.Sessions.Insert("raw-session", sshSession)
+	sshConfig := cloneConfigForTest(config)
+	sshConfig.Targets["ssh-bare"] = core.TargetTemplateSshBare{
+		SSH:             core.SshConnection{Host: "example.test", Os: core.SshHostOsPosix},
+		Permissions:     core.PermissionModeGuardian,
+		WorkspacePrefix: ".local/share/hel/workspaces",
+	}
+	sshController := Controller{Config: sshConfig, State: sshState}
+	rawPreflight, err := sshController.SuspendPreflight("raw-session", false, false, false, newPreflightHereExecutor())
 	requireNoError(t, err)
 	if paths := rawPreflight.UntrackedDisplayPaths(); !slices.Equal(paths, []string{"scratch.txt"}) {
 		t.Fatalf("untracked display paths = %q", paths)
@@ -412,6 +428,29 @@ func TestRawGitSessionUsesOriginDeltaRawPolicyAndRemovesLaunchRecordOnDestroy(t 
 	if record == nil {
 		t.Fatal("the sibling session's launch record went")
 	}
+}
+
+// Stands in for an SSH host that is this machine: it answers the worker build
+// probe and runs the worker's own suspend preflight on the spec it is sent.
+type preflightHereExecutor struct{ *ctlTestExecutor }
+
+func newPreflightHereExecutor() preflightHereExecutor {
+	return preflightHereExecutor{&ctlTestExecutor{execute: func(*core.CommandSpec) (core.CommandOutput, error) {
+		return core.CommandOutput{Stdout: []byte(core.WorkerBuildID())}, nil
+	}}}
+}
+
+func (preflightHereExecutor) ExecuteWithStdin(_ *core.CommandSpec, stdin io.Reader) (core.CommandOutput, error) {
+	var spec core.WorkerSuspendPreflightSpec
+	if err := json.NewDecoder(stdin).Decode(&spec); err != nil {
+		return core.CommandOutput{}, err
+	}
+	result, err := worker.RunSuspendPreflight(&spec, checkpoint.SystemGit{})
+	if err != nil {
+		return core.CommandOutput{}, err
+	}
+	stdout, err := json.Marshal(result)
+	return core.CommandOutput{Stdout: stdout}, err
 }
 
 // Fails every command and reports the supervisor as cancelled. Rust:
@@ -775,7 +814,7 @@ func TestSuspendWithoutCheckpointRefusesCorruptArchiveWithoutConfirmNoCheckpoint
 	PersistControllerFixture(&controller)
 
 	err := store.WorkerTestScope(context.Background(), sessionID, func(ctx context.Context) error {
-		_, err := controller.suspendWithoutCheckpointWith(ctx, sessionID, false, failingExecutor{}, func(*core.SessionRecord) error { return nil })
+		_, err := controller.suspendWithoutCheckpointWith(ctx, sessionID, false, failingExecutor{}, true, func(*core.SessionRecord) error { return nil })
 		return err
 	})
 	if err == nil {
@@ -915,7 +954,7 @@ func TestConfirmedSuspendKeepsVerifiedPartialArchive(t *testing.T) {
 		t.Fatal("the partial archive was verified without confirmation")
 	}
 	err := store.WorkerTestScope(context.Background(), id, func(ctx context.Context) error {
-		_, err := controller.suspendWithoutCheckpointWith(ctx, id, true, failingExecutor{}, func(*core.SessionRecord) error { return nil })
+		_, err := controller.suspendWithoutCheckpointWith(ctx, id, true, failingExecutor{}, true, func(*core.SessionRecord) error { return nil })
 		return err
 	})
 	requireNoError(t, err)
@@ -978,9 +1017,7 @@ func TestFinalSyncFailureRetainsTheStoppedCheckout(t *testing.T) {
 	script := fmt.Sprintf(
 		"#!/bin/sh\nif [ \"$3\" = --help ]; then exit 0; fi\ncase \"$1 $2\" in\n'worker liveness') echo alive;;\n'worker stop') exit 0;;\n'worker proxy') MJ_TEST_LATCH_CHECKPOINT_ONLY=1 %s;;\n*) exit 1;;\nesac\n",
 		proxy)
-	hel := filepath.Join(workerRoot, "hel")
-	requireNoError(t, os.WriteFile(hel, []byte(script), 0o666))
-	requireNoError(t, os.Chmod(hel, 0o755))
+	core.InstallScriptOnlyFake(workerRoot, "hel", script)
 	admission = store.SessionAdmission(core.LatchRelaySession)
 	log := core.NewCapturedLog()
 	slog.SetDefault(slog.New(log))

@@ -68,8 +68,8 @@ type WorkspaceDurable struct {
 	// EnvironmentUpgrading: a member of the environment is recreating its
 	// container.
 	EnvironmentUpgrading bool
-	// OracleLive: the parent already has a live oracle.
-	OracleLive bool
+	// LiveOracles contains live single-mode oracle IDs for this parent.
+	LiveOracles []string
 	// Members are borrowed members and directly owned orchestrator children.
 	Members []Member
 	// LiveWorkerCap is the most live workers the owner may have.
@@ -79,17 +79,17 @@ type WorkspaceDurable struct {
 // WorkspaceDurableOf is the workspace parentSessionID belongs to, as state
 // records it. EnvironmentUpgrading is not in State; the registration write
 // reads it from its own transaction and sets it.
-func WorkspaceDurableOf(state *StateState, parentSessionID string, liveWorkerCap int) WorkspaceDurable {
+func WorkspaceDurableOf(state *StateState, parentSessionID string, liveWorkerCap int, poolKeys map[string]struct{}) WorkspaceDurable {
 	ownerID, ok := state.EnvironmentOwnerID(parentSessionID)
 	if !ok {
 		ownerID = parentSessionID
 	}
-	return WorkspaceDurableOfOwner(state, ownerID, parentSessionID, liveWorkerCap)
+	return WorkspaceDurableOfOwner(state, ownerID, parentSessionID, liveWorkerCap, poolKeys)
 }
 
 // WorkspaceDurableOfOwner is the same, for an explicit workspace owner.
 // Suspend-blocker repair names the session it repairs as the owner.
-func WorkspaceDurableOfOwner(state *StateState, ownerID, parentSessionID string, liveWorkerCap int) WorkspaceDurable {
+func WorkspaceDurableOfOwner(state *StateState, ownerID, parentSessionID string, liveWorkerCap int, poolKeys map[string]struct{}) WorkspaceDurable {
 	parent := state.Sessions.GetShared(parentSessionID)
 	ids := state.BorrowedMembers(ownerID)
 	ids = append(ids, state.DirectOwnedChildIDs(ownerID)...)
@@ -116,20 +116,22 @@ func WorkspaceDurableOfOwner(state *StateState, ownerID, parentSessionID string,
 		member.Borrows = known && !owns
 		members = append(members, member)
 	}
-	oracleLive := false
+	var liveOracles []string
 	for relation := range state.Subagents.Values() {
 		if relation.ParentSessionID != parentSessionID || relation.Kind != SubagentKindOracle {
 			continue
 		}
+		if _, pool := poolKeys[relation.RequestKey]; pool {
+			continue
+		}
 		if session := state.Sessions.GetShared(relation.ChildSessionID); session != nil && session.State.CanReceiveChildWork() {
-			oracleLive = true
-			break
+			liveOracles = append(liveOracles, relation.ChildSessionID)
 		}
 	}
 	durable := WorkspaceDurable{
 		ParentState:     SessionStateStopped,
 		ParentHasTarget: false,
-		OracleLive:      oracleLive,
+		LiveOracles:     liveOracles,
 		Members:         members,
 		LiveWorkerCap:   liveWorkerCap,
 	}
@@ -246,7 +248,9 @@ func AdmitParentSnapshot(parentState SessionState, parentHasTarget bool) BorrowR
 
 // Registrant is what a new child is, for the checks that depend on it.
 type Registrant struct {
-	Kind SubagentKind
+	OraclePool     bool
+	ReplacesOracle string
+	Kind           SubagentKind
 	// Borrows: the child will run in the parent's environment (not its own).
 	Borrows bool
 }
@@ -269,7 +273,8 @@ func AdmitRegistration(durable *WorkspaceDurable, gate RegistrationGate, registr
 	if registrant.Borrows && durable.EnvironmentUpgrading {
 		return BorrowRefusalContainerUpgrading{}
 	}
-	if registrant.Kind == SubagentKindOracle && durable.OracleLive {
+	// Concurrent replacements may both proceed; each answers its own question.
+	if registrant.Kind == SubagentKindOracle && !registrant.OraclePool && len(durable.LiveOracles) > 0 && !slices.Contains(durable.LiveOracles, registrant.ReplacesOracle) {
 		return BorrowRefusalOracleAlreadyLive{}
 	}
 	return nil

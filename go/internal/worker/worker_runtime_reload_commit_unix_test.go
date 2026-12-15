@@ -9,11 +9,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -469,6 +471,301 @@ func TestReloadCommitLegacyWalNeverCapturesAPartiallyPromotedDestinationAsSource
 	}
 	if got := reloadCommitRead(t, filepath.Join(root, "home/auth.json")); got != destinationB {
 		t.Fatalf("live login %s", got)
+	}
+}
+
+func TestConfiguredLaunchSnapshotsCommittedReload(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows workers do not roll forward reloads at startup")
+	}
+	root := t.TempDir()
+	pending := reloadCommitCopiedFixture(t, root, core.HarnessKindCodex,
+		[]byte(`{"tokens":{"account_id":"old"}}`), []byte(`{"tokens":{"account_id":"new"}}`))
+	if err := os.Rename(filepath.Join(root, core.ReloadCandidatesDir), filepath.Join(root, core.FencedReloadCandidatesDir)); err != nil {
+		t.Fatal(err)
+	}
+	candidate := filepath.Join(root, core.FencedReloadCandidatesDir, pending.CandidateID)
+	if err := os.Rename(filepath.Join(candidate, "launch.json"), filepath.Join(candidate, core.FencedWorkerSettingsFile)); err != nil {
+		t.Fatal(err)
+	}
+	want := reloadCommitRead(t, filepath.Join(candidate, core.FencedWorkerSettingsFile))
+	encoded, err := core.SerdeJSON(pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicPrivateWrite(filepath.Join(root, core.FencedPendingReloadFile), encoded); err != nil {
+		t.Fatal(err)
+	}
+	seedPendingLaunch(t, root, LaunchRecord{OperationID: "worker-owner-prior", BuildID: "build-a", BootInputs: "prior-inputs", IncludedReloadID: "earlier-reload"})
+	var result LaunchResult
+	owner, err := WorkerRootOwnerAcquire(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err = owner.AcceptLaunch(1, "worker-owner-prior", "build-a", "prior-inputs")
+	owner.Release()
+	if err != nil || result != LaunchDidAccept {
+		t.Fatalf("accept previous = %s, %v", result, err)
+	}
+	result, err = publishFixture(root, 2, LaunchAccepted, "worker-owner-next", "build-b", launchTestSettings("sent"))
+	if err != nil || result != LaunchPublished {
+		t.Fatalf("publish successor = %s, %v", result, err)
+	}
+	record, err := ReadLaunchRecord(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloadCommitRead(t, record.BootInputs); got != want {
+		t.Fatal("boot snapshot does not contain committed reload")
+	}
+}
+
+func TestConfiguredLaunchRetryAfterReloadBeforeRecord(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows workers do not roll forward reloads at startup")
+	}
+	root := t.TempDir()
+	pending := reloadCommitCopiedFixture(t, root, core.HarnessKindCodex,
+		[]byte(`{"tokens":{"account_id":"old"}}`), []byte(`{"tokens":{"account_id":"new"}}`))
+	if err := os.Rename(filepath.Join(root, core.ReloadCandidatesDir), filepath.Join(root, core.FencedReloadCandidatesDir)); err != nil {
+		t.Fatal(err)
+	}
+	candidate := filepath.Join(root, core.FencedReloadCandidatesDir, pending.CandidateID)
+	if err := os.Rename(filepath.Join(candidate, "launch.json"), filepath.Join(candidate, core.FencedWorkerSettingsFile)); err != nil {
+		t.Fatal(err)
+	}
+	want := reloadCommitRead(t, filepath.Join(candidate, core.FencedWorkerSettingsFile))
+	encoded, err := core.SerdeJSON(pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicPrivateWrite(filepath.Join(root, core.FencedPendingReloadFile), encoded); err != nil {
+		t.Fatal(err)
+	}
+	seedPendingLaunch(t, root, LaunchRecord{OperationID: "worker-owner-prior", BuildID: "build-a", BootInputs: "prior-inputs"})
+	var result LaunchResult
+	owner, err := WorkerRootOwnerAcquire(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err = owner.AcceptLaunch(1, "worker-owner-prior", "build-a", "prior-inputs")
+	owner.Release()
+	if err != nil || result != LaunchDidAccept {
+		t.Fatalf("accept previous = %s, %v", result, err)
+	}
+	// Crash after roll-forward applied settings, before launch state changed.
+	// The marker remains until the launch record names the included reload.
+	if _, err := applyCommittedReloadIn(root, &pending, retireAppliedCandidate, fencedReloadLayout, false); err != nil {
+		t.Fatal(err)
+	}
+	result, err = publishFixture(root, 2, LaunchAccepted, "worker-owner-next", "build-b", launchTestSettings("stale"))
+	if err != nil || result != LaunchPublished {
+		t.Fatalf("retry publication = %s, %v", result, err)
+	}
+	record, err := ReadLaunchRecord(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloadCommitRead(t, record.BootInputs); got != want {
+		t.Fatal("retry replaced the committed reload with sent settings")
+	}
+	if record.IncludedReloadID != pending.OperationID {
+		t.Fatalf("included reload = %q, want %q", record.IncludedReloadID, pending.OperationID)
+	}
+	if _, err := os.Stat(filepath.Join(root, core.FencedPendingReloadFile)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("included marker remains: %v", err)
+	}
+}
+
+func TestIncludedReloadMarkerRemovedBeforeCandidateRetirement(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows workers do not roll forward reloads at startup")
+	}
+	root := t.TempDir()
+	marker, err := core.SerdeJSON(core.PendingInPlaceReload{OperationID: "reload", CandidateID: "candidate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, core.FencedPendingReloadFile), marker, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// The missing candidates directory makes directory sync fail after marker removal.
+	if err := removeIncludedReload(root, "reload"); err == nil {
+		t.Fatal("expected retirement failure")
+	}
+	if _, err := os.Stat(filepath.Join(root, core.FencedPendingReloadFile)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("marker remains: %v", err)
+	}
+}
+
+func TestAcceptancePreservesIncludedReloadMarker(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows workers do not roll forward reloads at startup")
+	}
+	root := t.TempDir()
+	seedPendingLaunch(t, root, LaunchRecord{OperationID: "worker-owner-prior", BuildID: "build-a", BootInputs: "prior-inputs"})
+	var result LaunchResult
+	owner, err := WorkerRootOwnerAcquire(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Release()
+	record, err := ReadLaunchRecord(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.IncludedReloadID = "reload-operation"
+	if err := owner.writeLaunchRecord(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, core.FencedReloadCandidatesDir, "candidate"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker, err := core.SerdeJSON(core.PendingInPlaceReload{OperationID: record.IncludedReloadID, CandidateID: "candidate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicPrivateWrite(filepath.Join(root, core.FencedPendingReloadFile), marker); err != nil {
+		t.Fatal(err)
+	}
+	result, err = owner.AcceptLaunch(2, record.OperationID, record.BuildID, record.BootInputs)
+	if err != nil || result != LaunchDidAccept {
+		t.Fatalf("accept = %s, %v", result, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(root, core.FencedPendingReloadFile)); err != nil || !bytes.Equal(got, marker) {
+		t.Fatalf("included marker changed: %q, %v", got, err)
+	}
+	accepted, err := ReadLaunchRecord(root)
+	if err != nil || accepted.State != LaunchAccepted || accepted.IncludedReloadID != record.IncludedReloadID {
+		t.Fatalf("accepted = %#v, %v", accepted, err)
+	}
+}
+
+func TestPublicationIgnoresIncludedReloadMarkerAfterAcceptance(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows workers do not roll forward reloads at startup")
+	}
+	root := t.TempDir()
+	seedPendingLaunch(t, root, LaunchRecord{OperationID: "worker-owner-prior", BuildID: "build-a", BootInputs: "prior-inputs", IncludedReloadID: "reload-operation"})
+	owner, err := WorkerRootOwnerAcquire(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := owner.AcceptLaunch(1, "worker-owner-prior", "build-a", "prior-inputs")
+	owner.Release()
+	if err != nil || result != LaunchDidAccept {
+		t.Fatalf("accept = %s, %v", result, err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, core.FencedReloadCandidatesDir, "candidate"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker, err := core.SerdeJSON(core.PendingInPlaceReload{OperationID: "reload-operation", CandidateID: "candidate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicPrivateWrite(filepath.Join(root, core.FencedPendingReloadFile), marker); err != nil {
+		t.Fatal(err)
+	}
+	input := launchTestSettings("next")
+	result, err = publishFixture(root, 2, LaunchAccepted, "worker-owner-next", "build-b", input)
+	if err != nil || result != LaunchPublished {
+		t.Fatalf("publish = %s, %v", result, err)
+	}
+	record, err := ReadLaunchRecord(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloadCommitRead(t, record.BootInputs); got != string(input) {
+		t.Fatal("leftover marker incorrectly overrode sent settings")
+	}
+}
+
+func TestAcceptancePreservesMarkerAfterCandidateRetired(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows workers do not roll forward reloads at startup")
+	}
+	root := t.TempDir()
+	seedPendingLaunch(t, root, LaunchRecord{OperationID: "worker-owner-prior", BuildID: "build-a", BootInputs: "prior-inputs", IncludedReloadID: "reload-operation"})
+	if err := os.MkdirAll(filepath.Join(root, core.FencedReloadCandidatesDir, retiredCandidateName("candidate")), 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker, err := core.SerdeJSON(core.PendingInPlaceReload{OperationID: "reload-operation", CandidateID: "candidate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicPrivateWrite(filepath.Join(root, core.FencedPendingReloadFile), marker); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := WorkerRootOwnerAcquire(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Release()
+	result, err := owner.AcceptLaunch(1, "worker-owner-prior", "build-a", "prior-inputs")
+	if err != nil || result != LaunchDidAccept {
+		t.Fatalf("accept = %s, %v", result, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(root, core.FencedPendingReloadFile)); err != nil || !bytes.Equal(got, marker) {
+		t.Fatalf("included marker changed: %q, %v", got, err)
+	}
+}
+
+func TestCutoverCommittedReloadWinsSentSettings(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows workers do not roll forward reloads at startup")
+	}
+	root := t.TempDir()
+	pending := reloadCommitCopiedFixture(t, root, core.HarnessKindCodex,
+		[]byte(`{"tokens":{"account_id":"old"}}`), []byte(`{"tokens":{"account_id":"new"}}`))
+	want := reloadCommitRead(t, filepath.Join(root, core.ReloadCandidatesDir, pending.CandidateID, "launch.json"))
+	if err := commitPendingReload(root, &pending); err != nil {
+		t.Fatal(err)
+	}
+	result, err := publishFixture(root, 0, "", "worker-owner-cutover", "build-a", launchTestSettings("sent"))
+	if err != nil || result != LaunchPublished {
+		t.Fatalf("publish = %s, %v", result, err)
+	}
+	record, err := ReadLaunchRecord(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloadCommitRead(t, record.BootInputs); got != want {
+		t.Fatal("boot inputs did not preserve committed reload")
+	}
+	for _, path := range []string{filepath.Join(root, "launch.json"), filepath.Join(root, core.PendingReloadFile), filepath.Join(root, core.FencedPendingReloadFile)} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s remains after publication: %v", path, err)
+		}
+	}
+}
+
+func TestCutoverResumesAfterMovingLegacyCandidate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows workers do not roll forward reloads at startup")
+	}
+	root := t.TempDir()
+	pending := reloadCommitCopiedFixture(t, root, core.HarnessKindCodex,
+		[]byte(`{"tokens":{"account_id":"old"}}`), []byte(`{"tokens":{"account_id":"new"}}`))
+	if err := commitPendingReload(root, &pending); err != nil {
+		t.Fatal(err)
+	}
+	newDir := filepath.Join(root, core.FencedReloadCandidatesDir)
+	if err := os.MkdirAll(newDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(root, core.ReloadCandidatesDir, pending.CandidateID), filepath.Join(newDir, pending.CandidateID)); err != nil {
+		t.Fatal(err)
+	}
+	// The old worker still sees its marker, but its candidate has moved.
+	if _, err := RollForwardPendingReloadIfAny(root); err == nil {
+		t.Fatal("legacy roll-forward succeeded without its candidate")
+	}
+	result, err := publishFixture(root, 0, "", "worker-owner-resume", "build-a", launchTestSettings("sent"))
+	if err != nil || result != LaunchPublished {
+		t.Fatalf("publish = %s, %v", result, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, core.PendingReloadFile)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("legacy marker remains: %v", err)
 	}
 }
 
@@ -1423,6 +1720,105 @@ func TestReloadCommitOrphanSweepRefusesALinkedCandidatesRoot(t *testing.T) {
 // destination holds: the identity settles it before anything at the
 // destination is read, so a destination that cannot be read (a regular file
 // where the login's directory should be) does not fail the reload.
+// A restore decided on a Codex login that a native commit replaces while the
+// restore waits for the commit lock keeps the commit. The restore decides again
+// under the lock, so the grant the native commit spent is not overwritten with
+// the receipt (#1839).
+func TestReloadCommitRestoreKeepsANativeCodexCommitThatLandsWhileItWaits(t *testing.T) {
+	root := t.TempDir()
+	candidate := filepath.Join(root, "candidate")
+	home := filepath.Join(root, "home")
+	for _, directory := range []string{candidate, home} {
+		if err := os.MkdirAll(directory, 0o777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ownership := []byte(`{"version":3,"session_id":"session","profile_id":"profile","bundle_id":"bundle","target_template_id":"target"}`)
+	if err := os.WriteFile(filepath.Join(candidate, "ownership.json"), ownership, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	launch := launchConfig(home)
+	if err := launch.Write(filepath.Join(candidate, "launch.json")); err != nil {
+		t.Fatal(err)
+	}
+	// The Codex login sits at the home's root: CODEX_HOME is the home.
+	auth := filepath.Join(home, "auth.json")
+	older := reconcileCodexLogin("a", "2026-01-01T00:00:00Z")
+	if err := os.WriteFile(auth, older, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	receipt := reconcileCodexLogin("b", "2026-01-02T00:00:00Z")
+	committed := reconcileCodexLogin("c", "2026-01-03T00:00:00Z")
+	record := retiredLoginRecord{
+		OperationID: "move",
+		StoreID:     "store",
+		Login: &core.RetiredLoginSnapshot{
+			ID:                "move",
+			ProfileID:         "profile",
+			Harness:           core.HarnessKindCodex,
+			StoreID:           "store",
+			LoginRelativePath: "auth.json",
+			Bytes:             receipt,
+		},
+	}
+	manifest := core.ReloadCandidateManifest{
+		OperationID:       "move",
+		ExpectedStoreID:   "store",
+		CandidateID:       "candidate",
+		Harness:           core.HarnessKindCodex,
+		TargetProfileHome: home,
+		ClearPaths:        []string{},
+		ProtectedPaths:    []string{},
+	}
+
+	// A native Codex commit holds its lock. The restore reads the older login,
+	// decides to write the receipt, and waits for the lock.
+	commitLock, locked, err := core.TryAcquireFileLock(filepath.Join(home, "auth.json.lock"))
+	if err != nil || !locked {
+		t.Fatalf("take the commit lock: locked=%v err=%v", locked, err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- reconcileRetiredLogin(candidate, home, &record, &manifest)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	if got := reloadCommitRead(t, auth); got != string(older) {
+		t.Fatalf("the login changed while the native commit held its lock: %s", got)
+	}
+	// The native commit writes the login it refreshed while it holds the lock.
+	if err := core.AtomicWrite(auth, committed); err != nil {
+		t.Fatal(err)
+	}
+	commitLock.Drop()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the restore did not finish after the commit lock was released")
+	}
+	if got := reloadCommitRead(t, auth); got != string(committed) {
+		t.Fatalf("the login is %s, want the native commit", got)
+	}
+	entries, err := os.ReadDir(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".auth.json.") {
+			t.Fatalf("a staged login was left behind: %s", entry.Name())
+		}
+	}
+}
+
+// reconcileCodexLogin is a Codex login whose refresh token is refresh, last
+// refreshed at lastRefresh.
+func reconcileCodexLogin(refresh, lastRefresh string) []byte {
+	return []byte(fmt.Sprintf(`{"auth_mode":"chatgpt","tokens":{"access_token":"access-%s","refresh_token":%q},"last_refresh":%q}`,
+		refresh, refresh, lastRefresh))
+}
+
 func TestReloadCommitARetiredLoginOfAnotherIdentityNeverReadsTheDestination(t *testing.T) {
 	root := t.TempDir()
 	candidate := filepath.Join(root, "candidate")
@@ -1470,5 +1866,72 @@ func TestReloadCommitARetiredLoginOfAnotherIdentityNeverReadsTheDestination(t *t
 	}
 	if got := reloadCommitRead(t, filepath.Join(home, "credentials")); got != "not a directory" {
 		t.Fatal(got)
+	}
+}
+
+func TestLegacyReloadCutoverResumesAfterInterruption(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not apply committed reloads at publication")
+	}
+	for _, afterMoves := range []bool{false, true} {
+		t.Run(fmt.Sprintf("after_moves=%t", afterMoves), func(t *testing.T) {
+			root := t.TempDir()
+			pending := reloadCommitCopiedFixture(t, root, core.HarnessKindCodex, []byte(`{"tokens":{"account_id":"old"}}`), []byte(`{"tokens":{"account_id":"new"}}`))
+			want := reloadCommitRead(t, filepath.Join(root, core.ReloadCandidatesDir, pending.CandidateID, "launch.json"))
+			marker, err := core.SerdeJSON(pending)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, core.PendingReloadFile), marker, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if !afterMoves {
+				if err := os.WriteFile(filepath.Join(root, core.FencedReloadCandidatesDir), []byte("block"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				_, err := publishFixture(root, 0, "", "worker-owner-cutover", "build", launchTestSettings("input"))
+				if err == nil {
+					t.Fatal("blocked move succeeded")
+				}
+				if err := os.Remove(filepath.Join(root, core.FencedReloadCandidatesDir)); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				owner, err := WorkerRootOwnerAcquire(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = owner.writeLaunchRecord(LaunchRecord{State: LaunchCutover})
+				owner.Release()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := cutoverLegacyLaunch(root); err != nil {
+					t.Fatal(err)
+				}
+			}
+			record, err := ReadLaunchRecord(root)
+			if err != nil || record.State != LaunchCutover {
+				t.Fatalf("cutover record = %+v, %v", record, err)
+			}
+			path, err := core.CurrentLocalWorkerSettingsPath(root)
+			if err != nil || path != filepath.Join(root, core.FencedWorkerSettingsFile) {
+				t.Fatalf("settings = %s, %v", path, err)
+			}
+			result, err := publishFixture(root, record.Revision, record.State, "worker-owner-cutover", "build", launchTestSettings("input"))
+			if err != nil || result != LaunchPublished {
+				t.Fatalf("publish = %s, %v", result, err)
+			}
+			record, err = ReadLaunchRecord(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := reloadCommitRead(t, record.BootInputs); got != want {
+				t.Fatalf("boot settings %s, want %s", got, want)
+			}
+			if _, err := os.Stat(filepath.Join(root, core.PendingReloadFile)); !os.IsNotExist(err) {
+				t.Fatalf("legacy marker: %v", err)
+			}
+		})
 	}
 }

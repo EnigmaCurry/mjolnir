@@ -5,8 +5,9 @@ Build mj with the test hooks for the interruption cases and the worker
 without them, from the same checkout: `GOFLAGS=-tags=mjtesthooks
 go/scripts/build.sh` builds both (go/bin/mj and go/bin/mj-worker).
 """
+import worker_launch
+
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,10 +17,7 @@ import subprocess
 import sys
 import time
 from urllib.request import Request, urlopen
-import zipfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-import relay_control
 import reliability_lab
 
 WAIT = 120
@@ -28,8 +26,6 @@ RECOVERY_HOOKS = {
     "dead-worker-live": "origin_delta_before_live_stop",
     "dead-worker-startup": "origin_delta_after_preflight",
     "dead-worker-error": "origin_delta_after_preflight",
-    "verified-before-destroy": "origin_delta_after_close_ack",
-    "verified-before-destroy-dead-capture": "origin_delta_after_close_ack",
 }
 
 
@@ -111,6 +107,15 @@ def main():
 
         def record():
             return terminal_request("GET", f"/sessions/{session}/record")["record"]
+
+        def mirror():
+            # The session's published mirror: (generation, manifest, sealed).
+            with sqlite3.connect(f"file:{lab.data / 'mj.sqlite3'}?mode=ro", uri=True) as db:
+                row = db.execute("""SELECT m.generation, m.manifest_json,
+                    EXISTS(SELECT 1 FROM session_mirror_seals s
+                        WHERE s.session_id=m.session_id AND s.generation=m.generation)
+                    FROM session_mirrors m WHERE m.session_id=?""", (session,)).fetchone()
+            return (row[0], json.loads(row[1]), row[2]) if row else None
 
         open_fault = lab.runtime_root / "fail-harness-load"
         if args.case == "dead-worker-error":
@@ -201,20 +206,22 @@ def main():
                                "raw session to stop")
             assert launch_file.is_file(), f"launch record disappeared on suspend: {launch_file}"
             assert untracked.read_text() == "keep untracked\n"
-            with zipfile.ZipFile(stopped["checkpoint"]["archive_path"]) as archive:
-                manifest = json.loads(archive.read("manifest.json"))
-                assert manifest["schema_version"] == 15, manifest
-                repository, = manifest["repositories"]
-                assert repository["origin_delta_pack_path"] in archive.namelist()
-                delta = repository["origin_delta"]
-                assert "refs/heads/post-launch-branch" in delta["refs"], delta["refs"]
-                assert "refs/heads/pre-launch-branch" not in delta["refs"], delta["refs"]
-                assert len(delta["stash"]) == 1, delta["stash"]
+            assert stopped.get("checkpoint") is None, stopped
+            _, manifest, sealed = mirror()
+            assert sealed, "suspend generation was not sealed"
+            assert not manifest["history_only"], manifest
+            assert any(file["path"].startswith("git/") for file in manifest["files"]), manifest
 
             (lab.project / "README.md").write_text("edited while suspended\n")
             run("resume", "--session", session, "--json")
             wait_for(lambda: record()["state"] == "running", "resumed raw worker ready")
             assert (lab.project / "README.md").read_text() == "edited while suspended\n"
+            # The restored refs and stash are the ones the archive used to
+            # describe: the branch and the stash made after launch.
+            branches = git(lab.project, "branch", "--format=%(refname:short)").stdout.split()
+            assert "post-launch-branch" in branches, branches
+            stashes = git(lab.project, "stash", "list", "--format=%gs").stdout
+            assert "post-launch stash" in stashes, stashes
 
             run("destroy", "--session", session)
             session = None
@@ -246,17 +253,12 @@ def main():
             tracked.write_text("workspace changes intentionally discarded\n")
             external = lab.runtime_root / "external-worktree"
             git(checkout, "worktree", "add", "--detach", external)
+            # An unlocked external worktree is captured in place, so only a
+            # locked one is unrepresented Git state.
+            git(checkout, "worktree", "lock", "--reason", "origin-delta fixture", external)
             blocked = json.loads(run("suspend", "--session", session, "--dry-run", "--json").stdout)
             kinds = {blocker["kind"] for blocker in blocked["blockers"]}
             assert {"hidden_tracked_edits", "unrepresented_git_state"} <= kinds, blocked
-            def mirror():
-                with sqlite3.connect(f"file:{lab.data / 'mj.sqlite3'}?mode=ro", uri=True) as db:
-                    row = db.execute("""SELECT m.generation, m.manifest_json,
-                        EXISTS(SELECT 1 FROM session_mirror_seals s
-                            WHERE s.session_id=m.session_id AND s.generation=m.generation)
-                        FROM session_mirrors m WHERE m.session_id=?""", (session,)).fetchone()
-                return (row[0], json.loads(row[1]), row[2]) if row else None
-
             prior = wait_for(lambda: m if (m := mirror()) and
                              any(f["path"].startswith("git/") for f in m[1]["files"]) else None,
                              "periodic Git mirror before history-only suspend")
@@ -357,10 +359,10 @@ with open(sys.argv[2], "r+b", buffering=0) as tracked:
 
             hook_reached = lab.hooks / f"{lab.hook_name}.reached"
 
-            def pause_suspend():
+            def pause_suspend(*flags):
                 checkpoint_hook.unlink(missing_ok=True)
                 hook_reached.unlink(missing_ok=True)
-                run("suspend", "--session", session)
+                run("suspend", "--session", session, *flags)
                 wait_for(hook_reached.exists, lab.hook_name)
                 assert hook_reached.read_text().strip() == f"pid={daemon_pid()}"
                 row = record()
@@ -386,12 +388,11 @@ with open(sys.argv[2], "r+b", buffering=0) as tracked:
                 )
                 open_fault.touch()
                 result = subprocess.run(
-                    [str(root / "hel"), "worker", "run", "--root", str(root),
-                     "--config", str(root / "launch.json")],
+                    worker_launch.argv(root / "hel", root, root / worker_launch.layout(root)["settings"], env=env),
                     env=env, capture_output=True, text=True, timeout=WAIT,
                 )
                 assert result.returncode != 0, result
-                exit_record = json.loads((root / "worker-exit.json").read_bytes())
+                exit_record = json.loads((root / worker_launch.layout(root)["exit"]).read_bytes())
                 assert "injected Suspend fixture load failure" in exit_record["harness_startup_failure"]["message"], exit_record
                 open_fault.unlink()
                 run("workspaces", "list", "--json")
@@ -462,45 +463,18 @@ with open(sys.argv[2], "r+b", buffering=0) as tracked:
             opens = harness_opens()
             old_daemon = daemon_pid()
             old_worker = worker_pid() if not retry_error else None
-            closing = pause_suspend()
-            checkpoint = closing.get("checkpoint")
-            dead_capture = args.case == "verified-before-destroy-dead-capture"
-            if dead_capture or args.case == "verified-before-destroy":
-                assert checkpoint is not None, closing
-                archive = Path(checkpoint["archive_path"])
-                assert hashlib.sha256(archive.read_bytes()).hexdigest() == checkpoint["sha256"]
-                capture_pid = worker_pid()
-                assert capture_pid != old_worker
-                assert json.loads((root / "launch.json").read_text())["run_mode"] == "checkpoint_only"
-                relay = relay_control.inspect_relay(root, args.worker.resolve(), "summary")
-                assert relay["execution"] in {"closing", "closed"}, relay["execution"]
-                if dead_capture:
-                    kill_owned(capture_pid)
+            # The live race suspends a running turn, which the API refuses
+            # unless the caller interrupts it.
+            closing = pause_suspend("--interrupt") if live_race else pause_suspend()
+            assert closing.get("checkpoint") is None, closing
+            if old_worker is not None:
+                kill_owned(old_worker)
+            if args.case == "dead-worker-startup":
                 kill_owned(old_daemon)
-                if dead_capture:
-                    # A recovered cancellation may still have a durable restart
-                    # intent, but the relay has already committed Close.
-                    accepted = json.loads((root / "suspend-operation.json").read_text())
-                    operation = accepted["operation"] if isinstance(accepted, dict) else accepted
-                    (root / "suspend-restart.json").write_text(json.dumps({
-                        "operation": operation,
-                        "error": "suspend was cancelled",
-                    }))
-                    # This process gained access after Close was acknowledged.
-                    # Teardown must leave it alone.
-                    holder = start_checkout_holder()
-                    assert holder.poll() is None
                 restart_daemon(old_daemon)
             else:
-                assert checkpoint is None, closing
-                if old_worker is not None:
-                    kill_owned(old_worker)
-                if args.case == "dead-worker-startup":
-                    kill_owned(old_daemon)
-                    restart_daemon(old_daemon)
-                else:
-                    checkpoint_hook.touch()
-                    assert daemon_pid() == old_daemon
+                checkpoint_hook.touch()
+                assert daemon_pid() == old_daemon
 
             def stopped_record():
                 row = record()
@@ -510,33 +484,16 @@ with open(sys.argv[2], "r+b", buffering=0) as tracked:
             stopped = wait_for(stopped_record, "interrupted Suspend to complete")
             assert not stopped.get("last_error") and not stopped.get("last_checkpoint_error"), stopped
             assert not checkout.exists(), checkout
-            if dead_capture:
-                assert holder.poll() is None, "sealed cleanup signalled the unrelated holder"
-                assert not root.exists(), root
             assert writer.wait(timeout=WAIT) < 0, "capture left the marked writer running"
             assert harness_opens() == opens, harness_opens()
-            saved = stopped["checkpoint"]
-            archive = Path(saved["archive_path"])
-            assert hashlib.sha256(archive.read_bytes()).hexdigest() == saved["sha256"]
-            assert set(archive.parent.glob("*.zip")) == {archive}
-            with zipfile.ZipFile(archive) as bundle:
-                canonical = json.loads(bundle.read("canonical/session.json"))
-            assert canonical["event_frontier"] == saved["event_frontier"]
-            assert journal_marker in json.dumps(canonical["transcript"])
-            if checkpoint is not None:
-                assert saved == checkpoint, (saved, checkpoint)
-                daemon_logs = lab.data / "logs"
-                exports = [line for log in daemon_logs.glob("mj-daemon-*.log")
-                           for line in log.read_text().splitlines()
-                           if session in line and "checkpoint archive exported on the target" in line]
-                assert len(exports) == 1, exports
-                if not dead_capture:
-                    pid = daemon_pid()
-                    replacement_logs = list(daemon_logs.glob(f"mj-daemon-*-{pid}.log")) + [p for p in daemon_logs.glob(f"mj-daemon-*-{pid}.[0-9]*.log") if p.stem.rsplit(".", 1)[-1].isdigit()]
-                    assert replacement_logs, "replacement daemon log missing"
-                    starts = [line for log in replacement_logs for line in log.read_text().splitlines()
-                              if session in line and "start detached Mjolnir worker" in line]
-                    assert not starts, starts
+            # Suspend publishes a mirror generation and writes no archive.
+            # Resume restores that generation; the restored content is
+            # checked after resume below.
+            assert stopped.get("checkpoint") is None, stopped
+            _, manifest, sealed = mirror()
+            assert sealed, "suspend generation was not sealed"
+            assert not manifest["history_only"], manifest
+            assert any(file["path"].startswith("git/") for file in manifest["files"]), manifest
             if live_race:
                 assert not acp_requests({"session/cancel"}), "dead prompt was treated as a live CancelTurn"
             run("resume", "--session", session, "--queue", "start", "--json")
@@ -666,12 +623,11 @@ while True:
         stopped = wait_for(lambda: row if (row := record())["state"] == "stopped" else None,
                            "session to stop")
         assert not checkout.exists(), str(checkout)
-        with zipfile.ZipFile(stopped["checkpoint"]["archive_path"]) as archive:
-            manifest = json.loads(archive.read("manifest.json"))
-            assert manifest["schema_version"] == 15, manifest
-            repository, = manifest["repositories"]
-            assert repository["origin_delta_pack_path"] in archive.namelist()
-            assert "untracked_tar_path" not in repository
+        assert stopped.get("checkpoint") is None, stopped
+        _, manifest, sealed = mirror()
+        assert sealed, "suspend generation was not sealed"
+        assert not manifest["history_only"], manifest
+        assert any(file["path"].startswith("git/") for file in manifest["files"]), manifest
 
         run("resume", "--session", session, "--json")
         wait_for(lambda: record()["state"] == "running", "resumed worker ready")

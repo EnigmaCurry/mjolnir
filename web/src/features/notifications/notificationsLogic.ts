@@ -80,14 +80,14 @@ export function notificationsIgnored(row: SessionRow): boolean {
 /**
  * Whether the session has a live vanilla elicitation waiting for the person.
  * The daemon is the single owner of this fact: it publishes
- * `notification_card.form` with source `elicitation` only for a person-owned
+ * `notification_card.has_decision_form` only for a person-owned
  * elicitation (on the holder, or on an unmuted ancestor when the holder is a
  * muted subagent). Pending-elicitation counts alone must not be trusted — a
  * subagent whose elicitation routes to its parent still carries them, with
  * no form published. A muted session's elicitation is not shown.
  */
 export function hasLiveElicitation(row: SessionRow): boolean {
-  return !notificationsIgnored(row) && row.notification_card?.form?.source === 'elicitation';
+  return !notificationsIgnored(row) && row.notification_card?.has_decision_form === true;
 }
 
 /** When the live elicitation was raised; the key Decisions orders it by. */
@@ -205,6 +205,19 @@ export function visibleDecisionCards(
 export type PriorityEntry =
   | { kind: 'decision'; id: string; timestampMs: number; card: DecisionCard }
   | { kind: 'notification'; id: string; timestampMs: number; item: InboxItem };
+
+/** The Activity feed shared by the web view and desktop navigation. */
+export function selectPriorityEntries(state: {
+  sessionsById: Record<string, SessionRow>;
+  decisionCards: readonly DecisionCard[];
+  acceptedDismissals: Record<string, AcceptedDismissal>;
+}) {
+  const rows = Object.values(state.sessionsById);
+  const rowMap = new Map(rows.map(row => [row.id, row]));
+  const visibleCards = visibleDecisionCards(state.decisionCards, rowMap);
+  const items = inboxItems(rows, state.acceptedDismissals);
+  return { rows, rowMap, visibleCards, items, entries: priorityEntries(items, visibleCards) };
+}
 
 /**
  * The unified Priority feed, newest first. Ties put Decision Cards before
@@ -379,4 +392,12 @@ export function openRouteFor(row: SessionRow): 'conversation' | 'resume' {
   if (row.lifecycle === 'suspended') return 'resume';
   if (!row.capabilities.open && row.lifecycle !== 'live') return 'resume';
   return 'conversation';
+}
+
+/** The Activity card and desktop Send & Next open the same destination. */
+export function priorityDestination(row: SessionRow) {
+  if (openRouteFor(row) === 'resume' && row.workspace_id) {
+    return { name: 'resume', workspaceId: row.workspace_id, sessionId: row.id, from: 'priority' } as const;
+  }
+  return { name: 'conversation', sessionId: row.id, from: 'priority' } as const;
 }

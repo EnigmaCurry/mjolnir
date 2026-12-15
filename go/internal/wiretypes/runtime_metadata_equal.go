@@ -68,6 +68,7 @@ func (m *RuntimeMetadata) Equal(other *RuntimeMetadata) bool {
 		launchPreferencesEqual(&m.LaunchPreferences, &other.LaunchPreferences) &&
 		maps.Equal(m.WorkspaceNames, other.WorkspaceNames) &&
 		slices.Equal(m.Workspaces, other.Workspaces) &&
+		m.DefaultWorkspaceExists == other.DefaultWorkspaceExists &&
 		sliceEqual(m.Lifecycles, other.Lifecycles, runtimeLifecycleEqual) &&
 		sliceEqual(m.Reviews, other.Reviews, runtimeReviewEqual) &&
 		// What a notice says on the wire; Words is the same sentence in pieces
@@ -219,7 +220,7 @@ func subagentPolicyEqual(a, b *core.SubagentPolicy) bool {
 		if x == nil || y == nil {
 			return x == y
 		}
-		return x.Model == y.Model && optionalEqual(x.Effort, y.Effort)
+		return x.Equal(*y)
 	}
 	return a.Orchestrators == b.Orchestrators &&
 		choice(a.Straightforward, b.Straightforward) && choice(a.Subtle, b.Subtle)

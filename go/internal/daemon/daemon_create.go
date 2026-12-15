@@ -23,6 +23,7 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
 	"github.com/BrokkAi/mjolnir/go/internal/sessiontypes"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
+	"github.com/BrokkAi/mjolnir/go/internal/targets"
 	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 	"github.com/BrokkAi/mjolnir/go/internal/workerlaunch"
 	"github.com/BrokkAi/mjolnir/go/internal/workerstaging"
@@ -37,6 +38,8 @@ const (
 
 // How long creating a parent's report root on its target may take.
 const reportRootTimeout time.Duration = 60 * time.Second
+
+var orchestratorRegisteredTestHook atomic.Pointer[func(context.Context)]
 
 func (r *RuntimeState) startCreateSession(ctx context.Context, request client.CreateSessionRequest) (client.RegisteredSession, error) {
 	return r.startCreateSessionWithDefaults(ctx, request, createDefaultsInteractive)
@@ -148,7 +151,11 @@ func (r *RuntimeState) startCreateSessionWithDefaults(ctx context.Context, reque
 			applyChosenProfile(&request, selected.ProfileID)
 		}
 	}
-	registered, _, warning, err := r.startCreateSessionInner(ctx, request, NewLifecycleControl(), nil, defaults, request.ProviderOfProfile != nil)
+	var expectedHarness *core.HarnessKind
+	if primary != nil {
+		expectedHarness = core.CloneHarness(&primary.selected.SelectedHarness)
+	}
+	registered, _, warning, err := r.startCreateSessionInner(ctx, request, NewLifecycleControl(), nil, defaults, request.ProviderOfProfile != nil, expectedHarness)
 	if err != nil {
 		return client.RegisteredSession{}, err
 	}
@@ -193,17 +200,6 @@ func (r *RuntimeState) startOrchestratorSession(ctx context.Context, parentID st
 	}
 	if existing != nil {
 		session, found := r.SessionRecord(existing.ChildSessionID)
-		if found && session.State == core.SessionStateProvisioning {
-			if _, err := blocking(ctx, func() (struct{}, error) {
-				loaded, err := controller.ControllerLoad()
-				if err != nil {
-					return struct{}{}, err
-				}
-				return struct{}{}, loaded.RequireChildReportSession(existing.ChildSessionID)
-			}); err != nil {
-				return core.SubagentRecord{}, err
-			}
-		}
 		if err := r.finishSubagentRegistration(ctx, existing, !found || session.State == core.SessionStateProvisioning, false); err != nil {
 			return core.SubagentRecord{}, err
 		}
@@ -244,7 +240,7 @@ func (r *RuntimeState) startOrchestratorSession(ctx context.Context, parentID st
 	if err != nil {
 		return core.SubagentRecord{}, err
 	}
-	if err := core.RequireChildReportTarget(template.HostOS()); err != nil {
+	if err := controller.RequireManagedCloneTarget(template); err != nil {
 		return core.SubagentRecord{}, err
 	}
 	bare := core.IsBareProjectTarget(template)
@@ -364,6 +360,7 @@ func (r *RuntimeState) startOrchestratorSession(ctx context.Context, parentID st
 		}
 		reservation = selected.Reservation
 		chosen := store.PreparedSpawn{
+			Harness:   &selected.SelectedHarness,
 			ProfileID: selected.ProfileID,
 			Model:     selected.Model,
 			Effort:    selected.Effort,
@@ -426,6 +423,7 @@ func (r *RuntimeState) startOrchestratorSession(ctx context.Context, parentID st
 			ReviewerLaunch:      nil,
 			ParentSessionID:     parentID,
 			TaskName:            taskName,
+			ExpectedHarness:     selection.Harness,
 			ProfileID:           selection.ProfileID,
 			Model:               &model,
 			Effort:              selection.Effort,
@@ -449,6 +447,7 @@ func (r *RuntimeState) startOrchestratorSession(ctx context.Context, parentID st
 	}
 	reservation.CommitSession(&relation.ChildSessionID)
 	capacity.Drop()
+	runSuspendTestHook(ctx, &orchestratorRegisteredTestHook)
 	if err := r.finishSubagentRegistration(ctx, &relation, true, true); err != nil {
 		return core.SubagentRecord{}, err
 	}
@@ -462,8 +461,128 @@ func (r *RuntimeState) startOrchestratorSession(ctx context.Context, parentID st
 // owns. One match on that stretch moves such a child to `Error`, so the
 // parent sees a failed child and the oracle's one-live-oracle rule frees
 // its slot.
+// childReportPreparation identifies the host and the record whose target was prepared.
+type childReportPreparation struct {
+	sessionID string
+	locator   *core.TargetsTargetLocator
+}
+
+func childReportLocation(loaded *controller.Controller, request sessiontypes.RegisterSubagentRequest) (childReportPreparation, error) {
+	existing, err := store.LookupSubagentRequest(request.ParentSessionID, request.Kind.RequestKey(request.RequestKey))
+	if err != nil {
+		return childReportPreparation{}, err
+	}
+	id := request.ParentSessionID
+	if existing != nil {
+		child := loaded.State.Sessions.GetShared(existing.ChildSessionID)
+		if child == nil || child.State != core.SessionStateProvisioning {
+			return childReportPreparation{}, nil
+		}
+		id = existing.ChildSessionID
+	}
+	reportBearing := request.Kind != core.SubagentKindReviewer || request.ReportRoot != nil
+	if !reportBearing && existing != nil {
+		report, err := store.LoadSubagentReport(existing.ChildSessionID)
+		if err != nil {
+			return childReportPreparation{}, err
+		}
+		reportBearing = report.ReportDir != nil
+	}
+	if !reportBearing {
+		return childReportPreparation{}, nil
+	}
+	session := loaded.State.Sessions.GetShared(id)
+	if session == nil {
+		return childReportPreparation{}, nil
+	}
+	if session.Target == nil {
+		return childReportPreparation{sessionID: id, locator: windowsCreateDestination(loaded, id)}, nil
+	}
+	backend, err := targets.BackendLocator(session.Target, session, &loaded.Config)
+	if err != nil {
+		return childReportPreparation{}, err
+	}
+	windows, ok := targets.WindowsTargetOf(&backend)
+	if !ok || windows.Local() {
+		return childReportPreparation{sessionID: id}, nil
+	}
+	return childReportPreparation{sessionID: id, locator: &backend}, nil
+}
+
+func sameChildReportHost(a, b childReportPreparation) bool {
+	if a.sessionID != b.sessionID {
+		return false
+	}
+	if a.locator == nil || b.locator == nil {
+		return a.locator == nil && b.locator == nil
+	}
+	return reflect.DeepEqual(a.locator.SSH, b.locator.SSH)
+}
+
+func prepareChildReportHost(ctx context.Context, request sessiontypes.RegisterSubagentRequest) (childReportPreparation, error) {
+	for {
+		location, err := blocking(ctx, func() (childReportPreparation, error) {
+			loaded, err := controller.ControllerLoad()
+			if err != nil {
+				return childReportPreparation{}, err
+			}
+			return childReportLocation(&loaded, request)
+		})
+		if err != nil {
+			return childReportPreparation{}, err
+		}
+		if location.locator != nil {
+			_, err = prepareWindowsBeforeAdmission(ctx, nil, nil, 0, false, func(ctx context.Context, executor core.CancellableProcessExecutor) (struct{}, error) {
+				return struct{}{}, workerstaging.PrepareWindowsCleanupWorker(ctx, executor, location.locator)
+			})
+		}
+		current, checkErr := blocking(ctx, func() (childReportPreparation, error) {
+			loaded, loadErr := controller.ControllerLoad()
+			if loadErr != nil {
+				return childReportPreparation{}, loadErr
+			}
+			return childReportLocation(&loaded, request)
+		})
+		if checkErr != nil {
+			return childReportPreparation{}, checkErr
+		}
+		if !sameChildReportHost(location, current) {
+			continue
+		}
+		return location, err
+	}
+}
+
 func (r *RuntimeState) StartSubagentSession(ctx context.Context, request sessiontypes.RegisterSubagentRequest) (core.SubagentRecord, error) {
-	upgradeWork, err := core.UpgradeActivity("subagent admission")
+	for {
+		prepared, err := prepareChildReportHost(ctx, request)
+		if err != nil {
+			return core.SubagentRecord{}, err
+		}
+		relation, err := r.startSubagentSessionPrepared(ctx, request, prepared)
+		if errors.Is(err, errWindowsCreateDestinationChanged) {
+			continue
+		}
+		return relation, err
+	}
+}
+
+func (r *RuntimeState) startSubagentSessionPrepared(ctx context.Context, request sessiontypes.RegisterSubagentRequest, prepared childReportPreparation) (core.SubagentRecord, error) {
+	// A registered child already owns durable work that must still finish
+	// scheduling during handoff. New registrations must not enter the gate
+	// after it starts draining.
+	existing, err := blocking(ctx, func() (*core.SubagentRecord, error) {
+		return store.LookupSubagentRequest(request.ParentSessionID, request.Kind.RequestKey(request.RequestKey))
+	})
+	if err != nil {
+		return core.SubagentRecord{}, err
+	}
+	var upgradeWork *core.UpgradeWork
+	if existing != nil {
+		upgradeWork, err = core.UpgradeActivity("subagent admission")
+	} else {
+		upgradeWork, err = core.UpgradeActivityUnlessDraining("subagent admission")
+	}
 	if err != nil {
 		return core.SubagentRecord{}, err
 	}
@@ -479,6 +598,7 @@ func (r *RuntimeState) StartSubagentSession(ctx context.Context, request session
 			defer gate.RUnlock()
 		}
 	}
+	existingAtAdmission := existing != nil
 	type registration struct {
 		relation          core.SubagentRecord
 		needsProvisioning bool
@@ -489,6 +609,13 @@ func (r *RuntimeState) StartSubagentSession(ctx context.Context, request session
 		if err != nil {
 			return registration{}, err
 		}
+		current, err := childReportLocation(&loaded, request)
+		if err != nil {
+			return registration{}, err
+		}
+		if !sameChildReportHost(prepared, current) {
+			return registration{}, errWindowsCreateDestinationChanged
+		}
 		existing, err := store.LookupSubagentRequest(request.ParentSessionID, request.Kind.RequestKey(request.RequestKey))
 		if err != nil {
 			return registration{}, err
@@ -496,19 +623,6 @@ func (r *RuntimeState) StartSubagentSession(ctx context.Context, request session
 		if existing != nil {
 			child := loaded.State.Sessions.GetShared(existing.ChildSessionID)
 			needsProvisioning := child != nil && child.State == core.SessionStateProvisioning
-			reportBearing := request.Kind != core.SubagentKindReviewer || request.ReportRoot != nil
-			if needsProvisioning && !reportBearing {
-				report, err := store.LoadSubagentReport(existing.ChildSessionID)
-				if err != nil {
-					return registration{}, err
-				}
-				reportBearing = report.ReportDir != nil
-			}
-			if needsProvisioning && reportBearing {
-				if err := loaded.RequireChildReportSession(existing.ChildSessionID); err != nil {
-					return registration{}, err
-				}
-			}
 			if needsProvisioning {
 				if err := controller.RecoverRegisteredSubagentStartup(existing, request.FastMode); err != nil {
 					return registration{}, err
@@ -516,14 +630,14 @@ func (r *RuntimeState) StartSubagentSession(ctx context.Context, request session
 			}
 			return registration{relation: *existing, needsProvisioning: needsProvisioning, registeredHere: false}, nil
 		}
+		// The replay observed before admission vanished. Re-evaluate admission
+		// before this attempt can become a new registration.
+		if existingAtAdmission {
+			return registration{}, errWindowsCreateDestinationChanged
+		}
 		// The parent's report root is made before the child exists, so the
 		// child's first prompt can name its own directory under it. A
 		// request run again after a restart finds the same root.
-		if request.Kind == core.SubagentKindReviewer && request.ReportRoot != nil {
-			if err := loaded.RequireChildReportSession(request.ParentSessionID); err != nil {
-				return registration{}, err
-			}
-		}
 		executor := core.CancellableProcessExecutorWithTimeout(reportRootTimeout)
 		if request.Kind != core.SubagentKindReviewer {
 			root, err := loaded.PrepareSubagentReportRoot(request.ParentSessionID, &executor)
@@ -674,8 +788,8 @@ func (r *RuntimeState) startReviewerChild(ctx context.Context, child string) err
 	return err
 }
 
-func (r *RuntimeState) StartCreateSessionControlled(ctx context.Context, request client.CreateSessionRequest, control LifecycleControl, publication *async.OneshotReceiver[async.Result[struct{}]]) (client.RegisteredSession, *string, *string, error) {
-	return r.startCreateSessionInner(ctx, request, control, publication, createDefaultsInteractive, false)
+func (r *RuntimeState) StartCreateSessionControlled(ctx context.Context, request client.CreateSessionRequest, control LifecycleControl, publication *async.OneshotReceiver[async.Result[struct{}]], expectedHarness *core.HarnessKind) (client.RegisteredSession, *string, *string, error) {
+	return r.startCreateSessionInner(ctx, request, control, publication, createDefaultsInteractive, false, expectedHarness)
 }
 
 // What the registration step read before the session exists: the
@@ -695,7 +809,7 @@ type createRegistration struct {
 	reviewNotice *string
 }
 
-func (r *RuntimeState) startCreateSessionInner(ctx context.Context, request client.CreateSessionRequest, control LifecycleControl, publication *async.OneshotReceiver[async.Result[struct{}]], defaults createDefaults, downgradeDelegation bool) (client.RegisteredSession, *string, *string, error) {
+func (r *RuntimeState) startCreateSessionInner(ctx context.Context, request client.CreateSessionRequest, control LifecycleControl, publication *async.OneshotReceiver[async.Result[struct{}]], defaults createDefaults, downgradeDelegation bool, expectedHarness *core.HarnessKind) (client.RegisteredSession, *string, *string, error) {
 	// The registration step is the one the publication's owner waits on: an
 	// admission refused before a create owns the receiver drops it here, as
 	// Rust drops it with the failed future.
@@ -741,6 +855,11 @@ func (r *RuntimeState) startCreateSessionInner(ctx context.Context, request clie
 		return client.RegisteredSession{}, nil, nil, err
 	}
 	config, kind, providerKey, remembered := inputs.config, inputs.kind, inputs.providerKey, inputs.remembered
+	validationRelease, err := r.acquireEc2AdmissionGuard(&config, request.TargetTemplateID)
+	if err != nil {
+		return client.RegisteredSession{}, nil, nil, err
+	}
+	validationRelease()
 	explicitPolicy := request.Subagents != nil
 	var policy core.SubagentPolicy
 	switch {
@@ -858,12 +977,26 @@ prepareDestination:
 		if err != nil {
 			return createRegistration{}, err
 		}
+		if expectedHarness != nil {
+			profile, err := loaded.Config.NamedProfile(request.ProfileID)
+			if err != nil {
+				return createRegistration{}, err
+			}
+			if profile.Kind != *expectedHarness {
+				return createRegistration{}, fmt.Errorf("profile %s harness changed from %s to %s", request.ProfileID, *expectedHarness, profile.Kind)
+			}
+		}
 		if preparedTarget != nil {
 			preparedTarget.apply(&loaded.Config)
 		} else if template, ok := loaded.Config.Targets[request.TargetTemplateID].(core.TargetTemplateSshBare); ok && template.SSH.Os.IsWindows() {
 			retryConfig = loaded.Config
 			return createRegistration{}, unpreparedWindows
 		}
+		releaseEc2Admission, err := r.acquireEc2AdmissionGuard(&loaded.Config, request.TargetTemplateID)
+		if err != nil {
+			return createRegistration{}, err
+		}
+		defer releaseEc2Admission()
 		pathExecutor := control.executor().WithDeadline(30 * time.Second)
 		var projectDirectory *string
 		if request.ProjectDirectory != nil {
@@ -1003,6 +1136,18 @@ prepareDestination:
 // starting a second one.
 func (r *RuntimeState) startCreateLifecycle(ctx context.Context, sessionID string, control LifecycleControl, inputs createInputs, recoveryOperation *string) error {
 	if recoveryOperation != nil {
+		snapshot, err := controller.ControllerLoad()
+		if err != nil {
+			return err
+		}
+		record := snapshot.State.Sessions.GetShared(sessionID)
+		if record != nil {
+			release, err := r.acquireEc2AdmissionGuard(&snapshot.Config, record.TargetTemplateID)
+			if err != nil {
+				return err
+			}
+			release()
+		}
 		var hosts windowsCreateHostInventory
 		if inputs.preparedWindowsHosts != nil {
 			hosts = *inputs.preparedWindowsHosts
@@ -1264,6 +1409,16 @@ func (r *RuntimeState) runAdmittedCreate(ctx context.Context, sessionID string, 
 		return nil, loaded.err
 	}
 	loadedState := loaded.controller
+	if record := loadedState.State.Sessions.GetShared(sessionID); record != nil {
+		release, admissionErr := r.acquireEc2AdmissionGuard(&loadedState.Config, record.TargetTemplateID)
+		if admissionErr != nil {
+			if err := loadedState.FailInterruptedCreate(ctx, sessionID, admissionErr); err != nil {
+				return nil, err
+			}
+			return daemonLifecycleResultDone{}, nil
+		}
+		defer release()
+	}
 	// Recovery may already have settled this registration before
 	// admission; replay never provisions a finished session. A
 	// recovering create is checked by its reset instead.
@@ -1388,9 +1543,27 @@ func matchesCreateIntent(sessionID, operationID string) (bool, error) {
 	return false, nil
 }
 
+// joinStartupCreateRecovery waits for detached Windows create-recovery tasks
+// to finish, or for ctx to end.
+func (r *RuntimeState) joinStartupCreateRecovery(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		r.startupCreateRecovery.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // Recover the bootstrap snapshot once, after startup admission is released.
 func (r *RuntimeState) recoverWindowsCreate(ctx, shutdown context.Context, id, operationID string, inputs createInputs, start recoveredCreateStarter) {
+	r.startupCreateRecovery.Add(1)
 	goLogged("recover Windows create", func() {
+		defer r.startupCreateRecovery.Done()
 		err := afterStartupWindowsCleanupRecovery(ctx, shutdown, func(recoveryCtx context.Context) error {
 			gate := r.sessionGate()
 			changed := gate.Subscribe()
@@ -1465,9 +1638,10 @@ func (r *RuntimeState) recoverWindowsCreate(ctx, shutdown context.Context, id, o
 			if err != nil {
 				return err
 			}
-			started.destroyAdmission.Release()
-			started.result.Close()
-			return nil
+			defer started.destroyAdmission.Release()
+			defer started.result.Close()
+			_, err = runtimeStateWaitLifecycleResult(context.Background(), started.result)
+			return err
 		})
 		if err != nil && !errors.Is(err, context.Canceled) {
 			slog.Warn("could not settle interrupted create", "session_id", id, "error", err)
@@ -1530,7 +1704,8 @@ func (r *RuntimeState) recoverCreatesUsing(ctx, shutdown context.Context, intent
 			continue
 		}
 		if err := start(ctx, id, NewLifecycleControl(), inputs, &operationID); err != nil {
-			if errors.Is(err, errWindowsCreateDestinationChanged) {
+			var ec2Refusal *ec2AdmissionError
+			if errors.Is(err, errWindowsCreateDestinationChanged) || errors.As(err, &ec2Refusal) {
 				// This session's replay failed before admission; settle it
 				// after startup instead of failing the whole daemon bootstrap.
 				r.recoverWindowsCreate(ctx, shutdown, id, operationID, inputs,

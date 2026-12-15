@@ -47,6 +47,9 @@ func TestWorkerCrashFilesFollowTheAttemptAcrossTheLoginReexec(t *testing.T) {
 				t.Fatalf("%s has no crash header: %q %v", path, line, err)
 			}
 			attempt := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), "worker-crash-"), ".txt")
+			if header.Capture != "upload" || header.Consent != strings.Repeat("a", 32) {
+				t.Fatalf("crash capture did not survive re-exec: %+v", header)
+			}
 			if header.Launch != attempt {
 				t.Fatalf("%s names attempt %q", path, header.Launch)
 			}
@@ -55,7 +58,15 @@ func TestWorkerCrashFilesFollowTheAttemptAcrossTheLoginReexec(t *testing.T) {
 		return found
 	}
 
-	reexecuted := startRealWorker(t, root, scratch)
+	t.Setenv(core.WorkerTelemetryCapture, "")
+	t.Setenv(core.WorkerTelemetryConsent, "")
+	if err := os.Unsetenv(core.WorkerTelemetryCapture); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Unsetenv(core.WorkerTelemetryConsent); err != nil {
+		t.Fatal(err)
+	}
+	reexecuted := startRealWorker(t, root, scratch, map[string]any{core.WorkerTelemetryCapture: "upload", core.WorkerTelemetryConsent: strings.Repeat("a", 32)})
 	cleanup(t, []int{reexecuted.Process.Pid}, nil)
 	waitFor(t, filepath.Join(root, "control.sock"))
 	first := attempts(true)
@@ -67,7 +78,7 @@ func TestWorkerCrashFilesFollowTheAttemptAcrossTheLoginReexec(t *testing.T) {
 	}
 	_ = reexecuted.Wait()
 
-	ready := exec.Command(workerExecutable, "--login-environment-ready", "worker", "run", "--root", root, "--config", filepath.Join(scratch, "launch.json"))
+	ready := exec.Command(workerExecutable, append([]string{"--login-environment-ready"}, publishTestLaunch(t, root, filepath.Join(scratch, "launch.json"))...)...)
 	ready.Env = append(os.Environ(), "MJ_INSTANCE=qa-worker-stop")
 	if err := core.SpawnChild(ready); err != nil {
 		t.Fatalf("start worker: %v", err)

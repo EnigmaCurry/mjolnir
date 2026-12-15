@@ -26,6 +26,7 @@ var RootGroups = []struct {
 	{"Sessions", []string{"guardian", "review", "subagents", "mcp", "sessionwiki", "phone"}},
 	{"Display", []string{"interface", "notify", "advanced"}},
 	{"Privacy", []string{"jev"}},
+	{"Privacy", []string{"telemetry"}},
 }
 
 // PageRow is a row of a settings page. The first page puts a heading above
@@ -176,10 +177,11 @@ func VisiblePaths(path []string, value any) [][]string {
 			{"subagents", "straightforward"},
 			{"subagents", "subtle"},
 			{"subagents", "oracle"},
+			{"subagents", "oracle_mode"},
 		}
 		for _, child := range VisibleKeys(path, value) {
 			switch child {
-			case "max_concurrent", "primary", "straightforward", "subtle", "oracle":
+			case "max_concurrent", "primary", "straightforward", "subtle", "oracle", "oracle_mode":
 				continue
 			}
 			fields = append(fields, []string{"subagents", child})
@@ -204,10 +206,12 @@ func RowPage(path []string) []string {
 // HiddenKey: settings that exist in the stored shape but have no meaning on
 // this entry, so showing them would invite a value that does nothing.
 func HiddenKey(path []string, value any, key string) bool {
-	if key == "_subagent_options" || key == "_reviewer_options" {
+	if key == "_subagent_options" || key == "_reviewer_options" || key == "_keep_s3_ec2" {
 		return true
 	}
 	switch {
+	case key == "harness" && modelRowPath(path):
+		return true
 	// A legacy per-profile table, read but never saved: not a setting.
 	// Fields of other profile kinds never appear: each kind's defaults list
 	// only its own (Defaults).
@@ -227,6 +231,9 @@ func HiddenKey(path []string, value any, key string) bool {
 		}
 		_, offered := targetMemoryHardLimitDefault(kind)
 		return !offered
+	case settingsPathIs(path, "targets", "*") && (key == "keep_s3" || key == "keep_bucket"):
+		enabled, _ := settingsBool(settingsGet(value, "_keep_s3_ec2"))
+		return !enabled
 	// Approvals are a remote-machine setting: a bare runtime here always uses
 	// the configured approvals.
 	case settingsPathIs(path, "targets", "*"):

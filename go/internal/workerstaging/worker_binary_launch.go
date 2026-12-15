@@ -34,6 +34,8 @@ type WorkerFilePreparationKind int
 // WorkerFilePreparation). OperationID, ExpectedStoreID, CandidateID and
 // WorkerProtocol are set only for WorkerFilePreparationStageCandidate.
 type WorkerFilePreparation struct {
+	// BinaryInstalled means this operation already installed its current worker.
+	BinaryInstalled bool
 	Kind            WorkerFilePreparationKind
 	OperationID     string
 	ExpectedStoreID string
@@ -194,6 +196,7 @@ func WorkerWorkspaceForRecovery(backend *core.TargetsTargetLocator, directory st
 	case core.TargetsTargetLocatorSshBare, core.TargetsTargetLocatorSshHostBare:
 		target = core.ManagedWorktreeTargetSsh{
 			Destination: backend.SSH.Destination,
+			Os:          backend.SSH.Os,
 			SSHArgs:     slices.Clone(backend.SSH.SSHArgs),
 		}
 	default:
@@ -432,7 +435,6 @@ func WorkerLaunchConfigWithCheckoutAndResolver(session *core.SessionRecord, chec
 	if err != nil {
 		return fail(err)
 	}
-	projectMemory.MCPDelivery = ProjectMemoryMCPDelivery(profile.Kind, backend)
 	sessionWorkerRoot, err := core.WorkerRoot(backend, session.ID)
 	if err != nil {
 		return fail(err)

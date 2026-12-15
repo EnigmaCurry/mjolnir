@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise Move with real local workers/Git and an isolated deterministic ACP."""
 
+import worker_launch
+
 import argparse
 import os
 import json
@@ -62,9 +64,9 @@ def run(lab):
     session_id = next(row["id"] for row in snapshot["sessions"] if row["state"] == "running")
 
     def record():
-        reply = lab.daemon_request({"action": "session_record", "arguments": {"session_id": session_id}})
-        assert reply["value"] is not None, reply
-        return reply["value"]
+        value = lab.session_record(session_id)
+        assert value is not None, session_id
+        return value
 
     original = record()
     checkout = pathlib.Path(original["project_directory"])
@@ -121,7 +123,7 @@ def run(lab):
         assert current["target_template_id"] == target
         assert current["workspace_id"] == original["workspace_id"]
         assert current["subagents"] == expected_policy, current
-        launch_path = pathlib.Path(current["target"]["worker_root"]) / "launch.json"
+        launch_path = pathlib.Path(current["target"]["worker_root"]) / worker_launch.layout(current["target"]["worker_root"])["settings"]
         assert json.loads(launch_path.read_text())["subagents"] == expected_policy
         assert current["native_session_id"] == original["native_session_id"]
         assert pathlib.Path(current["project_directory"], "move-untracked.txt").read_text() == content
@@ -147,9 +149,7 @@ def run(lab):
             selected = database.execute("SELECT json_extract(record_json, '$.model'), json_extract(record_json, '$.effort') FROM subagent_sessions WHERE child_session_id=?", (child,)).fetchone()
         assert selected == (model, effort), (task_type, selected)
         lab.command("destroy", "--session", child)
-        lab.wait_snapshot(lambda _: lab.daemon_request({
-            "action": "session_record", "arguments": {"session_id": child},
-        })["value"] is None, "sub-agent destruction completes")
+        lab.wait_snapshot(lambda _: lab.session_record(child) is None, "sub-agent destruction completes")
     logs = (lab.runtime_root / "fake-acp.log").read_text()
     assert "discard-this-pending-prompt" not in logs, "discarded prompt ran on a harness"
     # A profile-only move goes back to the deliberately slow source profile.
@@ -206,9 +206,7 @@ def run(lab):
     native_marker.write_text("retained native state\n")
     before_restart = record()
     restart_started = time.monotonic()
-    lab.daemon_request({"action": "restart_session", "arguments": {
-        "session_id": session_id,
-    }}, timeout=90)
+    lab.restart_session(session_id, timeout=90)
     lab.record_action("restart", elapsed_seconds=round(time.monotonic() - restart_started, 3))
     after_restart = record()
     assert after_restart["state"] == "running", after_restart

@@ -175,7 +175,7 @@ func TestLocalFileOriginProbesThePathGitClones(t *testing.T) {
 		t.Fatalf("git init: %v: %s", err, output)
 	}
 	store.TestGit(source, []string{"push", decoy, "HEAD:refs/heads/master"})
-	requireNoError(t, os.Symlink(elsewhere, filepath.Join(outer, "session")))
+	requireNoError(t, core.InstallDirectoryLink(elsewhere, filepath.Join(outer, "session")))
 	// On Windows this is `file://C:\…`: Git reads a drive where a URL has
 	// its host as the start of the path.
 	url := "file://" + outer + "/session/../origin.git"
@@ -806,7 +806,10 @@ func TestResumeMissingCheckoutRejectsANewMirrorAfterPreflight(t *testing.T) {
 		id := "0123456789abcdef0123456789abcdef"
 		session := store.CheckpointTestSession(id)
 		session.State = core.SessionStateError
-		session.Target = core.TargetLocatorLocalBare{WorkerRoot: core.LocalPathFixture("/workers/" + id)}
+		// A bare SSH placement keeps its checkout as a local bare one does, and
+		// stays resumable on a Windows host.
+		session.TargetTemplateID = "ssh-bare"
+		session.Target = core.TargetLocatorSshBare{Host: "example.test", Workspace: "/workers/" + id}
 		missingCheckout := "/missing-checkout"
 		session.ProjectDirectory = &missingCheckout
 		config := ResumeCompatibilityConfig()

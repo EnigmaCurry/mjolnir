@@ -361,11 +361,13 @@ func (c *Controller) restoreSessionInPlaceWithMode(ctx context.Context, sessionI
 					Profile:                   &plan.profile,
 					Archive:                   &verifiedArchive,
 					RestoredArchive:           verifiedArchive.ArchivePath,
+					RestoredArchiveManifest:   &verifiedArchive.Manifest,
 					ResumedProjectDirectory:   previousProjectDirectory,
 					ResumedContainerWorkspace: previous.ContainerWorkspace,
 					// The repositories are already in the workspace, untouched
 					// by the swap; only the harness state is restored.
 					RestoreRepositories:  restoreRepositories,
+					RestoreKeepFromS3:    false,
 					NativeContinuity:     plan.nativeContinuity,
 					DiscardQueuedPrompts: discardQueuedPrompts,
 					ReplayQueue:          replayQueue,
@@ -585,13 +587,12 @@ func (c *Controller) planInPlaceRestore(previous *core.SessionRecord, profileID 
 		return inPlaceRestorePlan{}, err
 	}
 	if !isLegacy {
-		command, err := core.CommandOnLocator(core.SshTrafficClassControl, &backend, sessionID,
-			[]string{"test", "-d", workerRoot}, "verify retained worker root")
+		exists, err := targets.OperationsFor(&backend, workerstaging.ControlWorker{}).DirectoryExists(executor, sessionID, workerRoot)
 		if err != nil {
 			return inPlaceRestorePlan{}, err
 		}
-		if _, err := targets.ExecuteChecked(executor, command); err != nil {
-			return inPlaceRestorePlan{}, err
+		if !exists {
+			return inPlaceRestorePlan{}, errors.New("retained worker root is missing")
 		}
 	}
 	restoreRepositories := isLegacy && legacy.restoreRepositories

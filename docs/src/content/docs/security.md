@@ -21,6 +21,7 @@ following.
 | Feature | What is sent | Where it goes | How to turn it off |
 | --- | --- | --- | --- |
 | Jev classifier (Fastino's GLiDE) | The completed-turn verdict sends recent user/assistant conversation and live activity facts; the handback check sends handback evidence; the AFK repeated-question check sends the current question and previously declined questions; the question locator sends the latest user message and candidate assistant replies. | The hosted proxy `https://mj-jev-proxy.eng-admin-a63.workers.dev`, a Brokk-run proxy that forwards requests to Fastino's GLiDE classifier. | `[jev] enabled = false`, or **Settings → Privacy → Jev (hosted service)**. |
+| Error reporting | Structured error and crash events; uploading is not enabled yet. | A later release will send eligible events to Sentry. See [Error reporting](/telemetry/). | `[telemetry] enabled = false` or `DO_NOT_TRACK=1`. |
 | Update check | The installed version's channel is asked for the latest release. No session content is sent. | GitHub Releases, the npm registry, or the Homebrew tap on GitHub. | Set `MJOLNIR_NO_UPDATE_CHECK`. |
 
 One switch stops every Jev request: set `enabled = false` under `[jev]` in
@@ -111,30 +112,36 @@ approves or denies each action; a profile with `claude_permission_mode =
 "manual"` asks you before every action that needs permission instead, and
 `"accept-edits"` asks for everything but file edits.
 Kimi Code, OpenCode, and DSH ship no reviewer of their own, and none of them
-has a sandbox: commands run directly on the host. Under configured approvals
-Kimi Code asks before the tools its permission rules do not allow, and DSH,
-with dsh-acp's `permission_mode` `ask`, asks before every write, command, and
-MCP tool call (only its file tools are confined to the workspace roots).
-OpenCode's own default allows every tool without asking, so Mjolnir adds a
-plugin whose permission hook runs after OpenCode's rules. An action those rules
-allow asks instead, unless it is a read or search, a planning tool, one of
-OpenCode's own sub-agents (whose calls pass through the same hook), or an edit
-inside the workspace. Edits that resolve outside the workspace, through a
-symbolic link included (one whose target does not exist yet too), and edits to
+has a sandbox: commands run directly on the host. Under configured approvals,
+Kimi Code asks about tools its permission rules do not allow. Mjolnir
+pre-approves its own MCP tools by exact name, such as
+`mcp__mj-memory__read_session`. Your Kimi `ask` and `deny` rules still take
+precedence. DSH, with dsh-acp's `permission_mode` `ask`, asks before every
+write, command, and MCP tool call (only its file tools are confined to the
+workspace roots).
+
+OpenCode allows every tool by default. Mjolnir's plugin changes that default
+so the guardian reviews commands and MCP calls. OpenCode's explicit permission
+rules take precedence. An `allow` rule skips review for matching actions,
+including when a project supplies the rule. A blanket allow skips review
+for every action it covers. If you manually narrow a saved approval to one
+protected file, OpenCode can still ask about a patch that edits that file
+and other files together. The plugin sees one decision for the whole patch.
+
+By default, reads, searches, planning tools, OpenCode's own sub-agents and
+ordinary edits inside the workspace run without review. Sub-agents' own calls
+follow the same rules. The guardian reviews edits that resolve outside the
+workspace (including through a symbolic link to a missing target) and edits to
 `.git`, `.agents`, `.codex`, `.aws`, `.opencode`, `opencode.json`,
-`opencode.jsonc`, or an `AGENTS.md`, in any letter case, ask too, as Codex
-keeps its own workspace metadata out of reach. Every deny stands: yours,
-and OpenCode's own (Plan mode cannot edit, its read-only agents stay
-read-only). Your own allow rules still go to the guardian. OpenCode's tools
+`opencode.jsonc`, or `AGENTS.md`, in any letter case. OpenCode enforces
+denials, including Plan mode's edit restrictions. OpenCode's tools
 that never consult its permissions (`worktree_create`, `worktree_remove`,
 `session_move`, the artifact and schedule tools that create, update, delete,
 pause, or resume, and OpenCode Console's event-watch tools) are turned off.
-Each of those requests goes to the Mjolnir guardian.
 
 Under configured approvals Mjolnir also pre-approves the GitHub CLI (`gh`),
 because an agent's issue, pull-request, and review work is ordinary session
-work. Every worker start writes the approval into the configuration the
-harness already reads, so a profile staged by an older release converges too:
+work. The worker applies the approval each time it starts.
 
 | Harness | GitHub CLI approval |
 | --- | --- |
@@ -143,19 +150,13 @@ harness already reads, so a profile staged by an older release converges too:
 | Kimi Code | an allow rule in `permission.rules` in its staged `config.toml` |
 | Grok Build | `Bash(gh *)` and `Bash(gh)` in `permission.allow` in its staged `config.toml` |
 | Muse Code | the `gh` prefix in muse-acp's `MUSE_ACP_ALLOW_COMMAND_PREFIXES` |
-| OpenCode | `shell` rules in the session's own `OPENCODE_CONFIG_CONTENT` document |
+| OpenCode | The worker checks the shell command in the permission request and approves a single literal `gh` invocation. |
 | Antigravity | `command(gh)` in agy's staged project grants; a person's own `deny` rule still wins |
 | DSH | no configuration of its own: the worker answers its `gh` permission requests |
 
-OpenCode reads its configuration documents in order and takes the last rule
-that matches, and a project's `opencode.json` and a profile's
-`OPENCODE_CONFIG_CONTENT` both follow the staged file. Mjolnir therefore
-asserts OpenCode's approval in the document it supplies last, so a later
-blanket rule cannot shadow it. The staged files are part of the
-[profile staging allowlist](/profiles/#what-a-sessions-staged-home-holds),
-so the setting reaches every session. A harness with neither a configuration
-file for commands (DSH) nor session-scoped tool options keeps its approval on
-the ACP boundary instead.
+OpenCode applies its own rules first. When it asks about a command,
+Mjolnir's `gh` approval covers a single invocation. A compound command
+such as `gh issue list && make` goes to the guardian.
 
 ## The Mjolnir guardian
 
@@ -334,8 +335,9 @@ your credentials, and Mjolnir's data directory directly, so a narrower API token
 would not contain it. Each worker's control socket follows the same rule: any
 process running as the same user on the worker's machine can connect to it and
 use every method it serves. The `/api/v1/settings` and `/api/v1/viewer` routes
-require a signed web viewer cookie and refuse the token: Settings, the phone
-sign-in details, dictation, and the desktop app's terminal. Profiles, targets, and other settings in `config.toml` can be
+require a signed web viewer cookie and refuse the token: Settings, managed
+profile setup, the interactive profile sign-in terminal, the phone sign-in
+details, dictation, and the desktop app's terminal. Profiles, targets, and other settings in `config.toml` can be
 changed through the dashboard, Web UI settings, or the file itself.
 
 Sessions in containers and on remote targets are not given the `api-token`
@@ -548,7 +550,8 @@ any other data disclosed to the agent and model provider.
 
 A signed-in viewer is you. Besides prompts, lifecycle commands and Settings, it
 can read the Web UI's address, six-digit code and QR login URL (the desktop
-app's **Open on your phone**), and it can open a shell in a live session's
+app's **Open on your phone**), run a profile's interactive sign-in flow on the
+daemon's machine, and open a shell in a live session's
 working directory on that session's target (the desktop app's terminal). On a
 bare local or SSH target that shell runs as your account there. The session's
 worker runs the shell, with the worker's own environment, and keeps the last

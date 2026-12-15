@@ -14,6 +14,7 @@ import type {
   ActionResult,
   AuthSessionStatus,
   BrowserTranscript,
+  ManagedProfileResponse,
   CompletePathRequest,
   ContainerUpgradePreview,
   ControllerAction,
@@ -38,6 +39,7 @@ import type {
   ProjectCatalogView,
   ProjectDiscovery,
   ProjectDiscoveryRequest,
+  ProfileLoginStatuses,
   PromptHistory,
   PromptHistoryScope,
   PushDeviceStatus,
@@ -155,7 +157,8 @@ async function waitForUpgrade(signal: AbortSignal | undefined, current: () => bo
       await sleep(UPGRADE_POLL_MS, signal);
       if (!current()) return;
       try {
-        const probe = await fetch('/', { signal, cache: 'no-store' });
+        // On desktop GET / loads the shell. HEAD / reaches the daemon.
+        const probe = await fetch('/', { method: 'HEAD', signal, cache: 'no-store' });
         await drain(probe);
         if (probe.ok && probe.headers.get('x-mj-upgrade') !== 'pending') return;
       } catch (error) {
@@ -504,10 +507,10 @@ export const preflightResume = (request: PreflightResumeRequest, signal?: AbortS
 
 export const getSubagentOptions = (
   profileId: string,
-  query: { model?: string; unrestricted?: boolean; with_disabled?: boolean } = {},
+  query: { model?: string; harness?: string; unrestricted?: boolean; with_disabled?: boolean } = {},
   signal?: AbortSignal,
 ) =>
-  apiFetch<SubagentOptions>(`/api/v1/profiles/${seg(profileId)}/subagent-options`, {
+  apiFetch<SubagentOptions>(profileId ? `/api/v1/profiles/${seg(profileId)}/subagent-options` : '/api/v1/subagent-options', {
     query,
     signal,
   });
@@ -589,6 +592,61 @@ export const saveSettings = (original: JsonValue, draft: JsonValue, page: string
     method: 'POST',
     json: { original, draft, page, language: activeLanguage() },
   });
+
+export const getProfileLoginStatuses = (signal?: AbortSignal) =>
+  apiFetch<ProfileLoginStatuses>('/api/v1/settings/profiles/login-statuses', { method: 'POST', signal });
+
+export const createManagedProfile = (
+  original: JsonValue,
+  draft: JsonValue,
+  harness: string,
+  key?: string,
+  signal?: AbortSignal,
+) =>
+  apiFetch<ManagedProfileResponse>('/api/v1/settings/profiles/managed', {
+    method: 'POST',
+    json: {
+      original,
+      draft,
+      harness,
+      ...(key ? { key } : {}),
+      language: activeLanguage(),
+    },
+    signal,
+  });
+
+export const LOGIN_TERMINAL_ID_HEADER = 'x-mjolnir-terminal-id';
+
+/** Open the daemon-owned interactive sign-in terminal for a saved profile. */
+export async function openProfileLoginTerminal(
+  profileId: string,
+  cols: number,
+  rows: number,
+  signal?: AbortSignal,
+): Promise<Response> {
+  const response = await rawFetch('/api/v1/settings/profiles/login-terminal', {
+    method: 'POST',
+    json: { profile_id: profileId, cols, rows },
+    signal,
+  });
+  if (!response.ok) throw await failure(response);
+  return response;
+}
+
+/** Send keyboard bytes or a resize to an open login terminal. */
+export async function sendProfileLoginInput(
+  terminalId: string,
+  input: { Bytes: number[] } | { Resize: { cols: number; rows: number } },
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await rawFetch(`/api/v1/settings/profiles/login-terminal/${seg(terminalId)}/input`, {
+    method: 'POST',
+    json: input,
+    signal,
+  });
+  if (!response.ok) throw await failure(response);
+  await drain(response);
+}
 
 export const getGitIdentity = (signal?: AbortSignal) =>
   apiFetch<GitIdentity>('/api/v1/git-identity', { signal });

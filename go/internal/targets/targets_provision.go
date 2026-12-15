@@ -147,8 +147,8 @@ func ProvisionPlanNamed(
 		if err := core.ValidateSSH(ssh); err != nil {
 			return core.CommandPlan{}, err
 		}
-		if ssh.Os.IsWindows() {
-			return core.CommandPlan{}, errors.New("a managed clone is not supported on a Windows target (#1791); " +
+		if !core.TargetsTargetTemplateManagedCloneSupported(template) {
+			return core.CommandPlan{}, errors.New("a Windows host reached over SSH cannot have a managed clone yet (#1791); " +
 				"the session runs in the selected checkout")
 		}
 		workspace, err := core.WorkspaceFor(template, sessionID)
@@ -342,6 +342,7 @@ func SetupSmokePlan(template *core.TargetsTargetTemplate, smokeID string) (core.
 	}
 	exec := []string{engine, "exec", "-i", name, "true"}
 	remove := []string{engine, "rm", "--force", name}
+	var windowsRemove []core.HostStep
 	if locator != nil {
 		cleanup, err := RetireMoveTargetPlan(locator, smokeID)
 		if err != nil {
@@ -356,16 +357,28 @@ func SetupSmokePlan(template *core.TargetsTargetTemplate, smokeID string) (core.
 			script += core.JoinRemoteCommand(append([]string{command.Program}, command.Args...)) + "\n"
 		}
 		remove = []string{"sh", "-c", script}
+		// A Windows controller runs the same cleanup steps in turn.
+		for _, command := range cleanupCommands {
+			steps := command.WindowsHostSteps()
+			if len(steps) == 0 {
+				windowsRemove = nil
+				break
+			}
+			windowsRemove = append(windowsRemove, steps...)
+		}
 	}
+	removal := atBoundary(core.SshTrafficClassControl, boundary, remove)
 	if ssh, remote := boundary.(ExecutionBoundarySsh); remote {
 		run = core.CommandOverSSH(core.SshTrafficClassControl, run, ssh.SSH)
+	} else if len(windowsRemove) > 0 {
+		removal = removal.WithWindowsHostSteps(windowsRemove...)
 	}
 	return core.CommandPlan{
 		Description: description,
 		Commands: []core.CommandSpec{
 			run.WithPurpose("create disposable setup container"),
 			atBoundary(core.SshTrafficClassControl, boundary, exec).WithPurpose("execute setup smoke command"),
-			atBoundary(core.SshTrafficClassControl, boundary, remove).WithPurpose("remove disposable setup container"),
+			removal.WithPurpose("remove disposable setup container"),
 		},
 	}, nil
 }

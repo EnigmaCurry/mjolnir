@@ -282,6 +282,7 @@ func (r *RuntimeState) prepareMoveSessionFor(ctx context.Context, selection core
 		hasRequestQueue bool
 		remoteRecovery  bool
 		sourceTarget    string
+		isSubagent      bool
 	}
 	facts, err := withOwner2(r, func(owner *runtimeStateOwner) (sourceFacts, error) {
 		controllerArg := owner.controller()
@@ -300,6 +301,7 @@ func (r *RuntimeState) prepareMoveSessionFor(ctx context.Context, selection core
 			hasRequestQueue: controllerArg.SourceHasRequestQueue(source.ID),
 			remoteRecovery: (source.State == core.SessionStateError || active) &&
 				controller.RecordedPlacementIsRemote(source.Target),
+			isSubagent: controllerArg.State.Subagents.ContainsKey(selection.SessionID),
 		}, nil
 	})
 	if err != nil {
@@ -394,6 +396,11 @@ func (r *RuntimeState) prepareMoveSessionFor(ctx context.Context, selection core
 		if err != nil {
 			return core.MovePreparation{}, err
 		}
+		release, err := r.acquireEc2AdmissionGuard(&loaded.Config, destinationTarget)
+		if err != nil {
+			return core.MovePreparation{}, err
+		}
+		defer release()
 		return loaded.PrepareMoveSessionControlled(ctx, catalog, selection, core.ProcessExecutor{}, limits)
 	})
 	if err != nil {
@@ -417,13 +424,14 @@ func (r *RuntimeState) prepareMoveSessionFor(ctx context.Context, selection core
 		operationalSnapshot := snapshot.Operational
 		operational := operationalSnapshot.Mut()
 		operational.QueuedPrompts = []core.QueuedRelayPrompt{}
-		operational.CheckpointBarrier = nil
 		purpose := core.MovePurposeManual
 		if quota != nil && preparation.InPlace && !preparation.CrossHarness {
-			purpose = core.MovePurposeQuotaRetry
+			purpose = controller.QuotaMovePurpose(facts.isSubagent)
+		} else {
+			operational.CheckpointBarrier = nil
 		}
 		preparation.Active = preparation.Active || !operational.SafeToMove(facts.harness, purpose)
-		if quota != nil && purpose == core.MovePurposeQuotaRetry {
+		if quota != nil && purpose != core.MovePurposeManual {
 			if preparation.SourceProfileID != quota.ProfileID ||
 				!equalOptionalString(operational.Continuation.UserCommandID, quota.UserCommandID) ||
 				!equalOptionalString(operational.Continuation.CompletedCommandID, quota.CompletedCommandID) {
@@ -542,11 +550,10 @@ func (r *RuntimeState) admitMoveSession(ctx context.Context, request core.MoveSe
 	if quotaMove != nil {
 		quotaKey = []any{quotaMove.V0, quotaMove.V1}
 	}
-	encoded, err := core.SerdeJSON([]any{selection, request.Queue, request.AcknowledgeInterruption, quotaKey})
+	key, err := moveLifecycleRequestKey(request, quotaKey)
 	if err != nil {
 		return startedLifecycle{}, err
 	}
-	key := string(encoded)
 	sessionID := selection.SessionID
 	accepted, acceptance := async.NewWatch[*async.Result[struct{}]](nil)
 	origin := core.LifecycleOriginPerson
@@ -554,14 +561,15 @@ func (r *RuntimeState) admitMoveSession(ctx context.Context, request core.MoveSe
 		origin = core.LifecycleOriginAutomatic
 	}
 	result, err := r.admitPreparedLifecycle(ctx, sessionID, lifecycleKindMove, lifecycleStart{
-		origin:              origin,
-		resumeWorkspaceID:   nil,
-		requestKey:          &key,
-		control:             control,
-		phase:               lifecyclePhaseExecuting{},
-		moveOperationID:     &operationID,
-		deferrableAdmission: nil,
-		holdsThroughDrain:   false,
+		origin:                 origin,
+		automaticQuotaRecovery: quotaMove != nil,
+		resumeWorkspaceID:      nil,
+		requestKey:             &key,
+		control:                control,
+		phase:                  lifecyclePhaseExecuting{},
+		moveOperationID:        &operationID,
+		deferrableAdmission:    nil,
+		holdsThroughDrain:      false,
 	}, acceptance, func(ctx context.Context, state *RuntimeState, sessionID string, control LifecycleControl, sessionAdmission core.SessionAdmission) (daemonLifecycleResult, error) {
 		// The acceptance sender ends with the work, accepted or not.
 		defer accepted.Close()
@@ -607,6 +615,15 @@ func (r *RuntimeState) admitMoveSession(ctx context.Context, request core.MoveSe
 			}
 			return state.runMoveControllerWork(ctx, sessionID, control,
 				func(ctx context.Context, loaded controller.Controller, executor *daemonStageReportingExecutor[core.CancellableProcessExecutor], manager *sessionruntime.SessionManagerControl) (core.MoveOutcome, error) {
+					targetID := source.TargetTemplateID
+					if selection.TargetTemplateID != nil {
+						targetID = *selection.TargetTemplateID
+					}
+					release, err := state.acquireEc2AdmissionGuard(&loaded.Config, targetID)
+					if err != nil {
+						return core.MoveOutcome{}, err
+					}
+					defer release()
 					return loaded.MoveSessionManagedControlledWithAdmission(
 						ctx,
 						&sessionAdmission,
@@ -641,6 +658,15 @@ func (r *RuntimeState) admitMoveSession(ctx context.Context, request core.MoveSe
 	}
 	r.setLifecycleResumeDestination(sessionID, profileID, targetID)
 	return result, nil
+}
+
+func moveLifecycleRequestKey(request core.MoveSessionRequest, quotaKey any) (string, error) {
+	parts := []any{request.Preparation.Selection, request.Queue, request.AcknowledgeInterruption, quotaKey}
+	if request.ExpectedProvider != nil {
+		parts = append(parts, request.ExpectedProvider)
+	}
+	encoded, err := core.SerdeJSON(parts)
+	return string(encoded), err
 }
 
 func (r *RuntimeState) MoveSession(ctx context.Context, request core.MoveSessionRequest) (core.MoveOutcome, error) {
@@ -1796,6 +1822,21 @@ func (r *RuntimeState) cancelMoveLifecycle(ctx context.Context, sessionID string
 	return cancelLifecycleOutcomeNotRunning, nil
 }
 
+// moveDestinationCleanupPending reports whether the durable Move record still
+// has a prepared destination awaiting cleanup. A lifecycle error after the
+// destination was released does not schedule a retry.
+func moveDestinationCleanupPending(sessionID string) (bool, error) {
+	operation, err := store.LoadMoveOperation(sessionID)
+	if err != nil {
+		return false, err
+	}
+	if operation == nil || operation.PreparedDestination == nil {
+		return false, nil
+	}
+	_, pending := operation.PreparedDestination.State.(core.PreparedDestinationStateCleanupPending)
+	return pending, nil
+}
+
 func (r *RuntimeState) resumeMoveDestinationCleanups(ctx context.Context, immediately bool) {
 	ids := withOwner(r, func(owner *runtimeStateOwner) []string {
 		committed := owner.committed()
@@ -1888,8 +1929,14 @@ func (r *RuntimeState) resumeMoveDestinationCleanups(ctx context.Context, immedi
 			defer channel.Close()
 			defer result.Close()
 			if _, err := runtimeStateWaitLifecycleResult(context.Background(), result); err != nil {
-				slog.Warn("EC2 Move destination cleanup remains pending; retry in 30s", "session_id", sessionID, "error", errorChainText(err))
-				state.pushNoticef(sessionID, "EC2 destination cleanup will retry automatically: %s", errorChainText(err))
+				pending, checkErr := moveDestinationCleanupPending(sessionID)
+				switch {
+				case checkErr != nil:
+					slog.Warn("could not check whether the EC2 Move destination cleanup remains pending", "session_id", sessionID, "error", errorChainText(err), "check_error", errorChainText(checkErr))
+				case pending:
+					slog.Warn("EC2 Move destination cleanup remains pending; retry in 30s", "session_id", sessionID, "error", errorChainText(err))
+					state.pushNoticef(sessionID, "EC2 destination cleanup will retry automatically: %s", errorChainText(err))
+				}
 			}
 			state.removeCompletedLifecycle(channel)
 		})

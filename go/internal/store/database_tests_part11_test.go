@@ -500,10 +500,12 @@ func TestCommittedProfilePreferencesTrackInsertOverwriteRenameRollbackAndDelete(
 	dtEqual(t, dtRememberedPolicy(committed().State, ""), &native)
 
 	dtMust(submitDatabaseWrite("rollback_profile_preference", func(connection *Connection) (struct{}, error) {
-		_, err := connection.Exec(`BEGIN IMMEDIATE;
-             UPDATE subagent_preference SET policy='true' WHERE profile_id='codex-renamed';
-             ROLLBACK;`)
-		return struct{}{}, err
+		transaction, err := connection.Begin()
+		if err != nil {
+			return struct{}{}, err
+		}
+		_, err = transaction.Exec("UPDATE subagent_preference SET policy='true' WHERE profile_id='codex-renamed'")
+		return struct{}{}, errors.Join(err, transaction.Rollback())
 	}))
 	dtEqual(t, dtRememberedPolicy(committed().State, "codex-renamed"), &native)
 
@@ -2763,7 +2765,7 @@ func TestChildProjectionSummariesAndMailboxMetadata(t *testing.T) {
 	}
 	check(dtMust(LoadChildReportView(connection, record.ID)), dtMust(LoadProjectedMailboxDeliveries(connection, record.ID)))
 	connection.Close()
-	snapshots := dtMust(loadChildProgressSnapshotsFrom(path, []string{record.ID}))
+	snapshots := dtMust(loadChildProgressSnapshotsFrom(path, []string{record.ID}, nil))
 	check(snapshots[record.ID].ReportView, snapshots[record.ID].MailboxDeliveries)
 	connection = dtOpen(t, path)
 	dtExec(t, connection, "UPDATE session_turn_usage SET body='{}' WHERE session_id=?1 AND command_id='original'", record.ID)

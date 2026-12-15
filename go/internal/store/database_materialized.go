@@ -152,7 +152,12 @@ func AdvanceProjectionGenerationIfFrontierWithMirror(sessionID string, expectedO
 			return false, err
 		}
 		defer tx.Rollback()
-		matched, err := advanceProjectionGenerationIfFrontierWith(tx, sessionID, expectedOrdinal, expectedDigest, queue)
+		var mirrorCutOrdinal *uint64
+		if mirrorMailbox != nil {
+			ordinal := mirrorMailbox.Ordinal
+			mirrorCutOrdinal = &ordinal
+		}
+		matched, err := advanceProjectionGenerationIfFrontierWithMirrorCut(tx, sessionID, expectedOrdinal, expectedDigest, queue, mirrorCutOrdinal)
 		if err != nil {
 			return false, err
 		}
@@ -168,7 +173,11 @@ func AdvanceProjectionGenerationIfFrontierWithMirror(sessionID string, expectedO
 	})
 }
 
-func advanceProjectionGenerationIfFrontierWith(tx *sql.Tx, sessionID string, expectedOrdinal uint64, expectedDigest string, replaceQueue *[]core.MaterializedQueuedPrompt) (bool, error) {
+func advanceProjectionGenerationIfFrontierWith(tx *Transaction, sessionID string, expectedOrdinal uint64, expectedDigest string, replaceQueue *[]core.MaterializedQueuedPrompt) (bool, error) {
+	return advanceProjectionGenerationIfFrontierWithMirrorCut(tx, sessionID, expectedOrdinal, expectedDigest, replaceQueue, nil)
+}
+
+func advanceProjectionGenerationIfFrontierWithMirrorCut(tx *Transaction, sessionID string, expectedOrdinal uint64, expectedDigest string, replaceQueue *[]core.MaterializedQueuedPrompt, mirrorCutOrdinal *uint64) (bool, error) {
 	result, err := tx.Exec("UPDATE materialized_sessions SET projection_generation = projection_generation + 1 WHERE session_id=?1 AND applied_event_ordinal=?2 AND applied_event_digest=?3",
 		sessionID, expectedOrdinal, expectedDigest)
 	if err != nil {
@@ -182,7 +191,7 @@ func advanceProjectionGenerationIfFrontierWith(tx *sql.Tx, sessionID string, exp
 		return false, nil
 	}
 	if replaceQueue != nil {
-		if err := replaceMaterializedQueue(tx, sessionID, *replaceQueue); err != nil {
+		if err := replaceRestoredMaterializedQueue(tx, sessionID, *replaceQueue, mirrorCutOrdinal); err != nil {
 			return false, err
 		}
 	}
@@ -261,7 +270,7 @@ func LoadMaterializedActivity() (map[string]MaterializedActivity, error) {
 // openReadSnapshot opens a reader on path and begins its read transaction:
 // Rust's `open_reader(path)?.transaction()?`. done rolls the snapshot back
 // and returns the reader.
-func openReadSnapshot(path string) (*sql.Tx, func(), error) {
+func openReadSnapshot(path string) (*Transaction, func(), error) {
 	reader, err := openReader(path)
 	if err != nil {
 		return nil, nil, err
@@ -726,43 +735,282 @@ func LoadPromptAcceptance(sessionID string, commandID string) (uint64, bool, err
 		return 0, false, err
 	}
 	defer done()
-	fields, err := readMaterializedSessionFields(connection, sessionID)
+	state, err := loadPromptAcceptanceStateWith(connection, sessionID, commandID)
 	if err != nil {
 		return 0, false, err
+	}
+	switch state := state.(type) {
+	case CommandSubmissionStateAccepted:
+		return state.Value, true, nil
+	case CommandSubmissionStateDeliveredWithoutOrdinal:
+		return 0, false, errors.New(DeliveredWithoutOrdinalMessage)
+	case CommandSubmissionStatePending:
+		return 0, false, nil
+	case CommandSubmissionStateConflict, CommandSubmissionStateUnverifiable:
+		panic("prompt acceptance cannot report a conflict or unverifiable payload")
+	}
+	panic("unexpected prompt acceptance state")
+}
+
+func loadPromptAcceptanceStateWith(connection Queryer, sessionID, commandID string) (CommandSubmissionState, error) {
+	var acceptedOrdinal uint64
+	var discarded bool
+	err := connection.QueryRow("SELECT accepted_ordinal, discarded FROM materialized_accepted_commands WHERE session_id=?1 AND command_id=?2", sessionID, commandID).Scan(&acceptedOrdinal, &discarded)
+	if err == nil {
+		if discarded {
+			return loadLegacyPromptAcceptanceStateWith(connection, sessionID, commandID, true)
+		}
+		return CommandSubmissionStateAccepted{Value: acceptedOrdinal}, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+
+	return loadLegacyPromptAcceptanceStateWith(connection, sessionID, commandID, false)
+}
+
+func loadLegacyPromptAcceptanceStateWith(connection Queryer, sessionID, commandID string, ignoreUsage bool) (CommandSubmissionState, error) {
+	fields, err := readMaterializedSessionFields(connection, sessionID)
+	if err != nil {
+		return nil, err
 	}
 	if fields != nil {
 		if turn := fields.activeTurn; turn != nil && turn.CommandID == commandID {
 			if turn.AcceptedOrdinal == nil {
-				return 0, false, errors.New("accepted prompt has no acceptance ordinal")
+				return CommandSubmissionStateDeliveredWithoutOrdinal{}, nil
 			}
-			return *turn.AcceptedOrdinal, true, nil
+			return CommandSubmissionStateAccepted{Value: *turn.AcceptedOrdinal}, nil
 		}
 		if turn := fields.lastTurnOutcome; turn != nil && turn.CommandID == commandID {
 			if turn.AcceptedOrdinal == nil {
-				return 0, false, errors.New("completed prompt has no acceptance ordinal")
+				return CommandSubmissionStateDeliveredWithoutOrdinal{}, nil
 			}
-			return *turn.AcceptedOrdinal, true, nil
+			return CommandSubmissionStateAccepted{Value: *turn.AcceptedOrdinal}, nil
 		}
 	}
-	var ordinal *uint64
-	err = connection.QueryRow(`SELECT accepted_ordinal FROM materialized_queued_prompts WHERE session_id=?1 AND command_id=?2
-         UNION ALL SELECT json_extract(body, '$.accepted_ordinal') FROM session_turn_usage
-         WHERE session_id=?1 AND command_id=?2 LIMIT 1`, sessionID, commandID).Scan(&ordinal)
+	frontier := int64(math.MaxInt64)
+	if fields != nil && fields.appliedEventOrdinal <= math.MaxInt64 {
+		frontier = int64(fields.appliedEventOrdinal)
+	}
+	var ordinal uint64
+	err = connection.QueryRow(`SELECT accepted_ordinal FROM materialized_queued_prompts WHERE session_id=?1 AND command_id=?2 AND accepted_ordinal IS NOT NULL
+		UNION ALL SELECT json_extract(body, '$.accepted_ordinal') FROM session_turn_usage WHERE session_id=?1 AND command_id=?2 AND NOT ?5 AND completed_ordinal <= ?4 AND json_extract(body, '$.accepted_ordinal') IS NOT NULL AND json_extract(body, '$.accepted_ordinal') <= ?4
+		UNION ALL SELECT position FROM materialized_transcript_items WHERE session_id=?1 AND stable_id=?3 LIMIT 1`, sessionID, commandID, core.ClearContextQueuedItemPrefix+commandID, frontier, ignoreUsage).Scan(&ordinal)
+	if err == nil {
+		return CommandSubmissionStateAccepted{Value: ordinal}, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	var delivered bool
+	err = connection.QueryRow(`SELECT EXISTS(SELECT 1 FROM materialized_queued_prompts WHERE session_id=?1 AND command_id=?2
+		UNION ALL SELECT 1 FROM session_turn_usage WHERE session_id=?1 AND command_id=?2 AND NOT ?7 AND completed_ordinal <= ?6
+		UNION ALL SELECT 1 FROM materialized_transcript_items WHERE session_id=?1 AND (stable_id IN (?3, ?5) OR (stable_id = ?4 AND stable_id <> 'harness-turn:' || CAST(position AS TEXT))))`, sessionID, commandID, "user:"+commandID, core.HarnessTurnItemPrefix+commandID, core.ContextBoundaryPrefix+commandID, frontier, ignoreUsage).Scan(&delivered)
+	if err != nil {
+		return nil, err
+	}
+	if delivered {
+		return CommandSubmissionStateDeliveredWithoutOrdinal{}, nil
+	}
+	return CommandSubmissionStatePending{}, nil
+}
+
+// legacyCommandEvidence uses only evidence whose original command kind or prompt
+// content is still available in pre-ledger projections.
+func legacyCommandEvidence(connection Queryer, sessionID, commandID string, command core.RelayCommand, ignoreUsage bool) (CommandSubmissionState, error) {
+	var queued, queuedKind, userBody, shellBody *string
+	var clear, hasConfigResult, hasLegacyTurn bool
+	err := connection.QueryRow(`SELECT
+  (SELECT content_json FROM materialized_queued_prompts WHERE session_id=?1 AND command_id=?2),
+  (SELECT kind_json FROM materialized_queued_prompts WHERE session_id=?1 AND command_id=?2),
+  (SELECT body_json FROM materialized_transcript_items WHERE session_id=?1 AND stable_id=?3),
+  EXISTS(SELECT 1 FROM materialized_transcript_items WHERE session_id=?1 AND stable_id IN (?4,?5)),
+  (SELECT body_json FROM materialized_transcript_items WHERE session_id=?1 AND stable_id=?6),
+  EXISTS(SELECT 1 FROM api_config_results WHERE session_id=?1 AND command_id=?2),
+  EXISTS(SELECT 1 FROM materialized_transcript_items WHERE session_id=?1 AND stable_id=?7 AND stable_id <> 'harness-turn:' || CAST(position AS TEXT))
+   OR EXISTS(SELECT 1 FROM session_turn_usage WHERE session_id=?1 AND command_id=?2 AND NOT ?8 AND completed_ordinal <= COALESCE((SELECT applied_event_ordinal FROM materialized_sessions WHERE session_id=?1), 9223372036854775807))`, sessionID, commandID, "user:"+commandID, core.ClearContextQueuedItemPrefix+commandID, core.ContextBoundaryPrefix+commandID, core.UserShellItemPrefix+commandID, core.HarnessTurnItemPrefix+commandID, ignoreUsage).Scan(&queued, &queuedKind, &userBody, &clear, &shellBody, &hasConfigResult, &hasLegacyTurn)
+	if err != nil {
+		return nil, err
+	}
+	normalized := core.NormalizeRelayCommand(command)
+	if hasConfigResult {
+		switch normalized.(type) {
+		case core.RelayCommandSetConfig, core.RelayCommandRestoreExecutionMode:
+			return CommandSubmissionStateDeliveredWithoutOrdinal{}, nil
+		default:
+			return CommandSubmissionStateConflict{}, nil
+		}
+	}
+	_, isPrompt := core.RelayCommandPromptBlocks(normalized)
+	if hasLegacyTurn && !isPrompt {
+		return CommandSubmissionStateConflict{}, nil
+	}
+	if queuedKind != nil {
+		kind, err := core.UnmarshalQueuedCommandKindJSON([]byte(*queuedKind))
+		if err != nil {
+			return nil, err
+		}
+		if config, ok := kind.(core.QueuedCommandKindSetConfig); ok {
+			incoming, ok := command.(core.RelayCommandSetConfig)
+			if !ok || incoming.Key != config.Key || incoming.Value != config.Value {
+				return CommandSubmissionStateConflict{}, nil
+			}
+			return nil, nil
+		}
+	}
+	_, isClear := normalized.(core.RelayCommandClearContext)
+	blocks, _ := core.RelayCommandPromptBlocks(normalized)
+	shellCommand, isShell := normalized.(core.RelayCommandRunUserShell)
+	shell := shellBody != nil
+	if clear && !isClear || shell && !isShell || (queued != nil || userBody != nil) && !isPrompt {
+		return CommandSubmissionStateConflict{}, nil
+	}
+	if shell && isShell {
+		body, err := core.DecodeTranscriptBody([]byte(*shellBody))
+		if err != nil {
+			return nil, err
+		}
+		system, ok := body.(core.TranscriptBodySystem)
+		if !ok {
+			return nil, fmt.Errorf("invalid shell transcript body for command %s", commandID)
+		}
+		if system.Words == nil || system.Words.IsZero() {
+			return CommandSubmissionStateUnverifiable{}, nil
+		}
+		stored, ok := system.Words.StringArg(1)
+		if !ok {
+			return nil, fmt.Errorf("missing shell command in transcript for %s", commandID)
+		}
+		if stored != shellCommand.Command {
+			return CommandSubmissionStateConflict{}, nil
+		}
+		return nil, nil
+	}
+	if !isPrompt {
+		return nil, nil
+	}
+	var content []byte
+	if queued != nil {
+		content = []byte(*queued)
+		if core.CarriesMailboxWake(commandID) {
+			blocks = nil
+		}
+	} else if userBody != nil {
+		body, err := core.DecodeTranscriptBody([]byte(*userBody))
+		if err != nil {
+			return nil, err
+		}
+		user, ok := body.(core.TranscriptBodyUser)
+		if !ok {
+			return nil, fmt.Errorf("invalid user transcript body for command %s", commandID)
+		}
+		content, err = json.Marshal(user.Content)
+		if err != nil {
+			return nil, err
+		}
+		if effective, ok := core.RelayCommandPromptBlocksForCommand(normalized, commandID); ok {
+			blocks = effective
+		}
+	} else {
+		return nil, nil
+	}
+	var stored any
+	if err := json.Unmarshal(content, &stored); err != nil {
+		return nil, err
+	}
+	incoming, err := json.Marshal(blocks)
+	if blocks == nil {
+		incoming = []byte("[]")
+	}
+	if err != nil {
+		return nil, err
+	}
+	var decoded any
+	if err := json.Unmarshal(incoming, &decoded); err != nil {
+		return nil, err
+	}
+	storedJSON, err := json.Marshal(stored)
+	if err != nil {
+		return nil, err
+	}
+	incomingJSON, err := json.Marshal(decoded)
+	if err != nil {
+		return nil, err
+	}
+	if string(storedJSON) != string(incomingJSON) {
+		return CommandSubmissionStateConflict{}, nil
+	}
+	return nil, nil
+}
+
+func loadCommandAcceptanceStateWith(connection Queryer, sessionID, commandID string, command core.RelayCommand) (CommandSubmissionState, error) {
+	if command == nil || commandID == "" {
+		return nil, nil
+	}
+	if _, ok := command.(core.RelayCommandDeliverMailboxEvent); ok {
+		return nil, nil
+	}
+	var acceptedOrdinal uint64
+	var storedDigest string
+	var terminalOrdinal *uint64
+	var discarded bool
+	err := connection.QueryRow("SELECT accepted_ordinal, command_digest, terminal_ordinal, discarded FROM materialized_accepted_commands WHERE session_id=?1 AND command_id=?2", sessionID, commandID).Scan(&acceptedOrdinal, &storedDigest, &terminalOrdinal, &discarded)
+	if err == nil {
+		if !discarded {
+			digest, err := core.RelayCommandIdentityDigest(command)
+			if err != nil {
+				return nil, err
+			}
+			if digest != storedDigest {
+				return CommandSubmissionStateConflict{}, nil
+			}
+			if terminalOrdinal == nil && core.RelayCommandNeedsRetryFinish(core.NormalizeRelayCommand(command)) {
+				return CommandSubmissionStatePending{}, nil
+			}
+			return CommandSubmissionStateAccepted{Value: acceptedOrdinal}, nil
+		}
+	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return 0, false, err
+		return nil, err
 	}
-	if ordinal != nil {
-		return *ordinal, true, nil
+	legacy, err := legacyCommandEvidence(connection, sessionID, commandID, command, discarded)
+	if err != nil {
+		return nil, err
 	}
-	var started bool
-	if err := connection.QueryRow("SELECT EXISTS(SELECT 1 FROM materialized_transcript_items WHERE session_id=?1 AND stable_id IN (?2, ?3))",
-		sessionID, "user:"+commandID, core.ContextBoundaryPrefix+commandID).Scan(&started); err != nil {
-		return 0, false, err
+	if legacy != nil {
+		return legacy, nil
 	}
-	if started {
-		return 0, false, errors.New("input was delivered but its acceptance ordinal is unavailable; refusing to send it twice")
+	if _, ok := core.RelayCommandPromptBlocks(command); ok {
+		return loadLegacyPromptAcceptanceStateWith(connection, sessionID, commandID, discarded)
 	}
-	return 0, false, nil
+	var id string
+	clear := false
+	switch command.(type) {
+	case core.RelayCommandClearContext:
+		id, clear = core.ClearContextQueuedItemPrefix+commandID, true
+	case core.RelayCommandRunUserShell:
+		id = core.UserShellItemPrefix + commandID
+	default:
+		return CommandSubmissionStatePending{}, nil
+	}
+	var ordinal uint64
+	err = connection.QueryRow("SELECT position FROM materialized_transcript_items WHERE session_id=?1 AND stable_id=?2", sessionID, id).Scan(&ordinal)
+	if err == nil {
+		return CommandSubmissionStateAccepted{Value: ordinal}, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	if clear {
+		var delivered bool
+		if err := connection.QueryRow("SELECT EXISTS(SELECT 1 FROM materialized_transcript_items WHERE session_id=?1 AND stable_id=?2)", sessionID, core.ContextBoundaryPrefix+commandID).Scan(&delivered); err != nil {
+			return nil, err
+		}
+		if delivered {
+			return CommandSubmissionStateDeliveredWithoutOrdinal{}, nil
+		}
+	}
+	return CommandSubmissionStatePending{}, nil
 }
 
 // LoadMaterializedAgentMessageThrough is the newest agent message whose
@@ -2271,7 +2519,7 @@ func LoadMaterializedSessionFrom(path string, sessionID string) (*core.Materiali
 	return loadMaterializedSessionWith(connection, sessionID)
 }
 
-func loadMaterializedSessionWith(connection *sql.Tx, sessionID string) (*core.MaterializedSession, error) {
+func loadMaterializedSessionWith(connection *Transaction, sessionID string) (*core.MaterializedSession, error) {
 	return loadMaterializedSessionBounded(connection, sessionID, nil)
 }
 
@@ -2330,7 +2578,7 @@ func LoadMaterializedRecentTurnsFrom(path string, sessionID string, turns int) (
 	return loadMaterializedSessionBounded(connection, sessionID, limit)
 }
 
-func loadMaterializedSessionBounded(connection *sql.Tx, sessionID string, transcriptLimit *int) (*core.MaterializedSession, error) {
+func loadMaterializedSessionBounded(connection *Transaction, sessionID string, transcriptLimit *int) (*core.MaterializedSession, error) {
 	fields, err := readMaterializedSessionFields(connection, sessionID)
 	if err != nil || fields == nil {
 		return nil, err
@@ -2612,7 +2860,12 @@ func SaveRestoredMaterializedSession(materialized *core.MaterializedSession, pre
 		if _, err := tx.Exec("INSERT INTO materialized_sessions(session_id,projection_generation) VALUES (?1,0) ON CONFLICT(session_id) DO NOTHING", materializedCopy.SessionID); err != nil {
 			return unitResult{}, err
 		}
-		if err := writeMaterializedSession(tx, &materializedCopy, preserveQueue, true); err != nil {
+		var mirrorCutOrdinal *uint64
+		if mirrorMailbox != nil {
+			ordinal := mirrorMailbox.Ordinal
+			mirrorCutOrdinal = &ordinal
+		}
+		if err := writeMaterializedSessionWithMirrorCut(tx, &materializedCopy, preserveQueue, true, mirrorCutOrdinal); err != nil {
 			return unitResult{}, err
 		}
 		if cut != nil {
@@ -2780,7 +3033,7 @@ func installLiveSessionBaselineTo(path string, materialized *core.MaterializedSe
 	return installed, nil
 }
 
-func installLiveSessionBaselineWith(tx *sql.Tx, materialized *core.MaterializedSession, baseline *core.LiveSessionBaseline, expectedGeneration uint64) (bool, error) {
+func installLiveSessionBaselineWith(tx *Transaction, materialized *core.MaterializedSession, baseline *core.LiveSessionBaseline, expectedGeneration uint64) (bool, error) {
 	durable, _, err := generationIfPresentWith(tx, materialized.SessionID)
 	if err != nil {
 		return false, err
@@ -2883,7 +3136,7 @@ func installLiveSessionBaselineWith(tx *sql.Tx, materialized *core.MaterializedS
 // and is simply redelivered. Only a committed page may be acknowledged.
 type ProjectionPage struct {
 	sessionID      string
-	transaction    *sql.Tx
+	transaction    *Transaction
 	appliedOrdinal uint64
 	appliedDigest  string
 	// inputRequiredEventFrontier survives a projection reset so historical
@@ -3097,6 +3350,8 @@ func (p *ProjectionPage) Apply(eventOrdinal uint64, previousEventDigest string, 
 		p.pending.PendingElicitations = &pending
 	}
 	p.pending.ConfigResults = append(p.pending.ConfigResults, mutation.ConfigResults...)
+	p.pending.AcceptedCommands = append(p.pending.AcceptedCommands, mutation.AcceptedCommands...)
+	p.pending.CompletedCommands = append(p.pending.CompletedCommands, mutation.CompletedCommands...)
 	if mutation.ActiveTurn != nil {
 		turn := *mutation.ActiveTurn
 		if turn != nil && turn.SteeredInto == nil {
@@ -3268,6 +3523,9 @@ func (p *ProjectionPage) Flush() error {
 	}
 	for i := range p.pendingTurns {
 		turn := &p.pendingTurns[i]
+		if _, err := tx.Exec("DELETE FROM materialized_accepted_commands WHERE session_id = ?1 AND command_id = ?2 AND discarded = 1", sessionID, turn.CommandID); err != nil {
+			return err
+		}
 		body, err := serializeTurnOutcome(turn)
 		if err != nil {
 			return err
@@ -3283,6 +3541,17 @@ func (p *ProjectionPage) Flush() error {
 			return err
 		}
 		if _, err := tx.Exec("INSERT OR REPLACE INTO session_provider_cost(session_id, body) VALUES (?1, ?2)", sessionID, string(cost)); err != nil {
+			return err
+		}
+	}
+	for _, accepted := range p.pending.AcceptedCommands {
+		if _, err := tx.Exec("INSERT INTO materialized_accepted_commands(session_id, command_id, accepted_ordinal, command_digest, terminal_ordinal, discarded) VALUES (?1, ?2, ?3, ?4, NULL, 0) ON CONFLICT(session_id, command_id) DO UPDATE SET accepted_ordinal=excluded.accepted_ordinal, command_digest=excluded.command_digest, terminal_ordinal=NULL, discarded=0", sessionID, accepted.CommandID, accepted.AcceptedOrdinal, accepted.CommandDigest); err != nil {
+			return err
+		}
+	}
+	// A replay can queue the same ID after its earlier completion in this page.
+	for _, completed := range p.pending.CompletedCommands {
+		if _, err := tx.Exec("UPDATE materialized_accepted_commands SET terminal_ordinal = ?3 WHERE session_id = ?1 AND command_id = ?2 AND discarded = 0 AND accepted_ordinal <= ?3", sessionID, completed.CommandID, completed.TerminalOrdinal); err != nil {
 			return err
 		}
 	}
@@ -3417,7 +3686,7 @@ func commitProjectionPage(page *ProjectionPage) error {
 	return page.transaction.Commit()
 }
 
-func loadProjectionPage(transaction *sql.Tx, sessionID string, expectedGeneration uint64) (*ProjectionPage, error) {
+func loadProjectionPage(transaction *Transaction, sessionID string, expectedGeneration uint64) (*ProjectionPage, error) {
 	if err := checkGeneration(transaction, sessionID, expectedGeneration); err != nil {
 		return nil, err
 	}
@@ -4245,26 +4514,31 @@ func ChildReportViewFrom(path, sessionID string) (*ChildReportView, error) {
 	return LoadChildReportView(tx, sessionID)
 }
 
-// ChildProgressSnapshot is one child's turn, report, and mailbox facts, all
-// read from one snapshot.
+// ChildProgressSnapshot is one child's turn, startup, report, and mailbox
+// facts from one SQLite snapshot.
 type ChildProgressSnapshot struct {
 	// TurnState is nil when the session has no materialized projection row.
 	TurnState         *MaterializedTurnState
 	Subagent          *core.SubagentRecord
 	Report            core.SubagentReport
 	Session           *core.SessionRecord
+	StartupStatus     *StartupGroupStatus
 	ReportView        *ChildReportView
 	MailboxDeliveries []ProjectedMailboxDelivery
 }
 
-// LoadChildProgressSnapshots reads every child's turn, progress, report, and
-// delivery facts from one snapshot, so a turn completing between two reads
-// cannot pair an older finish identity with a newer report.
+// LoadChildProgressSnapshots reads child facts from one SQLite snapshot, so a
+// turn completing between two reads cannot pair an older finish identity with
+// a newer report. Published startup statuses only cache immutable step decoding.
 func LoadChildProgressSnapshots(ids []string) (map[string]ChildProgressSnapshot, error) {
-	return loadChildProgressSnapshotsFrom(DatabasePath(), ids)
+	committed, err := WriterCommittedState()
+	if err != nil {
+		return nil, err
+	}
+	return loadChildProgressSnapshotsFrom(DatabasePath(), ids, committed)
 }
 
-func loadChildProgressSnapshotsFrom(path string, ids []string) (map[string]ChildProgressSnapshot, error) {
+func loadChildProgressSnapshotsFrom(path string, ids []string, committed *CommittedState) (map[string]ChildProgressSnapshot, error) {
 	reader, err := openReader(path)
 	if err != nil {
 		return nil, err
@@ -4275,6 +4549,11 @@ func loadChildProgressSnapshotsFrom(path string, ids []string) (map[string]Child
 		return nil, err
 	}
 	defer connection.Rollback()
+	startupStatement, err := connection.Prepare(startupStatusQuery)
+	if err != nil {
+		return nil, err
+	}
+	defer startupStatement.Close()
 	sessionsRoot := configuredSessionsRoot()
 	snapshots := make(map[string]ChildProgressSnapshot, len(ids))
 	for _, id := range ids {
@@ -4297,6 +4576,14 @@ func loadChildProgressSnapshotsFrom(path string, ids []string) (map[string]Child
 		if err != nil {
 			return nil, err
 		}
+		var startupStatus *StartupGroupStatus
+		if session != nil {
+			hint, _ := committed.StartupStatus(id)
+			startupStatus, err = loadStartupStatusWith(connection, startupStatement, id, hint)
+			if err != nil {
+				return nil, err
+			}
+		}
 		turns, err := projectedTurnSummaries(connection, id)
 		if err != nil {
 			return nil, err
@@ -4318,6 +4605,7 @@ func loadChildProgressSnapshotsFrom(path string, ids []string) (map[string]Child
 			Subagent:          subagent,
 			Report:            *report,
 			Session:           session,
+			StartupStatus:     startupStatus,
 			ReportView:        reportView,
 			MailboxDeliveries: mailboxDeliveries,
 		}

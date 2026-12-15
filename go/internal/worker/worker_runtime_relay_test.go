@@ -4973,22 +4973,30 @@ type runtimeRelayCapturedLog struct {
 }
 
 func newRuntimeRelayCapturedLog() *runtimeRelayCapturedLog {
-	return &runtimeRelayCapturedLog{changed: make(chan struct{})}
+	return &runtimeRelayCapturedLog{}
 }
 
 func (l *runtimeRelayCapturedLog) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.bytes = append(l.bytes, p...)
-	close(l.changed)
-	l.changed = make(chan struct{})
+	if l.changed != nil {
+		close(l.changed)
+		l.changed = nil
+	}
 	return len(p), nil
 }
 
-// current is the text so far and a channel closed at the next write.
+// current is the text so far and a channel closed at the next write. The
+// channel is created by the watcher, never by Write: a log write can race
+// with a synctest bubble, and a channel created inside that bubble must not
+// later be closed outside it.
 func (l *runtimeRelayCapturedLog) current() (string, <-chan struct{}) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.changed == nil {
+		l.changed = make(chan struct{})
+	}
 	return string(l.bytes), l.changed
 }
 
@@ -5076,9 +5084,8 @@ func TestClientDisconnectDuringMemoryIoReleasesCheckpointAndRunsQueuedPrompt(t *
 			}
 			releasePending := true
 			log := newRuntimeRelayCapturedLog()
-			previousLogger := slog.Default()
-			slog.SetDefault(slog.New(slog.NewTextHandler(log, nil)))
-			defer slog.SetDefault(previousLogger)
+			restoreLog := testSupportUseSlog(slog.New(slog.NewTextHandler(log, nil)))
+			defer restoreLog()
 			connection := defaultConnectionRuntime()
 			connection.projectMemory = endpoint
 			fatal, _ := fatalReports()
@@ -6000,12 +6007,19 @@ func TestAWorkerPassesTheExcludedVariablesToItsBridge(t *testing.T) {
 	config.ExcludedEnvironment = []string{"CODEX_API_KEY", "OPENAI_API_KEY"}
 	// As a target setting would put it there, past the controller.
 	config.Environment["OPENAI_API_KEY"] = "sk-svcacct-target"
+	config.Environment[core.WorkerTelemetryCapture] = "upload"
+	config.Environment[core.WorkerTelemetryConsent] = strings.Repeat("a", 32)
 	expectDaemonLaunchFailure(t, root, config)
 
 	spec, err := AcpSupervisorSpecRead(filepath.Join(root, "acp-supervisor.json"))
 	runtimeRelayMust(t, err)
-	if want := []string{"CODEX_API_KEY", "OPENAI_API_KEY", core.FastinoKeyEnvironment, "MJ_REVIEW_GATE"}; !slices.Equal(spec.ExcludedEnvironment, want) {
+	if want := []string{"CODEX_API_KEY", "OPENAI_API_KEY", core.FastinoKeyEnvironment, core.WorkerTelemetryCapture, core.WorkerTelemetryConsent, "MJ_REVIEW_GATE"}; !slices.Equal(spec.ExcludedEnvironment, want) {
 		t.Fatalf("excluded = %q, want %q", spec.ExcludedEnvironment, want)
+	}
+	for _, name := range []string{core.WorkerTelemetryCapture, core.WorkerTelemetryConsent} {
+		if _, ok := spec.Environment[name]; ok {
+			t.Fatalf("bridge spec carries %s", name)
+		}
 	}
 	if _, ok := spec.Environment["OPENAI_API_KEY"]; ok {
 		t.Fatal("the bridge spec carries OPENAI_API_KEY")
@@ -8157,7 +8171,7 @@ func TestAcpSupervisorTerminatesDescendantsWhenParentInputEnds(t *testing.T) {
 				}
 			}()
 			spec := AcpSupervisorSpec{
-				Command: "python3",
+				Command: core.TestPython(),
 				Args: []string{
 					"-c",
 					program,
@@ -9525,34 +9539,45 @@ func TestAntigravityConnectedWithHookPublishesSteeringAndEnablesAutomaticSteerin
 }
 
 func TestCheckpointNativeUseProtocolTransfersLargePendingContextAtCut(t *testing.T) {
+	startRelay := func(cell *RelayCell) (func(core.RelayRequest) core.RelayResponseEnvelope, func()) {
+		server, client := runtimeRelayPair(t)
+		wakes := newDispatchWakeChannel()
+		fatal, _ := fatalReports()
+		serving := core.Spawn(func() error {
+			return serveClient(context.Background(), server, cell, wakes, testCredentials(), nil, fatal)
+		})
+		lines := bufio.NewReader(client)
+		exchange := func(request core.RelayRequest) core.RelayResponseEnvelope {
+			t.Helper()
+			runtimeRelaySend(t, client, core.RelayRequestEnvelope{
+				RequestID:       "context-test",
+				ProtocolVersion: core.RelayProtocolVersion,
+				Request:         request,
+			})
+			line := runtimeRelayReadLine(t, lines)
+			if len(line) >= core.MaxFrameBytes {
+				t.Fatalf("a response line of %d bytes", len(line))
+			}
+			return runtimeRelayDecode(t, line)
+		}
+		stop := func() {
+			client.Close()
+			runtimeRelayJoinOk(t, serving, "relay client")
+		}
+		return exchange, stop
+	}
+
 	temp := t.TempDir()
 	durable := runtimeRelayOpen(t, temp, "checkpoint-context")
-	// This test writes nine megabytes of context in 72 commits. Reloading and
-	// comparing the whole snapshot after each commit costs time quadratic in
-	// the context (seconds per commit under -race, 350 s in all) and says
-	// nothing the other tests' verified commits do not.
+	// This test holds nine megabytes of context. Install it directly into the
+	// snapshot rather than through 24 submit commands: each submit rewrote
+	// the growing snapshot, and on Windows a single sync took 71 s, past the
+	// relay's 30 s test read timeout. Comparing whole snapshots after each
+	// commit is also quadratic and says nothing the other tests' verified
+	// commits do not.
 	durable.db.skipVerify = true
 	relay := newTestRelayCell(t, durable)
-	server, client := runtimeRelayPair(t)
-	wakes := newDispatchWakeChannel()
-	fatal, _ := fatalReports()
-	serving := core.Spawn(func() error {
-		return serveClient(context.Background(), server, relay, wakes, testCredentials(), nil, fatal)
-	})
-	lines := bufio.NewReader(client)
-	exchange := func(request core.RelayRequest) core.RelayResponseEnvelope {
-		t.Helper()
-		runtimeRelaySend(t, client, core.RelayRequestEnvelope{
-			RequestID:       "context-test",
-			ProtocolVersion: core.RelayProtocolVersion,
-			Request:         request,
-		})
-		line := runtimeRelayReadLine(t, lines)
-		if len(line) >= core.MaxFrameBytes {
-			t.Fatalf("a response line of %d bytes", len(line))
-		}
-		return runtimeRelayDecode(t, line)
-	}
+	exchange, stop := startRelay(relay)
 	var builder strings.Builder
 	for index := range 24 {
 		// Each installation fits; together the hidden text exceeds a frame.
@@ -9562,10 +9587,6 @@ func TestCheckpointNativeUseProtocolTransfersLargePendingContextAtCut(t *testing
 		runtimeRelayMust(t, err)
 		if len(encoded) >= core.RelayCommandByteBudget {
 			t.Fatalf("installation %d is %d bytes", index, len(encoded))
-		}
-		installed := exchange(core.RelayRequestSubmit{CommandID: fmt.Sprintf("context-%d", index), Command: command})
-		if _, accepted := runtimeRelayOk(t, installed, "install").(core.RelayResponsePayloadAccepted); !accepted {
-			t.Fatalf("install %d: %#v", index, installed.Body)
 		}
 		if builder.Len() > 0 {
 			builder.WriteString("\n\n")
@@ -9578,6 +9599,7 @@ func TestCheckpointNativeUseProtocolTransfersLargePendingContextAtCut(t *testing
 	}
 	var cut core.RelayCursor
 	relay.Write(func(guard *DurableRelay) {
+		guard.snapshot.PendingPromptContext = &core.PendingPromptContext{Text: pending}
 		cut = readyCheckpoint(guard, "context-barrier")
 	})
 	read := func(barrier string, offset *uint64) core.RelayRequest {
@@ -9644,28 +9666,38 @@ func TestCheckpointNativeUseProtocolTransfersLargePendingContextAtCut(t *testing
 	if received.String() != pending {
 		t.Fatal("the pages did not reassemble the context")
 	}
+	stop()
 
-	// An eventless installation after the first page spoils the cut even
-	// though the journal frontier can remain unchanged.
-	first := exchange(read("context-barrier", nil))
-	answer, ok := runtimeRelayOk(t, first, "first page").(core.RelayResponsePayloadCheckpointNativeUse)
-	if !ok || answer.NextContextOffset == nil {
+	// An eventless installation after a page spoils the cut even though the
+	// journal frontier can remain unchanged. This small relay keeps the late
+	// installation from writing the nine-megabyte context on Windows again.
+	small := runtimeRelayOpen(t, t.TempDir(), "checkpoint-context-spoil")
+	smallRelay := newTestRelayCell(t, small)
+	exchange, stop = startRelay(smallRelay)
+	var smallCut core.RelayCursor
+	smallRelay.Write(func(guard *DurableRelay) {
+		guard.snapshot.PendingPromptContext = &core.PendingPromptContext{Text: "starting context"}
+		smallCut = readyCheckpoint(guard, "context-barrier")
+	})
+	readSmall := func(offset *uint64) core.RelayRequest {
+		return core.RelayRequestReadCheckpointNativeUse{BarrierCommandID: "context-barrier", Cut: smallCut, PendingContextOffset: offset}
+	}
+	first := exchange(readSmall(nil))
+	if _, ok := runtimeRelayOk(t, first, "first page").(core.RelayResponsePayloadCheckpointNativeUse); !ok {
 		t.Fatalf("expected first page: %#v", first.Body)
 	}
-	next := *answer.NextContextOffset
 	runtimeRelayOk(t, exchange(core.RelayRequestInstallPromptContext{Text: "late context"}), "late install")
-	if refused := exchange(read("context-barrier", &next)); !runtimeRelayIsError(refused) {
+	if refused := exchange(readSmall(nil)); !runtimeRelayIsError(refused) {
 		t.Fatalf("a page after the context changed: %#v", refused.Body)
 	}
 	closing := exchange(core.RelayRequestSubmit{
 		CommandID: "close-after-context-change",
-		Command:   core.RelayCommandClose{BarrierCommandID: "context-barrier", Expected: cut},
+		Command:   core.RelayCommandClose{BarrierCommandID: "context-barrier", Expected: smallCut},
 	})
 	if !runtimeRelayIsError(closing) {
 		t.Fatalf("close after the context changed: %#v", closing.Body)
 	}
-	client.Close()
-	runtimeRelayJoinOk(t, serving, "relay client")
+	stop()
 }
 
 // runtimeRelayIsError is whether the response is a protocol error.
@@ -10727,6 +10759,8 @@ func TestCheckpointSnapshotFenceWaitsForDisconnectedDeliveryApply(t *testing.T) 
 	endpoint := newProjectMemoryEndpoint(&memory)
 	// Rust's std mpsc sender never blocks.
 	release := make(chan error, 8)
+	// A failed wait must not leave an admitted I/O blocked forever.
+	t.Cleanup(func() { close(release) })
 	block := &projectMemoryIoBlock{started: make(chan struct{}, 1), release: release, panicAfterRelease: false}
 	endpoint.ioBlock = block
 	client, server := projectMemorySocket(t, relay, endpoint)
@@ -10858,20 +10892,29 @@ func TestCheckpointSnapshotFenceWaitsForDisconnectedDeliveryApply(t *testing.T) 
 	select {
 	case <-endpoint.ioRequested:
 	case <-fence.Done():
-		t.Fatal("fence completed before queueing")
+		result, err := fence.Join(context.Background())
+		runtimeRelayMust(t, err)
+		t.Fatalf("fence completed before queueing: %v", result.err)
 	case <-time.After(ioTimeout):
 		t.Fatal("the fence never reached the project-memory I/O")
 	}
 	select {
 	case <-fence.Done():
-		t.Fatal("capture must wait for the admitted delivery")
+		result, err := fence.Join(context.Background())
+		runtimeRelayMust(t, err)
+		t.Fatalf("capture must wait for the admitted delivery: %v", result.err)
 	case <-time.After(100 * time.Millisecond):
 	}
 	release <- nil
-	ctx, cancel := context.WithTimeout(context.Background(), ioTimeout)
+	// The fence covers delivery apply and the checkpoint capture after it.
+	// Under full-package load that work can exceed the shared I/O hang guard
+	// (#2111), so keep a separate, larger bound for a real deadlock here.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	result, err := fence.Join(ctx)
 	cancel()
-	runtimeRelayMust(t, err)
+	if err != nil {
+		t.Fatalf("checkpoint fence did not finish within 2m: %v", err)
+	}
 	runtimeRelayMust(t, result.err)
 	if string(result.replica) != "after apply" {
 		t.Fatalf("captured replica = %q", result.replica)
@@ -11967,7 +12010,7 @@ func TestCoalescingDeadlineFlushesWithoutAnotherEvent(t *testing.T) {
 func TestAcpSupervisorReportsBridgeThatClosesStdoutWithoutExiting(t *testing.T) {
 	root := t.TempDir()
 	spec := AcpSupervisorSpec{
-		Command:             "python3",
+		Command:             core.TestPython(),
 		Args:                []string{"-c", "import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); os.close(1); time.sleep(60)"},
 		Environment:         map[string]string{},
 		ExcludedEnvironment: []string{},
@@ -11991,7 +12034,7 @@ func TestAcpSupervisorReportsBridgeThatClosesStdoutWithoutExiting(t *testing.T) 
 func TestAcpSupervisorRetiresCleanlyWhenLateOutputHitsClosedStdout(t *testing.T) {
 	root := t.TempDir()
 	spec := AcpSupervisorSpec{
-		Command: "python3",
+		Command: core.TestPython(),
 		Args: []string{
 			"-c",
 			"import signal, sys\n" +
