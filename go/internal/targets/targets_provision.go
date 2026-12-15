@@ -81,6 +81,12 @@ func ProvisionPlanNamed(
 	if _, container := template.ContainerEngine(); len(additionalMounts) > 0 && !container {
 		return core.CommandPlan{}, errors.New("additional mounts require a container-backed target")
 	}
+	// fork: do not carry host-only SSH pushurl entries into a container when
+	// the repository fetches over HTTPS (agent-face #191).
+	if _, container := template.ContainerEngine(); container {
+		filtered := core.FilterContainerBundlePushURLs(bundle)
+		bundle = &filtered
+	}
 	var commands []core.CommandSpec
 	provisioning := core.ProvisionStage{Kind: core.ProvisionStageProvisioning}
 	inContainer := func(engine string) func(args []string) core.CommandSpec {
