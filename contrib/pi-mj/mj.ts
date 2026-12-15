@@ -252,6 +252,8 @@ interface Row {
   activity_state?: ActivityStateWire | null;
   /** Changes whenever the session's config options (model, effort, ...) do. */
   config_options_ref?: string;
+  /** Resolved config options from `interned` (model, effort, fast, ...). */
+  config_options?: ConfigOption[];
   /** Resolved capabilities from `interned` (including `resume` on v3.4.0+ summary rows). */
   capabilities?: { resume?: boolean; [key: string]: unknown };
   capabilities_ref?: string;
@@ -1133,11 +1135,12 @@ export default function (pi: ExtensionAPI) {
   }
 
   /**
-   * Each session's settings ("model", "effort", "fast", ...), read from its
-   * full row and kept for the config_options_ref they were read at. The feed
-   * carries only that reference, which changes whenever the settings do.
+   * Each session's settings ("model", "effort", "fast", ...), resolved directly
+   * from the feed's interned `row.config_options` when present (updating live
+   * whenever `config_options_ref` changes), or read via `GET /sessions/{id}`
+   * when the feed row carries only `config_options_ref`.
    */
-  const settings = new Map<string, { ref: string | undefined; values?: Map<string, string> }>();
+  const settings = new Map<string, { ref: string | undefined; raw?: ConfigOption[]; values?: Map<string, string> }>();
 
   /** "profile · model · effort high" for a session; effort only when not the default. */
   function modelText(r: Row): string {
@@ -1148,10 +1151,20 @@ export default function (pi: ExtensionAPI) {
       .join(" · ");
   }
 
-  /** A session's settings as last read; reads them again when they changed. */
+  /** A session's settings as last read; updates synchronously from interned `row.config_options` or refetches when `config_options_ref` changes. */
   function settingsOf(id: string): Map<string, string> | undefined {
-    const ref = sessions.get(id)?.config_options_ref;
+    const row = sessions.get(id);
+    const ref = row?.config_options_ref;
+    const inline = Array.isArray(row?.config_options) && row.config_options.length > 0 ? row.config_options : undefined;
     const known = settings.get(id);
+    if (inline) {
+      if (!known || known.ref !== ref || known.raw !== inline || !known.values) {
+        const values = cleanSettings(inline);
+        settings.set(id, { ref, raw: inline, values });
+        return values;
+      }
+      return known.values;
+    }
     if (!known || known.ref !== ref) void readSettings(id, ref, known?.values);
     return settings.get(id)?.values;
   }
@@ -2094,6 +2107,7 @@ export default function (pi: ExtensionAPI) {
         knownIgnoredSessions.delete(gone.id);
         noticeBackoff.clearSession(gone.id);
         workTimes.delete(gone.id);
+        settings.delete(gone.id);
         lifecycles.delete(gone.id);
         const title = destroying.get(gone.id);
         if (title !== undefined) {
@@ -5210,13 +5224,16 @@ export default function (pi: ExtensionAPI) {
           }
           headerClock.sync();
           const ownSnap = workTimes.snapshot(a.id, row, now);
+          const ownModel = settingsOf(a.id)?.get("model");
           const aboardWithTimes: AboardSubagentsResult =
             cachedAboard.shown.length > 0
               ? {
                   ...cachedAboard,
                   shown: cachedAboard.shown.map((sub) => {
-                    const s = workTimes.snapshot(sub.id, sessions.get(sub.id), now);
-                    return { ...sub, turn: s.turnText, total: s.totalText, tokens: s.tokensText };
+                    const subRow = sessions.get(sub.id);
+                    const s = workTimes.snapshot(sub.id, subRow, now);
+                    const subModel = settingsOf(sub.id)?.get("model");
+                    return { ...sub, turn: s.turnText, total: s.totalText, tokens: s.tokensText, model: subModel };
                   }),
                 }
               : cachedAboard;
@@ -5224,6 +5241,8 @@ export default function (pi: ExtensionAPI) {
             sessionId: a.id,
             sessionTitle: a.title,
             phase: phase(row),
+            model: ownModel,
+            targetId: row?.target_id,
             officer,
             workTime: { turn: ownSnap.turnText, total: ownSnap.totalText, tokens: ownSnap.tokensText },
             aboard: aboardWithTimes,
@@ -6785,6 +6804,7 @@ export default function (pi: ExtensionAPI) {
     scopedFeed.stop();
     threadClose?.();
     workTimes.clear();
+    settings.clear();
     toolDetails.clear();
     bellController.stop();
     decisionCards.clear();

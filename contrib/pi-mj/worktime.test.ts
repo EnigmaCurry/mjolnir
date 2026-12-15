@@ -489,7 +489,7 @@ test("renderThreadHeader: 5-column alignment (name, state, turn, total, task), o
     width: 100,
   });
   assert.equal(at100.length, 5);
-  assert.match(at100[0], /◆ Glyph Construct · 9af81c3f → working · 3m\/2h14m · ≥1\.9M tok/);
+  assert.match(at100[0], /◆ Glyph Construct · m2mini · 9af81c3f → working · 3m\/2h14m · ≥1\.9M tok · Cargo Bay/);
   for (const line of at100) assert.ok(displayWidth(line) <= 100, `overflow at 100: ${line}`);
 
   // All 4 sub-agent rows align state, time, tokens, and task at the exact same display-width columns.
@@ -769,10 +769,11 @@ test("renderThreadHeader: officer line at 80 columns truncates title first so ph
   });
   assert.equal(at80.length, 1);
   assert.ok(displayWidth(at80[0]) <= 80, `overflowed 80 cols: ${at80[0]}`);
-  assert.ok(at80[0].includes("→ working · 4m/1h43m · 45.6k tok · Bridge · exocomp01"), `suffix was clipped: ${at80[0]}`);
+  assert.ok(at80[0].includes("◆ Lt. Dax · exocomp01 · 9af81c3f "), `lead clipped: ${at80[0]}`);
+  assert.ok(at80[0].includes("→ working · 4m/1h43m · 45.6k tok · Bridge"), `suffix was clipped: ${at80[0]}`);
   assert.ok(at80[0].includes("…"), `title should be truncated with ellipsis: ${at80[0]}`);
 
-  // Even when Construct's fixed suffix alone fills 80 cols, title drops first so phase, time, and tokens never clip.
+  // Even when Construct's fixed line fills 80 cols, title drops first so phase, time, tokens, and host stay visible.
   const construct80 = renderThreadHeader({
     sessionId: "9af81c3f02e8ed26",
     sessionTitle: "Long working task title that drops when tight",
@@ -783,7 +784,8 @@ test("renderThreadHeader: officer line at 80 columns truncates title first so ph
     width: 80,
   });
   assert.ok(displayWidth(construct80[0]) <= 80);
-  assert.ok(construct80[0].includes("→ working · 4m/1h43m · 45.6k tok · Bridge · m2mini"), `Construct suffix clipped: ${construct80[0]}`);
+  assert.ok(construct80[0].includes("◆ Glyph Construct · m2mini · 9af81c3f"), `Construct lead clipped: ${construct80[0]}`);
+  assert.ok(construct80[0].includes("→ working · 4m/1h43m · 45.6k tok · Bridge"), `Construct suffix clipped: ${construct80[0]}`);
 });
 
 test("formatTokens and formatTimeCell format compactly across boundaries", () => {

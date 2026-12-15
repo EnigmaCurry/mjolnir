@@ -231,16 +231,14 @@ test("aboard rule: 50 parked sub-agents produce zero rows, zero count, and heade
     assert.equal(res.total, 0);
     assert.equal(nextSubagentExpiryMs(parked, parent, { now: T0, shipAboard }), null);
 
-    // Byte-identical comparison against master (92d900ad3) mj.ts:3548-3552 renderer.
+    // Exact order with WHO accent and rest dim (◆ WHO · HOST · ID8 TITLE → PHASE · PLACE).
     const theme = { fg: (c: string, t: string) => `<${c}>${t}</${c}>` };
     const officer: ShipOfficer = { title: "Lt. Cmdr. Vesna Eskel", place: "Main Bridge, science 2", machine: "m2mini" };
     const sessionTitle = "Ratchet";
     const phase = "working";
-    const oldMasterHead =
+    const expectedHead =
       theme.fg("accent", `◆ ${officer.title ?? "Agent"}`) +
-      theme.fg("dim", ` · ${parent.slice(0, 8)} ${sessionTitle} → ${phase}`) +
-      (officer.place ? theme.fg("dim", ` · ${officer.place}`) : "") +
-      (officer.machine ? theme.fg("dim", ` · ${officer.machine}`) : "");
+      theme.fg("dim", ` · ${officer.machine} · ${parent.slice(0, 8)} ${sessionTitle} → ${phase} · ${officer.place}`);
 
     const newLines = renderThreadHeader({
       sessionId: parent,
@@ -252,7 +250,7 @@ test("aboard rule: 50 parked sub-agents produce zero rows, zero count, and heade
       theme,
       truncate: (s) => s,
     });
-    assert.deepEqual(newLines, [oldMasterHead]);
+    assert.deepEqual(newLines, [expectedHead]);
   }
 });
 

@@ -107,22 +107,26 @@ changes.
 
 **Attaching opens the session's own view.** It covers the whole screen, over
 pi's chat, with an input line of its own: the session's conversation (from its
-last context clear), its officer (omitting a redundant session title when it
-matches the officer's name), state, turn/total work time, token count,
+last context clear), its header line (`◆ Officer · model · host · id title → state · turn/total · tokens · place`,
+falling back to the session's `target_id` when the officer has no machine, omitting
+unknown model or a redundant session title, and dropping title, then place, then id
+first on narrow terminals so officer, model, host and state stay visible),
 questions and problems. When sub-agents
 of the attached session are currently aboard (working, needing you, or finished
 and still listed by `agent-face away` — or finished within 120 seconds when the
-ship's list is unavailable), the header expands an aligned five-column table
+ship's list is unavailable), the header expands an aligned table
 under the header line — one row per aboard sub-agent with its name (lieutenant
-name where known, else its task name), state (`working`, `needs you`, `failed`,
+name where known, else its task name), short model name (where room allows),
+state (`working`, `needs you`, `failed`,
 `idle`/`finishing`), time (`turn/total` in a turn, `total` when idle),
 session work tokens (new input + output + cache writes, excluding cache reads;
 blank when unrecorded, `≥` when some turns lack usage records),
 and task title — ordered working first, then needing you,
 then just-finished, capped at 8 rows total
 (counting `… N more` inside the budget, and scaled down on small terminals so
-the conversation keeps at least 4 lines; on narrow terminals the task column
-truncates first, then time/tokens drop below 70 columns before the name is
+the conversation keeps at least 4 lines; on narrow terminals the model cell
+drops first, then the task column truncates, then time/tokens drop below 70
+columns before the name is
 capped; with no sub-agent aboard the header is a single line; `header.ts` and
 `worktime.ts`, tried by `node --test contrib/pi-mj/header.test.ts contrib/pi-mj/worktime.test.ts`).
 Historical turn totals and initial token counts are seeded once per displayed

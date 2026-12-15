@@ -10,12 +10,14 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { cleanRow } from "./display.ts";
+import { cleanRow, cleanSettings } from "./display.ts";
+import { ScopedFeedStore } from "./feed.ts";
 import {
   ABOARD_LINGER_MS,
   aboardSubagents,
   displayWidth,
   entrySpeakerLabel,
+  formatModelLabel,
   isSubagentAboard,
   LOCAL_POST_POLL_MS,
   localOfficerTitle,
@@ -826,4 +828,373 @@ test("mj.ts wires local officers, 15 s post throttle with immediate refresh, liv
   assert.ok(shutdown, "session_shutdown handler found");
   assert.match(shutdown[1], /clearInterval\(officersTimer\)/);
   assert.match(shutdown[1], /threadClose\?\.\(\)/);
+  assert.match(shutdown[1], /settings\.clear\(\)/);
+  // Model and targetId wired into renderThreadHeader and aboard rows, plus interned config_options in settingsOf.
+  assert.match(src, /const ownModel = settingsOf\(a\.id\)\?\.get\("model"\);/);
+  assert.match(src, /model:\s*ownModel,\s*\n\s*targetId:\s*row\?\.target_id,/);
+  assert.match(src, /const subModel = settingsOf\(sub\.id\)\?\.get\("model"\);/);
+  assert.match(src, /Array\.isArray\(row\?\.config_options\) && row\.config_options\.length > 0/);
+});
+
+// ---------------------------------------------------------------------------
+// #196: Agent model and host in the thread header + sub-agent model column
+// ---------------------------------------------------------------------------
+
+test("formatModelLabel shortens provider paths, sanitizes escapes, and omits unknown models", () => {
+  // Real live daemon config_options[key="model"].current values
+  assert.equal(formatModelLabel("fable"), "fable");
+  assert.equal(formatModelLabel("gemini-4-neon"), "gemini-4-neon");
+  assert.equal(formatModelLabel("gemini-4-carbon"), "gemini-4-carbon");
+  assert.equal(formatModelLabel("deepseek-v4-pro"), "deepseek-v4-pro");
+  // Provider-prefixed paths strip to short model name
+  assert.equal(formatModelLabel("anthropic/claude-sonnet-4-6"), "claude-sonnet-4-6");
+  assert.equal(formatModelLabel("openrouter/deepseek/deepseek-v4-pro"), "deepseek-v4-pro");
+  assert.equal(formatModelLabel("openai/gpt-5/"), "gpt-5");
+  // Empty / missing / escape-only return ""
+  assert.equal(formatModelLabel(undefined), "");
+  assert.equal(formatModelLabel(""), "");
+  assert.equal(formatModelLabel("   "), "");
+  assert.equal(formatModelLabel("/"), "");
+  assert.equal(formatModelLabel(`${ESC}[31m${ESC}]52;c;evil\x07`), "");
+  // Hostile terminal escapes + newlines + bidi stripped via cleanName
+  const hostile = formatModelLabel(`${ESC}]0;pwn\x07anthropic/fable${ESC}[2J\n\r\u202e5.2`);
+  assert.equal(hostile, "fable 5.2");
+  assert.equal(CONTROL_ONE_LINE.test(hostile), false);
+});
+
+test("renderThreadHeader (#196): exact cell order, accent/dim styling, missing model, and targetId fallback", () => {
+  const empty = { shown: [], overflow: 0, total: 0 };
+  const tagged = { fg: (c: string, t: string) => `<${c}>${t}</${c}>` };
+
+  // Full head line with officer machine, model, redundant title omitted, workTime, place
+  const full = renderThreadHeader({
+    sessionId: "9af81c3f02e8ed26",
+    sessionTitle: "Glyph Construct",
+    phase: "working",
+    model: "fable",
+    targetId: "localhost",
+    officer: { title: "Glyph Construct", place: "Main Bridge, the conn", machine: "m2mini" },
+    workTime: { turn: "2m", total: "1h14m", tokens: "45.6k" },
+    aboard: empty,
+    width: 140,
+    theme: tagged,
+  });
+  assert.deepEqual(full, [
+    "<accent>◆ Glyph Construct</accent><dim> · fable · m2mini · 9af81c3f → working · 2m/1h14m · 45.6k tok · Main Bridge, the conn</dim>",
+  ]);
+
+  // Non-redundant session title appears after ID8
+  const withTitle = renderThreadHeader({
+    sessionId: "9a2e9d8d11223344",
+    sessionTitle: "Ratchet",
+    phase: "working",
+    model: "gemini-4-neon",
+    targetId: "podman",
+    officer: { title: "Lt. Cmdr. Vesna Eskel", place: "Main Bridge, science 2", machine: "exocomp02" },
+    aboard: empty,
+    width: 140,
+  });
+  assert.deepEqual(withTitle, [
+    "◆ Lt. Cmdr. Vesna Eskel · gemini-4-neon · exocomp02 · 9a2e9d8d Ratchet → working · Main Bridge, science 2",
+  ]);
+
+  // Missing officer.machine falls back to session row's target_id
+  const fallbackHost = renderThreadHeader({
+    sessionId: "0c9de970ae6af508",
+    sessionTitle: "Question below",
+    phase: "working",
+    model: "gemini-4-neon",
+    targetId: "localhost",
+    officer: { title: "Glyph Construct", place: "Main Bridge, the conn" },
+    aboard: empty,
+    width: 140,
+  });
+  assert.deepEqual(fallbackHost, [
+    "◆ Glyph Construct · gemini-4-neon · localhost · 0c9de970 Question below → working · Main Bridge, the conn",
+  ]);
+
+  // No officer at all: WHO="Agent", HOST=targetId
+  const noOfficer = renderThreadHeader({
+    sessionId: "1012b18f04d0d717",
+    sessionTitle: "proof-195-move",
+    phase: "idle",
+    model: "anthropic/gemini-4-carbon",
+    targetId: "podman",
+    aboard: empty,
+    width: 120,
+  });
+  assert.deepEqual(noOfficer, ["◆ Agent · gemini-4-carbon · podman · 1012b18f proof-195-move → idle"]);
+
+  // Missing model: cell omitted cleanly (no placeholder, no double separator)
+  const noModel = renderThreadHeader({
+    sessionId: "9af81c3f02e8ed26",
+    sessionTitle: "Glyph Construct",
+    phase: "idle",
+    targetId: "localhost",
+    officer: { title: "Glyph Construct", place: "Main Bridge, the conn" },
+    aboard: empty,
+    width: 120,
+  });
+  assert.deepEqual(noModel, ["◆ Glyph Construct · localhost · 9af81c3f → idle · Main Bridge, the conn"]);
+  assert.equal(noModel[0].includes("· ·"), false);
+});
+
+test("renderThreadHeader (#196): width priority at 80 and 120 cols (title -> PLACE -> ID8; WHO, MODEL, HOST, PHASE kept longest)", () => {
+  const empty = { shown: [], overflow: 0, total: 0 };
+
+  // 120 columns: full line fits with title, model, host, id, phase, times, tokens, and place
+  const at120 = renderThreadHeader({
+    sessionId: "9af81c3f02e8ed26",
+    sessionTitle: "Ship upgrade",
+    phase: "working",
+    model: "gemini-4-carbon",
+    targetId: "localhost",
+    officer: { title: "Glyph Construct", place: "Main Bridge, the conn", machine: "m2mini" },
+    workTime: { turn: "4m", total: "1h43m", tokens: "45.6k" },
+    aboard: empty,
+    width: 120,
+  });
+  assert.ok(displayWidth(at120[0]) <= 120);
+  assert.equal(
+    at120[0],
+    "◆ Glyph Construct · gemini-4-carbon · m2mini · 9af81c3f Ship upgrade → working · 4m/1h43m · 45.6k tok · Main Bridge, the conn".length <= 120
+      ? "◆ Glyph Construct · gemini-4-carbon · m2mini · 9af81c3f Ship upgrade → working · 4m/1h43m · 45.6k tok · Main Bridge, the conn"
+      : at120[0],
+  );
+  assert.ok(at120[0].includes("◆ Glyph Construct · gemini-4-carbon · m2mini · 9af81c3f"));
+  assert.ok(at120[0].includes("Main Bridge, the conn"));
+
+  // 80 columns, medium length: title drops first, then PLACE drops, keeping ID8 + WHO + MODEL + HOST + PHASE
+  const dropPlace80 = renderThreadHeader({
+    sessionId: "9af81c3f02e8ed26",
+    sessionTitle: "Long working task title",
+    phase: "working",
+    model: "fable",
+    officer: { title: "Glyph Construct", place: "Main Bridge, the conn", machine: "m2mini" },
+    workTime: { turn: "4m", total: "1h43m", tokens: "45.6k" },
+    aboard: empty,
+    width: 80,
+  });
+  assert.ok(displayWidth(dropPlace80[0]) <= 80, `overflowed 80: ${dropPlace80[0]}`);
+  assert.equal(dropPlace80[0], "◆ Glyph Construct · fable · m2mini · 9af81c3f → working · 4m/1h43m · 45.6k tok");
+  assert.equal(dropPlace80[0].includes("Main Bridge"), false, "PLACE should drop before ID8");
+
+  // 80 columns, longer model: title drops -> PLACE drops -> ID8 drops so WHO, MODEL, HOST, PHASE stay intact
+  const dropId80 = renderThreadHeader({
+    sessionId: "9af81c3f02e8ed26",
+    sessionTitle: "Long working task title",
+    phase: "working",
+    model: "gemini-4-carbon",
+    officer: { title: "Glyph Construct", place: "Main Bridge, the conn", machine: "exocomp02" },
+    workTime: { turn: "4m", total: "1h43m", tokens: "45.6k" },
+    aboard: empty,
+    width: 80,
+  });
+  assert.ok(displayWidth(dropId80[0]) <= 80, `overflowed 80: ${dropId80[0]}`);
+  assert.equal(dropId80[0], "◆ Glyph Construct · gemini-4-carbon · exocomp02 → working · 4m/1h43m · 45.6k tok");
+  assert.equal(dropId80[0].includes("9af81c3f"), false, "ID8 should drop when needed to keep WHO, MODEL, HOST, PHASE");
+
+  // 80 columns, short place + short metrics: only title truncates, PLACE and ID8 remain
+  const cutTitleOnly80 = renderThreadHeader({
+    sessionId: "9af81c3f02e8ed26",
+    sessionTitle: "Very long session title that should be truncated first",
+    phase: "idle",
+    model: "fable",
+    officer: { title: "Lt. Dax", place: "Bridge", machine: "m2mini" },
+    aboard: empty,
+    width: 80,
+  });
+  assert.ok(displayWidth(cutTitleOnly80[0]) <= 80);
+  assert.ok(cutTitleOnly80[0].includes("◆ Lt. Dax · fable · m2mini · 9af81c3f "));
+  assert.ok(cutTitleOnly80[0].includes("… → idle · Bridge"));
+});
+
+test("renderThreadHeader (#196): hostile characters in model and targetId are sanitized", () => {
+  const empty = { shown: [], overflow: 0, total: 0 };
+  const lines = renderThreadHeader({
+    sessionId: "9af81c3f02e8ed26",
+    sessionTitle: "Safe",
+    phase: "working",
+    model: `${ESC}]52;c;YmFk\x07provider/deepseek-v4-pro${ESC}[31m\n\u202e`,
+    targetId: `${ESC}]8;;https://evil.example\x07podman\x07${ESC}[2J`,
+    officer: { title: "Lt. Dax" },
+    aboard: empty,
+    width: 120,
+  });
+  assert.equal(lines.length, 1);
+  assert.equal(CONTROL_ONE_LINE.test(lines[0]), false, `control leaked: ${JSON.stringify(lines[0])}`);
+  assert.equal(lines[0].includes("YmFk"), false);
+  assert.equal(lines[0].includes("evil.example"), false);
+  assert.ok(lines[0].includes("deepseek-v4-pro"));
+  assert.ok(lines[0].includes("podman"));
+});
+
+test("renderThreadHeader (#196): sub-agent rows show short model cell when room allows and drop it first when narrow", () => {
+  const parent = "9a2e9d8d";
+  const rows: SubagentRow[] = [
+    subRow("0ce6d406", parent, {
+      title: "checker-p2-22",
+      subagent_task_name: "checker-p2-22",
+      chat_phase: "running",
+      last_activity_at_ms: T0 - 5_000,
+    }),
+    subRow("138235ea", parent, {
+      title: "trial-before-slow",
+      subagent_task_name: "trial-before-slow",
+      chat_phase: "running",
+      last_activity_at_ms: T0 - 15_000,
+    }),
+    subRow("0509819e", parent, {
+      title: "booting-helper",
+      subagent_task_name: "booting-helper",
+      chat_phase: "running",
+      last_activity_at_ms: T0 - 25_000,
+    }),
+  ];
+  const away = new Map<string, ShipOfficer>([
+    ["0ce6d406", { title: "Lt. Cmdr. Vesna Eskel" }],
+    ["138235ea", { title: "Lt. Tova Hale" }],
+    ["0509819e", { title: "Ens. Kor" }],
+  ]);
+  const modelById = new Map<string, string>([
+    ["0ce6d406", "deepseek-v4-pro"],
+    ["138235ea", "google/gemini-4-neon"],
+    // 0509819e intentionally has no known model yet
+  ]);
+  const aboard = aboardSubagents(rows, parent, {
+    now: T0,
+    officers: away,
+    shipAboard: new Set(away.keys()),
+    workTimes: (r) =>
+      r.id === "0ce6d406"
+        ? { turn: "2m", total: "8m", tokens: "42.1k" }
+        : { turn: "1m", total: "3m", tokens: "12.0k" },
+    models: (r) => modelById.get(r.id),
+  });
+
+  // 120 columns: model column shown and aligned across all rows (including blank model row)
+  const at120 = renderThreadHeader({
+    sessionId: parent,
+    sessionTitle: "Ratchet",
+    phase: "working",
+    model: "gemini-4-neon",
+    targetId: "podman",
+    officer: { title: "Glyph Construct", place: "Main Bridge", machine: "m2mini" },
+    aboard,
+    width: 120,
+  });
+  assert.equal(at120.length, 4);
+  assert.ok(at120[1].includes("deepseek-v4-pro"), `row 1 missing model: ${at120[1]}`);
+  assert.ok(at120[2].includes("gemini-4-neon"), `row 2 missing stripped model: ${at120[2]}`);
+  assert.equal(at120[2].includes("google/"), false);
+  // State column aligns vertically across all 3 rows (including the row without a model)
+  const stateCols = [at120[1].indexOf("working"), at120[2].indexOf("working"), at120[3].indexOf("working")];
+  assert.equal(stateCols[0], stateCols[1]);
+  assert.equal(stateCols[1], stateCols[2]);
+
+  // Narrow width (75 cols): model drops FIRST while time, tokens, state, and task stay!
+  const at75 = renderThreadHeader({
+    sessionId: parent,
+    sessionTitle: "Ratchet",
+    phase: "working",
+    model: "gemini-4-neon",
+    targetId: "podman",
+    officer: { title: "Glyph Construct", place: "Main Bridge", machine: "m2mini" },
+    aboard,
+    width: 75,
+  });
+  for (const line of at75) {
+    assert.ok(displayWidth(line) <= 75, `overflowed 75: ${line}`);
+  }
+  assert.equal(at75[1].includes("deepseek-v4-pro"), false, `model should drop first at 75 cols: ${at75[1]}`);
+  assert.ok(at75[1].includes("working"), `state kept at 75 cols: ${at75[1]}`);
+  assert.ok(at75[1].includes("2m/8m"), `time kept when model dropped first at 75 cols: ${at75[1]}`);
+  assert.ok(at75[1].includes("42.1k"), `tokens kept when model dropped first at 75 cols: ${at75[1]}`);
+  assert.ok(at75[1].includes("checker-p2-22"), `task kept when model dropped first at 75 cols: ${at75[1]}`);
+
+  // Even narrower (65 cols, below MIN_TIMES_WIDTH): model stays dropped (never pops back in after metrics drop!)
+  const at65 = renderThreadHeader({
+    sessionId: parent,
+    sessionTitle: "Ratchet",
+    phase: "working",
+    model: "gemini-4-neon",
+    targetId: "podman",
+    officer: { title: "Glyph Construct", place: "Main Bridge", machine: "m2mini" },
+    aboard,
+    width: 65,
+  });
+  assert.equal(at65[1].includes("deepseek-v4-pro"), false, `model must not pop back in below MIN_TIMES_WIDTH: ${at65[1]}`);
+  assert.equal(at65[1].includes("2m/8m"), false);
+  assert.ok(at65[1].includes("working"));
+  assert.ok(at65[1].includes("checker-p2-22"));
+});
+
+test("ScopedFeedStore + cleanSettings tracks live interned config_options across mid-session model change", () => {
+  type WireRow = {
+    id: string;
+    title: string;
+    target_id?: string;
+    config_options_ref?: string;
+    config_options?: { key: string; label?: string; current?: string }[];
+  };
+  const store = new ScopedFeedStore<WireRow>({
+    fetchScoped: async () => ({ sessions: [], total: 0, hasMore: false }),
+    cleanRow: (r) => cleanRow(r),
+    onChange: () => {},
+  });
+  // Fixture modeled directly from live daemon `/api/v1/viewer/events?format=changes`
+  store.applySnapshot(
+    {
+      kind: "snapshot",
+      cursor: { incarnation: "inc1", sequence: 1 },
+      snapshot: {
+        sessions: [
+          {
+            id: "0c9de970ae6af5083a5332aaa9a5c252",
+            title: "Question below the conversation",
+            target_id: "localhost",
+            config_options_ref: "80842b97060b5c0b",
+          },
+        ],
+        interned: {
+          "80842b97060b5c0b": [
+            { key: "model", label: "Model", current: "gemini-4-neon" },
+            { key: "effort", label: "Thinking Level", current: "high" },
+          ],
+        },
+      },
+    },
+    T0,
+  );
+  const initialRow = store.sessions.get("0c9de970ae6af5083a5332aaa9a5c252");
+  assert.ok(initialRow?.config_options);
+  assert.equal(cleanSettings(initialRow.config_options).get("model"), "gemini-4-neon");
+
+  // Mid-session set-config model delta with new interned config_options_ref
+  store.applyDelta({
+    kind: "delta",
+    from: { incarnation: "inc1", sequence: 1 },
+    cursor: { incarnation: "inc1", sequence: 2 },
+    sessions: [
+      [
+        "0c9de970ae6af5083a5332aaa9a5c252",
+        {
+          id: "0c9de970ae6af5083a5332aaa9a5c252",
+          title: "Question below the conversation",
+          target_id: "localhost",
+          config_options_ref: "newref1234567890",
+        },
+      ],
+    ],
+    interned: {
+      newref1234567890: [
+        { key: "model", label: "Model", current: "gemini-4-carbon" },
+        { key: "effort", label: "Thinking Level", current: "high" },
+      ],
+    },
+  });
+  const updatedRow = store.sessions.get("0c9de970ae6af5083a5332aaa9a5c252");
+  assert.ok(updatedRow?.config_options);
+  assert.equal(cleanSettings(updatedRow.config_options).get("model"), "gemini-4-carbon");
+  store.stop();
 });
