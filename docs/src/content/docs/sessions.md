@@ -774,3 +774,22 @@ mj instructions clear --session <session-id> [--restart] [--json]
 Without `--restart`, updates take effect at the session's next harness start (for example `mj resume` or `mj move`). With `--restart`, Mjolnir reloads the running harness bridge in place while preserving the worker and conversation, refusing if a turn or active work is in progress rather than cancelling it.
 
 The HTTP API exposes `standing_instructions` on `POST /api/v1/sessions` plus `GET`, `PUT`, and `DELETE /api/v1/sessions/{session_id}/instructions` (using standard API authentication). Instructions are persisted as a mode-`0600` sidecar file under `<data_dir>/sessions/<session_id>/standing-instructions.md` so they survive suspend/resume, restart, `mj move`, daemon restarts, `mj migrate`, and binary upgrades without changing the store schema, and are removed when the session is destroyed.
+
+## Per-session additional container mounts
+
+Container sessions can attach extra host directories at creation time with repeatable `--mount SRC:DST[:ro|rw]` flags (default `ro`) or `additional_mounts` on `POST /api/v1/sessions`:
+
+```sh
+mj new --bundle my-project --target podman \
+  --mount /srv/forgejo:/root/.config/forgejo \
+  --mount /srv/shared:/workspace/shared:rw
+```
+
+- `POST /api/v1/sessions` uses the same `requireAPIAuth` authorization rule as `POST /api/v1/actions` (`set-container-settings` and `new`) and validates mounts with `core.ValidateAdditionalMounts` (absolute paths, no `..`, no `:`, `,`, or control characters, unique destinations, at most 32 mounts).
+- Bare and non-container targets (`local-bare`, `ssh-bare`, `ssh-nitro`, `aws-ec2`) refuse `additional_mounts` with HTTP `400` rather than silently ignoring them.
+- Same-container sub-agents inherit the parent's applied `AdditionalMounts`; remote orchestrators placed on another target clear `AdditionalMounts`.
+
+## Container HTTPS GitHub credentials and SSH push URLs
+
+- Container sessions' `credential.https://github.com.helper` and `credential.https://gist.github.com.helper` read the synced `<worker_root>/github-token` file directly via POSIX `sh`, with no dependency on the `gh` binary, so HTTPS `git push`/`fetch` keep working after `container-upgrade` recreates the container's writable layer. The `bin/gh` wrapper remains in place for `gh` CLI commands when `gh` is installed.
+- When a container target clones or recovers a repository whose fetch URL is `https://...`, SSH `remote.origin.pushurl` entries (`ssh://`, `git+ssh://`, `ssh+git://`, and SCP-like `[user@]host:path` host aliases copied from a local checkout) are dropped so `git push` uses the HTTPS fetch URL. Explicit `https://` push URLs, SSH-fetch repositories, and non-container targets (`ssh-bare`, local bundle workspaces) are kept unchanged.
