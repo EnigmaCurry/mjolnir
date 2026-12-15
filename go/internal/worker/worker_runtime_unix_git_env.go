@@ -319,8 +319,10 @@ exec slopcop "$@"
 // githubCLITokenWrapper is the `gh` wrapper body of a session with GitHub
 // credentials, after the line that sets token_file: it exports the
 // session's latest token.
-const githubCLITokenWrapper = `if [ -f "$token_file" ]; then
-    IFS= read -r GH_TOKEN < "$token_file"
+const githubCLITokenWrapper = `if [ -f "$token_file" ] && [ -r "$token_file" ]; then
+    GH_TOKEN=
+    IFS= read -r GH_TOKEN < "$token_file" || [ -n "$GH_TOKEN" ]
+    GH_TOKEN=${GH_TOKEN%"$(printf '\r')"}
     export GH_TOKEN
     unset GITHUB_TOKEN
 else
@@ -779,17 +781,23 @@ func configureGitConfigFile(root string, environment map[string]string, paths *G
 		entries = append(entries, gitConfigEntry{Key: "include.path", Value: *forgeCredentials})
 	}
 
-	// The empty value clears image and user helpers before the session helper
-	// is added. Settings later in the file win, so these outrank every
+	// The empty value clears image and user helpers before the session helpers
+	// are added. Settings later in the file win, so these outrank every
 	// included file.
-	// fork: read the synced github-token file directly with POSIX sh instead
-	// of calling `gh auth git-credential`, so HTTPS Git operations keep
-	// working even when `gh` is absent (for example after a container-upgrade
-	// replaces the writable layer; agent-face #191).
-	helper := githubTokenCredentialHelper(tokenPath)
+	// fork: put a direct POSIX sh token-file helper first so HTTPS Git
+	// operations work with a synced github-token even when `gh` is absent
+	// (e.g. after container-upgrade replaces the writable layer; #191).
+	// Keep the `gh` wrapper helper second as a fallback so bare/ssh-bare
+	// sessions without a synced token still fall through to host `gh auth login`.
+	tokenHelper := githubTokenCredentialHelper(tokenPath)
+	ghFallbackHelper := githubGhFallbackCredentialHelper(paths.wrapper, paths.bin)
 	for _, host := range []string{"github.com", "gist.github.com"} {
 		key := "credential.https://" + host + ".helper"
-		entries = append(entries, gitConfigEntry{Key: key}, gitConfigEntry{Key: key, Value: helper})
+		entries = append(entries,
+			gitConfigEntry{Key: key},
+			gitConfigEntry{Key: key, Value: tokenHelper},
+			gitConfigEntry{Key: key, Value: ghFallbackHelper},
+		)
 	}
 
 	rendered, err := core.RenderGitConfig(entries)
@@ -809,12 +817,27 @@ func configureGitConfigFile(root string, environment map[string]string, paths *G
 // fork: githubTokenCredentialHelper renders a POSIX sh Git credential helper
 // that reads tokenPath on `get` with no dependency on the `gh` binary.
 // Git runs `!` helpers through its own shell, which accepts forward-slash
-// paths on both Unix and Git for Windows.
+// paths on both Unix and Git for Windows. If tokenPath is absent, unreadable,
+// or empty, it exits 0 silently so the next helper in the chain can run.
 func githubTokenCredentialHelper(tokenPath string) string {
 	quoted := core.PosixQuote(filepath.ToSlash(tokenPath))
 	return fmt.Sprintf(
-		`!f() { if [ "$1" = get ] && [ -f %s ]; then token=; IFS= read -r token < %s || [ -n "$token" ]; token=${token%%"$(printf '\r')"}; if [ -n "$token" ]; then printf '%%s\n' username=x-access-token "password=$token"; fi; fi; }; f`,
-		quoted, quoted,
+		`!f() { if [ "$1" = get ] && [ -f %s ] && [ -r %s ]; then token=; IFS= read -r token < %s || [ -n "$token" ]; token=${token%%"$(printf '\r')"}; if [ -n "$token" ]; then printf '%%s\n' username=x-access-token "password=$token"; fi; fi; }; f`,
+		quoted, quoted, quoted,
+	)
+}
+
+// fork: githubGhFallbackCredentialHelper falls through to the session's `gh`
+// wrapper (`auth git-credential`) when a real `gh` binary exists on PATH
+// outside the session wrapper directory. That preserves host `gh auth login`
+// fallback on bare/ssh-bare sessions while staying silent on `store`/`erase`
+// or empty-token lookups in containers where `gh` is not installed (#191).
+func githubGhFallbackCredentialHelper(wrapperPath, binDir string) string {
+	quotedWrapper := core.PosixQuote(filepath.ToSlash(wrapperPath))
+	quotedBin := core.PosixQuote(filepath.ToSlash(binDir))
+	return fmt.Sprintf(
+		`!f() { d=%s; p=; o=$IFS; IFS=:; for e in $PATH; do if [ "$e" != "$d" ] && [ ! -f "$e/../github-shell-env" ]; then if [ -z "$p" ]; then p=$e; else p=$p:$e; fi; fi; done; IFS=$o; if [ -n "$p" ] && PATH=$p command -v gh >/dev/null 2>&1; then exec %s auth git-credential "$@"; fi; }; f`,
+		quotedBin, quotedWrapper,
 	)
 }
 
