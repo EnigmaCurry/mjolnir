@@ -438,7 +438,7 @@ func configureGitSetupWithInstaller(ctx context.Context, root, tokenPath string,
 		return fmt.Errorf("resolve session GitHub token path: %w", err)
 	}
 	forgeCredentials := filepath.Join(filepath.Dir(absoluteToken), GitCredentialsDirectory, "config")
-	return configureGitConfigFile(root, environment, &paths, savedHome, extraGlobalInclude, &forgeCredentials)
+	return configureGitConfigFile(root, environment, &paths, savedHome, extraGlobalInclude, absoluteToken, &forgeCredentials)
 }
 
 // gitAuthorIdentity retains identity without including any source
@@ -679,7 +679,7 @@ const originalGitConfigGlobal = "MJ_ORIGINAL_GIT_CONFIG_GLOBAL"
 // `GIT_CONFIG_COUNT`, so each git command in the session fails with
 // "missing config key GIT_CONFIG_KEY_0". One path variable carries no
 // credential-shaped name, and a file cannot be partly delivered.
-func configureGitConfigFile(root string, environment map[string]string, paths *GithubCliPaths, savedHome, extraGlobalInclude, forgeCredentials *string) error {
+func configureGitConfigFile(root string, environment map[string]string, paths *GithubCliPaths, savedHome, extraGlobalInclude *string, tokenPath string, forgeCredentials *string) error {
 	path := paths.gitConfig
 	if gitEnvIsSymlink(path) {
 		return fmt.Errorf("Git configuration %s is a symbolic link", path)
@@ -779,12 +779,14 @@ func configureGitConfigFile(root string, environment map[string]string, paths *G
 		entries = append(entries, gitConfigEntry{Key: "include.path", Value: *forgeCredentials})
 	}
 
-	// The empty value clears image and user helpers before the absolute Hel
-	// helper is added. Settings later in the file win, so these outrank every
+	// The empty value clears image and user helpers before the session helper
+	// is added. Settings later in the file win, so these outrank every
 	// included file.
-	// Git runs the helper through its own shell, which takes a Windows path
-	// with forward slashes.
-	helper := "!" + core.PosixQuote(filepath.ToSlash(paths.wrapper)) + " auth git-credential"
+	// fork: read the synced github-token file directly with POSIX sh instead
+	// of calling `gh auth git-credential`, so HTTPS Git operations keep
+	// working even when `gh` is absent (for example after a container-upgrade
+	// replaces the writable layer; agent-face #191).
+	helper := githubTokenCredentialHelper(tokenPath)
 	for _, host := range []string{"github.com", "gist.github.com"} {
 		key := "credential.https://" + host + ".helper"
 		entries = append(entries, gitConfigEntry{Key: key}, gitConfigEntry{Key: key, Value: helper})
@@ -802,6 +804,18 @@ func configureGitConfigFile(root string, environment map[string]string, paths *G
 	}
 	applyEnvOverrides(environment, map[string]string{globalKey: pathText})
 	return nil
+}
+
+// fork: githubTokenCredentialHelper renders a POSIX sh Git credential helper
+// that reads tokenPath on `get` with no dependency on the `gh` binary.
+// Git runs `!` helpers through its own shell, which accepts forward-slash
+// paths on both Unix and Git for Windows.
+func githubTokenCredentialHelper(tokenPath string) string {
+	quoted := core.PosixQuote(filepath.ToSlash(tokenPath))
+	return fmt.Sprintf(
+		`!f() { if [ "$1" = get ] && [ -f %s ]; then token=; IFS= read -r token < %s || [ -n "$token" ]; token=${token%%"$(printf '\r')"}; if [ -n "$token" ]; then printf '%%s\n' username=x-access-token "password=$token"; fi; fi; }; f`,
+		quoted, quoted,
+	)
 }
 
 // takeEnvironmentGitConfig moves inherited GIT_CONFIG_COUNT entries out of
