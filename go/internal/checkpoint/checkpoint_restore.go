@@ -201,6 +201,10 @@ type CheckpointRestoreSpec struct {
 	// somewhere the archive could not have named, and the restored harness
 	// session has to point at the real working directory.
 	PrimaryRepositoryRoot *string `json:"primary_repository_root,omitempty"`
+	// fork: ContainerTarget reports whether the restore destination is a
+	// container target, so restoreRemoteWorkspaceConfiguration drops host-only
+	// SSH push URLs when the repository fetches over HTTPS (agent-face #191).
+	ContainerTarget bool `json:"container_target,omitempty"`
 }
 
 // UnmarshalJSON refuses unknown fields, reads queue_policy through its alias
@@ -284,7 +288,7 @@ func RestoreCheckpointWithNotices(spec *CheckpointRestoreSpec, git GitCommandRun
 	// workspace files, but review refs still need their destination
 	// checkout names without changing its index.
 	notices, err := restoreRepositoriesFromArchive(spec.ArchivePath, &archive, spec.WorkspaceRoot,
-		spec.PrimaryRepositoryRoot, git, spec.RestoreRepositories)
+		spec.PrimaryRepositoryRoot, git, spec.RestoreRepositories, spec.ContainerTarget)
 	if err != nil {
 		return nil, err
 	}
@@ -910,6 +914,12 @@ func ReadCheckpointSession(path string) (core.CanonicalSessionSnapshot, error) {
 }
 
 func RestoreRepositories(archivePath string, workspaceRoot string, git GitCommandRunner) error {
+	return RestoreRepositoriesForTarget(archivePath, workspaceRoot, git, false)
+}
+
+// fork: RestoreRepositoriesForTarget restores repositories from archivePath,
+// filtering host-only SSH push URLs when containerTarget is true (#191).
+func RestoreRepositoriesForTarget(archivePath string, workspaceRoot string, git GitCommandRunner, containerTarget bool) error {
 	if !checkpointIsDir(workspaceRoot) {
 		return errors.New("restore workspace is missing")
 	}
@@ -917,7 +927,7 @@ func RestoreRepositories(archivePath string, workspaceRoot string, git GitComman
 	if err != nil {
 		return err
 	}
-	_, err = restoreRepositoriesFromArchive(archivePath, &archive, workspaceRoot, nil, git, true)
+	_, err = restoreRepositoriesFromArchive(archivePath, &archive, workspaceRoot, nil, git, true, containerTarget)
 	return err
 }
 
@@ -928,6 +938,7 @@ func restoreRepositoriesFromArchive(
 	primaryRepositoryRoot *string,
 	git GitCommandRunner,
 	restoreContents bool,
+	containerTarget bool,
 ) ([]string, error) {
 	allNotices := []string{}
 	for i := range archive.Manifest.Repositories {
@@ -966,7 +977,8 @@ func restoreRepositoriesFromArchive(
 			return nil, inRepository(err)
 		}
 		session := archive.Manifest.Session.ID
-		notices, err := restoreGitSnapshotForSession(git, path, &snapshot, &session, restoreContents)
+		notices, err := restoreGitSnapshotForSessionWithOptions(git, path, &snapshot, &session, restoreContents,
+			LegacyRestoreOptions{ContainerTarget: containerTarget})
 		if err != nil {
 			return nil, inRepository(err)
 		}

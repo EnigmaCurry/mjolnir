@@ -2596,6 +2596,9 @@ type LegacyRestoreOptions struct {
 	// when the saved branch already exists at a different commit, instead
 	// of moving that branch.
 	DetachOnBranchCollision bool
+	// fork: ContainerTarget drops host-only SSH push URLs when restoring a
+	// managed HTTPS checkout onto a container target (agent-face #191).
+	ContainerTarget bool
 }
 
 // restoreGitSnapshotForSession restores a snapshot and returns the resume
@@ -2815,7 +2818,7 @@ func restoreGitSnapshotForSessionWithOptions(
 	if !restoreContents {
 		return notices, nil
 	}
-	if err := restoreRemoteWorkspaceConfiguration(runner, repository, metadata); err != nil {
+	if err := restoreRemoteWorkspaceConfiguration(runner, repository, metadata, options.ContainerTarget); err != nil {
 		return nil, err
 	}
 	if err := restorePatches(runner, repository, snapshot.StagedPatch, snapshot.UnstagedPatch, ""); err != nil {
@@ -3189,7 +3192,7 @@ func isRestoredLinkedWorktree(runner GitCommandRunner, repository string, direct
 // has been selected so a caller that moved a session onto a different branch
 // keeps that branch while still inheriting the archived push destinations
 // and immutable launch base.
-func restoreRemoteWorkspaceConfiguration(runner GitCommandRunner, repository string, metadata *core.RepositoryMetadata) error {
+func restoreRemoteWorkspaceConfiguration(runner GitCommandRunner, repository string, metadata *core.RepositoryMetadata, containerTarget bool) error {
 	if !metadata.RemoteWorkspace {
 		return nil
 	}
@@ -3219,7 +3222,11 @@ func restoreRemoteWorkspaceConfiguration(runner GitCommandRunner, repository str
 	if pushRefspec.Status != 0 && pushRefspec.Status != 1 && pushRefspec.Status != 5 {
 		return gitFailure("clear restored Git push refspec", &pushRefspec)
 	}
-	for _, pushURL := range metadata.PushURLs {
+	pushURLs := metadata.PushURLs
+	if containerTarget {
+		pushURLs = core.FilterContainerPushURLs(metadata.Origin, pushURLs)
+	}
+	for _, pushURL := range pushURLs {
 		if _, err := gitSuccess(runner, repository, &GitCommand{
 			Arguments: []string{"config", "--local", "--add", "remote.origin.pushurl", pushURL},
 		}, "restore Git push URL"); err != nil {

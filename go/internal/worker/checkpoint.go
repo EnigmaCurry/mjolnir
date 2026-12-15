@@ -330,7 +330,7 @@ func RestoreCheckoutFromSpecFile(path string) error {
 		return err
 	}
 	if missing && !readyExists {
-		if err := checkpoint.RestoreRepositories(spec.Restore.ArchivePath, spec.Restore.WorkspaceRoot, checkpoint.SystemGit{}); err != nil {
+		if err := checkpoint.RestoreRepositoriesForTarget(spec.Restore.ArchivePath, spec.Restore.WorkspaceRoot, checkpoint.SystemGit{}, spec.Restore.ContainerTarget); err != nil {
 			return err
 		}
 		if err := core.AtomicWrite(ready, []byte(spec.CheckpointSha256)); err != nil {
