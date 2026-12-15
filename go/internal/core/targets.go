@@ -1080,6 +1080,9 @@ func (m *AdditionalMount) UnmarshalJSON(data []byte) error {
 		access = MountAccessRo
 	}
 	if repr.Access != nil {
+		if !slices.Contains(MountAccessAll[:], *repr.Access) {
+			return fmt.Errorf("unknown mount access %q (expected ro, cow, or rw)", *repr.Access)
+		}
 		access = *repr.Access
 	}
 	*m = AdditionalMount{Source: repr.Source, Destination: repr.Destination, Access: access}

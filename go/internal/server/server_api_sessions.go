@@ -427,6 +427,20 @@ func startSession(ctx context.Context, state *serverState, r *http.Request) (*Re
 			return nil, err
 		}
 		bare = target.RequiresProjectDirectory
+		if len(request.AdditionalMounts) > 0 {
+			if err := validateMoveMounts(request.AdditionalMounts); err != nil {
+				return nil, err
+			}
+			if err := core.ValidateAdditionalMounts(request.AdditionalMounts); err != nil {
+				return nil, ApiFailureBadRequest(err.Error())
+			}
+			if target.RequiresProjectDirectory {
+				return nil, ApiFailureBadRequestf("attached directories are unsupported for bare targets")
+			}
+			if target.ResourceAllocationKind != core.ResourceAllocationKindContainer || target.Kind == "ssh-nitro" {
+				return nil, ApiFailureBadRequestf("attached directories are unsupported for non-container targets (%s)", target.Kind)
+			}
+		}
 	}
 	projectDirectory := request.ProjectDirectory
 	stripped := false
@@ -518,7 +532,7 @@ func startSession(ctx context.Context, state *serverState, r *http.Request) (*Re
 		ResourceAllocation:    resourceAllocation,
 		Title:                 request.Title,
 		ProjectDirectory:      projectDirectory,
-		AdditionalMounts:      nil,
+		AdditionalMounts:      request.AdditionalMounts,
 		DirtyAck:              nil,
 	}
 	if err := validateActionLive(ctx, state, action); err != nil {

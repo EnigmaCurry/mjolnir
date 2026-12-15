@@ -269,6 +269,9 @@ type newArgs struct {
 	// Omitted takes the target's default size: the size last chosen for that
 	// host, else 8 GiB, capped at the host's. At least 1.
 	memoryGiB *uint64
+	// mounts attaches host directories into a container session
+	// (`--mount SRC:DST[:ro|rw]`, default ro; repeatable).
+	mounts []string
 	// prompt is the first prompt (positional). `-` reads it from standard
 	// input.
 	prompt *string
@@ -314,6 +317,7 @@ func (args *newArgs) bind(cmd *cobra.Command, run func() error) {
 	meta.flag(&args.ignoreNotifications, "ignore_notifications", "Ignore notifications for this session")
 	meta.option("cpus", "Container CPU limit. Omitted takes the default size: this bundle's configured size, else the target's, else the size last chosen for that host, else 4 CPUs, capped at the host's", storeU64(&args.cpus, 1))
 	meta.option("memory_gib", "Container memory limit in GiB. Omitted takes the default size: this bundle's configured size, else the target's, else the size last chosen for that host, else 8 GiB, capped at the host's", storeU64(&args.memoryGiB, 1), withValueName("GIB"))
+	meta.option("mounts", "Attach a host directory into a container session as SRC:DST[:ro|rw] (default ro; repeatable; container targets only)", appendString(&args.mounts), withLong("mount"), withValueName("SRC:DST[:ro|rw]"), multiple())
 	meta.positional("prompt", "The first prompt. `-` reads it from standard input", storeOptional(&args.prompt))
 	meta.option("prompt_file", "Read the first prompt from this file instead", storeOptional(&args.promptFile), pathValue())
 	meta.option("instructions_file", "Read per-session standing instructions from this UTF-8 file (top-level sessions only; at most 64 KiB)", storeOptional(&args.instructionsFile), pathValue())
@@ -1699,6 +1703,10 @@ func newSession(ctx context.Context, args newArgs, requestedWorkspace *string) e
 	if err != nil {
 		return err
 	}
+	additionalMounts, err := parseNewSessionMounts(args.mounts)
+	if err != nil {
+		return err
+	}
 	api, workspaceID, targetID, projectDirectory, options, err := inferNewSessionInputs(ctx, &args, requestedWorkspace)
 	if err != nil {
 		return err
@@ -1747,6 +1755,7 @@ func newSession(ctx context.Context, args newArgs, requestedWorkspace *string) e
 		Effort:                args.effort,
 		Prompt:                prompt,
 		StandingInstructions:  standingInstructions,
+		AdditionalMounts:      additionalMounts,
 		Cpus:                  args.cpus,
 		MemoryBytes:           memoryBytes,
 	}
@@ -1767,6 +1776,45 @@ func newSession(ctx context.Context, args newArgs, requestedWorkspace *string) e
 		fmt.Printf("turn %d\n", *response.TurnID) //l10n:ignore the documented answer of `mj new` that callers read; `--json` is the structured form
 	}
 	return nil
+}
+
+// fork: parseNewSessionMounts parses repeatable `--mount SRC:DST[:ro|rw]` specs
+// (default ro) and validates them with core.ValidateAdditionalMounts.
+func parseNewSessionMounts(specs []string) ([]core.AdditionalMount, error) {
+	if len(specs) == 0 {
+		return nil, nil
+	}
+	mounts := make([]core.AdditionalMount, 0, len(specs))
+	for _, spec := range specs {
+		parts := strings.Split(spec, ":")
+		if len(parts) != 2 && len(parts) != 3 {
+			return nil, l10n.Errorf("invalid --mount %q: expected SRC:DST[:ro|rw]", spec)
+		}
+		source, destination := parts[0], parts[1]
+		if source == "" || destination == "" {
+			return nil, l10n.Errorf("invalid --mount %q: source and destination must not be empty", spec)
+		}
+		access := core.MountAccessRo
+		if len(parts) == 3 {
+			switch parts[2] {
+			case "ro":
+				access = core.MountAccessRo
+			case "rw":
+				access = core.MountAccessRw
+			default:
+				return nil, l10n.Errorf("invalid --mount %q: access mode %q must be ro or rw", spec, parts[2])
+			}
+		}
+		mounts = append(mounts, core.AdditionalMount{
+			Source:      source,
+			Destination: destination,
+			Access:      access,
+		})
+	}
+	if err := core.ValidateAdditionalMounts(mounts); err != nil {
+		return nil, l10n.Errorf("invalid --mount: %v", err)
+	}
+	return mounts, nil
 }
 
 // resolveNewSessionProjectTarget turns a project directory on a target that

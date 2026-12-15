@@ -279,6 +279,9 @@ type StartSessionRequest struct {
 	// StandingInstructions are optional user standing orders for this top-level
 	// session, appended to composed system instructions (fork feature).
 	StandingInstructions *string `json:"standing_instructions,omitempty" serde:"default"`
+	// AdditionalMounts are optional host directories attached into a container
+	// session (fork feature, agent-face #190). Container targets only.
+	AdditionalMounts []core.AdditionalMount `json:"additional_mounts,omitempty" serde:"default"`
 	// Cpus is the container CPU limit, at least 2. Omitted takes the
 	// target's default size, the one the viewer's create form selects.
 	// Container targets only.
