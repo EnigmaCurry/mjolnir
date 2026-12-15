@@ -105,7 +105,7 @@ func startLiveRelayHTTPServer(t *testing.T, state *RuntimeState) (string, <-chan
 	stop := func() {
 		stopOnce.Do(func() {
 			options.ShutdownCancel()
-			<-stopped
+			_ = <-stopped
 			cancelActions()
 			<-actionsDone
 		})
