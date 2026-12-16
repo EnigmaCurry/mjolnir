@@ -657,6 +657,8 @@ export default function (pi: ExtensionAPI) {
   let attached: Attached | undefined;
   /** Stack of parent views to return to on Esc after clicking into a sub-agent header row. */
   const returnStack = new ThreadReturnStack();
+  /** Monotonic generation bumped whenever `attached` is released or a new navigation starts. */
+  let navEpoch = 0;
   /** Sanitized display label for a session in return-stack hints and status notes. */
   const returnLabelOf = (id: string, fallbackTitle?: string): string => {
     const r = sessions.get(id);
@@ -2485,8 +2487,15 @@ export default function (pi: ExtensionAPI) {
     return entries;
   }
 
-  /** Leave the attached session, keeping what the widget showed in pi's chat. */
-  function release(): void {
+  /**
+   * Leave the attached session, keeping what the widget showed in pi's chat.
+   * Single choke point for ending/replacing an attachment: clears `returnStack`
+   * and advances `navEpoch` unless the caller is an active click/back stack
+   * transition passing `keepReturnStack: true` (and its owning `navToken`).
+   */
+  function release(opts?: { keepReturnStack?: boolean; navToken?: number }): void {
+    if (!opts?.keepReturnStack) returnStack.clear();
+    if (opts?.navToken === undefined || opts.navToken !== navEpoch) navEpoch += 1;
     clearAutoAskRetry();
     const a = attached;
     attached = undefined;
@@ -2899,12 +2908,18 @@ export default function (pi: ExtensionAPI) {
     id: string,
     offer = true,
     restored?: { committedThrough: number },
-    opts?: { keepReturnStack?: boolean; initialFlash?: { text: string; tone?: "accent" | "warning" | "error" } },
+    opts?: {
+      keepReturnStack?: boolean;
+      navToken?: number;
+      initialFlash?: { text: string; tone?: "accent" | "warning" | "error" };
+    },
   ): Promise<void> {
     if (!opts?.keepReturnStack) returnStack.clear();
-    await attachTo(ctx, id, offer, restored);
+    if (opts?.navToken === undefined || opts.navToken !== navEpoch) navEpoch += 1;
+    const token = navEpoch;
+    await attachTo(ctx, id, offer, restored, Boolean(opts?.keepReturnStack), token);
     // Its own view, over pi's chat, until popped out of (it goes on in the background).
-    if (THREAD_VIEW && attached?.id === id) showThread(ctx, opts?.initialFlash);
+    if (THREAD_VIEW && attached?.id === id && navEpoch === token) showThread(ctx, opts?.initialFlash);
   }
 
   async function attachTo(
@@ -2912,10 +2927,12 @@ export default function (pi: ExtensionAPI) {
     id: string,
     offer: boolean,
     restored?: { committedThrough: number },
+    keepReturnStack = false,
+    navToken?: number,
   ): Promise<void> {
     if (!THREAD_VIEW && !restored && (await freshScreen(ctx, id, offer))) return;
     const row = sessions.get(id);
-    release();
+    release({ keepReturnStack, navToken });
     const a: Attached = {
       id,
       title: row?.title ?? "new session",
@@ -4448,6 +4465,7 @@ export default function (pi: ExtensionAPI) {
   });
   const dockFlowHold = createDockFlowHold({
     onRelease: () => {
+      if (live) threadRedraw?.();
       queueMicrotask(() => {
         if (live && !dockFlowHold.isHeld && !overlayGate.isAside) askAttachedForm();
       });
@@ -5858,6 +5876,7 @@ export default function (pi: ExtensionAPI) {
     void Promise.resolve(done).then(async (how) => {
       // Popped out: the session goes on in the background.
       if (how.kind === "gone") return;
+      if (attached && attached !== a) return;
       if (how.kind === "subagent") {
         const targetName = cleanName(how.name) || short(how.id);
         if (!sessions.has(how.id)) {
@@ -5865,6 +5884,7 @@ export default function (pi: ExtensionAPI) {
           if (live && attached === a) {
             showThread(ctx, { text: msg, tone: "warning" });
           } else {
+            if (!attached) returnStack.clear();
             notify(ctx, `mj: ${msg}`, "warning");
             await home(ctx);
           }
@@ -5872,41 +5892,49 @@ export default function (pi: ExtensionAPI) {
         }
         const parentEntry = { sessionId: a.id, title: returnLabelOf(a.id, a.title) };
         const prevEntries = returnStack.entries();
+        const navToken = ++navEpoch;
         returnStack.push(parentEntry, how.id);
-        if (attached === a) release();
+        if (attached === a) release({ keepReturnStack: true, navToken });
         refresh();
         try {
-          await follow(ctx, how.id, true, undefined, { keepReturnStack: true });
+          await follow(ctx, how.id, true, undefined, { keepReturnStack: true, navToken });
         } catch (e) {
           const msg = `could not open ${targetName}: ${cleanLine((e as Error).message)}`;
-          returnStack.restore(prevEntries);
+          if (navEpoch !== navToken) return;
+          if (attached) release({ keepReturnStack: true, navToken });
           if (live && sessions.has(a.id)) {
+            returnStack.restore(prevEntries);
             await follow(ctx, a.id, false, undefined, {
               keepReturnStack: true,
+              navToken,
               initialFlash: { text: msg, tone: "warning" },
             });
           } else {
+            returnStack.clear();
             notify(ctx, `mj: ${msg}`, "warning");
             await home(ctx);
           }
           return;
         }
         if (live && attached?.id !== how.id) {
+          if (navEpoch !== navToken) return;
           const msg = `${targetName} could not be attached`;
-          returnStack.restore(prevEntries);
           if (!attached && sessions.has(a.id)) {
+            returnStack.restore(prevEntries);
             await follow(ctx, a.id, false, undefined, {
               keepReturnStack: true,
+              navToken,
               initialFlash: { text: msg, tone: "warning" },
             });
           } else if (!attached) {
+            returnStack.clear();
             notify(ctx, `mj: ${msg}`, "warning");
             await home(ctx);
           }
         }
         return;
       }
-      if (attached === a) release();
+      if (attached === a) release({ keepReturnStack: how.kind === "back" });
       refresh();
       if (how.kind === "map") {
         returnStack.clear();
@@ -5925,14 +5953,27 @@ export default function (pi: ExtensionAPI) {
             ? `${popped.skipped.map((s) => s.title).join(", ")} ${popped.skipped.length === 1 ? "is" : "are"} gone`
             : undefined;
         const target = popped.target;
+        const navToken = ++navEpoch;
         try {
           await follow(ctx, target.sessionId, target.sessionId !== ROOT, undefined, {
             keepReturnStack: true,
+            navToken,
             initialFlash: skippedNote ? { text: skippedNote, tone: "warning" } : undefined,
           });
           return;
         } catch (e) {
           notify(ctx, `mj: could not return to ${target.title}: ${(e as Error).message}`, "warning");
+          if (navEpoch !== navToken) return;
+          release();
+          returnStack.clear();
+          refresh();
+          if (ROOT && sessions.has(ROOT)) {
+            await follow(ctx, ROOT, false, undefined, {
+              keepReturnStack: false,
+              initialFlash: { text: `could not return to ${target.title}: ${cleanLine((e as Error).message)}`, tone: "warning" },
+            });
+            return;
+          }
         }
       } else if (popped.skipped.length > 0) {
         const skippedNames = popped.skipped.map((s) => s.title).join(", ");
@@ -6520,7 +6561,6 @@ export default function (pi: ExtensionAPI) {
         case "attach":
           return attach(ctx, rest.join(" "));
         case "detach":
-          returnStack.clear();
           release();
           refresh();
           return home(ctx);
@@ -7010,6 +7050,7 @@ export default function (pi: ExtensionAPI) {
     }
     scopedFeed.stop();
     returnStack.clear();
+    navEpoch += 1;
     threadClose?.();
     workTimes.clear();
     settings.clear();

@@ -476,11 +476,17 @@ def main():
         back_root = wait_for("ROOT_BODY_MARKER", 4.0)
         check("Second Esc returns from Child to Root", back_root is not None)
 
-        # Dialog suppression: open a Decision Card dialog in Root, verify [open] hides and click on child row does NOT fire!
+        # Dialog suppression FROM A CHILD VIEW (non-empty returnStack = [Root]):
+        # drill into Child, open a docked Decision Card, verify [open] hides on grand-worker,
+        # clicking grand-worker does NOT navigate away, and Esc cancels dialog without popping returnStack!
+        child_pos_dlg = wait_for("child-worker", 2.0)
+        assert child_pos_dlg is not None, screen.dump()
+        sgr_click(child_pos_dlg[0], child_pos_dlg[1] + 2)
+        assert wait_for("CHILD_BODY_MARKER", 4.0) is not None, screen.dump()
         ms.push_decision(
             {
                 "decision_id": "dec-subclick",
-                "session_id": ROOT_ID,
+                "session_id": CHILD_ID,
                 "status": "open",
                 "created_at_ms": 1797000090000,
                 "headline": "Approve dock dialog?",
@@ -491,24 +497,57 @@ def main():
             }
         )
         dec_pos = wait_for("Approve dock dialog?", 3.0)
-        check("Decision card renders in Root strip", dec_pos is not None)
+        check("Decision card renders in Child strip", dec_pos is not None)
         if dec_pos is not None:
             sgr_click(dec_pos[0], dec_pos[1] + 2)
             dlg_open = wait_for("Hold", 3.0)
-            check("Decision dialog opens docked in Root", dlg_open is not None, screen.dump() if not dlg_open else "")
+            check("Decision dialog opens docked in Child (non-empty returnStack)", dlg_open is not None, screen.dump() if not dlg_open else "")
             pump(0.2)
-            child_during_dlg = screen.find_text("child-worker")
-            if child_during_dlg is not None:
-                dlg_child_line = screen.line_text(child_during_dlg[0])
-                check("While dialog is open, [open] hint is hidden on sub-agent rows", "[open]" not in dlg_child_line, dlg_child_line.rstrip())
-                sgr_click(child_during_dlg[0], child_during_dlg[1] + 2)
+            grand_during_dlg = screen.find_text("grand-worker")
+            if grand_during_dlg is not None:
+                dlg_grand_line = screen.line_text(grand_during_dlg[0])
+                check("While dialog is open in Child, [open] hint is hidden on sub-agent rows", "[open]" not in dlg_grand_line, dlg_grand_line.rstrip())
+                sgr_click(grand_during_dlg[0], grand_during_dlg[1] + 2)
                 pump(0.5)
-                check("Clicking sub-agent row while dialog owns screen does NOT navigate away", screen.find_text("ROOT_BODY_MARKER") is not None and screen.find_text("CHILD_BODY_MARKER") is None)
-            # Cancel dialog and remove card.
+                check(
+                    "Clicking sub-agent row while dialog owns screen does NOT navigate away",
+                    screen.find_text("CHILD_BODY_MARKER") is not None and screen.find_text("GRAND_BODY_MARKER") is None,
+                )
+            # Cancel dialog with Esc -> stays in Child with returnStack intact AND [open] restored!
             send("\x1b")
             pump(0.5)
             ms.remove_decision("dec-subclick")
             pump(0.5)
+            check(
+                "Esc cancelling dialog in Child keeps Child open and returnStack intact",
+                screen.find_text("CHILD_BODY_MARKER") is not None and screen.find_text("esc back to Glyph Construct") is not None,
+                screen.line_text(screen.rows).rstrip(),
+            )
+            grand_after_dlg = screen.find_text("grand-worker")
+            check(
+                "After dialog closes, [open] hint recovers on sub-agent row",
+                grand_after_dlg is not None and "[open]" in screen.line_text(grand_after_dlg[0]),
+                screen.line_text(grand_after_dlg[0]).rstrip() if grand_after_dlg else "",
+            )
+
+        # F1 map from Child (non-empty returnStack = [Root]): select Grandchild via map,
+        # assert GRAND_BODY_MARKER actually loads, verify drill-down stack was cleared, and Esc returns straight to Root!
+        send("\x1bOP")  # F1
+        map_open = wait_for("enter attach", 3.0)
+        check("F1 opens the map from Child (non-empty returnStack)", map_open is not None)
+        if map_open is not None:
+            # Map starts selected on Child; pressing Down once moves to its direct child Grandchild; Enter attaches.
+            send("\x1b[B\r")
+            map_grand_body = wait_for("GRAND_BODY_MARKER", 4.0)
+            check("F1 map Enter actually loads target session body (Grandchild)", map_grand_body is not None, screen.dump() if not map_grand_body else "")
+            check(
+                "View opened via F1 map from Child clears drill-down stack (no 'esc back to' hint)",
+                screen.find_text("esc back to ") is None,
+                screen.line_text(screen.rows).rstrip(),
+            )
+            send("\x1b")
+            back_home = wait_for("ROOT_BODY_MARKER", 4.0)
+            check("Esc in F1-attached Grandchild returns straight to Root (not Child)", back_home is not None)
 
         # Parent gone meanwhile: drill Root -> Child -> Grandchild, delete Child, press Esc -> returns to Root with plain status!
         child_pos2 = wait_for("child-worker", 2.0)
@@ -533,24 +572,6 @@ def main():
             screen.find_text("is gone") is not None,
             screen.line_text(screen.rows).rstrip(),
         )
-
-        # F1 map attach keeps today's Esc behaviour (returns straight to Root, no drill-down parent hint).
-        # Open F1 map from Root, move to Grandchild (now orphaned under ws-1) or an extra sub-agent, press Enter.
-        send("\x1bOP")  # F1
-        map_open = wait_for("enter attach", 3.0)
-        check("F1 opens the map", map_open is not None)
-        if map_open is not None:
-            # Select an extra sub-agent by pressing Down twice (workspace -> Root -> first child) and Enter.
-            send("\x1b[B\x1b[B\r")
-            pump(0.8)
-            check(
-                "View opened via F1 map does NOT show drill-down 'esc back to' hint",
-                screen.find_text("esc back to ") is None,
-                screen.line_text(screen.rows).rstrip(),
-            )
-            send("\x1b")
-            back_home = wait_for("ROOT_BODY_MARKER", 4.0)
-            check("Esc in view opened via F1 map returns straight to Root", back_home is not None)
     finally:
         cleanup()
         ms.close()

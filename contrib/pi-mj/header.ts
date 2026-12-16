@@ -617,9 +617,11 @@ export interface RenderThreadHeaderOptions {
  * On narrow terminals:
  * - Head line: `TITLE` truncates/drops first, then `PLACE`, then `ID8`, keeping
  *   `WHO`, `MODEL`, `HOST`, and `PHASE` longest.
- * - Sub-agent rows: click hint `[open]` drops first, then `model` drops, then
- *   `task` truncates, then `time`/`tokens` drop (below `MIN_TIMES_WIDTH` or
- *   before `name` would be capped), then `name` caps before `state` is ever cut.
+ * - Sub-agent rows: click hint `[open]` drops first whenever space is tight
+ *   (before `model`, `time`/`tokens`, `name`, or shrinking `task` below 20
+ *   columns), then `model` drops, then `task` truncates further, then
+ *   `time`/`tokens` drop (below `MIN_TIMES_WIDTH` or before `name` would be
+ *   capped), then `name` caps before `state` is ever cut.
  */
 export function renderThreadHeaderWithHits(opts: RenderThreadHeaderOptions): RenderedThreadHeader {
   const theme = opts.theme ?? PLAIN_THEME;
@@ -970,6 +972,8 @@ export function sessionDisplayLabel(opts: {
 /**
  * Format the on-screen Esc return hint (`"esc back to PARENT TITLE"`),
  * sanitizing and truncating the parent title like other header titles.
+ * Never exceeds `maxHintCols`: when too narrow for a readable title, falls
+ * back to `"esc back"` (if >= 8 cols) or `""`.
  */
 export function formatReturnHint(
   parentLabel: string,
@@ -977,13 +981,21 @@ export function formatReturnHint(
   maxTitleCols: number = MAX_RETURN_TITLE_COLS,
 ): string {
   const prefix = "esc back to ";
+  const shortFallback = "esc back";
   const clean = cleanName(parentLabel).trim() || "parent";
   const prefixW = displayWidth(prefix);
-  const titleBudget =
-    typeof maxHintCols === "number" && Number.isFinite(maxHintCols)
-      ? Math.max(4, Math.min(maxTitleCols, Math.trunc(maxHintCols) - prefixW))
-      : Math.max(4, Math.trunc(maxTitleCols));
-  const fitted = displayWidth(clean) > titleBudget ? truncatePlain(clean, titleBudget) : clean;
+  const titleCap = Math.max(1, Math.trunc(maxTitleCols));
+  if (typeof maxHintCols === "number" && Number.isFinite(maxHintCols)) {
+    const cap = Math.max(0, Math.trunc(maxHintCols));
+    const availTitle = Math.min(titleCap, cap - prefixW);
+    if (availTitle >= 4) {
+      const fitted = displayWidth(clean) > availTitle ? truncatePlain(clean, availTitle) : clean;
+      return `${prefix}${fitted}`;
+    }
+    if (cap >= displayWidth(shortFallback)) return shortFallback;
+    return "";
+  }
+  const fitted = displayWidth(clean) > titleCap ? truncatePlain(clean, titleCap) : clean;
   return `${prefix}${fitted}`;
 }
 

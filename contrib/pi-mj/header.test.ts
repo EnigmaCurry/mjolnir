@@ -1535,10 +1535,15 @@ test("formatReturnHint and sessionDisplayLabel (#203): sanitize hostile titles a
   assert.ok(displayWidth(hint) <= displayWidth("esc back to ") + MAX_RETURN_TITLE_COLS);
   assert.ok(hint.endsWith("…"));
 
-  // Narrow terminal cap shrinks title further cleanly.
+  // Narrow terminal cap shrinks title further cleanly, and falls back to "esc back" or "" when ultra-narrow.
   const tight = formatReturnHint("Glyph Construct Long Name", 24);
   assert.ok(displayWidth(tight) <= 24, `tight hint overflowed 24: ${tight}`);
   assert.ok(tight.startsWith("esc back to "));
+  assert.equal(formatReturnHint("Glyph Construct", 14), "esc back");
+  assert.equal(formatReturnHint("Glyph Construct", 10), "esc back");
+  assert.equal(formatReturnHint("Glyph Construct", 8), "esc back");
+  assert.equal(formatReturnHint("Glyph Construct", 7), "");
+  assert.equal(formatReturnHint("Glyph Construct", 0), "");
 
   // Fallback chain: officerTitle -> taskName -> title -> short id.
   assert.equal(sessionDisplayLabel({ id: "12345678abcd", officerTitle: "Lt. Hale", taskName: "task", title: "title" }), "Lt. Hale");

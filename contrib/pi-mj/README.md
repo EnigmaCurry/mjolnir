@@ -125,10 +125,12 @@ and task title — ordered working first, then needing you,
 then just-finished, capped at 8 rows total
 (counting `… N more` inside the budget, and scaled down on small terminals so
 the conversation keeps at least 4 lines; on narrow terminals the dim `[open]`
-click hint drops first, then the model cell drops, then the task column
-truncates, then time/tokens drop below 70 columns before the name is
-capped; with no sub-agent aboard the header is a single line; `header.ts` and
-`worktime.ts`, tried by `node --test contrib/pi-mj/header.test.ts contrib/pi-mj/worktime.test.ts`).
+click hint drops first when space is tight (before the model cell, time/tokens,
+name, or shrinking the task column below 20 columns), then the model cell
+drops, then the task column truncates further, then time/tokens drop below 70
+columns before the name is capped; with no sub-agent aboard the header is a
+single line; `header.ts` and `worktime.ts`, tried by `node --test
+contrib/pi-mj/header.test.ts contrib/pi-mj/worktime.test.ts`).
 Left-clicking an aboard sub-agent's row (or its `[open]` hint, outside dialogs
 and overlays; clicking `… N more`, rules, or blank space does nothing) opens
 that sub-agent's own view through the same attach path as F1's map; pressing
