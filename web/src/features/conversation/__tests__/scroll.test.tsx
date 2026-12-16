@@ -69,6 +69,10 @@ function installGeometry(element: HTMLElement, geometry: { scrollHeight: number;
   });
 }
 
+function resizeEntry(target: Element, height: number): ResizeObserverEntry {
+  return { target, contentRect: new DOMRect(0, 0, 0, height), borderBoxSize: [], contentBoxSize: [], devicePixelContentBoxSize: [] };
+}
+
 function stubRect(element: HTMLElement, top: number) {
   element.getBoundingClientRect = () =>
     ({
@@ -171,6 +175,67 @@ describe('useConversationScroll', () => {
     expect(apiRef.current?.mode).toBe('detached');
     expect(apiRef.current?.hasNew).toBe(true);
     expect(apiRef.current?.showJumpPill).toBe(true);
+  });
+
+  it('pauses a selected hit even when detached, until follow is explicitly resumed', () => {
+    let resizeCallback: ResizeObserverCallback | null = null;
+    class FakeResizeObserver {
+      constructor(cb: ResizeObserverCallback) { resizeCallback = cb; }
+      observe() {}
+      disconnect() {}
+    }
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+    const apiRef: { current: ConversationScroll | null } = { current: null };
+    const geometry = { scrollHeight: 1000, clientHeight: 500 };
+    const { rerender } = render(<Harness apiRef={apiRef} />);
+    const scroller = screen.getByTestId('conversation-scroll');
+    installGeometry(scroller, geometry);
+    runFrames();
+    scrollTo(scroller, 100);
+    expect(apiRef.current?.mode).toBe('detached');
+
+    const pauseFollow = apiRef.current!.pauseFollow;
+    act(() => {
+      pauseFollow();
+      // Selecting a hit can scroll into the bottom band before React renders.
+      scrollTo(scroller, 490);
+    });
+    expect(apiRef.current?.pauseFollow).toBe(pauseFollow);
+    expect(apiRef.current?.mode).toBe('following');
+    expect(apiRef.current?.paused).toBe(true);
+    expect(apiRef.current?.showJumpPill).toBe(true);
+
+    // Expanding a row must not release the selected position either.
+    act(() => apiRef.current?.releaseFollow());
+    expect(apiRef.current?.paused).toBe(true);
+    geometry.scrollHeight = 1400;
+    rerender(<Harness apiRef={apiRef} contentVersion="v2" />);
+    const content = screen.getByTestId('conversation-content');
+    act(() => resizeCallback?.([resizeEntry(content, 1400)], {} as ResizeObserver));
+    runFrames();
+    expect(scroller.scrollTop).toBe(490);
+    expect(apiRef.current?.hasNew).toBe(true);
+
+    act(() => apiRef.current?.follow());
+    expect(scroller.scrollTop).toBe(900);
+    expect(apiRef.current?.paused).toBe(false);
+    expect(apiRef.current?.hasNew).toBe(false);
+    geometry.scrollHeight = 1500;
+    rerender(<Harness apiRef={apiRef} contentVersion="v3" />);
+    runFrames();
+    expect(scroller.scrollTop).toBe(1000);
+  });
+
+  it('cancels a queued follow when selecting a hit', () => {
+    const apiRef: { current: ConversationScroll | null } = { current: null };
+    render(<Harness apiRef={apiRef} />);
+    const scroller = screen.getByTestId('conversation-scroll');
+    installGeometry(scroller, { scrollHeight: 1000, clientHeight: 500 });
+    act(() => apiRef.current?.pauseFollow());
+    scroller.scrollTop = 100;
+    runFrames();
+    expect(scroller.scrollTop).toBe(100);
+    expect(apiRef.current?.paused).toBe(true);
   });
 
   it('pauses follow for a streaming reply taller than the viewport, and the pill re-attaches it', () => {
@@ -310,6 +375,18 @@ describe('useConversationScroll', () => {
     runFrames();
     expect(apiRef.current?.paused).toBe(false);
 
+    // A pane takes space below an unchanged reply. Keep its end visible
+    // even though the first line is now above the viewport.
+    geometry.clientHeight = 200;
+    stubRect(row, -100);
+    act(() => resizeCallback?.([resizeEntry(scroller, 200)], {} as ResizeObserver));
+    runFrames();
+    expect(scroller.scrollTop).toBe(600);
+    expect(apiRef.current?.paused).toBe(false);
+    geometry.clientHeight = 500;
+    stubRect(row, 200);
+    act(() => resizeCallback?.([resizeEntry(scroller, 500)], {} as ResizeObserver));
+
     // Content version bumps before the 100ms Markdown throttle commits; rAF runs on the short DOM.
     rerender(<Harness apiRef={apiRef} streaming="row-1" contentVersion="v2" />);
     runFrames();
@@ -320,7 +397,7 @@ describe('useConversationScroll', () => {
     stubRect(row, -600);
     act(() => {
       resizeCallback?.(
-        [{ contentRect: { height: 2000 } } as ResizeObserverEntry],
+        [resizeEntry(screen.getByTestId('conversation-content'), 2000)],
         {} as ResizeObserver,
       );
     });
@@ -332,9 +409,11 @@ describe('useConversationScroll', () => {
     expect(scroller.scrollTop).toBe(900);
   });
 
-  it('waits for the scroller before snapping and observing growth', () => {
+  it('waits for the scroller and follows viewport changes only while attached', () => {
     const observed: Element[] = [];
+    let resizeCallback: ResizeObserverCallback;
     class FakeResizeObserver {
+      constructor(cb: ResizeObserverCallback) { resizeCallback = cb; }
       observe(element: Element) {
         observed.push(element);
       }
@@ -371,12 +450,24 @@ describe('useConversationScroll', () => {
 
     rerender(<Gated mounted />);
     const scroller = screen.getByTestId('conversation-scroll');
-    installGeometry(scroller, { scrollHeight: 1000, clientHeight: 500 });
+    const geometry = { scrollHeight: 1000, clientHeight: 500 };
+    installGeometry(scroller, geometry);
     scroller.scrollTop = 0;
     runFrames();
 
     expect(scroller.scrollTop).toBe(500);
-    expect(observed).toEqual([screen.getByTestId('conversation-content')]);
+    expect(observed).toEqual([screen.getByTestId('conversation-content'), scroller]);
+
+    const resize = (height: number) => {
+      geometry.clientHeight = height;
+      act(() => resizeCallback([resizeEntry(scroller, height)], {} as ResizeObserver));
+      runFrames();
+    };
+    resize(300);
+    expect(scroller.scrollTop).toBe(700);
+    scrollTo(scroller, 100);
+    resize(250);
+    expect(scroller.scrollTop).toBe(100);
   });
 
   describe('read receipts', () => {
@@ -403,6 +494,42 @@ describe('useConversationScroll', () => {
     it('sends one receipt for the latest sequence while the page is visible and focused', () => {
       const apiRef: { current: ConversationScroll | null } = { current: null };
       render(<Harness apiRef={apiRef} canMarkRead latestSeq={5} />);
+      settle();
+      expect(markConversationRead).toHaveBeenCalledExactlyOnceWith('s1', 5);
+    });
+
+    it('holds receipts while paused and sends the latest after explicit follow', () => {
+      const apiRef: { current: ConversationScroll | null } = { current: null };
+      const { rerender } = render(<Harness apiRef={apiRef} canMarkRead latestSeq={5} />);
+      act(() => apiRef.current?.pauseFollow());
+      rerender(<Harness apiRef={apiRef} canMarkRead latestSeq={6} contentVersion="v2" />);
+      settle();
+      expect(markConversationRead).not.toHaveBeenCalled();
+      act(() => apiRef.current?.follow());
+      settle();
+      expect(markConversationRead).toHaveBeenCalledExactlyOnceWith('s1', 6);
+    });
+
+    it('detaches a tall-reply pause on disclosure and resumes receipts on returning to the bottom', () => {
+      const apiRef: { current: ConversationScroll | null } = { current: null };
+      render(<Harness apiRef={apiRef} canMarkRead latestSeq={5} streaming="row-1" />);
+      const scroller = screen.getByTestId('conversation-scroll');
+      installGeometry(scroller, { scrollHeight: 1000, clientHeight: 500 });
+      stubRect(scroller, 0);
+      stubRect(screen.getByTestId('streaming-row'), -120);
+      act(() => vi.advanceTimersByTime(16));
+      expect(apiRef.current?.paused).toBe(true);
+      settle();
+      expect(markConversationRead).not.toHaveBeenCalled();
+
+      act(() => apiRef.current?.releaseFollow());
+      expect(apiRef.current?.mode).toBe('detached');
+      expect(apiRef.current?.paused).toBe(false);
+      settle();
+      expect(markConversationRead).not.toHaveBeenCalled();
+
+      scrollTo(scroller, 500);
+      expect(apiRef.current?.mode).toBe('following');
       settle();
       expect(markConversationRead).toHaveBeenCalledExactlyOnceWith('s1', 5);
     });

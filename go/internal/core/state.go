@@ -2792,6 +2792,12 @@ func unmarshalBuildCacheApplication(data []byte) (BuildCacheApplication, error) 
 	return nil, fmt.Errorf("unknown variant `%s`", tag)
 }
 
+// NotificationIgnoreChange updates one preference without overwriting the other.
+type NotificationIgnoreChange struct {
+	Ignored          bool `json:"ignored"`
+	WorkCompleteOnly bool `json:"work_complete_only,omitempty"`
+}
+
 type SessionRecord struct {
 	ID string `json:"id"`
 	// WorkspaceID is the owning workspace while active, or the most recent
@@ -2887,8 +2893,10 @@ type SessionRecord struct {
 	// NotificationsIgnored: the session raises no notifications: no bell,
 	// desktop, or push episode. Its attention and unread state still render
 	// normally.
-	NotificationsIgnored bool          `json:"notifications_ignored,omitempty"`
-	Target               TargetLocator `json:"target,omitempty"`
+	NotificationsIgnored bool `json:"notifications_ignored,omitempty"`
+	// WorkCompleteIgnored hides completion cards only in Decisions.
+	WorkCompleteIgnored bool          `json:"work_complete_ignored,omitempty"`
+	Target              TargetLocator `json:"target,omitempty"`
 	// TargetRuntime holds connection and worker settings captured when this
 	// target was selected.
 	TargetRuntime *TargetRuntimeSettings `json:"target_runtime,omitempty"`
@@ -3368,6 +3376,9 @@ const (
 	// SessionFailureDeferredCleanup: a target cleanup that ran after the
 	// session quiesced failed. Not public: its text is a raw error.
 	SessionFailureDeferredCleanup SessionFailureKind = "deferred_cleanup"
+	// Only physical loss permits automatic disposal of a retained remote target.
+	SessionFailureTargetMissing SessionFailureKind = "target_missing"
+	SessionFailureHostRemoved   SessionFailureKind = "host_removed"
 )
 
 // Public is whether the failure's text is a sentence the controller
@@ -3377,7 +3388,7 @@ func (k SessionFailureKind) Public() bool {
 	case SessionFailureClose, SessionFailureRestart, SessionFailureMove,
 		SessionFailureContainerUpgrade, SessionFailureDestruction:
 		return true
-	case SessionFailureDeferredCleanup:
+	case SessionFailureDeferredCleanup, SessionFailureTargetMissing, SessionFailureHostRemoved:
 		return false
 	}
 	return false
@@ -3396,7 +3407,7 @@ func (k SessionFailureKind) PrefixWords() l10n.Message {
 		return l10n.Msg(ContainerUpgradeFailurePrefix)
 	case SessionFailureDestruction:
 		return l10n.Msg(DestructionFailurePrefix)
-	case SessionFailureDeferredCleanup:
+	case SessionFailureDeferredCleanup, SessionFailureTargetMissing, SessionFailureHostRemoved:
 		// Not published: its text is a raw error, with no sentence to begin.
 		return l10n.Message{}
 	}
@@ -3538,8 +3549,15 @@ func (r *SessionRecord) IsYoloTarget(config *Config) bool {
 	return err == nil && settings.IsYolo()
 }
 
-// EffectiveOracle returns the session override or the global oracle choices.
+// EffectiveOracle returns the session override or global choices for Mjolnir delegation.
 func (r *SessionRecord) EffectiveOracle(subagents *SubagentConfig) []SubagentChoice {
+	if r.Subagents == nil {
+		return nil
+	}
+	policy := r.Subagents.ForLaunch(r.HarnessKind, nil)
+	if !policy.UsesMjolnir() {
+		return nil
+	}
 	if choice := r.OracleChoice; choice != nil && strings.TrimSpace(choice.Model) != "" {
 		return []SubagentChoice{*choice}
 	}

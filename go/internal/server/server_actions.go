@@ -77,7 +77,7 @@ func controllerActionTags() []string {
 		"check-availability", "refresh-capacity", "resume", "move", "open",
 		"prompt", "run-shell", "cancel-shell", "suspend", "cancel",
 		"cancel-container-upgrade", "start-review", "remove-queued-prompt",
-		"respond-elicitation", "respond-decision",
+		"respond-elicitation", "respond-decision", "ask-decision-question",
 	}
 }
 
@@ -223,6 +223,7 @@ var controllerActionDecoders = map[string]func(members taggedMembers) (Controlle
 	"remove-queued-prompt":              decodeActionStruct[ControllerActionRemoveQueuedPrompt],
 	"respond-elicitation":               decodeActionStruct[ControllerActionRespondElicitation],
 	"respond-decision":                  decodeActionStruct[ControllerActionRespondDecision],
+	"ask-decision-question":             decodeActionStruct[ControllerActionAskDecisionQuestion],
 	"dismiss-notification": func(members taggedMembers) (ControllerAction, error) {
 		var wire struct {
 			SessionID string          `json:"session_id"`
@@ -375,7 +376,7 @@ type ControllerActionDismissNotification struct {
 
 type ControllerActionSetSessionNotificationsIgnored struct {
 	SessionID string `json:"session_id"`
-	Ignored   bool   `json:"ignored"`
+	core.NotificationIgnoreChange
 }
 
 type ControllerActionRecordOperatorActivity struct{}
@@ -611,6 +612,19 @@ type ControllerActionStartReview struct {
 type ControllerActionRemoveQueuedPrompt struct {
 	SessionID string `json:"session_id"`
 	QueueID   string `json:"queue_id"`
+}
+
+type ControllerActionAskDecisionQuestion struct {
+	SessionID  string `json:"session_id"`
+	DecisionID string `json:"decision_id"`
+	RequestID  string `json:"request_id"`
+	Question   string `json:"question"`
+}
+
+func (ControllerActionAskDecisionQuestion) isControllerAction() {}
+func (v ControllerActionAskDecisionQuestion) MarshalJSON() ([]byte, error) {
+	type plain ControllerActionAskDecisionQuestion
+	return controllerActionJSON("ask-decision-question", plain(v))
 }
 
 type ControllerActionRespondDecision struct {

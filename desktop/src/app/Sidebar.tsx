@@ -5,7 +5,7 @@ import { selectSessionRow, useSessionStore } from '@/stores/useSessionStore';
 import { useUiStore } from '@/stores/useUiStore';
 import { t, tc, tf, tn } from '@/l10n';
 import { shortcutKeys } from './Chrome';
-import { buildTree, effectiveAttention, lastActivityMs, newestDecisionForSession, projectOf, rank, relativeAge, snippet, targetKind, visibleDecisionCounts, type Tree } from './model';
+import { buildTree, displayAttention, effectiveAttention, isSuspending, lastActivityMs, newestDecisionForSession, projectOf, rank, relativeAge, snippet, targetKind, visibleDecisionCounts, type Tree } from './model';
 import { openNewSession } from './newSession';
 import { WhereSessionsRun } from './Runtimes';
 import { openSessionMenuAt, SessionMenuButton, useSessionMenuOpen } from './SessionMenu';
@@ -36,7 +36,7 @@ function isStoppedCatalogRow(row: SessionRow): boolean {
 }
 
 function inStoppedGroup(row: SessionRow, r: number): boolean {
-  return row.lifecycle === 'suspended' || (r >= 5 && isStoppedCatalogRow(row));
+  return isSuspending(row) || row.lifecycle === 'suspended' || (r >= 5 && isStoppedCatalogRow(row));
 }
 
 // The headings name groups of sessions, so they take the plural where a language has one.
@@ -204,14 +204,14 @@ function Row({ row, parentRow, tree, depth, now, meta, serverMatched, decisionCo
           <span className="w-3 shrink-0" aria-hidden />
         )}
         <span className="mt-0.5">
-          <AttentionGlyph attention={row.attention} />
+          <AttentionGlyph {...displayAttention(row)} />
         </span>
         <div className="min-w-0 flex-1">
           <div className="flex items-baseline gap-2">
             <span className={`truncate ${urgent || row.attention === 'unread' ? 'font-semibold text-fg' : 'text-fg/90'}`}>
               {row.title || row.id}
             </span>
-            <span className={`ml-auto shrink-0 text-[11px] text-muted ${menuOpen ? 'invisible' : 'group-hover:invisible'}`}>
+            <span data-find-ignore className={`ml-auto shrink-0 text-[11px] text-muted ${menuOpen ? 'invisible' : 'group-hover:invisible'}`}>
               {relativeAge(lastActivityMs(row), now)}
             </span>
           </div>

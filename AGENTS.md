@@ -30,7 +30,9 @@ Deliver the smallest change that satisfies the user's literal request using
 existing mechanisms before starting adjacent improvements. Avoid stopgap fixes
 when planned work will soon remove the defect's cause; record and reproduce it
 for the real fix instead, unless waiting causes wrong answers, data loss, or
-growing operational harm. Fix legitimate P2 bugs when the design is sound; never override real bugs to save a round. Three consecutive non-clean review rounds trigger a design-fragility check-in: `request_review` and `override_review` pause until the user approves how to proceed, or the parent approves after an orchestrator calls `handback`, even when a redesign is already needed. One option worth weighing is pushing a clean subset first while the tricky pieces keep iterating.
+growing operational harm. Fix legitimate P2 bugs when the design is sound; never override real bugs to save a round. A design-fragility check-in follows three consecutive complete findings
+rounds and then every two complete findings rounds after a check-in
+(rounds 3, 5, 7, … on a fresh chain). At each pause, `request_review` and `override_review` pause until the user approves how to proceed, or the parent approves after an orchestrator calls `handback`, even when a redesign is already needed. One option worth weighing is pushing a clean subset first while the tricky pieces keep iterating.
 
 Prefer spawned children for bounded slices; create a helper session only when
 work fans out to multiple children or needs a target or bundle a child cannot
@@ -329,10 +331,12 @@ or auto-replacing it. Do not close a child merely because a worker-owned
 provider retry is armed; check current worker state first.
 
 Suspend, resume, child parking, idle worker replacement, and child close kill
-child processes, including processes detached with `setsid nohup`. Check for
-live children and jobs first, keep gate-running children in-turn until their
-process exits, and use systemd user units for services that must outlive a
-worker. Live checkpoints exclude `$MJ_KEEP_DIR` (`.mj/keep/<session-id>/`); EC2 Spot and opted-in EC2 targets sync it to S3 via daemon-presigned URLs and restore it before Resume starts the worker.
+child processes, including processes detached with `setsid nohup`. On macOS,
+a detached process can survive Suspend in a shared, user-owned checkout if
+it has lost its parent and the OS hides its session marker. It can keep
+writing after the checkpoint. Check for live children and jobs first, keep
+gate-running children in-turn until their process exits, and use systemd user
+units for services that must outlive a worker. Live checkpoints exclude `$MJ_KEEP_DIR` (`.mj/keep/<session-id>/`); EC2 Spot and opted-in EC2 targets sync it to S3 via daemon-presigned URLs and restore it before Resume starts the worker.
 Before destroying an EC2 host, suspend or move its sessions, wait for
 completion, archive needed outputs, and check containers across all Mjolnir
 instances.

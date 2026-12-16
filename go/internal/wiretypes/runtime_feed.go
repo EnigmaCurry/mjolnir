@@ -162,8 +162,26 @@ type SessionVerdict struct {
 	NeedsPerson       bool                        `json:"needs_person"`
 	MoveQueueHeld     bool                        `json:"move_queue_held"`
 	MoveRetry         bool                        `json:"move_retry"`
-	Idle              bool                        `json:"idle"`
-	Working           bool                        `json:"working"`
+	// OwnIdle covers this worker, including its native agents. SubtreeIdle
+	// also requires idle managed descendants and no outstanding review work.
+	OwnIdle     bool `json:"idle"`
+	SubtreeIdle bool `json:"subtree_idle"`
+	// DescendantsIdleBlocked is daemon-internal state recording whether any
+	// live descendant or subagent background hold prevents SubtreeIdle, even
+	// when WorkingDescendants is 0 (for example a disconnected descendant or
+	// one holding a user shell). Used when wait refreshes a lagging own verdict.
+	DescendantsIdleBlocked bool `json:"-"`
+	// DescendantsBusy is daemon-internal state: a live descendant is busy or
+	// a subagent background hold is open. A descendant that is only
+	// unreachable or in transition does not set it, so attention can tell a
+	// busy subtree from one whose state is merely unknown.
+	DescendantsBusy bool `json:"-"`
+	// DescendantsDisconnected is whether a live descendant, a sub-agent or a
+	// native agent, is disconnected. The session says so in its status
+	// instead of working.
+	DescendantsDisconnected bool                     `json:"descendants_disconnected,omitempty"`
+	WorkComplete            *core.WorkCompleteNotice `json:"work_complete,omitempty"`
+	Working                 bool                     `json:"working"`
 	// ReviewWorking defaults to false and is omitted when false.
 	ReviewWorking     bool         `json:"review_working,omitempty"`
 	ActiveWork        bool         `json:"active_work"`
@@ -197,10 +215,11 @@ func (v SessionVerdict) MarshalJSON() ([]byte, error) {
 // Equal is Rust's derived PartialEq.
 func (v SessionVerdict) Equal(other SessionVerdict) bool {
 	left, right := v, other
+	left.WorkComplete, right.WorkComplete = nil, nil
 	left.Transition, right.Transition = nil, nil
 	left.TransitionFailure, right.TransitionFailure = nil, nil
 	left.PublishedMirrorAtMs, right.PublishedMirrorAtMs = nil, nil
-	return left == right && QuotaOptionalEqual(v.Transition, other.Transition) &&
+	return left == right && QuotaOptionalEqual(v.WorkComplete, other.WorkComplete) && QuotaOptionalEqual(v.Transition, other.Transition) &&
 		QuotaOptionalEqual(v.TransitionFailure, other.TransitionFailure) &&
 		QuotaOptionalEqual(v.PublishedMirrorAtMs, other.PublishedMirrorAtMs)
 }
@@ -252,8 +271,19 @@ func (o *SessionOffer) UnmarshalText(text []byte) error {
 func (o SessionOffer) Offered() bool { return o == SessionOfferReady }
 
 // RuntimeProjection is the daemon's runtime publication.
+type DashboardIdleSnapshot struct {
+	OwnState            core.DashboardIdleState
+	SubtreeState        core.DashboardIdleState
+	SubtreeAgentBusy    bool
+	OwnAgentBusy        bool
+	Held                bool
+	Blockers            []string
+	TurnImminentUntilMs *int64
+}
+
 type RuntimeProjection struct {
-	SubagentParents SortedStringSet `json:"subagent_parents"`
+	DashboardIdle   core.SnapshotMap[string, DashboardIdleSnapshot] `json:"-"`
+	SubagentParents SortedStringSet                                 `json:"subagent_parents"`
 	// Revision is the legacy ordering shared with one-shot management
 	// responses.
 	Revision          uint64                                            `json:"revision"`

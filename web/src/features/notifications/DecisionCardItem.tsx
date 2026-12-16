@@ -1,36 +1,47 @@
 import { ActionCardBadge, ActionCardOption, ActionCardShell, CARD_BUTTON_CLASS } from '../../components/ActionCard';
+import { newCommandId } from '../conversation/Composer';
 import { useState } from 'react';
 import type { DecisionCard, DecisionResponseKind, SessionRow } from '../../api/types';
 import { MarkdownContent } from '../../components/MarkdownContent';
 import { t, tf } from '../../l10n';
 import { useSessionStore } from '../../stores/useSessionStore';
 import { useUiStore } from '../../stores/useUiStore';
-import { relativeTime } from './notificationsLogic';
+import { decisionSessionStatusLabel, relativeTime } from './notificationsLogic';
+import { submitDecision } from './submitDecision';
 
-export function DecisionCardItem({ card, row, workspaceName, now, active }: {
-  card: DecisionCard; row: SessionRow; workspaceName?: string; now: number; active?: boolean;
+export function DecisionCardItem({ card, row, workspaceName, now, active, onSkip, conversation, showSession = !conversation, showHeadline = true }: {
+  card: DecisionCard; row: SessionRow; workspaceName?: string; now: number; active?: boolean; onSkip?: () => void; conversation?: { resume: (session: SessionRow) => void }; showSession?: boolean; showHeadline?: boolean;
 }) {
   const dispatch = useSessionStore(state => state.dispatchAction);
   const navigate = useUiStore(state => state.navigate);
   // Held in the UI store so Open Session and Back keep the unsent answer.
   const stored = useUiStore(state => state.decisionDrafts[card.decision_id]);
   const setDecisionDraft = useUiStore(state => state.setDecisionDraft);
-  const clearDecisionDraft = useUiStore(state => state.clearDecisionDraft);
   const selected = stored?.selected ?? undefined;
   const draft = stored?.draft ?? '';
   const setSelected = (optionId: string) => setDecisionDraft(card.decision_id, { selected: optionId });
-  const setDraft = (text: string) => setDecisionDraft(card.decision_id, { draft: text });
+  const setDraft = (text: string) => setDecisionDraft(card.decision_id, { draft: text, askId: undefined });
   const [expanded, setExpanded] = useState<string[]>([]);
   const pending = stored?.pending ?? false;
   const error = stored?.error ?? '';
-  const respond = async (kind: DecisionResponseKind, optionId?: string) => {
+  const respond = async (kind: DecisionResponseKind | 'ask', optionId?: string) => {
     // The store, not this component, owns `pending`: a remounted card must not resubmit.
+    if (kind !== 'ask') {
+      await submitDecision(card,
+        kind === 'option' ? { kind: 'option', option_id: optionId ?? '' }
+          : kind === 'note' ? { kind: 'note', note: draft } : { kind: 'dismiss' });
+      return;
+    }
     if (useUiStore.getState().decisionDrafts[card.decision_id]?.pending || card.suspended) return;
     setDecisionDraft(card.decision_id, { pending: true, error: null });
     try {
-      await dispatch({ action: 'respond-decision', session_id: card.session_id, decision_id: card.decision_id,
-        kind, ...(optionId ? { option_id: optionId } : {}), ...(kind === 'note' ? { note: draft } : {}) });
-      clearDecisionDraft(card.decision_id);
+      const requestId = stored?.askId ?? newCommandId();
+      setDecisionDraft(card.decision_id, { askId: requestId });
+      await dispatch({ action: 'ask-decision-question', session_id: card.session_id,
+        decision_id: card.decision_id, request_id: requestId, question: draft });
+      const current = useUiStore.getState().decisionDrafts[card.decision_id];
+      if (current) setDecisionDraft(card.decision_id, { pending: false, askId: undefined,
+        ...(current.draft === draft ? { draft: '' } : {}) });
     } catch (e) { setDecisionDraft(card.decision_id, { pending: false, error: e instanceof Error ? e.message : String(e) }); }
   };
   const qaCounts = new Map<string, number>();
@@ -49,14 +60,19 @@ export function DecisionCardItem({ card, row, workspaceName, now, active }: {
       {checkin && <ActionCardBadge tone="warn">
         {card.review_round != null ? tf('Review check-in · Round %d', card.review_round) : t('Review check-in')}{card.review_root ? ` · ${card.review_root.split(/[\\/]/).filter(Boolean).pop()}` : ''}
       </ActionCardBadge>}
-      {workspaceName && <span>{workspaceName}</span>} <span>{row.title || row.id}</span>
+      {showSession && <>{workspaceName && <span>{workspaceName}</span>} <span>{row.title || row.id}</span></>}
       <span>{relativeTime(card.created_at_ms, now)}</span>
-      <span>{card.suspended ? t('Suspended — resume to answer') : row.attention === 'working' ? t('● working') : t('Idle')}</span>
-      {card.suspended && <button type="button" className={button} onClick={() => row.workspace_id && navigate({ name: 'resume', workspaceId: row.workspace_id, sessionId: row.id, from: 'priority' })}>{t('Resume')}</button>}
+      <span>{decisionSessionStatusLabel(row, card.suspended, t('Suspended — resume to answer'))}</span>
+      {card.suspended && <button type="button" className={button} onClick={() => {
+        if (conversation) conversation.resume(row);
+        else if (row.workspace_id) navigate({ name: 'resume', workspaceId: row.workspace_id, sessionId: row.id, from: 'priority' });
+      }}>{t('Resume')}</button>}
     </div>
-    <h2 className="mt-3 text-lg font-semibold text-fg">{card.headline}</h2>
-    {card.recommendation && <div className="mt-2"><MarkdownContent text={card.recommendation} compact /></div>}
+    {showHeadline && <h2 className="mt-3 text-lg font-semibold text-fg">{card.headline}</h2>}
     {card.summary && <div className="mt-2"><MarkdownContent text={card.summary} compact /></div>}
+    {card.recommendation && <section className="mt-2"><h3 className="font-semibold text-fg">{t('Recommendation')}</h3><MarkdownContent text={card.recommendation} compact /></section>}
+    <div className="mt-3 space-y-2">{card.options.map((option, i) => <ActionCardOption key={option.id} index={i} label={option.label} recommended={option.recommended} description={option.consequence} selected={selected === option.id} disabled={card.suspended || pending} onSelect={() => setSelected(option.id)} />)}</div>
+    {selected && <button type="button" className={`${button} mt-2`} disabled={pending || card.suspended} onClick={() => void respond('option', selected)}>{t('Confirm selection')}</button>}
     {card.evidence?.map((block, i) => <section key={i} className="mt-3 min-w-0">
       {block.title && <h3 className="font-semibold text-fg">{block.title}</h3>}
       {block.type === 'markdown' ? <MarkdownContent text={block.text} compact /> : <>
@@ -64,15 +80,21 @@ export function DecisionCardItem({ card, row, workspaceName, now, active }: {
         {block.note && <p className="text-sm text-muted">{block.note}</p>}
       </>}
     </section>)}
-    <div className="mt-3 space-y-2">{card.options.map((option, i) => <ActionCardOption key={option.id} index={i} label={option.label} recommended={option.recommended} description={option.consequence} selected={selected === option.id} disabled={card.suspended || pending} onSelect={() => setSelected(option.id)} />)}</div>
-    {selected && <button type="button" className={`${button} mt-2`} disabled={pending || card.suspended} onClick={() => void respond('option', selected)}>{t('Confirm selection')}</button>}
     <div className="mt-3 flex flex-wrap gap-2">{card.context_qa?.map((qa, i) => { const qaKey = qa.id && qaCounts.get(qa.id) === 1 ? `id:${qa.id}` : `idx:${i}`; return <div key={qaKey} className="w-full"><button type="button" className={`${button} w-full py-2 text-left`} aria-expanded={expanded.includes(qaKey)} onClick={() => setExpanded(old => old.includes(qaKey) ? old.filter(id => id !== qaKey) : [...old, qaKey])}>? {i + 1} {qa.question}</button>{expanded.includes(qaKey) && <div className="p-2"><MarkdownContent text={qa.answer} compact />{qa.citation && <p className="text-sm text-muted">{qa.citation}</p>}</div>}</div>; })}</div>
-    <form className="mt-3 flex gap-2" onSubmit={event => { event.preventDefault(); if (draft.trim()) void respond('note'); }}>
-      <input aria-label={t('Quick Reply')} className="min-w-0 flex-1 rounded-lg border border-line bg-bg px-3 text-fg" value={draft} onChange={event => setDraft(event.target.value)} placeholder={t('Quick Reply')} disabled={card.suspended || pending} />
-      <button className={button} disabled={card.suspended || pending || !draft.trim()}>{t('Send')}</button>
-    </form>
+    {card.user_questions?.map((item, i) => <section key={i} className="mt-3">
+      <h3 className="font-semibold">{t('You asked')}</h3>
+      <p className="whitespace-pre-wrap break-words">{item.question}</p>
+    </section>)}
+    {!conversation && <form className="mt-3 flex flex-wrap gap-2" onSubmit={event => { event.preventDefault(); if (draft.trim()) void respond('note'); }}>
+      <input aria-label={t('Quick Reply')} className="min-w-0 grow basis-40 rounded-lg border border-line bg-bg px-3 text-fg" value={draft} onChange={event => setDraft(event.target.value)} placeholder={t('Quick Reply')} disabled={card.suspended || pending} />
+      {checkin && <button type="button" className={button} disabled={card.suspended || pending || !draft.trim()} onClick={() => void respond('ask')}>{t('Ask (keep paused)')}</button>}
+      <button type="submit" className={button} disabled={card.suspended || pending || !draft.trim()}>{checkin ? t('Steer & resume') : t('Send')}</button>
+      {checkin && <span className="w-full text-xs text-muted">{t('Enter sends your reply and resumes review.')}</span>}
+    </form>}
     {error && <p role="alert" className="mt-2 text-sm text-danger">{error}</p>}
     <div className="mt-3 flex gap-2">{!checkin && <button type="button" className={button} disabled={card.suspended || pending} onClick={() => void respond('dismiss')}>{t('Dismiss')}</button>}
-      <button type="button" className={button} onClick={() => navigate({ name: 'conversation', sessionId: row.id, from: 'priority' })}>{t('Open Session ↗')}</button></div>
+      {!conversation && <button type="button" className={button} onClick={() => navigate({ name: 'conversation', sessionId: row.id, from: 'priority' })}>{t('Open Session ↗')}</button>}
+      {!conversation && onSkip && <button type="button" className={button} onClick={onSkip}>{t('Skip')}</button>}
+    </div>
   </ActionCardShell>;
 }

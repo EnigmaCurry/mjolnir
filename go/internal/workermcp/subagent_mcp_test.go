@@ -250,7 +250,7 @@ func subagentWriteLaunch(t *testing.T, directory string, launch jsonvalue.Object
 
 func TestSpawnOfferingBothTaskTypesKeepsItsDescription(t *testing.T) {
 	spawn := subagentSpawnDefinition(DefaultParentTools())
-	if got := subagentText(spawn, "description"); got != "Start a child in your target and filesystem using the task type's configured model and effort. Use `task_type` `straightforward` for bounded work with one clear path: mapping code, running exact build, test, or gate commands, and small mechanical edits. Use `subtle` for multi-file implementation (even from a settled design), multi-stage operational runs or troubleshooting, ambiguous diagnosis, design choices, and work with a high risk of subtle bugs. A subtle task gets a smarter, more expensive agent. Judge by scope and branching, not brief length or command runtime. Escalate stalled or incomplete `straightforward` work to `subtle` after one correction. Returns child_session_id and report_dir immediately; registration does not mean startup succeeded. Reports and startup errors arrive as messages from Mjolnir; use list_agents for status. Reports are short and point to files in report_dir. Supply the assignment and file, symbol, line-range or earlier-report pointers in instructions. Use send_message for follow-up work when an idle child's context helps. Only children holding processes count against the live children limit; finished children are parked." {
+	if got := subagentText(spawn, "description"); got != "Start a child in your target and filesystem using the task type's configured model and effort. Use `task_type` `straightforward` for bounded work with one clear path: mapping code, running exact build, test, or gate commands, and small mechanical edits. Use `subtle` for multi-file implementation (even from a settled design), multi-stage operational runs or troubleshooting, ambiguous diagnosis, design choices, and work with a high risk of subtle bugs. A subtle task gets a smarter, more expensive agent. Judge by scope and branching, not brief length or command runtime. Escalate stalled or incomplete `straightforward` work to `subtle` after one correction. Returns child_session_id and report_dir immediately; registration does not mean startup succeeded. Reports and startup errors arrive as messages from Mjolnir. Reports are short and point to files in report_dir. Supply the assignment and file, symbol, line-range or earlier-report pointers in instructions. Use send_message for follow-up work when an idle child's context helps. Only children holding processes count against the live children limit; finished children are parked." {
 		t.Fatal(got)
 	}
 	taskType := subagentValue(spawn, "inputSchema", "properties", "task_type")
@@ -603,7 +603,7 @@ func TestReviewerMcpInstructionsPreserveTheFullRubricBudget(t *testing.T) {
 			if !strings.Contains(instructions, "relation brief") || strings.Contains(instructions, "plain-text findings") || strings.Contains(text, "No findings.") {
 				t.Fatal(instructions)
 			}
-		} else if !strings.Contains(instructions, "plain-text findings") || !strings.Contains(instructions, "No findings.") {
+		} else if !strings.Contains(instructions, "plain-text findings") || !strings.Contains(instructions, "No findings.") || !strings.Contains(instructions, "Review blocked:") {
 			t.Fatal(instructions)
 		}
 	}
@@ -981,7 +981,7 @@ func TestOracleToolIsGatedAndNotReadOnlyHinted(t *testing.T) {
 		!strings.HasSuffix(description, "The oracle remembers your earlier questions and its answers, so a follow-up can build on them.") {
 		t.Fatal(description)
 	}
-	if subagentText(oracle, "inputSchema", "properties", "message", "description") != "The decision, the options and your evidence, with file, symbol and line pointers. The oracle reads the shared workspace but not your conversation." {
+	if subagentText(oracle, "inputSchema", "properties", "message", "description") != "Neutral problem statement and factual evidence (user goal, explicit constraints, exact file:symbol:line pointers, and what was tried or found). For open design choices and review check-ins, omit preferred fixes and candidate menus on the first turn; include a specific plan or options only when asking the oracle to review that artifact or on a follow-up. The oracle reads the shared workspace but not your conversation." {
 		t.Fatal(oracle)
 	}
 	if !subagentEqualJSON(subagentValue(oracle, "inputSchema", "required"), `["message"]`) {

@@ -47,6 +47,7 @@ export type Route =
  * the draft nor offers a second submission while the first is pending.
  */
 export interface DecisionDraft {
+  askId?: string;
   selected: string | null;
   draft: string;
   pending: boolean;
@@ -264,6 +265,11 @@ interface UiState {
   pendingDecisionId: string | null;
   setPendingDecisionId: (id: string | null) => void;
   /** Decision Card interaction state by decision id; it survives Open Session and Back. */
+  skippedDecisionKeys: string[];
+  skipDecision: (key: string) => void;
+  pruneSkippedDecisions: (keys: string[]) => void;
+  replyDrafts: Record<string, { draft: string; pending?: boolean; error?: string | null }>;
+  setReplyDraft: (key: string, patch: Partial<{ draft: string; pending: boolean; error: string | null }>) => void;
   decisionDrafts: Record<string, DecisionDraft>;
   setDecisionDraft: (decisionId: string, patch: Partial<DecisionDraft>) => void;
   clearDecisionDraft: (decisionId: string) => void;
@@ -351,6 +357,11 @@ export const useUiStore = create<UiState>((set, get) => ({
   setActiveDecisionId: activeDecisionId => set({ activeDecisionId }),
   pendingDecisionId: null,
   setPendingDecisionId: pendingDecisionId => set({ pendingDecisionId }),
+  skippedDecisionKeys: [],
+  skipDecision: key => set(state => ({ skippedDecisionKeys: [...state.skippedDecisionKeys.filter(k => k !== key), key] })),
+  pruneSkippedDecisions: keys => set(state => { const kept = state.skippedDecisionKeys.filter(k => keys.includes(k)); return kept.length === state.skippedDecisionKeys.length ? state : { skippedDecisionKeys: kept }; }),
+  replyDrafts: {},
+  setReplyDraft: (key, patch) => set(state => ({ replyDrafts: { ...state.replyDrafts, [key]: { ...(state.replyDrafts[key] ?? { draft: "" }), ...patch } } })),
   decisionDrafts: {},
   setDecisionDraft: (decisionId, patch) =>
     set(state => ({

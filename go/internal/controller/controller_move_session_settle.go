@@ -302,7 +302,7 @@ func (c *Controller) CleanupRetainedMoveSource(ctx context.Context, sessionID st
 				gone := instance.ConfirmedTerminated
 				if !gone {
 					var err error
-					gone, err = ec2InstanceGone(&instance, executor)
+					gone, err = ec2InstanceGone(ctx, &instance, executor)
 					if err != nil {
 						return false, err
 					}
@@ -744,6 +744,7 @@ func (c *Controller) moveConfirmation(selection *core.MoveSelection, conversion 
 		source.Target,
 		source.TargetRuntime,
 		source.NativeSessionID,
+		source.Subagents,
 		source.ResourceAllocation,
 		additionalMounts,
 		selection,

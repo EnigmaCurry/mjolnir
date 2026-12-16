@@ -517,8 +517,7 @@ func TestDecisionRuntimeFeedDeltaRoundTrip(t *testing.T) {
 	}
 }
 
-// oversizedDecisionCards is more open cards than fit in one frame, each as
-// large as a card may be.
+// oversizedDecisionCards builds a deck larger than one runtime frame.
 func oversizedDecisionCards(t *testing.T) RuntimeProjection {
 	t.Helper()
 	var projection RuntimeProjection
@@ -532,9 +531,6 @@ func oversizedDecisionCards(t *testing.T) RuntimeProjection {
 			Headline:    "Choose",
 			Options:     []core.DecisionOption{{ID: "a", Label: "A"}},
 			Evidence:    []core.DecisionEvidenceBlock{core.DecisionEvidenceMarkdown{Text: strings.Repeat("x", 60*1024)}},
-		}
-		if err := core.ValidateDecisionCardSize(card); err != nil {
-			t.Fatal(err)
 		}
 		encoded, err := core.SerdeJSON(card)
 		if err != nil {
@@ -814,5 +810,36 @@ func TestTranscriptItemEqualRawJSON(t *testing.T) {
 	}
 	if TranscriptItemEqual(a, b) != slices.Equal(left, right) {
 		t.Fatalf("nil vs empty slice parity mismatch: got %v want %v", TranscriptItemEqual(a, b), slices.Equal(left, right))
+	}
+}
+
+func TestSessionVerdictIdleAndWorkCompleteEquality(t *testing.T) {
+	left := SessionVerdict{SubtreeIdle: true, WorkComplete: &core.WorkCompleteNotice{EpisodeID: "one", CompletedOrdinal: 3}}
+	right := left
+	value := *left.WorkComplete
+	right.WorkComplete = &value
+	if !left.Equal(right) {
+		t.Fatal("equal notices compared by pointer")
+	}
+	right.WorkComplete.EpisodeID = "two"
+	if left.Equal(right) {
+		t.Fatal("different notices compare equal")
+	}
+	right = left
+	right.SubtreeIdle = false
+	if left.Equal(right) {
+		t.Fatal("different subtree idle values compare equal")
+	}
+}
+
+func TestDashboardIdleSnapshotStaysInternal(t *testing.T) {
+	var projection RuntimeProjection
+	projection.DashboardIdle.Insert("secret-id", DashboardIdleSnapshot{OwnState: core.DashboardIdleIdle})
+	encoded, err := json.Marshal(projection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "secret-id") || strings.Contains(string(encoded), "DashboardIdle") {
+		t.Fatalf("internal dashboard state leaked: %s", encoded)
 	}
 }

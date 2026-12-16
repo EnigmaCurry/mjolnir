@@ -21,6 +21,7 @@ import { refreshSessionDetail, selectDetailLoading, selectDetailError, selectSes
 import { useTranscriptStore } from '@/stores/useTranscriptStore';
 import { useUiStore } from '@/stores/useUiStore';
 import { t, tf } from '@/l10n';
+import { openSessionResume } from './sessionNavigation';
 import { useDesktop, type SessionMenuAnchor } from './store';
 import { Button } from './ui';
 
@@ -126,7 +127,7 @@ function menuGroups(session: SessionRow, from: Opener): MenuItem[][] {
             },
           },
           session.lifecycle === 'suspended' && capabilities.resume && session.workspace_id
-            ? { id: 'resume', label: t('Resume…'), icon: <Play size={14} />, run: () => ui.navigate({ name: 'resume', workspaceId: session.workspace_id ?? '', sessionId: id }) }
+            ? { id: 'resume', label: t('Resume…'), icon: <Play size={14} />, run: () => openSessionResume(session) }
             : undefined,
         ]
       : [],
@@ -141,6 +142,10 @@ function menuGroups(session: SessionRow, from: Opener): MenuItem[][] {
         },
       },
       dismissal && { id: 'dismiss', label: t('Dismiss notification'), icon: <CheckCheck size={14} />, run: () => run({ action: 'dismiss-notification', session_id: id, target: dismissal }, reason => tf('Could not dismiss the notification: %s', reason)) },
+      session.work_complete_ignored && {
+        id: 'show-work-complete', label: t('Show work completions in Decisions'), icon: <Bell size={14} />,
+        run: () => run({ action: 'set-session-notifications-ignored', session_id: id, work_complete_only: true, ignored: false }, reason => tf('Could not change notifications: %s', reason)),
+      },
       // A summary row does not say whether the session is ignored, so it offers neither direction.
       session.detail !== false && {
         id: 'ignore',

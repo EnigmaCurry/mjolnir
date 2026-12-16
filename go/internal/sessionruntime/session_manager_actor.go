@@ -2147,7 +2147,8 @@ func (a *sessionActor) handleLease(command ActorCommandLease) {
 	a.connection = nil
 	// The reply owns the return guard too: cancellation after send but
 	// before receive cannot strand the actor.
-	if a.grantLease(command, connection, false, "", core.RelayCursor{}) {
+	// suspend.CommandID is empty for every other lease mode.
+	if a.grantLease(command, connection, false, suspend.CommandID, core.RelayCursor{}) {
 		activated = true
 		return
 	}
@@ -2162,8 +2163,7 @@ func (a *sessionActor) handleLease(command ActorCommandLease) {
 // grantLease hands connection to a lease requester under a fresh lease id
 // and activates the lease. It reports whether the lease activated; when the
 // requester is gone the caller decides what becomes of its connection.
-// barrierCommandID and barrierReadyCursor name an unverified lease's
-// ReserveIdle barrier (zero for ordinary leases).
+// See ManagedSessionLease for the barrier fields.
 func (a *sessionActor) grantLease(command ActorCommandLease, connection *StandaloneSession, unverified bool, barrierCommandID string, barrierReadyCursor core.RelayCursor) bool {
 	id := a.target.SessionID
 	leaseID := a.nextLeaseID
@@ -3055,7 +3055,7 @@ func DriveReviewer(ctx context.Context, relay *RelayClient, role *string, action
 	}
 	switch action := action.(type) {
 	case client.ReviewerActionCaptureDelta:
-		capture, err := relay.CaptureReviewDelta(ctx, role, action.Repositories, action.DefaultBase, action.ChainHeads)
+		capture, err := relay.CaptureReviewDelta(ctx, role, action)
 		if err != nil {
 			return nil, err
 		}

@@ -257,7 +257,8 @@
       "Live": {
         "in": [
           "web/src/features/conversation/ConversationHeader.tsx",
-          "web/src/features/dashboard/SessionCard.tsx"
+          "web/src/features/dashboard/SessionCard.tsx",
+          "web/src/features/notifications/notificationsLogic.ts"
         ]
       }
     },
@@ -469,17 +470,17 @@
       ],
       "other": "%d available"
     },
-    "%d awaiting you": {
-      "in": [
-        "web/src/features/notifications/NotificationsView.tsx"
-      ],
-      "other": "%d awaiting you"
-    },
     "%d banked reset": {
       "in": [
         "web/src/features/quota/QuotaView.tsx"
       ],
       "other": "%d banked resets"
+    },
+    "%d call": {
+      "in": [
+        "web/src/features/quota/QuotaView.tsx"
+      ],
+      "other": "%d calls"
     },
     "%d changed": {
       "in": [
@@ -495,6 +496,7 @@
     },
     "%d decision": {
       "in": [
+        "desktop/src/app/Chrome.tsx",
         "desktop/src/app/Sidebar.tsx",
         "web/src/features/notifications/NotificationsView.tsx"
       ],
@@ -536,15 +538,9 @@
       ],
       "other": "%d missing"
     },
-    "%d needs attention": {
-      "in": [
-        "web/src/components/shell/NavContent.tsx"
-      ],
-      "other": "%d need attention"
-    },
     "%d needs you": {
       "in": [
-        "desktop/src/app/Chrome.tsx"
+        "desktop/electron/tray.ts"
       ],
       "other": "%d need you"
     },
@@ -556,6 +552,7 @@
     },
     "%d of %d": {
       "in": [
+        "desktop/src/app/FindBar.tsx",
         "web/src/features/elicitation/ElicitationCard.tsx"
       ]
     },
@@ -564,12 +561,6 @@
         "web/src/features/new-session/NewSessionView.tsx"
       ],
       "other": "%d of %d bundles"
-    },
-    "%d other item needs you.": {
-      "in": [
-        "web/src/features/notifications/NotificationsView.tsx"
-      ],
-      "other": "%d other items need you."
     },
     "%d pending question": {
       "in": [
@@ -729,6 +720,7 @@
     },
     "%d working": {
       "in": [
+        "desktop/electron/tray.ts",
         "desktop/src/app/Chrome.tsx"
       ],
       "other": "%d working"
@@ -1149,6 +1141,11 @@
         "desktop/electron/main.ts"
       ]
     },
+    "Accept recommendation": {
+      "in": [
+        "desktop/electron/main.ts"
+      ]
+    },
     "Access": {
       "in": [
         "web/src/features/lifecycle/ContainerSettingsDialog.tsx",
@@ -1163,6 +1160,11 @@
     "Acknowledge the checkout conversion to resume.": {
       "in": [
         "web/src/features/resume/SuspendedSessions.tsx"
+      ]
+    },
+    "Actions": {
+      "in": [
+        "web/src/features/notifications/NotificationItem.tsx"
       ]
     },
     "Actions for %s": {
@@ -1183,6 +1185,9 @@
     },
     "Activity (%d)": {
       "in": [
+        "desktop/src/app/Chrome.tsx",
+        "web/src/components/shell/MobileHeader.tsx",
+        "web/src/components/shell/NavContent.tsx",
         "web/src/features/notifications/NotificationsView.tsx"
       ]
     },
@@ -1253,9 +1258,19 @@
         "web/src/features/move/MoveView.tsx"
       ]
     },
+    "After unlocking, the AFK screen remains visible. Press Enter or Esc to return. Manual AFK is preserved.": {
+      "in": [
+        "desktop/src/app/DesktopSettings.tsx"
+      ]
+    },
     "Agent": {
       "in": [
         "web/src/features/settings/ManagedSetupDialog.tsx"
+      ]
+    },
+    "Agent has finished its work": {
+      "in": [
+        "web/src/features/notifications/FollowUpCard.tsx"
       ]
     },
     "Agents": {
@@ -1324,6 +1339,11 @@
     "Archived session": {
       "in": [
         "web/src/features/resume/WikiPanel.tsx"
+      ]
+    },
+    "Ask (keep paused)": {
+      "in": [
+        "web/src/features/notifications/DecisionCardItem.tsx"
       ]
     },
     "Asking %s what it can run…": {
@@ -1611,8 +1631,14 @@
         "web/src/features/usage/UsageView.tsx"
       ]
     },
+    "Calls": {
+      "in": [
+        "web/src/features/usage/UsageView.tsx"
+      ]
+    },
     "Cancel": {
       "in": [
+        "desktop/electron/main.ts",
         "desktop/src/app/SessionMenu.tsx",
         "web/src/features/conversation/LiveActivityBars.tsx",
         "web/src/features/elicitation/ElicitationCard.tsx",
@@ -1860,6 +1886,7 @@
     "Close": {
       "in": [
         "desktop/electron/main.ts",
+        "desktop/src/app/FindBar.tsx",
         "desktop/src/app/Pages.tsx",
         "desktop/src/app/PhoneDialog.tsx",
         "web/src/features/conversation/OverlaySheet.tsx",
@@ -1936,6 +1963,11 @@
     "Committed RAM": {
       "in": [
         "web/src/features/targets/TargetsView.tsx"
+      ]
+    },
+    "Completed sessions": {
+      "in": [
+        "desktop/electron/main.ts"
       ]
     },
     "Configuration": {
@@ -2154,6 +2186,11 @@
         "web/src/features/new-session/MountsEditor.tsx"
       ]
     },
+    "Could not apply notification action: %s": {
+      "in": [
+        "desktop/src/app/systemAttention.ts"
+      ]
+    },
     "Could not change notifications: %s": {
       "in": [
         "desktop/src/app/SessionMenu.tsx"
@@ -2201,7 +2238,19 @@
     },
     "Could not go AFK: %s": {
       "in": [
+        "desktop/src/app/App.tsx",
         "desktop/src/app/Away.tsx"
+      ]
+    },
+    "Could not initialize desktop notifications: %s": {
+      "in": [
+        "desktop/electron/main.ts",
+        "desktop/src/app/systemAttention.ts"
+      ]
+    },
+    "Could not install the Mjolnir update: %s": {
+      "in": [
+        "desktop/electron/main.ts"
       ]
     },
     "Could not load Mjolnir: %s": {
@@ -2267,6 +2316,12 @@
         "desktop/src/terminal/main.ts"
       ]
     },
+    "Could not open notification: %s": {
+      "in": [
+        "desktop/electron/main.ts",
+        "desktop/src/app/systemAttention.ts"
+      ]
+    },
     "Could not reach %s: %s": {
       "in": [
         "desktop/electron/connections.ts"
@@ -2328,6 +2383,21 @@
         "desktop/electron/daemon.ts"
       ]
     },
+    "Could not save daemon connections: %s": {
+      "in": [
+        "desktop/electron/main.ts"
+      ]
+    },
+    "Could not save desktop settings: %s": {
+      "in": [
+        "desktop/electron/main.ts"
+      ]
+    },
+    "Could not save or load desktop settings.": {
+      "in": [
+        "desktop/src/app/DesktopSettings.tsx"
+      ]
+    },
     "Could not save the Git identity: %s": {
       "in": [
         "web/src/features/settings/GitIdentityCard.tsx"
@@ -2336,6 +2406,16 @@
     "Could not select an account: %s": {
       "in": [
         "web/src/features/profile-picker/ProfilePicker.tsx"
+      ]
+    },
+    "Could not show desktop notification: %s": {
+      "in": [
+        "desktop/electron/main.ts"
+      ]
+    },
+    "Could not show the tray icon: %s": {
+      "in": [
+        "desktop/electron/main.ts"
       ]
     },
     "Could not sign out: %s": {
@@ -2415,7 +2495,8 @@
     },
     "Decision": {
       "in": [
-        "web/src/features/notifications/DecisionCardItem.tsx"
+        "web/src/features/notifications/DecisionCardItem.tsx",
+        "web/src/features/notifications/NotificationsView.tsx"
       ]
     },
     "Decision navigation": {
@@ -2425,6 +2506,7 @@
     },
     "Decisions": {
       "in": [
+        "desktop/src/app/Conversation.tsx",
         "web/src/features/notifications/NotificationsView.tsx"
       ]
     },
@@ -2476,6 +2558,11 @@
     "Derived from the project": {
       "in": [
         "web/src/features/new-session/NewSessionView.tsx"
+      ]
+    },
+    "Desktop language": {
+      "in": [
+        "desktop/src/app/DesktopTriageSettings.tsx"
       ]
     },
     "Destination": {
@@ -2542,6 +2629,7 @@
     },
     "Dictate": {
       "in": [
+        "desktop/src/app/DesktopTriageSettings.tsx",
         "web/src/features/conversation/Composer.tsx"
       ]
     },
@@ -2585,6 +2673,11 @@
         "web/src/features/conversation/Composer.tsx"
       ]
     },
+    "Disabled": {
+      "in": [
+        "desktop/src/app/DesktopTriageSettings.tsx"
+      ]
+    },
     "Discard": {
       "in": [
         "web/src/features/settings/SettingsView.tsx"
@@ -2615,6 +2708,11 @@
         "web/src/features/lifecycle/SuspendDialog.tsx"
       ]
     },
+    "Disconnected": {
+      "in": [
+        "desktop/electron/tray.ts"
+      ]
+    },
     "Discover projects": {
       "in": [
         "web/src/features/new-session/NewSessionView.tsx"
@@ -2627,8 +2725,10 @@
     },
     "Dismiss": {
       "in": [
+        "desktop/electron/main.ts",
         "web/src/components/shell/ToastContainer.tsx",
         "web/src/features/notifications/DecisionCardItem.tsx",
+        "web/src/features/notifications/FollowUpCard.tsx",
         "web/src/features/notifications/NotificationItem.tsx"
       ]
     },
@@ -2662,6 +2762,21 @@
         "web/src/features/notifications/NotificationItem.tsx"
       ]
     },
+    "Downloading %d%%": {
+      "in": [
+        "desktop/src/app/Chrome.tsx"
+      ]
+    },
+    "Downloading update…": {
+      "in": [
+        "desktop/src/app/Chrome.tsx"
+      ]
+    },
+    "Downloading version %s of this app. Choose Restart to update when it finishes; your sessions keep running.": {
+      "in": [
+        "desktop/src/app/Chrome.tsx"
+      ]
+    },
     "Draft not saved — will retry when online": {
       "in": [
         "web/src/features/conversation/Composer.tsx"
@@ -2692,6 +2807,11 @@
     "Enable": {
       "in": [
         "web/src/features/push/PushBanner.tsx"
+      ]
+    },
+    "Enable global shortcuts": {
+      "in": [
+        "desktop/src/app/DesktopTriageSettings.tsx"
       ]
     },
     "Enable notifications first.": {
@@ -2759,9 +2879,19 @@
         "web/src/features/lifecycle/ContainerSettingsDialog.tsx"
       ]
     },
+    "Enter sends your reply and resumes review.": {
+      "in": [
+        "web/src/features/notifications/DecisionCardItem.tsx"
+      ]
+    },
     "Enter the six-digit code shown by %s or in the dashboard’s Web viewer dialog.": {
       "in": [
         "web/src/features/auth/LoginView.tsx"
+      ]
+    },
+    "Error: %s": {
+      "in": [
+        "web/src/features/conversation/ToolCard.tsx"
       ]
     },
     "Est $": {
@@ -2907,9 +3037,20 @@
         "web/src/features/conversation/SessionDiffSheet.tsx"
       ]
     },
+    "Find in page": {
+      "in": [
+        "desktop/src/app/Chrome.tsx",
+        "desktop/src/app/FindBar.tsx"
+      ]
+    },
     "Find what this computer and every machine can run now": {
       "in": [
         "desktop/src/app/Runtimes.tsx"
+      ]
+    },
+    "Find…": {
+      "in": [
+        "desktop/electron/main.ts"
       ]
     },
     "Finish or remove attachments before switching sessions.": {
@@ -2942,6 +3083,11 @@
         "web/src/features/new-session/NewSessionView.tsx"
       ]
     },
+    "Follow the system": {
+      "in": [
+        "desktop/src/app/DesktopTriageSettings.tsx"
+      ]
+    },
     "Forecast / Models": {
       "in": [
         "web/src/features/usage/UsageView.tsx"
@@ -2955,11 +3101,6 @@
     "Forecast: none": {
       "in": [
         "web/src/features/usage/UsageView.tsx"
-      ]
-    },
-    "Form waiting": {
-      "in": [
-        "web/src/features/notifications/NotificationItem.tsx"
       ]
     },
     "From %s / %s to %s / %s.": {
@@ -3020,6 +3161,7 @@
     "Go AFK": {
       "in": [
         "desktop/electron/main.ts",
+        "desktop/electron/tray.ts",
         "desktop/src/app/Away.tsx",
         "desktop/src/app/Chrome.tsx",
         "web/src/features/notifications/NotificationsView.tsx"
@@ -3028,6 +3170,11 @@
     "Go AFK (%s). %s": {
       "in": [
         "desktop/src/app/Away.tsx"
+      ]
+    },
+    "Go AFK when screen locks": {
+      "in": [
+        "desktop/src/app/DesktopSettings.tsx"
       ]
     },
     "Go AFK: %s": {
@@ -3059,6 +3206,11 @@
     "Group sessions by target": {
       "in": [
         "desktop/src/app/Chrome.tsx"
+      ]
+    },
+    "Handoff summaries": {
+      "in": [
+        "web/src/features/usage/usageMath.ts"
       ]
     },
     "Hidden · type to replace": {
@@ -3215,6 +3367,7 @@
     },
     "I'm back": {
       "in": [
+        "desktop/electron/tray.ts",
         "desktop/src/app/Away.tsx"
       ]
     },
@@ -3222,14 +3375,17 @@
       "in": [
         "desktop/src/app/model.ts",
         "web/src/features/dashboard/SessionCard.tsx",
-        "web/src/features/notifications/DecisionCardItem.tsx",
-        "web/src/features/notifications/InlineElicitationCard.tsx",
-        "web/src/features/notifications/NotificationsView.tsx"
+        "web/src/features/notifications/notificationsLogic.ts"
       ]
     },
     "If environment cleanup fails, the session is still removed and a warning reports any resources that may remain. This cannot be undone.": {
       "in": [
         "web/src/features/lifecycle/DestroyDialog.tsx"
+      ]
+    },
+    "Ignore": {
+      "in": [
+        "web/src/features/notifications/FollowUpCard.tsx"
       ]
     },
     "Ignore notifications": {
@@ -3251,8 +3407,7 @@
     },
     "Important update": {
       "in": [
-        "web/src/features/dashboard/SessionCard.tsx",
-        "web/src/features/notifications/NotificationItem.tsx"
+        "web/src/features/dashboard/SessionCard.tsx"
       ]
     },
     "In place: only the harness and profile are replaced. The environment and workspace stay.": {
@@ -3321,9 +3476,29 @@
         "desktop/src/app/App.tsx"
       ]
     },
+    "Install Mjolnir Desktop %s?": {
+      "in": [
+        "desktop/electron/main.ts"
+      ]
+    },
+    "Install and Restart": {
+      "in": [
+        "desktop/electron/main.ts"
+      ]
+    },
     "Installer output": {
       "in": [
         "desktop/src/app/App.tsx"
+      ]
+    },
+    "Installing update…": {
+      "in": [
+        "desktop/src/app/Chrome.tsx"
+      ]
+    },
+    "Installing version %s of this app. Mjolnir will reopen when it finishes. Your sessions keep running.": {
+      "in": [
+        "desktop/src/app/Chrome.tsx"
       ]
     },
     "Installing…": {
@@ -3401,6 +3576,11 @@
     "Keyboard shortcuts (%s)": {
       "in": [
         "desktop/src/app/Chrome.tsx"
+      ]
+    },
+    "Language of the desktop app and its menus. It does not change Mjolnir's shared language setting.": {
+      "in": [
+        "desktop/src/app/DesktopTriageSettings.tsx"
       ]
     },
     "Last 24 hours": {
@@ -3720,9 +3900,20 @@
         "desktop/electron/main.ts"
       ]
     },
+    "Minimize to tray": {
+      "in": [
+        "desktop/electron/tray.ts",
+        "desktop/src/app/DesktopTriageSettings.tsx"
+      ]
+    },
     "Mjolnir %s is available. To update, run: %s": {
       "in": [
         "desktop/electron/updates.ts"
+      ]
+    },
+    "Mjolnir Desktop will install the update and reopen. Your sessions keep running in Mjolnir.": {
+      "in": [
+        "desktop/electron/main.ts"
       ]
     },
     "Mjolnir Documentation": {
@@ -3733,6 +3924,16 @@
     "Mjolnir cannot compute the RAM left on this host because a live container has no recorded size.": {
       "in": [
         "web/src/features/new-session/NewSessionView.tsx"
+      ]
+    },
+    "Mjolnir internal work": {
+      "in": [
+        "web/src/features/usage/UsageView.tsx"
+      ]
+    },
+    "Mjolnir internal work · last 24h": {
+      "in": [
+        "web/src/features/quota/QuotaView.tsx"
       ]
     },
     "Mjolnir is not installed on this computer: no `mj` command was found.": {
@@ -3805,6 +4006,11 @@
         "desktop/src/app/Conversation.tsx",
         "web/src/features/conversation/Composer.tsx",
         "web/src/features/resume/WikiPanel.tsx"
+      ]
+    },
+    "Model calls Mjolnir makes for itself, such as permission reviews and handoff summaries.": {
+      "in": [
+        "web/src/features/usage/UsageView.tsx"
       ]
     },
     "More actions": {
@@ -3903,10 +4109,14 @@
         "web/src/features/notifications/NotificationItem.tsx"
       ]
     },
+    "Mute session": {
+      "in": [
+        "desktop/electron/main.ts"
+      ]
+    },
     "Muted": {
       "in": [
-        "web/src/features/dashboard/SessionCard.tsx",
-        "web/src/features/notifications/NotificationItem.tsx"
+        "web/src/features/dashboard/SessionCard.tsx"
       ]
     },
     "Name": {
@@ -3940,6 +4150,7 @@
     "Needs input": {
       "in": [
         "web/src/features/dashboard/SessionCard.tsx",
+        "web/src/features/notifications/FollowUpCard.tsx",
         "web/src/features/notifications/notificationsLogic.ts"
       ]
     },
@@ -3996,6 +4207,11 @@
     "Next": {
       "in": [
         "web/src/features/elicitation/ElicitationCard.tsx"
+      ]
+    },
+    "Next match": {
+      "in": [
+        "desktop/src/app/FindBar.tsx"
       ]
     },
     "Next session in the sidebar": {
@@ -4166,6 +4382,11 @@
         "web/src/features/lifecycle/SuspendDialog.tsx"
       ]
     },
+    "No results": {
+      "in": [
+        "desktop/src/app/FindBar.tsx"
+      ]
+    },
     "No review has run on this session.": {
       "in": [
         "desktop/src/app/SidePanel.tsx"
@@ -4287,11 +4508,6 @@
         "desktop/src/app/Chrome.tsx"
       ]
     },
-    "Nothing needs you right now.": {
-      "in": [
-        "web/src/features/notifications/NotificationsView.tsx"
-      ]
-    },
     "Notices": {
       "in": [
         "web/src/components/shell/ToastContainer.tsx",
@@ -4308,6 +4524,11 @@
     "Notification permission was not granted. Allow it in this browser’s site settings to enable notifications.": {
       "in": [
         "web/src/features/push/useWebPush.ts"
+      ]
+    },
+    "Notification sound": {
+      "in": [
+        "desktop/src/app/DesktopTriageSettings.tsx"
       ]
     },
     "Notification support did not initialize. Reload and try again.": {
@@ -4333,6 +4554,11 @@
     "Notifications need a supported browser and HTTPS. On iOS, add Mjolnir to the Home Screen.": {
       "in": [
         "web/src/features/push/useWebPush.ts"
+      ]
+    },
+    "Notify about background sessions while focused": {
+      "in": [
+        "desktop/src/app/DesktopTriageSettings.tsx"
       ]
     },
     "Off": {
@@ -4380,9 +4606,20 @@
         "web/src/components/LaunchFailureAlerts.tsx"
       ]
     },
+    "Open Mjolnir before changing your AFK status.": {
+      "in": [
+        "desktop/electron/main.ts"
+      ]
+    },
+    "Open Priority": {
+      "in": [
+        "desktop/electron/tray.ts"
+      ]
+    },
     "Open Session ↗": {
       "in": [
         "web/src/features/notifications/DecisionCardItem.tsx",
+        "web/src/features/notifications/FollowUpCard.tsx",
         "web/src/features/notifications/InlineElicitationCard.tsx",
         "web/src/features/notifications/NotificationsView.tsx"
       ]
@@ -4390,6 +4627,11 @@
     "Open Workspaces": {
       "in": [
         "web/src/features/notifications/NotificationsView.tsx"
+      ]
+    },
+    "Open a live session to dictate.": {
+      "in": [
+        "desktop/src/app/App.tsx"
       ]
     },
     "Open beside the current session (Alt-click)": {
@@ -4519,6 +4761,11 @@
         "web/src/features/usage/usageMath.ts"
       ]
     },
+    "Other utility work": {
+      "in": [
+        "web/src/features/usage/usageMath.ts"
+      ]
+    },
     "Output": {
       "in": [
         "web/src/features/usage/UsageView.tsx"
@@ -4564,6 +4811,11 @@
       "in": [
         "web/src/features/elicitation/ElicitationCard.tsx",
         "web/src/features/notifications/InlineElicitationCard.tsx"
+      ]
+    },
+    "Permission Guardian": {
+      "in": [
+        "web/src/features/usage/usageMath.ts"
       ]
     },
     "Phone": {
@@ -4628,6 +4880,11 @@
         "web/src/features/move/MoveView.tsx"
       ]
     },
+    "Previous match": {
+      "in": [
+        "desktop/src/app/FindBar.tsx"
+      ]
+    },
     "Previous move %s.": {
       "in": [
         "web/src/features/move/MoveView.tsx"
@@ -4652,6 +4909,7 @@
       "in": [
         "desktop/electron/main.ts",
         "desktop/src/app/Conversation.tsx",
+        "desktop/src/app/DesktopTriageSettings.tsx",
         "web/src/components/shell/NavContent.tsx",
         "web/src/components/shell/routeMeta.ts",
         "web/src/features/notifications/NotificationsView.tsx"
@@ -4666,12 +4924,6 @@
       "in": [
         "web/src/features/notifications/NotificationsView.tsx"
       ]
-    },
-    "Priority, %d needs attention": {
-      "in": [
-        "web/src/components/shell/MobileHeader.tsx"
-      ],
-      "other": "Priority, %d need attention"
     },
     "Probe failed": {
       "in": [
@@ -4757,6 +5009,11 @@
         "web/src/features/conversation/SessionInfoSheet.tsx"
       ]
     },
+    "Purpose / Model / Profile": {
+      "in": [
+        "web/src/features/usage/UsageView.tsx"
+      ]
+    },
     "Push": {
       "in": [
         "desktop/src/app/SessionMenu.tsx"
@@ -4800,8 +5057,7 @@
     },
     "Question waiting": {
       "in": [
-        "web/src/features/dashboard/SessionCard.tsx",
-        "web/src/features/notifications/NotificationItem.tsx"
+        "web/src/features/dashboard/SessionCard.tsx"
       ]
     },
     "Queue choice locked to %s: the previous destination already admitted it.": {
@@ -4816,15 +5072,22 @@
     },
     "Quick Reply": {
       "in": [
-        "web/src/features/notifications/DecisionCardItem.tsx"
+        "web/src/features/notifications/DecisionCardItem.tsx",
+        "web/src/features/notifications/FollowUpCard.tsx"
       ]
     },
     "Quit": {
       "in": [
-        "desktop/electron/main.ts"
+        "desktop/electron/main.ts",
+        "desktop/electron/tray.ts"
       ]
     },
     "Quit %s": {
+      "in": [
+        "desktop/electron/main.ts"
+      ]
+    },
+    "Quit Without Installing": {
       "in": [
         "desktop/electron/main.ts"
       ]
@@ -4903,6 +5166,11 @@
         "web/src/features/settings/GitIdentityCard.tsx"
       ]
     },
+    "Ready for input": {
+      "in": [
+        "desktop/electron/main.ts"
+      ]
+    },
     "Reason: %s (exit code %d).": {
       "in": [
         "desktop/electron/main.ts"
@@ -4911,6 +5179,11 @@
     "Recent directories": {
       "in": [
         "web/src/features/new-session/NewSessionView.tsx"
+      ]
+    },
+    "Recommendation": {
+      "in": [
+        "web/src/features/notifications/DecisionCardItem.tsx"
       ]
     },
     "Reconnected.": {
@@ -4982,6 +5255,11 @@
     "Refuse this request once": {
       "in": [
         "web/src/features/elicitation/ElicitationCard.tsx"
+      ]
+    },
+    "Registered": {
+      "in": [
+        "desktop/src/app/DesktopTriageSettings.tsx"
       ]
     },
     "Relayed through the daemon stream": {
@@ -5087,6 +5365,11 @@
     "Replace additional mounts": {
       "in": [
         "web/src/features/resume/SuspendedSessions.tsx"
+      ]
+    },
+    "Reply": {
+      "in": [
+        "desktop/electron/main.ts"
       ]
     },
     "Repository": {
@@ -5316,11 +5599,6 @@
         "web/src/features/notifications/DecisionCardItem.tsx"
       ]
     },
-    "Review findings": {
-      "in": [
-        "web/src/features/notifications/NotificationItem.tsx"
-      ]
-    },
     "Review mode": {
       "in": [
         "web/src/features/new-session/NewSessionView.tsx"
@@ -5532,7 +5810,8 @@
     "Send": {
       "in": [
         "web/src/features/conversation/Composer.tsx",
-        "web/src/features/notifications/DecisionCardItem.tsx"
+        "web/src/features/notifications/DecisionCardItem.tsx",
+        "web/src/features/notifications/FollowUpCard.tsx"
       ]
     },
     "Send & Next": {
@@ -5741,6 +6020,11 @@
         "desktop/electron/main.ts"
       ]
     },
+    "Show Mjolnir": {
+      "in": [
+        "desktop/electron/tray.ts"
+      ]
+    },
     "Show all 24h": {
       "in": [
         "web/src/features/usage/UsageView.tsx"
@@ -5798,9 +6082,21 @@
         "desktop/src/app/Runtimes.tsx"
       ]
     },
+    "Show tray icon": {
+      "in": [
+        "desktop/src/app/DesktopTriageSettings.tsx"
+      ]
+    },
     "Show value": {
       "in": [
         "web/src/features/elicitation/ElicitationField.tsx"
+      ]
+    },
+    "Show work completions in Decisions": {
+      "in": [
+        "desktop/src/app/SessionMenu.tsx",
+        "web/src/features/conversation/ConversationHeader.tsx",
+        "web/src/features/dashboard/SessionCard.tsx"
       ]
     },
     "Showing %s. Show all files": {
@@ -5846,7 +6142,10 @@
     },
     "Skip": {
       "in": [
-        "web/src/features/move/MoveView.tsx"
+        "web/src/features/move/MoveView.tsx",
+        "web/src/features/notifications/DecisionCardItem.tsx",
+        "web/src/features/notifications/FollowUpCard.tsx",
+        "web/src/features/notifications/InlineElicitationCard.tsx"
       ]
     },
     "Skip large .mj/keep paths that the destination should not copy. Changing this list prepares the move again.": {
@@ -5967,6 +6266,11 @@
         "web/src/features/conversation/turnControls.ts"
       ]
     },
+    "Steer & resume": {
+      "in": [
+        "web/src/features/notifications/DecisionCardItem.tsx"
+      ]
+    },
     "Steering failed; the prompt remains queued.": {
       "in": [
         "web/src/features/conversation/SteeringNotice.tsx"
@@ -6060,6 +6364,11 @@
         "web/src/features/conversation/TranscriptRow.tsx"
       ]
     },
+    "Sub-agent disconnected": {
+      "in": [
+        "web/src/features/dashboard/SessionCard.tsx"
+      ]
+    },
     "Sub-agent of %s": {
       "in": [
         "desktop/src/app/Conversation.tsx"
@@ -6128,7 +6437,8 @@
     },
     "Suspend": {
       "in": [
-        "web/src/features/conversation/ConversationHeader.tsx"
+        "web/src/features/conversation/ConversationHeader.tsx",
+        "web/src/features/notifications/FollowUpCard.tsx"
       ]
     },
     "Suspend preflight": {
@@ -6176,6 +6486,8 @@
     },
     "Suspending": {
       "in": [
+        "desktop/src/app/Conversation.tsx",
+        "desktop/src/app/model.ts",
         "web/src/features/conversation/ConversationHeader.tsx",
         "web/src/features/dashboard/SessionCard.tsx"
       ]
@@ -6190,6 +6502,16 @@
       "in": [
         "desktop/src/app/SessionMenu.tsx",
         "web/src/features/dashboard/SessionCard.tsx"
+      ]
+    },
+    "Switch": {
+      "in": [
+        "desktop/electron/main.ts"
+      ]
+    },
+    "Switch to %s to open this notification?": {
+      "in": [
+        "desktop/electron/main.ts"
       ]
     },
     "Switch to Mjolnir on another computer…": {
@@ -6279,6 +6601,11 @@
     "Terminal for %s": {
       "in": [
         "desktop/src/app/TerminalDrawer.tsx"
+      ]
+    },
+    "Terminal input may have reached the shell. Unsent input was discarded.": {
+      "in": [
+        "desktop/src/terminal/main.ts"
       ]
     },
     "Test notification requested.": {
@@ -6371,6 +6698,11 @@
         "web/src/features/move/MoveView.tsx"
       ]
     },
+    "The daemon for this notification is no longer available.": {
+      "in": [
+        "desktop/electron/main.ts"
+      ]
+    },
     "The daemon is downloading its speech model (about %d MB). This dictation is transcribed when that finishes.": {
       "in": [
         "web/src/features/conversation/dictation.ts"
@@ -6442,6 +6774,12 @@
         "web/src/features/profile-picker/ProfilePicker.tsx"
       ]
     },
+    "The selected daemon changed.": {
+      "in": [
+        "desktop/electron/proxy.ts",
+        "web/src/api/client.ts"
+      ]
+    },
     "The selected provider is no longer available.": {
       "in": [
         "web/src/features/profile-picker/ProfilePicker.tsx"
@@ -6459,12 +6797,12 @@
     },
     "The session failed.": {
       "in": [
-        "desktop/src/app/App.tsx"
+        "desktop/src/app/systemAttention.ts"
       ]
     },
     "The session needs you.": {
       "in": [
-        "desktop/src/app/App.tsx"
+        "desktop/src/app/systemAttention.ts"
       ]
     },
     "The session reported an error.": {
@@ -6546,6 +6884,7 @@
     },
     "This computer": {
       "in": [
+        "desktop/electron/main.ts",
         "desktop/src/app/Runtimes.tsx",
         "desktop/src/app/bridge.ts"
       ]
@@ -6591,9 +6930,20 @@
         "web/src/features/resume/WikiPanel.tsx"
       ]
     },
+    "This notification action is no longer available.": {
+      "in": [
+        "desktop/electron/main.ts"
+      ]
+    },
     "This notification cannot be dismissed.": {
       "in": [
         "web/src/stores/useSessionStore.ts"
+      ]
+    },
+    "This notification is no longer current.": {
+      "in": [
+        "desktop/electron/proxy.ts",
+        "desktop/src/app/systemAttention.ts"
       ]
     },
     "This question is no longer waiting.": {
@@ -6943,6 +7293,11 @@
         "web/src/features/conversation/Composer.tsx"
       ]
     },
+    "Unavailable": {
+      "in": [
+        "desktop/src/app/DesktopTriageSettings.tsx"
+      ]
+    },
     "Unavailable: ": {
       "in": [
         "web/src/features/quota/QuotaView.tsx",
@@ -6979,6 +7334,7 @@
     },
     "Unknown model": {
       "in": [
+        "web/src/features/quota/QuotaView.tsx",
         "web/src/features/usage/UsageView.tsx"
       ]
     },
@@ -7051,11 +7407,6 @@
         "web/src/features/conversation/SessionInfoSheet.tsx"
       ]
     },
-    "Updated %s": {
-      "in": [
-        "web/src/features/notifications/NotificationItem.tsx"
-      ]
-    },
     "Updating…": {
       "in": [
         "desktop/src/app/App.tsx"
@@ -7069,6 +7420,11 @@
     "Uploading": {
       "in": [
         "web/src/features/conversation/Composer.tsx"
+      ]
+    },
+    "Urgent decisions": {
+      "in": [
+        "desktop/electron/main.ts"
       ]
     },
     "Usage": {
@@ -7093,6 +7449,11 @@
         "desktop/src/app/App.tsx"
       ]
     },
+    "Use Mjolnir's language": {
+      "in": [
+        "desktop/src/app/DesktopTriageSettings.tsx"
+      ]
+    },
     "Use saved choice (%s)": {
       "in": [
         "web/src/features/new-session/NewSessionView.tsx"
@@ -7108,19 +7469,14 @@
         "web/src/features/new-session/NewSessionView.tsx"
       ]
     },
-    "Version %s installs when you restart or quit Mjolnir.": {
+    "Version %s is ready to install. Restart Mjolnir, or choose Install and Restart when you quit.": {
       "in": [
         "desktop/electron/main.ts"
       ]
     },
-    "Version %s of this app is downloaded. Restarting installs it. Your sessions keep running.": {
+    "Version %s of this app is downloaded. Restarting installs it and reopens Mjolnir. Your sessions keep running.": {
       "in": [
         "desktop/src/app/Chrome.tsx"
-      ]
-    },
-    "View Activity (%d)": {
-      "in": [
-        "web/src/features/notifications/NotificationsView.tsx"
       ]
     },
     "Virtual machines": {
@@ -7152,7 +7508,7 @@
     "Waiting for your input": {
       "in": [
         "web/src/features/dashboard/SessionCard.tsx",
-        "web/src/features/notifications/NotificationItem.tsx"
+        "web/src/features/notifications/FollowUpCard.tsx"
       ]
     },
     "Weekly Pace": {
@@ -7193,6 +7549,11 @@
     "Withhold GitHub credentials": {
       "in": [
         "web/src/features/new-session/NewSessionView.tsx"
+      ]
+    },
+    "Work complete": {
+      "in": [
+        "web/src/features/notifications/FollowUpCard.tsx"
       ]
     },
     "Working": {
@@ -7242,6 +7603,11 @@
     "You are signed out of this daemon.": {
       "in": [
         "desktop/src/terminal/main.ts"
+      ]
+    },
+    "You asked": {
+      "in": [
+        "web/src/features/notifications/DecisionCardItem.tsx"
       ]
     },
     "Zoom": {
@@ -7602,6 +7968,12 @@
       ],
       "other": "… %d later messages omitted"
     },
+    "… +%d line": {
+      "in": [
+        "web/src/features/conversation/ToolCard.tsx"
+      ],
+      "other": "… +%d lines"
+    },
     "‹ Previous": {
       "in": [
         "web/src/features/notifications/NotificationsView.tsx"
@@ -7609,9 +7981,7 @@
     },
     "● working": {
       "in": [
-        "web/src/features/notifications/DecisionCardItem.tsx",
-        "web/src/features/notifications/InlineElicitationCard.tsx",
-        "web/src/features/notifications/NotificationsView.tsx"
+        "web/src/features/notifications/notificationsLogic.ts"
       ]
     }
   }

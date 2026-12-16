@@ -490,11 +490,54 @@ describe('Workspaces dashboard', () => {
       ignored: false,
     });
     act(() => {
-      hydrate([{ ...row, notifications_ignored: false }]);
+      hydrate([{ ...row, notifications_ignored: false, work_complete_ignored: true }]);
     });
     expect(screen.queryByText('Muted')).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /Actions for Chatty/ }));
     expect(screen.getByRole('menuitem', { name: 'Mute' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Show work completions in Decisions' }));
+    await waitFor(() => expect(actionCalls(fetchMock.calls)[1]).toEqual({
+      action: 'set-session-notifications-ignored', session_id: 's1', work_complete_only: true, ignored: false,
+    }));
   });
+});
+
+it('keeps the needs-input tone while a decision session is working', async () => {
+  const { sessionActivityLabel, statusTone } = await import('../SessionCard');
+  const base = liveRow('decision', { attention: 'needs_input', notification_card: null });
+  const row = { ...base, verdict: { ...base.verdict, working: true } };
+  expect(statusTone(row)).toBe('waiting');
+  expect(sessionActivityLabel(row)).toBe('Working');
+});
+
+
+it('says a sub-agent is disconnected instead of Idle, but only when nothing under the session is working', async () => {
+  const { sessionActivityLabel } = await import('../SessionCard');
+  const base = liveRow('parent', { activity: 'Idle', activity_details: { kind: 'idle' }, is_idle: true, attention: 'idle' });
+  const disconnected = { ...base, verdict: { ...base.verdict, idle: true, working: false, descendants_disconnected: true } };
+  expect(sessionActivityLabel(disconnected)).toBe('Sub-agent disconnected');
+  // A sibling that is really working is what the row reports.
+  const working = { ...disconnected, verdict: { ...disconnected.verdict, working: true } };
+  expect(sessionActivityLabel(working)).toBe('Working');
+  // A session that needs a person keeps its own label.
+  const asking = { ...disconnected, attention: 'needs_input' as const };
+  expect(sessionActivityLabel(asking)).not.toBe('Sub-agent disconnected');
+});
+
+it('uses the daemon working verdict over a stale raw idle activity', async () => {
+  const { sessionActivityLabel } = await import('../SessionCard');
+  const base = liveRow('connected', { activity: 'Idle', activity_details: { kind: 'idle' }, is_idle: false });
+  const row = { ...base, verdict: { ...base.verdict, working: true } };
+  expect(sessionActivityLabel(row)).toBe('Working');
+  expect(sessionActivityLabel({ ...row, activity: 'Checking quota', activity_details: { kind: 'turn' } })).toBe('Checking quota');
+  const legacy = { ...row, activity_details: { state: 'idle' } } as unknown as SessionRow;
+  expect(sessionActivityLabel(legacy)).toBe('Working');
+});
+
+it('keeps Suspended status text when a suspended session has a pending decision', async () => {
+  const { sessionActivityLabel, statusTone } = await import('../SessionCard');
+  const row = liveRow('suspended-decision', { lifecycle: 'suspended', state: 'stopped', attention: 'needs_input', is_idle: false, activity: '' });
+  expect(statusTone(row)).toBe('waiting');
+  expect(sessionActivityLabel(row)).toBe('Suspended');
 });

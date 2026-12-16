@@ -169,6 +169,8 @@ type ViewerSnapshot struct {
 	OperatorAway         bool                                                  `json:"operator_away" serde:"default"`
 	OperatorAwayRevision uint64                                                `json:"operator_away_revision" serde:"default"`
 	AutoAfkMinutes       uint32                                                `json:"auto_afk_minutes" serde:"default"`
+	ToolOutput           core.ToolOutput                                       `json:"tool_output" serde:"default"`
+	ToolOutputLines      int                                                   `json:"tool_output_lines" serde:"default"`
 	Language             core.LanguageChoice                                   `json:"language" serde:"default"`
 	ProfileCapabilities  core.SharedSnapshot[core.ProfileCapabilitiesSnapshot] `json:"profile_capabilities" serde:"default"`
 	// LastSubagentPolicies is read through `core.DeserializePolicyMap` and
@@ -335,6 +337,7 @@ type ViewerChildren = core.SnapshotMap[string, core.SnapshotMap[string, core.Sub
 // `mj events`; it is not the full local diagnostic file, which can hold
 // credentials.
 type ViewerLaunchFailure struct {
+	CreatedAtMs int64 `json:"created_at_ms,omitempty" serde:"default"`
 	// ID identifies the notice itself, so the browser can dismiss one. It is
 	// not a session id.
 	ID          string `json:"id"`
@@ -517,6 +520,7 @@ func ViewerSnapshotFromConfigRecords(
 			MoveExcludedHarnesses:     core.MoveProfileEligibility(session, checkout, config, reviewerLaunch).ExcludedHarnesses(),
 			Attention:                 core.SessionAttentionUnknown,
 			NotificationsIgnored:      session.NotificationsIgnored,
+			WorkCompleteIgnored:       session.WorkCompleteIgnored,
 			OracleChoice:              cloneSubagentChoice(session.OracleChoice),
 			Subagents:                 subagents,
 			At:                        start.At,
@@ -689,6 +693,10 @@ func ViewerSnapshotFromConfigRecords(
 	if language == "" {
 		language = core.DefaultLanguageChoice()
 	}
+	toolOutput := config.Advanced.ToolOutput
+	if toolOutput == "" {
+		toolOutput = core.DefaultToolOutput()
+	}
 	return ViewerSnapshot{
 		LastSubagentPolicies:    maps.Clone(state.LastSubagentPolicies),
 		OracleConfigured:        config.Subagents.OracleConfigured(),
@@ -697,6 +705,8 @@ func ViewerSnapshotFromConfigRecords(
 		OperatorAway:            state.OperatorPresence.Away,
 		OperatorAwayRevision:    state.OperatorPresence.Revision,
 		AutoAfkMinutes:          config.Advanced.AutoAfkMinutes,
+		ToolOutput:              toolOutput,
+		ToolOutputLines:         config.Advanced.ToolOutputLines,
 		Language:                language,
 		SubagentsConfigured:     config.Subagents.IsConfigured(),
 		Revision:                revision,
@@ -767,6 +777,7 @@ type ViewerSession struct {
 	// NotificationsIgnored: the session raises no notifications; its
 	// attention still renders.
 	NotificationsIgnored bool `json:"notifications_ignored,omitempty" serde:"default"`
+	WorkCompleteIgnored  bool `json:"work_complete_ignored,omitempty" serde:"default"`
 	// Oracle defaults to true when absent (`oracle_default_enabled`).
 	OracleChoice  *core.SubagentChoice `json:"oracle_choice,omitempty" serde:"default"`
 	ReviewTrigger core.ReviewTrigger   `json:"review_trigger" serde:"default"`
@@ -1222,6 +1233,10 @@ type ViewerQuota struct {
 	// HasError is the error state only. Raw vendor errors may contain paths or
 	// account data and remain on the controller.
 	HasError bool `json:"has_error"`
+	// AccountIdentityHash identifies the account whose allowance this reading
+	// reports, so clients show one quota bar for profiles sharing it. It is a
+	// PII-free digest and absent when the harness exposes no account identity.
+	AccountIdentityHash *string `json:"account_identity_hash,omitempty" serde:"default"`
 }
 
 // ViewerTargetCapacity is what one host or fleet has, and how fresh the

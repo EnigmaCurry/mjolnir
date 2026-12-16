@@ -98,6 +98,42 @@ type Queryer interface {
 	Prepare(query string) (*sql.Stmt, error)
 }
 
+// WithContext binds statements in this transaction to ctx.
+// Prepared statements must still be executed with a context.
+func (t *Transaction) WithContext(ctx context.Context) Queryer {
+	return contextQueryer{transaction: t, ctx: ctx}
+}
+
+type contextQueryer struct {
+	transaction *Transaction
+	ctx         context.Context
+}
+
+func (q contextQueryer) Exec(query string, args ...any) (sql.Result, error) {
+	return q.transaction.ExecContext(q.ctx, query, args...)
+}
+func (q contextQueryer) Query(query string, args ...any) (*sql.Rows, error) {
+	return q.transaction.QueryContext(q.ctx, query, args...)
+}
+func (q contextQueryer) QueryRow(query string, args ...any) *sql.Row {
+	return q.transaction.QueryRowContext(q.ctx, query, args...)
+}
+func (q contextQueryer) Prepare(query string) (*sql.Stmt, error) {
+	return q.transaction.PrepareContext(q.ctx, query)
+}
+func (q contextQueryer) ExecContext(_ context.Context, query string, args ...any) (sql.Result, error) {
+	return q.Exec(query, args...)
+}
+func (q contextQueryer) QueryContext(_ context.Context, query string, args ...any) (*sql.Rows, error) {
+	return q.Query(query, args...)
+}
+func (q contextQueryer) QueryRowContext(_ context.Context, query string, args ...any) *sql.Row {
+	return q.QueryRow(query, args...)
+}
+func (q contextQueryer) PrepareContext(_ context.Context, query string) (*sql.Stmt, error) {
+	return q.Prepare(query)
+}
+
 // TransactionBehavior is rusqlite's TransactionBehavior: how a transaction
 // begins.
 type TransactionBehavior int
@@ -6282,6 +6318,197 @@ PRAGMA user_version=%[1]d;`, descendantInterruptsRevision))
 		}
 	}
 
+	// Compatible: older builds ignore work-complete episodes.
+	if version < workCompleteRevision {
+		if err := func() error {
+			tx, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			_, err = tx.Exec(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS session_work_complete (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+    state TEXT NOT NULL,
+    episode_id TEXT NOT NULL,
+    completed_ordinal INTEGER NOT NULL,
+    completed_at_ms INTEGER NOT NULL,
+    idle_since_ms INTEGER NOT NULL,
+    armed_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+) STRICT;
+INSERT INTO schema_migrations(version, applied_at) VALUES (%[1]d, strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now'));
+PRAGMA user_version=%[1]d;`, workCompleteRevision))
+			if err != nil {
+				return err
+			}
+			return tx.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+
+	// Compatible: older writers name their card columns and ignore review history.
+	if version < reviewRunsRevision {
+		if err := func() error {
+			tx, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			present, err := tableHasColumn(tx, "decision_cards", "review_id")
+			if err != nil {
+				return err
+			}
+			if !present {
+				if _, err := tx.Exec("ALTER TABLE decision_cards ADD COLUMN review_id TEXT"); err != nil {
+					return err
+				}
+			}
+			_, err = tx.Exec(fmt.Sprintf(`CREATE TABLE IF NOT EXISTS review_runs (
+    parent_session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    review_id TEXT NOT NULL,
+    root TEXT NOT NULL,
+    chain_round INTEGER NOT NULL DEFAULT 0,
+    base_commit TEXT,
+    head_commit TEXT,
+    previous_head TEXT,
+    current_tree TEXT,
+    stacked TEXT,
+    changed_files INTEGER NOT NULL DEFAULT 0,
+    changed_lines INTEGER NOT NULL DEFAULT 0,
+    verdict TEXT NOT NULL,
+    complete INTEGER NOT NULL CHECK(complete IN (0, 1)),
+    checkin_armed INTEGER NOT NULL DEFAULT 0 CHECK(checkin_armed IN (0, 1)),
+    override_count INTEGER NOT NULL DEFAULT 0,
+    overridden_at_ms INTEGER,
+    finished_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (parent_session_id, review_id, root)
+) STRICT;
+CREATE INDEX IF NOT EXISTS review_runs_finished_at_ms ON review_runs(finished_at_ms);
+INSERT INTO schema_migrations(version, applied_at) VALUES (%[1]d, strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now'));
+PRAGMA user_version=%[1]d;`, reviewRunsRevision))
+			if err != nil {
+				return err
+			}
+			return tx.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+
+	// Compatible: older clients ignore question history and existing appends omit this nullable column.
+	if version < decisionCardQuestionsRevision {
+		if err := func() error {
+			tx, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			present, err := tableHasColumn(tx, "decision_card_appends", "user_question")
+			if err != nil {
+				return err
+			}
+			if !present {
+				if _, err := tx.Exec("ALTER TABLE decision_card_appends ADD COLUMN user_question TEXT"); err != nil {
+					return err
+				}
+			}
+			_, err = tx.Exec(fmt.Sprintf(`INSERT INTO schema_migrations(version, applied_at) VALUES (%[1]d, strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now'));
+PRAGMA user_version=%[1]d;`, decisionCardQuestionsRevision))
+			if err != nil {
+				return err
+			}
+			return tx.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+
+	// Compatible: older session inserts use the default and named updates preserve the preference.
+	if version < workCompleteIgnoredRevision {
+		if err := func() error {
+			tx, err := connection.BeginWith(TransactionImmediate)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			present, err := tableHasColumn(tx, "sessions", "work_complete_ignored")
+			if err != nil {
+				return err
+			}
+			if !present {
+				if _, err := tx.Exec("ALTER TABLE sessions ADD COLUMN work_complete_ignored INTEGER NOT NULL DEFAULT 0 CHECK(work_complete_ignored IN (0,1))"); err != nil {
+					return err
+				}
+			}
+			_, err = tx.Exec(fmt.Sprintf(`INSERT INTO schema_migrations(version, applied_at) VALUES (%[1]d, strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now'));
+PRAGMA user_version=%[1]d;`, workCompleteIgnoredRevision))
+			if err != nil {
+				return err
+			}
+			return tx.Commit()
+		}(); err != nil {
+			return err
+		}
+	}
+
+	// Compatible side tables. Conversation positions seed Activity exactly once.
+	if version < activityFrontierRevision {
+		if err := migrateActivityFeed(connection); err != nil {
+			return err
+		}
+	}
+
+	// Compatible: adds one table recording Mjolnir's own model calls for
+	// attribution. Older readers ignore it and older writers never touch it,
+	// so existing rows survive. The compatibility floor stays where it is.
+	if version < internalInferenceUsageRevision {
+		if _, err := connection.Exec(fmt.Sprintf(`BEGIN IMMEDIATE;
+             CREATE TABLE IF NOT EXISTS internal_inference_usage (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 created_at_ms INTEGER NOT NULL,
+                 purpose TEXT NOT NULL,
+                 profile_id TEXT NOT NULL,
+                 model TEXT NOT NULL,
+                 session_id TEXT,
+                 input_tokens INTEGER NOT NULL DEFAULT 0 CHECK(input_tokens >= 0),
+                 output_tokens INTEGER NOT NULL DEFAULT 0 CHECK(output_tokens >= 0),
+                 thought_tokens INTEGER NOT NULL DEFAULT 0 CHECK(thought_tokens >= 0),
+                 cached_read_tokens INTEGER NOT NULL DEFAULT 0 CHECK(cached_read_tokens >= 0),
+                 cached_write_tokens INTEGER NOT NULL DEFAULT 0 CHECK(cached_write_tokens >= 0),
+                 elapsed_ms INTEGER NOT NULL DEFAULT 0 CHECK(elapsed_ms >= 0)
+             ) STRICT;
+             CREATE INDEX IF NOT EXISTS internal_inference_usage_created
+                 ON internal_inference_usage(created_at_ms);
+             CREATE INDEX IF NOT EXISTS internal_inference_usage_session
+                 ON internal_inference_usage(session_id, profile_id, purpose);
+             INSERT INTO schema_migrations(version, applied_at)
+                 VALUES (%[1]d, strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now'));
+             PRAGMA user_version=%[1]d;
+             COMMIT;`, internalInferenceUsageRevision)); err != nil {
+			return err
+		}
+	}
+
+	// Older daemons would write to the retired index and miss mutations. Existing
+	// transcripts are projected in bounded batches after startup.
+	if version < historyStoreRevision {
+		tx, err := connection.BeginWith(TransactionImmediate)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err = tx.Exec(fmt.Sprintf(historyDDL+`
+UPDATE schema_compatibility SET minimum_compatible_version = %[1]d WHERE singleton = 1;
+INSERT INTO schema_migrations(version, applied_at) VALUES (%[1]d, strftime('%%Y-%%m-%%dT%%H:%%M:%%fZ', 'now'));
+PRAGMA user_version=%[1]d;`, historyStoreRevision)); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+
 	var recorded sql.NullInt64
 	if err := connection.QueryRow("SELECT max(version) FROM schema_migrations").Scan(&recorded); err != nil {
 		return err
@@ -7108,3 +7335,113 @@ func createBaselineSchema(connection *Connection) (int64, error) {
 	}
 	return 0, fmt.Errorf("create baseline database schema: %w", err)
 }
+
+const historyDDL = `
+CREATE TABLE IF NOT EXISTS history_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS history_sessions (
+    session_id        TEXT PRIMARY KEY,
+    source            TEXT NOT NULL,          -- validated in Go: 'mjolnir' | 'native' | 'legacy_wiki'
+    backfill_state    TEXT NOT NULL DEFAULT 'complete', -- 'complete' | 'partial' | 'damaged' | 'unreadable'
+    backfill_pos INTEGER NOT NULL DEFAULT 0,
+    backfill_key TEXT NOT NULL DEFAULT '',
+    tool              TEXT NOT NULL,
+    harness           TEXT NOT NULL DEFAULT '',
+    root_key          TEXT NOT NULL DEFAULT '', -- typed discovery root for native polling
+    source_key        TEXT NOT NULL DEFAULT '',
+    change_token      TEXT NOT NULL DEFAULT '',
+    source_mtime      INTEGER NOT NULL DEFAULT 0,
+    source_size       INTEGER NOT NULL DEFAULT 0,
+    profile           TEXT NOT NULL DEFAULT '',
+    target            TEXT NOT NULL DEFAULT '',
+    native_id         TEXT NOT NULL DEFAULT '',
+    clear_pos         INTEGER NOT NULL DEFAULT 0,
+    sort_at_ms        INTEGER NOT NULL DEFAULT 0, -- session creation time, fixed on first insert
+    started_at_ms     INTEGER,                -- nullable Unix ms (55 legacy rows have NULL started)
+    ended_at_ms       INTEGER,                -- nullable Unix ms
+    archived_at_ms    INTEGER,                -- NULL while live/stopped or present native file
+    project           TEXT NOT NULL DEFAULT '',
+    title             TEXT NOT NULL DEFAULT ''
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_history_sessions_sort
+    ON history_sessions(sort_at_ms DESC, session_id DESC);
+CREATE INDEX IF NOT EXISTS idx_history_sessions_project
+    ON history_sessions(project, started_at_ms DESC, session_id DESC);
+CREATE INDEX IF NOT EXISTS idx_history_sessions_native
+    ON history_sessions(harness, native_id) WHERE native_id <> '';
+CREATE INDEX IF NOT EXISTS idx_history_sessions_source
+    ON history_sessions(source, root_key, source_key) WHERE source_key <> '';
+
+CREATE TABLE IF NOT EXISTS history_messages (
+    id            INTEGER PRIMARY KEY,
+    session_id    TEXT NOT NULL REFERENCES history_sessions(session_id) ON DELETE CASCADE,
+    item_key      TEXT NOT NULL,              -- stable_id (or part-suffixed / native / legacy key)
+    sort_pos      INTEGER NOT NULL,           -- materialized position or native/legacy ordinal
+    role          TEXT NOT NULL,              -- validated in Go: 'user' | 'assistant' | 'tool'
+    created_at_ms INTEGER,
+    text          TEXT NOT NULL,              -- large payload column LAST
+    UNIQUE(session_id, item_key)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_history_messages_order
+    ON history_messages(session_id, sort_pos, item_key);
+CREATE INDEX IF NOT EXISTS idx_history_messages_role_order
+    ON history_messages(session_id, role, sort_pos, item_key);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS history_messages_fts USING fts5(
+    text,
+    content='history_messages',
+    content_rowid='id',
+    tokenize='porter unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS history_messages_ai AFTER INSERT ON history_messages BEGIN
+    INSERT INTO history_messages_fts(rowid, text) VALUES (new.id, new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS history_messages_ad AFTER DELETE ON history_messages BEGIN
+    INSERT INTO history_messages_fts(history_messages_fts, rowid, text) VALUES ('delete', old.id, old.text);
+END;
+CREATE TRIGGER IF NOT EXISTS history_messages_au AFTER UPDATE OF text ON history_messages
+WHEN OLD.text IS NOT NEW.text BEGIN
+    INSERT INTO history_messages_fts(history_messages_fts, rowid, text) VALUES ('delete', old.id, old.text);
+    INSERT INTO history_messages_fts(rowid, text) VALUES (new.id, new.text);
+END;
+
+CREATE TABLE IF NOT EXISTS history_actions (
+    action_key      TEXT PRIMARY KEY,         -- immutable, colon-free URL-safe key (survives destroy)
+    session_id      TEXT NOT NULL REFERENCES history_sessions(session_id) ON DELETE CASCADE,
+    message_id      INTEGER NOT NULL REFERENCES history_messages(id) ON DELETE CASCADE,
+    stable_id       TEXT NOT NULL DEFAULT '', -- links warm managed rows to materialized_transcript_items
+    tool_name       TEXT NOT NULL,
+    status          TEXT NOT NULL,            -- validated in Go: 'completed' | 'failed' | 'unsettled'
+    is_error        INTEGER NOT NULL DEFAULT 0,
+    exit_code       INTEGER,
+    signal          TEXT NOT NULL DEFAULT '',
+    duration_ms     INTEGER,
+    started_at_ms   INTEGER,                 -- native records may omit the timestamp
+    command_preview TEXT NOT NULL DEFAULT '', -- large/variable payload columns LAST
+    error_snippet   TEXT NOT NULL DEFAULT '',
+    params_json     TEXT                      -- NULL for ordinary calls; full redacted JSON params for spawn_* calls
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_history_actions_session
+    ON history_actions(session_id, started_at_ms DESC, action_key DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_history_actions_message
+    ON history_actions(message_id);
+CREATE INDEX IF NOT EXISTS idx_history_actions_started
+    ON history_actions(started_at_ms DESC, action_key DESC);
+CREATE INDEX IF NOT EXISTS idx_history_actions_tool
+    ON history_actions(tool_name, started_at_ms DESC, action_key DESC);
+
+CREATE TABLE IF NOT EXISTS history_native_ownership (
+    harness    TEXT NOT NULL,                 -- normalized via core.NativeIdentityKey (muse-native -> muse)
+    native_id  TEXT NOT NULL,
+    session_id TEXT NOT NULL,                 -- owning Mjolnir session_id (top-level or child)
+    PRIMARY KEY (harness, native_id)
+) STRICT;
+
+`

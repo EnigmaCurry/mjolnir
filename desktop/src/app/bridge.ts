@@ -2,6 +2,17 @@
 // browser (`npm run dev`) there is no bridge and the app runs without it.
 
 import { t } from '@/l10n';
+import type { DesktopPrefs } from '../../electron/prefs';
+import type { AttentionContext, DesktopNotification, NotificationAction } from '../../electron/notifications';
+import type { SystemAttention } from '../../electron/attentionContext';
+import type { ShortcutStatus } from '../../electron/shortcuts';
+import type { AppUpdateState } from '../../electron/appUpdate';
+export type { AttentionContext, NotificationIntent } from '../../electron/notifications';
+export type { DesktopNotification, NotificationAction, SystemAttention };
+export type { ShortcutStatus } from '../../electron/shortcuts';
+export type { AppUpdateState } from '../../electron/appUpdate';
+
+export type { DesktopPrefs } from '../../electron/prefs';
 
 export interface Connection {
   id: string;
@@ -45,7 +56,11 @@ export type PendingTarget =
 
 export interface DesktopBridge {
   setTheme(theme: 'dark' | 'light'): void;
+  getDesktopPrefs(): Promise<DesktopPrefs>;
+  setDesktopPrefs(patch: Partial<DesktopPrefs>): Promise<DesktopPrefs>;
+  onDesktopPrefs(listener: (prefs: DesktopPrefs) => void): () => void;
   onResume(listener: () => void): () => void;
+  onScreenLock(listener: (lockId: string | null) => void): () => void;
   platform: 'darwin' | 'win32' | 'linux';
   appVersion: string;
   /** The connection state once any discovery in flight has finished. */
@@ -65,8 +80,13 @@ export interface DesktopBridge {
   install(): Promise<string | null>;
   onInstallOutput(handler: (line: string) => void): () => void;
   openExternal(url: string): Promise<void>;
-  setAttention(count: number): void;
-  notify(input: { title: string; body: string; sessionId?: string; decisionId?: string }): void;
+  getAttentionContext(): Promise<AttentionContext | null>;
+  setSystemAttention(input: SystemAttention): void;
+  notify(input: DesktopNotification): void;
+  onNotificationAction(listener: (event: NotificationAction) => void): () => void;
+  notificationActionError(context: AttentionContext, text: string): void;
+  getShortcutStatus(): Promise<ShortcutStatus>;
+  onShortcutStatus(listener: (status: ShortcutStatus) => void): () => void;
   onOpenSession(handler: (sessionId: string) => void): () => void;
   onOpenPriority(handler: (target: OpenPriorityTarget) => void): () => void;
   /** Claim a deep link or notification target queued while the renderer was starting, and mark it ready for live ones. */
@@ -84,9 +104,9 @@ export interface DesktopBridge {
    * process draws its menus, and the messages it sends, in it too.
    */
   setLanguage(language: string): void;
-  /** The version of this app that is downloaded and installs on the next restart, or null. */
-  appUpdate(): Promise<string | null>;
-  onAppUpdate(handler: (version: string | null) => void): () => void;
+  /** The downloaded update of this app: downloading, ready to install, installing, or none. */
+  appUpdate(): Promise<AppUpdateState>;
+  onAppUpdate(handler: (state: AppUpdateState) => void): () => void;
   /** Quit, install the downloaded version and open the app again. Sessions keep running in the daemon. */
   restartToUpdate(): void;
   /** Something the main process tells the person once, such as an update of Mjolnir on this computer. */
@@ -99,7 +119,13 @@ declare global {
   }
 }
 
-export const bridge: DesktopBridge | undefined = window.mjDesktop;
+const desktop = window.mjDesktop;
+let documentContext: Promise<AttentionContext | null> | undefined;
+/** A document keeps its first context, even if selection changes before it reloads. */
+export const bridge: DesktopBridge | undefined = desktop ? {
+  ...desktop,
+  getAttentionContext: () => documentContext ??= desktop.getAttentionContext(),
+} : undefined;
 export const isMac = (bridge?.platform ?? (navigator.platform.toLowerCase().includes('mac') ? 'darwin' : 'linux')) === 'darwin';
 export const MOD = isMac ? '⌘' : 'Ctrl';
 

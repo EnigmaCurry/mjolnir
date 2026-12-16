@@ -5,7 +5,9 @@ import { attentionCount } from '../../../stores/selectors';
 import { useSessionStore } from '../../../stores/useSessionStore';
 import { useUiStore } from '../../../stores/useUiStore';
 import { cursor, liveRow, snapshot } from '../../../test-utils';
+import { DecisionCardItem } from '../DecisionCardItem';
 import NotificationsView from '../NotificationsView';
+import { submitDecision } from '../submitDecision';
 
 const card: DecisionCard = { decision_id: 'd1', session_id: 's1', status: 'open', created_at_ms: 1, updated_at_ms: 1, headline: 'Choose direction', options: [{ id: 'a', label: 'Alpha', recommended: true, consequence: 'Fast' }], evidence: [{ type: 'table', headers: ['Cost'], rows: [['Low']] }, { type: 'markdown', text: '**Evidence**' }], context_qa: [{ id: 'q', question: 'Why?', answer: 'Because', citation: 'Source' }] };
 const row = liveRow('s1', { title: 'Session one' });
@@ -13,18 +15,52 @@ const originalDispatch = useSessionStore.getState().dispatchAction;
 beforeEach(() => { useSessionStore.getState().handleSignedOut(); useUiStore.setState({ route: { name: 'priority' }, layers: [], decisionDrafts: {}, elicitationSubmissions: {} }); });
 afterEach(() => { cleanup(); useSessionStore.setState({ dispatchAction: originalDispatch }); });
 
+// Hard-won: f97c626ec0: decisions placed evidence ahead of choices and omitted the recommendation label.
+it('shows the problem and labeled recommendation before choices, then evidence and questions', () => {
+  const detailed = { ...card, summary: 'The problem', recommendation: '**Choose Alpha**' };
+  useSessionStore.getState().applySnapshot({ ...snapshot([row], { sequence: 1 }), decision_cards: [detailed] });
+  render(<NotificationsView />);
+  const headline = screen.getByText('Choose direction');
+  fireEvent.click(headline);
+  fireEvent.click(screen.getByRole('button', { name: /Alpha/ }));
+  const ordered = [headline, within(screen.getByRole('article')).getByText('The problem'),
+    screen.getByRole('heading', { name: 'Recommendation' }), screen.getByText('Choose Alpha'),
+    screen.getByRole('button', { name: /Alpha/ }), screen.getByText('Fast'),
+    screen.getByRole('button', { name: 'Confirm selection' }), screen.getByRole('table'),
+    screen.getByText('Evidence'), screen.getByRole('button', { name: /Why\?/ })];
+  for (let i = 1; i < ordered.length; i++) {
+    expect(ordered[i - 1]).toAppearBefore(ordered[i]);
+  }
+});
+
 it('accepts older snapshots and renders live delta cards interleaved with inbox entries by time', () => {
-  const row = liveRow('s1', { title: 'Session one', attention: 'important', last_message_at_ms: 1 });
+  const row = liveRow('s1', { title: 'Session one', attention: 'important', last_message_at_ms: 1,
+    notification_card: { badge: 'important', entries: [], since_ms: 1, dismissal: null, holder: null, form: null } });
   const newer = { ...card, created_at_ms: 5 };
   useSessionStore.getState().applySnapshot(snapshot([row], { sequence: 1 }));
   render(<NotificationsView />);
   expect(screen.queryByText('Choose direction')).not.toBeInTheDocument();
   act(() => { useSessionStore.getState().applyFrame({ kind: 'delta', from: cursor(1), cursor: cursor(2), metadata: { revision: 2, server_time_ms: 2, generated_at: 't', decision_cards: [newer] }, sessions: [], detail_changed: [], interned: {} }); });
   const items = screen.getAllByRole('listitem');
-  expect(within(items[0]).getByText('Choose direction')).toBeInTheDocument();
-  expect(within(items[1]).getByText('Session one')).toBeInTheDocument();
+  expect(within(items[0]).getByText('Session one')).toBeInTheDocument();
+  expect(within(items[1]).getByText('Choose direction')).toBeInTheDocument();
   expect(attentionCount([row], undefined, [card, { ...card, decision_id: 'd2' }])).toBe(1);
   expect(attentionCount([{ ...row, notifications_ignored: true }], undefined, [{ ...card, hidden_in_priority: true }])).toBe(0);
+});
+
+it('keeps a single pending answer when a notification and the card are used together', async () => {
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const native = vi.fn(async () => { await pending; return { accepted: true as const }; });
+  const dispatch = vi.fn();
+  useSessionStore.setState({ dispatchAction: dispatch });
+  const response = submitDecision(card, { kind: 'option', option_id: 'a' }, native);
+  await submitDecision(card, { kind: 'dismiss' });
+  expect(dispatch).not.toHaveBeenCalled();
+  expect(useUiStore.getState().decisionDrafts.d1?.pending).toBe(true);
+  release();
+  await response;
+  expect(useUiStore.getState().decisionDrafts.d1).toBeUndefined();
 });
 
 it('confirms choices, expands evidence and sends note or dismissal through decision actions', async () => {
@@ -47,6 +83,23 @@ it('confirms choices, expands evidence and sends note or dismissal through decis
   await waitFor(() => expect(dispatch).toHaveBeenCalledWith({ action: 'respond-decision', session_id: 's1', decision_id: 'd1', kind: 'note', note: 'My note' }));
   fireEvent.click(screen.getAllByText('Dismiss')[0]);
   await waitFor(() => expect(dispatch).toHaveBeenCalledWith({ action: 'respond-decision', session_id: 's1', decision_id: 'd1', kind: 'dismiss' }));
+});
+
+it('shares a pending answer across the conversation and Priority without sending the hidden draft', async () => {
+  const dispatch = vi.fn().mockReturnValue(new Promise(() => {}));
+  useSessionStore.setState({ dispatchAction: dispatch });
+  const item = <DecisionCardItem card={card} row={row} now={10} />;
+  const { rerender } = render(item);
+  fireEvent.change(screen.getByLabelText('Quick Reply'), { target: { value: 'Still drafting' } });
+  fireEvent.click(screen.getByText(/1\. Alpha/));
+  rerender(<DecisionCardItem card={card} row={row} now={10} conversation={{ resume: vi.fn() }} />);
+  expect(screen.queryByLabelText('Quick Reply')).toBeNull();
+  expect(screen.queryByText(/Skip|Open Session/)).toBeNull();
+  fireEvent.click(screen.getByText('Confirm selection'));
+  expect(dispatch).toHaveBeenCalledWith({ action: 'respond-decision', session_id: 's1', decision_id: 'd1', kind: 'option', option_id: 'a' });
+  rerender(item);
+  expect(screen.getByLabelText('Quick Reply')).toHaveValue('Still drafting');
+  expect(screen.getByText('Confirm selection')).toBeDisabled();
 });
 
 it('retains a draft after conflict and disables answers while suspended', async () => {
@@ -138,7 +191,7 @@ it('streams sorted cards, updates context and suspension, and removes cards', ()
     store.applyFrame({ kind: 'decision_cards_synced' });
   });
   expect(useSessionStore.getState().decisionCards.map(c => c.decision_id)).toEqual(['a', 'b', 'd1']);
-  expect(screen.getAllByRole('listitem').slice(0, 3).map(item => within(item).getByRole('heading').textContent)).toEqual(['First', 'Second', 'Choose direction']);
+  expect(screen.getAllByRole('listitem').slice(0, 3).map(item => within(item).getByRole('heading').textContent)).toEqual(['Choose direction', 'Second', 'First']);
   act(() => { useSessionStore.getState().applyFrame({ kind: 'decision_card', card: { ...first, suspended: true, context_qa: [{ id: 'new', question: 'Added?', answer: 'Yes' }] } }); });
   expect(screen.getByText('Suspended — resume to answer')).toBeInTheDocument();
   expect(screen.getByText(/Added\?/)).toBeInTheDocument();
@@ -284,4 +337,49 @@ it('tracks only fully synchronized decision-card cursors across deltas and reset
   expect(useSessionStore.getState().decisionCardsCursor).toBeNull();
   store.handleSignedOut();
   expect(useSessionStore.getState().decisionCardsCursor).toBeNull();
+});
+
+it('reopens an Activity decision with a draft after returning', () => {
+  useSessionStore.getState().applySnapshot({ ...snapshot([row], { sequence: 1 }), decision_cards: [card] });
+  useUiStore.setState({ priorityTab: 'activity' });
+  useUiStore.getState().setDecisionDraft(card.decision_id, { draft: 'Keep this answer' });
+  render(<NotificationsView />);
+  expect(screen.getByText('Choose direction').closest('details')).toHaveAttribute('open');
+  expect(screen.getByLabelText('Quick Reply')).toHaveValue('Keep this answer');
+});
+
+it('retries a question across remounts and leaves the check-in available for steering', async () => {
+  const checkin: DecisionCard = { ...card, kind: 'review_checkin', review_round: 3,
+    user_questions: [{ question: 'What changed?', asked_at_ms: 2 }] };
+  const dispatch = vi.fn().mockRejectedValueOnce(new Error('lost reply'))
+    .mockRejectedValueOnce(new Error('still offline')).mockResolvedValue(undefined);
+  useSessionStore.getState().applySnapshot({ ...snapshot([row], { sequence: 1 }), decision_cards: [checkin] });
+  useSessionStore.setState({ dispatchAction: dispatch });
+  useUiStore.setState({ priorityTab: 'decisions' });
+  const first = render(<NotificationsView />);
+  expect(screen.getByText('What changed?')).toBeVisible();
+  const ask = () => screen.getByRole('button', { name: 'Ask (keep paused)' });
+  const input = () => screen.getByRole('textbox', { name: 'Quick Reply' });
+  fireEvent.change(input(), { target: { value: 'Why now?' } });
+  fireEvent.click(ask());
+  expect(input()).toBeDisabled();
+  expect(ask()).toBeDisabled();
+  await screen.findByText('lost reply');
+  expect(input()).toBeEnabled();
+  first.unmount();
+  render(<NotificationsView />);
+  expect(input()).toHaveValue('Why now?');
+  fireEvent.click(ask());
+  await screen.findByText('still offline');
+  expect(dispatch.mock.calls[0][0]).toEqual({ action: 'ask-decision-question', decision_id: 'd1',
+    session_id: 's1', question: 'Why now?', request_id: expect.any(String) });
+  expect(dispatch.mock.calls[1][0]).toEqual(dispatch.mock.calls[0][0]);
+  fireEvent.change(input(), { target: { value: 'Why now? More detail please.' } });
+  fireEvent.click(ask());
+  await waitFor(() => expect(input()).toHaveValue(''));
+  expect(dispatch.mock.calls[2][0].request_id).not.toBe(dispatch.mock.calls[0][0].request_id);
+  fireEvent.change(input(), { target: { value: 'Simplify' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Steer & resume' }));
+  await waitFor(() => expect(dispatch).toHaveBeenLastCalledWith({ action: 'respond-decision',
+    decision_id: 'd1', session_id: 's1', kind: 'note', note: 'Simplify' }));
 });

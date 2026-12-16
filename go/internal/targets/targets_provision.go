@@ -136,12 +136,20 @@ func ProvisionPlanNamed(
 		}
 		commands = append(commands, run)
 		commands = append(commands, InstallGitPlan(ExecutionBoundaryContainer{Engine: engine, ContainerID: name}).Commands...)
-		commands = append(commands, CloneCommands(bundle, workspace, credentials, inContainer(engine))...)
 		if ssh != nil {
 			for i, command := range commands {
 				commands[i] = core.CommandOverSSH(core.SshTrafficClassBulk, command, ssh)
 			}
 		}
+		// CloneCommands also builds nested retry reset commands through wrap,
+		// so a remote host must be applied through this wrapper too.
+		cloneWrap := inContainer(engine)
+		if ssh != nil {
+			cloneWrap = func(args []string) core.CommandSpec {
+				return core.CommandOverSSH(core.SshTrafficClassBulk, inContainer(engine)(args), ssh)
+			}
+		}
+		commands = append(commands, CloneCommands(bundle, workspace, credentials, cloneWrap)...)
 	case core.TargetsTargetTemplateSshBare:
 		ssh := template.SSH
 		if err := core.ValidateSSH(ssh); err != nil {

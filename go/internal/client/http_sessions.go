@@ -4,8 +4,10 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
@@ -208,9 +210,15 @@ func (c *HttpDaemonClient) WikiSyncWatch(ctx context.Context, epoch string, afte
 		[][2]string{{"epoch", epoch}, {"after", strconv.FormatUint(after, 10)}})
 }
 
+type WikiNativeKey struct {
+	Harness  core.HarnessKind `json:"harness"`
+	NativeID string           `json:"native_id"`
+}
+
 type WikiSearchScope struct {
-	Tab    WikiSearchTab
-	Recent bool
+	Importable []WikiNativeKey
+	Tab        WikiSearchTab
+	Recent     bool
 }
 
 func (c *HttpDaemonClient) WikiSearch(ctx context.Context, query string, limit int, userOnly bool, scope *WikiSearchScope) (WikiSearchPage, error) {
@@ -225,6 +233,20 @@ func (c *HttpDaemonClient) WikiSearch(ctx context.Context, query string, limit i
 			pairs = append(pairs, [2]string{"order", "recent"})
 		}
 		pairs = append(pairs, [2]string{"tab", string(scope.Tab)})
+	}
+	if scope != nil {
+		var importable []WikiNativeKey
+		if scope.Tab == WikiSearchTabImport || scope.Tab == WikiSearchTabArchived {
+			importable = scope.Importable
+		}
+		spec, err := jsonBody(http.MethodPost, "/api/v1/wiki/search", struct {
+			Importable []WikiNativeKey `json:"importable,omitempty"`
+		}{importable})
+		if err != nil {
+			return WikiSearchPage{}, err
+		}
+		spec.query = core.FormURLEncodePairs(pairs)
+		return httpJSON[WikiSearchPage](ctx, c, spec, false)
 	}
 	return httpGetJSONQueryOnce[WikiSearchPage](ctx, c, "/api/v1/wiki/search", pairs)
 }
@@ -308,4 +330,54 @@ func (c *HttpDaemonClient) WikiRestore(ctx context.Context, request WikiRestoreR
 		return RegisteredSession{}, errors.New("wiki restore response omits the registered session")
 	}
 	return *restored.Registered, nil
+}
+func (c *HttpDaemonClient) UsageRollup(ctx context.Context, query core.UsageRollupQuery) (core.UsageRollupReport, error) {
+	params := make([][2]string, 0, 9)
+	for _, value := range []struct {
+		key   string
+		value *string
+	}{{"project", query.Project}, {"workspace", query.Workspace}, {"provider", query.Provider}, {"profile", query.Profile}, {"since", query.Since}, {"until", query.Until}} {
+		if value.value != nil {
+			params = append(params, [2]string{value.key, *value.value})
+		}
+	}
+	params = append(params, [2]string{"top", strconv.Itoa(query.Top)}, [2]string{"active_only", strconv.FormatBool(query.ActiveOnly)}, [2]string{"details", strconv.FormatBool(query.Details)})
+	return HttpGetJSONQuery[core.UsageRollupReport](ctx, c, "/api/v1/usage/rollup", params)
+}
+func (c *HttpDaemonClient) HistorySearch(ctx context.Context, query core.HistoryQuerySearchHistory) (json.RawMessage, error) {
+	if query.Limit == 0 {
+		query.Limit = core.PageDefault()
+	}
+	if query.MaxChars == 0 {
+		query.MaxChars = core.TextDefault()
+	}
+	type arguments core.HistoryQuerySearchHistory
+	return HttpPostJSON[json.RawMessage](ctx, c, "/api/v1/history/search", (*arguments)(&query))
+}
+
+func (c *HttpDaemonClient) HistoryRead(ctx context.Context, query core.HistoryQueryReadSession) (json.RawMessage, error) {
+	if query.MaxChars == 0 {
+		query.MaxChars = core.TextDefault()
+	}
+	arguments, err := query.MarshalArgumentsJSON()
+	if err != nil {
+		return nil, err
+	}
+	return HttpPostJSON[json.RawMessage](ctx, c, "/api/v1/history/read", arguments)
+}
+
+func (c *HttpDaemonClient) HistoryActions(ctx context.Context, query core.HistoryQueryQueryActions) (json.RawMessage, error) {
+	if query.Limit == 0 {
+		query.Limit = 50
+	}
+	type arguments core.HistoryQueryQueryActions
+	return HttpPostJSON[json.RawMessage](ctx, c, "/api/v1/history/actions", (*arguments)(&query))
+}
+
+func (c *HttpDaemonClient) HistoryAction(ctx context.Context, actionID string, includeInput, includeOutput bool, outputLimit *uint64) (json.RawMessage, error) {
+	query := [][2]string{{"include_input", strconv.FormatBool(includeInput)}, {"include_output", strconv.FormatBool(includeOutput)}}
+	if outputLimit != nil {
+		query = append(query, [2]string{"output_limit", strconv.FormatUint(*outputLimit, 10)})
+	}
+	return HttpGetJSONQuery[json.RawMessage](ctx, c, "/api/v1/history/actions/"+url.PathEscape(actionID), query)
 }

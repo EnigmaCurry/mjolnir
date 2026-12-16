@@ -167,7 +167,19 @@ export interface ViewerSessionCapabilities {
   interrupt_all?: boolean;
 }
 
+export interface WorkCompleteNotice {
+  can_ignore?: boolean;
+  episode_id: string;
+  completed_ordinal: number;
+  completed_at_ms: number;
+  idle_since_ms: number;
+}
+
 export interface SessionVerdict {
+  subtree_idle?: boolean;
+  /** A sub-agent or native agent under this session is disconnected. */
+  descendants_disconnected?: boolean;
+  work_complete?: WorkCompleteNotice | null;
   transition?: SessionTransitionKind | null;
   transition_failure?: SessionTransitionKind | null;
   live_dashboard: boolean;
@@ -207,6 +219,7 @@ export interface InferredQuestion {
 
 /** Externally tagged, snake_case. */
 export type NotificationDismissal =
+  | { work_complete: { episode_id: string } }
   | { failure: FailureIdentity }
   | { question: InferredQuestion }
   | { read_through: number }
@@ -601,6 +614,7 @@ export interface ViewerSession {
   notification_card: NotificationCard | null;
   form_holder?: string;
   notifications_ignored?: boolean;
+  work_complete_ignored?: boolean;
   oracle_choice?: SubagentChoice;
   review_trigger: ReviewTrigger;
   review_count: number;
@@ -694,6 +708,7 @@ export type SummaryField =
   | 'notification_card'
   | 'form_holder'
   | 'notifications_ignored'
+  | 'work_complete_ignored'
   | 'unread_frontier'
   | 'id'
   | 'workspace_id'
@@ -792,6 +807,8 @@ export interface ViewerQuota {
   rate_limited_until_epoch_seconds?: number;
   next_check_at_epoch_seconds?: number;
   has_error: boolean;
+  /** Opaque key shared by profiles that read the same account quota. */
+  account_identity_hash?: string;
 }
 
 export type QuotaProvider = 'Anthropic' | 'OpenAI' | 'Google' | 'XAI' | 'Moonshot' | 'DeepSeek' | 'Zai' | 'Meta' | { Other: string };
@@ -880,6 +897,7 @@ export interface ViewerReviewConfig {
 }
 
 export interface ViewerLaunchFailure {
+  created_at_ms?: number;
   id: string;
   workspace_id: string;
   session_id?: string;
@@ -945,7 +963,8 @@ export interface DecisionCard {
   headline: string; recommendation?: string; summary?: string; options: DecisionOption[];
   evidence?: DecisionEvidenceBlock[]; context_qa?: DecisionQA[]; suspended?: boolean;
   /** A review check-in cannot be dismissed. */
-  kind?: 'review_checkin'; review_root?: string; review_round?: number;
+  kind?: 'review_checkin'; review_root?: string; review_round?: number; review_id?: string;
+  user_questions?: { question: string; asked_at_ms: number }[];
 }
 
 /** Everything in `GET /api/v1/snapshot` except `sessions`, `cursor`, `interned`. */
@@ -955,6 +974,10 @@ export interface SnapshotMetadata {
   /** Counts presence changes; absent from daemons older than this field. */
   operator_away_revision?: number;
   auto_afk_minutes: number;
+  /** `grouped` folds finished calls; `inline` shows each call with output. */
+  tool_output?: 'grouped' | 'inline' | (string & {});
+  /** Inline output rows per call, including the omission marker; zero hides output. */
+  tool_output_lines?: number;
   /**
    * The configured interface language: `auto` or a language's tag
    * (`config.toml`'s `language`). Absent from daemons older than this field,
@@ -1079,7 +1102,22 @@ export interface BrowserTranscriptEntry {
   tone: string;
   /** Only on tool rows: `running` | `done` | `failed`. */
   tool_status?: 'running' | 'done' | 'failed' | (string & {});
+  /** Full call title on an inline tool row. */
+  tool_title?: string;
+  /** Clipped output shown under an inline tool row before it opens. */
+  tool_preview?: BrowserToolPreview;
   diffstats?: BrowserDiffStat[];
+}
+
+export interface ToolPreviewLine {
+  text?: string;
+  error?: string;
+}
+
+export interface BrowserToolPreview {
+  head: ToolPreviewLine[];
+  omitted?: number;
+  tail: ToolPreviewLine[];
 }
 
 /** `GET /api/v1/conversations/{id}`. */
@@ -1436,6 +1474,8 @@ export interface MoveSelection {
   consent?: SuspendConsent;
   skip_keep_paths?: string[];
   clear_resource_allocation?: boolean;
+  /** Consumed during Move preparation. */
+  inherit_worker_choices?: boolean;
   session_id: string;
   profile_id?: string | null;
   target_template_id?: string | null;
@@ -1993,13 +2033,14 @@ export interface NewSessionAction {
 
 /** `destroy` is deliberately absent: it is `#[serde(skip)]`; use `destroySession`. */
 export type ControllerAction =
+  | { action: 'ask-decision-question'; session_id: string; decision_id: string; request_id: string; question: string }
   | { action: 'respond-decision'; session_id: string; decision_id: string; kind: DecisionResponseKind; option_id?: string; note?: string }
   | { action: 'push-subscribe'; subscription: PushSubscriptionJson }
   | { action: 'push-renew'; old_endpoint: string; subscription: PushSubscriptionJson }
   | { action: 'push-unsubscribe'; endpoint: string }
   | { action: 'push-test'; endpoint: string }
   | { action: 'dismiss-notification'; session_id: string; target: NotificationDismissal }
-  | { action: 'set-session-notifications-ignored'; session_id: string; ignored: boolean }
+  | { action: 'set-session-notifications-ignored'; work_complete_only?: boolean; session_id: string; ignored: boolean }
   | { action: 'record-operator-activity' }
   | { action: 'set-operator-away'; away: boolean }
   | { action: 'turn-control'; session_id: string; command: RelayCommand }
@@ -2144,6 +2185,7 @@ export interface UsageReportQuery { provider?: string; profile?: string; hour_st
 export interface UsageCoverage { recorded_turns: number; full_turn_reports: number; last_request_reports: number; unspecified_reports: number; missing_reports: number; unfinished_turns?: number; provider_cost_turns?: number; estimated_cost_turns?: number; missing_cost_turns?: number }
 export interface ModelUsageEstimate { model: string | null; totals: Record<string, { tokens: number; reported_turns: number }>; unreported_turns?: number; cost_usd_ticks: CostUsdTicks }
 export interface ProfileRoleUsageEstimate { profile: string | null; role: string; models: ModelUsageEstimate[]; cost_usd_ticks: CostUsdTicks }
+export interface InternalInferenceUsageEstimate { profile: string; purpose: string; calls: number; models: ModelUsageEstimate[]; cost_usd_ticks: CostUsdTicks }
 export interface SessionUsageReport {
   since_ms: number; until_ms: number;
   hours: { start_ms: number; known_cost_usd_ticks: number; has_unknown_cost: boolean }[];
@@ -2154,6 +2196,7 @@ export interface SessionUsageReport {
   profile_usage?: { profile: string | null; coverage: UsageCoverage; cost_usd_ticks: CostUsdTicks }[];
   profile_role_usage?: ProfileRoleUsageEstimate[];
   role_changes?: { id: number; changed_at_ms: number; summary: string }[];
+  internal_usage?: InternalInferenceUsageEstimate[];
   quota_usage?: { profile: string; consumed_basis_points: number | null; covered_seconds?: number; partial: boolean; monthly_price_usd: number | null }[];
   quota_projections?: { profile_id: string; window_label: string; is_short_window?: boolean; is_weekly_window?: boolean; remaining_percent: number; resets_at_epoch_seconds: number | null; observed_pct_per_hour: number | null; sustainable_pct_per_hour: number | null; pace_ratio: number | null; projected_exhaustion_epoch_seconds: number | null }[];
   cost_usd_ticks: CostUsdTicks;

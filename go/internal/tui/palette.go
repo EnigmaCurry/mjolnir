@@ -153,6 +153,7 @@ var sessionMenuCommands = []CommandId{
 	CommandIdDismissNotification,
 	CommandIdOpenWaitingQuestion,
 	CommandIdIgnoreNotifications,
+	CommandIdShowWorkComplete,
 	CommandIdRenameSession,
 	CommandIdPinSession,
 	CommandIdChangeWorkspace,
@@ -440,7 +441,7 @@ func paneScope(focus Focus) Scope {
 		return ScopeQuota
 	case FocusNotifications:
 		return ScopeNotifications
-	case FocusTranscript:
+	case FocusTranscript, FocusSessionDecisions:
 		return ScopePane
 	default:
 		return ScopeSessions
@@ -881,7 +882,7 @@ func paletteLines(dashboard *DashboardState, palette *CommandPalette) []PaletteL
 			var next int
 			switch entry.id {
 			case CommandIdOpenSession, CommandIdChangedFiles, CommandIdDismissNotification,
-				CommandIdOpenWaitingQuestion, CommandIdIgnoreNotifications:
+				CommandIdOpenWaitingQuestion, CommandIdIgnoreNotifications, CommandIdShowWorkComplete:
 				next = 0
 			case CommandIdRenameSession, CommandIdPinSession, CommandIdChangeWorkspace:
 				next = 1

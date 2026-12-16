@@ -31,10 +31,10 @@ import (
 	"github.com/BrokkAi/mjolnir/go/internal/checkpoint"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	hist "github.com/BrokkAi/mjolnir/go/internal/history"
 	"github.com/BrokkAi/mjolnir/go/internal/l10n"
 	"github.com/BrokkAi/mjolnir/go/internal/server"
 	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
-	"github.com/BrokkAi/mjolnir/go/internal/sessionwiki"
 	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
 	"github.com/charmbracelet/x/term"
 	"github.com/spf13/cobra"
@@ -210,38 +210,7 @@ type newArgs struct {
 	// effort is the harness reasoning effort to select before the first
 	// prompt.
 	effort *string
-	// subagents is the delegation policy: native, mjolnir, or none (no
-	// delegation tools). Defaults to mjolnir, with a notice when unavailable
-	// and native or none is used.
-	subagents *string
-	// orchestrators enables orchestrators (requires Mjolnir delegation).
-	orchestrators bool
-	// subagentStraightforward overrides the configured model for
-	// straightforward Mjolnir sub-agents.
-	subagentStraightforward *string
-	// subagentStraightforwardEffort overrides straightforward sub-agent
-	// effort (requires --subagent-straightforward).
-	subagentStraightforwardEffort  *string
-	subagentStraightforwardHarness *string
-	// subagentSubtle overrides the configured model for subtle Mjolnir
-	// sub-agents.
-	subagentSubtle *string
-	// subagentSubtleEffort overrides subtle sub-agent effort (requires
-	// --subagent-subtle).
-	subagentSubtleEffort  *string
-	subagentSubtleHarness *string
-	// subagentOracle is the oracle model for this session, independent of
-	// delegation.
-	subagentOracle *string
-	// subagentOracleEffort is the oracle effort; requires --subagent-oracle.
-	subagentOracleEffort  *string
-	subagentOracleHarness *string
-	// subagentModel is retired (hidden); use the four per-type sub-agent
-	// flags.
-	subagentModel *string
-	// subagentEffort is retired (hidden); use the four per-type sub-agent
-	// flags.
-	subagentEffort *string
+	subagentArgs
 	// reviewers is the reviewer model and optional effort
 	// (`--reviewer [HARNESS:]MODEL[:EFFORT]`); the final colon suffix is effort only
 	// when a known effort (minimal, low, medium, high, xhigh, max); a
@@ -304,19 +273,8 @@ func (args *newArgs) bind(cmd *cobra.Command, run func() error) {
 	meta.option("model", "Load balance across usable profiles for this model and optional effort", storeOptional(&args.model), conflictsWith("profile"))
 	meta.option("harness", "Harness for the selected model", storeOptional(&args.harness), requires("model"), conflictsWith("profile"))
 	meta.option("effort", "Harness reasoning effort to select before the first prompt", storeOptional(&args.effort))
-	meta.option("subagents", "Delegation policy: native, mjolnir, or none (no delegation tools). Defaults to mjolnir, with a notice when unavailable and native or none is used", storeOptional(&args.subagents))
-	meta.flag(&args.orchestrators, "orchestrators", "Enable orchestrators (requires Mjolnir delegation)")
-	meta.option("subagent_straightforward", "Override the configured model for straightforward Mjolnir sub-agents", storeOptional(&args.subagentStraightforward))
-	meta.option("subagent_straightforward_effort", "Override straightforward sub-agent effort (requires --subagent-straightforward)", storeOptional(&args.subagentStraightforwardEffort))
-	meta.option("subagent_straightforward_harness", "Harness for the straightforward sub-agent", storeOptional(&args.subagentStraightforwardHarness), requires("subagent_straightforward"))
-	meta.option("subagent_subtle", "Override the configured model for subtle Mjolnir sub-agents", storeOptional(&args.subagentSubtle))
-	meta.option("subagent_subtle_effort", "Override subtle sub-agent effort (requires --subagent-subtle)", storeOptional(&args.subagentSubtleEffort))
-	meta.option("subagent_subtle_harness", "Harness for the subtle sub-agent", storeOptional(&args.subagentSubtleHarness), requires("subagent_subtle"))
-	meta.option("subagent_oracle", "Oracle model for this session, independent of delegation", storeOptional(&args.subagentOracle))
-	meta.option("subagent_oracle_effort", "Oracle effort; requires --subagent-oracle", storeOptional(&args.subagentOracleEffort), requires("subagent_oracle"))
-	meta.option("subagent_oracle_harness", "Harness for the oracle sub-agent", storeOptional(&args.subagentOracleHarness), requires("subagent_oracle"))
-	meta.option("subagent_model", "Retired; use the four per-type sub-agent flags", storeOptional(&args.subagentModel), hidden())
-	meta.option("subagent_effort", "Retired; use the four per-type sub-agent flags", storeOptional(&args.subagentEffort), hidden())
+	meta.option("subagents", "Delegation policy: native, mjolnir, or none (no delegation tools, including ask_oracle). Defaults to mjolnir, with a notice when unavailable and native or none is used", storeOptional(&args.subagents))
+	args.subagentArgs.bind(meta)
 	meta.option("reviewers", "Reviewer model and optional effort; final colon suffix is effort only when a known effort (minimal, low, medium, high, xhigh, max); trailing colon escapes it. Repeat up to three times", appendString(&args.reviewers), withLong("reviewer"), withValueName("[HARNESS:]MODEL[:EFFORT]"), multiple())
 	meta.option("review", "Whether this session is reviewed before push (`push`) or not (`off`). Omitted follows `[review]`: review runs when reviewers are configured", storeOptional(&args.review), withValueName("off|push"))
 	meta.flag(&args.noProjectMemory, "no_project_memory", "Start this session with no project memory: nothing from the workspace's project memory is loaded into the harness, and the harness is offered no memory directory to write to. Sub-agents of the session get none either. Without this flag the session loads the workspace's project memory")
@@ -654,6 +612,10 @@ func requestedTranscriptRoles(args *transcriptArgs) ([]core.TranscriptRole, erro
 
 // usageArgs are the arguments of `mj usage`.
 type usageArgs struct {
+	project, provider, profile, since, until *string
+	top                                      *int
+	activeOnly, details                      bool
+	workspace                                workspaceName
 	// session reads one session, including accounting retained after
 	// cleanup. Required unless parent; conflicts with parent.
 	session *string
@@ -673,16 +635,32 @@ type usageArgs struct {
 // bind declares the usage options on cmd.
 func (args *usageArgs) bind(cmd *cobra.Command, run func() error) {
 	meta := clapOf(cmd)
-	meta.option("session", "Read one session, including accounting retained after cleanup", storeOptional(&args.session), requiredUnlessPresent("parent"), conflictsWith("parent"))
-	meta.option("parent", "Read this session and every descendant, including cleaned-up children", storeOptional(&args.parent), requiredUnlessPresent("session"), conflictsWith("session"))
+	meta.option("session", "Read one session, including accounting retained after cleanup", storeOptional(&args.session), conflictsWith("parent"))
+	meta.option("parent", "Read this session and every descendant, including cleaned-up children", storeOptional(&args.parent), conflictsWith("session"))
 	meta.option("after_seq", "Return entries after this sequence number (one session only)", storeU64(&args.afterSeq, 0), conflictsWith("parent"))
 	meta.option("limit", "Most entries to return in one page (one session only)", storeUsize(&args.limit), conflictsWith("parent"))
+	meta.option("project", "Filter by project", storeOptional(&args.project), conflictsWith("session", "parent"))
+	meta.option("provider", "Filter by provider", storeOptional(&args.provider), conflictsWith("session", "parent"))
+	meta.option("profile", "Filter by profile", storeOptional(&args.profile), conflictsWith("session", "parent"))
+	meta.option("since", "Include turns completed on or after this time", storeOptional(&args.since), conflictsWith("session", "parent"))
+	meta.option("until", "Include turns completed on or before this time", storeOptional(&args.until), conflictsWith("session", "parent"))
+	meta.option("top", "Show this many sessions; 0 shows all", storeUsize(&args.top), conflictsWith("session", "parent"))
+	meta.flag(&args.activeOnly, "active_only", "Show active sessions only", conflictsWith("session", "parent"))
+	meta.flag(&args.details, "details", "Show all sessions", conflictsWith("session", "parent"))
+	args.workspace.bind(cmd)
 	meta.flag(&args.json, "json", jsonHelp)
 	leaf(cmd, run)
 }
 
 // usage reads recorded token usage and coverage.
-func usage(ctx context.Context, args usageArgs) error {
+func usage(ctx context.Context, args usageArgs, requestedWorkspace *string) error {
+	workspace := args.workspace.or(requestedWorkspace)
+	if (args.session != nil || args.parent != nil) && workspace != nil {
+		return l10n.Errorf("--workspace cannot be combined with --session or --parent")
+	}
+	if args.session == nil && args.parent == nil && (args.afterSeq != nil || args.limit != nil) {
+		return l10n.Errorf("--after-seq and --limit require --session")
+	}
 	if args.json {
 		speakEnglish()
 	}
@@ -702,7 +680,20 @@ func usage(ctx context.Context, args usageArgs) error {
 		return nil
 	}
 	if args.session == nil {
-		return l10n.Errorf("usage requires --session or --parent")
+		top := 5
+		if args.top != nil {
+			top = *args.top
+		}
+		query := core.UsageRollupQuery{Project: args.project, Workspace: workspace, Provider: args.provider, Profile: args.profile, Since: args.since, Until: args.until, Top: top, ActiveOnly: args.activeOnly, Details: args.details}
+		report, err := api.usageRollup(ctx, query)
+		if err != nil {
+			return err
+		}
+		if args.json {
+			return printJSON(report)
+		}
+		printLines(usageRollupLines(&report))
+		return nil
 	}
 	page, err := api.usage(ctx, *args.session, args.afterSeq, args.limit)
 	if err != nil {
@@ -713,6 +704,61 @@ func usage(ctx context.Context, args usageArgs) error {
 	}
 	printLines(usageLines(&page))
 	return nil
+}
+
+func usageRollupLines(report *core.UsageRollupReport) []string {
+	source := report.Valuation.CostSources
+	known := l10n.T("unknown")
+	if report.HasKnownCost {
+		known = "$" + turnCostUSD(report.TurnCostUsdTicks)
+	}
+	lower := ""
+	if report.IsLowerBound {
+		lower = l10n.T(" [lower bound]")
+	}
+	lines := []string{
+		l10n.F("Sessions: %d (%d destroyed or archived)", report.SessionCount, report.DestroyedSessionCount),
+		l10n.F("Known turn spend: %s USD (%s provider, %s estimated)%s", known, "$"+turnCostUSD(source.ProviderUsdTicks), "$"+turnCostUSD(source.EstimatedUsdTicks), lower),
+		l10n.F("Coverage: %d/%d turns priced; %d missing usage, %d missing cost, %d unfinished", source.ProviderTurns+source.EstimatedTurns, report.Coverage.RecordedTurns, report.Coverage.MissingReports, report.Coverage.MissingCostTurns, report.Coverage.UnfinishedTurns),
+		usageValuationLine(&report.Valuation),
+		l10n.F("Sessions with unknown cost: %d", report.UnknownCostSessions),
+	}
+	for _, counter := range sortedKeys(report.Totals) {
+		total := report.Totals[counter]
+		lines = append(lines, l10n.F("  %s  %d  (%d turns)", core.SanitizeTerminalText(counter), total.Tokens, total.ReportedTurns))
+	}
+	if report.UnresolvedProjectRoots > 0 {
+		lines = append(lines, l10n.Count(report.UnresolvedProjectRoots,
+			"%d session was omitted because its project is unknown",
+			"%d sessions were omitted because their projects are unknown",
+			report.UnresolvedProjectRoots))
+	}
+	if report.UnresolvedProviderTurns > 0 {
+		lines = append(lines, l10n.Count(report.UnresolvedProviderTurns,
+			"%d turn was omitted because its provider is unknown",
+			"%d turns were omitted because their providers are unknown",
+			report.UnresolvedProviderTurns))
+	}
+	if report.CurrentProfileProviderTurns > 0 {
+		lines = append(lines, l10n.Count(report.CurrentProfileProviderTurns,
+			"%d turn was checked against the current profile provider settings, which may differ from past settings",
+			"%d turns were checked against the current profile provider settings, which may differ from past settings",
+			report.CurrentProfileProviderTurns))
+	}
+	for _, row := range report.Sessions {
+		cost := usageCostText(row.TurnCostUsdTicks, row.HasKnownCost, row.IsLowerBound)
+		lines = append(lines, l10n.F("%s  %s  %s", core.SanitizeTerminalText(row.SessionID), cost, core.SanitizeTerminalText(row.Title)))
+	}
+	return lines
+}
+
+func usageValuationLine(valuation *core.ValuationMetadata) string {
+	a := valuation.Assumptions
+	profiles := l10n.Tc("usage tree", "none")
+	if len(a.SubscriptionProfiles) > 0 {
+		profiles = core.SanitizeTerminalText(strings.Join(a.SubscriptionProfiles, ", "))
+	}
+	return l10n.F("Assumptions: API list rates %s; subscription API equivalents %d (%s); alias repriced %d; requested-model fallback %d; unknown billing %d", valuation.PricingSchedule, a.SubscriptionAPIEquivalentTurns, profiles, a.CatalogAliasRepricedTurns, a.RequestedModelFallbackTurns, a.BillingUnknownTurns)
 }
 
 // sortedKeys is a map's keys in order, as a BTreeMap iterates.
@@ -745,6 +791,17 @@ func turnCostUSD(ticks uint64) string {
 	return core.ProviderTurnCostFromUsdTicks(ticks, false).Usd
 }
 
+func usageCostText(ticks uint64, known, lower bool) string {
+	if !known {
+		return l10n.T("unknown")
+	}
+	suffix := ""
+	if lower {
+		suffix = l10n.T(" [lower bound]")
+	}
+	return l10n.F("$%s USD%s", turnCostUSD(ticks), suffix)
+}
+
 // usageTreeLines is what `mj usage --parent` prints without `--json`.
 func usageTreeLines(tree *core.UsageTree) []string {
 	coverage := tree.Summary.Coverage
@@ -765,6 +822,9 @@ func usageTreeLines(tree *core.UsageTree) []string {
 		l10n.F("priced turn cost: %s USD (%d provider, %d estimated, %d missing costs)",
 			turnCostUSD(tree.Summary.TurnCostUsdTicks), coverage.ProviderCostTurns, coverage.EstimatedCostTurns, coverage.MissingCostTurns),
 	)
+	if tree.Summary.Valuation != nil {
+		lines = append(lines, usageValuationLine(tree.Summary.Valuation))
+	}
 	for _, session := range tree.Sessions {
 		task, parent := l10n.Tc("usage tree", "root"), l10n.Tc("usage tree", "none")
 		if session.TaskName != nil {
@@ -829,6 +889,9 @@ func usageLines(page *core.UsagePage) []string {
 	}
 	lines = append(lines, l10n.F("priced turn cost: %s USD (%d provider, %d estimated, %d missing costs)",
 		turnCostUSD(page.TurnCostUsdTicks), coverage.ProviderCostTurns, coverage.EstimatedCostTurns, coverage.MissingCostTurns))
+	if page.Valuation != nil {
+		lines = append(lines, usageValuationLine(page.Valuation))
+	}
 	lines = append(lines, modelUsageLines(page.ByModel)...)
 	if coverage.UnfinishedTurns > 0 {
 		lines = append(lines, l10n.F("%d started turns without a completion report", coverage.UnfinishedTurns))
@@ -1551,19 +1614,52 @@ func workspacesCreate(ctx context.Context, args workspaceCreateArgs) error {
 	return nil
 }
 
-// newSubagentPolicy is the delegation policy `mj new`'s flags ask for, or
-// nil to use the configured one.
-func newSubagentPolicy(args *newArgs) (*core.SubagentPolicy, error) {
-	return subagentPolicy(
-		args.subagents,
-		args.subagentStraightforward,
-		args.subagentStraightforwardEffort, args.subagentStraightforwardHarness,
-		args.subagentSubtle,
-		args.subagentSubtleEffort, args.subagentSubtleHarness,
-		args.subagentModel,
-		args.subagentEffort,
-		args.orchestrators,
-	)
+type subagentArgs struct {
+	// subagents is the delegation policy: native, mjolnir, or none (no
+	// delegation tools). Omission follows the command default.
+	subagents *string
+	// orchestrators enables orchestrators (requires Mjolnir delegation).
+	orchestrators bool
+	// subagentStraightforward overrides the configured model for
+	// straightforward Mjolnir sub-agents.
+	subagentStraightforward *string
+	// subagentStraightforwardEffort overrides straightforward sub-agent
+	// effort (requires --subagent-straightforward).
+	subagentStraightforwardEffort  *string
+	subagentStraightforwardHarness *string
+	// subagentSubtle overrides the configured model for subtle Mjolnir
+	// sub-agents.
+	subagentSubtle *string
+	// subagentSubtleEffort overrides subtle sub-agent effort (requires
+	// --subagent-subtle).
+	subagentSubtleEffort  *string
+	subagentSubtleHarness *string
+	// subagentOracle overrides the oracle model for this session.
+	subagentOracle *string
+	// subagentOracleEffort is the oracle effort; requires --subagent-oracle.
+	subagentOracleEffort  *string
+	subagentOracleHarness *string
+	// subagentModel is retired (hidden); use the four per-type sub-agent
+	// flags.
+	subagentModel *string
+	// subagentEffort is retired (hidden); use the four per-type sub-agent
+	// flags.
+	subagentEffort *string
+}
+
+func (args *subagentArgs) bind(meta *clapCommand) {
+	meta.flag(&args.orchestrators, "orchestrators", "Enable orchestrators (requires Mjolnir delegation)")
+	meta.option("subagent_straightforward", "Override the configured model for straightforward Mjolnir sub-agents", storeOptional(&args.subagentStraightforward))
+	meta.option("subagent_straightforward_effort", "Override straightforward sub-agent effort (requires --subagent-straightforward)", storeOptional(&args.subagentStraightforwardEffort))
+	meta.option("subagent_straightforward_harness", "Harness for the straightforward sub-agent", storeOptional(&args.subagentStraightforwardHarness), requires("subagent_straightforward"))
+	meta.option("subagent_subtle", "Override the configured model for subtle Mjolnir sub-agents", storeOptional(&args.subagentSubtle))
+	meta.option("subagent_subtle_effort", "Override subtle sub-agent effort (requires --subagent-subtle)", storeOptional(&args.subagentSubtleEffort))
+	meta.option("subagent_subtle_harness", "Harness for the subtle sub-agent", storeOptional(&args.subagentSubtleHarness), requires("subagent_subtle"))
+	meta.option("subagent_oracle", "Override the configured model for the Mjolnir oracle", storeOptional(&args.subagentOracle))
+	meta.option("subagent_oracle_effort", "Oracle effort; requires --subagent-oracle", storeOptional(&args.subagentOracleEffort), requires("subagent_oracle"))
+	meta.option("subagent_oracle_harness", "Harness for the oracle sub-agent", storeOptional(&args.subagentOracleHarness), requires("subagent_oracle"))
+	meta.option("subagent_model", "Retired; use the four per-type sub-agent flags", storeOptional(&args.subagentModel), hidden())
+	meta.option("subagent_effort", "Retired; use the four per-type sub-agent flags", storeOptional(&args.subagentEffort), hidden())
 }
 
 func optionalHarness(value *string) (*core.HarnessKind, error) {
@@ -1589,6 +1685,10 @@ func oracleOverride(model, effort, harness *string) (*core.SubagentChoice, error
 	if model != nil && strings.TrimSpace(*model) == "" {
 		return nil, l10n.Errorf("--subagent-oracle requires a model name")
 	}
+	return subagentRole(model, effort, harness)
+}
+
+func subagentRole(model, effort, harness *string) (*core.SubagentChoice, error) {
 	if model == nil {
 		return nil, nil
 	}
@@ -1599,62 +1699,66 @@ func oracleOverride(model, effort, harness *string) (*core.SubagentChoice, error
 	return &core.SubagentChoice{Model: *model, Effort: effort, Harness: kind}, nil
 }
 
-// subagentPolicy is the delegation policy the flags shared by `mj new` and
+// parse resolves the shared new and move delegation arguments.
+func (args *subagentArgs) parse() (*core.SubagentPolicy, *core.SubagentChoice, error) {
+	policy, err := args.policy()
+	if err != nil {
+		return nil, nil, err
+	}
+	oracle, err := oracleOverride(args.subagentOracle, args.subagentOracleEffort, args.subagentOracleHarness)
+	if err != nil {
+		return nil, nil, err
+	}
+	return policy, oracle, nil
+}
+
+// policy is the delegation policy the flags shared by `mj new` and
 // `mj move` ask for, or nil to keep the default.
-func subagentPolicy(
-	mode, straightforward, straightforwardEffort, straightforwardHarness, subtle, subtleEffort, subtleHarness, retiredModel, retiredEffort *string,
-	orchestrators bool,
-) (*core.SubagentPolicy, error) {
+func (args *subagentArgs) policy() (*core.SubagentPolicy, error) {
 	is := func(value *string, text string) bool { return value != nil && *value == text }
-	if retiredModel != nil || retiredEffort != nil {
+	if args.subagentModel != nil || args.subagentEffort != nil {
 		return nil, l10n.Errorf("--subagent-model and --subagent-effort are retired; use --subagent-straightforward, --subagent-straightforward-effort, --subagent-subtle, and --subagent-subtle-effort")
 	}
-	if straightforwardEffort != nil && straightforward == nil {
+	if args.subagentStraightforwardEffort != nil && args.subagentStraightforward == nil {
 		return nil, l10n.Errorf("--subagent-straightforward-effort requires --subagent-straightforward")
 	}
-	if subtleEffort != nil && subtle == nil {
+	if args.subagentSubtleEffort != nil && args.subagentSubtle == nil {
 		return nil, l10n.Errorf("--subagent-subtle-effort requires --subagent-subtle")
 	}
-	if is(straightforwardEffort, "adaptive") || is(subtleEffort, "adaptive") {
+	if is(args.subagentStraightforwardEffort, "adaptive") || is(args.subagentSubtleEffort, "adaptive") {
 		return nil, l10n.Errorf("adaptive sub-agent effort is not supported")
 	}
-	if orchestrators && (is(mode, "native") || is(mode, "none")) {
+	if args.orchestrators && (is(args.subagents, "native") || is(args.subagents, "none")) {
 		return nil, l10n.Errorf("--orchestrators requires Mjolnir delegation (--subagents mjolnir)")
 	}
-	if straightforward != nil || subtle != nil || orchestrators && mode == nil {
-		if mode != nil && *mode != "mjolnir" {
+	if args.subagentStraightforward != nil || args.subagentSubtle != nil || args.subagentOracle != nil || args.orchestrators && args.subagents == nil {
+		if args.subagents != nil && *args.subagents != "mjolnir" {
 			return nil, l10n.Errorf("per-type sub-agent overrides require --subagents mjolnir or an omitted --subagents")
 		}
-		policy := &core.SubagentPolicy{Mode: core.SubagentPolicyMjolnir, Orchestrators: orchestrators}
-		if straightforward != nil {
-			kind, err := optionalHarness(straightforwardHarness)
-			if err != nil {
-				return nil, err
-			}
-			policy.Straightforward = &core.SubagentChoice{Model: *straightforward, Effort: straightforwardEffort, Harness: kind}
+		policy := &core.SubagentPolicy{Mode: core.SubagentPolicyMjolnir, Orchestrators: args.orchestrators}
+		var err error
+		policy.Straightforward, err = subagentRole(args.subagentStraightforward, args.subagentStraightforwardEffort, args.subagentStraightforwardHarness)
+		if err != nil {
+			return nil, err
 		}
-		if subtle != nil {
-			kind, err := optionalHarness(subtleHarness)
-			if err != nil {
-				return nil, err
-			}
-			policy.Subtle = &core.SubagentChoice{Model: *subtle, Effort: subtleEffort, Harness: kind}
+		policy.Subtle, err = subagentRole(args.subagentSubtle, args.subagentSubtleEffort, args.subagentSubtleHarness)
+		if err != nil {
+			return nil, err
 		}
 		return policy, nil
 	}
-	if mode == nil {
+	if args.subagents == nil {
 		return nil, nil
 	}
-	switch *mode {
+	switch *args.subagents {
 	case "native":
 		return &core.SubagentPolicy{Mode: core.SubagentPolicyNative}, nil
 	case "mjolnir":
-		return &core.SubagentPolicy{Mode: core.SubagentPolicyMjolnir, Orchestrators: orchestrators}, nil
-	// Not offered in Create or Move: benchmarks use it for solo lanes.
+		return &core.SubagentPolicy{Mode: core.SubagentPolicyMjolnir, Orchestrators: args.orchestrators}, nil
 	case "none":
 		return &core.SubagentPolicy{Mode: core.SubagentPolicyNone}, nil
 	}
-	return nil, l10n.Errorf("unknown subagents mode %s; use native, mjolnir or none. Configure [subagents.straightforward] and optionally [subagents.subtle] in config.toml or TUI Settings -> Sub-agents", core.RustDebugString(*mode))
+	return nil, l10n.Errorf("unknown subagents mode %s; use native, mjolnir or none. Configure [subagents.straightforward] and optionally [subagents.subtle] in config.toml or TUI Settings -> Sub-agents", core.RustDebugString(*args.subagents))
 }
 
 // newSessionReview is the session's review overrides, or nil to follow all
@@ -1744,7 +1848,7 @@ func newSession(ctx context.Context, args newArgs, requestedWorkspace *string) e
 	if args.json {
 		speakEnglish()
 	}
-	subagents, err := newSubagentPolicy(&args)
+	subagents, oracleChoice, err := args.subagentArgs.parse()
 	if err != nil {
 		return err
 	}
@@ -1769,10 +1873,6 @@ func newSession(ctx context.Context, args newArgs, requestedWorkspace *string) e
 		return err
 	}
 	bundleID, projectDirectory, err := resolveNewSessionProjectTarget(ctx, api, args.bundle, projectDirectory, targetID, options, quickBundleForDirectory)
-	if err != nil {
-		return err
-	}
-	oracleChoice, err := oracleOverride(args.subagentOracle, args.subagentOracleEffort, args.subagentOracleHarness)
 	if err != nil {
 		return err
 	}
@@ -3541,12 +3641,12 @@ func resumeWiki(ctx context.Context, args resumeArgs, wikiID string) error {
 	if info == nil {
 		return l10n.Errorf("no indexed session %s", wikiID)
 	}
-	continuation, err := sessionwiki.WikiContinuationOf(info.WikiID, info.Tool, info.Path, info.Status == client.WikiSessionStatusMine)
+	continuation, err := hist.WikiContinuationOf(info.WikiID, info.Tool, info.Path, info.Status == client.WikiSessionStatusMine)
 	if err != nil {
 		return err
 	}
 	switch continuation := continuation.(type) {
-	case sessionwiki.WikiContinuationResume:
+	case hist.WikiContinuationResume:
 		response, err := resumeWithWarnings(ctx, api, continuation.SessionID, resumeRequest(&args))
 		if err != nil {
 			return err
@@ -3554,7 +3654,7 @@ func resumeWiki(ctx context.Context, args resumeArgs, wikiID string) error {
 		return reportWikiContinuation(&args, "resume", wikiID, response.SessionID, func() string {
 			return l10n.F("resumed %s", response.SessionID)
 		})
-	case sessionwiki.WikiContinuationRestore:
+	case hist.WikiContinuationRestore:
 		restoring := continuation.WikiID
 		profileID := args.profile
 		if profileID == nil {
@@ -3584,7 +3684,7 @@ func resumeWiki(ctx context.Context, args resumeArgs, wikiID string) error {
 		return reportWikiContinuation(&args, "restore", wikiID, response.SessionID, func() string {
 			return l10n.F("restored %s into %s", restoring, response.SessionID)
 		})
-	case sessionwiki.WikiContinuationImport:
+	case hist.WikiContinuationImport:
 		var workspaceID string
 		if args.workspaceID != nil {
 			workspaceID = *args.workspaceID

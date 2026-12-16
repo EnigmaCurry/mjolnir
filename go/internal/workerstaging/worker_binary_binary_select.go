@@ -41,45 +41,8 @@ func (r preparationReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// Worker downloads share the cancellation owner of the executor used for
-// the surrounding staging operation, including flag-based cancellation.
 func workerDownloadContext(parent context.Context, executor core.CommandExecutor) (context.Context, func(*error)) {
-	ctx, cancel := context.WithCancel(parent)
-	done := make(chan struct{})
-	// The poller records the cause before cancelling; done publishes it.
-	var executorStopped, executorCancelled bool
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(50 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			if ctx.Err() != nil {
-				return
-			}
-			if executor.CancellationRequested() {
-				executorStopped = true
-				executorCancelled = executor.CancellationRequestedWithoutDeadline()
-				cancel()
-				return
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-			}
-		}
-	}()
-	return ctx, func(err *error) {
-		cancel()
-		<-done
-		if executorStopped && errors.Is(*err, context.Canceled) {
-			if executorCancelled {
-				*err = errors.Join(core.OperationCancelled("operation cancelled"), *err)
-			} else {
-				*err = errors.Join(fmt.Errorf("worker staging timed out: %w", context.DeadlineExceeded), *err)
-			}
-		}
-	}
+	return core.CommandExecutorCancellationContext(parent, executor, "worker staging")
 }
 
 // DisplayPath: Linux appends " (deleted)" to `/proc/<pid>/exe` for a
@@ -289,7 +252,7 @@ func pinnedWorkerDigest(snapshot *WorkerBinarySourceSnapshot, availability Worke
 	switch source := availability.(type) {
 	case WorkerBinaryAvailabilityLocal:
 		parent := filepath.Dir(source.Path)
-		if snapshot.cacheRoot == "" || filepath.Clean(filepath.Dir(parent)) != filepath.Clean(snapshot.cacheRoot) || filepath.Base(source.Path) != "hel" || ValidateWorkerSHA256(filepath.Base(parent)) != nil {
+		if snapshot.cacheRoot == "" || filepath.Clean(filepath.Dir(parent)) != filepath.Clean(snapshot.cacheRoot) || filepath.Base(source.Path) != pinnedWorkerFileName() || ValidateWorkerSHA256(filepath.Base(parent)) != nil {
 			return "", errors.New("startup worker pin has no content digest")
 		}
 		return strings.ToLower(filepath.Base(parent)), nil
@@ -340,7 +303,7 @@ func WindowsRecoveryWorkerSource(locator *core.TargetsTargetLocator, executor co
 	case WorkerBinaryAvailabilityLocal:
 		return RecoveryWorkerSource{Path: source.Path, Digest: digest}, nil
 	case WorkerBinaryAvailabilityRemote:
-		path := filepath.Join(snapshot.cacheRoot, digest, "hel")
+		path := filepath.Join(snapshot.cacheRoot, digest, pinnedWorkerFileName())
 		if !remoteWorkerVerified(snapshot.cacheRoot, digest) {
 			path, err = DownloadWorker(ctx, source.URL, digest, source.Triple)
 			if err != nil {
@@ -463,7 +426,7 @@ func binarySelectFromUTF8(text []byte) (string, error) {
 var verifiedRemoteWorkers sync.Map
 
 func remoteWorkerKey(root, digest string) string {
-	return filepath.Join(root, strings.ToLower(digest), "hel")
+	return filepath.Join(root, strings.ToLower(digest), pinnedWorkerFileName())
 }
 
 func remoteWorkerVerified(root, digest string) bool {
@@ -507,7 +470,7 @@ func downloadWorker(ctx context.Context, url, expectedSHA256, triple string) (st
 		return "", err
 	}
 	defer shared.drop()
-	destination := pathJoin(directory, digest, "hel")
+	destination := pathJoin(directory, digest, pinnedWorkerFileName())
 	parent, ok := pathParent(destination)
 	if !ok {
 		parent = directory

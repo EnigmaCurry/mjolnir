@@ -356,10 +356,7 @@ func TestReconnectFinishesRestartWithJournalIdentityAfterContextChange(t *testin
 			Commands:    []core.CommandSpec{core.NewCommandSpec("false", nil)},
 		}),
 	}
-	channels, err := SpawnSessionManager(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	channels := SpawnSessionManagerForTest(t, context.Background(), nil, nil)
 	channels.Targets.SendReplace([]sessiontypes.RelaySessionTarget{target})
 	session, err := channels.Control.WaitForSession(context.Background(), core.LeasedRelaySession, 5*time.Second)
 	if err != nil {
@@ -415,10 +412,7 @@ func TestManagerUpdatesRecoveryPlanWithoutReplacingConnectedActor(t *testing.T) 
 	target.Spec.Env[core.LeasedRelayRoot] = root
 	target.Spec.Env["DISABLED"] = disabled
 	target.WorkerRecovery = smRecoveryPlan()
-	manager, err := SpawnSessionManager(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	manager := SpawnSessionManagerForTest(t, context.Background(), nil, nil)
 	manager.Targets.SendReplace([]sessiontypes.RelaySessionTarget{target})
 	ctx := context.Background()
 	handle, err := manager.Control.WaitForSession(ctx, core.LeasedRelaySession, 5*time.Second)
@@ -512,7 +506,7 @@ func TestAFreshActorCannotFailAWorkerBeforeItsFirstSync(t *testing.T) {
 	started := filepath.Join(root, "started")
 	target := smTarget("sh")
 	target.SessionID = core.LeasedRelaySession
-	target.Spec = core.NewCommandSpec("sh", []string{"-c", `touch "$STARTED"; exec sleep 1000`})
+	target.Spec = core.NewCommandSpec("sh", []string{"-c", `touch "$STARTED"; cat >/dev/null`})
 	target.Spec.Env["STARTED"] = started
 	actor := smStartActor(t, target)
 	smEventually(t, 10*time.Second, "the live worker must be waiting on its first sync", func() bool {

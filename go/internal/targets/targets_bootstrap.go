@@ -150,7 +150,8 @@ func InstallGitPlan(boundary ExecutionBoundary) core.CommandPlan {
 		Commands: []core.CommandSpec{
 			atBoundary(core.SshTrafficClassControl, boundary, []string{"sh", "-c", script}).
 				WithPurpose("install Git").
-				WithStage(core.ProvisionStage{Kind: core.ProvisionStageCloning}),
+				WithStage(core.ProvisionStage{Kind: core.ProvisionStageCloning}).
+				WithTransportRetry(),
 		},
 	}
 }
@@ -178,7 +179,7 @@ func CloneCommands(bundle *core.ProjectBundleSpec, workspace string, credentials
 	githubToken := credentials.GithubToken
 	cloning := core.ProvisionStage{Kind: core.ProvisionStageCloning}
 	commands := []core.CommandSpec{
-		wrap([]string{"mkdir", "-p", workspace}).WithPurpose("create bundle workspace").WithStage(cloning),
+		wrap([]string{"mkdir", "-p", workspace}).WithPurpose("create bundle workspace").WithStage(cloning).WithTransportRetry(),
 	}
 	var restoreOrigins []core.CommandSpec
 	for i := range bundle.Repositories {
@@ -186,6 +187,10 @@ func CloneCommands(bundle *core.ProjectBundleSpec, workspace string, credentials
 		destination := workspace + "/" + repository.Destination
 		if repository.URL == nil {
 			panic("validated network repository")
+		}
+		removePartial := func() core.CommandSpec {
+			return wrap([]string{"rm", "-rf", "--", destination}).
+				WithPurpose("remove partial clone of " + repository.Destination)
 		}
 		url := *repository.URL
 		var checkoutSnapshot *string
@@ -205,8 +210,16 @@ func CloneCommands(bundle *core.ProjectBundleSpec, workspace string, credentials
 			return wrap(args)
 		}
 		if repository.HistoryCutoff != nil {
+			var prior []core.CommandSpec
 			for _, step := range cutoffCheckoutCommands(destination, url, repository, repository.HistoryCutoff) {
-				commands = append(commands, wrapFetch(step.args).WithPurpose(step.purpose).WithStage(cloning))
+				command := wrapFetch(step.args).WithPurpose(step.purpose).WithStage(cloning)
+				reset := []core.CommandSpec{removePartial()}
+				for index := range prior {
+					reset = append(reset, prior[index].Clone())
+				}
+				command = command.WithTransportRetry(reset...)
+				commands = append(commands, command)
+				prior = append(prior, command.Clone())
 			}
 			continue
 		}
@@ -236,14 +249,15 @@ func CloneCommands(bundle *core.ProjectBundleSpec, workspace string, credentials
 					core.NewCommandStep("remove the temporary snapshot refspec", []string{
 						"git", "-C", destination, "config", "--local", "--fixed-value", "--unset-all",
 						"remote.origin.fetch", refspec,
-					}),
+					}).AcceptedStatuses(0, 5),
 					core.NewCommandStep("configure the source origin", []string{
 						"git", "-C", destination, "remote", "set-url", "origin", url,
 					}),
 				})).
 					WithPurpose("configure origin for "+repository.Destination).
 					WithStage(cloning).
-					WithParallelGroup(bundleRepositoriesParallelGroup+1))
+					WithParallelGroup(bundleRepositoriesParallelGroup+1).
+					WithTransportRetry())
 		}
 		for _, pushURL := range repository.PushURLs {
 			args = append(args, "--config", "remote.origin.pushurl="+pushURL)
@@ -262,7 +276,8 @@ func CloneCommands(bundle *core.ProjectBundleSpec, workspace string, credentials
 			wrapFetch(args).
 				WithPurpose("clone "+repository.Destination).
 				WithStage(cloning).
-				WithParallelGroup(bundleRepositoriesParallelGroup))
+				WithParallelGroup(bundleRepositoriesParallelGroup).
+				WithTransportRetry(removePartial()))
 	}
 	return append(commands, restoreOrigins...)
 }

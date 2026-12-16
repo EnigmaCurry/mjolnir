@@ -93,14 +93,25 @@ export function sessionActivityLabel(row: SessionRow, now = Date.now()): string 
   if (row.chat_phase === 'running') return t('Working');
   if (row.chat_phase === 'closing') return t('Closing');
   if (row.chat_phase === 'closed') return tc('session state', 'Closed');
-  if (row.activity) return row.activity;
+  const rawIdle = row.activity_details?.kind === 'idle' ||
+    (row.activity_details && 'state' in row.activity_details && row.activity_details.state === 'idle') ||
+    row.activity === 'Idle' || row.activity === t('Idle');
+  // Nothing is running, but a sub-agent under this session is disconnected:
+  // say so in place of Idle. Anything that needs a person keeps its own label.
+  if (
+    rawIdle && row.verdict?.idle && !row.verdict.working && row.verdict.descendants_disconnected &&
+    (row.attention === 'idle' || row.attention === 'unread')
+  ) {
+    return t('Sub-agent disconnected');
+  }
+  if (row.activity && !(rawIdle && (row.verdict?.working || row.is_idle === false))) return row.activity;
+  if (row.verdict?.working) return t('Working');
+  if (row.lifecycle === 'suspended') return t('Suspended');
   if (row.attention === 'needs_input') return t('Waiting for your input');
   if (row.attention === 'important') return t('Important update');
   if (row.attention === 'failed' || row.attention === 'unreachable') return t('Needs recovery');
-  if (row.verdict?.working) return t('Working');
   if (row.state === 'parked') return t('Parked');
   if (row.is_idle) return t('Idle');
-  if (row.lifecycle === 'suspended') return t('Suspended');
   return row.lifecycle === 'live' ? tc('session state', 'Live') : row.lifecycle;
 }
 
@@ -233,25 +244,31 @@ export const SessionCard = memo(function SessionCard({ session, workspaceName }:
     }
     if (session.state !== 'launching') {
       const ignored = notificationsIgnored(session);
+      const setIgnored = async (workCompleteOnly: boolean) => {
+        setPending('notifications_ignored');
+        try {
+          await dispatchAction({
+            action: 'set-session-notifications-ignored',
+            session_id: session.id,
+            ...(workCompleteOnly ? { work_complete_only: true, ignored: false } : { ignored: !ignored }),
+          });
+        } catch (error) {
+          useUiStore
+            .getState()
+            .pushToast('error', tf('Could not update notifications: %s', error instanceof Error ? error.message : String(error)));
+        } finally {
+          setPending(null);
+        }
+      };
       list.push({
         id: 'notifications_ignored',
         label: ignored ? t('Unmute') : t('Mute'),
-        run: async () => {
-          setPending('notifications_ignored');
-          try {
-            await dispatchAction({
-              action: 'set-session-notifications-ignored',
-              session_id: session.id,
-              ignored: !ignored,
-            });
-          } catch (error) {
-            useUiStore
-              .getState()
-              .pushToast('error', tf('Could not update notifications: %s', error instanceof Error ? error.message : String(error)));
-          } finally {
-            setPending(null);
-          }
-        },
+        run: () => setIgnored(false),
+      });
+      if (session.work_complete_ignored) list.push({
+        id: 'show-work-complete',
+        label: t('Show work completions in Decisions'),
+        run: () => setIgnored(true),
       });
     }
     if (can.rename === true) {
@@ -330,7 +347,7 @@ export const SessionCard = memo(function SessionCard({ session, workspaceName }:
         navigate({ name: 'conversation', sessionId: session.id });
       }
     }
-  }, [can.change_workspace, can.container_settings, can.destroy, can.move_session, can.rename, can.restart, can.suspend, canOpen, dispatchAction, hasWorkers, navigate, openDestination, reviewerIds.length, activeReviewers, reviewWorking, session.id, session.notifications_ignored, session.state, session.title, session.workspace_id, workers]);
+  }, [can.change_workspace, can.container_settings, can.destroy, can.move_session, can.rename, can.restart, can.suspend, canOpen, dispatchAction, hasWorkers, navigate, openDestination, reviewerIds.length, activeReviewers, reviewWorking, session.id, session.notifications_ignored, session.work_complete_ignored, session.state, session.title, session.workspace_id, workers]);
 
   const open = () => {
     if (openDestination === 'resume') {

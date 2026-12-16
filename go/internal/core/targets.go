@@ -439,8 +439,13 @@ type CommandSpec struct {
 	// input. On cancellation it is closed first so a cooperating command can
 	// clean up before being killed.
 	KeepStdinOpen bool
-	streamReply   *StreamReply
-	observer      *CommandObserver
+	// transportRetry: this command may run again after its transport failed.
+	// transportReset runs before each retry to discard a partial attempt.
+	// Executor-local, never persisted in command plans.
+	transportRetry bool
+	transportReset []CommandSpec
+	streamReply    *StreamReply
+	observer       *CommandObserver
 }
 
 // commandSpecWire is CommandSpec's serialized shape, in serde field order.
@@ -578,6 +583,24 @@ func (c CommandSpec) WithWarnOnStderr() CommandSpec {
 	return c
 }
 
+// WithTransportRetry marks this command safe to run again after its transport
+// failed. reset commands run before each retry to discard a partial attempt;
+// they must themselves be safe to repeat.
+func (c CommandSpec) WithTransportRetry(reset ...CommandSpec) CommandSpec {
+	c.transportRetry = true
+	c.transportReset = slices.Clone(reset)
+	return c
+}
+
+// TransportRetry reports whether a failed run may be retried after a
+// transport failure and the commands that reset a partial attempt.
+func (c *CommandSpec) TransportRetry() ([]CommandSpec, bool) {
+	if !c.transportRetry {
+		return nil, false
+	}
+	return slices.Clone(c.transportReset), true
+}
+
 // WithSSHDestination records that this command opens an `ssh` connection to
 // destination, which is the host (or `user@host`) argument, never an option
 // value (Rust: CommandSpec::ssh_destination).
@@ -665,6 +688,7 @@ func (c CommandSpec) Clone() CommandSpec {
 		group := *c.ParallelGroup
 		c.ParallelGroup = &group
 	}
+	c.transportReset = slices.Clone(c.transportReset)
 	c.SSHDestination = clonePointer(c.SSHDestination)
 	if c.SSHSession != nil {
 		c.SSHSession = &SshSessionRequest{Target: c.SSHSession.Target.Clone(), Class: c.SSHSession.Class}
@@ -1375,6 +1399,78 @@ type CommandExecutor interface {
 	// Cancellation remains active. End the returned pause when the scope
 	// ends.
 	PauseDeadline() *DeadlinePause
+}
+
+// CommandExecutorContext shares the executor cancellation and deadline with context-based work.
+func CommandExecutorContext(parent context.Context, executor CommandExecutor, purpose string) (context.Context, func(*error)) {
+	return commandExecutorContext(parent, executor, purpose, true)
+}
+
+// CommandExecutorCancellationContext preserves the executor's cancellation without a per-command bound.
+func CommandExecutorCancellationContext(parent context.Context, executor CommandExecutor, purpose string) (context.Context, func(*error)) {
+	return commandExecutorContext(parent, executor, purpose, false)
+}
+
+func commandExecutorContext(parent context.Context, executor CommandExecutor, purpose string, useBound bool) (context.Context, func(*error)) {
+	ctx, cancel := context.WithCancel(parent)
+	var timeout time.Duration
+	var bounded bool
+	switch e := executor.(type) {
+	case *CleanupTimeout:
+		timeout, bounded = e.timeout, true
+	case BoundedProcessExecutor:
+		timeout, bounded = e.timeout, true
+	case *BoundedProcessExecutor:
+		timeout, bounded = e.timeout, true
+	}
+	if useBound && bounded {
+		var stop context.CancelFunc
+		ctx, stop = context.WithTimeout(ctx, timeout)
+		previous := cancel
+		cancel = func() { stop(); previous() }
+	}
+	done := make(chan struct{})
+	// The poller records the cause before cancelling; done publishes it.
+	var executorStopped, executorCancelled bool
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			if executor.CancellationRequested() {
+				executorStopped = true
+				executorCancelled = executor.CancellationRequestedWithoutDeadline()
+				cancel()
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	return ctx, func(err *error) {
+		cancel()
+		<-done
+		if executorStopped && errors.Is(*err, context.Canceled) {
+			if executorCancelled {
+				*err = errors.Join(OperationCancelled("operation cancelled"), *err)
+			} else {
+				*err = errors.Join(fmt.Errorf("%s timed out: %w", purpose, context.DeadlineExceeded), *err)
+			}
+		}
+	}
+}
+
+// RunWithCommandExecutorContext runs one context-based operation under the executor's cancellation and bound.
+func RunWithCommandExecutorContext(parent context.Context, executor CommandExecutor, purpose string, work func(context.Context) error) (err error) {
+	ctx, finish := CommandExecutorContext(parent, executor, purpose)
+	defer finish(&err)
+	return work(ctx)
 }
 
 // CommandFileExecutor is an executor that streams a command's stdout into

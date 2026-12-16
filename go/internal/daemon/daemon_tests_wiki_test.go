@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/BrokkAi/mjolnir/go/internal/brokksessionwiki"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
@@ -90,18 +89,8 @@ func TestWikiSearchGenerationsCoverCommitsAndRunningRequestsCoalesce(t *testing.
 	if err := store.SaveMaterializedSession(&older); err != nil {
 		t.Fatal(err)
 	}
-	// This test pauses synchronization before migration; start with the runtime tokenizer.
-	index, err := brokksessionwiki.Open()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := brokksessionwiki.SetTokenizerSpec(index, "porter unicode61"); err != nil {
-		t.Fatal(err)
-	}
-	if err := index.Close(); err != nil {
-		t.Fatal(err)
-	}
 	state := testRuntimeStateLoadingTheStore(t)
+	go state.Wiki().RunWarm(ctx)
 	waiting := make(chan error, 1)
 	go func() { waiting <- state.Wiki().SyncNow(ctx, false) }()
 	hooks := os.Getenv("MJ_TEST_HOOK_DIR")
@@ -119,15 +108,15 @@ func TestWikiSearchGenerationsCoverCommitsAndRunningRequestsCoalesce(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(pending.Rows) != 0 {
-		t.Fatalf("a search during the first pass found rows %+v", pending.Rows)
+	if len(pending.Rows) != 2 {
+		t.Fatalf("expected managed sessions during native sync, got rows %+v", pending.Rows)
 	}
 	livePending, err := state.SessionTextSearch(ctx, "swsyncquokka", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(livePending.Matches) != 0 {
-		t.Fatalf("a live search during the first pass found matches %+v", livePending.Matches)
+	if len(livePending.Matches) != 2 {
+		t.Fatalf("expected managed matches during native sync, got matches %+v", livePending.Matches)
 	}
 	next := state.Wiki().RequestSync(false)
 	if next != first+1 {
@@ -216,7 +205,7 @@ func TestWikiSearchGenerationsCoverCommitsAndRunningRequestsCoalesce(t *testing.
 	if record := persisted.Sessions.GetShared(id); record == nil || record.NativeSessionID != nil {
 		t.Fatalf("native identity should exist only in the projection: %+v", record)
 	}
-	index, err = brokksessionwiki.Open()
+	index, err := store.OpenConnection(store.DatabasePath())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,8 +213,11 @@ func TestWikiSearchGenerationsCoverCommitsAndRunningRequestsCoalesce(t *testing.
 		{"projected-adopted", projectedNative, "2028-01-01"},
 		{"still-importable", "0a000000-0000-4000-8000-000000000011", "2027-01-01"},
 	} {
-		if _, err := index.Exec(`INSERT INTO files(path, tool, session_id, project, title, mtime, size, msg_count, ended)
-			VALUES (?, 'codex', ?, '/native', 'projectionunique', 0, 0, 0, ?)`, "/native/"+row.native+".jsonl", row.id, row.ended); err != nil {
+		if _, err := index.Exec(`INSERT INTO history_sessions(native_id, source, harness,tool,session_id, project,title, ended_at_ms)
+ VALUES (?, 'native','codex','codex', ?, '/native','projectionunique',unixepoch(?)*1000)`, row.native, row.id, row.ended); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := index.Exec("INSERT INTO history_messages(session_id,item_key,sort_pos,role,text) VALUES(?,'1',1,'user','hello')", row.id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -233,7 +225,7 @@ func TestWikiSearchGenerationsCoverCommitsAndRunningRequestsCoalesce(t *testing.
 		t.Fatal(err)
 	}
 	for _, recent := range []bool{false, true} {
-		result, err := state.WikiSearch(ctx, "projectionunique", 1, false, recent, client.WikiSearchTabImport)
+		result, err := state.WikiSearch(ctx, "projectionunique", 1, false, recent, client.WikiSearchTabImport, []client.WikiNativeKey{{Harness: core.HarnessKindCodex, NativeID: projectedNative}, {Harness: core.HarnessKindCodex, NativeID: "0a000000-0000-4000-8000-000000000011"}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -241,6 +233,47 @@ func TestWikiSearchGenerationsCoverCommitsAndRunningRequestsCoalesce(t *testing.
 			t.Fatalf("recent=%v projected adopted search = %+v", recent, result.Rows)
 		}
 	}
+	legacy, err := state.WikiSearch(ctx, "projectionunique", 1, false, false, client.WikiSearchTabImport, nil)
+	if err != nil || len(legacy.Rows) != 1 || legacy.Rows[0].ID != "still-importable" {
+		t.Fatalf("GET import search = %+v, %v", legacy.Rows, err)
+	}
+	empty, err := state.WikiSearch(ctx, "projectionunique", 1, false, false, client.WikiSearchTabImport, []client.WikiNativeKey{})
+	if err != nil || len(empty.Rows) != 0 {
+		t.Fatalf("POST import search without candidates = %+v, %v", empty.Rows, err)
+	}
+	// The Import list was captured before this projected Muse Native adoption.
+	museID := "Muse:Projected"
+	withOwner(state, func(owner *runtimeStateOwner) struct{} {
+		record := owner.controllerField.State.Sessions.GetMut(id)
+		record.HarnessKind = core.HarnessKindMuseNative
+		record.NativeSessionID = &museID
+		return struct{}{}
+	})
+	index, err = store.OpenConnection(store.DatabasePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct {
+		id       string
+		archived any
+	}{{"muse-projected", nil}, {"muse-retained", "2026-01-01"}} {
+		if _, err := index.Exec(`INSERT INTO history_sessions(source, harness,tool,session_id,project,title,native_id,archived_at_ms) VALUES ('native','muse','muse', ?, '/native', 'museprojectionunique', ?, unixepoch(?)*1000)`, row.id, museID, row.archived); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := index.Exec("INSERT INTO history_messages(session_id,item_key,sort_pos,role,text) VALUES(?,'1',1,'user','hello')", row.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := index.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for tab, want := range map[client.WikiSearchTab]string{client.WikiSearchTabImport: "", client.WikiSearchTabArchived: "muse-retained"} {
+		page, err := state.WikiSearch(ctx, "museprojectionunique", 1, false, false, tab, []client.WikiNativeKey{{Harness: core.HarnessKindMuse, NativeID: museID}})
+		if err != nil || want == "" && len(page.Rows) != 0 || want != "" && (len(page.Rows) != 1 || page.Rows[0].ID != want) {
+			t.Fatalf("Muse projected adoption %s: %+v %v", tab, page.Rows, err)
+		}
+	}
+
 }
 
 // A wiki restore with no explicit allocation resolves its size in the

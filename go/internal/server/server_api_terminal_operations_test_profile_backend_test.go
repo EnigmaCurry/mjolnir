@@ -346,7 +346,7 @@ func (b *profileBackend) ViewerAttachSessionTerminal(ctx context.Context, sessio
 	panic("not implemented")
 }
 
-func (b *profileBackend) ViewerSessionTerminalInput(ctx context.Context, sessionID, terminalID string, input client.TerminalInput) error {
+func (b *profileBackend) ViewerSessionTerminalInput(ctx context.Context, sessionID, terminalID string, input client.TerminalInput, identity SessionTerminalInputIdentity) error {
 	panic("not implemented")
 }
 
@@ -454,7 +454,7 @@ func (b *profileBackend) SetSessionTitle(ctx context.Context, sessionID, title s
 	panic("not implemented")
 }
 
-func (b *profileBackend) SetSessionNotificationsIgnored(ctx context.Context, sessionID string, ignored bool) error {
+func (b *profileBackend) SetSessionNotificationsIgnored(ctx context.Context, sessionID string, change core.NotificationIgnoreChange) error {
 	panic("not implemented")
 }
 
@@ -466,6 +466,9 @@ func (b *profileBackend) SetSessionContainerSettings(ctx context.Context, sessio
 	panic("not implemented")
 }
 
+func (*profileBackend) AskDecisionQuestion(context.Context, store.AskDecisionQuestionInput) (store.AskDecisionQuestionOutcome, error) {
+	panic("unexpected AskDecisionQuestion")
+}
 func (*profileBackend) RespondDecision(context.Context, store.RespondDecisionInput) (store.RespondDecisionOutcome, error) {
 	panic("unexpected RespondDecision")
 }

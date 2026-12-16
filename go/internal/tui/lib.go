@@ -314,6 +314,12 @@ type DashboardActionNotificationSkip struct {
 	Card NotificationCard
 }
 
+type DashboardActionAskDecisionQuestion struct {
+	SessionID, DecisionID, CommandID, RequestID, Question string
+}
+
+func (DashboardActionAskDecisionQuestion) isDashboardAction() {}
+
 // DashboardActionRespondDecision answers one Decision Card through the
 // daemon's respond endpoint. It is deliberately not a notification reply:
 // a card answer is not a prompt, and submitting it as one would leave the
@@ -712,7 +718,7 @@ type DashboardActionDismissNotifications struct {
 // raises bell, desktop, and push notifications.
 type DashboardActionSetSessionNotificationsIgnored struct {
 	SessionID string
-	Ignored   bool
+	core.NotificationIgnoreChange
 }
 
 // DashboardActionProbeQuotaProfile probes one profile's quota now, even a
@@ -1129,6 +1135,7 @@ const (
 	FocusNotifications
 	FocusTranscript
 	FocusPrompt
+	FocusSessionDecisions
 )
 
 // SupportPane is a dashboard pane whose height the user can control.
@@ -1167,14 +1174,15 @@ func (f Focus) SupportPane() (pane SupportPane, ok bool) {
 }
 
 // focusOrder is the Tab order: Tab visits Workspaces, Sessions, the
-// transcript, Notifications, the composer, Targets and Profiles; the
+// transcript, session decisions, Notifications, the composer, Targets and Profiles; the
 // Notifications stop is the Priority deck and exists only while Priority is
 // the main viewport, as the transcript and composer exist only while a
 // conversation is. Shift-Tab reverses it.
-var focusOrder = [7]Focus{
+var focusOrder = [...]Focus{
 	FocusWorkspaces,
 	FocusSessions,
 	FocusTranscript,
+	FocusSessionDecisions,
 	FocusNotifications,
 	FocusPrompt,
 	FocusTargets,
@@ -1559,6 +1567,10 @@ type DashboardState struct {
 	// counts between every reader that frame; nil outside a frame, where
 	// each reader computes its own. See prioritySnapshot.
 	frameSnapshot *prioritySnapshot
+	// Events present on the last rendered Activity frame. Independent of
+	// conversation read receipts, which remove items from published cards.
+	viewedActivity map[priorityCardKey]struct{}
+	activity       activityQueue
 	// navigation is the active pane and its assignment, the sole session
 	// selection.
 	navigation        ConversationNavigation
@@ -1620,7 +1632,8 @@ type DashboardState struct {
 	// resumeRowsField are the rows the open resume dialog shows, derived from
 	// the records, the scans, and the dialog's own search. Rebuilt where
 	// those change, in the background; empty when no dialog is open.
-	resumeRowsField []ResumeRow
+	resumeRowsField  []ResumeRow
+	resumeImportable []client.WikiNativeKey
 	// resumeRowsIdentity is the list identity of resumeRowsField, computed
 	// by the build that produced the rows.
 	resumeRowsIdentity string
@@ -1674,6 +1687,7 @@ type DashboardState struct {
 	// `?` badge derives from them.
 	decisionCards    Tracked[[]core.DecisionCard]
 	decisionSessions map[string]struct{}
+	inlineDecisions  inlineDecisionPane
 	// lastRowClick is the pane, row index, and time of the most recent left
 	// click on a session row, so the next click can be recognized as a
 	// double click.

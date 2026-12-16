@@ -909,6 +909,7 @@ func RelayTransferChunkCapacity(envelope any) (int, error) {
 type CaptureScope string
 
 const CaptureScopePushableCommits CaptureScope = "pushable_commits"
+const CaptureScopeOverrideTrees CaptureScope = "override_trees"
 
 // RepoDelta is what one repository contributed to a cumulative review delta.
 // Unknown fields are refused.
@@ -1179,6 +1180,9 @@ func RelayRequestMinimumProtocol(request RelayRequest) uint32 {
 	case RelayRequestKeepS3Scan, RelayRequestKeepS3Upload:
 		return RelayKeepS3Protocol
 	case RelayRequestRequestQuiesce:
+		if request.IdleSuspend {
+			return RelaySkipCheckoutHoldersProtocol
+		}
 		return RelayCutCheckedQuiesceProtocol
 	case RelayRequestReadRetiredLogins, RelayRequestAckRetiredLogin:
 		return RelayRetiredLoginAndContinuityProtocol
@@ -1277,6 +1281,9 @@ func RelayRequestMinimumProtocol(request RelayRequest) uint32 {
 	case RelayRequestReviewer:
 		switch reviewer := request.Request.(type) {
 		case ReviewerRequestCaptureDelta:
+			if reviewer.Scope == CaptureScopeOverrideTrees {
+				return RelayOverrideTreesProtocol
+			}
 			if len(reviewer.ChainHeads) > 0 {
 				return RelayReviewLandingProtocol
 			}
@@ -1370,6 +1377,17 @@ func (e RelayRequestEnvelope) MarshalJSON() ([]byte, error) {
 	if e.ProtocolVersion < RelaySyncRepositoryBorrowedProtocol && relayJSONString(relayMustPath(request, "method")) == "prepare_sync" {
 		if request, err = relayRewriteRepositories(request, func(repository json.RawMessage) (json.RawMessage, error) {
 			return relaySwapRemove(repository, "borrowed")
+		}); err != nil {
+			return nil, err
+		}
+	}
+	if e.ProtocolVersion < RelaySessionTerminalInputProtocol && relayJSONString(relayMustPath(request, "method")) == "session_terminal" {
+		if request, err = relayRewritePath(request, []string{"params"}, func(params json.RawMessage) (json.RawMessage, error) {
+			withoutAttachment, err := relaySwapRemove(params, "input_attachment")
+			if err != nil {
+				return nil, err
+			}
+			return relaySwapRemove(withoutAttachment, "input_sequence")
 		}); err != nil {
 			return nil, err
 		}
@@ -2378,8 +2396,11 @@ type RelayRequest interface {
 }
 
 // RelayRequestRequestQuiesce is Rust's RelayRequest::RequestQuiesce.
-// Protocol 107.
+// Protocol 107 for quota Move. Protocol 121 also checks idle Suspend
+// consent under the same admission lock. The persisted acceptance alone
+// determines whether the checkout may be shared.
 type RelayRequestRequestQuiesce struct {
+	IdleSuspend      bool        `json:"idle_suspend,omitempty"`
 	Operation        string      `json:"operation"`
 	Checkout         string      `json:"checkout"`
 	ChildSessions    []string    `json:"child_sessions"`
@@ -3172,6 +3193,12 @@ type RelayRequestSessionTerminal struct {
 	After uint64 `json:"after"`
 	// Data is base64 of the bytes a write types.
 	Data string `json:"data"`
+	// InputAttachment names the viewer document that sent a write, and
+	// InputSequence is that document's input number. A retried write keeps
+	// the pair so the worker can drop a duplicate after a lost response.
+	// Both are absent from controllers before RelaySessionTerminalInputProtocol.
+	InputAttachment string `json:"input_attachment,omitempty"`
+	InputSequence   uint64 `json:"input_sequence,omitempty"`
 }
 
 func (RelayRequestSessionTerminal) isRelayRequest() {}

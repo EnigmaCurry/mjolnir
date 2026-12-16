@@ -733,6 +733,18 @@ func TestQuiescenceRequestRequiresProtocol107(t *testing.T) {
 }
 
 func TestAtomicSuspendWireAndProtocolVersion(t *testing.T) {
+	stop := RelayRequestRequestQuiesce{IdleSuspend: true, ChildSessions: []string{}}
+	if RelayRequestSupportedAt(stop, 120) || !RelayRequestSupportedAt(stop, 121) {
+		t.Fatal("idle stop requires protocol 121")
+	}
+	wire, err := json.Marshal(stop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotStop, err := UnmarshalRelayRequestJSON(wire)
+	if err != nil || !reflect.DeepEqual(gotStop, stop) {
+		t.Fatalf("idle stop decoded as %#v: %v", gotStop, err)
+	}
 	request := RelayRequestReserveSuspendIdle{CommandID: "c"}
 	if got := RelayRequestMethodName(request); got != "reserve_suspend_idle" {
 		t.Fatalf("method %q", got)
@@ -876,6 +888,22 @@ func TestStackedReviewFieldsGateProtocolAndRoundTrip(t *testing.T) {
 	var decoded RepoDelta
 	if err := json.Unmarshal(encoded, &decoded); err != nil || !reflect.DeepEqual(decoded, delta) {
 		t.Fatalf("decoded = %+v (%v)", decoded, err)
+	}
+}
+
+func TestOverrideTreesProtocolAndRoundTrip(t *testing.T) {
+	capture := ReviewerRequestCaptureDelta{Scope: CaptureScopeOverrideTrees, Repositories: &[]string{"/repo"}, Baselines: map[string]string{}, DefaultBase: true, ChainHeads: map[string]string{"/repo": "head"}}
+	request := RelayRequestReviewer{Request: capture}
+	encoded, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := UnmarshalRelayRequestJSON(encoded)
+	if err != nil || !reflect.DeepEqual(decoded, request) || RelayRequestSupportedAt(decoded, 121) || !RelayRequestSupportedAt(decoded, 122) {
+		t.Fatalf("override scope: %#v, %v", decoded, err)
+	}
+	if err := json.Unmarshal([]byte(`{}`), &capture); err != nil || capture.Scope != CaptureScopePushableCommits {
+		t.Fatalf("legacy scope: %#v, %v", capture, err)
 	}
 }
 
@@ -1206,6 +1234,55 @@ func TestSessionTerminalRequiresProtocol115AndLeavesOlderReservationsUnchanged(t
 	}
 }
 
+// A session terminal write's viewer attachment and sequence round-trip from
+// protocol 123, while an older worker receives the same write without them.
+func TestSessionTerminalInputIdentityRoundTripsAndIsStrippedForOlderWorkers(t *testing.T) {
+	request := RelayRequestSessionTerminal{
+		Operation: RelaySessionTerminalWrite, TerminalID: "t", Data: "eA==",
+		InputAttachment: "viewer-a", InputSequence: 7,
+	}
+	if got := RelayRequestMinimumProtocol(request); got != RelaySessionTerminalProtocol {
+		t.Fatalf("minimum protocol = %d, want %d", got, RelaySessionTerminalProtocol)
+	}
+	encoded, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := UnmarshalRelayRequestJSON(encoded)
+	if err != nil || decoded != request {
+		t.Fatalf("decoded %#v, %v", decoded, err)
+	}
+	current := RelayRequestEnvelope{RequestID: "current", ProtocolVersion: RelaySessionTerminalInputProtocol, Request: request}
+	wire, err := json.Marshal(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(wire), `"input_attachment":"viewer-a"`) || !strings.Contains(string(wire), `"input_sequence":7`) {
+		t.Fatalf("current worker wire = %s", wire)
+	}
+	older := RelayRequestEnvelope{RequestID: "older", ProtocolVersion: RelaySessionTerminalInputProtocol - 1, Request: request}
+	wire, err = json.Marshal(older)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(wire), "input_attachment") || strings.Contains(string(wire), "input_sequence") {
+		t.Fatalf("older worker wire = %s", wire)
+	}
+	var envelope struct {
+		Request json.RawMessage `json:"request"`
+	}
+	if err := json.Unmarshal(wire, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := UnmarshalRelayRequestJSON(envelope.Request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := legacy.(RelayRequestSessionTerminal); !ok || got.InputAttachment != "" || got.InputSequence != 0 {
+		t.Fatalf("older worker decoded %#v", legacy)
+	}
+}
+
 // The unreadable-history flag rides the Desynchronized detail: present it
 // decodes true, absent (an older worker) it decodes false, and an older
 // build without the field still decodes the flagged detail.
@@ -1274,8 +1351,8 @@ func TestCrashReportsProtocolBoundary(t *testing.T) {
 }
 
 func TestRetireFinishedKeysProtocolBoundary(t *testing.T) {
-	if RelayProtocolVersion != RelayKeepS3Protocol || RelayKeepS3Protocol != 120 || RelayRetireFinishedKeysProtocol != 117 || RelayNoticeWordsProtocol != 118 {
-		t.Fatalf("protocol version = %d, keep S3 gate = %d, retirement gate = %d, notice words = %d; want 120, 120, 117, 118", RelayProtocolVersion, RelayKeepS3Protocol, RelayRetireFinishedKeysProtocol, RelayNoticeWordsProtocol)
+	if RelayProtocolVersion != RelayHistoryV3Protocol || RelayHistoryV3Protocol != 124 || RelaySessionTerminalInputProtocol != 123 || RelayOverrideTreesProtocol != 122 || RelaySkipCheckoutHoldersProtocol != 121 || RelayKeepS3Protocol != 120 || RelayRetireFinishedKeysProtocol != 117 || RelayNoticeWordsProtocol != 118 {
+		t.Fatalf("protocol version = %d, keep S3 gate = %d, retirement gate = %d, notice words = %d; want 124, 120, 117, 118", RelayProtocolVersion, RelayKeepS3Protocol, RelayRetireFinishedKeysProtocol, RelayNoticeWordsProtocol)
 	}
 	for _, request := range []RelayRequest{RelayRequestRetireFinishedKeys{}, RelayRequestListPinnedFinishedKeys{}} {
 		if RelayRequestSupportedAt(request, 116) || !RelayRequestSupportedAt(request, 117) {

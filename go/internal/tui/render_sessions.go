@@ -274,12 +274,17 @@ func drawnSessionRowsInRange(dashboard *DashboardState, layout *SessionsLayout, 
 				_, diskFull = dashboard.sessionStorageProblem(session.ID)
 			}
 			attention := dashboard.AttentionLevel(session.ID)
+			verdict, hasVerdict := dashboard.verdictOK(session.ID)
 			facts := SessionRowFacts{
 				detail:          detail,
 				unreachable:     unreachable,
 				state:           session.State,
 				nowEpochSeconds: nowEpochSeconds,
 				attention:       attention,
+				ownIdle:         verdict.OwnIdle,
+				subtreeIdle:     verdict.SubtreeIdle,
+				working:         verdict.Working,
+				hasVerdict:      hasVerdict,
 			}
 			busy := dashboard.sessionIsWorking(session.ID)
 			workingDescendants := dashboard.WorkingSubagentCountFor(session.ID)
@@ -376,11 +381,11 @@ func drawnSessionRowsInRange(dashboard *DashboardState, layout *SessionsLayout, 
 			case SessionRowFormExpanded:
 				expandedSessionLines(&lines, session, displayName, role, detail, reviews, unreachable, diskFull,
 					attention, waitingChild, workingDescendants, operation, nowEpochSeconds, target, cpu, permission, width,
-					titleWidth, prefix, spinner, config.Advanced.DetailedActivityClocks, git)
+					titleWidth, prefix, spinner, config.Advanced.DetailedActivityClocks, git, verdict, hasVerdict)
 			case SessionRowFormCompact:
 				compactSessionLines(&lines, prefix, session, displayName, role, detail, reviews, unreachable,
 					diskFull, attention, waitingChild, workingDescendants, operation, nowEpochSeconds, target, cpu, permission,
-					spinner, width, titleWidth)
+					spinner, width, titleWidth, verdict, hasVerdict)
 			}
 			if presentation.outsideFilter {
 				lines = append(lines, chat.StyledLine("  "+l10n.T("Outside filter"), chat.Muted()))
@@ -549,8 +554,10 @@ func expandedSessionLines(
 	spinner *string,
 	detailedActivityClocks bool,
 	git *string,
+	verdict wiretypes.SessionVerdict,
+	hasVerdict bool,
 ) {
-	style := chat.Style{}.Foreground(sessionBandColor(attention, detail, session.State)).Bold()
+	style := chat.Style{}.Foreground(sessionBandColor(attention, session.State, verdict.SubtreeIdle)).Bold()
 	name := recoveryWarningName(session, displayName, nowEpochSeconds)
 	// The pin and ellipsis actions occupy the right of the first line only.
 	// Keep the activity and output lines at the full content width so a
@@ -558,7 +565,7 @@ func expandedSessionLines(
 	*lines = append(*lines,
 		chat.LineFrom(sessionTitleSpans(prefix, role, name, style, git, cpu, titleWidth)...),
 		sessionActivityLine("  ", session, detail, reviews, unreachable, diskFull, attention, waitingChild,
-			workingDescendants, operation, nowEpochSeconds, target, permission, spinner, width, detailedActivityClocks))
+			workingDescendants, operation, nowEpochSeconds, target, permission, spinner, width, detailedActivityClocks, verdict, hasVerdict))
 
 	label, message, hasMessage, muted := "", "", false, false
 	if detail != nil {
@@ -686,6 +693,8 @@ func sessionActivityLine(
 	spinner *string,
 	width int,
 	detailedActivityClocks bool,
+	verdict wiretypes.SessionVerdict,
+	hasVerdict bool,
 ) chat.Line {
 	facts := SessionRowFacts{
 		detail:          detail,
@@ -693,6 +702,10 @@ func sessionActivityLine(
 		state:           session.State,
 		nowEpochSeconds: nowEpochSeconds,
 		attention:       attention,
+		ownIdle:         verdict.OwnIdle,
+		subtreeIdle:     verdict.SubtreeIdle,
+		working:         verdict.Working,
+		hasVerdict:      hasVerdict,
 	}
 	lastKnownActivity := func(kind core.ActivityStateKind) bool {
 		if detail == nil {
@@ -728,7 +741,7 @@ func sessionActivityLine(
 		unreachableStatus = true
 	case lastKnownActivity(core.ActivityStateCheckingQuota):
 		status = l10n.T("Checking quota")
-	case facts.needsInput() && waitingChild == nil:
+	case facts.state.IsActive() && facts.needsInput() && waitingChild == nil:
 		status = l10n.T("Question")
 	default:
 		if label, ok := reviewStatusLabel(reviews); ok {
@@ -749,10 +762,14 @@ func sessionActivityLine(
 		case lastKnownActivity(core.ActivityStateExpecting):
 			status = l10n.T("expecting the agent to continue")
 		case facts.state.IsActive():
-			if workingDescendants > 0 &&
-				(detail == nil || detail.activity.IsIdle(detail.currentTurnStartedAt)) {
+			switch {
+			case workingDescendants > 0 && verdict.OwnIdle:
 				status = l10n.Count(workingDescendants, "%d subagent", "%d subagents", workingDescendants)
-			} else {
+			case hasVerdict && verdict.OwnIdle && !verdict.Working && verdict.DescendantsDisconnected:
+				// Something is wrong under an idle session, and nothing is
+				// running to say otherwise: say so in place of the idle clock.
+				status = l10n.T("Sub-agent disconnected")
+			default:
 				status = facts.clock(detailedActivityClocks)
 			}
 		default:
@@ -883,6 +900,8 @@ func compactSessionLines(
 	spinner *string,
 	width int,
 	titleWidth int,
+	verdict wiretypes.SessionVerdict,
+	hasVerdict bool,
 ) {
 	facts := SessionRowFacts{
 		detail:          detail,
@@ -890,6 +909,10 @@ func compactSessionLines(
 		state:           session.State,
 		nowEpochSeconds: nowEpochSeconds,
 		attention:       attention,
+		ownIdle:         verdict.OwnIdle,
+		subtreeIdle:     verdict.SubtreeIdle,
+		working:         verdict.Working,
+		hasVerdict:      hasVerdict,
 	}
 	style := facts.style().Bold()
 	name := recoveryWarningName(session, displayName, nowEpochSeconds)
@@ -898,12 +921,16 @@ func compactSessionLines(
 	*lines = append(*lines,
 		chat.LineFrom(sessionTitleSpans(prefix, role, name, style, nil, cpu, titleWidth)...),
 		sessionActivityLine("  ", session, detail, reviews, unreachable, diskFull, attention, waitingChild,
-			workingDescendants, operation, nowEpochSeconds, target, permission, spinner, width, false))
+			workingDescendants, operation, nowEpochSeconds, target, permission, spinner, width, false, verdict, hasVerdict))
 }
 
 // SessionRowFacts is the shared state used to derive a session's status,
 // activity clock, and colour.
 type SessionRowFacts struct {
+	ownIdle         bool
+	subtreeIdle     bool
+	working         bool
+	hasVerdict      bool
 	detail          *SessionDetail
 	unreachable     bool
 	state           core.SessionState
@@ -963,16 +990,26 @@ func (f SessionRowFacts) statusSymbol() string {
 }
 
 func (f SessionRowFacts) style() chat.Style {
-	return chat.Style{}.Foreground(sessionBandColor(f.attention, f.detail, f.state))
+	return chat.Style{}.Foreground(sessionBandColor(f.attention, f.state, f.subtreeIdle))
 }
 
 func (f SessionRowFacts) clock(detailed bool) string {
-	activity := &emptyActivity
+	activity := emptyActivity
 	var currentTurnStartedAt, currentStepStartedAtMs *uint64
 	if f.detail != nil {
-		activity = &f.detail.activity
+		activity = f.detail.activity
 		currentTurnStartedAt = f.detail.currentTurnStartedAt
 		currentStepStartedAtMs = f.detail.currentStepStartedAtMs
+	}
+	if f.hasVerdict && currentTurnStartedAt == nil {
+		adjusted, ok := activity.WithDaemonIdle(f.ownIdle)
+		if ok {
+			activity = adjusted
+		} else if f.working {
+			return l10n.T("Working")
+		} else if f.detail != nil && f.detail.activity.ReportedState != nil {
+			return f.state.DisplayLabel()
+		}
 	}
 	return activity.DisplayClock(f.nowEpochSeconds, currentTurnStartedAt, currentStepStartedAtMs, detailed)
 }
@@ -1019,7 +1056,8 @@ func sessionDisplayClock(
 	if detail == nil {
 		return "", false
 	}
-	if detail.activity.IsIdle(detail.currentTurnStartedAt) ||
+	verdict, hasVerdict := dashboard.verdictOK(session.ID)
+	if verdict.OwnIdle ||
 		(detail.activity.Execution != nil &&
 			(*detail.activity.Execution == core.RelayExecutionStateClosing ||
 				*detail.activity.Execution == core.RelayExecutionStateClosed)) {
@@ -1034,6 +1072,10 @@ func sessionDisplayClock(
 		state:           session.State,
 		nowEpochSeconds: nowEpochSeconds,
 		attention:       dashboard.AttentionLevel(session.ID),
+		ownIdle:         verdict.OwnIdle,
+		subtreeIdle:     verdict.SubtreeIdle,
+		working:         verdict.Working,
+		hasVerdict:      hasVerdict,
 	}.clock(detailed), true
 }
 
@@ -1757,9 +1799,8 @@ func renderPriorityRow(frame *chat.Frame, area uv.Rectangle, dashboard *Dashboar
 		x += width
 	}
 	draw(name, nameStyle)
-	all, decisions := dashboard.priorityCounts()
-	updates := max(all-decisions, 0)
-	if all == 0 {
+	counts := dashboard.priorityTotals()
+	if counts.activity == 0 && counts.decisions == 0 {
 		draw(" — "+l10n.T("nothing needs you"), bandStyle.Foreground(chat.ThemePalette().Muted))
 		return &area
 	}
@@ -1769,11 +1810,11 @@ func renderPriorityRow(frame *chat.Frame, area uv.Rectangle, dashboard *Dashboar
 		style chat.Style
 	}
 	parts := []countPart{}
-	if decisions > 0 {
-		parts = append(parts, countPart{PriorityTabDecisions, []string{l10n.Count(decisions, "%d decision", "%d decisions", decisions), fmt.Sprintf("%d", decisions)}, bandStyle.Foreground(attentionColor(AttentionLevelWaiting)).Bold()})
+	if counts.decisions > 0 {
+		parts = append(parts, countPart{PriorityTabDecisions, []string{l10n.Count(counts.decisions, "%d decision", "%d decisions", counts.decisions), fmt.Sprintf("%d", counts.decisions)}, bandStyle.Foreground(attentionColor(AttentionLevelWaiting)).Bold()})
 	}
-	if updates > 0 {
-		parts = append(parts, countPart{PriorityTabActivity, []string{l10n.Count(updates, "%d update", "%d updates", updates), fmt.Sprintf("%d", updates)}, bandStyle.Foreground(chat.ThemePalette().Muted)})
+	if counts.unseen > 0 || (counts.decisions == 0 && counts.activity > 0) {
+		parts = append(parts, countPart{PriorityTabActivity, []string{l10n.Count(counts.unseen, "%d update", "%d updates", counts.unseen), fmt.Sprintf("%d", counts.unseen)}, bandStyle.Foreground(chat.ThemePalette().Muted)})
 	}
 	form := 0
 	needed := func(index int) int {
@@ -1810,10 +1851,12 @@ func renderPriorityRow(frame *chat.Frame, area uv.Rectangle, dashboard *Dashboar
 			dashboard.surfaceForm.Register(SurfaceControlPriority{Kind: priorityControlSidebarTab, Index: int(part.tab)}, chat.ControlKindButton{}, uv.Rect(start, textY, x-start, 1), true)
 		}
 	}
-	if textY+1 < area.Max.Y && decisions > 0 {
+	if textY+1 < area.Max.Y && counts.decisions > 0 {
 		if title, recencyMs, ok := dashboard.newestDecisionPreview(); ok {
 			text := decisionAge(dashboard.now().UnixMilli(), recencyMs) + "  " + strings.Join(strings.Fields(core.SanitizeTerminalLine(title)), " ")
-			frame.RenderWidget(chat.NewParagraph(chat.RawText(truncateToCells(text, max(area.Dx()-2, 0), TruncatePlain))).WithStyle(bandStyle), uv.Rect(min(area.Min.X+2, area.Max.X), textY+1, max(area.Dx()-2, 0), 1))
+			previewArea := uv.Rect(min(area.Min.X+2, area.Max.X), textY+1, max(area.Dx()-2, 0), 1)
+			frame.RenderWidget(chat.NewParagraph(chat.RawText(truncateToCells(text, previewArea.Dx(), TruncatePlain))).WithStyle(bandStyle), previewArea)
+			dashboard.surfaceForm.Register(SurfaceControlPriority{Kind: priorityControlSidebarPreview, Index: int(PriorityTabDecisions)}, chat.ControlKindButton{}, previewArea, true)
 		}
 	}
 	return &area
@@ -2095,10 +2138,9 @@ func sessionsReviewViews(reviews []wiretypes.RuntimeReviewView) iter.Seq[*wirety
 // the attention colour for a question or unread output. What is left is a
 // live session: blue when it is genuinely idle, amber while it or its
 // lifecycle is busy.
-func sessionBandColor(level AttentionLevel, detail *SessionDetail, state core.SessionState) chat.Color {
+func sessionBandColor(level AttentionLevel, state core.SessionState, subtreeIdle bool) chat.Color {
 	if level == AttentionLevelIdle {
-		// Without a detail projection there is nothing to call idle yet.
-		if state == core.SessionStateRunning && detail != nil && detail.activity.IsIdle(detail.currentTurnStartedAt) {
+		if state == core.SessionStateRunning && subtreeIdle {
 			return chat.ThemePalette().SessionIdle
 		}
 		return chat.ThemePalette().SessionActivity

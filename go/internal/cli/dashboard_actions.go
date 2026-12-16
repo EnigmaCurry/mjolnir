@@ -657,7 +657,7 @@ func applyDashboardAction(ctx context.Context, c *dashboardContext, action tui.D
 			c.wikiSearchTask = nil
 			previous.cancel()
 		}
-		cancel := spawnWikiSearch(action.RequestID, action.Query, action.UserOnly, action.MostRecent, action.Tab, wikiSearchDebounce, c.dashboardIoTx)
+		cancel := spawnWikiSearch(action.RequestID, action.Query, action.UserOnly, action.MostRecent, action.Tab, c.dashboard.ResumeImportable(), wikiSearchDebounce, c.dashboardIoTx)
 		c.wikiSearchTask = &generationTask{generation: action.RequestID, cancel: cancel}
 	case tui.DashboardActionLoadResumeRecord:
 		spawnResumeRecord(action.SessionID, c.dashboardIoTx)
@@ -751,7 +751,7 @@ func applyDashboardAction(ctx context.Context, c *dashboardContext, action tui.D
 		spawnDashboardRename(action.SessionID, sessionName, action.Title, c.dashboardIoTx, c.criticalOperations)
 	case tui.DashboardActionSetSessionNotificationsIgnored:
 		sessionName := c.sessionNoticeName(action.SessionID)
-		spawnDashboardNotificationsIgnored(action.SessionID, sessionName, action.Ignored, c.dashboardIoTx, c.criticalOperations)
+		spawnDashboardNotificationsIgnored(action.SessionID, sessionName, action.NotificationIgnoreChange, c.dashboardIoTx, c.criticalOperations)
 	case tui.DashboardActionSetQuotaPreferredProfile:
 		spawnQuotaPreferredSave(action.ProfileID, action.Preferred, c.dashboardIoTx, c.criticalOperations)
 	case tui.DashboardActionProbeQuotaProfile:
@@ -966,6 +966,8 @@ func applyDashboardAction(ctx context.Context, c *dashboardContext, action tui.D
 			return daemonfeed.LifecycleSuccessResumed{ProfileID: profileID, TargetID: targetID}, nil
 		})
 	case tui.DashboardActionNotificationSkip:
+	case tui.DashboardActionAskDecisionQuestion:
+		spawnDecisionQuestion(action, c.dashboardIoTx, c.criticalOperations)
 	case tui.DashboardActionRespondDecision:
 		spawnDecisionResponse(action, c.dashboardIoTx, c.criticalOperations)
 	case tui.DashboardActionOpen:
@@ -1125,7 +1127,7 @@ func startPreparedMove(c *dashboardContext, action tui.DashboardActionMoveSessio
 				Preparation:             prepared,
 				ExpectedProvider:        action.ExpectedProvider,
 				Queue:                   queue,
-				AcknowledgeInterruption: true,
+				AcknowledgeInterruption: prepared.Active,
 			})
 			if err != nil {
 				return nil, err
@@ -1202,9 +1204,10 @@ func startMoveRetry(c *dashboardContext, operation core.MoveOperation) {
 				operation:       cancelled,
 			}))
 			outcome, err := submitAndFollowMove(ctx, cancelled, admission, daemonClient, sessionID, core.MoveSessionRequest{
-				Preparation:             preparation,
-				Queue:                   &queue,
-				AcknowledgeInterruption: true,
+				Preparation: preparation,
+				Queue:       &queue,
+				// Retry did not present a new interruption warning.
+				AcknowledgeInterruption: false,
 			})
 			if err != nil {
 				return nil, err

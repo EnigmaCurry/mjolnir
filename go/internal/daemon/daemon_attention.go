@@ -72,8 +72,19 @@ func update(previous *wiretypes.RuntimeProjection, next *wiretypes.RuntimeProjec
 				}
 			}
 		}
+		for id, card := range previous.DecisionCards.Changes(next.DecisionCards, deepEqualValues[core.DecisionCard]) {
+			if old := previous.DecisionCards.GetShared(id); old != nil {
+				ids[old.SessionID] = struct{}{}
+			}
+			if card != nil {
+				ids[card.SessionID] = struct{}{}
+			}
+		}
 		type busy struct {
 			working            bool
+			idle               bool
+			subtreeIdle        bool
+			descendantsBusy    bool
 			workingDescendants int
 			reviewWorking      bool
 		}
@@ -81,7 +92,7 @@ func update(previous *wiretypes.RuntimeProjection, next *wiretypes.RuntimeProjec
 			if verdict == nil {
 				return busy{}, false
 			}
-			return busy{verdict.Working, verdict.WorkingDescendants, verdict.ReviewWorking}, true
+			return busy{verdict.Working, verdict.OwnIdle, verdict.SubtreeIdle, verdict.DescendantsBusy, verdict.WorkingDescendants, verdict.ReviewWorking}, true
 		}
 		for id, nextVerdict := range previous.Verdicts.Changes(next.Verdicts, sessionVerdictsEqual) {
 			beforeBusy, beforeOK := busyOf(previous.Verdicts.GetShared(id))
@@ -482,6 +493,18 @@ func failureIdentitiesEqual(a, b *core.FailureIdentity) bool {
 	return a.Generation == b.Generation && a.State == b.State && reflect.DeepEqual(a.LastError, b.LastError)
 }
 
+// subtreeSettled is whether the session's own worker is idle and nothing under
+// it is busy. A descendant that is only unreachable or in transition leaves
+// SubtreeIdle false, so work-complete tracking and waits stay cautious, but
+// it is not work: that descendant's own row says what is wrong with it, and
+// this session's status says a sub-agent is disconnected.
+func subtreeSettled(verdict *wiretypes.SessionVerdict) bool {
+	if verdict == nil || !verdict.OwnIdle {
+		return false
+	}
+	return verdict.SubtreeIdle || (!verdict.DescendantsBusy && !verdict.ReviewWorking && !verdict.Working)
+}
+
 func dismissal(runtimeArg *wiretypes.RuntimeProjection, id string, attention core.SessionAttention) core.NotificationDismissal {
 	if attention == core.SessionAttentionUnread {
 		if frontier, ok := unreadFrontier(runtimeArg, id); ok {
@@ -729,13 +752,16 @@ func projectStates(runtimeArg *wiretypes.RuntimeProjection, ids map[string]struc
 				state = core.SessionAttentionInactive
 			}
 		case record.State == core.SessionStateParked:
-			if hasQuestion {
+			if failedReview(reviewsOf(runtimeArg, id)) {
+				state = core.SessionAttentionFailed
+			} else if hasQuestion {
 				state = core.SessionAttentionNeedsInput
+			} else if verdict != nil && !subtreeSettled(verdict) {
+				state = core.SessionAttentionWorking
 			} else {
 				state = core.SessionAttentionIdle
 			}
-		case record.State == core.SessionStateDisconnected || view == nil || !view.Connected ||
-			(view.Error != nil && view.Error.Kind == wiretypes.ViewErrorKindUnreachable):
+		case sessionUnreachable(record, view, transitioning):
 			state = core.SessionAttentionUnreachable
 		case failedReview(reviewsOf(runtimeArg, id)):
 			state = core.SessionAttentionFailed
@@ -747,7 +773,7 @@ func projectStates(runtimeArg *wiretypes.RuntimeProjection, ids map[string]struc
 				// Findings deliver themselves to the agent's mailbox. They
 				// do not wait for a person. A real reviewer question is
 				// already `NeedsInput` above, via `questions.contains(id)`.
-				if _, clean := phase.Verdict.(core.ReviewVerdictClean); clean {
+				if _, clean := phase.Verdict.(core.ReviewVerdictClean); clean && subtreeSettled(verdict) {
 					state = core.SessionAttentionIdle
 				} else {
 					state = core.SessionAttentionWorking
@@ -762,24 +788,23 @@ func projectStates(runtimeArg *wiretypes.RuntimeProjection, ids map[string]struc
 				question, raised = semanticQuestion(runtimeArg, id)
 			}
 			activity := live.ActivityState()
-			if raised {
-				raisedQuestion = &question
-				state = core.SessionAttentionNeedsInput
-			} else if activity.IsIdle() {
-				tail := runtimeArg.Transcripts.GetShared(id)
-				important := false
-				if !live.SupportsNotificationStack() && live.Assessment != nil && tail != nil &&
+			legacyImportant := false
+			if !raised && !live.SupportsNotificationStack() && activity.IsIdle() && live.Assessment != nil {
+				if tail := runtimeArg.Transcripts.GetShared(id); tail != nil &&
 					tail.Header.LastTurnOutcome != nil &&
 					live.Assessment.AppliesTo(tail.Header.LastTurnOutcome) &&
 					live.Assessment.Attention != nil && *live.Assessment.Attention == core.AssessmentAttentionImportant &&
 					record.ViewedThroughEventOrdinal < live.Assessment.CompletedOrdinal {
-					important = true
+					legacyImportant = true
 				}
-				if important {
-					state = core.SessionAttentionImportant
-				} else {
-					state = core.SessionAttentionIdle
-				}
+			}
+			if raised {
+				raisedQuestion = &question
+				state = core.SessionAttentionNeedsInput
+			} else if legacyImportant {
+				state = core.SessionAttentionImportant
+			} else if subtreeSettled(verdict) {
+				state = core.SessionAttentionIdle
 			} else {
 				state = core.SessionAttentionWorking
 			}
@@ -883,6 +908,39 @@ func projectStates(runtimeArg *wiretypes.RuntimeProjection, ids map[string]struc
 		}
 		if target != nil {
 			targets[id] = target
+		}
+	}
+	// Decision cards lift attention only after notification and dismissal projection.
+	for _, card := range runtimeArg.DecisionCards.All() {
+		if card.HiddenInPriority {
+			continue
+		}
+		id := card.SessionID
+		if _, included := ids[id]; !included {
+			continue
+		}
+		record := runtimeArg.Records.GetShared(id)
+		if record == nil || record.Archived {
+			continue
+		}
+		switch record.State {
+		case core.SessionStateDestroying, core.SessionStateDestroyedWithDataLoss, core.SessionStateLost, core.SessionStateError, core.SessionStateStartupCleanup:
+			continue
+		default:
+		}
+		state := attention[id]
+		if state == core.SessionAttentionFailed || state == core.SessionAttentionUnreachable || state == core.SessionAttentionUnknown {
+			continue
+		}
+		if failedReview(reviewsOf(runtimeArg, id)) {
+			continue
+		}
+		attention[id] = core.SessionAttentionNeedsInput
+		// Clear any legacy non-NeedsInput dismissal target (such as an unread
+		// reply read_through) so session-level "Dismiss notification" never
+		// clears an older notification while leaving the Decision Card open.
+		if notifCard, ok := cards[id]; !ok || notifCard.Badge != core.NotificationKindNeedsInput || notifCard.Dismissal == nil {
+			delete(targets, id)
 		}
 	}
 	// Muting suppresses publication, but acknowledgement still clears the

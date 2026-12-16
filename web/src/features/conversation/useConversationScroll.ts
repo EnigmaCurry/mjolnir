@@ -7,8 +7,8 @@ import { markConversationRead } from '../../api/client';
  * The browser's own scroll anchoring is disabled on the scroller
  * (`overflow-anchor: none`), so every correction happens here, synchronously,
  * in a layout effect. The conversation is either following the end or detached;
- * while following, auto-scroll can additionally be *paused* because a reply
- * taller than the viewport is streaming and its beginning must stay readable.
+ * while following, auto-scroll can additionally be paused to keep a tall
+ * streaming reply or a selected transcript hit readable.
  *
  * Nothing in this hook touches the transcript store: it only measures the
  * scroller and moves it, which is what makes the state transitions testable
@@ -62,7 +62,7 @@ export interface ConversationScroll {
   /** Attached to the streaming assistant row, for the viewport-height pause. */
   streamingRef: React.RefObject<HTMLDivElement | null>;
   mode: FollowMode;
-  /** Auto-follow stopped because the streaming reply is taller than the viewport. */
+  /** Auto-follow is paused to keep the current reading position. */
   paused: boolean;
   /** Whether a reply is currently streaming. */
   streaming: boolean;
@@ -70,13 +70,14 @@ export interface ConversationScroll {
   hasNew: boolean;
   showJumpPill: boolean;
   releaseFollow: () => void;
+  pauseFollow: () => void;
   follow: () => void;
   onScroll: () => void;
 }
 
 interface ScrollState {
   mode: FollowMode;
-  paused: boolean;
+  paused: false | 'tall' | 'reading';
   hasNew: boolean;
 }
 
@@ -109,16 +110,13 @@ export function useConversationScroll(options: ConversationScrollOptions): Conve
   const streamingRef = useRef<HTMLDivElement | null>(null);
   const [state, setState] = useState<ScrollState>(INITIAL_STATE);
   const stateRef = useRef(state);
-  stateRef.current = state;
 
   const update = useCallback((change: Partial<ScrollState>) => {
-    setState(current => {
-      const next = { ...current, ...change };
-      if (next.mode === current.mode && next.paused === current.paused && next.hasNew === current.hasNew) {
-        return current;
-      }
-      return next;
-    });
+    const current = stateRef.current;
+    const next = { ...current, ...change };
+    if (next.mode === current.mode && next.paused === current.paused && next.hasNew === current.hasNew) return;
+    stateRef.current = next;
+    setState(next);
   }, []);
 
   const [pageActive, setPageActive] = useState(isPageActive);
@@ -142,7 +140,6 @@ export function useConversationScroll(options: ConversationScrollOptions): Conve
   const previousEpoch = useRef(historyEpoch);
   // The first rendered row and its offset in the content, for prepend anchoring.
   const headRow = useRef<{ node: Element; top: number } | null>(null);
-  const lastObservedContentHeight = useRef(0);
   const lastMarkedSeq = useRef(0);
   /** The receipt request in flight; replaced on a session change so a stale answer is ignored. */
   const markingRef = useRef<{ seq: number } | null>(null);
@@ -171,7 +168,7 @@ export function useConversationScroll(options: ConversationScrollOptions): Conve
       const overshoot = viewportTop - replyTop;
       if (overshoot >= 1) {
         element.scrollTop = Math.max(0, element.scrollTop - overshoot);
-        update({ paused: true, hasNew: false });
+        update({ paused: 'tall', hasNew: false });
       }
     },
     [update],
@@ -209,7 +206,14 @@ export function useConversationScroll(options: ConversationScrollOptions): Conve
    */
   const releaseFollow = useCallback(() => {
     cancelScheduledFollow();
+    if (stateRef.current.paused === 'reading') return;
     update({ mode: 'detached', paused: false });
+  }, [cancelScheduledFollow, update]);
+
+  /** Keep the selected transcript position until the reader explicitly follows again. */
+  const pauseFollow = useCallback(() => {
+    cancelScheduledFollow();
+    update({ mode: 'following', paused: 'reading' });
   }, [cancelScheduledFollow, update]);
 
   const onScroll = useCallback(() => {
@@ -271,31 +275,35 @@ export function useConversationScroll(options: ConversationScrollOptions): Conve
     }
   }, [enabled, hasLoaded, contentVersion, scheduleFollow, update]);
 
-  // Observe actual DOM content growth (e.g. throttled streaming Markdown
-  // trailing commits or late media layout) so end-follow and tall-reply pause
-  // run after the text has actually painted, never only before the throttle.
+  // The end can move when delayed Markdown paints or when a pane takes
+  // space from the transcript. Only content growth signals new messages.
   useEffect(() => {
     if (!enabled || !hasLoaded || typeof ResizeObserver === 'undefined') return;
     const content = contentRef.current;
-    if (!content) return;
-    lastObservedContentHeight.current = content.getBoundingClientRect().height;
+    const scroller = scrollerRef.current;
+    if (!content || !scroller) return;
+    let contentHeight = content.getBoundingClientRect().height;
     const observer = new ResizeObserver(entries => {
-      const entry = entries[entries.length - 1];
-      const nextHeight = entry ? entry.contentRect.height : content.getBoundingClientRect().height;
-      const grew = nextHeight > lastObservedContentHeight.current + 0.5;
-      lastObservedContentHeight.current = nextHeight;
-      if (!grew || snappedSession.current !== sessionId) return;
+      if (snappedSession.current !== sessionId) return;
+      const nextHeight = entries.find(entry => entry.target === content)?.contentRect.height ?? contentHeight;
+      const grew = nextHeight > contentHeight + 0.5;
+      contentHeight = nextHeight;
+      if (!grew && !entries.some(entry => entry.target === scroller)) return;
       const current = stateRef.current;
       if (current.mode !== 'following') return;
       if (current.paused) {
-        if (!current.hasNew) update({ hasNew: true });
-      } else {
+        if (grew && !current.hasNew) update({ hasNew: true });
+      } else if (grew) {
         scheduleFollow();
+      } else {
+        // Resizing alone must not pause a reply that already fit.
+        scrollToEnd(true);
       }
     });
     observer.observe(content);
+    observer.observe(scroller);
     return () => observer.disconnect();
-  }, [enabled, hasLoaded, sessionId, scheduleFollow, update]);
+  }, [enabled, hasLoaded, sessionId, scheduleFollow, scrollToEnd, update]);
 
   // Prepend anchoring: the store reports earlier rows added above the
   // viewport. Only an increase within the same history window counts, so a
@@ -335,6 +343,7 @@ export function useConversationScroll(options: ConversationScrollOptions): Conve
     const seq = latestSeq;
     const timer = setTimeout(() => {
       if (!isPageActive()) return;
+      if (stateRef.current.mode !== 'following' || stateRef.current.paused) return;
       if (markingRef.current && markingRef.current.seq >= seq) return; // already on its way
       const attempt = { seq };
       markingRef.current = attempt;
@@ -359,11 +368,12 @@ export function useConversationScroll(options: ConversationScrollOptions): Conve
     contentRef,
     streamingRef,
     mode: state.mode,
-    paused: state.paused,
+    paused: Boolean(state.paused),
     streaming: streaming !== null,
     hasNew: state.hasNew,
-    showJumpPill: state.mode === 'detached' || state.paused,
+    showJumpPill: state.mode === 'detached' || Boolean(state.paused),
     releaseFollow,
+    pauseFollow,
     follow,
     onScroll,
   };

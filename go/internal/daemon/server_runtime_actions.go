@@ -299,6 +299,9 @@ func applyPhoneAction(ctx context.Context, controllerArg *controller.Controller,
 		}
 		_, err = session.Submit(ctx, commandID, core.RelayCommandRemoveQueuedPrompt{QueuedCommandID: action.QueueID})
 		return err
+	case server.ControllerActionAskDecisionQuestion:
+		_, err := services.daemonRuntime.AskDecisionQuestion(ctx, store.AskDecisionQuestionInput(action))
+		return err
 	case server.ControllerActionRespondDecision:
 		_, err := services.daemonRuntime.RespondDecision(ctx, store.RespondDecisionInput{SessionID: action.SessionID, DecisionID: action.DecisionID, Kind: action.Kind, OptionID: action.OptionID, Note: action.Note})
 		return err
@@ -331,7 +334,7 @@ func applyPhoneAction(ctx context.Context, controllerArg *controller.Controller,
 		_, err := services.daemonRuntime.dismissNotification(ctx, action.SessionID, action.Target)
 		return err
 	case server.ControllerActionSetSessionNotificationsIgnored:
-		return controllerArg.SetSessionNotificationsIgnored(action.SessionID, action.Ignored)
+		return controllerArg.SetSessionNotificationsIgnored(action.SessionID, action.NotificationIgnoreChange)
 	case server.ControllerActionTurnControl:
 		if !server.IsTurnControlCommand(action.Command) {
 			return errors.New("unsupported turn-control command")

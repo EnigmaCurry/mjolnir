@@ -65,6 +65,7 @@ func dashboardRoutes() *Router {
 		Route(http.MethodGet, "/sessions/text-search", sessionTextSearch).
 		Route(http.MethodPost, "/sessions/{session_id}/notifications/dismiss", dismissNotification).
 		Route(http.MethodPost, "/sessions/{session_id}/decisions/{decision_id}/respond", respondDecision).
+		Route(http.MethodPost, "/sessions/{session_id}/decisions/{decision_id}/ask", askDecisionQuestion).
 		Route(http.MethodPost, "/decision-cards/stream", streamDecisionCards).
 		Route(http.MethodPost, "/operator/activity", recordOperatorActivity).
 		Route(http.MethodPut, "/operator/away", setOperatorAway).
@@ -111,6 +112,7 @@ func dashboardMutation(ctx context.Context, state *serverState, label string, wo
 // DashboardBackend is the dashboard operations owned by the daemon runtime.
 // It includes TerminalOperations (Rust's supertrait).
 type DashboardBackend interface {
+	AskDecisionQuestion(context.Context, store.AskDecisionQuestionInput) (store.AskDecisionQuestionOutcome, error)
 	RespondDecision(context.Context, store.RespondDecisionInput) (store.RespondDecisionOutcome, error)
 	TerminalOperations
 	ProfileProviders(ctx context.Context) (map[string]core.QuotaProvider, error)
@@ -141,7 +143,7 @@ type DashboardBackend interface {
 	SaveWorkspacePaneSizes(ctx context.Context, workspaceID string, sizes core.PaneSizes) error
 	SaveWorkspaceLayout(ctx context.Context, workspaceID string, layout core.ConversationLayout) error
 	SetSessionTitle(ctx context.Context, sessionID, title string) (string, error)
-	SetSessionNotificationsIgnored(ctx context.Context, sessionID string, ignored bool) error
+	SetSessionNotificationsIgnored(ctx context.Context, sessionID string, change core.NotificationIgnoreChange) error
 	SetSessionWorkspace(ctx context.Context, sessionID, workspaceID string) error
 	SetSessionContainerSettings(ctx context.Context, sessionID string, settings client.ContainerSettingsRequest) (client.ContainerSettingsResponse, error)
 }
@@ -702,19 +704,14 @@ func setSessionTitle(ctx context.Context, state *serverState, r *http.Request) (
 	})
 }
 
-// setSessionNotificationsIgnoredRequest is the body of the ignore flag.
-type setSessionNotificationsIgnoredRequest struct {
-	Ignored bool `json:"ignored"`
-}
-
 func setSessionNotificationsIgnored(ctx context.Context, state *serverState, r *http.Request) (*Response, error) {
 	sessionID := r.PathValue("session_id")
-	request, err := ExtractJSON[setSessionNotificationsIgnoredRequest](r, false)
+	request, err := ExtractJSON[core.NotificationIgnoreChange](r, false)
 	if err != nil {
 		return nil, err
 	}
 	return dashboardMutation(ctx, state, "session notification filter", func(ctx context.Context, backend DashboardBackend) (*Response, error) {
-		if err := backend.SetSessionNotificationsIgnored(ctx, sessionID, request.Ignored); err != nil {
+		if err := backend.SetSessionNotificationsIgnored(ctx, sessionID, request); err != nil {
 			return nil, err
 		}
 		return StatusResponse(http.StatusNoContent), nil

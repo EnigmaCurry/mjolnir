@@ -480,9 +480,11 @@ func viewerSnapshotSelected(controllerArg *controller.Controller, workspaces []c
 			continue
 		}
 		quota := accounts.SurfaceQuotaReport(&reported)
+		var profileConfig *core.HarnessProfile
 		// The viewer reads stored reports, which keep every pool; show the
 		// pools the profile uses, as the published quota does.
 		if config, err := controllerArg.Config.NamedProfile(profile.ID); err == nil {
+			profileConfig = &config
 			quota.RetainAntigravityPools(config.AntigravityPools())
 		}
 		// Only plans that keep Argon apart report its pool. A reading lists
@@ -509,6 +511,7 @@ func viewerSnapshotSelected(controllerArg *controller.Controller, workspaces []c
 			RefreshedAtEpochSeconds:      quota.RefreshedAtEpochSeconds,
 			RateLimitedUntilEpochSeconds: quota.RateLimitedUntilEpochSeconds,
 			HasError:                     quota.Error != nil,
+			AccountIdentityHash:          accounts.QuotaAccountIdentity(profileConfig, &quota),
 		}
 		if next, ok := quota.NextCheckAt(); ok {
 			viewerQuota.NextCheckAtEpochSeconds = &next
@@ -675,7 +678,7 @@ func viewerSnapshotSelected(controllerArg *controller.Controller, workspaces []c
 		// known about it, never as idle: a turn that outlives a daemon
 		// restart is still running, and calling it idle made automation treat
 		// it as finished (#1025).
-		parked := session.Verdict.Idle && session.State == "parked"
+		parked := session.Verdict.OwnIdle && session.State == "parked"
 		var activityState core.ActivityState
 		if parked {
 			activityState = core.ActivityState{Kind: core.ActivityStateIdle, SinceMs: clonedPointer(session.LastActivityAtMs)}
@@ -706,7 +709,7 @@ func viewerSnapshotSelected(controllerArg *controller.Controller, workspaces []c
 		case core.RelayExecutionStateClosed:
 			session.ChatPhase = server.ViewerChatPhaseClosed
 		}
-		session.IsIdle = session.Verdict.Idle
+		session.IsIdle = session.Verdict.OwnIdle
 		session.Attention = core.SessionAttentionUnknown
 		if attention := metadata.SessionAttention.GetShared(session.ID); attention != nil {
 			session.Attention = *attention
@@ -780,7 +783,15 @@ func viewerSnapshotSelected(controllerArg *controller.Controller, workspaces []c
 			activity = &built
 		}
 		session.RetryAssessmentPending = activity != nil && activity.CheckingResponse
+		suppressIdleActivity := false
 		if connected != nil && activity != nil {
+			if adjusted, ok := activity.WithDaemonIdle(session.Verdict.OwnIdle); ok {
+				activity = &adjusted
+			} else {
+				suppressIdleActivity = true
+			}
+		}
+		if connected != nil && activity != nil && !suppressIdleActivity {
 			// Share activity classification with the terminal. The browser
 			// retains its detailed turn/step/background clock presentation.
 			var turnStartedAtMs *int64
@@ -826,6 +837,9 @@ func viewerSnapshotSelected(controllerArg *controller.Controller, workspaces []c
 			))
 		} else {
 			session.ActivityDetails = nil
+			if suppressIdleActivity {
+				session.Activity = ""
+			}
 		}
 		session.PlanModeActive = nil
 		if facts != nil && facts.SupportsPlanMode() {

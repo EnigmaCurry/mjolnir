@@ -26,11 +26,10 @@ ambiguous diagnosis, design choices, and work with a high risk of subtle bugs.
 With only **Straightforward** configured, parents delegate bounded work and
 handle the more involved work themselves.
 
-**Oracle** is also optional, and independent of the other two: a read-only
-advisor the agent can ask. Set a strong
-model for read-only questions that the primary agent isn't sure about; sessions
-then get an `ask_oracle` tool whatever their delegation choice. **Create** and
-**Move…** show an Oracle row when a model is set.
+**Oracle** is an optional read-only advisor. Choose its model separately in
+**Settings → Sub-agents**. Only **Mjolnir** delegation enables `ask_oracle`,
+so you also need a **Straightforward** model. Both **Native** and **None**
+disable the oracle even when its model is configured.
 
 Every target uses the same Straightforward, Subtle, and Oracle choices. The
 separate choices for targets that run without approvals
@@ -512,6 +511,51 @@ The accepted values are:
 The setting applies only to a Codex profile with a custom provider, because
 Mjolnir generates a catalog only for those. Setting it on any other profile is a
 configuration error.
+
+## Control what Mjolnir may use your accounts for
+
+Mjolnir also makes model calls for its own work: escalated permission reviews
+(the Mjolnir guardian), handoff and compaction summaries, and project-memory
+merges. Each profile opts in separately for each purpose, and every consent is
+off by default:
+
+```toml
+[profiles.muse]
+kind = "muse"
+home = "/home/me/.config/muse"
+allow_internal_guardian = true
+allow_internal_compaction = true
+allow_internal_utility = true
+utility_model = "muse-ember-1.1"
+```
+
+- `allow_internal_guardian` lets the guardian use this profile's account for
+  its escalated reviews.
+- `allow_internal_compaction` lets handoff and compaction summaries use it.
+  Claude profiles can opt in to CLI print-mode summaries with this flag.
+- `allow_internal_utility` lets other utility work, such as project-memory
+  merges, use it.
+
+Only profiles opted in for a purpose are candidates for that purpose, and
+failover stays inside that set. If no profile is opted in, the guardian uses the
+session's own reviewer when available and otherwise asks you; handoff
+summaries fall back to the bounded recent transcript. A profile's account is
+never borrowed silently for another account's session. The first time a profile
+is spent for internal work in a session, that session records a notice naming
+the profile, model and purpose, and marks when the profile differs from the
+session's profile. The Usage Dashboard lists those calls under **Mjolnir
+internal work**, and the Quota page summarizes the last 24 hours for each
+profile.
+
+`utility_model` optionally names the exact model a profile offers to Mjolnir's
+own inference. When unset, each profile family uses its newest regular small
+model; for Muse this is the newest `muse-ember-*` model, never Spark or a
+Contributor model unless named here. To use Spark deliberately, set for
+example `utility_model = "muse-spark-1.3"`.
+
+These settings are shown in Settings on each profile's page as **Use for
+permission reviews**, **Use for handoff summaries**, **Use for other utility
+work**, and **Utility model**.
 
 ## Limit the models a profile offers
 
@@ -1132,7 +1176,7 @@ What this means:
 - Your harness's own resume command, such as `codex resume` or
   `claude --resume`, does not list sessions that Mjolnir runs. Find and resume
   them through Mjolnir instead: the **Live**, **Suspended**, and **Archived**
-  tabs of the session dialog (`prefix+g`), `mj resume`, or `sessionwiki search`.
+  tabs of the session dialog (`prefix+g`), `mj resume`, or `mj history search`.
 - The **Import** tab and `mj import` read your profile homes, so they list only
   sessions you ran outside Mjolnir.
 

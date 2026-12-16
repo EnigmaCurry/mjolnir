@@ -25,14 +25,13 @@ import (
 	"time"
 
 	"github.com/BrokkAi/mjolnir/go/internal/async"
-	"github.com/BrokkAi/mjolnir/go/internal/brokksessionwiki"
 	"github.com/BrokkAi/mjolnir/go/internal/checkpoint"
 	"github.com/BrokkAi/mjolnir/go/internal/client"
 	"github.com/BrokkAi/mjolnir/go/internal/controller"
 	"github.com/BrokkAi/mjolnir/go/internal/core"
+	"github.com/BrokkAi/mjolnir/go/internal/history"
 	"github.com/BrokkAi/mjolnir/go/internal/server"
 	"github.com/BrokkAi/mjolnir/go/internal/sessionruntime"
-	"github.com/BrokkAi/mjolnir/go/internal/sessionwiki"
 	"github.com/BrokkAi/mjolnir/go/internal/store"
 	"github.com/BrokkAi/mjolnir/go/internal/targets"
 	"github.com/BrokkAi/mjolnir/go/internal/wiretypes"
@@ -567,13 +566,8 @@ func TestArchiveParentWaitsForStoppedChild(t *testing.T) {
 	parentID := "11111111111111111111111111111111"
 	childID := "22222222222222222222222222222222"
 	parent := runtimeTestSession(parentID, workspace.ID, core.SessionStateRunning)
-	archive := filepath.Join(root, "checkpoint.zip")
-	resumeMust(t, os.WriteFile(archive, []byte("recovery"), 0o666))
-	parent.Checkpoint = &core.CheckpointMetadata{
-		ArchivePath: archive,
-		Sha256:      strings.Repeat("a", 64),
-		CreatedAt:   "2026-01-01T00:00:00Z",
-	}
+	current := controller.WriteCheckpointGateArchive(root, parentID, 1)
+	parent.Checkpoint = &current
 	resumeSaveSession(t, &parent)
 	child := runtimeTestSession(childID, workspace.ID, core.SessionStateRunning)
 	resumeRegisterSubagent(t, &child, runtimeTestSubagent(childID, parentID), false)
@@ -583,8 +577,8 @@ func TestArchiveParentWaitsForStoppedChild(t *testing.T) {
 	resumeSaveLifecycleSession(t, &child)
 	state := testRuntimeStateLoadingTheStore(t)
 	resumeMust(t, state.archiveStoppedSession(t.Context(), parentID))
-	if recovered, err := os.ReadFile(archive); err != nil || string(recovered) != "recovery" {
-		t.Fatalf("the parent's archive = %q, %v", recovered, err)
+	if verified, err := checkpoint.VerifyArchiveStreaming(current.ArchivePath); err != nil || verified.ArchiveSha256 != current.Sha256 {
+		t.Fatalf("the parent's archive digest = %q, %v", verified.ArchiveSha256, err)
 	}
 	if resumeDurableRecord(t, parentID) == nil {
 		t.Fatal("the parent was archived before its child")
@@ -594,7 +588,7 @@ func TestArchiveParentWaitsForStoppedChild(t *testing.T) {
 	if resumeDurableRecord(t, parentID) != nil {
 		t.Fatal("the parent was not archived after its child")
 	}
-	if _, err := os.Stat(archive); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := os.Stat(current.ArchivePath); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("the archived parent's checkpoint still exists: %v", err)
 	}
 }
@@ -961,7 +955,7 @@ func TestArchivingOldChildrenNeedsNoIndexCopyAndPreservesTheParent(t *testing.T)
 	if stored.Sessions.ContainsKey(parentID) || stored.Sessions.ContainsKey(childID) {
 		t.Fatalf("an archived session kept its record: %v", slices.Collect(stored.Sessions.Keys()))
 	}
-	rows, err := sessionwiki.QueryRows(ctx, "quokka", 10, func(string) bool { return false }, nil, nil, true, false, false, "", nil)
+	rows, err := history.QueryRows(ctx, "quokka", 10, func(string) bool { return false }, nil, nil, true, false, false, "", history.NativeScope{})
 	resumeMust(t, err)
 	var ids []string
 	for _, row := range rows {
@@ -1033,11 +1027,6 @@ func TestADestroyedSessionIsStillFoundByItsID(t *testing.T) {
 		})
 	}
 	resumeMust(t, store.SaveMaterializedSession(&conversation))
-	// The index exists but has not seen this session: the state between two
-	// sync passes.
-	index, err := brokksessionwiki.Open()
-	resumeMust(t, err)
-	resumeMust(t, index.Close())
 
 	state := testRuntimeStateLoadingTheStore(t)
 	resumeMust(t, state.ForceDestroySession(ctx, sessionID, controller.BranchDispositionKeep))
@@ -1591,7 +1580,7 @@ func TestRemovedHostObservationPreservesCheckpointAsError(t *testing.T) {
 	withoutPayload.Checkpoint = nil
 	withoutPayload.Target = core.TargetLocatorSshBare{Host: "removed.example.test", Workspace: "/workspace/" + withoutPayload.ID}
 	resumeSaveSession(t, &withoutPayload)
-	marked, changed, err := store.MarkSessionTargetMissingIfCurrent(
+	marked, changed, err := store.MarkRemovedHostSessionMissingIfCurrent(
 		withoutPayload.ID,
 		"Session target was removed from configuration",
 		"2026-12-03T00:00:00Z",
@@ -2751,4 +2740,166 @@ func TestRepeatedErrorClosePreservesErrorAndResumeRepairs(t *testing.T) {
 		t.Fatalf("session state = %v (present %v), want Running", got, present)
 	}
 	resumeMust(t, channels.Shutdown.Shutdown(t.Context()))
+}
+
+func TestRemovedHostObservationRetiresParkedEnvironment(t *testing.T) {
+	if !isolatedTestStore(t, daemonTestsModule) {
+		return
+	}
+	parent := runtimeTestSession("parent", core.DefaultWorkspaceID, core.SessionStateRunning)
+	resumeSaveSession(t, &parent)
+	machine, err := core.NewMachineID("removed")
+	resumeMust(t, err)
+	owner := runtimeTestSession("owner", parent.WorkspaceID, core.SessionStateRunning)
+	owner.TargetTemplateID = "removed"
+	owner.MachineID = &machine
+	target := core.TargetLocatorSshPodman{Host: "removed.example.test", ContainerID: "container", WorkspaceStorage: core.PodmanWorkspaceLocatorContainerLayer{}}
+	owner.Target = target
+	relation := runtimeTestSubagent(owner.ID, parent.ID)
+	relation.Orchestrator = true
+	resumeRegisterSubagent(t, &owner, relation, true)
+	borrower := owner
+	borrower.ID = "borrower"
+	target.BorrowedFrom = &owner.ID
+	borrower.Target = target
+	resumeRegisterSubagent(t, &borrower, runtimeTestSubagent(borrower.ID, owner.ID), false)
+	for _, child := range []*core.SessionRecord{&borrower, &owner} {
+		child.State = core.SessionStateParked
+		resumeMust(t, store.SaveParkedSubagentSession(child, child.UpdatedAt))
+	}
+	_, err = store.PublishGeneration(owner.ID, 1, 1, "build", "{}", false)
+	resumeMust(t, err)
+	configure := func(machines string) {
+		t.Helper()
+		resumeMust(t, os.MkdirAll(filepath.Dir(core.ConfigPath()), 0o755))
+		resumeMust(t, os.WriteFile(core.ConfigPath(), []byte("version = 1\n"+machines), 0o600))
+	}
+	configure("[machines.renamed]\nkind = \"ssh\"\nhost = \"removed.example.test\"\n")
+	state, _ := resumeStoreRuntimeWithManager(t)
+	followActiveTestStore(t, state)
+	if got := state.removedHostObservations(); len(got) != 0 {
+		t.Fatalf("renamed host queued for retirement: %v", got)
+	}
+	// Even before removal the loss of the parent alone must never admit
+	// cascading teardown of the children.
+	marked, changed, err := store.MarkSessionTargetMissing(parent.ID, "gone", "2026-12-15T00:00:00Z")
+	resumeMust(t, err)
+	if !changed || marked != core.SessionStateLost {
+		t.Fatalf("parent = %s, changed %t", marked, changed)
+	}
+	state.discardLostSession(t.Context(), parent.ID)
+	configure("")
+	resumeMust(t, state.ReloadController(t.Context()))
+	state.discardLostSession(t.Context(), parent.ID)
+	move := retainedStartupTestMove(&owner)
+	resumeMust(t, store.SaveMoveOperation(&move))
+	if got := state.removedHostObservations(); len(got) != 1 || got[0].id != borrower.ID {
+		t.Fatalf("expected only borrower while owner Move is pending, got %v", got)
+	}
+	// No change to the session revision is needed to resume observation.
+	resumeMust(t, store.DeleteMoveOperation(owner.ID))
+	tasks := async.NewJoinSet[string]()
+	enqueueRemovedHosts(state, tasks, removedHostRefreshes{})
+	for result, ok := tasks.JoinNext(t.Context()); ok; result, ok = tasks.JoinNext(t.Context()) {
+		resumeMust(t, result.Err)
+	}
+	publication, err := state.runtimePublication()
+	resumeMust(t, err)
+	configure("[machines.removed]\nkind = \"ssh\"\nhost = \"new.example.test\"\n")
+	state.discardLostSession(t.Context(), parent.ID)
+	if record := resumeDurableRecord(t, parent.ID); record == nil || record.State != core.SessionStateLost {
+		t.Fatalf("lost ancestor after host name reuse = %+v", record)
+	}
+	for _, id := range []string{owner.ID, borrower.ID} {
+		saved := resumeDurableRecord(t, id)
+		if saved.State != core.SessionStateLost || saved.Target == nil || saved.LastError == nil || *saved.LastError != "Session target was removed from configuration" {
+			t.Fatalf("retired %s = %+v", id, saved)
+		}
+		if got, found := publication.Metadata.SessionAttention.Get(id); !found || got != core.SessionAttentionInactive {
+			t.Fatalf("attention for %s = %q, found %t", id, got, found)
+		}
+		state.discardLostSession(t.Context(), id)
+		if record := resumeDurableRecord(t, id); record == nil || record.State != core.SessionStateLost {
+			t.Fatalf("after host name reuse %s = %+v", id, record)
+		}
+	}
+	mirror, err := store.LoadPublishedGeneration(owner.ID)
+	resumeMust(t, err)
+	if notices := resumeNoticeTexts(state); mirror == nil || len(notices) != 0 {
+		t.Fatalf("mirror = %+v, notices = %v", mirror, notices)
+	}
+}
+
+func TestLastChildDeletionRevisitsLostParent(t *testing.T) {
+	if !isolatedTestStore(t, daemonTestsModule) {
+		return
+	}
+	parent := runtimeTestSession("parent", core.DefaultWorkspaceID, core.SessionStateRunning)
+	resumeSaveSession(t, &parent)
+	child := runtimeTestSession("child", parent.WorkspaceID, core.SessionStateRunning)
+	resumeRegisterSubagent(t, &child, runtimeTestSubagent(child.ID, parent.ID), true)
+	state, _ := resumeStoreRuntimeWithManager(t)
+	followActiveTestStore(t, state)
+	// Unreadable recent-launch preferences prevent a configuration refresh.
+	// Physical loss and last-child cleanup must still run independently.
+	path := core.GoPreferencesPath()
+	resumeMust(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	resumeMust(t, os.WriteFile(path, []byte("{"), 0o600))
+	state.persistMissingTarget(t.Context(), parent.ID, "gone", parent.UpdatedAt)
+	if got := resumeDurableRecord(t, parent.ID).FailureKind(); got != core.SessionFailureTargetMissing {
+		t.Fatalf("loss evidence = %q", got)
+	}
+	tasks := async.NewJoinSet[struct{}]()
+	state.refreshBackgroundPolicies(t.Context(), tasks)
+	if !tasks.IsEmpty() {
+		t.Fatal("scheduled discard before last child deletion")
+	}
+	if resumeDurableRecord(t, parent.ID) == nil {
+		t.Fatal("discard cascaded to a surviving child")
+	}
+	state.persistMissingTarget(t.Context(), child.ID, "gone", child.UpdatedAt)
+	for _, id := range []string{child.ID, parent.ID} {
+		state.refreshBackgroundPolicies(t.Context(), tasks)
+		for result, ok := tasks.JoinNext(t.Context()); ok; result, ok = tasks.JoinNext(t.Context()) {
+			resumeMust(t, result.Err)
+		}
+		if saved := resumeDurableRecord(t, id); saved != nil {
+			t.Fatalf("lost %s after cleanup = %+v, notices = %v", id, saved, resumeNoticeTexts(state))
+		}
+	}
+}
+
+func TestLastChildDeletionKeepsParentLostThroughHostRemoval(t *testing.T) {
+	if !isolatedTestStore(t, daemonTestsModule) {
+		return
+	}
+	parent := runtimeTestSession("parent", core.DefaultWorkspaceID, core.SessionStateRunning)
+	machine, err := core.NewMachineID("removed")
+	resumeMust(t, err)
+	parent.MachineID = &machine
+	parent.TargetTemplateID = "removed"
+	parent.Target = core.TargetLocatorSshBare{Host: "removed.example.test", Workspace: "/workspace/parent"}
+	resumeSaveSession(t, &parent)
+	child := runtimeTestSession("child", parent.WorkspaceID, core.SessionStateStopped)
+	resumeRegisterSubagent(t, &child, runtimeTestSubagent(child.ID, parent.ID), true)
+	state, _ := resumeStoreRuntimeWithManager(t)
+	followActiveTestStore(t, state)
+	state.persistRemovedHost(t.Context(), parent.ID, "gone", parent.UpdatedAt)
+	if got := resumeDurableRecord(t, parent.ID); got.State != core.SessionStateLost || got.FailureKind() != core.SessionFailureHostRemoved {
+		t.Fatalf("removed parent = %+v", got)
+	}
+	resumeMust(t, os.MkdirAll(filepath.Dir(core.ConfigPath()), 0o755))
+	resumeMust(t, os.WriteFile(core.ConfigPath(), []byte("version = 1\n[machines.removed]\nkind = \"ssh\"\nhost = \"new.example.test\"\n"), 0o600))
+	resumeMust(t, state.ReloadController(t.Context()))
+	resumeMust(t, store.DeleteSession(child.ID))
+	tasks := async.NewJoinSet[struct{}]()
+	state.refreshBackgroundPolicies(t.Context(), tasks)
+	if !tasks.IsEmpty() {
+		t.Fatal("host name reuse scheduled parent discard")
+	}
+	loaded, err := controller.ControllerLoad()
+	resumeMust(t, err)
+	if ids := tombstoneSessionIDs(&loaded); len(ids) != 0 || !loaded.State.Sessions.ContainsKey(parent.ID) {
+		t.Fatalf("unexpected startup cleanup after host name reuse: %v", ids)
+	}
 }

@@ -235,6 +235,8 @@ type SubagentBackend interface {
 	// Transcript is a page of transcript items after afterSeq; nil when the
 	// session has none.
 	Transcript(ctx context.Context, sessionID string, afterSeq uint64, limit int, roles []core.TranscriptRole, finishedOnly bool) (*core.TranscriptPage, error)
+	HistoryQuery(ctx context.Context, query core.HistoryQuery) (any, error)
+	UsageRollup(ctx context.Context, query core.UsageRollupQuery) (*core.UsageRollupReport, error)
 	Usage(ctx context.Context, sessionID string, afterSeq uint64, limit int) (*core.UsagePage, error)
 	// FinishedReview is one finished review's per-role output, or the latest
 	// when reviewID is nil. The rows outlive the reviewer child sessions.
@@ -259,7 +261,7 @@ type SubagentBackend interface {
 	Bundle(ctx context.Context, sessionID string) (BundleExport, error)
 	WikiSyncRequest() (client.WikiSyncStatus, error)
 	WikiSyncWatch(ctx context.Context, epoch string, after uint64) (client.WikiSyncStatus, error)
-	WikiSearch(ctx context.Context, query string, limit int, userOnly bool, recent bool, tab client.WikiSearchTab) (client.WikiSearchPage, error)
+	WikiSearch(ctx context.Context, query string, limit int, userOnly bool, recent bool, tab client.WikiSearchTab, importable ...[]client.WikiNativeKey) (client.WikiSearchPage, error)
 	// RequestUI publishes a dashboard request (`mj ui`) to the attached
 	// dashboards; the refusal is nil on success.
 	RequestUI(body wiretypes.UiRequestBody) (wiretypes.UiRequestReceipt, wiretypes.UiRequestRefusal)
@@ -579,7 +581,7 @@ func (SubagentBackendDefaults) WikiSyncWatch(ctx context.Context, epoch string, 
 	return client.WikiSyncStatus{}, errors.New("session history sync is unavailable")
 }
 
-func (SubagentBackendDefaults) WikiSearch(ctx context.Context, query string, limit int, userOnly bool, recent bool, tab client.WikiSearchTab) (client.WikiSearchPage, error) {
+func (SubagentBackendDefaults) WikiSearch(ctx context.Context, query string, limit int, userOnly bool, recent bool, tab client.WikiSearchTab, importable ...[]client.WikiNativeKey) (client.WikiSearchPage, error) {
 	return client.WikiSearchPage{}, errors.New("session history search is unavailable")
 }
 
@@ -714,4 +716,12 @@ func backend(state *serverState) (SubagentBackend, error) {
 		return nil, ApiFailureUnavailablef("this server has no subagent backend installed")
 	}
 	return state.subagent, nil
+}
+
+func (SubagentBackendDefaults) UsageRollup(ctx context.Context, query core.UsageRollupQuery) (*core.UsageRollupReport, error) {
+	return store.LoadUsageRollup(ctx, query, store.UsagePricingContext{}, nil)
+}
+
+func (SubagentBackendDefaults) HistoryQuery(ctx context.Context, query core.HistoryQuery) (any, error) {
+	return nil, errors.New("history unavailable")
 }

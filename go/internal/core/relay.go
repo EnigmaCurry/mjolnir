@@ -360,7 +360,15 @@ const (
 	RelayNoticeWordsProtocol  uint32 = 118
 	RelayCrashReportsProtocol uint32 = 119
 	RelayKeepS3Protocol       uint32 = 120
-	RelayProtocolVersion      uint32 = RelayKeepS3Protocol
+	// Idle Suspend uses cut-checked quiescence and honors the accepted holder policy.
+	RelaySkipCheckoutHoldersProtocol uint32 = 121
+	// Override capture reads committed trees even with tracked edits.
+	RelayOverrideTreesProtocol uint32 = 122
+	// RelaySessionTerminalInputProtocol carries a viewer attachment identity
+	// and sequence on terminal writes so a retried write is applied once.
+	RelaySessionTerminalInputProtocol uint32 = 123
+	RelayHistoryV3Protocol            uint32 = 124
+	RelayProtocolVersion              uint32 = RelayHistoryV3Protocol
 	// Connection-only worker CPU measurements.
 	RelayCpuUsageProtocol uint32 = 29
 
