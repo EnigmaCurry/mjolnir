@@ -5094,10 +5094,14 @@ export default function (pi: ExtensionAPI) {
         // to it on `ship:face`, with the view hidden while it has a screen up.
         const faceArgs = matchSlashCommandArgs(text, "/face");
         if (faceArgs !== null) return handOver("ship:face", faceArgs, "/face");
-        // (And the ship's rooms, this officer's post, and sound, as F2, F3, F5 are;
-        // F4 opens Memory Core while typed `/memory` goes on to the session.)
+        // (And the ship's rooms, this officer's post, backlog, Memory Core,
+        // and sound, as F2, F3, F4, F5 are.)
         if (text === "/rooms") return handOver("ship:rooms", "", "/rooms");
         if (text === "/post") return handOver("ship:post", "", "/post", refreshPostsNow);
+        const backlogArgs = matchSlashCommandArgs(text, "/backlog");
+        if (backlogArgs !== null) return handOver("ship:backlog", backlogArgs, "/backlog");
+        const memoryArgs = matchSlashCommandArgs(text, "/memory");
+        if (memoryArgs !== null) return handOver("ship:memcore", memoryArgs, "/memory");
         const soundArgs = matchSlashCommandArgs(text, "/sound");
         if (soundArgs !== null) return handOver("ship:sound", soundArgs, "/sound");
         if (text.startsWith("!")) return void shellInSession(a, text.replace(/^!+/, "").trim());
@@ -5458,7 +5462,7 @@ export default function (pi: ExtensionAPI) {
             ? theme.fg(flash.tone, flash.text)
             : theme.fg(
                 "dim",
-                `enter send · click/tab tools · alt+n dismiss · !cmd · /answer · /copy · wheel/pgup/pgdn scroll · ${leave} · F1 map · F2 rooms · F3 post · F4 memory · F5 sound`,
+                `enter send · click/tab tools · alt+n dismiss · !cmd · /answer · /copy · wheel/pgup/pgdn scroll · ${leave} · F1 map · F2 rooms · F3 post · F4 backlog · F5 sound`,
               );
           const showStripTopRule = strip.lines.length > 0 && rows - topRows - strip.lines.length - input.length - 2 >= 2;
           const stripBlockRows = strip.lines.length + (showStripTopRule ? 1 : 0);
@@ -5574,7 +5578,7 @@ export default function (pi: ExtensionAPI) {
               return;
             }
             if (matchesKey(data, "f4")) {
-              handOver("ship:memory", "", "F4");
+              handOver("ship:backlog", "", "F4");
               return;
             }
             if (matchesKey(data, "f5")) {
@@ -5677,7 +5681,7 @@ export default function (pi: ExtensionAPI) {
           if (matchesKey(data, "f1")) return end("map");
           if (matchesKey(data, "f2")) return handOver("ship:rooms", "", "F2");
           if (matchesKey(data, "f3")) return handOver("ship:post", "", "F3", refreshPostsNow);
-          if (matchesKey(data, "f4")) return handOver("ship:memory", "", "F4");
+          if (matchesKey(data, "f4")) return handOver("ship:backlog", "", "F4");
           if (matchesKey(data, "f5")) return handOver("ship:sound", "", "F5");
           if (matchesKey(data, "alt+n")) {
             dismissTopAttentionItem(ctx, showFlash);

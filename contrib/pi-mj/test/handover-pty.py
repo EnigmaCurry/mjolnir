@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
-"""Real-pi PTY regression suite for pi-mj ship handover keys/commands (F4/F5, /sound).
+"""Real-pi PTY regression suite for pi-mj ship handover keys/commands (F4/F5, /backlog, /memory, /sound).
 
 Usage:
     python3 contrib/pi-mj/test/handover-pty.py [path/to/mj.ts]
 
 Starts a local mock Mjolnir daemon, launches real `pi` in an isolated temp
 PI_CODING_AGENT_DIR with `MJ_PI_ROOT` set, and verifies:
-  1. F5 (`ship:sound`) and F4 (`ship:memory`) hand over from the session view
+  1. F5 (`ship:sound`) and F4 (`ship:backlog`) hand over from the session view
      and return cleanly to the view on Esc.
-  2. `/sound ...` typed in the session view hands over with its arguments without
-     being sent as a session prompt, while `/memory`, `/memory foo`, and
-     prefix-colliding commands like `/soundboard` go to the session as prompts.
+  2. `/backlog ...`, `/memory ...`, and `/sound ...` typed in the session view
+     hand over (`ship:backlog`, `ship:memcore`, `ship:sound`) without being sent
+     as session prompts, while prefix-colliding commands (`/backlog-item`,
+     `/memory-leak`, `/soundboard`) go to the session as prompts.
   3. F5 and F4 also hand over while the tool-detail reader pane (`openTool`) is open.
-  4. Without a listener (no helm loaded), F4 and F5 report the standard
-     "nothing in this pi session answers it" note (same as F2/F3).
-  5. Interaction with docked questions (#181): F5 while a question is docked does
-     not yank away the dialog, and F5 opened during a slow GET /elicitations
+  4. Without a listener (no helm, or older helm lacking `ship:backlog`/`ship:memcore`),
+     F4, F5, `/backlog`, and `/memory` report the standard
+     "nothing in this pi session answers it" note without sending prompts.
+  5. Interaction with docked questions (#181): F4 and F5 while a question is docked
+     do not yank away the dialog, and F5 opened during a slow GET /elicitations
      defers the question until F5 closes.
 """
 import fcntl
@@ -294,7 +296,8 @@ export default function (pi: ExtensionAPI) {
     );
   };
   pi.events.on("ship:sound", (ask: any) => showOverlay(ask, "SOUND_HANDOVER_SCREEN"));
-  pi.events.on("ship:memory", (ask: any) => showOverlay(ask, "MEMORY_HANDOVER_SCREEN"));
+  pi.events.on("ship:backlog", (ask: any) => showOverlay(ask, "BACKLOG_HANDOVER_SCREEN"));
+  pi.events.on("ship:memcore", (ask: any) => showOverlay(ask, "MEMCORE_HANDOVER_SCREEN"));
 }
 """
 
@@ -390,8 +393,8 @@ def main():
     try:
         out_init = pump(2.0)
         check(
-            "Session view opens and footer includes F4 memory and F5 sound",
-            "CONVERSATION_MARKER_READY" in out_init and "F4 memory" in out_init and "F5 sound" in out_init,
+            "Session view opens and footer includes F4 backlog and F5 sound",
+            "CONVERSATION_MARKER_READY" in out_init and "F4 backlog" in out_init and "F5 sound" in out_init,
         )
 
         # F5 hands over on ship:sound and returns to thread view on Esc
@@ -402,10 +405,10 @@ def main():
         out_back = pump(0.8)
         check("Esc closes F5 handover and returns to session view", "CONVERSATION_MARKER_READY" in out_back and "enter send" in out_back)
 
-        # F4 hands over on ship:memory and returns to thread view on Esc
+        # F4 hands over on ship:backlog and returns to thread view on Esc
         send("\x1bOS")
         out_f4 = pump(0.8)
-        check("F4 hands over to ship:memory", "MEMORY_HANDOVER_SCREEN" in out_f4)
+        check("F4 hands over to ship:backlog", "BACKLOG_HANDOVER_SCREEN" in out_f4)
         send("\x1b")
         out_back4 = pump(0.8)
         check("Esc closes F4 handover and returns to session view", "CONVERSATION_MARKER_READY" in out_back4 and "enter send" in out_back4)
@@ -417,37 +420,40 @@ def main():
         send("\x1b")
         pump(0.6)
 
-        # /memory and /memory foo go to the session as normal prompts (not handed over)
+        # /backlog and /backlog 201 hand over on ship:backlog without sending prompt
+        send("/backlog\r")
+        out_bl = pump(0.8)
+        check("/backlog hands over to ship:backlog and sends no prompt", "BACKLOG_HANDOVER_SCREEN" in out_bl and len(ms.posts) == 0, str(ms.posts))
+        send("\x1b")
+        pump(0.6)
+        send("/backlog 201\r")
+        out_bl_arg = pump(0.8)
+        check("/backlog 201 hands over with args and sends no prompt", "BACKLOG_HANDOVER_SCREEN args=201" in out_bl_arg and len(ms.posts) == 0, str(ms.posts))
+        send("\x1b")
+        pump(0.6)
+
+        # /memory and /memory bridge hand over on ship:memcore without sending prompt
         send("/memory\r")
         out_mem_bare = pump(0.8)
-        prompt_posts = [p for p in ms.posts if p[0].endswith("/prompt")]
-        check(
-            "/memory reaches the session as a prompt (no handover)",
-            "MEMORY_HANDOVER_SCREEN" not in out_mem_bare
-            and len(prompt_posts) == 1
-            and prompt_posts[0][1].get("text") == "/memory",
-            str(prompt_posts),
-        )
-        send("/memory foo\r")
+        check("/memory hands over to ship:memcore and sends no prompt", "MEMCORE_HANDOVER_SCREEN" in out_mem_bare and len(ms.posts) == 0, str(ms.posts))
+        send("\x1b")
+        pump(0.6)
+        send("/memory bridge\r")
         out_mem_arg = pump(0.8)
-        prompt_posts = [p for p in ms.posts if p[0].endswith("/prompt")]
-        check(
-            "/memory foo reaches the session as a prompt (no handover)",
-            "MEMORY_HANDOVER_SCREEN" not in out_mem_arg
-            and len(prompt_posts) == 2
-            and prompt_posts[1][1].get("text") == "/memory foo",
-            str(prompt_posts),
-        )
+        check("/memory bridge hands over with args and sends no prompt", "MEMCORE_HANDOVER_SCREEN args=bridge" in out_mem_arg and len(ms.posts) == 0, str(ms.posts))
+        send("\x1b")
+        pump(0.6)
 
-        # /soundboard is NOT swallowed; sent as prompt to session
-        send("/soundboard\r")
-        pump(0.8)
-        prompt_posts = [p for p in ms.posts if p[0].endswith("/prompt")]
-        check(
-            "/soundboard is sent to session as a normal prompt",
-            len(prompt_posts) == 3 and prompt_posts[2][1].get("text") == "/soundboard",
-            str(prompt_posts),
-        )
+        # Prefix-colliding commands are NOT swallowed; sent as prompts to session
+        for idx, cmd_text in enumerate(["/backlog-item", "/memory-leak", "/soundboard"], start=1):
+            send(f"{cmd_text}\r")
+            pump(0.8)
+            prompt_posts = [p for p in ms.posts if p[0].endswith("/prompt")]
+            check(
+                f"{cmd_text} is sent to session as a normal prompt",
+                len(prompt_posts) == idx and prompt_posts[idx - 1][1].get("text") == cmd_text,
+                str(prompt_posts),
+            )
 
         # Open tool detail pane (Ctrl+O), verify F5 and F4 hand over there too
         send("\x0f")  # Ctrl+O
@@ -460,30 +466,33 @@ def main():
         pump(0.6)
         send("\x1bOS")  # F4 inside openTool
         out_tool_f4 = pump(0.8)
-        check("F4 hands over while tool detail pane is open", "MEMORY_HANDOVER_SCREEN" in out_tool_f4)
+        check("F4 hands over to ship:backlog while tool detail pane is open", "BACKLOG_HANDOVER_SCREEN" in out_tool_f4)
         send("\x1b")
         pump(0.6)
         send("\x1b")  # close tool detail
         pump(0.5)
 
-        # Docked question (#181): F5 does not yank away active docked dialog
+        # Docked question (#181): F4 and F5 do not yank away active docked dialog
         ms.set_elic(make_elic("q-dock-f5", "DOCKED_F5_Q", opts=[{"value": "OK", "title": "DOCKED_F5_OPT"}]))
         out_q = pump(1.0)
         check("Docked question opens", "DOCKED_F5_OPT" in out_q)
+        send("\x1bOS")  # F4 while docked
+        out_after_f4 = pump(0.6)
+        check("F4 while question is docked does NOT open backlog screen", "BACKLOG_HANDOVER_SCREEN" not in out_after_f4)
         send("\x1b[15~")  # F5 while docked
         out_after_f5 = pump(0.6)
         check("F5 while question is docked does NOT open sound screen", "SOUND_HANDOVER_SCREEN" not in out_after_f5)
         send("\r")
         pump(0.8)
         elic_posts = [p for p in ms.posts if "elicitations/q-dock-f5" in p[0]]
-        check("Docked question answers cleanly after F5", len(elic_posts) == 1 and elic_posts[0][1]["action"] == "accept", str(elic_posts))
+        check("Docked question answers cleanly after F4/F5", len(elic_posts) == 1 and elic_posts[0][1]["action"] == "accept", str(elic_posts))
         ms.clear_elic()
         pump(0.5)
     finally:
         cleanup()
         ms.close()
 
-    # 2. No listener loaded (no helm): F5 and F4 note "nothing in this pi session answers it"
+    # 2. No listener loaded (no helm / older helm): F5, F4, /backlog, /memory note "nothing in this pi session answers it" and send no prompt
     ms = MockServer()
     pump, send, cleanup = run_pi(ms, rows=24, cols=120, extra_ext_code=None)
     try:
@@ -494,6 +503,12 @@ def main():
         send("\x1bOS")
         out_no4 = pump(0.8)
         check("F4 without helm writes nothing-answers note", "F4: nothing in this pi session answers it" in out_no4)
+        send("/backlog\r")
+        out_nobl = pump(0.8)
+        check("/backlog without helm writes nothing-answers note and sends no prompt", "/backlog: nothing in this pi session answers it" in out_nobl and len(ms.posts) == 0, str(ms.posts))
+        send("/memory\r")
+        out_nomem = pump(0.8)
+        check("/memory without helm writes nothing-answers note and sends no prompt", "/memory: nothing in this pi session answers it" in out_nomem and len(ms.posts) == 0, str(ms.posts))
     finally:
         cleanup()
         ms.close()

@@ -596,6 +596,10 @@ test("matchSlashCommandArgs matches exact commands and arguments without prefix 
   assert.equal(matchSlashCommandArgs("/soundboard", "/sound"), null);
   assert.equal(matchSlashCommandArgs("/sound-check", "/sound"), null);
 
+  assert.equal(matchSlashCommandArgs("/backlog", "/backlog"), "");
+  assert.equal(matchSlashCommandArgs("/backlog 201", "/backlog"), "201");
+  assert.equal(matchSlashCommandArgs("/backlog-item", "/backlog"), null);
+
   assert.equal(matchSlashCommandArgs("/memory", "/memory"), "");
   assert.equal(matchSlashCommandArgs("/memory bridge notes", "/memory"), "bridge notes");
   assert.equal(matchSlashCommandArgs("/memory-leak", "/memory"), null);
@@ -605,18 +609,19 @@ test("matchSlashCommandArgs matches exact commands and arguments without prefix 
   assert.equal(matchSlashCommandArgs("/facebook", "/face"), null);
 });
 
-test("mj.ts hands over F4/F5 and /sound (not typed /memory) in all thread handlers and footer", () => {
+test("mj.ts hands over F4/F5 and /backlog, /memory, /sound in all thread handlers and footer", () => {
   const dir = dirname(fileURLToPath(import.meta.url));
   const src = readFileSync(join(dir, "mj.ts"), "utf8");
-  assert.doesNotMatch(src, /matchSlashCommandArgs\(text, "\/memory"\)/);
-  assert.doesNotMatch(src, /handOver\("ship:memory"[^)]*"\/memory"/);
+  assert.doesNotMatch(src, /handOver\("ship:memory"/);
+  assert.match(src, /matchSlashCommandArgs\(text, "\/backlog"\)[\s\S]{0,120}handOver\("ship:backlog", backlogArgs, "\/backlog"\)/);
+  assert.match(src, /matchSlashCommandArgs\(text, "\/memory"\)[\s\S]{0,120}handOver\("ship:memcore", memoryArgs, "\/memory"\)/);
   assert.match(src, /matchSlashCommandArgs\(text, "\/sound"\)[\s\S]{0,120}handOver\("ship:sound", soundArgs, "\/sound"\)/);
   // Tool-detail key handler
-  assert.match(src, /if \(openTool\) \{[\s\S]{0,800}matchesKey\(data, "f4"\)[\s\S]{0,120}handOver\("ship:memory", "", "F4"\)/);
+  assert.match(src, /if \(openTool\) \{[\s\S]{0,800}matchesKey\(data, "f4"\)[\s\S]{0,120}handOver\("ship:backlog", "", "F4"\)/);
   assert.match(src, /if \(openTool\) \{[\s\S]{0,950}matchesKey\(data, "f5"\)[\s\S]{0,120}handOver\("ship:sound", "", "F5"\)/);
   // Main thread key handler (after activeDialog guard)
-  assert.match(src, /if \(matchesKey\(data, "f4"\)\) return handOver\("ship:memory", "", "F4"\);/);
+  assert.match(src, /if \(matchesKey\(data, "f4"\)\) return handOver\("ship:backlog", "", "F4"\);/);
   assert.match(src, /if \(matchesKey\(data, "f5"\)\) return handOver\("ship:sound", "", "F5"\);/);
   // Footer hint
-  assert.match(src, /F1 map · F2 rooms · F3 post · F4 memory · F5 sound/);
+  assert.match(src, /F1 map · F2 rooms · F3 post · F4 backlog · F5 sound/);
 });
