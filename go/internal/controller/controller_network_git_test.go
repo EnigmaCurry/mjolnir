@@ -609,7 +609,7 @@ func TestRepositorySetupRetriesATransientCloneTransportFailure(t *testing.T) {
 			Destination: "project",
 		}},
 	}
-	plan, err := targets.ProvisionLocalBundlePlan(&bundle, workspace, nil)
+	plan, err := targets.ProvisionLocalBundlePlan(&bundle, workspace, targets.CloneCredentials{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -667,7 +667,7 @@ func TestRepositorySetupRetriesATransientCloneTransportFailure(t *testing.T) {
 
 	// A command failure that is not a transport failure is not retried.
 	otherWorkspace := filepath.Join(t.TempDir(), exactSession)
-	otherPlan, err := targets.ProvisionLocalBundlePlan(&bundle, otherWorkspace, nil)
+	otherPlan, err := targets.ProvisionLocalBundlePlan(&bundle, otherWorkspace, targets.CloneCredentials{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -712,7 +712,7 @@ func TestCutoffCheckoutResetsTheRepositoryBeforeRetryingFetch(t *testing.T) {
 			HistoryCutoff: &core.HistoryCutoff{Head: fixture.head, Base: &fixture.base},
 		}},
 	}
-	plan, err := targets.ProvisionLocalBundlePlan(&bundle, fixture.workspace, nil)
+	plan, err := targets.ProvisionLocalBundlePlan(&bundle, fixture.workspace, targets.CloneCredentials{})
 	if err != nil {
 		t.Fatal(err)
 	}
