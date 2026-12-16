@@ -16,6 +16,7 @@ import {
   historyItemToEntry,
   HistoryWindow,
   matchSlashCommandArgs,
+  unescapeHandoverCommand,
   mergeHistoryPage,
   osc52Sequence,
   parseCopyCommand,
@@ -607,15 +608,52 @@ test("matchSlashCommandArgs matches exact commands and arguments without prefix 
   assert.equal(matchSlashCommandArgs("/face", "/face"), "");
   assert.equal(matchSlashCommandArgs("/face settings", "/face"), "settings");
   assert.equal(matchSlashCommandArgs("/facebook", "/face"), null);
+
+  // Multi-line inputs (LF or CR) are never matched as slash commands.
+  assert.equal(matchSlashCommandArgs("/face settings\nline 2", "/face"), null);
+  assert.equal(matchSlashCommandArgs("/face\r\nline 2", "/face"), null);
+  assert.equal(matchSlashCommandArgs("\n/face settings", "/face"), null);
+  assert.equal(matchSlashCommandArgs("/sound 50\nline 2", "/sound"), null);
 });
 
-test("mj.ts hands over F4/F5 and /backlog, /memory, /sound in all thread handlers and footer", () => {
+test("unescapeHandoverCommand strips one leading slash only for handed-over command names", () => {
+  for (const name of ["rooms", "post", "sound", "face", "backlog", "memory"]) {
+    assert.equal(unescapeHandoverCommand(`//${name}`), `/${name}`);
+    assert.equal(unescapeHandoverCommand(`//${name} arg1 arg2`), `/${name} arg1 arg2`);
+    assert.equal(unescapeHandoverCommand(`//${name}\nline 2`), `/${name}\nline 2`);
+    assert.equal(unescapeHandoverCommand(`  //${name}`), `  /${name}`);
+  }
+  // Unrelated // text, prefix collisions, triple slash, and wrong case stay verbatim (null).
+  for (const raw of [
+    "// comment in code",
+    "//other",
+    "//backlog-item",
+    "//memory-leak",
+    "//soundboard",
+    "//facebook",
+    "//rooms/1",
+    "///backlog",
+    "//BACKLOG",
+    "/backlog",
+    "\n//backlog",
+  ]) {
+    assert.equal(unescapeHandoverCommand(raw), null, raw);
+  }
+});
+
+test("mj.ts hands over F4/F5 and exact single-line /backlog, /memory, /sound plus // escape", () => {
   const dir = dirname(fileURLToPath(import.meta.url));
   const src = readFileSync(join(dir, "mj.ts"), "utf8");
   assert.doesNotMatch(src, /handOver\("ship:memory"/);
-  assert.match(src, /matchSlashCommandArgs\(text, "\/backlog"\)[\s\S]{0,120}handOver\("ship:backlog", backlogArgs, "\/backlog"\)/);
-  assert.match(src, /matchSlashCommandArgs\(text, "\/memory"\)[\s\S]{0,120}handOver\("ship:memcore", memoryArgs, "\/memory"\)/);
-  assert.match(src, /matchSlashCommandArgs\(text, "\/sound"\)[\s\S]{0,120}handOver\("ship:sound", soundArgs, "\/sound"\)/);
+  assert.doesNotMatch(src, /matchSlashCommandArgs\([^,]+,\s*"\/backlog"\)/);
+  assert.doesNotMatch(src, /matchSlashCommandArgs\([^,]+,\s*"\/memory"\)/);
+  assert.doesNotMatch(src, /matchSlashCommandArgs\([^,]+,\s*"\/sound"\)/);
+  assert.match(src, /unescapeHandoverCommand\(value\)/);
+  assert.match(src, /!value\.includes\("\\n"\) && !value\.includes\("\\r"\)/);
+  assert.match(src, /matchSlashCommandArgs\(value, "\/face"\)[\s\S]{0,120}handOver\("ship:face", faceArgs, "\/face"\)/);
+  assert.match(src, /if \(text === "\/backlog"\) return handOver\("ship:backlog", "", "\/backlog", undefined, value\);/);
+  assert.match(src, /if \(text === "\/memory"\) return handOver\("ship:memcore", "", "\/memory", undefined, value\);/);
+  assert.match(src, /if \(text === "\/sound"\) return handOver\("ship:sound", "", "\/sound"\);/);
   // Tool-detail key handler
   assert.match(src, /if \(openTool\) \{[\s\S]{0,800}matchesKey\(data, "f4"\)[\s\S]{0,120}handOver\("ship:backlog", "", "F4"\)/);
   assert.match(src, /if \(openTool\) \{[\s\S]{0,950}matchesKey\(data, "f5"\)[\s\S]{0,120}handOver\("ship:sound", "", "F5"\)/);

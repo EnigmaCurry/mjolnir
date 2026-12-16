@@ -152,6 +152,7 @@ import {
   formatCopyNotice,
   HistoryWindow,
   matchSlashCommandArgs,
+  unescapeHandoverCommand,
   mergeHistoryPage,
   parseCopyCommand,
   reconcileHistoryOnTranscript,
@@ -5030,22 +5031,44 @@ export default function (pi: ExtensionAPI) {
         showFlash(formatCopyNotice(target.description, res), !res.ok ? "error" : res.multiplexer ? "warning" : "accent");
       };
       // Something of agent-face's in this pi (its `/face`, the helm's F2/F4/F5,
-      // an officer's F3), asked for from the view: handed to it on `event`, the
-      // view hidden while it has a screen of its own up.
-      const handOver = (event: string, args: string, what: string, onDone?: () => void): void =>
+      // an officer's F3, or `/memory`), asked for from the view: handed to it on
+      // `event`, the view hidden while it has a screen of its own up.
+      const handOver = (
+        event: string,
+        args: string,
+        what: string,
+        onDone?: () => void,
+        fallbackToSession?: string,
+      ): void => {
+        let taken = false;
         void aside(
           () =>
             new Promise<void>((resolve) => {
-              const ask = { args, ctx, taken: false, wait: (p: Promise<unknown>) => ((ask.taken = true), void Promise.resolve(p).finally(resolve)) };
+              const ask = {
+                args,
+                ctx,
+                taken: false,
+                wait: (p: Promise<unknown>) => ((ask.taken = true), void Promise.resolve(p).finally(resolve)),
+              };
               pi.events.emit(event, ask);
+              taken = Boolean(ask.taken);
               if (!ask.taken) {
-                note([`${what}: nothing in this pi session answers it (agent-face's face or helm)`]);
+                if (fallbackToSession === undefined) {
+                  const hint = what.startsWith("/") ? `; use //${what.slice(1)} for the session` : "";
+                  note([`${what}: nothing in this pi session answers it (agent-face's face or helm${hint})`]);
+                }
                 resolve();
               }
             }),
         ).finally(() => {
-          if (live) onDone?.();
+          if (!live) return;
+          if (!taken && fallbackToSession !== undefined) {
+            void say(ctx, fallbackToSession);
+            return;
+          }
+          onDone?.();
         });
+      };
       const refreshPostsNow = (): void => {
         postsRead = 0;
         readLocalPosts(true);
@@ -5089,21 +5112,27 @@ export default function (pi: ExtensionAPI) {
         if (text === "/mj attention" || text.startsWith("/mj attention ")) return void showHiddenAttention(ctx, text.slice(13).trim(), showFlash);
         if (text === "/unhide" || text === "/mj unhide") return void showHiddenAttention(ctx, "show", showFlash);
         if (text === "/map" || text === "/mj") return end("map");
-        // `/face ...` is agent-face's own command in this pi (face mode, and
-        // `/face settings`, which is then this session's officer's): handed
-        // to it on `ship:face`, with the view hidden while it has a screen up.
-        const faceArgs = matchSlashCommandArgs(text, "/face");
-        if (faceArgs !== null) return handOver("ship:face", faceArgs, "/face");
-        // (And the ship's rooms, this officer's post, backlog, Memory Core,
-        // and sound, as F2, F3, F4, F5 are.)
-        if (text === "/rooms") return handOver("ship:rooms", "", "/rooms");
-        if (text === "/post") return handOver("ship:post", "", "/post", refreshPostsNow);
-        const backlogArgs = matchSlashCommandArgs(text, "/backlog");
-        if (backlogArgs !== null) return handOver("ship:backlog", backlogArgs, "/backlog");
-        const memoryArgs = matchSlashCommandArgs(text, "/memory");
-        if (memoryArgs !== null) return handOver("ship:memcore", memoryArgs, "/memory");
-        const soundArgs = matchSlashCommandArgs(text, "/sound");
-        if (soundArgs !== null) return handOver("ship:sound", soundArgs, "/sound");
+        // Escape for handed-over commands (`//backlog` -> `/backlog`, etc.,
+        // keeping arguments); any other `//...` text goes to the session verbatim.
+        const escapedHandover = unescapeHandoverCommand(value);
+        if (escapedHandover !== null) return void say(ctx, escapedHandover);
+        // Never swallow a multi-line prompt into a hand-over.
+        if (!value.includes("\n") && !value.includes("\r")) {
+          // `/face ...` is agent-face's own command in this pi (face mode, and
+          // `/face settings`, which is then this session's officer's): handed
+          // to it on `ship:face`, with the view hidden while it has a screen up.
+          const faceArgs = matchSlashCommandArgs(value, "/face");
+          if (faceArgs !== null) return handOver("ship:face", faceArgs, "/face");
+          // Single-line no-arg helm overlays: rooms (F2), officer post (F3),
+          // Forgejo backlog (F4), Memory Core (`/memory`), and sound (F5).
+          // Typed `/backlog` and `/memory` fall through to the session's agent
+          // when no helm listener answers (helm absent or older helm).
+          if (text === "/rooms") return handOver("ship:rooms", "", "/rooms");
+          if (text === "/post") return handOver("ship:post", "", "/post", refreshPostsNow);
+          if (text === "/backlog") return handOver("ship:backlog", "", "/backlog", undefined, value);
+          if (text === "/memory") return handOver("ship:memcore", "", "/memory", undefined, value);
+          if (text === "/sound") return handOver("ship:sound", "", "/sound");
+        }
         if (text.startsWith("!")) return void shellInSession(a, text.replace(/^!+/, "").trim());
         // Anything else, slash commands too (/compact, /clear...), is for the session.
         void say(ctx, value);

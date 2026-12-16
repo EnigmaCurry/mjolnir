@@ -806,15 +806,35 @@ export function formatCopyNotice(description: string, result: CopyResult): strin
 }
 
 /**
- * Match a slash command with optional trailing arguments (`"/sound"` or
- * `"/sound 50"` -> `""` or `"50"`), rejecting prefix collisions like
- * `"/soundboard"`.
+ * Match a single-line slash command with optional trailing arguments
+ * (`"/face"` or `"/face settings"` -> `""` or `"settings"`), rejecting prefix
+ * collisions like `"/facebook"` and any multi-line prompt (`\n` / `\r`).
  */
 export function matchSlashCommandArgs(text: string, command: string): string | null {
+  if (text.includes("\n") || text.includes("\r")) return null;
   const trimmed = text.trim();
   if (trimmed === command) return "";
   if (trimmed.startsWith(`${command} `) || trimmed.startsWith(`${command}\t`)) {
     return trimmed.slice(command.length).trim();
   }
   return null;
+}
+
+/** Handed-over agent-face/helm slash command names that can be escaped with `//`. */
+export const HANDOVER_COMMAND_NAMES = ["rooms", "post", "sound", "face", "backlog", "memory"] as const;
+
+const HANDOVER_ESCAPE_RE = new RegExp(
+  `^([ \\t]*)//((?:${HANDOVER_COMMAND_NAMES.join("|")})(?=$|[ \\t\\r\\n]))([\\s\\S]*)$`,
+);
+
+/**
+ * Unescape a prompt starting with `//<name>` for one of the handed-over
+ * agent-face/helm commands (`//backlog` -> `/backlog`, preserving arguments and
+ * body). Any other `//...` text (such as `// comment` or `//backlog-item`)
+ * returns `null` so it passes through verbatim.
+ */
+export function unescapeHandoverCommand(value: string): string | null {
+  const match = HANDOVER_ESCAPE_RE.exec(value);
+  if (!match) return null;
+  return `${match[1]}/${match[2]}${match[3]}`;
 }

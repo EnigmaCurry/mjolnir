@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real-pi PTY regression suite for pi-mj ship handover keys/commands (F4/F5, /backlog, /memory, /sound).
+"""Real-pi PTY regression suite for pi-mj ship handover keys/commands (F4/F5, /backlog, /memory, /sound, // escape).
 
 Usage:
     python3 contrib/pi-mj/test/handover-pty.py [path/to/mj.ts]
@@ -8,15 +8,19 @@ Starts a local mock Mjolnir daemon, launches real `pi` in an isolated temp
 PI_CODING_AGENT_DIR with `MJ_PI_ROOT` set, and verifies:
   1. F5 (`ship:sound`) and F4 (`ship:backlog`) hand over from the session view
      and return cleanly to the view on Esc.
-  2. `/backlog ...`, `/memory ...`, and `/sound ...` typed in the session view
-     hand over (`ship:backlog`, `ship:memcore`, `ship:sound`) without being sent
-     as session prompts, while prefix-colliding commands (`/backlog-item`,
-     `/memory-leak`, `/soundboard`) go to the session as prompts.
-  3. F5 and F4 also hand over while the tool-detail reader pane (`openTool`) is open.
-  4. Without a listener (no helm, or older helm lacking `ship:backlog`/`ship:memcore`),
-     F4, F5, `/backlog`, and `/memory` report the standard
-     "nothing in this pi session answers it" note without sending prompts.
-  5. Interaction with docked questions (#181): F4 and F5 while a question is docked
+  2. Exact single-line `/backlog`, `/memory`, and `/sound` hand over (`ship:backlog`,
+     `ship:memcore`, `ship:sound`) without sending session prompts, while trailing-arg
+     prompts (`/backlog pick up #205`, `/memory check X`, `/sound 50`), multi-line
+     prompts, and prefix-colliding commands (`/backlog-item`, `/memory-leak`,
+     `/soundboard`) go to the session as prompts.
+  3. `//<cmd>` escapes handed-over commands (`//backlog` -> `/backlog`, `//memory foo`
+     -> `/memory foo`, `//face settings` -> `/face settings`), while unrelated `//...`
+     text (`// comment`, `//other`) goes to the session verbatim.
+  4. F5 and F4 also hand over while the tool-detail reader pane (`openTool`) is open.
+  5. Without a listener (no helm, or older helm lacking `ship:backlog`/`ship:memcore`),
+     F4 and F5 report "nothing in this pi session answers it", while typed `/backlog`
+     and `/memory` fall through to the session's agent as normal prompts.
+  6. Interaction with docked questions (#181): F4 and F5 while a question is docked
      do not yank away the dialog, and F5 opened during a slow GET /elicitations
      defers the question until F5 closes.
 """
@@ -298,6 +302,7 @@ export default function (pi: ExtensionAPI) {
   pi.events.on("ship:sound", (ask: any) => showOverlay(ask, "SOUND_HANDOVER_SCREEN"));
   pi.events.on("ship:backlog", (ask: any) => showOverlay(ask, "BACKLOG_HANDOVER_SCREEN"));
   pi.events.on("ship:memcore", (ask: any) => showOverlay(ask, "MEMCORE_HANDOVER_SCREEN"));
+  pi.events.on("ship:face", (ask: any) => showOverlay(ask, "FACE_HANDOVER_SCREEN"));
 }
 """
 
@@ -413,47 +418,68 @@ def main():
         out_back4 = pump(0.8)
         check("Esc closes F4 handover and returns to session view", "CONVERSATION_MARKER_READY" in out_back4 and "enter send" in out_back4)
 
-        # /sound with args hands over without sending prompt
-        send("/sound 50\r")
+        # Exact /sound, /backlog, /memory, and single-line /face settings hand over without sending prompt
+        send("/sound\r")
         out_snd = pump(0.8)
-        check("/sound 50 hands over with args and sends no prompt", "SOUND_HANDOVER_SCREEN args=50" in out_snd and len(ms.posts) == 0, str(ms.posts))
+        check("/sound hands over to ship:sound and sends no prompt", "SOUND_HANDOVER_SCREEN" in out_snd and len(ms.posts) == 0, str(ms.posts))
         send("\x1b")
         pump(0.6)
 
-        # /backlog and /backlog 201 hand over on ship:backlog without sending prompt
         send("/backlog\r")
         out_bl = pump(0.8)
         check("/backlog hands over to ship:backlog and sends no prompt", "BACKLOG_HANDOVER_SCREEN" in out_bl and len(ms.posts) == 0, str(ms.posts))
         send("\x1b")
         pump(0.6)
-        send("/backlog 201\r")
-        out_bl_arg = pump(0.8)
-        check("/backlog 201 hands over with args and sends no prompt", "BACKLOG_HANDOVER_SCREEN args=201" in out_bl_arg and len(ms.posts) == 0, str(ms.posts))
-        send("\x1b")
-        pump(0.6)
 
-        # /memory and /memory bridge hand over on ship:memcore without sending prompt
         send("/memory\r")
         out_mem_bare = pump(0.8)
         check("/memory hands over to ship:memcore and sends no prompt", "MEMCORE_HANDOVER_SCREEN" in out_mem_bare and len(ms.posts) == 0, str(ms.posts))
         send("\x1b")
         pump(0.6)
-        send("/memory bridge\r")
-        out_mem_arg = pump(0.8)
-        check("/memory bridge hands over with args and sends no prompt", "MEMCORE_HANDOVER_SCREEN args=bridge" in out_mem_arg and len(ms.posts) == 0, str(ms.posts))
+
+        send("/face settings\r")
+        out_face = pump(0.8)
+        check("/face settings hands over with args and sends no prompt", "FACE_HANDOVER_SCREEN args=settings" in out_face and len(ms.posts) == 0, str(ms.posts))
         send("\x1b")
         pump(0.6)
 
-        # Prefix-colliding commands are NOT swallowed; sent as prompts to session
-        for idx, cmd_text in enumerate(["/backlog-item", "/memory-leak", "/soundboard"], start=1):
-            send(f"{cmd_text}\r")
+        # Prompts with trailing args on no-arg helm commands, // escapes, unrelated //, and prefix collisions go to session
+        expected_prompts = [
+            ("/backlog pick up #205", "/backlog pick up #205"),
+            ("/memory check X", "/memory check X"),
+            ("/sound 50", "/sound 50"),
+            ("//backlog", "/backlog"),
+            ("//memory check Y", "/memory check Y"),
+            ("//face settings", "/face settings"),
+            ("// comment verbatim", "// comment verbatim"),
+            ("/backlog-item", "/backlog-item"),
+            ("/memory-leak", "/memory-leak"),
+            ("/soundboard", "/soundboard"),
+        ]
+        for idx, (typed, want_text) in enumerate(expected_prompts, start=1):
+            send(f"{typed}\r")
             pump(0.8)
             prompt_posts = [p for p in ms.posts if p[0].endswith("/prompt")]
             check(
-                f"{cmd_text} is sent to session as a normal prompt",
-                len(prompt_posts) == idx and prompt_posts[idx - 1][1].get("text") == cmd_text,
-                str(prompt_posts),
+                f"{typed!r} sends {want_text!r} to session",
+                len(prompt_posts) == idx and prompt_posts[idx - 1][1].get("text") == want_text,
+                str(prompt_posts[-1:] if prompt_posts else []),
             )
+
+        # Multi-line prompt pasted with bracketed paste starting with /face settings is NOT swallowed
+        multiline_prompt = "/face settings\nsecond line for agent"
+        send(f"\x1b[200~{multiline_prompt}\x1b[201~")
+        pump(0.4)
+        send("\r")
+        out_ml = pump(0.8)
+        prompt_posts = [p for p in ms.posts if p[0].endswith("/prompt")]
+        check(
+            "Multi-line /face settings prompt goes to session untouched",
+            "FACE_HANDOVER_SCREEN" not in out_ml
+            and len(prompt_posts) == len(expected_prompts) + 1
+            and prompt_posts[-1][1].get("text") == multiline_prompt,
+            str(prompt_posts[-1:] if prompt_posts else []),
+        )
 
         # Open tool detail pane (Ctrl+O), verify F5 and F4 hand over there too
         send("\x0f")  # Ctrl+O
@@ -492,7 +518,8 @@ def main():
         cleanup()
         ms.close()
 
-    # 2. No listener loaded (no helm / older helm): F5, F4, /backlog, /memory note "nothing in this pi session answers it" and send no prompt
+    # 2. No listener loaded (no helm / older helm): F5 and F4 note "nothing in this pi session answers it",
+    #    while typed /backlog and /memory fall through to the session's agent as normal prompts.
     ms = MockServer()
     pump, send, cleanup = run_pi(ms, rows=24, cols=120, extra_ext_code=None)
     try:
@@ -505,10 +532,24 @@ def main():
         check("F4 without helm writes nothing-answers note", "F4: nothing in this pi session answers it" in out_no4)
         send("/backlog\r")
         out_nobl = pump(0.8)
-        check("/backlog without helm writes nothing-answers note and sends no prompt", "/backlog: nothing in this pi session answers it" in out_nobl and len(ms.posts) == 0, str(ms.posts))
+        prompt_posts = [p for p in ms.posts if p[0].endswith("/prompt")]
+        check(
+            "/backlog without helm falls through to session as prompt",
+            "/backlog: nothing in this pi session answers it" not in out_nobl
+            and len(prompt_posts) == 1
+            and prompt_posts[0][1].get("text") == "/backlog",
+            str(prompt_posts),
+        )
         send("/memory\r")
         out_nomem = pump(0.8)
-        check("/memory without helm writes nothing-answers note and sends no prompt", "/memory: nothing in this pi session answers it" in out_nomem and len(ms.posts) == 0, str(ms.posts))
+        prompt_posts = [p for p in ms.posts if p[0].endswith("/prompt")]
+        check(
+            "/memory without helm falls through to session as prompt",
+            "/memory: nothing in this pi session answers it" not in out_nomem
+            and len(prompt_posts) == 2
+            and prompt_posts[1][1].get("text") == "/memory",
+            str(prompt_posts),
+        )
     finally:
         cleanup()
         ms.close()
