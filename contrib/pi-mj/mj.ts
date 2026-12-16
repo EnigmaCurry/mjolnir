@@ -131,14 +131,19 @@ import {
 import {
   aboardSubagents,
   entrySpeakerLabel,
+  findSubagentHitAtPoint,
+  formatReturnHint,
   LOCAL_POST_POLL_MS,
   MAX_ABOARD_SUBAGENT_ROWS,
   nextSubagentExpiryMs,
-  renderThreadHeader,
+  renderThreadHeaderWithHits,
   resolveSessionOfficer,
+  sessionDisplayLabel,
   shouldPollLocalPosts,
+  ThreadReturnStack,
   type AboardSubagentsResult,
   type ShipOfficer,
+  type SubagentHit,
 } from "./header.ts";
 import { foldChildren, foldText, isInactive, orderRows, stampRows, type Stamps } from "./order.ts";
 import {
@@ -650,6 +655,19 @@ export default function (pi: ExtensionAPI) {
    */
   let live = true;
   let attached: Attached | undefined;
+  /** Stack of parent views to return to on Esc after clicking into a sub-agent header row. */
+  const returnStack = new ThreadReturnStack();
+  /** Sanitized display label for a session in return-stack hints and status notes. */
+  const returnLabelOf = (id: string, fallbackTitle?: string): string => {
+    const r = sessions.get(id);
+    const o = officerOf(id);
+    return sessionDisplayLabel({
+      id,
+      officerTitle: o?.title,
+      taskName: r?.subagent_task_name,
+      title: r?.title ?? fallbackTitle,
+    });
+  };
   /** Each session's newest conversation sequence, from the feed. */
   const versions = new Map<string, number>();
   /** Redraws the open map, when one is open. */
@@ -2881,10 +2899,12 @@ export default function (pi: ExtensionAPI) {
     id: string,
     offer = true,
     restored?: { committedThrough: number },
+    opts?: { keepReturnStack?: boolean; initialFlash?: { text: string; tone?: "accent" | "warning" | "error" } },
   ): Promise<void> {
+    if (!opts?.keepReturnStack) returnStack.clear();
     await attachTo(ctx, id, offer, restored);
     // Its own view, over pi's chat, until popped out of (it goes on in the background).
-    if (THREAD_VIEW && attached?.id === id) showThread(ctx);
+    if (THREAD_VIEW && attached?.id === id) showThread(ctx, opts?.initialFlash);
   }
 
   async function attachTo(
@@ -4555,7 +4575,17 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  function showThread(ctx: ExtensionContext): void {
+  type ThreadExit =
+    | { kind: "back" }
+    | { kind: "detach" }
+    | { kind: "map" }
+    | { kind: "gone" }
+    | { kind: "subagent"; id: string; name: string };
+
+  function showThread(
+    ctx: ExtensionContext,
+    initialFlash?: { text: string; tone?: "accent" | "warning" | "error" },
+  ): void {
     const a = attached;
     if (!ctx.hasUI || !a || threadClose) return;
     let closed = false;
@@ -4569,7 +4599,7 @@ export default function (pi: ExtensionAPI) {
         overlayGate.mount(h);
       },
     };
-    const done = ctx.ui.custom<"back" | "map" | "gone">((tui, theme, keybindings, finish) => {
+    const done = ctx.ui.custom<ThreadExit>((tui, theme, keybindings, finish) => {
       const editorTheme: EditorTheme = {
         borderColor: (t: string) => theme.fg("accent", t),
         selectList: {
@@ -4600,6 +4630,7 @@ export default function (pi: ExtensionAPI) {
       let detailCloseHit: { screenY: number; startX: number; endX: number } | null = null;
       let visibleToolHits: ScreenToolHit[] = [];
       let visibleAttentionHits: AttentionHit[] = [];
+      let visibleSubagentHits: SubagentHit[] = [];
       let allThreadTools: ToolCallRef[] = [];
       let toolPlacements: BodyToolPlacement[] = [];
       let lastBodyLength = 0;
@@ -4648,6 +4679,17 @@ export default function (pi: ExtensionAPI) {
         flashTimer.unref?.();
         tui.requestRender();
       };
+      if (initialFlash) {
+        flash = { text: cleanLine(initialFlash.text), tone: initialFlash.tone ?? "warning" };
+        flashTimer = setTimeout(() => {
+          flashTimer = undefined;
+          if (!closed) {
+            flash = undefined;
+            tui.requestRender();
+          }
+        }, 4000);
+        flashTimer.unref?.();
+      }
       type ActiveDockedDialog = {
         desiredRows(width: number): number;
         render(
@@ -4911,7 +4953,7 @@ export default function (pi: ExtensionAPI) {
         },
       };
 
-      const end = (how: "back" | "map" | "gone") => {
+      const end = (how: ThreadExit) => {
         if (closed) return;
         closed = true;
         headerClock.stop();
@@ -4931,11 +4973,12 @@ export default function (pi: ExtensionAPI) {
       };
       threadDialogHost = dialogHost;
       threadRedraw = () => tui.requestRender();
-      threadClose = () => end("gone");
+      threadClose = () => end({ kind: "gone" });
       // The console's own session (MJ_PI_ROOT): there is no pi to go back to.
-      const atHome = a.id === ROOT;
+      const atHome = Boolean(ROOT && a.id === ROOT);
+      if (atHome) returnStack.clear();
       const quit = (): void => {
-        end("gone");
+        end({ kind: "gone" });
         ctx.shutdown();
       };
       const onScrollPastTop = (): TopScrollAction => {
@@ -5096,7 +5139,7 @@ export default function (pi: ExtensionAPI) {
           tui.requestRender();
           return;
         }
-        if (attached !== a) return end("gone");
+        if (attached !== a) return end({ kind: "gone" });
         // /copy preserves the current scroll position so reading older replies is uninterrupted.
         if (parseCopyCommand(text)) {
           tui.requestRender();
@@ -5105,15 +5148,19 @@ export default function (pi: ExtensionAPI) {
         scroll = 0;
         tui.requestRender();
         if (atHome && ["/quit", "/exit"].includes(text)) return quit();
-        if (["/detach", "/back", "/mj detach", "/exit"].includes(text)) {
+        if (["/detach", "/mj detach"].includes(text)) {
           if (atHome) return void note(["this is the console's own session: /quit (or Ctrl+D) ends the console, and it goes on"]);
-          return end("back");
+          return end({ kind: "detach" });
+        }
+        if (["/back", "/exit"].includes(text)) {
+          if (atHome) return void note(["this is the console's own session: /quit (or Ctrl+D) ends the console, and it goes on"]);
+          return end({ kind: "back" });
         }
         // pi's own /reload, not the session's: the view closed first, then
         // pi reloads as its /reload does (through `/mj reload`, since only a
         // command's context can reload pi). A console comes back home after.
         if (text === "/reload" || text === "/mj reload") {
-          end("gone");
+          end({ kind: "gone" });
           return void pi.sendUserMessage("/mj reload", { expandPromptTemplates: true });
         }
         // /new, /reset and /clear mean what they mean at pi's prompt: a fresh
@@ -5127,7 +5174,7 @@ export default function (pi: ExtensionAPI) {
         if (text === "/attention" || text.startsWith("/attention ")) return void showHiddenAttention(ctx, text.slice(10).trim(), showFlash);
         if (text === "/mj attention" || text.startsWith("/mj attention ")) return void showHiddenAttention(ctx, text.slice(13).trim(), showFlash);
         if (text === "/unhide" || text === "/mj unhide") return void showHiddenAttention(ctx, "show", showFlash);
-        if (text === "/map" || text === "/mj") return end("map");
+        if (text === "/map" || text === "/mj") return end({ kind: "map" });
         // Escape for handed-over commands (`//backlog` -> `/backlog`, etc.,
         // keeping arguments); any other `//...` text goes to the session verbatim.
         const escapedHandover = unescapeHandoverCommand(value);
@@ -5217,6 +5264,7 @@ export default function (pi: ExtensionAPI) {
             detailMaxScroll = overlay.maxScroll;
             detailCloseHit = overlay.closeHit;
             visibleAttentionHits = [];
+            visibleSubagentHits = [];
             editorStartRow = rows;
             editorHeight = 0;
             return overlay.lines;
@@ -5286,7 +5334,7 @@ export default function (pi: ExtensionAPI) {
                   }),
                 }
               : cachedAboard;
-          const headerLines = renderThreadHeader({
+          const renderedHeader = renderThreadHeaderWithHits({
             sessionId: a.id,
             sessionTitle: a.title,
             phase: phase(row),
@@ -5296,10 +5344,12 @@ export default function (pi: ExtensionAPI) {
             workTime: { turn: ownSnap.turnText, total: ownSnap.totalText, tokens: ownSnap.tokensText },
             aboard: aboardWithTimes,
             width,
+            clickable: !activeDialog && !overlayGate.isHidden && !dockFlowHold.isHeld,
             theme,
             truncate: truncateToWidth,
             measure: visibleWidth,
           });
+          const headerLines = renderedHeader.lines;
           const rule = theme.fg("dim", "─".repeat(width));
           // The conversation, from its last context clear (with any earlier pages loaded on demand).
           const body: string[] = [];
@@ -5431,6 +5481,7 @@ export default function (pi: ExtensionAPI) {
             if (!canDockDialog(rows, topRows)) {
               dialogTooSmall = true;
               visibleAttentionHits = [];
+              visibleSubagentHits = [];
               visibleToolHits = [];
               editorStartRow = rows;
               editorHeight = 0;
@@ -5465,6 +5516,7 @@ export default function (pi: ExtensionAPI) {
             const dialogLines = renderedDialog.lines;
             const room = Math.max(0, rows - topRows - dialogLines.length - 2);
             visibleAttentionHits = [];
+            visibleSubagentHits = [];
             editorStartRow = rows;
             editorHeight = 0;
             dialogStartRow = topRows + room + 1;
@@ -5502,17 +5554,24 @@ export default function (pi: ExtensionAPI) {
           dialogItemHits = [];
           dialogConfirmHits = [];
           dialogScrollable = false;
-          const leave = atHome ? "/quit ends the console (it goes on)" : ROOT ? "esc or ctrl+d back to the console's session (it goes on)" : "esc or ctrl+d back to pi (it goes on)";
-          const help = flash
-            ? theme.fg(flash.tone, flash.text)
-            : theme.fg(
-                "dim",
-                `enter send · click/tab tools · alt+n dismiss · !cmd · /answer · /copy · wheel/pgup/pgdn scroll · ${leave} · F1 map · F2 rooms · F3 post · F4 backlog · F5 sound`,
-              );
+          const returnTarget = !atHome ? returnStack.peek() : undefined;
+          const returnHint = returnTarget
+            ? formatReturnHint(returnLabelOf(returnTarget.sessionId, returnTarget.title), width)
+            : "";
+          const leave = atHome
+            ? "/quit ends the console (it goes on)"
+            : ROOT
+              ? "esc or ctrl+d back to the console's session (it goes on)"
+              : "esc or ctrl+d back to pi (it goes on)";
+          const helpText = returnHint
+            ? `${returnHint} · enter send · click/tab tools · alt+n dismiss · !cmd · /answer · /copy · wheel/pgup/pgdn scroll · F1 map · F2 rooms · F3 post · F4 backlog · F5 sound`
+            : `enter send · click/tab tools · alt+n dismiss · !cmd · /answer · /copy · wheel/pgup/pgdn scroll · ${leave} · F1 map · F2 rooms · F3 post · F4 backlog · F5 sound`;
+          const help = flash ? theme.fg(flash.tone, flash.text) : theme.fg("dim", helpText);
           const showStripTopRule = strip.lines.length > 0 && rows - topRows - strip.lines.length - input.length - 2 >= 2;
           const stripBlockRows = strip.lines.length + (showStripTopRule ? 1 : 0);
           const room = Math.max(1, rows - topRows - stripBlockRows - input.length - 2);
           const attentionStartRow = topRows + room + (showStripTopRule ? 1 : 0);
+          visibleSubagentHits = renderedHeader.hits.filter((h) => h.y < rows);
           visibleAttentionHits = strip.hits.map((h) => ({ ...h, y: h.y + attentionStartRow }));
           editorStartRow = attentionStartRow + strip.lines.length + 1;
           editorHeight = input.length;
@@ -5591,6 +5650,18 @@ export default function (pi: ExtensionAPI) {
               forwardToEditor: editorMouse ? (e) => editorMouse.call(editor, e) : undefined,
               onWheel: (deltaUp) => stepScroll(deltaUp),
               onClick: (e) => {
+                if (!overlayGate.isHidden && !dockFlowHold.isHeld) {
+                  const subHit = findSubagentHitAtPoint(visibleSubagentHits, e.x, e.y);
+                  if (subHit) {
+                    if (subHit.sessionId === a.id) return false;
+                    if (!sessions.has(subHit.sessionId)) {
+                      showFlash(`${subHit.name || short(subHit.sessionId)} is no longer available`, "warning");
+                      return true;
+                    }
+                    end({ kind: "subagent", id: subHit.sessionId, name: subHit.name });
+                    return true;
+                  }
+                }
                 const attnHit = findAttentionHitAtPoint(visibleAttentionHits, e.x, e.y);
                 if (attnHit) {
                   activateAttentionHit(ctx, attnHit, showFlash);
@@ -5612,7 +5683,7 @@ export default function (pi: ExtensionAPI) {
             }
             if (matchesKey(data, "f1")) {
               closeToolDetail();
-              return end("map");
+              return end({ kind: "map" });
             }
             if (matchesKey(data, "f2")) {
               handOver("ship:rooms", "", "F2");
@@ -5719,11 +5790,11 @@ export default function (pi: ExtensionAPI) {
               tui.requestRender();
               return;
             }
-            return atHome ? undefined : end("back");
+            return atHome ? undefined : end({ kind: "back" });
           }
           // Ctrl+D on an empty line: ends the console at home, elsewhere is Esc.
-          if (matchesKey(data, "ctrl+d") && !editor.getText()) return atHome ? quit() : end("back");
-          if (matchesKey(data, "f1")) return end("map");
+          if (matchesKey(data, "ctrl+d") && !editor.getText()) return atHome ? quit() : end({ kind: "back" });
+          if (matchesKey(data, "f1")) return end({ kind: "map" });
           if (matchesKey(data, "f2")) return handOver("ship:rooms", "", "F2");
           if (matchesKey(data, "f3")) return handOver("ship:post", "", "F3", refreshPostsNow);
           if (matchesKey(data, "f4")) return handOver("ship:backlog", "", "F4");
@@ -5786,10 +5857,95 @@ export default function (pi: ExtensionAPI) {
     }, options as never);
     void Promise.resolve(done).then(async (how) => {
       // Popped out: the session goes on in the background.
-      if (how === "gone") return;
+      if (how.kind === "gone") return;
+      if (how.kind === "subagent") {
+        const targetName = cleanName(how.name) || short(how.id);
+        if (!sessions.has(how.id)) {
+          const msg = `${targetName} is no longer available`;
+          if (live && attached === a) {
+            showThread(ctx, { text: msg, tone: "warning" });
+          } else {
+            notify(ctx, `mj: ${msg}`, "warning");
+            await home(ctx);
+          }
+          return;
+        }
+        const parentEntry = { sessionId: a.id, title: returnLabelOf(a.id, a.title) };
+        const prevEntries = returnStack.entries();
+        returnStack.push(parentEntry, how.id);
+        if (attached === a) release();
+        refresh();
+        try {
+          await follow(ctx, how.id, true, undefined, { keepReturnStack: true });
+        } catch (e) {
+          const msg = `could not open ${targetName}: ${cleanLine((e as Error).message)}`;
+          returnStack.restore(prevEntries);
+          if (live && sessions.has(a.id)) {
+            await follow(ctx, a.id, false, undefined, {
+              keepReturnStack: true,
+              initialFlash: { text: msg, tone: "warning" },
+            });
+          } else {
+            notify(ctx, `mj: ${msg}`, "warning");
+            await home(ctx);
+          }
+          return;
+        }
+        if (live && attached?.id !== how.id) {
+          const msg = `${targetName} could not be attached`;
+          returnStack.restore(prevEntries);
+          if (!attached && sessions.has(a.id)) {
+            await follow(ctx, a.id, false, undefined, {
+              keepReturnStack: true,
+              initialFlash: { text: msg, tone: "warning" },
+            });
+          } else if (!attached) {
+            notify(ctx, `mj: ${msg}`, "warning");
+            await home(ctx);
+          }
+        }
+        return;
+      }
       if (attached === a) release();
       refresh();
-      if (how === "map") return openMap(ctx, a.id);
+      if (how.kind === "map") {
+        returnStack.clear();
+        return openMap(ctx, a.id);
+      }
+      if (how.kind === "detach") {
+        returnStack.clear();
+        await home(ctx);
+        return;
+      }
+      // how.kind === "back": pop back to the nearest surviving parent if opened via sub-agent click.
+      const popped = returnStack.popSurviving((id) => sessions.has(id));
+      if (popped.target) {
+        const skippedNote =
+          popped.skipped.length > 0
+            ? `${popped.skipped.map((s) => s.title).join(", ")} ${popped.skipped.length === 1 ? "is" : "are"} gone`
+            : undefined;
+        const target = popped.target;
+        try {
+          await follow(ctx, target.sessionId, target.sessionId !== ROOT, undefined, {
+            keepReturnStack: true,
+            initialFlash: skippedNote ? { text: skippedNote, tone: "warning" } : undefined,
+          });
+          return;
+        } catch (e) {
+          notify(ctx, `mj: could not return to ${target.title}: ${(e as Error).message}`, "warning");
+        }
+      } else if (popped.skipped.length > 0) {
+        const skippedNames = popped.skipped.map((s) => s.title).join(", ");
+        const msg = `${skippedNames} ${popped.skipped.length === 1 ? "is" : "are"} gone`;
+        if (ROOT && sessions.has(ROOT)) {
+          await follow(ctx, ROOT, false, undefined, {
+            keepReturnStack: false,
+            initialFlash: { text: msg, tone: "warning" },
+          });
+          return;
+        }
+        notify(ctx, `mj: ${msg}`, "warning");
+      }
       await home(ctx);
     });
   }
@@ -5927,6 +6083,7 @@ export default function (pi: ExtensionAPI) {
    * command, and reopens the map on the same session.
    */
   async function openMap(ctx: ExtensionContext, selectId?: string): Promise<void> {
+    returnStack.clear();
     await mapLoop(ctx, selectId);
     // (A console of one session: closing the map is back at that session.)
     await home(ctx);
@@ -6363,6 +6520,7 @@ export default function (pi: ExtensionAPI) {
         case "attach":
           return attach(ctx, rest.join(" "));
         case "detach":
+          returnStack.clear();
           release();
           refresh();
           return home(ctx);
@@ -6851,6 +7009,7 @@ export default function (pi: ExtensionAPI) {
       scopedRefreshTimer = undefined;
     }
     scopedFeed.stop();
+    returnStack.clear();
     threadClose?.();
     workTimes.clear();
     settings.clear();

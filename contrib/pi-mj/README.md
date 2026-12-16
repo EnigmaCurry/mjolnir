@@ -124,11 +124,18 @@ blank when unrecorded, `≥` when some turns lack usage records),
 and task title — ordered working first, then needing you,
 then just-finished, capped at 8 rows total
 (counting `… N more` inside the budget, and scaled down on small terminals so
-the conversation keeps at least 4 lines; on narrow terminals the model cell
-drops first, then the task column truncates, then time/tokens drop below 70
-columns before the name is
+the conversation keeps at least 4 lines; on narrow terminals the dim `[open]`
+click hint drops first, then the model cell drops, then the task column
+truncates, then time/tokens drop below 70 columns before the name is
 capped; with no sub-agent aboard the header is a single line; `header.ts` and
 `worktime.ts`, tried by `node --test contrib/pi-mj/header.test.ts contrib/pi-mj/worktime.test.ts`).
+Left-clicking an aboard sub-agent's row (or its `[open]` hint, outside dialogs
+and overlays; clicking `… N more`, rules, or blank space does nothing) opens
+that sub-agent's own view through the same attach path as F1's map; pressing
+`Esc` (or `Ctrl+D` on an empty line, or `/back`) returns to the parent view it
+was opened from (nested across child and grandchild views, with the help line
+naming `esc back to PARENT TITLE`, skipping any ancestor gone meanwhile), while
+views reached via F1's map or `/mj attach` keep returning straight to home/pi.
 Historical turn totals and initial token counts are seeded once per displayed
 session from Mjolnir's `/sessions/{id}/transcript` turn boundaries and
 `/sessions/{id}/usage` (omitting `role=agent` when `/usage` is non-empty,
@@ -177,6 +184,7 @@ neutralised; very large outputs are capped (500 lines / 64 KB) with a
 
 | Thread view key / mouse | What it does |
 | --- | --- |
+| Left-click an aboard sub-agent row / `[open]` | Opens that sub-agent's view (same attach path as F1's map); `Esc` (or `Ctrl+D` on an empty line) returns to the parent view it was opened from (nested across child and grandchild views) |
 | Left-click a tool chip | Opens that tool call's full command/arguments and output |
 | Left-click an attention item / `[×]` / `[× all]` | Dismisses inferred questions/notices/failures directly; opens the dialog for real forms/decisions (`[×]` dismisses Decision Cards in daemon, hides forms/review gates locally with a clickable `N hidden: /attention show` recovery line) |
 | `Alt+N` / `Alt+Shift+N` (or `/dismiss`, `/dismiss-all`, `/attention show`) | Dismisses the newest dismissible notification / dismisses all dismissible notifications / restores locally hidden items |

@@ -17,18 +17,25 @@ import {
   aboardSubagents,
   displayWidth,
   entrySpeakerLabel,
+  findSubagentHitAtPoint,
   formatModelLabel,
+  formatReturnHint,
   isSubagentAboard,
   LOCAL_POST_POLL_MS,
   localOfficerTitle,
   MAX_ABOARD_SUBAGENT_ROWS,
+  MAX_RETURN_TITLE_COLS,
   nextSubagentExpiryMs,
   PLAIN_THEME,
   renderThreadHeader,
+  renderThreadHeaderWithHits,
   resolveSessionOfficer,
   sessionAgentLabel,
+  sessionDisplayLabel,
   shouldPollLocalPosts,
+  SUBAGENT_CLICK_HINT,
   subagentStateLabel,
+  ThreadReturnStack,
   truncatePlain,
   type ShipOfficer,
   type SubagentRow,
@@ -812,7 +819,7 @@ test("mj.ts wires local officers, 15 s post throttle with immediate refresh, liv
   assert.match(src, /threadRedraw\?\.\(\)/);
   assert.match(src, /redrawOfficers\(\)/);
   assert.match(src, /stampRows\(sessions\.values\(\), stamps, Date\.now\(\)\)/);
-  assert.match(src, /renderThreadHeader\(/);
+  assert.match(src, /renderThreadHeaderWithHits\(/);
   assert.match(src, /aboardSubagents\(/);
   // 15 s throttle + immediate refresh on away change and after F3 / /post returns.
   assert.match(src, /intervalMs:\s*LOCAL_POST_POLL_MS/);
@@ -1197,4 +1204,359 @@ test("ScopedFeedStore + cleanSettings tracks live interned config_options across
   assert.ok(updatedRow?.config_options);
   assert.equal(cleanSettings(updatedRow.config_options).get("model"), "gemini-4-carbon");
   store.stop();
+});
+
+// ---------------------------------------------------------------------------
+// #203: Clickable aboard sub-agent rows, hitboxes, light affordance, & Esc stack
+// ---------------------------------------------------------------------------
+
+test("renderThreadHeaderWithHits (#203): hitboxes across widths, light [open] affordance drop priority, and blank/header/rule misses", () => {
+  const parent = "9af81c3f02e8ed26db6d9521bde86dff";
+  const rows: SubagentRow[] = [
+    subRow("sub-1", parent, {
+      title: "Run unit test suite",
+      state: "running",
+      lifecycle: "live",
+      chat_phase: "running",
+      last_activity_at_ms: T0 - 5_000,
+    }),
+    subRow("sub-2", parent, {
+      title: "Inspect shader fallback on Apple M1",
+      state: "running",
+      lifecycle: "live",
+      chat_phase: "idle",
+      attention: "needs_input",
+      last_activity_at_ms: T0 - 15_000,
+    }),
+  ];
+  const officers = new Map<string, ShipOfficer>([
+    ["sub-1", { title: "Lt. Tova Hale" }],
+    ["sub-2", { title: "Lt. Cmdr. Vesna Eskel" }],
+  ]);
+  const models = new Map<string, string>([
+    ["sub-1", "gemini-4-neon"],
+    ["sub-2", "deepseek-v4-pro"],
+  ]);
+  const aboard = aboardSubagents(rows, parent, {
+    now: T0,
+    officers,
+    shipAboard: new Set(officers.keys()),
+    workTimes: () => ({ turn: "1m", total: "4m", tokens: "12.0k" }),
+    models: (r) => models.get(r.id),
+  });
+
+  // 120 cols: [open] hint renders right-aligned in dim, row text and [open] both hit,
+  // while header line (y=0), leading indent (x<2), middle blank space, and rule (y=3) miss.
+  const tagTheme = { fg: (c: string, t: string) => `<${c}>${t}</${c}>` };
+  const wide = renderThreadHeaderWithHits({
+    sessionId: parent,
+    sessionTitle: "Glyph Construct",
+    phase: "working",
+    officer: { title: "Glyph Construct" },
+    aboard,
+    width: 120,
+    theme: PLAIN_THEME,
+  });
+  assert.equal(wide.lines.length, 3);
+  for (const line of wide.lines) {
+    assert.ok(displayWidth(line) <= 120, `overflow at 120: ${line}`);
+  }
+  assert.ok(wide.lines[1].endsWith(SUBAGENT_CLICK_HINT), `expected [open] at 120: ${wide.lines[1]}`);
+  assert.ok(wide.lines[2].endsWith(SUBAGENT_CLICK_HINT), `expected [open] at 120: ${wide.lines[2]}`);
+  // Styling check: [open] is rendered in dim.
+  const wideStyled = renderThreadHeaderWithHits({
+    sessionId: parent,
+    sessionTitle: "Glyph Construct",
+    phase: "working",
+    officer: { title: "Glyph Construct" },
+    aboard,
+    width: 120,
+    theme: tagTheme,
+    truncate: (s) => s,
+  });
+  assert.ok(wideStyled.lines[1].endsWith(`<dim>${SUBAGENT_CLICK_HINT}</dim>`));
+
+  // Header line (y=0), rule (y=3), leading indent (x=0,1), and blank gap between text and [open] all miss.
+  assert.equal(findSubagentHitAtPoint(wide.hits, 10, 0), undefined, "officer header row must not hit");
+  assert.equal(findSubagentHitAtPoint(wide.hits, 10, 3), undefined, "rule row below header must not hit");
+  assert.equal(findSubagentHitAtPoint(wide.hits, 0, 1), undefined, "leading indent col 0 must not hit");
+  assert.equal(findSubagentHitAtPoint(wide.hits, 1, 1), undefined, "leading indent col 1 must not hit");
+
+  // Row 1 content hit + [open] hit both resolve to sub-1; gap between them misses.
+  const row1Hits = wide.hits.filter((h) => h.y === 1);
+  assert.equal(row1Hits.length, 2);
+  assert.equal(findSubagentHitAtPoint(wide.hits, row1Hits[0].startX, 1)?.sessionId, "sub-1");
+  assert.equal(findSubagentHitAtPoint(wide.hits, row1Hits[0].endX - 1, 1)?.sessionId, "sub-1");
+  assert.equal(findSubagentHitAtPoint(wide.hits, row1Hits[0].endX, 1), undefined, "blank space after text must not hit");
+  assert.equal(findSubagentHitAtPoint(wide.hits, row1Hits[1].startX - 1, 1), undefined, "blank space before [open] must not hit");
+  assert.equal(findSubagentHitAtPoint(wide.hits, row1Hits[1].startX, 1)?.sessionId, "sub-1");
+  assert.equal(findSubagentHitAtPoint(wide.hits, 119, 1)?.sessionId, "sub-1");
+  assert.equal(findSubagentHitAtPoint(wide.hits, 120, 1), undefined);
+
+  // Row 2 resolves to sub-2.
+  assert.equal(findSubagentHitAtPoint(wide.hits, 4, 2)?.sessionId, "sub-2");
+  assert.equal(findSubagentHitAtPoint(wide.hits, 115, 2)?.sessionId, "sub-2");
+
+  // Narrower widths (80, 75, 60, 40): [open] drops FIRST (before model/metrics/name/state),
+  // rows remain clickable across exact rendered text, and trailing blank space misses.
+  for (const width of [80, 75, 60, 40]) {
+    const narrow = renderThreadHeaderWithHits({
+      sessionId: parent,
+      sessionTitle: "Glyph Construct",
+      phase: "working",
+      officer: { title: "Glyph Construct" },
+      aboard,
+      width,
+      theme: PLAIN_THEME,
+    });
+    for (const line of narrow.lines) {
+      assert.ok(displayWidth(line) <= width, `overflow at ${width}: ${line}`);
+    }
+    assert.equal(narrow.lines[1].includes(SUBAGENT_CLICK_HINT), false, `hint must drop first at ${width}: ${narrow.lines[1]}`);
+    const row1W = displayWidth(narrow.lines[1]);
+    assert.equal(findSubagentHitAtPoint(narrow.hits, 2, 1)?.sessionId, "sub-1");
+    assert.equal(findSubagentHitAtPoint(narrow.hits, row1W - 1, 1)?.sessionId, "sub-1");
+    if (row1W < width) {
+      assert.equal(findSubagentHitAtPoint(narrow.hits, row1W, 1), undefined, `trailing blank space at width=${width} must miss`);
+    }
+    assert.equal(findSubagentHitAtPoint(narrow.hits, 2, 2)?.sessionId, "sub-2");
+  }
+});
+
+test("renderThreadHeaderWithHits (#203): overflow line never hits, long names & wide CJK align hitboxes, and dialog disables clicks", () => {
+  const parent = "9af81c3f02e8ed26db6d9521bde86dff";
+  // 10 sub-agents with cap 8 -> 7 shown rows (y=1..7) + 1 overflow line (y=8: "  … 3 more").
+  const many = Array.from({ length: 10 }, (_, i) =>
+    subRow(`sub-${i}`, parent, {
+      title: `Task ${i}`,
+      last_activity_at_ms: T0 - i * 1_000,
+    }),
+  );
+  const aboardOverflow = aboardSubagents(many, parent, { now: T0, maxRows: MAX_ABOARD_SUBAGENT_ROWS });
+  assert.equal(aboardOverflow.shown.length, 7);
+  assert.equal(aboardOverflow.overflow, 3);
+
+  const rendered = renderThreadHeaderWithHits({
+    sessionId: parent,
+    sessionTitle: "Glyph Construct",
+    phase: "idle",
+    officer: { title: "Glyph Construct" },
+    aboard: aboardOverflow,
+    width: 80,
+    theme: PLAIN_THEME,
+  });
+  assert.equal(rendered.lines.length, 9); // y=0 header, y=1..7 rows, y=8 overflow
+  assert.equal(rendered.lines[8], "  … 3 more");
+  for (let i = 0; i < 7; i++) {
+    assert.equal(findSubagentHitAtPoint(rendered.hits, 4, i + 1)?.sessionId, `sub-${i}`);
+  }
+  // Clicking anywhere on the overflow line ("  … 3 more") does nothing.
+  for (let x = 0; x < 80; x++) {
+    assert.equal(findSubagentHitAtPoint(rendered.hits, x, 8), undefined, `overflow line col ${x} must not hit`);
+  }
+
+  // Long names & wide CJK/emoji at narrow width (50 cols): hitbox endX equals displayWidth(line).
+  const wideRows: SubagentRow[] = [
+    subRow("long-1", parent, { title: "日本語タスクのテスト", last_activity_at_ms: T0 - 1_000 }),
+    subRow("long-2", parent, { title: "Second task", last_activity_at_ms: T0 - 2_000 }),
+  ];
+  const wideAboard = aboardSubagents(wideRows, parent, {
+    now: T0,
+    officers: new Map<string, ShipOfficer>([
+      ["long-1", { title: "Lt. Commander Very Long Officer Name 🚀太郎 Exceeding Cap" }],
+      ["long-2", { title: "Lt. Bo" }],
+    ]),
+    shipAboard: new Set(["long-1", "long-2"]),
+  });
+  const narrowLong = renderThreadHeaderWithHits({
+    sessionId: parent,
+    sessionTitle: "Glyph Construct",
+    phase: "idle",
+    officer: { title: "Glyph Construct" },
+    aboard: wideAboard,
+    width: 50,
+    theme: PLAIN_THEME,
+  });
+  for (let i = 0; i < 2; i++) {
+    const lineW = displayWidth(narrowLong.lines[i + 1]);
+    assert.ok(lineW <= 50);
+    const hit = findSubagentHitAtPoint(narrowLong.hits, lineW - 1, i + 1);
+    assert.equal(hit?.sessionId, `long-${i + 1}`);
+    if (lineW < 50) {
+      assert.equal(findSubagentHitAtPoint(narrowLong.hits, lineW, i + 1), undefined);
+    }
+  }
+
+  // During a dialog (clickable: false): no [open] hint and zero hitboxes even when sub-agents are shown.
+  const duringDialog = renderThreadHeaderWithHits({
+    sessionId: parent,
+    sessionTitle: "Glyph Construct",
+    phase: "idle",
+    officer: { title: "Glyph Construct" },
+    aboard: aboardOverflow,
+    width: 120,
+    clickable: false,
+    theme: PLAIN_THEME,
+  });
+  assert.equal(duringDialog.hits.length, 0);
+  for (const line of duringDialog.lines) {
+    assert.equal(line.includes(SUBAGENT_CLICK_HINT), false);
+  }
+});
+
+test("renderThreadHeaderWithHits (#203): click after reorder between draw and click hits the session drawn at that row", () => {
+  const parent = "parent-1";
+  const rowA = subRow("sub-a", parent, {
+    title: "Alpha task",
+    state: "running",
+    lifecycle: "live",
+    chat_phase: "running",
+    last_activity_at_ms: T0 - 1_000, // newer -> drawn on row 1
+  });
+  const rowB = subRow("sub-b", parent, {
+    title: "Beta task",
+    state: "running",
+    lifecycle: "live",
+    chat_phase: "running",
+    last_activity_at_ms: T0 - 10_000, // older -> drawn on row 2
+  });
+  const frame1Aboard = aboardSubagents([rowA, rowB], parent, { now: T0 });
+  assert.deepEqual(
+    frame1Aboard.shown.map((s) => s.id),
+    ["sub-a", "sub-b"],
+  );
+  const frame1 = renderThreadHeaderWithHits({
+    sessionId: parent,
+    sessionTitle: "Parent",
+    phase: "working",
+    aboard: frame1Aboard,
+    width: 100,
+    theme: PLAIN_THEME,
+  });
+
+  // Before the click arrives, sub-a finishes (moves down) and sub-b stays working (moves up to index 0).
+  const rowAFinished = { ...rowA, state: "parked", chat_phase: "idle" as const, last_activity_at_ms: T0 + 1_000 };
+  const frame2Aboard = aboardSubagents([rowAFinished, rowB], parent, { now: T0 + 1_000 });
+  assert.deepEqual(
+    frame2Aboard.shown.map((s) => s.id),
+    ["sub-b", "sub-a"],
+  );
+
+  // Clicking row 1 against the last-drawn frame1 hitboxes MUST still open sub-a (not sub-b)!
+  assert.equal(findSubagentHitAtPoint(frame1.hits, 4, 1)?.sessionId, "sub-a");
+  assert.equal(findSubagentHitAtPoint(frame1.hits, 4, 2)?.sessionId, "sub-b");
+});
+
+test("ThreadReturnStack (#203): child, grandchild, Esc twice, parent gone meanwhile, other routes clear, and cycle/restore safety", () => {
+  const stack = new ThreadReturnStack();
+  assert.equal(stack.depth, 0);
+  assert.equal(stack.peek(), undefined);
+
+  // Root -> click Child -> click Grandchild
+  stack.push({ sessionId: "root", title: "Glyph Construct" }, "child");
+  assert.equal(stack.depth, 1);
+  assert.equal(stack.peek()?.sessionId, "root");
+
+  stack.push({ sessionId: "child", title: "Lt. Tova Hale" }, "grandchild");
+  assert.equal(stack.depth, 2);
+  assert.equal(stack.peek()?.sessionId, "child");
+
+  // Esc #1 from Grandchild -> returns to Child
+  const aliveAll = new Set(["root", "child", "grandchild"]);
+  const esc1 = stack.popSurviving((id) => aliveAll.has(id));
+  assert.equal(esc1.target?.sessionId, "child");
+  assert.equal(esc1.skipped.length, 0);
+  assert.equal(stack.depth, 1);
+  assert.equal(stack.peek()?.sessionId, "root");
+
+  // Esc #2 from Child -> returns to Root
+  const esc2 = stack.popSurviving((id) => aliveAll.has(id));
+  assert.equal(esc2.target?.sessionId, "root");
+  assert.equal(esc2.skipped.length, 0);
+  assert.equal(stack.depth, 0);
+
+  // Parent gone meanwhile: Root -> Child -> Grandchild, then Child is destroyed.
+  stack.push({ sessionId: "root", title: "Glyph Construct" }, "child");
+  stack.push({ sessionId: "child", title: "Lt. Tova Hale" }, "grandchild");
+  const aliveNoChild = new Set(["root", "grandchild"]);
+  const skipChild = stack.popSurviving((id) => aliveNoChild.has(id));
+  assert.equal(skipChild.target?.sessionId, "root");
+  assert.deepEqual(
+    skipChild.skipped.map((s) => s.sessionId),
+    ["child"],
+  );
+  assert.equal(stack.depth, 0);
+
+  // All ancestors gone meanwhile: returns undefined target with skipped list.
+  stack.push({ sessionId: "p1", title: "Parent One" }, "c1");
+  stack.push({ sessionId: "c1", title: "Child One" }, "g1");
+  const allGone = stack.popSurviving(() => false);
+  assert.equal(allGone.target, undefined);
+  assert.deepEqual(
+    allGone.skipped.map((s) => s.sessionId),
+    ["c1", "p1"],
+  );
+  assert.equal(stack.depth, 0);
+
+  // Leaving by another route (F1 map, /mj attach, /mj detach) clears the stack cleanly.
+  stack.push({ sessionId: "root", title: "Glyph Construct" }, "child");
+  stack.push({ sessionId: "child", title: "Lt. Tova Hale" }, "grandchild");
+  stack.clear();
+  assert.equal(stack.depth, 0);
+  assert.equal(stack.peek(), undefined);
+
+  // Cycle protection & restore rollback on failed attach.
+  stack.push({ sessionId: "root", title: "Glyph Construct" }, "child");
+  stack.push({ sessionId: "child", title: "Lt. Tova Hale" }, "grandchild");
+  const saved = stack.entries();
+  // Navigating back to an ancestor already in stack truncates cleanly instead of looping.
+  stack.push({ sessionId: "grandchild", title: "Ens. Kor" }, "root");
+  assert.equal(stack.depth, 0);
+  // Restore brings the exact prior stack back (e.g. if attach fails).
+  stack.restore(saved);
+  assert.deepEqual(
+    stack.entries().map((e) => e.sessionId),
+    ["root", "child"],
+  );
+  // Self-navigation is ignored.
+  stack.push({ sessionId: "grandchild", title: "Ens. Kor" }, "grandchild");
+  assert.equal(stack.depth, 2);
+});
+
+test("formatReturnHint and sessionDisplayLabel (#203): sanitize hostile titles and truncate cleanly", () => {
+  const hostile = `${ESC}]52;c;evil\x07Lt. ${ESC}[31mTova\n\r\u202eHale with a very long session title exceeding cap`;
+  const label = sessionDisplayLabel({ id: "abcdef123456", officerTitle: hostile });
+  assert.equal(CONTROL_ONE_LINE.test(label), false);
+  assert.equal(label.includes("evil"), false);
+
+  const hint = formatReturnHint(hostile);
+  assert.equal(CONTROL_ONE_LINE.test(hint), false);
+  assert.ok(hint.startsWith("esc back to "));
+  assert.ok(displayWidth(hint) <= displayWidth("esc back to ") + MAX_RETURN_TITLE_COLS);
+  assert.ok(hint.endsWith("…"));
+
+  // Narrow terminal cap shrinks title further cleanly.
+  const tight = formatReturnHint("Glyph Construct Long Name", 24);
+  assert.ok(displayWidth(tight) <= 24, `tight hint overflowed 24: ${tight}`);
+  assert.ok(tight.startsWith("esc back to "));
+
+  // Fallback chain: officerTitle -> taskName -> title -> short id.
+  assert.equal(sessionDisplayLabel({ id: "12345678abcd", officerTitle: "Lt. Hale", taskName: "task", title: "title" }), "Lt. Hale");
+  assert.equal(sessionDisplayLabel({ id: "12345678abcd", taskName: "build-worker", title: "title" }), "build-worker");
+  assert.equal(sessionDisplayLabel({ id: "12345678abcd", title: "lab" }), "lab");
+  assert.equal(sessionDisplayLabel({ id: "12345678abcd" }), "12345678");
+  assert.equal(formatReturnHint(""), "esc back to parent");
+});
+
+test("mj.ts wires clickable sub-agent rows, dialog/overlay suppression, and Esc return stack (#203)", () => {
+  const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "mj.ts"), "utf8");
+  assert.match(src, /const returnStack = new ThreadReturnStack\(\)/);
+  assert.match(src, /renderThreadHeaderWithHits\(/);
+  assert.match(src, /clickable:\s*!activeDialog && !overlayGate\.isHidden && !dockFlowHold\.isHeld/);
+  assert.match(src, /findSubagentHitAtPoint\(visibleSubagentHits, e\.x, e\.y\)/);
+  assert.match(src, /formatReturnHint\(returnLabelOf\(/);
+  assert.match(src, /returnStack\.popSurviving\(/);
+  assert.match(src, /if \(!opts\?\.keepReturnStack\) returnStack\.clear\(\)/);
+  // Dialog and tool overlay branches clear visibleSubagentHits just like visibleAttentionHits.
+  assert.ok((src.match(/visibleSubagentHits = \[\];/g) ?? []).length >= 3);
 });

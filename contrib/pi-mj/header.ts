@@ -62,9 +62,16 @@ export const MAX_SUBAGENT_NAME_COL = 28;
 export const MIN_TIMES_WIDTH = 70;
 
 const SUBAGENT_LEAD = "  ↳ ";
+const SUBAGENT_LEAD_INDENT = "  ";
 const SUBAGENT_GUTTER = "  ";
 /** Minimum task-column width to aim for before dropping times or capping an overly long name column. */
 const MIN_SUBAGENT_TASK_COL = 12;
+/** Quiet dim hint shown right-aligned on clickable sub-agent rows when width allows; drops first when narrow. */
+export const SUBAGENT_CLICK_HINT = "[open]";
+/** Minimum task-column width preserved when deciding whether room remains for the click hint. */
+const MIN_SUBAGENT_TASK_COL_FOR_HINT = 20;
+/** Default max display width for a parent title in the "esc back to PARENT TITLE" hint. */
+export const MAX_RETURN_TITLE_COLS = 28;
 
 export interface LocalPostPollOptions {
   now: number;
@@ -558,20 +565,23 @@ export function truncatePlain(line: string, width: number): string {
   return `${out}…`;
 }
 
-/**
- * Render the thread view's header line:
- *   `◆ WHO · MODEL · HOST · ID8 TITLE → PHASE · times · tokens · PLACE`
- * plus an aligned table (name, optional model, state, time, tokens, task) for
- * aboard sub-agents (and an optional "… N more" line when capped).
- *
- * On narrow terminals:
- * - Head line: `TITLE` truncates/drops first, then `PLACE`, then `ID8`, keeping
- *   `WHO`, `MODEL`, `HOST`, and `PHASE` longest.
- * - Sub-agent rows: `model` drops first when narrow, then `task` truncates,
- *   then `time`/`tokens` drop (below `MIN_TIMES_WIDTH` or before `name` would
- *   be capped), then `name` caps before `state` is ever cut.
- */
-export function renderThreadHeader(opts: {
+export interface SubagentHit {
+  /** 0-based row relative to the start of the header (screen Y when header starts at row 0). */
+  y: number;
+  startX: number;
+  endX: number;
+  /** Session ID of the sub-agent drawn at this row on this frame. */
+  sessionId: string;
+  /** Sanitized display name drawn at this row on this frame. */
+  name: string;
+}
+
+export interface RenderedThreadHeader {
+  lines: string[];
+  hits: SubagentHit[];
+}
+
+export interface RenderThreadHeaderOptions {
   sessionId: string;
   sessionTitle: string;
   phase: string;
@@ -583,14 +593,41 @@ export function renderThreadHeader(opts: {
   workTime?: HeaderWorkTime;
   aboard: AboardSubagentsResult;
   width: number;
+  /** Screen Y offset of the header's row 0 (default 0). */
+  screenYOffset?: number;
+  /**
+   * Whether sub-agent rows are clickable on this frame: emits per-row hitboxes
+   * bound to the rendered sessions and shows the quiet dim `[open]` hint when
+   * width allows (dropping the hint first when narrow). Set to `false` while a
+   * dialog or overlay owns the screen.
+   */
+  clickable?: boolean;
   theme?: HeaderTheme;
   truncate?: TruncateFn;
   measure?: MeasureFn;
-}): string[] {
+}
+
+/**
+ * Render the thread view's header line:
+ *   `◆ WHO · MODEL · HOST · ID8 TITLE → PHASE · times · tokens · PLACE`
+ * plus an aligned table (name, optional model, state, time, tokens, task) for
+ * aboard sub-agents (and an optional "… N more" line when capped), along with
+ * exact column hitboxes keyed to the sub-agent drawn at each row.
+ *
+ * On narrow terminals:
+ * - Head line: `TITLE` truncates/drops first, then `PLACE`, then `ID8`, keeping
+ *   `WHO`, `MODEL`, `HOST`, and `PHASE` longest.
+ * - Sub-agent rows: click hint `[open]` drops first, then `model` drops, then
+ *   `task` truncates, then `time`/`tokens` drop (below `MIN_TIMES_WIDTH` or
+ *   before `name` would be capped), then `name` caps before `state` is ever cut.
+ */
+export function renderThreadHeaderWithHits(opts: RenderThreadHeaderOptions): RenderedThreadHeader {
   const theme = opts.theme ?? PLAIN_THEME;
   const truncate = opts.truncate ?? truncatePlain;
   const measure = opts.measure ?? displayWidth;
   const width = Math.max(1, Math.trunc(opts.width));
+  const yOff = opts.screenYOffset ?? 0;
+  const clickable = opts.clickable ?? true;
 
   const who = sessionAgentLabel(opts.officer);
   const model = formatModelLabel(opts.model);
@@ -662,6 +699,7 @@ export function renderThreadHeader(opts: {
   const head = theme.fg("accent", `◆ ${who}`) + theme.fg("dim", buildDimPart(showPlace, showId, fittedTitle));
 
   const lines = [truncate(head, width)];
+  const hits: SubagentHit[] = [];
   if (opts.aboard.shown.length > 0) {
     const cells = opts.aboard.shown.map((sub) => {
       const name = cleanName(sub.name);
@@ -674,6 +712,7 @@ export function renderThreadHeader(opts: {
       const task = cleanName(sub.task);
       const nameColor = sub.bucket === SUBAGENT_FINISHED && sub.state.tone !== "error" ? "muted" : "accent";
       return {
+        id: sub.id,
         name,
         model: subModel,
         stateText,
@@ -692,6 +731,7 @@ export function renderThreadHeader(opts: {
     });
 
     const leadW = measure(SUBAGENT_LEAD);
+    const leadIndentW = measure(SUBAGENT_LEAD_INDENT);
     const gutterW = measure(SUBAGENT_GUTTER);
     const maxName = Math.max(...cells.map((c) => c.nameW));
     const maxModel = Math.max(...cells.map((c) => c.modelW));
@@ -717,7 +757,7 @@ export function renderThreadHeader(opts: {
     const shownTokensCol = showMetrics ? maxTokens : 0;
     const effectiveMetricsW = showMetrics ? metricsExtraW : 0;
 
-    // Sub-agent model is the first cell dropped when narrow: only shown when it fits
+    // Sub-agent model is the first data cell dropped when narrow: only shown when it fits
     // alongside name, state, active metrics, and the minimum task column without crowding.
     const modelExtraW = hasModel ? gutterW + maxModel : 0;
     const showModel =
@@ -750,15 +790,38 @@ export function renderThreadHeader(opts: {
       }
     }
 
+    // Quiet click affordance (`[open]`): drops first whenever width is short,
+    // before model, metrics, name, or short/readable task columns are affected.
+    const hintW = measure(SUBAGENT_CLICK_HINT);
+    const hintExtraW = gutterW + hintW;
+    let showClickHint = false;
+    if (clickable && (!hasMetrics || showMetrics) && (!hasModel || showModel) && nameCol === maxName) {
+      const fixedW = leadW + nameCol + effectiveModelW + gutterW + stateCol + effectiveMetricsW;
+      if (hasAnyTask) {
+        const availTaskWithHint = width - (fixedW + gutterW + hintExtraW);
+        const requiredTask = Math.min(maxTask, MIN_SUBAGENT_TASK_COL_FOR_HINT);
+        if (availTaskWithHint >= requiredTask) {
+          showClickHint = true;
+          taskCol = Math.min(maxTask, availTaskWithHint);
+        }
+      } else if (fixedW + hintExtraW <= width) {
+        showClickHint = true;
+      }
+    }
+
     for (const cell of cells) {
+      const rowY = yOff + lines.length;
       const fittedName = cell.nameW > nameCol ? truncate(cell.name, nameCol) : cell.name;
-      const namePad = " ".repeat(Math.max(0, nameCol - measure(fittedName)));
+      const fittedNameW = measure(fittedName);
+      const namePadCount = Math.max(0, nameCol - fittedNameW);
+      const namePad = " ".repeat(namePadCount);
       const fittedTask =
         taskCol > 0 && cell.task
           ? cell.taskW > taskCol
             ? truncate(cell.task, taskCol)
             : cell.task
           : "";
+      const fittedTaskW = fittedTask ? measure(fittedTask) : 0;
       const hasTask = Boolean(fittedTask);
       const hasTokens = shownTokensCol > 0 && Boolean(cell.tokens);
       const hasTime = shownTimeCol > 0 && Boolean(cell.time);
@@ -766,6 +829,7 @@ export function renderThreadHeader(opts: {
       const anyAfterState = hasTime || anyAfterTime;
 
       let row = theme.fg("dim", SUBAGENT_LEAD) + theme.fg(cell.nameColor, fittedName) + namePad;
+      let leftW = leadW + fittedNameW + namePadCount;
       if (shownModelCol > 0) {
         if (cell.model) {
           const modelPad = " ".repeat(Math.max(0, shownModelCol - cell.modelW));
@@ -773,11 +837,15 @@ export function renderThreadHeader(opts: {
         } else {
           row += SUBAGENT_GUTTER + " ".repeat(shownModelCol);
         }
+        leftW += gutterW + shownModelCol;
       }
       row += SUBAGENT_GUTTER + theme.fg(cell.tone, cell.stateText);
+      leftW += gutterW + cell.stateW;
 
       if (anyAfterState) {
-        row += " ".repeat(Math.max(0, stateCol - cell.stateW));
+        const statePadCount = Math.max(0, stateCol - cell.stateW);
+        row += " ".repeat(statePadCount);
+        leftW += statePadCount;
         if (shownTimeCol > 0 && (hasTime || anyAfterTime)) {
           if (hasTime) {
             const pad = " ".repeat(Math.max(0, shownTimeCol - cell.timeW));
@@ -785,6 +853,7 @@ export function renderThreadHeader(opts: {
           } else {
             row += SUBAGENT_GUTTER + " ".repeat(shownTimeCol);
           }
+          leftW += gutterW + shownTimeCol;
         }
         if (shownTokensCol > 0 && (hasTokens || hasTask)) {
           if (hasTokens) {
@@ -793,16 +862,198 @@ export function renderThreadHeader(opts: {
           } else {
             row += SUBAGENT_GUTTER + " ".repeat(shownTokensCol);
           }
+          leftW += gutterW + shownTokensCol;
         }
         if (hasTask) {
           row += SUBAGENT_GUTTER + theme.fg("dim", fittedTask);
+          leftW += gutterW + fittedTaskW;
         }
       }
-      lines.push(truncate(row, width));
+
+      const clampedLeftW = Math.min(width, leftW);
+      const hintStartX = width - hintW;
+      const rowHasHint = showClickHint && clampedLeftW + gutterW <= hintStartX;
+      if (rowHasHint) {
+        const gap = hintStartX - clampedLeftW;
+        lines.push(truncate(row + " ".repeat(gap) + theme.fg("dim", SUBAGENT_CLICK_HINT), width));
+      } else {
+        lines.push(truncate(row, width));
+      }
+
+      if (clickable) {
+        const contentStartX = Math.min(leadIndentW, clampedLeftW);
+        if (contentStartX < clampedLeftW) {
+          hits.push({
+            y: rowY,
+            startX: contentStartX,
+            endX: clampedLeftW,
+            sessionId: cell.id,
+            name: cell.name,
+          });
+        }
+        if (rowHasHint && hintStartX < width) {
+          hits.push({
+            y: rowY,
+            startX: hintStartX,
+            endX: width,
+            sessionId: cell.id,
+            name: cell.name,
+          });
+        }
+      }
     }
   }
   if (opts.aboard.overflow > 0) {
     lines.push(truncate(theme.fg("dim", `  … ${opts.aboard.overflow} more`), width));
   }
-  return lines;
+  return { lines, hits };
+}
+
+/**
+ * Convenience wrapper around `renderThreadHeaderWithHits` returning only the
+ * rendered lines (non-clickable by default so existing callers and snapshots
+ * stay byte-identical unless `clickable: true` is passed).
+ */
+export function renderThreadHeader(opts: RenderThreadHeaderOptions): string[] {
+  return renderThreadHeaderWithHits({ ...opts, clickable: opts.clickable ?? false }).lines;
+}
+
+/** Hit-test header/screen coordinates `(x, y)` against rendered sub-agent hitboxes. */
+export function findSubagentHitAtPoint(
+  hits: readonly SubagentHit[],
+  x: number,
+  y: number,
+): SubagentHit | undefined {
+  for (const hit of hits) {
+    if (hit.y === y && x >= hit.startX && x < hit.endX) return hit;
+  }
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Sub-agent click return stack & Esc hint (pure, directly testable)
+// ---------------------------------------------------------------------------
+
+export interface ThreadReturnEntry {
+  /** Session ID to return to when pressing Esc. */
+  sessionId: string;
+  /** Sanitized display label captured when leaving this view (fallback if session disappears). */
+  title: string;
+}
+
+export interface PopSurvivingResult {
+  /** Nearest surviving ancestor to return to, or `undefined` if none remain. */
+  target?: ThreadReturnEntry;
+  /** Ancestors popped and skipped because they no longer exist. */
+  skipped: ThreadReturnEntry[];
+}
+
+/**
+ * Sanitized display label for a session in return-stack hints and status notes:
+ * officer title -> sub-agent task name -> session title -> short session id.
+ */
+export function sessionDisplayLabel(opts: {
+  id: string;
+  title?: string;
+  taskName?: string;
+  officerTitle?: string;
+}): string {
+  return (
+    cleanName(opts.officerTitle ?? "").trim() ||
+    cleanName(opts.taskName ?? "").trim() ||
+    cleanName(opts.title ?? "").trim() ||
+    cleanName(opts.id.slice(0, 8)).trim() ||
+    "session"
+  );
+}
+
+/**
+ * Format the on-screen Esc return hint (`"esc back to PARENT TITLE"`),
+ * sanitizing and truncating the parent title like other header titles.
+ */
+export function formatReturnHint(
+  parentLabel: string,
+  maxHintCols?: number,
+  maxTitleCols: number = MAX_RETURN_TITLE_COLS,
+): string {
+  const prefix = "esc back to ";
+  const clean = cleanName(parentLabel).trim() || "parent";
+  const prefixW = displayWidth(prefix);
+  const titleBudget =
+    typeof maxHintCols === "number" && Number.isFinite(maxHintCols)
+      ? Math.max(4, Math.min(maxTitleCols, Math.trunc(maxHintCols) - prefixW))
+      : Math.max(4, Math.trunc(maxTitleCols));
+  const fitted = displayWidth(clean) > titleBudget ? truncatePlain(clean, titleBudget) : clean;
+  return `${prefix}${fitted}`;
+}
+
+/**
+ * Navigation stack for sub-agent drill-down:
+ * - Clicking a sub-agent row in view `P` pushes `P` and opens the sub-agent.
+ * - Pressing Esc pops back to the nearest surviving parent (supporting arbitrary
+ *   depth: root -> child -> grandchild -> Esc -> child -> Esc -> root).
+ * - Reaching a view by any other route (F1 map, `/mj attach`, `/mj new`,
+ *   `/mj resume`, `/mj detach`, `home()`) clears the stack so existing Esc
+ *   behaviour is preserved.
+ */
+export class ThreadReturnStack {
+  private stack: ThreadReturnEntry[] = [];
+
+  get depth(): number {
+    return this.stack.length;
+  }
+
+  entries(): ThreadReturnEntry[] {
+    return this.stack.map((e) => ({ ...e }));
+  }
+
+  peek(): ThreadReturnEntry | undefined {
+    return this.stack.length > 0 ? this.stack[this.stack.length - 1] : undefined;
+  }
+
+  push(entry: ThreadReturnEntry, targetSessionId: string): void {
+    const fromId = entry.sessionId.trim();
+    const toId = targetSessionId.trim();
+    if (!fromId || !toId || fromId === toId) return;
+    // Prevent cycles if navigating to an ancestor already on the stack.
+    const existingTargetIdx = this.stack.findIndex((e) => e.sessionId === toId);
+    if (existingTargetIdx >= 0) {
+      this.stack.splice(existingTargetIdx);
+      return;
+    }
+    const title = cleanName(entry.title).trim() || cleanName(fromId.slice(0, 8)).trim() || "parent";
+    const top = this.stack[this.stack.length - 1];
+    if (top && top.sessionId === fromId) {
+      top.title = title;
+      return;
+    }
+    this.stack.push({ sessionId: fromId, title });
+  }
+
+  pop(): ThreadReturnEntry | undefined {
+    return this.stack.pop();
+  }
+
+  popSurviving(exists: (sessionId: string) => boolean): PopSurvivingResult {
+    const skipped: ThreadReturnEntry[] = [];
+    while (this.stack.length > 0) {
+      const entry = this.stack.pop()!;
+      if (exists(entry.sessionId)) {
+        return { target: entry, skipped };
+      }
+      skipped.push(entry);
+    }
+    return { target: undefined, skipped };
+  }
+
+  restore(entries: readonly ThreadReturnEntry[]): void {
+    this.stack = entries.map((e) => ({
+      sessionId: e.sessionId,
+      title: cleanName(e.title).trim() || cleanName(e.sessionId.slice(0, 8)).trim() || "parent",
+    }));
+  }
+
+  clear(): void {
+    this.stack = [];
+  }
 }
