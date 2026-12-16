@@ -306,6 +306,37 @@ export default function (pi: ExtensionAPI) {
 }
 """
 
+EDGE_HELM_STUB = """
+import { matchesKey } from "@earendil-works/pi-tui";
+export default function (pi: any) {
+  const showOverlay = (ask: any, label: string) => {
+    ask.wait(
+      ask.ctx.ui.custom<void>((_tui: any, _theme: any, _kb: any, done: () => void) => ({
+        invalidate() {},
+        render() {
+          return [label, "Press Esc to close"];
+        },
+        handleInput(data: string) {
+          if (matchesKey(data, "escape")) done();
+        },
+      })),
+    );
+  };
+  // R2-2: rejecting hand-overs (async delayed F5 that hides the view first,
+  // and immediate Promise.reject on /backlog) must never crash pi
+  pi.events.on("ship:sound", (ask: any) => {
+    ask.wait(new Promise((_res, rej) => setTimeout(() => rej(new Error("boom-async-sound")), 200)));
+  });
+  pi.events.on("ship:backlog", (ask: any) => {
+    ask.wait(Promise.reject(new Error("boom-sync-backlog")));
+  });
+  // R2-3: microtask-delayed listener must take the event and prevent fall-through
+  pi.events.on("ship:memcore", (ask: any) => {
+    Promise.resolve().then(() => showOverlay(ask, "LATE_MEMCORE_SCREEN"));
+  });
+}
+"""
+
 
 def run_pi(ms, rows=24, cols=160, extra_ext_code=None):
     tmp = tempfile.mkdtemp(prefix="pimj-handover-")
@@ -580,6 +611,72 @@ def main():
             "F5-deferred question submits accept cleanly",
             len(ms.posts) == 1 and ms.posts[0][1] == {"action": "accept", "content": {"question_0": "F5A"}},
             str(ms.posts),
+        )
+    finally:
+        cleanup()
+        ms.close()
+
+    # 4. R2-2 (rejected ask.wait must restore view, show one-line note, keep console alive)
+    #    and R2-3 (microtask-delayed listener must prevent fall-through, never both)
+    ms = MockServer(entries=[
+        {
+            "id": 1,
+            "updated_seq": 1,
+            "role": "agent",
+            "label": "Construct",
+            "lines": ["EDGE_VIEW_READY"],
+            "glyph": "◆",
+            "tone": "agent",
+        },
+    ])
+    pump, send, cleanup = run_pi(ms, rows=24, cols=160, extra_ext_code=EDGE_HELM_STUB)
+    try:
+        out_edge_init = pump(2.0)
+        check("Edge helm view opens cleanly", "EDGE_VIEW_READY" in out_edge_init)
+
+        # R2-2: async-rejecting F5 hides then restores view, shows one-line note, keeps console alive
+        send("\x1b[15~")
+        out_rej5 = pump(1.2)
+        check(
+            "R2-2: async-rejecting F5 keeps console alive, restores view, and shows one-line note",
+            "F5: failed (boom-async-sound)" in out_rej5 and "enter send" in out_rej5,
+            repr(out_rej5[-200:]),
+        )
+
+        # R2-2: immediate-rejecting /backlog -> no fall-through prompt, console alive, note shown
+        send("/backlog\r")
+        out_rejbl = pump(1.0)
+        prompt_posts = [p for p in ms.posts if p[0].endswith("/prompt")]
+        check(
+            "R2-2: immediate-rejecting /backlog keeps console alive, shows note, and does not fall through",
+            "/backlog: failed (boom-sync-backlog)" in out_rejbl and len(prompt_posts) == 0,
+            str(prompt_posts),
+        )
+
+        # R2-3: microtask-delayed listener for /memory -> overlay opens and zero prompt POSTs
+        send("/memory\r")
+        out_late = pump(1.0)
+        prompt_posts = [p for p in ms.posts if p[0].endswith("/prompt")]
+        check(
+            "R2-3: microtask-delayed /memory listener opens overlay and prevents fall-through",
+            "LATE_MEMCORE_SCREEN" in out_late and len(prompt_posts) == 0,
+            str(prompt_posts),
+        )
+        send("\x1b")
+        out_after_late = pump(0.8)
+        check(
+            "R2-3: Esc closes microtask-delayed overlay and restores view",
+            "EDGE_VIEW_READY" in out_after_late and "enter send" in out_after_late,
+        )
+
+        # Console still alive: a normal prompt still sends cleanly
+        send("still alive after rejections\r")
+        pump(0.8)
+        prompt_posts = [p for p in ms.posts if p[0].endswith("/prompt")]
+        check(
+            "Console remains responsive and sends normal prompts after rejected hand-overs",
+            len(prompt_posts) == 1 and prompt_posts[0][1].get("text") == "still alive after rejections",
+            str(prompt_posts),
         )
     finally:
         cleanup()

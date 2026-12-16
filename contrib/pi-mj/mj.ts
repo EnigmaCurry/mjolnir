@@ -147,6 +147,7 @@ import {
   buildVisibleConversation,
   compactMailboxLines,
   copyToClipboard,
+  dispatchHandOver,
   earlierEntriesBanner,
   entryPlainText,
   formatCopyNotice,
@@ -4361,15 +4362,16 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  async function say(ctx: ExtensionContext, text: string): Promise<void> {
-    if (!attached) return notify(ctx, "attach to a session first: /mj attach", "warning");
-    const row = sessions.get(attached.id);
-    if (!isLive(row) && !row?.transitioning) return offerResume(ctx, attached, text);
+  async function say(ctx: ExtensionContext, text: string, target: Attached | undefined = attached): Promise<void> {
+    if (!target) return notify(ctx, "attach to a session first: /mj attach", "warning");
+    const targetId = target.id;
+    const row = sessions.get(targetId);
+    if (!isLive(row) && !row?.transitioning) return offerResume(ctx, target, text);
     if (!isLive(row)) {
-      attached.pending.push({ text, commandId: randomUUID() });
+      target.pending.push({ text, commandId: randomUUID() });
       return notify(ctx, "queued: it is sent once the session is running", "info");
     }
-    const sent = await act(ctx, `/sessions/${attached.id}/prompt`, { text, command_id: randomUUID() });
+    const sent = await act(ctx, `/sessions/${targetId}/prompt`, { text, command_id: randomUUID() });
     // During a turn the daemon queues it; say so, and what the turn waits for.
     if (sent && row?.chat_phase === "running") {
       notify(ctx,
@@ -5032,7 +5034,7 @@ export default function (pi: ExtensionAPI) {
       };
       // Something of agent-face's in this pi (its `/face`, the helm's F2/F4/F5,
       // an officer's F3, or `/memory`), asked for from the view: handed to it on
-      // `event`, the view hidden while it has a screen of its own up.
+      // `event`, hiding the view only if a listener opens UI or takes it.
       const handOver = (
         event: string,
         args: string,
@@ -5040,33 +5042,47 @@ export default function (pi: ExtensionAPI) {
         onDone?: () => void,
         fallbackToSession?: string,
       ): void => {
-        let taken = false;
-        void aside(
-          () =>
-            new Promise<void>((resolve) => {
-              const ask = {
-                args,
-                ctx,
-                taken: false,
-                wait: (p: Promise<unknown>) => ((ask.taken = true), void Promise.resolve(p).finally(resolve)),
-              };
-              pi.events.emit(event, ask);
-              taken = Boolean(ask.taken);
-              if (!ask.taken) {
-                if (fallbackToSession === undefined) {
-                  const hint = what.startsWith("/") ? `; use //${what.slice(1)} for the session` : "";
-                  note([`${what}: nothing in this pi session answers it (agent-face's face or helm${hint})`]);
-                }
-                resolve();
-              }
-            }),
-        ).finally(() => {
-          if (!live) return;
-          if (!taken && fallbackToSession !== undefined) {
-            void say(ctx, fallbackToSession);
-            return;
-          }
-          onDone?.();
+        const targetSession = a;
+        const targetSessionId = a.id;
+        void dispatchHandOver({
+          event,
+          args,
+          what,
+          ctx,
+          emit: (ev, ask) => pi.events.emit(ev, ask),
+          aside,
+          isLive: () => live,
+          isSameView: () => !closed && attached === a && targetSession.id === targetSessionId,
+          isViewOpen: () => !closed,
+          onDone,
+          fallbackToSession,
+          sendFallback: (text) => {
+            if (!live || closed || attached !== a || targetSession.id !== targetSessionId) return;
+            void say(ctx, text, targetSession);
+          },
+          restoreFallbackToEditor: (text) => {
+            if (!live || closed) return;
+            const current = editor.getText();
+            editor.setText(current ? `${text}\n${current}` : text);
+            tui.requestRender();
+          },
+          onFallbackDropped: (message) => {
+            if (!live) return;
+            notify(ctx, message, "warning");
+            if (!attached) note([message]);
+          },
+          onNote: (message, inView) => {
+            if (!live) return;
+            if (inView && !closed && attached === a && THREAD_VIEW) {
+              const lines = [cleanLine(message)];
+              targetSession.notes.push(lines);
+              if (targetSession.notes.length > 20) targetSession.notes.shift();
+              tui.requestRender();
+              return;
+            }
+            notify(ctx, message, "warning");
+            if (!attached) note([message]);
+          },
         });
       };
       const refreshPostsNow = (): void => {
@@ -5104,7 +5120,7 @@ export default function (pi: ExtensionAPI) {
         // context for this session (Mjolnir knows only /clear). It is cleared
         // in place: the view stays up and starts again at Mjolnir's "Context
         // cleared" mark (sinceClear), so no new pi session is needed.
-        if (["/new", "/reset", "/clear"].includes(text)) return void say(ctx, "/clear");
+        if (["/new", "/reset", "/clear"].includes(text)) return void say(ctx, "/clear", a);
         if (text === "/answer" || text === "/mj answer") return void answer(ctx, a.id);
         if (text === "/dismiss" || text === "/mj dismiss") return void dismissTopAttentionItem(ctx, showFlash);
         if (text === "/dismiss-all" || text === "/mj dismiss-all") return void dismissAllAttentionItems(ctx, showFlash);
@@ -5115,7 +5131,7 @@ export default function (pi: ExtensionAPI) {
         // Escape for handed-over commands (`//backlog` -> `/backlog`, etc.,
         // keeping arguments); any other `//...` text goes to the session verbatim.
         const escapedHandover = unescapeHandoverCommand(value);
-        if (escapedHandover !== null) return void say(ctx, escapedHandover);
+        if (escapedHandover !== null) return void say(ctx, escapedHandover, a);
         // Never swallow a multi-line prompt into a hand-over.
         if (!value.includes("\n") && !value.includes("\r")) {
           // `/face ...` is agent-face's own command in this pi (face mode, and
@@ -5135,7 +5151,7 @@ export default function (pi: ExtensionAPI) {
         }
         if (text.startsWith("!")) return void shellInSession(a, text.replace(/^!+/, "").trim());
         // Anything else, slash commands too (/compact, /clear...), is for the session.
-        void say(ctx, value);
+        void say(ctx, value, a);
       };
       const component = {
         _focused: false,

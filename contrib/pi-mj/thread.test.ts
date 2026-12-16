@@ -11,8 +11,10 @@ import {
   compactLinesForCopyAll,
   copyToClipboard,
   detectMultiplexer,
+  dispatchHandOver,
   earlierEntriesBanner,
   formatCopyNotice,
+  formatHandOverError,
   historyItemToEntry,
   HistoryWindow,
   matchSlashCommandArgs,
@@ -662,4 +664,295 @@ test("mj.ts hands over F4/F5 and exact single-line /backlog, /memory, /sound plu
   assert.match(src, /if \(matchesKey\(data, "f5"\)\) return handOver\("ship:sound", "", "F5"\);/);
   // Footer hint
   assert.match(src, /F1 map · F2 rooms · F3 post · F4 backlog · F5 sound/);
+  // Session-bound say() and dispatchHandOver() wiring (R2-1, R2-2, R2-3)
+  assert.match(src, /async function say\(ctx: ExtensionContext, text: string, target: Attached \| undefined = attached\)/);
+  assert.match(src, /void dispatchHandOver\(/);
+  assert.match(src, /void say\(ctx, text, targetSession\);/);
+});
+
+test("dispatchHandOver: R2-1 no-listener fallback skips aside() and binds strictly to originating view/session", async () => {
+  // (a) Same view stays open: sends fallback with zero aside() calls (no flicker).
+  let asideCalls = 0;
+  const sent: string[] = [];
+  const restored: string[] = [];
+  const dropped: string[] = [];
+  const notes: Array<{ msg: string; inView: boolean }> = [];
+  await dispatchHandOver({
+    event: "ship:backlog",
+    args: "",
+    what: "/backlog",
+    ctx: { ui: { custom: async () => {} } },
+    emit: () => {},
+    aside: async (fn) => {
+      asideCalls++;
+      await fn();
+    },
+    isLive: () => true,
+    isSameView: () => true,
+    isViewOpen: () => true,
+    fallbackToSession: "/backlog",
+    sendFallback: (t) => sent.push(t),
+    restoreFallbackToEditor: (t) => restored.push(t),
+    onFallbackDropped: (m) => dropped.push(m),
+    onNote: (msg, inView) => notes.push({ msg, inView }),
+  });
+  assert.equal(asideCalls, 0);
+  assert.deepEqual(sent, ["/backlog"]);
+  assert.deepEqual(restored, []);
+  assert.deepEqual(dropped, []);
+  assert.deepEqual(notes, []);
+
+  // (b) View still open (!closed) but attached switched away before decision:
+  //     must NOT send to either session; restores text into the originating editor.
+  let sameView = true;
+  const sentB: string[] = [];
+  const restoredB: string[] = [];
+  const droppedB: string[] = [];
+  const pB = dispatchHandOver({
+    event: "ship:memcore",
+    args: "",
+    what: "/memory",
+    ctx: {},
+    emit: () => {},
+    aside: async (fn) => {
+      asideCalls++;
+      await fn();
+    },
+    isLive: () => true,
+    isSameView: () => sameView,
+    isViewOpen: () => true,
+    fallbackToSession: "/memory",
+    sendFallback: (t) => sentB.push(t),
+    restoreFallbackToEditor: (t) => restoredB.push(t),
+    onFallbackDropped: (m) => droppedB.push(m),
+    onNote: () => {},
+  });
+  sameView = false;
+  await pB;
+  assert.equal(asideCalls, 0);
+  assert.deepEqual(sentB, []);
+  assert.deepEqual(restoredB, ["/memory"]);
+  assert.deepEqual(droppedB, []);
+
+  // (c) View closed before decision: must NOT send, must NOT touch editor, drops with visible note.
+  let viewOpen = true;
+  const sentC: string[] = [];
+  const restoredC: string[] = [];
+  const droppedC: string[] = [];
+  const pC = dispatchHandOver({
+    event: "ship:backlog",
+    args: "",
+    what: "/backlog",
+    ctx: {},
+    emit: () => {},
+    aside: async (fn) => {
+      asideCalls++;
+      await fn();
+    },
+    isLive: () => true,
+    isSameView: () => viewOpen,
+    isViewOpen: () => viewOpen,
+    fallbackToSession: "/backlog",
+    sendFallback: (t) => sentC.push(t),
+    restoreFallbackToEditor: (t) => restoredC.push(t),
+    onFallbackDropped: (m) => droppedC.push(m),
+    onNote: () => {},
+  });
+  viewOpen = false;
+  await pC;
+  assert.equal(asideCalls, 0);
+  assert.deepEqual(sentC, []);
+  assert.deepEqual(restoredC, []);
+  assert.equal(droppedC.length, 1);
+  assert.match(droppedC[0], /\/backlog: not sent/);
+
+  // (d) Non-fallback hand-over (F4 and /sound) with no listener skips aside() and emits note.
+  const notesD: Array<{ msg: string; inView: boolean }> = [];
+  await dispatchHandOver({
+    event: "ship:sound",
+    args: "",
+    what: "/sound",
+    ctx: {},
+    emit: () => {},
+    aside: async (fn) => {
+      asideCalls++;
+      await fn();
+    },
+    isLive: () => true,
+    isSameView: () => true,
+    isViewOpen: () => true,
+    onNote: (msg, inView) => notesD.push({ msg, inView }),
+  });
+  assert.equal(asideCalls, 0);
+  assert.equal(notesD.length, 1);
+  assert.equal(notesD[0].inView, true);
+  assert.match(notesD[0].msg, /use \/\/sound for the session/);
+});
+
+test("dispatchHandOver: R2-2 rejected ask.wait never causes unhandledRejection, restores view, and shows one-line note", async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const events: string[] = [];
+    const notes: Array<{ msg: string; inView: boolean }> = [];
+    const sent: string[] = [];
+    let onDoneCalls = 0;
+
+    await dispatchHandOver({
+      event: "ship:backlog",
+      args: "",
+      what: "/backlog",
+      ctx: {},
+      emit: (_ev, ask) => {
+        ask.wait(Promise.reject(new Error("boom\n\x1b[31mred-escape")));
+      },
+      aside: async (fn) => {
+        events.push("hide");
+        try {
+          await fn();
+        } finally {
+          events.push("restore");
+        }
+      },
+      isLive: () => true,
+      isSameView: () => true,
+      isViewOpen: () => true,
+      onDone: () => {
+        onDoneCalls++;
+      },
+      fallbackToSession: "/backlog",
+      sendFallback: (t) => sent.push(t),
+      onNote: (msg, inView) => notes.push({ msg, inView }),
+    });
+
+    // Give Node a macrotask tick to surface any stray unhandledRejection.
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.deepEqual(unhandled, []);
+    assert.deepEqual(events, ["hide", "restore"]);
+    assert.deepEqual(sent, []);
+    assert.equal(onDoneCalls, 0);
+    assert.equal(notes.length, 1);
+    assert.equal(notes[0].inView, true);
+    assert.equal(notes[0].msg, "/backlog: failed (boom red-escape)");
+    assert.equal(formatHandOverError(new Error("")), "hand-over failed");
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("dispatchHandOver: R2-3 reads live ask.taken for microtask listeners, hides before modal UI, and never double-fires", async () => {
+  // (a) Microtask-delayed listener takes the event -> overlay runs, no fall-through.
+  const order: string[] = [];
+  const sent: string[] = [];
+  await dispatchHandOver({
+    event: "ship:memcore",
+    args: "",
+    what: "/memory",
+    ctx: {
+      ui: {
+        custom: async () => {
+          order.push("ui.custom");
+        },
+      },
+    },
+    emit: (_ev, ask) => {
+      Promise.resolve().then(() => {
+        ask.wait(ask.ctx.ui.custom());
+      });
+    },
+    aside: async (fn) => {
+      order.push("aside:hide");
+      try {
+        await fn();
+      } finally {
+        order.push("aside:restore");
+      }
+    },
+    isLive: () => true,
+    isSameView: () => true,
+    isViewOpen: () => true,
+    fallbackToSession: "/memory",
+    sendFallback: (t) => sent.push(t),
+    onNote: () => {},
+  });
+  assert.deepEqual(sent, []);
+  assert.deepEqual(order, ["aside:hide", "ui.custom", "aside:restore"]);
+
+  // (b) Synchronous listener calling ask.ctx.ui.custom() BEFORE ask.wait():
+  //     aside must hide BEFORE ui.custom() executes.
+  const syncOrder: string[] = [];
+  let finishModal!: () => void;
+  const pSync = dispatchHandOver({
+    event: "ship:sound",
+    args: "",
+    what: "F5",
+    ctx: {
+      ui: {
+        custom: () => {
+          syncOrder.push("ui.custom");
+          return new Promise<void>((r) => {
+            finishModal = r;
+          });
+        },
+      },
+    },
+    emit: (_ev, ask) => {
+      ask.wait(ask.ctx.ui.custom());
+    },
+    aside: async (fn) => {
+      syncOrder.push("aside:hide");
+      try {
+        await fn();
+      } finally {
+        syncOrder.push("aside:restore");
+      }
+    },
+    isLive: () => true,
+    isSameView: () => true,
+    isViewOpen: () => true,
+    onNote: () => {},
+  });
+  assert.deepEqual(syncOrder, ["aside:hide", "ui.custom"]);
+  finishModal();
+  await pSync;
+  assert.deepEqual(syncOrder, ["aside:hide", "ui.custom", "aside:restore"]);
+
+  // (c) Very late macrotask listener after fallback already ran -> fallback ran once,
+  //     late ask.wait is ignored and its rejection does not crash.
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const sentLate: string[] = [];
+    let lateAsideCalls = 0;
+    await dispatchHandOver({
+      event: "ship:backlog",
+      args: "",
+      what: "/backlog",
+      ctx: {},
+      emit: (_ev, ask) => {
+        setTimeout(() => {
+          ask.wait(Promise.reject(new Error("too-late")));
+        }, 5);
+      },
+      aside: async (fn) => {
+        lateAsideCalls++;
+        await fn();
+      },
+      isLive: () => true,
+      isSameView: () => true,
+      isViewOpen: () => true,
+      fallbackToSession: "/backlog",
+      sendFallback: (t) => sentLate.push(t),
+      onNote: () => {},
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.deepEqual(sentLate, ["/backlog"]);
+    assert.equal(lateAsideCalls, 0);
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
 });
