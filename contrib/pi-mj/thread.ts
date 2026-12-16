@@ -7,7 +7,7 @@
 // (thread.test.ts).
 
 import { spawn } from "node:child_process";
-import { cleanName } from "./display.ts";
+import { cleanLine, cleanName } from "./display.ts";
 import { sanitizeTerminalText } from "./elicitation.ts";
 
 /** Subset of mj.ts's Entry that this module reads and produces. */
@@ -806,15 +806,250 @@ export function formatCopyNotice(description: string, result: CopyResult): strin
 }
 
 /**
- * Match a slash command with optional trailing arguments (`"/sound"` or
- * `"/sound 50"` -> `""` or `"50"`), rejecting prefix collisions like
- * `"/soundboard"`.
+ * Match a single-line slash command with optional trailing arguments
+ * (`"/face"` or `"/face settings"` -> `""` or `"settings"`), rejecting prefix
+ * collisions like `"/facebook"` and any multi-line prompt (`\n` / `\r`).
  */
 export function matchSlashCommandArgs(text: string, command: string): string | null {
+  if (text.includes("\n") || text.includes("\r")) return null;
   const trimmed = text.trim();
   if (trimmed === command) return "";
   if (trimmed.startsWith(`${command} `) || trimmed.startsWith(`${command}\t`)) {
     return trimmed.slice(command.length).trim();
   }
   return null;
+}
+
+/** Handed-over agent-face/helm slash command names that can be escaped with `//`. */
+export const HANDOVER_COMMAND_NAMES = ["rooms", "post", "sound", "face", "backlog", "memory"] as const;
+
+const HANDOVER_ESCAPE_RE = new RegExp(
+  `^([ \\t]*)//((?:${HANDOVER_COMMAND_NAMES.join("|")})(?=$|[ \\t\\r\\n]))([\\s\\S]*)$`,
+);
+
+/**
+ * Unescape a prompt starting with `//<name>` for one of the handed-over
+ * agent-face/helm commands (`//backlog` -> `/backlog`, preserving arguments and
+ * body). Any other `//...` text (such as `// comment` or `//backlog-item`)
+ * returns `null` so it passes through verbatim.
+ */
+export function unescapeHandoverCommand(value: string): string | null {
+  const match = HANDOVER_ESCAPE_RE.exec(value);
+  if (!match) return null;
+  return `${match[1]}/${match[2]}${match[3]}`;
+}
+
+export interface HandOverAsk<TCtx> {
+  args: string;
+  ctx: TCtx;
+  taken: boolean;
+  wait: (p: Promise<unknown>) => void;
+}
+
+export interface HandOverOptions<TCtx> {
+  event: string;
+  args: string;
+  what: string;
+  ctx: TCtx;
+  emit: (event: string, ask: HandOverAsk<TCtx>) => void;
+  aside: (fn: () => Promise<void>) => Promise<void>;
+  /** True while the originating view is still open and attached to the captured session. */
+  isSameView: () => boolean;
+  /** True while the originating view component still exists (even if detached/reattached elsewhere). */
+  isViewOpen: () => boolean;
+  /** True while the extension itself is still live (before session_shutdown). */
+  isLive: () => boolean;
+  onDone?: () => void;
+  fallbackToSession?: string;
+  /** Send the prompt to the captured session (explicit id, never global `attached`). */
+  sendFallback?: (text: string) => void;
+  /** Restore unsent fallback text into the originating view's editor when it still exists. */
+  restoreFallbackToEditor?: (text: string) => void;
+  /** Report dropped fallback text with a visible notice when the originating view closed. */
+  onFallbackDropped?: (message: string) => void;
+  /** Show a one-line note in the originating view (`inView = true`) or notify outside it. */
+  onNote: (message: string, inView: boolean) => void;
+}
+
+const MODAL_UI_METHODS = new Set<PropertyKey>(["custom", "select", "confirm", "input", "editor"]);
+
+/** Format a rejected hand-over error into a safe, bounded, single-line string. */
+export function formatHandOverError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : String(err ?? "");
+  const singleLine = cleanLine(raw.replace(/[\r\n]+/g, " ")).trim();
+  if (!singleLine) return "hand-over failed";
+  return singleLine.length > 160 ? `${singleLine.slice(0, 157)}…` : singleLine;
+}
+
+/**
+ * Emit a hand-over event to external pi extensions (agent-face / helm) without
+ * hiding/restoring the thread overlay when no listener answers:
+ * - Lazy `aside()`: hides the overlay synchronously on the first modal UI call
+ *   (`ctx.ui.custom`/`select`/`confirm`/`input`/`editor`) or `ask.wait(p)`.
+ * - Rejection-safe: every awaited promise uses `.then(onFulfilled, onRejected)`
+ *   so a failing helm panel never crashes pi with an unhandled rejection; the
+ *   view is restored and shows a one-line note.
+ * - Live `ask.taken` decision: checks `ask.taken` after queued microtasks drain,
+ *   so a microtask-delayed listener prevents fall-through (never both).
+ * - Session-bound fall-through: only sends while the originating view is still
+ *   open and attached to the captured session; otherwise restores the text to
+ *   the editor if the view still exists, or drops it with a visible note.
+ */
+export function dispatchHandOver<TCtx>(opts: HandOverOptions<TCtx>): Promise<void> {
+  let asideStarted = false;
+  let asideDone: (() => void) | undefined;
+  let asidePromise: Promise<void> | undefined;
+  let pendingWaits = 0;
+  let decidedNoTake = false;
+  let failedMessage: string | undefined;
+  let finishAsideRequested = false;
+
+  const finishAsideIfIdle = (): void => {
+    if (asideStarted && pendingWaits === 0 && !finishAsideRequested) {
+      finishAsideRequested = true;
+      asideDone?.();
+    }
+  };
+
+  const ensureAside = (): void => {
+    if (asideStarted) return;
+    asideStarted = true;
+    asidePromise = opts
+      .aside(
+        () =>
+          new Promise<void>((resolve) => {
+            asideDone = resolve;
+            if (finishAsideRequested) resolve();
+          }),
+      )
+      .then(
+        () => {
+          if (!opts.isLive()) return;
+          if (failedMessage !== undefined) {
+            opts.onNote(`${opts.what}: failed (${failedMessage})`, opts.isSameView());
+            return;
+          }
+          if (opts.isSameView()) opts.onDone?.();
+        },
+        (err: unknown) => {
+          if (!opts.isLive()) return;
+          opts.onNote(`${opts.what}: failed (${formatHandOverError(err)})`, opts.isSameView());
+        },
+      );
+  };
+
+  const trackWait = (p: Promise<unknown>, reportError: boolean): void => {
+    pendingWaits++;
+    const onFulfilled = (): void => {
+      pendingWaits = Math.max(0, pendingWaits - 1);
+      finishAsideIfIdle();
+    };
+    const onRejected = (err: unknown): void => {
+      if (reportError && failedMessage === undefined) {
+        failedMessage = formatHandOverError(err);
+      }
+      pendingWaits = Math.max(0, pendingWaits - 1);
+      finishAsideIfIdle();
+    };
+    void Promise.resolve(p).then(onFulfilled, onRejected);
+  };
+
+  const wrapCtx = (rawCtx: TCtx): TCtx => {
+    if (!rawCtx || typeof rawCtx !== "object") return rawCtx;
+    const rawUi = (rawCtx as { ui?: unknown }).ui;
+    if (!rawUi || typeof rawUi !== "object") return rawCtx;
+    const wrappedUi = new Proxy(rawUi as Record<PropertyKey, unknown>, {
+      get(target, prop) {
+        const val = Reflect.get(target, prop, target);
+        if (MODAL_UI_METHODS.has(prop) && typeof val === "function") {
+          return (...methodArgs: unknown[]) => {
+            if (!decidedNoTake) {
+              ask.taken = true;
+              ensureAside();
+            }
+            const res = (val as (...a: unknown[]) => unknown).apply(target, methodArgs);
+            if (!decidedNoTake && res && typeof (res as PromiseLike<unknown>).then === "function") {
+              trackWait(res as Promise<unknown>, false);
+            }
+            return res;
+          };
+        }
+        if (typeof val === "function") return (val as (...a: unknown[]) => unknown).bind(target);
+        return val;
+      },
+    });
+    return new Proxy(rawCtx as Record<PropertyKey, unknown>, {
+      get(target, prop) {
+        if (prop === "ui") return wrappedUi;
+        const val = Reflect.get(target, prop, target);
+        if (typeof val === "function") return (val as (...a: unknown[]) => unknown).bind(target);
+        return val;
+      },
+    }) as TCtx;
+  };
+
+  const ask: HandOverAsk<TCtx> = {
+    args: opts.args,
+    ctx: undefined as unknown as TCtx,
+    taken: false,
+    wait: (p: Promise<unknown>) => {
+      if (decidedNoTake) {
+        // Decision already fired; swallow any rejection so a late listener can
+        // neither crash the console nor double-fire alongside a fallback send.
+        void Promise.resolve(p).then(
+          () => {},
+          () => {},
+        );
+        return;
+      }
+      ask.taken = true;
+      ensureAside();
+      trackWait(p, true);
+    },
+  };
+  ask.ctx = wrapCtx(opts.ctx);
+
+  opts.emit(opts.event, ask);
+
+  // Wait two microtask turns before deciding "not taken" so listeners that call
+  // ask.wait() on a microtask (Promise.resolve().then(...) / async await) win
+  // cleanly, without entering aside() or hiding the overlay when nobody answers.
+  return new Promise<void>((resolveAll) => {
+    queueMicrotask(() => {
+      queueMicrotask(() => {
+        if (ask.taken) {
+          if (asideStarted) {
+            finishAsideIfIdle();
+            void (asidePromise ?? Promise.resolve()).then(resolveAll, resolveAll);
+          } else {
+            if (opts.isLive() && opts.isSameView()) opts.onDone?.();
+            resolveAll();
+          }
+          return;
+        }
+        decidedNoTake = true;
+        if (asideStarted) finishAsideIfIdle();
+        if (!opts.isLive()) {
+          void (asidePromise ?? Promise.resolve()).then(resolveAll, resolveAll);
+          return;
+        }
+        if (opts.fallbackToSession !== undefined) {
+          if (opts.isSameView()) {
+            opts.sendFallback?.(opts.fallbackToSession);
+          } else if (opts.isViewOpen()) {
+            opts.restoreFallbackToEditor?.(opts.fallbackToSession);
+          } else {
+            opts.onFallbackDropped?.(`${opts.what}: not sent (session view closed)`);
+          }
+          void (asidePromise ?? Promise.resolve()).then(resolveAll, resolveAll);
+          return;
+        }
+        if (opts.isSameView()) {
+          const hint = opts.what.startsWith("/") ? `; use //${opts.what.slice(1)} for the session` : "";
+          opts.onNote(`${opts.what}: nothing in this pi session answers it (agent-face's face or helm${hint})`, true);
+        }
+        void (asidePromise ?? Promise.resolve()).then(resolveAll, resolveAll);
+      });
+    });
+  });
 }
