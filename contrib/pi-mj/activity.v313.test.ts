@@ -1876,3 +1876,180 @@ test("R15 (Adv R3-5): non-409 companion POST /actions failure surfaces orphan ro
   );
   tracker.stop();
 });
+
+test("R17 (Adv R4-3): out-of-band GET /snapshot(N+1) resolving before SSE decision_cards_synced(N) never bumps sseHighSeq or POSTs over d_new", async () => {
+  // Strictly monotonic seqs: SSE delta(N) reaches seq=5; out-of-band HTTP GET /snapshot(N+1)
+  // resolves with seq=7 (NEW OPEN d_new) and seq=8 (comp s2) BEFORE SSE delivers decision_cards_synced(N).
+  const sessions = new Map<string, AttentionSessionRow>([
+    ["s1", makeCompletionRow("s1", "One", [1])],
+    ["s2", makeCompletionRow("s2", "Two", [1])],
+  ]);
+  const decisionCards = new DecisionCardStore();
+  const readPosts: number[] = [];
+  let resolveSnapshot!: (v: unknown) => void;
+  let firstRead = true;
+
+  const rt = createV313AttentionRuntime({
+    sessions,
+    decisionCards,
+    knownIgnoredSessions: new Set(),
+    isLive: () => true,
+    alertDelayMs: () => 0,
+    request: async <T,>(method: string, path: string, body?: unknown): Promise<T> => {
+      if (method === "POST" && path === "/activity/read") {
+        const b = body as { through_seq: number };
+        if (firstRead) {
+          firstRead = false;
+          throw new Error("HTTP 503 transient");
+        }
+        readPosts.push(b.through_seq);
+        return { read_through_seq: b.through_seq, high_water_seq: b.through_seq } as T;
+      }
+      if (method === "GET" && path === "/snapshot") {
+        return new Promise<T>((res) => {
+          resolveSnapshot = res as (v: unknown) => void;
+        });
+      }
+      return undefined as T;
+    },
+    onFireAlert: () => {},
+    onReconcileAndRefresh: () => {},
+    onRefreshStatus: () => {},
+  });
+
+  // Initial SSE connect synced at seq=1
+  rt.applySnapshotActivity(makeFeed([completionEntry(1, "s1", 1)], { incarnation: "inc-r17", revision: 1 }));
+  decisionCards.applyFrame({ kind: "decision_cards_reset" });
+  decisionCards.applyFrame({ kind: "decision_cards_synced" });
+  rt.onDecisionCardsCommitted();
+
+  // User has pre-feed dismissal for s2, then dismisses s1 -> 503 -> fires out-of-band GET /snapshot
+  rt.activityTracker.markCompletionDismissed("s2", 1);
+  await rt.dismissSessionRow(sessions.get("s1")!, { failureTarget: null, hasOpenForm: false });
+
+  // SSE delivers delta(N) (high_water_seq=5, decision_cards_changed:true) and starts batch N
+  rt.applyDeltaActivity(
+    makeFeed([completionEntry(1, "s1", 1)], { incarnation: "inc-r17", revision: 2, high_water_seq: 5 }),
+    { decisionCardsChanged: true },
+  );
+  decisionCards.applyFrame({ kind: "decision_cards_batch" });
+
+  // Out-of-band HTTP GET /snapshot resolves with newer N+1 (seq=7 open d_new, seq=8 comp s2)
+  resolveSnapshot({
+    activity_feed: makeFeed(
+      [
+        completionEntry(1, "s1", 1),
+        { seq: 7, kind: "decision", session_id: "s0", created_at_ms: 7000, decision_id: "d_new", headline: "Allow prod?" },
+        completionEntry(8, "s2", 1),
+      ],
+      { incarnation: "inc-r17", revision: 3, high_water_seq: 8 },
+    ),
+  });
+  await flushMicrotasks();
+  assert.equal(rt.activityTracker.lastSseHighSeq, 5, "HTTP GET /snapshot must never bump sseHighSeq");
+
+  // SSE finishes decision_cards_synced(N) (covers only seq <= 5, does NOT know d_new at seq=7!)
+  decisionCards.applyFrame({ kind: "decision_cards_synced" });
+  rt.onDecisionCardsCommitted();
+  await flushMicrotasks();
+
+  assert.equal(rt.activityTracker.lastDecisionCardsSyncedSeq, 5, "syncedHighSeq advances only to sseHighSeq=5");
+  assert.deepEqual(readPosts, [], "zero POSTs over d_new (seq=7 > syncedHighSeq=5)");
+
+  rt.stop();
+});
+
+test("R17: sync resumes cleanly after SSE delivers delta(N+1) and its decision_cards_synced", async () => {
+  const sessions = new Map<string, AttentionSessionRow>([
+    ["s1", makeCompletionRow("s1", "One", [1])],
+    ["s2", makeCompletionRow("s2", "Two", [1])],
+  ]);
+  const decisionCards = new DecisionCardStore();
+  const readPosts: number[] = [];
+  let resolveSnapshot!: (v: unknown) => void;
+  let firstRead = true;
+
+  const rt = createV313AttentionRuntime({
+    sessions,
+    decisionCards,
+    knownIgnoredSessions: new Set(),
+    isLive: () => true,
+    alertDelayMs: () => 0,
+    request: async <T,>(method: string, path: string, body?: unknown): Promise<T> => {
+      if (method === "POST" && path === "/activity/read") {
+        const b = body as { through_seq: number };
+        if (firstRead) {
+          firstRead = false;
+          throw new Error("HTTP 503 transient");
+        }
+        readPosts.push(b.through_seq);
+        return { read_through_seq: b.through_seq, high_water_seq: b.through_seq } as T;
+      }
+      if (method === "GET" && path === "/snapshot") {
+        return new Promise<T>((res) => {
+          resolveSnapshot = res as (v: unknown) => void;
+        });
+      }
+      return undefined as T;
+    },
+    onFireAlert: () => {},
+    onReconcileAndRefresh: () => {},
+    onRefreshStatus: () => {},
+  });
+
+  // Initial SSE connect synced at seq=1
+  rt.applySnapshotActivity(makeFeed([completionEntry(1, "s1", 1)], { incarnation: "inc-r17-resume", revision: 1 }));
+  decisionCards.applyFrame({ kind: "decision_cards_reset" });
+  decisionCards.applyFrame({ kind: "decision_cards_synced" });
+  rt.onDecisionCardsCommitted();
+
+  // Trigger HTTP GET /snapshot(N+1) racing with SSE batch N
+  rt.activityTracker.markCompletionDismissed("s2", 1);
+  await rt.dismissSessionRow(sessions.get("s1")!, { failureTarget: null, hasOpenForm: false });
+  rt.applyDeltaActivity(
+    makeFeed([completionEntry(1, "s1", 1)], { incarnation: "inc-r17-resume", revision: 2, high_water_seq: 5 }),
+    { decisionCardsChanged: true },
+  );
+  decisionCards.applyFrame({ kind: "decision_cards_batch" });
+  const feedN1 = makeFeed(
+    [
+      completionEntry(1, "s1", 1),
+      { seq: 7, kind: "decision", session_id: "s0", created_at_ms: 7000, decision_id: "d_new", headline: "Allow prod?" },
+      completionEntry(8, "s2", 1),
+    ],
+    { incarnation: "inc-r17-resume", revision: 3, high_water_seq: 8 },
+  );
+  resolveSnapshot({ activity_feed: feedN1 });
+  await flushMicrotasks();
+
+  // decision_cards_synced(N) arrives -> held at syncedHighSeq=5, zero POSTs
+  decisionCards.applyFrame({ kind: "decision_cards_synced" });
+  rt.onDecisionCardsCommitted();
+  await flushMicrotasks();
+  assert.deepEqual(readPosts, []);
+
+  // Now SSE catches up with delta(N+1) (high_water_seq=8, decision_cards_changed:true) and opens d_new
+  rt.applyDeltaActivity(feedN1, { decisionCardsChanged: true });
+  decisionCards.applyFrame({ kind: "decision_cards_batch" });
+  decisionCards.applyFrame({
+    kind: "decision_card",
+    card: { decision_id: "d_new", session_id: "s0", status: "open", created_at_ms: 7000, headline: "Allow prod?" },
+  });
+  decisionCards.applyFrame({ kind: "decision_cards_synced" });
+  rt.onDecisionCardsCommitted();
+  await flushMicrotasks();
+  assert.equal(rt.activityTracker.lastSseHighSeq, 8);
+  assert.equal(rt.activityTracker.lastDecisionCardsSyncedSeq, 8);
+  assert.deepEqual(readPosts, [], "d_new is open in DecisionCardStore, so seq=8 stays blocked");
+
+  // Once d_new closes via SSE batch + decision_cards_synced, sync resumes and advances to seq=8!
+  rt.markDecisionCardsPending();
+  decisionCards.applyFrame({ kind: "decision_cards_batch" });
+  decisionCards.applyFrame({ kind: "decision_card_removed", decision_id: "d_new" });
+  decisionCards.applyFrame({ kind: "decision_cards_synced" });
+  rt.onDecisionCardsCommitted();
+  await flushMicrotasks();
+  assert.deepEqual(readPosts, [8], "sync resumes and posts through_seq=8 once N+1 SSE decision_cards_synced confirms d_new closed");
+
+  rt.stop();
+});

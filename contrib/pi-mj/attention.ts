@@ -2533,6 +2533,7 @@ export class ActivityReadTracker {
   private readonly workCompleteDone = new Set<string>();
   private decisionCardsPendingSync: boolean;
   private syncedHighSeq = 0;
+  private sseHighSeq = 0;
   private liveSessions: ReadonlySet<string> | null = null;
   private generation = 0;
   private activeSync: Promise<ActivitySyncResult> | null = null;
@@ -2598,9 +2599,14 @@ export class ActivityReadTracker {
     return this.decisionCardsPendingSync || this.isDecisionCardsStaging?.() === true;
   }
 
-  /** Highest `activity_feed` `seq` observed at the last `decision_cards_synced`. */
+  /** Highest SSE `activity_feed` `seq` confirmed by `decision_cards_synced`. */
   get lastDecisionCardsSyncedSeq(): number {
     return this.syncedHighSeq;
+  }
+
+  /** Highest `activity_feed` `seq` observed from SSE frames (never bumped by HTTP `GET /snapshot`). */
+  get lastSseHighSeq(): number {
+    return this.sseHighSeq;
   }
 
   /**
@@ -2609,7 +2615,10 @@ export class ActivityReadTracker {
    */
   markDecisionCardsPending(opts?: { resetSyncedSeq?: boolean }): void {
     this.decisionCardsPendingSync = true;
-    if (opts?.resetSyncedSeq === true) this.syncedHighSeq = 0;
+    if (opts?.resetSyncedSeq === true) {
+      this.syncedHighSeq = 0;
+      this.sseHighSeq = 0;
+    }
   }
 
   /** Reset all daemon and local state (e.g. on SSE disconnect/re-snapshot). */
@@ -2626,6 +2635,7 @@ export class ActivityReadTracker {
     this.workCompleteDone.clear();
     this.decisionCardsPendingSync = this.isDecisionOpen !== undefined;
     this.syncedHighSeq = 0;
+    this.sseHighSeq = 0;
     this.clearFailureState();
     const queued = this.queuedSync;
     this.queuedSync = null;
@@ -2641,16 +2651,26 @@ export class ActivityReadTracker {
   /** Apply an `activity_feed` object from an SSE `snapshot`, SSE `delta`, or `GET /api/v1/snapshot`. */
   observeFeed(
     raw: unknown,
-    opts?: { markDecisionCardsPending?: boolean; resetSyncedSeq?: boolean },
+    opts?: { markDecisionCardsPending?: boolean; resetSyncedSeq?: boolean; fromSse?: boolean },
   ): { changed: boolean; incarnationChanged: boolean } {
     if (this.stopped) return { changed: false, incarnationChanged: false };
     const markPending = opts?.markDecisionCardsPending === true;
+    const fromSse = opts?.fromSse !== false;
     if (markPending) {
       this.decisionCardsPendingSync = true;
-      if (opts?.resetSyncedSeq === true) this.syncedHighSeq = 0;
+      if (opts?.resetSyncedSeq === true) {
+        this.syncedHighSeq = 0;
+        this.sseHighSeq = 0;
+      }
     }
     const feed = parseActivityFeed(raw);
     if (!feed) return { changed: false, incarnationChanged: false };
+
+    // Ignore strictly older out-of-band HTTP GET /snapshot responses for the
+    // same incarnation so a slow refetch can never roll back newer SSE state.
+    if (!fromSse && this.incarnation !== null && feed.incarnation === this.incarnation && feed.high_water_seq < this.highWaterSeq) {
+      return { changed: false, incarnationChanged: false };
+    }
 
     const incarnationChanged =
       this.incarnation !== null && (feed.incarnation !== this.incarnation || feed.high_water_seq < this.highWaterSeq);
@@ -2661,6 +2681,7 @@ export class ActivityReadTracker {
       this.workCompleteInFlight.clear();
       this.workCompleteDone.clear();
       this.syncedHighSeq = 0;
+      this.sseHighSeq = 0;
       if (this.isDecisionOpen !== undefined) this.decisionCardsPendingSync = true;
       this.clearFailureState();
     }
@@ -2669,6 +2690,9 @@ export class ActivityReadTracker {
     this.readThroughSeq = feed.read_through_seq;
     this.highWaterSeq = feed.high_water_seq;
     this.entries = feed.entries;
+    if (fromSse) {
+      this.sseHighSeq = Math.max(this.sseHighSeq, this.maxObservedSeq());
+    }
     this.completionSeqByPair.clear();
 
     for (const entry of this.entries) {
@@ -2720,13 +2744,13 @@ export class ActivityReadTracker {
 
   /**
    * Called ONLY on `decision_cards_synced`: clears `decisionCardsPendingSync`,
-   * advances `syncedHighSeq` to the highest `seq` observed so far, and
-   * re-evaluates the covered prefix.
+   * advances `syncedHighSeq` strictly from `sseHighSeq` (never HTTP `/snapshot`),
+   * and re-evaluates the covered prefix.
    */
   notifyDecisionCardsSynced(): void {
     if (this.stopped) return;
     this.decisionCardsPendingSync = false;
-    this.syncedHighSeq = Math.max(this.syncedHighSeq, this.maxObservedSeq());
+    this.syncedHighSeq = Math.max(this.syncedHighSeq, this.sseHighSeq);
     this.reevaluateAfterDecisionCards();
   }
 
@@ -3609,9 +3633,12 @@ export function createV313AttentionRuntime<R extends AttentionSessionRow = Atten
         (snap) => {
           if (!opts.isLive() || !snap) return;
           // GET /api/v1/snapshot carries activity_feed without Decision Cards;
-          // mark decision cards pending so no POST advances past newly appeared
-          // decisions until the next SSE decision_cards_synced confirms them.
-          const res = activityTracker.observeFeed(snap.activity_feed, { markDecisionCardsPending: true });
+          // mark decision cards pending and pass fromSse:false so HTTP refetch
+          // never bumps sseHighSeq / syncedHighSeq ahead of SSE card frames.
+          const res = activityTracker.observeFeed(snap.activity_feed, {
+            markDecisionCardsPending: true,
+            fromSse: false,
+          });
           if (res.incarnationChanged) {
             completionClassifier.reset();
             observeClassifierRows();
