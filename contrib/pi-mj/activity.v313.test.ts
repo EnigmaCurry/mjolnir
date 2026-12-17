@@ -546,38 +546,46 @@ test("R2: external read_through_seq advance from Web/TUI automatically unlocks l
 test("R8 (Adv A fixed): resolved Decision Card (always historical:false in Go) is stepped over while open Decision Card blocks", async () => {
   // Fixture from Go TestActivityDecisionSurvivesSessionFailureAndResolution (daemon_activity_feed_test.go:472-498):
   // Go NEVER sets historical:true on retained `decision` entries.
+  // Real Go SSE wire order (server_viewer_feed_test.go:582-609): snapshot -> reset/card/synced;
+  // then delta(decision_cards_changed) -> batch/removed/synced.
   const openCards = new DecisionCardStore();
+  const posts: number[] = [];
+  const tracker = new ActivityReadTracker({
+    markRead: async (seq) => { posts.push(seq); return { read_through_seq: seq, high_water_seq: 3 }; },
+    isDecisionOpen: (decisionId, sessionId) => {
+      if (!openCards.initialSynced || openCards.isStaging) return true;
+      const c = openCards.get(decisionId);
+      return c !== undefined && c.status === "open" && c.session_id === sessionId;
+    },
+    isDecisionCardsStaging: () => openCards.isStaging,
+  });
+
+  // 1. Snapshot arrives first, then decision_cards_reset -> decision_card -> decision_cards_synced
+  tracker.observeFeed(
+    makeFeed([
+      { seq: 1, kind: "decision", session_id: "parent", created_at_ms: 1000, decision_id: "pending", headline: "Which region?" },
+      completionEntry(2, "s1", 1),
+    ]),
+    { markDecisionCardsPending: true, resetSyncedSeq: true },
+  );
   openCards.applyFrame({ kind: "decision_cards_reset" });
   openCards.applyFrame({
     kind: "decision_card",
     card: { decision_id: "pending", session_id: "parent", status: "open", created_at_ms: 1000, headline: "Which region?" },
   });
   openCards.applyFrame({ kind: "decision_cards_synced" });
-
-  const posts: number[] = [];
-  const tracker = new ActivityReadTracker({
-    markRead: async (seq) => { posts.push(seq); return { read_through_seq: seq, high_water_seq: 3 }; },
-    isDecisionOpen: (decisionId, sessionId) => {
-      if (!openCards.initialSynced) return true;
-      const c = openCards.get(decisionId);
-      return c !== undefined && c.status === "open" && c.session_id === sessionId;
-    },
-  });
+  tracker.notifyDecisionCardsSynced();
 
   // Open decision at seq=1 (historical omitted/false) MUST block seq=2 completion!
-  tracker.observeFeed(
-    makeFeed([
-      { seq: 1, kind: "decision", session_id: "parent", created_at_ms: 1000, decision_id: "pending", headline: "Which region?" },
-      completionEntry(2, "s1", 1),
-    ]),
-  );
   tracker.markCompletionDismissed("s1", 1, 2);
   assert.equal(tracker.computePrefixTargetSeq(), 0);
   assert.equal((await tracker.syncRead({ userTriggered: true })).synced, false);
 
-  // Card is resolved: leaves DecisionCardStore, while seq=1 STILL has historical:false in activity_feed!
+  // 2. Card is resolved: leaves DecisionCardStore via batch..synced, while seq=1 STILL has historical:false!
+  openCards.applyFrame({ kind: "decision_cards_batch" });
   openCards.applyFrame({ kind: "decision_card_removed", decision_id: "pending" });
-  tracker.notifyDecisionCardsChanged();
+  openCards.applyFrame({ kind: "decision_cards_synced" });
+  tracker.notifyDecisionCardsSynced();
   await flushMicrotasks();
   assert.deepEqual(posts, [2], "resolved decision with historical:false is stepped over once absent from open cards");
 
@@ -737,7 +745,16 @@ test("R9: orphan live work_complete shows as dismissible '! work complete' row (
   assert.equal(bells, 0);
   bell.stop();
 
-  // Dismissing orphan sends exact daemon work_complete dismissal
+  // If a companion completion appears later on root (while ep-root is still undismissed),
+  // they collapse to ONE row carrying companionWorkCompleteEpisodeId!
+  sessions.set("root", makeCompletionRow("root", "Root", [2]));
+  const collapsed = collectAttentionState({ sessions, decisionCards: [], rootSessionId: "root", activityTracker: tracker }).visible;
+  assert.equal(collapsed.length, 1);
+  assert.equal(collapsed[0].kind, "important");
+  assert.equal(collapsed[0].companionWorkCompleteEpisodeId, "ep-root");
+
+  // Restore idle root and dismiss the orphan directly -> sends exact daemon work_complete dismissal
+  sessions.set("root", makeIdleRow("root", "Root"));
   const actions: Record<string, unknown>[] = [];
   const res = await executeDismissItem(scoped[0], {
     postAction: async (body) => { actions.push(body); },
@@ -747,13 +764,11 @@ test("R9: orphan live work_complete shows as dismissible '! work complete' row (
   assert.equal(res.ok, true);
   assert.equal(res.via, "daemon");
   assert.deepEqual(actions, [{ action: "dismiss-notification", session_id: "root", target: { work_complete: { episode_id: "ep-root" } } }]);
-
-  // If a companion completion appears later on root, they collapse to ONE row!
-  sessions.set("root", makeCompletionRow("root", "Root", [2]));
-  const collapsed = collectAttentionState({ sessions, decisionCards: [], rootSessionId: "root", activityTracker: tracker }).visible;
-  assert.equal(collapsed.length, 1);
-  assert.equal(collapsed[0].kind, "important");
-  assert.equal(collapsed[0].companionWorkCompleteEpisodeId, "ep-root");
+  // Once dismissed, orphan stays hidden even before SSE marks it historical:true
+  assert.equal(
+    collectAttentionState({ sessions, decisionCards: [], rootSessionId: "root", activityTracker: tracker }).visible.length,
+    0,
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -1243,13 +1258,9 @@ test("R13: real mj.ts wiring via createV313AttentionRuntime drives decision reso
     clearTimer: timers.clearTimer,
   });
 
-  // 1. Snapshot with open decision dec-1 (seq=1, historical:false)
-  decisionCards.applyFrame({ kind: "decision_cards_reset" });
-  decisionCards.applyFrame({
-    kind: "decision_card",
-    card: { decision_id: "dec-1", session_id: "s0", status: "open", created_at_ms: 1000, headline: "Approve?" },
-  });
-  decisionCards.applyFrame({ kind: "decision_cards_synced" });
+  // 1. Real Go SSE wire order (go/internal/server/server_viewer_feed_test.go:582-609):
+  // snapshot (with activity_feed) arrives FIRST, followed by decision_cards_reset ->
+  // decision_card -> decision_cards_synced on the same stream.
   sessions.set("s0", makeIdleRow("s0", "Zero", { attention: "needs_input" }));
   runtime.applySnapshotActivity(
     makeFeed([{ seq: 1, kind: "decision", session_id: "s0", created_at_ms: 1000, decision_id: "dec-1", headline: "Approve?" }], {
@@ -1257,6 +1268,14 @@ test("R13: real mj.ts wiring via createV313AttentionRuntime drives decision reso
     }),
   );
   runtime.onSnapshotSessions();
+  reconcileBell(true);
+  decisionCards.applyFrame({ kind: "decision_cards_reset" });
+  decisionCards.applyFrame({
+    kind: "decision_card",
+    card: { decision_id: "dec-1", session_id: "s0", status: "open", created_at_ms: 1000, headline: "Approve?" },
+  });
+  decisionCards.applyFrame({ kind: "decision_cards_synced" });
+  runtime.onDecisionCardsCommitted();
   reconcileBell(true);
 
   // 2. Delta: s1 completes ord=1 (seq=2) + live work_complete (seq=3)
@@ -1299,13 +1318,17 @@ test("R13: real mj.ts wiring via createV313AttentionRuntime drives decision reso
     "dismissSessionRow sends companion work_complete dismissal",
   );
 
-  // 4. dec-1 is answered/removed -> onDecisionCardsCommitted immediately unlocks seq=2 (dec-1 still historical:false)!
+  // 4. dec-1 is answered/removed in real Go wire order (server_viewer_feed_test.go:582-586):
+  // delta(decision_cards_changed:true) -> decision_cards_batch -> decision_card_removed -> decision_cards_synced!
+  runtime.markDecisionCardsPending();
+  decisionCards.applyFrame({ kind: "decision_cards_batch" });
   decisionCards.applyFrame({ kind: "decision_card_removed", decision_id: "dec-1" });
+  decisionCards.applyFrame({ kind: "decision_cards_synced" });
   runtime.onDecisionCardsCommitted();
   await flushMicrotasks();
   assert.ok(
     requests.some((r) => r.method === "POST" && r.path === "/activity/read" && (r.body as { through_seq: number }).through_seq === 2),
-    "resolving dec-1 immediately unlocks and posts through_seq=2",
+    "resolving dec-1 via batch..synced immediately unlocks and posts through_seq=2",
   );
 
   // 5. Orphan work_complete on s2 dismissed cleanly via dismissSessionRow
@@ -1341,4 +1364,515 @@ test("R13: real mj.ts wiring via createV313AttentionRuntime drives decision reso
 
   runtime.stop();
   bell.stop();
+});
+
+// ---------------------------------------------------------------------------
+// 7. R14 (Decision Card wire order & safety net) & R15 (work_complete lifecycle)
+// ---------------------------------------------------------------------------
+
+test("R14 (Adv R3-1): live delta with decision_cards_changed:true never POSTs before decision_cards_batch..synced", async () => {
+  // Real Go wire order (go/internal/server/server_viewer_feed_test.go:582-586):
+  // delta(decision_cards_changed:true) -> decision_cards_batch -> decision_card -> decision_cards_synced.
+  const sessions = new Map<string, AttentionSessionRow>([
+    ["s0", makeIdleRow("s0", "Blocker")],
+    ["s1", makeCompletionRow("s1", "Worker", [1])],
+    ["s2", makeIdleRow("s2", "Decider")],
+  ]);
+  const decisionCards = new DecisionCardStore();
+  const readPosts: number[] = [];
+
+  const runtime = createV313AttentionRuntime({
+    sessions,
+    decisionCards,
+    knownIgnoredSessions: new Set(),
+    isLive: () => true,
+    alertDelayMs: () => 0,
+    request: async <T,>(method: string, path: string, body?: unknown): Promise<T> => {
+      if (method === "POST" && path === "/activity/read") {
+        const b = body as { through_seq: number };
+        readPosts.push(b.through_seq);
+        return { read_through_seq: b.through_seq, high_water_seq: b.through_seq } as T;
+      }
+      return undefined as T;
+    },
+    onFireAlert: () => {},
+    onReconcileAndRefresh: () => {},
+    onRefreshStatus: () => {},
+  });
+
+  // Initial snapshot -> decision_cards_reset -> decision_cards_synced
+  runtime.applySnapshotActivity(
+    makeFeed(
+      [
+        { seq: 1, kind: "form", session_id: "s0", created_at_ms: 1000, holder: "s0", request_id: "f1" },
+        completionEntry(3, "s1", 1),
+      ],
+      { incarnation: "inc-r14-1", revision: 1, read_through_seq: 0 },
+    ),
+  );
+  decisionCards.applyFrame({ kind: "decision_cards_reset" });
+  decisionCards.applyFrame({ kind: "decision_cards_synced" });
+  runtime.onDecisionCardsCommitted();
+
+  // User dismisses s1 completion (held behind live form at seq=1)
+  runtime.activityTracker.markCompletionDismissed("s1", 1, 3);
+  assert.equal((await runtime.activityTracker.syncRead({ userTriggered: true })).synced, false);
+  assert.deepEqual(readPosts, []);
+
+  // Live delta: form seq=1 turns historical:true AND a brand-new open decision d_new arrives at seq=2,
+  // with decision_cards_changed:true — card frame arrives AFTER this delta on SSE!
+  runtime.applyDeltaActivity(
+    makeFeed(
+      [
+        { seq: 1, kind: "form", session_id: "s0", created_at_ms: 1000, historical: true, holder: "s0", request_id: "f1" },
+        { seq: 2, kind: "decision", session_id: "s2", created_at_ms: 2000, decision_id: "d_new", headline: "Approve?" },
+        completionEntry(3, "s1", 1),
+      ],
+      { incarnation: "inc-r14-1", revision: 2, read_through_seq: 0 },
+    ),
+    { decisionCardsChanged: true },
+  );
+  await flushMicrotasks();
+  assert.equal(runtime.activityTracker.isDecisionCardsPending, true);
+  assert.deepEqual(readPosts, [], "must NOT POST during delta before decision_cards_synced");
+
+  // Mid-batch frames arrive: still staging, still zero POSTs
+  decisionCards.applyFrame({ kind: "decision_cards_batch" });
+  decisionCards.applyFrame({
+    kind: "decision_card",
+    card: { decision_id: "d_new", session_id: "s2", status: "open", created_at_ms: 2000, headline: "Approve?" },
+  });
+  await flushMicrotasks();
+  assert.deepEqual(readPosts, [], "must NOT POST while decision_cards_batch is staging");
+
+  // decision_cards_synced commits d_new as open -> d_new still blocks seq=3!
+  decisionCards.applyFrame({ kind: "decision_cards_synced" });
+  runtime.onDecisionCardsCommitted();
+  await flushMicrotasks();
+  assert.equal(runtime.activityTracker.isDecisionCardsPending, false);
+  assert.deepEqual(readPosts, [], "open d_new blocks seq=3 after decision_cards_synced");
+
+  runtime.stop();
+});
+
+test("R14 (Adv R3-2): reconnect snapshot (same incarnation) never POSTs before decision_cards_reset..synced", async () => {
+  // Real Go wire order (go/internal/server/server_viewer_feed_test.go:603-609):
+  // snapshot -> decision_cards_reset -> decision_card* -> decision_cards_synced.
+  const sessions = new Map<string, AttentionSessionRow>([
+    ["s0", makeIdleRow("s0", "Blocker")],
+    ["s1", makeCompletionRow("s1", "Worker", [1])],
+    ["s2", makeIdleRow("s2", "Decider")],
+  ]);
+  const decisionCards = new DecisionCardStore();
+  const readPosts: number[] = [];
+
+  const runtime = createV313AttentionRuntime({
+    sessions,
+    decisionCards,
+    knownIgnoredSessions: new Set(),
+    isLive: () => true,
+    alertDelayMs: () => 0,
+    request: async <T,>(method: string, path: string, body?: unknown): Promise<T> => {
+      if (method === "POST" && path === "/activity/read") {
+        const b = body as { through_seq: number };
+        readPosts.push(b.through_seq);
+        return { read_through_seq: b.through_seq, high_water_seq: b.through_seq } as T;
+      }
+      return undefined as T;
+    },
+    onFireAlert: () => {},
+    onReconcileAndRefresh: () => {},
+    onRefreshStatus: () => {},
+  });
+
+  // Initial connection synced
+  runtime.applySnapshotActivity(
+    makeFeed(
+      [
+        { seq: 1, kind: "form", session_id: "s0", created_at_ms: 1000, holder: "s0", request_id: "f1" },
+        completionEntry(3, "s1", 1),
+      ],
+      { incarnation: "inc-reconn", revision: 1, read_through_seq: 0 },
+    ),
+  );
+  decisionCards.applyFrame({ kind: "decision_cards_reset" });
+  decisionCards.applyFrame({ kind: "decision_cards_synced" });
+  runtime.onDecisionCardsCommitted();
+  runtime.activityTracker.markCompletionDismissed("s1", 1, 3);
+
+  // SSE disconnects and reconnects with SAME incarnation: form seq=1 is now historical,
+  // but new open decision d_reconn is at seq=2; card catch-up follows snapshot.
+  decisionCards.discardStaging();
+  runtime.onDisconnect();
+  assert.equal(runtime.activityTracker.isDecisionCardsPending, true);
+
+  runtime.applySnapshotActivity(
+    makeFeed(
+      [
+        { seq: 1, kind: "form", session_id: "s0", created_at_ms: 1000, historical: true, holder: "s0", request_id: "f1" },
+        { seq: 2, kind: "decision", session_id: "s2", created_at_ms: 2000, decision_id: "d_reconn", headline: "Ship?" },
+        completionEntry(3, "s1", 1),
+      ],
+      { incarnation: "inc-reconn", revision: 2, read_through_seq: 0 },
+    ),
+  );
+  await flushMicrotasks();
+  assert.deepEqual(readPosts, [], "must NOT POST during reconnect snapshot before reset..synced");
+
+  decisionCards.applyFrame({ kind: "decision_cards_reset" });
+  decisionCards.applyFrame({
+    kind: "decision_card",
+    card: { decision_id: "d_reconn", session_id: "s2", status: "open", created_at_ms: 2000, headline: "Ship?" },
+  });
+  decisionCards.applyFrame({ kind: "decision_cards_synced" });
+  runtime.onDecisionCardsCommitted();
+  await flushMicrotasks();
+  assert.deepEqual(readPosts, [], "d_reconn blocks seq=3 once reset..synced completes");
+
+  runtime.stop();
+});
+
+test("R14 (Adv R3-3): GET /snapshot refetch marks decision cards pending and waits for next SSE decision_cards_synced", async () => {
+  const sessions = new Map<string, AttentionSessionRow>([
+    ["s1", makeCompletionRow("s1", "First", [1])],
+    ["s2", makeCompletionRow("s2", "Second", [1])],
+    ["s3", makeIdleRow("s3", "Decider")],
+  ]);
+  const decisionCards = new DecisionCardStore();
+  const readPosts: number[] = [];
+  let failOnce = true;
+
+  // Snapshot returned by GET /api/v1/snapshot has NO decision_cards (server_viewer_types.go:221-224)
+  // and introduces open decision d_refetch at seq=2 ahead of s2's dismissed completion at seq=3.
+  const refetchedFeed = makeFeed(
+    [
+      { seq: 2, kind: "decision", session_id: "s3", created_at_ms: 2000, decision_id: "d_refetch", headline: "Hold?" },
+      completionEntry(3, "s2", 1),
+    ],
+    { incarnation: "inc-refetch", revision: 2, read_through_seq: 1 },
+  );
+
+  const runtime = createV313AttentionRuntime({
+    sessions,
+    decisionCards,
+    knownIgnoredSessions: new Set(),
+    isLive: () => true,
+    alertDelayMs: () => 0,
+    request: async <T,>(method: string, path: string, body?: unknown): Promise<T> => {
+      if (method === "POST" && path === "/activity/read") {
+        const b = body as { through_seq: number };
+        readPosts.push(b.through_seq);
+        if (failOnce) {
+          failOnce = false;
+          throw Object.assign(new Error("Activity feed changed"), { status: 500 });
+        }
+        return { read_through_seq: b.through_seq, high_water_seq: b.through_seq } as T;
+      }
+      if (method === "GET" && path === "/snapshot") {
+        return { activity_feed: refetchedFeed } as T;
+      }
+      return undefined as T;
+    },
+    onFireAlert: () => {},
+    onReconcileAndRefresh: () => {},
+    onRefreshStatus: () => {},
+  });
+
+  // Initial synced state
+  runtime.applySnapshotActivity(
+    makeFeed([completionEntry(1, "s1", 1), completionEntry(3, "s2", 1)], { incarnation: "inc-refetch", revision: 1 }),
+  );
+  decisionCards.applyFrame({ kind: "decision_cards_reset" });
+  decisionCards.applyFrame({ kind: "decision_cards_synced" });
+  runtime.onDecisionCardsCommitted();
+
+  // Dismiss s2 (seq=3) and s1 (seq=1) -> POST through_seq=3 fails 500 -> triggers GET /snapshot
+  runtime.activityTracker.markCompletionDismissed("s2", 1, 3);
+  runtime.activityTracker.markCompletionDismissed("s1", 1, 1);
+  await runtime.activityTracker.syncRead({ userTriggered: true });
+  await flushMicrotasks();
+
+  assert.deepEqual(readPosts, [3], "only the initial failing POST occurred; GET /snapshot refetch must NOT POST past d_refetch");
+  assert.equal(runtime.activityTracker.isDecisionCardsPending, true);
+
+  // Next SSE batch arrives carrying d_refetch open -> synced clears pending, d_refetch still blocks seq=3
+  decisionCards.applyFrame({ kind: "decision_cards_batch" });
+  decisionCards.applyFrame({
+    kind: "decision_card",
+    card: { decision_id: "d_refetch", session_id: "s3", status: "open", created_at_ms: 2000, headline: "Hold?" },
+  });
+  decisionCards.applyFrame({ kind: "decision_cards_synced" });
+  runtime.onDecisionCardsCommitted();
+  await flushMicrotasks();
+  assert.deepEqual(readPosts, [3], "d_refetch is open after synced, so seq=3 remains blocked");
+
+  // Later SSE batch closes d_refetch -> synced unlocks and advances to seq=3!
+  decisionCards.applyFrame({ kind: "decision_cards_batch" });
+  decisionCards.applyFrame({ kind: "decision_card_removed", decision_id: "d_refetch" });
+  decisionCards.applyFrame({ kind: "decision_cards_synced" });
+  runtime.onDecisionCardsCommitted();
+  await flushMicrotasks();
+  assert.deepEqual(readPosts, [3, 3], "closing d_refetch via decision_cards_synced re-evaluates and syncs seq=3");
+
+  runtime.stop();
+});
+
+test("R14: newer-seq safety net blocks unknown decisions above last syncedHighSeq and never POSTs if synced never arrives", async () => {
+  const decisionCards = new DecisionCardStore();
+  const readPosts: number[] = [];
+  const tracker = new ActivityReadTracker({
+    markRead: async (seq) => {
+      readPosts.push(seq);
+      return { read_through_seq: seq, high_water_seq: seq };
+    },
+    isDecisionOpen: (decisionId, sessionId) => {
+      if (!decisionCards.initialSynced || decisionCards.isStaging) return true;
+      const c = decisionCards.get(decisionId);
+      return c !== undefined && c.status === "open" && c.session_id === sessionId;
+    },
+    isDecisionCardsStaging: () => decisionCards.isStaging,
+  });
+
+  // Initial snapshot (seq=1) -> synced -> syncedHighSeq = 1
+  tracker.observeFeed(makeFeed([completionEntry(1, "s0", 1)], { incarnation: "inc-belt", read_through_seq: 1 }), {
+    markDecisionCardsPending: true,
+    resetSyncedSeq: true,
+  });
+  decisionCards.applyFrame({ kind: "decision_cards_reset" });
+  decisionCards.applyFrame({ kind: "decision_cards_synced" });
+  tracker.notifyDecisionCardsSynced();
+  assert.equal(tracker.isDecisionCardsPending, false);
+  assert.equal(tracker.lastDecisionCardsSyncedSeq, 1);
+
+  // Delta WITHOUT markDecisionCardsPending introduces unknown decision at seq=2 (> syncedHighSeq=1)
+  // before dismissed completion at seq=3. Belt-and-braces must STILL block seq=2!
+  tracker.observeFeed(
+    makeFeed(
+      [
+        { seq: 2, kind: "decision", session_id: "s1", created_at_ms: 2000, decision_id: "d_unseen", headline: "Surprise?" },
+        completionEntry(3, "s2", 1),
+      ],
+      { incarnation: "inc-belt", revision: 2, read_through_seq: 1 },
+    ),
+  );
+  tracker.markCompletionDismissed("s2", 1, 3);
+  assert.equal(tracker.computePrefixTargetSeq(), 1, "unknown decision with seq > syncedHighSeq blocks even when pending=false");
+  assert.equal((await tracker.syncRead({ userTriggered: true })).synced, false);
+  assert.deepEqual(readPosts, []);
+
+  // Even if pending is set and decision_cards_synced NEVER arrives, result is no sync, never a POST
+  tracker.markDecisionCardsPending();
+  assert.equal((await tracker.syncRead({ userTriggered: true })).synced, false);
+  assert.deepEqual(readPosts, []);
+
+  tracker.stop();
+});
+
+test("R15 (Adv R3-4): dismissing completion with companion work_complete flashes no orphan while in flight or after 200 before SSE", async () => {
+  const tracker = new ActivityReadTracker({
+    markRead: async (seq) => ({ read_through_seq: seq, high_water_seq: 2 }),
+  });
+  tracker.observeFeed(
+    makeFeed(
+      [
+        completionEntry(1, "s1", 1),
+        { seq: 2, kind: "work_complete", session_id: "s1", created_at_ms: 2000, episode_id: "ep-no-flash" },
+      ],
+      { incarnation: "inc-r15-1" },
+    ),
+  );
+  const sessions = new Map([["s1", makeCompletionRow("s1", "Alpha", [1])]]);
+  const pendingDismissals = new Set<string>();
+
+  const before = collectAttentionState({ sessions, decisionCards: [], pendingDismissals, activityTracker: tracker }).visible;
+  assert.equal(before.length, 1);
+  assert.equal(before[0].companionWorkCompleteEpisodeId, "ep-no-flash");
+
+  let resolveAction!: () => void;
+  const actionPromise = new Promise<void>((r) => {
+    resolveAction = r;
+  });
+
+  // Start dismissal with pendingDismissals set (exact mj.ts flow)
+  pendingDismissals.add(before[0].id);
+  const dismissDone = executeDismissItem(before[0], {
+    postAction: async () => actionPromise,
+    localStore: { dismiss: () => {} },
+    activityTracker: tracker,
+  });
+
+  // While POST /actions is in flight: NO orphan work_complete row may appear!
+  const midFlight = collectAttentionState({ sessions, decisionCards: [], pendingDismissals, activityTracker: tracker }).visible;
+  assert.deepEqual(midFlight, [], "no orphan work_complete flash while companion POST /actions is in flight");
+
+  // Resolve HTTP 200 OK (still BEFORE SSE flips work_complete to historical:true)
+  resolveAction();
+  const outcome = await dismissDone;
+  pendingDismissals.delete(before[0].id);
+  assert.equal(outcome.ok, true);
+
+  // After HTTP 200 OK before SSE delta: STILL no orphan work_complete row!
+  const after200BeforeSSE = collectAttentionState({ sessions, decisionCards: [], pendingDismissals, activityTracker: tracker }).visible;
+  assert.deepEqual(after200BeforeSSE, [], "no orphan work_complete flash after HTTP 200 before SSE marks historical:true");
+
+  // SSE delta finally marks ep-no-flash historical:true -> pruned cleanly, still 0 rows
+  tracker.observeFeed(
+    makeFeed(
+      [
+        completionEntry(1, "s1", 1),
+        { seq: 2, kind: "work_complete", session_id: "s1", created_at_ms: 2000, historical: true, episode_id: "ep-no-flash" },
+      ],
+      { incarnation: "inc-r15-1", revision: 2, read_through_seq: 1 },
+    ),
+  );
+  assert.equal(tracker.isWorkCompleteSuppressed("s1", "ep-no-flash"), false, "pruned once feed marks historical:true");
+  assert.deepEqual(collectAttentionState({ sessions, decisionCards: [], activityTracker: tracker }).visible, []);
+  tracker.stop();
+});
+
+test("R15: work_complete dismissal is never sent twice while in flight or after done", async () => {
+  const tracker = new ActivityReadTracker({
+    markRead: async (seq) => ({ read_through_seq: seq, high_water_seq: 2 }),
+  });
+  tracker.observeFeed(
+    makeFeed(
+      [
+        completionEntry(1, "s1", 1),
+        { seq: 2, kind: "work_complete", session_id: "s1", created_at_ms: 2000, episode_id: "ep-once" },
+      ],
+      { incarnation: "inc-r15-2" },
+    ),
+  );
+  const sessions = new Map([["s1", makeCompletionRow("s1", "Alpha", [1])]]);
+  const item = collectAttentionState({ sessions, decisionCards: [], activityTracker: tracker }).visible[0];
+
+  let actionCalls = 0;
+  let resolveFirst!: () => void;
+  const postAction = async (): Promise<void> => {
+    actionCalls += 1;
+    if (actionCalls === 1) {
+      await new Promise<void>((r) => {
+        resolveFirst = r;
+      });
+    }
+  };
+
+  // First dismiss starts (in flight)
+  const first = executeDismissItem(item, { postAction, localStore: { dismiss: () => {} }, activityTracker: tracker });
+  // Second attempt while first is still in flight -> must NOT send a second POST /actions
+  const second = executeDismissItem(item, { postAction, localStore: { dismiss: () => {} }, activityTracker: tracker });
+  assert.equal(actionCalls, 1, "in-flight guard blocks concurrent second POST /actions");
+
+  resolveFirst();
+  await Promise.all([first, second]);
+
+  // Third attempt after HTTP 200 done (before SSE marks historical) -> still must NOT resend
+  await executeDismissItem(item, { postAction, localStore: { dismiss: () => {} }, activityTracker: tracker });
+  assert.equal(actionCalls, 1, "done guard blocks post-200 resend before SSE marks historical");
+  tracker.stop();
+});
+
+test("R15: HTTP 409 stale-episode response counts as done (no orphan row, no retry)", async () => {
+  const tracker = new ActivityReadTracker({
+    markRead: async (seq) => ({ read_through_seq: seq, high_water_seq: 2 }),
+  });
+  tracker.observeFeed(
+    makeFeed(
+      [
+        completionEntry(1, "s1", 1),
+        { seq: 2, kind: "work_complete", session_id: "s1", created_at_ms: 2000, episode_id: "ep-stale" },
+      ],
+      { incarnation: "inc-r15-409" },
+    ),
+  );
+  const sessions = new Map([["s1", makeCompletionRow("s1", "Alpha", [1])]]);
+  const item = collectAttentionState({ sessions, decisionCards: [], activityTracker: tracker }).visible[0];
+
+  let actionCalls = 0;
+  const stale409 = async (): Promise<void> => {
+    actionCalls += 1;
+    throw Object.assign(new Error("notification is no longer current"), { status: 409 });
+  };
+
+  const res = await executeDismissItem(item, {
+    postAction: stale409,
+    localStore: { dismiss: () => {} },
+    activityTracker: tracker,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(actionCalls, 1);
+  assert.equal(tracker.isWorkCompleteSuppressed("s1", "ep-stale"), true, "409 marks episode done");
+  assert.deepEqual(
+    collectAttentionState({ sessions, decisionCards: [], activityTracker: tracker }).visible,
+    [],
+    "409 must not surface an orphan row",
+  );
+
+  // Retrying the same item must not resend POST /actions
+  await executeDismissItem(item, { postAction: stale409, localStore: { dismiss: () => {} }, activityTracker: tracker });
+  assert.equal(actionCalls, 1, "409-done episode is never sent again");
+  tracker.stop();
+});
+
+test("R15 (Adv R3-5): non-409 companion POST /actions failure surfaces orphan row for retry and retry succeeds", async () => {
+  const tracker = new ActivityReadTracker({
+    markRead: async (seq) => ({ read_through_seq: seq, high_water_seq: 2 }),
+  });
+  tracker.observeFeed(
+    makeFeed(
+      [
+        completionEntry(1, "s1", 1),
+        { seq: 2, kind: "work_complete", session_id: "s1", created_at_ms: 2000, episode_id: "ep-retry" },
+      ],
+      { incarnation: "inc-r15-retry" },
+    ),
+  );
+  const sessions = new Map([["s1", makeCompletionRow("s1", "Alpha", [1])]]);
+  const item = collectAttentionState({ sessions, decisionCards: [], activityTracker: tracker }).visible[0];
+
+  let rejectFirst!: (err: Error) => void;
+  let calls = 0;
+  const postAction = async (): Promise<void> => {
+    calls += 1;
+    if (calls === 1) {
+      await new Promise<void>((_, rej) => {
+        rejectFirst = rej;
+      });
+    }
+  };
+
+  // Start dismissal; while in flight, orphan must NOT appear yet
+  const firstDone = executeDismissItem(item, { postAction, localStore: { dismiss: () => {} }, activityTracker: tracker });
+  assert.deepEqual(
+    collectAttentionState({ sessions, decisionCards: [], activityTracker: tracker }).visible,
+    [],
+    "no orphan row while first request is still in flight",
+  );
+
+  // First POST /actions fails with HTTP 503 (non-409)
+  rejectFirst(Object.assign(new Error("HTTP 503 Service Unavailable"), { status: 503 }));
+  await firstDone;
+  assert.equal(calls, 1);
+
+  // Once failure is known, orphan '! work complete' row MUST appear so user can retry!
+  const afterFailure = collectAttentionState({ sessions, decisionCards: [], activityTracker: tracker }).visible;
+  assert.equal(afterFailure.length, 1);
+  assert.equal(afterFailure[0].kind, "work_complete");
+  assert.equal(afterFailure[0].sessionId, "s1");
+
+  // User clicks retry on the orphan row -> 2nd POST /actions succeeds (200 OK) -> orphan vanishes
+  const retryRes = await executeDismissItem(afterFailure[0], {
+    postAction,
+    localStore: { dismiss: () => {} },
+    activityTracker: tracker,
+  });
+  assert.equal(retryRes.ok, true);
+  assert.equal(retryRes.via, "daemon");
+  assert.equal(calls, 2);
+  assert.deepEqual(
+    collectAttentionState({ sessions, decisionCards: [], activityTracker: tracker }).visible,
+    [],
+    "successful retry suppresses orphan until SSE marks historical:true",
+  );
+  tracker.stop();
 });
