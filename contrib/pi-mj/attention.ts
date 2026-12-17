@@ -216,6 +216,7 @@ export class DecisionCardStore {
   private staging: Map<string, DecisionCardWire> | null = null;
   private stagingIsReset = false;
   private hasInitialSync = false;
+  private syncCounter = 0;
 
   get size(): number {
     return this.cards.size;
@@ -223,6 +224,15 @@ export class DecisionCardStore {
 
   get initialSynced(): boolean {
     return this.hasInitialSync;
+  }
+
+  get isStaging(): boolean {
+    return this.staging !== null;
+  }
+
+  /** Monotonic count of `decision_cards_synced` frames committed (0 before first sync or after `clear()`). */
+  get syncCount(): number {
+    return this.syncCounter;
   }
 
   values(): IterableIterator<DecisionCardWire> {
@@ -238,6 +248,7 @@ export class DecisionCardStore {
     this.staging = null;
     this.stagingIsReset = false;
     this.hasInitialSync = false;
+    this.syncCounter = 0;
   }
 
   /** Discard any unfinished reset/batch staging buffer (e.g. on mid-batch SSE disconnect). */
@@ -289,6 +300,7 @@ export class DecisionCardStore {
         }
         this.stagingIsReset = false;
         this.hasInitialSync = true;
+        this.syncCounter += 1;
         return { handled: true, committed: true, isInitialCatchUp };
       }
 
@@ -707,15 +719,16 @@ export function collectAttentionState(opts: CollectAttentionOptions): AttentionS
         ...(classificationPending ? { classificationPending: true } : {}),
         ...(liveWC ? { companionWorkCompleteEpisodeId: liveWC.episodeId } : {}),
       };
+      const isCompletionPending = opts.pendingDismissals?.has(item.id) === true;
       if (trackerHidden) {
         if (!seenIds.has(item.id)) {
           seenIds.add(item.id);
-          if (!opts.pendingDismissals?.has(item.id)) hidden.push(item);
+          if (!isCompletionPending) hidden.push(item);
         }
       } else {
         const beforeLen = visible.length;
         pushItem(item);
-        if (visible.length > beforeLen) hasVisibleCompletionForRow = true;
+        if (visible.length > beforeLen || isCompletionPending) hasVisibleCompletionForRow = true;
       }
     }
 
@@ -1419,7 +1432,12 @@ export interface DismissDeps {
   postAction: (body: Record<string, unknown>) => Promise<unknown>;
   localStore: Pick<LocalDismissalStore, "dismiss">;
   activityTracker?: Pick<ActivityReadTracker, "markCompletionDismissed" | "syncRead"> &
-    Partial<Pick<ActivityReadTracker, "liveWorkCompleteForSession">>;
+    Partial<
+      Pick<
+        ActivityReadTracker,
+        "liveWorkCompleteForSession" | "beginWorkCompleteDismiss" | "finishWorkCompleteDismiss"
+      >
+    >;
   now?: () => number;
 }
 
@@ -1438,6 +1456,19 @@ function isActivityCompletionItem(item: AttentionItem): boolean {
 }
 
 /**
+ * Whether an error from `POST /api/v1/actions` `dismiss-notification` for
+ * `work_complete` means the episode is already stale/cleared on the daemon
+ * (HTTP 409 `"notification is no longer current"`, `go/internal/daemon/daemon_actions.go:124-135`).
+ */
+export function isStaleWorkCompleteError(err: unknown): boolean {
+  if (err && typeof err === "object" && "status" in err && (err as { status?: unknown }).status === 409) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  return /\bno longer current\b/i.test(msg);
+}
+
+/**
  * Build the exact daemon dismissal body for a live `work_complete` notice
  * (`POST /api/v1/actions`, `go/internal/server/server_actions.go:227-244`,
  * `go/internal/core/attention.go:169-192`, `go/internal/daemon/daemon_actions.go:122-137`).
@@ -1450,24 +1481,41 @@ export function buildWorkCompleteDismissBody(sessionId: string, episodeId: strin
   };
 }
 
+function workCompleteEpisodeFromTarget(target: unknown): string | undefined {
+  if (!isPlainObject(target)) return undefined;
+  const wc = target.work_complete;
+  if (!isPlainObject(wc)) return undefined;
+  return typeof wc.episode_id === "string" && wc.episode_id.length > 0 ? wc.episode_id : undefined;
+}
+
 export async function executeDismissItem(item: AttentionItem, deps: DismissDeps): Promise<DismissOutcome> {
   if (isActivityCompletionItem(item) && deps.activityTracker) {
     const companionEpisode =
       item.companionWorkCompleteEpisodeId ?? deps.activityTracker.liveWorkCompleteForSession?.(item.sessionId)?.episodeId;
-    if (companionEpisode) {
+    deps.activityTracker.markCompletionDismissed(item.sessionId, item.completionOrdinal!, item.activitySeq);
+    const shouldSendCompanion =
+      companionEpisode != null &&
+      (deps.activityTracker.beginWorkCompleteDismiss
+        ? deps.activityTracker.beginWorkCompleteDismiss(item.sessionId, companionEpisode)
+        : true);
+    if (companionEpisode && shouldSendCompanion) {
       try {
         await deps.postAction(buildWorkCompleteDismissBody(item.sessionId, companionEpisode));
+        deps.activityTracker.finishWorkCompleteDismiss?.(item.sessionId, companionEpisode, "ok");
       } catch (err) {
-        // Tolerate stale/already-cleared work_complete so completion dismissal still completes.
+        const outcome = isStaleWorkCompleteError(err) ? "stale" : "failed";
+        deps.activityTracker.finishWorkCompleteDismiss?.(item.sessionId, companionEpisode, outcome);
+        // Tolerate stale/failed companion work_complete so completion dismissal still completes;
+        // on non-409 failure the orphan row reappears for retry once the failure is known.
         attentionDebug(
-          "companion work_complete dismiss failed for %s (%s): %s",
+          "companion work_complete dismiss %s for %s (%s): %s",
+          outcome,
           item.sessionId,
           companionEpisode,
           err instanceof Error ? err.message : String(err),
         );
       }
     }
-    deps.activityTracker.markCompletionDismissed(item.sessionId, item.completionOrdinal!, item.activitySeq);
     const sync = await deps.activityTracker.syncRead({ userTriggered: true });
     if (sync.synced) {
       return { ok: true, via: "daemon", message: cleanLine(`dismissed ${item.who}'s ${item.tag}`) };
@@ -1497,10 +1545,24 @@ export async function executeDismissItem(item: AttentionItem, deps: DismissDeps)
           : `dismissed ${item.who}'s ${item.tag} locally (/attention show restores it)`;
     return { ok: true, via: "local", message: cleanLine(note) };
   }
+  const wcEpisode = item.kind === "work_complete" ? workCompleteEpisodeFromTarget(item.dismissalTarget) : undefined;
+  if (wcEpisode && deps.activityTracker?.beginWorkCompleteDismiss) {
+    if (!deps.activityTracker.beginWorkCompleteDismiss(item.sessionId, wcEpisode)) {
+      return { ok: true, via: "daemon", message: cleanLine(`dismissed ${item.who}'s ${item.tag}`) };
+    }
+  }
   try {
     await deps.postAction(req.body!);
+    if (wcEpisode) deps.activityTracker?.finishWorkCompleteDismiss?.(item.sessionId, wcEpisode, "ok");
     return { ok: true, via: "daemon", message: cleanLine(`dismissed ${item.who}'s ${item.tag}`) };
   } catch (e) {
+    if (wcEpisode) {
+      if (isStaleWorkCompleteError(e)) {
+        deps.activityTracker?.finishWorkCompleteDismiss?.(item.sessionId, wcEpisode, "stale");
+        return { ok: true, via: "daemon", message: cleanLine(`dismissed ${item.who}'s ${item.tag}`) };
+      }
+      deps.activityTracker?.finishWorkCompleteDismiss?.(item.sessionId, wcEpisode, "failed");
+    }
     return { ok: false, via: "error", message: cleanLine(`could not dismiss ${item.who}: ${(e as Error).message}`) };
   }
 }
@@ -1533,26 +1595,37 @@ export async function executeDismissAll(items: readonly AttentionItem[], deps: D
     else others.push(item);
   }
   if (completions.length > 0 && deps.activityTracker) {
-    const dismissedCompanions = new Set<string>();
+    const companionsToSend: Array<{ sessionId: string; episodeId: string }> = [];
+    const claimedLocal = new Set<string>();
+    // Mark all completions dismissed and claim companion work_complete episodes
+    // synchronously before any await so no intermediate redraw flashes orphans.
     for (const item of completions) {
       deps.activityTracker.markCompletionDismissed(item.sessionId, item.completionOrdinal!, item.activitySeq);
       const companionEpisode =
         item.companionWorkCompleteEpisodeId ?? deps.activityTracker.liveWorkCompleteForSession?.(item.sessionId)?.episodeId;
-      if (companionEpisode) {
-        const key = `${item.sessionId}:${companionEpisode}`;
-        if (!dismissedCompanions.has(key)) {
-          dismissedCompanions.add(key);
-          try {
-            await deps.postAction(buildWorkCompleteDismissBody(item.sessionId, companionEpisode));
-          } catch (err) {
-            attentionDebug(
-              "companion work_complete dismiss failed for %s (%s): %s",
-              item.sessionId,
-              companionEpisode,
-              err instanceof Error ? err.message : String(err),
-            );
-          }
-        }
+      if (!companionEpisode) continue;
+      const key = `${item.sessionId}:${companionEpisode}`;
+      if (claimedLocal.has(key)) continue;
+      claimedLocal.add(key);
+      const claimed = deps.activityTracker.beginWorkCompleteDismiss
+        ? deps.activityTracker.beginWorkCompleteDismiss(item.sessionId, companionEpisode)
+        : true;
+      if (claimed) companionsToSend.push({ sessionId: item.sessionId, episodeId: companionEpisode });
+    }
+    for (const companion of companionsToSend) {
+      try {
+        await deps.postAction(buildWorkCompleteDismissBody(companion.sessionId, companion.episodeId));
+        deps.activityTracker.finishWorkCompleteDismiss?.(companion.sessionId, companion.episodeId, "ok");
+      } catch (err) {
+        const outcome = isStaleWorkCompleteError(err) ? "stale" : "failed";
+        deps.activityTracker.finishWorkCompleteDismiss?.(companion.sessionId, companion.episodeId, outcome);
+        attentionDebug(
+          "companion work_complete dismiss %s for %s (%s): %s",
+          outcome,
+          companion.sessionId,
+          companion.episodeId,
+          err instanceof Error ? err.message : String(err),
+        );
       }
     }
     // Dismiss-all (scoped or unscoped) always uses the ordinary covered-prefix
@@ -2370,6 +2443,10 @@ export interface ActivityReadTrackerOptions {
    * `historical: true` on retained `decision` entries).
    */
   isDecisionOpen?: (decisionId: string, sessionId: string) => boolean;
+  /** Whether `DecisionCardStore` currently holds an unfinished `reset`/`batch` staging buffer. */
+  isDecisionCardsStaging?: () => boolean;
+  /** Initial `decisionCardsPendingSync` state (defaults to `true` when `isDecisionOpen` is supplied). */
+  initialDecisionCardsPending?: boolean;
   /** Called at most once per persistent sync failure (for quiet status/log surfacing, never repeated toasts). */
   onPersistentFailure?: (error: string, targetSeq: number) => void;
   /** Initial exponential backoff delay in ms for retries on the same target (default 2000 ms). */
@@ -2391,6 +2468,10 @@ const MAX_ACTIVITY_TRACKED_SESSIONS = 1_000;
 
 function completionPairKey(sessionId: string, completedOrdinal: number): string {
   return `${sessionId}:${completedOrdinal}`;
+}
+
+function workCompleteKey(sessionId: string, episodeId: string): string {
+  return `${sessionId}:${episodeId}`;
 }
 
 interface DismissedOrdinalState {
@@ -2432,6 +2513,7 @@ export class ActivityReadTracker {
   private readonly onRefetchSnapshot?: () => void;
   private readonly onChange?: () => void;
   private readonly isDecisionOpen?: (decisionId: string, sessionId: string) => boolean;
+  private readonly isDecisionCardsStaging?: () => boolean;
   private readonly onPersistentFailure?: (error: string, targetSeq: number) => void;
   private readonly baseBackoffMs: number;
   private readonly maxBackoffMs: number;
@@ -2447,6 +2529,10 @@ export class ActivityReadTracker {
   private readonly completionSeqByPair = new Map<string, number>();
   private readonly dismissedSeqs = new Set<number>();
   private readonly dismissedThroughOrdinal = new Map<string, DismissedOrdinalState>();
+  private readonly workCompleteInFlight = new Set<string>();
+  private readonly workCompleteDone = new Set<string>();
+  private decisionCardsPendingSync: boolean;
+  private syncedHighSeq = 0;
   private liveSessions: ReadonlySet<string> | null = null;
   private generation = 0;
   private activeSync: Promise<ActivitySyncResult> | null = null;
@@ -2469,6 +2555,8 @@ export class ActivityReadTracker {
     this.onRefetchSnapshot = opts.onRefetchSnapshot;
     this.onChange = opts.onChange;
     this.isDecisionOpen = opts.isDecisionOpen;
+    this.isDecisionCardsStaging = opts.isDecisionCardsStaging;
+    this.decisionCardsPendingSync = opts.initialDecisionCardsPending ?? opts.isDecisionOpen !== undefined;
     this.onPersistentFailure = opts.onPersistentFailure;
     this.baseBackoffMs = Math.max(1, Math.trunc(opts.baseBackoffMs ?? DEFAULT_ACTIVITY_BACKOFF_BASE_MS));
     this.maxBackoffMs = Math.max(this.baseBackoffMs, Math.trunc(opts.maxBackoffMs ?? DEFAULT_ACTIVITY_BACKOFF_MAX_MS));
@@ -2501,6 +2589,29 @@ export class ActivityReadTracker {
     return this.persistentFailureMessage;
   }
 
+  /**
+   * True whenever Decision Card state may lag `activity_feed` (disconnect,
+   * `snapshot`, `delta` with `decision_cards_changed`, `GET /snapshot` refetch,
+   * or mid-batch `DecisionCardStore` staging). Cleared ONLY by `decision_cards_synced`.
+   */
+  get isDecisionCardsPending(): boolean {
+    return this.decisionCardsPendingSync || this.isDecisionCardsStaging?.() === true;
+  }
+
+  /** Highest `activity_feed` `seq` observed at the last `decision_cards_synced`. */
+  get lastDecisionCardsSyncedSeq(): number {
+    return this.syncedHighSeq;
+  }
+
+  /**
+   * Mark Decision Card state as pending sync (e.g. on SSE disconnect, `snapshot`,
+   * `delta` with `decision_cards_changed: true`, or `GET /snapshot` refetch).
+   */
+  markDecisionCardsPending(opts?: { resetSyncedSeq?: boolean }): void {
+    this.decisionCardsPendingSync = true;
+    if (opts?.resetSyncedSeq === true) this.syncedHighSeq = 0;
+  }
+
   /** Reset all daemon and local state (e.g. on SSE disconnect/re-snapshot). */
   reset(): void {
     this.generation += 1;
@@ -2511,6 +2622,10 @@ export class ActivityReadTracker {
     this.completionSeqByPair.clear();
     this.dismissedSeqs.clear();
     this.dismissedThroughOrdinal.clear();
+    this.workCompleteInFlight.clear();
+    this.workCompleteDone.clear();
+    this.decisionCardsPendingSync = this.isDecisionOpen !== undefined;
+    this.syncedHighSeq = 0;
     this.clearFailureState();
     const queued = this.queuedSync;
     this.queuedSync = null;
@@ -2524,8 +2639,16 @@ export class ActivityReadTracker {
   }
 
   /** Apply an `activity_feed` object from an SSE `snapshot`, SSE `delta`, or `GET /api/v1/snapshot`. */
-  observeFeed(raw: unknown): { changed: boolean; incarnationChanged: boolean } {
+  observeFeed(
+    raw: unknown,
+    opts?: { markDecisionCardsPending?: boolean; resetSyncedSeq?: boolean },
+  ): { changed: boolean; incarnationChanged: boolean } {
     if (this.stopped) return { changed: false, incarnationChanged: false };
+    const markPending = opts?.markDecisionCardsPending === true;
+    if (markPending) {
+      this.decisionCardsPendingSync = true;
+      if (opts?.resetSyncedSeq === true) this.syncedHighSeq = 0;
+    }
     const feed = parseActivityFeed(raw);
     if (!feed) return { changed: false, incarnationChanged: false };
 
@@ -2535,6 +2658,10 @@ export class ActivityReadTracker {
       this.generation += 1;
       this.dismissedSeqs.clear();
       this.dismissedThroughOrdinal.clear();
+      this.workCompleteInFlight.clear();
+      this.workCompleteDone.clear();
+      this.syncedHighSeq = 0;
+      if (this.isDecisionOpen !== undefined) this.decisionCardsPendingSync = true;
       this.clearFailureState();
     }
 
@@ -2575,10 +2702,11 @@ export class ActivityReadTracker {
       this.clearFailureState();
     }
 
-    // If an external read (Web/TUI), resolved decision, or historical transition cleared
-    // an earlier blocker and our locally dismissed completions now form a covered prefix
-    // for a target that has NOT already failed, advance it automatically.
+    // Never issue POST /api/v1/activity/read from within handling a frame that
+    // set decisionCardsPendingSync (snapshot, delta with decision_cards_changed,
+    // or GET /snapshot refetch). Wait for the subsequent decision_cards_synced.
     if (
+      !markPending &&
       !incarnationChanged &&
       this.hasLocalDismissals() &&
       target > this.readThroughSeq &&
@@ -2591,10 +2719,28 @@ export class ActivityReadTracker {
   }
 
   /**
-   * Re-evaluate covered prefix after `DecisionCardStore` commits a change
-   * (e.g. a Decision Card was answered/dismissed and left open cards).
+   * Called ONLY on `decision_cards_synced`: clears `decisionCardsPendingSync`,
+   * advances `syncedHighSeq` to the highest `seq` observed so far, and
+   * re-evaluates the covered prefix.
+   */
+  notifyDecisionCardsSynced(): void {
+    if (this.stopped) return;
+    this.decisionCardsPendingSync = false;
+    this.syncedHighSeq = Math.max(this.syncedHighSeq, this.maxObservedSeq());
+    this.reevaluateAfterDecisionCards();
+  }
+
+  /**
+   * Re-evaluate covered prefix after an unbuffered card update when decision
+   * cards are already synced (does NOT clear `decisionCardsPendingSync` or
+   * advance `syncedHighSeq`).
    */
   notifyDecisionCardsChanged(): void {
+    if (this.stopped || this.isDecisionCardsPending) return;
+    this.reevaluateAfterDecisionCards();
+  }
+
+  private reevaluateAfterDecisionCards(): void {
     if (this.stopped || this.incarnation === null) return;
     const target = this.computePrefixTargetSeq();
     const targetKey = this.makeTargetKey(target);
@@ -2606,7 +2752,68 @@ export class ActivityReadTracker {
     }
   }
 
-  /** Return the newest live (`historical !== true`) `work_complete` entry for `sessionId`, if any. */
+  private maxObservedSeq(): number {
+    let high = Math.max(this.highWaterSeq, this.readThroughSeq);
+    for (const entry of this.entries) {
+      if (entry.seq > high) high = entry.seq;
+    }
+    return high;
+  }
+
+  /** True when a `work_complete` dismissal for `(sessionId, episodeId)` is in flight or confirmed done/stale. */
+  isWorkCompleteSuppressed(sessionId: string, episodeId: string): boolean {
+    if (!episodeId) return false;
+    const key = workCompleteKey(sessionId, episodeId);
+    return this.workCompleteInFlight.has(key) || this.workCompleteDone.has(key);
+  }
+
+  /**
+   * Claim sending `POST /api/v1/actions` for a `work_complete` episode. Returns
+   * `false` if already in flight or done so the dismissal is never sent twice.
+   */
+  beginWorkCompleteDismiss(sessionId: string, episodeId: string): boolean {
+    if (!episodeId) return false;
+    const key = workCompleteKey(sessionId, episodeId);
+    if (this.workCompleteInFlight.has(key) || this.workCompleteDone.has(key)) return false;
+    this.workCompleteInFlight.add(key);
+    return true;
+  }
+
+  /**
+   * Record completion of a `work_complete` dismissal request. `"ok"` and `"stale"`
+   * (HTTP 409) suppress orphan rendering and retries until the feed flips the
+   * entry `historical: true` or removes it; `"failed"` releases suppression so
+   * the orphan row can appear for retry.
+   */
+  finishWorkCompleteDismiss(sessionId: string, episodeId: string, outcome: "ok" | "stale" | "failed"): void {
+    if (!episodeId) return;
+    const key = workCompleteKey(sessionId, episodeId);
+    this.workCompleteInFlight.delete(key);
+    if (outcome === "ok" || outcome === "stale") {
+      if (this.incarnation === null || this.hasLiveWorkCompleteKey(key)) {
+        this.workCompleteDone.add(key);
+      }
+    }
+  }
+
+  private hasLiveWorkCompleteKey(key: string): boolean {
+    for (const entry of this.entries) {
+      if (
+        entry.kind === "work_complete" &&
+        entry.historical !== true &&
+        typeof entry.episode_id === "string" &&
+        workCompleteKey(entry.session_id, entry.episode_id) === key
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Return the newest live (`historical !== true`), non-suppressed
+   * `work_complete` entry for `sessionId`, if any.
+   */
   liveWorkCompleteForSession(sessionId: string): { seq: number; episodeId: string; createdAtMs: number } | undefined {
     let found: { seq: number; episodeId: string; createdAtMs: number } | undefined;
     for (const entry of this.entries) {
@@ -2615,7 +2822,8 @@ export class ActivityReadTracker {
         entry.historical !== true &&
         entry.session_id === sessionId &&
         typeof entry.episode_id === "string" &&
-        entry.episode_id.length > 0
+        entry.episode_id.length > 0 &&
+        !this.isWorkCompleteSuppressed(sessionId, entry.episode_id)
       ) {
         if (!found || entry.seq > found.seq) {
           found = { seq: entry.seq, episodeId: entry.episode_id, createdAtMs: entry.created_at_ms };
@@ -2675,6 +2883,13 @@ export class ActivityReadTracker {
   /** Forget local dismissal state for a removed/destroyed session. */
   dropSession(sessionId: string): void {
     this.dismissedThroughOrdinal.delete(sessionId);
+    const prefix = `${sessionId}:`;
+    for (const key of [...this.workCompleteInFlight]) {
+      if (key.startsWith(prefix)) this.workCompleteInFlight.delete(key);
+    }
+    for (const key of [...this.workCompleteDone]) {
+      if (key.startsWith(prefix)) this.workCompleteDone.delete(key);
+    }
     for (const entry of this.entries) {
       if (entry.kind === "completion" && entry.session_id === sessionId) {
         this.dismissedSeqs.delete(entry.seq);
@@ -2749,12 +2964,16 @@ export class ActivityReadTracker {
       if (entry.kind === "response") continue;
       if (entry.kind === "decision") {
         if (entry.decision_id && respondedDecisionIds.has(entry.decision_id)) continue;
-        if (this.isDecisionOpen) {
-          if (!entry.decision_id || !this.isDecisionOpen(entry.decision_id, entry.session_id)) {
-            continue;
-          }
-        }
-        break;
+        // Decision cards arrive after activity_feed on the wire: while cards are
+        // pending sync or staging, treat every unpaired decision entry as OPEN.
+        if (this.isDecisionCardsPending) break;
+        if (!this.isDecisionOpen || !entry.decision_id) break;
+        if (this.isDecisionOpen(entry.decision_id, entry.session_id)) break;
+        // Belt-and-braces: an unknown decision card newer than the highest seq
+        // seen at the last decision_cards_synced also counts as OPEN until the
+        // next decision_cards_synced arrives.
+        if (entry.seq > this.syncedHighSeq) break;
+        continue;
       }
       if (entry.kind === "completion") {
         const ord = entry.completion?.completed_ordinal;
@@ -2955,7 +3174,20 @@ export class ActivityReadTracker {
 
   private pruneReadLocalState(): void {
     const knownSeqs = new Set<number>();
-    for (const entry of this.entries) knownSeqs.add(entry.seq);
+    const liveWorkCompleteKeys = new Set<string>();
+    for (const entry of this.entries) {
+      knownSeqs.add(entry.seq);
+      if (entry.kind === "work_complete" && entry.historical !== true && typeof entry.episode_id === "string" && entry.episode_id.length > 0) {
+        liveWorkCompleteKeys.add(workCompleteKey(entry.session_id, entry.episode_id));
+      }
+    }
+
+    for (const key of [...this.workCompleteDone]) {
+      if (!liveWorkCompleteKeys.has(key)) this.workCompleteDone.delete(key);
+    }
+    for (const key of [...this.workCompleteInFlight]) {
+      if (!liveWorkCompleteKeys.has(key)) this.workCompleteInFlight.delete(key);
+    }
 
     for (const seq of [...this.dismissedSeqs]) {
       if (seq <= this.readThroughSeq || !knownSeqs.has(seq)) {
@@ -3315,7 +3547,7 @@ export class CompletionAlertGate {
 export interface V313AttentionRuntimeOptions<R extends AttentionSessionRow = AttentionSessionRow> {
   rootSessionId?: string;
   sessions: ReadonlyMap<string, R>;
-  decisionCards: Pick<DecisionCardStore, "initialSynced" | "get">;
+  decisionCards: Pick<DecisionCardStore, "initialSynced" | "isStaging" | "syncCount" | "get">;
   knownIgnoredSessions: ReadonlySet<string>;
   isLive: () => boolean;
   getSignal?: () => AbortSignal | undefined;
@@ -3339,7 +3571,9 @@ export interface V313AttentionRuntime<R extends AttentionSessionRow = AttentionS
   observeAlert(row: R, initial: boolean): void;
   observeClassifierRows(): void;
   applySnapshotActivity(rawFeed: unknown): { changed: boolean; incarnationChanged: boolean };
-  applyDeltaActivity(rawFeed: unknown): { changed: boolean; incarnationChanged: boolean };
+  applyDeltaActivity(rawFeed: unknown, opts?: { decisionCardsChanged?: boolean }): { changed: boolean; incarnationChanged: boolean };
+  markDecisionCardsPending(opts?: { resetSyncedSeq?: boolean }): void;
+  onDisconnect(): void;
   onDecisionCardsCommitted(): void;
   onSnapshotSessions(): void;
   onDeltaSessions(updated: Iterable<R>, removedIds: Iterable<string>, opts: { initial: boolean; scoped: boolean }): void;
@@ -3356,6 +3590,7 @@ export function createV313AttentionRuntime<R extends AttentionSessionRow = Atten
 ): V313AttentionRuntime<R> {
   const root = (opts.rootSessionId ?? "").trim() || undefined;
   let snapshotRefetchInFlight = false;
+  let lastObservedSyncCount = opts.decisionCards.syncCount;
 
   const observeClassifierRows = (): void => {
     completionClassifier.observeRows(opts.sessions.values(), {
@@ -3373,7 +3608,10 @@ export function createV313AttentionRuntime<R extends AttentionSessionRow = Atten
       .then(
         (snap) => {
           if (!opts.isLive() || !snap) return;
-          const res = activityTracker.observeFeed(snap.activity_feed);
+          // GET /api/v1/snapshot carries activity_feed without Decision Cards;
+          // mark decision cards pending so no POST advances past newly appeared
+          // decisions until the next SSE decision_cards_synced confirms them.
+          const res = activityTracker.observeFeed(snap.activity_feed, { markDecisionCardsPending: true });
           if (res.incarnationChanged) {
             completionClassifier.reset();
             observeClassifierRows();
@@ -3395,10 +3633,12 @@ export function createV313AttentionRuntime<R extends AttentionSessionRow = Atten
     onRefetchSnapshot: () => refetchSnapshotActivityFeed(),
     isDecisionOpen: (decisionId, sessionId) => {
       // Conservatively keep decisions open until decision_cards_synced arrives.
-      if (!opts.decisionCards.initialSynced) return true;
+      if (!opts.decisionCards.initialSynced || opts.decisionCards.isStaging) return true;
       const card = opts.decisionCards.get(decisionId);
       return card !== undefined && card.status === "open" && card.session_id === sessionId;
     },
+    isDecisionCardsStaging: () => opts.decisionCards.isStaging,
+    initialDecisionCardsPending: !opts.decisionCards.initialSynced || opts.decisionCards.isStaging,
     onPersistentFailure: () => {
       if (opts.isLive()) opts.onRefreshStatus();
     },
@@ -3458,18 +3698,44 @@ export function createV313AttentionRuntime<R extends AttentionSessionRow = Atten
   };
 
   const applySnapshotActivity = (rawFeed: unknown): { changed: boolean; incarnationChanged: boolean } => {
-    const res = activityTracker.observeFeed(rawFeed);
+    // Go sends snapshot before decision_cards_reset..decision_cards_synced;
+    // mark pending and reset syncedHighSeq so no POST runs before synced.
+    const res = activityTracker.observeFeed(rawFeed, { markDecisionCardsPending: true, resetSyncedSeq: true });
     if (res.incarnationChanged) completionClassifier.reset();
     return res;
   };
 
-  const applyDeltaActivity = (rawFeed: unknown): { changed: boolean; incarnationChanged: boolean } => {
-    const res = activityTracker.observeFeed(rawFeed);
+  const applyDeltaActivity = (
+    rawFeed: unknown,
+    deltaOpts?: { decisionCardsChanged?: boolean },
+  ): { changed: boolean; incarnationChanged: boolean } => {
+    const res = activityTracker.observeFeed(rawFeed, {
+      markDecisionCardsPending: deltaOpts?.decisionCardsChanged === true,
+    });
     if (res.incarnationChanged) completionClassifier.reset();
     return res;
+  };
+
+  const markDecisionCardsPending = (pendingOpts?: { resetSyncedSeq?: boolean }): void => {
+    activityTracker.markDecisionCardsPending(pendingOpts);
+  };
+
+  const onDisconnect = (): void => {
+    activityTracker.markDecisionCardsPending({ resetSyncedSeq: true });
   };
 
   const onDecisionCardsCommitted = (): void => {
+    const nextCount = opts.decisionCards.syncCount;
+    if (nextCount > lastObservedSyncCount) {
+      lastObservedSyncCount = nextCount;
+      activityTracker.notifyDecisionCardsSynced();
+      return;
+    }
+    if (nextCount < lastObservedSyncCount) {
+      lastObservedSyncCount = nextCount;
+      activityTracker.markDecisionCardsPending({ resetSyncedSeq: true });
+      return;
+    }
     activityTracker.notifyDecisionCardsChanged();
   };
 
@@ -3526,20 +3792,26 @@ export function createV313AttentionRuntime<R extends AttentionSessionRow = Atten
     if (unreadEntries.length > 0) {
       const newest = unreadEntries[unreadEntries.length - 1];
       const seq = activityTracker.seqForCompletion(row.id, newest.completed_ordinal);
-      if (liveWC) {
+      const shouldSendCompanion =
+        liveWC != null && activityTracker.beginWorkCompleteDismiss(row.id, liveWC.episodeId);
+      activityTracker.markCompletionDismissed(row.id, newest.completed_ordinal, seq);
+      opts.onReconcileAndRefresh();
+      if (liveWC && shouldSendCompanion) {
         try {
           await opts.request("POST", "/actions", buildWorkCompleteDismissBody(row.id, liveWC.episodeId));
+          activityTracker.finishWorkCompleteDismiss(row.id, liveWC.episodeId, "ok");
         } catch (err) {
+          const outcome = isStaleWorkCompleteError(err) ? "stale" : "failed";
+          activityTracker.finishWorkCompleteDismiss(row.id, liveWC.episodeId, outcome);
           attentionDebug(
-            "companion work_complete dismiss failed for %s (%s): %s",
+            "companion work_complete dismiss %s for %s (%s): %s",
+            outcome,
             row.id,
             liveWC.episodeId,
             err instanceof Error ? err.message : String(err),
           );
         }
       }
-      activityTracker.markCompletionDismissed(row.id, newest.completed_ordinal, seq);
-      opts.onReconcileAndRefresh();
       const sync = await activityTracker.syncRead({ userTriggered: true });
       opts.onReconcileAndRefresh();
       if (sync.synced) return `dismissed ${row.title}'s notification`;
@@ -3547,11 +3819,23 @@ export function createV313AttentionRuntime<R extends AttentionSessionRow = Atten
       return `dismissed ${row.title}'s notification locally (earlier unread activity still open)`;
     }
     if (liveWC) {
+      if (!activityTracker.beginWorkCompleteDismiss(row.id, liveWC.episodeId)) {
+        return `dismissed ${row.title}'s work complete notice`;
+      }
+      opts.onReconcileAndRefresh();
       try {
         await opts.request("POST", "/actions", buildWorkCompleteDismissBody(row.id, liveWC.episodeId));
+        activityTracker.finishWorkCompleteDismiss(row.id, liveWC.episodeId, "ok");
         opts.onReconcileAndRefresh();
         return `dismissed ${row.title}'s work complete notice`;
       } catch (e) {
+        if (isStaleWorkCompleteError(e)) {
+          activityTracker.finishWorkCompleteDismiss(row.id, liveWC.episodeId, "stale");
+          opts.onReconcileAndRefresh();
+          return `dismissed ${row.title}'s work complete notice`;
+        }
+        activityTracker.finishWorkCompleteDismiss(row.id, liveWC.episodeId, "failed");
+        opts.onReconcileAndRefresh();
         return `could not dismiss: ${(e as Error).message}`;
       }
     }
@@ -3576,6 +3860,8 @@ export function createV313AttentionRuntime<R extends AttentionSessionRow = Atten
     observeClassifierRows,
     applySnapshotActivity,
     applyDeltaActivity,
+    markDecisionCardsPending,
+    onDisconnect,
     onDecisionCardsCommitted,
     onSnapshotSessions,
     onDeltaSessions,

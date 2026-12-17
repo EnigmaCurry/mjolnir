@@ -1556,12 +1556,13 @@ export default function (pi: ExtensionAPI) {
       item.completionOrdinal != null &&
       item.dismissalTarget == null;
     pendingDismissals.add(item.id);
-    refresh();
-    let res = await executeDismissItem(item, {
+    const dismissPromise = executeDismissItem(item, {
       postAction: (body) => daemon.request("POST", "/actions", body),
       localStore: localDismissals,
       activityTracker,
     });
+    refresh();
+    let res = await dismissPromise;
     // If Mjolnir's locator advanced `notification_card.dismissal.stack.revision`
     // while the click was in flight, retry once with the fresh target for the same item id.
     if (!res.ok && item.daemonDismissible && item.kind !== "decision" && item.kind !== "review_checkin") {
@@ -1599,12 +1600,13 @@ export default function (pi: ExtensionAPI) {
     const items = drawnItems ? [...drawnItems] : currentAttentionItems();
     const eligible = items.filter((i) => i.dismissAllEligible);
     for (const item of eligible) pendingDismissals.add(item.id);
-    refresh();
-    const outcome = await executeDismissAll(items, {
+    const dismissAllPromise = executeDismissAll(items, {
       postAction: (body) => daemon.request("POST", "/actions", body),
       localStore: localDismissals,
       activityTracker,
     });
+    refresh();
+    const outcome = await dismissAllPromise;
     if (outcome.failed > 0) {
       // Clear pending flags so any failed items reappear until the feed settles.
       for (const item of eligible) pendingDismissals.delete(item.id);
@@ -2136,6 +2138,7 @@ export default function (pi: ExtensionAPI) {
       } finally {
         if (healthyTimer) clearTimeout(healthyTimer);
         decisionCards.discardStaging();
+        v313.onDisconnect();
         scopedFeed.resetConnection();
         conn.abort();
         signal.removeEventListener("abort", onAbort);
@@ -2245,6 +2248,7 @@ export default function (pi: ExtensionAPI) {
     const classified = classifyFrame<Row>(rawFrame, cursor, { seenUnknownKinds: seenUnknownFrameKinds });
     if (classified.action === "resync") {
       decisionCards.discardStaging();
+      v313.onDisconnect();
       cursor = null;
       throw new Error(`events: ${classified.reason}`);
     }
@@ -2269,7 +2273,11 @@ export default function (pi: ExtensionAPI) {
       const delta = classified.frame;
       let activityChanged = false;
       if (delta.metadata && "activity_feed" in delta.metadata) {
-        activityChanged = v313.applyDeltaActivity(delta.metadata.activity_feed).changed;
+        activityChanged = v313.applyDeltaActivity(delta.metadata.activity_feed, {
+          decisionCardsChanged: delta.decision_cards_changed === true,
+        }).changed;
+      } else if (delta.decision_cards_changed === true) {
+        v313.markDecisionCardsPending();
       }
       // When a change carries the workspaces, it carries all of them (the web
       // viewer replaces its list with it): a workspace left out was removed.
