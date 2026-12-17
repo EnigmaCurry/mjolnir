@@ -67,18 +67,28 @@ daemon. When a new item
 appears after startup (honouring `[notify]` `mode`, `bell`, and `delay_seconds`),
 pi-mj writes ASCII BEL (`\x07`) once — the same signal Mjolnir's TUI uses so
 tmux raises `window_bell_flag` on inactive tabs — skipping BEL when this tmux
-window is currently active in an attached client. Left-clicking an inferred
-question, notice, or failure (or clicking `[×]` on any item, or pressing `Alt+N`
-/ `/dismiss`) dismisses it in the daemon (`dismiss-notification` /
-`respond-decision` `dismiss`, so it clears in Mjolnir's TUI and web viewer too),
-or remembers the dismissal locally in
-`~/.local/state/pi-mj/dismissed-attention.json` for kinds with no daemon
-dismissal (`offline`, local-hidden forms/review gates); clicking the body of a
-real form or Decision Card opens its answer dialog instead of discarding it,
-and `Alt+Shift+N` / `[× all]` / `/dismiss-all` clears all dismissible items.
-Nothing steals focus from typing or pops a modal on its own (`attention.ts`,
-tried by `node --test contrib/pi-mj/attention.test.ts` and
-`python3 contrib/pi-mj/test/attention-pty.py`). The footer also counts each
+window is currently active in an attached client. Left-clicking a turn-end question, notice, or failure (or clicking `[×]` on any
+item, or pressing `Alt+N` / `/dismiss`) dismisses it in the daemon so it clears
+in Mjolnir's TUI and web viewer too: failures use `dismiss-notification`,
+Decision Cards use `respond-decision` (`dismiss`), and turn-end completions
+(whose question-vs-notice classification comes from `GET /api/v1/sessions/{id}`
+`assessment`) advance Mjolnir's Activity read frontier via
+`POST /api/v1/activity/read` (`{through_seq, incarnation}`) whenever the
+dismissed entries cover a contiguous prefix after `activity_feed.read_through_seq`.
+Dismissing a completion out of order (or in a scoped `MJ_PI_ROOT` helm behind
+earlier unread activity) hides it locally in memory for the current pi process
+without clearing earlier unread items in other sessions, and automatically
+advances the daemon frontier once those earlier items are dismissed or read
+elsewhere (`/attention show` restores locally hidden items). Kinds with no
+daemon dismissal (`offline`, local-hidden forms/review gates) still persist in
+`~/.local/state/pi-mj/dismissed-attention.json`. Clicking the body of a real
+form or Decision Card opens its answer dialog instead of discarding it, and
+`Alt+Shift+N` / `[× all]` / `/dismiss-all` clears all dismissible items
+(advancing through the newest known Activity sequence in plain `/mj`, or using
+the same covered-prefix rule in a scoped `MJ_PI_ROOT` helm). Nothing steals
+focus from typing or pops a modal on its own (`attention.ts`, tried by
+`node --test contrib/pi-mj/attention.test.ts contrib/pi-mj/activity.v313.test.ts`
+and `python3 contrib/pi-mj/test/attention-pty.py`). The footer also counts each
 kind, and in the map rows are marked
 (`✖` failed, `⚠` unreachable, `!` needs you, `★` important, `•` unread), the
 preview starts with the notification (the text of the agent's message, read
@@ -358,9 +368,10 @@ one exists:
 
 - `POST /api/v1/sessions/{id}/prompt` (with a fresh `command_id`) and
   `POST /api/v1/sessions/{id}/interrupt-turn`;
-- `GET /api/v1/sessions/{id}` for the session's settings (`config_options`),
-  and `PATCH /api/v1/sessions/{id}/config` to change model, effort or fast
-  mode;
+- `GET /api/v1/sessions/{id}` for the session's settings (`config_options`) and
+  latest-turn `assessment` (distinguishing prose questions from important notices
+  for unread completions), and `PATCH /api/v1/sessions/{id}/config` to change
+  model, effort or fast mode;
 - `GET /api/v1/sessions/{id}/elicitations` and
   `POST /api/v1/sessions/{id}/elicitations/{request_id}` for question forms;
 - `GET /api/v1/sessions/{id}/suspend-preflight`,
@@ -373,8 +384,13 @@ The rest uses routes that only the web viewer uses (`web/src/api/client.ts`,
 `web/src/api/events.ts`) and the contract does not cover:
 
 - `GET /api/v1/viewer/events?format=changes[&since=INCARNATION:SEQ]`: SSE, a
-  snapshot of the session rows and then deltas, each with the conversations'
-  `latest_seq`;
+  snapshot of the session rows (and `activity_feed`) and then deltas, each with
+  the conversations' `latest_seq`;
+- `GET /api/v1/snapshot`: fresh snapshot used to resync `activity_feed` after an
+  incarnation change or 4xx/409 read conflict;
+- `POST /api/v1/activity/read` with `{through_seq, incarnation}`: advances the
+  daemon's Activity read frontier across covered prefixes of dismissed
+  completions (and on unscoped dismiss-all);
 - `GET /api/v1/conversations/{id}?after_seq=N&presentation_key=K`: the
   entries changed since `N`, or all of them with `reset: true`;
 - `GET /api/v1/sessions/{id}/transcript?role=tool&after_seq=N&limit=1000`:

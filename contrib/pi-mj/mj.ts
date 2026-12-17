@@ -38,9 +38,11 @@
 // web/src/api/events.ts), which the contract does not cover:
 //
 //   GET  /api/v1/viewer/events?format=changes[&since=INC:SEQ]   SSE: snapshot, then deltas
+//   GET  /api/v1/snapshot   fresh snapshot (activity_feed resync on incarnation mismatch)
 //   GET  /api/v1/viewer/sessions?scope=stopped|children[&parent_id=ID]   v3.4.0+ omitted rows
 //   GET  /api/v1/conversations/{id}?after_seq=N&presentation_key=K
 //   GET  /api/v1/sessions/{id}/row   (launch_error), .../notification-message
+//   POST /api/v1/activity/read   {through_seq, incarnation}   v3.13.0+ Activity read frontier
 //   POST /api/v1/actions   {action: "set-plan-mode" | "run-shell" | "cancel-shell"
 //                           | "dismiss-notification" | "cancel" | "check-availability", ...}
 //
@@ -61,10 +63,14 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import {
+  ActivityReadTracker,
   BellController,
+  buildAlertKey,
   collectAttentionItems,
   collectAttentionState,
   collectScopedSessionIds,
+  CompletionAlertGate,
+  CompletionClassifier,
   computeThreadAttentionMaxRows,
   computeThreadSubagentBudget,
   DecisionCardStore,
@@ -76,10 +82,12 @@ import {
   MAX_ATTENTION_ROWS,
   NoticeFetchBackoff,
   renderAttentionStrip,
+  type ActivityReadResultWire,
   type AttentionHit,
   type AttentionItem,
   type AttentionState,
   type DecisionCardWire,
+  type SessionDetailAssessmentWire,
 } from "./attention.ts";
 import {
   buildOptionLabels,
@@ -756,7 +764,7 @@ export default function (pi: ExtensionAPI) {
     if (row.state === "parked") return "parked";
     // A stopped session's chat phase is stale: its lifecycle says what it is.
     if (row.lifecycle && row.lifecycle !== "live") return row.lifecycle;
-    if (row.attention === "needs_input") return "needs you";
+    if (effectiveAttention(row) === "needs_input") return "needs you";
     if (row.chat_phase === "running") return "working";
     if (row.chat_phase === "idle") return "idle";
     return row.lifecycle ?? row.state;
@@ -1214,7 +1222,7 @@ export default function (pi: ExtensionAPI) {
   const ATTENTION_ORDER = ["failed", "unreachable", "needs_input", "important", "unread"];
 
   function attentionMark(r: Row, theme: ExtensionContext["ui"]["theme"]): string {
-    switch (r.attention) {
+    switch (effectiveAttention(r)) {
       case "failed":
         return theme.fg("error", "✖ ");
       case "unreachable":
@@ -1400,13 +1408,127 @@ export default function (pi: ExtensionAPI) {
     return 2000; // Mjolnir's documented default
   }
 
-  /** The alert each session was last seen with, and alerts waiting out the delay. */
-  const alertSeen = new Map<string, string | null>();
-  const alertTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** v3.13.0 Activity read frontier tracker (covered-prefix POST /api/v1/activity/read + in-memory local hides). */
+  let snapshotRefetchInFlight = false;
+  function refetchSnapshotActivityFeed(): void {
+    if (!live || snapshotRefetchInFlight) return;
+    snapshotRefetchInFlight = true;
+    void daemon
+      .request<{ activity_feed?: unknown }>("GET", "/snapshot", undefined, feed?.signal)
+      .then(
+        (snap) => {
+          if (!live || !snap) return;
+          const res = activityTracker.observeFeed(snap.activity_feed);
+          if (res.incarnationChanged) {
+            completionClassifier.reset();
+            completionClassifier.observeRows(sessions.values(), {
+              knownIgnored: knownIgnoredSessions,
+              isReadOnDaemon: (id, ord) => activityTracker.isCompletionReadOnDaemon(id, ord),
+            });
+          }
+          if (res.changed) {
+            reconcileAttention(false);
+            refresh();
+            mapRedraw?.();
+          }
+        },
+        () => {
+          // Quietly ignore; next SSE snapshot/delta will reconcile.
+        },
+      )
+      .finally(() => {
+        snapshotRefetchInFlight = false;
+      });
+  }
+
+  const activityTracker = new ActivityReadTracker({
+    markRead: (through_seq, incarnation) =>
+      daemon.request<ActivityReadResultWire>("POST", "/activity/read", { through_seq, incarnation }, feed?.signal),
+    onStaleFeed: () => refetchSnapshotActivityFeed(),
+    onChange: () => {
+      if (!live) return;
+      reconcileAttention(false);
+      refresh();
+      mapRedraw?.();
+    },
+  });
+
+  /** v3.13.0 lazy question-vs-notice classifier over `GET /api/v1/sessions/{id}` `assessment`. */
+  const completionClassifier = new CompletionClassifier({
+    fetchSession: (id, signal) =>
+      daemon.request<SessionDetailAssessmentWire>("GET", `/sessions/${encodeURIComponent(id)}`, undefined, signal),
+    onResolved: (sessionId, ordinal) => {
+      handleCompletionClassified(sessionId, ordinal);
+    },
+  });
+
+  /** Deferred toast alert gate: completion alerts fire once after both delay and classification settle. */
+  const completionAlertGate = new CompletionAlertGate({
+    onFire: (sessionId, key) => {
+      fireSessionAlert(sessionId, key);
+    },
+  });
+
+  function effectiveAttention(r: Row | undefined): string {
+    if (!r) return "";
+    const raw = r.attention ?? "";
+    if (raw === "important") {
+      const rawEntries = r.notification_card?.entries ?? [];
+      if (rawEntries.length > 0) {
+        const activeEntries = rawEntries.filter(
+          (e) =>
+            !activityTracker.isCompletionReadOnDaemon(r.id, e.completed_ordinal) &&
+            !activityTracker.isCompletionLocallyHidden(r.id, e.completed_ordinal),
+        );
+        if (activeEntries.length === 0 && r.notification_card?.dismissal == null) {
+          return "idle";
+        }
+        if (activeEntries.length > 0) {
+          const newest = activeEntries[activeEntries.length - 1];
+          if (
+            newest.kind === "needs_input" ||
+            completionClassifier.classify(r.id, newest.completed_ordinal) === "question"
+          ) {
+            return "needs_input";
+          }
+        }
+      }
+    }
+    return raw;
+  }
 
   function alertKey(r: Row): string | null {
-    if (!["failed", "unreachable", "needs_input", "important"].includes(r.attention ?? "")) return null;
-    return `${r.attention}:${JSON.stringify(dismissalTarget(r))}:${r.notification_card?.entries?.length ?? 0}`;
+    return buildAlertKey(r, { activityTracker });
+  }
+
+  function fireSessionAlert(sessionId: string, key: string): void {
+    const now = sessions.get(sessionId);
+    if (!now || alertKey(now) !== key || attached?.id === sessionId || !ui?.hasUI) return;
+    const eff = effectiveAttention(now);
+    const what =
+      eff === "needs_input"
+        ? "needs you"
+        : eff === "important"
+          ? "has an important reply"
+          : eff === "failed"
+            ? "failed"
+            : "is unreachable";
+    const text = attentionText(now);
+    const safeTitle = sanitizeTerminalLine(now.title) || short(now.id);
+    notify(
+      ui,
+      `mj: ${safeTitle} ${what}${text ? `: ${truncateToWidth(text, 160)}` : ""} (F1)`,
+      eff === "failed" || eff === "unreachable" ? "error" : "warning",
+    );
+    refresh();
+  }
+
+  function handleCompletionClassified(sessionId: string, ordinal: number): void {
+    if (!live) return;
+    completionAlertGate.notifyClassified(sessionId, `completion:${sessionId}:ord:${ordinal}`);
+    reconcileAttention(false);
+    refresh();
+    mapRedraw?.();
   }
 
   /** Open Decision Cards from Mjolnir v3.3.0's `decision_cards_*` SSE frames. */
@@ -1442,6 +1564,8 @@ export default function (pi: ExtensionAPI) {
       locallyDismissed: localDismissals,
       pendingDismissals: includePending ? undefined : pendingDismissals,
       knownIgnored: knownIgnoredSessions,
+      classifyCompletion: (r, entry) => completionClassifier.classify(r.id, entry.completed_ordinal),
+      activityTracker,
     });
   }
 
@@ -1471,6 +1595,8 @@ export default function (pi: ExtensionAPI) {
         sessions,
         decisionCards: decisionCards.values(),
         knownIgnored: knownIgnoredSessions,
+        classifyCompletion: (r, entry) => completionClassifier.classify(r.id, entry.completed_ordinal),
+        activityTracker,
       });
       const allLiveIds = new Set(daemonWide.map((i) => i.id));
       localDismissals.pruneMissing(allLiveIds, { includeDecisions: decisionCards.initialSynced });
@@ -1494,11 +1620,16 @@ export default function (pi: ExtensionAPI) {
   }
 
   async function dismissAttentionItem(ctx: ExtensionContext, item: AttentionItem, flashCb?: AttentionFlash): Promise<void> {
+    const isActivityCompletion =
+      (item.kind === "question" || item.kind === "important") &&
+      item.completionOrdinal != null &&
+      item.dismissalTarget == null;
     pendingDismissals.add(item.id);
     refresh();
     let res = await executeDismissItem(item, {
       postAction: (body) => daemon.request("POST", "/actions", body),
       localStore: localDismissals,
+      activityTracker,
     });
     // If Mjolnir's locator advanced `notification_card.dismissal.stack.revision`
     // while the click was in flight, retry once with the fresh target for the same item id.
@@ -1513,6 +1644,7 @@ export default function (pi: ExtensionAPI) {
         res = await executeDismissItem(fresh, {
           postAction: (body) => daemon.request("POST", "/actions", body),
           localStore: localDismissals,
+          activityTracker,
         });
       }
     }
@@ -1520,10 +1652,12 @@ export default function (pi: ExtensionAPI) {
       pendingDismissals.delete(item.id);
       reportAttention(ctx, res.message, "error", flashCb);
     } else {
-      if (res.via === "local") pendingDismissals.delete(item.id);
+      if (res.via === "local" || isActivityCompletion) pendingDismissals.delete(item.id);
       reportAttention(ctx, res.message, "accent", flashCb);
     }
+    reconcileAttention(false);
     refresh();
+    mapRedraw?.();
   }
 
   async function dismissAllAttentionItems(
@@ -1538,6 +1672,8 @@ export default function (pi: ExtensionAPI) {
     const outcome = await executeDismissAll(items, {
       postAction: (body) => daemon.request("POST", "/actions", body),
       localStore: localDismissals,
+      activityTracker,
+      unscopedDismissAll: !ROOT,
     });
     if (outcome.failed > 0) {
       // Clear pending flags so any failed items reappear until the feed settles.
@@ -1545,11 +1681,17 @@ export default function (pi: ExtensionAPI) {
       reportAttention(ctx, outcome.message, "warning", flashCb);
     } else {
       for (const item of eligible) {
-        if (!item.daemonDismissible) pendingDismissals.delete(item.id);
+        const isActivityCompletion =
+          (item.kind === "question" || item.kind === "important") &&
+          item.completionOrdinal != null &&
+          item.dismissalTarget == null;
+        if (!item.daemonDismissible || isActivityCompletion) pendingDismissals.delete(item.id);
       }
       reportAttention(ctx, outcome.message, "accent", flashCb);
     }
+    reconcileAttention(false);
     refresh();
+    mapRedraw?.();
   }
 
   /**
@@ -1563,8 +1705,12 @@ export default function (pi: ExtensionAPI) {
       return reportAttention(ctx, "no hidden notifications", "accent", flashCb);
     }
     if (mode === "show" || mode === "all") {
-      const n = localDismissals.unhideMany(hidden.map((i) => i.id));
+      const nLocal = localDismissals.unhideMany(hidden.map((i) => i.id));
+      const nActivity = activityTracker.unhideAllLocal();
+      const n = Math.max(nLocal + nActivity, hidden.length);
+      reconcileAttention(false);
       refresh();
+      mapRedraw?.();
       return reportAttention(ctx, `restored ${n} hidden notification${n === 1 ? "" : "s"}`, "accent", flashCb);
     }
     const showAllLabel = `Show all hidden (${hidden.length})`;
@@ -1593,13 +1739,22 @@ export default function (pi: ExtensionAPI) {
     const chosen = flow.value;
     if (!chosen) return;
     if (chosen === "all") {
-      const n = localDismissals.unhideMany(hidden.map((i) => i.id));
+      const nLocal = localDismissals.unhideMany(hidden.map((i) => i.id));
+      const nActivity = activityTracker.unhideAllLocal();
+      const n = Math.max(nLocal + nActivity, hidden.length);
+      reconcileAttention(false);
       refresh();
+      mapRedraw?.();
       reportAttention(ctx, `restored ${n} hidden notification${n === 1 ? "" : "s"}`, "accent", flashCb);
       return;
     }
     localDismissals.unhide(chosen.id);
+    if (chosen.completionOrdinal != null && chosen.dismissalTarget == null) {
+      activityTracker.unhideSession(chosen.sessionId);
+    }
+    reconcileAttention(false);
     refresh();
+    mapRedraw?.();
     if (chosen.kind === "form") {
       void answer(ctx, chosen.sessionId, { holder: chosen.holderId, targetRequestId: chosen.formRequestId });
     } else if (chosen.kind === "decision" || chosen.kind === "review_checkin") {
@@ -1802,50 +1957,54 @@ export default function (pi: ExtensionAPI) {
     const scoped = ROOT ? collectScopedSessionIds(sessions, ROOT) : null;
     if (scoped && !scoped.has(r.id)) return;
     const key = r.subagent_parent_id ? null : alertKey(r);
-    const before = alertSeen.get(r.id);
-    alertSeen.set(r.id, key);
-    if (initial || key === null || key === before) return;
-    clearTimeout(alertTimers.get(r.id));
-    noticeText(r); // read its text now, so the alert has it
-    alertTimers.set(
-      r.id,
-      setTimeout(() => {
-        alertTimers.delete(r.id);
-        const now = sessions.get(r.id);
-        if (!now || alertKey(now) !== key || attached?.id === r.id || !ui?.hasUI) return;
-        const what =
-          now.attention === "needs_input"
-            ? "needs you"
-            : now.attention === "important"
-              ? "has an important reply"
-              : now.attention === "failed"
-                ? "failed"
-                : "is unreachable";
-        const text = attentionText(now);
-        const safeTitle = sanitizeTerminalLine(now.title) || short(now.id);
-        notify(ui,
-          `mj: ${safeTitle} ${what}${text ? `: ${truncateToWidth(text, 160)}` : ""} (F1)`,
-          now.attention === "failed" || now.attention === "unreachable" ? "error" : "warning",
-        );
-        refresh();
-      }, alertDelayMs()),
-    );
+    let pendingClassification = false;
+    if (key && key.startsWith(`completion:${r.id}:ord:`)) {
+      const ord = Number(key.slice(`completion:${r.id}:ord:`.length));
+      if (Number.isFinite(ord)) pendingClassification = completionClassifier.isPending(r.id, ord);
+    }
+    if (!initial && key !== null) noticeText(r); // read its text now, so the alert has it
+    completionAlertGate.observe(r.id, key, {
+      initial,
+      delayMs: alertDelayMs(),
+      pendingClassification,
+    });
   }
 
-  /** Send the Inbox's dismiss for a session's notification. */
+  /** Send the Inbox's dismiss for a session's notification (or v3.13.0 Activity read). */
   async function dismiss(ctx: ExtensionContext, r: Row): Promise<string> {
     const target = dismissalTarget(r);
-    if (!target) {
-      return pendingFormsInRow(r).length > 0
-        ? `${r.title}: an open question form cannot be dismissed; /mj answer answers it (or declines it)`
-        : `${r.title} has no notification to dismiss`;
+    if (target) {
+      try {
+        await daemon.request("POST", "/actions", { action: "dismiss-notification", session_id: r.id, target });
+        return `dismissed ${r.title}'s notification`;
+      } catch (e) {
+        return `could not dismiss: ${(e as Error).message}`;
+      }
     }
-    try {
-      await daemon.request("POST", "/actions", { action: "dismiss-notification", session_id: r.id, target });
-      return `dismissed ${r.title}'s notification`;
-    } catch (e) {
-      return `could not dismiss: ${(e as Error).message}`;
+    const rawEntries = r.notification_card?.entries ?? [];
+    const unreadEntries = rawEntries.filter(
+      (e) =>
+        !activityTracker.isCompletionReadOnDaemon(r.id, e.completed_ordinal) &&
+        !activityTracker.isCompletionLocallyHidden(r.id, e.completed_ordinal),
+    );
+    if (unreadEntries.length > 0) {
+      const newest = unreadEntries[unreadEntries.length - 1];
+      const seq = activityTracker.seqForCompletion(r.id, newest.completed_ordinal);
+      activityTracker.markCompletionDismissed(r.id, newest.completed_ordinal, seq);
+      reconcileAttention(false);
+      refresh();
+      mapRedraw?.();
+      const sync = await activityTracker.syncRead();
+      reconcileAttention(false);
+      refresh();
+      mapRedraw?.();
+      if (sync.synced) return `dismissed ${r.title}'s notification`;
+      if (sync.error && !sync.staleFeed) return `hid ${r.title}'s notification locally (daemon sync failed: ${sync.error})`;
+      return `dismissed ${r.title}'s notification locally (earlier unread activity still open)`;
     }
+    return pendingFormsInRow(r).length > 0
+      ? `${r.title}: an open question form cannot be dismissed; /mj answer answers it (or declines it)`
+      : `${r.title} has no notification to dismiss`;
   }
 
   /** Forms already put to the person on their own (once each), retry cooldowns, and whether a form is open. */
@@ -1897,7 +2056,7 @@ export default function (pi: ExtensionAPI) {
     if (!ui?.hasUI) return;
     askAttachedForm();
     const others = [...sessions.values()].filter((r) => r.id !== attached?.id && !r.subagent_parent_id);
-    const count = (attention: string) => others.filter((r) => r.attention === attention).length;
+    const count = (attention: string) => others.filter((r) => effectiveAttention(r) === attention).length;
     let status: string;
     if (link !== "live") status = `mj: ${link}`;
     else if (attached) status = `mj → ${attached.title} [${phase(sessions.get(attached.id))}]`;
@@ -1986,7 +2145,7 @@ export default function (pi: ExtensionAPI) {
       for (const entry of pending) out.push(...entryLines(entry, theme, width, undefined, false, officerOf(a.id)?.title));
       // While its dialogs are open they ask the questions: no list of them too.
       const pendingForm = row ? pendingFormsInRow(row)[0] : undefined;
-      if ((row?.attention === "needs_input" || pendingForm) && !(answering && pendingForm)) {
+      if (((row && effectiveAttention(row) === "needs_input") || pendingForm) && !(answering && pendingForm)) {
         // The reply it asks in is in the chat just above; a form is not.
         const lines = pendingForm
           ? [
@@ -2105,8 +2264,12 @@ export default function (pi: ExtensionAPI) {
       for (const id of [...knownIgnoredSessions]) {
         if (!sessions.has(id)) knownIgnoredSessions.delete(id);
       }
+      completionClassifier.observeRows(sessions.values(), {
+        knownIgnored: knownIgnoredSessions,
+        isReadOnDaemon: (id, ord) => activityTracker.isCompletionReadOnDaemon(id, ord),
+      });
       for (const clean of sessions.values()) {
-        checkAlert(clean, !alertSeen.has(clean.id));
+        checkAlert(clean, !completionAlertGate.hasSeen(clean.id));
       }
     } else {
       for (const id of [...sessions.keys()]) {
@@ -2123,11 +2286,20 @@ export default function (pi: ExtensionAPI) {
         if (!clean.notification_card) noticeBackoff.clearSession(clean.id);
         workTimes.observeRow(clean, frameNow);
         watch(clean);
-        checkAlert(clean, event.kind === "scoped" ? (event.initial || !alertSeen.has(clean.id)) : false);
+      }
+      completionClassifier.observeRows(sessions.values(), {
+        knownIgnored: knownIgnoredSessions,
+        isReadOnDaemon: (id, ord) => activityTracker.isCompletionReadOnDaemon(id, ord),
+      });
+      for (const row of event.updated) {
+        const clean = sessions.get(row.id) ?? cleanRow(row);
+        checkAlert(clean, event.kind === "scoped" ? (event.initial || !completionAlertGate.hasSeen(clean.id)) : false);
       }
       for (const gone of event.confirmedRemoved) {
         knownIgnoredSessions.delete(gone.id);
         noticeBackoff.clearSession(gone.id);
+        completionClassifier.dropSession(gone.id);
+        completionAlertGate.dropSession(gone.id);
         workTimes.delete(gone.id);
         settings.delete(gone.id);
         lifecycles.delete(gone.id);
@@ -2203,11 +2375,19 @@ export default function (pi: ExtensionAPI) {
       decisionCards.discardStaging();
       initialSnapshotSeen = true;
       const snap = classified.frame;
+      const feedRes = activityTracker.observeFeed(snap.snapshot.activity_feed);
+      if (feedRes.incarnationChanged) completionClassifier.reset();
       workspaces.clear();
       for (const w of snap.snapshot.workspaces ?? []) workspaces.set(w.id, w.name);
       scopedFeed.applySnapshot(snap, frameNow);
     } else if (classified.action === "delta") {
       const delta = classified.frame;
+      let activityChanged = false;
+      if (delta.metadata && "activity_feed" in delta.metadata) {
+        const feedRes = activityTracker.observeFeed(delta.metadata.activity_feed);
+        activityChanged = feedRes.changed;
+        if (feedRes.incarnationChanged) completionClassifier.reset();
+      }
       // When a change carries the workspaces, it carries all of them (the web
       // viewer replaces its list with it): a workspace left out was removed.
       if (delta.metadata?.workspaces) {
@@ -2215,6 +2395,14 @@ export default function (pi: ExtensionAPI) {
         for (const w of delta.metadata.workspaces) workspaces.set(w.id, w.name);
       }
       scopedFeed.applyDelta(delta);
+      if (activityChanged) {
+        completionClassifier.observeRows(sessions.values(), {
+          knownIgnored: knownIgnoredSessions,
+          isReadOnDaemon: (id, ord) => activityTracker.isCompletionReadOnDaemon(id, ord),
+        });
+        reconcileAttention(false);
+        mapRedraw?.();
+      }
     }
     if (attached) {
       const version = frame.conversation_versions?.[attached.id];
@@ -3976,7 +4164,7 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       return notify(ctx,
-        row.attention === "needs_input"
+        effectiveAttention(row) === "needs_input"
           ? `mj: ${row.title} asks in its last reply, not in a form: attach and type your answer (/mj dismiss clears it)`
           : `mj: ${row.title} has no open question`,
         "info",
@@ -5479,7 +5667,7 @@ export default function (pi: ExtensionAPI) {
                 ...formQuestions(row!).map((q) => `  · ${q}`),
               ];
               for (const line of asks) body.push(...wrapIndented(line, width, "").map((p) => theme.fg("warning", p)));
-            } else if (!pendingForm && row?.attention === "needs_input" && !answering && !attachedQuestionInStrip && row.notification_card !== null) {
+            } else if (!pendingForm && row && effectiveAttention(row) === "needs_input" && !answering && !attachedQuestionInStrip && row.notification_card !== null) {
               body.push(...wrapIndented("? its reply above asks you something: type your answer", width, "").map((p) => theme.fg("warning", p)));
             }
           }
@@ -6229,7 +6417,7 @@ export default function (pi: ExtensionAPI) {
       mapRedraw = () => tui.requestRender();
       // Needs you: warning; working: accent; not running: dim; idle: plain.
       const paint = (r: Row, text: string) =>
-        r.attention === "needs_input"
+        effectiveAttention(r) === "needs_input"
           ? theme.fg("warning", text)
           : r.chat_phase === "running" && isLive(r)
             ? theme.fg("accent", text)
@@ -6322,11 +6510,12 @@ export default function (pi: ExtensionAPI) {
               needs_input: ["warning", "needs you"],
               important: ["accent", "important"],
             };
-            const label = labels[r.attention ?? ""];
+            const eff = effectiveAttention(r);
+            const label = labels[eff];
             const pendingForm = pendingFormsInRow(r)[0];
             if (label || pendingForm) {
               const shownLabel = label ?? (["warning", "needs you"] as [string, string]);
-              const how = r.attention === "needs_input" || pendingForm
+              const how = eff === "needs_input" || pendingForm
                 ? pendingForm
                   ? " (? answers it)"
                   : " (Enter, then type your answer; z dismisses)"
@@ -6429,7 +6618,7 @@ export default function (pi: ExtensionAPI) {
             // (failed, unreachable, needs you, important, unread), after
             // the current one within the same kind.
             const ranked = lines
-              .map((l, i) => ({ i, rank: l.row ? ATTENTION_ORDER.indexOf(l.row.attention ?? "") : -1 }))
+              .map((l, i) => ({ i, rank: l.row ? ATTENTION_ORDER.indexOf(effectiveAttention(l.row)) : -1 }))
               .filter((x) => x.rank >= 0)
               .sort((a, b) => a.rank - b.rank || a.i - b.i);
             if (!ranked.length) message = "nothing needs you";
@@ -6911,10 +7100,11 @@ export default function (pi: ExtensionAPI) {
       const hit = resolve(params.session);
       if (typeof hit === "string") throw new Error(hit);
       const count = Math.max(1, Math.floor(params.lines ?? 30));
-      const asked = hit.attention === "needs_input" ? await attentionTextNow(hit) : undefined;
+      const eff = effectiveAttention(hit);
+      const asked = eff === "needs_input" ? await attentionTextNow(hit) : undefined;
       const head = `${short(hit.id)} ${hit.title} · ${phase(hit)}` +
         (hit.activity && !/^\[?idle\]?$/i.test(hit.activity) ? ` · ${hit.activity}` : "") +
-        (hit.attention === "needs_input" ? ` · waiting for an answer: ${asked ?? "a question"}` : "");
+        (eff === "needs_input" ? ` · waiting for an answer: ${asked ?? "a question"}` : "");
       let body: string[];
       try {
         const t = await daemon.request<Transcript>("GET", `/conversations/${hit.id}`, undefined, signal);
@@ -7056,6 +7246,9 @@ export default function (pi: ExtensionAPI) {
     settings.clear();
     toolDetails.clear();
     bellController.stop();
+    completionAlertGate.stop();
+    completionClassifier.stop();
+    activityTracker.reset();
     decisionCards.clear();
     syncDecisionWatches();
     activeDecisionWatches.clear();
@@ -7069,8 +7262,6 @@ export default function (pi: ExtensionAPI) {
     ui = undefined; // refresh, footer, alerts and dialogs all need it
     mapRedraw = undefined;
     widgetRedraw = undefined;
-    for (const timer of alertTimers.values()) clearTimeout(timer);
-    alertTimers.clear();
     for (const q of quiet.values()) if (q.timer) clearTimeout(q.timer);
     quiet.clear();
     clearAutoAskRetry();
