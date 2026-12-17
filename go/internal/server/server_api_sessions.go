@@ -908,7 +908,36 @@ func wikiSyncRequest(ctx context.Context, state *serverState, r *http.Request) (
 	if err != nil {
 		return nil, err
 	}
-	status, err := backend.WikiSyncRequest()
+	query, err := ExtractQuery[struct {
+		Native bool `json:"native,omitempty"`
+		Wait   bool `json:"wait,omitempty"`
+	}](r, true)
+	if err != nil {
+		return nil, err
+	}
+	if query.Wait && !query.Native {
+		return nil, ApiFailureBadRequestf("wait requires native=true")
+	}
+	request, err := backend.WikiSyncRequest(query.Native)
+	if err != nil {
+		return nil, wikiInternalFailure(ctx, "session history sync failed", err)
+	}
+	if !query.Wait {
+		return JSONResponse(http.StatusOK, request.WikiSyncStatus), nil
+	}
+	// Only accepting the request holds admission. Waiting, like watching,
+	// must never delay daemon handoff.
+	work.Release()
+	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(state.shutdown, cancel)
+	defer stop()
+	started := time.Now()
+	status, err := request.WaitNative(waitCtx)
+	RecordRequestWait(ctx, time.Since(started))
+	if state.shutdown.Err() != nil {
+		return nil, apiFailureShutdown(state)
+	}
 	if err != nil {
 		return nil, wikiInternalFailure(ctx, "session history sync failed", err)
 	}
@@ -993,6 +1022,10 @@ func wikiSearch(ctx context.Context, state *serverState, r *http.Request) (*Resp
 	page, err := backend.WikiSearch(ctx, text, limit, query.UserOnly != nil && *query.UserOnly, recent, tab, importable)
 	if err != nil {
 		return nil, wikiInternalFailure(ctx, "session history search failed", err)
+	}
+	// Older dashboards reject unknown fields even on a partial result.
+	if !query.ArchiveError {
+		page.Status.Error = ""
 	}
 	return JSONResponse(http.StatusOK, page), nil
 }

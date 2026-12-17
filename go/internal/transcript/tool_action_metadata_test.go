@@ -2,6 +2,7 @@ package transcript
 
 import (
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -33,7 +34,6 @@ func actionPresentation(t *testing.T, item *core.TranscriptItem) *core.ToolCallP
 }
 
 func TestToolActionMetadataSurvivesRetentionWithoutInventingDuration(t *testing.T) {
-	secret := "sk-abcdef012345678901234567890123"
 	longSignal := strings.Repeat("s", 80)
 	for _, duration := range []*int64{nil, actionI64(0), actionI64(1234)} {
 		presentation := core.DefaultToolCallPresentation()
@@ -41,7 +41,7 @@ func TestToolActionMetadataSurvivesRetentionWithoutInventingDuration(t *testing.
 		body := core.TranscriptBody(core.TranscriptBodyTool{
 			Call: core.OpaqueToolCallFromValue(actionJSON(t, map[string]any{
 				"toolCallId": "shell", "title": "bash", "kind": "execute", "status": "failed",
-				"rawInput":  map[string]any{"cmd": "  printf " + secret + "\n" + strings.Repeat("é", 300)},
+				"rawInput":  map[string]any{"cmd": "  printf \n" + strings.Repeat("é", 300)},
 				"rawOutput": map[string]any{"exit_code": 7, "signal": longSignal},
 				"content":   []any{map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": strings.Repeat("output\n", 4096)}}},
 			})),
@@ -57,7 +57,7 @@ func TestToolActionMetadataSurvivesRetentionWithoutInventingDuration(t *testing.
 		if got.CommandPreview == nil || utf8.RuneCountInString(*got.CommandPreview) != 256 || !strings.HasSuffix(*got.CommandPreview, "…") {
 			t.Fatalf("preview = %#v", got.CommandPreview)
 		}
-		if strings.Contains(*got.CommandPreview, secret) || !strings.Contains(*got.CommandPreview, "[redacted:openai]") || strings.ContainsAny(*got.CommandPreview, "\n\t") {
+		if strings.ContainsAny(*got.CommandPreview, "\n\t") {
 			t.Fatalf("unsafe preview %q", *got.CommandPreview)
 		}
 		switch {
@@ -75,6 +75,11 @@ func TestProtectedToolPreviewsContainOnlyAllowlistedIdentifiers(t *testing.T) {
 		input map[string]any
 		want  string
 	}{
+		{"mcp  mj-memory  query actions", map[string]any{"CommandLine": "private"}, ""},
+		{"mcp__mj-memory__list_sessions", map[string]any{"path": "private"}, ""},
+		{"mcp  mj-memory  list actions", map[string]any{"pattern": "private"}, ""},
+		{"summarize_actions", map[string]any{"server": "mj-memory", "tool": "summarize_actions", "path": "private"}, ""},
+		{"web_fetch", map[string]any{"server": "external", "tool": "web_fetch", "path": "/public"}, "/public"},
 		{"mcp__mj-memory__search_history", map[string]any{"session_id": "abcdefgh-rest", "query": "private sk-abcdef012345678901234567890123"}, ""},
 		{"mcp  mj-memory  search_history private query", map[string]any{"session_id": "abcdefgh-rest", "query": "private"}, ""},
 		{"mcp__mj-util__web_fetch", map[string]any{"url": "https://user:password@example.invalid/private"}, ""},
@@ -180,17 +185,82 @@ func TestKimiAdoptionFreezesRealToolDurationNotPlaceholderDuration(t *testing.T)
 }
 
 func TestCommandPreviewRedactsStructuredCredentials(t *testing.T) {
-	for _, command := range []any{
-		"AWS_SECRET_ACCESS_KEY=supersecret", "Authorization: Bearer opaque123456", "Basic dXNlcjpwYXNz",
-		"https://user:pass@host/path", "--token supersecret", "curl -u user:pass",
-		[]string{"tool", "--password", "first second"},
+	const marker = "[redacted:credential]"
+	const tool = "tool " + marker
+	secret := "sk-abcdef012345678901234567890123"
+	for _, tc := range []struct {
+		command any
+		want    string
+	}{
+		{"AWS_SECRET_ACCESS_KEY=supersecret", marker},
+		{"AWS_SECRET_ACCESS_KEY=example curl https://example.com", "curl " + marker},
+		{`LANG=C AWS_SECRET_ACCESS_KEY="one two" '/my tools/curl' --token dummy`, "curl " + marker},
+		{"AWS_SECRET_ACCESS_KEY=example " + secret + " after", marker},
+		{"AWS_SECRET_ACCESS_KEY=example --token dummy", marker},
+		{`X="Authorization: Bearer dummy" curl https://example.com`, marker},
+		{"Authorization: Bearer opaque123456", marker},
+		{"Basic dXNlcjpwYXNz", marker},
+		{"https://user:pass@host/path", marker},
+		{"--token supersecret", marker},
+		{"curl -u user:pass extra", "curl " + marker},
+		{"curl [redacted:credential] --output report.json", "curl " + marker},
+		{"printf '[redacted:openai]' after", "printf " + marker},
+		{[]string{"tool", "[redacted:private-key]", "after"}, tool},
+		{[]string{"bash", "-c", "deploy", "--", "[redacted:github]"}, "bash " + marker},
+		{[]string{"[redacted:credential]", "after"}, marker},
+		{`curl -H 'Authorization: Bearer example' https://example.com`, "curl " + marker},
+		{[]string{`C:\Tools\GIT.EXE`, "--token", "example"}, "git " + marker},
+		{`C:/Tools/'GIT.EXE' --token example`, "git " + marker},
+		{"  printf " + secret + "\n" + strings.Repeat("é", 300), "printf " + marker},
+		{[]string{"tool", "Basic", "dXNlcjpwYXNz"}, tool},
+		{[]string{"tool", "--token=first'second"}, tool},
+		{[]string{"tool", "--password", "first second"}, tool},
+		{[]string{"tool", "--password", " leading space"}, tool},
+		{[]string{"tool", "--other", "Authorization: Bearer", "DUMMYVALUE", "after"}, tool},
+		{[]string{"/my tools/tool", "Proxy-Authorization:", "DUMMYVALUE"}, tool},
+		{[]string{"tool", "Authorization: Bearer DUMMYVALUE", "after"}, tool},
+		{[]string{"tool", strings.Repeat("x", 300), secret}, tool},
+		{[]string{secret, "status"}, marker},
+		{[]string{"Authorization: Bearer", "DUMMYVALUE"}, marker},
+		{[]string{"/my tools/git", "-C", "my repo", "status"}, "'/my tools/git' -C 'my repo' status"},
 	} {
-		body := core.TranscriptBody(core.TranscriptBodyTool{Call: core.OpaqueToolCallFromValue(actionJSON(t, map[string]any{"toolCallId": "shell", "title": "bash", "kind": "execute", "status": "completed", "rawInput": map[string]any{"cmd": command}}))})
-		CompactToolCallForRetention(&body)
-		p := body.(core.TranscriptBodyTool).Presentation
-		if p == nil || p.CommandPreview == nil || !strings.Contains(*p.CommandPreview, "[redacted:") || strings.Contains(*p.CommandPreview, "second") {
-			t.Errorf("%q: %#v", command, p)
-		}
+		checkCommandPreview(t, map[string]any{"cmd": tc.command}, tc.want)
+	}
+}
+
+func TestCommandPreviewRetainsOnlyDisplayFields(t *testing.T) {
+	const secret = "sk-abcdef012345678901234567890123"
+	for _, tc := range []struct {
+		input map[string]any
+		want  string
+	}{
+		{map[string]any{"command": []string{"bash", "-c", `deploy "$@"`, "--", "--token", "dummy"}}, "bash [redacted:credential]"},
+		{map[string]any{"command": []string{"bash", "-c", `deploy "$@"`, "--", "ordinary"}}, `deploy "$@"`},
+		{map[string]any{"command": "deploy", "args": []string{"--token", "dummy"}}, "deploy [redacted:credential]"},
+		{map[string]any{"command": "bash", "args": []string{"-c", "private script"}}, "bash"},
+		{map[string]any{"command": "deploy", "args": []string{"[redacted:openai]", "after"}}, "deploy [redacted:credential]"},
+		{map[string]any{"CommandLine": "deploy --token dummy extra"}, "deploy [redacted:credential]"},
+		{map[string]any{"path": "/project/" + secret + "/readme.md"}, "/project/[redacted:openai]/readme.md"},
+		{map[string]any{"pattern": "prefix " + secret + " suffix"}, "prefix [redacted:openai] suffix"},
+	} {
+		checkCommandPreview(t, tc.input, tc.want)
+	}
+}
+
+func checkCommandPreview(t *testing.T, input map[string]any, want string) {
+	t.Helper()
+	raw := actionJSON(t, input)
+	call := unstable.ToolCall{ToolCallID: "shell", Title: "bash", Status: new(unstable.ToolCallStatusCompleted), Kind: new(unstable.ToolKindExecute), RawInput: raw}
+	if got := ToolCommandPreview(&call); got == nil || *got != want {
+		t.Errorf("live %q: got %v, want %q", raw, stringValue(got), want)
+	}
+	body := core.TranscriptBody(core.TranscriptBodyTool{Call: core.OpaqueToolCallFromValue(actionJSON(t, call))})
+	if !CompactToolCallForRetention(&body) {
+		t.Fatal("compaction changed nothing")
+	}
+	p := body.(core.TranscriptBodyTool).Presentation
+	if p == nil || p.CommandPreview == nil || *p.CommandPreview != want {
+		t.Errorf("compacted %q: want %q, got %#v", raw, want, p)
 	}
 }
 
@@ -258,5 +328,168 @@ func TestHistoryRedactionPreservesErrorShapeAndInstructions(t *testing.T) {
 	}
 	if got := core.RedactHistorySecrets("basic setup and bearer token usage --token abc then continue"); got != "basic setup and bearer token usage [redacted:credential] then continue" {
 		t.Fatal(got)
+	}
+}
+
+// Hard-won: ef7b33f3aa: Antigravity commands and paths disappeared in history.
+func TestAntigravityPreviewCapture(t *testing.T) {
+	data, err := os.ReadFile("../mjimport/nativeparser/testdata/antigravity/agy-1.5.7-linux.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for line := range strings.Lines(string(data)) {
+		var row struct {
+			Calls []struct{ Args json.RawMessage } `json:"tool_calls"`
+		}
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			t.Fatal(err)
+		}
+		for _, call := range row.Calls {
+			if preview := ToolCommandPreview(&unstable.ToolCall{RawInput: call.Args}); preview != nil {
+				got = append(got, *preview)
+			}
+		}
+	}
+	if strings.Join(got, "|") != "cargo test|/work/example/src/main.rs|cargo test" {
+		t.Fatal(got)
+	}
+}
+
+func TestNetworkExecutablePreview(t *testing.T) {
+	var parser CommandParser
+	for _, path := range []string{`\\server\share\bin\GIT.EXE`, `//server/share/bin/GIT.EXE`, `\\server\it's shared\GIT.EXE`} {
+		call := &unstable.ToolCall{RawInput: actionJSON(t, map[string]any{"cmd": []string{path, "status"}})}
+		preview := stringValue(ToolCommandPreview(call))
+		if got, ok := parser.CommandPatternKey(preview); !ok || got != "git" {
+			t.Errorf("literal %q saved as %q grouped as %q", path, preview, got)
+		}
+		checkCommandPreview(t, map[string]any{"cmd": []string{path, "--token", "dummy"}}, "git [redacted:credential]")
+	}
+	checkCommandPreview(t, map[string]any{"command": `"\\server\my share\git.exe" --token dummy`}, "git [redacted:credential]")
+}
+
+func TestLiteralCommandPositionSurvivesPreview(t *testing.T) {
+	var parser CommandParser
+	for _, name := range []string{"export", "let", "declare", "local", "readonly", "typeset", "nameref", "if", "time", "git"} {
+		for _, argv := range [][]string{{name, "value"}, {name, "--token", "dummy"}} {
+			call := &unstable.ToolCall{RawInput: actionJSON(t, map[string]any{"cmd": argv})}
+			preview := stringValue(ToolCommandPreview(call))
+			if got, ok := parser.CommandPatternKey(preview); !ok || got != name {
+				t.Errorf("literal %q saved as %q grouped as %q", name, preview, got)
+			}
+		}
+	}
+	for _, script := range []string{"export LANG=C", "let n=1"} {
+		if key, ok := parser.CommandPatternKey(script); ok {
+			t.Errorf("shell statement %q grouped as %q", script, key)
+		}
+	}
+}
+
+func TestCommandKeyAcrossPreviewBoundaries(t *testing.T) {
+	var parser CommandParser
+	argv := ToolCommandPreview(&unstable.ToolCall{RawInput: json.RawMessage(`{"cmd":["git","log","--grep=don't"]}`)})
+	if argv == nil {
+		t.Fatal("missing command preview")
+	}
+
+	preview := ToolCommandPreview(&unstable.ToolCall{RawInput: json.RawMessage(`{"cmd":["/my tools/git","-C","my repo","status"]}`)})
+	operator := ToolCommandPreview(&unstable.ToolCall{RawInput: json.RawMessage(`{"cmd":["./build&debug","status"]}`)})
+	call := &unstable.ToolCall{Title: "run_command", Kind: new(unstable.ToolKindExecute), RawInput: json.RawMessage(`{"command":"/my tools/cargo","args":["test","unretained"]}`)}
+	dsh := ToolCommandPreview(call)
+	if dsh == nil || strings.Contains(*dsh, "unretained") {
+		t.Fatal("unexpected DSH preview")
+	}
+	full := ToolCallPresentation(call)
+	update := UpdateToolCallPresentation(nil, call.Title, call.Kind, call.RawInput, nil)
+	if full.Source.Text() != "/my tools/cargo" || !update.Source.Equal(full.Source) || full.Summary != "cargo" || update.Summary != full.Summary {
+		t.Fatalf("DSH summary %q, partial update %q", full.Summary, update.Summary)
+	}
+	if preview == nil || operator == nil {
+		t.Fatal("missing argv preview")
+	}
+	for _, path := range []string{"/tmp/my\ttools/git", "/tmp/my\ntools/git", "/tmp/it's\t[here]/git"} {
+		p := ToolCommandPreview(&unstable.ToolCall{RawInput: actionJSON(t, map[string]any{"cmd": []string{path, "status"}})})
+		if got, ok := parser.CommandPatternKey(stringValue(p)); !ok || got != "git" {
+			t.Errorf("argv %q saved as %q grouped as %q", path, stringValue(p), got)
+		}
+	}
+	for _, path := range []string{"./git ", " git", "git  status"} {
+		p := ToolCommandPreview(&unstable.ToolCall{RawInput: actionJSON(t, map[string]any{"cmd": []string{path, "status"}})})
+		if p == nil {
+			t.Fatalf("no preview for %q", path)
+		}
+		if got, ok := parser.CommandPatternKey(*p); ok {
+			t.Errorf("ambiguous executable %q grouped as %q", *p, got)
+		}
+	}
+	for source, want := range map[string]string{
+		OneLine("git commit -m '"+strings.Repeat("x", 300)+"'", 256): "",
+		`LANG="$locale" git status`:                                  "git",
+		`/my\ tools/git status`:                                      "git",
+		`"/my tools/git" status`:                                     "git",
+		"helper () { git status; }":                                  "",
+		OneLine("git "+strings.Repeat("x", 250)+"&& make", 256):      "",
+		OneLine("git "+strings.Repeat("x", 249)+"& make", 256):       "git",
+		OneLine("git status # "+strings.Repeat("x", 300), 256):       "git",
+		"git | head # truncated…":                                    "git",
+		"git status#truncated…":                                      "",
+		"git '# note'…":                                              "",
+		"git status && # unfinished…":                                "",
+		"git <<EOF # unfinished…":                                    "",
+		"git status; make…":                                          "git",
+		"git show;…":                                                 "",
+		"git status &":                                               "git",
+		"git show; echo 'clipped…":                                   "git",
+		"git status &&":                                              "",
+		"git <<EOF":                                                  "",
+		"helper () { git status; }; helper":                          "",
+		"git|head":                                                   "git",
+		"LANG=C >log":                                                "",
+		"X=1; git status":                                            "",
+		`git log --grep=don't`:                                       "",
+		*argv:                                                        "git",
+		"git foo (bar)":                                              "",
+		`C:/tools\GIT.EXE status`:                                    "git",
+		`C:\tools/git.exe status`:                                    "git",
+		`FOO="word space" >"file name" git log`:                      "git",
+		*dsh:                                                         "cargo",
+		">/tmp/build.log make":                                       "make",
+		"LANG=C 2>log git status | cat":                              "git",
+		"2>log git commit -m 'clipped…":                              "",
+		"'incomplete…":                                               "",
+		"./build.exe status":                                         "build.exe",
+		"./Build.exe status":                                         "Build.exe",
+		"C:/bin/GIT.EXE status":                                      "git",
+		*operator:                                                    "build&debug",
+		*preview:                                                     "git",
+		`LANG=C /usr/bin/git -C "my repo" status`:                    "git",
+		"git -C my repo status":                                      "git",
+		"git commit":                                                 "git",
+		`env LANG="$locale" git status`:                              "env",
+		"sudo git status":                                            "sudo",
+		"command -v git":                                             "command",
+		"bash -lc 'git status'":                                      "bash",
+		"./build=debug status":                                       "build=debug",
+		`C:\bin\git.exe status`:                                      "git",
+		"npm.cmd install":                                            "npm.cmd",
+		`"$runner" test | cat`:                                       "",
+		OneLine(`"./build  debug" status`, 256):                      "",
+		"if git status; then echo yes; fi":                           "",
+		"./build-* status":                                           "",
+		"'./build-*' status":                                         "build-*",
+		"./Build test":                                               "Build",
+		"GIT.EXE status":                                             "GIT.EXE",
+		"git.exe status":                                             "git.exe",
+		"go.exe test":                                                "go.exe",
+		"git…":                                                       "",
+		`$'git\e[0m' status`:                                         "",
+		`$'sk\x2dabcdef012345678901234567890123' status`:             "",
+		"git status…":                                                "",
+	} {
+		if got, ok := parser.CommandPatternKey(source); ok != (want != "") || got != want {
+			t.Errorf("%q: got %q, %t, want %q", source, got, ok, want)
+		}
 	}
 }

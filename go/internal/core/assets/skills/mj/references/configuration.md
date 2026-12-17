@@ -437,12 +437,16 @@ enabled = false
 
 | Field | TOML type | Required | Default | Validation and behavior |
 | --- | --- | --- | --- | --- |
-| `enabled` | boolean | no | `true` | `false` stops every request to the hosted Jev service: turn classification and quota recovery. |
-| `fastino_key` | string or environment/secret reference | no | unset | Fastino key; accepts the same value forms as profile environment entries. |
+| `enabled` | boolean | no | `true` | `false` stops every Jev request, to whichever provider: turn classification and quota recovery. |
+| `provider` | string | no | `"hosted"` | Who answers the classifier's questions: `"hosted"` (the hosted proxy to Fastino's GLiDE), `"systemone"` (any server that speaks TypeSafe's System One format), or `"openai"` (OpenAI's Decisions API). The last two are experimental; see [Your own provider](#your-own-provider). |
+| `fastino_key` | string or environment/secret reference | no | unset | Fastino key for the hosted proxy; accepts the same value forms as profile environment entries. Ignored with your own provider. |
+| `endpoint` | string | for `"systemone"` | `https://api.openai.com/v1/decisions` for `"openai"` | The full `http://` or `https://` URL requests are posted to. |
+| `model` | string | for `"systemone"` | `gpt-6-luna` for `"openai"` | The model each request names. |
+| `api_key` | string or environment/secret reference | for `"openai"` at its default endpoint | unset | Sent as `Authorization: Bearer`; accepts the same value forms as `fastino_key`. |
 
-GLiDE (Fastino), through the hosted proxy, classifies current requests. The
-completed-turn verdict uses recent conversation and activity evidence; other
-classifiers receive their task-specific evidence. [Security
+By default GLiDE (Fastino), through the hosted proxy, classifies current
+requests. The completed-turn verdict uses recent conversation and activity
+evidence; other classifiers receive their task-specific evidence. [Security
 boundaries](/security/#what-leaves-this-machine-by-default) lists exactly what
 each request sends and where.
 
@@ -457,7 +461,88 @@ With `enabled = false`:
 
 Workers read the switch when they start, so a running session follows the
 new value after it is next resumed or restarted. In the terminal the switch
-is **Settings → Privacy → Jev (hosted service)**.
+is **Settings → Privacy → Jev classifier**, which also holds the
+provider settings.
+
+### Your own provider
+
+**Experimental.** Your own provider is new and has not yet been tested
+against the live services. Requests and answers follow each provider's
+published format, and Mjolnir's tests use servers built from those formats.
+If something does not work, please
+[open an issue](https://github.com/BrokkAi/mjolnir/issues) with the worker log
+lines and the matching record from `jev-decisions/`.
+
+With `provider` set to `"systemone"` or `"openai"`, sessions send the same
+evidence to your provider instead of the hosted proxy, together with the
+questions the proxy would have added
+(`go/internal/core/data/activity/*_questions.json`,
+`afk_question_glide.json` and `question_locator.json`). Nothing goes to the
+hosted proxy.
+
+```toml
+# OpenAI's Decisions API
+[jev]
+provider = "openai"
+api_key = { from_env = "OPENAI_API_KEY" }
+```
+
+```toml
+# Cloudflare's Clef 2 on Workers AI
+[jev]
+provider = "systemone"
+endpoint = "https://api.cloudflare.com/client/v4/accounts/<account-id>/ai/run/@cf/cloudflare/clef-2"
+model = "clef-2"
+api_key = { from_secret = "CLOUDFLARE_AI_TOKEN" }
+```
+
+```toml
+# A decision model you serve yourself
+[jev]
+provider = "systemone"
+endpoint = "http://192.168.1.20:8000/v1/systemone"
+model = "Cloudflare/clef-2"
+```
+
+`"systemone"` posts `{"model", "state", "questions"}` and reads `answers`, as
+TypeSafe's Jev (`https://api.typesafe.ai/v1/systemone`) and Cloudflare's Clef
+models do; a Workers AI response wrapped in `result` is read as well. Clef 2's
+open weights come with a `systemone()` function that takes and returns the
+same bodies, so a small HTTP wrapper around it serves a local copy. `"openai"`
+posts the evidence as JSON text in `input` and the questions as `choice`
+questions.
+
+For Fastino's GLiDE with your own Fastino key, keep `provider = "hosted"` and
+set `fastino_key`: the proxy asks Fastino not to keep the request
+(`"store": false`). Fastino keeps requests unless asked, and refuses fields it
+does not know, so a direct `"systemone"` request to Fastino would be kept.
+
+- **Where requests come from.** Each session's worker sends them, on the
+  machine or container where the session runs. `localhost` there is that
+  machine or container, so give a container session an address it can reach,
+  such as the host's network address.
+- **Keys.** `{ from_env = "NAME" }` is read from the daemon's environment
+  and `{ from_secret = "NAME" }` from the secrets file. The worker receives
+  the key privately; the agent and its tools never see it. In Settings,
+  changing the provider clears the endpoint, model and key, and changing the
+  endpoint clears the key, so a key never goes to a server it was not
+  entered for.
+- **Settings that cannot be used.** A missing endpoint or model, or a key
+  that does not resolve, is refused when you save in Settings. If it still
+  happens when a session starts (for example an unset environment variable),
+  that session runs with Jev off, as with `enabled = false`, and the daemon
+  logs a warning. It never falls back to the hosted proxy.
+- **Accuracy.** The thresholds that turn answers into actions were fitted to
+  GLiDE's probabilities. Another model can be calibrated differently, so it
+  can mark turns finished or waiting less or more often. Each decision record
+  in `jev-decisions/` names the model that answered.
+- **Failures.** A refused or failed request leaves the session's status as it
+  was and is retried with backoff, as with the hosted proxy. The worker log
+  and the decision record show the provider's answer; the rate-limit notices
+  about the shared proxy and Fastino are only for the hosted provider.
+
+A session reads these settings when it starts, so a running session follows
+a change after it is next resumed or restarted.
 
 ## GitHub events `[github.watch]`
 
@@ -485,12 +570,7 @@ See [GitHub watch](/github-watch/) for event delivery.
 
 ## Session history `[sessionwiki]`
 
-[SessionWiki](https://github.com/jbellis/sessionwiki) is a separate tool that
-indexes AI coding sessions from many tools into one full-text SQLite index. The
-daemon always writes Mjolnir's sessions into that index under the tool name
-`mjolnir`, and Session History searches it. This section only chooses whether old
-sessions are archived, because archiving is the only part that deletes
-anything.
+Each daemon keeps session history in its own SQLite database. It imports older SessionWiki records once. Use `mj history sessions` to check the index. The setting below controls automatic archiving.
 
 ```toml
 [sessionwiki]
@@ -501,25 +581,7 @@ archive_after_days = 30
 | --- | --- | --- | --- | --- |
 | `archive_after_days` | integer | no | unset (keep every session) | Suspended sessions older than this many days are removed from Mjolnir once the history index has indexed them. `0` is rejected. |
 
-An `enabled` key written by an earlier build is still read and then ignored;
-indexing is no longer optional.
-
-Because indexing is always on and Session History searches the index and nothing else,
-the first upgrade to this build builds the index before Resume can be searched.
-The search box says **Indexing…** until that first build finishes, which on a
-large corpus of other tools' sessions can take several minutes. The list and the
-tabs work throughout, and the box opens by itself when the build ends.
-
-The history index uses SessionWiki's default location and format. There is no
-index path setting; set `SESSIONWIKI_DATA` if you move it.
-A daemon running against an overridden `MJ_DATA_DIR` indexes into
-`$MJ_DATA_DIR/sessionwiki` instead, so a test or lab daemon never writes your
-own index. Each Mjolnir instance indexes only its own sessions, and every
-instance shares the one tool name, so a single search covers them all.
-
-See [Session history](/sessions/#session-history)
-for what archiving deletes and keeps, and for the rule that the `sessionwiki`
-command-line tool must match the version Mjolnir links.
+Indexing stays enabled even if an older configuration contains `enabled = false`. Results may be incomplete while the daemon imports history.
 
 ## Sub-agents `[subagents]`
 
@@ -587,8 +649,9 @@ itself. Mjolnir chooses the enabled profile offering that task type's model
 and effort with the strongest quota headroom paced against its reset times.
 The agent cannot override the selection.
 Children cannot delegate. `mj new --subagents native|mjolnir|none` defaults to
-Mjolnir. If Mjolnir delegation is unconfigured or unavailable, Create reports
-a notice and uses `native` where supported or `none` on Antigravity.
+Mjolnir. If Mjolnir delegation is unconfigured or unavailable, Create uses
+`native` where supported or `none` on Antigravity. It reports a notice when a
+sub-agent or oracle model is configured or Mjolnir was chosen.
 An explicit `--subagents mjolnir` or `--orchestrators` requires Mjolnir
 delegation to be available. `mj move --subagents native|mjolnir|none` retains
 the recorded policy when omitted, including any session override.

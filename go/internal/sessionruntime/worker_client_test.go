@@ -6087,7 +6087,7 @@ func TestInPlaceReloadWaitsForTheWorkerPastTheControlDeadline(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				if _, ok := envelope.Request.(core.RelayRequestRestartHarnessInPlace); !ok {
+				if reload, ok := envelope.Request.(core.RelayRequestRestartHarnessInPlace); !ok || reload.IdleFor != core.MovePurposeQuotaRetry {
 					return fmt.Errorf("unexpected request: %s", core.RelayRequestMethodName(envelope.Request))
 				}
 				close(requested)
@@ -6107,7 +6107,9 @@ func TestInPlaceReloadWaitsForTheWorkerPastTheControlDeadline(t *testing.T) {
 		work := make(chan error, 1)
 		go func() {
 			candidate := "candidate-1"
-			work <- client.RestartHarnessInPlace(context.Background(), "move-1", "store-1", &launch, &candidate)
+			work <- client.RestartHarnessInPlace(context.Background(), core.RelayRequestRestartHarnessInPlace{
+				OperationID: "move-1", ExpectedStoreID: "store-1", LaunchConfig: launch, CandidateID: &candidate, IdleFor: core.MovePurposeQuotaRetry,
+			})
 		}()
 		<-requested
 		time.Sleep(relayRPCTimeout * 4)
@@ -7212,7 +7214,15 @@ func TestRequestQuiescenceWaitsPastTheOrdinaryRpcTimeout(t *testing.T) {
 }
 
 func TestLiveSyncCaptureWaitsPastRPCDeadline(t *testing.T) {
-	for _, request := range []core.RelayRequest{core.RelayRequestPrepareSync{}, core.RelayRequestReleaseSync{}} {
+	for _, exchange := range []struct {
+		request core.RelayRequest
+		payload core.RelayResponsePayload
+	}{
+		{core.RelayRequestPrepareSync{}, core.RelayResponsePayloadSyncPrepared{PrepareID: "prepared", Files: []core.SyncFile{}, Git: []core.RepositoryGitCapture{}}},
+		{core.RelayRequestReadSyncRange{}, core.RelayResponsePayloadSyncRange{}},
+		{core.RelayRequestReleaseSync{}, core.RelayResponsePayloadSyncReleased{}},
+	} {
+		request, payload := exchange.request, exchange.payload
 		t.Run(core.RelayRequestMethodName(request), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				controller, peer := net.Pipe()
@@ -7224,10 +7234,6 @@ func TestLiveSyncCaptureWaitsPastRPCDeadline(t *testing.T) {
 					frame, err := readRequestFrame(bufio.NewReader(peer))
 					if err == nil {
 						time.Sleep(16 * time.Second)
-						var payload core.RelayResponsePayload = core.RelayResponsePayloadSyncReleased{}
-						if _, ok := request.(core.RelayRequestPrepareSync); ok {
-							payload = core.RelayResponsePayloadSyncPrepared{PrepareID: "prepared", Files: []core.SyncFile{}, Git: []core.RepositoryGitCapture{}}
-						}
 						err = writeResponseFrame(peer, core.RelayResponseEnvelope{
 							RequestID: frame.RequestID, ProtocolVersion: frame.ProtocolVersion,
 							Body: core.RelayResponseBodyOk{Payload: payload},

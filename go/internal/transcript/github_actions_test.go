@@ -121,6 +121,11 @@ func TestCreatesCommentsAndReviewsFromShellCommands(t *testing.T) {
 	}
 	for _, command := range []string{
 		"gh pr comment 12 -R o/r -b hello",
+		`./tools/\[local\]/gh pr comment 12 -R o/r`,
+		`C:/tools\gh pr comment 12 -R o/r`,
+		`~/bin/gh pr comment 12 -R o/r`,
+		`\\server\share\bin\gh pr comment 12 -R o/r`,
+		`$'/tmp/my\ttools/gh' pr comment 12 -R o/r`,
 		"gh issue comment 12 -R o/r",
 		"gh pr review 12 -R o/r",
 		"gh api -f body=hi repos/o/r/issues/12/comments",
@@ -132,6 +137,9 @@ func TestCreatesCommentsAndReviewsFromShellCommands(t *testing.T) {
 			kind = core.GithubEventKindReview
 		}
 		githubExpectActions(t, command, got, githubTypedAction("o", "r", 12, 99, kind))
+	}
+	for _, command := range []string{`$runner gh pr comment 12 -R o/r`, `'build\gh' pr comment 12 -R o/r`} {
+		githubExpectActions(t, command, githubActionsRun(command, map[string]any{"id": 99}))
 	}
 	githubExpectActions(t, "gh pr review 7", githubActionsRun("gh pr review 7", map[string]any{}),
 		githubAction(GithubActionKindComment, "default", "repo", 7, nil))
@@ -203,9 +211,25 @@ func TestProjectedEmptyOutputKeepsNumericCommentTargets(t *testing.T) {
 		githubExpectActions(t, command, ExtractGithubToolActions(&call, nil, nil),
 			githubAction(GithubActionKindComment, "acme", "backend", 77, nil))
 	}
-	call := githubActionsCall("title-only", "gh pr review 77 -R acme/backend", acp.ToolCallStatusCompleted, nil, nil)
-	githubExpectActions(t, "title only", ExtractGithubToolActions(call, nil, nil),
-		githubAction(GithubActionKindComment, "acme", "backend", 77, nil))
+	for _, input := range []any{nil, map[string]any{"command": nil}, map[string]any{"cmd": 42}, map[string]any{"CommandLine": false}} {
+		call := githubActionsCall("title-only", "gh pr review 77 -R acme/backend", acp.ToolCallStatusCompleted, input, nil)
+		githubExpectActions(t, "title only", ExtractGithubToolActions(call, nil, nil),
+			githubAction(GithubActionKindComment, "acme", "backend", 77, nil))
+	}
+	for _, value := range []any{"", []any{}, []any{"gh", 42}} {
+		call := githubActionsCall("invalid-command", "gh pr review 77 -R acme/backend", acp.ToolCallStatusCompleted, map[string]any{"command": value}, nil)
+		githubExpectActions(t, "invalid explicit command", ExtractGithubToolActions(call, nil, nil))
+	}
+}
+
+func TestGithubActionUsesSeparateArguments(t *testing.T) {
+	call := githubActionsCall("test", "run_command", acp.ToolCallStatusCompleted,
+		map[string]any{"command": "gh", "args": []string{"pr", "comment", "12", "-R", "o/r"}}, map[string]any{"id": 99})
+	githubExpectActions(t, "separate args", ExtractGithubToolActions(call, nil, nil),
+		githubTypedAction("o", "r", 12, 99, core.GithubEventKindComment))
+	if preview := ToolCommandPreview(call); preview == nil || *preview != "gh" {
+		t.Fatalf("unexpected saved preview %q", stringValue(preview))
+	}
 }
 
 func TestArgvTerminalExitAndCompoundDeduplication(t *testing.T) {

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,6 +31,7 @@ import (
 	"github.com/BrokkAi/acp-go/jsonvalue"
 	"github.com/BrokkAi/acp-go/schema"
 	acp "github.com/BrokkAi/acp-go/schema/unstable"
+	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/syntax"
 
 	"github.com/BrokkAi/mjolnir/go/internal/core"
@@ -45,7 +47,7 @@ const unnamedCommandSummary = "…"
 
 // ToolSummaryVersion is the parser-rule version stored with cached tool
 // summaries.
-const ToolSummaryVersion uint8 = 15
+const ToolSummaryVersion uint8 = 16
 
 const errorLineBytes = 256
 const editSnippetBytes = 512
@@ -455,8 +457,8 @@ func dropDiffBody(item *any) {
 	slog.Warn("could not rewrite a diff during retention", "error", err)
 }
 
-// toolSummarySource is where a tool summary is read from. Rust enum
-// ToolSummarySource { Shell(String), Argv { executable, arguments } }.
+// toolSummarySource holds the original invocation until a consumer selects
+// the parts it needs. Only displaySource may discard arguments.
 //
 //sumtype:decl
 type toolSummarySource interface {
@@ -468,8 +470,8 @@ type toolSummarySourceShell struct {
 }
 
 type toolSummarySourceArgv struct {
-	executable string
-	arguments  []string
+	words        []string // executable followed by literal arguments
+	separateArgs bool
 }
 
 func (toolSummarySourceShell) isToolSummarySource() {}
@@ -680,56 +682,193 @@ func UpdateToolCallPresentation(previous *core.ToolCallPresentation, title strin
 	return presentationFromTitle(title, nextKind)
 }
 
-// commandSource reads the command a raw input or output names. nil is none.
-func commandSource(raw json.RawMessage) toolSummarySource {
-	if raw == nil {
+func commandObject(raw json.RawMessage) jsonvalue.Object {
+	if len(raw) == 0 {
 		return nil
 	}
 	value, err := jsonvalue.Parse(raw)
 	if err != nil {
 		return nil
 	}
-	object, ok := value.(jsonvalue.Object)
-	if !ok {
-		return nil
+	object, _ := value.(jsonvalue.Object)
+	return object
+}
+
+// Keep field selection separate from decoding. A missing field, JSON null
+// and a malformed argv have different fallback rules for GitHub tracking.
+type commandField struct {
+	value any
+	args  []any
+}
+
+func lookupCommand(object jsonvalue.Object, keys ...string) (commandField, bool) {
+	for _, key := range keys {
+		if value, found := object.Get(key); found {
+			field := commandField{value: value}
+			if key != "CommandLine" {
+				args, _ := object.Get("args")
+				field.args, _ = args.([]any)
+			}
+			return field, true
+		}
 	}
-	command, ok := object.Get("command")
-	if !ok {
-		command, ok = object.Get("cmd")
-	}
-	if !ok {
-		return nil
-	}
-	switch command := command.(type) {
+	return commandField{}, false
+}
+
+func (field commandField) decode() toolSummarySource {
+	var argv toolSummarySourceArgv
+	var args []any
+	switch value := field.value.(type) {
 	case string:
-		if strings.TrimSpace(command) == "" {
+		if strings.TrimSpace(value) == "" {
 			return nil
 		}
-		return toolSummarySourceShell{script: command}
+		if field.args == nil {
+			return toolSummarySourceShell{script: value}
+		}
+		argv.separateArgs = true
+		argv.words = append(argv.words, value)
+		args = field.args
 	case []any:
-		argv := make([]string, len(command))
-		for i, value := range command {
-			text, ok := value.(string)
-			if !ok {
-				return nil
-			}
-			argv[i] = text
-		}
-		if len(argv) == 0 {
-			return nil
-		}
-		first := strings.TrimSpace(argv[0])
-		if first == "" {
-			return nil
-		}
-		if isShellInterpreter(first) {
-			if script, ok := shellScriptArgument(argv[1:]); ok {
-				return toolSummarySourceShell{script: script}
-			}
-		}
-		return toolSummarySourceArgv{executable: first, arguments: slices.Clone(argv[1:])}
+		args = value
+	default:
+		return nil
 	}
-	return nil
+	for _, arg := range args {
+		text, ok := arg.(string)
+		if !ok {
+			return nil
+		}
+		argv.words = append(argv.words, text)
+	}
+	if len(argv.words) == 0 || argv.words[0] == "" {
+		return nil
+	}
+	return argv
+}
+
+func commandSource(raw json.RawMessage) toolSummarySource {
+	field, _ := lookupCommand(commandObject(raw), "command", "cmd")
+	return field.decode()
+}
+
+// DSH's separate arguments are never presentation data. Other argv calls
+// can expose a shell script. Preview redaction must run before this step.
+func displaySource(source toolSummarySource) toolSummarySource {
+	argv, ok := source.(toolSummarySourceArgv)
+	if !ok {
+		return source
+	}
+	if argv.separateArgs {
+		argv.words = argv.words[:1]
+	} else if isShellInterpreter(argv.words[0]) {
+		if script, ok := shellScriptArgument(argv.words[1:]); ok {
+			return toolSummarySourceShell{script: script}
+		}
+	}
+	return argv
+}
+
+const commandPreviewLimit = 256
+const credentialMarker = "[redacted:credential]"
+
+// Quote treats a word as an argument. In command position the same word
+// can introduce a declaration or arithmetic clause. Ask the Bash parser
+// which names need quotes instead of maintaining a second keyword list.
+func quotePreviewWord(word string, position int) (string, error) {
+	quoted, err := syntax.Quote(word, syntax.LangBash)
+	if err != nil || position != 0 || quoted != word {
+		return quoted, err
+	}
+	file, err := parseShell(word)
+	if err == nil && len(file.Stmts) == 1 {
+		if _, ok := file.Stmts[0].Cmd.(*syntax.CallExpr); ok {
+			return word, nil
+		}
+	}
+	// Quote already excluded embedded single quotes and nonprinting bytes.
+	return "'" + word + "'", nil
+}
+
+// sensitiveCommandPreview never retains arguments or a partial marker.
+func sensitiveCommandPreview(name string) string {
+	if name == "" || core.RedactHistorySecrets(name) != name || core.SanitizeTerminalText(name) != name {
+		return credentialMarker
+	}
+	base, ok := commandBasename(name)
+	if !ok {
+		return credentialMarker
+	}
+	quoted, err := quotePreviewWord(base, 0)
+	if err != nil {
+		return credentialMarker
+	}
+	preview := quoted + " " + credentialMarker
+	if utf8.RuneCountInString(preview) > commandPreviewLimit {
+		return credentialMarker
+	}
+	return preview
+}
+
+// Native adapters may have already replaced a secret. Treat literal
+// markers the same way, before quoting argv or discarding any arguments.
+func redactCommand(text string) (string, bool) {
+	masked := core.RedactHistorySecrets(text)
+	_, tail, _ := strings.Cut(masked, "[redacted:")
+	return masked, masked != text || strings.Contains(tail, "]")
+}
+
+// Check the original joined text before changing any argument. A header
+// and its value may be separate entries, and quoting can hide the match.
+func (source toolSummarySourceArgv) sensitivePreview() string {
+	argv := source.words
+	flat := strings.Join(argv, " ")
+	if masked, sensitive := redactCommand(flat); sensitive {
+		if !strings.HasPrefix(masked, argv[0]+" ") {
+			return credentialMarker
+		}
+		return sensitiveCommandPreview(argv[0])
+	}
+	// A structured flag also covers values beginning with whitespace.
+	for _, arg := range argv[:len(argv)-1] {
+		switch arg {
+		case "--password", "--api-key", "--token", "-u":
+			return sensitiveCommandPreview(argv[0])
+		}
+	}
+	return ""
+}
+
+func commandPreview(source toolSummarySource) string {
+	if argv, ok := source.(toolSummarySourceArgv); ok {
+		if sensitive := argv.sensitivePreview(); sensitive != "" {
+			return sensitive
+		}
+	}
+	var preview string
+	switch display := displaySource(source).(type) {
+	case toolSummarySourceShell:
+		preview = display.script
+	case toolSummarySourceArgv:
+		words := make([]string, len(display.words))
+		for i, arg := range display.words {
+			quoted, err := quotePreviewWord(arg, i)
+			if err != nil {
+				return "" // NUL cannot occur in argv.
+			}
+			words[i] = quoted
+		}
+		preview = strings.Join(words, " ")
+	}
+	if masked, sensitive := redactCommand(preview); sensitive {
+		var name string
+		if len(preview) <= toolSummarySourceBytes {
+			var parser CommandParser
+			name, _ = parser.executable(preview, masked)
+		}
+		return sensitiveCommandPreview(name)
+	}
+	return preview
 }
 
 // ToolCommandPreview keeps one redacted line of command or target
@@ -739,48 +878,38 @@ func ToolCommandPreview(call *acp.ToolCall) *string {
 }
 
 func boundedCommandPreview(call *acp.ToolCall, prior *core.ToolCallPresentation) *string {
-	var rawInput any
-	if call.RawInput != nil {
-		rawInput, _ = jsonvalue.Parse(call.RawInput)
-	}
 	if _, protected := HistoryToolName(call); protected {
 		return nil
 	}
+	input := commandObject(call.RawInput)
+	field, _ := lookupCommand(input, "command", "cmd")
+	source := field.decode()
+	if source == nil {
+		source = commandSource(call.RawOutput)
+	}
+	if source == nil {
+		line, _ := input.Get("CommandLine")
+		if script, ok := line.(string); ok && strings.TrimSpace(script) != "" {
+			source = toolSummarySourceShell{script: script}
+		}
+	}
 	var preview string
-	for _, raw := range []json.RawMessage{call.RawInput, call.RawOutput} {
-		if source := commandSource(raw); source != nil {
-			switch source := source.(type) {
-			case toolSummarySourceShell:
-				preview = source.script
-			case toolSummarySourceArgv:
-				argv := append([]string{source.executable}, source.arguments...)
-				for i := 1; i < len(argv); i++ {
-					switch argv[i-1] {
-					case "--password", "--api-key", "--token", "-u":
-						argv[i] = "[redacted:credential]"
-					}
-				}
-				preview = strings.Join(argv, " ")
-			}
-			break
-		}
-	}
-	if preview == "" {
-		if object, ok := rawInput.(jsonvalue.Object); ok {
-			for _, key := range []string{"path", "file_path", "filePath", "filepath", "pattern"} {
-				if value, found := object.Get(key); found {
-					if text, ok := value.(string); ok && strings.TrimSpace(text) != "" {
-						preview = text
-						break
-					}
-				}
+	if source != nil {
+		preview = commandPreview(source)
+	} else {
+		for _, key := range []string{"path", "file_path", "filePath", "filepath", "pattern", "Path", "TargetFile", "notebook_path", "target_path", "targetPath", "filename"} {
+			value, _ := input.Get(key)
+			if text, ok := value.(string); ok && strings.TrimSpace(text) != "" {
+				preview = text
+				break
 			}
 		}
+		if preview == "" && prior != nil && prior.CommandPreview != nil {
+			preview = *prior.CommandPreview
+		}
+		preview = core.RedactHistorySecrets(preview)
 	}
-	if preview == "" && prior != nil && prior.CommandPreview != nil {
-		preview = *prior.CommandPreview
-	}
-	preview = OneLine(core.SanitizeTerminalText(core.RedactHistorySecrets(preview)), 256)
+	preview = OneLine(core.SanitizeTerminalText(preview), commandPreviewLimit)
 	if preview == "" {
 		return nil
 	}
@@ -794,37 +923,22 @@ func stringValue(value *string) string {
 	return *value
 }
 
-// executableBasename is the name an executable path ends in. A path with a
-// `/` is POSIX, where a backslash is an ordinary character; otherwise a
-// backslash that is not followed by whitespace (which would be an escaped
-// space) makes it a Windows path.
-func executableBasename(executable string) string {
-	lastSegment := func(separator byte) string {
-		trimmed := strings.TrimRight(executable, string(separator))
-		name := trimmed[strings.LastIndexByte(trimmed, separator)+1:]
-		if name == "" {
-			return executable
-		}
-		return name
-	}
-	if strings.Contains(executable, "/") {
-		return lastSegment('/')
-	}
-	for index := 0; index+1 < len(executable); index++ {
-		if executable[index] == '\\' && !transcriptASCIIWhitespace(executable[index+1]) {
-			return lastSegment('\\')
-		}
-	}
-	return executable
+// Commands may come from a different OS. Only drive and network paths
+// identify Windows separators unambiguously enough for a saved preview.
+func windowsCommandPath(text string) bool {
+	return core.IsAbsoluteIncludingUNCForSSH(core.SshHostOsWindows, text)
 }
 
-// transcriptASCIIWhitespace is Rust's u8::is_ascii_whitespace.
-func transcriptASCIIWhitespace(b byte) bool {
-	switch b {
-	case ' ', '\t', '\n', '\f', '\r':
-		return true
+func executableBasename(executable string) string {
+	if windowsCommandPath(executable) {
+		name, _ := core.ProjectFileName(executable)
+		return name
 	}
-	return false
+	return path.Base(executable)
+}
+
+func launcherName(basename string) string {
+	return strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(basename, ".exe"), ".cmd"), ".bat")
 }
 
 func isShellInterpreterName(basename string) bool {
@@ -882,10 +996,10 @@ func wrappedShellScript(command string) (string, bool) {
 	// Only the name and its arguments: an environment assignment before the
 	// shell is part of what the command does.
 	call, ok := stmt.Cmd.(*syntax.CallExpr)
-	if !ok || len(call.Assigns) != 0 || len(call.Args) == 0 || isDynamicWord(call.Args[0]) {
+	if !ok || len(call.Assigns) != 0 || len(call.Args) == 0 {
 		return "", false
 	}
-	name, ok := normalizeCommandName(wordText(call.Args[0], command))
+	name, ok := shellExecutable(call.Args[0], command)
 	if !ok || !isShellInterpreter(name) {
 		return "", false
 	}
@@ -906,6 +1020,9 @@ func wrappedShellScript(command string) (string, bool) {
 // in a row, such as `"rg '"'^fn'"' src"`, so a word is the text of its pieces.
 // A double-quoted piece keeps its expansions as written.
 func shellLiteralText(word *syntax.Word, source string) (string, bool) {
+	// Decode quoted components even when unquoted backslashes separate
+	// directories instead of escaping characters.
+	windowsPath := windowsCommandPath(wordText(word, source))
 	var joined strings.Builder
 	for _, part := range word.Parts {
 		switch part := part.(type) {
@@ -914,12 +1031,22 @@ func shellLiteralText(word *syntax.Word, source string) (string, bool) {
 			if !ok {
 				return "", false
 			}
-			joined.WriteString(unescapeWord(raw))
-		case *syntax.SglQuoted:
-			if part.Dollar {
-				return "", false
+			if !windowsPath {
+				raw = unescapeWord(raw)
 			}
-			joined.WriteString(part.Value)
+			joined.WriteString(raw)
+		case *syntax.SglQuoted:
+			// syntax.Quote uses ANSI-C quotes for nonprinting argv bytes.
+			// Decode only this literal part, never expand the surrounding word.
+			if part.Dollar {
+				value, err := expand.Literal(nil, &syntax.Word{Parts: []syntax.WordPart{part}})
+				if err != nil || !utf8.ValidString(value) {
+					return "", false
+				}
+				joined.WriteString(value)
+			} else {
+				joined.WriteString(part.Value)
+			}
 		case *syntax.DblQuoted:
 			if part.Dollar {
 				return "", false
@@ -928,7 +1055,14 @@ func shellLiteralText(word *syntax.Word, source string) (string, bool) {
 			if !ok || len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
 				return "", false
 			}
-			joined.WriteString(unescapeDoubleQuoted(raw[1 : len(raw)-1]))
+			// A native double-quoted UNC path starts with two backslashes.
+			// A shell-quoted argv entry doubles those again.
+			text := raw[1 : len(raw)-1]
+			decoded := unescapeDoubleQuoted(text)
+			if windowsCommandPath(text) && !windowsCommandPath(decoded) {
+				decoded = text
+			}
+			joined.WriteString(decoded)
 		default:
 			return "", false
 		}
@@ -980,7 +1114,7 @@ func unescapeDoubleQuoted(text string) string {
 
 func presentationFromSource(source toolSummarySource, sourceKind core.ToolSummarySourceKind, toolKind acp.ToolKind, title string) core.ToolCallPresentation {
 	var text, summary string
-	switch source := source.(type) {
+	switch source := displaySource(source).(type) {
 	case toolSummarySourceShell:
 		bounded := boundSummarySource(source.script)
 		script, wrapped := wrappedShellScript(bounded)
@@ -1000,10 +1134,10 @@ func presentationFromSource(source toolSummarySource, sourceKind core.ToolSummar
 			text = bounded
 		}
 	case toolSummarySourceArgv:
-		joined := strings.Join(append([]string{source.executable}, source.arguments...), " ")
+		joined := strings.Join(source.words, " ")
 		text = boundSummarySource(joined)
 		var ok bool
-		if summary, ok = summarizeInvocation(source.executable, source.arguments); !ok {
+		if summary, ok = summarizeInvocation(source.words[0], source.words[1:]); !ok {
 			if summary, ok = firstMeaningfulToken(title); !ok {
 				summary = "tool"
 			}
@@ -1313,11 +1447,7 @@ type invocationArgument struct {
 }
 
 func summarizeCall(call *syntax.CallExpr, source string, nesting int) (string, bool) {
-	name := call.Args[0]
-	if isDynamicWord(name) {
-		return "", false
-	}
-	executable, ok := normalizeCommandName(wordText(name, source))
+	executable, ok := shellExecutable(call.Args[0], source)
 	if !ok {
 		return "", false
 	}
@@ -1332,14 +1462,14 @@ func summarizeCall(call *syntax.CallExpr, source string, nesting int) (string, b
 func summarizeInvocation(executable string, arguments []string) (string, bool) {
 	literals := make([]invocationArgument, len(arguments))
 	for i, value := range arguments {
-		literals[i] = invocationArgument{value: stripMatchingQuotes(value), literal: true}
+		literals[i] = invocationArgument{value: value, literal: true}
 	}
 	return summarizeInvocationWithLiterals(executable, literals, 0)
 }
 
 func summarizeInvocationWithLiterals(executable string, arguments []invocationArgument, nesting int) (string, bool) {
-	executable, ok := normalizeCommandName(executable)
-	if !ok {
+	// Both the shell reader and argv input already supply a literal name.
+	if executable == "" {
 		return "", false
 	}
 	var words []string
@@ -1352,9 +1482,10 @@ invocations:
 			words = append(words, summarizeShellInvocation(basename, arguments, nesting))
 			break invocations
 		}
-		words = append(words, basename)
+		// Display an executable containing spaces as one shell word.
+		words = append(words, strings.ReplaceAll(basename, " ", `\ `))
 		// Windows launchers use the same command grammar as their Unix names.
-		basename = strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(basename, ".exe"), ".cmd"), ".bat")
+		basename = launcherName(basename)
 		if !isSummaryExecutable(basename) {
 			break invocations
 		}
@@ -1440,11 +1571,10 @@ invocations:
 		}
 
 		if basename == "nice" || basename == "timeout" {
-			inner, ok := normalizeCommandName(firstVerb)
-			if !ok {
+			if firstVerb == "" {
 				break invocations
 			}
-			executable = inner
+			executable = firstVerb
 			arguments = arguments[index+1:]
 			continue
 		}
@@ -1470,12 +1600,10 @@ invocations:
 				// `uv run` is followed by a program, which may be given as a
 				// path.
 				if basename == "uv" && firstVerb == "run" {
-					name := executableBasename(argument.value)
-					inner, ok := normalizeCommandName(name)
-					if !ok {
+					if argument.value == "" {
 						break invocations
 					}
-					executable = inner
+					executable = argument.value
 					arguments = arguments[index+2:]
 					continue
 				}
@@ -1828,18 +1956,6 @@ func stripMatchingQuotes(value string) string {
 		return value[1 : len(value)-1]
 	}
 	return value
-}
-
-func normalizeCommandName(text string) (string, bool) {
-	text = strings.TrimSpace(text)
-	if strings.ContainsAny(text, "$`") {
-		return "", false
-	}
-	text = stripMatchingQuotes(text)
-	if text == "" {
-		return "", false
-	}
-	return text, true
 }
 
 func joinShellTokens(tokens []string) string {

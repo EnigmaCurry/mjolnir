@@ -329,6 +329,9 @@ func quiescePrecheck(relay *DurableRelay, request core.RelayRequest, preparation
 	if !complete {
 		if message, refused := relay.closeCutRefusal(quiesce.BarrierCommandID, &quiesce.Expected); refused {
 			refusal = &message
+		} else if quiesce.IdleFor != "" && !relay.safeToMove(relay.idleHarness(), quiesce.IdleFor, &quiesce.BarrierCommandID, preparation) {
+			message := "session became busy before Move"
+			refusal = &message
 		} else if quiesce.IdleSuspend {
 			// Some work (e.g. a foreground terminal job) does not move
 			// the journal cursor. Recheck it while holding the relay writer.
@@ -1829,6 +1832,16 @@ func runDaemonBody(ctx context.Context, owner *WorkerRootOwner, config core.Work
 			return errors.New("the worker's Fastino key was already initialized")
 		}
 	}
+	if encoded, ok := core.LookupEnvironment(config.TargetEnvironment, core.JevProviderEnvironment); ok {
+		removeEnvKey(config.TargetEnvironment, core.JevProviderEnvironment)
+		var provider core.JevProviderLaunch
+		if err := json.Unmarshal([]byte(encoded), &provider); err != nil {
+			return fmt.Errorf("decode the worker's Jev provider: %w", err)
+		}
+		if !jevProvider.Set(provider) {
+			return errors.New("the worker's Jev provider was already initialized")
+		}
+	}
 	startupDirectory, err := os.Getwd()
 	if err != nil {
 		return err
@@ -2952,7 +2965,7 @@ func initializeLaunchEnvironment(config *core.WorkerLaunchConfig, startupDirecto
 	ConsumeWorkerTelemetry(config)
 	environment := maps.Clone(config.TargetEnvironment)
 	applyEnvOverrides(environment, config.Environment)
-	for _, directive := range []string{core.SessionNitroMbxEnv, core.SessionGitConfigIncludePath, core.FastinoKeyEnvironment} {
+	for _, directive := range append([]string{core.SessionNitroMbxEnv, core.SessionGitConfigIncludePath}, core.JevPrivateEnvironment...) {
 		removeEnvKey(environment, directive)
 	}
 	config.Environment = environment
@@ -3374,7 +3387,7 @@ func applyProfileEnvironmentDelta(config *core.WorkerLaunchConfig, before map[st
 			applyEnvOverrides(spec.Environment, map[string]string{name: value})
 		}
 	}
-	for _, name := range append(slices.Clone(config.ExcludedEnvironment), core.FastinoKeyEnvironment) {
+	for _, name := range append(slices.Clone(config.ExcludedEnvironment), core.JevPrivateEnvironment...) {
 		removeEnvKey(environment, name)
 		removeEnvKey(spec.Environment, name)
 	}
@@ -3744,6 +3757,18 @@ func prepareHarnessPrivateWithLoginTimeout(
 		return nil, err
 	}
 	setup, _ = freezeHandoff.take()
+	for _, notice := range preparedHarness.notices {
+		var recordErr error
+		relay.Write(func(guard *DurableRelay) {
+			// The line carries its words, so each reader sees it in their
+			// language.
+			_, recordErr = guard.RecordObservation(core.RelayObservationNotice{Message: notice.English(), Words: &notice})
+		})
+		if recordErr != nil {
+			preparedHarness.Release()
+			return nil, recordErr
+		}
+	}
 	if projectToolsRoots != nil && projectToolsApplied {
 		if err := projectToolsApplyEnvironment(preparedHarness.environment, *projectToolsRoots, nil); err != nil {
 			var recordErr error
@@ -6097,6 +6122,7 @@ func restartHarnessInPlaceResponse(ctx context.Context, envelope core.RelayReque
 	writer.gate.setStep("reload harness", time.Now())
 	resolved := make(chan ReloadResolution, 1)
 	reload := CommandRequestReloadLaunchConfig{
+		IdleFor: request.IdleFor,
 		// The coordinator reconciles the service at committed reload
 		// admission.
 		UtilMCPSocket: nil,
@@ -6128,6 +6154,9 @@ func restartHarnessInPlaceResponse(ctx context.Context, envelope core.RelayReque
 		return answer(compactionError(core.RelayErrorCodeInvalidState, "in-place harness restart aborted"))
 	}
 	if !resolutionOK || resolution.Kind != ReloadResolutionStarted {
+		if resolutionOK && resolution.Kind == ReloadResolutionBusy {
+			return answer(core.RelayError(core.RelayErrorCodeInvalidState, resolution.Message, true, nil))
+		}
 		// The reload has ended; its acknowledgement discarded a transition
 		// the coordinator did not claim.
 		message := "ACP runtime stopped before completing in-place harness restart"

@@ -54,6 +54,7 @@ type priorityEventKind uint8
 const (
 	_ priorityEventKind = iota
 	priorityEventCompletion
+	priorityEventHistory
 	priorityEventForm
 	priorityEventRecordedFailure
 	priorityEventFallbackFailure
@@ -267,11 +268,11 @@ func (d *DashboardState) ShowSession() {
 func (d *DashboardState) normalizeFocus() {
 	switch d.mainView {
 	case MainViewPriority:
-		if d.focus == FocusPrompt || d.focus == FocusTranscript || d.focus == FocusSessionDecisions {
+		if d.focus == FocusPrompt || d.focus == FocusTranscript || d.focus.tabStop() == FocusSessionDecisions {
 			d.focus = FocusNotifications
 		}
 	case MainViewSession:
-		if d.focus == FocusNotifications {
+		if d.focus.tabStop() == FocusNotifications {
 			d.focus = FocusSessions
 		}
 	}
@@ -300,6 +301,9 @@ func (d *DashboardState) PriorityTab() PriorityTab {
 // SetPriorityTab shows a tab. Each tab keeps its own active card and scroll.
 func (d *DashboardState) SetPriorityTab(tab PriorityTab) {
 	if d.notifications.priority.tab != tab {
+		if d.focus == FocusPriorityButton {
+			d.focus = FocusNotifications
+		}
 		d.notifications.scrollbar.Clear()
 		d.notifications.visiblePriorityEvents = nil
 	}
@@ -315,7 +319,11 @@ func (d *DashboardState) scrollPriorityTo(offset int, toEnd bool) {
 	state.scrollToEnd = toEnd
 	state.reveal = false
 	state.revealInput = false
-	d.focus = FocusNotifications
+	// Scrolling releases a focused action so it won't pull the viewport
+	// back to itself. Wheel events must preserve focus outside Priority.
+	if d.focus == FocusPriorityButton {
+		d.focus = FocusNotifications
+	}
 }
 
 // PriorityWaiting counts events since this dashboard last showed Activity.
@@ -444,21 +452,24 @@ const priorityActivityLimit = 1000
 
 // activityQueue owns the retained events and discarded identities still published.
 type activityQueue struct {
-	events    []NotificationEntry
-	discarded map[priorityCardKey]struct{}
-	muted     map[string]struct{}
-	inputs    activityInputs
-	ready     bool
-	batch     int
+	feed              *core.ActivityFeed
+	drawn, optimistic uint64
+	events            []NotificationEntry
+	discarded         map[priorityCardKey]struct{}
+	muted             map[string]struct{}
+	inputs            activityInputs
+	ready             bool
+	batch             int
 }
 
 type activityInputs struct {
 	state, details, attention, dismissals, decisions, verdicts uint64
-	cards, published                                           *core.SnapshotMap[string, wiretypes.NotificationCard]
+	cards                                                      *core.SnapshotMap[string, wiretypes.NotificationCard]
+	feed                                                       *core.ActivityFeed
 }
 
 func (d *DashboardState) activityInputs() activityInputs {
-	return activityInputs{d.state.Revision(), d.sessionDetails.Revision(), d.servedAttention.Revision(), d.notificationDismissals.Revision(), d.decisionCards.Revision(), d.sessionVerdicts.Revision(), d.notificationCards, d.publishedCards}
+	return activityInputs{d.state.Revision(), d.sessionDetails.Revision(), d.servedAttention.Revision(), d.notificationDismissals.Revision(), d.decisionCards.Revision(), d.sessionVerdicts.Revision(), d.notificationCards, d.activity.feed}
 }
 
 // BeginPriorityPublication groups setters from one coherent daemon publication.
@@ -527,9 +538,9 @@ func (d *DashboardState) activityDiscarded(fresh map[priorityCardKey]Notificatio
 	for key, event := range fresh {
 		remember(key, event.decision != nil && event.decision.IsReviewCheckin())
 	}
-	if d.publishedCards != nil {
-		for id := range d.publishedCards.Keys() {
-			card := d.publishedCards.GetShared(id)
+	if d.notificationCards != nil {
+		for id := range d.notificationCards.Keys() {
+			card := d.notificationCards.GetShared(id)
 			if card != nil {
 				priorityActivityEvents(&priorityCandidate{id: id, published: card}, func(key priorityCardKey, _ int) { remember(key, false) })
 			}
@@ -566,6 +577,11 @@ func (d *DashboardState) reconcileActivity() {
 		return
 	}
 	fresh := d.projectActivityEvents(d.displayableNotificationEntries())
+	if q.feed != nil {
+		q.events = d.daemonActivityDeck(fresh)
+		q.inputs, q.ready = inputs, true
+		return
+	}
 	d.activityDiscarded(fresh, inputs)
 	previousEvents := q.events
 	retained := previousEvents[:0]

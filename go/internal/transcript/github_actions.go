@@ -237,7 +237,11 @@ func githubShellCommands(source string, out *[][]string) {
 				words = append(words, raw)
 			}
 		}
-		for _, arg := range call.Args {
+		// Keep the executable slot even for a dynamic name. The first
+		// argument must never take its place.
+		name, _ := shellExecutable(call.Args[0], source)
+		words = append(words, name)
+		for _, arg := range call.Args[1:] {
 			if text, ok := shellLiteralText(arg, source); ok {
 				words = append(words, text)
 			}
@@ -305,43 +309,23 @@ func githubJSONString(value any, ok bool) (string, bool) {
 }
 
 func githubInputCommands(call *acp.ToolCall) [][]string {
-	input, hasInput := githubJSONValue(call.RawInput)
-	var command any
-	found := false
-	if hasInput {
-		for _, key := range []string{"command", "cmd", "CommandLine"} {
-			if command, found = githubJSONGet(input, key); found {
-				break
-			}
-		}
-	}
+	field, found := lookupCommand(commandObject(call.RawInput), "command", "cmd", "CommandLine")
 	if !found {
-		if output, ok := githubJSONValue(call.RawOutput); ok {
-			command, found = githubJSONGet(output, "command")
-		}
+		field, _ = lookupCommand(commandObject(call.RawOutput), "command")
+	}
+	// Only strings and arrays supersede a title. An invalid explicit argv
+	// still suppresses the title, just as an empty command string does.
+	switch field.value.(type) {
+	case string, []any:
+	default:
+		field = commandField{value: call.Title}
 	}
 	var commands [][]string
-	switch command := command.(type) {
-	case []any:
-		if !found {
-			break
-		}
-		words := make([]string, 0, len(command))
-		for _, word := range command {
-			text, ok := word.(string)
-			if !ok {
-				return commands
-			}
-			words = append(words, text)
-		}
-		commands = append(commands, words)
-	case string:
-		if !found {
-			break
-		}
-		githubShellCommands(command, &commands)
-	default:
-		githubShellCommands(call.Title, &commands)
+	switch source := field.decode().(type) {
+	case toolSummarySourceArgv:
+		return [][]string{source.words}
+	case toolSummarySourceShell:
+		githubShellCommands(source.script, &commands)
 	}
 	return commands
 }
@@ -762,8 +746,7 @@ func (s *githubScan) command(words []string, inherited *githubRepo) {
 	if index >= len(words) {
 		return
 	}
-	executable := words[index]
-	name := executable[strings.LastIndex(executable, "/")+1:]
+	name := executableBasename(words[index])
 	args := words[index+1:]
 	switch name {
 	case "sh", "bash", "dash", "zsh":

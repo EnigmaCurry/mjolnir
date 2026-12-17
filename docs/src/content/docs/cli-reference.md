@@ -105,10 +105,11 @@ Doctor checks configuration compatibility, harness authentication, worker binari
 
 ```text
 mj update
+mj update --to <version>
 mj update --json
 ```
 
-Installs the latest release of the channel this `mj` was installed from, without asking: the same upgrade the startup check offers. It restarts nothing; the next `mj` command that connects replaces the running daemon. `--json` prints one JSON object that says what happened. See [Keeping Mjolnir current](/install/#keeping-mjolnir-current).
+Installs the latest release of the channel this `mj` was installed from, without asking: the same upgrade the startup check offers. It restarts nothing; the next `mj` command that connects replaces the running daemon. `--to` installs that release instead of the latest, and changes nothing when this `mj` is already that release or a later one. `--json` prints one JSON object that says what happened. See [Keeping Mjolnir current](/install/#keeping-mjolnir-current).
 
 ## Authenticate a profile
 
@@ -158,9 +159,17 @@ a secret. See [GitHub App credentials](/github-app/) for setup and CI usage.
 ## Import a native session
 
 ```text
+mj import --all --history-only
 mj import <harness> (--session <uuid> | --latest) [options]
 ```
 
+Use `mj import --all --history-only` to make native sessions searchable with
+`mj history search`. It scans enabled profiles on the daemon host once, or
+joins a scan already in progress. It waits for completion and exits with an
+error if the scan was incomplete. Successfully indexed sessions remain
+searchable. This creates no managed sessions, workspaces or checkpoints.
+
+To resume one native session in Mjolnir, use the harness form.
 `<harness>` is one of `claude`, `codex`, `kimi`, `grok`, `muse`,
 `opencode`, `dsh`, or `antigravity`. OpenCode imports sessions from its SQLite
 database, and DSH imports dsh-acp session records.
@@ -444,7 +453,9 @@ mj new --workspace eval --bundle product --target builder \
 - `mj new --subagents native|mjolnir|none` selects delegation. When omitted,
   Mjolnir is the default. If Mjolnir delegation is unconfigured or unavailable,
   the session uses `native` on harnesses with native delegation and `none` on
-  Antigravity, with a notice on stderr. An explicit `--subagents mjolnir`
+  Antigravity. A notice on stderr reports the fallback when a sub-agent or
+  oracle model is configured or Mjolnir was chosen; with nothing set up, the
+  fallback is the ordinary default. An explicit `--subagents mjolnir`
   or `--orchestrators` requires Mjolnir delegation to be available.
   A named Antigravity profile refuses an explicit `native` choice.
   Every profile accepts `none`, which turns off delegation. Both `none` and

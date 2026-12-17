@@ -494,7 +494,8 @@ or `none` to turn off delegation, including `ask_oracle`. When omitted,
 Mjolnir is the default. If it is
 unconfigured or unavailable, the session uses `native` where supported and
 `none` on Antigravity. The response includes a `notice` describing the
-fallback. A named Antigravity profile refuses an explicit `native` choice. An explicit Mjolnir policy, including one with `"orchestrators": true`, requires Mjolnir
+fallback when a sub-agent or oracle model is configured or Mjolnir was chosen;
+with nothing set up, the fallback is the ordinary default. A named Antigravity profile refuses an explicit `native` choice. An explicit Mjolnir policy, including one with `"orchestrators": true`, requires Mjolnir
 delegation to be available. Mjolnir delegation supports Claude, Codex, DSH,
 OpenCode, and Antigravity parents and requires a straightforward choice, either
 global or a session override. A subtle choice is optional.
@@ -1568,8 +1569,8 @@ All paths below are relative to `/api/v1`. These routes accept the API authentic
 | `GET /telemetry/status` | Returns the daemon's start-time telemetry decision (`collect`, `upload`, and the stable `reason` code when set), `spool_path`, and either `pending_events` or `pending_error` when the spool cannot be counted. |
 | `GET /profiles/{id}/subagent-options` | Optional `model` and `harness` queries; returns sub-agent model and effort options for a profile. |
 | `GET /subagent-options` | Aggregate sub-agent options across profiles; optional `model` and `harness` queries. Model options include `harness` and `harness_name`. |
-| `GET /wiki/search` | Optional `q` and `limit`; returns a history index search page. |
-| `POST /wiki/sync` | Requests index synchronization and returns sync status. |
+| `GET /wiki/search` | Searches history with optional `q` and `limit`. Set `archive_error=true` to include `status.error` if the archive import failed. |
+| `POST /wiki/sync` | Returns archive import status by default. Set `native=true` to start or join a native scan and get its status. Each operation has its own `epoch`. |
 | `GET /wiki/sync/watch` | Required `epoch` and `after` query parameters; waits for and returns sync status. |
 | `GET /wiki/sessions/{id}` | Returns indexed session information, or 404. |
 | `GET /wiki/sessions/{id}/brief` | Optional `max_chars`; returns `{"markdown":"..."}`. |

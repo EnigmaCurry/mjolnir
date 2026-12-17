@@ -56,7 +56,7 @@ type commandSimple struct{ args simpleArgs }
 type commandApp struct{ args appArgs }
 
 // commandUpdate is `mj update`: install the latest release of this
-// install's channel without asking.
+// install's channel, or a named one, without asking.
 type commandUpdate struct{ args updateArgs }
 
 // commandWorkspaces is `mj workspaces`.
@@ -463,7 +463,7 @@ func newCommandTree(onParsed func(cli) error) *cobra.Command {
 	setup.bind(setupCmd, func() error { return done(commandSetup{setup})() })
 
 	var importArguments importArgs
-	importCmd := subcommand("import", "Adopt a native coding-agent session as a stopped Mjolnir session")
+	importCmd := subcommand("import", "Adopt one native session or index native history with --all --history-only")
 	add(importCmd)
 	importArguments.bind(importCmd, func() error { return done(commandImport{importArguments})() })
 

@@ -246,7 +246,7 @@ type ExportRuntime interface {
 	GetSessionInstructions(ctx context.Context, sessionID string) (*string, error)
 	SetSessionInstructions(ctx context.Context, sessionID string, instructions *string, restart bool) (controller.StandingInstructionsResult, error)
 	// (Rust provides a default body.)
-	WikiSyncRequest() (client.WikiSyncStatus, error)
+	WikiSyncRequest(native bool) (history.SyncRequest, error)
 	// (Rust provides a default body.)
 	WikiSyncWatch(ctx context.Context, epoch string, after uint64) (client.WikiSyncStatus, error)
 	// (Rust provides a default body.)
@@ -694,11 +694,8 @@ func (r *RuntimeState) SessionGitStatus(ctx context.Context, sessionID string) (
 }
 
 // Rust: `ExportRuntime::wiki_sync_request`.
-func (r *RuntimeState) WikiSyncRequest() (client.WikiSyncStatus, error) {
-	target := r.wiki.RequestSync(false)
-	status := r.wiki.State()
-	status.Target = &target
-	return status, nil
+func (r *RuntimeState) WikiSyncRequest(native bool) (history.SyncRequest, error) {
+	return r.wiki.RequestSync(native), nil
 }
 
 // Rust: `ExportRuntime::wiki_sync_watch`.
@@ -1742,11 +1739,7 @@ func (a *ApiBackend) unparkChild(ctx context.Context, childID string) (bool, err
 		if err != nil {
 			return struct{}{}, err
 		}
-		relation, found := loaded.State.Subagents.Get(childID)
-		if !found {
-			return struct{}{}, errors.New("child relationship no longer exists")
-		}
-		return struct{}{}, loaded.EnsureSubagentSlotAvailable(relation.ParentSessionID, &childID)
+		return struct{}{}, loaded.EnsureSubagentRestartSlot(childID)
 	}); err != nil {
 		return false, err
 	}
@@ -5941,8 +5934,8 @@ func (a *ApiBackend) SessionGitStatus(ctx context.Context, sessionID string) (*c
 }
 
 // Rust: `SubagentBackend::wiki_sync_request`.
-func (a *ApiBackend) WikiSyncRequest() (client.WikiSyncStatus, error) {
-	return a.exports.WikiSyncRequest()
+func (a *ApiBackend) WikiSyncRequest(native bool) (history.SyncRequest, error) {
+	return a.exports.WikiSyncRequest(native)
 }
 
 // Rust: `SubagentBackend::wiki_sync_watch`.

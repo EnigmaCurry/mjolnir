@@ -706,12 +706,9 @@ type DashboardActionMarkAllRead struct {
 }
 
 type DashboardActionDismissNotification struct {
-	SessionID string
-	Target    core.NotificationDismissal
-}
-
-type DashboardActionDismissNotifications struct {
-	Dismissals []wiretypes.DaemonPair[string, core.NotificationDismissal]
+	OpenSession DashboardAction // Go to Session also acknowledges this work episode.
+	SessionID   string
+	Target      core.NotificationDismissal
 }
 
 // DashboardActionSetSessionNotificationsIgnored toggles whether the session
@@ -1006,7 +1003,6 @@ func (DashboardActionCopyNativeSessionId) isDashboardAction()            {}
 func (DashboardActionCopySessionId) isDashboardAction()                  {}
 func (DashboardActionMarkAllRead) isDashboardAction()                    {}
 func (DashboardActionDismissNotification) isDashboardAction()            {}
-func (DashboardActionDismissNotifications) isDashboardAction()           {}
 func (DashboardActionSetSessionNotificationsIgnored) isDashboardAction() {}
 func (DashboardActionProbeQuotaProfile) isDashboardAction()              {}
 func (DashboardActionSetQuotaPreferredProfile) isDashboardAction()       {}
@@ -1136,7 +1132,28 @@ const (
 	FocusTranscript
 	FocusPrompt
 	FocusSessionDecisions
+	FocusDecisionReply
+	FocusDecisionButton
+	FocusPriorityButton
 )
+
+// Priority edits the active card directly. In conversation the card
+// has a separate navigation focus. Neither button focus owns text.
+func (f Focus) quickReplyField() bool {
+	return f == FocusNotifications || f == FocusDecisionReply
+}
+
+// Decision controls live inside their pane's place in the dashboard
+// Tab ring. Re-entering the pane never re-arms a reply button.
+func (f Focus) tabStop() Focus {
+	if f == FocusDecisionReply || f == FocusDecisionButton {
+		return FocusSessionDecisions
+	}
+	if f == FocusPriorityButton {
+		return FocusNotifications
+	}
+	return f
+}
 
 // SupportPane is a dashboard pane whose height the user can control.
 type SupportPane uint8
@@ -1299,11 +1316,12 @@ func cycleControl[T comparable](current T, order []T, reverse bool) T {
 // DashboardPasteTarget is the identity of the dashboard input which requested
 // a background text paste.
 type DashboardPasteTarget struct {
-	revision uint64
-	mode     reflect.Type
-	session  *string
-	pane     PaneId
-	focus    Focus
+	decisionID string
+	revision   uint64
+	mode       reflect.Type
+	session    *string
+	pane       PaneId
+	focus      Focus
 }
 
 // quotaRenderedSelection is the selected quota row and the first and last
@@ -1359,16 +1377,6 @@ type workspaceScrollSelection struct {
 // The fields wrapped in Tracked are the inputs the session facts and the
 // Sessions pane's order are derived from (see session_view.go).
 type DashboardState struct {
-	// conversationsOnScreen is the conversations the user is reading, as the
-	// last frame drew them. A card entry for one of these is read even before
-	// its receipt catches up.
-	conversationsOnScreen map[string]struct{}
-	// publishedCards is the daemon's cards as published; nil until the
-	// daemon publishes cards. Readers use notificationCards.
-	publishedCards *core.SnapshotMap[string, wiretypes.NotificationCard]
-	// notificationCards is publishedCards read through this client's own
-	// read frontier (see refreshNotificationCards). Every reader of cards
-	// uses this map.
 	notificationCards      *core.SnapshotMap[string, wiretypes.NotificationCard]
 	formHolders            core.SnapshotMap[string, string]
 	unreadFrontiers        core.SnapshotMap[string, uint64]

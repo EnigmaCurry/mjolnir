@@ -497,6 +497,49 @@ func TestShellSummarySkipsArithmeticCommandsAndTestExpressions(t *testing.T) {
 	})
 }
 
+func TestShellExecutableAcrossSummaries(t *testing.T) {
+	var parser CommandParser
+	for _, tc := range []struct{ source, summary, group string }{
+		{`./tools/\[local\]/git status`, "git status", "git"},
+		{`~/bin/git status`, "git status", "git"},
+		{`~other/bin/git status`, "git status", "git"},
+		{`~other status`, "Bash", ""},
+		{`~/bin/g*t status`, "Bash", ""},
+		{`'build\debug' status`, `build\debug`, `build\debug`},
+		{`./build\* now`, "build*", "build*"},
+		{`./build\? now`, "build?", "build?"},
+		{`./build\{a,b\} now`, "build{a,b}", "build{a,b}"},
+		{`./build{a,b} now`, "Bash", ""},
+		{`./g['i'x]t status`, "Bash", ""},
+		{`"'git'" status`, "'git'", "'git'"},
+		{`'./g[ix]t' now`, "g[ix]t", "g[ix]t"},
+		{`./build[ab] now`, "Bash", ""},
+		{`./tools/\[local\]/'g'it status`, "git status", "git"},
+		{`\\server\share\bin\GIT.EXE status`, "GIT.EXE", "git"},
+		{`'\\server\my share\bin\git.exe' status`, "git.exe status", "git"},
+		{`"\\server\my share\bin\git.exe" status`, "git.exe status", "git"},
+		{`//server/share/bin/GIT.EXE status`, "GIT.EXE", "git"},
+		{`/bin/GIT.EXE status`, "GIT.EXE", "GIT.EXE"},
+		{`C:/tools\git.exe status`, "git.exe status", "git"},
+		{`C:/tools/'GIT.EXE' status`, "GIT.EXE", "git"},
+		{`C:/tools/'gi'"t".exe status`, "git.exe status", "git"},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			call := newTranscriptTestCall("shared", "Bash").kind(acp.ToolKindExecute).rawInput(transcriptCommand(tc.source)).build()
+			if got := ToolCallPresentation(call).Summary; got != tc.summary {
+				t.Errorf("summary %q, want %q", got, tc.summary)
+			}
+			preview := ToolCommandPreview(call)
+			if preview == nil {
+				t.Fatal("missing command preview")
+			}
+			if got, ok := parser.CommandPatternKey(*preview); got != tc.group || ok != (tc.group != "") {
+				t.Errorf("group %q, %t, want %q", got, ok, tc.group)
+			}
+		})
+	}
+}
+
 func TestShellSummaryUsesExecutableBasename(t *testing.T) {
 	for _, entry := range []struct {
 		command  any
@@ -507,6 +550,7 @@ func TestShellSummaryUsesExecutableBasename(t *testing.T) {
 		{"./.venv/bin/python script.py", "python"},
 		{"/usr/local/bin/git -C repo status", "git status"},
 		{"/bin/bash -lc '/home/jonathan/Projects/i2m-simple/.venv/bin/python a.py'", "python"},
+		{[]string{`build\debug`, "status"}, `build\debug`},
 		{`'C:\Users\dev\.venv\Scripts\python.exe' script.py`, "python.exe"},
 		{`'/tmp/tools/report\python' script.py`, `report\python`},
 		{`'/tmp/tools/my\bash' -c 'echo hi'`, `my\bash`},

@@ -12,11 +12,12 @@ Each terminal session row starts with a fixed status symbol. Symbols stay visibl
 | Symbol | Status |
 | --- | --- |
 | `◐` | Working, including reviews and background commands |
-| `!` | Waiting for your input or a review decision |
+| `?` | Open decision, permission request or input form |
+| `!` | Important update, including a possible question in a reply |
 | `✓` | Idle with unread activity, or a completed clean review |
 | `○` | Idle with no unread activity, including a parked sub-agent (its row reads "Parked") |
 | `·` | Activity not yet available |
-| `?` | Disconnected or unreachable |
+| `×` | Disconnected or unreachable |
 | `×` | Failed or lost |
 | `↑` | Starting |
 | `↻` | Resuming |
@@ -29,8 +30,8 @@ Each terminal session row starts with a fixed status symbol. Symbols stay visibl
 A failure takes precedence over an unreachable worker, which takes precedence over a request for input, which takes precedence over unread activity. Reading a completed session changes its check mark to the idle circle.
 
 With the ASCII symbol set (**Settings → Advanced → Symbols**, or automatically on
-a terminal without UTF-8) the same states read `*` working, `!` waiting, `+`
-unread, `-` idle, `.` unknown, `?` unreachable, `x` failed, `^` starting, `~`
+a terminal without UTF-8) the same states read `*` working, `?` waiting, `!` important, `+`
+unread, `-` idle, `.` unknown, `x` unreachable, `x` failed, `^` starting, `~`
 resuming, `<>` moving, `#` checkpointing, `v` suspending, `=` suspended, and `X`
 destroying.
 
@@ -38,12 +39,13 @@ For notification controls and delivery, see [Notifications](/notifications/).
 
 ## Needs attention
 
-A session needs attention when it is waiting for you rather than working. There are four reasons, from most to least urgent:
+A session needs attention when it is waiting for you rather than working. There are five reasons, from most to least urgent:
 
 1. `×` **Failed**: the session, its last stop or move, or its review failed.
-2. `?` **Unreachable**: the worker cannot be reached, so nothing shown about the session is current.
-3. `!` **Needs input**: the agent asked a question, or a review produced findings to answer.
-4. `✓` **Unread**: the turn finished and nobody has read what it said.
+2. `×` **Unreachable**: the worker cannot be reached, so nothing shown about the session is current.
+3. `?` **Needs input** means you have an explicit request to answer in Decisions.
+4. `!` **Important** clears when you view Activity.
+5. `✓` **Unread**: the turn finished and nobody has read what it said.
 
 A session that is working, starting, suspending, or already read needs no attention.
 
@@ -51,14 +53,14 @@ Each workspace tab carries the most urgent symbol among its own sessions and how
 
 `prefix+o` opens the next session that needs you, in that order, and switches workspace when the next one is on another tab. `prefix+a` marks every session read, which clears only the `✓` reason; questions, failures, and unreachable sessions stay flagged. See [Sessions that need you](/terminal-surface/#sessions-that-need-you).
 
-A stopped session whose failure needs you stays in Sessions until you resume it, dismiss the notification, or destroy it. `prefix+o` selects its row. Enter resumes it, and `.` opens its actions, which include **Dismiss notification** and **Destroy session**.
+A stopped session whose failure needs you stays in Sessions until you resume it, dismiss the failure, or destroy it. `prefix+o` selects its row. Enter resumes it, and `.` opens its actions, which include **Dismiss failure** and **Destroy session**.
 
 ## Create a session
 
 Press **Create**, `n`, `N`, or `prefix+c` anywhere in the terminal
 dashboard. The full wizard resolves four things:
 
-1. A [profile](/profiles/) selects Codex, Claude Code, Kimi Code, Grok Build, Muse Code, OpenCode, DSH, or Antigravity and the credentials to use.
+1. A [profile](/profiles/) selects Codex, Claude Code, Kimi Code, Grok Build, Muse Code, OpenCode, DSH, Antigravity, MiniMax Code, or Copilot CLI and the credentials to use.
 2. A [target](/targets/) selects the local, container, SSH, or EC2 environment.
 3. A project source supplies the working directory: a [bundle](/workspaces-bundles/) for a managed target, or an existing directory for a bare target. A local bare directory need not be a Git checkout; an SSH bare directory does.
 4. A final launch review, with optional attached directories and per-session container sizing where the target supports them.
@@ -106,7 +108,7 @@ Silence is different. A turn can send nothing at all for a long time and be perf
 
 An adapter can occasionally write its final message and commit, then fail to send the reply that closes the turn. After a long silence, when nothing is still running and the last reply reads like a handback, the Jev classifier (see below) can end the tracked turn. The harness connection stays open, so a late reply may still appear in the transcript. The `MJ_TURN_STALL_TIMEOUT_MS` option fails a turn with reason `harness_inactive` after the configured silence. It is off by default because it also ends healthy turns that are merely slow.
 
-Mjolnir asks **Jev**, a hosted classifier, to read a few things that are hard to know from the harness alone: whether the agent is waiting for you, whether it is stopping, whether it asked the same question again while you are AFK, and whether a background process still matters. Jev is Fastino's GLiDE classifier, reached through a Brokk-run proxy, and it needs no key from you. It receives recent conversation text, so it can be switched off: clear **Settings → Privacy → Jev (hosted service)**, or set `enabled = false` under `[jev]` in `config.toml`. See [What leaves this machine](/security/#what-leaves-this-machine-by-default).
+Mjolnir asks **Jev**, a hosted classifier, to read a few things that are hard to know from the harness alone: whether the agent is waiting for you, whether it is stopping, whether it asked the same question again while you are AFK, and whether a background process still matters. Jev is Fastino's GLiDE classifier, reached through a Brokk-run proxy, and it needs no key from you; you can [use your own provider](/configuration/#your-own-provider) instead, such as OpenAI's Decisions API or a Clef model (experimental). It receives recent conversation text, so it can be switched off: clear **Settings → Privacy → Jev classifier**, or set `enabled = false` under `[jev]` in `config.toml`. See [What leaves this machine](/security/#what-leaves-this-machine-by-default).
 
 When Jev is confident that a running turn is waiting for you, the session is marked as waiting (`mj wait` returns `input_required`) even though the harness may still be running. When a finished reply leaves background tasks listed, Jev decides whether the agent is idle or expecting to continue. Low confidence, rate limits and failed requests change nothing: the session keeps its ordinary status, and failed requests are retried after a minute, backing off to five.
 
@@ -157,7 +159,7 @@ first eight characters.
 Right-clicking a session row in the terminal opens a small menu at the pointer,
 for that row's session and without moving the selection:
 
-- **Dismiss notification**, greyed while the session has nothing to dismiss.
+- **Dismiss failure** appears only for a failure you can dismiss.
 - **Copy session ID**, the same copy as above.
 - **New session with these settings** starts a new top-level session at once,
   with no dialog, using the session's profile, runtime, workspace, project,
@@ -169,12 +171,6 @@ for that row's session and without moving the selection:
   be used, the new session takes another one and the footer says so. If the
   runtime or project can no longer be used, the new-session wizard opens
   instead.
-
-Right-clicking a workspace tab opens **Clear notifications** at the pointer.
-It dismisses each dismissible notification in that workspace, including
-sub-agent sessions; the item is disabled when there is nothing to dismiss.
-Errors and forms have nothing to dismiss and stay flagged, and the notice
-bar reports any dismissal the daemon refuses.
 
 ## Detach and reattach
 
@@ -578,26 +574,30 @@ transcripts or child tool records. Usage totals include child sessions.
 
 On upgrade, Mjolnir reads archived conversations from the old SessionWiki
 `index.db` once and leaves the file untouched. Search results may be incomplete
-during import. Mjolnir also checks native harness sessions at startup and
-every five minutes. These checks are best effort. A session can be missing
-if its files are unavailable or the harness hasn’t written them yet.
+during import. To index native sessions for search without creating managed
+sessions, run `mj import --all --history-only` or choose **Index native sessions**
+in the web viewer. This scans enabled profiles on the daemon host once.
+Startup, searches and session stops do not trigger a native scan for indexing.
 
 Open the session dialog with `prefix+g` to search by title, project, ID or
 transcript text. From the command line, replace `SESSION` with a session ID
 or unique prefix and `ACTION` with an action ID from the results.
 
 ```sh
+mj history sessions --usage
 mj history search "migration"
-mj history read SESSION --begin=-5
-mj history summary SESSION
+mj history read SESSION --begin=-5 --role user
+mj history summary --session SESSION --group-by command --samples 2
 mj history actions --failed
-mj history action ACTION --input
+mj history actions --action ACTION --input --output
 mj usage --project my-project --top 5
 ```
 
-The read example returns the last five messages. Apply `--role user` to
-select the last five prompts. The slice starts at `--begin` and stops before
-`--end`. Add `--json` for structured results.
+The summary example groups shell calls by the first command name visible in the saved preview. Both `git status` and `git commit` count as `git`. A call to `sudo git status` counts as `sudo`. If the first statement is incomplete or the executable is unclear, the summary uses the tool name.
+
+The read example shows user prompts among the last five messages. The range includes `--begin` and excludes `--end`. Role filtering happens after slicing. Use the snapshot index `i` from a search hit or action to read its context. For example, `--begin 12 --end 13` selects message 12. Add `--json` for structured results.
+
+For long details, repeat `--action ACTION` with just `--input` or `--output` and pass the corresponding next offset to `--offset`. The character budget applies to the whole page.
 
 After compaction or deletion, tool records keep a short command preview
 and any known exit status, duration and error excerpt. Full output may expire.
@@ -680,7 +680,7 @@ See [Usage and quota](/usage-and-quota/) for dashboard and scheduling details.
 
 When a turn ends at a subscription limit, Mjolnir resumes the session one minute after the limit resets, by sending a fixed prompt that asks the agent to continue the work you already requested. This also applies to turns the agent started on its own, and to sessions with background work still running. If the usage limit stopped a Codex goal, Mjolnir resumes the goal instead. A goal that has used up its own token budget is never resumed automatically; resume it yourself. New input from you or interrupting the session cancels a pending recovery.
 
-The session shows **Checking quota** while Mjolnir works out the reset time. Quota recovery relies on the Jev classifier to recognize a quota stop, so it follows the **Settings → Privacy → Jev (hosted service)** switch: with `[jev] enabled = false` it does not run. It skips child sessions. Workers older than relay protocol 25 are not recovered automatically until they are replaced.
+The session shows **Checking quota** while Mjolnir works out the reset time. Quota recovery relies on the Jev classifier to recognize a quota stop, so it follows the **Settings → Privacy → Jev classifier** switch: with `[jev] enabled = false` it does not run. It skips child sessions. Workers older than relay protocol 25 are not recovered automatically until they are replaced.
 
 The `set-container-settings` API action accepts `resource_allocation`, for example
 `{"kind":"container","cpus":4,"memory_bytes":8589934592}`, alongside `session_id`

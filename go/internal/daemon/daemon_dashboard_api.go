@@ -58,11 +58,21 @@ func (r *RuntimeState) SelectProviderProfile(ctx context.Context, request client
 		return "", err
 	}
 	config := current.config
+	var destination core.TargetTemplate
 	if request.TargetTemplateID != nil {
 		id := *request.TargetTemplateID
-		if _, configured := config.Targets[id]; !configured {
+		target, configured := config.Targets[id]
+		if !configured {
 			return "", fmt.Errorf("target %s is no longer configured", id)
 		}
+		destination = target
+	}
+	profileCompatibleWithTarget := func(profile core.HarnessProfile) bool {
+		if destination == nil {
+			return true
+		}
+		_, refused := core.TargetLaunchRefusal(profile.Kind, destination)
+		return !refused
 	}
 	if request.MoveSessionID != nil {
 		profiles := make(map[string]core.HarnessProfile)
@@ -86,12 +96,28 @@ func (r *RuntimeState) SelectProviderProfile(ctx context.Context, request client
 			if provider != request.Provider {
 				return "", core.RefusalPreconditionf("profile %s does not belong to the selected provider", *request.ProfileID)
 			}
+			if destination != nil {
+				if refusal, refused := core.TargetLaunchRefusal(profile.Kind, destination); refused {
+					return "", core.RefusalPreconditionf("profile %s cannot launch on target %s: %s", *request.ProfileID, *request.TargetTemplateID, refusal)
+				}
+			}
 			return *request.ProfileID, nil
 		}
 	}
 	if request.ProfileID != nil {
-		if _, enabled := config.EnabledProfile(*request.ProfileID); enabled {
-			return *request.ProfileID, nil
+		if profile, enabled := config.EnabledProfile(*request.ProfileID); enabled {
+			provider, err := blocking(ctx, func() (core.QuotaProvider, error) {
+				return profile.QuotaProvider(), nil
+			})
+			if err != nil {
+				return "", err
+			}
+			if provider != request.Provider {
+				return "", core.RefusalPreconditionf("profile %s does not belong to the selected provider", *request.ProfileID)
+			}
+			if profileCompatibleWithTarget(profile) {
+				return *request.ProfileID, nil
+			}
 		}
 	}
 	apiBackend := r.quotaReportBackend()
@@ -102,7 +128,7 @@ func (r *RuntimeState) SelectProviderProfile(ctx context.Context, request client
 	if err != nil {
 		return "", err
 	}
-	selected, err := server.ResolveProviderSessionSelection(ctx, backend, &config, request.Provider, nil)
+	selected, err := server.ResolveProviderSessionSelection(ctx, backend, &config, request.Provider, nil, destination)
 	if err != nil {
 		return "", errors.New(apiFailureMessage(err))
 	}
@@ -228,7 +254,17 @@ func (r *RuntimeState) GoStartupSession(ctx context.Context, workspaceID string,
 	return &record, nil
 }
 
-// Rust: `DashboardBackend::dismiss_notification`.
+func (r *RuntimeState) MarkActivityRead(_ context.Context, through uint64, incarnation string) (client.ActivityRead, error) {
+	if incarnation != "" && incarnation != r.activity.incarnation {
+		return client.ActivityRead{}, fmt.Errorf("Activity feed changed")
+	}
+	f, err := r.updateActivity(nil, through)
+	if err != nil {
+		return client.ActivityRead{}, err
+	}
+	return client.ActivityRead{ReadThroughSeq: f.ReadThroughSeq, HighWaterSeq: f.HighWaterSeq}, nil
+}
+
 func (r *RuntimeState) DismissNotification(ctx context.Context, sessionID string, target core.NotificationDismissal) (uint64, error) {
 	return r.dismissNotification(ctx, sessionID, target)
 }
