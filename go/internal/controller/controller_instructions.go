@@ -325,7 +325,12 @@ func (c *Controller) SetSessionStandingInstructions(
 		return StandingInstructionsResult{}, fmt.Errorf("build launch config for standing instructions reload: %w", err)
 	}
 
-	if err := conn.Client.RestartHarnessInPlace(ctx, opID, expectedStoreID, &launchConfig, &candidateID); err != nil {
+	if err := conn.Client.RestartHarnessInPlace(ctx, core.RelayRequestRestartHarnessInPlace{
+		OperationID:     opID,
+		ExpectedStoreID: expectedStoreID,
+		LaunchConfig:    launchConfig,
+		CandidateID:     &candidateID,
+	}); err != nil {
 		var rejected *sessionruntime.RelayRejected
 		if errors.As(err, &rejected) {
 			switch rejected.Err.Detail.(type) {
