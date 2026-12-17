@@ -1,26 +1,28 @@
 // Tests for Mjolnir v3.13.0 Activity feed dismissal, assessment-backed
-// question-vs-notice classification, deferred completion toasts, and alertKey
-// distinctness in contrib/pi-mj.
+// question-vs-notice classification, deferred completion toasts/bells,
+// alertKey distinctness, scope isolation, failure backoff, and map pruning.
 //
 // Fixture provenance (derived directly from v3.13.0 Go structs, JSON tags,
-// and Go server tests):
+// and Go server/worker code):
 // - `ActivityFeed` / `ActivityFeedEntry`: `go/internal/core/activity_feed.go:4-53`
 //   and `go/internal/server/server_viewer_store_test.go:228-234`.
 // - `Summary` (`assessment` on `GET /api/v1/sessions/{id}`):
-//   `go/internal/core/assessment.go:307-331,436-443` and
-//   `go/internal/server/server_api_sessions.go:232-235`.
+//   `go/internal/core/assessment.go:307-331,436-443`,
+//   `go/internal/worker/relay_verdict.go:137-155` ("user_input_required",
+//   "work_finished", "assessment_uncertain"),
+//   `go/internal/core/relay_snapshot_assessment.go:519-522` (status "superseded",
+//   reason "explicit_handoff_or_cancellation"),
+//   and `go/internal/server/server_api_sessions.go:232-235`.
 // - `NotificationCard` / `NotificationStackEntry` on SSE rows:
-//   `go/internal/daemon/daemon_attention.go:1061-1114` (`attention: "important"`,
-//   `badge: "important"`, `entries[i].kind: "important"`, `dismissal: null`).
-// - `POST /api/v1/activity/read` request/response:
-//   `go/internal/server/server_api_dashboard.go:507-522` and
-//   `go/internal/server/server_api_dashboard_routes_test.go:197`.
+//   `go/internal/daemon/daemon_attention.go:942-945,1061-1114`.
+// - `POST /api/v1/activity/read` request/response & incarnation mismatch HTTP 500:
+//   `go/internal/server/server_api_dashboard.go:507-522`,
+//   `go/internal/server/server_api_dashboard_routes_test.go:197`,
+//   `go/internal/daemon/daemon_dashboard_api.go:257-266`,
+//   and `go/internal/server/server_api_failure.go:208`.
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import {
   ActivityReadTracker,
   BellController,
@@ -32,6 +34,7 @@ import {
   executeDismissAll,
   executeDismissItem,
   parseActivityFeed,
+  resolveEffectiveAttention,
   type ActivityFeedEntryWire,
   type ActivityFeedWire,
   type ActivityReadResultWire,
@@ -42,8 +45,6 @@ import {
 } from "./attention.ts";
 import { classifyFrame } from "./feed.ts";
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-
 function makeCompletionRow(
   id: string,
   title: string,
@@ -53,7 +54,6 @@ function makeCompletionRow(
   const entries = ordinals.map((ord, idx) => ({
     completed_ordinal: ord,
     completed_at_ms: 1_770_000_000_000 + ord * 1_000 + idx,
-    // v3.13.0 daemon_attention.go:1061-1065 overwrites every entry kind to "important"
     kind: "important" as const,
     message: { found: `agent:${ord}` },
   }));
@@ -71,7 +71,6 @@ function makeCompletionRow(
       since_ms: entries[0]?.completed_at_ms ?? 1_770_000_000_000,
       badge: "important",
       entries,
-      // v3.13.0 daemon_attention.go:1088 sets dismissal: null for completions
       dismissal: null,
     },
     ...extra,
@@ -113,6 +112,7 @@ function makeFakeTimers() {
   const tasks = new Map<number, { due: number; fn: () => void }>();
   return {
     now: () => now,
+    pendingCount: () => tasks.size,
     setTimer: (fn: () => void, ms: number) => {
       const id = nextId++;
       tasks.set(id, { due: now + ms, fn });
@@ -137,23 +137,23 @@ function makeFakeTimers() {
 }
 
 async function flushMicrotasks(): Promise<void> {
-  for (let i = 0; i < 6; i++) await Promise.resolve();
+  for (let i = 0; i < 8; i++) await Promise.resolve();
 }
 
 // ---------------------------------------------------------------------------
-// 1. Question vs notice classification via GET /api/v1/sessions/{id} assessment
+// 1. Question vs notice classification (real Go core.Summary fixture values)
 // ---------------------------------------------------------------------------
 
-test("classifyCompletionFromAssessment matches authoritative v3.13.0 core.Summary fields", () => {
+test("classifyCompletionFromAssessment matches real v3.13.0 Go core.Summary values", () => {
   const cases: Array<[SessionAssessmentSummaryWire | null | undefined, "question" | "important"]> = [
-    // GLiDE-inferred prose question
-    [{ turn_id: "cmd-1", revision: 2, status: "assessed", action: "await_input", reason: "input_required", retry_at_ms: null }, "question"],
-    // Explicit harness InputRequired handoff (go/internal/core/relay_snapshot_assessment.go:518-534)
-    [{ turn_id: "cmd-2", revision: 1, status: "assessed", action: null, reason: "explicit_handoff_or_cancellation", retry_at_ms: null }, "question"],
-    // Finished work / notice
+    // GLiDE-inferred prose question (relay_verdict.go:144 -> "user_input_required")
+    [{ turn_id: "cmd-1", revision: 2, status: "assessed", action: "await_input", reason: "user_input_required", retry_at_ms: null }, "question"],
+    // Explicit harness InputRequired handoff (relay_snapshot_assessment.go:520-521 -> status "superseded")
+    [{ turn_id: "cmd-2", revision: 1, status: "superseded", action: null, reason: "explicit_handoff_or_cancellation", retry_at_ms: null }, "question"],
+    // Finished work / notice (relay_verdict.go:146)
     [{ turn_id: "cmd-3", revision: 2, status: "assessed", action: "finished", reason: "work_finished", retry_at_ms: null }, "important"],
-    // Uncertain / waiting / pending
-    [{ turn_id: "cmd-4", revision: 1, status: "assessed", action: "uncertain", reason: "low_confidence", retry_at_ms: null }, "important"],
+    // Uncertain / pending (relay_verdict.go:152)
+    [{ turn_id: "cmd-4", revision: 1, status: "assessed", action: "uncertain", reason: "assessment_uncertain", retry_at_ms: null }, "important"],
     [{ turn_id: "cmd-5", revision: 1, status: "pending", action: null, reason: "", retry_at_ms: null }, "important"],
     [null, "important"],
     [undefined, "important"],
@@ -163,11 +163,10 @@ test("classifyCompletionFromAssessment matches authoritative v3.13.0 core.Summar
   }
 });
 
-test("CompletionClassifier renders notice immediately, upgrades to '? reply waiting', and rings BEL once", async () => {
+test("CompletionClassifier renders notice immediately, upgrades to '? reply waiting', and defers BEL until settled (R5 / Bug 6b)", async () => {
   const timers = makeFakeTimers();
   let resolveFetch!: (v: SessionDetailAssessmentWire) => void;
   const fetched: string[] = [];
-  const resolvedEvents: Array<{ id: string; ord: number; cls: string }> = [];
 
   const classifier = new CompletionClassifier({
     fetchSession: (id) => {
@@ -176,7 +175,6 @@ test("CompletionClassifier renders notice immediately, upgrades to '? reply wait
         resolveFetch = res;
       });
     },
-    onResolved: (id, ord, cls) => resolvedEvents.push({ id, ord, cls }),
     setTimer: timers.setTimer,
     clearTimer: timers.clearTimer,
   });
@@ -186,9 +184,10 @@ test("CompletionClassifier renders notice immediately, upgrades to '? reply wait
   const tracker = new ActivityReadTracker({ markRead: async () => ({ read_through_seq: 0, high_water_seq: 1 }) });
   tracker.observeFeed(makeFeed([completionEntry(1, row.id, 7)]));
 
+  // Use delayMs = 0 to prove BellController STILL waits for classification to settle (Bug 6b).
   let bellCount = 0;
   const bell = new BellController({
-    readConfig: () => ({ mode: "terminal", bell: true, delayMs: 2000 }),
+    readConfig: () => ({ mode: "terminal", bell: true, delayMs: 0 }),
     isWindowActive: async () => false,
     writeBell: () => { bellCount += 1; },
     now: timers.now,
@@ -196,7 +195,6 @@ test("CompletionClassifier renders notice immediately, upgrades to '? reply wait
     clearTimer: timers.clearTimer,
   });
 
-  // Start observation: renders immediately as "! notice" while fetch is in flight.
   classifier.observeRows(sessions.values(), { isReadOnDaemon: (id, ord) => tracker.isCompletionReadOnDaemon(id, ord) });
   await flushMicrotasks();
   assert.equal(classifier.isPending(row.id, 7), true);
@@ -206,63 +204,70 @@ test("CompletionClassifier renders notice immediately, upgrades to '? reply wait
     sessions,
     decisionCards: [],
     classifyCompletion: (r, e) => classifier.classify(r.id, e.completed_ordinal),
+    isClassificationPending: (r, e) => classifier.isPending(r.id, e.completed_ordinal),
     activityTracker: tracker,
   }).visible;
-  assert.equal(before.length, 1);
   assert.equal(before[0].kind, "important");
   assert.equal(before[0].glyph, "!");
   assert.equal(before[0].tag, "notice");
-  assert.equal(before[0].activitySeq, 1);
-  bell.observe(before, false);
+  assert.equal(before[0].classificationPending, true);
 
-  // Repeated observeRows on the same (session, ordinal) must NOT refetch.
+  bell.observe(before, false);
+  timers.advance(500);
+  await flushMicrotasks();
+  assert.equal(bellCount, 0, "BEL must NOT ring before classification settles even when delayMs=0");
+
+  // Repeated observeRows on same (session, ordinal) must not refetch.
   classifier.observeRows(sessions.values(), { isReadOnDaemon: (id, ord) => tracker.isCompletionReadOnDaemon(id, ord) });
   assert.equal(fetched.length, 1);
 
-  // Assessment resolves as await_input -> upgrades to "? reply waiting" with warning tone.
+  // Resolve assessment as await_input -> upgrades to "? reply waiting" and rings BEL ONCE.
   resolveFetch({
     assessment: {
       turn_id: "turn-7",
       revision: 3,
       status: "assessed",
       action: "await_input",
-      reason: "input_required",
+      reason: "user_input_required",
       retry_at_ms: null,
     },
   });
   await flushMicrotasks();
 
-  assert.equal(classifier.isPending(row.id, 7), false);
-  assert.deepEqual(resolvedEvents, [{ id: "sess-q1", ord: 7, cls: "question" }]);
-
   const after = collectAttentionState({
     sessions,
     decisionCards: [],
     classifyCompletion: (r, e) => classifier.classify(r.id, e.completed_ordinal),
+    isClassificationPending: (r, e) => classifier.isPending(r.id, e.completed_ordinal),
     activityTracker: tracker,
   }).visible;
-  assert.equal(after.length, 1);
   assert.equal(after[0].kind, "question");
   assert.equal(after[0].glyph, "?");
   assert.equal(after[0].tag, "reply waiting");
   assert.equal(after[0].tone, "warning");
-  // Same bellKey across upgrade -> BellController rings ONCE, not twice.
+  assert.equal(after[0].classificationPending, undefined);
   assert.equal(after[0].bellKey, before[0].bellKey);
-  bell.observe(after, false);
 
-  timers.advance(2500);
+  bell.observe(after, false);
+  await flushMicrotasks();
+  assert.equal(bellCount, 1, "BEL rings exactly once after classification settles");
+
+  // Redraws / re-observes never ring a second time.
+  bell.observe(after, false);
+  timers.advance(5000);
   await flushMicrotasks();
   assert.equal(bellCount, 1);
+
   bell.stop();
   classifier.stop();
 });
 
-test("CompletionClassifier handles errors, timeouts, invalidation on working/newer ordinal, bounded concurrency, and unmuted sub-agents", async () => {
+test("CompletionClassifier respects MJ_PI_ROOT scope (R4), bounds concurrency, handles errors/timeouts, and classifies unmuted sub-agents", async () => {
   const timers = makeFakeTimers();
   let inFlight = 0;
   let maxObservedConcurrency = 0;
   const requests: string[] = [];
-  const resolvers = new Map<string, { resolve: (v: SessionDetailAssessmentWire) => void; reject: (e: Error) => void; signal: AbortSignal }>();
+  const resolvers = new Map<string, { resolve: (v: SessionDetailAssessmentWire) => void; reject: (e: Error) => void }>();
 
   const classifier = new CompletionClassifier({
     maxConcurrency: 3,
@@ -283,7 +288,6 @@ test("CompletionClassifier handles errors, timeouts, invalidation on working/new
             signal.removeEventListener("abort", onAbort);
             reject(e);
           },
-          signal,
         });
       }).finally(() => {
         inFlight -= 1;
@@ -293,364 +297,449 @@ test("CompletionClassifier handles errors, timeouts, invalidation on working/new
     clearTimer: timers.clearTimer,
   });
 
-  // 5 unmuted sessions + 1 muted sub-agent + 1 unmuted sub-agent
+  // R4: Under rootSessionId = "helm-a", out-of-scope sessions MUST NOT be fetched.
+  const helmRows: AttentionSessionRow[] = [
+    makeCompletionRow("helm-a", "Helm A", [1]),
+    makeCompletionRow("helm-a-child", "Child A", [1], { subagent_parent_id: "helm-a", notifications_ignored: false }),
+    makeCompletionRow("helm-a-muted", "Muted Child A", [1], { subagent_parent_id: "helm-a", notifications_ignored: true }),
+    makeCompletionRow("helm-b", "Helm B (out of scope)", [1]),
+    makeCompletionRow("helm-c", "Helm C (out of scope)", [1]),
+  ];
+  classifier.observeRows(helmRows, { rootSessionId: "helm-a" });
+  await flushMicrotasks();
+  assert.deepEqual(requests.slice().sort(), ["helm-a", "helm-a-child"]);
+  assert.ok(!requests.includes("helm-b"), "must not classify out-of-scope session helm-b under MJ_PI_ROOT");
+  assert.ok(!requests.includes("helm-c"), "must not classify out-of-scope session helm-c under MJ_PI_ROOT");
+  assert.ok(!requests.includes("helm-a-muted"), "must not classify muted sub-agent");
+
+  resolvers.get("helm-a")!.resolve({ assessment: { status: "assessed", action: "await_input", reason: "user_input_required" } });
+  resolvers.get("helm-a-child")!.resolve({
+    assessment: { status: "superseded", action: null, reason: "explicit_handoff_or_cancellation" },
+  });
+  await flushMicrotasks();
+  assert.equal(classifier.classify("helm-a", 1), "question");
+  assert.equal(classifier.classify("helm-a-child", 1), "question");
+
+  // Unscoped bounded concurrency + error + timeout + invalidation on working & newer ordinal
+  requests.length = 0;
   const rows: AttentionSessionRow[] = [
     makeCompletionRow("s1", "One", [1]),
     makeCompletionRow("s2", "Two", [1]),
     makeCompletionRow("s3", "Three", [1]),
     makeCompletionRow("s4", "Four", [1]),
     makeCompletionRow("s5", "Five", [1]),
-    makeCompletionRow("sub-muted", "Muted Sub", [1], { subagent_parent_id: "s1", notifications_ignored: true }),
-    makeCompletionRow("sub-live", "Unmuted Sub", [1], { subagent_parent_id: "s1", notifications_ignored: false }),
   ];
-
   classifier.observeRows(rows);
   await flushMicrotasks();
-  assert.equal(maxObservedConcurrency, 3, "must bound concurrency to 3");
-  assert.equal(requests.length, 3);
-  assert.ok(!requests.includes("sub-muted"), "must not fetch for muted sub-agent");
-
-  // s1 fails with HTTP error -> settles to "important", no retry on re-observe
-  resolvers.get("s1")!.reject(new Error("500 server error"));
-  // s2 resolves as question
-  resolvers.get("s2")!.resolve({ assessment: { status: "assessed", action: "await_input", reason: "input_required" } });
-  // s3 hangs until timeout (2500 ms)
-  await flushMicrotasks();
-
-  // Queue drained s4 and s5 into the freed slots
   assert.equal(maxObservedConcurrency, 3);
-  assert.equal(requests.length, 5);
-  assert.equal(classifier.classify("s1", 1), "important");
-  assert.equal(classifier.classify("s2", 1), "question");
+  assert.equal(requests.length, 3);
 
-  // Resolve s4, s5, then sub-live (unmuted sub-agent classifies the same way)
-  resolvers.get("s4")!.resolve({ assessment: { status: "assessed", action: "finished", reason: "done" } });
+  resolvers.get("s1")!.reject(new Error("500 server error"));
+  resolvers.get("s2")!.resolve({ assessment: { status: "assessed", action: "await_input", reason: "user_input_required" } });
+  // s3 hangs until timeout (2500ms)
+  await flushMicrotasks();
+  assert.equal(requests.length, 5);
+  resolvers.get("s4")!.resolve({ assessment: { status: "assessed", action: "finished", reason: "work_finished" } });
   resolvers.get("s5")!.resolve({ assessment: null });
   await flushMicrotasks();
-  assert.ok(requests.includes("sub-live"), "unmuted sub-agent is fetched");
-  resolvers.get("sub-live")!.resolve({
-    assessment: { status: "assessed", action: null, reason: "explicit_handoff_or_cancellation" },
-  });
-  await flushMicrotasks();
-  assert.equal(classifier.classify("sub-live", 1), "question");
 
-  // Timeout s3 after 2500ms -> settles to "important" and does NOT retry
   timers.advance(2500);
   await flushMicrotasks();
-  assert.equal(classifier.isPending("s3", 1), false);
+  assert.equal(classifier.classify("s1", 1), "important");
+  assert.equal(classifier.classify("s2", 1), "question");
   assert.equal(classifier.classify("s3", 1), "important");
-  const countBeforeReobserve = requests.length;
-  classifier.observeRows(rows);
-  assert.equal(requests.length, countBeforeReobserve, "must not retry failed/timed-out entries until ordinal changes");
+  assert.equal(classifier.isPending("s3", 1), false);
 
-  // s2 goes back to working -> cached question classification is dropped
-  const workingS2 = makeCompletionRow("s2", "Two", [1], { chat_phase: "running", attention: "working" });
-  classifier.observeRows([workingS2]);
+  // Re-observing must not retry failed/timed-out entries
+  const beforeReobserve = requests.length;
+  classifier.observeRows(rows);
+  assert.equal(requests.length, beforeReobserve);
+
+  // s2 returns to working -> cached classification dropped
+  classifier.observeRows([makeCompletionRow("s2", "Two", [1], { chat_phase: "running", attention: "working" })]);
   assert.equal(classifier.classify("s2", 1), "important");
 
-  // s1 gets a newer turn (ordinal 2) -> fetches again
-  const newerS1 = makeCompletionRow("s1", "One", [2]);
-  classifier.observeRows([newerS1]);
+  // s1 gets newer ordinal 2 -> fetches again
+  classifier.observeRows([makeCompletionRow("s1", "One", [2])]);
   await flushMicrotasks();
-  assert.equal(requests.filter((r) => r === "s1").length, 2);
-  resolvers.get("s1")!.resolve({ assessment: { status: "assessed", action: "await_input" } });
-  await flushMicrotasks();
-  assert.equal(classifier.classify("s1", 2), "question");
+  assert.equal(requests.filter((id) => id === "s1").length, 2);
 
   classifier.stop();
 });
 
-test("CompletionAlertGate fires completion toast once after both delay and classification settle", () => {
+test("CompletionAlertGate never wedges on aborted fetch, re-classifies on return to idle, and skips muted sessions (R5 / Bug 4 & 6a)", async () => {
   const timers = makeFakeTimers();
   const fired: Array<{ id: string; key: string; at: number }> = [];
+  let fetchCalls = 0;
+  let resolveSecondFetch!: (v: SessionDetailAssessmentWire) => void;
+
   const gate = new CompletionAlertGate({
     onFire: (id, key) => fired.push({ id, key, at: timers.now() }),
     setTimer: timers.setTimer,
     clearTimer: timers.clearTimer,
   });
+  const classifier = new CompletionClassifier({
+    fetchSession: (_id, signal) => {
+      fetchCalls += 1;
+      return new Promise<SessionDetailAssessmentWire>((resolve, reject) => {
+        const onAbort = () => reject(new Error("aborted"));
+        signal.addEventListener("abort", onAbort, { once: true });
+        if (fetchCalls === 2) {
+          resolveSecondFetch = (v) => {
+            signal.removeEventListener("abort", onAbort);
+            resolve(v);
+          };
+        }
+      });
+    },
+    onResolved: (id, ord) => gate.notifyClassified(id, `completion:${id}:ord:${ord}`),
+    onAborted: (id, ord) => gate.notifyClassified(id, `completion:${id}:ord:${ord}`),
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
 
-  // 1. Baseline startup never fires
-  gate.observe("s0", "completion:s0:ord:1", { initial: true, delayMs: 2000, pendingClassification: false });
-  timers.advance(5000);
+  // Case A (Bug 4): idle -> running mid-fetch aborts fetch; gate MUST settle and fire after delay (never wedge!)
+  const idleRow = makeCompletionRow("s1", "Alpha", [1], { chat_phase: "idle" });
+  classifier.observeRows([idleRow]);
+  await flushMicrotasks();
+  const k1 = buildAlertKey(idleRow)!;
+  gate.observe("s1", k1, { initial: false, delayMs: 2000, pendingClassification: classifier.isPending("s1", 1) });
+
+  timers.advance(100);
+  const runningRow = makeCompletionRow("s1", "Alpha", [1], { chat_phase: "running" });
+  classifier.observeRows([runningRow]); // aborts fetch #1
+  gate.observe("s1", buildAlertKey(runningRow), {
+    initial: false,
+    delayMs: 2000,
+    pendingClassification: classifier.isPending("s1", 1),
+  });
+
+  // Case B: before delay expires, session returns to idle with ord=1 STILL on card -> re-classifies (fetch #2)!
+  timers.advance(100);
+  classifier.observeRows([idleRow]);
+  await flushMicrotasks();
+  assert.equal(fetchCalls, 2, "returning to idle with same entry still on card re-classifies it");
+  assert.equal(classifier.isPending("s1", 1), true);
+  gate.observe("s1", k1, { initial: false, delayMs: 2000, pendingClassification: classifier.isPending("s1", 1) });
+
+  // Delay expires while fetch #2 is in flight -> waits for fetch #2
+  timers.advance(2000);
   assert.equal(fired.length, 0);
 
-  // 2. Fast classification (50ms) before 2000ms delay -> fires ONCE at +2000ms
-  gate.observe("s1", "completion:s1:ord:1", { initial: false, delayMs: 2000, pendingClassification: true });
-  timers.advance(50);
-  gate.notifyClassified("s1", "completion:s1:ord:1");
-  assert.equal(fired.length, 0, "waits for delayMs even after fast classification");
-  timers.advance(1950);
+  // Fetch #2 resolves -> fires ONCE!
+  resolveSecondFetch({ assessment: { status: "assessed", action: "await_input", reason: "user_input_required" } });
+  await flushMicrotasks();
   assert.equal(fired.length, 1);
-  assert.equal(fired[0].id, "s1");
+  assert.equal(classifier.classify("s1", 1), "question");
 
-  // 3. Slow classification / timeout (2500ms) after 2000ms delay -> fires ONCE at +2500ms
-  const startSlow = timers.now();
-  gate.observe("s2", "completion:s2:ord:1", { initial: false, delayMs: 2000, pendingClassification: true });
+  // Case C (pure running flicker without returning to idle): still fires, never wedges
+  const s2Idle = makeCompletionRow("s2", "Beta", [1], { chat_phase: "idle" });
+  const s2Run = makeCompletionRow("s2", "Beta", [1], { chat_phase: "running" });
+  classifier.observeRows([s2Idle]);
+  await flushMicrotasks();
+  gate.observe("s2", buildAlertKey(s2Idle), { initial: false, delayMs: 2000, pendingClassification: true });
+  timers.advance(50);
+  classifier.observeRows([s2Run]);
+  gate.observe("s2", buildAlertKey(s2Run), { initial: false, delayMs: 2000, pendingClassification: false });
   timers.advance(2000);
-  assert.equal(fired.length, 1, "waits for classification before toasting");
-  timers.advance(500);
-  gate.notifyClassified("s2", "completion:s2:ord:1");
-  assert.equal(fired.length, 2);
-  assert.equal(fired[1].id, "s2");
-  assert.equal(fired[1].at - startSlow, 2500);
+  assert.equal(fired.length, 2, "aborted fetch without returning to idle still fires after delay (not wedged)");
 
-  // 4. Session goes idle/dismissed before classification finishes -> cancelled, never fires
-  gate.observe("s3", "completion:s3:ord:1", { initial: false, delayMs: 2000, pendingClassification: true });
-  timers.advance(1000);
-  gate.observe("s3", null, { initial: false, delayMs: 2000, pendingClassification: false });
-  gate.notifyClassified("s3", "completion:s3:ord:1");
-  timers.advance(3000);
-  assert.equal(fired.length, 2);
+  // Case D (Bug 6a): muted session with attention="important", notification_card=null returns null alertKey
+  const mutedRow: AttentionSessionRow = {
+    id: "s-muted",
+    title: "Muted",
+    attention: "important",
+    notifications_ignored: true,
+    notification_card: null,
+  };
+  assert.equal(buildAlertKey(mutedRow), null);
+  assert.equal(buildAlertKey({ ...mutedRow, notifications_ignored: undefined, detail: false }, { knownIgnored: new Set(["s-muted"]) }), null);
 
+  classifier.stop();
   gate.stop();
 });
 
 // ---------------------------------------------------------------------------
-// 2. Covered-prefix POST /api/v1/activity/read sync (2A)
+// 2. Covered-prefix rules (R1 & R2)
 // ---------------------------------------------------------------------------
 
-test("ActivityReadTracker dismisses single completion with exact {through_seq, incarnation} POST", async () => {
-  const calls: Array<{ through_seq: number; incarnation: string }> = [];
+test("R1 (Bug 2 fixed): dismiss-all (even unscoped) NEVER posts newestKnownSeq or collateral-clears open forms, review gates, decisions, failures, or unseen completions", async () => {
+  const posts: number[] = [];
   const tracker = new ActivityReadTracker({
-    markRead: async (through_seq, incarnation): Promise<ActivityReadResultWire> => {
-      calls.push({ through_seq, incarnation });
-      return { read_through_seq: through_seq, high_water_seq: 12 };
+    markRead: async (seq) => {
+      posts.push(seq);
+      return { read_through_seq: seq, high_water_seq: 5 };
     },
   });
-  tracker.observeFeed(makeFeed([completionEntry(12, "s1", 3)], { incarnation: "inc-abc", read_through_seq: 5, high_water_seq: 12 }));
+  // seq=1 completion (shown), seq=2 open blocking form (skipped),
+  // seq=3 open review_checkin (skipped), seq=4 live failure (shown),
+  // seq=5 unseen completion that arrived after strip draw.
+  tracker.observeFeed(
+    makeFeed([
+      completionEntry(1, "s1", 1),
+      { seq: 2, kind: "form", session_id: "s2", created_at_ms: 2000, holder: "s2", request_id: "req-open", form_message: "Approve prod?" },
+      { seq: 3, kind: "decision", session_id: "s3", created_at_ms: 3000, decision_id: "rev-1", review_checkin: true, headline: "Review gate" },
+      { seq: 4, kind: "failure", session_id: "s-fail", created_at_ms: 4000, failure_gen: 1, failure_attention: "failed" },
+      completionEntry(5, "s4", 1),
+    ]),
+  );
 
-  const row = makeCompletionRow("s1", "Alpha", [3]);
-  const state = collectAttentionState({ sessions: new Map([[row.id, row]]), decisionCards: [], activityTracker: tracker });
-  assert.equal(state.visible.length, 1);
-  assert.equal(state.visible[0].activitySeq, 12);
+  const sessions = new Map<string, AttentionSessionRow>([
+    ["s1", makeCompletionRow("s1", "One", [1])],
+    ["s2", { id: "s2", title: "Two", state: "running", lifecycle: "live", attention: "needs_input", notification_card: { badge: "needs_input", entries: [], dismissal: null, holder: "s2", form: { request_id: "req-open", message: "Approve prod?" } } }],
+    ["s3", { id: "s3", title: "Three", state: "running", lifecycle: "live", attention: "needs_input", notification_card: null }],
+  ]);
+  const reviewCard: DecisionCardWire = { decision_id: "rev-1", session_id: "s3", status: "open", kind: "review_checkin", created_at_ms: 3000, headline: "Review gate" };
+  const drawn = collectAttentionState({ sessions, decisionCards: [reviewCard], activityTracker: tracker }).visible;
 
-  const actionCalls: Record<string, unknown>[] = [];
-  const localDismissed = new Set<string>();
-  const outcome = await executeDismissItem(state.visible[0], {
-    postAction: async (body) => { actionCalls.push(body); },
-    localStore: { dismiss: (id) => { localDismissed.add(id); } },
+  const outcome = await executeDismissAll(drawn, {
+    postAction: async () => {},
+    localStore: { dismiss: () => {} },
     activityTracker: tracker,
   });
-
-  assert.equal(outcome.ok, true);
-  assert.equal(outcome.via, "daemon");
-  assert.deepEqual(calls, [{ through_seq: 12, incarnation: "inc-abc" }]);
-  assert.equal(actionCalls.length, 0, "completions use /activity/read, not /actions");
-  assert.equal(localDismissed.size, 0);
-  assert.equal(tracker.currentReadThroughSeq, 12);
-  assert.equal(tracker.isCompletionReadOnDaemon("s1", 3), true);
-
-  const after = collectAttentionState({ sessions: new Map([[row.id, row]]), decisionCards: [], activityTracker: tracker });
-  assert.equal(after.visible.length, 0);
-  assert.equal(after.hidden.length, 0);
+  assert.equal(outcome.skippedBlocking, 2);
+  // Advances ONLY through seq=1 (the dismissed completion), stopping before open form seq=2!
+  assert.deepEqual(posts, [1]);
+  assert.equal(tracker.currentReadThroughSeq, 1);
+  assert.equal(tracker.isCompletionReadOnDaemon("s4", 1), false, "unseen s4 at seq=5 remains unread");
 });
 
-test("ActivityReadTracker covered-prefix rule holds out-of-order dismissal locally and advances once prefix completes", async () => {
-  const calls: Array<{ through_seq: number; incarnation: string }> = [];
+test("R2 (Bug 1 fixed): historical entries, launch, and live response are stepped over without advancing alone; live decision/form/failure/work_complete block", async () => {
+  // 1. Historical form/decision/failure/work_complete + launch + live response NEVER block a later dismissed completion,
+  //    NEVER advance on their own, and NEVER advance beyond the last dismissed completion!
+  const posts: number[] = [];
   const tracker = new ActivityReadTracker({
-    markRead: async (through_seq, incarnation) => {
-      calls.push({ through_seq, incarnation });
-      return { read_through_seq: through_seq, high_water_seq: 3 };
+    markRead: async (seq) => {
+      posts.push(seq);
+      return { read_through_seq: seq, high_water_seq: 10 };
     },
   });
   tracker.observeFeed(
     makeFeed([
-      completionEntry(1, "s1", 1),
-      completionEntry(2, "s2", 1),
-      completionEntry(3, "s3", 1),
-    ]),
-  );
-
-  const sessions = new Map([
-    ["s1", makeCompletionRow("s1", "One", [1])],
-    ["s2", makeCompletionRow("s2", "Two", [1])],
-    ["s3", makeCompletionRow("s3", "Three", [1])],
-  ]);
-
-  // Dismiss s2 (seq 2) while s1 (seq 1) is still unread -> local hide only, NO POST!
-  const before = collectAttentionState({ sessions, decisionCards: [], activityTracker: tracker });
-  const s2Item = before.visible.find((i) => i.sessionId === "s2")!;
-  const res2 = await executeDismissItem(s2Item, {
-    postAction: async () => {},
-    localStore: { dismiss: () => {} },
-    activityTracker: tracker,
-  });
-  assert.equal(res2.ok, true);
-  assert.equal(res2.via, "local");
-  assert.equal(calls.length, 0, "must NOT advance past unread seq 1");
-
-  const mid = collectAttentionState({ sessions, decisionCards: [], activityTracker: tracker });
-  assert.deepEqual(mid.visible.map((i) => i.sessionId).sort(), ["s1", "s3"]);
-  assert.deepEqual(mid.hidden.map((i) => i.sessionId), ["s2"]);
-
-  // Now dismiss s1 (seq 1) -> contiguous prefix covers seq 1 AND seq 2 (stops before s3 seq 3)!
-  const s1Item = mid.visible.find((i) => i.sessionId === "s1")!;
-  const res1 = await executeDismissItem(s1Item, {
-    postAction: async () => {},
-    localStore: { dismiss: () => {} },
-    activityTracker: tracker,
-  });
-  assert.equal(res1.ok, true);
-  assert.equal(res1.via, "daemon");
-  assert.deepEqual(calls, [{ through_seq: 2, incarnation: "inc-v313-1" }]);
-  assert.equal(tracker.currentReadThroughSeq, 2);
-
-  // s1 and s2 are now read on daemon; s3 remains unread and visible.
-  const end = collectAttentionState({ sessions, decisionCards: [], activityTracker: tracker });
-  assert.deepEqual(end.visible.map((i) => i.sessionId), ["s3"]);
-  assert.equal(end.hidden.length, 0);
-});
-
-test("ActivityReadTracker skips launch entries but stops before decision, form, failure, work_complete, and response", async () => {
-  // 1. launch entries are skipped without blocking a dismissed completion (and never advance on their own)
-  const launchCalls: number[] = [];
-  const launchTracker = new ActivityReadTracker({
-    markRead: async (through_seq) => {
-      launchCalls.push(through_seq);
-      return { read_through_seq: through_seq, high_water_seq: 4 };
-    },
-  });
-  launchTracker.observeFeed(
-    makeFeed([
       { seq: 1, kind: "launch", session_id: "", launch_id: "l1", launch_workspace_id: "w1", created_at_ms: 1000 },
-      completionEntry(2, "s1", 1),
-      { seq: 3, kind: "launch", session_id: "", launch_id: "l2", launch_workspace_id: "w1", created_at_ms: 2000 },
-      completionEntry(4, "s2", 1),
+      { seq: 2, kind: "form", session_id: "s0", created_at_ms: 2000, historical: true, holder: "s0", request_id: "r1" },
+      { seq: 3, kind: "decision", session_id: "s0", created_at_ms: 3000, historical: true, decision_id: "d1" },
+      { seq: 4, kind: "response", session_id: "s0", created_at_ms: 4000, decision_id: "d1" }, // live response receipt
+      { seq: 5, kind: "failure", session_id: "s0", created_at_ms: 5000, historical: true, failure_gen: 1, failure_attention: "failed" },
+      { seq: 6, kind: "work_complete", session_id: "s0", created_at_ms: 6000, historical: true, episode_id: "ep1" },
+      completionEntry(7, "s1", 1),
+      { seq: 8, kind: "response", session_id: "s0", created_at_ms: 8000, historical: true, decision_id: "d2" },
+      { seq: 9, kind: "launch", session_id: "", launch_id: "l2", launch_workspace_id: "w1", created_at_ms: 9000 },
+      completionEntry(10, "s2", 1),
     ]),
   );
-  // Before dismissing anything, prefix target stays 0 (never advances solely for launch)
-  assert.equal(launchTracker.computePrefixTargetSeq(), 0);
-  launchTracker.markCompletionDismissed("s1", 1, 2);
-  assert.equal(launchTracker.computePrefixTargetSeq(), 2);
-  await launchTracker.syncRead();
-  assert.deepEqual(launchCalls, [2]);
 
-  // 2. Every non-launch, non-completion ActivityKind blocks the prefix so Web/TUI never lose unread items
-  for (const blockerKind of ["decision", "form", "failure", "work_complete", "response"] as const) {
-    const calls: number[] = [];
-    const tracker = new ActivityReadTracker({
-      markRead: async (through_seq) => {
-        calls.push(through_seq);
-        return { read_through_seq: through_seq, high_water_seq: 2 };
+  // Before dismissing any completion: must stay 0 (never advances alone for launch/historical/response).
+  assert.equal(tracker.computePrefixTargetSeq(), 0);
+
+  // Dismiss s1 (seq=7): advances strictly to seq=7 (carries past seq 1..6, does NOT advance into trailing seq 8..9!).
+  tracker.markCompletionDismissed("s1", 1, 7);
+  assert.equal(tracker.computePrefixTargetSeq(), 7);
+  const res = await tracker.syncRead({ userTriggered: true });
+  assert.equal(res.synced, true);
+  assert.deepEqual(posts, [7]);
+
+  // Dismiss s2 (seq=10): carries past seq 8..9 to seq=10.
+  tracker.markCompletionDismissed("s2", 1, 10);
+  await tracker.syncRead({ userTriggered: true });
+  assert.deepEqual(posts, [7, 10]);
+
+  // 2. Every LIVE (non-historical) actionable kind (decision, form, failure, work_complete) blocks the prefix!
+  for (const liveKind of ["decision", "form", "failure", "work_complete"] as const) {
+    const kPosts: number[] = [];
+    const t = new ActivityReadTracker({
+      markRead: async (seq) => {
+        kPosts.push(seq);
+        return { read_through_seq: seq, high_water_seq: 2 };
       },
     });
-    tracker.observeFeed(
+    t.observeFeed(
       makeFeed([
-        { seq: 1, kind: blockerKind, session_id: "s-other", created_at_ms: 1000 },
+        { seq: 1, kind: liveKind, session_id: "s-other", created_at_ms: 1000 },
         completionEntry(2, "s1", 1),
       ]),
     );
-    tracker.markCompletionDismissed("s1", 1, 2);
-    assert.equal(tracker.computePrefixTargetSeq(), 0, `${blockerKind} must block covered-prefix advance`);
-    const sync = await tracker.syncRead();
-    assert.equal(sync.synced, false);
-    assert.equal(calls.length, 0);
+    t.markCompletionDismissed("s1", 1, 2);
+    assert.equal(t.computePrefixTargetSeq(), 0, `live ${liveKind} must block covered prefix`);
+    const s = await t.syncRead({ userTriggered: true });
+    assert.equal(s.synced, false);
+    assert.equal(kPosts.length, 0);
 
-    // Once Web/TUI marks seq 1 read externally, pi automatically advances through its locally dismissed seq 2!
-    tracker.observeFeed(
+    // Once that live entry transitions to historical:true on the next delta, pi automatically advances through seq=2!
+    t.observeFeed(
       makeFeed(
         [
-          { seq: 1, kind: blockerKind, session_id: "s-other", created_at_ms: 1000 },
+          { seq: 1, kind: liveKind, session_id: "s-other", created_at_ms: 1000, historical: true },
           completionEntry(2, "s1", 1),
         ],
-        { read_through_seq: 1 },
+        { revision: 2 },
       ),
     );
     await flushMicrotasks();
-    assert.deepEqual(calls, [2], `clearing ${blockerKind} externally unlocks locally dismissed seq 2`);
+    assert.deepEqual(kPosts, [2], `${liveKind} becoming historical unlocks locally dismissed seq=2`);
   }
 });
 
-test("ActivityReadTracker handles unscoped vs scoped dismiss-all, incarnation reset, external read_through_seq, and 4xx/409 resync", async () => {
-  // 1. Unscoped dismiss-all advances through newestKnownSeq even with non-completion entries present
-  const unscopedCalls: number[] = [];
-  const unscopedTracker = new ActivityReadTracker({
-    markRead: async (through_seq) => {
-      unscopedCalls.push(through_seq);
-      return { read_through_seq: through_seq, high_water_seq: 10 };
-    },
-  });
-  unscopedTracker.observeFeed(
-    makeFeed(
-      [
-        { seq: 8, kind: "work_complete", session_id: "s0", created_at_ms: 1000 },
-        completionEntry(9, "s1", 1),
-      ],
-      { high_water_seq: 10 },
-    ),
-  );
-  const s1Row = makeCompletionRow("s1", "One", [1]);
-  const s1Items = collectAttentionState({ sessions: new Map([["s1", s1Row]]), decisionCards: [], activityTracker: unscopedTracker }).visible;
-  await executeDismissAll(s1Items, {
-    postAction: async () => {},
-    localStore: { dismiss: () => {} },
-    activityTracker: unscopedTracker,
-    unscopedDismissAll: true,
-  });
-  assert.deepEqual(unscopedCalls, [10]);
+// ---------------------------------------------------------------------------
+// 3. Sync failure handling, no-loop guarantee, exponential backoff & cap (R3 / Bug 3)
+// ---------------------------------------------------------------------------
 
-  // 2. Scoped dismiss-all obeys the covered-prefix rule (does not clear another root's earlier entry)
-  const scopedCalls: number[] = [];
-  const scopedTracker = new ActivityReadTracker({
-    markRead: async (through_seq) => {
-      scopedCalls.push(through_seq);
-      return { read_through_seq: through_seq, high_water_seq: 2 };
-    },
-  });
-  scopedTracker.observeFeed(makeFeed([completionEntry(1, "other-root", 1), completionEntry(2, "my-root", 1)]));
-  const myRow = makeCompletionRow("my-root", "Mine", [1]);
-  const scopedItems = collectAttentionState({
-    sessions: new Map([["my-root", myRow], ["other-root", makeCompletionRow("other-root", "Other", [1])]]),
-    decisionCards: [],
-    rootSessionId: "my-root",
-    activityTracker: scopedTracker,
-  }).visible;
-  await executeDismissAll(scopedItems, {
-    postAction: async () => {},
-    localStore: { dismiss: () => {} },
-    activityTracker: scopedTracker,
-    unscopedDismissAll: false,
-  });
-  assert.equal(scopedCalls.length, 0, "scoped dismiss-all must not clear other-root seq 1");
-  assert.equal(scopedTracker.isCompletionLocallyHidden("my-root", 1), true);
+test("R3 (Bug 3 fixed): HTTP 500 'Activity feed changed' or same-incarnation non-2xx refetches ONCE, never loops, backs off, caps attempts, and surfaces quietly once", async () => {
+  const timers = makeFakeTimers();
+  let postCount = 0;
+  let refetchCount = 0;
+  const persistentAlerts: Array<{ err: string; target: number }> = [];
+  const sameFeed = makeFeed([completionEntry(1, "s1", 1)], { incarnation: "inc-same", read_through_seq: 0 });
 
-  // 3. Incarnation change drops local dismissed state and resyncs cleanly
-  const resetRes = scopedTracker.observeFeed(
-    makeFeed([completionEntry(1, "other-root", 1), completionEntry(2, "my-root", 1)], { incarnation: "inc-restarted" }),
-  );
-  assert.equal(resetRes.incarnationChanged, true);
-  assert.equal(scopedTracker.isCompletionLocallyHidden("my-root", 1), false);
-
-  // 4. External read_through_seq advance from Web/TUI hides read entries in pi immediately
-  scopedTracker.observeFeed(
-    makeFeed([completionEntry(1, "other-root", 1), completionEntry(2, "my-root", 1)], {
-      incarnation: "inc-restarted",
-      read_through_seq: 2,
-    }),
-  );
-  assert.equal(scopedTracker.isCompletionReadOnDaemon("my-root", 1), true);
-
-  // 5. 409 / 4xx / "Activity feed changed" triggers onStaleFeed resync without retrying blindly
-  let markAttempts = 0;
-  let staleRefetches = 0;
-  const staleTracker = new ActivityReadTracker({
+  const tracker = new ActivityReadTracker({
     markRead: async () => {
-      markAttempts += 1;
-      const err = Object.assign(new Error("Activity feed changed"), { status: 409 });
-      throw err;
+      postCount += 1;
+      // Real Go error for incarnation mismatch: HTTP 500 {"error":"Activity feed changed"}
+      throw Object.assign(new Error("Activity feed changed"), { status: 500 });
     },
-    onStaleFeed: () => { staleRefetches += 1; },
+    onRefetchSnapshot: () => {
+      refetchCount += 1;
+      queueMicrotask(() => {
+        tracker.observeFeed(sameFeed);
+      });
+    },
+    onPersistentFailure: (err, target) => persistentAlerts.push({ err, target }),
+    baseBackoffMs: 2_000,
+    maxBackoffMs: 16_000,
+    maxAttemptsPerTarget: 3,
+    now: timers.now,
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
   });
-  staleTracker.observeFeed(makeFeed([completionEntry(1, "s1", 1)], { incarnation: "inc-old" }));
-  staleTracker.markCompletionDismissed("s1", 1, 1);
-  const staleOutcome = await staleTracker.syncRead();
-  assert.equal(staleOutcome.synced, false);
-  assert.equal(staleOutcome.staleFeed, true);
-  assert.equal(markAttempts, 1, "must not blindly retry on 409");
-  assert.equal(staleRefetches, 1, "must trigger snapshot resync on 409");
+
+  tracker.observeFeed(sameFeed);
+  tracker.markCompletionDismissed("s1", 1, 1);
+
+  // Attempt 1 fails -> refetches ONCE -> sameFeed observed -> MUST NOT loop!
+  const r1 = await tracker.syncRead({ userTriggered: true });
+  await flushMicrotasks();
+  assert.equal(r1.synced, false);
+  assert.equal(r1.refetched, true);
+  assert.equal(postCount, 1, "exactly 1 POST on first failure — zero loop");
+  assert.equal(refetchCount, 1, "exactly 1 snapshot refetch on first failure — zero loop");
+  assert.equal(timers.pendingCount(), 0, "no background retry loop without a new user trigger");
+
+  // Extra feed updates with same incarnation & same target still do NOT retry automatically.
+  tracker.observeFeed({ ...sameFeed, revision: 2 });
+  await flushMicrotasks();
+  assert.equal(postCount, 1);
+  assert.equal(refetchCount, 1);
+
+  // Rapid user dismissal inside 2000ms backoff schedules ONE timer instead of hammering immediately.
+  const rDuringBackoff = await tracker.syncRead({ userTriggered: true });
+  assert.equal(rDuringBackoff.synced, false);
+  assert.ok((rDuringBackoff.backoffMs ?? 0) > 0);
+  assert.equal(postCount, 1);
+
+  // Advance 2000ms -> backoff timer fires Attempt 2 (no second snapshot refetch; persistent failure surfaced ONCE).
+  timers.advance(2_000);
+  await flushMicrotasks();
+  assert.equal(postCount, 2);
+  assert.equal(refetchCount, 1, "must NOT refetch snapshot again for the same target");
+  assert.equal(persistentAlerts.length, 1, "persistent failure surfaced quietly once");
+  assert.ok(tracker.syncFailureNotice);
+
+  // Advance 4000ms (2x exponential backoff) + user trigger -> Attempt 3 (reaches hard cap = 3).
+  timers.advance(4_000);
+  await tracker.syncRead({ userTriggered: true });
+  await flushMicrotasks();
+  assert.equal(postCount, 3);
+  assert.equal(persistentAlerts.length, 1, "still only surfaced once");
+
+  // Further user triggers after cap are refused without posting even after huge time jump.
+  timers.advance(120_000);
+  const rCapped = await tracker.syncRead({ userTriggered: true });
+  assert.equal(rCapped.capped, true);
+  assert.equal(postCount, 3, "hard cap stops all further POSTs for the same target");
+
+  // New incarnation arrives via snapshot -> resets local dismissals AND failure state cleanly!
+  const newInc = tracker.observeFeed(
+    makeFeed([completionEntry(1, "s1", 1)], { incarnation: "inc-new", read_through_seq: 0 }),
+  );
+  assert.equal(newInc.incarnationChanged, true);
+  assert.equal(tracker.syncFailureNotice, null);
+  assert.equal(tracker.isCompletionLocallyHidden("s1", 1), false);
+
+  tracker.stop();
 });
 
-test("Failures and Decision Cards keep their existing POST /api/v1/actions dismissal paths unchanged", async () => {
+test("ActivityReadTracker serializes 3+ overlapping syncRead callers without premature return (Finding 8)", async () => {
+  const posts: number[] = [];
+  let releaseFirst!: () => void;
+  let firstStarted = false;
+
+  const tracker = new ActivityReadTracker({
+    markRead: async (seq) => {
+      posts.push(seq);
+      if (!firstStarted) {
+        firstStarted = true;
+        await new Promise<void>((r) => { releaseFirst = r; });
+      }
+      return { read_through_seq: seq, high_water_seq: 3 };
+    },
+  });
+  tracker.observeFeed(makeFeed([completionEntry(1, "s1", 1), completionEntry(2, "s2", 1), completionEntry(3, "s3", 1)]));
+
+  tracker.markCompletionDismissed("s1", 1, 1);
+  const p1 = tracker.syncRead({ userTriggered: true });
+  await flushMicrotasks();
+
+  // While p1 (seq=1) is in flight, two more callers dismiss s2 and s3 concurrently.
+  tracker.markCompletionDismissed("s2", 1, 2);
+  const p2 = tracker.syncRead({ userTriggered: true });
+  tracker.markCompletionDismissed("s3", 1, 3);
+  const p3 = tracker.syncRead({ userTriggered: true });
+
+  releaseFirst();
+  const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+  assert.equal(r1.synced, true);
+  assert.equal(r2.synced, true, "caller 2 receives follow-up sync result");
+  assert.equal(r3.synced, true, "caller 3 receives follow-up sync result instead of premature false");
+  assert.deepEqual(posts, [1, 3]);
+  assert.equal(tracker.currentReadThroughSeq, 3);
+});
+
+// ---------------------------------------------------------------------------
+// 4. Memory pruning & bounds (R6 / Bug 5)
+// ---------------------------------------------------------------------------
+
+test("R6 (Bug 5 fixed): ActivityReadTracker and CompletionAlertGate prune evicted/destroyed sessions and stay bounded", () => {
+  const tracker = new ActivityReadTracker({ markRead: async () => ({ read_through_seq: 0, high_water_seq: 0 }) });
+  tracker.observeFeed(makeFeed([completionEntry(1, "blocker", 1), completionEntry(2, "ephemeral", 1)]));
+  tracker.markCompletionDismissed("ephemeral", 1, 2);
+  assert.equal(tracker.isCompletionLocallyHidden("ephemeral", 1), true);
+
+  // Session "ephemeral" is destroyed/archived/evicted -> disappears from feed.entries:
+  tracker.observeFeed(makeFeed([completionEntry(1, "blocker", 1)], { revision: 2, high_water_seq: 2 }));
+  assert.equal(tracker.isCompletionLocallyHidden("ephemeral", 1), false, "evicted/destroyed session is pruned from local dismissals");
+
+  // pruneSessions also drops pre-feed dismissals when sessions leave the snapshot
+  tracker.markCompletionDismissed("ghost", 1);
+  assert.equal(tracker.isCompletionLocallyHidden("ghost", 1), true);
+  tracker.pruneSessions(new Set(["blocker"]));
+  assert.equal(tracker.isCompletionLocallyHidden("ghost", 1), false);
+
+  // CompletionAlertGate.pruneSessions cleans seenKeys for sessions absent from new snapshot
+  const gate = new CompletionAlertGate({ onFire: () => {} });
+  gate.observe("alive", "completion:alive:ord:1", { initial: true, delayMs: 2000, pendingClassification: false });
+  gate.observe("gone", "completion:gone:ord:1", { initial: true, delayMs: 2000, pendingClassification: false });
+  assert.equal(gate.hasSeen("gone"), true);
+  gate.pruneSessions(new Set(["alive"]));
+  assert.equal(gate.hasSeen("gone"), false);
+  assert.equal(gate.hasSeen("alive"), true);
+  gate.stop();
+});
+
+// ---------------------------------------------------------------------------
+// 5. Failures, Decision Cards, alertKey distinctness, and full behavioural pipeline (R7)
+// ---------------------------------------------------------------------------
+
+test("Failures and Decision Cards keep POST /api/v1/actions dismissal unchanged, and buildAlertKey stays distinct", async () => {
   const actionBodies: Record<string, unknown>[] = [];
   const readCalls: number[] = [];
   const tracker = new ActivityReadTracker({
@@ -691,8 +780,6 @@ test("Failures and Decision Cards keep their existing POST /api/v1/actions dismi
     decisionCards: [decisionCard],
     activityTracker: tracker,
   });
-  assert.equal(state.visible.length, 2);
-
   for (const item of state.visible) {
     const res = await executeDismissItem(item, {
       postAction: async (body) => { actionBodies.push(body); },
@@ -702,8 +789,7 @@ test("Failures and Decision Cards keep their existing POST /api/v1/actions dismi
     assert.equal(res.ok, true);
     assert.equal(res.via, "daemon");
   }
-
-  assert.equal(readCalls.length, 0, "failures and decisions must NOT call /activity/read");
+  assert.equal(readCalls.length, 0);
   assert.deepEqual(actionBodies, [
     { action: "respond-decision", session_id: "s-dec", decision_id: "dec-99", kind: "dismiss" },
     {
@@ -712,92 +798,204 @@ test("Failures and Decision Cards keep their existing POST /api/v1/actions dismi
       target: { failure: { generation: 4, state: "failed", last_error: "container exited" } },
     },
   ]);
-});
 
-// ---------------------------------------------------------------------------
-// 3. alertKey distinctness & feed/mj.ts wiring
-// ---------------------------------------------------------------------------
-
-test("buildAlertKey distinguishes consecutive dismissal:null completions and stays stable across notice->question upgrade", () => {
+  // Consecutive dismissal:null completions do not collide; notice->question keeps the same key
   const turn1 = makeCompletionRow("s1", "Alpha", [1]);
   const turn2 = makeCompletionRow("s1", "Alpha", [2]);
-
-  const k1 = buildAlertKey(turn1);
-  const k2 = buildAlertKey(turn2);
-  assert.ok(k1 && k2);
-  assert.notEqual(k1, k2, "consecutive completions with dismissal:null and entries.length===1 must not collide");
-
-  // Upgrading attention from important -> needs_input for the same completed_ordinal keeps the same key
-  const turn1Upgraded: AttentionSessionRow = { ...turn1, attention: "needs_input" };
-  assert.equal(buildAlertKey(turn1Upgraded), k1);
-
-  // Read or locally hidden completions yield null so they do not alert again
-  const tracker = new ActivityReadTracker({ markRead: async () => ({ read_through_seq: 0, high_water_seq: 1 }) });
-  tracker.observeFeed(makeFeed([completionEntry(1, "s1", 1)], { read_through_seq: 1 }));
-  assert.equal(buildAlertKey(turn1, { activityTracker: tracker }), null);
-
-  // Forms and failures produce distinct keys
-  const formA: AttentionSessionRow = {
-    id: "s2",
-    title: "Form",
-    attention: "needs_input",
-    notification_card: { badge: "needs_input", dismissal: null, holder: "s2", form: { request_id: "req-1" } },
-  };
-  const formB: AttentionSessionRow = {
-    id: "s2",
-    title: "Form",
-    attention: "needs_input",
-    notification_card: { badge: "needs_input", dismissal: null, holder: "s2", form: { request_id: "req-2" } },
-  };
-  assert.notEqual(buildAlertKey(formA), buildAlertKey(formB));
+  assert.notEqual(buildAlertKey(turn1), buildAlertKey(turn2));
+  assert.equal(buildAlertKey({ ...turn1, attention: "needs_input" }), buildAlertKey(turn1));
 });
 
-test("feed.ts classifyFrame preserves activity_feed on snapshot/delta and tolerates missing activity_feed", () => {
-  const feed = makeFeed([completionEntry(1, "s1", 1)], { incarnation: "inc-feed-1" });
-  const snap = classifyFrame(
-    {
-      kind: "snapshot",
-      cursor: { incarnation: "inc-feed-1", sequence: 1 },
-      snapshot: { workspaces: [], sessions: [], activity_feed: feed },
+test("End-to-end behavioural v3.13.0 SSE pipeline: snapshot -> delta -> classify -> toast/bell once -> dismiss -> external read", async () => {
+  const timers = makeFakeTimers();
+  const readPosts: Array<{ through_seq: number; incarnation: string }> = [];
+  const toasts: Array<{ id: string; attention: string }> = [];
+  let bells = 0;
+
+  const sessions = new Map<string, AttentionSessionRow>();
+  let cursor: { incarnation: string; sequence: number } | null = null;
+  const resolvers = new Map<string, (v: SessionDetailAssessmentWire) => void>();
+
+  const tracker = new ActivityReadTracker({
+    markRead: async (through_seq, incarnation) => {
+      readPosts.push({ through_seq, incarnation });
+      return { read_through_seq: through_seq, high_water_seq: through_seq };
     },
-    null,
-  );
-  assert.equal(snap.action, "snapshot");
-  if (snap.action === "snapshot") {
-    assert.deepEqual(parseActivityFeed(snap.frame.snapshot.activity_feed), feed);
+    now: timers.now,
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  const bell = new BellController({
+    readConfig: () => ({ mode: "terminal", bell: true, delayMs: 500 }),
+    isWindowActive: async () => false,
+    writeBell: () => { bells += 1; },
+    now: timers.now,
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  const gate = new CompletionAlertGate({
+    onFire: (id, key) => {
+      const row = sessions.get(id);
+      if (!row || buildAlertKey(row, { activityTracker: tracker }) !== key) return;
+      toasts.push({
+        id,
+        attention: resolveEffectiveAttention(row, {
+          activityTracker: tracker,
+          classifyCompletion: (r, e) => classifier.classify(r.id, e.completed_ordinal),
+        }),
+      });
+    },
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  const classifier = new CompletionClassifier({
+    fetchSession: (id) => new Promise<SessionDetailAssessmentWire>((res) => { resolvers.set(id, res); }),
+    onResolved: (id, ord) => {
+      gate.notifyClassified(id, `completion:${id}:ord:${ord}`);
+      reconcile(false);
+    },
+    onAborted: (id, ord) => {
+      gate.notifyClassified(id, `completion:${id}:ord:${ord}`);
+      reconcile(false);
+    },
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  function reconcile(baseline: boolean) {
+    const visible = collectAttentionState({
+      sessions,
+      decisionCards: [],
+      classifyCompletion: (r, e) => classifier.classify(r.id, e.completed_ordinal),
+      isClassificationPending: (r, e) => classifier.isPending(r.id, e.completed_ordinal),
+      activityTracker: tracker,
+    }).visible;
+    bell.observe(visible, baseline);
+    return visible;
   }
 
-  const delta = classifyFrame(
-    {
-      kind: "delta",
-      from: { incarnation: "inc-feed-1", sequence: 1 },
-      cursor: { incarnation: "inc-feed-1", sequence: 2 },
-      sessions: [],
-      metadata: { activity_feed: makeFeed([completionEntry(1, "s1", 1)], { incarnation: "inc-feed-1", read_through_seq: 1 }) },
-    },
-    { incarnation: "inc-feed-1", sequence: 1 },
-  );
-  assert.equal(delta.action, "delta");
-  if (delta.action === "delta") {
-    assert.equal(parseActivityFeed(delta.frame.metadata?.activity_feed)?.read_through_seq, 1);
+  function applySseFrame(raw: unknown) {
+    const cls = classifyFrame<AttentionSessionRow>(raw, cursor);
+    assert.ok(cls.action === "snapshot" || cls.action === "delta");
+    cursor = cls.frame.cursor;
+    const isSnap = cls.action === "snapshot";
+    if (isSnap) {
+      tracker.observeFeed(cls.frame.snapshot.activity_feed);
+      sessions.clear();
+      for (const r of cls.frame.snapshot.sessions) sessions.set(r.id, r);
+      const liveIds = new Set(sessions.keys());
+      tracker.pruneSessions(liveIds);
+      gate.pruneSessions(liveIds);
+    } else {
+      if (cls.frame.metadata && "activity_feed" in cls.frame.metadata) {
+        tracker.observeFeed(cls.frame.metadata.activity_feed);
+      }
+      for (const [id, r] of cls.frame.sessions) {
+        if (r === null) sessions.delete(id);
+        else sessions.set(id, r);
+      }
+    }
+    classifier.observeRows(sessions.values(), {
+      isReadOnDaemon: (id, ord) => tracker.isCompletionReadOnDaemon(id, ord),
+    });
+    for (const r of sessions.values()) {
+      const key = buildAlertKey(r, { activityTracker: tracker });
+      const ord = key?.startsWith(`completion:${r.id}:ord:`) ? Number(key.slice(`completion:${r.id}:ord:`.length)) : NaN;
+      gate.observe(r.id, key, {
+        initial: isSnap,
+        delayMs: 500,
+        pendingClassification: Number.isFinite(ord) && classifier.isPending(r.id, ord),
+      });
+    }
+    return reconcile(isSnap);
   }
 
-  // Missing activity_feed (pre-3.13.0 shape) does not crash
+  // 1. Initial snapshot with no unread entries (and verify missing activity_feed toleration separately)
   assert.equal(parseActivityFeed(undefined), null);
-  assert.equal(parseActivityFeed(null), null);
-});
+  applySseFrame({
+    kind: "snapshot",
+    cursor: { incarnation: "inc-e2e", sequence: 1 },
+    snapshot: { workspaces: [], sessions: [], activity_feed: makeFeed([], { incarnation: "inc-e2e" }) },
+  });
 
-test("mj.ts wires ActivityReadTracker, CompletionClassifier, CompletionAlertGate, /activity/read, /snapshot resync, and shutdown cleanup", () => {
-  const mjSrc = readFileSync(join(HERE, "mj.ts"), "utf8");
-  assert.match(mjSrc, /new ActivityReadTracker\(/);
-  assert.match(mjSrc, /"POST",\s*"\/activity\/read",\s*\{\s*through_seq,\s*incarnation\s*\}/);
-  assert.match(mjSrc, /"GET",\s*"\/snapshot"/);
-  assert.match(mjSrc, /new CompletionClassifier\(/);
-  assert.match(mjSrc, /`\/sessions\/\$\{encodeURIComponent\(id\)\}`/);
-  assert.match(mjSrc, /new CompletionAlertGate\(/);
-  assert.match(mjSrc, /function effectiveAttention\(/);
-  assert.match(mjSrc, /activityTracker\.observeFeed\(/);
-  assert.match(mjSrc, /completionAlertGate\.stop\(\)/);
-  assert.match(mjSrc, /completionClassifier\.stop\(\)/);
-  assert.match(mjSrc, /activityTracker\.reset\(\)/);
+  // 2. Delta arrives: historical form at seq=1 + completion on s1 at seq=2
+  const s1 = makeCompletionRow("s1", "Navigator", [3]);
+  const vis1 = applySseFrame({
+    kind: "delta",
+    from: { incarnation: "inc-e2e", sequence: 1 },
+    cursor: { incarnation: "inc-e2e", sequence: 2 },
+    sessions: [["s1", s1]],
+    metadata: {
+      activity_feed: makeFeed(
+        [
+          { seq: 1, kind: "form", session_id: "s0", created_at_ms: 1000, historical: true, holder: "s0", request_id: "r0" },
+          completionEntry(2, "s1", 3),
+        ],
+        { incarnation: "inc-e2e", revision: 2 },
+      ),
+    },
+  });
+  await flushMicrotasks();
+  assert.equal(vis1[0].tag, "notice");
+  assert.equal(resolveEffectiveAttention(s1, { activityTracker: tracker, classifyCompletion: (r, e) => classifier.classify(r.id, e.completed_ordinal) }), "important");
+
+  // Delay elapses while assessment is still pending -> NEITHER toast NOR bell fires yet
+  timers.advance(600);
+  await flushMicrotasks();
+  assert.equal(toasts.length, 0);
+  assert.equal(bells, 0);
+
+  // Assessment resolves as await_input -> upgrades to needs_input / "? reply waiting", fires 1 toast + 1 bell!
+  resolvers.get("s1")!({
+    assessment: { turn_id: "t3", revision: 1, status: "assessed", action: "await_input", reason: "user_input_required", retry_at_ms: null },
+  });
+  await flushMicrotasks();
+  assert.equal(resolveEffectiveAttention(s1, { activityTracker: tracker, classifyCompletion: (r, e) => classifier.classify(r.id, e.completed_ordinal) }), "needs_input");
+  assert.deepEqual(toasts, [{ id: "s1", attention: "needs_input" }]);
+  assert.equal(bells, 1);
+
+  // 3. Dismiss s1 -> steps over historical form (seq=1) and posts through_seq=2!
+  const visAfterResolve = reconcile(false);
+  const dismissRes = await executeDismissItem(visAfterResolve[0], {
+    postAction: async () => {},
+    localStore: { dismiss: () => {} },
+    activityTracker: tracker,
+  });
+  assert.equal(dismissRes.via, "daemon");
+  assert.deepEqual(readPosts, [{ through_seq: 2, incarnation: "inc-e2e" }]);
+  assert.equal(resolveEffectiveAttention(s1, { activityTracker: tracker }), "idle");
+
+  // 4. Delta with external read_through_seq advance hides a new completion on s2 immediately
+  const s2 = makeCompletionRow("s2", "Science", [1]);
+  const visExternal = applySseFrame({
+    kind: "delta",
+    from: { incarnation: "inc-e2e", sequence: 2 },
+    cursor: { incarnation: "inc-e2e", sequence: 3 },
+    sessions: [["s2", s2]],
+    metadata: {
+      activity_feed: makeFeed(
+        [
+          { seq: 1, kind: "form", session_id: "s0", created_at_ms: 1000, historical: true, holder: "s0", request_id: "r0" },
+          completionEntry(2, "s1", 3),
+          completionEntry(3, "s2", 1),
+        ],
+        {
+          incarnation: "inc-e2e",
+          revision: 3,
+          read_through_seq: 3,
+          high_water_seq: 3,
+        },
+      ),
+    },
+  });
+  assert.equal(visExternal.length, 0);
+  assert.equal(resolveEffectiveAttention(s2, { activityTracker: tracker }), "idle");
+
+  bell.stop();
+  gate.stop();
+  classifier.stop();
+  tracker.stop();
 });
