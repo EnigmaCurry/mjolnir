@@ -33,6 +33,7 @@ export interface SnapshotFrame<R> {
     sessions: R[];
     workspaces?: FeedWorkspace[];
     interned?: Record<string, unknown>;
+    activity_feed?: unknown;
   };
   conversation_versions?: Record<string, FeedConversationVersion>;
 }
@@ -41,7 +42,7 @@ export interface DeltaFrame<R> {
   kind: "delta";
   from: FeedCursor;
   cursor: FeedCursor;
-  metadata?: { workspaces?: FeedWorkspace[] };
+  metadata?: { workspaces?: FeedWorkspace[]; activity_feed?: unknown };
   sessions: [string, R | null][];
   interned?: Record<string, unknown>;
   conversation_versions?: Record<string, FeedConversationVersion>;

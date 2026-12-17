@@ -10,9 +10,12 @@ import { execFile } from "node:child_process";
 import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { debuglog } from "node:util";
 import { cleanLine, cleanMessage, cleanName } from "./display.ts";
 import { formatFailureSummary, formatNoticeGist, pendingFormsInRow, type ElicitationRow } from "./elicitation.ts";
 import { displayWidth, PLAIN_THEME, truncatePlain, type HeaderTheme, type MeasureFn, type ShipOfficer, type TruncateFn } from "./header.ts";
+
+const attentionDebug = debuglog("pi-mj");
 
 // ---------------------------------------------------------------------------
 // Wire shapes
@@ -69,11 +72,66 @@ export interface NotificationCardWire {
   } | null;
 }
 
+/** `core.ActivityKind` (`go/internal/core/activity_feed.go:12-22`). */
+export type ActivityEntryKindWire =
+  | "response"
+  | "decision"
+  | "completion"
+  | "form"
+  | "work_complete"
+  | "failure"
+  | "launch"
+  | string;
+
+/** `core.ActivityFeedEntry` (`go/internal/core/activity_feed.go:33-53`). */
+export interface ActivityFeedEntryWire {
+  seq: number;
+  kind: ActivityEntryKindWire;
+  session_id: string;
+  created_at_ms: number;
+  historical?: boolean;
+  review_checkin?: boolean;
+  launch_workspace_id?: string;
+  launch_id?: string;
+  headline?: string;
+  decision_id?: string;
+  completion?: NotificationStackEntryWire;
+  holder?: string;
+  request_id?: string;
+  native?: boolean;
+  form_message?: string;
+  episode_id?: string;
+  failure_gen?: number;
+  failure_attention?: string;
+}
+
+/** `core.ActivityFeed` (`go/internal/core/activity_feed.go:4-10`). */
+export interface ActivityFeedWire {
+  incarnation: string;
+  revision: number;
+  read_through_seq: number;
+  high_water_seq: number;
+  entries: ActivityFeedEntryWire[];
+}
+
+/** `core.Summary` returned on `GET /api/v1/sessions/{id}` (`go/internal/core/assessment.go:436-443`). */
+export interface SessionAssessmentSummaryWire {
+  turn_id?: string;
+  revision?: number;
+  status?: string;
+  action?: string | null;
+  reason?: string;
+  retry_at_ms?: number | null;
+}
+
+export type CompletionClassification = "question" | "important";
+
 export interface AttentionSessionRow extends ElicitationRow {
   id: string;
   title: string;
   state?: string;
   lifecycle?: string;
+  chat_phase?: string;
   attention?: string;
   notifications_ignored?: boolean;
   subagent_parent_id?: string | null;
@@ -284,6 +342,12 @@ export interface AttentionItem {
   formRequestId?: string;
   /** Decision card when `kind === "decision" || kind === "review_checkin"`. */
   decisionCard?: DecisionCardWire;
+  /** Stable bell deduplication key (unchanged when a completion upgrades from notice to question). */
+  bellKey?: string;
+  /** Newest `NotificationStackEntry.completed_ordinal` for turn-completion notifications. */
+  completionOrdinal?: number;
+  /** Matching `activity_feed` sequence number for turn-completion notifications, when known. */
+  activitySeq?: number;
 }
 
 const KIND_RANK: Record<AttentionKind, number> = {
@@ -395,6 +459,13 @@ export interface CollectAttentionOptions {
   pendingDismissals?: ReadonlySet<string>;
   /** Session IDs previously observed with `notifications_ignored: true` (preserved across `detail: false` summary rows). */
   knownIgnored?: ReadonlySet<string>;
+  /** Resolve v3.13.0 completion classification (`question` vs `important`) from `GET /api/v1/sessions/{id}` assessment. */
+  classifyCompletion?: (row: AttentionSessionRow, entry: NotificationStackEntryWire) => CompletionClassification;
+  /** v3.13.0 Activity feed read-frontier tracker (covered-prefix sync & in-memory local hides). */
+  activityTracker?: Pick<
+    ActivityReadTracker,
+    "seqForCompletion" | "isCompletionReadOnDaemon" | "isCompletionLocallyHidden"
+  >;
 }
 
 export interface AttentionState {
@@ -537,7 +608,10 @@ export function collectAttentionState(opts: CollectAttentionOptions): AttentionS
     }
 
     // 2b. Non-form notification card entries (inferred prose questions & important notices).
-    const entries = card?.entries ?? [];
+    const rawEntries = card?.entries ?? [];
+    const entries = opts.activityTracker
+      ? rawEntries.filter((e) => !opts.activityTracker!.isCompletionReadOnDaemon(row.id, e.completed_ordinal))
+      : rawEntries;
     const hasCardEntries = entries.length > 0;
     const hasCardDismissal = card != null && card.dismissal != null;
     const hasOpenFormForRow =
@@ -558,7 +632,10 @@ export function collectAttentionState(opts: CollectAttentionOptions): AttentionS
 
     if (hasCardEntries || hasCardDismissal || hasInferredOnly) {
       const newestEntry = hasCardEntries ? entries[entries.length - 1] : undefined;
+      const assessedKind =
+        newestEntry && opts.classifyCompletion ? opts.classifyCompletion(row, newestEntry) : undefined;
       const isNeedsInput =
+        assessedKind === "question" ||
         (newestEntry ? newestEntry.kind === "needs_input" : false) ||
         entries.some((e) => e.kind === "needs_input") ||
         (!hasCardEntries && (card?.badge === "needs_input" || row.attention === "needs_input"));
@@ -569,6 +646,14 @@ export function collectAttentionState(opts: CollectAttentionOptions): AttentionS
         : target != null
           ? `card:${row.id}:${kind}:${JSON.stringify(target)}`
           : `attn:${row.id}:${kind}:${row.question_message ?? "current"}`;
+      const bellKey = newestEntry ? `card:${row.id}:ord:${newestEntry.completed_ordinal}` : undefined;
+      const activitySeq =
+        newestEntry && opts.activityTracker
+          ? opts.activityTracker.seqForCompletion(row.id, newestEntry.completed_ordinal)
+          : undefined;
+      const trackerHidden =
+        newestEntry != null &&
+        opts.activityTracker?.isCompletionLocallyHidden(row.id, newestEntry.completed_ordinal) === true;
       const who = sessionDisplayWho(row.id, opts.sessions, opts.resolveOfficer);
       const previewLine = Array.isArray(row.preview)
         ? row.preview.find((line) => typeof line === "string" && cleanName(line).length > 0)
@@ -580,7 +665,7 @@ export function collectAttentionState(opts: CollectAttentionOptions): AttentionS
         newestEntry?.completed_at_ms ?? 0,
         ...entries.map((e) => e.completed_at_ms ?? 0),
       ) || rowTimestampMs(row);
-      pushItem({
+      const item: AttentionItem = {
         id,
         kind,
         sessionId: row.id,
@@ -592,11 +677,22 @@ export function collectAttentionState(opts: CollectAttentionOptions): AttentionS
         timestampMs: ts,
         tone: isNeedsInput ? "warning" : "accent",
         opensDialog: false,
-        daemonDismissible: target != null,
+        daemonDismissible: target != null || (newestEntry != null && opts.activityTracker != null),
         dismissAllEligible: true,
         bellEligible: !isRowUnavailableForBell(row),
         ...(target != null ? { dismissalTarget: target } : {}),
-      });
+        ...(bellKey ? { bellKey } : {}),
+        ...(newestEntry != null ? { completionOrdinal: newestEntry.completed_ordinal } : {}),
+        ...(activitySeq !== undefined ? { activitySeq } : {}),
+      };
+      if (trackerHidden) {
+        if (!seenIds.has(item.id)) {
+          seenIds.add(item.id);
+          if (!opts.pendingDismissals?.has(item.id)) hidden.push(item);
+        }
+      } else {
+        pushItem(item);
+      }
     }
 
     // 2c. Failed or unreachable sessions (displayed in strip, never ring BEL).
@@ -1002,7 +1098,11 @@ export interface BellControllerOptions {
 }
 
 export type BellObservableItem = Pick<AttentionItem, "id"> &
-  Partial<Pick<AttentionItem, "kind" | "bellEligible" | "decisionCard">>;
+  Partial<Pick<AttentionItem, "kind" | "bellEligible" | "decisionCard" | "bellKey">>;
+
+function bellKeyOf(item: BellObservableItem): string {
+  return item.bellKey ?? item.id;
+}
 
 function isItemBellEligible(item: BellObservableItem): boolean {
   if (item.bellEligible === false) return false;
@@ -1067,7 +1167,7 @@ export class BellController {
   observe(items: readonly BellObservableItem[], baseline: boolean): void {
     if (this.stopped) return;
     const eligibleItems = items.filter(isItemBellEligible);
-    const nextActive = new Set(eligibleItems.map((i) => i.id));
+    const nextActive = new Set(eligibleItems.map(bellKeyOf));
     this.activeIds.clear();
     for (const id of nextActive) this.activeIds.add(id);
 
@@ -1082,7 +1182,7 @@ export class BellController {
     }
 
     if (baseline) {
-      for (const item of items) this.seenIds.add(item.id);
+      for (const item of items) this.seenIds.add(bellKeyOf(item));
       return;
     }
 
@@ -1090,15 +1190,16 @@ export class BellController {
     const nowMs = this.now();
     let added = false;
     for (const item of items) {
+      const key = bellKeyOf(item);
       if (!isItemBellEligible(item)) {
         // Track seen so non-eligible items never unexpectedly fire later if mutated.
-        this.seenIds.add(item.id);
+        this.seenIds.add(key);
         continue;
       }
-      if (this.seenIds.has(item.id)) continue;
-      this.seenIds.add(item.id);
+      if (this.seenIds.has(key)) continue;
+      this.seenIds.add(key);
       if (cfg.mode === "off" || !cfg.bell) continue;
-      this.pendingDueAt.set(item.id, nowMs + Math.max(0, cfg.delayMs));
+      this.pendingDueAt.set(key, nowMs + Math.max(0, cfg.delayMs));
       added = true;
     }
     if (added) this.scheduleFlush(nowMs);
@@ -1228,6 +1329,9 @@ export function buildDismissRequest(item: AttentionItem): DismissRequest {
 export interface DismissDeps {
   postAction: (body: Record<string, unknown>) => Promise<unknown>;
   localStore: Pick<LocalDismissalStore, "dismiss">;
+  activityTracker?: Pick<ActivityReadTracker, "markCompletionDismissed" | "syncRead">;
+  /** True for plain `/mj` (no `MJ_PI_ROOT`), false for scoped helm mode. */
+  unscopedDismissAll?: boolean;
   now?: () => number;
 }
 
@@ -1237,7 +1341,34 @@ export interface DismissOutcome {
   message: string;
 }
 
+function isActivityCompletionItem(item: AttentionItem): boolean {
+  return (
+    (item.kind === "question" || item.kind === "important") &&
+    item.completionOrdinal != null &&
+    item.dismissalTarget == null
+  );
+}
+
 export async function executeDismissItem(item: AttentionItem, deps: DismissDeps): Promise<DismissOutcome> {
+  if (isActivityCompletionItem(item) && deps.activityTracker) {
+    deps.activityTracker.markCompletionDismissed(item.sessionId, item.completionOrdinal!, item.activitySeq);
+    const sync = await deps.activityTracker.syncRead();
+    if (sync.synced) {
+      return { ok: true, via: "daemon", message: cleanLine(`dismissed ${item.who}'s ${item.tag}`) };
+    }
+    if (sync.error && !sync.staleFeed) {
+      return {
+        ok: true,
+        via: "local",
+        message: cleanLine(`hid ${item.who}'s ${item.tag} locally (daemon sync failed: ${sync.error})`),
+      };
+    }
+    return {
+      ok: true,
+      via: "local",
+      message: cleanLine(`dismissed ${item.who}'s ${item.tag} locally (earlier unread activity still open)`),
+    };
+  }
   const req = buildDismissRequest(item);
   const now = deps.now?.() ?? Date.now();
   if (req.kind === "local") {
@@ -1279,7 +1410,20 @@ export async function executeDismissAll(items: readonly AttentionItem[], deps: D
   let cleared = 0;
   let failed = 0;
   let firstError: string | undefined;
+  const completions: AttentionItem[] = [];
+  const others: AttentionItem[] = [];
   for (const item of eligible) {
+    if (isActivityCompletionItem(item) && deps.activityTracker) completions.push(item);
+    else others.push(item);
+  }
+  if (completions.length > 0 && deps.activityTracker) {
+    for (const item of completions) {
+      deps.activityTracker.markCompletionDismissed(item.sessionId, item.completionOrdinal!, item.activitySeq);
+    }
+    await deps.activityTracker.syncRead({ unscopedDismissAll: deps.unscopedDismissAll === true });
+    cleared += completions.length;
+  }
+  for (const item of others) {
     const res = await executeDismissItem(item, deps);
     if (res.ok) cleared += 1;
     else {
@@ -1708,5 +1852,833 @@ export class NoticeFetchBackoff {
   clear(): void {
     this.entries.clear();
     this.sessionActiveKey.clear();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// v3.13.0 Activity feed parser, covered-prefix read tracker, completion
+// assessment classifier, alert keys, and completion toast gate
+// ---------------------------------------------------------------------------
+
+/** Parse `activity_feed` from a v3.13.0 SSE `snapshot` or `delta` frame. */
+export function parseActivityFeed(raw: unknown): ActivityFeedWire | null {
+  if (!isPlainObject(raw)) return null;
+  if (typeof raw.incarnation !== "string" || !raw.incarnation) return null;
+  const revision = typeof raw.revision === "number" && Number.isFinite(raw.revision) && raw.revision >= 0 ? raw.revision : 0;
+  const readThroughSeq =
+    typeof raw.read_through_seq === "number" && Number.isFinite(raw.read_through_seq) && raw.read_through_seq >= 0
+      ? raw.read_through_seq
+      : 0;
+  const highWaterSeq =
+    typeof raw.high_water_seq === "number" && Number.isFinite(raw.high_water_seq) && raw.high_water_seq >= 0
+      ? raw.high_water_seq
+      : 0;
+  const entries: ActivityFeedEntryWire[] = [];
+  if (Array.isArray(raw.entries)) {
+    for (const item of raw.entries) {
+      if (!isPlainObject(item)) continue;
+      if (typeof item.seq !== "number" || !Number.isFinite(item.seq) || item.seq < 0) continue;
+      if (typeof item.kind !== "string" || !item.kind) continue;
+      if (typeof item.session_id !== "string") continue;
+      let completion: NotificationStackEntryWire | undefined;
+      if (isPlainObject(item.completion) && typeof item.completion.completed_ordinal === "number" && Number.isFinite(item.completion.completed_ordinal)) {
+        completion = {
+          completed_ordinal: item.completion.completed_ordinal,
+          ...(typeof item.completion.completed_at_ms === "number" && Number.isFinite(item.completion.completed_at_ms)
+            ? { completed_at_ms: item.completion.completed_at_ms }
+            : {}),
+          ...(typeof item.completion.kind === "string" ? { kind: item.completion.kind } : {}),
+          message:
+            typeof item.completion.message === "string"
+              ? item.completion.message
+              : isPlainObject(item.completion.message) && typeof item.completion.message.found === "string"
+                ? { found: item.completion.message.found }
+                : "none",
+        };
+      }
+      entries.push({
+        seq: item.seq,
+        kind: item.kind,
+        session_id: item.session_id,
+        created_at_ms: typeof item.created_at_ms === "number" && Number.isFinite(item.created_at_ms) ? item.created_at_ms : 0,
+        ...(item.historical === true ? { historical: true } : {}),
+        ...(item.review_checkin === true ? { review_checkin: true } : {}),
+        ...(typeof item.launch_workspace_id === "string" ? { launch_workspace_id: item.launch_workspace_id } : {}),
+        ...(typeof item.launch_id === "string" ? { launch_id: item.launch_id } : {}),
+        ...(typeof item.headline === "string" ? { headline: item.headline } : {}),
+        ...(typeof item.decision_id === "string" ? { decision_id: item.decision_id } : {}),
+        ...(completion ? { completion } : {}),
+        ...(typeof item.holder === "string" ? { holder: item.holder } : {}),
+        ...(typeof item.request_id === "string" ? { request_id: item.request_id } : {}),
+        ...(typeof item.native === "boolean" ? { native: item.native } : {}),
+        ...(typeof item.form_message === "string" ? { form_message: item.form_message } : {}),
+        ...(typeof item.episode_id === "string" ? { episode_id: item.episode_id } : {}),
+        ...(typeof item.failure_gen === "number" && Number.isFinite(item.failure_gen) ? { failure_gen: item.failure_gen } : {}),
+        ...(typeof item.failure_attention === "string" ? { failure_attention: item.failure_attention } : {}),
+      });
+    }
+  }
+  entries.sort((a, b) => a.seq - b.seq);
+  return {
+    incarnation: raw.incarnation,
+    revision,
+    read_through_seq: readThroughSeq,
+    high_water_seq: highWaterSeq,
+    entries,
+  };
+}
+
+/**
+ * Authoritative v3.13.0 question-vs-notice rule from `GET /api/v1/sessions/{id}`
+ * (`assessment`: `core.Summary` at `go/internal/core/assessment.go:436-443`).
+ */
+export function classifyCompletionFromAssessment(
+  assessment: SessionAssessmentSummaryWire | null | undefined,
+): CompletionClassification {
+  if (!assessment) return "important";
+  if (assessment.action === "await_input" || assessment.reason === "explicit_handoff_or_cancellation") {
+    return "question";
+  }
+  return "important";
+}
+
+export interface SessionDetailAssessmentWire {
+  assessment?: SessionAssessmentSummaryWire | null;
+}
+
+export interface CompletionClassifierOptions {
+  /** Fetch `GET /api/v1/sessions/{id}` for a session with an unread completion. */
+  fetchSession: (sessionId: string, signal: AbortSignal) => Promise<SessionDetailAssessmentWire | null | undefined>;
+  /** Called once a pending completion finishes classifying (resolved, failed, or timed out). */
+  onResolved?: (sessionId: string, completedOrdinal: number, classification: CompletionClassification) => void;
+  /** Maximum concurrent `GET /api/v1/sessions/{id}` fetches (default 3). */
+  maxConcurrency?: number;
+  /** Per-fetch timeout in ms before falling back to `"important"` (default 2500 ms). */
+  timeoutMs?: number;
+  setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (handle: ReturnType<typeof setTimeout>) => void;
+}
+
+interface ClassifierEntry {
+  ordinal: number;
+  status: "pending" | "settled";
+  classification: CompletionClassification;
+  token: number;
+  controller?: AbortController;
+}
+
+export const DEFAULT_ASSESSMENT_CONCURRENCY = 3;
+export const DEFAULT_ASSESSMENT_TIMEOUT_MS = 2_500;
+
+/**
+ * Lazily classifies v3.13.0 unread turn completions via `GET /api/v1/sessions/{id}`
+ * (`assessment`), bounded in concurrency and per-fetch timeout, with no polling loop.
+ *
+ * - Never blocks rendering: returns `"important"` until the fetch resolves.
+ * - Fetches at most once per `(sessionId, newestUnreadCompletedOrdinal)`.
+ * - Drops cached/in-flight state when a session starts working/running, gets a
+ *   newer completion ordinal, loses its unread completion, is removed, or resets.
+ * - On fetch error or timeout: caches `"important"` (logged quietly via
+ *   `NODE_DEBUG=pi-mj`) and does not retry until the entry changes.
+ */
+export class CompletionClassifier {
+  private readonly fetchSession: CompletionClassifierOptions["fetchSession"];
+  private readonly onResolved?: CompletionClassifierOptions["onResolved"];
+  private readonly maxConcurrency: number;
+  private readonly timeoutMs: number;
+  private readonly setTimer: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  private readonly clearTimer: (handle: ReturnType<typeof setTimeout>) => void;
+  private readonly states = new Map<string, ClassifierEntry>();
+  private readonly queue: Array<{ sessionId: string; ordinal: number; token: number }> = [];
+  private readonly inFlight = new Set<number>();
+  private nextToken = 0;
+  private stopped = false;
+
+  constructor(opts: CompletionClassifierOptions) {
+    this.fetchSession = opts.fetchSession;
+    this.onResolved = opts.onResolved;
+    this.maxConcurrency = Math.max(1, Math.trunc(opts.maxConcurrency ?? DEFAULT_ASSESSMENT_CONCURRENCY));
+    this.timeoutMs = Math.max(1, Math.trunc(opts.timeoutMs ?? DEFAULT_ASSESSMENT_TIMEOUT_MS));
+    this.setTimer =
+      opts.setTimer ??
+      ((fn, ms) => {
+        const t = setTimeout(fn, ms);
+        t.unref?.();
+        return t;
+      });
+    this.clearTimer = opts.clearTimer ?? ((h) => clearTimeout(h));
+  }
+
+  /** Current classification for `(sessionId, completedOrdinal)` (defaults to `"important"`). */
+  classify(sessionId: string, completedOrdinal: number): CompletionClassification {
+    const state = this.states.get(sessionId);
+    if (state && state.ordinal === completedOrdinal && state.status === "settled") {
+      return state.classification;
+    }
+    return "important";
+  }
+
+  /** Whether a classification fetch for `(sessionId, completedOrdinal)` is queued or in flight. */
+  isPending(sessionId: string, completedOrdinal: number): boolean {
+    const state = this.states.get(sessionId);
+    return Boolean(state && state.ordinal === completedOrdinal && state.status === "pending");
+  }
+
+  /** Drop cached and in-flight state for a single session. */
+  dropSession(sessionId: string): void {
+    const prev = this.states.get(sessionId);
+    if (!prev) return;
+    this.states.delete(sessionId);
+    prev.controller?.abort();
+  }
+
+  /**
+   * Synchronize tracked sessions with the latest SSE rows. Starts at most one
+   * fetch per `(sessionId, newestUnreadCompletedOrdinal)` for unmuted sessions
+   * that are not currently working/running.
+   */
+  observeRows(
+    rows: Iterable<AttentionSessionRow>,
+    opts?: {
+      knownIgnored?: ReadonlySet<string>;
+      isReadOnDaemon?: (sessionId: string, completedOrdinal: number) => boolean;
+    },
+  ): void {
+    if (this.stopped) return;
+    const seen = new Set<string>();
+    for (const row of rows) {
+      seen.add(row.id);
+      if (isRowMuted(row, opts?.knownIgnored)) {
+        this.dropSession(row.id);
+        continue;
+      }
+      if (row.chat_phase === "running" || row.attention === "working") {
+        this.dropSession(row.id);
+        continue;
+      }
+      const rawEntries = row.notification_card?.entries ?? [];
+      const unread = opts?.isReadOnDaemon
+        ? rawEntries.filter((e) => !opts.isReadOnDaemon!(row.id, e.completed_ordinal))
+        : rawEntries;
+      if (unread.length === 0) {
+        this.dropSession(row.id);
+        continue;
+      }
+      const newest = unread[unread.length - 1];
+      if (newest.kind === "needs_input") {
+        // Explicit wire classification already marks this entry as a question.
+        this.dropSession(row.id);
+        continue;
+      }
+      const existing = this.states.get(row.id);
+      if (existing && existing.ordinal === newest.completed_ordinal) {
+        continue;
+      }
+      if (existing) {
+        existing.controller?.abort();
+      }
+      const token = ++this.nextToken;
+      this.states.set(row.id, {
+        ordinal: newest.completed_ordinal,
+        status: "pending",
+        classification: "important",
+        token,
+      });
+      this.queue.push({ sessionId: row.id, ordinal: newest.completed_ordinal, token });
+    }
+    for (const id of [...this.states.keys()]) {
+      if (!seen.has(id)) this.dropSession(id);
+    }
+    this.drainQueue();
+  }
+
+  /** Drop all cached and in-flight classifications (e.g. on daemon incarnation reset). */
+  reset(): void {
+    this.queue.length = 0;
+    for (const state of this.states.values()) {
+      state.controller?.abort();
+    }
+    this.states.clear();
+  }
+
+  /** Permanently stop further fetches (e.g. on extension shutdown). */
+  stop(): void {
+    this.stopped = true;
+    this.reset();
+  }
+
+  private drainQueue(): void {
+    while (!this.stopped && this.inFlight.size < this.maxConcurrency && this.queue.length > 0) {
+      const job = this.queue.shift()!;
+      const state = this.states.get(job.sessionId);
+      if (!state || state.token !== job.token || state.status !== "pending") continue;
+      this.startJob(job.sessionId, job.ordinal, job.token, state);
+    }
+  }
+
+  private startJob(sessionId: string, ordinal: number, token: number, state: ClassifierEntry): void {
+    const controller = new AbortController();
+    state.controller = controller;
+    this.inFlight.add(token);
+    let timedOut = false;
+    const timer = this.setTimer(() => {
+      timedOut = true;
+      controller.abort(new Error("timeout"));
+    }, this.timeoutMs);
+
+    void Promise.resolve()
+      .then(() => this.fetchSession(sessionId, controller.signal))
+      .then(
+        (detail) => {
+          this.clearTimer(timer);
+          const current = this.states.get(sessionId);
+          if (this.stopped || !current || current.token !== token) return;
+          current.controller = undefined;
+          const classification = classifyCompletionFromAssessment(detail?.assessment);
+          current.status = "settled";
+          current.classification = classification;
+          this.onResolved?.(sessionId, ordinal, classification);
+        },
+        (err) => {
+          this.clearTimer(timer);
+          const current = this.states.get(sessionId);
+          if (this.stopped || !current || current.token !== token) return;
+          current.controller = undefined;
+          const reason = timedOut ? `timeout after ${this.timeoutMs}ms` : err instanceof Error ? err.message : String(err);
+          attentionDebug("completion assessment fetch failed for %s ord=%d: %s", sessionId, ordinal, reason);
+          current.status = "settled";
+          current.classification = "important";
+          this.onResolved?.(sessionId, ordinal, "important");
+        },
+      )
+      .finally(() => {
+        this.inFlight.delete(token);
+        this.drainQueue();
+      });
+  }
+}
+
+export interface ActivityReadResultWire {
+  read_through_seq: number;
+  high_water_seq: number;
+}
+
+export interface ActivitySyncResult {
+  synced: boolean;
+  targetSeq: number;
+  staleFeed?: boolean;
+  error?: string;
+}
+
+export interface ActivityReadTrackerOptions {
+  /** Send `POST /api/v1/activity/read` with `{ through_seq, incarnation }`. */
+  markRead: (throughSeq: number, incarnation: string) => Promise<ActivityReadResultWire | null | undefined>;
+  /** Called on 4xx/409 or incarnation mismatch to refetch `/api/v1/snapshot` instead of retrying blindly. */
+  onStaleFeed?: () => void;
+  /** Called when read frontier or local dismissal state changes. */
+  onChange?: () => void;
+}
+
+function completionPairKey(sessionId: string, completedOrdinal: number): string {
+  return `${sessionId}:${completedOrdinal}`;
+}
+
+function isStaleFeedError(err: unknown): boolean {
+  const status = (err as { status?: unknown })?.status;
+  if (typeof status === "number" && status >= 400 && status < 500) return true;
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /activity feed changed/i.test(msg);
+}
+
+/**
+ * Tracks Mjolnir v3.13.0's global Activity read frontier (`activity_feed`) and
+ * in-memory per-process dismissed completions, syncing `POST /api/v1/activity/read`
+ * strictly over covered prefixes so pi never collateral-clears unread activity.
+ *
+ * Non-completion Activity kinds sharing the `seq` space (`core/activity_feed.go`):
+ * - `launch`: skipped (never counted by `read_through_seq` in Web/TUI,
+ *   `web/src/stores/activityFeed.ts:21-35`); never advances solely for a launch.
+ * - `decision`, `form`, `failure`, `work_complete`, `response` (and any unknown
+ *   kind): stop the prefix walk because Web/TUI display them as unread when
+ *   `seq > read_through_seq`.
+ */
+export class ActivityReadTracker {
+  private readonly markRead: ActivityReadTrackerOptions["markRead"];
+  private readonly onStaleFeed?: () => void;
+  private readonly onChange?: () => void;
+  private incarnation: string | null = null;
+  private readThroughSeq = 0;
+  private highWaterSeq = 0;
+  private entries: ActivityFeedEntryWire[] = [];
+  private readonly completionSeqByPair = new Map<string, number>();
+  private readonly dismissedSeqs = new Set<number>();
+  private readonly dismissedThroughOrdinal = new Map<string, number>();
+  private generation = 0;
+  private syncPromise: Promise<ActivitySyncResult> | null = null;
+  private pendingSync = false;
+  private pendingUnscoped = false;
+
+  constructor(opts: ActivityReadTrackerOptions) {
+    this.markRead = opts.markRead;
+    this.onStaleFeed = opts.onStaleFeed;
+    this.onChange = opts.onChange;
+  }
+
+  get currentIncarnation(): string | null {
+    return this.incarnation;
+  }
+
+  get currentReadThroughSeq(): number {
+    return this.readThroughSeq;
+  }
+
+  get currentHighWaterSeq(): number {
+    return this.highWaterSeq;
+  }
+
+  /** Reset all daemon and local state (e.g. on SSE disconnect/re-snapshot). */
+  reset(): void {
+    this.generation += 1;
+    this.incarnation = null;
+    this.readThroughSeq = 0;
+    this.highWaterSeq = 0;
+    this.entries = [];
+    this.completionSeqByPair.clear();
+    this.dismissedSeqs.clear();
+    this.dismissedThroughOrdinal.clear();
+    this.pendingSync = false;
+    this.pendingUnscoped = false;
+  }
+
+  /** Apply an `activity_feed` object from an SSE `snapshot`, SSE `delta`, or `GET /api/v1/snapshot`. */
+  observeFeed(raw: unknown): { changed: boolean; incarnationChanged: boolean } {
+    const feed = parseActivityFeed(raw);
+    if (!feed) return { changed: false, incarnationChanged: false };
+
+    const incarnationChanged =
+      this.incarnation !== null && (feed.incarnation !== this.incarnation || feed.high_water_seq < this.highWaterSeq);
+    if (incarnationChanged) {
+      this.generation += 1;
+      this.dismissedSeqs.clear();
+      this.dismissedThroughOrdinal.clear();
+      this.pendingSync = false;
+      this.pendingUnscoped = false;
+    }
+
+    this.incarnation = feed.incarnation;
+    this.readThroughSeq = feed.read_through_seq;
+    this.highWaterSeq = feed.high_water_seq;
+    this.entries = feed.entries;
+    this.completionSeqByPair.clear();
+
+    for (const entry of this.entries) {
+      if (entry.kind === "completion" && entry.completion) {
+        const pair = completionPairKey(entry.session_id, entry.completion.completed_ordinal);
+        const prev = this.completionSeqByPair.get(pair);
+        if (prev === undefined || entry.seq > prev) {
+          this.completionSeqByPair.set(pair, entry.seq);
+        }
+        const through = this.dismissedThroughOrdinal.get(entry.session_id);
+        if (through !== undefined && entry.completion.completed_ordinal <= through && entry.seq > this.readThroughSeq) {
+          this.dismissedSeqs.add(entry.seq);
+        }
+      }
+    }
+
+    this.pruneReadLocalState();
+
+    // If an external read (Web/TUI) cleared an earlier blocker and our locally
+    // dismissed completions now form a contiguous covered prefix, advance it.
+    if (!incarnationChanged && this.hasLocalDismissals() && this.computePrefixTargetSeq() > this.readThroughSeq) {
+      void this.syncRead();
+    }
+
+    return { changed: true, incarnationChanged };
+  }
+
+  /** Sequence number in `activity_feed` for `(sessionId, completedOrdinal)`, if present. */
+  seqForCompletion(sessionId: string, completedOrdinal: number): number | undefined {
+    return this.completionSeqByPair.get(completionPairKey(sessionId, completedOrdinal));
+  }
+
+  /** True when the daemon's `read_through_seq` already covers this completion. */
+  isCompletionReadOnDaemon(sessionId: string, completedOrdinal: number): boolean {
+    const seq = this.seqForCompletion(sessionId, completedOrdinal);
+    return seq !== undefined && seq <= this.readThroughSeq;
+  }
+
+  /** True when dismissed in this pi process and still unread on the daemon. */
+  isCompletionLocallyHidden(sessionId: string, completedOrdinal: number): boolean {
+    if (this.isCompletionReadOnDaemon(sessionId, completedOrdinal)) return false;
+    const through = this.dismissedThroughOrdinal.get(sessionId);
+    if (through !== undefined && completedOrdinal <= through) return true;
+    const seq = this.seqForCompletion(sessionId, completedOrdinal);
+    return seq !== undefined && seq > this.readThroughSeq && this.dismissedSeqs.has(seq);
+  }
+
+  /** Record a local dismissal for `(sessionId, throughOrdinal)` immediately (hides in-memory). */
+  markCompletionDismissed(sessionId: string, throughOrdinal: number, seq?: number): void {
+    const prev = this.dismissedThroughOrdinal.get(sessionId);
+    if (prev === undefined || throughOrdinal > prev) {
+      this.dismissedThroughOrdinal.set(sessionId, throughOrdinal);
+    }
+    if (typeof seq === "number" && Number.isFinite(seq) && seq > this.readThroughSeq) {
+      this.dismissedSeqs.add(seq);
+    }
+    for (const entry of this.entries) {
+      if (
+        entry.kind === "completion" &&
+        entry.session_id === sessionId &&
+        entry.completion &&
+        entry.completion.completed_ordinal <= throughOrdinal &&
+        entry.seq > this.readThroughSeq
+      ) {
+        this.dismissedSeqs.add(entry.seq);
+      }
+    }
+  }
+
+  /** Restore in-memory locally hidden completions for a single session. */
+  unhideSession(sessionId: string): boolean {
+    let removed = this.dismissedThroughOrdinal.delete(sessionId);
+    for (const entry of this.entries) {
+      if (entry.kind === "completion" && entry.session_id === sessionId && this.dismissedSeqs.delete(entry.seq)) {
+        removed = true;
+      }
+    }
+    return removed;
+  }
+
+  /** Restore all in-memory locally hidden completions (used by `/attention show`). */
+  unhideAllLocal(): number {
+    const count = Math.max(this.dismissedSeqs.size, this.dismissedThroughOrdinal.size);
+    if (count === 0) return 0;
+    this.dismissedSeqs.clear();
+    this.dismissedThroughOrdinal.clear();
+    return count;
+  }
+
+  /** Newest `seq` currently known from the daemon's `activity_feed`. */
+  newestKnownSeq(): number {
+    let newest = this.highWaterSeq;
+    for (const entry of this.entries) {
+      if (entry.seq > newest) newest = entry.seq;
+    }
+    return newest;
+  }
+
+  /**
+   * Compute the highest `through_seq` covered by a contiguous prefix of
+   * dismissed completions after `read_through_seq`. Returns `read_through_seq`
+   * when nothing can advance safely.
+   */
+  computePrefixTargetSeq(): number {
+    let target = this.readThroughSeq;
+    let advancedOverDismissed = false;
+    for (const entry of this.entries) {
+      if (entry.seq <= this.readThroughSeq) continue;
+      if (entry.kind === "launch") {
+        // Browser-local launch entries are excluded from unread counts in Web/TUI.
+        continue;
+      }
+      if (entry.kind === "completion") {
+        const ord = entry.completion?.completed_ordinal;
+        const through = this.dismissedThroughOrdinal.get(entry.session_id);
+        const dismissed =
+          this.dismissedSeqs.has(entry.seq) || (ord !== undefined && through !== undefined && ord <= through);
+        if (dismissed) {
+          target = entry.seq;
+          advancedOverDismissed = true;
+          continue;
+        }
+        break;
+      }
+      // decision, form, failure, work_complete, response, or unknown future kind:
+      // never advance past an entry Web/TUI still show as unread.
+      break;
+    }
+    return advancedOverDismissed ? target : this.readThroughSeq;
+  }
+
+  /**
+   * Sync `POST /api/v1/activity/read` if the covered prefix (or `unscopedDismissAll`)
+   * advances past `read_through_seq`. Serializes concurrent calls and handles
+   * stale-feed / incarnation errors by invoking `onStaleFeed` without blind retries.
+   */
+  async syncRead(opts?: { unscopedDismissAll?: boolean }): Promise<ActivitySyncResult> {
+    if (this.incarnation === null) {
+      return { synced: false, targetSeq: this.readThroughSeq };
+    }
+    if (this.syncPromise) {
+      this.pendingSync = true;
+      if (opts?.unscopedDismissAll) this.pendingUnscoped = true;
+      await this.syncPromise;
+      if (!this.pendingSync) {
+        return { synced: false, targetSeq: this.readThroughSeq };
+      }
+      const unscoped = this.pendingUnscoped;
+      this.pendingSync = false;
+      this.pendingUnscoped = false;
+      return this.syncRead({ unscopedDismissAll: unscoped });
+    }
+
+    const unscoped = opts?.unscopedDismissAll === true;
+    const target = unscoped ? this.newestKnownSeq() : this.computePrefixTargetSeq();
+    if (target <= this.readThroughSeq) {
+      return { synced: false, targetSeq: this.readThroughSeq };
+    }
+
+    const gen = this.generation;
+    const inc = this.incarnation;
+    const run = (async (): Promise<ActivitySyncResult> => {
+      try {
+        const res = await this.markRead(target, inc);
+        if (gen !== this.generation) {
+          return { synced: false, staleFeed: true, targetSeq: this.readThroughSeq };
+        }
+        const confirmedRead =
+          typeof res?.read_through_seq === "number" && Number.isFinite(res.read_through_seq)
+            ? res.read_through_seq
+            : target;
+        this.readThroughSeq = Math.max(this.readThroughSeq, confirmedRead);
+        if (typeof res?.high_water_seq === "number" && Number.isFinite(res.high_water_seq)) {
+          this.highWaterSeq = Math.max(this.highWaterSeq, res.high_water_seq);
+        }
+        this.pruneReadLocalState();
+        this.onChange?.();
+        return { synced: true, targetSeq: this.readThroughSeq };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        attentionDebug("POST /activity/read (through_seq=%d) failed: %s", target, msg);
+        if (gen !== this.generation) {
+          return { synced: false, staleFeed: true, targetSeq: this.readThroughSeq, error: msg };
+        }
+        if (isStaleFeedError(err)) {
+          this.onStaleFeed?.();
+          return { synced: false, staleFeed: true, targetSeq: this.readThroughSeq, error: msg };
+        }
+        return { synced: false, targetSeq: this.readThroughSeq, error: msg };
+      }
+    })();
+
+    this.syncPromise = run;
+    try {
+      return await run;
+    } finally {
+      if (this.syncPromise === run) this.syncPromise = null;
+    }
+  }
+
+  private hasLocalDismissals(): boolean {
+    return this.dismissedSeqs.size > 0 || this.dismissedThroughOrdinal.size > 0;
+  }
+
+  private pruneReadLocalState(): void {
+    for (const seq of [...this.dismissedSeqs]) {
+      if (seq <= this.readThroughSeq) this.dismissedSeqs.delete(seq);
+    }
+    // Keep `dismissedThroughOrdinal` for a session only while it still has an
+    // unread completion <= through (or no completion entry has arrived yet for it).
+    for (const [sessionId, through] of [...this.dismissedThroughOrdinal]) {
+      let hasUnreadCovered = false;
+      let hasAnyKnownEntry = false;
+      for (const entry of this.entries) {
+        if (entry.kind !== "completion" || entry.session_id !== sessionId || !entry.completion) continue;
+        if (entry.completion.completed_ordinal <= through) {
+          hasAnyKnownEntry = true;
+          if (entry.seq > this.readThroughSeq) {
+            hasUnreadCovered = true;
+            break;
+          }
+        }
+      }
+      if (hasAnyKnownEntry && !hasUnreadCovered) {
+        this.dismissedThroughOrdinal.delete(sessionId);
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// v3.13.0 alert deduplication keys and deferred completion toast gate
+// ---------------------------------------------------------------------------
+
+export interface BuildAlertKeyOptions {
+  /** Activity tracker used to ignore completions already read on daemon or hidden locally. */
+  activityTracker?: Pick<ActivityReadTracker, "isCompletionReadOnDaemon" | "isCompletionLocallyHidden">;
+}
+
+/**
+ * Compute a stable alert deduplication key for a session row.
+ *
+ * Unlike the pre-3.13.0 key (which relied on `dismissalTarget` and `entries.length`,
+ * collapsing consecutive completions once 3.13.0 set `dismissal: null`), this keys on:
+ * - `failure`: `failureDismissalId` (generation + state + error)
+ * - `unreachable`: session id
+ * - open structured forms: sorted `holder:requestId` pairs
+ * - turn completions: `completion:<sessionId>:ord:<completed_ordinal>` (distinct per
+ *   turn, and stable when a completion upgrades from `! notice` to `? reply waiting`)
+ */
+export function buildAlertKey(row: AttentionSessionRow, opts?: BuildAlertKeyOptions): string | null {
+  const attention = row.attention ?? "";
+  if (!["failed", "unreachable", "needs_input", "important"].includes(attention)) return null;
+  if (attention === "failed") return failureDismissalId(row.id, row);
+  if (attention === "unreachable") return `unreachable:${row.id}`;
+
+  const forms = pendingFormsInRow(row);
+  if (forms.length > 0) {
+    const formIds = forms
+      .map((f) => `${f.holder}:${f.requestId}`)
+      .sort()
+      .join(",");
+    return `form:${row.id}:${formIds}`;
+  }
+
+  const rawEntries = row.notification_card?.entries ?? [];
+  const activeEntries = opts?.activityTracker
+    ? rawEntries.filter(
+        (e) =>
+          !opts.activityTracker!.isCompletionReadOnDaemon(row.id, e.completed_ordinal) &&
+          !opts.activityTracker!.isCompletionLocallyHidden(row.id, e.completed_ordinal),
+      )
+    : rawEntries;
+  if (activeEntries.length > 0) {
+    const newest = activeEntries[activeEntries.length - 1];
+    return `completion:${row.id}:ord:${newest.completed_ordinal}`;
+  }
+  if (rawEntries.length > 0 && row.notification_card?.dismissal == null) {
+    // All completion entries on this card are already read or locally dismissed.
+    return null;
+  }
+
+  const target = row.notification_card ? row.notification_card.dismissal ?? null : row.notification_dismissal ?? null;
+  return `${attention}:${row.id}:${JSON.stringify(target)}:${row.question_message ?? ""}`;
+}
+
+export interface CompletionAlertGateOptions {
+  /** Fired at most once per distinct alert key after both delay and classification settle. */
+  onFire: (sessionId: string, key: string) => void;
+  setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimer?: (handle: ReturnType<typeof setTimeout>) => void;
+}
+
+interface PendingAlert {
+  key: string;
+  delayDone: boolean;
+  classificationDone: boolean;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+/**
+ * Coordinates toast alert timing for sessions so a turn completion waits for
+ * both `[notify] delay_seconds` and `CompletionClassifier` resolution/timeout,
+ * firing at most ONCE with its final wording ("needs you" vs "has an important reply").
+ */
+export class CompletionAlertGate {
+  private readonly onFire: (sessionId: string, key: string) => void;
+  private readonly setTimer: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  private readonly clearTimer: (handle: ReturnType<typeof setTimeout>) => void;
+  private readonly seenKeys = new Map<string, string | null>();
+  private readonly pending = new Map<string, PendingAlert>();
+  private stopped = false;
+
+  constructor(opts: CompletionAlertGateOptions) {
+    this.onFire = opts.onFire;
+    this.setTimer =
+      opts.setTimer ??
+      ((fn, ms) => {
+        const t = setTimeout(fn, ms);
+        t.unref?.();
+        return t;
+      });
+    this.clearTimer = opts.clearTimer ?? ((h) => clearTimeout(h));
+  }
+
+  observe(
+    sessionId: string,
+    key: string | null,
+    opts: { initial: boolean; delayMs: number; pendingClassification: boolean },
+  ): void {
+    if (this.stopped) return;
+    const prev = this.seenKeys.get(sessionId);
+    this.seenKeys.set(sessionId, key);
+
+    if (opts.initial || key === null) {
+      this.cancel(sessionId);
+      return;
+    }
+    if (key === prev) return;
+
+    this.cancel(sessionId);
+    const delayMs = Math.max(0, Math.trunc(opts.delayMs));
+    const entry: PendingAlert = {
+      key,
+      delayDone: delayMs === 0,
+      classificationDone: !opts.pendingClassification,
+    };
+    this.pending.set(sessionId, entry);
+
+    if (entry.delayDone && entry.classificationDone) {
+      this.pending.delete(sessionId);
+      this.onFire(sessionId, key);
+      return;
+    }
+
+    if (!entry.delayDone) {
+      entry.timer = this.setTimer(() => {
+        entry.timer = undefined;
+        const current = this.pending.get(sessionId);
+        if (this.stopped || current !== entry) return;
+        entry.delayDone = true;
+        if (entry.classificationDone) {
+          this.pending.delete(sessionId);
+          this.onFire(sessionId, entry.key);
+        }
+      }, delayMs);
+    }
+  }
+
+  /** Notify the gate that classification settled (resolved or timed out) for `(sessionId, key)`. */
+  notifyClassified(sessionId: string, key: string): void {
+    if (this.stopped) return;
+    const entry = this.pending.get(sessionId);
+    if (!entry || entry.key !== key) return;
+    entry.classificationDone = true;
+    if (entry.delayDone) {
+      if (entry.timer !== undefined) {
+        this.clearTimer(entry.timer);
+        entry.timer = undefined;
+      }
+      this.pending.delete(sessionId);
+      this.onFire(sessionId, entry.key);
+    }
+  }
+
+  /** Whether `sessionId` has already been observed at least once (used across SSE reconnects). */
+  hasSeen(sessionId: string): boolean {
+    return this.seenKeys.has(sessionId);
+  }
+
+  /** Forget a removed session and cancel any pending toast for it. */
+  dropSession(sessionId: string): void {
+    this.cancel(sessionId);
+    this.seenKeys.delete(sessionId);
+  }
+
+  /** Cancel any pending toast for `sessionId` without erasing its last-seen key. */
+  cancel(sessionId: string): void {
+    const prev = this.pending.get(sessionId);
+    if (!prev) return;
+    if (prev.timer !== undefined) this.clearTimer(prev.timer);
+    this.pending.delete(sessionId);
+  }
+
+  /** Stop all pending timers on shutdown. */
+  stop(): void {
+    this.stopped = true;
+    for (const entry of this.pending.values()) {
+      if (entry.timer !== undefined) this.clearTimer(entry.timer);
+    }
+    this.pending.clear();
   }
 }
