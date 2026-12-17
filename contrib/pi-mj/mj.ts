@@ -63,16 +63,13 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import {
-  ActivityReadTracker,
   BellController,
-  buildAlertKey,
   collectAttentionItems,
   collectAttentionState,
   collectScopedSessionIds,
-  CompletionAlertGate,
-  CompletionClassifier,
   computeThreadAttentionMaxRows,
   computeThreadSubagentBudget,
+  createV313AttentionRuntime,
   DecisionCardStore,
   executeDismissAll,
   executeDismissItem,
@@ -82,13 +79,10 @@ import {
   MAX_ATTENTION_ROWS,
   NoticeFetchBackoff,
   renderAttentionStrip,
-  resolveEffectiveAttention,
-  type ActivityReadResultWire,
   type AttentionHit,
   type AttentionItem,
   type AttentionState,
   type DecisionCardWire,
-  type SessionDetailAssessmentWire,
 } from "./attention.ts";
 import {
   buildOptionLabels,
@@ -1409,83 +1403,62 @@ export default function (pi: ExtensionAPI) {
     return 2000; // Mjolnir's documented default
   }
 
-  /** v3.13.0 Activity read frontier tracker (covered-prefix POST /api/v1/activity/read + in-memory local hides). */
-  let snapshotRefetchInFlight = false;
-  function refetchSnapshotActivityFeed(): void {
-    if (!live || snapshotRefetchInFlight) return;
-    snapshotRefetchInFlight = true;
-    void daemon
-      .request<{ activity_feed?: unknown }>("GET", "/snapshot", undefined, feed?.signal)
-      .then(
-        (snap) => {
-          if (!live || !snap) return;
-          const res = activityTracker.observeFeed(snap.activity_feed);
-          if (res.incarnationChanged) {
-            completionClassifier.reset();
-            completionClassifier.observeRows(sessions.values(), {
-              rootSessionId: ROOT || undefined,
-              knownIgnored: knownIgnoredSessions,
-              isReadOnDaemon: (id, ord) => activityTracker.isCompletionReadOnDaemon(id, ord),
-            });
-          }
-          if (res.changed) {
-            reconcileAttention(false);
-            refresh();
-            mapRedraw?.();
-          }
-        },
-        () => {
-          // Quietly ignore; next SSE snapshot/delta will reconcile.
-        },
-      )
-      .finally(() => {
-        snapshotRefetchInFlight = false;
-      });
+  /** Open Decision Cards from Mjolnir v3.3.0's `decision_cards_*` SSE frames. */
+  const decisionCards = new DecisionCardStore();
+  /** Live watchers notified whenever `decisionCards` commits a change or clears. */
+  const activeDecisionWatches = new Set<() => void>();
+  function syncDecisionWatches(): void {
+    for (const sync of [...activeDecisionWatches]) sync();
   }
-
-  const activityTracker = new ActivityReadTracker({
-    markRead: (through_seq, incarnation) =>
-      daemon.request<ActivityReadResultWire>("POST", "/activity/read", { through_seq, incarnation }, feed?.signal),
-    onRefetchSnapshot: () => refetchSnapshotActivityFeed(),
-    onPersistentFailure: () => {
-      if (live) refresh();
+  /** Locally dismissed attention items (persisted across pi restarts for kinds with no daemon dismissal). */
+  const localDismissals = new LocalDismissalStore();
+  /** Optimistically hidden item IDs while a daemon dismissal request is in flight or awaiting the next feed delta. */
+  const pendingDismissals = new Set<string>();
+  /** Sessions previously observed with `notifications_ignored: true` (preserved across `detail: false` summary rows). */
+  const knownIgnoredSessions = new Set<string>();
+  let initialSnapshotSeen = false;
+  let attentionWidgetShown = false;
+  let attentionWidgetRedraw: (() => void) | undefined;
+  let attentionWidgetHits: AttentionHit[] = [];
+  const bellController = new BellController({
+    beforeBell: () => {
+      refresh();
     },
-    onChange: () => {
-      if (!live) return;
+  });
+
+  /** v3.13.0 Activity read frontier, assessment classifier, and deferred toast gate. */
+  const v313 = createV313AttentionRuntime<Row>({
+    rootSessionId: ROOT || undefined,
+    sessions,
+    decisionCards,
+    knownIgnoredSessions,
+    isLive: () => live,
+    getSignal: () => feed?.signal,
+    request: (method, path, body, signal) => daemon.request(method, path, body, signal),
+    alertDelayMs: () => alertDelayMs(),
+    onPrefetchNoticeText: (r) => {
+      noticeText(r);
+    },
+    onFireAlert: (sessionId, key) => {
+      fireSessionAlert(sessionId, key);
+    },
+    onReconcileAndRefresh: () => {
       reconcileAttention(false);
       refresh();
       mapRedraw?.();
     },
-  });
-
-  /** v3.13.0 lazy question-vs-notice classifier over `GET /api/v1/sessions/{id}` `assessment`. */
-  const completionClassifier = new CompletionClassifier({
-    fetchSession: (id, signal) =>
-      daemon.request<SessionDetailAssessmentWire>("GET", `/sessions/${encodeURIComponent(id)}`, undefined, signal),
-    onResolved: (sessionId, ordinal) => {
-      handleCompletionClassified(sessionId, ordinal);
-    },
-    onAborted: (sessionId, ordinal) => {
-      handleCompletionClassified(sessionId, ordinal);
+    onRefreshStatus: () => {
+      refresh();
     },
   });
-
-  /** Deferred toast alert gate: completion alerts fire once after both delay and classification settle. */
-  const completionAlertGate = new CompletionAlertGate({
-    onFire: (sessionId, key) => {
-      fireSessionAlert(sessionId, key);
-    },
-  });
+  const { activityTracker, completionClassifier } = v313;
 
   function effectiveAttention(r: Row | undefined): string {
-    return resolveEffectiveAttention(r, {
-      activityTracker,
-      classifyCompletion: (row, entry) => completionClassifier.classify(row.id, entry.completed_ordinal),
-    });
+    return v313.effectiveAttention(r);
   }
 
   function alertKey(r: Row): string | null {
-    return buildAlertKey(r, { activityTracker, knownIgnored: knownIgnoredSessions });
+    return v313.alertKey(r);
   }
 
   function fireSessionAlert(sessionId: string, key: string): void {
@@ -1509,37 +1482,6 @@ export default function (pi: ExtensionAPI) {
     );
     refresh();
   }
-
-  function handleCompletionClassified(sessionId: string, ordinal: number): void {
-    if (!live) return;
-    completionAlertGate.notifyClassified(sessionId, `completion:${sessionId}:ord:${ordinal}`);
-    reconcileAttention(false);
-    refresh();
-    mapRedraw?.();
-  }
-
-  /** Open Decision Cards from Mjolnir v3.3.0's `decision_cards_*` SSE frames. */
-  const decisionCards = new DecisionCardStore();
-  /** Live watchers notified whenever `decisionCards` commits a change or clears. */
-  const activeDecisionWatches = new Set<() => void>();
-  function syncDecisionWatches(): void {
-    for (const sync of [...activeDecisionWatches]) sync();
-  }
-  /** Locally dismissed attention items (persisted across pi restarts for kinds with no daemon dismissal). */
-  const localDismissals = new LocalDismissalStore();
-  /** Optimistically hidden item IDs while a daemon dismissal request is in flight or awaiting the next feed delta. */
-  const pendingDismissals = new Set<string>();
-  /** Sessions previously observed with `notifications_ignored: true` (preserved across `detail: false` summary rows). */
-  const knownIgnoredSessions = new Set<string>();
-  let initialSnapshotSeen = false;
-  let attentionWidgetShown = false;
-  let attentionWidgetRedraw: (() => void) | undefined;
-  let attentionWidgetHits: AttentionHit[] = [];
-  const bellController = new BellController({
-    beforeBell: () => {
-      refresh();
-    },
-  });
 
   function currentAttentionState(includePending = false): AttentionState {
     return collectAttentionState({
@@ -1690,6 +1632,13 @@ export default function (pi: ExtensionAPI) {
     const { hidden } = currentAttentionState();
     const mode = arg.trim().toLowerCase();
     if (!hidden.length) {
+      if (activityTracker.syncFailureNotice && (mode === "show" || mode === "all")) {
+        activityTracker.unhideAllLocal();
+        reconcileAttention(false);
+        refresh();
+        mapRedraw?.();
+        return reportAttention(ctx, "cleared activity sync pause", "accent", flashCb);
+      }
       return reportAttention(ctx, "no hidden notifications", "accent", flashCb);
     }
     if (mode === "show" || mode === "all") {
@@ -1942,57 +1891,15 @@ export default function (pi: ExtensionAPI) {
    * In a single-session helm (`ROOT`), alerts stay scoped to its session tree.
    */
   function checkAlert(r: Row, initial: boolean): void {
-    const scoped = ROOT ? collectScopedSessionIds(sessions, ROOT) : null;
-    if (scoped && !scoped.has(r.id)) return;
-    const key = r.subagent_parent_id ? null : alertKey(r);
-    let pendingClassification = false;
-    if (key && key.startsWith(`completion:${r.id}:ord:`)) {
-      const ord = Number(key.slice(`completion:${r.id}:ord:`.length));
-      if (Number.isFinite(ord)) pendingClassification = completionClassifier.isPending(r.id, ord);
-    }
-    if (!initial && key !== null) noticeText(r); // read its text now, so the alert has it
-    completionAlertGate.observe(r.id, key, {
-      initial,
-      delayMs: alertDelayMs(),
-      pendingClassification,
-    });
+    v313.observeAlert(r, initial);
   }
 
-  /** Send the Inbox's dismiss for a session's notification (or v3.13.0 Activity read). */
-  async function dismiss(ctx: ExtensionContext, r: Row): Promise<string> {
-    const target = dismissalTarget(r);
-    if (target) {
-      try {
-        await daemon.request("POST", "/actions", { action: "dismiss-notification", session_id: r.id, target });
-        return `dismissed ${r.title}'s notification`;
-      } catch (e) {
-        return `could not dismiss: ${(e as Error).message}`;
-      }
-    }
-    const rawEntries = r.notification_card?.entries ?? [];
-    const unreadEntries = rawEntries.filter(
-      (e) =>
-        !activityTracker.isCompletionReadOnDaemon(r.id, e.completed_ordinal) &&
-        !activityTracker.isCompletionLocallyHidden(r.id, e.completed_ordinal),
-    );
-    if (unreadEntries.length > 0) {
-      const newest = unreadEntries[unreadEntries.length - 1];
-      const seq = activityTracker.seqForCompletion(r.id, newest.completed_ordinal);
-      activityTracker.markCompletionDismissed(r.id, newest.completed_ordinal, seq);
-      reconcileAttention(false);
-      refresh();
-      mapRedraw?.();
-      const sync = await activityTracker.syncRead({ userTriggered: true });
-      reconcileAttention(false);
-      refresh();
-      mapRedraw?.();
-      if (sync.synced) return `dismissed ${r.title}'s notification`;
-      if (sync.error && !sync.refetched) return `hid ${r.title}'s notification locally (daemon sync failed: ${sync.error})`;
-      return `dismissed ${r.title}'s notification locally (earlier unread activity still open)`;
-    }
-    return pendingFormsInRow(r).length > 0
-      ? `${r.title}: an open question form cannot be dismissed; /mj answer answers it (or declines it)`
-      : `${r.title} has no notification to dismiss`;
+  /** Send the Inbox's dismiss for a session's notification (or v3.13.0 Activity read / work_complete). */
+  async function dismiss(_ctx: ExtensionContext, r: Row): Promise<string> {
+    return v313.dismissSessionRow(r, {
+      failureTarget: dismissalTarget(r),
+      hasOpenForm: pendingFormsInRow(r).length > 0,
+    });
   }
 
   /** Forms already put to the person on their own (once each), retry cooldowns, and whether a form is open. */
@@ -2253,17 +2160,7 @@ export default function (pi: ExtensionAPI) {
       for (const id of [...knownIgnoredSessions]) {
         if (!sessions.has(id)) knownIgnoredSessions.delete(id);
       }
-      const liveIds = new Set(sessions.keys());
-      activityTracker.pruneSessions(liveIds);
-      completionAlertGate.pruneSessions(liveIds);
-      completionClassifier.observeRows(sessions.values(), {
-        rootSessionId: ROOT || undefined,
-        knownIgnored: knownIgnoredSessions,
-        isReadOnDaemon: (id, ord) => activityTracker.isCompletionReadOnDaemon(id, ord),
-      });
-      for (const clean of sessions.values()) {
-        checkAlert(clean, !completionAlertGate.hasSeen(clean.id));
-      }
+      v313.onSnapshotSessions();
     } else {
       for (const id of [...sessions.keys()]) {
         if (!scopedFeed.sessions.has(id)) sessions.delete(id);
@@ -2280,21 +2177,14 @@ export default function (pi: ExtensionAPI) {
         workTimes.observeRow(clean, frameNow);
         watch(clean);
       }
-      completionClassifier.observeRows(sessions.values(), {
-        rootSessionId: ROOT || undefined,
-        knownIgnored: knownIgnoredSessions,
-        isReadOnDaemon: (id, ord) => activityTracker.isCompletionReadOnDaemon(id, ord),
-      });
-      for (const row of event.updated) {
-        const clean = sessions.get(row.id) ?? cleanRow(row);
-        checkAlert(clean, event.kind === "scoped" ? (event.initial || !completionAlertGate.hasSeen(clean.id)) : false);
-      }
+      v313.onDeltaSessions(
+        event.updated,
+        event.confirmedRemoved.map((g) => g.id),
+        { initial: event.initial, scoped: event.kind === "scoped" },
+      );
       for (const gone of event.confirmedRemoved) {
         knownIgnoredSessions.delete(gone.id);
         noticeBackoff.clearSession(gone.id);
-        activityTracker.dropSession(gone.id);
-        completionClassifier.dropSession(gone.id);
-        completionAlertGate.dropSession(gone.id);
         workTimes.delete(gone.id);
         settings.delete(gone.id);
         lifecycles.delete(gone.id);
@@ -2345,6 +2235,7 @@ export default function (pi: ExtensionAPI) {
       if (dec.committed) {
         feedRevision += 1;
         syncDecisionWatches();
+        v313.onDecisionCardsCommitted();
         reconcileAttention(dec.isInitialCatchUp);
         mapRedraw?.();
         refresh();
@@ -2370,8 +2261,7 @@ export default function (pi: ExtensionAPI) {
       decisionCards.discardStaging();
       initialSnapshotSeen = true;
       const snap = classified.frame;
-      const feedRes = activityTracker.observeFeed(snap.snapshot.activity_feed);
-      if (feedRes.incarnationChanged) completionClassifier.reset();
+      v313.applySnapshotActivity(snap.snapshot.activity_feed);
       workspaces.clear();
       for (const w of snap.snapshot.workspaces ?? []) workspaces.set(w.id, w.name);
       scopedFeed.applySnapshot(snap, frameNow);
@@ -2379,9 +2269,7 @@ export default function (pi: ExtensionAPI) {
       const delta = classified.frame;
       let activityChanged = false;
       if (delta.metadata && "activity_feed" in delta.metadata) {
-        const feedRes = activityTracker.observeFeed(delta.metadata.activity_feed);
-        activityChanged = feedRes.changed;
-        if (feedRes.incarnationChanged) completionClassifier.reset();
+        activityChanged = v313.applyDeltaActivity(delta.metadata.activity_feed).changed;
       }
       // When a change carries the workspaces, it carries all of them (the web
       // viewer replaces its list with it): a workspace left out was removed.
@@ -2391,11 +2279,7 @@ export default function (pi: ExtensionAPI) {
       }
       scopedFeed.applyDelta(delta);
       if (activityChanged) {
-        completionClassifier.observeRows(sessions.values(), {
-          rootSessionId: ROOT || undefined,
-          knownIgnored: knownIgnoredSessions,
-          isReadOnDaemon: (id, ord) => activityTracker.isCompletionReadOnDaemon(id, ord),
-        });
+        v313.observeClassifierRows();
         reconcileAttention(false);
         mapRedraw?.();
       }
@@ -7242,9 +7126,7 @@ export default function (pi: ExtensionAPI) {
     settings.clear();
     toolDetails.clear();
     bellController.stop();
-    completionAlertGate.stop();
-    completionClassifier.stop();
-    activityTracker.stop();
+    v313.stop();
     decisionCards.clear();
     syncDecisionWatches();
     activeDecisionWatches.clear();

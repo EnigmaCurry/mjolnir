@@ -75,22 +75,45 @@ Decision Cards use `respond-decision` (`dismiss`), and turn-end completions
 `assessment`) advance Mjolnir's Activity read frontier via
 `POST /api/v1/activity/read` (`{through_seq, incarnation}`) whenever the
 dismissed entries cover a contiguous prefix after `activity_feed.read_through_seq`.
-Dismissing a completion out of order — or behind an earlier live form, decision,
-failure, or `work_complete` entry (pi-mj has no counterpart for Mjolnir's
-`work_complete` subtree-idle cards, so a live `work_complete` blocks until the
-session resumes work or it is read/dismissed in Mjolnir's Web/TUI) — hides it
-locally in memory for the current pi process without clearing earlier unread
-items. Already-resolved history (`historical: true` entries), `launch` alerts,
-and `response` receipts are stepped over once a later dismissed completion
-carries the prefix past them (they never advance the frontier on their own), and
-pi automatically advances the daemon frontier once earlier blockers clear
-(`/attention show` restores locally hidden items). Any non-2xx failure from
+Dismissing a completion on a session that also has a live `work_complete` entry
+also sends the daemon's own dismissal (`POST /api/v1/actions`
+`dismiss-notification` with `{work_complete: {episode_id}}`) so the daemon marks
+that `work_complete` historical and clears Web/TUI Priority consistently. A live
+`work_complete` for a session with no visible completion (orphan) appears as its
+own dismissible `! work complete` row (notice styling, no toast or bell of its
+own, respecting mute and `MJ_PI_ROOT` scope; it collapses into a completion row
+if one is present or arrives later). Dismissing a completion out of order — or
+behind an earlier open decision, live form, live failure, or live `work_complete`
+— hides it locally in memory for the current pi process without clearing earlier
+unread items. In a console (`MJ_PI_ROOT`), dismissals sync to the daemon only
+while no other session has older unread activity; local hiding always works
+immediately. Once earlier blockers resolve, pi automatically advances the daemon
+frontier (`/attention show` restores locally hidden items and clears any
+`activity sync paused` cap state).
+
+How each Mjolnir v3.13.0 `activity_feed` entry kind is classified as live vs
+resolved on the wire (from `go/internal/daemon/daemon_activity_feed.go`,
+`web/src/stores/activityFeed.ts`, and `go/internal/tui/activity_feed.go`) and
+handled by pi-mj's covered-prefix rule:
+
+| Activity kind | Go wire shape when resolved/history | Prefix rule in pi-mj |
+| --- | --- | --- |
+| `launch` | Always `historical: false` (browser-local, skipped in Web/TUI `sequences`) | Stepped over (never blocks, never advances alone) |
+| `response` | Arrives `historical: true` (Decision Card receipt) | Stepped over (never blocks, never advances alone) |
+| `decision` | Always `historical: false` for retained rows; resolved when absent from open `decisionCards` (or paired with a `response` receipt) | Open decision blocks; resolved decision stepped over (never advances alone) |
+| `form` | `historical: false` while open; `historical: true` once resolved or replaced | Live (`!historical`) blocks; `historical: true` stepped over |
+| `failure` | `historical: false` while live; `historical: true` once dismissed or replaced | Live (`!historical`) blocks; `historical: true` stepped over |
+| `work_complete` | `historical: false` while live; `historical: true` once dismissed via `POST /actions`, session resumes, stops, or mutes | Live (`!historical`) blocks until daemon confirms `historical: true`; `historical: true` stepped over |
+| `completion` | Always `historical: false`; cleared when `read_through_seq >= seq` | Covered only when dismissed in pi; target never advances beyond the last dismissed completion |
+
+Any non-2xx failure from
 `POST /api/v1/activity/read` (including HTTP 500 `"Activity feed changed"` on a
 daemon restart) refetches `GET /api/v1/snapshot` once, resets if the incarnation
 changed, and otherwise backs off with a per-target retry cap and a quiet status
-indicator (`activity sync paused`). Kinds with no daemon dismissal (`offline`,
-local-hidden forms/review gates) still persist in
-`~/.local/state/pi-mj/dismissed-attention.json`. Clicking the body of a real
+indicator (`activity sync paused`, cleared at once on success, external
+`read_through_seq` reaching the target, incarnation change, or `/attention show`).
+Kinds with no daemon dismissal (`offline`, local-hidden forms/review gates) still
+persist in `~/.local/state/pi-mj/dismissed-attention.json`. Clicking the body of a real
 form or Decision Card opens its answer dialog instead of discarding it, and
 `Alt+Shift+N` / `[× all]` / `/dismiss-all` clears all currently shown
 dismissible items using the same covered-prefix rule (never marking open forms,
