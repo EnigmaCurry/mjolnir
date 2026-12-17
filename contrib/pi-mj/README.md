@@ -75,17 +75,26 @@ Decision Cards use `respond-decision` (`dismiss`), and turn-end completions
 `assessment`) advance Mjolnir's Activity read frontier via
 `POST /api/v1/activity/read` (`{through_seq, incarnation}`) whenever the
 dismissed entries cover a contiguous prefix after `activity_feed.read_through_seq`.
-Dismissing a completion out of order (or in a scoped `MJ_PI_ROOT` helm behind
-earlier unread activity) hides it locally in memory for the current pi process
-without clearing earlier unread items in other sessions, and automatically
-advances the daemon frontier once those earlier items are dismissed or read
-elsewhere (`/attention show` restores locally hidden items). Kinds with no
-daemon dismissal (`offline`, local-hidden forms/review gates) still persist in
+Dismissing a completion out of order — or behind an earlier live form, decision,
+failure, or `work_complete` entry (pi-mj has no counterpart for Mjolnir's
+`work_complete` subtree-idle cards, so a live `work_complete` blocks until the
+session resumes work or it is read/dismissed in Mjolnir's Web/TUI) — hides it
+locally in memory for the current pi process without clearing earlier unread
+items. Already-resolved history (`historical: true` entries), `launch` alerts,
+and `response` receipts are stepped over once a later dismissed completion
+carries the prefix past them (they never advance the frontier on their own), and
+pi automatically advances the daemon frontier once earlier blockers clear
+(`/attention show` restores locally hidden items). Any non-2xx failure from
+`POST /api/v1/activity/read` (including HTTP 500 `"Activity feed changed"` on a
+daemon restart) refetches `GET /api/v1/snapshot` once, resets if the incarnation
+changed, and otherwise backs off with a per-target retry cap and a quiet status
+indicator (`activity sync paused`). Kinds with no daemon dismissal (`offline`,
+local-hidden forms/review gates) still persist in
 `~/.local/state/pi-mj/dismissed-attention.json`. Clicking the body of a real
 form or Decision Card opens its answer dialog instead of discarding it, and
-`Alt+Shift+N` / `[× all]` / `/dismiss-all` clears all dismissible items
-(advancing through the newest known Activity sequence in plain `/mj`, or using
-the same covered-prefix rule in a scoped `MJ_PI_ROOT` helm). Nothing steals
+`Alt+Shift+N` / `[× all]` / `/dismiss-all` clears all currently shown
+dismissible items using the same covered-prefix rule (never marking open forms,
+review gates, open decisions, live failures, or unseen completions read). Nothing steals
 focus from typing or pops a modal on its own (`attention.ts`, tried by
 `node --test contrib/pi-mj/attention.test.ts contrib/pi-mj/activity.v313.test.ts`
 and `python3 contrib/pi-mj/test/attention-pty.py`). The footer also counts each
@@ -386,11 +395,12 @@ The rest uses routes that only the web viewer uses (`web/src/api/client.ts`,
 - `GET /api/v1/viewer/events?format=changes[&since=INCARNATION:SEQ]`: SSE, a
   snapshot of the session rows (and `activity_feed`) and then deltas, each with
   the conversations' `latest_seq`;
-- `GET /api/v1/snapshot`: fresh snapshot used to resync `activity_feed` after an
-  incarnation change or 4xx/409 read conflict;
+- `GET /api/v1/snapshot`: fresh snapshot fetched once per failed Activity read
+  target (for example on HTTP 500 `"Activity feed changed"` after a daemon
+  restart) to resync `activity_feed`;
 - `POST /api/v1/activity/read` with `{through_seq, incarnation}`: advances the
-  daemon's Activity read frontier across covered prefixes of dismissed
-  completions (and on unscoped dismiss-all);
+  daemon's Activity read frontier strictly across covered prefixes of dismissed
+  completions (for both individual dismissal and dismiss-all);
 - `GET /api/v1/conversations/{id}?after_seq=N&presentation_key=K`: the
   entries changed since `N`, or all of them with `reset: true`;
 - `GET /api/v1/sessions/{id}/transcript?role=tool&after_seq=N&limit=1000`:

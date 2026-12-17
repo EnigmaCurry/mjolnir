@@ -82,6 +82,7 @@ import {
   MAX_ATTENTION_ROWS,
   NoticeFetchBackoff,
   renderAttentionStrip,
+  resolveEffectiveAttention,
   type ActivityReadResultWire,
   type AttentionHit,
   type AttentionItem,
@@ -1422,6 +1423,7 @@ export default function (pi: ExtensionAPI) {
           if (res.incarnationChanged) {
             completionClassifier.reset();
             completionClassifier.observeRows(sessions.values(), {
+              rootSessionId: ROOT || undefined,
               knownIgnored: knownIgnoredSessions,
               isReadOnDaemon: (id, ord) => activityTracker.isCompletionReadOnDaemon(id, ord),
             });
@@ -1444,7 +1446,10 @@ export default function (pi: ExtensionAPI) {
   const activityTracker = new ActivityReadTracker({
     markRead: (through_seq, incarnation) =>
       daemon.request<ActivityReadResultWire>("POST", "/activity/read", { through_seq, incarnation }, feed?.signal),
-    onStaleFeed: () => refetchSnapshotActivityFeed(),
+    onRefetchSnapshot: () => refetchSnapshotActivityFeed(),
+    onPersistentFailure: () => {
+      if (live) refresh();
+    },
     onChange: () => {
       if (!live) return;
       reconcileAttention(false);
@@ -1460,6 +1465,9 @@ export default function (pi: ExtensionAPI) {
     onResolved: (sessionId, ordinal) => {
       handleCompletionClassified(sessionId, ordinal);
     },
+    onAborted: (sessionId, ordinal) => {
+      handleCompletionClassified(sessionId, ordinal);
+    },
   });
 
   /** Deferred toast alert gate: completion alerts fire once after both delay and classification settle. */
@@ -1470,35 +1478,14 @@ export default function (pi: ExtensionAPI) {
   });
 
   function effectiveAttention(r: Row | undefined): string {
-    if (!r) return "";
-    const raw = r.attention ?? "";
-    if (raw === "important") {
-      const rawEntries = r.notification_card?.entries ?? [];
-      if (rawEntries.length > 0) {
-        const activeEntries = rawEntries.filter(
-          (e) =>
-            !activityTracker.isCompletionReadOnDaemon(r.id, e.completed_ordinal) &&
-            !activityTracker.isCompletionLocallyHidden(r.id, e.completed_ordinal),
-        );
-        if (activeEntries.length === 0 && r.notification_card?.dismissal == null) {
-          return "idle";
-        }
-        if (activeEntries.length > 0) {
-          const newest = activeEntries[activeEntries.length - 1];
-          if (
-            newest.kind === "needs_input" ||
-            completionClassifier.classify(r.id, newest.completed_ordinal) === "question"
-          ) {
-            return "needs_input";
-          }
-        }
-      }
-    }
-    return raw;
+    return resolveEffectiveAttention(r, {
+      activityTracker,
+      classifyCompletion: (row, entry) => completionClassifier.classify(row.id, entry.completed_ordinal),
+    });
   }
 
   function alertKey(r: Row): string | null {
-    return buildAlertKey(r, { activityTracker });
+    return buildAlertKey(r, { activityTracker, knownIgnored: knownIgnoredSessions });
   }
 
   function fireSessionAlert(sessionId: string, key: string): void {
@@ -1565,6 +1552,7 @@ export default function (pi: ExtensionAPI) {
       pendingDismissals: includePending ? undefined : pendingDismissals,
       knownIgnored: knownIgnoredSessions,
       classifyCompletion: (r, entry) => completionClassifier.classify(r.id, entry.completed_ordinal),
+      isClassificationPending: (r, entry) => completionClassifier.isPending(r.id, entry.completed_ordinal),
       activityTracker,
     });
   }
@@ -1596,6 +1584,7 @@ export default function (pi: ExtensionAPI) {
         decisionCards: decisionCards.values(),
         knownIgnored: knownIgnoredSessions,
         classifyCompletion: (r, entry) => completionClassifier.classify(r.id, entry.completed_ordinal),
+        isClassificationPending: (r, entry) => completionClassifier.isPending(r.id, entry.completed_ordinal),
         activityTracker,
       });
       const allLiveIds = new Set(daemonWide.map((i) => i.id));
@@ -1673,7 +1662,6 @@ export default function (pi: ExtensionAPI) {
       postAction: (body) => daemon.request("POST", "/actions", body),
       localStore: localDismissals,
       activityTracker,
-      unscopedDismissAll: !ROOT,
     });
     if (outcome.failed > 0) {
       // Clear pending flags so any failed items reappear until the feed settles.
@@ -1994,12 +1982,12 @@ export default function (pi: ExtensionAPI) {
       reconcileAttention(false);
       refresh();
       mapRedraw?.();
-      const sync = await activityTracker.syncRead();
+      const sync = await activityTracker.syncRead({ userTriggered: true });
       reconcileAttention(false);
       refresh();
       mapRedraw?.();
       if (sync.synced) return `dismissed ${r.title}'s notification`;
-      if (sync.error && !sync.staleFeed) return `hid ${r.title}'s notification locally (daemon sync failed: ${sync.error})`;
+      if (sync.error && !sync.refetched) return `hid ${r.title}'s notification locally (daemon sync failed: ${sync.error})`;
       return `dismissed ${r.title}'s notification locally (earlier unread activity still open)`;
     }
     return pendingFormsInRow(r).length > 0
@@ -2071,6 +2059,7 @@ export default function (pi: ExtensionAPI) {
       const n = count(attention);
       if (n) status += ` · ${n} ${label}`;
     }
+    if (activityTracker.syncFailureNotice) status += " · activity sync paused";
     ui.ui.setStatus("mj", cleanLine(status));
     footer();
 
@@ -2264,7 +2253,11 @@ export default function (pi: ExtensionAPI) {
       for (const id of [...knownIgnoredSessions]) {
         if (!sessions.has(id)) knownIgnoredSessions.delete(id);
       }
+      const liveIds = new Set(sessions.keys());
+      activityTracker.pruneSessions(liveIds);
+      completionAlertGate.pruneSessions(liveIds);
       completionClassifier.observeRows(sessions.values(), {
+        rootSessionId: ROOT || undefined,
         knownIgnored: knownIgnoredSessions,
         isReadOnDaemon: (id, ord) => activityTracker.isCompletionReadOnDaemon(id, ord),
       });
@@ -2288,6 +2281,7 @@ export default function (pi: ExtensionAPI) {
         watch(clean);
       }
       completionClassifier.observeRows(sessions.values(), {
+        rootSessionId: ROOT || undefined,
         knownIgnored: knownIgnoredSessions,
         isReadOnDaemon: (id, ord) => activityTracker.isCompletionReadOnDaemon(id, ord),
       });
@@ -2298,6 +2292,7 @@ export default function (pi: ExtensionAPI) {
       for (const gone of event.confirmedRemoved) {
         knownIgnoredSessions.delete(gone.id);
         noticeBackoff.clearSession(gone.id);
+        activityTracker.dropSession(gone.id);
         completionClassifier.dropSession(gone.id);
         completionAlertGate.dropSession(gone.id);
         workTimes.delete(gone.id);
@@ -2397,6 +2392,7 @@ export default function (pi: ExtensionAPI) {
       scopedFeed.applyDelta(delta);
       if (activityChanged) {
         completionClassifier.observeRows(sessions.values(), {
+          rootSessionId: ROOT || undefined,
           knownIgnored: knownIgnoredSessions,
           isReadOnDaemon: (id, ord) => activityTracker.isCompletionReadOnDaemon(id, ord),
         });
@@ -7248,7 +7244,7 @@ export default function (pi: ExtensionAPI) {
     bellController.stop();
     completionAlertGate.stop();
     completionClassifier.stop();
-    activityTracker.reset();
+    activityTracker.stop();
     decisionCards.clear();
     syncDecisionWatches();
     activeDecisionWatches.clear();
