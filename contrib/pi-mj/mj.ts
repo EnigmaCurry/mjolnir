@@ -1332,7 +1332,8 @@ export default function (pi: ExtensionAPI) {
       (e) =>
         !activityTracker.isCompletionReadOnDaemon(r.id, e.completed_ordinal) &&
         !activityTracker.isCompletionAnswerDismissed(r.id, e.completed_ordinal) &&
-        !activityTracker.isCompletionLocallyHidden(r.id, e.completed_ordinal),
+        !(e.relevance?.answer === true && activityTracker.isAnswerSuppressed(r.id, e.completed_ordinal)) &&
+        !activityTracker.isCompletionLocallyHidden(r.id, e.completed_ordinal, undefined, e),
     );
     const pool = activeEntries.length > 0 ? activeEntries : rawEntries;
     if (pool.length > 0) {
@@ -2314,6 +2315,9 @@ export default function (pi: ExtensionAPI) {
     } else if (classified.action === "delta") {
       const delta = classified.frame;
       let activityChanged = false;
+      // Update tracker state first without evaluating alerts/bells; session state
+      // (including `notifications_ignored`) is applied by `scopedFeed.applyDelta`
+      // before any classifier, toast, or bell runs on the combined delta.
       if (delta.metadata && "activity_feed" in delta.metadata) {
         activityChanged = v313.applyDeltaActivity(delta.metadata.activity_feed, {
           decisionCardsChanged: delta.decision_cards_changed === true,

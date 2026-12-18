@@ -529,6 +529,8 @@ test("A2: promoted Answer bells & toasts once (even after earlier notice was rea
   rt.applyDeltaActivity(
     makeFeed([feedAns15], { incarnation: "inc-a2", revision: 4, read_through_seq: 10, answers: [feedAns15] }),
   );
+  rt.observeClassifierRows();
+  rt.observeActivityAlerts();
   const visAfterPromote = observeBell(false);
   await flushMicrotasks();
   assert.equal(visAfterPromote.length, 1);
