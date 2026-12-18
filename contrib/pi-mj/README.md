@@ -71,10 +71,23 @@ window is currently active in an attached client. Left-clicking a turn-end quest
 item, or pressing `Alt+N` / `/dismiss`) dismisses it in the daemon so it clears
 in Mjolnir's TUI and web viewer too: failures use `dismiss-notification`,
 Decision Cards use `respond-decision` (`dismiss`), and turn-end completions
-(whose question-vs-notice classification comes from `GET /api/v1/sessions/{id}`
-`assessment`) advance Mjolnir's Activity read frontier via
+(classified from per-message `relevance.answer` when present, or from
+`GET /api/v1/sessions/{id}` `assessment` on v3.13.0 daemons where `relevance` is
+absent) advance Mjolnir's Activity read frontier via
 `POST /api/v1/activity/read` (`{through_seq, incarnation}`) whenever the
 dismissed entries cover a contiguous prefix after `activity_feed.read_through_seq`.
+Local completion dismissals are tracked strictly by `(incarnation, seq)` — never
+by `completed_ordinal <= dismissed` — so a completion promoted to an Answer at a
+new `seq` with the same `completed_ordinal`, or a late lower `completed_ordinal`
+published at a higher `seq`, always appears as new attention (with its own toast
+and one bell; resumed messages at the same `seq` refresh their cached text via
+`message_revision` without double-alerting) and is never collateral-cleared.
+Open Answers carried in `activity_feed.answers[]` are shown as `? reply waiting`
+rows (respecting mute and `MJ_PI_ROOT` scope) even after `read_through_seq`
+advances or their `entries[]` slot is evicted, disappear at once when cleared in
+Web/TUI, and send `POST /api/v1/actions` `dismiss-notification` with
+`{answer: {completed_ordinal}}` once when dismissed here (HTTP 409 stale counts
+as done; non-409 failures surface the row for retry).
 Dismissing a completion on a session that also has a live `work_complete` entry
 also sends the daemon's own dismissal (`POST /api/v1/actions`
 `dismiss-notification` with `{work_complete: {episode_id}}`) so the daemon marks
@@ -84,14 +97,14 @@ own dismissible `! work complete` row (notice styling, no toast or bell of its
 own, respecting mute and `MJ_PI_ROOT` scope; it collapses into a completion row
 if one is present or arrives later). Dismissing a completion out of order — or
 behind an earlier open decision, live form, live failure, or live `work_complete`
-— hides it locally in memory for the current pi process without clearing earlier
-unread items. In a console (`MJ_PI_ROOT`), dismissals sync to the daemon only
-while no other session has older unread activity; local hiding always works
-immediately. Once earlier blockers resolve, pi automatically advances the daemon
-frontier (`/attention show` restores locally hidden items and clears any
-`activity sync paused` cap state).
+— hides that exact `seq` locally in memory for the current pi process without
+clearing earlier unread items. In a console (`MJ_PI_ROOT`), dismissals sync to
+the daemon only while no other session has older unread activity; local hiding
+always works immediately. Once earlier blockers resolve, pi automatically advances
+the daemon frontier (`/attention show` restores locally hidden items and clears
+any `activity sync paused` cap state).
 
-How each Mjolnir v3.13.0 `activity_feed` entry kind is classified as live vs
+How each Mjolnir v3.13.0+ `activity_feed` entry kind is classified as live vs
 resolved on the wire (from `go/internal/daemon/daemon_activity_feed.go`,
 `web/src/stores/activityFeed.ts`, and `go/internal/tui/activity_feed.go`) and
 handled by pi-mj's covered-prefix rule:
@@ -104,7 +117,10 @@ handled by pi-mj's covered-prefix rule:
 | `form` | `historical: false` while open; `historical: true` once resolved or replaced | Live (`!historical`) blocks; `historical: true` stepped over |
 | `failure` | `historical: false` while live; `historical: true` once dismissed or replaced | Live (`!historical`) blocks; `historical: true` stepped over |
 | `work_complete` | `historical: false` while live; `historical: true` once dismissed via `POST /actions`, session resumes, stops, or mutes | Live (`!historical`) blocks until daemon confirms `historical: true`; `historical: true` stepped over |
-| `completion` | Always `historical: false`; cleared when `read_through_seq >= seq` | Covered only when dismissed in pi; target never advances beyond the last dismissed completion |
+| `completion` | Always `historical: false`; cleared when `read_through_seq >= seq`; promoted Answers re-slot to a new `seq` and also appear in `answers[]` until `dismiss-notification` (`answer_dismissed: true`) | Covered only when that exact `seq` was dismissed in pi (target never advances beyond the last dismissed completion); remotely dismissed Answers (`answer_dismissed: true` / cleared from `answers[]`) are stepped over without advancing alone |
+| unknown kind | Future daemon kind not in the 7 known kinds above | Logged quietly once and stepped over (never blocks forever, never advances alone) |
+
+Stepping over an unknown-kind entry means that after an unknown kind at `seq` 1, dismissing a later completion at `seq` 2 marks `seq` 1 read too — because pi-mj cannot show an unknown kind, it must not block the prefix forever. Unmatched pre-feed dismissals are matched by exact `(session, completed_ordinal, published_ordinal, answer)` tuple and bounded to 256 entries oldest-first (and pruned when superseded by a newer entry for the session or when the session leaves).
 
 Any non-2xx failure from
 `POST /api/v1/activity/read` (including HTTP 500 `"Activity feed changed"` on a
@@ -119,7 +135,7 @@ form or Decision Card opens its answer dialog instead of discarding it, and
 dismissible items using the same covered-prefix rule (never marking open forms,
 review gates, open decisions, live failures, or unseen completions read). Nothing steals
 focus from typing or pops a modal on its own (`attention.ts`, tried by
-`node --test contrib/pi-mj/attention.test.ts contrib/pi-mj/activity.v313.test.ts`
+`node --test contrib/pi-mj/attention.test.ts contrib/pi-mj/activity.v313.test.ts contrib/pi-mj/activity.answers.test.ts contrib/pi-mj/activity.answers.adversarial.test.ts`
 and `python3 contrib/pi-mj/test/attention-pty.py`). The footer also counts each
 kind, and in the map rows are marked
 (`✖` failed, `⚠` unreachable, `!` needs you, `★` important, `•` unread), the
@@ -432,7 +448,8 @@ The rest uses routes that only the web viewer uses (`web/src/api/client.ts`,
 - `GET /api/v1/sessions/{id}/items/{stable_id}/detail`: full tool call arguments,
   terminal outputs, exit status, and diffs, fetched only when a tool is opened;
 - `GET /api/v1/sessions/{id}/row` for a launch error, and
-  `GET /api/v1/sessions/{id}/notification-message`;
+  `GET /api/v1/sessions/{id}/notification-message` (cached with
+  `message_revision` when present while keeping the HTTP query string strict);
 - `POST /api/v1/actions` with `set-plan-mode`, `run-shell` and `cancel-shell`
   (the shell's output arrives as its conversation entry, which carries its
   `command_id`), `dismiss-notification`, `cancel`, and `check-availability`.
