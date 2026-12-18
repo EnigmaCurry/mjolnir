@@ -64,6 +64,7 @@ import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import {
   BellController,
+  buildNoticeMessageCacheKey,
   collectAttentionItems,
   collectAttentionState,
   collectScopedSessionIds,
@@ -78,11 +79,14 @@ import {
   LocalDismissalStore,
   MAX_ATTENTION_ROWS,
   NoticeFetchBackoff,
+  pickNewestCompletionEntry,
   renderAttentionStrip,
+  selectNoticeMessageSelector,
   type AttentionHit,
   type AttentionItem,
   type AttentionState,
   type DecisionCardWire,
+  type NotificationStackEntryWire,
 } from "./attention.ts";
 import {
   buildOptionLabels,
@@ -229,7 +233,7 @@ interface Row {
     since_ms?: number;
     badge: string;
     /** `message.found` is the id of the agent's message, not its text: see noticeText. */
-    entries?: { completed_ordinal: number; completed_at_ms?: number; kind?: string; message: string | { found: string } }[];
+    entries?: NotificationStackEntryWire[];
     dismissal: unknown;
     holder?: string | null;
     form?: { request_id: string; raised_at_ms?: number; message?: string } | null;
@@ -1283,13 +1287,20 @@ export default function (pi: ExtensionAPI) {
   /**
    * Shared bounded-backoff fetcher for `GET /sessions/{id}/notification-message`
    * used by both `noticeText` and `stackEntryNoticeText`.
+   * Cache key includes `message_revision` when the daemon sends one so resumed
+   * named messages refetch updated text, while keeping HTTP query parameters strict.
    */
-  function fetchNoticeText(sessionId: string, selector: Record<string, string | number>): string | undefined {
+  function fetchNoticeText(
+    sessionId: string,
+    selector: Record<string, string | number>,
+    messageRevision?: number,
+    backoffSlot: string = sessionId,
+  ): string | undefined {
     const query = new URLSearchParams(Object.entries(selector).map(([k, v]) => [k, String(v)])).toString();
-    const key = `${sessionId}?${query}`;
+    const key = buildNoticeMessageCacheKey(sessionId, selector, messageRevision);
     const cached = notices.get(key);
     if (cached) return gist(cached) || undefined;
-    noticeBackoff.syncSessionKey(sessionId, key);
+    noticeBackoff.syncSessionKey(backoffSlot, key);
     if (!noticeFetches.has(key) && noticeBackoff.canAttempt(key, Date.now())) {
       const p = daemon
         .request<{ text: string | null }>("GET", `/sessions/${sessionId}/notification-message?${query}`)
@@ -1314,30 +1325,69 @@ export default function (pi: ExtensionAPI) {
     return undefined;
   }
 
+  /** Pick the newest active stack entry (or open Answer) for `r`. */
+  function newestCompletionForNotice(r: Row): NotificationStackEntryWire | undefined {
+    const rawEntries = r.notification_card?.entries ?? [];
+    const activeEntries = rawEntries.filter(
+      (e) =>
+        !activityTracker.isCompletionReadOnDaemon(r.id, e.completed_ordinal) &&
+        !activityTracker.isCompletionAnswerDismissed(r.id, e.completed_ordinal) &&
+        !activityTracker.isCompletionLocallyHidden(r.id, e.completed_ordinal),
+    );
+    const pool = activeEntries.length > 0 ? activeEntries : rawEntries;
+    if (pool.length > 0) {
+      const picked = pickNewestCompletionEntry(pool, r.id, (sid, ord) => activityTracker.seqForCompletion(sid, ord));
+      if (picked) {
+        const feedComp = activityTracker.completionEntryForPair(r.id, picked.completed_ordinal)?.completion;
+        if (feedComp && typeof feedComp.message_revision === "number" && (picked.message_revision === undefined || feedComp.message_revision > picked.message_revision)) {
+          return { ...picked, message_revision: feedComp.message_revision };
+        }
+        return picked;
+      }
+    }
+    const openAnswers = activityTracker.openAnswersForSession(r.id);
+    if (openAnswers.length > 0) {
+      return openAnswers[openAnswers.length - 1]?.completion;
+    }
+    return undefined;
+  }
+
   /**
    * The text the Inbox shows for a session's card: its open form, or the
-   * message of its newest entry. The card names the message; its text comes
-   * from `GET /sessions/{id}/notification-message`, as the web viewer reads it.
+   * message of its newest entry (or open Answer). The card names the message;
+   * its text comes from `GET /sessions/{id}/notification-message`, as the web viewer reads it.
    */
   function noticeText(r: Row): string | undefined {
     const card = r.notification_card;
-    if (!card) return undefined;
-    if (card.form?.message) {
+    if (card?.form?.message) {
       return gist([sanitizeTerminalLine(card.form.message.split("\n")[0]), ...formQuestions(r)].join(" ")) || undefined;
     }
-    const newest = card.entries?.[card.entries.length - 1];
-    const selector: Record<string, string | number> | undefined =
-      card.form?.raised_at_ms != null
-        ? { holder: card.holder ?? r.id, request_id: card.form.request_id, raised_at_ms: card.form.raised_at_ms }
-        : newest
-          ? newest.message === "locating"
-            ? undefined
-            : newest.message !== null && typeof newest.message === "object" && "found" in newest.message
-              ? { message_id: newest.message.found }
-              : { through: newest.completed_ordinal }
-          : undefined;
+    if (card?.form?.raised_at_ms != null) {
+      return fetchNoticeText(r.id, {
+        holder: card.holder ?? r.id,
+        request_id: card.form.request_id,
+        raised_at_ms: card.form.raised_at_ms,
+      });
+    }
+    const newest = newestCompletionForNotice(r);
+    if (!newest) return undefined;
+    const selector = selectNoticeMessageSelector(newest);
     if (!selector) return undefined;
-    return fetchNoticeText(r.id, selector);
+    return fetchNoticeText(r.id, selector, newest.message_revision, `${r.id}:ord:${newest.completed_ordinal}`);
+  }
+
+  /**
+   * Notice text strictly for a specific stack/Answer entry, never substituting
+   * `card.form.message` when a card carries both a form and stack entries.
+   */
+  function completionEntryNoticeText(r: Row, entry?: NotificationStackEntryWire): string | undefined {
+    const target = entry ?? newestCompletionForNotice(r);
+    if (!target) return undefined;
+    // EntryMessageLocating always yields `{ text: null }` on the server; wait for
+    // the locator delta (`{ found }` or `"none"`) while preview text fills in.
+    const selector = selectNoticeMessageSelector(target);
+    if (!selector) return undefined;
+    return fetchNoticeText(r.id, selector, target.message_revision, `${r.id}:ord:${target.completed_ordinal}`);
   }
 
   /**
@@ -1346,17 +1396,7 @@ export default function (pi: ExtensionAPI) {
    * stack entries (used by the attention strip's stack-entry row).
    */
   function stackEntryNoticeText(r: Row): string | undefined {
-    const card = r.notification_card;
-    const newest = card?.entries?.[card.entries.length - 1];
-    if (!newest) return undefined;
-    // EntryMessageLocating always yields `{ text: null }` on the server; wait for
-    // the locator delta (`{ found }` or `"none"`) while preview text fills in.
-    if (newest.message === "locating") return undefined;
-    const selector: Record<string, string | number> =
-      newest.message !== null && typeof newest.message === "object" && "found" in newest.message
-        ? { message_id: newest.message.found }
-        : { through: newest.completed_ordinal };
-    return fetchNoticeText(r.id, selector);
+    return completionEntryNoticeText(r);
   }
 
   /** attentionText, once the card's text has been read. */
@@ -1489,7 +1529,7 @@ export default function (pi: ExtensionAPI) {
       decisionCards: decisionCards.values(),
       rootSessionId: ROOT || undefined,
       resolveOfficer: officerOf,
-      resolveNoticeText: (r) => stackEntryNoticeText(r as Row),
+      resolveNoticeText: (r, entry) => completionEntryNoticeText(r as Row, entry),
       locallyDismissed: localDismissals,
       pendingDismissals: includePending ? undefined : pendingDismissals,
       knownIgnored: knownIgnoredSessions,
@@ -1537,7 +1577,7 @@ export default function (pi: ExtensionAPI) {
     for (const item of visible) {
       if (item.kind === "question" || item.kind === "important") {
         const row = sessions.get(item.sessionId);
-        if (row) stackEntryNoticeText(row);
+        if (row) completionEntryNoticeText(row, item.completionEntry);
       }
     }
     bellController.observe(visible, baseline);
@@ -2176,7 +2216,9 @@ export default function (pi: ExtensionAPI) {
         const clean = sessions.get(row.id) ?? cleanRow(row);
         if (clean.notifications_ignored === true) knownIgnoredSessions.add(clean.id);
         else if (clean.notifications_ignored === false) knownIgnoredSessions.delete(clean.id);
-        if (!clean.notification_card) noticeBackoff.clearSession(clean.id);
+        if (!clean.notification_card && activityTracker.openAnswersForSession(clean.id).length === 0) {
+          noticeBackoff.clearSession(clean.id);
+        }
         workTimes.observeRow(clean, frameNow);
         watch(clean);
       }
@@ -2288,6 +2330,7 @@ export default function (pi: ExtensionAPI) {
       scopedFeed.applyDelta(delta);
       if (activityChanged) {
         v313.observeClassifierRows();
+        v313.observeActivityAlerts();
         reconcileAttention(false);
         mapRedraw?.();
       }
