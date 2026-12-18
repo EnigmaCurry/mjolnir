@@ -120,6 +120,8 @@ handled by pi-mj's covered-prefix rule:
 | `completion` | Always `historical: false`; cleared when `read_through_seq >= seq`; promoted Answers re-slot to a new `seq` and also appear in `answers[]` until `dismiss-notification` (`answer_dismissed: true`) | Covered only when that exact `seq` was dismissed in pi (target never advances beyond the last dismissed completion); remotely dismissed Answers (`answer_dismissed: true` / cleared from `answers[]`) are stepped over without advancing alone |
 | unknown kind | Future daemon kind not in the 7 known kinds above | Logged quietly once and stepped over (never blocks forever, never advances alone) |
 
+Stepping over an unknown-kind entry means that after an unknown kind at `seq` 1, dismissing a later completion at `seq` 2 marks `seq` 1 read too — because pi-mj cannot show an unknown kind, it must not block the prefix forever. Unmatched pre-feed dismissals are matched by exact `(session, completed_ordinal, published_ordinal, answer)` tuple and bounded to 256 entries oldest-first (and pruned when superseded by a newer entry for the session or when the session leaves).
+
 Any non-2xx failure from
 `POST /api/v1/activity/read` (including HTTP 500 `"Activity feed changed"` on a
 daemon restart) refetches `GET /api/v1/snapshot` once, resets if the incarnation
@@ -133,7 +135,7 @@ form or Decision Card opens its answer dialog instead of discarding it, and
 dismissible items using the same covered-prefix rule (never marking open forms,
 review gates, open decisions, live failures, or unseen completions read). Nothing steals
 focus from typing or pops a modal on its own (`attention.ts`, tried by
-`node --test contrib/pi-mj/attention.test.ts contrib/pi-mj/activity.v313.test.ts contrib/pi-mj/activity.answers.test.ts`
+`node --test contrib/pi-mj/attention.test.ts contrib/pi-mj/activity.v313.test.ts contrib/pi-mj/activity.answers.test.ts contrib/pi-mj/activity.answers.adversarial.test.ts`
 and `python3 contrib/pi-mj/test/attention-pty.py`). The footer also counts each
 kind, and in the map rows are marked
 (`✖` failed, `⚠` unreachable, `!` needs you, `★` important, `•` unread), the
