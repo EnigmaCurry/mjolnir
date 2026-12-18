@@ -3291,9 +3291,9 @@ export class ActivityReadTracker {
         // Bind a pre-feed dismissal ONCE to the exact matching entry (never by <= ordinal,
         // and never across an Answer promotion), then immediately discard the pending record.
         const pending = this.pendingPreFeedDismissals.get(pair);
-        if (pending && this.matchesPreFeedDismissal(pending, entry.completion)) {
+        if (pending) {
           this.pendingPreFeedDismissals.delete(pair);
-          if (entry.seq > this.readThroughSeq) {
+          if (this.matchesPreFeedDismissal(pending, entry.completion) && entry.seq > this.readThroughSeq) {
             this.dismissedSeqs.set(entry.seq, entry.session_id);
           }
         }
